@@ -1,0 +1,234 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The task journal: one append-only file per task, plus an in-memory index.
+///
+/// Layout: `<dataDir>/<taskId>.jsonl`, one `JournalEvent` per line, each line
+/// written and fsynced before `append:task:` answers. The `Journal` actor owns
+/// every file under its directory, so appends are serialised; the task actor is
+/// the only caller that appends to its own task.
+///
+/// The index maps task id to `TaskState` (the fold of the task's events). It is
+/// rebuilt from the files at start (`reload`), so after a restart `openTasks`
+/// lists every task without a terminal event, each with its last recorded
+/// position. A terminal event (`TaskCompleted`, `TaskFailed`, `TaskCancelled`)
+/// alone closes a task; a closed task refuses further events.
+///
+/// A file that does not read cleanly (truncated or corrupt record, duplicate or
+/// skipped event id, record after a terminal event) is reported, not fatal:
+/// reading stops at the first bad record, everything before it is kept, the bad
+/// tail is saved to `<file>.corrupt`, the file is cut back to the good part, and
+/// a warning naming the file is logged. See `faults`. A record written by a newer
+/// format version instead raises `wire_version_unsupported` and touches nothing.
+///
+/// ## Examples
+/// ```beamtalk
+/// j := Journal spawnWith: #{#dataDir => "/tmp/journal-demo"}
+/// j append: (JournalEvent taskCreated: "manual" prompt: "hi" target: "foreman") task: "t-1"
+/// j openTasks size
+/// ```
+typed Actor subclass: Journal
+  state: dataDir :: String = "journal"
+  state: index :: Dictionary(String, TaskState) = #{}
+  state: faults :: List(JournalFault) = #()
+
+  // --- Files ---
+  class checkTaskId: task :: String -> Nil =>
+    ok := (task isEmpty not)
+      and: [task size <= 128 and: [task matchesRegex: "^[A-Za-z0-9][A-Za-z0-9_.-]*$"]]
+    ok ifFalse: [
+      Error
+        signalKind: #argument_error
+        class: #Journal
+        selector: #append:task:
+        hint: "invalid task id '{task}': use letters, digits, '.', '_' and '-', starting with a letter or digit"
+    ]
+    nil
+
+  /// Raise `resource_error` if a file operation failed.
+  class ensure: result :: Result(Nil, Error) did: what :: String -> Nil =>
+    result isError ifTrue: [
+      Error
+        signalKind: #resource_error
+        class: #Journal
+        selector: #reload
+        hint: "cannot {what}: {result error}"
+    ]
+    nil
+
+  class pathIn: dir :: String task: task :: String -> String =>
+    dir ++ "/" ++ task ++ ".jsonl"
+
+  /// Read every `<id>.jsonl` under `dir`: `#{#index => ..., #faults => ...}`.
+  /// An error (a newer format version, an unreadable file) is logged with the
+  /// directory and raised, so a `Journal` never starts on a partial index.
+  class loadDirectory: dir :: String -> Dictionary =>
+    [self loadFiles: dir]
+      on: Error
+      do: [:err |
+        Logger error: "journal {dir}: cannot load: {err message}: {err hint}"
+        err signal
+      ]
+
+  class loadFiles: dir :: String -> Dictionary =>
+    listing := File listDirectory: dir
+    listing isError ifTrue: [
+      Error
+        signalKind: #resource_error
+        class: #Journal
+        selector: #reload
+        hint: "cannot list journal directory {dir}: {listing error}"
+    ]
+    ids := ((listing unwrap select: [:f | f endsWith: ".jsonl"]) collect: [:f | f take: f size - 6]
+    ) sort
+    index := #{}
+    faults := #()
+    ids do: [:id |
+      scan := Journal readTask: id in: dir
+      scan state lastEventId > 0 ifTrue: [index := index at: id put: scan state]
+      scan isClean ifFalse: [faults := faults add: (Journal repair: scan task: id in: dir)]
+    ]
+    #{#index => index, #faults => faults}
+
+  class readTask: id :: String in: dir :: String -> JournalScan =>
+    path := self pathIn: dir task: id
+    text := File readAll: path
+    text isError ifTrue: [
+      Error
+        signalKind: #resource_error
+        class: #Journal
+        selector: #reload
+        hint: "cannot read {path}: {text error}"
+    ]
+    JournalScan ofText: text unwrap task: id
+
+  /// Save the bad tail beside the file, cut the file back to the good prefix
+  /// (write-then-rename), log a warning naming the file, answer the fault.
+  class repair: scan :: JournalScan task: id :: String in: dir :: String -> JournalFault =>
+    path := self pathIn: dir task: id
+    sidecar := path ++ ".corrupt"
+    whole := (File readAll: path) unwrap
+    tail := whole drop: scan goodText size
+    self ensure: (File appendBinary: sidecar contents: tail) did: "save the bad tail of {path}"
+    self ensure: (File writeAll: path ++ ".tmp" contents: scan goodText) did: "write {path}.tmp"
+    self ensure: (File rename: path ++ ".tmp" to: path) did: "replace {path}"
+    fault := JournalFault
+      file: path
+      line: scan badLine
+      reason: scan reason
+      dropped: scan dropped
+      quarantine: sidecar
+    Logger warning: "journal {path}: line {scan badLine}: {scan reason}; kept {scan badLine - 1} record(s), moved {scan dropped} line(s) to {sidecar}"
+    fault
+
+  initialize -> Nil =>
+    File mkdirAll: self.dataDir
+    self reload
+    nil
+
+  // --- Writing ---
+
+  /// Append `event` to `task`'s file. Assigns the task id, the next event id
+  /// and the time, and answers the stamped event.
+  ///
+  /// Raises `argument_error` for an invalid task id, a first event that is not
+  /// `TaskCreated`, a repeated `TaskCreated`, or an event for a closed task;
+  /// `resource_error` if the file cannot be written.
+  append: event :: JournalEvent task: task :: String -> JournalEvent =>
+    Journal checkTaskId: task
+    known := self.index at: task ifAbsent: [nil]
+    known isNil
+      ifTrue: [
+        event kind =:= #TaskCreated ifFalse: [
+          Error
+            signalKind: #argument_error
+            class: #Journal
+            selector: #append:task:
+            hint: "task {task} has no TaskCreated yet; first event is {event kind}"
+        ]
+      ]
+      ifFalse: [
+        known isClosed ifTrue: [
+          Error
+            signalKind: #argument_error
+            class: #Journal
+            selector: #append:task:
+            hint: "task {task} is closed ({known terminalKind})"
+        ]
+        event kind =:= #TaskCreated ifTrue: [
+          Error
+            signalKind: #argument_error
+            class: #Journal
+            selector: #append:task:
+            hint: "task {task} already has TaskCreated"
+        ]
+      ]
+    current := known isNil ifTrue: [TaskState forTask: task] ifFalse: [known]
+    stamped := event stamped: current lastEventId + 1 task: task at: Time nowMs
+    written := File
+      open: (Journal pathIn: self.dataDir task: task)
+      mode: #append
+      do: [:h |
+        h writeLine: stamped encode
+        h sync
+      ]
+    written isError ifTrue: [
+      Error
+        signalKind: #resource_error
+        class: #Journal
+        selector: #append:task:
+        hint: "cannot append to journal for {task}: {written error}"
+    ]
+    self.index := self.index at: task put: (current applying: stamped)
+    stamped
+
+  // --- Reading ---
+
+  /// The state of `task`, or nil if the journal has none.
+  task: task :: String -> TaskState | Nil => self.index at: task ifAbsent: [nil]
+
+  /// Every task in the journal, ordered by id.
+  tasks -> List(TaskState) =>
+    ids := self.index keys sort
+    ids collect: [:id | self.index at: id]
+
+  /// Tasks with no terminal event: the ones to restart, each at its last
+  /// recorded position.
+  openTasks -> List(TaskState) => self tasks select: [:s | s isOpen]
+
+  /// Whether `task` has a terminal event.
+  isClosed: task :: String -> Boolean =>
+    (self.index at: task ifAbsent: [nil]) match: [
+      nil -> false;
+      s -> s isClosed
+    ]
+
+  /// The events of `task`, read back from its file. Raises `not_found` for an
+  /// unknown task.
+  events: task :: String -> List(JournalEvent) =>
+    (self.index includesKey: task) ifFalse: [
+      Error
+        signalKind: #not_found
+        class: #Journal
+        selector: #events:
+        hint: "no task {task} in the journal"
+    ]
+    text := File readAll: (Journal pathIn: self.dataDir task: task)
+    text isError ifTrue: [
+      Error
+        signalKind: #resource_error
+        class: #Journal
+        selector: #events:
+        hint: "cannot read journal for {task}: {text error}"
+    ]
+    (JournalScan ofText: text unwrap task: task) events
+
+  /// Files that did not read cleanly at the last `reload`.
+  faults -> List(JournalFault) => self.faults
+
+  /// Rebuild the index from the files. Answers the faults found.
+  reload -> List(JournalFault) =>
+    loaded := Journal loadDirectory: self.dataDir
+    self.index := loaded at: #index
+    self.faults := loaded at: #faults
+    self.faults

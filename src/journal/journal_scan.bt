@@ -1,0 +1,87 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The result of reading one task file's text.
+///
+/// `events` and `state` cover the valid prefix. When a record is bad, `badLine`
+/// is its 1-based line number (0 when the file is clean), `reason` says why,
+/// `dropped` counts the lines from there on, and `goodText` is the valid prefix
+/// to cut the file back to.
+///
+/// ## Examples
+/// ```beamtalk
+/// (JournalScan ofText: "" task: "t-1") badLine // => 0
+/// ```
+typed Value subclass: JournalScan
+  field: events :: List(JournalEvent) = #()
+  field: state :: TaskState = TaskState new
+  field: goodText :: String = ""
+  field: badLine :: Integer = 0
+  field: reason :: String = ""
+  field: dropped :: Integer = 0
+
+  /// Read the text of `<task>.jsonl`.
+  ///
+  /// A record is good when it is newline-terminated, decodes, names this task,
+  /// carries the next event id (so ids are unique and gap-free), follows a
+  /// `TaskCreated` first record, and does not follow a terminal event. Reading
+  /// stops at the first record that is not; nothing before it is lost.
+  class ofText: text :: String task: task :: String -> JournalScan =>
+    nl := String fromCodePoint: 10
+    pieces := text split: nl
+    complete := text isEmpty or: [text endsWith: nl]
+    lines := pieces take: pieces size - 1
+    state := TaskState forTask: task
+    events := #()
+    i := 1
+    why := nil
+    [i <= lines size and: [why isNil]] whileTrue: [
+      line := lines at: i
+      outcome := self accept: line into: state task: task
+      outcome match: [
+        Result ok: event -> [
+          events := events add: event
+          state := state applying: event
+          i := i + 1
+        ] value;
+        Result error: problem -> why := problem
+      ]
+    ]
+    partial := complete ifTrue: [0] ifFalse: [1]
+    (why isNil and: [complete not]) ifTrue: [why := "truncated record (no trailing newline)"]
+    bad := why isNil ifTrue: [0] ifFalse: [i]
+    good := lines take: i - 1
+    goodText := good isEmpty ifTrue: [""] ifFalse: [(good join: nl) ++ nl]
+    JournalScan new: #{
+      #events => events,
+      #state => state,
+      #goodText => goodText,
+      #badLine => bad,
+      #reason => (why isNil ifTrue: [""] ifFalse: [why]),
+      #dropped => (bad =:= 0 ifTrue: [0] ifFalse: [lines size - bad + 1 + partial])
+    }
+
+  /// Check one line against the state so far.
+  class accept: line :: String
+      into: state :: TaskState
+      task: task :: String -> Result(JournalEvent, String) =>
+    (JournalEvent decode: line) match: [
+      Result error: problem -> Result error: problem;
+      Result ok: event -> self check: event against: state task: task
+    ]
+
+  class check: event :: JournalEvent
+      against: state :: TaskState
+      task: task :: String -> Result(JournalEvent, String) =>
+    event taskId =:= task
+      ifFalse: [^Result error: "record names task '{event taskId}', file is for '{task}'"]
+    state isClosed ifTrue: [^Result error: "event after terminal event {state terminalKind}"]
+    event eventId =:= (state lastEventId + 1)
+      ifFalse: [^Result error: "event id {event eventId}, expected {state lastEventId + 1}"]
+    (state lastEventId =:= 0 and: [event kind =/= #TaskCreated])
+      ifTrue: [^Result error: "first event is {event kind}, expected TaskCreated"]
+    (state lastEventId > 0 and: [event kind =:= #TaskCreated])
+      ifTrue: [^Result error: "second TaskCreated"]
+    Result ok: event
+
+  isClean -> Boolean => self.badLine =:= 0

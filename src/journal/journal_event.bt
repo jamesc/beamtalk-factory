@@ -1,0 +1,209 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// One record in a task's journal.
+///
+/// A record is one JSON object on one line of `<taskId>.jsonl`:
+///
+///     {"v":1,"id":3,"task":"t-1","at":1766300000000,"kind":"StageEntered","data":{...}}
+///
+/// `v` is the format version, `id` the event id (1, 2, 3, ... per task, so
+/// unique within a task), `at` the wall-clock time in milliseconds. `data`
+/// holds the fields of the event kind, listed in `schema`. Run fields name a
+/// backend by its `harness.type` string and carry the backend's own session
+/// id, so a new backend (`duo`) needs no change here.
+///
+/// Build an event with the class-side constructors; `Journal` stamps the
+/// task id, event id and time when it appends.
+///
+/// ## Examples
+/// ```beamtalk
+/// e := JournalEvent stageEntered: "triage" attempt: 1
+/// e kind // => #StageEntered
+/// e isTerminal // => false
+/// ```
+typed Value subclass: JournalEvent
+  field: version :: Integer = 1
+  field: eventId :: Integer = 0
+  field: taskId :: String = ""
+  field: timestamp :: Integer = 0
+  field: kind :: Symbol = #unknown
+  field: data :: Dictionary = #{}
+
+  /// The format version this build writes. Newer files are refused.
+  class currentVersion -> Integer => 1
+
+  /// Required `data` keys for each event kind.
+  class schema -> Dictionary =>
+    #{
+      #TaskCreated => #("source", "prompt", "target"),
+      #StageEntered => #("stage", "attempt"),
+      #RunStarted => #("runId", "worker", "backend", "sessionId", "workspace"),
+      #RunTurnCompleted => #("runId", "turn", "usage", "transcript"),
+      #StageCompleted => #("stage", "outputs"),
+      #TransitionChosen => #("from", "to", "reason"),
+      #GateOpened => #("stage", "gate", "prompt"),
+      #GateAnswered => #("gate", "answer", "who"),
+      #TaskCompleted => #("outcome"),
+      #TaskFailed => #("reason"),
+      #TaskCancelled => #("reason")
+    }
+
+  /// The kinds that close a task.
+  class terminalKinds -> List(Symbol) =>
+    #(#TaskCompleted, #TaskFailed, #TaskCancelled)
+
+  /// Keys every `usage` map carries (backend-neutral token counts).
+  class usageKeys -> List(String) =>
+    #("inputTokens", "outputTokens", "totalTokens")
+
+  // --- Constructors, one per event kind ---
+
+  /// A task entered the factory. `target` is a worker or stage name.
+  class taskCreated: source :: String
+      prompt: prompt :: String
+      target: target :: String -> JournalEvent =>
+    self kind: #TaskCreated data: #{"source" => source, "prompt" => prompt, "target" => target}
+
+  class stageEntered: stage :: String attempt: attempt :: Integer -> JournalEvent =>
+    self kind: #StageEntered data: #{"stage" => stage, "attempt" => attempt}
+
+  /// A run (one agent session) started. `sessionId` is the backend's own id,
+  /// or nil if it has none yet.
+  class runStarted: runId :: String
+      worker: worker :: String
+      backend: backend :: String
+      sessionId: sessionId :: String | Nil
+      workspace: workspace :: String -> JournalEvent =>
+    self
+      kind: #RunStarted
+      data: #{
+        "runId" => runId,
+        "worker" => worker,
+        "backend" => backend,
+        "sessionId" => sessionId,
+        "workspace" => workspace
+      }
+
+  /// A turn ended. `usage` has `inputTokens`, `outputTokens`, `totalTokens`;
+  /// `transcript` references the backend's transcript (a path or id), or nil.
+  class runTurnCompleted: runId :: String
+      turn: turn :: Integer
+      usage: usage :: Dictionary
+      transcript: transcript :: String | Nil -> JournalEvent =>
+    self
+      kind: #RunTurnCompleted
+      data: #{"runId" => runId, "turn" => turn, "usage" => usage, "transcript" => transcript}
+
+  class stageCompleted: stage :: String outputs: outputs :: Dictionary -> JournalEvent =>
+    self kind: #StageCompleted data: #{"stage" => stage, "outputs" => outputs}
+
+  class transitionChosen: from :: String
+      to: to :: String
+      reason: reason :: String -> JournalEvent =>
+    self kind: #TransitionChosen data: #{"from" => from, "to" => to, "reason" => reason}
+
+  class gateOpened: stage :: String gate: gate :: String prompt: prompt :: String -> JournalEvent =>
+    self kind: #GateOpened data: #{"stage" => stage, "gate" => gate, "prompt" => prompt}
+
+  class gateAnswered: gate :: String answer: answer :: String who: who :: String -> JournalEvent =>
+    self kind: #GateAnswered data: #{"gate" => gate, "answer" => answer, "who" => who}
+
+  class taskCompleted: outcome :: String -> JournalEvent =>
+    self kind: #TaskCompleted data: #{"outcome" => outcome}
+
+  class taskFailed: reason :: String -> JournalEvent =>
+    self kind: #TaskFailed data: #{"reason" => reason}
+
+  class taskCancelled: reason :: String -> JournalEvent =>
+    self kind: #TaskCancelled data: #{"reason" => reason}
+
+  /// An unstamped event of `kind`; raises `argument_error` if `data` does not
+  /// fit the kind.
+  class kind: kind :: Symbol data: data :: Dictionary -> JournalEvent =>
+    event := JournalEvent new: #{#kind => kind, #data => data}
+    (self problemWith: kind data: data) match: [
+      nil -> event;
+      why -> Error signalKind: #argument_error class: #JournalEvent selector: #kind:data: hint: why
+    ]
+
+  /// Why `data` is not valid for `kind`, or nil if it is.
+  class problemWith: kind :: Symbol data: data :: Dictionary(String, Object) -> String | Nil =>
+    required := self schema at: kind ifAbsent: [nil]
+    required isNil ifTrue: [^"unknown event kind {kind}"]
+    missing := required detect: [:k | (data includesKey: k) not] ifNone: [nil]
+    missing isNil ifFalse: [^"{kind} needs a '{missing}' field"]
+    kind =:= #RunTurnCompleted ifTrue: [
+      usage := data at: "usage"
+      (usage isKindOf: Dictionary) ifFalse: [^"RunTurnCompleted 'usage' must be a map"]
+      gap := self usageKeys detect: [:k | (usage includesKey: k) not] ifNone: [nil]
+      gap isNil ifFalse: [^"RunTurnCompleted 'usage' needs '{gap}'"]
+    ]
+    nil
+
+  /// Parse one line. A malformed record answers `Result error:` with the reason;
+  /// a record written by a newer format raises `wire_version_unsupported`, so
+  /// that a newer file is never mistaken for a corrupt one and trimmed.
+  class decode: line :: String -> Result(JournalEvent, String) =>
+    (Json parse: line) match: [
+      Result ok: parsed -> self fromParsed: parsed;
+      Result error: _ -> Result error: "not valid JSON"
+    ]
+
+  class fromParsed: parsed :: Object -> Result(JournalEvent, String) =>
+    (parsed isKindOf: Dictionary) ifFalse: [^Result error: "record is not a JSON object"]
+    version := parsed at: "v" ifAbsent: [nil]
+    (version isKindOf: Integer) ifFalse: [^Result error: "missing or non-integer 'v'"]
+    version > self currentVersion ifTrue: [
+      ^Error
+        signalKind: #wire_version_unsupported
+        class: #JournalEvent
+        selector: #decode:
+        hint: "journal record has version {version}; this build reads up to {self currentVersion}"
+    ]
+    version < 1 ifTrue: [^Result error: "invalid version {version}"]
+    id := parsed at: "id" ifAbsent: [nil]
+    task := parsed at: "task" ifAbsent: [nil]
+    at := parsed at: "at" ifAbsent: [nil]
+    kindName := parsed at: "kind" ifAbsent: [nil]
+    data := parsed at: "data" ifAbsent: [nil]
+    ((id isKindOf: Integer) and: [id > 0]) ifFalse: [^Result error: "missing or invalid 'id'"]
+    (task isKindOf: String) ifFalse: [^Result error: "missing or invalid 'task'"]
+    (at isKindOf: Integer) ifFalse: [^Result error: "missing or invalid 'at'"]
+    (kindName isKindOf: String) ifFalse: [^Result error: "missing or invalid 'kind'"]
+    (data isKindOf: Dictionary) ifFalse: [^Result error: "missing or invalid 'data'"]
+    kind := self schema keys detect: [:k | k asString =:= kindName] ifNone: [nil]
+    kind isNil ifTrue: [^Result error: "unknown event kind '{kindName}'"]
+    (self problemWith: kind data: data) match: [
+      nil ->
+        Result ok: (JournalEvent new: #{
+          #version => version,
+          #eventId => id,
+          #taskId => task,
+          #timestamp => at,
+          #kind => kind,
+          #data => data
+        }
+        );
+      why -> Result error: why
+    ]
+
+  // --- Wire format ---
+  isTerminal -> Boolean => JournalEvent terminalKinds includes: self.kind
+
+  /// A copy carrying the task id, event id and time `Journal` assigns.
+  stamped: id :: Integer task: task :: String at: at :: Integer -> JournalEvent =>
+    ((self withEventId: id) withTaskId: task) withTimestamp: at
+
+  asJson -> Dictionary =>
+    #{
+      "v" => self.version,
+      "id" => self.eventId,
+      "task" => self.taskId,
+      "at" => self.timestamp,
+      "kind" => self.kind asString,
+      "data" => self.data
+    }
+
+  /// The record as one line of JSON (no newline; JSON escapes embedded ones).
+  encode -> String => Json generate: self asJson

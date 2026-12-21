@@ -1,0 +1,211 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+TestCase subclass: JournalTest
+  field: dir :: String = ""
+
+  setUp =>
+    self.dir := File tempDirectory ++ "/factory-journal-" ++ (System uniqueId) printString
+    self
+
+  tearDown =>
+    File deleteAll: self.dir
+    nil
+
+  open -> Journal => Journal spawnWith: #{#dataDir => self.dir}
+
+  /// Append the typical start of a task, answering the stamped events.
+  start: id :: String on: j :: Journal -> List(JournalEvent) =>
+    usage := #{"inputTokens" => 1, "outputTokens" => 2, "totalTokens" => 3}
+    #(
+      JournalEvent taskCreated: "manual" prompt: "do it" target: "foreman",
+      JournalEvent stageEntered: "work" attempt: 1,
+      JournalEvent
+        runStarted: "run-1"
+        worker: "foreman"
+        backend: "claude-code"
+        sessionId: "sess-1"
+        workspace: "/w/1",
+      JournalEvent runTurnCompleted: "run-1" turn: 1 usage: usage transcript: "t.jsonl"
+    )
+      collect: [:e | j append: e task: id]
+
+  fileFor: id :: String -> String => Journal pathIn: self.dir task: id
+
+  testEventsReadBackEqualWhatAppendReturned =>
+    j := self open
+    written := self start: "t-1" on: j
+    self assert: (j events: "t-1") equals: written
+    self assert: (written collect: [:e | e eventId]) equals: #(1, 2, 3, 4)
+    self assert: ((written collect: [:e | e taskId]) asSet) equals: #("t-1") asSet
+    j stop
+
+  testEachRecordIsOneNewlineTerminatedLine =>
+    j := self open
+    self start: "t-1" on: j
+    text := (File readAll: (self fileFor: "t-1")) unwrap
+    nl := String fromCodePoint: 10
+    self assert: (text endsWith: nl)
+    self assert: (text split: nl) size equals: 5
+    j stop
+
+  testRestartKeepsTasksAndPositions =>
+    j := self open
+    self start: "t-1" on: j
+    self start: "t-2" on: j
+    j append: (JournalEvent gateOpened: "work" gate: "g1" prompt: "ok?") task: "t-2"
+    before := j openTasks
+    j stop
+    j2 := self open
+    after := j2 openTasks
+    self assert: after equals: before
+    self assert: (after collect: [:s | s taskId]) equals: #("t-1", "t-2")
+    self assert: (j2 task: "t-2") gate equals: "g1"
+    self assert: (j2 task: "t-1") sessionId equals: "sess-1"
+    self assert: (j2 task: "t-1") lastEventId equals: 4
+    self assert: j2 faults isEmpty
+    j2 stop
+
+  testTerminalEventClosesTaskAcrossRestart =>
+    j := self open
+    self start: "done" on: j
+    self start: "live" on: j
+    j append: (JournalEvent taskCompleted: "ok") task: "done"
+    self assert: (j isClosed: "done")
+    j stop
+    j2 := self open
+    self assert: (j2 isClosed: "done")
+    self deny: (j2 isClosed: "live")
+    self assert: (j2 openTasks collect: [:s | s taskId]) equals: #("live")
+    self assert: (j2 task: "done") terminalKind equals: #TaskCompleted
+    j2 stop
+
+  testClosedTaskRefusesFurtherEvents =>
+    j := self open
+    self start: "t-1" on: j
+    j append: (JournalEvent taskFailed: "x") task: "t-1"
+    self
+      should: [j append: (JournalEvent stageEntered: "a" attempt: 1) task: "t-1"]
+      raise: #argument_error
+    self assert: (j events: "t-1") size equals: 5
+    j stop
+
+  testFirstEventMustBeTaskCreatedAndOnlyOnce =>
+    j := self open
+    self
+      should: [j append: (JournalEvent stageEntered: "a" attempt: 1) task: "t-1"]
+      raise: #argument_error
+    self assert: (j task: "t-1") equals: nil
+    self start: "t-1" on: j
+    self
+      should: [j append: (JournalEvent taskCreated: "m" prompt: "p" target: "t") task: "t-1"]
+      raise: #argument_error
+    j stop
+
+  testTaskIdsCannotEscapeTheDirectory =>
+    j := self open
+    created := JournalEvent taskCreated: "m" prompt: "p" target: "t"
+    #("../evil", "a/b", "", ".hidden", "a b")
+      do: [:bad | self should: [j append: created task: bad] raise: #argument_error]
+    j stop
+
+  testUnknownTaskEventsRaiseNotFound =>
+    j := self open
+    self should: [j events: "nope"] raise: #not_found
+    j stop
+
+  testCorruptTailKeepsEarlierEventsAndReportsTheFile =>
+    j := self open
+    self start: "t-1" on: j
+    self start: "t-2" on: j
+    j stop
+    path := self fileFor: "t-1"
+    File appendBinary: path contents: "this is not json" ++ (String fromCodePoint: 10)
+    j2 := self open
+    self assert: (j2 events: "t-1") size equals: 4
+    self assert: (j2 task: "t-1") lastEventId equals: 4
+    self assert: (j2 events: "t-2") size equals: 4
+    self assert: j2 faults size equals: 1
+    fault := j2 faults first
+    self assert: fault file equals: path
+    self assert: fault line equals: 5
+    self assert: fault dropped equals: 1
+    self assert: (File exists: fault quarantine)
+    self assert: ((File readAll: fault quarantine) unwrap includesSubstring: "this is not json")
+    j2 stop
+
+  testTruncatedLastRecordIsDroppedAndAppendsContinueCleanly =>
+    j := self open
+    self start: "t-1" on: j
+    j stop
+    path := self fileFor: "t-1"
+    whole := (File readAll: path) unwrap
+    File writeAll: path contents: (whole take: whole size - 12)
+    j2 := self open
+    self assert: (j2 events: "t-1") size equals: 3
+    self assert: j2 faults size equals: 1
+    self assert: j2 faults first file equals: path
+    written := j2 append: (JournalEvent stageCompleted: "work" outputs: #{}) task: "t-1"
+    self assert: written eventId equals: 4
+    j2 stop
+    j3 := self open
+    self assert: (j3 events: "t-1") size equals: 4
+    self assert: j3 faults isEmpty
+    j3 stop
+
+  testUnterminatedFinalRecordIsReported =>
+    j := self open
+    self start: "t-1" on: j
+    j stop
+    path := self fileFor: "t-1"
+    whole := (File readAll: path) unwrap
+    File writeAll: path contents: (whole take: whole size - 1)
+    j2 := self open
+    self assert: (j2 events: "t-1") size equals: 3
+    self assert: (j2 faults first reason includesSubstring: "no trailing newline")
+    j2 stop
+
+  testDuplicateEventIdIsTreatedAsCorrupt =>
+    j := self open
+    self start: "t-1" on: j
+    j stop
+    path := self fileFor: "t-1"
+    nl := String fromCodePoint: 10
+    lines := (File readAll: path) unwrap split: nl
+    doubled := (lines take: 4) add: (lines at: 4)
+    File writeAll: path contents: (doubled join: nl) ++ nl
+    j2 := self open
+    self assert: (j2 events: "t-1") size equals: 4
+    self assert: j2 faults first line equals: 5
+    self assert: (j2 faults first reason includesSubstring: "expected 5")
+    j2 stop
+
+  testRecordAfterTerminalEventIsReportedAndTaskStaysClosed =>
+    j := self open
+    self start: "t-1" on: j
+    j append: (JournalEvent taskCompleted: "ok") task: "t-1"
+    j stop
+    path := self fileFor: "t-1"
+    extra := ((JournalEvent stageEntered: "x" attempt: 1) stamped: 6 task: "t-1" at: 1) encode
+    File appendBinary: path contents: extra ++ (String fromCodePoint: 10)
+    j2 := self open
+    self assert: (j2 isClosed: "t-1")
+    self assert: (j2 events: "t-1") size equals: 5
+    self assert: (j2 faults first reason includesSubstring: "after terminal")
+    j2 stop
+
+  testNewerFormatVersionRaisesAndLeavesTheFileAlone =>
+    j := self open
+    self start: "t-1" on: j
+    j stop
+    path := self fileFor: "t-1"
+    newer := (((JournalEvent stageEntered: "x" attempt: 1) stamped: 5 task: "t-1" at: 1) asJson
+      at: "v"
+      put: 2
+    )
+    File appendBinary: path contents: (Json generate: newer) ++ (String fromCodePoint: 10)
+    before := (File readAll: path) unwrap
+    self should: [Journal loadDirectory: self.dir] raise: #wire_version_unsupported
+    self should: [self open] raise: #instantiation_error
+    self assert: (File readAll: path) unwrap equals: before
+    self deny: (File exists: path ++ ".corrupt")
