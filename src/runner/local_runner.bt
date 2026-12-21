@@ -1,0 +1,575 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LocalRunner — runs a worker's tasks in a directory on this machine.
+///
+/// Prepares one workspace per key under `root`: maps the key to a directory
+/// name, checks the path stays inside `root`, checks out the repositories, then
+/// runs the runner's setup commands in order, stopping at the first failure.
+/// Only Linux runners are supported; `macos` and `windows` are rejected.
+///
+/// - Directory names are lower-case. A key that sanitising or lower-casing
+///   changes, or that is longer than 100 characters, gets `~` and a SHA-256
+///   prefix of the original appended. `~` never survives sanitising, so a
+///   hashed name cannot equal another key's plain name, and different keys
+///   never share a directory (even on a case-insensitive disk).
+/// - A workspace is reused only if a completion marker (kept outside the
+///   checkout, in `root/.ready`) says its preparation finished. Anything else
+///   is rebuilt.
+/// - `prepare:` and `remove:` for one key exclude each other through a lock
+///   that belongs to the calling process (`global:set_lock/3`): it is
+///   released when the process ends or crashes, so a crash never locks a task
+///   out. It is per Erlang node cluster, so run one runtime per `root`.
+/// - Commands start with a clean environment: a short allow-list (PATH, HOME,
+///   LANG, LC_ALL, TERM, TMPDIR, TZ, USER, SSH_AUTH_SOCK) plus the runner's
+///   `env`. Nothing else from the BEAM's environment is visible to them.
+/// - Every command has a deadline (`timeoutMs`) enforced here, reads stdin
+///   from /dev/null and cannot prompt for git credentials. On expiry (or when
+///   a command's output file passes `outputLimitBytes`, 8 MB by default,
+///   checked every 200 ms) the subprocess is closed and the runner
+///   waits up to 4 s for its process group to be gone before it deletes the
+///   workspace. The same wait follows every command, so a setup command
+///   cannot leave a background process running: it is killed shortly after the
+///   command ends. Only the last 200 lines of output are kept, and a line cut
+///   by the window or by the limit is dropped. Closing the
+///   subprocess kills its whole process group, but not immediately, and not a
+///   child that started its own session (`setsid`), which can outlive it.
+/// - Proxy, certificate and toolchain variables (SSL_CERT_FILE, HTTPS_PROXY,
+///   JAVA_HOME, ...) are not in the allow-list: callers add them through
+///   `env:`, and like every `env` value they are then masked in errors.
+/// - Values in `env` are secrets: command text and output are masked
+///   (longest value first; each line of a multi-line value too; values under
+///   4 characters are not masked) and the values are never printed. A token
+///   embedded in a clone URL is written to `.git/config` by git.
+Value subclass: LocalRunner
+  field: root :: String
+  field: setupCommands :: List(String) = #()
+  field: secrets :: SecretEnv = (SecretEnv from: #{})
+  field: timeoutMs :: Integer = 600000
+  field: outputLimitBytes :: Integer = 8000000
+
+  /// Builds a runner for the spec's `os`, rejecting anything but Linux.
+  class root: root :: String
+      os: os :: String
+      setup: commands :: List(String)
+      env: env :: Dictionary(String, String) -> Result(LocalRunner, Exception) =>
+    os == "linux" ifFalse: [
+      ^Result error: (FactoryError
+        kind: #argument_error
+        class: #LocalRunner
+        selector: #root:os:setup:env:
+        hint: "unsupported runner os: " ++ os ++ " (only linux is supported)"
+      )
+    ]
+    Result ok: (self new: #{
+      #root => root,
+      #setupCommands => commands,
+      #secrets => (SecretEnv from: env)
+    }
+    )
+
+  /// Names only: env values are secrets.
+  printString -> String =>
+    "a LocalRunner(root: {self.root}, env: {self.secrets names})"
+
+  displayString -> String => self printString
+
+  // --- Keys and paths ---
+  sanitizeIdentifier: identifier :: String -> String =>
+    identifier collect: [:ch | (ch matchesRegex: "[A-Za-z0-9._-]") ifTrue: [ch] ifFalse: ["_"]]
+
+  /// The directory name for `identifier`; see the class comment.
+  workspaceKey: identifier :: String -> String =>
+    clean := (self sanitizeIdentifier: identifier) lowercase
+    safe := (clean startsWith: ".") ifTrue: ["_" ++ (clean drop: 1)] ifFalse: [clean]
+    (safe isEmpty not and: [safe =:= identifier and: [safe size <= 100]]) ifTrue: [^safe]
+    hash := ((Digest sha256: identifier) asHex) take: 16
+    (safe take: 100) ++ "~" ++ hash
+
+  workspacePath: identifier :: String -> String =>
+    self.root ++ "/" ++ (self workspaceKey: identifier)
+
+  readyMarker: key :: String -> String => self.root ++ "/.ready/" ++ key
+
+  // --- Containment ---
+
+  /// Answers ok when `path` is strictly inside `root` once `.` and `..`
+  /// segments are resolved.
+  validateContainment: path :: String -> Result(Boolean, Exception) =>
+    self validate: path within: self.root
+
+  validate: path :: String within: base :: String -> Result(Boolean, Exception) =>
+    absBase := self normalize: (File absolutePath: base) unwrap
+    absPath := self normalize: (File absolutePath: path) unwrap
+    (absPath startsWith: absBase ++ "/") ifTrue: [^Result ok: true]
+    Result error: (self
+      failure: #argument_error
+      selector: #validate:within:
+      hint: (absPath == absBase
+        ifTrue: ["path equals its base directory: " ++ absPath]
+        ifFalse: ["path outside its base directory: " ++ absPath ++ " (base " ++ absBase ++ ")"]
+      )
+    )
+
+  /// Collapses `.` and `..` segments of an absolute path without touching the disk.
+  normalize: path :: String -> String =>
+    parts := #()
+    (path split: "/") do: [:seg |
+      seg isEmpty ifFalse: [
+        seg == "." ifFalse: [
+          seg == ".."
+            ifTrue: [parts isEmpty ifFalse: [parts := parts take: parts size - 1]]
+            ifFalse: [parts := parts ++ #(seg)]
+        ]
+      ]
+    ]
+    "/" ++ (parts join: "/")
+
+  /// `File exists:` is false for directories.
+  pathExists: path :: String -> Boolean =>
+    (File exists: path) or: [File isDirectory: path]
+
+  isSymlink: path :: String -> Boolean => (Erlang file read_link: path) isOk
+
+  // --- Errors and masking ---
+
+  /// Replaces secret values in `text` with `***`: longest first, each line of
+  /// a multi-line value too, and nothing under 4 characters.
+  mask: text :: String -> String =>
+    nl := String fromCodePoint: 10
+    candidates := #()
+    self.secrets values values do: [:value |
+      value size >= 4 ifTrue: [candidates := candidates ++ #(value)]
+      (value split: nl) do: [:line | line size >= 8 ifTrue: [candidates := candidates ++ #(line)]]
+    ]
+    masked := text
+    (candidates sort: [:a :b | a size > b size])
+      do: [:value | masked := masked replaceAll: value with: "***"]
+    masked
+
+  failure: kind :: ExceptionKind selector: sel :: Symbol hint: hint :: String -> Exception =>
+    FactoryError kind: kind class: #LocalRunner selector: sel hint: hint
+
+  // --- Prepare ---
+
+  /// Creates (or reuses) the workspace for `identifier`. A new workspace gets
+  /// `repositories` checked out (each a `{url, ref, name}` dictionary; `ref`
+  /// and `name` optional) and then the setup commands run in order. A failure
+  /// removes the new workspace and answers an error with the failing
+  /// command's output. Answers `{path, created_now}`.
+  prepare: identifier :: String
+      repositories: repositories :: List(Dictionary) -> Result(Dictionary, Exception) =>
+    key := self workspaceKey: identifier
+    wsPath := self.root ++ "/" ++ key
+    containment := self validateContainment: wsPath
+    containment isError ifTrue: [^containment]
+    (self isSymlink: wsPath) ifTrue: [
+      ^Result error: (self
+        failure: #argument_error
+        selector: #prepare:repositories:
+        hint: "workspace path is a symlink: " ++ wsPath
+      )
+    ]
+    locked := self lock: key
+    locked isError ifTrue: [^locked]
+    self cleanLog: key
+    [self build: key path: wsPath repositories: repositories] ensure: [self unlock: key]
+
+  build: key :: String
+      path: wsPath :: String
+      repositories: repositories :: List(Dictionary) -> Result(Dictionary, Exception) =>
+    ((File isDirectory: wsPath) and: [File exists: (self readyMarker: key)])
+      ifTrue: [^Result ok: #{"path" => wsPath, "created_now" => false}]
+    cleaned := self discard: wsPath key: key
+    cleaned isError ifTrue: [^cleaned]
+    mk := File mkdirAll: wsPath
+    mk isError ifTrue: [
+      ^Result error: (self
+        failure: #resource_error
+        selector: #prepare:repositories:
+        hint: "cannot create workspace " ++ wsPath ++ ": " ++ mk error message
+      )
+    ]
+    problem := self provision: wsPath repositories: repositories
+    problem isNil ifFalse: [
+      undone := self discard: wsPath key: key
+      undone isError ifTrue: [
+        ^Result error: (self
+          failure: #resource_error
+          selector: #prepare:repositories:
+          hint: problem hint
+            ++ "\n(cleanup of the half-built workspace also failed: {undone error hint})"
+        )
+      ]
+      ^Result error: problem
+    ]
+    (File mkdirAll: self.root ++ "/.ready") isError ifTrue: [^self markerFailure: key]
+    (File writeAll: (self readyMarker: key) contents: "ready") isError
+      ifTrue: [^self markerFailure: key]
+    Result ok: #{"path" => wsPath, "created_now" => true}
+
+  markerFailure: key :: String -> Result(Dictionary, Exception) =>
+    Result error: (self
+      failure: #resource_error
+      selector: #prepare:repositories:
+      hint: "cannot record workspace as ready: " ++ key
+    )
+
+  /// Deletes the workspace directory and its ready marker; an error if either
+  /// cannot be deleted.
+  discard: wsPath :: String key: key :: String -> Result(Boolean, Exception) =>
+    self cleanLog: key
+    marker := self readyMarker: key
+    (File exists: marker) ifTrue: [
+      (File delete: marker) isError ifTrue: [
+        ^Result error: (self
+          failure: #resource_error
+          selector: #discard:key:
+          hint: "cannot delete ready marker " ++ marker
+        )
+      ]
+    ]
+    (self pathExists: wsPath) ifTrue: [
+      (File deleteAll: wsPath) isError ifTrue: [
+        ^Result error: (self
+          failure: #resource_error
+          selector: #discard:key:
+          hint: "cannot delete workspace " ++ wsPath
+        )
+      ]
+    ]
+    Result ok: true
+
+  /// Takes the lock for `key`, owned by the calling process.
+  lock: key :: String -> Result(Boolean, Exception) =>
+    (Erlang global set_lock: (self lockId: key) nodes: #(Erlang erlang node) retries: 0)
+      ifTrue: [^Result ok: true]
+    Result error: (self
+      failure: #resource_error
+      selector: #lock:
+      hint: "workspace is busy (locked by another process): " ++ key
+    )
+
+  unlock: key :: String -> Boolean =>
+    Erlang global del_lock: (self lockId: key) nodes: #(Erlang erlang node)
+
+  /// `{resource, owner}`: the resource is derived from the root and key.
+  lockId: key :: String -> Tuple =>
+    digest := ((Digest sha256: (File absolutePath: self.root) unwrap ++ "/" ++ key) asHex) take: 15
+    resource := Erlang erlang binary_to_integer: digest base: 16
+    {resource, Erlang erlang self}
+
+  /// Checks out the repositories and runs the setup commands; answers the
+  /// first error, or nil when everything succeeded.
+  provision: wsPath :: String repositories: repositories :: List(Dictionary) -> Exception | Nil =>
+    repositories do: [:repo |
+      (self checkout: repo into: wsPath) match: [
+        Result error: e -> ^e;
+        _ -> nil
+      ]
+    ]
+    index := 0
+    self.setupCommands do: [:command |
+      index := index + 1
+      outcome := self run: "/bin/sh" args: #("-c", command) in: wsPath
+      outcome succeeded ifFalse: [
+        ^self
+          failure: #resource_error
+          selector: #prepare:repositories:
+          hint: "setup command {index} of {self.setupCommands size} failed ({self describe: outcome}): {self mask: command}\n{self mask: outcome output}"
+      ]
+    ]
+    nil
+
+  describe: outcome :: ProcessOutcome -> String =>
+    outcome abortedFor ifNil: ["exit {outcome exitCode}"]
+
+  // --- Checkout ---
+
+  /// Clones `repo` (`url`, optional `ref`, optional `name`, default taken
+  /// from the url) into a subdirectory of `wsPath`, then checks out `ref`.
+  checkout: repo :: Dictionary into: wsPath :: String -> Result(String, Exception) =>
+    url := repo at: "url" ifAbsent: [nil]
+    (url isKindOf: String) ifFalse: [
+      ^Result error: (self
+        failure: #argument_error
+        selector: #checkout:into:
+        hint: "repository has no url"
+      )
+    ]
+    ref := repo at: "ref" ifAbsent: [nil]
+    ((ref isKindOf: String) and: [ref startsWith: "-"]) ifTrue: [
+      ^Result error: (self
+        failure: #argument_error
+        selector: #checkout:into:
+        hint: "invalid ref (must not start with '-')"
+      )
+    ]
+    name := self repositoryName: repo url: url
+    (name isEmpty or: [name == "." or: [name == ".."]]) ifTrue: [
+      ^Result error: (self
+        failure: #argument_error
+        selector: #checkout:into:
+        hint: "repository needs a usable directory name; set 'name'"
+      )
+    ]
+    absWs := (File absolutePath: wsPath) unwrap
+    target := absWs ++ "/" ++ name
+    validation := self validate: target within: absWs
+    validation isError ifTrue: [^validation]
+    clone := self run: "git" args: #("clone", "--quiet", "--", url, target) in: absWs
+    clone succeeded ifFalse: [^Result error: (self gitError: "clone" outcome: clone)]
+    (ref isKindOf: String) ifTrue: [
+      checkout := self run: "git" args: #("checkout", "--quiet", ref, "--") in: target
+      checkout succeeded
+        ifFalse: [^Result error: (self gitError: "checkout of {ref}" outcome: checkout)]
+    ]
+    Result ok: target
+
+  repositoryName: repo :: Dictionary url: url :: String -> String =>
+    explicit := repo at: "name" ifAbsent: [nil]
+    (explicit isKindOf: String) ifTrue: [^self sanitizeIdentifier: explicit]
+    trimmed := url
+    [trimmed endsWith: "/"] whileTrue: [trimmed := trimmed take: trimmed size - 1]
+    last := (trimmed split: "/") last
+    base := (last endsWith: ".git") ifTrue: [last take: last size - 4] ifFalse: [last]
+    self sanitizeIdentifier: base
+
+  gitError: what :: String outcome: outcome :: ProcessOutcome -> Exception =>
+    self
+      failure: #resource_error
+      selector: #checkout:into:
+      hint: "git {what} failed ({self describe: outcome}): {self mask: outcome output}"
+
+  // --- Remove ---
+
+  /// Removes the workspace for `identifier`; an error if it cannot be deleted.
+  remove: identifier :: String -> Result(Boolean, Exception) =>
+    key := self workspaceKey: identifier
+    wsPath := self.root ++ "/" ++ key
+    containment := self validateContainment: wsPath
+    containment isError ifTrue: [^containment]
+    (self isSymlink: wsPath) ifTrue: [
+      ^Result error: (self
+        failure: #argument_error
+        selector: #remove:
+        hint: "workspace path is a symlink: " ++ wsPath
+      )
+    ]
+    locked := self lock: key
+    locked isError ifTrue: [^locked]
+    [self discard: wsPath key: key] ensure: [self unlock: key]
+
+  // --- Subprocess ---
+
+  /// Variables the runner passes through from the BEAM's environment.
+  allowedEnvNames -> List(String) =>
+    #("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "SSH_AUTH_SOCK")
+
+  /// `NAME=value` arguments for `env -i`: the allow-list, then the runner's
+  /// own env (which wins), then `GIT_TERMINAL_PROMPT=0`.
+  cleanEnvArgs -> List(String) =>
+    merged := #{}
+    self allowedEnvNames do: [:name |
+      value := System getEnv: name
+      value isNil ifFalse: [merged := merged at: name put: value]
+    ]
+    self.secrets values keys
+      do: [:name | merged := merged at: name put: (self.secrets values at: name)]
+    merged := merged at: "GIT_TERMINAL_PROMPT" put: "0"
+    (merged keys asList sort) collect: [:name | name ++ "=" ++ (merged at: name)]
+
+  /// Runs a command to completion in `dir` with stderr merged into stdout,
+  /// stdin from /dev/null, a clean environment, no git credential prompts,
+  /// and a deadline of `timeoutMs`. Output goes to a private file under
+  /// `root/.out` (named by the workspace key, mode 0600 in a 0700 directory),
+  /// not through a pipe, so a chatty command cannot flood this process; the
+  /// runner watches its size and stops the command above `outputLimitBytes`,
+  /// and reads back only the end. The wrapper prints its own process id first:
+  /// it is the process group's id, as the shell `exec`s the command.
+  run: command :: String args: args :: List(String) in: dir :: String -> ProcessOutcome =>
+    key := self logKeyFor: dir
+    outFile := self prepareLog: key
+    script := "echo $$\nexec >>""$0"" 2>&1 </dev/null\nexec env -i ""$@"""
+    wrapped := #("-c", script, outFile) ++ self cleanEnvArgs ++ #(command) ++ args
+    outcome := (Subprocess open: "/bin/sh" args: wrapped dir: dir) match: [
+      Result ok: proc -> self await: proc output: outFile;
+      Result error: e ->
+        ProcessOutcome
+          exitCode: -1
+          output: "cannot start {self mask: command}: {self mask: e message}"
+          abortedFor: nil
+    ]
+    self cleanLog: key
+    outcome
+
+  /// The first path segment of `dir` below the root (the workspace key), or
+  /// `adhoc` for a directory outside it.
+  logKeyFor: dir :: String -> String =>
+    absRoot := self normalize: (File absolutePath: self.root) unwrap
+    absDir := self normalize: (File absolutePath: dir) unwrap
+    (absDir startsWith: absRoot ++ "/") ifFalse: [^"adhoc"]
+    ((absDir drop: absRoot size + 1) split: "/") first
+
+  logPath: key :: String -> String => self.root ++ "/.out/" ++ key ++ ".log"
+
+  /// Creates `root/.out` (0700) and an empty log (0600); answers its absolute path.
+  prepareLog: key :: String -> String =>
+    File mkdirAll: self.root ++ "/.out"
+    Erlang file change_mode: self.root ++ "/.out" mode: 8r700
+    path := (File absolutePath: (self logPath: key)) unwrap
+    File writeAll: path contents: ""
+    Erlang file change_mode: path mode: 8r600
+    path
+
+  cleanLog: key :: String -> Boolean =>
+    File deleteAll: (self logPath: key)
+    true
+
+  now -> Integer => Erlang erlang monotonic_time: #millisecond
+
+  keptLines -> Integer => 200
+
+  /// How much of the end of the output file is read back.
+  windowBytes -> Integer => 262144
+
+  /// Waits for the process to exit, the deadline to pass, or the output file
+  /// to pass the limit (checked every 200 ms), then closes the subprocess,
+  /// waits for its process group to be gone and reads back the end of its
+  /// output. Never raises.
+  await: proc :: Subprocess output: outFile :: String -> ProcessOutcome =>
+    deadline := self now + self.timeoutMs
+    groupId := self readGroupId: proc
+    abortedFor := nil
+    finished := false
+    [finished] whileFalse: [
+      remaining := deadline - self now
+      remaining <= 0
+        ifTrue: [
+          abortedFor := "timed out after {self.timeoutMs} ms"
+          finished := true
+        ]
+        ifFalse: [
+          slice := remaining > 200 ifTrue: [200] ifFalse: [remaining]
+          line := [proc readLine: slice]
+            on: Error
+            do: [:e |
+              abortedFor := "the subprocess could not be read"
+              finished := true
+              nil
+            ]
+          (Erlang filelib file_size: outFile) > self.outputLimitBytes ifTrue: [
+            abortedFor := "output limit of {self.outputLimitBytes} bytes exceeded"
+            finished := true
+          ]
+          (line isNil and: [finished not]) ifTrue: [
+            proc exitCode isNil ifTrue: [Erlang timer sleep: 10] ifFalse: [finished := true]
+          ]
+        ]
+    ]
+    code := abortedFor isNil ifTrue: [proc exitCode ifNil: [-1]] ifFalse: [-1]
+    self stop: proc
+    self awaitGroupGone: groupId
+    ProcessOutcome
+      exitCode: code
+      output: (self readTail: outFile cutOff: abortedFor notNil)
+      abortedFor: abortedFor
+
+  /// The end of the output file as text: read as bytes, invalid UTF-8 replaced,
+  /// the incomplete first line (when only the end was read) and the incomplete
+  /// last line (when the command was cut off) dropped, secrets masked, and
+  /// only the last `keptLines` lines kept.
+  readTail: path :: String cutOff: cutOff :: Boolean -> String =>
+    size := Erlang filelib file_size: path
+    start := size > self windowBytes ifTrue: [size - self windowBytes] ifFalse: [0]
+    raw := self readBytes: path from: start size: size - start
+    nl := String fromCodePoint: 10
+    text := self lossyText: raw
+    text := start > 0 ifTrue: [self dropFirstLine: text] ifFalse: [text]
+    text := (cutOff and: [(text endsWith: nl) not])
+      ifTrue: [self dropLastLine: text]
+      ifFalse: [text]
+    text := (text endsWith: nl) ifTrue: [text take: text size - 1] ifFalse: [text]
+    self lastLines: (self mask: text) truncated: start > 0
+
+  readBytes: path :: String from: start :: Integer size: count :: Integer -> Binary =>
+    count <= 0 ifTrue: [^Binary empty]
+    (Erlang file open: path modes: #(#read, #binary)) match: [
+      Result ok: fd -> self pread: fd from: start size: count;
+      Result error: _ -> Binary empty
+    ]
+
+  pread: fd :: Object from: start :: Integer size: count :: Integer -> Binary =>
+    bytes := (Erlang file pread: fd location: start number: count) match: [
+      Result ok: data -> data;
+      Result error: _ -> Binary empty;
+      _ -> Binary empty
+    ]
+    Erlang file close: fd
+    bytes
+
+  /// Decodes UTF-8, replacing each invalid byte (and a character cut in the
+  /// middle) with U+FFFD.
+  lossyText: bytes :: Binary -> String => self lossy: bytes after: ""
+
+  lossy: rest :: Binary after: text :: String -> String =>
+    rest isEmpty ifTrue: [^text]
+    (Erlang unicode characters_to_binary: rest inencoding: #utf8) match: [
+      {_, good, bad} ->
+        self
+          lossy: (bad part: 1 size: bad size - 1)
+          after: text ++ good asStringUnchecked ++ (String fromCodePoint: 65533);
+      whole -> text ++ whole asStringUnchecked
+    ]
+
+  dropFirstLine: text :: String -> String =>
+    idx := text indexOf: (String fromCodePoint: 10)
+    idx isNil ifTrue: [^""]
+    text drop: idx
+
+  dropLastLine: text :: String -> String =>
+    lines := text lines
+    lines size <= 1 ifTrue: [^""]
+    ((lines take: lines size - 1) join: (String fromCodePoint: 10)) ++ (String fromCodePoint: 10)
+
+  /// The last `keptLines` lines, with a note if any were dropped.
+  lastLines: content :: String truncated: truncated :: Boolean -> String =>
+    nl := String fromCodePoint: 10
+    lines := content lines
+    (lines size <= self keptLines and: [truncated not]) ifTrue: [^lines join: nl]
+    kept := lines size > self keptLines
+      ifTrue: [lines drop: lines size - self keptLines]
+      ifFalse: [lines]
+    "[... earlier lines omitted]" ++ nl ++ (kept join: nl)
+
+  /// The first line the wrapper prints: its process (and group) id, or nil.
+  readGroupId: proc :: Subprocess -> Integer | Nil =>
+    first := [proc readLine: 2000] on: Error do: [:e | nil]
+    first isNil ifTrue: [^nil]
+    [first asInteger] on: Error do: [:e | nil]
+
+  /// Closes the subprocess; if that fails, kills its actor.
+  stop: proc :: Subprocess -> Boolean =>
+    [proc close] on: Error do: [:e | [proc kill] on: Error do: [:e2 | nil]]
+    true
+
+  /// Waits (up to 4 s) until no process of the group `groupId` is left.
+  awaitGroupGone: groupId :: Integer | Nil -> Boolean =>
+    groupId isNil ifTrue: [^true]
+    deadline := self now + 4000
+    [(self groupAlive: groupId) and: [self now < deadline]] whileTrue: [Erlang timer sleep: 50]
+    true
+
+  /// True while a live (not zombie) process belongs to group `groupId`. A
+  /// dead group leader stays a zombie for a while, so `kill -0 -pgid` would
+  /// answer true long after the work has stopped. If `ps` cannot answer, the
+  /// group is assumed alive.
+  groupAlive: groupId :: Integer -> Boolean =>
+    answer :: String := Erlang os cmd: "ps -A -o pgid= -o stat= 2>/dev/null; echo rc=$?"
+    (answer endsWith: "rc=0\n") ifFalse: [^true]
+    answer lines anySatisfy: [:line | self isLiveMember: line of: groupId]
+
+  isLiveMember: line :: String of: groupId :: Integer -> Boolean =>
+    tokens := (line trim split: " ") select: [:t | t isEmpty not]
+    tokens size >= 2
+      and: [tokens first == groupId printString and: [(tokens last startsWith: "Z") not]]
