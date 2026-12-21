@@ -587,3 +587,124 @@ TestCase subclass: LocalRunnerTest
     child := (self assertOk: (File readAll: pidFile)) trim
     state :: String := Erlang os cmd: "ps -o stat= -p " ++ child ++ " 2>/dev/null; echo end"
     self assert: ((state startsWith: "end") or: [state startsWith: "Z"])
+
+  // --- Secrets survive code reloads and stay out of argument lists ---
+  testSecretEnvSurvivesTwoCodeReloads =>
+    env := SecretEnv from: #{"TOKEN" => "reload-proof-secret"}
+    r := self runner: #() env: #{"TOKEN" => "reload-proof-secret"} timeoutMs: 1000
+    module := #'bt@factory@runner@secret_env'
+    [
+      // two loads of changed code: the version that made `env` is purged
+      self loadChangedCode: module options: #(#no_line_info)
+      self loadChangedCode: module options: #(#no_line_info, #no_ssa_opt)
+      self assert: (env values at: "TOKEN") equals: "reload-proof-secret"
+      self assert: (r secrets values at: "TOKEN") equals: "reload-proof-secret"
+      self assert: env names equals: #("TOKEN")
+    ]
+      ensure: [
+        Erlang code purge: module
+        Erlang code load_file: module
+      ]
+
+  /// Loads a differently compiled build of `module` from its Core Erlang
+  /// file, as a hot upgrade would.
+  loadChangedCode: module :: Symbol options: extra :: List(Symbol) -> Nil =>
+    utf8 :: Binary := Erlang unicode characters_to_binary: (Erlang code which: module)
+    beamPath := utf8 asStringUnchecked
+    // Erlang's compiler wants a charlist path, which a String is not
+    corePath := (Erlang unicode characters_to_binary: (beamPath replaceAll: ".beam" with: ".core"))
+    pathBytes :: Binary := corePath
+    {_, _, beam} := Erlang compile file: pathBytes toBytes with: #(#from_core, #binary) ++ extra
+    Erlang code purge: module
+    // identical code would keep old funs valid and prove nothing
+    original := self assertOk: (File readBinary: beamPath)
+    self deny: (Erlang code module_md5: beam) =:= (Erlang code module_md5: original)
+    Erlang code load_binary: module with: utf8 toBytes with: beam
+    nil
+
+  testSecretValuesArePassedToCommandsExactly =>
+    value := "it's ""quoted"" $(echo no) `no` \\ back  " ++ self nl ++ self nl ++ "  last line "
+      ++ self nl
+    r := self
+      runner: #("printf %s ""$ODD_VALUE"" > odd.txt")
+      env: #{"ODD_VALUE" => value}
+      timeoutMs: 20000
+    ws := self assertOk: (r prepare: "v-1" repositories: #())
+    self assert: (self assertOk: (File readAll: (ws at: "path") ++ "/odd.txt")) equals: value
+
+  testSecretValuesNeverAppearInProcessArguments =>
+    secret := "argv-visible-secret-5521"
+    abs := (File absolutePath: self.tmpDir) unwrap
+    bin := abs ++ "/bin"
+    seen := abs ++ "/env-argv.txt"
+    File mkdirAll: bin
+    // a stand-in `env`, found first on PATH, that records the arguments it gets
+    File
+      writeAll: bin ++ "/env"
+      contents: "#!/bin/sh" ++ self nl ++ "printf '%s\n' ""$@"" >> " ++ seen ++ self nl
+        ++ "exec /usr/bin/env ""$@""" ++ self nl
+    Erlang file change_mode: bin ++ "/env" mode: 8r755
+    oldPath := System getEnv: "PATH" default: "/usr/bin:/bin"
+    System setEnv: "PATH" value: bin ++ ":" ++ oldPath
+    [
+      r := self
+        runner: #("printf %s ""$ARGV_TOKEN"" > got.txt")
+        env: #{"ARGV_TOKEN" => secret}
+        timeoutMs: 20000
+      ws := self assertOk: (r prepare: "v-2" repositories: #())
+      self assert: (self assertOk: (File readAll: (ws at: "path") ++ "/got.txt")) equals: secret
+    ] ensure: [System setEnv: "PATH" value: oldPath]
+    recorded := self assertOk: (File readAll: seen)
+    self assert: (recorded includesSubstring: "-i")
+    self deny: (recorded includesSubstring: secret)
+
+  testEnvNamesThatAShellCannotSetAreRejected =>
+    #("has-dash", "1LEADING", "", "a b", "x=y") do: [:name |
+      e := self errorOf: (LocalRunner
+        root: self.tmpDir ++ "/ws"
+        os: "linux"
+        setup: #()
+        env: (Dictionary new at: name put: "some-value")
+      )
+      self assert: e kind equals: #argument_error
+      self deny: (e hint includesSubstring: "some-value")
+    ]
+
+  testAFailedEnvironmentWriteStillWaitsForTheProcessGroup =>
+    abs := (File absolutePath: self.tmpDir) unwrap
+    bin := abs ++ "/bin"
+    File mkdirAll: bin
+    // a shell that reports its id, then stops reading with the pipe still unread
+    File
+      writeAll: bin ++ "/env"
+      contents: "#!/bin/sh" ++ self nl ++ "echo $$; exec 0<&-; exec sleep 30" ++ self nl
+    Erlang file change_mode: bin ++ "/env" mode: 8r755
+    // more than a pipe holds, so the write cannot finish unread
+    big := ((1 to: 30000) collect: [:i | "0123456789"]) join: ""
+    r := WaitingRunner new: #{
+      #root => self.tmpDir ++ "/ws",
+      #secrets => SecretEnv from: #{"BIG" => big}
+    }
+    waits := Ets new: #factoryRunnerWaits type: #set
+    oldPath := System getEnv: "PATH" default: "/usr/bin:/bin"
+    System setEnv: "PATH" value: bin ++ ":" ++ oldPath
+    [
+      outcome := r run: "true" args: #() in: abs
+      self assert: (outcome abortedFor includesSubstring: "environment could not be passed")
+      self assert: (waits at: #waited) isNil not
+    ]
+      ensure: [
+        System setEnv: "PATH" value: oldPath
+        waits delete
+      ]
+
+  testConcurrentFirstUseOfTheKeyMakesOneKey =>
+    PersistentTerm erase: #factory_secret_env_key
+    table := Ets new: #factorySecretEnvRace type: #set
+    ids := (1 to: 50) asList
+    ids do: [:i | [table at: i put: (SecretEnv from: #{"TOKEN" => "raced-value"})] fork]
+    200 timesRepeat: [table size < ids size ifTrue: [Timer sleep: 50]]
+    self assert: table size equals: ids size
+    // one built under a key that was later replaced would not decrypt
+    ids do: [:i | self assert: ((table at: i) values at: "TOKEN") equals: "raced-value"]
+    table delete
