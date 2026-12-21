@@ -3,20 +3,34 @@
 
 /// LocalRunner — runs a worker's tasks in a directory on this machine.
 ///
-/// Prepares one workspace per key under `root`: sanitises the key, checks the
-/// path stays inside `root`, checks out the repositories, then runs the
-/// runner's setup commands in order, stopping at the first failure. Only
-/// Linux runners are supported; `macos` and `windows` are rejected.
+/// Prepares one workspace per key under `root`: maps the key to a directory
+/// name, checks the path stays inside `root`, checks out the repositories, then
+/// runs the runner's setup commands in order, stopping at the first failure.
+/// Only Linux runners are supported; `macos` and `windows` are rejected.
+///
+/// - A key that sanitising changes gets a short hash of the original appended,
+///   so different keys never share a directory.
+/// - A workspace is reused only if a completion marker (kept outside the
+///   checkout, in `root/.ready`) says its preparation finished. Anything else
+///   is rebuilt. A lock directory in `root/.locks` serialises `prepare:` and
+///   `remove:` for one key; a crash leaves it behind, and removing the
+///   workspace by hand also means deleting `root/.locks/<key>`.
+/// - Every command has a deadline (`timeoutMs`), reads stdin from /dev/null
+///   and cannot prompt for git credentials.
+/// - Values in `env` are secrets: they are masked in error text and never
+///   printed. A token embedded in a clone URL is written to `.git/config` of
+///   the checkout by git.
 Value subclass: LocalRunner
   field: root :: String
   field: setupCommands :: List(String) = #()
-  field: env :: Dictionary = #{}
+  field: env :: Dictionary(String, String) = #{}
+  field: timeoutMs :: Integer = 600000
 
   /// Builds a runner for the spec's `os`, rejecting anything but Linux.
   class root: root :: String
       os: os :: String
       setup: commands :: List(String)
-      env: env :: Dictionary -> Result(LocalRunner, Exception) =>
+      env: env :: Dictionary(String, String) -> Result(LocalRunner, Exception) =>
     os == "linux" ifFalse: [
       ^Result error: (FactoryError
         kind: #argument_error
@@ -27,28 +41,50 @@ Value subclass: LocalRunner
     ]
     Result ok: (self new: #{#root => root, #setupCommands => commands, #env => env})
 
-  // --- Path derivation ---
+  /// Names only: env values are secrets.
+  printString -> String =>
+    "a LocalRunner(root: {self.root}, env: {self.env keys asList sort})"
+
+  displayString -> String => self printString
+
+  // --- Keys and paths ---
   sanitizeIdentifier: identifier :: String -> String =>
     identifier collect: [:ch | (ch matchesRegex: "[A-Za-z0-9._-]") ifTrue: [ch] ifFalse: ["_"]]
 
+  /// The directory name for `identifier`: the sanitised key, with `-<hash>`
+  /// of the original appended whenever sanitising (or avoiding a leading
+  /// dot, which is reserved for the runner's own directories) changed it.
+  workspaceKey: identifier :: String -> String =>
+    clean := self sanitizeIdentifier: identifier
+    safe := (clean startsWith: ".") ifTrue: ["_" ++ (clean drop: 1)] ifFalse: [clean]
+    (safe isEmpty not and: [safe =:= identifier]) ifTrue: [^safe]
+    number := Erlang erlang phash2: identifier range: 4294967296
+    safe ++ "-" ++ number printString
+
   workspacePath: identifier :: String -> String =>
-    self.root ++ "/" ++ (self sanitizeIdentifier: identifier)
+    self.root ++ "/" ++ (self workspaceKey: identifier)
+
+  readyMarker: key :: String -> String => self.root ++ "/.ready/" ++ key
+
+  lockPath: key :: String -> String => self.root ++ "/.locks/" ++ key
 
   // --- Containment ---
 
   /// Answers ok when `path` is strictly inside `root` once `.` and `..`
   /// segments are resolved.
   validateContainment: path :: String -> Result(Boolean, Exception) =>
-    absRoot := self normalize: (File absolutePath: self.root) unwrap
+    self validate: path within: self.root
+
+  validate: path :: String within: base :: String -> Result(Boolean, Exception) =>
+    absBase := self normalize: (File absolutePath: base) unwrap
     absPath := self normalize: (File absolutePath: path) unwrap
-    (absPath startsWith: absRoot ++ "/") ifTrue: [^Result ok: true]
-    Result error: (FactoryError
-      kind: #argument_error
-      class: #LocalRunner
-      selector: #validateContainment:
-      hint: (absPath == absRoot
-        ifTrue: ["workspace path equals root: " ++ absPath]
-        ifFalse: ["workspace path outside root: " ++ absPath ++ " (root " ++ absRoot ++ ")"]
+    (absPath startsWith: absBase ++ "/") ifTrue: [^Result ok: true]
+    Result error: (self
+      failure: #argument_error
+      selector: #validate:within:
+      hint: (absPath == absBase
+        ifTrue: ["path equals its base directory: " ++ absPath]
+        ifFalse: ["path outside its base directory: " ++ absPath ++ " (base " ++ absBase ++ ")"]
       )
     )
 
@@ -66,53 +102,162 @@ Value subclass: LocalRunner
     ]
     "/" ++ (parts join: "/")
 
-  // --- Prepare / remove ---
+  /// `File exists:` is false for directories.
+  pathExists: path :: String -> Boolean =>
+    (File exists: path) or: [File isDirectory: path]
 
-  /// Creates (or reuses) the workspace for `identifier`. A newly created
-  /// workspace gets `repositories` checked out (each a `{url, ref, name}`
-  /// dictionary; `ref` may be nil) and then the setup commands run in order.
-  /// A failure removes the new workspace and answers an error with the
-  /// failing command's output. Answers `{path, created_now}`.
+  isSymlink: path :: String -> Boolean => (Erlang file read_link: path) isOk
+
+  // --- Errors and masking ---
+
+  /// Replaces every env value in `text` with `***`.
+  mask: text :: String -> String =>
+    masked := text
+    self.env keys do: [:name |
+      value := self.env at: name
+      (value isKindOf: String)
+        ifTrue: [value isEmpty ifFalse: [masked := masked replaceAll: value with: "***"]]
+    ]
+    masked
+
+  failure: kind :: ExceptionKind selector: sel :: Symbol hint: hint :: String -> Exception =>
+    FactoryError kind: kind class: #LocalRunner selector: sel hint: (self mask: hint)
+
+  // --- Prepare ---
+
+  /// Creates (or reuses) the workspace for `identifier`. A new workspace gets
+  /// `repositories` checked out (each a `{url, ref, name}` dictionary; `ref`
+  /// and `name` optional) and then the setup commands run in order. A failure
+  /// removes the new workspace and answers an error with the failing
+  /// command's output. Answers `{path, created_now}`.
   prepare: identifier :: String
       repositories: repositories :: List(Dictionary) -> Result(Dictionary, Exception) =>
-    wsPath := self workspacePath: identifier
+    key := self workspaceKey: identifier
+    wsPath := self.root ++ "/" ++ key
     containment := self validateContainment: wsPath
     containment isError ifTrue: [^containment]
-    exists := File isDirectory: wsPath
-    exists ifTrue: [^Result ok: #{"path" => wsPath, "created_now" => false}]
+    (self isSymlink: wsPath) ifTrue: [
+      ^Result error: (self
+        failure: #argument_error
+        selector: #prepare:repositories:
+        hint: "workspace path is a symlink: " ++ wsPath
+      )
+    ]
+    locked := self lock: key
+    locked isError ifTrue: [^locked]
+    [self build: key path: wsPath repositories: repositories] ensure: [self unlock: key]
+
+  build: key :: String
+      path: wsPath :: String
+      repositories: repositories :: List(Dictionary) -> Result(Dictionary, Exception) =>
+    ((File isDirectory: wsPath) and: [File exists: (self readyMarker: key)])
+      ifTrue: [^Result ok: #{"path" => wsPath, "created_now" => false}]
+    cleaned := self discard: wsPath key: key
+    cleaned isError ifTrue: [^cleaned]
     mk := File mkdirAll: wsPath
     mk isError ifTrue: [
-      ^Result error: (FactoryError
-        kind: #resource_error
-        class: #LocalRunner
+      ^Result error: (self
+        failure: #resource_error
         selector: #prepare:repositories:
         hint: "cannot create workspace " ++ wsPath
       )
     ]
-    failure := self provision: wsPath repositories: repositories
-    failure isNil ifFalse: [
-      File deleteAll: wsPath
-      ^Result error: failure
+    problem := self provision: wsPath repositories: repositories
+    problem isNil ifFalse: [
+      undone := self discard: wsPath key: key
+      undone isError ifTrue: [
+        ^Result error: (self
+          failure: #resource_error
+          selector: #prepare:repositories:
+          hint: problem hint
+            ++ "\n(cleanup of the half-built workspace also failed: {undone error hint})"
+        )
+      ]
+      ^Result error: problem
     ]
+    (File mkdirAll: self.root ++ "/.ready") isError ifTrue: [^self markerFailure: key]
+    (File writeAll: (self readyMarker: key) contents: "ready") isError
+      ifTrue: [^self markerFailure: key]
     Result ok: #{"path" => wsPath, "created_now" => true}
+
+  markerFailure: key :: String -> Result(Dictionary, Exception) =>
+    Result error: (self
+      failure: #resource_error
+      selector: #prepare:repositories:
+      hint: "cannot record workspace as ready: " ++ key
+    )
+
+  /// Deletes the workspace directory and its ready marker; an error if either
+  /// cannot be deleted.
+  discard: wsPath :: String key: key :: String -> Result(Boolean, Exception) =>
+    marker := self readyMarker: key
+    (File exists: marker) ifTrue: [
+      (File delete: marker) isError ifTrue: [
+        ^Result error: (self
+          failure: #resource_error
+          selector: #discard:key:
+          hint: "cannot delete ready marker " ++ marker
+        )
+      ]
+    ]
+    (self pathExists: wsPath) ifTrue: [
+      (File deleteAll: wsPath) isError ifTrue: [
+        ^Result error: (self
+          failure: #resource_error
+          selector: #discard:key:
+          hint: "cannot delete workspace " ++ wsPath
+        )
+      ]
+    ]
+    Result ok: true
+
+  lock: key :: String -> Result(Boolean, Exception) =>
+    (File mkdirAll: self.root ++ "/.locks") isError ifTrue: [
+      ^Result error: (self
+        failure: #resource_error
+        selector: #lock:
+        hint: "cannot create lock directory under " ++ self.root
+      )
+    ]
+    (Erlang file make_dir: (self lockPath: key)) isOk ifTrue: [^Result ok: true]
+    Result error: (self
+      failure: #resource_error
+      selector: #lock:
+      hint: "workspace is busy (locked): " ++ key
+    )
+
+  unlock: key :: String -> Result(Boolean, Exception) =>
+    (File deleteAll: (self lockPath: key)) match: [
+      Result ok: _ -> Result ok: true;
+      Result error: _ -> Result ok: false
+    ]
 
   /// Checks out the repositories and runs the setup commands; answers the
   /// first error, or nil when everything succeeded.
   provision: wsPath :: String repositories: repositories :: List(Dictionary) -> Exception | Nil =>
-    repositories do: [:repo | (self checkout: repo into: wsPath) ifError: [:e | ^e]]
+    repositories do: [:repo |
+      (self checkout: repo into: wsPath) match: [
+        Result error: e -> ^e;
+        _ -> nil
+      ]
+    ]
     index := 0
     self.setupCommands do: [:command |
       index := index + 1
       outcome := self run: "/bin/sh" args: #("-c", command) in: wsPath
       outcome succeeded ifFalse: [
-        ^FactoryError
-          kind: #resource_error
-          class: #LocalRunner
+        ^self
+          failure: #resource_error
           selector: #prepare:repositories:
-          hint: "setup command {index} of {self.setupCommands size} failed (exit {outcome exitCode}): {command}\n{outcome output}"
+          hint: "setup command {index} of {self.setupCommands size} failed ({self describe: outcome}): {command}\n{outcome output}"
       ]
     ]
     nil
+
+  describe: outcome :: ProcessOutcome -> String =>
+    outcome timedOut
+      ifTrue: ["timed out after {self.timeoutMs} ms"]
+      ifFalse: ["exit {outcome exitCode}"]
 
   // --- Checkout ---
 
@@ -121,21 +266,34 @@ Value subclass: LocalRunner
   checkout: repo :: Dictionary into: wsPath :: String -> Result(String, Exception) =>
     url := repo at: "url" ifAbsent: [nil]
     (url isKindOf: String) ifFalse: [
-      ^Result error: (FactoryError
-        kind: #argument_error
-        class: #LocalRunner
+      ^Result error: (self
+        failure: #argument_error
         selector: #checkout:into:
         hint: "repository has no url"
       )
     ]
+    ref := repo at: "ref" ifAbsent: [nil]
+    ((ref isKindOf: String) and: [ref startsWith: "-"]) ifTrue: [
+      ^Result error: (self
+        failure: #argument_error
+        selector: #checkout:into:
+        hint: "invalid ref (must not start with '-')"
+      )
+    ]
     name := self repositoryName: repo url: url
+    (name isEmpty or: [name == "." or: [name == ".."]]) ifTrue: [
+      ^Result error: (self
+        failure: #argument_error
+        selector: #checkout:into:
+        hint: "repository needs a usable directory name; set 'name'"
+      )
+    ]
     absWs := (File absolutePath: wsPath) unwrap
     target := absWs ++ "/" ++ name
-    validation := self validateContainment: target
+    validation := self validate: target within: absWs
     validation isError ifTrue: [^validation]
     clone := self run: "git" args: #("clone", "--quiet", "--", url, target) in: absWs
     clone succeeded ifFalse: [^Result error: (self gitError: "clone" outcome: clone)]
-    ref := repo at: "ref" ifAbsent: [nil]
     (ref isKindOf: String) ifTrue: [
       checkout := self run: "git" args: #("checkout", "--quiet", ref, "--") in: target
       checkout succeeded
@@ -146,31 +304,48 @@ Value subclass: LocalRunner
   repositoryName: repo :: Dictionary url: url :: String -> String =>
     explicit := repo at: "name" ifAbsent: [nil]
     (explicit isKindOf: String) ifTrue: [^self sanitizeIdentifier: explicit]
-    last := (url split: "/") last
+    trimmed := url
+    [trimmed endsWith: "/"] whileTrue: [trimmed := trimmed take: trimmed size - 1]
+    last := (trimmed split: "/") last
     base := (last endsWith: ".git") ifTrue: [last take: last size - 4] ifFalse: [last]
     self sanitizeIdentifier: base
 
   gitError: what :: String outcome: outcome :: ProcessOutcome -> Exception =>
-    FactoryError
-      kind: #resource_error
-      class: #LocalRunner
+    self
+      failure: #resource_error
       selector: #checkout:into:
-      hint: "git {what} failed (exit {outcome exitCode}): {outcome output}"
+      hint: "git {what} failed ({self describe: outcome}): {outcome output}"
 
-  /// Removes the workspace for `identifier` after checking containment.
+  // --- Remove ---
+
+  /// Removes the workspace for `identifier`; an error if it cannot be deleted.
   remove: identifier :: String -> Result(Boolean, Exception) =>
-    wsPath := self workspacePath: identifier
+    key := self workspaceKey: identifier
+    wsPath := self.root ++ "/" ++ key
     containment := self validateContainment: wsPath
     containment isError ifTrue: [^containment]
-    File deleteAll: wsPath
-    Result ok: true
+    (self isSymlink: wsPath) ifTrue: [
+      ^Result error: (self
+        failure: #argument_error
+        selector: #remove:
+        hint: "workspace path is a symlink: " ++ wsPath
+      )
+    ]
+    locked := self lock: key
+    locked isError ifTrue: [^locked]
+    [self discard: wsPath key: key] ensure: [self unlock: key]
 
   // --- Subprocess ---
 
-  /// Runs a command to completion in `dir` with stderr merged into stdout.
+  /// Runs a command to completion in `dir` with stderr merged into stdout,
+  /// stdin from /dev/null, no git credential prompts, and a deadline of
+  /// `timeoutMs`.
   run: command :: String args: args :: List(String) in: dir :: String -> ProcessOutcome =>
-    wrapped := #("-c", "exec 2>&1\nexec ""$0"" ""$@""", command) ++ args
-    (Subprocess open: "/bin/sh" args: wrapped env: self.env dir: dir) match: [
+    seconds := (self.timeoutMs / 1000) ceiling max: 1
+    script := "exec 2>&1 </dev/null\nexec timeout --kill-after=5 {seconds} ""$0"" ""$@"""
+    wrapped := #("-c", script, command) ++ args
+    childEnv := self.env at: "GIT_TERMINAL_PROMPT" put: "0"
+    (Subprocess open: "/bin/sh" args: wrapped env: childEnv dir: dir) match: [
       Result ok: proc -> self collect: proc;
       Result error: e -> ProcessOutcome exitCode: -1 output: "cannot start {command}: {e message}"
     ]

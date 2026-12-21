@@ -23,6 +23,13 @@ TestCase subclass: LocalRunnerTest
 
   nl => String fromCodePoint: 10
 
+  runner: commands :: List(String)
+      env: env :: Dictionary(String, String)
+      timeoutMs: ms :: Integer -> LocalRunner =>
+    r := self
+      assertOk: (LocalRunner root: self.tmpDir ++ "/ws" os: "linux" setup: commands env: env)
+    r withTimeoutMs: ms
+
   /// A one-commit repository with a `v1` tag and a later commit on the default branch.
   makeRepo -> String =>
     repo := (File absolutePath: self.tmpDir) unwrap ++ "/origin"
@@ -54,6 +61,35 @@ TestCase subclass: LocalRunnerTest
     self assert: (r sanitizeIdentifier: "PROJ/456") equals: "PROJ_456"
     self assert: (r sanitizeIdentifier: "a b c") equals: "a_b_c"
 
+  testUnchangedKeyIsUsedAsIs =>
+    self assert: ((self runner: #()) workspaceKey: "BT-123") equals: "BT-123"
+
+  testKeysThatSanitiseAlikeGetDifferentDirectories =>
+    r := self runner: #()
+    slash := r workspaceKey: "PROJ/456"
+    underscore := r workspaceKey: "PROJ_456"
+    self assert: underscore equals: "PROJ_456"
+    self deny: slash =:= underscore
+    self assert: (slash startsWith: "PROJ_456-")
+    self assert: (r workspaceKey: "PROJ/456") equals: slash
+    self deny: (r workspaceKey: "a b") =:= (r workspaceKey: "a/b")
+
+  testRemovingOneKeyLeavesTheOtherAlone =>
+    r := self runner: #("echo mine > mine.txt")
+    r prepare: "PROJ/456" repositories: #()
+    other := self assertOk: (r prepare: "PROJ_456" repositories: #())
+    self assert: (other at: "created_now") equals: true
+    self assertOk: (r remove: "PROJ/456")
+    self assert: (File exists: (other at: "path") ++ "/mine.txt")
+
+  testDotKeysNeverMapToTheRootOrRunnerDirectories =>
+    r := self runner: #()
+    #("..", ".", ".ready", "", ".locks") do: [:k |
+      key := r workspaceKey: k
+      self deny: (key startsWith: ".")
+      self deny: key isEmpty
+    ]
+
   testWorkspacePathIsDeterministic =>
     r := self runner: #()
     self assert: (r workspacePath: "T-1") equals: self.tmpDir ++ "/ws/T-1"
@@ -66,26 +102,23 @@ TestCase subclass: LocalRunnerTest
   testContainmentRejectsRootItself =>
     r := self runner: #()
     e := self errorOf: (r validateContainment: self.tmpDir ++ "/ws")
-    self assert: (e hint includesSubstring: "equals root")
+    self assert: (e hint includesSubstring: "equals its base directory")
 
   testContainmentRejectsSiblingWithSamePrefix =>
     r := self runner: #()
     e := self errorOf: (r validateContainment: self.tmpDir ++ "/ws-evil/x")
-    self assert: (e hint includesSubstring: "outside root")
+    self assert: (e hint includesSubstring: "outside its base directory")
 
   testContainmentRejectsDotDotEscape =>
     r := self runner: #()
     e := self errorOf: (r validateContainment: self.tmpDir ++ "/ws/../escaped")
     self assert: e kind equals: #argument_error
 
-  testDotDotIdentifierCannotEscapeTheRoot =>
+  testDotDotIdentifierStaysInsideTheRoot =>
     r := self runner: #()
-    e := self errorOf: (r prepare: ".." repositories: #())
-    self assert: e kind equals: #argument_error
-
-  testSingleDotIdentifierIsRejected =>
-    r := self runner: #()
-    self errorOf: (r prepare: "." repositories: #())
+    ws := self assertOk: (r prepare: ".." repositories: #())
+    self assertOk: (r validateContainment: (ws at: "path"))
+    self assert: (File isDirectory: (ws at: "path"))
 
   // --- Prepare / remove ---
   testPrepareCreatesThenReuses =>
@@ -105,6 +138,19 @@ TestCase subclass: LocalRunnerTest
 
   testRemoveMissingWorkspaceIsOk =>
     self assertOk: ((self runner: #()) remove: "NOPE")
+
+  testRemoveReportsAFailedDelete =>
+    r := self runner: #()
+    ws := self assertOk: (r prepare: "R-1" repositories: #())
+    path := ws at: "path"
+    // a directory the process cannot delete into
+    File mkdirAll: path ++ "/locked/inner"
+    Erlang file change_mode: path ++ "/locked" mode: 8r500
+    result := r remove: "R-1"
+    Erlang file change_mode: path ++ "/locked" mode: 8r755
+    // root can delete anything, so the failure cannot be provoked there
+    uid := (r run: "id" args: #("-u") in: ".") output
+    uid == "0" ifFalse: [self assert: result isError]
 
   // --- Setup commands ---
   testSetupCommandsRunInOrderInTheWorkspace =>
@@ -185,3 +231,123 @@ TestCase subclass: LocalRunnerTest
       repositories: #(#{"url" => origin, "name" => ".."})
     )
     self assert: e kind equals: #argument_error
+
+  testRepositoryNameDotAndEmptyAreRejected =>
+    origin := self makeRepo
+    #(".", "..", "") do: [:n |
+      e := self errorOf: ((self runner: #())
+        prepare: "N-" ++ n
+        repositories: #(#{"url" => origin, "name" => n})
+      )
+      self assert: e kind equals: #argument_error
+    ]
+
+  testRepositoryNameWithSlashesIsSanitisedNotFollowed =>
+    origin := self makeRepo
+    ws := self assertOk: ((self runner: #())
+      prepare: "N-2"
+      repositories: #(#{"url" => origin, "name" => "a/../../b"})
+    )
+    self assert: (File isDirectory: (ws at: "path") ++ "/a_.._.._b")
+
+  testUrlWithTrailingSlashDoesNotCloneIntoTheWorkspaceItself =>
+    origin := self makeRepo
+    r := self runner: #()
+    self assert: (r repositoryName: #{} url: origin ++ "/") equals: "origin"
+    self assert: (r repositoryName: #{} url: "https://h/x/y.git/") equals: "y"
+    e := self errorOf: (r prepare: "N-3" repositories: #(#{"url" => "/"}))
+    self assert: e kind equals: #argument_error
+
+  testRefStartingWithDashIsRejected =>
+    origin := self makeRepo
+    e := self errorOf: ((self runner: #())
+      prepare: "D-1"
+      repositories: #(#{"url" => origin, "ref" => "--upload-pack=touch /tmp/pwned", "name" => "o"})
+    )
+    self assert: e kind equals: #argument_error
+    self deny: (File isDirectory: self.tmpDir ++ "/ws/D-1")
+
+  // --- Half-built workspaces ---
+  testHalfBuiltWorkspaceIsRebuiltNotReused =>
+    r := self runner: #("echo built > built.txt")
+    // a crash mid-build: directory exists, no ready marker
+    File mkdirAll: self.tmpDir ++ "/ws/H-1"
+    File writeAll: self.tmpDir ++ "/ws/H-1/stale.txt" contents: "stale"
+    ws := self assertOk: (r prepare: "H-1" repositories: #())
+    self assert: (ws at: "created_now") equals: true
+    self deny: (File exists: (ws at: "path") ++ "/stale.txt")
+    self assert: (File exists: (ws at: "path") ++ "/built.txt")
+
+  testFailedPrepareLeavesNothingToReuse =>
+    r := self runner: #("exit 1")
+    self errorOf: (r prepare: "H-2" repositories: #())
+    self deny: (File isDirectory: self.tmpDir ++ "/ws/H-2")
+    self deny: (File exists: self.tmpDir ++ "/ws/.ready/H-2")
+
+  testConcurrentPrepareOfTheSameKeyIsRefused =>
+    r := self runner: #()
+    File mkdirAll: self.tmpDir ++ "/ws/.locks/L-1"
+    e := self errorOf: (r prepare: "L-1" repositories: #())
+    self assert: (e hint includesSubstring: "busy")
+    // releasing the lock lets it through
+    File deleteAll: self.tmpDir ++ "/ws/.locks/L-1"
+    self assertOk: (r prepare: "L-1" repositories: #())
+
+  testLockIsReleasedAfterAFailure =>
+    r := self runner: #("exit 1")
+    self errorOf: (r prepare: "L-2" repositories: #())
+    self deny: (File isDirectory: self.tmpDir ++ "/ws/.locks/L-2")
+
+  // --- Symlinks ---
+  testSymlinkedWorkspacePathIsRefused =>
+    outside := (File absolutePath: self.tmpDir) unwrap ++ "/outside"
+    File mkdirAll: outside
+    File writeAll: outside ++ "/keep.txt" contents: "keep"
+    File mkdirAll: self.tmpDir ++ "/ws"
+    Erlang file make_symlink: outside new: self.tmpDir ++ "/ws/Y-1"
+    r := self runner: #()
+    self assert: (r prepare: "Y-1" repositories: #()) isError
+    self assert: (r remove: "Y-1") isError
+    self assert: (File exists: outside ++ "/keep.txt")
+
+  // --- Deadlines and stdin ---
+  testCommandPastItsDeadlineIsKilled =>
+    r := self runner: #("sleep 30") env: #{} timeoutMs: 1000
+    e := self errorOf: (r prepare: "T-1" repositories: #())
+    self assert: (e hint includesSubstring: "timed out after 1000 ms")
+    self deny: (File isDirectory: self.tmpDir ++ "/ws/T-1")
+
+  testCommandReadingStdinSeesEndOfFile =>
+    r := self runner: #("cat > stdin.txt; echo done > done.txt") env: #{} timeoutMs: 20000
+    ws := self assertOk: (r prepare: "T-2" repositories: #())
+    self assert: (File exists: (ws at: "path") ++ "/done.txt")
+
+  testGitIsNotAllowedToPromptForCredentials =>
+    r := self runner: #("printf %s ""$GIT_TERMINAL_PROMPT"" > prompt.txt")
+    ws := self assertOk: (r prepare: "T-3" repositories: #())
+    self assert: (self assertOk: (File readAll: (ws at: "path") ++ "/prompt.txt")) equals: "0"
+
+  // --- Secrets ---
+  testNoSecretValueAppearsInAnyRunnerErrorOrPrintString =>
+    secret := "hunter2-super-secret"
+    env := #{"FACTORY_RUNNER_TOKEN" => secret}
+    r := self
+      runner: #("echo token is $FACTORY_RUNNER_TOKEN; echo $FACTORY_RUNNER_TOKEN >&2; exit 4")
+      env: env
+      timeoutMs: 20000
+    failing := self errorOf: (r prepare: "X-1" repositories: #())
+    self assert: (failing hint includesSubstring: "***")
+    self deny: (failing hint includesSubstring: secret)
+    self deny: (failing message includesSubstring: secret)
+    self deny: (failing printString includesSubstring: secret)
+    inCommand := self runner: #("echo " ++ secret ++ "; exit 2") env: env timeoutMs: 20000
+    commandError := self errorOf: (inCommand prepare: "X-2" repositories: #())
+    self deny: (commandError hint includesSubstring: secret)
+    gitFail := self errorOf: (r
+      prepare: "X-3"
+      repositories: #(#{"url" => "/nonexistent/" ++ secret, "name" => "x"})
+    )
+    self deny: (gitFail hint includesSubstring: secret)
+    self deny: (r printString includesSubstring: secret)
+    self deny: (r displayString includesSubstring: secret)
+    self assert: (r printString includesSubstring: "FACTORY_RUNNER_TOKEN")
