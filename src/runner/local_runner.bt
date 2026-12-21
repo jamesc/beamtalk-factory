@@ -1,0 +1,182 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LocalRunner — runs a worker's tasks in a directory on this machine.
+///
+/// Prepares one workspace per key under `root`: sanitises the key, checks the
+/// path stays inside `root`, checks out the repositories, then runs the
+/// runner's setup commands in order, stopping at the first failure. Only
+/// Linux runners are supported; `macos` and `windows` are rejected.
+Value subclass: LocalRunner
+  field: root :: String
+  field: setupCommands :: List(String) = #()
+  field: env :: Dictionary = #{}
+
+  /// Builds a runner for the spec's `os`, rejecting anything but Linux.
+  class root: root :: String
+      os: os :: String
+      setup: commands :: List(String)
+      env: env :: Dictionary -> Result(LocalRunner, Exception) =>
+    os == "linux" ifFalse: [
+      ^Result error: (FactoryError
+        kind: #argument_error
+        class: #LocalRunner
+        selector: #root:os:setup:env:
+        hint: "unsupported runner os: " ++ os ++ " (only linux is supported)"
+      )
+    ]
+    Result ok: (self new: #{#root => root, #setupCommands => commands, #env => env})
+
+  // --- Path derivation ---
+  sanitizeIdentifier: identifier :: String -> String =>
+    identifier collect: [:ch | (ch matchesRegex: "[A-Za-z0-9._-]") ifTrue: [ch] ifFalse: ["_"]]
+
+  workspacePath: identifier :: String -> String =>
+    self.root ++ "/" ++ (self sanitizeIdentifier: identifier)
+
+  // --- Containment ---
+
+  /// Answers ok when `path` is strictly inside `root` once `.` and `..`
+  /// segments are resolved.
+  validateContainment: path :: String -> Result(Boolean, Exception) =>
+    absRoot := self normalize: (File absolutePath: self.root) unwrap
+    absPath := self normalize: (File absolutePath: path) unwrap
+    (absPath startsWith: absRoot ++ "/") ifTrue: [^Result ok: true]
+    Result error: (FactoryError
+      kind: #argument_error
+      class: #LocalRunner
+      selector: #validateContainment:
+      hint: (absPath == absRoot
+        ifTrue: ["workspace path equals root: " ++ absPath]
+        ifFalse: ["workspace path outside root: " ++ absPath ++ " (root " ++ absRoot ++ ")"]
+      )
+    )
+
+  /// Collapses `.` and `..` segments of an absolute path without touching the disk.
+  normalize: path :: String -> String =>
+    parts := #()
+    (path split: "/") do: [:seg |
+      seg isEmpty ifFalse: [
+        seg == "." ifFalse: [
+          seg == ".."
+            ifTrue: [parts isEmpty ifFalse: [parts := parts take: parts size - 1]]
+            ifFalse: [parts := parts ++ #(seg)]
+        ]
+      ]
+    ]
+    "/" ++ (parts join: "/")
+
+  // --- Prepare / remove ---
+
+  /// Creates (or reuses) the workspace for `identifier`. A newly created
+  /// workspace gets `repositories` checked out (each a `{url, ref, name}`
+  /// dictionary; `ref` may be nil) and then the setup commands run in order.
+  /// A failure removes the new workspace and answers an error with the
+  /// failing command's output. Answers `{path, created_now}`.
+  prepare: identifier :: String
+      repositories: repositories :: List(Dictionary) -> Result(Dictionary, Exception) =>
+    wsPath := self workspacePath: identifier
+    containment := self validateContainment: wsPath
+    containment isError ifTrue: [^containment]
+    exists := File isDirectory: wsPath
+    exists ifTrue: [^Result ok: #{"path" => wsPath, "created_now" => false}]
+    mk := File mkdirAll: wsPath
+    mk isError ifTrue: [
+      ^Result error: (FactoryError
+        kind: #resource_error
+        class: #LocalRunner
+        selector: #prepare:repositories:
+        hint: "cannot create workspace " ++ wsPath
+      )
+    ]
+    failure := self provision: wsPath repositories: repositories
+    failure isNil ifFalse: [
+      File deleteAll: wsPath
+      ^Result error: failure
+    ]
+    Result ok: #{"path" => wsPath, "created_now" => true}
+
+  /// Checks out the repositories and runs the setup commands; answers the
+  /// first error, or nil when everything succeeded.
+  provision: wsPath :: String repositories: repositories :: List(Dictionary) -> Exception | Nil =>
+    repositories do: [:repo | (self checkout: repo into: wsPath) ifError: [:e | ^e]]
+    index := 0
+    self.setupCommands do: [:command |
+      index := index + 1
+      outcome := self run: "/bin/sh" args: #("-c", command) in: wsPath
+      outcome succeeded ifFalse: [
+        ^FactoryError
+          kind: #resource_error
+          class: #LocalRunner
+          selector: #prepare:repositories:
+          hint: "setup command {index} of {self.setupCommands size} failed (exit {outcome exitCode}): {command}\n{outcome output}"
+      ]
+    ]
+    nil
+
+  // --- Checkout ---
+
+  /// Clones `repo` (`url`, optional `ref`, optional `name`, default taken
+  /// from the url) into a subdirectory of `wsPath`, then checks out `ref`.
+  checkout: repo :: Dictionary into: wsPath :: String -> Result(String, Exception) =>
+    url := repo at: "url" ifAbsent: [nil]
+    (url isKindOf: String) ifFalse: [
+      ^Result error: (FactoryError
+        kind: #argument_error
+        class: #LocalRunner
+        selector: #checkout:into:
+        hint: "repository has no url"
+      )
+    ]
+    name := self repositoryName: repo url: url
+    absWs := (File absolutePath: wsPath) unwrap
+    target := absWs ++ "/" ++ name
+    validation := self validateContainment: target
+    validation isError ifTrue: [^validation]
+    clone := self run: "git" args: #("clone", "--quiet", "--", url, target) in: absWs
+    clone succeeded ifFalse: [^Result error: (self gitError: "clone" outcome: clone)]
+    ref := repo at: "ref" ifAbsent: [nil]
+    (ref isKindOf: String) ifTrue: [
+      checkout := self run: "git" args: #("checkout", "--quiet", ref, "--") in: target
+      checkout succeeded
+        ifFalse: [^Result error: (self gitError: "checkout of {ref}" outcome: checkout)]
+    ]
+    Result ok: target
+
+  repositoryName: repo :: Dictionary url: url :: String -> String =>
+    explicit := repo at: "name" ifAbsent: [nil]
+    (explicit isKindOf: String) ifTrue: [^self sanitizeIdentifier: explicit]
+    last := (url split: "/") last
+    base := (last endsWith: ".git") ifTrue: [last take: last size - 4] ifFalse: [last]
+    self sanitizeIdentifier: base
+
+  gitError: what :: String outcome: outcome :: ProcessOutcome -> Exception =>
+    FactoryError
+      kind: #resource_error
+      class: #LocalRunner
+      selector: #checkout:into:
+      hint: "git {what} failed (exit {outcome exitCode}): {outcome output}"
+
+  /// Removes the workspace for `identifier` after checking containment.
+  remove: identifier :: String -> Result(Boolean, Exception) =>
+    wsPath := self workspacePath: identifier
+    containment := self validateContainment: wsPath
+    containment isError ifTrue: [^containment]
+    File deleteAll: wsPath
+    Result ok: true
+
+  // --- Subprocess ---
+
+  /// Runs a command to completion in `dir` with stderr merged into stdout.
+  run: command :: String args: args :: List(String) in: dir :: String -> ProcessOutcome =>
+    wrapped := #("-c", "exec 2>&1\nexec ""$0"" ""$@""", command) ++ args
+    (Subprocess open: "/bin/sh" args: wrapped env: self.env dir: dir) match: [
+      Result ok: proc -> self collect: proc;
+      Result error: e -> ProcessOutcome exitCode: -1 output: "cannot start {command}: {e message}"
+    ]
+
+  collect: proc :: Subprocess -> ProcessOutcome =>
+    output := (proc lines asList) join: (String fromCodePoint: 10)
+    code := proc exitCode ifNil: [-1]
+    proc close
+    ProcessOutcome exitCode: code output: output

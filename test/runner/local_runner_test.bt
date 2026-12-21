@@ -1,0 +1,187 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+TestCase subclass: LocalRunnerTest
+  field: tmpDir = "target/bt-test-tmp/runner"
+
+  setUp =>
+    File deleteAll: self.tmpDir
+    File mkdirAll: self.tmpDir
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  /// Asserts the Result is an error and answers the error.
+  errorOf: result :: Result -> Exception =>
+    self assert: result isError
+    result error
+
+  runner: commands :: List(String) -> LocalRunner =>
+    self assertOk: (LocalRunner root: self.tmpDir ++ "/ws" os: "linux" setup: commands env: #{})
+
+  nl => String fromCodePoint: 10
+
+  /// A one-commit repository with a `v1` tag and a later commit on the default branch.
+  makeRepo -> String =>
+    repo := (File absolutePath: self.tmpDir) unwrap ++ "/origin"
+    File mkdirAll: repo
+    git := LocalRunner new: #{#root => self.tmpDir}
+    git run: "git" args: #("init", "--quiet") in: repo
+    git run: "git" args: #("config", "user.email", "t@example.com") in: repo
+    git run: "git" args: #("config", "user.name", "t") in: repo
+    File writeAll: repo ++ "/a.txt" contents: "one"
+    git run: "git" args: #("add", ".") in: repo
+    git run: "git" args: #("commit", "--quiet", "-m", "one") in: repo
+    git run: "git" args: #("tag", "v1") in: repo
+    File writeAll: repo ++ "/a.txt" contents: "two"
+    git run: "git" args: #("commit", "--quiet", "-am", "two") in: repo
+    repo
+
+  // --- OS ---
+  testRejectsMacosAndWindows =>
+    mac := self errorOf: (LocalRunner root: "/x" os: "macos" setup: #() env: #{})
+    win := self errorOf: (LocalRunner root: "/x" os: "windows" setup: #() env: #{})
+    self assert: mac kind equals: #argument_error
+    self assert: (mac hint includesSubstring: "macos")
+    self assert: (win hint includesSubstring: "windows")
+
+  // --- Paths and containment ---
+  testSanitizeIdentifier =>
+    r := self runner: #()
+    self assert: (r sanitizeIdentifier: "BT-123") equals: "BT-123"
+    self assert: (r sanitizeIdentifier: "PROJ/456") equals: "PROJ_456"
+    self assert: (r sanitizeIdentifier: "a b c") equals: "a_b_c"
+
+  testWorkspacePathIsDeterministic =>
+    r := self runner: #()
+    self assert: (r workspacePath: "T-1") equals: self.tmpDir ++ "/ws/T-1"
+    self assert: (r workspacePath: "T-1") equals: (r workspacePath: "T-1")
+
+  testContainmentAcceptsPathInsideRoot =>
+    r := self runner: #()
+    self assertOk: (r validateContainment: self.tmpDir ++ "/ws/T-1")
+
+  testContainmentRejectsRootItself =>
+    r := self runner: #()
+    e := self errorOf: (r validateContainment: self.tmpDir ++ "/ws")
+    self assert: (e hint includesSubstring: "equals root")
+
+  testContainmentRejectsSiblingWithSamePrefix =>
+    r := self runner: #()
+    e := self errorOf: (r validateContainment: self.tmpDir ++ "/ws-evil/x")
+    self assert: (e hint includesSubstring: "outside root")
+
+  testContainmentRejectsDotDotEscape =>
+    r := self runner: #()
+    e := self errorOf: (r validateContainment: self.tmpDir ++ "/ws/../escaped")
+    self assert: e kind equals: #argument_error
+
+  testDotDotIdentifierCannotEscapeTheRoot =>
+    r := self runner: #()
+    e := self errorOf: (r prepare: ".." repositories: #())
+    self assert: e kind equals: #argument_error
+
+  testSingleDotIdentifierIsRejected =>
+    r := self runner: #()
+    self errorOf: (r prepare: "." repositories: #())
+
+  // --- Prepare / remove ---
+  testPrepareCreatesThenReuses =>
+    r := self runner: #()
+    first := self assertOk: (r prepare: "T-2" repositories: #())
+    self assert: (first at: "created_now") equals: true
+    self assert: (File isDirectory: (first at: "path"))
+    second := self assertOk: (r prepare: "T-2" repositories: #())
+    self assert: (second at: "created_now") equals: false
+
+  testRemoveDeletesWorkspace =>
+    r := self runner: #()
+    r prepare: "T-3" repositories: #()
+    self assert: (File isDirectory: self.tmpDir ++ "/ws/T-3")
+    self assertOk: (r remove: "T-3")
+    self deny: (File isDirectory: self.tmpDir ++ "/ws/T-3")
+
+  testRemoveMissingWorkspaceIsOk =>
+    self assertOk: ((self runner: #()) remove: "NOPE")
+
+  // --- Setup commands ---
+  testSetupCommandsRunInOrderInTheWorkspace =>
+    r := self runner: #("echo one >> order.txt", "echo two >> order.txt", "pwd > cwd.txt")
+    ws := self assertOk: (r prepare: "S-1" repositories: #())
+    path := ws at: "path"
+    expected := "one" ++ self nl ++ "two" ++ self nl
+    self assert: (self assertOk: (File readAll: path ++ "/order.txt")) equals: expected
+    self assert: ((self assertOk: (File readAll: path ++ "/cwd.txt")) includesSubstring: "/ws/S-1")
+
+  testFailingSetupCommandStopsWithItsOutput =>
+    r := self runner: #(
+      "echo first > first.txt", "echo boom-output; echo boom-err >&2; exit 3",
+      "echo never > third.txt"
+    )
+    e := self errorOf: (r prepare: "S-2" repositories: #())
+    self assert: e kind equals: #resource_error
+    self assert: (e hint includesSubstring: "setup command 2 of 3 failed (exit 3)")
+    self assert: (e hint includesSubstring: "boom-output")
+    self assert: (e hint includesSubstring: "boom-err")
+    // the half-built workspace is removed, so a retry starts clean
+    self deny: (File isDirectory: self.tmpDir ++ "/ws/S-2")
+
+  testSetupCommandsSeeTheRunnerEnvironment =>
+    r := self assertOk: (LocalRunner
+      root: self.tmpDir ++ "/ws"
+      os: "linux"
+      setup: #("printf %s ""$FACTORY_RUNNER_VAR"" > env.txt")
+      env: #{"FACTORY_RUNNER_VAR" => "from-runner"}
+    )
+    ws := self assertOk: (r prepare: "S-3" repositories: #())
+    self
+      assert: (self assertOk: (File readAll: (ws at: "path") ++ "/env.txt"))
+      equals: "from-runner"
+
+  // --- Checkout ---
+  testChecksOutRepositoryBeforeSetupRuns =>
+    origin := self makeRepo
+    r := self runner: #("cp origin/a.txt seen.txt")
+    ws := self assertOk: (r prepare: "C-1" repositories: #(#{"url" => origin, "name" => "origin"}))
+    path := ws at: "path"
+    self assert: (self assertOk: (File readAll: path ++ "/origin/a.txt")) equals: "two"
+    self assert: (self assertOk: (File readAll: path ++ "/seen.txt")) equals: "two"
+
+  testChecksOutRequestedRef =>
+    origin := self makeRepo
+    ws := self assertOk: ((self runner: #())
+      prepare: "C-2"
+      repositories: #(#{"url" => origin, "ref" => "v1", "name" => "origin"})
+    )
+    self assert: (self assertOk: (File readAll: (ws at: "path") ++ "/origin/a.txt")) equals: "one"
+
+  testRepositoryNameDefaultsFromUrl =>
+    r := self runner: #()
+    self assert: (r repositoryName: #{} url: "https://example.com/org/thing.git") equals: "thing"
+
+  testBadRefFailsWithGitOutputAndCleansUp =>
+    origin := self makeRepo
+    e := self errorOf: ((self runner: #())
+      prepare: "C-3"
+      repositories: #(#{"url" => origin, "ref" => "no-such-ref", "name" => "origin"})
+    )
+    self assert: e kind equals: #resource_error
+    self assert: (e hint includesSubstring: "git checkout of no-such-ref failed")
+    self deny: (File isDirectory: self.tmpDir ++ "/ws/C-3")
+
+  testMissingRepositoryFails =>
+    e := self errorOf: ((self runner: #())
+      prepare: "C-4"
+      repositories: #(#{"url" => self.tmpDir ++ "/does-not-exist", "name" => "x"})
+    )
+    self assert: (e hint includesSubstring: "git clone failed")
+
+  testRepositoryNameCannotEscapeTheWorkspace =>
+    origin := self makeRepo
+    e := self errorOf: ((self runner: #())
+      prepare: "C-5"
+      repositories: #(#{"url" => origin, "name" => ".."})
+    )
+    self assert: e kind equals: #argument_error
