@@ -1,0 +1,137 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// RunGuard — makes sure that whatever an attempt started is stopped.
+///
+/// One per attempt. It holds the workspace while the attempt runs, starts the
+/// attempt, and is told which backend it uses. When the `Run` asks (`reap`),
+/// or dies in any way, the guard kills the attempt and stops the backend.
+/// Nothing else would, since a spawned actor is not linked to its spawner. A
+/// `Subprocess` is linked to the actor that opened it, so a setup command or an
+/// agent goes with its owner, within the 2 s its processes get to end.
+///
+/// The workspace lease is a `global` lock held by this process: a run started
+/// to replace a killed one waits until the old agent is gone. The guard keeps
+/// it for `leaseGraceMs` after stopping, to cover those 2 s.
+typed Server subclass: RunGuard
+  state: run :: Pid
+  state: tag :: Reference
+  state: spec :: RunSpec
+  state: registry :: BackendRegistry
+  state: resumeId :: String | Nil = nil
+  state: mustResume :: Boolean = false
+  /// `#waiting` for the workspace, `#live` or `#released`.
+  state: phase :: Symbol = #waiting
+  state: runRef :: Reference | Nil = nil
+  state: attempt :: RunAttempt | Nil = nil
+  state: attemptRef :: Reference | Nil = nil
+  state: backend :: Actor | Nil = nil
+  /// When to stop waiting for the lease.
+  state: giveUpAt :: Integer = 0
+
+  class pollMs -> Integer => 50
+
+  /// How long a backend gets to stop by itself before it is killed.
+  class stopMs -> Integer => 2500
+
+  now -> Integer => Time monotonic: #millisecond
+
+  initialize -> Nil =>
+    self.runRef := self.run monitor
+    self.giveUpAt := self now + self.spec leaseTimeoutMs
+    self continueWith: #acquire
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      {#DOWN, ref, #process, _, reason} -> self down: ref reason: reason;
+      #acquire -> self acquire;
+      #release -> self stop;
+      _ -> nil
+    ]
+    nil
+
+  down: ref :: Reference reason: reason :: Object -> Nil =>
+    ref =:= self.runRef ifTrue: [^self reap]
+    ref =:= self.attemptRef ifFalse: [^nil]
+    self.attempt := nil
+    (self.phase =:= #live and: [reason =/= #normal]) ifTrue: [
+      // The reason can hold anything, so only a plain symbol is passed on.
+      why := reason match: [
+        s :: Symbol -> s asString;
+        _ -> "crashed"
+      ]
+      self failed: "the attempt ended unexpectedly ({why})"
+    ]
+    nil
+
+  failed: why :: String -> Nil =>
+    err := FactoryError kind: #resource_error class: #Run selector: #attempt hint: why
+    self.run send: {#attempt, self.tag, {#failed, err, true}}
+
+  // --- Starting ---
+
+  /// Takes the workspace, or tries again shortly, until `leaseTimeoutMs`.
+  acquire -> Nil =>
+    self.phase =:= #waiting ifFalse: [^nil]
+    self lockWorkspace ifTrue: [^self startAttempt]
+    self now >= self.giveUpAt
+      ifTrue: [self failed: "workspace '{self.spec workspaceKey}' is still in use by another run"]
+      ifFalse: [Timer send: #acquire to: self after: RunGuard pollMs]
+    nil
+
+  lockWorkspace -> Boolean =>
+    name := Digest sha256: self.spec absoluteRoot ++ "/" ++ self.spec workspaceKey
+    resource := {#factory_run_workspace, name}
+    Erlang global set_lock: {resource, Pid current} nodes: #(Erlang erlang node) retries: 0
+
+  startAttempt -> Nil =>
+    self.phase := #live
+    {attempt, ref} := RunAttempt spawnMonitoredWith: #{
+      #run => self.run,
+      #tag => self.tag,
+      #guard => self,
+      #spec => self.spec,
+      #registry => self.registry,
+      #resumeId => self.resumeId,
+      #mustResume => self.mustResume
+    }
+    self.attempt := attempt
+    self.attemptRef := ref
+    attempt begin!
+
+  /// The attempt is about to use `backend`. False means it must not: the run
+  /// is being stopped (this call was already waiting when the attempt was).
+  backend: backend :: Actor -> Boolean =>
+    self.phase =:= #live ifFalse: [
+      backend kill
+      ^false
+    ]
+    self.backend := backend
+    true
+
+  // --- Stopping ---
+
+  /// Stops everything, then tells the run `#reaped`. Safe to call twice.
+  reap -> Nil =>
+    self.phase =:= #released ifTrue: [^nil]
+    wasLive := self.phase =:= #live
+    self.phase := #released
+    attempt := self.attempt
+    attempt isNil ifFalse: [attempt kill]
+    backend := self.backend
+    backend isNil ifFalse: [self stopBackend: backend]
+    self.run send: {#guard, self.tag, #reaped}
+    (wasLive and: [self.spec leaseGraceMs > 0])
+      ifTrue: [Timer send: #release to: self after: self.spec leaseGraceMs]
+      ifFalse: [self stop]
+    nil
+
+  /// The kill covers a backend that hangs; one that listens may also have
+  /// something remote to cancel, so it is asked first.
+  stopBackend: backend :: Actor -> Nil =>
+    [backend perform: #stopProcess withArguments: #() timeout: RunGuard stopMs]
+      on: Error
+      do: [:_ | nil]
+    backend kill
+    nil

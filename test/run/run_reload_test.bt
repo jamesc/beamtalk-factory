@@ -1,0 +1,171 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `Run` under hot code loading, and with the real `ClaudeBackend` talking to a
+/// fake `claude` script (no agent is called).
+///
+/// Serial, because it reloads the classes the other run tests are using.
+TestCase subclass: RunReloadTest
+  field: tmpDir = nil
+  field: owner = nil
+
+  class serial -> Boolean => true
+
+  setUp =>
+    self.tmpDir := (File absolutePath: "target/bt-test-tmp/reload-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.tmpDir
+    self.owner := RunStubOwner spawn
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  // --- Helpers ---
+
+  /// The classes with code or data in a live run's processes.
+  liveModules =>
+    #("run", "run_attempt", "run_guard", "run_event_sink", "run_event", "run_turn")
+      collect: [:name | "bt@factory@run@" ++ name]
+
+  /// Builds two changed versions of `liveModules`. The code must differ: the VM
+  /// re-binds old closures to a module that is loaded again unchanged, which
+  /// would hide a stale one. So each version is made from the compiler's Core
+  /// output with one more function.
+  buildVersions =>
+    #(1, 2) do: [:version |
+      dir := self.tmpDir ++ "/v{version}"
+      File mkdirAll: dir
+      self liveModules do: [:m |
+        core := (File readAll: "_build/dev/ebin/{m}.core") unwrap
+        File writeAll: dir ++ "/{m}.core" contents: (self changed: core version: version)
+      ]
+    ]
+    // Two compilers side by side.
+    Erlang os cmd: "cd {self.tmpDir} && for v in v1 v2; do (cd $v && erlc *.core) & done; wait"
+
+  /// Loads a built version, purging the code before the current one. Loading
+  /// both leaves nothing of the original.
+  reload: version =>
+    self liveModules do: [:m | self load: self.tmpDir ++ "/v{version}/" ++ m]
+
+  changed: core version: version =>
+    extra := "'reload_marker_{version}'/0"
+    whole := (core replaceFirst: "' [" with: "' [{extra}, ") trim
+    (whole take: whole size - 3) ++ extra ++ " = fun () -> {version}\nend\n"
+
+  load: path =>
+    module := Erlang erlang binary_to_existing_atom: (path split: "/") last
+    beam := (File readBinary: path ++ ".beam") unwrap
+    Erlang code purge: module
+    loaded := Erlang code load_binary: module filename: #() binary: beam
+    self assert: loaded equals: {#module, module}
+
+  spec: harness config: config =>
+    RunSpec new: #{
+      #runId => "r-1",
+      #worker => "foreman",
+      #harnessType => harness,
+      #root => self.tmpDir ++ "/ws",
+      #workspaceKey => "t-1",
+      #backendConfig => config,
+      #leaseGraceMs => 0
+    }
+
+  wait: actor for: selector with: args =>
+    actor perform: selector withArguments: args timeout: 25000
+
+  until: block =>
+    deadline := (Time monotonic: #millisecond) + 10000
+    [block value] whileFalse: [
+      (Time monotonic: #millisecond) > deadline ifTrue: [self fail: "condition not reached in 10 s"]
+      nil
+    ]
+
+  claudeSpec =>
+    env := self.tmpDir ++ "/.env"
+    File writeAll: env contents: "RUN_TEST_TOKEN=hunter2-hunter2\n"
+    cli := (File absolutePath: "test/fixtures/fake_claude.sh") unwrap
+    base := self spec: "claude-code" config: #{"command" => cli}
+    (base withSecretNames: #("RUN_TEST_TOKEN")) withDotEnvPath: env
+
+  // --- Hot code loading ---
+  testARunOutlivesTwoReloadsBetweenTurns =>
+    self buildVersions
+    run := Run start: self claudeSpec owner: self.owner
+    run turn: "one" title: "T"
+    self wait: self.owner for: #awaitTurn: with: #(1)
+    before := self.owner events size
+    self reload: 1
+    self reload: 2
+    run turn: "two" title: "T"
+    run finish
+    out := self wait: self.owner for: #awaitOutcome with: #()
+    self assert: out status equals: #completed
+    self assert: out attempts equals: 1
+    self assert: out completedTurns equals: 2
+    // the backend's callback still works
+    self assert: before equals: 4
+    self assert: self.owner events size equals: 7
+
+  testATurnGoesOnAcrossReloads =>
+    self buildVersions
+    d := RunStubDirector spawnWith: #{#sessions => #(#{#turns => #(#busy)})}
+    run := Run
+      start: (self spec: "stub" config: #{"director" => d})
+      owner: self.owner
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+    run turn: "one" title: "T"
+    #(1, 2) do: [:version |
+      seen := self.owner events size
+      self until: [self.owner events size > (seen + 2)]
+      self reload: version
+    ]
+    seen := self.owner events size
+    self until: [self.owner events size > (seen + 2)]
+    self assert: run status phase equals: #running
+    self assert: run status attempt equals: 1
+    run cancel
+    self assert: (self wait: self.owner for: #awaitOutcome with: #()) status equals: #cancelled
+
+  // --- The real Claude backend ---
+  testClaudeSessionIsJournaledWithItsUsageAndNoSecrets =>
+    run := Run start: self claudeSpec owner: self.owner
+    run turn: "one" title: "T"
+    run finish
+    out := self wait: self.owner for: #awaitOutcome with: #()
+    self assert: out status equals: #completed
+    self assert: out sessionId equals: "fresh-session"
+    started := self.owner journaled first data
+    self assert: (started at: "sessionId") equals: "fresh-session"
+    done := (self.owner journaled at: 2) data
+    self
+      assert: (done at: "usage")
+      equals: #{"inputTokens" => 5, "outputTokens" => 6, "totalTokens" => 11}
+    self assert: ((done at: "transcript") endsWith: "/fresh-session.jsonl")
+    self deny: (self.owner events printString includesSubstring: "hunter2")
+    self deny: (self.owner journaled printString includesSubstring: "hunter2")
+
+  testKillingARunEndsTheAgentAndTheSessionResumes =>
+    spec := self claudeSpec
+    run := Run start: spec owner: self.owner
+    run turn: "one" title: "T"
+    self wait: self.owner for: #awaitTurn: with: #(1)
+    run turn: "HANG" title: "T"
+    started := self.owner journaled first data
+    group := (File readAll: self.tmpDir ++ "/pid") unwrap trim asInteger
+    runner := LocalRunner new: #{#root => self.tmpDir}
+    self assert: (runner groupAlive: group)
+    run kill
+    self until: [(runner groupAlive: group) not]
+    resume := RunResume
+      sessionId: (started at: "sessionId")
+      workspace: (started at: "workspace")
+      turns: 1
+    again := Run start: (spec withResume: resume) owner: self.owner
+    again turn: "two" title: "T"
+    again finish
+    out := self wait: self.owner for: #awaitOutcome with: #()
+    self assert: out status equals: #completed
+    self assert: out sessionId equals: "fresh-session"
+    self assert: out completedTurns equals: 2

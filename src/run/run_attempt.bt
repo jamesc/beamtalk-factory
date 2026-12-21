@@ -1,0 +1,223 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// RunAttempt — does the blocking work of one try at a run.
+///
+/// Prepares the workspace, opens the backend session and pumps turns,
+/// reporting to the `Run` with plain messages. Its calls to the backend have
+/// no timeout: the `Run` keeps the deadlines, and `RunGuard` kills this
+/// process when one passes.
+///
+/// The pump sends itself a cast for each step instead of looping, so between
+/// steps it runs no old code and a reload takes effect at the next step. (Two
+/// reloads of this class during one step, or during `prepare:`, make the VM
+/// kill this process; the run then retries.)
+///
+/// Nothing here raises: an uncaught error would be logged by OTP unmasked.
+/// Secret values are kept in a private table, never in a state slot, so they
+/// are absent from state dumps and need no block to hide them.
+typed Actor subclass: RunAttempt
+  state: run :: Pid
+  state: tag :: Reference
+  state: guard :: RunGuard
+  state: spec :: RunSpec
+  state: registry :: BackendRegistry
+  /// The session to resume, or nil to start a new one.
+  state: resumeId :: String | Nil = nil
+  /// Whether a new session is no substitute for resuming.
+  state: mustResume :: Boolean = false
+  late state: backend :: Actor
+  late state: secrets :: Ets
+  state: sessionId :: String | Nil = nil
+  state: turnNumber :: Integer = 0
+
+  // --- Reporting ---
+  tell: payload :: Object -> Nil => self.run send: {#attempt, self.tag, payload}
+
+  /// Masks the way the runner does, with a bare one: the worker's own runner
+  /// may be what could not be built.
+  mask: text :: String -> String =>
+    values := self.secrets at: #values ifAbsent: [#{}]
+    (LocalRunner new: #{#root => self.spec root, #secrets => (SecretEnv from: values)}) mask: text
+
+  /// Reports a failure and ends this attempt. `text` is masked here.
+  fail: kind :: Symbol
+      doing: what :: String
+      detail: text :: String
+      retryable: retryable :: Boolean -> Nil =>
+    safe := [self mask: text] on: Error do: [:_ | "(detail withheld: it could not be masked)"]
+    known :: ExceptionKind := kind
+    err := FactoryError kind: known class: #Run selector: #attempt hint: what ++ ": " ++ safe
+    self tell: {#failed, err, retryable}
+    self stop
+    nil
+
+  /// A retry can't mend a missing secret, an unknown harness or a bad setting.
+  failWith: e :: Exception doing: what :: String -> Nil =>
+    permanent := #(#not_found, #argument_error) includes: e kind
+    self fail: e kind doing: what detail: (self describe: e) retryable: permanent not
+
+  describe: e :: Object -> String =>
+    e match: [
+      x :: Exception -> self describeException: x;
+      other -> other displayString
+    ]
+
+  describeException: e :: Exception -> String =>
+    hint := e hint
+    hint isNil ifTrue: [e message] ifFalse: [e message ++ " (" ++ hint ++ ")"]
+
+  cannotResume: why :: String -> Nil =>
+    err := FactoryError kind: #resource_error class: #Run selector: #resume hint: why
+    self tell: {#cannotResume, err}
+    self stop
+    nil
+
+  // --- Workspace and session ---
+  initialize -> Nil =>
+    self.secrets := Ets private: #set
+    nil
+
+  begin -> Nil =>
+    [self prepare] on: Error do: [:e | self failWith: e doing: "starting the run"]
+    nil
+
+  prepare -> Nil =>
+    self.registry backendFor: self.spec harnessType
+    values := self.spec secretValues
+    values isError ifTrue: [^self failWith: values error doing: "resolving secrets"]
+    self.secrets at: #values put: values unwrap
+    built := self.spec runnerWith: values unwrap
+    built isError ifTrue: [^self failWith: built error doing: "setting up the runner"]
+    runner := built unwrap
+    key := self.spec workspaceKey
+    self.mustResume ifTrue: [
+      (self workspaceIsIntact: runner key: key) ifFalse: [
+        ^self cannotResume: "the session's workspace is gone: " ++ (runner workspacePath: key)
+      ]
+    ]
+    (runner prepare: key repositories: self.spec repositories) match: [
+      Result error: e -> self failWith: e doing: "preparing the workspace";
+      Result ok: ws -> self openIn: ws
+    ]
+
+  /// Preparing a workspace that is not marked ready would rebuild it from
+  /// scratch, losing the work the session refers to.
+  workspaceIsIntact: runner :: LocalRunner key: key :: String -> Boolean =>
+    path := runner workspacePath: key
+    recorded := self.spec resume isNil ifTrue: [path] ifFalse: [self.spec resume workspace]
+    path =:= recorded and: [
+      (File isDirectory: path) and: [File exists: (runner readyMarker: (runner workspaceKey: key))]
+    ]
+
+  openIn: ws :: Dictionary(String, Dynamic) -> Nil =>
+    path := ws at: "path"
+    // A rebuilt workspace has none of the old session's work in it.
+    (ws at: "created_now") ifTrue: [self.resumeId := nil]
+    self tell: {#workspace, path}
+    config := self.resumeId isNil
+      ifTrue: [self.spec backendConfig]
+      ifFalse: [self.spec backendConfig at: "resumeSessionId" put: self.resumeId]
+    @expect type
+    sink :: Block(Dictionary, Object) := RunEventSink run: self.run tag: self.tag
+    started :: Actor := self.registry
+      startType: self.spec harnessType
+      workspace: path
+      config: config
+      options: (self.spec optionsWith: (self.secrets at: #values ifAbsent: [#{}]))
+      onEvent: sink
+    self.backend := started
+    // From here on the guard can stop the backend; before, nothing is running.
+    (self.guard backend: started) ifFalse: [^nil]
+    self openSession
+
+  /// A backend resumes when it answers the id it was asked for. One that
+  /// can't ignores the request and answers another id (or none).
+  openSession -> Nil =>
+    (self ask: #startSession with: #()) match: [
+      Result error: e -> self failBackend: e doing: "opening the session";
+      Result ok: session -> self opened: (session at: "threadId" ifAbsent: [nil])
+    ]
+
+  opened: threadId :: Object -> Nil =>
+    (self.mustResume and: [threadId =/= self.resumeId]) ifTrue: [
+      ^self cannotResume: "backend '{self.spec harnessType}' did not resume the recorded session"
+    ]
+    self.sessionId := self realId: threadId
+    self tell: {#ready, self, self.sessionId}
+
+  realId: id :: Object -> String | Nil =>
+    id match: [
+      s :: String when: [s =/= ""] -> s;
+      _ -> nil
+    ]
+
+  // --- Turns ---
+
+  /// Sends one prompt; the outcome arrives at the run as a message.
+  turn: turn :: RunTurn -> Nil =>
+    self.turnNumber := turn number
+    thread := self.sessionId ifNil: [""]
+    (self ask: #startTurn:prompt:title: with: #(thread, turn prompt, turn title)) match: [
+      Result error: e -> self failBackend: e doing: "sending turn {turn number}";
+      _ -> self pump
+    ]
+    nil
+
+  pump -> Nil => self step!
+
+  /// Reads the next backend event; nil means the turn is still going.
+  step -> Nil =>
+    (self ask: #streamStep with: #()) match: [
+      nil -> self stillGoing;
+      Result error: e -> self failBackend: e doing: "running turn {self.turnNumber}";
+      Result ok: _ -> self turnDone
+    ]
+    nil
+
+  stillGoing -> Nil =>
+    self noteSession: self report
+    self pump
+
+  turnDone -> Nil =>
+    report := self report
+    self noteSession: report
+    counts := report usage
+    usage := #{
+      "inputTokens" => (counts at: "input" ifAbsent: [0]),
+      "outputTokens" => (counts at: "output" ifAbsent: [0]),
+      "totalTokens" => (counts at: "total" ifAbsent: [0])
+    }
+    self tell: {#turnDone, self.turnNumber, usage, report transcript}
+
+  /// The backend's own summary, or an empty one if it does not give any
+  /// (`SessionReporting` is optional).
+  report -> SessionResult =>
+    answer := [
+      (self.backend respondsTo: #sessionResult)
+        ifTrue: [self.backend perform: #sessionResult withArguments: #() timeout: #infinity]
+        ifFalse: [nil]
+    ] on: Error do: [:_ | nil]
+    answer match: [
+      r :: SessionResult -> r;
+      _ -> SessionResult new
+    ]
+
+  /// Some backends only learn the session id once the first turn is under way.
+  noteSession: report :: SessionResult -> Nil =>
+    id := self realId: report sessionId
+    (id isNil or: [id =:= self.sessionId]) ifTrue: [^nil]
+    self.sessionId := id
+    self tell: {#session, id}
+
+  // --- Backend calls ---
+
+  /// Sends to the backend, waiting as long as it takes. A backend that died,
+  /// or that raises, answers as a `Result error:`.
+  ask: selector :: Symbol with: args :: List -> Object =>
+    [self.backend perform: selector withArguments: args timeout: #infinity]
+      on: Error
+      do: [:e | Result error: e]
+
+  failBackend: e :: Object doing: what :: String -> Nil =>
+    self fail: #runtime_error doing: what detail: (self describe: e) retryable: true

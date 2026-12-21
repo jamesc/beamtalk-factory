@@ -1,0 +1,383 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Run — one agent session for one worker.
+///
+/// Prepares the worker's workspace, starts the backend for its `harness.type`
+/// and sends the turns the owner queues, one at a time. The owner (the task)
+/// gets journal events, progress events and one final outcome; see `RunOwner`.
+/// The run never writes the journal.
+///
+/// ```beamtalk
+/// run := Run start: spec owner: task
+/// run turn: "Fix the bug" title: "BT-1"
+/// run finish
+/// ```
+///
+/// **It never blocks.** `status` and `cancel` answer at once, even during a
+/// checkout that takes minutes: `RunAttempt` does the slow work in its own
+/// process, and `RunGuard` cleans up after it, also when this process is killed.
+///
+/// **Deadlines.** The whole run, each turn, a turn with no events (a stall)
+/// and opening the session each have a limit in `RunSpec`.
+///
+/// **Retry.** A failed attempt is stopped completely, then tried again after
+/// `RunSpec retry`'s backoff, sending the interrupted turn's prompt again. It
+/// resumes the session if one is known. Without a resume, a run that has
+/// completed turns can't go on, since a new session would know nothing of
+/// them: it ends as `#cannotResume`. Missing secrets, an unknown harness and
+/// bad settings are not retried, nor is the run deadline.
+///
+/// **Journal events.** `RunStarted` is sent once the backend's session id is
+/// known, which for some backends is during the first turn, and again only if
+/// the id changes. A resumed session is already in the journal, so it is not
+/// sent again. `RunTurnCompleted` carries the latest usage the backend
+/// reported; whether that is per turn or cumulative depends on the backend.
+///
+/// The state holds no blocks and no secret values, so any class here can be
+/// reloaded any number of times under a live run.
+typed Server subclass: Run
+  state: spec :: RunSpec
+  state: owner :: Actor
+  state: registry :: BackendRegistry
+  state: ownerRef :: Reference | Nil = nil
+  state: phase :: Symbol = #preparing
+  state: failures :: Integer = 0
+  state: sessionId :: String | Nil = nil
+  /// The session id the journal has, as far as this run knows.
+  state: journaledId :: String | Nil = nil
+  state: started :: Boolean = false
+  state: workspace :: String | Nil = nil
+  // The current attempt; messages with another tag are from an earlier one.
+  state: tag :: Reference | Nil = nil
+  state: guard :: RunGuard | Nil = nil
+  state: guardRef :: Reference | Nil = nil
+  state: attempt :: RunAttempt | Nil = nil
+  // Turns
+  state: queue :: List(RunTurn) = #()
+  state: current :: RunTurn | Nil = nil
+  state: lastNumber :: Integer = 0
+  state: completed :: Integer = 0
+  state: finishing :: Boolean = false
+  // Timers by name: {timer, ref}
+  state: timers :: Dictionary = #{}
+  state: lastEventAt :: Integer = 0
+  state: retryDelayMs :: Integer | Nil = nil
+  state: lastError :: Exception | Nil = nil
+  /// Set once the end is decided; delivered when the attempt is cleaned up.
+  state: outcome :: RunOutcome | Nil = nil
+
+  /// Starts a run with the built-in backends.
+  class start: spec :: RunSpec owner: owner :: Actor -> Run =>
+    self start: spec owner: owner registry: BackendRegistry standard
+
+  /// Starts a run; `owner` gets the messages of `RunOwner`.
+  class start: spec :: RunSpec owner: owner :: Actor registry: registry :: BackendRegistry -> Run =>
+    self spawnWith: #{#spec => spec, #owner => owner, #registry => registry}
+
+  // --- For the owner ---
+
+  /// Queues a prompt; answers its turn number.
+  turn: prompt :: String title: title :: String -> Integer =>
+    (self.finishing or: [self.outcome notNil]) ifTrue: [
+      Error
+        signalKind: #argument_error
+        class: #Run
+        selector: #turn:title:
+        hint: "run {self.spec runId} is finishing and takes no more turns"
+    ]
+    self.lastNumber := self.lastNumber + 1
+    self.queue := self.queue add: (RunTurn number: self.lastNumber prompt: prompt title: title)
+    self advance
+    self.lastNumber
+
+  /// Ends the run as `#completed` once the queued turns are done.
+  finish -> Nil =>
+    self.finishing := true
+    self advance
+
+  /// Stops the run now. Answers at once; `#cancelled` follows when everything
+  /// it started has been stopped.
+  cancel -> Nil => self conclude: #cancelled error: nil
+
+  status -> RunStatus =>
+    RunStatus new: #{
+      #runId => self.spec runId,
+      #phase => self.phase,
+      #attempt => self.failures + 1,
+      #completedTurns => self.completed,
+      #queuedTurns => self.queue size,
+      #sessionId => self.sessionId,
+      #workspace => self.workspace,
+      #retryDelayMs => self.retryDelayMs,
+      #lastError => self.lastError
+    }
+
+  // --- Messages ---
+  now -> Integer => Time monotonic: #millisecond
+
+  initialize -> Nil =>
+    self.ownerRef := self.owner monitor
+    self arm: #run after: self.spec runTimeoutMs
+    resume := self.spec resume
+    resume isNil ifFalse: [
+      self.sessionId := resume sessionId
+      self.journaledId := resume sessionId
+      self.started := true
+      self.workspace := resume workspace
+      self.completed := resume turns
+      self.lastNumber := resume turns
+    ]
+    self continueWith: #launch
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      {#event, tag, event} -> self onEvent: event tag: tag;
+      {#attempt, tag, payload} -> self onAttempt: payload tag: tag;
+      {#deadline, name, ref} -> self onDeadline: name ref: ref;
+      {#guard, tag, #reaped} -> self onReaped: tag;
+      {#DOWN, ref, #process, _, _} -> self onDown: ref;
+      _ -> nil
+    ]
+    nil
+
+  onEvent: event :: RunEvent tag: tag :: Reference -> Nil =>
+    tag =:= self.tag ifFalse: [^nil]
+    self.lastEventAt := self now
+    self.owner run: self.spec runId event: event!
+
+  /// Reports from an attempt that is already being stopped are dropped.
+  onAttempt: payload :: Object tag: tag :: Reference -> Nil =>
+    (tag =:= self.tag and: [self.phase =/= #stopping]) ifFalse: [^nil]
+    payload match: [
+      {#workspace, path} -> self onWorkspace: path;
+      {#ready, attempt, id} -> self onReady: attempt session: id;
+      {#session, id} -> self noteSession: id;
+      {#turnDone, _, usage, transcript} -> self onTurnDone: usage transcript: transcript;
+      {#cannotResume, err} -> self conclude: #cannotResume error: err;
+      {#failed, err, retryable} -> self failed: err retryable: retryable;
+      _ -> nil
+    ]
+    nil
+
+  onDown: ref :: Reference -> Nil =>
+    // Without its owner nobody can journal or stop this run.
+    ref =:= self.ownerRef ifTrue: [^self cancel]
+    ref =:= self.guardRef ifFalse: [^nil]
+    // The guard went away by itself, so there is nothing left to wait for.
+    self.phase =:= #stopping ifTrue: [^self onReaped: self.tag]
+    self dropAttempt
+    self
+      failed: (self errorOf: #resource_error hint: "the run's guard ended unexpectedly")
+      retryable: true
+
+  errorOf: kind :: ExceptionKind hint: hint :: String -> Exception =>
+    FactoryError kind: kind class: #Run selector: #run hint: hint
+
+  // --- Timers ---
+  arm: name :: Symbol after: ms :: Integer -> Nil =>
+    self disarm: name
+    ref := Reference new
+    timer := Timer send: {#deadline, name, ref} to: self after: ms
+    self.timers := self.timers at: name put: {timer, ref}
+    nil
+
+  disarm: name :: Symbol -> Nil =>
+    (self.timers at: name ifAbsent: [nil]) match: [
+      {timer, _} -> timer cancel;
+      _ -> nil
+    ]
+    self.timers := self.timers removeKey: name
+    nil
+
+  disarmTurn -> Nil => #(#start, #turn, #stall) do: [:name | self disarm: name]
+
+  onDeadline: name :: Symbol ref: ref :: Reference -> Nil =>
+    live := (self.timers at: name ifAbsent: [nil]) match: [
+      {_, armed} -> armed =:= ref;
+      _ -> false
+    ]
+    live ifFalse: [^nil]
+    self.timers := self.timers removeKey: name
+    name match: [
+      #run ->
+        self
+          conclude: #failed
+          error: (self
+            errorOf: #timeout_error
+            hint: "run timed out after {self.spec runTimeoutMs} ms"
+          );
+      #start -> self timedOut: "the session did not open within {self.spec startTimeoutMs} ms";
+      #turn -> self timedOut: "the turn timed out after {self.spec turnTimeoutMs} ms";
+      #stall -> self checkStall;
+      #retry -> self launch;
+      _ -> nil
+    ]
+    nil
+
+  timedOut: hint :: String -> Nil =>
+    self failed: (self errorOf: #timeout_error hint: hint) retryable: true
+
+  /// One timer per quiet period, not one per event: on expiry, wait out what
+  /// is left since the last event.
+  checkStall -> Nil =>
+    limit := self.spec stallTimeoutMs
+    limit isNil ifTrue: [^nil]
+    left := limit - (self now - self.lastEventAt)
+    left > 0
+      ifTrue: [self arm: #stall after: left]
+      ifFalse: [self timedOut: "the turn stalled: no backend event for {limit} ms"]
+
+  // --- Attempts ---
+
+  /// Work is lost if a new session replaces this one.
+  mustResume -> Boolean => self.spec resume notNil or: [self.completed > 0]
+
+  launch -> Nil =>
+    self.outcome isNil ifFalse: [^nil]
+    self.retryDelayMs := nil
+    (self mustResume and: [self.sessionId isNil]) ifTrue: [
+      ^self
+        conclude: #cannotResume
+        error: (self errorOf: #resource_error hint: "no session id was recorded")
+    ]
+    self.phase := #preparing
+    self.tag := Reference new
+    {guard, ref} := RunGuard spawnMonitoredWith: #{
+      #run => self pid,
+      #tag => self.tag,
+      #spec => self.spec,
+      #registry => self.registry,
+      #resumeId => self.sessionId,
+      #mustResume => self mustResume
+    }
+    self.guard := guard
+    self.guardRef := ref
+    nil
+
+  onWorkspace: path :: String -> Nil =>
+    self.workspace := path
+    self.phase := #starting
+    self arm: #start after: self.spec startTimeoutMs
+
+  onReady: attempt :: RunAttempt session: id :: String | Nil -> Nil =>
+    self disarm: #start
+    self.attempt := attempt
+    id isNil ifFalse: [self noteSession: id]
+    self.phase := #idle
+    self advance
+
+  noteSession: id :: String | Nil -> Nil =>
+    self.sessionId := id
+    (self.started and: [id =:= self.journaledId]) ifTrue: [^nil]
+    self.started := true
+    self.journaledId := id
+    self journal: (JournalEvent
+      runStarted: self.spec runId
+      worker: self.spec worker
+      backend: self.spec harnessType
+      sessionId: id
+      workspace: (self.workspace ifNil: [""])
+    )
+
+  journal: event :: JournalEvent -> Nil =>
+    self.owner run: self.spec runId journal: event!
+
+  /// Stops the attempt, then retries after a backoff or gives up.
+  failed: err :: Exception retryable: retryable :: Boolean -> Nil =>
+    self.lastError := err
+    (retryable not or: [self.spec retry retriesExhausted: self.failures + 1])
+      ifTrue: [^self conclude: #failed error: err]
+    self.failures := self.failures + 1
+    Logger warning: "run {self.spec runId}: attempt {self.failures} failed: {err hint}"
+    self stopAttempt
+
+  stopAttempt -> Nil =>
+    self disarmTurn
+    self.phase =:= #stopping ifTrue: [^nil]
+    self.phase := #stopping
+    guard := self.guard
+    guard isNil ifTrue: [^self stopped]
+    guard reap!
+
+  onReaped: tag :: Reference | Nil -> Nil =>
+    tag =:= self.tag ifFalse: [^nil]
+    self dropAttempt
+    self stopped
+
+  dropAttempt -> Nil =>
+    ref := self.guardRef
+    ref isNil ifFalse: [ref demonitor]
+    self.guard := nil
+    self.guardRef := nil
+    self.attempt := nil
+    self.tag := nil
+
+  /// Nothing of the attempt is left.
+  stopped -> Nil =>
+    self.outcome isNil ifFalse: [^self deliver]
+    delay := self.spec retry intervalForAttempt: self.failures
+    self.phase := #backingOff
+    self.retryDelayMs := delay
+    self arm: #retry after: delay
+
+  // --- Turns ---
+
+  /// Starts the next thing to do, if the session is free.
+  advance -> Nil =>
+    self.phase =:= #idle ifFalse: [^nil]
+    (self.current isNil and: [self.queue isEmpty not]) ifTrue: [
+      self.current := self.queue first
+      self.queue := self.queue rest
+    ]
+    turn := self.current
+    turn isNil
+      ifTrue: [^self.finishing ifTrue: [self conclude: #completed error: nil] ifFalse: [nil]]
+    self.phase := #running
+    self.lastEventAt := self now
+    self arm: #turn after: self.spec turnTimeoutMs
+    stall := self.spec stallTimeoutMs
+    stall isNil ifFalse: [self arm: #stall after: stall]
+    self.attempt turn: turn!
+
+  onTurnDone: usage :: Dictionary transcript: transcript :: String | Nil -> Nil =>
+    turn := self.current
+    turn isNil ifTrue: [^nil]
+    self disarmTurn
+    // A backend that never says what its session is still gets its start recorded.
+    self.started ifFalse: [self noteSession: self.sessionId]
+    self journal: (JournalEvent
+      runTurnCompleted: self.spec runId
+      turn: turn number
+      usage: usage
+      transcript: transcript
+    )
+    self.completed := self.completed + 1
+    self.current := nil
+    self.phase := #idle
+    self advance
+
+  // --- The end ---
+
+  /// Decides the outcome (the first decision stands) and stops the attempt.
+  conclude: status :: Symbol error: err :: Exception | Nil -> Nil =>
+    self.outcome isNil ifFalse: [^nil]
+    err isNil ifFalse: [self.lastError := err]
+    self.outcome := RunOutcome new: #{
+      #status => status,
+      #completedTurns => self.completed,
+      #attempts => self.failures + 1,
+      #sessionId => self.sessionId,
+      #workspace => self.workspace,
+      #error => err
+    }
+    self disarm: #run
+    self disarm: #retry
+    self stopAttempt
+
+  deliver -> Nil =>
+    self.phase := #finished
+    self.owner run: self.spec runId finished: self.outcome!
+    self stop
+    nil

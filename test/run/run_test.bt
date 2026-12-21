@@ -1,0 +1,393 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `Run` against a scripted stub backend. Times are short, but no test sleeps:
+/// each waits for the thing itself.
+TestCase subclass: RunTest
+  field: tmpDir = nil
+  field: owner = nil
+
+  setUp =>
+    self.tmpDir := (File absolutePath: "target/bt-test-tmp/run-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.tmpDir
+    self.owner := RunStubOwner spawn
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  // --- Helpers ---
+  director: sessions => RunStubDirector spawnWith: #{#sessions => sessions}
+
+  /// A quick spec: three attempts, 10 ms apart, generous limits otherwise.
+  spec: director =>
+    base := RunSpec new: #{
+      #runId => "r-1",
+      #worker => "foreman",
+      #harnessType => "stub",
+      #root => self.tmpDir ++ "/ws",
+      #workspaceKey => "t-1",
+      #backendConfig => #{"director" => director},
+      #leaseGraceMs => 0
+    }
+    base withRetry: (self retryAfter: 10)
+
+  retryAfter: ms =>
+    RetryPolicy new: #{#initialInterval => ms, #maximumAttempts => 3}
+
+  start: spec =>
+    Run
+      start: spec
+      owner: self.owner
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+
+  wait: actor for: selector with: args =>
+    actor perform: selector withArguments: args timeout: 25000
+
+  outcome => self wait: self.owner for: #awaitOutcome with: #()
+
+  /// Asks again until `block` holds; fails after 10 s.
+  until: block =>
+    deadline := (Time monotonic: #millisecond) + 10000
+    [block value] whileFalse: [
+      (Time monotonic: #millisecond) > deadline ifTrue: [self fail: "condition not reached in 10 s"]
+      nil
+    ]
+
+  kinds => self.owner journaled collect: [:e | e kind]
+
+  // --- Turns and the journal ---
+  testATurnCompletesAndIsJournaledByTheOwner =>
+    journal := Journal spawnWith: #{#dataDir => self.tmpDir ++ "/journal"}
+    journal append: (JournalEvent taskCreated: "test" prompt: "p" target: "foreman") task: "t-1"
+    self.owner := RunStubOwner spawnWith: #{#journal => journal}
+    d := self director: #(#{#turns => #(#ok, #ok)})
+    run := self start: (self spec: d)
+    self assert: (run turn: "one" title: "T") equals: 1
+    self assert: (run turn: "two" title: "T") equals: 2
+    run finish
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out completedTurns equals: 2
+    self assert: out attempts equals: 1
+    self assert: out sessionId equals: "session-1"
+    self assert: d prompts equals: #("one", "two")
+    events := journal events: "t-1"
+    self
+      assert: (events collect: [:e | e kind])
+      equals: #(#TaskCreated, #RunStarted, #RunTurnCompleted, #RunTurnCompleted)
+    self
+      assert: (events at: 2) data
+      equals: #{
+        "runId" => "r-1",
+        "worker" => "foreman",
+        "backend" => "stub",
+        "sessionId" => "session-1",
+        "workspace" => self.tmpDir ++ "/ws/t-1"
+      }
+    self
+      assert: (events at: 4) data
+      equals: #{
+        "runId" => "r-1",
+        "turn" => 2,
+        "usage" => #{"inputTokens" => 3, "outputTokens" => 4, "totalTokens" => 7},
+        "transcript" => "/transcripts/session-1"
+      }
+    self
+      assert: self.owner events size
+      equals: 2
+    self
+      assert: self.owner events first method
+      equals: "assistant"
+    self
+      assert: d gone
+      equals: 1
+
+  testASessionIdLearntDuringTheFirstTurnIsJournaledOnce =>
+    d := self director: #(#{#turns => #(#ok), #lateId => true})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    run finish
+    self assert: self outcome status equals: #completed
+    self assert: self kinds equals: #(#RunStarted, #RunTurnCompleted)
+    self assert: (self.owner journaled first data at: "sessionId") equals: "session-1"
+
+  testNoTurnsAreTakenAfterFinish =>
+    d := self director: #(#{#turns => #(#quiet)})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    run finish
+    self should: [run turn: "two" title: "T"] raise: #argument_error
+    run cancel
+    self assert: self outcome status equals: #cancelled
+
+  // --- Deadlines and retry ---
+  testAStalledTurnTimesOutAndIsRetriedWithBackoff =>
+    d := self director: #(#{#turns => #(#quiet)}, #{#turns => #(#ok), #resumes => true})
+    run := self start: ((self spec: d) withStallTimeoutMs: 60)
+    run turn: "one" title: "T"
+    run finish
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out attempts equals: 2
+    self assert: d prompts equals: #("one", "one")
+    // the retry resumed the session, in the same workspace
+    self assert: ((d configs at: 2) at: "resumeSessionId") equals: "session-1"
+    self assert: d workspaces asSet size equals: 1
+    self assert: self kinds equals: #(#RunStarted, #RunTurnCompleted)
+
+  testTheBackoffGrowsAndIsReported =>
+    d := self director: #(#{#turns => #("no")}, #{#turns => #("no")})
+    slow := RetryPolicy new: #{#initialInterval => 300, #backoffCoefficient => 200.0}
+    run := self start: ((self spec: d) withRetry: slow)
+    run turn: "one" title: "T"
+    self until: [run status retryDelayMs =:= 60000]
+    s := run status
+    self assert: s phase equals: #backingOff
+    self assert: s attempt equals: 3
+    self assert: s lastError kind equals: #runtime_error
+    run cancel
+    self assert: self outcome status equals: #cancelled
+
+  testABackendThatHangsIsKilledAndTheTurnRetried =>
+    d := self director: #(#{#turns => #(#hang)}, #{#turns => #(#ok)})
+    run := self start: ((self spec: d) withTurnTimeoutMs: 150)
+    run turn: "one" title: "T"
+    self wait: d for: #awaitPrompt: with: #(1)
+    self assert: run status phase equals: #running
+    run finish
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out attempts equals: 2
+    self assert: d gone equals: 2
+
+  testABackendThatCrashesMidTurnIsRetried =>
+    d := self director: #(#{#turns => #(#crash)}, #{#turns => #(#ok)})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    run finish
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out attempts equals: 2
+    self assert: d prompts equals: #("one", "one")
+
+  testATurnDeadlinePassesEvenWhileEventsArrive =>
+    d := self director: #(#{#turns => #(#busy)})
+    one := RetryPolicy new: #{#maximumAttempts => 1}
+    spec := ((self spec: d) withTurnTimeoutMs: 100) withRetry: one
+    run := self start: (spec withStallTimeoutMs: 5000)
+    run turn: "one" title: "T"
+    out := self outcome
+    self assert: out status equals: #failed
+    self assert: out error kind equals: #timeout_error
+    self assert: (out error hint includesSubstring: "turn timed out after 100 ms")
+
+  testTheRunDeadlineEndsTheRunWithoutARetry =>
+    d := self director: #(#{#turns => #(#busy)})
+    run := self start: ((self spec: d) withRunTimeoutMs: 400)
+    run turn: "one" title: "T"
+    out := self outcome
+    self assert: out status equals: #failed
+    self assert: out attempts equals: 1
+    self assert: (out error hint includesSubstring: "run timed out after 400 ms")
+
+  testARunFailsWhenItsAttemptsAreUsedUp =>
+    d := self director: #(#{#turns => #("no")}, #{#turns => #("no")}, #{#turns => #("no")})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    out := self outcome
+    self assert: out status equals: #failed
+    self assert: out attempts equals: 3
+    self assert: (out error hint includesSubstring: "running turn 1")
+    self assert: d gone equals: 3
+
+  testAnUnknownHarnessIsNotRetried =>
+    self start: ((self spec: nil) withHarnessType: "nope")
+    out := self outcome
+    self assert: out status equals: #failed
+    self assert: out attempts equals: 1
+    self assert: out error kind equals: #not_found
+    self assert: (out error hint includesSubstring: "nope")
+
+  testAnUnsupportedRunnerIsReportedWithItsReason =>
+    self start: ((self spec: nil) withOs: "macos")
+    out := self outcome
+    self assert: out attempts equals: 1
+    self assert: (out error hint includesSubstring: "unsupported runner os: macos")
+
+  // --- Resume ---
+  testARunIsResumedAfterItsActorIsKilled =>
+    journal := Journal spawnWith: #{#dataDir => self.tmpDir ++ "/journal"}
+    journal append: (JournalEvent taskCreated: "test" prompt: "p" target: "foreman") task: "t-1"
+    self.owner := RunStubOwner spawnWith: #{#journal => journal}
+    d := self director: #(#{#turns => #(#ok, #hang)}, #{#turns => #(#ok), #resumes => true})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    run turn: "two" title: "T"
+    self wait: d for: #awaitPrompt: with: #(2)
+    self wait: self.owner for: #awaitTurn: with: #(1)
+    run kill
+    // the new run waits for the workspace until the old, hung backend is gone
+    again := self
+      start: ((self spec: d) withResume: (RunResume fromTaskState: (journal task: "t-1")))
+    self assert: (again turn: "two" title: "T") equals: 2
+    again finish
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out completedTurns equals: 2
+    self assert: out sessionId equals: "session-1"
+    self assert: d gone equals: 2
+    self assert: ((d configs at: 2) at: "resumeSessionId") equals: "session-1"
+    self assert: d workspaces asSet size equals: 1
+    self assert: self kinds equals: #(#RunStarted, #RunTurnCompleted, #RunTurnCompleted)
+    self assert: (journal task: "t-1") turns equals: 2
+
+  /// Runs one turn and answers a `RunResume` for it.
+  recorded: d =>
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    run finish
+    out := self outcome
+    self.owner := RunStubOwner spawn
+    RunResume sessionId: out sessionId workspace: out workspace turns: 1
+
+  testABackendThatCannotResumeIsReported =>
+    d := self director: #(#{#turns => #(#ok)}, #{#turns => #(#ok)})
+    test := self
+    resume := test recorded: d
+    fresh := RunStubOwner spawn
+    run := Run
+      start: ((self spec: d) withResume: resume)
+      owner: fresh
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+    run turn: "two" title: "T"
+    out := self wait: fresh for: #awaitOutcome with: #()
+    self assert: out status equals: #cannotResume
+    self assert: out attempts equals: 1
+    self assert: (out error hint includesSubstring: "did not resume")
+    // nothing was sent to the new session, and nothing journaled
+    self assert: d prompts equals: #("one")
+    self assert: fresh journaled equals: #()
+
+  testResumingInAMissingWorkspaceIsReportedNotRebuilt =>
+    path := self.tmpDir ++ "/ws/t-1"
+    d := self director: #()
+    resume := RunResume sessionId: "session-1" workspace: path turns: 1
+    self start: ((self spec: d) withResume: resume)
+    out := self outcome
+    self assert: out status equals: #cannotResume
+    self assert: (out error hint includesSubstring: "workspace is gone")
+    self deny: (File isDirectory: path)
+
+  testResumingWithoutASessionIdIsReported =>
+    resume := RunResume sessionId: nil workspace: "/x" turns: 1
+    self start: ((self spec: nil) withResume: resume)
+    self assert: self outcome status equals: #cannotResume
+
+  testARetryThatWouldLoseCompletedTurnsIsReported =>
+    d := self director: #(#{#turns => #(#ok, #crash)}, #{#turns => #(#ok)})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    run turn: "two" title: "T"
+    out := self outcome
+    self assert: out status equals: #cannotResume
+    self assert: out completedTurns equals: 1
+    self assert: d prompts equals: #("one", "two")
+
+  // --- Cancel, and cleaning up ---
+  testCancelAndStatusAnswerWhileTheWorkspaceIsPrepared =>
+    pidFile := self.tmpDir ++ "/pid"
+    d := self director: #()
+    spec := (self spec: d) withSetupCommands: #(
+      "echo $$ > {pidFile}.new; mv {pidFile}.new {pidFile}; exec sleep 600"
+    )
+    run := self start: spec
+    self until: [File exists: pidFile]
+    asked := Time monotonic: #millisecond
+    self assert: run status phase equals: #preparing
+    run cancel
+    self assert: run status phase equals: #stopping
+    self assert: (Time monotonic: #millisecond) - asked < 1000
+    self assert: self outcome status equals: #cancelled
+    group := (File readAll: pidFile) unwrap trim asInteger
+    runner := LocalRunner new: #{#root => self.tmpDir}
+    self until: [(runner groupAlive: group) not]
+
+  testCancelDuringATurnStopsTheBackend =>
+    d := self director: #(#{#turns => #(#quiet)})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    self wait: d for: #awaitPrompt: with: #(1)
+    run cancel
+    self assert: self outcome status equals: #cancelled
+    self assert: (self wait: d for: #awaitGone: with: #(1))
+    self until: [run isAlive not]
+
+  testTheRunEndsWhenItsOwnerDies =>
+    d := self director: #(#{#turns => #(#quiet)})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    self wait: d for: #awaitPrompt: with: #(1)
+    self.owner kill
+    self assert: (self wait: d for: #awaitGone: with: #(1))
+    self until: [run isAlive not]
+
+  testTwoRunsNeverShareAWorkspace =>
+    d := self director: #(#{#turns => #(#quiet)})
+    first := self start: (self spec: d)
+    first turn: "one" title: "T"
+    self wait: d for: #awaitPrompt: with: #(1)
+    other := RunStubOwner spawn
+    one := RetryPolicy new: #{#maximumAttempts => 1}
+    Run
+      start: (((self spec: d) withLeaseTimeoutMs: 120) withRetry: one)
+      owner: other
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+    out := self wait: other for: #awaitOutcome with: #()
+    self assert: out status equals: #failed
+    self assert: (out error hint includesSubstring: "in use by another run")
+    self assert: d configs size equals: 1
+    first cancel
+    self assert: self outcome status equals: #cancelled
+
+  testTheWorkspaceStaysReservedForTheGracePeriod =>
+    d := self director: #(#{#turns => #(#ok)}, #{#turns => #(#ok)})
+    spec := (self spec: d) withLeaseGraceMs: 500
+    (self start: spec) finish
+    self assert: self outcome status equals: #completed
+    ended := Time monotonic: #millisecond
+    self.owner := RunStubOwner spawn
+    (self start: spec) finish
+    self assert: self outcome status equals: #completed
+    self assert: (Time monotonic: #millisecond) - ended >= 400
+
+  // --- Secrets ---
+  testSecretsReachTheBackendAndNothingElse =>
+    env := self.tmpDir ++ "/.env"
+    File writeAll: env contents: "RUN_TEST_TOKEN=hunter2-hunter2\n"
+    d := self director: #(#{#turns => #(#ok, "rejected token hunter2-hunter2")})
+    one := RetryPolicy new: #{#maximumAttempts => 1}
+    base := (self spec: d) withSecretNames: #("RUN_TEST_TOKEN")
+    spec := (base withDotEnvPath: env) withRetry: one
+    run := self start: spec
+    run turn: "one" title: "T"
+    self wait: self.owner for: #awaitTurn: with: #(1)
+    self assert: (d configs first at: "env") equals: #{"RUN_TEST_TOKEN" => "hunter2-hunter2"}
+    state := (Erlang sys get_state: run pid) printString
+    self assert: (state includesSubstring: "RUN_TEST_TOKEN")
+    self deny: (state includesSubstring: "hunter2")
+    run turn: "two" title: "T"
+    out := self outcome
+    self assert: out status equals: #failed
+    self assert: (out error hint includesSubstring: "rejected token ***")
+    self deny: (out printString includesSubstring: "hunter2")
+    self deny: (self.owner journaled printString includesSubstring: "hunter2")
+    self deny: (spec printString includesSubstring: "hunter2")
+
+  testAMissingSecretIsNamedAndNotRetried =>
+    self start: ((self spec: nil) withSecretNames: #("RUN_TEST_NOT_SET"))
+    out := self outcome
+    self assert: out status equals: #failed
+    self assert: out attempts equals: 1
+    self assert: (out error hint includesSubstring: "RUN_TEST_NOT_SET")
