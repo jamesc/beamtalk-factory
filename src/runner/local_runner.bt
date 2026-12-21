@@ -23,6 +23,10 @@
 /// - Commands start with a clean environment: a short allow-list (PATH, HOME,
 ///   LANG, LC_ALL, TERM, TMPDIR, TZ, USER, SSH_AUTH_SOCK) plus the runner's
 ///   `env`. Nothing else from the BEAM's environment is visible to them.
+/// - The environment reaches the command through a pipe to its shell, never as
+///   process arguments, which any user of the machine can list. So every name
+///   in `env` must be one a shell can set: letters, digits and `_`, not
+///   starting with a digit.
 /// - Every command has a deadline (`timeoutMs`) enforced here, reads stdin
 ///   from /dev/null and cannot prompt for git credentials. On expiry (or when
 ///   a command's output file passes `outputLimitBytes`, 8 MB by default,
@@ -61,12 +65,26 @@ Value subclass: LocalRunner
         hint: "unsupported runner os: " ++ os ++ " (only linux is supported)"
       )
     ]
+    env keys asList do: [:name |
+      (self isShellName: name) ifFalse: [
+        ^Result error: (FactoryError
+          kind: #argument_error
+          class: #LocalRunner
+          selector: #root:os:setup:env:
+          hint: "env name a shell cannot set: '{name}'"
+        )
+      ]
+    ]
     Result ok: (self new: #{
       #root => root,
       #setupCommands => commands,
       #secrets => (SecretEnv from: env)
     }
     )
+
+  /// True when `name` can be `export`ed by `/bin/sh`.
+  class isShellName: name :: String -> Boolean =>
+    name matchesRegex: "^[A-Za-z_][A-Za-z0-9_]*$"
 
   /// Names only: env values are secrets.
   printString -> String =>
@@ -366,18 +384,43 @@ Value subclass: LocalRunner
   allowedEnvNames -> List(String) =>
     #("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "SSH_AUTH_SOCK")
 
-  /// `NAME=value` arguments for `env -i`: the allow-list, then the runner's
-  /// own env (which wins), then `GIT_TERMINAL_PROMPT=0`.
-  cleanEnvArgs -> List(String) =>
+  /// The environment commands run with: the allow-list, then the runner's own
+  /// env (which wins), then `GIT_TERMINAL_PROMPT=0`. Callers must not print it.
+  cleanEnv -> Dictionary(String, String) =>
     merged := #{}
     self allowedEnvNames do: [:name |
       value := System getEnv: name
       value isNil ifFalse: [merged := merged at: name put: value]
     ]
-    self.secrets values keys
-      do: [:name | merged := merged at: name put: (self.secrets values at: name)]
-    merged := merged at: "GIT_TERMINAL_PROMPT" put: "0"
-    (merged keys asList sort) collect: [:name | name ++ "=" ++ (merged at: name)]
+    own := self.secrets values
+    own keys asList do: [:name | merged := merged at: name put: (own at: name)]
+    merged at: "GIT_TERMINAL_PROMPT" put: "0"
+
+  /// `env` as `export` statements for `/bin/sh`, each value single-quoted.
+  exportScript: env :: Dictionary(String, String) -> String =>
+    statements := env keys asList sort
+      collect: [:name | "export {name}='" ++ ((env at: name) replaceAll: "'" with: "'\\''") ++ "'"]
+    statements join: (String fromCodePoint: 10)
+
+  /// The shell that runs a command: prints its process id, reads a line count
+  /// and that many lines of `export` statements from stdin, then sends output
+  /// to the log (`$0`), detaches stdin and `exec`s the command (`$@`).
+  wrapperScript -> String =>
+    #(
+      "echo $$", "IFS= read -r count || exit 125", "block=", "while [ ""$count"" -gt 0 ]; do",
+      "  IFS= read -r line || exit 125", "  block=""$block$line", """", "  count=$((count - 1))",
+      "done", "exec >>""$0"" 2>&1 </dev/null", "eval ""$block""", "exec ""$@"""
+    ) join: (String fromCodePoint: 10)
+
+  /// Writes the environment to the wrapper's stdin. The exception is dropped:
+  /// it can carry the line being written, and so the secrets.
+  sendEnv: script :: String to: proc :: Subprocess -> Boolean =>
+    nl := String fromCodePoint: 10
+    count := (script split: nl) size
+    [
+      proc writeLine: "{count}" ++ nl ++ script
+      true
+    ] on: Error do: [:e | false]
 
   /// Runs a command to completion in `dir` with stderr merged into stdout,
   /// stdin from /dev/null, a clean environment, no git credential prompts,
@@ -388,12 +431,26 @@ Value subclass: LocalRunner
   /// and reads back only the end. The wrapper prints its own process id first:
   /// it is the process group's id, as the shell `exec`s the command.
   run: command :: String args: args :: List(String) in: dir :: String -> ProcessOutcome =>
+    env := self cleanEnv
+    env keys asList do: [:name |
+      (LocalRunner isShellName: name) ifFalse: [
+        ^ProcessOutcome exitCode: -1 output: "" abortedFor: "env name a shell cannot set: '{name}'"
+      ]
+    ]
     key := self logKeyFor: dir
     outFile := self prepareLog: key
-    script := "echo $$\nexec >>""$0"" 2>&1 </dev/null\nexec env -i ""$@"""
-    wrapped := #("-c", script, outFile) ++ self cleanEnvArgs ++ #(command) ++ args
+    wrapped := #("-c", "exec env -i /bin/sh -c ""$0"" ""$@""", self wrapperScript, outFile, command)
+      ++ args
     outcome := (Subprocess open: "/bin/sh" args: wrapped dir: dir) match: [
-      Result ok: proc -> self await: proc output: outFile;
+      Result ok: proc -> (self sendEnv: (self exportScript: env) to: proc)
+        ifTrue: [self await: proc output: outFile]
+        ifFalse: [
+          self stop: proc
+          ProcessOutcome
+            exitCode: -1
+            output: ""
+            abortedFor: "the environment could not be passed to the command"
+        ];
       Result error: e ->
         ProcessOutcome
           exitCode: -1
