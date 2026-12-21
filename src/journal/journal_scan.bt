@@ -1,0 +1,93 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The result of reading the bytes of one task file.
+///
+/// `events` and `state` cover the valid prefix. When a record is bad, `badLine`
+/// is its 1-based line number (0 when the file is clean), `reason` says why,
+/// `dropped` counts the lines from there on (an unterminated last line counts),
+/// and `goodSize` is the byte length of the valid prefix to cut the file back to.
+///
+/// The file is read as bytes, never as text: a record cut inside a multi-byte
+/// character is just a bad record, and cannot stop the other tasks loading.
+///
+/// ## Examples
+/// ```beamtalk
+/// (JournalScan ofBytes: "" task: "t-1") badLine // => 0
+/// ```
+typed Value subclass: JournalScan
+  field: events :: List(JournalEvent) = #()
+  field: state :: TaskState = TaskState new
+  field: goodSize :: Integer = 0
+  field: badLine :: Integer = 0
+  field: reason :: String = ""
+  field: dropped :: Integer = 0
+
+  /// Read the bytes of `<task>.jsonl`.
+  ///
+  /// A record is good when it is newline-terminated, decodes, names this task,
+  /// carries the next event id (so ids are unique and gap-free), follows a
+  /// `TaskCreated` first record, and does not follow a terminal event. Reading
+  /// stops at the first record that is not; nothing before it is lost. Cost is
+  /// linear in the size of the file.
+  class ofBytes: bytes :: Binary task: task :: String -> JournalScan =>
+    nl := String fromCodePoint: 10
+    pieces := Erlang binary split: bytes with: nl with: #(#global)
+    lastPiece := pieces last
+    partial := (Erlang erlang byte_size: lastPiece) > 0
+    lines := pieces take: pieces size - 1
+    state := TaskState forTask: task
+    reversed := #()
+    count := 0
+    size := 0
+    why := nil
+    lines do: [:line |
+      why isNil ifTrue: [
+        (self accept: line into: state task: task) match: [
+          Result ok: event -> [
+            reversed := reversed addFirst: event
+            state := state applying: event
+            count := count + 1
+            size := size + (Erlang erlang byte_size: line) + 1
+          ] value;
+          Result error: problem -> why := problem
+        ]
+      ]
+    ]
+    (why isNil and: [partial]) ifTrue: [why := "truncated record (no trailing newline)"]
+    JournalScan new: #{
+      #events => reversed reversed,
+      #state => state,
+      #goodSize => size,
+      #badLine => (why isNil ifTrue: [0] ifFalse: [count + 1]),
+      #reason => (why isNil ifTrue: [""] ifFalse: [why]),
+      #dropped => (why isNil
+        ifTrue: [0]
+        ifFalse: [lines size - count + (partial ifTrue: [1] ifFalse: [0])]
+      )
+    }
+
+  /// Check one line against the state so far.
+  class accept: line :: Binary
+      into: state :: TaskState
+      task: task :: String -> Result(JournalEvent, String) =>
+    (JournalEvent decode: line) match: [
+      Result error: problem -> Result error: problem;
+      Result ok: event -> self check: event against: state task: task
+    ]
+
+  class check: event :: JournalEvent
+      against: state :: TaskState
+      task: task :: String -> Result(JournalEvent, String) =>
+    event taskId =:= task
+      ifFalse: [^Result error: "record names task '{event taskId}', file is for '{task}'"]
+    state isClosed ifTrue: [^Result error: "event after terminal event {state terminalKind}"]
+    event eventId =:= (state lastEventId + 1)
+      ifFalse: [^Result error: "event id {event eventId}, expected {state lastEventId + 1}"]
+    (state lastEventId =:= 0 and: [event kind =/= #TaskCreated])
+      ifTrue: [^Result error: "first event is {event kind}, expected TaskCreated"]
+    (state lastEventId > 0 and: [event kind =:= #TaskCreated])
+      ifTrue: [^Result error: "second TaskCreated"]
+    Result ok: event
+
+  isClean -> Boolean => self.badLine =:= 0
