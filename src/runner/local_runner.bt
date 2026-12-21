@@ -25,9 +25,13 @@
 ///   `env`. Nothing else from the BEAM's environment is visible to them.
 /// - Every command has a deadline (`timeoutMs`) enforced here, reads stdin
 ///   from /dev/null and cannot prompt for git credentials. On expiry (or when
-///   a command writes more than 8 MB) the subprocess is closed and the runner
+///   a command's output file passes `outputLimitBytes`, 8 MB by default,
+///   checked every 200 ms) the subprocess is closed and the runner
 ///   waits up to 4 s for its process group to be gone before it deletes the
-///   workspace. Only the last 200 lines of output are kept. Closing the
+///   workspace. The same wait follows every command, so a setup command
+///   cannot leave a background process running: it is killed shortly after the
+///   command ends. Only the last 200 lines of output are kept, and a line cut
+///   by the window or by the limit is dropped. Closing the
 ///   subprocess kills its whole process group, but not immediately, and not a
 ///   child that started its own session (`setsid`), which can outlive it.
 /// - Proxy, certificate and toolchain variables (SSL_CERT_FILE, HTTPS_PROXY,
@@ -42,6 +46,7 @@ Value subclass: LocalRunner
   field: setupCommands :: List(String) = #()
   field: secrets :: SecretEnv = (SecretEnv from: #{})
   field: timeoutMs :: Integer = 600000
+  field: outputLimitBytes :: Integer = 8000000
 
   /// Builds a runner for the spec's `os`, rejecting anything but Linux.
   class root: root :: String
@@ -167,6 +172,7 @@ Value subclass: LocalRunner
     ]
     locked := self lock: key
     locked isError ifTrue: [^locked]
+    self cleanLog: key
     [self build: key path: wsPath repositories: repositories] ensure: [self unlock: key]
 
   build: key :: String
@@ -212,6 +218,7 @@ Value subclass: LocalRunner
   /// Deletes the workspace directory and its ready marker; an error if either
   /// cannot be deleted.
   discard: wsPath :: String key: key :: String -> Result(Boolean, Exception) =>
+    self cleanLog: key
     marker := self readyMarker: key
     (File exists: marker) ifTrue: [
       (File delete: marker) isError ifTrue: [
@@ -374,14 +381,16 @@ Value subclass: LocalRunner
 
   /// Runs a command to completion in `dir` with stderr merged into stdout,
   /// stdin from /dev/null, a clean environment, no git credential prompts,
-  /// and a deadline of `timeoutMs`. Output goes to a file (limited to about
-  /// 8 MB by `ulimit -f`), not through a pipe, so a chatty command cannot
-  /// flood this process; only the last lines are read back. The wrapper
-  /// prints its own process id first: it is the process group's id, as the
-  /// shell `exec`s the command.
+  /// and a deadline of `timeoutMs`. Output goes to a private file under
+  /// `root/.out` (named by the workspace key, mode 0600 in a 0700 directory),
+  /// not through a pipe, so a chatty command cannot flood this process; the
+  /// runner watches its size and stops the command above `outputLimitBytes`,
+  /// and reads back only the end. The wrapper prints its own process id first:
+  /// it is the process group's id, as the shell `exec`s the command.
   run: command :: String args: args :: List(String) in: dir :: String -> ProcessOutcome =>
-    outFile := self newOutputFile
-    script := "echo $$\nulimit -f 16000 2>/dev/null\nexec >""$0"" 2>&1 </dev/null\nexec env -i ""$@"""
+    key := self logKeyFor: dir
+    outFile := self prepareLog: key
+    script := "echo $$\nexec >>""$0"" 2>&1 </dev/null\nexec env -i ""$@"""
     wrapped := #("-c", script, outFile) ++ self cleanEnvArgs ++ #(command) ++ args
     outcome := (Subprocess open: "/bin/sh" args: wrapped dir: dir) match: [
       Result ok: proc -> self await: proc output: outFile;
@@ -391,22 +400,43 @@ Value subclass: LocalRunner
           output: "cannot start {self mask: command}: {self mask: e message}"
           abortedFor: nil
     ]
-    File deleteAll: outFile
+    self cleanLog: key
     outcome
 
-  newOutputFile -> String =>
+  /// The first path segment of `dir` below the root (the workspace key), or
+  /// `adhoc` for a directory outside it.
+  logKeyFor: dir :: String -> String =>
+    absRoot := self normalize: (File absolutePath: self.root) unwrap
+    absDir := self normalize: (File absolutePath: dir) unwrap
+    (absDir startsWith: absRoot ++ "/") ifFalse: [^"adhoc"]
+    ((absDir drop: absRoot size + 1) split: "/") first
+
+  logPath: key :: String -> String => self.root ++ "/.out/" ++ key ++ ".log"
+
+  /// Creates `root/.out` (0700) and an empty log (0600); answers its absolute path.
+  prepareLog: key :: String -> String =>
     File mkdirAll: self.root ++ "/.out"
-    (File absolutePath: self.root ++ "/.out/{System uniqueId}.log") unwrap
+    Erlang file change_mode: self.root ++ "/.out" mode: 8r700
+    path := (File absolutePath: (self logPath: key)) unwrap
+    File writeAll: path contents: ""
+    Erlang file change_mode: path mode: 8r600
+    path
+
+  cleanLog: key :: String -> Boolean =>
+    File deleteAll: (self logPath: key)
+    true
 
   now -> Integer => Erlang erlang monotonic_time: #millisecond
 
-  outputLimitBytes -> Integer => 8000000
-
   keptLines -> Integer => 200
 
-  /// Waits for the process to exit or the deadline to pass, then closes the
-  /// subprocess (waiting for its process group to be gone if it was cut off)
-  /// and reads back the end of its output. Never raises.
+  /// How much of the end of the output file is read back.
+  windowBytes -> Integer => 262144
+
+  /// Waits for the process to exit, the deadline to pass, or the output file
+  /// to pass the limit (checked every 200 ms), then closes the subprocess,
+  /// waits for its process group to be gone and reads back the end of its
+  /// output. Never raises.
   await: proc :: Subprocess output: outFile :: String -> ProcessOutcome =>
     deadline := self now + self.timeoutMs
     groupId := self readGroupId: proc
@@ -420,8 +450,7 @@ Value subclass: LocalRunner
           finished := true
         ]
         ifFalse: [
-          // each read is an actor call with a 5 s call timeout: wait in slices
-          slice := remaining > 2000 ifTrue: [2000] ifFalse: [remaining]
+          slice := remaining > 200 ifTrue: [200] ifFalse: [remaining]
           line := [proc readLine: slice]
             on: Error
             do: [:e |
@@ -429,6 +458,10 @@ Value subclass: LocalRunner
               finished := true
               nil
             ]
+          (Erlang filelib file_size: outFile) > self.outputLimitBytes ifTrue: [
+            abortedFor := "output limit of {self.outputLimitBytes} bytes exceeded"
+            finished := true
+          ]
           (line isNil and: [finished not]) ifTrue: [
             proc exitCode isNil ifTrue: [Erlang timer sleep: 10] ifFalse: [finished := true]
           ]
@@ -436,25 +469,78 @@ Value subclass: LocalRunner
     ]
     code := abortedFor isNil ifTrue: [proc exitCode ifNil: [-1]] ifFalse: [-1]
     self stop: proc
-    abortedFor isNil ifFalse: [self awaitGroupGone: groupId]
-    content := (File readAll: outFile) match: [
-      Result ok: text -> text;
-      Result error: _ -> ""
+    self awaitGroupGone: groupId
+    ProcessOutcome
+      exitCode: code
+      output: (self readTail: outFile cutOff: abortedFor notNil)
+      abortedFor: abortedFor
+
+  /// The end of the output file as text: read as bytes, invalid UTF-8 replaced,
+  /// the incomplete first line (when only the end was read) and the incomplete
+  /// last line (when the command was cut off) dropped, secrets masked, and
+  /// only the last `keptLines` lines kept.
+  readTail: path :: String cutOff: cutOff :: Boolean -> String =>
+    size := Erlang filelib file_size: path
+    start := size > self windowBytes ifTrue: [size - self windowBytes] ifFalse: [0]
+    raw := self readBytes: path from: start size: size - start
+    nl := String fromCodePoint: 10
+    text := self lossyText: raw
+    text := start > 0 ifTrue: [self dropFirstLine: text] ifFalse: [text]
+    text := (cutOff and: [(text endsWith: nl) not])
+      ifTrue: [self dropLastLine: text]
+      ifFalse: [text]
+    text := (text endsWith: nl) ifTrue: [text take: text size - 1] ifFalse: [text]
+    self lastLines: (self mask: text) truncated: start > 0
+
+  readBytes: path :: String from: start :: Integer size: count :: Integer -> Binary =>
+    count <= 0 ifTrue: [^Binary empty]
+    (Erlang file open: path modes: #(#read, #binary)) match: [
+      Result ok: fd -> self pread: fd from: start size: count;
+      Result error: _ -> Binary empty
     ]
-    (abortedFor isNil and: [content size >= (self outputLimitBytes - 1024)])
-      ifTrue: [abortedFor := "output limit of {self outputLimitBytes} bytes exceeded"]
-    ProcessOutcome exitCode: code output: (self lastLines: content) abortedFor: abortedFor
+
+  pread: fd :: Object from: start :: Integer size: count :: Integer -> Binary =>
+    bytes := (Erlang file pread: fd location: start number: count) match: [
+      Result ok: data -> data;
+      Result error: _ -> Binary empty;
+      _ -> Binary empty
+    ]
+    Erlang file close: fd
+    bytes
+
+  /// Decodes UTF-8, replacing each invalid byte (and a character cut in the
+  /// middle) with U+FFFD.
+  lossyText: bytes :: Binary -> String => self lossy: bytes after: ""
+
+  lossy: rest :: Binary after: text :: String -> String =>
+    rest isEmpty ifTrue: [^text]
+    (Erlang unicode characters_to_binary: rest inencoding: #utf8) match: [
+      {_, good, bad} ->
+        self
+          lossy: (bad part: 1 size: bad size - 1)
+          after: text ++ good asStringUnchecked ++ (String fromCodePoint: 65533);
+      whole -> text ++ whole asStringUnchecked
+    ]
+
+  dropFirstLine: text :: String -> String =>
+    idx := text indexOf: (String fromCodePoint: 10)
+    idx isNil ifTrue: [^""]
+    text drop: idx
+
+  dropLastLine: text :: String -> String =>
+    lines := text lines
+    lines size <= 1 ifTrue: [^""]
+    ((lines take: lines size - 1) join: (String fromCodePoint: 10)) ++ (String fromCodePoint: 10)
 
   /// The last `keptLines` lines, with a note if any were dropped.
-  lastLines: raw :: String -> String =>
+  lastLines: content :: String truncated: truncated :: Boolean -> String =>
     nl := String fromCodePoint: 10
-    content := (raw endsWith: nl) ifTrue: [raw take: raw size - 1] ifFalse: [raw]
     lines := content lines
-    lines size <= self keptLines ifTrue: [^lines join: (String fromCodePoint: 10)]
-    dropped := lines size - self keptLines
-    kept := lines drop: dropped
-    ("[... {dropped} earlier lines omitted]" ++ (String fromCodePoint: 10))
-      ++ (kept join: (String fromCodePoint: 10))
+    (lines size <= self keptLines and: [truncated not]) ifTrue: [^lines join: nl]
+    kept := lines size > self keptLines
+      ifTrue: [lines drop: lines size - self keptLines]
+      ifFalse: [lines]
+    "[... earlier lines omitted]" ++ nl ++ (kept join: nl)
 
   /// The first line the wrapper prints: its process (and group) id, or nil.
   readGroupId: proc :: Subprocess -> Integer | Nil =>
@@ -476,8 +562,14 @@ Value subclass: LocalRunner
 
   /// True while a live (not zombie) process belongs to group `groupId`. A
   /// dead group leader stays a zombie for a while, so `kill -0 -pgid` would
-  /// answer true long after the work has stopped.
+  /// answer true long after the work has stopped. If `ps` cannot answer, the
+  /// group is assumed alive.
   groupAlive: groupId :: Integer -> Boolean =>
-    command := "ps -A -o pgid= -o stat= | awk -v g={groupId} '$1 == g && $2 !~ /^Z/ \{f = 1} END \{exit !f}'; echo $?"
-    answer :: String := Erlang os cmd: command
-    answer trim == "0"
+    answer :: String := Erlang os cmd: "ps -A -o pgid= -o stat= 2>/dev/null; echo rc=$?"
+    (answer endsWith: "rc=0\n") ifFalse: [^true]
+    answer lines anySatisfy: [:line | self isLiveMember: line of: groupId]
+
+  isLiveMember: line :: String of: groupId :: Integer -> Boolean =>
+    tokens := (line trim split: " ") select: [:t | t isEmpty not]
+    tokens size >= 2
+      and: [tokens first == groupId printString and: [(tokens last startsWith: "Z") not]]

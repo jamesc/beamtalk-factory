@@ -493,3 +493,97 @@ TestCase subclass: LocalRunnerTest
     self deny: (flat includesSubstring: secret)
     self deny: (r printString includesSubstring: secret)
     self assert: (r printString includesSubstring: "TOKEN")
+
+  // --- Output limit applies to the log only (round 4) ---
+  testClonePackLargerThanTheOutputLimitSucceeds =>
+    repo := (File absolutePath: self.tmpDir) unwrap ++ "/bigorigin"
+    File mkdirAll: repo
+    git := LocalRunner new: #{#root => self.tmpDir}
+    git run: "git" args: #("init", "--quiet") in: repo
+    git run: "git" args: #("config", "user.email", "t@example.com") in: repo
+    git run: "git" args: #("config", "user.name", "t") in: repo
+    git run: "/bin/sh" args: #("-c", "head -c 12000000 /dev/urandom > big.bin") in: repo
+    git run: "git" args: #("add", ".") in: repo
+    git run: "git" args: #("commit", "--quiet", "-m", "big") in: repo
+    ws := self assertOk: ((self runner: #())
+      prepare: "o-1"
+      repositories: #(#{"url" => "file://" ++ repo, "name" => "big"})
+    )
+    size := Erlang filelib file_size: (ws at: "path") ++ "/big/big.bin"
+    self assert: size equals: 12000000
+
+  testCommandCanWriteAFileLargerThanTheOutputLimit =>
+    r := self
+      runner: #("head -c 20000000 /dev/zero > big.bin; ls -l big.bin")
+      env: #{}
+      timeoutMs: 60000
+    ws := self assertOk: (r prepare: "o-2" repositories: #())
+    self assert: (Erlang filelib file_size: (ws at: "path") ++ "/big.bin") equals: 20000000
+
+  testEndlessWriterIsStoppedAtTheLimit =>
+    r := (self runner: #("yes") env: #{} timeoutMs: 60000) withOutputLimitBytes: 1000000
+    e := self errorOf: (r prepare: "o-3" repositories: #())
+    self assert: (e hint includesSubstring: "output limit of 1000000 bytes exceeded")
+    self deny: (File isDirectory: self.tmpDir ++ "/ws/o-3")
+    self deny: (File exists: self.tmpDir ++ "/ws/.out/o-3.log")
+
+  // --- Output decoding ---
+  testInvalidUtf8DoesNotLoseTheOutput =>
+    r := self runner: #("printf 'before \\377 after\\n'; printf 'caf\\303\\251\\n'; exit 1")
+    e := self errorOf: (r prepare: "u-1" repositories: #())
+    self assert: (e hint includesSubstring: "before")
+    self assert: (e hint includesSubstring: "after")
+    self assert: (e hint includesSubstring: "caf" ++ (String fromCodePoint: 233))
+
+  // --- Log files ---
+  testLogFilesAreNotLeftBehindAfterAKilledCaller =>
+    secret := "log-leftover-secret-1234"
+    r := self runner: #("echo " ++ secret ++ "; sleep 5") env: #{"TOKEN" => secret} timeoutMs: 60000
+    pid := [r prepare: "g-1" repositories: #()] fork
+    Timer sleep: 1000
+    log := self.tmpDir ++ "/ws/.out/g-1.log"
+    self assert: (File exists: log)
+    listing :: String := Erlang os cmd: "ls -ld " ++ self.tmpDir ++ "/ws/.out " ++ log
+    self assert: (listing includesSubstring: "drwx------")
+    self assert: (listing includesSubstring: "-rw-------")
+    Erlang erlang exit: pid reason: #kill
+    Timer sleep: 200
+    // the next prepare or remove for that key clears the leftover
+    self assertOk: (r remove: "g-1")
+    self deny: (File exists: log)
+
+  testLeftoverLogIsClearedByPrepare =>
+    File mkdirAll: self.tmpDir ++ "/ws/.out"
+    File writeAll: self.tmpDir ++ "/ws/.out/g-2.log" contents: "old unmasked output"
+    self assertOk: ((self runner: #()) prepare: "g-2" repositories: #())
+    self deny: (File exists: self.tmpDir ++ "/ws/.out/g-2.log")
+
+  // --- Cut-off output never shows part of a secret ---
+  testNoPartOfASecretSurvivesTheCutOff =>
+    secret := "abcdefghijklmnopqrstuvwx"
+    r := (self runner: #("yes " ++ secret) env: #{"TOKEN" => secret} timeoutMs: 60000)
+      withOutputLimitBytes: 1000000
+    e := self errorOf: (r prepare: "c-1" repositories: #())
+    self assert: (e hint includesSubstring: "***")
+    self deny: (e hint includesSubstring: "abcdefgh")
+    self deny: (e hint includesSubstring: "mnopqrstuvwx")
+
+  // --- Leftover processes after failure ---
+  testBackgroundWriterIsGoneAfterACommandFails =>
+    pidFile := (File absolutePath: self.tmpDir) unwrap ++ "/bg.pid"
+    r := self runner: #("sleep 30 & echo $! > " ++ pidFile ++ "; exit 1")
+    e := self errorOf: (r prepare: "b-1" repositories: #())
+    self deny: (e hint includesSubstring: "cleanup")
+    child := (self assertOk: (File readAll: pidFile)) trim
+    state :: String := Erlang os cmd: "ps -o stat= -p " ++ child ++ " 2>/dev/null; echo end"
+    self assert: ((state startsWith: "end") or: [state startsWith: "Z"])
+    // an immediate retry works
+    self assertOk: ((self runner: #()) prepare: "b-1" repositories: #())
+
+  testBackgroundProcessDoesNotOutliveASuccessfulSetupCommand =>
+    pidFile := (File absolutePath: self.tmpDir) unwrap ++ "/bg2.pid"
+    r := self runner: #("sleep 30 & echo $! > " ++ pidFile)
+    self assertOk: (r prepare: "b-2" repositories: #())
+    child := (self assertOk: (File readAll: pidFile)) trim
+    state :: String := Erlang os cmd: "ps -o stat= -p " ++ child ++ " 2>/dev/null; echo end"
+    self assert: ((state startsWith: "end") or: [state startsWith: "Z"])
