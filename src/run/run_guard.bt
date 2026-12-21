@@ -20,8 +20,11 @@ typed Server subclass: RunGuard
   state: registry :: BackendRegistry
   state: resumeId :: String | Nil = nil
   state: mustResume :: Boolean = false
-  /// `#waiting` for the workspace, `#live` or `#released`.
+  /// `#waiting` for the workspace, `#live`, `#reaping` (asked to stop while the
+  /// attempt creates its backend) or `#released`.
   state: phase :: Symbol = #waiting
+  /// Whether the attempt is creating a backend it has not handed over yet.
+  state: opening :: Boolean = false
   state: runRef :: Reference | Nil = nil
   state: attempt :: RunAttempt | Nil = nil
   state: attemptRef :: Reference | Nil = nil
@@ -33,6 +36,10 @@ typed Server subclass: RunGuard
 
   /// How long a backend gets to stop by itself before it is killed.
   class stopMs -> Integer => 2500
+
+  /// How long to wait for a backend that is being created when asked to stop.
+  /// Creating one only spawns an actor, so this is for one that is stuck.
+  class openMs -> Integer => 10000
 
   now -> Integer => Time monotonic: #millisecond
 
@@ -47,6 +54,7 @@ typed Server subclass: RunGuard
       {#DOWN, ref, #process, _, reason} -> self down: ref reason: reason;
       #acquire -> self acquire;
       #release -> self stop;
+      #openingTooLong -> self reapIfWaiting;
       _ -> nil
     ]
     nil
@@ -55,6 +63,7 @@ typed Server subclass: RunGuard
     ref =:= self.runRef ifTrue: [^self reap]
     ref =:= self.attemptRef ifFalse: [^nil]
     self.attempt := nil
+    self reapIfWaiting
     (self.phase =:= #live and: [reason =/= #normal]) ifTrue: [
       // The reason can hold anything, so only a plain symbol is passed on.
       why := reason match: [
@@ -81,8 +90,9 @@ typed Server subclass: RunGuard
     nil
 
   lockWorkspace -> Boolean =>
-    name := Digest sha256: self.spec absoluteRoot ++ "/" ++ self.spec workspaceKey
-    resource := {#factory_run_workspace, name}
+    root := Digest sha256: self.spec absoluteRoot
+    key := Digest sha256: self.spec workspaceKey
+    resource := {#factory_run_workspace, root, key}
     Erlang global set_lock: {resource, Pid current} nodes: #(Erlang erlang node) retries: 0
 
   startAttempt -> Nil =>
@@ -100,22 +110,42 @@ typed Server subclass: RunGuard
     self.attemptRef := ref
     attempt begin!
 
-  /// The attempt is about to use `backend`. False means it must not: the run
-  /// is being stopped (this call was already waiting when the attempt was).
+  /// The attempt is about to create its backend and will hand it over with
+  /// `backend:`. False means it must not: the run is being stopped.
+  openingBackend -> Boolean =>
+    self.phase =:= #live ifFalse: [^false]
+    self.opening := true
+    true
+
+  /// The attempt has created `backend`. False means it must not use it: the
+  /// run is being stopped, and the backend with it.
   backend: backend :: Actor -> Boolean =>
-    self.phase =:= #live ifFalse: [
+    self.opening := false
+    self.phase =:= #released ifTrue: [
       backend kill
       ^false
     ]
     self.backend := backend
-    true
+    self reapIfWaiting
+    self.phase =:= #live
 
   // --- Stopping ---
 
   /// Stops everything, then tells the run `#reaped`. Safe to call twice.
+  /// An attempt that is creating its backend first gets to hand it over.
   reap -> Nil =>
-    self.phase =:= #released ifTrue: [^nil]
-    wasLive := self.phase =:= #live
+    (#(#reaping, #released) includes: self.phase) ifTrue: [^nil]
+    (self.opening and: [self.attempt notNil]) ifFalse: [^self reapNow]
+    self.phase := #reaping
+    Timer send: #openingTooLong to: self after: RunGuard openMs
+    nil
+
+  reapIfWaiting -> Nil =>
+    self.phase =:= #reaping ifTrue: [self reapNow]
+    nil
+
+  reapNow -> Nil =>
+    wasLive := self.phase =/= #waiting
     self.phase := #released
     attempt := self.attempt
     attempt isNil ifFalse: [attempt kill]
