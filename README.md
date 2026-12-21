@@ -1,5 +1,7 @@
 # factory
 
+A Factory for Software.
+
 A Beamtalk application.
 
 ## Building
@@ -19,3 +21,7 @@ just test
 ```bash
 just run
 ```
+
+## License
+
+Apache-2.0 -- Copyright 2026 James Casey
