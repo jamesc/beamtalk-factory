@@ -8,22 +8,34 @@
 /// runs the runner's setup commands in order, stopping at the first failure.
 /// Only Linux runners are supported; `macos` and `windows` are rejected.
 ///
-/// - A key that sanitising changes gets a short hash of the original appended,
-///   so different keys never share a directory.
+/// - Directory names are lower-case. A key that sanitising or lower-casing
+///   changes, or that is longer than 100 characters, gets `~` and a SHA-256
+///   prefix of the original appended. `~` never survives sanitising, so a
+///   hashed name cannot equal another key's plain name, and different keys
+///   never share a directory (even on a case-insensitive disk).
 /// - A workspace is reused only if a completion marker (kept outside the
 ///   checkout, in `root/.ready`) says its preparation finished. Anything else
-///   is rebuilt. A lock directory in `root/.locks` serialises `prepare:` and
-///   `remove:` for one key; a crash leaves it behind, and removing the
-///   workspace by hand also means deleting `root/.locks/<key>`.
-/// - Every command has a deadline (`timeoutMs`), reads stdin from /dev/null
-///   and cannot prompt for git credentials.
-/// - Values in `env` are secrets: they are masked in error text and never
-///   printed. A token embedded in a clone URL is written to `.git/config` of
-///   the checkout by git.
+///   is rebuilt.
+/// - `prepare:` and `remove:` for one key exclude each other through a lock
+///   that belongs to the calling process (`global:set_lock/3`): it is
+///   released when the process ends or crashes, so a crash never locks a task
+///   out. It is per Erlang node cluster, so run one runtime per `root`.
+/// - Commands start with a clean environment: a short allow-list (PATH, HOME,
+///   LANG, LC_ALL, TERM, TMPDIR, TZ, USER, SSH_AUTH_SOCK) plus the runner's
+///   `env`. Nothing else from the BEAM's environment is visible to them.
+/// - Every command has a deadline (`timeoutMs`) enforced here, reads stdin
+///   from /dev/null and cannot prompt for git credentials. On expiry the
+///   subprocess is closed. A child that starts its own session or process
+///   group, or a grandchild that keeps running, can outlive the deadline
+///   briefly or entirely.
+/// - Values in `env` are secrets: command text and output are masked
+///   (longest value first; each line of a multi-line value too; values under
+///   4 characters are not masked) and the values are never printed. A token
+///   embedded in a clone URL is written to `.git/config` by git.
 Value subclass: LocalRunner
   field: root :: String
   field: setupCommands :: List(String) = #()
-  field: env :: Dictionary(String, String) = #{}
+  field: secrets :: SecretEnv = (SecretEnv from: #{})
   field: timeoutMs :: Integer = 600000
 
   /// Builds a runner for the spec's `os`, rejecting anything but Linux.
@@ -39,11 +51,16 @@ Value subclass: LocalRunner
         hint: "unsupported runner os: " ++ os ++ " (only linux is supported)"
       )
     ]
-    Result ok: (self new: #{#root => root, #setupCommands => commands, #env => env})
+    Result ok: (self new: #{
+      #root => root,
+      #setupCommands => commands,
+      #secrets => (SecretEnv from: env)
+    }
+    )
 
   /// Names only: env values are secrets.
   printString -> String =>
-    "a LocalRunner(root: {self.root}, env: {self.env keys asList sort})"
+    "a LocalRunner(root: {self.root}, env: {self.secrets names})"
 
   displayString -> String => self printString
 
@@ -51,22 +68,18 @@ Value subclass: LocalRunner
   sanitizeIdentifier: identifier :: String -> String =>
     identifier collect: [:ch | (ch matchesRegex: "[A-Za-z0-9._-]") ifTrue: [ch] ifFalse: ["_"]]
 
-  /// The directory name for `identifier`: the sanitised key, with `-<hash>`
-  /// of the original appended whenever sanitising (or avoiding a leading
-  /// dot, which is reserved for the runner's own directories) changed it.
+  /// The directory name for `identifier`; see the class comment.
   workspaceKey: identifier :: String -> String =>
-    clean := self sanitizeIdentifier: identifier
+    clean := (self sanitizeIdentifier: identifier) lowercase
     safe := (clean startsWith: ".") ifTrue: ["_" ++ (clean drop: 1)] ifFalse: [clean]
-    (safe isEmpty not and: [safe =:= identifier]) ifTrue: [^safe]
-    number := Erlang erlang phash2: identifier range: 4294967296
-    safe ++ "-" ++ number printString
+    (safe isEmpty not and: [safe =:= identifier and: [safe size <= 100]]) ifTrue: [^safe]
+    hash := ((Digest sha256: identifier) asHex) take: 16
+    (safe take: 100) ++ "~" ++ hash
 
   workspacePath: identifier :: String -> String =>
     self.root ++ "/" ++ (self workspaceKey: identifier)
 
   readyMarker: key :: String -> String => self.root ++ "/.ready/" ++ key
-
-  lockPath: key :: String -> String => self.root ++ "/.locks/" ++ key
 
   // --- Containment ---
 
@@ -110,18 +123,22 @@ Value subclass: LocalRunner
 
   // --- Errors and masking ---
 
-  /// Replaces every env value in `text` with `***`.
+  /// Replaces secret values in `text` with `***`: longest first, each line of
+  /// a multi-line value too, and nothing under 4 characters.
   mask: text :: String -> String =>
-    masked := text
-    self.env keys do: [:name |
-      value := self.env at: name
-      (value isKindOf: String)
-        ifTrue: [value isEmpty ifFalse: [masked := masked replaceAll: value with: "***"]]
+    nl := String fromCodePoint: 10
+    candidates := #()
+    self.secrets values values do: [:value |
+      value size >= 4 ifTrue: [candidates := candidates ++ #(value)]
+      (value split: nl) do: [:line | line size >= 8 ifTrue: [candidates := candidates ++ #(line)]]
     ]
+    masked := text
+    (candidates sort: [:a :b | a size > b size])
+      do: [:value | masked := masked replaceAll: value with: "***"]
     masked
 
   failure: kind :: ExceptionKind selector: sel :: Symbol hint: hint :: String -> Exception =>
-    FactoryError kind: kind class: #LocalRunner selector: sel hint: (self mask: hint)
+    FactoryError kind: kind class: #LocalRunner selector: sel hint: hint
 
   // --- Prepare ---
 
@@ -159,7 +176,7 @@ Value subclass: LocalRunner
       ^Result error: (self
         failure: #resource_error
         selector: #prepare:repositories:
-        hint: "cannot create workspace " ++ wsPath
+        hint: "cannot create workspace " ++ wsPath ++ ": " ++ mk error message
       )
     ]
     problem := self provision: wsPath repositories: repositories
@@ -211,26 +228,24 @@ Value subclass: LocalRunner
     ]
     Result ok: true
 
+  /// Takes the lock for `key`, owned by the calling process.
   lock: key :: String -> Result(Boolean, Exception) =>
-    (File mkdirAll: self.root ++ "/.locks") isError ifTrue: [
-      ^Result error: (self
-        failure: #resource_error
-        selector: #lock:
-        hint: "cannot create lock directory under " ++ self.root
-      )
-    ]
-    (Erlang file make_dir: (self lockPath: key)) isOk ifTrue: [^Result ok: true]
+    (Erlang global set_lock: (self lockId: key) nodes: #(Erlang erlang node) retries: 0)
+      ifTrue: [^Result ok: true]
     Result error: (self
       failure: #resource_error
       selector: #lock:
-      hint: "workspace is busy (locked): " ++ key
+      hint: "workspace is busy (locked by another process): " ++ key
     )
 
-  unlock: key :: String -> Result(Boolean, Exception) =>
-    (File deleteAll: (self lockPath: key)) match: [
-      Result ok: _ -> Result ok: true;
-      Result error: _ -> Result ok: false
-    ]
+  unlock: key :: String -> Boolean =>
+    Erlang global del_lock: (self lockId: key) nodes: #(Erlang erlang node)
+
+  /// `{resource, owner}`: the resource is derived from the root and key.
+  lockId: key :: String -> Tuple =>
+    digest := ((Digest sha256: (File absolutePath: self.root) unwrap ++ "/" ++ key) asHex) take: 15
+    resource := Erlang erlang binary_to_integer: digest base: 16
+    {resource, Erlang erlang self}
 
   /// Checks out the repositories and runs the setup commands; answers the
   /// first error, or nil when everything succeeded.
@@ -249,7 +264,7 @@ Value subclass: LocalRunner
         ^self
           failure: #resource_error
           selector: #prepare:repositories:
-          hint: "setup command {index} of {self.setupCommands size} failed ({self describe: outcome}): {command}\n{outcome output}"
+          hint: "setup command {index} of {self.setupCommands size} failed ({self describe: outcome}): {self mask: command}\n{self mask: outcome output}"
       ]
     ]
     nil
@@ -314,7 +329,7 @@ Value subclass: LocalRunner
     self
       failure: #resource_error
       selector: #checkout:into:
-      hint: "git {what} failed ({self describe: outcome}): {outcome output}"
+      hint: "git {what} failed ({self describe: outcome}): {self mask: outcome output}"
 
   // --- Remove ---
 
@@ -337,21 +352,64 @@ Value subclass: LocalRunner
 
   // --- Subprocess ---
 
+  /// Variables the runner passes through from the BEAM's environment.
+  allowedEnvNames -> List(String) =>
+    #("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "SSH_AUTH_SOCK")
+
+  /// `NAME=value` arguments for `env -i`: the allow-list, then the runner's
+  /// own env (which wins), then `GIT_TERMINAL_PROMPT=0`.
+  cleanEnvArgs -> List(String) =>
+    merged := #{}
+    self allowedEnvNames do: [:name |
+      value := System getEnv: name
+      value isNil ifFalse: [merged := merged at: name put: value]
+    ]
+    self.secrets values keys
+      do: [:name | merged := merged at: name put: (self.secrets values at: name)]
+    merged := merged at: "GIT_TERMINAL_PROMPT" put: "0"
+    (merged keys asList sort) collect: [:name | name ++ "=" ++ (merged at: name)]
+
   /// Runs a command to completion in `dir` with stderr merged into stdout,
-  /// stdin from /dev/null, no git credential prompts, and a deadline of
-  /// `timeoutMs`.
+  /// stdin from /dev/null, a clean environment, no git credential prompts,
+  /// and a deadline of `timeoutMs`.
   run: command :: String args: args :: List(String) in: dir :: String -> ProcessOutcome =>
-    seconds := (self.timeoutMs / 1000) ceiling max: 1
-    script := "exec 2>&1 </dev/null\nexec timeout --kill-after=5 {seconds} ""$0"" ""$@"""
-    wrapped := #("-c", script, command) ++ args
-    childEnv := self.env at: "GIT_TERMINAL_PROMPT" put: "0"
-    (Subprocess open: "/bin/sh" args: wrapped env: childEnv dir: dir) match: [
+    script := "exec 2>&1 </dev/null\nexec env -i ""$@"""
+    wrapped := #("-c", script, "sh") ++ self cleanEnvArgs ++ #(command) ++ args
+    (Subprocess open: "/bin/sh" args: wrapped dir: dir) match: [
       Result ok: proc -> self collect: proc;
-      Result error: e -> ProcessOutcome exitCode: -1 output: "cannot start {command}: {e message}"
+      Result error: e ->
+        ProcessOutcome
+          exitCode: -1
+          output: "cannot start {self mask: command}: {self mask: e message}"
+          timedOut: false
     ]
 
+  now -> Integer => Erlang erlang monotonic_time: #millisecond
+
+  /// Reads the output until the process exits or the deadline passes; on
+  /// expiry the subprocess is closed.
   collect: proc :: Subprocess -> ProcessOutcome =>
-    output := (proc lines asList) join: (String fromCodePoint: 10)
-    code := proc exitCode ifNil: [-1]
+    deadline := self now + self.timeoutMs
+    lines := #()
+    expired := false
+    finished := false
+    [finished] whileFalse: [
+      remaining := deadline - self now
+      remaining <= 0
+        ifTrue: [
+          expired := true
+          finished := true
+        ]
+        ifFalse: [
+          line := proc readLine: remaining
+          line isNil
+            ifTrue: [
+              proc exitCode isNil ifTrue: [Erlang timer sleep: 10] ifFalse: [finished := true]
+            ]
+            ifFalse: [lines := lines ++ #(line)]
+        ]
+    ]
+    output := lines join: (String fromCodePoint: 10)
+    code := expired ifTrue: [-1] ifFalse: [proc exitCode ifNil: [-1]]
     proc close
-    ProcessOutcome exitCode: code output: output
+    ProcessOutcome exitCode: code output: output timedOut: expired
