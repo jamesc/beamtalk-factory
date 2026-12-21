@@ -14,12 +14,29 @@
 /// position. A terminal event (`TaskCompleted`, `TaskFailed`, `TaskCancelled`)
 /// alone closes a task; a closed task refuses further events.
 ///
-/// A file that does not read cleanly (truncated or corrupt record, duplicate or
-/// skipped event id, record after a terminal event) is reported, not fatal:
-/// reading stops at the first bad record, everything before it is kept, the bad
-/// tail is saved to `<file>.corrupt`, the file is cut back to the good part, and
-/// a warning naming the file is logged. See `faults`. A record written by a newer
-/// format version instead raises `wire_version_unsupported` and touches nothing.
+/// A file that does not read cleanly (truncated or corrupt record, a record cut
+/// inside a multi-byte character, duplicate or skipped event id, record after a
+/// terminal event) is reported, not fatal: reading stops at the first bad record,
+/// everything before it is kept, the bad tail is saved to `<file>.corrupt`, the
+/// file is cut back to the good part, and a warning naming the file is logged.
+/// See `faults`. Other tasks load normally. A record written by a newer format
+/// version instead raises `wire_version_unsupported` and touches nothing.
+///
+/// Limits to know:
+///
+/// - One `Journal` per directory. `loadDirectory:` repairs files, so it is not a
+///   safe read of a directory a live `Journal` owns.
+/// - A failed append raises `resource_error`. The file may then hold a partial
+///   record, or a whole record whose sync failed, so the task refuses further
+///   appends until `reload` repairs the file. After that reload the failed event
+///   is either absent (partial record, quarantined) or present (it was whole);
+///   the caller learns which from `task:`.
+/// - A new event kind or a changed field needs a bump of `JournalEvent
+///   currentVersion`; readers refuse a newer version.
+/// - Task ids that differ only in case name one file on a case-insensitive file
+///   system (macOS); the factory should not mint such ids.
+/// - Closed tasks stay in the index and on disk; nothing archives them yet.
+/// - The File API has no directory fsync (see `JournalWriter`).
 ///
 /// ## Examples
 /// ```beamtalk
@@ -31,11 +48,17 @@ typed Actor subclass: Journal
   state: dataDir :: String = "journal"
   state: index :: Dictionary(String, TaskState) = #{}
   state: faults :: List(JournalFault) = #()
+  /// How a line reaches the file: `[:data :path | Result]`, or nil for the real
+  /// `JournalWriter`. A test passes a block that fails.
+  state: writer :: Block(Binary, String, Result(Nil, String)) | Nil = nil
+  /// Tasks whose last append failed. An Ets table, because a state change made
+  /// in a method that then raises is rolled back, and this must survive the raise.
+  late state: failed :: Ets
 
   // --- Files ---
   class checkTaskId: task :: String -> Nil =>
     ok := (task isEmpty not)
-      and: [task size <= 128 and: [task matchesRegex: "^[A-Za-z0-9][A-Za-z0-9_.-]*$"]]
+      and: [task size <= 128 and: [task matchesRegex: "^[A-Za-z0-9][A-Za-z0-9_.-]*\\z"]]
     ok ifFalse: [
       Error
         signalKind: #argument_error
@@ -46,7 +69,7 @@ typed Actor subclass: Journal
     nil
 
   /// Raise `resource_error` if a file operation failed.
-  class ensure: result :: Result(Nil, Error) did: what :: String -> Nil =>
+  class ensure: result :: Result(Nil, String) did: what :: String -> Nil =>
     result isError ifTrue: [
       Error
         signalKind: #resource_error
@@ -92,26 +115,28 @@ typed Actor subclass: Journal
 
   class readTask: id :: String in: dir :: String -> JournalScan =>
     path := self pathIn: dir task: id
-    text := File readAll: path
-    text isError ifTrue: [
+    bytes := File readBinary: path
+    bytes isError ifTrue: [
       Error
         signalKind: #resource_error
         class: #Journal
         selector: #reload
-        hint: "cannot read {path}: {text error}"
+        hint: "cannot read {path}: {bytes error}"
     ]
-    JournalScan ofText: text unwrap task: id
+    JournalScan ofBytes: bytes unwrap task: id
 
-  /// Save the bad tail beside the file, cut the file back to the good prefix
-  /// (write-then-rename), log a warning naming the file, answer the fault.
+  /// Save the bad tail beside the file (synced), cut the file back to the good
+  /// prefix (synced temp file, then rename), log a warning naming the file,
+  /// answer the fault. Works on bytes.
   class repair: scan :: JournalScan task: id :: String in: dir :: String -> JournalFault =>
     path := self pathIn: dir task: id
     sidecar := path ++ ".corrupt"
-    whole := (File readAll: path) unwrap
-    tail := whole drop: scan goodText size
-    self ensure: (File appendBinary: sidecar contents: tail) did: "save the bad tail of {path}"
-    self ensure: (File writeAll: path ++ ".tmp" contents: scan goodText) did: "write {path}.tmp"
-    self ensure: (File rename: path ++ ".tmp" to: path) did: "replace {path}"
+    whole := (File readBinary: path) unwrap
+    total := Erlang erlang byte_size: whole
+    tail := Erlang binary part: whole with: scan goodSize with: total - scan goodSize
+    good := Erlang binary part: whole with: 0 with: scan goodSize
+    self ensure: (JournalWriter append: tail to: sidecar) did: "save the bad tail of {path}"
+    self ensure: (JournalWriter replace: path with: good) did: "cut {path} back to its good records"
     fault := JournalFault
       file: path
       line: scan badLine
@@ -122,6 +147,7 @@ typed Actor subclass: Journal
     fault
 
   initialize -> Nil =>
+    self.failed := Ets private: #set
     File mkdirAll: self.dataDir
     self reload
     nil
@@ -133,7 +159,7 @@ typed Actor subclass: Journal
   ///
   /// Raises `argument_error` for an invalid task id, a first event that is not
   /// `TaskCreated`, a repeated `TaskCreated`, or an event for a closed task;
-  /// `resource_error` if the file cannot be written.
+  /// `resource_error` if the file cannot be written (see the class comment).
   append: event :: JournalEvent task: task :: String -> JournalEvent =>
     Journal checkTaskId: task
     known := self.index at: task ifAbsent: [nil]
@@ -163,21 +189,27 @@ typed Actor subclass: Journal
             hint: "task {task} already has TaskCreated"
         ]
       ]
-    current := known isNil ifTrue: [TaskState forTask: task] ifFalse: [known]
-    stamped := event stamped: current lastEventId + 1 task: task at: Time nowMs
-    written := File
-      open: (Journal pathIn: self.dataDir task: task)
-      mode: #append
-      do: [:h |
-        h writeLine: stamped encode
-        h sync
-      ]
-    written isError ifTrue: [
+    (self.failed includesKey: task) ifTrue: [
       Error
         signalKind: #resource_error
         class: #Journal
         selector: #append:task:
-        hint: "cannot append to journal for {task}: {written error}"
+        hint: "an earlier append to task {task} failed; call reload to repair its file first"
+    ]
+    current := known isNil ifTrue: [TaskState forTask: task] ifFalse: [known]
+    stamped := event stamped: current lastEventId + 1 task: task at: Time nowMs
+    line := stamped encode ++ (String fromCodePoint: 10)
+    path := Journal pathIn: self.dataDir task: task
+    written := self.writer isNil
+      ifTrue: [JournalWriter append: line to: path]
+      ifFalse: [self.writer value: line value: path]
+    written isError ifTrue: [
+      self.failed at: task put: true
+      Error
+        signalKind: #resource_error
+        class: #Journal
+        selector: #append:task:
+        hint: "cannot append to journal for {task}: {written error}; the file may hold a partial record, call reload to repair it"
     ]
     self.index := self.index at: task put: (current applying: stamped)
     stamped
@@ -213,22 +245,25 @@ typed Actor subclass: Journal
         selector: #events:
         hint: "no task {task} in the journal"
     ]
-    text := File readAll: (Journal pathIn: self.dataDir task: task)
-    text isError ifTrue: [
+    bytes := File readBinary: (Journal pathIn: self.dataDir task: task)
+    bytes isError ifTrue: [
       Error
         signalKind: #resource_error
         class: #Journal
         selector: #events:
-        hint: "cannot read journal for {task}: {text error}"
+        hint: "cannot read journal for {task}: {bytes error}"
     ]
-    (JournalScan ofText: text unwrap task: task) events
+    (JournalScan ofBytes: bytes unwrap task: task) events
 
   /// Files that did not read cleanly at the last `reload`.
   faults -> List(JournalFault) => self.faults
 
-  /// Rebuild the index from the files. Answers the faults found.
+  /// Rebuild the index from the files, repairing any that do not read cleanly,
+  /// and allow appends again to tasks whose last append failed. Answers the
+  /// faults found.
   reload -> List(JournalFault) =>
     loaded := Journal loadDirectory: self.dataDir
     self.index := loaded at: #index
     self.faults := loaded at: #faults
+    self.failed removeAll
     self.faults
