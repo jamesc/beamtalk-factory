@@ -697,3 +697,183 @@ TestCase subclass: LocalRunnerTest
         System setEnv: "PATH" value: oldPath
         waits delete
       ]
+
+  // --- Process group, slow tools and lost output ---
+
+  /// Runs `block` with a directory holding the script `name` first on the
+  /// BEAM's PATH.
+  withTool: name :: String script: body :: String during: block :: Block -> Object =>
+    bin := (File absolutePath: self.tmpDir) unwrap ++ "/bin"
+    File mkdirAll: bin
+    File writeAll: bin ++ "/" ++ name contents: "#!/bin/sh" ++ self nl ++ body ++ self nl
+    Erlang file change_mode: bin ++ "/" ++ name mode: 8r755
+    oldPath := System getEnv: "PATH" default: "/usr/bin:/bin"
+    System setEnv: "PATH" value: bin ++ ":" ++ oldPath
+    block ensure: [System setEnv: "PATH" value: oldPath]
+
+  testAProcessIdThatArrivesLateIsStillRead =>
+    // without it the runner cannot wait for, or kill, the command's group
+    r := self runner: #() env: #{} timeoutMs: 20000
+    proc := (Subprocess open: "/bin/sh" args: #("-c", "sleep 3; echo 4242")) unwrap
+    groupId := r readGroupId: proc
+    proc close
+    self assert: groupId equals: 4242
+
+  testRepositoriesDifferingOnlyInCaseAreRefused =>
+    origin := self makeRepo
+    r := self runner: #()
+    e := self errorOf: (r
+      prepare: "p-15"
+      repositories: #(
+        #{"url" => origin, "name" => "MyRepo"},
+        #{"url" => origin, "name" => "myrepo"}
+      )
+    )
+    self assert: e kind equals: #argument_error
+    self assert: (e hint includesSubstring: "MyRepo")
+    self assert: (e hint includesSubstring: "myrepo")
+    self deny: (File isDirectory: self.tmpDir ++ "/ws/p-15")
+
+  testARepositoryNameKeepsItsCapitals =>
+    origin := self makeRepo
+    ws := self assertOk: ((self runner: #())
+      prepare: "p-16"
+      repositories: #(#{"url" => origin, "name" => "MyRepo"})
+    )
+    self assert: (File isDirectory: (ws at: "path") ++ "/MyRepo")
+
+  testABrokenPsDoesNotSlowCommandsDown =>
+    r := self runner: #() env: #{} timeoutMs: 20000
+    self
+      withTool: "ps"
+      script: "exit 1"
+      during: [
+        started := r now
+        self assert: (r run: "true" args: #() in: self.tmpDir) succeeded
+        self assert: r now - started < 3000
+      ]
+
+  testAPromptWithoutANewlineIsKept =>
+    r := self
+      runner: #("printf 'Continue? '; sleep 30")
+      env: #{"TOKEN" => "s3cret-value"}
+      timeoutMs: 1000
+    e := self errorOf: (r prepare: "p-5" repositories: #())
+    self assert: (e hint includesSubstring: "Continue?")
+
+  testHalfASecretAtTheDeadlineIsDropped =>
+    r := self
+      runner: #("echo before; printf %.12s ""$TOKEN""; sleep 30")
+      env: #{"TOKEN" => "abcdefghijklmnopqrstuvwx"}
+      timeoutMs: 1000
+    e := self errorOf: (r prepare: "p-10" repositories: #())
+    self assert: (e hint includesSubstring: "before")
+    self deny: (e hint includesSubstring: "abcdefgh")
+
+  testHalfACharacterOfASecretAtTheDeadlineIsDropped =>
+    // six bytes end with the first byte of the two-byte e-acute
+    r := self
+      runner: #("echo before; printf %.6s ""$TOKEN""; sleep 30")
+      env: #{"TOKEN" => "pa55w" ++ (String fromCodePoint: 233) ++ "rd"}
+      timeoutMs: 1000
+    e := self errorOf: (r prepare: "p-11" repositories: #())
+    self assert: (e hint includesSubstring: "before")
+    self deny: (e hint includesSubstring: "pa55w")
+
+  testOneHugeLineShowsItsEnd =>
+    r := self
+      runner: #("head -c 300000 /dev/zero | tr '\\0' x; printf 'THE-END'; exit 1")
+      env: #{}
+      timeoutMs: 20000
+    e := self errorOf: (r prepare: "p-6" repositories: #())
+    self assert: (e hint includesSubstring: "xxxxTHE-END")
+    self assert: (e hint includesSubstring: "omitted")
+    self assert: e hint size < 10000
+
+  testOneHugeLineFollowedByANewlineShowsItsEnd =>
+    r := self
+      runner: #("head -c 300000 /dev/zero | tr '\\0' x; echo THE-END; exit 1")
+      env: #{}
+      timeoutMs: 20000
+    e := self errorOf: (r prepare: "p-7" repositories: #())
+    self assert: (e hint includesSubstring: "xxxxTHE-END")
+
+  testASecretCutByTheReadWindowIsNotShown =>
+    // long enough that masking shrinks the whole window to a few characters
+    secret := ((1 to: 300) collect: [:i | "abcdefghij"]) join: ""
+    r := self
+      runner: #(
+        "i=0; while [ $i -lt 100 ]; do printf %s ""$TOKEN""; i=$((i+1)); done; printf 'THE-END'; exit 1"
+      )
+      env: #{"TOKEN" => secret}
+      timeoutMs: 20000
+    e := self errorOf: (r prepare: "p-8" repositories: #())
+    self assert: (e hint includesSubstring: "THE-END")
+    self deny: (e hint includesSubstring: "abcdefghij")
+    self deny: (e hint includesSubstring: "fghij")
+
+  testBinaryOutputIsDecodedQuickly =>
+    r := self
+      runner: #("head -c 262144 /dev/zero | tr '\\0' '\\377'; exit 1")
+      env: #{}
+      timeoutMs: 60000
+    started := r now
+    self errorOf: (r prepare: "p-12" repositories: #())
+    self assert: r now - started < 4000
+
+  testTheLogIsEmptiedAsSoonAsTheLimitIsHit =>
+    // a second name for the log, to see its size after the runner deletes it
+    r := (self
+      runner: #(
+        "ln ../.out/p-9.log ../../kept.log; (while :; do head -c 100000 /dev/zero; sleep 0.05; done) & sleep 30"
+      )
+      env: #{}
+      timeoutMs: 60000
+    ) withOutputLimitBytes: 1000000
+    self errorOf: (r prepare: "p-9" repositories: #())
+    self assert: (Erlang filelib file_size: self.tmpDir ++ "/kept.log") < 1000000
+
+  // --- Log files ---
+  testAdhocCommandsDoNotShareALog =>
+    r := self runner: #() env: #{} timeoutMs: 20000
+    dir := (File absolutePath: self.tmpDir) unwrap
+    table := Ets new: #factoryRunnerTestAdhoc type: #set
+    [
+      table
+        at: #first
+        put: (r
+          run: "/bin/sh"
+          args: #("-c", "echo from-first; : > started; while [ ! -e go ]; do sleep 0.05; done")
+          in: dir
+        )
+    ] fork
+    self waitFor: [File exists: dir ++ "/started"]
+    second := r run: "echo" args: #("from-second") in: dir
+    File writeAll: dir ++ "/go" contents: ""
+    self waitFor: [(table at: #first) isNil not]
+    first := table at: #first
+    table delete
+    self assert: first output equals: "from-first"
+    self assert: second output equals: "from-second"
+
+  testALogThatCannotBeCreatedIsAnError =>
+    File mkdirAll: self.tmpDir ++ "/ws"
+    File writeAll: self.tmpDir ++ "/ws/.out" contents: "not a directory"
+    r := self runner: #("true") env: #{} timeoutMs: 20000
+    e := self errorOf: (r prepare: "p-13" repositories: #())
+    self assert: (e hint includesSubstring: "cannot create the command log")
+
+  testALogThatCannotBeClearedIsAnError =>
+    // a directory where the log file should go
+    File mkdirAll: self.tmpDir ++ "/ws/.out/p-14.log/inner"
+    outcome := (self runner: #() env: #{} timeoutMs: 20000)
+      run: "true"
+      args: #()
+      in: self.tmpDir ++ "/ws/p-14"
+    self deny: outcome succeeded
+    self assert: (outcome abortedFor includesSubstring: "cannot create the command log")
+
+  /// Polls (up to 10 s) until `condition` answers true.
+  waitFor: condition :: Block -> Nil =>
+    200 timesRepeat: [condition value ifFalse: [Timer sleep: 50]]
+    self assert: condition value

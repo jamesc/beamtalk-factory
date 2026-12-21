@@ -13,6 +13,8 @@
 ///   prefix of the original appended. `~` never survives sanitising, so a
 ///   hashed name cannot equal another key's plain name, and different keys
 ///   never share a directory (even on a case-insensitive disk).
+/// - Two repositories in one `prepare:` whose directory names differ only by
+///   case are refused: on a case-insensitive disk they are one directory.
 /// - A workspace is reused only if a completion marker (kept outside the
 ///   checkout, in `root/.ready`) says its preparation finished. Anything else
 ///   is rebuilt.
@@ -34,10 +36,13 @@
 ///   waits up to 4 s for its process group to be gone before it deletes the
 ///   workspace. The same wait follows every command, so a setup command
 ///   cannot leave a background process running: it is killed shortly after the
-///   command ends. Only the last 200 lines of output are kept, and a line cut
-///   by the window or by the limit is dropped. Closing the
-///   subprocess kills its whole process group, but not immediately, and not a
-///   child that started its own session (`setsid`), which can outlive it.
+///   command ends. Above the output limit the runner kills the group itself
+///   and empties the log at once. Closing the subprocess kills its whole
+///   process group, but not immediately, and not a child that started its own
+///   session (`setsid`), which can outlive it.
+/// - Only the last 200 lines of output are kept, and only the end of a very
+///   long line. No part of a secret cut in two by the read window or by the
+///   runner stopping the command is shown.
 /// - Proxy, certificate and toolchain variables (SSL_CERT_FILE, HTTPS_PROXY,
 ///   JAVA_HOME, ...) are not in the allow-list: callers add them through
 ///   `env:`, and like every `env` value they are then masked in errors.
@@ -154,16 +159,20 @@ Value subclass: LocalRunner
   /// Replaces secret values in `text` with `***`: longest first, each line of
   /// a multi-line value too, and nothing under 4 characters.
   mask: text :: String -> String =>
+    masked := text
+    (self secretStrings sort: [:a :b | a size > b size])
+      do: [:value | masked := masked replaceAll: value with: "***"]
+    masked
+
+  /// The strings `mask:` hides.
+  secretStrings -> List(String) =>
     nl := String fromCodePoint: 10
     candidates := #()
     self.secrets values values do: [:value |
       value size >= 4 ifTrue: [candidates := candidates ++ #(value)]
       (value split: nl) do: [:line | line size >= 8 ifTrue: [candidates := candidates ++ #(line)]]
     ]
-    masked := text
-    (candidates sort: [:a :b | a size > b size])
-      do: [:value | masked := masked replaceAll: value with: "***"]
-    masked
+    candidates
 
   failure: kind :: ExceptionKind selector: sel :: Symbol hint: hint :: String -> Exception =>
     FactoryError kind: kind class: #LocalRunner selector: sel hint: hint
@@ -188,10 +197,30 @@ Value subclass: LocalRunner
         hint: "workspace path is a symlink: " ++ wsPath
       )
     ]
+    clash := self caseClash: repositories
+    clash isNil ifFalse: [
+      ^Result error: (self failure: #argument_error selector: #prepare:repositories: hint: clash)
+    ]
     locked := self lock: key
     locked isError ifTrue: [^locked]
     self cleanLog: key
     [self build: key path: wsPath repositories: repositories] ensure: [self unlock: key]
+
+  /// Describes the first two repositories whose directory names differ only
+  /// by case, or nil.
+  caseClash: repositories :: List(Dictionary) -> String | Nil =>
+    seen := #{}
+    repositories do: [:repo |
+      url := repo at: "url" ifAbsent: [nil]
+      (url isKindOf: String) ifTrue: [
+        name := self repositoryName: repo url: url
+        other := seen at: name lowercase ifAbsent: [name]
+        other =:= name
+          ifFalse: [^"repository names '{other}' and '{name}' differ only by case; set 'name'"]
+        seen := seen at: name lowercase put: name
+      ]
+    ]
+    nil
 
   build: key :: String
       path: wsPath :: String
@@ -438,7 +467,10 @@ Value subclass: LocalRunner
       ]
     ]
     key := self logKeyFor: dir
-    outFile := self prepareLog: key
+    prepared := self prepareLog: key
+    prepared isError
+      ifTrue: [^ProcessOutcome exitCode: -1 output: "" abortedFor: prepared error hint]
+    outFile := prepared unwrap
     wrapped := #("-c", "exec env -i /bin/sh -c ""$0"" ""$@""", self wrapperScript, outFile, command)
       ++ args
     outcome := (Subprocess open: "/bin/sh" args: wrapped dir: dir) match: [
@@ -462,24 +494,39 @@ Value subclass: LocalRunner
     self cleanLog: key
     outcome
 
-  /// The first path segment of `dir` below the root (the workspace key), or
-  /// `adhoc` for a directory outside it.
+  /// The first path segment of `dir` below the root (the workspace key). A
+  /// directory outside it gets a key of its own for every call, so two ad-hoc
+  /// commands never share a log; `workspaceKey:` cannot answer such a key.
   logKeyFor: dir :: String -> String =>
     absRoot := self normalize: (File absolutePath: self.root) unwrap
     absDir := self normalize: (File absolutePath: dir) unwrap
-    (absDir startsWith: absRoot ++ "/") ifFalse: [^"adhoc"]
+    (absDir startsWith: absRoot ++ "/") ifFalse: [^"~adhoc-{System uniqueId}"]
     ((absDir drop: absRoot size + 1) split: "/") first
 
   logPath: key :: String -> String => self.root ++ "/.out/" ++ key ++ ".log"
 
   /// Creates `root/.out` (0700) and an empty log (0600); answers its absolute path.
-  prepareLog: key :: String -> String =>
-    File mkdirAll: self.root ++ "/.out"
-    Erlang file change_mode: self.root ++ "/.out" mode: 8r700
+  prepareLog: key :: String -> Result(String, Exception) =>
+    dir := self.root ++ "/.out"
+    (File mkdirAll: dir) isError ifTrue: [^self logFailure: dir]
+    (self setMode: 8r700 of: dir) ifFalse: [^self logFailure: dir]
     path := (File absolutePath: (self logPath: key)) unwrap
-    File writeAll: path contents: ""
-    Erlang file change_mode: path mode: 8r600
-    path
+    (File writeAll: path contents: "") isError ifTrue: [^self logFailure: path]
+    (self setMode: 8r600 of: path) ifFalse: [^self logFailure: path]
+    Result ok: path
+
+  setMode: mode :: Integer of: path :: String -> Boolean =>
+    (Erlang file change_mode: path mode: mode) match: [
+      Result error: _ -> false;
+      _ -> true
+    ]
+
+  logFailure: path :: String -> Result(String, Exception) =>
+    Result error: (self
+      failure: #resource_error
+      selector: #prepareLog:
+      hint: "cannot create the command log " ++ path
+    )
 
   cleanLog: key :: String -> Boolean =>
     File deleteAll: (self logPath: key)
@@ -500,6 +547,7 @@ Value subclass: LocalRunner
     deadline := self now + self.timeoutMs
     groupId := self readGroupId: proc
     abortedFor := nil
+    overLimit := false
     finished := false
     [finished] whileFalse: [
       remaining := deadline - self now
@@ -518,6 +566,9 @@ Value subclass: LocalRunner
               nil
             ]
           (Erlang filelib file_size: outFile) > self.outputLimitBytes ifTrue: [
+            // closing is not immediate, and the writer would go on filling the disk
+            self killGroup: groupId
+            overLimit := true
             abortedFor := "output limit of {self.outputLimitBytes} bytes exceeded"
             finished := true
           ]
@@ -529,27 +580,67 @@ Value subclass: LocalRunner
     code := abortedFor isNil ifTrue: [proc exitCode ifNil: [-1]] ifFalse: [-1]
     self stop: proc
     self awaitGroupGone: groupId
-    ProcessOutcome
-      exitCode: code
-      output: (self readTail: outFile cutOff: abortedFor notNil)
-      abortedFor: abortedFor
+    output := self readTail: outFile cutOff: abortedFor notNil
+    overLimit ifTrue: [File writeAll: outFile contents: ""]
+    ProcessOutcome exitCode: code output: output abortedFor: abortedFor
 
   /// The end of the output file as text: read as bytes, invalid UTF-8 replaced,
-  /// the incomplete first line (when only the end was read) and the incomplete
-  /// last line (when the command was cut off) dropped, secrets masked, and
-  /// only the last `keptLines` lines kept.
+  /// secrets masked, and only the last `keptLines` lines kept. When only the
+  /// end was read, the incomplete first line is dropped, unless nothing else
+  /// is left. When the command was cut off, an unfinished last line is dropped
+  /// if it ends with the start of a secret.
   readTail: path :: String cutOff: cutOff :: Boolean -> String =>
     size := Erlang filelib file_size: path
     start := size > self windowBytes ifTrue: [size - self windowBytes] ifFalse: [0]
     raw := self readBytes: path from: start size: size - start
+    secrets := self secretStrings collect: [:value | Binary fromIolist: value]
+    start > 0 ifTrue: [raw := self dropSecretRemainder: raw secrets: secrets]
     nl := String fromCodePoint: 10
     text := self lossyText: raw
-    text := start > 0 ifTrue: [self dropFirstLine: text] ifFalse: [text]
-    text := (cutOff and: [(text endsWith: nl) not])
-      ifTrue: [self dropLastLine: text]
-      ifFalse: [text]
+    start > 0 ifTrue: [
+      rest := self dropFirstLine: text
+      rest trim isEmpty ifFalse: [text := rest]
+    ]
+    (cutOff and: [(text endsWith: nl) not and: [self endsInSecret: raw secrets: secrets]])
+      ifTrue: [text := self dropLastLine: text]
     text := (text endsWith: nl) ifTrue: [text take: text size - 1] ifFalse: [text]
     self lastLines: (self mask: text) truncated: start > 0
+
+  /// `bytes` without what may be the rest of a secret whose start was not
+  /// read. Repeats, as a secret that repeats itself matches at several lengths.
+  dropSecretRemainder: bytes :: Binary secrets: secrets :: List(Binary) -> Binary =>
+    rest := bytes
+    cut := self remainderLength: rest secrets: secrets
+    [cut > 0] whileTrue: [
+      rest := rest part: cut size: rest size - cut
+      cut := self remainderLength: rest secrets: secrets
+    ]
+    rest
+
+  /// The longest proper suffix of a secret that `bytes` starts with, or 0.
+  remainderLength: bytes :: Binary secrets: secrets :: List(Binary) -> Integer =>
+    longest := 0
+    secrets do: [:secret |
+      length := self longestPartOf: secret in: bytes
+      [length > longest] whileTrue: [
+        (bytes part: 0 size: length) =:= (secret part: secret size - length size: length)
+          ifTrue: [longest := length]
+          ifFalse: [length := length - 1]
+      ]
+    ]
+    longest
+
+  /// The most bytes of `bytes` that can be a part, but not all, of `secret`.
+  longestPartOf: secret :: Binary in: bytes :: Binary -> Integer =>
+    secret size > bytes size ifTrue: [bytes size] ifFalse: [secret size - 1]
+
+  /// True when `bytes` ends with the first bytes (not all) of a secret.
+  endsInSecret: bytes :: Binary secrets: secrets :: List(Binary) -> Boolean =>
+    secrets anySatisfy: [:secret |
+      (1 to: (self longestPartOf: secret in: bytes)) anySatisfy: [:length |
+        (bytes part: bytes size - length size: length) =:= (secret part: 0 size: length)
+      ]
+    ]
 
   readBytes: path :: String from: start :: Integer size: count :: Integer -> Binary =>
     count <= 0 ifTrue: [^Binary empty]
@@ -591,21 +682,40 @@ Value subclass: LocalRunner
     lines size <= 1 ifTrue: [^""]
     ((lines take: lines size - 1) join: (String fromCodePoint: 10)) ++ (String fromCodePoint: 10)
 
+  /// How much of the end of one line is kept.
+  keptLineChars -> Integer => 4000
+
+  lineEnd: line :: String -> String =>
+    line size <= self keptLineChars ifTrue: [^line]
+    "[... start of line omitted]" ++ (line drop: line size - self keptLineChars)
+
   /// The last `keptLines` lines, with a note if any were dropped.
   lastLines: content :: String truncated: truncated :: Boolean -> String =>
     nl := String fromCodePoint: 10
     lines := content lines
-    (lines size <= self keptLines and: [truncated not]) ifTrue: [^lines join: nl]
+    dropped := truncated or: [lines size > self keptLines]
     kept := lines size > self keptLines
       ifTrue: [lines drop: lines size - self keptLines]
       ifFalse: [lines]
-    "[... earlier lines omitted]" ++ nl ++ (kept join: nl)
+    body := (kept collect: [:line | self lineEnd: line]) join: nl
+    dropped ifTrue: ["[... earlier lines omitted]" ++ nl ++ body] ifFalse: [body]
 
-  /// The first line the wrapper prints: its process (and group) id, or nil.
+  /// The first line the wrapper prints: its process (and group) id. Waits for
+  /// it as long as the command may run, as a busy machine can be slow to start
+  /// the shell; nil if the subprocess ends or the deadline passes first.
   readGroupId: proc :: Subprocess -> Integer | Nil =>
-    first := [proc readLine: 2000] on: Error do: [:e | nil]
-    first isNil ifTrue: [^nil]
-    [first asInteger] on: Error do: [:e | nil]
+    deadline := self now + self.timeoutMs
+    [
+      first := proc readLine: 200
+      [first isNil and: [proc exitCode isNil and: [self now < deadline]]]
+        whileTrue: [first := proc readLine: 200]
+      first isNil ifTrue: [nil] ifFalse: [first asInteger]
+    ] on: Error do: [:e | nil]
+
+  /// Kills every process of the group `groupId`.
+  killGroup: groupId :: Integer | Nil -> Boolean =>
+    (groupId notNil and: [groupId > 1]) ifTrue: [OS run: "kill -s KILL -- -{groupId} 2>/dev/null"]
+    true
 
   /// Closes the subprocess; if that fails, kills its actor.
   stop: proc :: Subprocess -> Boolean =>
@@ -619,16 +729,25 @@ Value subclass: LocalRunner
     [(self groupAlive: groupId) and: [self now < deadline]] whileTrue: [Erlang timer sleep: 50]
     true
 
-  /// True while a live (not zombie) process belongs to group `groupId`. A
-  /// dead group leader stays a zombie for a while, so `kill -0 -pgid` would
-  /// answer true long after the work has stopped. If `ps` cannot answer, the
-  /// group is assumed alive.
+  /// True while a live (not zombie) process belongs to group `groupId`, read
+  /// from `/proc`, so that it depends on no tool being installed. A dead group
+  /// leader stays a zombie for a while, so `kill -0 -pgid` would answer true
+  /// long after the work has stopped.
   groupAlive: groupId :: Integer -> Boolean =>
-    answer :: String := Erlang os cmd: "ps -A -o pgid= -o stat= 2>/dev/null; echo rc=$?"
-    (answer endsWith: "rc=0\n") ifFalse: [^true]
-    answer lines anySatisfy: [:line | self isLiveMember: line of: groupId]
+    (File listDirectory: "/proc") match: [
+      Result ok: names -> names anySatisfy: [:name | self isLiveMember: name of: groupId];
+      Result error: _ -> false
+    ]
 
-  isLiveMember: line :: String of: groupId :: Integer -> Boolean =>
-    tokens := (line trim split: " ") select: [:t | t isEmpty not]
-    tokens size >= 2
-      and: [tokens first == groupId printString and: [(tokens last startsWith: "Z") not]]
+  /// `/proc/<name>/stat` is `pid (command) state parent group ...`; the command
+  /// may hold spaces and parentheses, so the fields are those after the last `)`.
+  isLiveMember: name :: String of: groupId :: Integer -> Boolean =>
+    (name matchesRegex: "^[0-9]+$") ifFalse: [^false]
+    (File readBinary: "/proc/{name}/stat") match: [
+      Result ok: stat -> self isLiveStat: stat asStringUnchecked of: groupId;
+      Result error: _ -> false
+    ]
+
+  isLiveStat: stat :: String of: groupId :: Integer -> Boolean =>
+    fields := (stat split: ")") last trim split: " "
+    fields size >= 3 and: [(fields at: 3) == groupId printString and: [(fields first == "Z") not]]
