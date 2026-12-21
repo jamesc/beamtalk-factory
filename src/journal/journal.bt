@@ -106,19 +106,23 @@ typed Actor subclass: Journal
     faults := #()
     unrepaired := #()
     ids do: [:id |
-      scan := Journal readTask: id in: dir
+      bytes := Journal bytesOf: id in: dir
+      scan := JournalScan ofBytes: bytes task: id
       scan state lastEventId > 0 ifTrue: [index := index at: id put: scan state]
-      fault := scan isClean
-        ifTrue: [(unsynced includes: id) ifTrue: [Journal resync: id in: dir] ifFalse: [nil]]
-        ifFalse: [Journal repair: scan task: id in: dir]
-      fault isNil ifFalse: [
-        faults := faults add: fault
-        fault repaired ifFalse: [unrepaired := unrepaired add: id]
-      ]
+      // `#[fault or nil, whether the file is now written and synced]`
+      #[fault, written] := scan isClean
+        ifTrue: [
+          (unsynced includes: id)
+            ifTrue: [Journal resync: id bytes: bytes in: dir]
+            ifFalse: [#[nil, true]]
+        ]
+        ifFalse: [Journal repair: scan task: id bytes: bytes in: dir]
+      fault isNil ifFalse: [faults := faults add: fault]
+      written ifFalse: [unrepaired := unrepaired add: id]
     ]
     #{#index => index, #faults => faults, #unrepaired => unrepaired}
 
-  class readTask: id :: String in: dir :: String -> JournalScan =>
+  class bytesOf: id :: String in: dir :: String -> Binary =>
     path := self pathIn: dir task: id
     bytes := File readBinary: path
     bytes isError ifTrue: [
@@ -128,53 +132,54 @@ typed Actor subclass: Journal
         selector: #reload
         hint: "cannot read {path}: {bytes error}"
     ]
-    JournalScan ofBytes: bytes unwrap task: id
+    bytes unwrap
 
   /// Write and sync a clean file again: its last record may be in memory only.
-  /// Answers nil, or the fault if it cannot be done.
-  class resync: id :: String in: dir :: String -> JournalFault | Nil =>
+  class resync: id :: String bytes: bytes :: Binary in: dir :: String -> Array =>
     path := self pathIn: dir task: id
-    bytes := File readBinary: path
-    bytes isError ifTrue: [
-      Error
-        signalKind: #resource_error
-        class: #Journal
-        selector: #reload
-        hint: "cannot read {path}: {bytes error}"
-    ]
-    (JournalWriter replace: path with: bytes unwrap) match: [
-      Result ok: _ -> nil;
+    (JournalWriter replace: path with: bytes) match: [
+      Result ok: _ -> #[nil, true];
       Result error: why ->
-        self unrepaired: path line: 0 reason: "cannot sync: {why}" dropped: 0 quarantine: ""
+        #[
+          self unrepaired: path line: 0 reason: "cannot sync: {why}" dropped: 0 quarantine: "",
+          false
+        ]
     ]
 
   /// Save the bad tail beside the file (synced), cut the file back to the good
-  /// prefix (synced temp file, then rename), log a warning naming the file,
-  /// answer the fault. A write that fails is logged and answered as a fault
-  /// that is not `repaired`. Works on bytes.
-  class repair: scan :: JournalScan task: id :: String in: dir :: String -> JournalFault =>
+  /// prefix (synced temp file, then rename), and log a warning naming the file.
+  /// Answers `#[fault, whether both writes succeeded]`. Works on bytes.
+  class repair: scan :: JournalScan
+      task: id :: String
+      bytes: whole :: Binary
+      in: dir :: String -> Array =>
     path := self pathIn: dir task: id
     sidecar := path ++ ".corrupt"
-    whole := (File readBinary: path) unwrap
     tail := whole part: scan goodSize size: whole size - scan goodSize
     good := whole part: 0 size: scan goodSize
-    saved := JournalWriter append: tail to: sidecar
+    saved := self save: tail to: sidecar
     saved isError ifTrue: [
-      ^self
-        unrepaired: path
-        line: scan badLine
-        reason: "{scan reason}; repair failed: {saved error}"
-        dropped: scan dropped
-        quarantine: ""
+      ^#[
+        self
+          unrepaired: path
+          line: scan badLine
+          reason: "{scan reason}; repair failed: {saved error}"
+          dropped: scan dropped
+          quarantine: "",
+        false
+      ]
     ]
     cut := JournalWriter replace: path with: good
     cut isError ifTrue: [
-      ^self
-        unrepaired: path
-        line: scan badLine
-        reason: "{scan reason}; repair failed: {cut error}"
-        dropped: scan dropped
-        quarantine: sidecar
+      ^#[
+        self
+          unrepaired: path
+          line: scan badLine
+          reason: "{scan reason}; repair failed: {cut error}"
+          dropped: scan dropped
+          quarantine: sidecar,
+        false
+      ]
     ]
     fault := JournalFault
       file: path
@@ -182,9 +187,22 @@ typed Actor subclass: Journal
       reason: scan reason
       dropped: scan dropped
       quarantine: sidecar
-      repaired: true
     Logger warning: "journal {path}: line {scan badLine}: {scan reason}; kept {scan badLine - 1} record(s), moved {scan dropped} line(s) to {sidecar}"
-    fault
+    #[fault, true]
+
+  /// Add `tail` to the quarantine file and sync it. A repair that is retried
+  /// finds its tail already there, and writes the file again without adding it.
+  class save: tail :: Binary to: sidecar :: String -> Result(Nil, String) =>
+    before := Binary empty
+    (File exists: sidecar) ifTrue: [
+      (File readBinary: sidecar) match: [
+        Result ok: bytes -> before := bytes;
+        Result error: why -> ^Result error: "read {sidecar}: {why}"
+      ]
+    ]
+    saved := before size >= tail size
+      and: [(before part: before size - tail size size: tail size) =:= tail]
+    JournalWriter replace: sidecar with: (saved ifTrue: [before] ifFalse: [before concat: tail])
 
   class unrepaired: path :: String
       line: line :: Integer
@@ -192,13 +210,7 @@ typed Actor subclass: Journal
       dropped: dropped :: Integer
       quarantine: quarantine :: String -> JournalFault =>
     Logger error: "journal {path}: {reason}; the task takes no more events until reload succeeds"
-    JournalFault
-      file: path
-      line: line
-      reason: reason
-      dropped: dropped
-      quarantine: quarantine
-      repaired: false
+    JournalFault file: path line: line reason: reason dropped: dropped quarantine: quarantine
 
   initialize -> Nil =>
     self.failed := Ets private: #set
