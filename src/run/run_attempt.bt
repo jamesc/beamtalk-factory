@@ -40,6 +40,8 @@ typed Server subclass: RunAttempt
   state: choices :: List(String) = #()
   /// The agent's last message in this turn, masked and then cut.
   state: said :: String | Nil = nil
+  /// The ids of the refused calls that the run knows of.
+  state: refusedIds :: List(String) = #()
   /// Whether the backend itself has reported the session id.
   state: confirmed :: Boolean = false
   /// Whether the backend has `sessionResult`.
@@ -165,7 +167,7 @@ typed Server subclass: RunAttempt
       self.spec skills isEmpty ifFalse: [
         self warn: "the worker's skills are not passed on, as it isn't known where harness '{self.spec harnessType}' looks for them"
       ]
-      ^self openIn: ws
+      ^self openIn: ws plugin: nil
     ]
     placed := WorkspaceSkills
       workspace: (ws at: "path")
@@ -176,12 +178,7 @@ typed Server subclass: RunAttempt
     installed isError ifTrue: [
       ^self failWith: installed error doing: "putting the worker's skills into the workspace"
     ]
-    values := self.secrets at: #values ifAbsent: [#{}]
-    hidden := placed hiddenBy: (self.spec agentEnv: values)
-    hidden isEmpty ifFalse: [
-      self warn: "a personal skill of the same name hides these skills of the worker: {hidden join: ", "}"
-    ]
-    self openIn: ws
+    self openIn: ws plugin: placed pluginPath
 
   warn: what :: String -> Nil => Logger warning: "run {self.spec runId}: {what}"
 
@@ -194,14 +191,15 @@ typed Server subclass: RunAttempt
       (File isDirectory: path) and: [File exists: (runner readyMarker: (runner workspaceKey: key))]
     ]
 
-  openIn: ws :: Dictionary(String, Dynamic) -> Nil =>
+  /// `plugin` has the worker's skills, for Claude Code.
+  openIn: ws :: Dictionary(String, Dynamic) plugin: plugin :: String | Nil -> Nil =>
     path := ws at: "path"
     // A rebuilt workspace has none of the old session's work in it.
     (ws at: "created_now") ifTrue: [self.resumeId := nil]
     self tell: {#workspace, path}
-    config := self.resumeId isNil
-      ifTrue: [self.spec backendConfig]
-      ifFalse: [self.spec backendConfig at: "resumeSessionId" put: self.resumeId]
+    config := self.spec permittedConfig
+    self.resumeId isNil ifFalse: [config := config at: "resumeSessionId" put: self.resumeId]
+    plugin isNil ifFalse: [config := config at: "pluginDirs" put: #(plugin)]
     @expect type
     sink :: Block(Dictionary, Object) := RunEventSink run: self.run attempt: self pid tag: self.tag
     // The guard won't kill this process from here until `backend:`, because the
@@ -247,6 +245,7 @@ typed Server subclass: RunAttempt
     guardDied ifTrue: [^self abandon]
     msg match: [
       {#said, text} -> [^self note: text] value;
+      {#refused, calls} -> [^self noteRefused: calls] value;
       _ -> nil
     ]
     call := self.call
@@ -267,6 +266,19 @@ typed Server subclass: RunAttempt
     self.said := [MessageText cut: (self answerIn: text) to: MessageText maxBytes]
       on: Error
       do: [:_ | "(withheld: it could not be masked)"]
+    nil
+
+  /// Tells the run at once and not at the end of the turn, which may never come.
+  noteRefused: calls :: List(RefusedCall) -> Nil =>
+    calls do: [:each |
+      (each id =/= "" and: [self.refusedIds includes: each id]) ifFalse: [
+        self.refusedIds := self.refusedIds add: each id
+        known := (each withTool: (self maskOrWithhold: each tool))
+          withWhat: (self maskOrWithhold: each what)
+        self warn: "the agent was refused {known short line}"
+        self tell: {#refused, known short}
+      ]
+    ]
     nil
 
   /// `text` masked. Its choice must survive that: a secret can be a word such as

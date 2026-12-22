@@ -13,6 +13,8 @@
 # another one; with <tmp>/rejected it fails the first turn of a resume with that
 # file's text.
 sid=fresh-session
+plugin=
+printf '%s\n' "$@" > ../../args
 rejected=
 while [ $# -gt 0 ]; do
   if [ "$1" = --resume ]; then
@@ -24,6 +26,7 @@ while [ $# -gt 0 ]; do
     [ -e ../../rejected ] && rejected=$(cat ../../rejected)
     [ -e ../../swapped ] && sid=other-session
   fi
+  [ "$1" = --plugin-dir ] && plugin=$2
   shift
 done
 # Is the agent before this one still alive? A zombie is not.
@@ -33,7 +36,7 @@ fi
 echo $$ > ../../pid
 # The skills it finds when it starts.
 rm -rf ../../skills-seen
-[ -d .claude/skills ] && cp -Rp .claude/skills ../../skills-seen
+[ -n "$plugin" ] && cp -Rp "$plugin/skills" ../../skills-seen
 # A CLI that ends at once, with this file's text on stderr.
 if [ -e ../../broken ]; then
   cat ../../broken >&2

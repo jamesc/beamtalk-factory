@@ -78,7 +78,9 @@ To stop a task, use `beamtalk run --connect Main main: -- cancel <task>`. To sto
 the service, use `beamtalk workspace stop`; open tasks go on at the next start.
 
 The agent may change files in its workspace. Whatever it would have to ask
-permission for, such as most shell commands, is refused for now.
+permission for, such as running tests or git, is refused, and `status` and the
+journal say what that was. [What agents may do](#what-agents-may-do) says how to
+allow more.
 
 ### With a blueprint
 
@@ -171,6 +173,7 @@ just build
 ```bash
 just test
 just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
+just check-permissions    # tries to get past the permissions, with the real Claude Code CLI
 ```
 
 ## Running
@@ -196,6 +199,7 @@ says what is wrong, and it goes on once that is mended.
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it is held as a possible loop; a retry allows as many again | 50 |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
+| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) | none: `edit` for all |
 
 Commands go to that service with `--connect`. One that is sent while the service
 is still starting waits for it, up to 10 seconds:
@@ -255,9 +259,10 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   agent that reads it and picks the way on. `status` shows its choice and its reason
   after that, and `cancel` stops a task that took the wrong one.
 - **A gate doesn't hold back an agent with a shell.** Whoever can run commands
-  under your account can also run `answer`. Such commands of an agent are refused
-  by default, so keep it so for a factory whose gates matter. The journal can't
-  tell such an answer from yours.
+  under your account can also run `answer`. An agent with the level `edit` can't.
+  One that may run a single test can, since it writes what the test does; see
+  [What agents may do](#what-agents-may-do). The journal can't tell such an answer
+  from yours.
 - **What agents write is in the journal.** For a task with a blueprint, the last
   message of each turn is kept, up to 32 KiB, since later stages work from it.
   Values of the secrets that the definition declares are masked in it first. That
@@ -287,8 +292,9 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   format (its `v`) is left as it is, and `status` names it.
 - **Skills** are written into the task's workspace directory, next to the
   checkouts and not into them, so they don't show in a checkout's `git status`:
-  `.claude/skills` for Claude Code, `.agents/skills` for Codex. Each agent start
-  writes them afresh.
+  `.factory-skills` for Claude Code, `.agents/skills` for Codex. Each agent start
+  writes them afresh, and deletes everything else in `.factory-skills`. A skill for
+  Claude Code that has `allowed-tools` or `hooks` is refused below the level `all`.
 - **Secrets.** Refer to a secret by name, as `${NAME}`. An agent gets those of its
   own worker. It can't have the name of a variable that programs need, such as
   `PATH` or `HOME`. It doesn't get any other secret that the definition declares,
@@ -305,6 +311,7 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   lower case), `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Anything
   else that an agent or an MCP server needs goes under the worker's `secrets`,
   even if it is no secret, such as the settings for another API provider.
+  `SSH_AUTH_SOCK` is only there with the level `all`.
 - **An agent can read files.** It runs as the service's user with that user's
   `HOME`, which is how Claude Code and Codex find their login. So it can read what
   lies in there, such as SSH keys and other logins, and any `.env` file that this
@@ -317,6 +324,113 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.
+
+### What agents may do
+
+Nobody is there to ask when an agent wants to run a command. So you say beforehand
+what the agents of each worker may do, in a file that `FACTORY_PERMISSIONS` names:
+
+```yaml
+default:
+  level: edit
+workers:
+  coder:
+    level: commands
+    commands:
+      - just test
+      - git add *
+```
+
+| Level | What the agent may do |
+|---|---|
+| `edit` | Read and change files in the task's workspace, and what Claude Code allows with that: commands that only read, and simple ones such as `mkdir`, `rm`, `mv` and `sed` on files there. This is what a worker has if nobody says otherwise. |
+| `commands` | The same, and the commands you list. |
+| `all` | Everything, without a question: any command, any file, the network. |
+
+- **`edit` is the only level that holds an agent back.** A test, a build or a
+  `Justfile` is a program, and the agent can write it. So once it may run
+  `just test`, it can run anything it puts in there, as your user. **An agent with
+  a shell can read whatever the service's user can read**, such as SSH keys and
+  other logins, send it elsewhere, change this file for the next start, and answer
+  at a gate. The list keeps an honest agent to its task, and makes a talked-into
+  one work harder; it is no sandbox. For one, run the service in a container or
+  under a user of its own that has only what the agents need.
+- **How a command is matched.** Exactly, word by word. ` *` at the end stands for
+  any arguments, and then you trust every option of that program: `make *` can run
+  anything, `git commit *` can put any file that you can read into the message.
+  Claude Code takes a command line apart, so `just test && other`, `$(other)`
+  and the like are refused unless `other` is allowed too. Entries are plain words:
+  no quotes, commas, brackets or shell operators. `cd` goes in a call of its own
+  before a git command. `just check-permissions` tries all this against the CLI that
+  you have; run it after an update.
+- **The file is yours, not the factory's.** The service doesn't start if the file is
+  inside `FACTORY_ROOT` or `FACTORY_DATA`, if others can write to it
+  (`chmod go-w`), or if anything in it isn't understood. It is read once, at the
+  start. A worker in it that the definition doesn't have is a problem in `status`.
+- **A repository can't allow anything.** Claude Code is told to read no settings: not
+  the `.claude/settings.json`, `.mcp.json`, hooks, skills or plugins of a repository,
+  and not yours. Each agent is told that a `CLAUDE.md` or `AGENTS.md` is guidance
+  and gives no permissions. That is a request, and it may still follow one.
+- **What isn't covered.** The setup commands and the `mcpServers` of a definition run
+  as programs of your user, whatever the level is. So only run a definition that you
+  trust.
+- **Git.** Below `all`, an agent doesn't get your ssh agent (`SSH_AUTH_SOCK`), as
+  that opens every repository you can reach, and git ignores a bare repository that
+  lies in a checkout, as its settings could run programs. The agent can't change a
+  checkout's `.git/config` or hooks, unless by a program that it may run.
+- **Pushing.** Only list `git push origin HEAD` if `main` is protected on the server,
+  the token is limited to the one repository, and the agent is on a branch of its
+  own. Git may also sign in with a credential helper of yours, which the example
+  below shuts out. `gh pr create *` can publish any file through
+  `--body-file`, `gh pr create --fill` can't.
+- **Codex** gives its agents full access, whatever they are told. So a worker with
+  the harness `codex` needs the level `all`; with another one its tasks wait, and
+  `status` says why.
+- **`all` as root** is refused by Claude Code itself: use another user.
+- **What was refused** is in the journal with the end of the turn, as the tool with
+  its command or path, and in `status` and on the dashboard. Secrets that the
+  definition declares are masked there.
+
+### An example that opens a pull request
+
+`examples/pull-request` works on a real repository: one worker changes the code,
+tests and commits it, you look at it and answer at a gate, and only then another
+worker pushes the branch and opens the pull request. It is set up for
+`jamesc/beamtalk-yaml`; for another repository change its name in `factory.yaml`,
+in `runners/checkout.yaml` and in the prompts.
+
+1. **On GitHub**, protect `main` of that repository: a rule that wants a pull
+   request and an approval, for administrators too. Then make a fine-grained
+   personal access token for that one repository, with read and write access to
+   `Contents` and `Pull requests` and nothing else, that ends after some days.
+2. **On your machine** you need `gh`, `just` and whatever the tests of the repository
+   need. `gh` needn't be signed in.
+3. **Copy both parts** out of this project, look through them, and start the service
+   with the token. `read` keeps it out of your shell's history:
+
+   ```bash
+   mkdir -p ~/.config/factory && chmod 700 ~/.config/factory
+   cp examples/pull-request/permissions.yaml ~/.config/factory/
+   chmod 600 ~/.config/factory/permissions.yaml
+   cp -R examples/pull-request/factory ../pull-request-factory
+   export FACTORY_PERMISSIONS=~/.config/factory/permissions.yaml
+   export FACTORY_ROOT="$PWD/../pull-request-factory"
+   read -rs GH_TOKEN && export GH_TOKEN
+   beamtalk run .
+   ```
+
+4. **Check the sign-in** with a task that changes nothing, such as `start "Say what
+   this repository is for, change nothing"`. If it ends up held because nobody is
+   signed in, the agent doesn't find the login of your `claude`. Answer `stop` at
+   the gate.
+5. **Start the real task**, with the text of a small issue. When `status` shows the
+   gate, look at the commits in `.factory/workspaces/<task>/beamtalk-yaml` before you
+   answer. Look at changes to the `Justfile`, tests and build files with care: they
+   have already run, and they run again for whoever checks out the branch.
+6. **Afterwards** see what was refused, in the journal, and delete the token.
+
+What the gate is worth here: the worker that writes the code has neither the token nor
+a push among its commands. But it can run tests, so see above for what it could do.
 
 ### The dashboard
 
@@ -362,18 +476,19 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
 
 ### On your own machine
 
-- **Your personal skills come first.** In Claude Code a skill in your
-  `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`) replaces a worker's skill
-  whose folder has the same name. The log then has a warning that names it. Only
-  the folder names there are looked at. Codex offers the agent both.
+- **Your own settings of Claude Code don't count for agents**: not your
+  permissions, hooks, MCP servers, plugins and skills, nor `env` and `apiKeyHelper`
+  in `~/.claude/settings.json`. If you sign in with one of those two, give the
+  workers the key as a secret. A normal sign-in with `claude` is stored elsewhere.
+  Codex does read your settings, and offers the agent your personal skills too.
 - **Data inside a repository.** `FACTORY_DATA` is `.factory` in the directory
   the service starts in. If that is in a git repository, `git status` there shows
   one untracked directory, `.factory/`, with the journals, the workspaces and the
   skills in it. `git add .` would add it. Put `.factory/` into the repository's
   `.gitignore` or `.git/info/exclude`, or set `FACTORY_DATA` to a directory
-  outside. (This repository ignores it.) An agent may then also find that
-  repository's own skills, as both CLIs look in the parent directories up to the
-  root of a repository.
+  outside. (This repository ignores it.) A Codex agent may then also find that
+  repository's own skills, as it looks in the parent directories up to the root of
+  a repository.
 
 ## License
 
