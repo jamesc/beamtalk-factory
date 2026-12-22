@@ -47,7 +47,8 @@ says what is wrong, and it goes on once that is mended.
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 
-Commands go to that service with `--connect`:
+Commands go to that service with `--connect`. One that is sent while the service
+is still starting waits for it, up to 10 seconds:
 
 ```bash
 beamtalk run --connect Main main: -- start "Fix the login page"   # prints the task's id
