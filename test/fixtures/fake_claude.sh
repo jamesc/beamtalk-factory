@@ -32,6 +32,11 @@ echo $$ > ../../pid
 # The skills it finds when it starts.
 rm -rf ../../skills-seen
 [ -d .claude/skills ] && cp -Rp .claude/skills ../../skills-seen
+# A CLI that ends at once, with this file's text on stderr.
+if [ -e ../../broken ]; then
+  cat ../../broken >&2
+  exit 1
+fi
 while read -r line; do
   # Like the real CLI: nothing is printed before this request or a prompt.
   case "$line" in *'"subtype":"initialize"'*)
@@ -39,6 +44,12 @@ while read -r line; do
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"agents-initialize","response":{}}}'
     continue ;;
   esac
+  # Like the real one when nobody is signed in.
+  if [ -e ../../signedout ]; then
+    echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
+    echo '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}'
+    exit 1
+  fi
   if [ -n "$rejected" ]; then
     echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["'"$rejected"'"]}'
     exit 1

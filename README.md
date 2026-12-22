@@ -134,7 +134,9 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 
 - **Status** lists what is wrong with the settings or the definition, and every
   open task. A `#held` task waits for a person; its `reason` and `action` say
-  why and what to do. `retry` lets it go on, or says why it can't. `status`
+  why and what to do. `retry` lets it go on, or says why it can't. If nobody
+  is signed in to the agent's CLI, its tasks are held until you sign in and `retry`
+  each of them. `status`
   itself fails when no service is running, which is also so once it has given up
   after more than 10 crashes in a minute. `beamtalk run .` starts it again.
 - **Cancel** stops the agent at once. If that can't be recorded, since the disk is
