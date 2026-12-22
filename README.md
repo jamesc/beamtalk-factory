@@ -12,7 +12,84 @@ foreman. Blueprints aren't supported yet. **Automations aren't supported yet:**
 no trigger provider is registered, so a factory with an automation, enabled or not, is
 refused at load.
 
+## Try it
+
+From nothing to one finished task on your own Mac (or Linux), with Claude Code as
+the agent. It uses your Claude account.
+
+**This doesn't work everywhere yet.** The factory gives up on Claude Code if that
+prints nothing in its first 5 seconds, and normally it doesn't, unless a
+`SessionStart` hook is configured. The task then fails or is held. A fix is on its
+way in `beamtalk-agents`.
+
+**1. Install** Erlang/OTP 28 or 29 and the edge build of Beamtalk, which exists for
+Macs with Apple silicon and for Linux on x86-64. You also need git and
+[Claude Code](https://claude.com/claude-code).
+
+```bash
+brew install erlang
+curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --edge
+export PATH="$HOME/.beamtalk/bin:$PATH"
+beamtalk doctor     # checks the installation
+claude              # sign in once, then leave it with /exit
+```
+
+**2. Get this project**, and next to it make the smallest factory, with one worker
+and no repositories:
+
+```bash
+git clone https://github.com/jamesc/beamtalk-factory.git
+mkdir -p my-factory/workers/foreman
+cat > my-factory/factory.yaml <<'EOF'
+schemaVersion: "0.2.0"
+name: my-factory
+repositories: []
+workerDefaults:
+  model: sonnet
+EOF
+cat > my-factory/workers/foreman/worker.md <<'EOF'
+---
+workerRole: foreman
+---
+Do what the task says, then stop.
+EOF
+```
+
+**3. Start the service** and give it a task. The first start also builds the
+project:
+
+```bash
+cd beamtalk-factory
+export FACTORY_ROOT="$PWD/../my-factory"
+beamtalk run .
+beamtalk run --connect Main main: -- start "Create a file hello.txt that says hello"
+```
+
+That prints the task's id. Ask how it is going until it says `no open tasks`:
+
+```bash
+beamtalk run --connect Main main: -- status
+```
+
+**4. Look at the work.** Each task has a directory named after its id, and a
+journal that ends with `TaskCompleted`, or `TaskFailed` and the reason:
+
+```bash
+cat .factory/workspaces/*/hello.txt
+tail -n 1 .factory/journal/*.jsonl
+```
+
+To stop a task, use `beamtalk run --connect Main main: -- cancel <task>`. To stop
+the service, use `beamtalk workspace stop`; open tasks go on at the next start.
+
+The agent may change files in its workspace. Whatever it would have to ask
+permission for, such as most shell commands, is refused for now.
+
 ## Building
+
+Needs a build of Beamtalk from 22 December 2026 or later, such as the edge build.
+Older ones build the project and pass its tests, but refuse the `--connect`
+commands below. That includes the nightly build of 20 December.
 
 ```bash
 just build
@@ -62,7 +139,12 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 
 - **Status** lists what is wrong with the settings or the definition, and every
   open task. A `#held` task waits for a person; its `reason` and `action` say
-  why and what to do. `retry` lets it go on.
+  why and what to do. `retry` lets it go on, or says why it can't. `status`
+  itself fails when no service is running, which is also so once it has given up
+  after more than 10 crashes in a minute. `beamtalk run .` starts it again.
+- **Cancel** stops the agent at once. If that can't be recorded, since the disk is
+  full for example, the command says so after some seconds. The task is closed as
+  soon as it can be, but goes on if the service is restarted before that.
 - **One service per data directory**, on one machine. A second one refuses to
   start. The lock of a killed service doesn't get in the way.
 - **After a restart**, also after `kill -9`, every open task goes on from its
@@ -80,6 +162,9 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
   delete it and retry the task, or cancel it.
+- **Secrets.** Refer to a secret by name, as `${NAME}`. Values written out in the
+  `env` or `headers` of an MCP server are masked in the journal and the log. Those
+  in its `args` are not: if the agent repeats one, it can end up in there.
 - **Not yet:** an agent doesn't get its worker's skills.
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the

@@ -146,8 +146,18 @@ def problems_of(service, task):
         found.append(f"{task}: ends with {kinds[-1]} {events[-1]['data']}")
     if "\n" in read(f"{service.data}/journal/{task}.jsonl.corrupt"):
         found.append(f"{task}: whole records were lost")
-    # The agent looks in the journal itself, so this doesn't depend on two clocks
-    # that agree: the node's can lag behind the system's.
+    # A turn that is in the journal can't be sent again, as far as the code goes:
+    # - A run sends only its current turn, and has none once it reports it as done.
+    #   Reports of an earlier attempt are dropped by their tag.
+    # - A task reads the journal before it starts a run. The journal does one thing
+    #   at a time, so what a dead task still had waiting there is written first.
+    # - `kill -9` doesn't lose what was written, only a power cut can. Such a turn
+    #   is not in the journal then.
+    # - An agent that outlives its node gets no new prompt. One it reads late was
+    #   sent before the next node had started.
+    # The agent looks in the journal itself. This used to compare the times of the
+    # prompt and of the event, and failed once on CI. Probably the machine's clock
+    # was set just then: the node's clock follows up to some seconds later.
     said = [a[1] for a in service.agents() if a[3] == task]
     if "late" in said:
         found.append(f"{task}: prompted again after its turn was recorded")
