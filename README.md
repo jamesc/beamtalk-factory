@@ -198,7 +198,7 @@ just build
 just test
 just check-cli      # the command in cli/, with its tests and against a real service
 just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
-just check-permissions    # tries to get past the permissions, with the real Claude Code CLI
+just check-permissions    # tries to get past the permissions, with the real CLIs
 ```
 
 ## Running
@@ -354,7 +354,8 @@ says which definition the task uses), `status`,
   lower case), `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Anything
   else that an agent or an MCP server needs goes under the worker's `secrets`,
   even if it is no secret, such as the settings for another API provider.
-  `SSH_AUTH_SOCK` is only there with the level `all`.
+  `SSH_AUTH_SOCK` is only there with the level `all`. Below it, Codex gets a
+  `CODEX_HOME` and a `TMPDIR` of its own; see [Codex](#codex).
 - **An agent can read files.** It runs as the service's user with that user's
   `HOME`, which is how Claude Code and Codex find their login. So it can read what
   lies in there, such as SSH keys and other logins, and any `.env` file that this
@@ -430,6 +431,9 @@ A list of `tools` can stand next to `level`; see **MCP tools** below.
 | `commands` | The same, and the commands you list. If one of them runs files of the workspace, as tests and builds do, the agent can write those first, and so run anything as your user. |
 | `all` | Everything, without a question: any command, any file, the network. |
 
+This is about Claude Code; with Codex the levels mean something else, see
+[Codex](#codex).
+
 **`commands` prevents accidents and actions that nobody asked for. It is no sandbox
 against a hostile agent or repository.** With `just test` listed, an agent can change
 the `Justfile` or a test and then run it. That code has all the rights of the
@@ -491,18 +495,55 @@ only what the agents need.
   that opens every repository you can reach, and git ignores a bare repository that
   lies in a checkout, as its settings could run programs. The agent can't change a
   checkout's `.git/config` or hooks, unless by a program that it may run.
-- **Pushing.** Only list `git push origin HEAD` if `main` is protected on the server,
+- **Pushing.** Never list `git push *`: with `--receive-pack=<program>` it runs any
+  program. Only list `git push origin HEAD`, in just these words, and only if `main` is protected on the server,
   the token is limited to the one repository, and the agent is on a branch of its
   own. Git may also sign in with a credential helper of yours, which the example
   below shuts out. `gh pr create *` can publish any file through
   `--body-file`, `gh pr create --fill` can't.
-- **Codex** gives its agents full access, whatever they are told. So a worker with
-  the harness `codex` needs the level `all`; with another one its tasks wait, and
-  `status` says why.
+- **Other harnesses** than `claude-code` and `codex` need the level `all`; with another
+  one the worker's tasks wait, and `status` says why.
 - **`all` as root** is refused by Claude Code itself: use another user.
 - **What was refused** is in the journal with the end of the turn, as the tool with
   its command or path, and in `status` and on the dashboard. Secrets that the
   definition declares are masked there.
+
+#### Codex
+
+For a worker with the harness `codex` the levels are these:
+
+| Level | What the agent may do |
+|---|---|
+| `edit` | Run any command, but in Codex's sandbox: it can only write in the task's workspace, and has no network. It can read all that the service's user can. |
+| `commands` | The same, and run the commands you list **outside the sandbox**, with all rights of the service's user. |
+| `all` | Everything, without a sandbox. |
+
+So tests that need no network run with `edit` already. `tools` works as with Claude
+Code.
+
+- **A listed command must start in the workspace's directory**, and the repositories
+  are in directories below it. So list `just my-repo/test` and not `just test`. The agents are told so. Nothing may stand
+  next to a listed command, not even one that would run in the sandbox.
+- **Never list `git` for an agent that you wouldn't give the level `all`.** Codex only
+  protects the `.git` of the workspace itself, not those of the repositories below
+  it. An agent can put hooks there, and programs into `.git/config`, and a
+  listed `git commit` or `git push` then runs them outside the sandbox.
+  `git -c core.hooksPath=/dev/null` stops the hooks, but not the programs. A second
+  repository that the agent creates inside the clone can do the same. Let a
+  worker with Claude Code commit and push, or do it yourself: fetch from
+  the agent's clone into one of your own, and push from there. The agent can commit
+  in the sandbox without any listed command.
+- **Its own `CODEX_HOME`.** Below `all`, a worker's agents don't use your `~/.codex`
+  (or the service's `CODEX_HOME`): a session doesn't start with rules
+  (`rules/*.rules`) in it, which Codex writes when you choose to always allow a
+  command. They have `<FACTORY_DATA>/workspaces/.codex/<worker>`, with a link to
+  your `auth.json`, so `codex login` signs them in too. A login in the system's
+  keyring isn't found. Your settings don't apply; what a worker needs, such as
+  another API provider, goes into a `config.toml` there. Nothing in it can widen
+  the level.
+- **`TMPDIR`** is `.factory-tmp` in the workspace, since the sandbox doesn't let
+  agents write in `/tmp`.
+- **Checked** with Codex 0.179.0 on Linux, by `just check-permissions`.
 
 ### An example that opens a pull request
 

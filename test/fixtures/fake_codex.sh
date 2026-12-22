@@ -12,8 +12,10 @@ turn() { echo '{"method":"turn/completed","params":{"threadId":"t","turn":{"id":
 while read -r line; do
   id=$(echo "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*) echo '{"id":'"$id"',"result":{}}' ;;
-    *'"method":"thread/start"'*) echo '{"id":'"$id"',"result":{"thread":{"id":"t"}}}' ;;
+    *'"method":"initialize"'*) echo '{"id":'"$id"',"result":{"codexHome":"'"$CODEX_HOME"'"}}' ;;
+    *'"method":"config/read"'*) echo '{"id":'"$id"',"result":{"config":{}}}' ;;
+    *'"method":"thread/start"'*)
+      echo '{"id":'"$id"',"result":{"thread":{"id":"t"},"sandbox":{"type":"readOnly"},"approvalPolicy":"on-request","approvalsReviewer":"user"}}' ;;
     *'"method":"turn/start"'*)
       echo '{"id":'"$id"',"result":{"turn":{"id":"u"}}}'
       echo '{"method":"error","params":{"error":{"message":"Reconnecting... 2/5"},"willRetry":true}}'
