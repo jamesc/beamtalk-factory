@@ -39,6 +39,9 @@ typed Value subclass: RunSpec
   /// Secrets for `setupCommands` only: the workspace may be shared with other
   /// workers, whose setup needs theirs. The agent of this run doesn't get them.
   field: setupSecretNames :: List(String) = #()
+  /// All other secrets that the definition declares. This run gets none of them,
+  /// but its agent may come across one, so they are masked too.
+  field: otherSecretNames :: List(String) = #()
   field: dotEnvPath :: String | Nil = nil
   field: backendConfig :: Dictionary = #{}
   field: model :: String | Nil = nil
@@ -102,13 +105,48 @@ typed Value subclass: RunSpec
       Result error: _ -> nil
     ]
 
+  /// A spec that a run got before this build was loaded has no such field.
+  setupSecretNames -> List(String) =>
+    (self hasField: #setupSecretNames) ifTrue: [self.setupSecretNames] ifFalse: [#()]
+
+  /// See `setupSecretNames`.
+  otherSecretNames -> List(String) =>
+    (self hasField: #otherSecretNames) ifTrue: [self.otherSecretNames] ifFalse: [#()]
+
   /// The values of `secretNames` and `setupSecretNames`, or one error naming those missing.
   secretValues -> Result(Dictionary, Exception) =>
     path := self.dotEnvPath
-    names := (self.secretNames ++ self.setupSecretNames) unique
+    names := (self.secretNames ++ self setupSecretNames) unique
     path isNil
       ifTrue: [SecretResolver resolveAll: names]
       ifFalse: [SecretResolver resolveAll: names dotEnv: path]
+
+  /// The values of `otherSecretNames` that are set. This run doesn't need them.
+  otherSecretValues -> Dictionary(String, String) =>
+    known := self.secretNames ++ self setupSecretNames
+    path := self.dotEnvPath
+    values := #{}
+    self otherSecretNames do: [:name |
+      (known includes: name) ifFalse: [
+        found := path isNil
+          ifTrue: [SecretResolver resolveAll: #(name)]
+          ifFalse: [SecretResolver resolveAll: #(name) dotEnv: path]
+        found match: [
+          Result ok: one -> values := values merge: one;
+          Result error: _ -> nil
+        ]
+      ]
+    ]
+    values
+
+  /// The environment that an agent gets on top of the service's own, which it
+  /// inherits: its secrets, and a blank for each one of somebody else that is
+  /// set there. The CLI's launcher can't unset a variable.
+  agentEnv: values :: Dictionary(String, String) -> Dictionary(String, String) =>
+    blanks := (self setupSecretNames ++ self otherSecretNames)
+      select: [:name | (SecretResolver isName: name) and: [(System getEnv: name) notNil]]
+    blanks inject: #{} into: [:acc :name | acc at: name put: ""]
+      |> merge: (self agentValues: values)
 
   /// Those of `values` that the agent may have.
   agentValues: values :: Dictionary(String, String) -> Dictionary(String, String) =>
@@ -127,7 +165,7 @@ typed Value subclass: RunSpec
       reasoning: self.reasoning
       systemPrompt: self.systemPrompt
       mcpServers: self.mcpServers
-      env: (self agentValues: values)
+      env: (self agentEnv: values)
 
   printString -> String =>
     "a RunSpec({self.runId}, worker: {self.worker}, harness: {self.harnessType})"
