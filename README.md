@@ -273,6 +273,9 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   such as with `code:load_binary`: that skips the migration of what the running
   tasks hold, and they crash. If you can't tell when a turn ends, stop the
   service and start it with the new build.
+  `:sync` doesn't load dependencies. If a new build changes one in
+  `beamtalk.toml`, stop the service between turns and start it again. Open tasks
+  go on; one that was held in between needs a retry.
 - **Going back to an older build.** Files of tasks with a blueprint have format 2.
   A build from before blueprints doesn't start with one in the journal
   directory: finish or cancel those tasks, and move their files away first. All
