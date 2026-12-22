@@ -302,8 +302,10 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 
 While the service runs, <http://127.0.0.1:8630/> lists its tasks with their
 status, position and token usage, and has a form that starts a task. Each task
-has a page with its runs, its tokens per stage and its journal. Apart from
-starting a task it only reads. It shows what the journal holds, where secrets
+has a page with its runs, its tokens per stage and its journal. The page of a
+task that waits at a gate has the question in full and a form for the answer. An
+answer from a page that shows an earlier question is refused: reload it. Apart
+from that and from starting a task the dashboard only reads. It shows what the journal holds, where secrets
 are masked already, and what `status` says of open tasks.
 
 The same data is JSON:
@@ -323,9 +325,11 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   loading. 504: no answer came, and the task may exist, so look before you try
   again.
 - **Who can use it.** It listens on the loopback address only and has no login:
-  every program and user on the machine can read it and start tasks, and that
-  includes an agent that is allowed to make HTTP requests. Turn it off with
-  `FACTORY_DASHBOARD_PORT=off` where that matters.
+  every program and user on the machine can read it, start tasks and answer at a
+  gate, and that includes an agent that is allowed to make HTTP requests. The
+  journal says of such an answer only that it came through the dashboard. Turn it
+  off with `FACTORY_DASHBOARD_PORT=off` where that matters, as for a factory
+  whose gates do.
 - **Other web pages** can't use it through your browser: requests must name
   127.0.0.1 or localhost as `Host`, a POST from another origin is refused, the
   form needs its token and the API takes `application/json` only.
