@@ -27,49 +27,73 @@ typed Value subclass: Watcher
   watch: only :: Dictionary | Nil
       with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
     current := client
-    // For each task the number of its last record that was seen, and its state.
-    seen :: Dictionary(String, Tuple) := #{}
-    first := true
+    // Each open task as it was at the last look, or nil before the first.
+    seen :: Dictionary(String, Dictionary) | Nil := nil
     missed := 0
     round := 0
     [self.rounds isNil or: [round < self.rounds]] whileTrue: [
       round := round + 1
-      (self tasks: only seen: seen with: current) match: [
-        Result ok: tasks -> [
+      (self look: only since: seen with: current) match: [
+        Result ok: looks -> [
           missed > 0 ifTrue: [self.screen sayError: "the factory answers again"]
           missed := 0
-          tasks do: [:task :: Dictionary |
-            id := task at: "id"
-            known := seen at: id ifAbsent: [nil]
-            before := known ifNil: [first ifTrue: [self greet: task] ifFalse: [{0, ""}]]
-            seen := seen at: id put: (self news: task after: before with: current)
+          before := seen
+          now :: Dictionary(String, Dictionary) := #{}
+          looks do: [:look :: Tuple |
+            {task, records} := look
+            self tell: task records: records before: before
+            (self isOver: task) ifFalse: [now := now at: (task at: "id") put: task]
           ]
-          first := false
-          ended := tasks detect: [:task | only notNil and: [self isOver: task]] ifNone: [nil]
-          ended isNil
-            ifFalse: [^Result ok: ((ended at: "status") =:= "completed" ifTrue: [0] ifFalse: [1])]
-          over := tasks select: [:task | self isOver: task]
-          over do: [:task | seen := seen removeKey: (task at: "id")]
+          seen := now
+          (only notNil and: [now isEmpty]) ifTrue: [
+            {task, _} := looks first
+            ^Result ok: ((TaskText stateOf: task) =:= "completed" ifTrue: [0] ifFalse: [1])
+          ]
         ] value;
         Result error: failure -> [
-          failure exitCode =:= 3 ifFalse: [^Result error: failure]
+          failure temporary ifFalse: [^Result error: failure]
           missed =:= 0 ifTrue: [self.screen sayError: "the factory does not answer; waiting for it"]
           missed := missed + 1
           missed > self.patience ifTrue: [^Result error: failure]
-          current := (self.finder find) valueOr: current
+          current := (self finderOf: current) find valueOr: current
         ] value
       ]
       self.screen pause: self.intervalMs
     ]
     Result ok: 0
 
-  isOver: task :: Dictionary -> Boolean =>
-    #("completed", "failed", "cancelled") includes: (task at: "status" ifAbsent: [""])
+  /// Finds the same service after a restart, on another port, and no other one.
+  finderOf: client :: ServiceClient -> ServiceFinder =>
+    self.finder withData: client data
 
-  /// The tasks to look at in this round: those that are open, and those that were
-  /// a moment ago.
+  isOver: task :: Dictionary -> Boolean =>
+    #("completed", "failed", "cancelled") includes: (TaskText stateOf: task)
+
+  /// The tasks of this round, each with its new records. All or nothing, so that
+  /// after an answer that failed nothing is told twice or left out.
+  look: only :: Dictionary | Nil
+      since: seen :: Dictionary(String, Dictionary) | Nil
+      with: client :: ServiceClient -> Result(List(Tuple), CommandFailure) =>
+    ids := seen isNil ifTrue: [#()] ifFalse: [seen keys]
+    asked := self tasks: only seen: ids with: client
+    asked isError ifTrue: [^Result error: asked error]
+    looks :: List(Tuple) := #()
+    asked unwrap do: [:found :: Dictionary |
+      before := seen isNil ifTrue: [found] ifFalse: [seen at: (found at: "id") ifAbsent: [nil]]
+      told := before isNil ifTrue: [0] ifFalse: [before at: "events"]
+      page := self recordsOf: found after: told with: client
+      page isError ifTrue: [^Result error: page error]
+      records := page unwrap
+      // One that is over has no short id any more.
+      name := TaskText nameOf: (before ifNil: [found])
+      last := records isEmpty ifTrue: [told] ifFalse: [records last at: "id"]
+      looks := looks add: {found merge: #{"short" => name, "events" => last}, records}
+    ]
+    Result ok: looks
+
+  /// Those that are open, and those of `seen`, which were a moment ago.
   tasks: only :: Dictionary | Nil
-      seen: seen :: Dictionary(String, Tuple)
+      seen: seen :: List(String)
       with: client :: ServiceClient -> Result(List(Dictionary), CommandFailure) =>
     only isNil
       ifFalse: [^(client get: "/api/tasks/{only at: "id"}") map: [:task :: Dictionary | #(task)]]
@@ -77,56 +101,51 @@ typed Value subclass: Watcher
     open isError ifTrue: [^Result error: open error]
     tasks :: List(Dictionary) := open unwrap at: "tasks"
     ids := tasks collect: [:task | task at: "id"]
-    seen keys sort do: [:id |
-      (ids includes: id) ifFalse: [
-        gone := client get: "/api/tasks/{id}"
-        gone isError ifTrue: [^Result error: gone error]
-        tasks := tasks add: gone unwrap
-      ]
+    (seen reject: [:id | ids includes: id]) sort do: [:id |
+      gone := client get: "/api/tasks/{id}"
+      gone isError ifTrue: [^Result error: gone error]
+      tasks := tasks add: gone unwrap
     ]
     Result ok: tasks
 
-  /// What is known at the start is not told again, only where it stands.
-  greet: task :: Dictionary -> Tuple(Integer, String) =>
-    self.json
-      ifTrue: [self.screen say: (Json generate: (task removeKey: "journal"))]
-      ifFalse: [self.screen say: (TaskText headOf: task)]
-    {task at: "events", TaskText stateOf: task}
-
-  /// Tells what is new, and answers what is known now.
-  news: task :: Dictionary
-      after: before :: Tuple(Integer, String)
-      with: client :: ServiceClient -> Tuple(Integer, String) =>
-    {last, state} := before
+  recordsOf: task :: Dictionary
+      after: told :: Integer
+      with: client :: ServiceClient -> Result(List(Dictionary), CommandFailure) =>
+    records :: List(Dictionary) := #()
+    last := told
     count :: Integer := task at: "events"
-    more := count > last
+    more := count > told
     [more] whileTrue: [
-      more := false
-      (client get: "/api/tasks/{task at: "id"}?after={last}") match: [
-        Result ok: #{"journal" => journal} -> [
-          records :: List(Dictionary) := journal at: "records"
-          records do: [:record | self tell: record of: task]
-          records isEmpty ifFalse: [
-            last := records last at: "id"
-            more := journal at: "more"
-          ]
-        ] value;
-        _ -> nil
-      ]
+      page := client get: "/api/tasks/{task at: "id"}?after={last}"
+      page isError ifTrue: [^Result error: page error]
+      journal :: Dictionary := page unwrap at: "journal"
+      found :: List(Dictionary) := journal at: "records"
+      records := records ++ found
+      last := found inject: last into: [:_ :record | record at: "id"]
+      more := found isEmpty not and: [last < count]
     ]
-    now := TaskText stateOf: task
-    (now =:= "held" and: [state =/= now and: [self.json not]]) ifTrue: [
+    Result ok: records
+
+  /// Tells what is new about `task` since `before`. At the first look that is only
+  /// where it stands.
+  tell: task :: Dictionary
+      records: records :: List(Dictionary)
+      before: before :: Dictionary(String, Dictionary) | Nil -> Watcher =>
+    before isNil ifTrue: [
+      self.screen say: (self.json
+        ifTrue: [Json generate: (task removeKey: "journal")]
+        ifFalse: [TaskText headOf: task]
+      )
+      ^self
+    ]
+    records do: [:record |
+      line := self.json ifTrue: [Json generate: record] ifFalse: [TaskText record: record of: task]
+      line isNil ifFalse: [self.screen say: line]
+    ]
+    last := before at: (task at: "id") ifAbsent: [#{}]
+    held := (TaskText stateOf: task) =:= "held" and: [(TaskText stateOf: last) =/= "held"]
+    (held and: [self.json not]) ifTrue: [
       why := (task at: "reason" ifAbsent: [nil]) ifNil: [""]
       self.screen say: (TaskText line: "is held and needs you: {why}" of: task)
     ]
-    {last, now}
-
-  /// Whether it said something.
-  tell: record :: Dictionary of: task :: Dictionary -> Boolean =>
-    self.json ifTrue: [
-      self.screen say: (Json generate: record)
-      ^true
-    ]
-    line := TaskText record: record of: task
-    line isNil ifFalse: [self.screen say: line]
-    line notNil
+    self

@@ -196,6 +196,7 @@ just build
 
 ```bash
 just test
+just check-cli      # the command in cli/, with its tests and against a real service
 just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
 just check-permissions    # tries to get past the permissions, with the real Claude Code CLI
 ```
@@ -352,6 +353,42 @@ says which definition the task uses), `status`,
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.
+
+### The command `factory`
+
+A short command for the same things, from any folder. It needs Erlang on the `PATH`:
+
+```bash
+just install-cli                    # builds it and copies it to ~/.local/bin/factory
+factory start "Fix the login page"
+factory status                      # problems, and every open task, in 80 columns
+factory watch                       # a line for each new thing; with a task until that is over
+factory diff 9f0914                 # what was changed in its workspace, also once it is over
+factory approve 9f0914              # shows the question, asks, then answers "approved"
+factory revise 9f0914 "keep the old greeting too"
+factory answer 9f0914 "yes, but only the first one"
+factory cancel 9f0914
+factory retry 9f0914
+factory open 9f0914                 # its page of the dashboard in the browser
+```
+
+- **Which factory it uses.** The one whose data directory `--data` or
+  `FACTORY_DATA` names; else the one whose project folder you are in; else the only
+  one that runs. If several are left it lists them and does nothing. It talks to the
+  dashboard's port, so it can't reach a service with `FACTORY_DASHBOARD_PORT=off`;
+  there the longer form above still works.
+- **A text that an open task has already** starts nothing until you say yes.
+- **In a script** nothing is asked. `start` then refuses such a text unless there is
+  `--again`, and an answer needs the number of its question, as in
+  `factory approve 9f0914 --question 8`, so that it can't answer a later one.
+- **`--json`** gives JSON instead of text, one object, or with `watch` one on each
+  line: first the tasks as they are, then each new record of the journal.
+- **Exit codes:** 0 done, 1 refused or failed (`watch` with a task: it ended, but
+  not as completed), 2 wrong usage, 3 no factory is running, 4 it is not known
+  whether it was done, so look before you try again.
+- `watch` waits up to a minute for a service that starts again.
+- Control characters in what agents wrote are replaced before they reach your
+  terminal.
 
 ### What agents may do
 

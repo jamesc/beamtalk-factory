@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 
-from kill_rounds import PROJECT, Service
+from kill_rounds import PROJECT, Service, read
 
 failures = []
 
@@ -100,11 +100,22 @@ def check_all(factory, service, base):
     while factory("status")[0] != 0 and time.time() < end:
         time.sleep(0.5)
 
+    told = open(base + "/told", "w+")
+    watch = subprocess.Popen([factory.path, "watch"], cwd=service.copy, stdin=subprocess.DEVNULL,
+                             stdout=told, stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(4)
     code, answer = factory.json("start", "say hello")
     check("start answers the id", code == 0 and "id" in answer and "definition" in answer, (code, answer))
     started = answer.get("id", "none")
     code, out, err = factory("watch", started)
-    check("watch follows a task to its end", code == 0 and "is completed" in out, (code, out, err))
+    check("watch of a task ends with it", code == 0 and "completed" in out, (code, out, err))
+    name = started[-6:]
+    end = time.time() + 20
+    while f"{name}  is completed" not in read(told.name) and time.time() < end:
+        time.sleep(0.5)
+    out = read(told.name)
+    check("watch follows a task from its start to its end",
+          f"{name}  is new: say hello" in out and f"{name}  is completed" in out, out)
     code, out, err = factory("diff", started)
     check("diff works for a task that is over", code == 0, (code, out, err))
     code, out, err = factory("open", started)
@@ -157,12 +168,9 @@ def check_all(factory, service, base):
                            timeout=60)
     check("the output can go to a program that ends first",
           piped.stdout.startswith("usage") and piped.stderr == "", (piped.stdout, piped.stderr))
-    watch = subprocess.Popen([factory.path, "watch"], cwd=service.copy, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-    time.sleep(4)
     os.killpg(watch.pid, signal.SIGINT)
     try:
-        watch.communicate(timeout=10)
+        watch.wait(timeout=10)
         check("Ctrl-C ends watch", True, "")
     except subprocess.TimeoutExpired:
         os.killpg(watch.pid, signal.SIGKILL)

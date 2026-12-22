@@ -16,6 +16,17 @@ test:
 kill-rounds rounds="6" tasks="24": build
     python3 scripts/kill_rounds.py {{rounds}} {{tasks}}
 
+# Install the command `factory` for this user
+install-cli:
+    cd cli && beamtalk build --escript --entry "FactoryCommand main:" -o factory
+    mkdir -p ~/.local/bin
+    install -m 755 cli/factory ~/.local/bin/factory
+
+# Test the command, and run each part of it against a real service
+check-cli: build
+    cd cli && beamtalk test
+    python3 scripts/check_command.py
+
 # Try to get past the permissions of an agent, with the real Claude Code CLI
 check-permissions: build
     python3 scripts/check_permissions.py
