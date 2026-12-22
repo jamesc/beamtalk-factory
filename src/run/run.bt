@@ -21,6 +21,12 @@
 /// **Deadlines.** The whole run, each turn, a turn with no events (a stall)
 /// and opening the session each have a limit in `RunSpec`.
 ///
+/// **The report.** After the end of a turn the backend is asked for its token
+/// count. That has a limit of its own (`reportMs`), so neither the turn's nor
+/// the stall limit counts any more. If the report is late or never comes, the
+/// turn is over all the same, with an unknown count, and is not a failed
+/// attempt: the run goes on at once in the same session with a new backend.
+///
 /// **Limits per turn.** With `limitsPerTurn`, the limit of the whole run and the
 /// number of attempts start afresh with every turn. That is for a run that does
 /// several pieces of work, where a late error must not cost the earlier ones.
@@ -127,6 +133,13 @@ typed Server subclass: Run
   /// How long the backend has to say what it could not read of a turn that
   /// timed out. The built-in ones look at their messages every second.
   class unreadMs -> Integer => 3000
+
+  /// How long the backend has to report on a turn that has ended.
+  class reportMs -> Integer => 10000
+
+  /// The usage of a turn that nobody has reported on.
+  class unknownUsage -> Dictionary =>
+    #{"inputTokens" => nil, "outputTokens" => nil, "totalTokens" => nil}
 
   /// Starts a run with the built-in backends.
   class start: spec :: RunSpec owner: owner :: Actor -> Run =>
@@ -239,6 +252,7 @@ typed Server subclass: Run
       {#said, text} -> self.said := text;
       {#turnOver, _} -> self onTurnOver;
       {#unread, turn, text} -> self onUnread: text turn: turn;
+      {#unreported, _} -> self reportLost: "the backend ended before it reported on the turn";
       {#turnDone, _, usage, transcript} -> self onTurnDone: usage transcript: transcript;
       {#cannotResume, err} -> self conclude: #cannotResume error: err;
       {#failed, err, retryable} -> self failed: err retryable: retryable;
@@ -308,7 +322,7 @@ typed Server subclass: Run
 
   disarmTurn -> Nil =>
     self.givingUp := nil
-    #(#start, #turn, #stall, #unread) do: [:name | self disarm: name]
+    #(#start, #turn, #stall, #unread, #report) do: [:name | self disarm: name]
 
   onDeadline: name :: Symbol ref: ref :: Reference -> Nil =>
     live := (self.timers at: name ifAbsent: [nil]) match: [
@@ -323,6 +337,7 @@ typed Server subclass: Run
       #turn -> self giveUp: "the turn timed out after {self.spec turnTimeoutMs} ms";
       #stall -> self checkStall;
       #unread -> self onUnread: nil;
+      #report -> self reportLost: "the backend did not report on the turn within {Run reportMs} ms";
       #retry -> self launch;
       #orphans -> self onReaped: self.tag;
       _ -> nil
@@ -343,7 +358,8 @@ typed Server subclass: Run
   /// the answer is awaited, and then counts as any other.
   giveUp: hint :: String -> Nil =>
     self.givingUp isNil ifFalse: [^nil]
-    self.turnOver ifTrue: [^self timedOut: hint]
+    // An earlier build left the turn's timers running after its end.
+    self.turnOver ifTrue: [^self reportLost: hint]
     self.givingUp := hint
     self arm: #unread after: Run unreadMs
     self.attempt askUnread!
@@ -358,6 +374,8 @@ typed Server subclass: Run
   onUnread: text :: String | Nil -> Nil =>
     hint := self.givingUp
     hint isNil ifTrue: [^nil]
+    // As in `giveUp:`.
+    self.turnOver ifTrue: [^self reportLost: hint]
     self timedOut: (text isNil ifTrue: [hint] ifFalse: [hint ++ " ({text})"])
 
   /// One timer per quiet period, not one per event: on expiry, wait out what
@@ -552,9 +570,24 @@ typed Server subclass: Run
     hint := "the backend did not confirm the session that the last turn ran in"
     self conclude: #cannotResume error: (self errorOf: #resource_error hint: hint)
 
+  /// The turn kept its limits; what is still to come has its own.
   onTurnOver -> Nil =>
-    self.turnOver := self.current notNil
-    nil
+    self.current isNil ifTrue: [^nil]
+    self.turnOver := true
+    self disarmTurn
+    self arm: #report after: Run reportMs
+
+  /// The work is done, so this costs no attempt. But the backend is stuck or
+  /// gone, so what is left to do needs another one. Each time that happens a
+  /// turn is over, so it can't go on for ever.
+  reportLost: why :: String -> Nil =>
+    self.turnOver ifFalse: [^nil]
+    self settleTurn
+    self completeIfDone ifTrue: [^nil]
+    self.lastError := self errorOf: #timeout_error hint: why
+    self.relaunchNow := true
+    Logger warning: "run {self.spec runId}: {why}; its token count is unknown"
+    self stopAttempt
 
   /// Records a turn that ended without the backend getting to report on it.
   settleTurn -> Nil =>
@@ -562,9 +595,7 @@ typed Server subclass: Run
     // A resume the backend never confirmed may have been another session. The
     // next attempt finds out.
     (self mustResume and: [self.confirmed not]) ifTrue: [self.doubtful := true]
-    self
-      completeTurn: #{"inputTokens" => 0, "outputTokens" => 0, "totalTokens" => 0}
-      transcript: nil
+    self completeTurn: Run unknownUsage transcript: nil
 
   onTurnDone: usage :: Dictionary transcript: transcript :: String | Nil -> Nil =>
     self.current isNil ifTrue: [^nil]
