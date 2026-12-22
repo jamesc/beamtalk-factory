@@ -26,6 +26,8 @@ typed Value subclass: TaskDigest
   /// The reason or outcome of the terminal record.
   field: ending :: String = ""
   field: runs :: List(RunSummary) = #()
+  /// The tokens of each stage's turns, in the order the stages first had one.
+  field: stageUsage :: List(Tuple(String, TokenCount)) = #()
   field: checkpoints :: List(Integer) = #()
   /// Why reading stopped before the end of the file, or nil.
   field: fault :: String | Nil = nil
@@ -34,6 +36,9 @@ typed Value subclass: TaskDigest
 
   /// How much of a prompt or reason a digest keeps.
   class excerptSize -> Integer => 500
+
+  /// The line for the turns in which an agent chose the way on.
+  class routing -> String => "(routing)"
 
   class forTask: id :: String -> TaskDigest =>
     TaskDigest new: #{#taskId => id, #state => (TaskState forTask: id)}
@@ -50,14 +55,6 @@ typed Value subclass: TaskDigest
 
   usage -> TokenCount =>
     TokenCount sum: (self.runs collect: [:r :: RunSummary | r usage])
-
-  /// The tokens of each stage, in the order the stages first ran.
-  usageByStage -> List(Tuple(String, TokenCount)) =>
-    stages := (self.runs collect: [:r :: RunSummary | r stage]) unique
-    stages collect: [:stage :: String |
-      mine := self.runs select: [:r :: RunSummary | r stage =:= stage]
-      {stage, (TokenCount sum: (mine collect: [:r :: RunSummary | r usage]))}
-    ]
 
   /// The digest after `event`, a record of `bytes` bytes with its newline.
   applying: event :: JournalEvent size: bytes :: Integer -> TaskDigest =>
@@ -110,7 +107,32 @@ typed Value subclass: TaskDigest
   withRunTurn: data :: Dictionary -> TaskDigest =>
     id := self textAt: "runId" in: data
     usage := TokenCount fromUsage: (data at: "usage" ifAbsent: [nil])
-    self withRun: id do: [:r :: RunSummary | r withTurn: usage]
+    run := self.runs detect: [:r :: RunSummary | r runId =:= id] ifNone: [nil]
+    run isNil ifTrue: [^self]
+    // The usage in the record is that of the session so far.
+    after := run withTurn: usage
+    (self withRun: id do: [:_ :: RunSummary | after])
+      withStageUsage: (self adding: after usage - run usage to: (self stageOf: data in: run))
+
+  /// The stage that a turn was for. A task without a blueprint doesn't say, and
+  /// has one per run.
+  stageOf: data :: Dictionary in: run :: RunSummary -> String =>
+    (data at: "purpose" ifAbsent: [nil]) =:= "route" ifTrue: [^TaskDigest routing]
+    (data at: "stage" ifAbsent: [nil]) match: [
+      stage :: String -> stage;
+      _ -> run stage
+    ]
+
+  adding: count :: TokenCount to: stage :: String -> List(Tuple(String, TokenCount)) =>
+    known := self.stageUsage anySatisfy: [:pair |
+      {name, _} := pair
+      name =:= stage
+    ]
+    known ifFalse: [^self.stageUsage add: {stage, count}]
+    self.stageUsage collect: [:pair |
+      {name, sum} := pair
+      name =:= stage ifTrue: [{name, sum + count}] ifFalse: [pair]
+    ]
 
   withRun: id :: String do: change :: Block(RunSummary, RunSummary) -> TaskDigest =>
     self withRuns: (self.runs

@@ -283,7 +283,8 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 
 While the service runs, <http://127.0.0.1:8630/> lists its tasks with their
 status, position and token usage, and has a form that starts a task. Each task
-has a page with its runs, its tokens per stage and its journal. The page of a
+has a page with its runs, its tokens per stage and its journal. Turns in which an
+agent chose the way on count as `(routing)`, not for a stage. The page of a
 task that waits at a gate has the question in full and a form for the answer. An
 answer from a page that shows an earlier question is refused: reload it. Apart
 from that and from starting a task the dashboard only reads. It shows what the journal holds, where secrets
