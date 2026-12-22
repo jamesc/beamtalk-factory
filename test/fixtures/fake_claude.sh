@@ -29,6 +29,9 @@ if [ -e ../../pid ] && ps -o stat= -p "$(cat ../../pid)" | grep -qv '^Z'; then
   touch ../../overlap
 fi
 echo $$ > ../../pid
+# The skills it finds when it starts.
+rm -rf ../../skills-seen
+[ -d .claude/skills ] && cp -Rp .claude/skills ../../skills-seen
 while read -r line; do
   # Like the real CLI: nothing is printed before this request or a prompt.
   case "$line" in *'"subtype":"initialize"'*)
