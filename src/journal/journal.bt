@@ -20,17 +20,20 @@
 /// everything before it is kept, the bad tail is saved to `<file>.corrupt`, the
 /// file is cut back to the good part, and a warning naming the file is logged.
 /// See `faults`. Other tasks load normally. A record written by a newer format
-/// version instead raises `wire_version_unsupported` and touches nothing.
+/// version instead raises `wire_version_unsupported` and touches nothing. A file
+/// that cannot be repaired (full disk, say) does not stop the others loading:
+/// its good records are indexed, the fault says so, and the task refuses appends
+/// until a later `reload` repairs it.
 ///
 /// Limits to know:
 ///
 /// - One `Journal` per directory. `loadDirectory:` repairs files, so it is not a
 ///   safe read of a directory a live `Journal` owns.
-/// - A failed append raises `resource_error`. The file may then hold a partial
-///   record, or a whole record whose sync failed, so the task refuses further
-///   appends until `reload` repairs the file. After that reload the failed event
-///   is either absent (partial record, quarantined) or present (it was whole);
-///   the caller learns which from `task:`.
+/// - A failed append raises `resource_error`. The file may then hold a partial record, or a whole
+///   record whose sync failed, so the task refuses further appends until `reload` repairs the file,
+///   which also writes and syncs it again, as after a failed sync the record may never reach the
+///   disk otherwise. After that reload the failed event is either absent (partial record,
+///   quarantined) or present (it was whole); the caller learns which from `task:`.
 /// - A new event kind or a changed field needs a bump of `JournalEvent
 ///   currentVersion`; readers refuse a newer version.
 /// - Task ids that differ only in case name one file on a case-insensitive file
@@ -68,32 +71,27 @@ typed Actor subclass: Journal
     ]
     nil
 
-  /// Raise `resource_error` if a file operation failed.
-  class ensure: result :: Result(Nil, String) did: what :: String -> Nil =>
-    result isError ifTrue: [
-      Error
-        signalKind: #resource_error
-        class: #Journal
-        selector: #reload
-        hint: "cannot {what}: {result error}"
-    ]
-    nil
-
   class pathIn: dir :: String task: task :: String -> String =>
     dir ++ "/" ++ task ++ ".jsonl"
 
-  /// Read every `<id>.jsonl` under `dir`: `#{#index => ..., #faults => ...}`.
+  /// Read every `<id>.jsonl` under `dir`:
+  /// `#{#index => ..., #faults => ..., #unrepaired => ...}`, the last holding
+  /// the ids of the files that could not be written. The files of the tasks in
+  /// `unsynced` are written and synced again even if they read cleanly.
   /// An error (a newer format version, an unreadable file) is logged with the
   /// directory and raised, so a `Journal` never starts on a partial index.
   class loadDirectory: dir :: String -> Dictionary =>
-    [self loadFiles: dir]
+    self loadDirectory: dir unsynced: #()
+
+  class loadDirectory: dir :: String unsynced: unsynced :: List(String) -> Dictionary =>
+    [self loadFiles: dir unsynced: unsynced]
       on: Error
       do: [:err |
         Logger error: "journal {dir}: cannot load: {err message}: {err hint}"
         err signal
       ]
 
-  class loadFiles: dir :: String -> Dictionary =>
+  class loadFiles: dir :: String unsynced: unsynced :: List(String) -> Dictionary =>
     listing := File listDirectory: dir
     listing isError ifTrue: [
       Error
@@ -106,14 +104,25 @@ typed Actor subclass: Journal
     ) sort
     index := #{}
     faults := #()
+    unrepaired := #()
     ids do: [:id |
-      scan := Journal readTask: id in: dir
+      bytes := Journal bytesOf: id in: dir
+      scan := JournalScan ofBytes: bytes task: id
       scan state lastEventId > 0 ifTrue: [index := index at: id put: scan state]
-      scan isClean ifFalse: [faults := faults add: (Journal repair: scan task: id in: dir)]
+      // `#[fault or nil, whether the file is now written and synced]`
+      #[fault, written] := scan isClean
+        ifTrue: [
+          (unsynced includes: id)
+            ifTrue: [Journal resync: id bytes: bytes in: dir]
+            ifFalse: [#[nil, true]]
+        ]
+        ifFalse: [Journal repair: scan task: id bytes: bytes in: dir]
+      fault isNil ifFalse: [faults := faults add: fault]
+      written ifFalse: [unrepaired := unrepaired add: id]
     ]
-    #{#index => index, #faults => faults}
+    #{#index => index, #faults => faults, #unrepaired => unrepaired}
 
-  class readTask: id :: String in: dir :: String -> JournalScan =>
+  class bytesOf: id :: String in: dir :: String -> Binary =>
     path := self pathIn: dir task: id
     bytes := File readBinary: path
     bytes isError ifTrue: [
@@ -123,20 +132,55 @@ typed Actor subclass: Journal
         selector: #reload
         hint: "cannot read {path}: {bytes error}"
     ]
-    JournalScan ofBytes: bytes unwrap task: id
+    bytes unwrap
+
+  /// Write and sync a clean file again: its last record may be in memory only.
+  class resync: id :: String bytes: bytes :: Binary in: dir :: String -> Array =>
+    path := self pathIn: dir task: id
+    (JournalWriter replace: path with: bytes) match: [
+      Result ok: _ -> #[nil, true];
+      Result error: why ->
+        #[
+          self unrepaired: path line: 0 reason: "cannot sync: {why}" dropped: 0 quarantine: "",
+          false
+        ]
+    ]
 
   /// Save the bad tail beside the file (synced), cut the file back to the good
-  /// prefix (synced temp file, then rename), log a warning naming the file,
-  /// answer the fault. Works on bytes.
-  class repair: scan :: JournalScan task: id :: String in: dir :: String -> JournalFault =>
+  /// prefix (synced temp file, then rename), and log a warning naming the file.
+  /// Answers `#[fault, whether both writes succeeded]`. Works on bytes.
+  class repair: scan :: JournalScan
+      task: id :: String
+      bytes: whole :: Binary
+      in: dir :: String -> Array =>
     path := self pathIn: dir task: id
     sidecar := path ++ ".corrupt"
-    whole := (File readBinary: path) unwrap
-    total := Erlang erlang byte_size: whole
-    tail := Erlang binary part: whole with: scan goodSize with: total - scan goodSize
-    good := Erlang binary part: whole with: 0 with: scan goodSize
-    self ensure: (JournalWriter append: tail to: sidecar) did: "save the bad tail of {path}"
-    self ensure: (JournalWriter replace: path with: good) did: "cut {path} back to its good records"
+    tail := whole part: scan goodSize size: whole size - scan goodSize
+    good := whole part: 0 size: scan goodSize
+    saved := self save: tail to: sidecar
+    saved isError ifTrue: [
+      ^#[
+        self
+          unrepaired: path
+          line: scan badLine
+          reason: "{scan reason}; repair failed: {saved error}"
+          dropped: scan dropped
+          quarantine: "",
+        false
+      ]
+    ]
+    cut := JournalWriter replace: path with: good
+    cut isError ifTrue: [
+      ^#[
+        self
+          unrepaired: path
+          line: scan badLine
+          reason: "{scan reason}; repair failed: {cut error}"
+          dropped: scan dropped
+          quarantine: sidecar,
+        false
+      ]
+    ]
     fault := JournalFault
       file: path
       line: scan badLine
@@ -144,7 +188,29 @@ typed Actor subclass: Journal
       dropped: scan dropped
       quarantine: sidecar
     Logger warning: "journal {path}: line {scan badLine}: {scan reason}; kept {scan badLine - 1} record(s), moved {scan dropped} line(s) to {sidecar}"
-    fault
+    #[fault, true]
+
+  /// Add `tail` to the quarantine file and sync it. A repair that is retried
+  /// finds its tail already there, and writes the file again without adding it.
+  class save: tail :: Binary to: sidecar :: String -> Result(Nil, String) =>
+    before := Binary empty
+    (File exists: sidecar) ifTrue: [
+      (File readBinary: sidecar) match: [
+        Result ok: bytes -> before := bytes;
+        Result error: why -> ^Result error: "read {sidecar}: {why}"
+      ]
+    ]
+    saved := before size >= tail size
+      and: [(before part: before size - tail size size: tail size) =:= tail]
+    JournalWriter replace: sidecar with: (saved ifTrue: [before] ifFalse: [before concat: tail])
+
+  class unrepaired: path :: String
+      line: line :: Integer
+      reason: reason :: String
+      dropped: dropped :: Integer
+      quarantine: quarantine :: String -> JournalFault =>
+    Logger error: "journal {path}: {reason}; the task takes no more events until reload succeeds"
+    JournalFault file: path line: line reason: reason dropped: dropped quarantine: quarantine
 
   initialize -> Nil =>
     self.failed := Ets private: #set
@@ -194,7 +260,7 @@ typed Actor subclass: Journal
         signalKind: #resource_error
         class: #Journal
         selector: #append:task:
-        hint: "an earlier append to task {task} failed; call reload to repair its file first"
+        hint: "task {task}'s file could not be written; call reload to repair it first"
     ]
     current := known isNil ifTrue: [TaskState forTask: task] ifFalse: [known]
     stamped := event stamped: current lastEventId + 1 task: task at: Time nowMs
@@ -258,12 +324,14 @@ typed Actor subclass: Journal
   /// Files that did not read cleanly at the last `reload`.
   faults -> List(JournalFault) => self.faults
 
-  /// Rebuild the index from the files, repairing any that do not read cleanly,
-  /// and allow appends again to tasks whose last append failed. Answers the
-  /// faults found.
+  /// Rebuild the index from the files, repairing any that do not read cleanly
+  /// and syncing again those whose last append failed, and allow appends again
+  /// to every task whose file could be written. Answers the faults found.
   reload -> List(JournalFault) =>
-    loaded := Journal loadDirectory: self.dataDir
+    loaded := Journal loadDirectory: self.dataDir unsynced: self.failed keys
     self.index := loaded at: #index
     self.faults := loaded at: #faults
     self.failed removeAll
+    unrepaired :: List(String) := loaded at: #unrepaired
+    unrepaired do: [:id | self.failed at: id put: true]
     self.faults
