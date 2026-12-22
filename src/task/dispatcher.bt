@@ -3,6 +3,8 @@
 
 /// Dispatcher — starts tasks, watches them, and hands out run slots.
 ///
+/// - **Recovery.** When it starts, every open task of the journal that has no
+///   actor gets one. That is the restart of the service, and of this actor.
 /// - **Start.** `start:` answers the new task's id once `TaskCreated` is on disk.
 /// - **Slots.** At most `maxRuns` tasks run an agent at a time; the others
 ///   queue, the oldest first. A task that waits or is held has no slot.
@@ -49,13 +51,29 @@ typed Server subclass: Dispatcher
     (self hasField: #store) ifFalse: [self.store := (FactoryStore named: #factory_store) unwrap]
     (self hasField: #pool) ifFalse: [self.pool := (TaskSupervisor named: #factory_tasks) unwrap]
     self.pool children do: [:task | self adopt: task]
+    self recover
+
+  /// Starts every open task that has no actor. Tries again while the journal
+  /// doesn't answer.
+  recover -> Nil =>
+    open := (self hasField: #journal)
+      ifTrue: [[self.journal openTasks] on: Error do: [:_ | nil]]
+      ifFalse: [nil]
+    open isNil ifTrue: [
+      Timer send: #recover to: self after: self.settings backoff initialInterval
+      ^self dispense
+    ]
+    open do: [:state :: TaskState | self relaunch: state taskId]
     self dispense
 
   /// Takes over a task started by an earlier dispatcher.
   adopt: task :: Task -> Nil =>
-    // One that ends just now is no longer of interest, or is found crashed.
     known := [task status taskId] on: Error do: [:_ | nil]
-    known isNil ifTrue: [^nil]
+    known isNil ifTrue: [
+      // It is ending, or hangs. No task may have two actors.
+      [task kill] on: Error do: [:_ | nil]
+      ^nil
+    ]
     self watch: task as: known
     slot := [task slot] on: Error do: [:_ | #none]
     slot =:= #held ifTrue: [self.running := self.running add: known]
@@ -230,6 +248,7 @@ typed Server subclass: Dispatcher
     msg match: [
       {#DOWN, ref, #process, _, reason} -> self down: ref reason: reason;
       {#relaunch, id} -> self relaunch: id;
+      #recover -> self recover;
       _ -> nil
     ]
     nil

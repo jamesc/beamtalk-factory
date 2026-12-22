@@ -12,6 +12,10 @@ build:
 test:
     beamtalk test
 
+# Kill a real service at random moments and check that every task ends once
+kill-rounds rounds="6" tasks="24": build
+    python3 scripts/kill_rounds.py {{rounds}} {{tasks}}
+
 # Check formatting
 fmt:
     beamtalk fmt-check

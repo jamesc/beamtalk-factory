@@ -1,0 +1,272 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a restarted service makes of the tasks in its journal.
+///
+/// Each test writes a journal up to some event, as a killed service leaves it,
+/// and starts the parts on it.
+TestCase subclass: TaskRecoveryTest
+  field: base = nil
+  field: holder = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    File deleteAll: self.base
+    self.holder stop
+    self
+
+  journalDir => self.base ++ "/data/journal"
+
+  // --- Events ---
+  created => JournalEvent taskCreated: "manual" prompt: "p" target: "foreman"
+
+  entered: n => JournalEvent stageEntered: "foreman" attempt: n
+
+  started: n backend: backend =>
+    JournalEvent
+      runStarted: "foreman-{n}"
+      worker: "foreman"
+      backend: backend
+      sessionId: "session-9"
+      workspace: (self runner workspacePath: "t-1")
+
+  started => self started: 1 backend: "stub"
+
+  turn =>
+    JournalEvent
+      runTurnCompleted: "foreman-1"
+      turn: 1
+      usage: #{"inputTokens" => 1, "outputTokens" => 2, "totalTokens" => 3}
+      transcript: nil
+
+  stageDone => JournalEvent stageCompleted: "foreman" outputs: #{}
+
+  record: events as: id =>
+    journal := Journal spawnWith: #{#dataDir => self journalDir}
+    events do: [:e | journal append: e task: id]
+    journal stop
+
+  /// The workspace as the run of the last service left it.
+  makeWorkspace => (self runner prepare: "t-1" repositories: #()) unwrap
+
+  runner =>
+    (LocalRunner root: self.base ++ "/data/workspaces" os: "linux" setup: #() env: #{}) unwrap
+
+  /// The service on that journal, with these backend sessions.
+  start: sessions =>
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    settings := TaskFixture settingsIn: self.base director: director
+    made := TaskFixture on: self.base settings: settings director: director writer: nil
+    self.holder keep: made
+    made
+
+  /// Runs `t-1` from `events` to its end; answers the kinds that were added.
+  after: events sessions: sessions =>
+    self record: events as: "t-1"
+    self makeWorkspace
+    fx := self start: sessions
+    fx awaitClosed: "t-1"
+    self assert: fx journal faults equals: #()
+    (fx kinds: "t-1") drop: events size
+
+  prompts => self.holder held director prompts
+
+  ok => #{#turns => #(#ok)}
+
+  fresh =>
+    #(#StageEntered, #RunStarted, #RunTurnCompleted, #StageCompleted, #TaskCompleted)
+
+  // --- From each last event ---
+  testAfterTaskCreated =>
+    self assert: (self after: #(self created) sessions: #(self ok)) equals: self fresh
+
+  testAfterStageEntered =>
+    self
+      assert: (self after: #(self created, self entered: 1) sessions: #(self ok))
+      equals: self fresh
+    position := self.holder held journal task: "t-1"
+    self assert: position attempt equals: 2
+
+  testAfterRunStartedTheSessionIsResumed =>
+    self
+      assert: (self
+        after: #(self created, self entered: 1, self started)
+        sessions: #(#{#turns => #(#ok), #resumes => true})
+      )
+      equals: #(#RunStarted, #RunTurnCompleted, #StageCompleted, #TaskCompleted)
+    config := self.holder held director configs first
+    self assert: (config at: "resumeSessionId") equals: "session-9"
+    self assert: self prompts equals: #("p")
+
+  testASessionThatCannotBeResumedLeadsToAttemptTwo =>
+    self
+      assert: (self
+        after: #(self created, self entered: 1, self started)
+        sessions: #(#{#refuses => true}, self ok)
+      )
+      equals: #(#RunStarted) ++ self fresh
+    self
+      assert: (self.holder held journal task: "t-1") attempt
+      equals: 2
+
+  testASessionOfAnotherBackendIsNotResumed =>
+    self
+      assert: (self
+        after: #(self created, self entered: 1, self started: 1 backend: "claude-code")
+        sessions: #(self ok)
+      )
+      equals: self fresh
+
+  /// The run of attempt 2 had not reported its session yet.
+  testTheSessionOfAnEarlierAttemptIsNotResumed =>
+    self
+      assert: (self
+        after: #(self created, self entered: 1, self started, self entered: 2)
+        sessions: #(self ok)
+      )
+      equals: self fresh
+
+  testAfterTheLastTurnNothingIsRun =>
+    self
+      assert: (self after: #(self created, self entered: 1, self started, self turn) sessions: #())
+      equals: #(#StageCompleted, #TaskCompleted)
+    self
+      assert: self.holder held director spawns
+      equals: 0
+
+  testAfterStageCompletedNothingIsRun =>
+    self
+      assert: (self
+        after: #(self created, self entered: 1, self started, self turn, self stageDone)
+        sessions: #()
+      )
+      equals: #(#TaskCompleted)
+    self
+      assert: self.holder held director spawns
+      equals: 0
+
+  testAClosedTaskIsLeftAlone =>
+    events := #(self created, JournalEvent taskCompleted: "completed")
+    self record: events as: "a"
+    self record: #(self created) as: "b"
+    fx := self start: #(self ok)
+    fx awaitClosed: "b"
+    self assert: (fx kinds: "a") size equals: 2
+    self assert: fx director spawns equals: 1
+
+  // --- Limits ---
+  testTheLimitCountsAttemptsFromBeforeTheRestart =>
+    self record: #(self created, self entered: 1, self entered: 2, self entered: 3) as: "t-1"
+    fx := self start: #()
+    fx until: [(fx phaseOf: "t-1") =:= #held]
+    self assert: fx director spawns equals: 0
+
+  testAllOpenTasksGoOnWithinTheCap =>
+    ids := (1 to: 9) collect: [:n | "t-{n}"]
+    ids do: [:id | self record: #(self created) as: id]
+    fx := self start: #(#{#turns => #(#ok), #repeats => true})
+    ids do: [:id | fx awaitClosed: id]
+    self assert: fx director prompts size equals: 9
+    self assert: fx director mostAlive <= 4
+
+  testABlueprintTaskIsHeld =>
+    self
+      record: #(
+        self created,
+        self entered: 1,
+        self stageDone,
+        JournalEvent transitionChosen: "foreman" to: "next" reason: "r"
+      )
+      as: "t-1"
+    fx := self start: #()
+    fx until: [(fx phaseOf: "t-1") =:= #held]
+    self assert: ((fx statusOf: "t-1") reason includesSubstring: "blueprint")
+
+  // --- Files that do not read cleanly ---
+  path => Journal pathIn: self journalDir task: "t-1"
+
+  addToFile: text =>
+    File writeAll: self path contents: ((File readAll: self path) unwrap ++ text)
+
+  nl => String fromCodePoint: 10
+
+  testALastRecordThatWasCutOffDoesNotStopTheTask =>
+    self record: #(self created) as: "t-1"
+    self addToFile: "half a rec"
+    fx := self start: #(self ok)
+    fx awaitClosed: "t-1"
+    self assert: ((fx kinds: "t-1") drop: 1) equals: self fresh
+
+  /// The lost line may have been `TaskCompleted`.
+  testLostRecordsHoldTheTaskOverRestarts =>
+    self record: #(self created, self entered: 1) as: "t-1"
+    self addToFile: "rubbish" ++ self nl
+    fx := self start: #()
+    fx until: [(fx phaseOf: "t-1") =:= #held]
+    self assert: ((fx statusOf: "t-1") action includesSubstring: self path ++ ".corrupt")
+    // the file is clean by now, and no fault is reported any more
+    again := fx restartedWith: #(self ok)
+    self.holder keep: again
+    again until: [(again phaseOf: "t-1") =:= #held]
+    self assert: again journal faults equals: #()
+    self assert: again director spawns equals: 0
+    // retrying alone doesn't help
+    again dispatcher retry: "t-1"
+    again until: [(again phaseOf: "t-1") =:= #held]
+    File delete: self path ++ ".corrupt"
+    again dispatcher retry: "t-1"
+    again awaitClosed: "t-1"
+    self assert: (again kinds: "t-1") last equals: #TaskCompleted
+
+  testATaskWithLostRecordsCanBeCancelled =>
+    self record: #(self created) as: "t-1"
+    self addToFile: "rubbish" ++ self nl
+    fx := self start: #()
+    fx until: [(fx phaseOf: "t-1") =:= #held]
+    self assert: (fx dispatcher cancel: "t-1") equals: #TaskCancelled
+
+  testATaskWithoutAFirstRecordIsReported =>
+    self record: #(self created) as: "t-1"
+    File writeAll: self path contents: "rubbish" ++ self nl
+    fx := self start: #()
+    self assert: fx journal unreadableTasks equals: #("t-1")
+    // one that was cut off had not been answered to anyone
+    self record: #(self created) as: "t-2"
+    File writeAll: self journalDir ++ "/t-2.jsonl" contents: "half"
+    fx journal reload
+    self assert: fx journal unreadableTasks equals: #("t-1")
+
+  // --- Twice ---
+  testRestartsInTheMiddleOfATurn =>
+    fx := (self start: #(#{#turns => #(#quiet)})) loaded
+    id := fx start: "p"
+    fx until: [fx director prompts size =:= 1]
+    second := fx restartedWith: #(#{#turns => #(#quiet), #resumes => true})
+    self.holder keep: second
+    second until: [second director prompts size =:= 1]
+    third := second restartedWith: #(#{#turns => #(#ok), #resumes => true})
+    self.holder keep: third
+    third awaitClosed: id
+    self
+      assert: (third kinds: id)
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #RunStarted, #RunStarted, #RunTurnCompleted,
+        #StageCompleted, #TaskCompleted
+      )
+
+  testADispatcherStartsTasksThatHaveNoActor =>
+    fx := (self start: #(#{#turns => #(#quiet)}, #{#turns => #(#ok), #resumes => true})) loaded
+    id := fx start: "p"
+    fx until: [fx director prompts size =:= 1]
+    task := fx taskFor: id
+    fx dispatcher kill
+    task kill
+    self.holder keep: (fx withDispatcher: fx newDispatcher)
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
