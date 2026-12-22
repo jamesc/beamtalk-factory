@@ -62,8 +62,8 @@ typed Server subclass: Task
   // Writing it.
   state: outbox :: List(JournalEvent) = #()
   state: call :: BackendCall | Nil = nil
-  /// What `call` is for: `#load`, `#append`, `#reload` or `#compare`; or
-  /// `#backoff` until the next try, or `#none`.
+  /// What `call` is for: `#load`, `#append`, `#reload`, `#compare` or
+  /// `#lostRecords`; or `#backoff` until the next try, or `#none`.
   state: awaiting :: Symbol = #load
   /// Failures in a row.
   state: failures :: Integer = 0
@@ -226,6 +226,7 @@ typed Server subclass: Task
         #load -> self loaded: value;
         #append -> self recorded: (self.position applying: value);
         #reload -> self ask: #task: with: #(self.taskId) then: #compare;
+        #lostRecords -> self recordsLost: value =:= true;
         _ -> self compare: value
       ];
       Result error: e -> self on: step failed: e
@@ -253,8 +254,7 @@ typed Server subclass: Task
     self.position := events
       inject: (TaskState forTask: self.taskId)
       into: [:state :event | state applying: event]
-    self holdIfRecordsAreLost
-    self pump
+    self askForLostRecords
 
   /// The first event of the outbox is on disk, which makes `position` this.
   recorded: position :: TaskState -> Nil =>
@@ -307,9 +307,7 @@ typed Server subclass: Task
     last =:= expected ifFalse: [^self lostRecords: found]
     self isNew ifTrue: [^self notCreated: "the journal could not be written: {self.journalProblem}"]
     // The file may only now have been repaired.
-    self holdIfRecordsAreLost
-    self isHeld ifTrue: [^self journalWorks]
-    self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
+    self askForLostRecords
 
   lostRecords: found :: TaskState | Nil -> Nil =>
     last := found isNil ifTrue: [0] ifFalse: [found lastEventId]
@@ -322,13 +320,22 @@ typed Server subclass: Task
     self.cancelling ifTrue: [self pump]
     nil
 
-  holdIfRecordsAreLost -> Nil =>
-    (self.position isClosed or: [self.cancelling]) ifTrue: [^nil]
-    dir := self.settings journalDir
-    (Journal lostRecords: self.taskId in: dir) ifFalse: [^nil]
-    self
-      holdFor: "records of its journal could not be read, and may have said that work was done"
-      action: "look at {Journal pathIn: dir task: self.taskId}.corrupt; then delete it and retry the task, or cancel the task"
+  /// The journal reads the quarantine file, so that a slow disk doesn't keep
+  /// this task from its messages.
+  askForLostRecords -> Nil =>
+    self ask: #lostRecords: with: #(self.taskId) then: #lostRecords
+
+  /// Holds the task if records are lost, and goes on if not. A task that is
+  /// over, or is being cancelled, has no work that could be done twice.
+  recordsLost: lost :: Boolean -> Nil =>
+    path := Journal pathIn: self.settings journalDir task: self.taskId
+    (lost and: [(self.position isClosed or: [self.cancelling]) not]) ifTrue: [
+      self journalWorks
+      self
+        holdFor: "records of its journal could not be read, and may have said that work was done"
+        action: "look at {path}.corrupt; then delete it and retry the task, or cancel the task"
+    ]
+    self pump
 
   // --- A task that did not come to be ---
   isNew -> Boolean =>
