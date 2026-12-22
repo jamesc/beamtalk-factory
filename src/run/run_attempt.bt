@@ -14,6 +14,10 @@
 /// make the VM kill this process; the run then starts another attempt, which
 /// costs it no retry.
 ///
+/// The guard's death is usually dealt with by the `Run`. In case that is gone
+/// too, this process then kills the backend and stops. During `prepare:` it
+/// only notices afterwards, so a setup command can still run on until its end.
+///
 /// Nothing here raises: an uncaught error would be logged by OTP unmasked.
 /// Secret values are kept in a private table, never in a state slot, so they
 /// are absent from state dumps and need no block to hide them.
@@ -21,6 +25,7 @@ typed Server subclass: RunAttempt
   state: run :: Pid
   state: tag :: Reference
   state: guard :: RunGuard
+  state: guardRef :: Reference | Nil = nil
   state: spec :: RunSpec
   state: registry :: BackendRegistry
   /// The session to resume, or nil to start a new one.
@@ -38,6 +43,9 @@ typed Server subclass: RunAttempt
   /// The backend call under way, and which step its answer belongs to.
   state: call :: BackendCall | Nil = nil
   state: awaiting :: Symbol = #none
+
+  /// The worker's `mcpServers` and `backendConfig` can hold literal secrets.
+  class secretState -> List(Symbol) => #(#spec)
 
   // --- Reporting ---
   tell: payload :: Object -> Nil => self.run send: {#attempt, self.tag, payload}
@@ -57,10 +65,10 @@ typed Server subclass: RunAttempt
     self stop
     nil
 
-  /// Reports that there is no such session, and ends this attempt.
-  unknownSession: e :: Object doing: what :: String -> Nil =>
+  /// Reports that there is no session to resume, and ends this attempt.
+  sessionGone: e :: Object doing: what :: String -> Nil =>
     self tell: {
-      #unknownSession,
+      #sessionGone,
       (self errorOf: #resource_error doing: what detail: (self describe: e))
     }
     self stop
@@ -95,6 +103,7 @@ typed Server subclass: RunAttempt
   // --- Workspace and session ---
   initialize -> Nil =>
     self.secrets := Ets private: #set
+    self.guardRef := self.guard monitor
     nil
 
   begin -> Nil =>
@@ -174,6 +183,11 @@ typed Server subclass: RunAttempt
     nil
 
   handleInfo: msg :: Object -> Nil =>
+    guardDied := msg match: [
+      {#DOWN, ref, #process, _, _} -> ref =:= self.guardRef;
+      _ -> false
+    ]
+    guardDied ifTrue: [^self abandon]
     call := self.call
     call isNil ifTrue: [^nil]
     answer := call answerIn: msg
@@ -183,6 +197,12 @@ typed Server subclass: RunAttempt
     [self on: step answer: answer]
       on: Error
       do: [:e | self failWith: e doing: "handling the backend's answer"]
+    nil
+
+  /// Nothing holds the workspace any more, so the agent must not go on in it.
+  abandon -> Nil =>
+    (self hasField: #backend) ifTrue: [self.backend kill]
+    self stop
     nil
 
   on: step :: Symbol answer: answer :: Result(Object, Object) -> Nil =>
@@ -236,6 +256,8 @@ typed Server subclass: RunAttempt
     ]
     (self.mustResume and: [threadId =/= self.resumeId]) ifTrue: [^self notResumed]
     self.sessionId := self realId: threadId
+    // A backend without `sessionResult` will never say more than this.
+    (self.reports or: [self accepts: threadId]) ifFalse: [^nil]
     self reportThen: #opened
 
   notResumed -> Nil =>
@@ -250,7 +272,8 @@ typed Server subclass: RunAttempt
   /// Some backends only learn the session id once the first turn is under way,
   /// and answer the id they were asked for until then. So `startSession` alone
   /// does not prove a resume; the first id a report gives does, or shows that
-  /// another session was opened. False when this attempt can't go on.
+  /// another session was opened. Only for a backend that gives no reports does
+  /// the id from `startSession` count. False when this attempt can't go on.
   accepts: reported :: Object -> Boolean =>
     id := self realId: reported
     id isNil ifTrue: [^true]
@@ -332,15 +355,15 @@ typed Server subclass: RunAttempt
     ]
     self tell: {#turnDone, self.turnNumber, usage, report transcript}
 
-  /// Whether the backend says the session it was asked to resume does not
-  /// exist. It may only find out once a turn is under way.
-  isUnknownSession: e :: Object -> Boolean =>
+  /// Whether the backend says it can't resume the session, since there is none
+  /// or since it never can. It may only find out once a turn is under way.
+  isSessionGone: e :: Object -> Boolean =>
     self.resumeId isNil ifTrue: [^false]
     e match: [
-      a :: AgentError -> a kind =:= "unknown_session";
+      a :: AgentError -> #("unknown_session", "resume_unsupported") includes: a kind;
       _ -> false
     ]
 
   failBackend: e :: Object doing: what :: String -> Nil =>
-    (self isUnknownSession: e) ifTrue: [^self unknownSession: e doing: what]
+    (self isSessionGone: e) ifTrue: [^self sessionGone: e doing: what]
     self fail: #runtime_error doing: what detail: (self describe: e) retryable: true

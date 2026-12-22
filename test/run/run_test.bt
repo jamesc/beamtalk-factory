@@ -243,8 +243,10 @@ TestCase subclass: RunTest
     self assert: self kinds equals: #(#RunStarted, #RunTurnCompleted, #RunTurnCompleted)
     self assert: (journal task: "t-1") turns equals: 2
 
-  /// Runs one turn and answers a `RunResume` for it.
+  /// Runs one turn and answers a `RunResume` for it. An owner that has seen a run
+  /// end would answer that outcome at once, while this run is still going.
   recorded: d =>
+    self assert: self.owner outcomes equals: #()
     run := self start: (self spec: d)
     run turn: "one" title: "T"
     run finish
@@ -316,7 +318,11 @@ TestCase subclass: RunTest
     self assert: fresh journaled equals: #()
 
   testASessionTheBackendDoesNotKnowEndsTheRunAtOnce =>
-    #(#{#refuses => true}, #{#turns => #(#unknown), #lateId => true, #echoes => true})
+    #(
+      #{#refuses => "unknown_session"},
+      #{#refuses => "resume_unsupported"},
+      #{#turns => #(#unknown), #lateId => true, #echoes => true}
+    )
       do: [:script |
         d := self director: #(#{#turns => #(#ok)}, script)
         self.owner := RunStubOwner spawn
@@ -338,7 +344,11 @@ TestCase subclass: RunTest
   /// Nothing was completed, so a new session opens at once: the refusal costs
   /// neither a retry nor a backoff.
   testAnUnknownSessionWithoutCompletedTurnsIsReplacedAtOnce =>
-    #(#{#refuses => true}, #{#turns => #(#unknown), #lateId => true, #echoes => true})
+    #(
+      #{#refuses => "unknown_session"},
+      #{#refuses => "resume_unsupported"},
+      #{#turns => #(#unknown), #lateId => true, #echoes => true}
+    )
       do: [:script |
         d := self director: #(#{#turns => #("no")}, script, #{#turns => #(#ok)})
         self.owner := RunStubOwner spawn
@@ -384,7 +394,223 @@ TestCase subclass: RunTest
     self assert: self kinds equals: #(#RunStarted, #RunTurnCompleted)
     self assert: d prompts equals: #("one")
 
+  /// A run whose last turn is over, but whose backend never reports on it.
+  overButUnreported: spec =>
+    run := self start: spec
+    run turn: "one" title: "T"
+    self until: [self slotOf: run named: #turnOver]
+    run
+
+  reportingNever =>
+    self director: #(#{#turns => #(#ok), #result => #hang}, #{#turns => #(#ok)})
+
+  testAKilledAttemptWithNothingLeftToDoCompletesTheRun =>
+    d := self reportingNever
+    run := self overButUnreported: (self spec: d)
+    run finish
+    (self slotOf: run named: #attempt) kill
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out completedTurns equals: 1
+    self assert: out attempts equals: 1
+    self assert: self kinds equals: #(#RunStarted, #RunTurnCompleted)
+    self assert: d prompts equals: #("one")
+
+  testADeadlineWithNothingLeftToDoCompletesTheRun =>
+    #(#turn, #run) do: [:which |
+      self.owner := RunStubOwner spawn
+      spec := self spec: self reportingNever
+      run := self overButUnreported: spec
+      run finish
+      {_, ref} := (self slotOf: run named: #timers) at: which
+      run pid send: {#deadline, which, ref}
+      out := self outcome
+      self assert: out status equals: #completed
+      self assert: out completedTurns equals: 1
+    ]
+
+  /// The finish comes only after the turn was settled and the attempt lost.
+  testFinishingBetweenAttemptsWithNothingLeftToDoCompletesTheRun =>
+    spec := (self spec: self reportingNever) withRetry: (self retryAfter: 60000)
+    run := self overButUnreported: spec
+    (self slotOf: run named: #attempt) kill
+    self until: [run status phase =:= #backingOff]
+    run finish
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out completedTurns equals: 1
+
+  /// How a run ends whose last turn was over, in a session never confirmed, when
+  /// its attempt was killed and `next` is the session after that.
+  endAfterADoubtfulTurn: next =>
+    self.owner := RunStubOwner spawn
+    unconfirmed := #{#turns => #(#ok), #lateId => #atEnd, #echoes => true, #result => #hang}
+    d := self director: #(#{#turns => #(#ok)}, unconfirmed, next)
+    resume := self recorded: d
+    self.owner := RunStubOwner spawn
+    run := self overButUnreported: ((self spec: d) withResume: resume)
+    run finish
+    (self slotOf: run named: #attempt) kill
+    out := self outcome
+    self assert: d prompts equals: #("one", "one")
+    out
+
+  /// The turn may have run in another session, so the run is not completed.
+  testATurnInAnUnconfirmedSessionDoesNotCompleteTheRun =>
+    // One names another session; the other only repeats the id it was asked for.
+    #(#{}, #{#lateId => true, #echoes => true}) do: [:next |
+      out := self endAfterADoubtfulTurn: next
+      self assert: out status equals: #cannotResume
+      self assert: out error kind equals: #resource_error
+    ]
+
+  testATurnCountsOnceItsSessionIsConfirmed =>
+    out := self endAfterADoubtfulTurn: #{#resumes => true}
+    self assert: out status equals: #completed
+    self assert: out completedTurns equals: 2
+
+  /// Such a backend confirms a session only by the id it opens with.
+  testABackendWithoutReportsConfirmsItsSessionByOpeningIt =>
+    #(1, 2) do: [:turns |
+      self.owner := RunStubOwner spawn
+      quiet := #{#turns => #(#quiet), #resumes => true}
+      d := self director: #(#{#turns => #(#ok)}, quiet, #{#turns => #(#ok), #resumes => true})
+      resume := self recorded: d
+      self.owner := RunStubOwner spawn
+      run := Run
+        start: ((self spec: d) withResume: resume)
+        owner: self.owner
+        registry: (BackendRegistry standard register: "stub" class: RunPlainStubBackend)
+      1 to: turns do: [:n | run turn: "more {n}" title: "T"]
+      run finish
+      self wait: d for: #awaitPrompt: with: #(2)
+      // The turn ends, and the attempt is gone before it can say more.
+      run pid send: {#attempt, (self slotOf: run named: #tag), {#turnOver, 2}}
+      (self slotOf: run named: #attempt) kill
+      out := self outcome
+      self assert: out status equals: #completed
+      self assert: out completedTurns equals: 1 + turns
+    ]
+
+  /// As when the factory died after the last turn: nothing is left to do, and a
+  /// backend that only confirms its session during a turn never gets to.
+  testAResumedRunWithNothingLeftToDoIsCompleted =>
+    d := self director: #(#{#turns => #(#ok)}, #{#lateId => true, #echoes => true})
+    resume := self recorded: d
+    self.owner := RunStubOwner spawn
+    run := self start: ((self spec: d) withResume: resume)
+    run finish
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out completedTurns equals: 1
+    self assert: out sessionId equals: "session-1"
+    self assert: d prompts equals: #("one")
+    self assert: self.owner journaled equals: #()
+
+  testCancelRecordsATurnThatIsOver =>
+    run := self overButUnreported: (self spec: self reportingNever)
+    run cancel
+    out := self outcome
+    self assert: out status equals: #cancelled
+    self assert: out completedTurns equals: 1
+    self assert: self kinds equals: #(#RunStarted, #RunTurnCompleted)
+
+  // --- Late and stray messages ---
+  running: director =>
+    run := self start: ((self spec: director) withTurnTimeoutMs: 60000)
+    run turn: "one" title: "T"
+    self wait: director for: #awaitPrompt: with: #(1)
+    run
+
+  testNoTurnTimerIsLeftAfterATurn =>
+    run := self start: (self spec: (self director: #(#{#turns => #(#ok)})))
+    run turn: "one" title: "T"
+    self wait: self.owner for: #awaitTurn: with: #(1)
+    self assert: run status phase equals: #idle
+    self assert: (self slotOf: run named: #timers) keys equals: #(#run)
+    run cancel
+    self outcome
+
+  testAStaleDeadlineIsIgnored =>
+    run := self running: (self director: #(#{#turns => #(#quiet)}))
+    #(#run, #turn) do: [:name | run pid send: {#deadline, name, Reference new}]
+    self assert: run status phase equals: #running
+    self assert: run status lastError equals: nil
+    run cancel
+    self outcome
+
+  testAnEarlierAttemptsReportIsIgnored =>
+    run := self running: (self director: #(#{#turns => #(#quiet)}))
+    err := FactoryError kind: #runtime_error class: #Run selector: #attempt hint: "old"
+    run pid send: {#attempt, Reference new, {#failed, err, false}}
+    self assert: run status phase equals: #running
+    run cancel
+    self outcome
+
+  testAReportThatArrivesWhileStoppingIsIgnored =>
+    d := self director: #(#{#turns => #(#quiet), #hangsOnStop => true})
+    run := self running: d
+    run cancel
+    self wait: d for: #awaitPrompt: with: #(2)
+    usage := #{"inputTokens" => 1, "outputTokens" => 1, "totalTokens" => 2}
+    run pid send: {#attempt, (self slotOf: run named: #tag), {#turnDone, 1, usage, nil}}
+    self assert: run status phase equals: #stopping
+    self outcome
+    self assert: self kinds equals: #(#RunStarted)
+
   // --- When the guard or the attempt is killed ---
+  testAKilledAttemptIsReplacedAfterABackoff =>
+    d := self director: #(#{#turns => #(#quiet)}, #{#turns => #(#ok)})
+    run := self start: ((self spec: d) withRetry: (self retryAfter: 300))
+    run turn: "one" title: "T"
+    run finish
+    self wait: d for: #awaitPrompt: with: #(1)
+    killed := Time monotonic: #millisecond
+    (self slotOf: run named: #attempt) kill
+    self wait: d for: #awaitSpawned: with: #(2)
+    self assert: (Time monotonic: #millisecond) - killed >= 300
+    self assert: self outcome status equals: #completed
+
+  /// Nobody is left to stop the agent but the attempt itself.
+  testKillingTheRunAndItsGuardStopsTheAgent =>
+    d := self director: #(#{#turns => #(#hang)})
+    run := self running: d
+    guard := self slotOf: run named: #guard
+    attempt := self slotOf: run named: #attempt
+    // Held still, the run can't clean up between the two kills.
+    Erlang sys suspend: run pid
+    guard kill
+    run kill
+    self wait: d for: #awaitGone: with: #(1)
+    self until: [attempt isAlive not]
+
+  /// A backend the attempt still names after the guard died. The run is held
+  /// still so that both messages are waiting for it, in that order. The backend
+  /// has to go before the grace period, which is there for its agent to end in.
+  testABackendNamedAfterTheGuardDiedIsKilled =>
+    d := self director: #(#{#turns => #(#quiet)})
+    run := self start: ((self spec: d) withLeaseGraceMs: 60000)
+    run turn: "one" title: "T"
+    self wait: d for: #awaitPrompt: with: #(1)
+    late := BackendCallProbe spawn
+    guard := self slotOf: run named: #guard
+    tag := self slotOf: run named: #tag
+    Erlang sys suspend: run pid
+    guard kill
+    self until: [guard isAlive not]
+    run pid send: {#using, tag, late}
+    Erlang sys resume: run pid
+    self until: [late isAlive not]
+    run kill
+
+  testABackendTheGuardNeverHeardOfIsKilled =>
+    run := self running: (self director: #(#{#turns => #(#quiet)}))
+    unknown := BackendCallProbe spawn
+    run pid send: {#using, (self slotOf: run named: #tag), unknown}
+    run cancel
+    self outcome
+    self until: [unknown isAlive not]
+
   slotOf: actor named: name =>
     Erlang maps get: name map: (Erlang sys get_state: actor pid)
 
