@@ -21,10 +21,14 @@ while [ $# -gt 0 ]; do
   shift
 done
 note start
-echo '{"type":"system","subtype":"hook"}'
 # 0.2 to 1.2 seconds
 pause() { sleep "$(awk -v n="$(date +%N | cut -c1-6)" 'BEGIN { print 0.2 + (n % 1000) / 1000 }')"; }
 while read -r line; do
+  # Like the real CLI: nothing is printed before this request or a prompt.
+  case "$line" in *'"subtype":"initialize"'*)
+    echo '{"type":"control_response","response":{"subtype":"success","request_id":"agents-initialize","response":{}}}'
+    continue ;;
+  esac
   if [ -n "$lost" ]; then
     echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: '"$sid"'"]}'
     exit 1
