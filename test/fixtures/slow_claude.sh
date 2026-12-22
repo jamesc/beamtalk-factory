@@ -5,9 +5,12 @@
 # A stand-in for the claude CLI that takes one or two seconds per turn, for
 # killing the service at random moments. It writes a line to $FAKE_LOG when it
 # starts, gets a prompt and ends a turn: "<ms> <what> <pid> <workspace>". One in
-# four doesn't know the session it is asked to resume.
+# four doesn't know the session it is asked to resume. It also writes `late` when
+# the journal already has the turn it is prompted for, and `blind` when it can't
+# find the journal.
 sid=session-$$-$(date +%s%N)
 key=$(basename "$PWD")
+journal=$(dirname "$(dirname "$PWD")")/journal/$key.jsonl
 lost=
 note() { echo "$(date +%s%3N) $1 $$ $key" >> "$FAKE_LOG"; }
 while [ $# -gt 0 ]; do
@@ -27,6 +30,8 @@ while read -r line; do
     exit 1
   fi
   note prompt
+  if [ ! -e "$journal" ]; then note blind
+  elif grep -q RunTurnCompleted "$journal"; then note late; fi
   echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
   pause
   echo '{"type":"assistant","text":"working"}'
