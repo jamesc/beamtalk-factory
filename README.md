@@ -211,11 +211,11 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   workspace with the repositories and the runner's setup commands of all workers
   in the blueprint, so the `requiredRepos` of a worker say what is there for it,
   not what it is kept from. All secrets those setup commands need must be set from
-  the start; an agent only gets those of its own worker.
+  the start.
 - **What agents write is in the journal.** For a task with a blueprint, the last
   message of each turn is kept, up to 32 KiB, since later stages work from it.
-  Values of the secrets the run was given are masked in it first. That can't know
-  other secrets, such as one the agent read from a file, nor one that the agent
+  Values of the secrets that the definition declares are masked in it first. That
+  can't know other secrets, such as one the agent read from a file, nor one that the agent
   splits up or encodes. A choice from the list is kept even if it looks like a
   secret, since its words are those of the definition. So the journal's directory
   and files are readable by their owner only (0700 and 0600); a service that finds
@@ -240,7 +240,13 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   checkouts and not into them, so they don't show in a checkout's `git status`:
   `.claude/skills` for Claude Code, `.agents/skills` for Codex. Each agent start
   writes them afresh.
-- **Secrets.** Refer to a secret by name, as `${NAME}`. Values written out in the
+- **Secrets.** Refer to a secret by name, as `${NAME}`. An agent gets those of its
+  own worker. Any other secret that the definition declares is blank in its
+  environment, so a worker that needs one has to declare it too, also if that is
+  the key its CLI signs in with. All of them are masked in the journal and the
+  log. The rest of the service's environment is passed on to the agent as it is, so
+  don't start the service with secrets that the definition doesn't declare. An
+  agent can also read what the service's user can read, such as a `.env` file. Values written out in the
   `env` or `headers` of an MCP server are masked in the journal and the log. Those
   in its `args` are not: if the agent repeats one, it can end up in there.
 - **Workspaces are never deleted.** Each task has its own under
