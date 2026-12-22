@@ -254,6 +254,10 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   http://127.0.0.1:8630/api/tasks                  # starts a task
 ```
 
+- **When a task can't be started**, the answer says what to do. 400: the request
+  is wrong. 503 with `Retry-After`: not now, for example while the definition is
+  loading. 504: no answer came, and the task may exist, so look before you try
+  again.
 - **Who can use it.** It listens on the loopback address only and has no login:
   every program and user on the machine can read it and start tasks, and that
   includes an agent that is allowed to make HTTP requests. Turn it off with
