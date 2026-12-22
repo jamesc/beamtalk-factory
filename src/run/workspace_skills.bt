@@ -5,12 +5,18 @@
 ///
 /// | Harness | Directory in the workspace |
 /// |---|---|
-/// | `claude-code` | `.claude/skills/<name>/` |
+/// | `claude-code` | `.factory-skills/skills/<name>/` |
 /// | `codex` | `.agents/skills/<name>/` |
 ///
 /// The agent starts in the workspace directory, and the repositories are
 /// checked out below it. So the skills are outside every checkout and never show
 /// in its `git status`.
+///
+/// **A plugin for Claude Code.** It is told not to read any settings (see
+/// `HarnessPermission`), and then doesn't look for skills either. So they come as
+/// a plugin, which is `.factory-skills`; `pluginPath` is what to start it with. A
+/// plugin can also bring hooks and servers, so nothing in there may be
+/// somebody else's: the whole directory is deleted first, whatever is in it.
 ///
 /// **Ours or not.** `list` is a file outside the workspace that names the skill
 /// folders written here. Each `install` deletes those and writes the current
@@ -23,11 +29,10 @@
 /// directory that is a symbolic link or lies in a checkout; and a skill folder
 /// of the same name that it didn't write.
 ///
-/// **Same name elsewhere.** Nothing is overwritten. Claude Code uses these for
-/// the plain name, and a skill in a checkout as `<directory>:<name>`; Codex
-/// doesn't look into a checkout below its working directory. In Claude Code a
-/// personal skill, or one of the machine's administrator, wins over these:
-/// `hiddenBy:` finds the personal ones.
+/// **Same name elsewhere.** Nothing is overwritten. Claude Code knows a skill by
+/// its plain name and as `worker:<name>`, and sees neither those of a checkout
+/// nor personal ones. Codex offers a personal one beside it, and doesn't look
+/// into a checkout below its working directory.
 ///
 /// The caller must hold the `WorkspaceLease`.
 typed Value subclass: WorkspaceSkills
@@ -38,11 +43,28 @@ typed Value subclass: WorkspaceSkills
 
   /// Where the agent of each harness looks, from its working directory.
   class directories -> Dictionary(String, String) =>
-    #{"claude-code" => ".claude/skills", "codex" => ".agents/skills"}
+    #{"claude-code" => self plugin ++ "/skills", "codex" => ".agents/skills"}
+
+  /// The directory that is a plugin for Claude Code.
+  class plugin -> String => ".factory-skills"
+
+  /// Where an earlier build put the skills for Claude Code.
+  class earlier -> String => ".claude/skills"
 
   /// The directory for `harness`, or nil if that isn't known.
   class directoryFor: harness :: String -> String | Nil =>
     self directories at: harness ifAbsent: [nil]
+
+  /// The plugin to start Claude Code with, or nil if there is none.
+  pluginPath -> String | Nil =>
+    (self isPlugin and: [self.skills isEmpty not])
+      ifTrue: ["{self.workspace}/{WorkspaceSkills plugin}"]
+      ifFalse: [nil]
+
+  isPlugin -> Boolean => self isInPlugin: self.directory
+
+  isInPlugin: folder :: String -> Boolean =>
+    folder startsWith: WorkspaceSkills plugin ++ "/"
 
   // --- Installing ---
 
@@ -58,7 +80,8 @@ typed Value subclass: WorkspaceSkills
     read isError ifTrue: [^Result error: read error]
     ours := read unwrap
     wanted := self.skills collect: [:s | self.directory ++ "/" ++ s name]
-    (ours isEmpty and: [wanted isEmpty]) ifTrue: [^Result ok: true]
+    left := self exists: self.workspace ++ "/" ++ WorkspaceSkills plugin
+    (ours isEmpty and: [wanted isEmpty and: [left not]]) ifTrue: [^Result ok: true]
     why := self objectionTo: wanted ours: ours
     why isNil ifFalse: [^Result error: (self errorOf: #argument_error hint: why)]
     [self replace: ours with: wanted]
@@ -68,9 +91,18 @@ typed Value subclass: WorkspaceSkills
 
   replace: ours :: List(String) with: wanted :: List(String) -> Boolean =>
     self record: (ours ++ wanted) unique
-    ours do: [:folder | self remove: folder]
+    self remove: WorkspaceSkills plugin
+    ours do: [:folder | (self isInPlugin: folder) ifFalse: [self remove: folder]]
+    (self isPlugin and: [wanted isEmpty not]) ifTrue: [self writeManifest]
     self.skills do: [:skill | self write: skill]
     self record: wanted
+
+  writeManifest -> Boolean =>
+    folder := "{self.workspace}/{WorkspaceSkills plugin}/.claude-plugin"
+    (File mkdirAll: folder) unwrap
+    text := Json generate: #{"name" => "worker", "version" => "1.0.0"}
+    (File writeAll: folder ++ "/plugin.json" contents: text) unwrap
+    true
 
   write: skill :: Skill -> Boolean =>
     folder := "{self.workspace}/{self.directory}/{skill name}"
@@ -107,7 +139,7 @@ typed Value subclass: WorkspaceSkills
     ]
 
   isSkillFolder: line :: String -> Boolean =>
-    WorkspaceSkills directories values anySatisfy: [:known |
+    (WorkspaceSkills directories values add: WorkspaceSkills earlier) anySatisfy: [:known |
       (line startsWith: known ++ "/") and: [self isName: (line drop: known size + 1)]
     ]
 
@@ -127,17 +159,32 @@ typed Value subclass: WorkspaceSkills
       why isNil ifFalse: [^why]
     ]
     (self clashIn: (self.skills collect: [:s | s name])) ifTrue: [^"two skills have the same name"]
+    whyPlugin := self objectionToPlugin
+    whyPlugin isNil ifFalse: [^whyPlugin]
     used := (ours collect: [:folder | self parentOf: folder]) ++ #(self.directory)
-    used unique do: [:each |
+    others := used unique reject: [:folder | self isInPlugin: folder]
+    others do: [:each |
       why := self objectionToDirectory: each
       why isNil ifFalse: [^why]
     ]
+    self isPlugin ifTrue: [^nil]
     wanted do: [:folder |
       ((self exists: self.workspace ++ "/" ++ folder) and: [(ours includes: folder) not]) ifTrue: [
         ^"'{folder}' is already in the workspace and was not put there for the worker; rename the skill, or remove the folder (a setup command may create it)"
       ]
     ]
     nil
+
+  /// Whatever is there is deleted, except a checkout.
+  objectionToPlugin -> String | Nil =>
+    path := self.workspace ++ "/" ++ WorkspaceSkills plugin
+    (self isPlugin and: [self exists: self.workspace ++ "/.git"]) ifTrue: [^self aboutCheckout]
+    ((File readLink: path) isError and: [self exists: path ++ "/.git"])
+      ifTrue: ["'{WorkspaceSkills plugin}' is a checkout; give that repository another 'name'"]
+      ifFalse: [nil]
+
+  aboutCheckout -> String =>
+    "the workspace directory is itself a checkout, so skills would show up in its commits"
 
   objectionToFilesOf: skill :: Skill -> String | Nil =>
     (self isName: skill name) ifFalse: [^"'{skill name}' can't be the name of a skill's folder"]
@@ -182,9 +229,7 @@ typed Value subclass: WorkspaceSkills
   objectionToDirectory: wanted :: String -> String | Nil =>
     at := self.workspace
     steps := wanted split: "/"
-    (self exists: at ++ "/.git") ifTrue: [
-      ^"the workspace directory is itself a checkout, so skills would show up in its commits"
-    ]
+    (self exists: at ++ "/.git") ifTrue: [^self aboutCheckout]
     steps do: [:step |
       at := at ++ "/" ++ step
       (Erlang file read_link: at) isOk
@@ -195,23 +240,6 @@ typed Value subclass: WorkspaceSkills
         ifTrue: [^"'{wanted}' lies in a checkout; give that repository another 'name'"]
     ]
     nil
-
-  // --- Personal skills ---
-
-  /// The names of the skills that the agent won't use, because the person whose
-  /// account it runs under has one of the same name. `env` is the agent's whole
-  /// environment. Only the names of the folders are looked at. Codex offers both.
-  hiddenBy: env :: Dictionary(String, String) -> List(String) =>
-    self.directory =:= ".claude/skills" ifFalse: [^#()]
-    home := env at: "HOME" ifAbsent: [nil]
-    config := env
-      at: "CLAUDE_CONFIG_DIR"
-      ifAbsent: [home isNil ifTrue: [^#()] ifFalse: [home ++ "/.claude"]]
-    personal := (File listDirectory: config ++ "/skills") match: [
-      Result ok: names -> names;
-      Result error: _ -> #()
-    ]
-    (self.skills collect: [:s | s name]) select: [:name | personal includes: name]
 
   // --- Helpers ---
 
