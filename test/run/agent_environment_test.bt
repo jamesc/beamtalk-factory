@@ -1,0 +1,97 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What an agent's CLI finds in its environment, with the real `ClaudeBackend`
+/// and `CodexClient`. The tests set variables of the whole node.
+TestCase subclass: AgentEnvironmentTest
+  field: tmpDir = nil
+
+  class serial -> Boolean => true
+
+  names =>
+    #("AGENT_ENV_UNDECLARED", "AGENT_ENV_OF_ANOTHER", "AGENT_ENV_FOR_SETUP", "HTTPS_PROXY")
+
+  setUp =>
+    self.tmpDir := (File absolutePath: "target/bt-test-tmp/env-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.tmpDir
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  /// Runs `block` with a value for each of `names` in the node's environment.
+  whileSet: block =>
+    before := self names inject: #{} into: [:acc :name | acc at: name put: (System getEnv: name)]
+    self names do: [:name | System setEnv: name value: "value-of-{name}"]
+    block ensure: [
+      self names do: [:name |
+        (before at: name) match: [
+          value :: String -> System setEnv: name value: value;
+          _ -> System unsetEnv: name
+        ]
+      ]
+    ]
+
+  /// The environment of the CLI of a run with `harness`.
+  environmentOf: harness =>
+    script := self.tmpDir ++ "/cli"
+    File
+      writeAll: script
+      contents: "#!/bin/sh\nenv > '{self.tmpDir}/env'\nexec '{(File absolutePath: "test/fixtures") unwrap}/fake_{harness}.sh' ""$@""\n"
+    (File setMode: script mode: 8r755) unwrap
+    File writeAll: self.tmpDir ++ "/.env" contents: "MINE=own-value\n"
+    spec := RunSpec new: #{
+      #runId => "r-1",
+      #worker => "foreman",
+      #root => self.tmpDir ++ "/ws",
+      #workspaceKey => "t-1",
+      #leaseGraceMs => 0,
+      #harnessType => (harness =:= "claude" ifTrue: ["claude-code"] ifFalse: ["codex"]),
+      #backendConfig => #{"command" => script},
+      #secretNames => #("MINE"),
+      #setupSecretNames => #("AGENT_ENV_FOR_SETUP"),
+      #otherSecretNames => #("AGENT_ENV_OF_ANOTHER", "HTTPS_PROXY"),
+      #dotEnvPath => self.tmpDir ++ "/.env"
+    }
+    owner := RunStubOwner spawn
+    self whileSet: [
+      run := Run start: spec owner: owner
+      run finish
+      out := owner perform: #awaitOutcome withArguments: #() timeout: 25000
+      self assert: out status equals: #completed
+    ]
+    (File readAll: self.tmpDir ++ "/env") unwrap lines asList
+
+  assertClean: lines =>
+    lines do: [:line | self deny: (line includesSubstring: "AGENT_ENV_")]
+    // a known name, but here it is the secret of another worker
+    lines do: [:line | self deny: (line startsWith: "HTTPS_PROXY=")]
+    self assert: (lines includes: "MINE=own-value")
+    // the login of the CLI
+    self assert: (lines includes: "HOME=" ++ (System getEnv: "HOME" default: ""))
+
+  testClaudeGetsOnlyWhatItIsGiven =>
+    self assertClean: (self environmentOf: "claude")
+
+  testCodexGetsOnlyWhatItIsGiven =>
+    self assertClean: (self environmentOf: "codex")
+
+  testAMissingProgramIsAReasonGiven =>
+    spec := RunSpec new: #{
+      #runId => "r-1",
+      #worker => "foreman",
+      #root => self.tmpDir ++ "/ws",
+      #workspaceKey => "t-1",
+      #leaseGraceMs => 0,
+      #harnessType => "claude-code",
+      #backendConfig => #{"command" => "no-such-agent"},
+      #retry => (RetryPolicy new: #{#initialInterval => 10, #maximumAttempts => 1})
+    }
+    owner := RunStubOwner spawn
+    run := Run start: spec owner: owner
+    run turn: "one" title: "T"
+    out := owner perform: #awaitOutcome withArguments: #() timeout: 25000
+    self assert: out status equals: #failed
+    self assert: (out error hint includesSubstring: "exit code -1")
+    self assert: (out error hint includesSubstring: "not on the service's PATH")
