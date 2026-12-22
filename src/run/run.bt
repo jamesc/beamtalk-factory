@@ -101,6 +101,8 @@ typed Server subclass: Run
   /// Whether a turn ended in a session that may not be this run's. Only the
   /// backend confirming the session clears it.
   state: doubtful :: Boolean = false
+  /// Why the current turn is given up, while the backend is asked about it.
+  state: givingUp :: String | Nil = nil
   // Timers by name: {timer, ref}
   state: timers :: Dictionary = #{}
   state: lastEventAt :: Integer = 0
@@ -114,6 +116,10 @@ typed Server subclass: Run
 
   /// How many killed attempts are made good without using up a retry.
   class maxKills -> Integer => 5
+
+  /// How long the backend has to say what it could not read of a turn that
+  /// timed out. The built-in ones look at their messages every second.
+  class unreadMs -> Integer => 3000
 
   /// Starts a run with the built-in backends.
   class start: spec :: RunSpec owner: owner :: Actor -> Run =>
@@ -205,6 +211,7 @@ typed Server subclass: Run
       {#ready, attempt, id} -> self onReady: attempt session: id;
       {#session, id} -> self onSession: id;
       {#turnOver, _} -> self onTurnOver;
+      {#unread, turn, text} -> self onUnread: text turn: turn;
       {#turnDone, _, usage, transcript} -> self onTurnDone: usage transcript: transcript;
       {#cannotResume, err} -> self conclude: #cannotResume error: err;
       {#failed, err, retryable} -> self failed: err retryable: retryable;
@@ -272,7 +279,9 @@ typed Server subclass: Run
     self.timers := self.timers removeKey: name
     nil
 
-  disarmTurn -> Nil => #(#start, #turn, #stall) do: [:name | self disarm: name]
+  disarmTurn -> Nil =>
+    self.givingUp := nil
+    #(#start, #turn, #stall, #unread) do: [:name | self disarm: name]
 
   onDeadline: name :: Symbol ref: ref :: Reference -> Nil =>
     live := (self.timers at: name ifAbsent: [nil]) match: [
@@ -284,8 +293,9 @@ typed Server subclass: Run
     name match: [
       #run -> self runTimedOut;
       #start -> self timedOut: "the session did not open within {self.spec startTimeoutMs} ms";
-      #turn -> self timedOut: "the turn timed out after {self.spec turnTimeoutMs} ms";
+      #turn -> self giveUp: "the turn timed out after {self.spec turnTimeoutMs} ms";
       #stall -> self checkStall;
+      #unread -> self onUnread: nil;
       #retry -> self launch;
       #orphans -> self onReaped: self.tag;
       _ -> nil
@@ -301,6 +311,28 @@ typed Server subclass: Run
   timedOut: hint :: String -> Nil =>
     self failed: (self errorOf: #timeout_error hint: hint) retryable: true
 
+  /// Ends the turn as timed out, after asking what the backend could not read:
+  /// the end of the turn may have been in there. The turn can still end while
+  /// the answer is awaited, and then counts as any other.
+  giveUp: hint :: String -> Nil =>
+    self.givingUp isNil ifFalse: [^nil]
+    self.turnOver ifTrue: [^self timedOut: hint]
+    self.givingUp := hint
+    self arm: #unread after: Run unreadMs
+    self.attempt askUnread!
+
+  onUnread: text :: String | Nil turn: turn :: Integer -> Nil =>
+    // Meanwhile the turn may have ended; then only its report is still awaited.
+    current := self.current
+    (current notNil and: [current number =:= turn and: [self.turnOver not]])
+      ifTrue: [self onUnread: text]
+    nil
+
+  onUnread: text :: String | Nil -> Nil =>
+    hint := self.givingUp
+    hint isNil ifTrue: [^nil]
+    self timedOut: (text isNil ifTrue: [hint] ifFalse: [hint ++ " ({text})"])
+
   /// One timer per quiet period, not one per event: on expiry, wait out what
   /// is left since the last event.
   checkStall -> Nil =>
@@ -309,7 +341,7 @@ typed Server subclass: Run
     left := limit - (self now - self.lastEventAt)
     left > 0
       ifTrue: [self arm: #stall after: left]
-      ifFalse: [self timedOut: "the turn stalled: no backend event for {limit} ms"]
+      ifFalse: [self giveUp: "the turn stalled: no backend event for {limit} ms"]
 
   // --- Attempts ---
 
