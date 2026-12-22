@@ -216,9 +216,17 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   message of each turn is kept, up to 32 KiB, since later stages work from it.
   Values of the secrets the run was given are masked in it first. That can't know
   other secrets, such as one the agent read from a file, nor one that the agent
-  splits up or encodes. So the journal's directory
+  splits up or encodes. A choice from the list is kept even if it looks like a
+  secret, since its words are those of the definition. So the journal's directory
   and files are readable by their owner only (0700 and 0600); a service that finds
   others changes them.
+- **Loading a new build** into the running service: enter `:sync` in `beamtalk repl`
+  at a moment when no turn is about to end. A turn that ends while the
+  build is loading may not get into the journal, and then its prompt is sent
+  again. Each task still ends once. Don't load the compiled files in another way,
+  such as with `code:load_binary`: that skips the migration of what the running
+  tasks hold, and they crash. If you can't tell when a turn ends, stop the
+  service and start it with the new build.
 - **Going back to an older build.** Files of tasks with a blueprint have format 2.
   A build from before blueprints doesn't start with one in the journal
   directory: finish or cancel those tasks, and move their files away first. All
