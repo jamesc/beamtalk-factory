@@ -1,0 +1,99 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What `WorkspaceScan` finds in a made-up `/proc`, in the output of `lsof`, and
+/// on this machine.
+TestCase subclass: WorkspaceScanTest
+  field: tmpDir :: String = ""
+
+  setUp =>
+    self.tmpDir := (File absolutePath: "target/bt-test-tmp/scan-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.tmpDir ++ "/self"
+    self link: "self" to: "/"
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  link: pid to: cwd =>
+    Erlang file make_symlink: cwd with: "{self.tmpDir}/{pid}/cwd"
+
+  process: pid name: name in: cwd =>
+    File mkdirAll: "{self.tmpDir}/{pid}"
+    File writeAll: "{self.tmpDir}/{pid}/comm" contents: name ++ "\n"
+    self link: pid to: cwd
+
+  inProc => WorkspaceScan processesIn: "/srv/ws1" procRoot: self.tmpDir
+
+  // --- /proc ---
+  testProcessesInTheDirectoryAndBelow =>
+    self process: "11" name: "bash" in: "/srv/ws1"
+    self process: "12" name: "my tool" in: "/srv/ws1/app/src"
+    self assert: self inProc asSet equals: #("bash (11)", "my tool (12)") asSet
+
+  testNeighboursDoNotCount =>
+    self process: "11" name: "bash" in: "/srv/ws10"
+    self process: "12" name: "bash" in: "/srv"
+    self process: "13" name: "bash" in: "/other/srv/ws1"
+    self assert: self inProc equals: #()
+
+  testADeletedDirectoryStillCounts =>
+    self process: "11" name: "bash" in: "/srv/ws1 (deleted)"
+    self process: "12" name: "git" in: "/srv/ws1/app (deleted)"
+    self process: "13" name: "git" in: "/srv/ws10 (deleted)"
+    self assert: self inProc asSet equals: #("bash (11)", "git (12)") asSet
+
+  testWhatCanNotBeReadIsSkipped =>
+    File mkdirAll: self.tmpDir ++ "/11"
+    self process: "12" name: "x" in: "/srv/ws1"
+    File delete: self.tmpDir ++ "/12/comm"
+    self assert: self inProc equals: #("? (12)")
+
+  testThisNodeDoesNotCount =>
+    self process: System pid printString name: "beam.smp" in: "/srv/ws1"
+    self process: "11" name: "erl_child_setup" in: "/srv/ws1"
+    self assert: self inProc equals: #()
+
+  // --- lsof ---
+
+  /// The fields `lsof -Fpcn` prints, as on macOS: no "(deleted)", and `/tmp` is
+  /// `/private/tmp`.
+  lsofOutput =>
+    #(
+      "p1", "claunchd", "fcwd", "n/", "p77", "cbeam.smp", "fcwd", "n/private/tmp/ws1", "p301",
+      "czsh", "fcwd", "n/private/tmp/ws1", "p302", "cGoogle Chrome Helper", "fcwd",
+      "n/private/tmp/WS1/app", "p303", "czsh", "fcwd", "n/private/tmp/ws10", "p304", "clsof",
+      "fcwd", "n/private/tmp/ws1"
+    ) join: "\n"
+
+  testLsofOutput =>
+    self
+      assert: (WorkspaceScan inLsof: self lsofOutput path: "/private/tmp/ws1" node: "77")
+      equals: #("zsh (301)", "Google Chrome Helper (302)")
+
+  /// Without this node in it, the list is cut off, or not a list at all.
+  testIncompleteLsofOutputTellsNothing =>
+    #("", "lsof: not found", self lsofOutput) do: [:output |
+      self assert: (WorkspaceScan inLsof: output path: "/private/tmp/ws1" node: "78") equals: nil
+    ]
+
+  // --- This machine ---
+
+  /// Both ways find the same process. Where `lsof` is missing, asking it tells
+  /// nothing.
+  testARealProcess =>
+    ws := self.tmpDir ++ "/ws1"
+    File mkdirAll: ws
+    proc := (Subprocess open: "/bin/sh" args: #("-c", "echo $$; exec sleep 600") dir: ws) unwrap
+    pid := proc readLine
+    deadline := (Time monotonic: #millisecond) + 10000
+    expected := #("sleep ({pid})")
+    [(WorkspaceScan processesIn: ws) =:= expected] whileFalse: [
+      (Time monotonic: #millisecond) > deadline ifTrue: [self fail: "not found in 10 s"]
+    ]
+    hasLsof := (OS run: "which lsof") isEmpty not
+    self
+      assert: (WorkspaceScan processesIn: ws procRoot: self.tmpDir ++ "/none")
+      equals: (hasLsof ifTrue: [expected] ifFalse: [nil])
+    proc close
