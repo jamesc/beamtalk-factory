@@ -64,8 +64,13 @@ Then give it a task. Each time you run this, it starts another one:
 beamtalk run --connect Main main: -- start "Create a file hello.txt that says hello"
 ```
 
-That prints the task's id and the definition it uses, such as
-`<task>  my-factory, no blueprint`. Ask how it is going until it says `no open tasks`:
+That prints the task's id, a short form of it, and the definition it uses:
+
+```text
+01a29f6c-3bc7-738d-b105-9b018d9f0914  (9f0914)  my-factory, no blueprint
+```
+
+Ask how it is going until it says `no open tasks`:
 
 ```bash
 beamtalk run --connect Main main: -- status
@@ -127,7 +132,7 @@ its own is driven by its worker in the same way.
 turns so far:
 
 ```text
-t-1  running  stage write  attempt 1
+01a29f6c-3bc7-738d-b105-9b018d9f0914  (9f0914)  running  stage write  attempt 1
     came by: check -> write: The greeting has a typo.
     tokens: 10 in, 61204 cache read, 9870 cache write, 812 out, 71896 total
 ```
@@ -148,21 +153,27 @@ whether to ask, without one it is always asked:
 The task then waits, for as long as it takes, with no agent and no run slot:
 
 ```text
-t-1  gate  stage write  attempt 1
+01a29f6c-3bc7-738d-b105-9b018d9f0914  (9f0914)  gate  stage write  attempt 1
     came by: check -> write: The greeting has a typo.
     tokens: 10 in, 61204 cache read, 9870 cache write, 812 out, 71896 total
     gate signoff asks: The change deletes something. Is that right?
     the agent's reason: hello.txt is replaced.
     an answer gives: 'approved', or 'revise' and what to do instead
-    to do: answer t-1 signoff@7 <text>
+    to do: answer 9f0914 signoff@7 <text>
 ```
 
 Look at the stage's output in the journal or at its work in the task's workspace, then
 answer in your own words:
 
 ```bash
-beamtalk run --connect Main main: -- answer t-1 signoff@7 "revise: keep the old greeting too"
+beamtalk run --connect Main main: -- answer 9f0914 signoff@7 "revise: keep the old greeting too"
 ```
+
+`9f0914` is the short form of the task's id. `answer`, `cancel` and `retry` take any
+beginning or end of an id that only one open task has; if several have it, nothing
+happens and they are listed. If only one task waits at `signoff`, `answer signoff@7
+"approved"` is enough. Scripts should keep the whole id, since a new task can make a
+short one ambiguous.
 
 `signoff@7` is the question that `status` showed. A loop can come to the same gate
 again with other work and a new number, so an answer has to name both, and one to an
