@@ -146,11 +146,21 @@ def problems_of(service, task):
         found.append(f"{task}: ends with {kinds[-1]} {events[-1]['data']}")
     if "\n" in read(f"{service.data}/journal/{task}.jsonl.corrupt"):
         found.append(f"{task}: whole records were lost")
-    ended = [e["at"] for e in events if e["kind"] == "RunTurnCompleted"]
-    late = [a for a in service.agents() if a[3] == task and a[1] == "prompt" and ended and a[0] > ended[0]]
-    if late:
-        found.append(f"{task}: prompted again after its turn was recorded: {late}")
+    # The agent looks in the journal itself, so this doesn't depend on two clocks
+    # that agree: the node's can lag behind the system's.
+    said = [a[1] for a in service.agents() if a[3] == task]
+    if "late" in said:
+        found.append(f"{task}: prompted again after its turn was recorded")
+    if "blind" in said:
+        found.append(f"{task}: its agent could not find the journal")
     return found
+
+
+def timeline_of(service, task):
+    """What the journal and the agents say about a task, in order of time."""
+    lines = [(e["at"], f"journal {e['kind']}") for e in service.events(task) or []]
+    lines += [(at, f"agent {pid} {what}") for at, what, pid, t in service.agents() if t == task]
+    return [f"  {at} {text}" for at, text in sorted(lines)]
 
 
 def main():
@@ -186,7 +196,8 @@ def main():
                 break
             time.sleep(0.2)
         for task in tasks:
-            problems += problems_of(service, task)
+            found = problems_of(service, task)
+            problems += found + (timeline_of(service, task) if found else [])
         kinds = [e["kind"] for t in tasks for e in service.events(t) or []]
         print({k: kinds.count(k) for k in sorted(set(kinds))})
         agents = service.agents()
