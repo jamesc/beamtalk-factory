@@ -1,0 +1,164 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Tasks and the dispatcher when nobody is signed in to the agent's CLI.
+TestCase subclass: SignInTest
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  // --- Helpers ---
+  runs: n sessions: sessions =>
+    made := TaskFixture sessions: sessions tweak: [:s | s withMaxRuns: n] writer: nil
+    self.holder keep: made
+    made loaded
+
+  turn: act => #{#turns => #(act), #resumes => true}
+
+  signedOut => self turn: "not signed in"
+
+  /// Whatever comes, with the same answer.
+  always: script => script at: #repeats put: true
+
+  held: fx => fx dispatcher status select: [:t | t phase =:= #held]
+
+  problem: fx =>
+    found := fx dispatcher signInProblems
+    self assert: found size equals: 1
+    found first
+
+  /// `n` tasks of which the first is held, as nobody is signed in.
+  start: n in: fx =>
+    ids := (1 to: n) collect: [:i | fx start: "p{i}"]
+    fx until: [(self held: fx) size =:= 1]
+    ids asList
+
+  // --- Tests ---
+  testOneRetryLetsTenTasksGoOn =>
+    fx := self runs: 1 sessions: #(self signedOut, self always: (self turn: #ok))
+    ids := self start: 10 in: fx
+    text := self problem: fx
+    self assert: (text startsWith: "nobody is signed in to stub")
+    self assert: (text includesSubstring: "(9 waiting)")
+    self assert: (text endsWith: "then retry one held task; the others follow")
+    self assert: fx director spawns equals: 1
+    self assert: (fx dispatcher retry: ids first)
+    ids do: [:id | fx awaitClosed: id]
+    self assert: fx dispatcher signInProblems equals: #()
+    self assert: fx director spawns equals: 11
+
+  testNoMoreAgentsStartThanThoseAlreadyRunning =>
+    fx := self runs: 4 sessions: #(self always: self signedOut)
+    ids := (1 to: 10) collect: [:i | fx start: "p{i}"]
+    fx until: [(self held: fx) isEmpty not]
+    // Whatever still runs ends too.
+    fx until: [(fx dispatcher status detect: [:t | t phase =:= #running] ifNone: [nil]) isNil]
+    count := fx director spawns
+    self assert: count <= 4
+    self assert: (self held: fx) size equals: count
+    self assert: ((self problem: fx) includesSubstring: "({ids size - count} waiting)")
+
+  testARetryWhileStillSignedOutStartsOneAgent =>
+    fx := self runs: 4 sessions: #(self always: self signedOut)
+    fx start: "a"
+    fx until: [(self held: fx) size =:= 1]
+    first := (self held: fx) first taskId
+    b := fx start: "b"
+    fx dispatcher retry: first
+    fx until: [fx director spawns =:= 2]
+    fx until: [(self held: fx) size =:= 1]
+    self assert: (fx phaseOf: b) equals: #queued
+    self assert: ((self problem: fx) includesSubstring: "(1 waiting)")
+    self assert: fx director spawns equals: 2
+
+  /// The first answer of the model is enough; this turn never ends.
+  testThePauseDoesNotWaitForTheTurnToEnd =>
+    fx := self runs: 2 sessions: #(self signedOut, self turn: #answers, self turn: #ok)
+    a := fx start: "a"
+    fx until: [(self held: fx) size =:= 1]
+    b := fx start: "b"
+    fx dispatcher retry: a
+    fx awaitClosed: b
+    self assert: (fx phaseOf: a) equals: #running
+
+  testTheStatusNamesTheTestAndCancellingItEndsThePause =>
+    fx := self runs: 2 sessions: #(self signedOut, self turn: #quiet, self turn: #ok)
+    a := fx start: "a"
+    fx until: [(self held: fx) size =:= 1]
+    b := fx start: "b"
+    fx dispatcher retry: a
+    fx until: [fx director spawns =:= 2]
+    self assert: ((self problem: fx) endsWith: "task {a} is trying it now")
+    self assert: (fx phaseOf: b) equals: #queued
+    fx dispatcher cancel: a
+    fx awaitClosed: b
+    self assert: fx dispatcher signInProblems equals: #()
+
+  testCancellingTheOnlyHeldTaskEndsThePause =>
+    fx := self runs: 1 sessions: #(self signedOut, self turn: #ok)
+    ids := self start: 2 in: fx
+    fx dispatcher cancel: ids first
+    fx awaitClosed: ids last
+
+  testATaskHeldForAnotherReasonStaysHeld =>
+    fx := TaskFixture
+      sessions: #(self turn: #crash, self turn: #crash, self signedOut, self turn: #ok)
+      tweak: [:s | (s withMaxRuns: 1) withMaxAttempts: 1]
+      writer: nil
+    self.holder keep: fx loaded
+    record := JournalEvent taskCreated: "manual" prompt: "x" target: "foreman"
+    other := "00000000-0000-7000-8000-000000000001"
+    fx journal append: record task: other
+    fx journal append: (JournalEvent stageEntered: "foreman" attempt: 1) task: other
+    fx dispatcher recover
+    fx until: [(fx phaseOf: other) =:= #held]
+    self assert: fx dispatcher signInProblems equals: #()
+
+  /// The tasks find a dispatcher by its name, as in the service.
+  testANewDispatcherKnowsThePause =>
+    fx := self runs: 1 sessions: #(self signedOut, self always: (self turn: #ok))
+    fx dispatcher stop
+    name := #sign_in_test_dispatcher
+    old := fx withDispatcher: (fx newDispatcher: name)
+    ids := self start: 2 in: old
+    old dispatcher kill
+    again := fx withDispatcher: (fx newDispatcher: name)
+    self.holder keep: again
+    self assert: ((self problem: again) includesSubstring: "(1 waiting)")
+    again dispatcher retry: ids first
+    ids do: [:id | again awaitClosed: id]
+
+  isFromModel: method raw: raw usage: usage =>
+    (RunEvent fromBackend: #{"method" => method, "raw" => raw, "usage" => usage}) isFromModel
+
+  testWhichEventsAreFromTheModel =>
+    used := #{"input" => 2, "output" => 1, "total" => 3}
+    none := #{"input" => 0, "output" => 0, "total" => 0}
+    self assert: (self isFromModel: "assistant" raw: #{} usage: used)
+    self deny: (self isFromModel: "assistant" raw: #{} usage: none)
+    self deny: (self isFromModel: "assistant" raw: #{} usage: nil)
+    item := [:type | #{"params" => #{"item" => #{"type" => type}}}]
+    self assert: (self isFromModel: "item/started" raw: (item value: "reasoning") usage: nil)
+    self deny: (self isFromModel: "item/started" raw: (item value: "userMessage") usage: nil)
+    // Codex repeats the counts of earlier turns when it resumes a thread.
+    self deny: (self isFromModel: "thread/tokenUsage/updated" raw: #{} usage: used)
+
+  testTheWordingOfOneCliDoesNotCountForAnother =>
+    text := "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header"
+    self
+      deny: (AgentSignIn isMissingInText: "401 Unauthorized from the MCP server" harness: "codex")
+    self assert: (AgentSignIn isMissingInText: text harness: "codex")
+    self deny: (AgentSignIn isMissingInText: text harness: "claude-code")
+    self deny: (AgentSignIn isMissingInText: "Not logged in · Please run /login" harness: "other")
+    self assert: (AgentSignIn
+      isMissingInText: "Not logged in · Please run /login"
+      harness: "claude-code"
+    )
