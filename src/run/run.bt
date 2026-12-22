@@ -26,7 +26,13 @@
 /// resumes the session if one is known. Without a resume, a run that has
 /// completed turns can't go on, since a new session would know nothing of
 /// them: it ends as `#cannotResume`. Missing secrets, an unknown harness and
-/// bad settings are not retried, nor is the run deadline.
+/// bad settings are not retried, nor is the run deadline. An attempt that was
+/// killed from outside does not count, up to `maxKills` times.
+///
+/// **Resume.** It counts as done when the backend itself reports the session
+/// id; some only do so during the turn. If the last attempt never got that
+/// far, the run ends as `#cannotResume`, not `#failed`. With no completed
+/// turns there is nothing to lose, so the next attempt opens a new session.
 ///
 /// **Journal events.** `RunStarted` is sent once the backend's session id is
 /// known, which for some backends is during the first turn, and again only if
@@ -53,9 +59,20 @@ typed Server subclass: Run
   state: guard :: RunGuard | Nil = nil
   state: guardRef :: Reference | Nil = nil
   state: attempt :: RunAttempt | Nil = nil
+  /// The attempt's processes, to stop them should the guard die; then the
+  /// monitors of those not yet gone.
+  state: using :: List(Actor) = #()
+  state: dying :: List(Reference) = #()
+  state: launches :: Integer = 0
+  state: kills :: Integer = 0
+  /// Whether this attempt was asked to resume, and whether it did.
+  state: resuming :: Boolean = false
+  state: confirmed :: Boolean = false
   // Turns
   state: queue :: List(RunTurn) = #()
   state: current :: RunTurn | Nil = nil
+  /// The current turn has ended, but its usage is not in yet.
+  state: turnOver :: Boolean = false
   state: lastNumber :: Integer = 0
   state: completed :: Integer = 0
   state: finishing :: Boolean = false
@@ -66,6 +83,9 @@ typed Server subclass: Run
   state: lastError :: Exception | Nil = nil
   /// Set once the end is decided; delivered when the attempt is cleaned up.
   state: outcome :: RunOutcome | Nil = nil
+
+  /// How many killed attempts are made good without using up a retry.
+  class maxKills -> Integer => 5
 
   /// Starts a run with the built-in backends.
   class start: spec :: RunSpec owner: owner :: Actor -> Run =>
@@ -104,7 +124,7 @@ typed Server subclass: Run
     RunStatus new: #{
       #runId => self.spec runId,
       #phase => self.phase,
-      #attempt => self.failures + 1,
+      #attempt => (self.launches + (self.phase =:= #backingOff ifTrue: [1] ifFalse: [0])),
       #completedTurns => self.completed,
       #queuedTurns => self.queue size,
       #sessionId => self.sessionId,
@@ -137,7 +157,8 @@ typed Server subclass: Run
       {#attempt, tag, payload} -> self onAttempt: payload tag: tag;
       {#deadline, name, ref} -> self onDeadline: name ref: ref;
       {#guard, tag, #reaped} -> self onReaped: tag;
-      {#DOWN, ref, #process, _, _} -> self onDown: ref;
+      {#using, tag, actor} -> self onUsing: actor tag: tag;
+      {#DOWN, ref, #process, _, reason} -> self onDown: ref reason: reason;
       _ -> nil
     ]
     nil
@@ -153,24 +174,53 @@ typed Server subclass: Run
     payload match: [
       {#workspace, path} -> self onWorkspace: path;
       {#ready, attempt, id} -> self onReady: attempt session: id;
-      {#session, id} -> self noteSession: id;
+      {#session, id} -> self onSession: id;
+      {#turnOver, _} -> self onTurnOver;
       {#turnDone, _, usage, transcript} -> self onTurnDone: usage transcript: transcript;
       {#cannotResume, err} -> self conclude: #cannotResume error: err;
       {#failed, err, retryable} -> self failed: err retryable: retryable;
+      {#killed, err} -> self killed: err;
       _ -> nil
     ]
     nil
 
-  onDown: ref :: Reference -> Nil =>
+  onDown: ref :: Reference reason: reason :: Object -> Nil =>
     // Without its owner nobody can journal or stop this run.
     ref =:= self.ownerRef ifTrue: [^self cancel]
-    ref =:= self.guardRef ifFalse: [^nil]
-    // The guard went away by itself, so there is nothing left to wait for.
-    self.phase =:= #stopping ifTrue: [^self onReaped: self.tag]
-    self dropAttempt
-    self
-      failed: (self errorOf: #resource_error hint: "the run's guard ended unexpectedly")
-      retryable: true
+    ref =:= self.guardRef ifTrue: [^self onGuardDown: reason]
+    (self.dying includes: ref) ifFalse: [^nil]
+    self.dying := self.dying reject: [:r | r =:= ref]
+    self.dying isEmpty ifTrue: [self arm: #orphans after: self.spec leaseGraceMs]
+    nil
+
+  // --- Without the guard ---
+  onUsing: actor :: Actor tag: tag :: Reference -> Nil =>
+    tag =:= self.tag ifFalse: [^nil]
+    self.using := self.using add: actor
+    // The attempt's last word, sent before it was killed.
+    self.dying isEmpty ifFalse: [self killOrphan: actor]
+    nil
+
+  /// The guard is gone, and its lease on the workspace with it, while what it
+  /// watched may still be running.
+  onGuardDown: reason :: Object -> Nil =>
+    self.guard := nil
+    self.guardRef := nil
+    self.phase =:= #stopping ifTrue: [^self stopOrphans]
+    err := self errorOf: #resource_error hint: "the run's guard ended unexpectedly"
+    reason =:= #killed ifTrue: [self killed: err] ifFalse: [self failed: err retryable: true]
+
+  /// Does the guard's work: nothing else starts, in this workspace or at all,
+  /// until every process is gone and the agents had `leaseGraceMs` to end.
+  stopOrphans -> Nil =>
+    self.using isEmpty ifTrue: [^self onReaped: self.tag]
+    self.using do: [:actor | self killOrphan: actor]
+    nil
+
+  killOrphan: actor :: Actor -> Nil =>
+    self.dying := self.dying add: actor monitor
+    actor kill
+    nil
 
   errorOf: kind :: ExceptionKind hint: hint :: String -> Exception =>
     FactoryError kind: kind class: #Run selector: #run hint: hint
@@ -212,6 +262,7 @@ typed Server subclass: Run
       #turn -> self timedOut: "the turn timed out after {self.spec turnTimeoutMs} ms";
       #stall -> self checkStall;
       #retry -> self launch;
+      #orphans -> self onReaped: self.tag;
       _ -> nil
     ]
     nil
@@ -243,6 +294,9 @@ typed Server subclass: Run
         error: (self errorOf: #resource_error hint: "no session id was recorded")
     ]
     self.phase := #preparing
+    self.launches := self.launches + 1
+    self.resuming := self.sessionId notNil
+    self.confirmed := false
     self.tag := Reference new
     {guard, ref} := RunGuard spawnMonitoredWith: #{
       #run => self pid,
@@ -268,6 +322,10 @@ typed Server subclass: Run
     self.phase := #idle
     self advance
 
+  onSession: id :: String -> Nil =>
+    self.confirmed := true
+    self noteSession: id
+
   noteSession: id :: String | Nil -> Nil =>
     self.sessionId := id
     (self.started and: [id =:= self.journaledId]) ifTrue: [^nil]
@@ -286,11 +344,28 @@ typed Server subclass: Run
 
   /// Stops the attempt, then retries after a backoff or gives up.
   failed: err :: Exception retryable: retryable :: Boolean -> Nil =>
+    self settleTurn
     self.lastError := err
-    (retryable not or: [self.spec retry retriesExhausted: self.failures + 1])
-      ifTrue: [^self conclude: #failed error: err]
+    retryable ifFalse: [^self conclude: #failed error: err]
+    // Asked to resume, got as far as the backend, and never saw the session.
+    lost := self.resuming and: [self.confirmed not and: [self.phase =/= #preparing]]
+    (self.spec retry retriesExhausted: self.failures + 1) ifTrue: [
+      status := (lost and: [self mustResume]) ifTrue: [#cannotResume] ifFalse: [#failed]
+      ^self conclude: status error: err
+    ]
     self.failures := self.failures + 1
-    Logger warning: "run {self.spec runId}: attempt {self.failures} failed: {err hint}"
+    (lost and: [self mustResume not]) ifTrue: [self.sessionId := nil]
+    Logger warning: "run {self.spec runId}: attempt {self.launches} failed: {err hint}"
+    self stopAttempt
+
+  /// The attempt or its guard was killed from outside: no fault of the work, so
+  /// it costs no retry. Bounded, in case something keeps killing them.
+  killed: err :: Exception -> Nil =>
+    self.kills := self.kills + 1
+    self.kills > Run maxKills ifTrue: [^self failed: err retryable: true]
+    self settleTurn
+    self.lastError := err
+    Logger warning: "run {self.spec runId}: attempt {self.launches} was killed"
     self stopAttempt
 
   stopAttempt -> Nil =>
@@ -298,11 +373,14 @@ typed Server subclass: Run
     self.phase =:= #stopping ifTrue: [^nil]
     self.phase := #stopping
     guard := self.guard
-    guard isNil ifTrue: [^self stopped]
+    guard isNil ifTrue: [^self stopOrphans]
     guard reap!
 
   onReaped: tag :: Reference | Nil -> Nil =>
     tag =:= self.tag ifFalse: [^nil]
+    // Normally all dead by now; not a backend whose attempt died before it
+    // could tell the guard.
+    self.using do: [:actor | actor kill]
     self dropAttempt
     self stopped
 
@@ -312,12 +390,16 @@ typed Server subclass: Run
     self.guard := nil
     self.guardRef := nil
     self.attempt := nil
+    self.using := #()
+    self.dying := #()
     self.tag := nil
 
   /// Nothing of the attempt is left.
   stopped -> Nil =>
     self.outcome isNil ifFalse: [^self deliver]
-    delay := self.spec retry intervalForAttempt: self.failures
+    // A killed attempt adds no failure, but waits like a first one.
+    nth := self.failures =:= 0 ifTrue: [1] ifFalse: [self.failures]
+    delay := self.spec retry intervalForAttempt: nth
     self.phase := #backingOff
     self.retryDelayMs := delay
     self arm: #retry after: delay
@@ -341,10 +423,29 @@ typed Server subclass: Run
     stall isNil ifFalse: [self arm: #stall after: stall]
     self.attempt turn: turn!
 
+  onTurnOver -> Nil =>
+    self.turnOver := self.current notNil
+    nil
+
+  /// Records a turn that ended without the backend getting to report on it.
+  settleTurn -> Nil =>
+    self.turnOver ifFalse: [^nil]
+    self
+      completeTurn: #{"inputTokens" => 0, "outputTokens" => 0, "totalTokens" => 0}
+      transcript: nil
+
   onTurnDone: usage :: Dictionary transcript: transcript :: String | Nil -> Nil =>
+    self.current isNil ifTrue: [^nil]
+    self completeTurn: usage transcript: transcript
+    self.phase := #idle
+    self advance
+
+  completeTurn: usage :: Dictionary transcript: transcript :: String | Nil -> Nil =>
     turn := self.current
     turn isNil ifTrue: [^nil]
     self disarmTurn
+    self.turnOver := false
+    self.confirmed := true
     // A backend that never says what its session is still gets its start recorded.
     self.started ifFalse: [self noteSession: self.sessionId]
     self journal: (JournalEvent
@@ -355,19 +456,20 @@ typed Server subclass: Run
     )
     self.completed := self.completed + 1
     self.current := nil
-    self.phase := #idle
-    self advance
+    nil
 
   // --- The end ---
 
   /// Decides the outcome (the first decision stands) and stops the attempt.
   conclude: status :: Symbol error: err :: Exception | Nil -> Nil =>
     self.outcome isNil ifFalse: [^nil]
+    // What ran in the wrong session is not a turn of this run.
+    status =:= #cannotResume ifFalse: [self settleTurn]
     err isNil ifFalse: [self.lastError := err]
     self.outcome := RunOutcome new: #{
       #status => status,
       #completedTurns => self.completed,
-      #attempts => self.failures + 1,
+      #attempts => self.launches,
       #sessionId => self.sessionId,
       #workspace => self.workspace,
       #error => err

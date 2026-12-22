@@ -295,7 +295,146 @@ TestCase subclass: RunTest
     self assert: out completedTurns equals: 1
     self assert: d prompts equals: #("one", "two")
 
+  /// A backend can answer the id it was asked for and only later show that it
+  /// opened another session.
+  testAnotherSessionShownDuringTheTurnIsNotAccepted =>
+    d := self director: #(
+      #{#turns => #(#ok)},
+      #{#turns => #(#ok), #lateId => true, #echoes => true}
+    )
+    test := self
+    resume := test recorded: d
+    fresh := RunStubOwner spawn
+    run := Run
+      start: ((self spec: d) withResume: resume)
+      owner: fresh
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+    run turn: "two" title: "T"
+    out := self wait: fresh for: #awaitOutcome with: #()
+    self assert: out status equals: #cannotResume
+    self assert: out completedTurns equals: 1
+    self assert: fresh journaled equals: #()
+
+  // --- What the backend reports ---
+  testAFinishedTurnIsNotSentAgainWhenTheBackendDiesBeforeItsReport =>
+    d := self director: #(
+      #{#turns => #(#ok), #result => #crash},
+      #{#turns => #(#ok), #resumes => true}
+    )
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    run finish
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out completedTurns equals: 1
+    self assert: d prompts equals: #("one")
+    self assert: self kinds equals: #(#RunStarted, #RunTurnCompleted)
+
+  testUsageThatCannotBeJournaledFailsTheRun =>
+    bad := SessionResult
+      sessionId: "session-1"
+      usage: #{"input" => {1, 2}, "output" => 4, "total" => 7}
+      transcript: nil
+    d := self director: #(#{#turns => #(#ok), #result => bad})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    out := self outcome
+    self assert: out status equals: #failed
+    self assert: (out error hint includesSubstring: "usage")
+    // the turn did end, so the journal says so
+    self assert: out completedTurns equals: 1
+    self assert: self kinds equals: #(#RunStarted, #RunTurnCompleted)
+    self assert: d prompts equals: #("one")
+
+  // --- When the guard or the attempt is killed ---
+  slotOf: actor named: name =>
+    Erlang maps get: name map: (Erlang sys get_state: actor pid)
+
+  testAKilledGuardLeavesNoAgentBehind =>
+    d := self director: #(#{#turns => #(#hang)}, #{#turns => #(#ok)})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    run finish
+    self wait: d for: #awaitPrompt: with: #(1)
+    (self slotOf: run named: #guard) kill
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: d mostAlive equals: 1
+    self wait: d for: #awaitGone: with: #(2)
+
+  testAGuardKilledWhileStoppingLeavesNoAgentBehind =>
+    d := self director: #(#{#turns => #(#quiet), #hangsOnStop => true})
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    self wait: d for: #awaitPrompt: with: #(1)
+    guard := self slotOf: run named: #guard
+    run cancel
+    self wait: d for: #awaitPrompt: with: #(2)
+    guard kill
+    self assert: self outcome status equals: #cancelled
+    self wait: d for: #awaitGone: with: #(1)
+
+  /// Kills guards at random moments; there is never a second agent.
+  testManyKilledGuardsNeverGiveTwoAgents =>
+    #(1, 2, 3, 4) do: [:i |
+      d := self director: #(#{#turns => #(#busy), #repeats => true})
+      run := self start: ((self spec: d) withWorkspaceKey: "t-{i}"
+        |> withRetry: (RetryPolicy new: #{#initialInterval => 1, #maximumAttempts => 100})
+      )
+      run turn: "one" title: "T"
+      (1 to: 4) do: [:n |
+        self until: [(self slotOf: run named: #guard) notNil]
+        Timer sleep: (Random nextInteger: 25)
+        guard := self slotOf: run named: #guard
+        guard isNil ifFalse: [guard kill]
+      ]
+      run cancel
+      self until: [run isAlive not]
+      self until: [d gone =:= d spawns]
+      self assert: d mostAlive <= 1
+    ]
+
+  testKilledAttemptsDoNotUseUpTheRetries =>
+    d := self director: #(#{#turns => #(#quiet)}, #{#turns => #(#ok)})
+    one := RetryPolicy new: #{#initialInterval => 10, #maximumAttempts => 1}
+    run := self start: ((self spec: d) withRetry: one)
+    run turn: "one" title: "T"
+    run finish
+    self wait: d for: #awaitPrompt: with: #(1)
+    (self slotOf: run named: #attempt) kill
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out attempts equals: 2
+
+  testARunWhoseAttemptsKeepBeingKilledGivesUp =>
+    d := self director: #(#{#turns => #(#quiet), #repeats => true})
+    one := RetryPolicy new: #{#initialInterval => 1, #maximumAttempts => 1}
+    run := self start: ((self spec: d) withRetry: one)
+    run turn: "one" title: "T"
+    (1 to: Run maxKills + 1) do: [:n |
+      self wait: d for: #awaitPrompt: with: #(n)
+      (self slotOf: run named: #attempt) kill
+    ]
+    self assert: self outcome status equals: #failed
+
+  testOneDirectoryHasOneRoot =>
+    Erlang os cmd: "mkdir -p {self.tmpDir}/ws && ln -s ws {self.tmpDir}/link"
+    spec := self spec: nil
+    #("/ws", "/ws/", "/./x/../ws", "//ws", "/link", "/link/../ws") do: [:spelling |
+      self
+        assert: (spec withRoot: self.tmpDir ++ spelling) absoluteRoot
+        equals: self.tmpDir ++ "/ws"
+    ]
+
   // --- Cancel, and cleaning up ---
+  testCancelDuringTheBackoffCountsTheAttemptsMade =>
+    d := self director: #(#{#turns => #("no")})
+    run := self start: ((self spec: d) withRetry: (self retryAfter: 60000))
+    run turn: "one" title: "T"
+    self until: [run status phase =:= #backingOff]
+    run cancel
+    self assert: self outcome attempts equals: 1
+
   testCancelAndStatusAnswerWhileTheWorkspaceIsPrepared =>
     pidFile := self.tmpDir ++ "/pid"
     d := self director: #()
@@ -370,6 +509,29 @@ TestCase subclass: RunTest
     self assert: d configs size equals: 1
     first cancel
     self assert: self outcome status equals: #cancelled
+
+  testTheRootsSpellingDoesNotGiveASecondWorkspace =>
+    Erlang os cmd: "mkdir -p {self.tmpDir}/ws && ln -s ws {self.tmpDir}/link"
+    d := self director: #(#{#turns => #(#quiet)})
+    first := self start: (self spec: d)
+    first turn: "one" title: "T"
+    self wait: d for: #awaitPrompt: with: #(1)
+    one := RetryPolicy new: #{#maximumAttempts => 1}
+    #("/ws/", "/./x/../ws", "//ws", "/link") do: [:spelling |
+      other := RunStubOwner spawn
+      Run
+        start: ((self spec: d) withRoot: self.tmpDir ++ spelling
+          |> withLeaseTimeoutMs: 60
+          |> withRetry: one
+        )
+        owner: other
+        registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+      out := self wait: other for: #awaitOutcome with: #()
+      self assert: out status equals: #failed
+      self assert: (out error hint includesSubstring: "in use by another run")
+    ]
+    first cancel
+    self outcome
 
   testTheWorkspaceStaysReservedForTheGracePeriod =>
     d := self director: #(#{#turns => #(#ok)}, #{#turns => #(#ok)})

@@ -25,7 +25,7 @@ TestCase subclass: RunReloadTest
 
   /// The classes with code or data in a live run's processes.
   liveModules =>
-    #("run", "run_attempt", "run_guard", "run_event_sink", "run_event", "run_turn")
+    #("run", "run_attempt", "run_guard", "run_event_sink", "run_event", "run_turn", "backend_call")
       collect: [:name | "bt@factory@run@" ++ name]
 
   /// Builds two changed versions of `liveModules`. The code must differ: the VM
@@ -128,7 +128,90 @@ TestCase subclass: RunReloadTest
     run cancel
     self assert: (self wait: self.owner for: #awaitOutcome with: #()) status equals: #cancelled
 
+  /// The backend is busy with one call through both reloads, and could not
+  /// resume, so losing the attempt would lose the run.
+  testAnAttemptWaitingForItsBackendOutlivesTwoReloads =>
+    self buildVersions
+    d := RunStubDirector spawnWith: #{#sessions => #(#{#turns => #(#ok, #held, #ok)})}
+    run := Run
+      start: ((self spec: "stub" config: #{"director" => d})
+        withRetry: (RetryPolicy new: #{#maximumAttempts => 1})
+      )
+      owner: self.owner
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+    run turn: "one" title: "T"
+    run turn: "two" title: "T"
+    run finish
+    self wait: d for: #awaitHeld with: #()
+    self reload: 1
+    self reload: 2
+    d releaseStep
+    out := self wait: self.owner for: #awaitOutcome with: #()
+    self assert: out status equals: #completed
+    self assert: out attempts equals: 1
+    self assert: out completedTurns equals: 2
+    self assert: d prompts equals: #("one", "two")
+
+  testAGuardStoppingAHungBackendOutlivesTwoReloads =>
+    self buildVersions
+    d := RunStubDirector spawnWith: #{#sessions => #(#{#turns => #(#quiet), #hangsOnStop => true})}
+    run := Run
+      start: (self spec: "stub" config: #{"director" => d})
+      owner: self.owner
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+    run turn: "one" title: "T"
+    self wait: d for: #awaitPrompt: with: #(1)
+    // with the run dead, only the guard knows the backend
+    run kill
+    self wait: d for: #awaitPrompt: with: #(2)
+    self reload: 1
+    self reload: 2
+    self assert: (self wait: d for: #awaitGone: with: #(1))
+
   // --- The real Claude backend ---
+
+  /// Runs one turn and answers the spec that resumes it.
+  recordedClaude =>
+    spec := self claudeSpec
+      withRetry: (RetryPolicy new: #{#initialInterval => 10, #maximumAttempts => 3})
+    first := RunStubOwner spawn
+    run := Run start: spec owner: first
+    run turn: "one" title: "T"
+    run finish
+    out := self wait: first for: #awaitOutcome with: #()
+    spec withResume: (RunResume sessionId: out sessionId workspace: out workspace turns: 1)
+
+  testASessionClaudeNoLongerKnowsIsReported =>
+    spec := self recordedClaude
+    File writeAll: self.tmpDir ++ "/forgotten" contents: ""
+    run := Run start: spec owner: self.owner
+    run turn: "two" title: "T"
+    out := self wait: self.owner for: #awaitOutcome with: #()
+    self assert: out status equals: #cannotResume
+    self assert: out completedTurns equals: 1
+    self assert: self.owner journaled equals: #()
+
+  testClaudeOpeningAnotherSessionIsReported =>
+    spec := self recordedClaude
+    File writeAll: self.tmpDir ++ "/swapped" contents: ""
+    run := Run start: spec owner: self.owner
+    run turn: "two" title: "T"
+    out := self wait: self.owner for: #awaitOutcome with: #()
+    self assert: out status equals: #cannotResume
+    self assert: out attempts equals: 1
+    self assert: self.owner journaled equals: #()
+
+  testANewSessionReplacesAForgottenOneWithNoCompletedTurns =>
+    spec := self claudeSpec
+      withRetry: (RetryPolicy new: #{#initialInterval => 10, #maximumAttempts => 3})
+    run := Run start: spec owner: self.owner
+    // the first attempt dies in its first turn; the script then forgets it
+    run turn: "DIE-ONCE" title: "T"
+    run finish
+    out := self wait: self.owner for: #awaitOutcome with: #()
+    self assert: out status equals: #completed
+    self assert: out attempts equals: 3
+
   testClaudeSessionIsJournaledWithItsUsageAndNoSecrets =>
     run := Run start: self claudeSpec owner: self.owner
     run turn: "one" title: "T"

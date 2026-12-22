@@ -1,22 +1,23 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// RunAttempt — does the blocking work of one try at a run.
+/// RunAttempt — does the work of one try at a run.
 ///
 /// Prepares the workspace, opens the backend session and pumps turns,
-/// reporting to the `Run` with plain messages. Its calls to the backend have
-/// no timeout: the `Run` keeps the deadlines, and `RunGuard` kills this
-/// process when one passes.
+/// reporting to the `Run` with plain messages. The `Run` keeps the deadlines,
+/// and `RunGuard` kills this process when one passes.
 ///
-/// The pump sends itself a cast for each step instead of looping, so between
-/// steps it runs no old code and a reload takes effect at the next step. (Two
-/// reloads of this class during one step, or during `prepare:`, make the VM
-/// kill this process; the run then retries.)
+/// It does not wait for the backend: each call is a `BackendCall` whose answer
+/// comes back as a message, so no method is running here while the agent works
+/// and this class can be reloaded any number of times during a turn. Only
+/// `prepare:` blocks. Two reloads of this class or of `LocalRunner` during it
+/// make the VM kill this process; the run then starts another attempt, which
+/// costs it no retry.
 ///
 /// Nothing here raises: an uncaught error would be logged by OTP unmasked.
 /// Secret values are kept in a private table, never in a state slot, so they
 /// are absent from state dumps and need no block to hide them.
-typed Actor subclass: RunAttempt
+typed Server subclass: RunAttempt
   state: run :: Pid
   state: tag :: Reference
   state: guard :: RunGuard
@@ -30,6 +31,13 @@ typed Actor subclass: RunAttempt
   late state: secrets :: Ets
   state: sessionId :: String | Nil = nil
   state: turnNumber :: Integer = 0
+  /// Whether the backend itself has reported the session id.
+  state: confirmed :: Boolean = false
+  /// Whether the backend has `sessionResult`.
+  state: reports :: Boolean = false
+  /// The backend call under way, and which step its answer belongs to.
+  state: call :: BackendCall | Nil = nil
+  state: awaiting :: Symbol = #none
 
   // --- Reporting ---
   tell: payload :: Object -> Nil => self.run send: {#attempt, self.tag, payload}
@@ -120,8 +128,12 @@ typed Actor subclass: RunAttempt
       ifFalse: [self.spec backendConfig at: "resumeSessionId" put: self.resumeId]
     @expect type
     sink :: Block(Dictionary, Object) := RunEventSink run: self.run tag: self.tag
-    // Between these two calls the guard won't kill this process: the backend
-    // would be alive with nobody else knowing it.
+    // The guard won't kill this process from here until `backend:`, because the
+    // backend would be alive with nobody else knowing it. One gap is left: this
+    // process killed by something else before the constructor below answers, or
+    // a constructor that takes longer than the guard waits. Then a backend that
+    // never opened a session stays behind, with the worker's secrets in its
+    // state. Only a backend linked to its creator could close it.
     self.guard openingBackend ifFalse: [^nil]
     started :: Actor := self.registry
       startType: self.spec harnessType
@@ -129,24 +141,94 @@ typed Actor subclass: RunAttempt
       config: config
       options: (self.spec optionsWith: (self.secrets at: #values ifAbsent: [#{}]))
       onEvent: sink
+    // The run cleans up if the guard or this process dies.
+    self.run send: {#using, self.tag, started}
     self.backend := started
-    (self.guard backend: started) ifFalse: [^nil]
-    self openSession
+    mine := [self.guard backend: started]
+      on: Error
+      do: [:_ |
+        started kill
+        false
+      ]
+    mine ifFalse: [^nil]
+    self.reports := [started respondsTo: #sessionResult] on: Error do: [:_ | false]
+    self ask: #startSession with: #() then: #session
+
+  // --- Backend calls ---
+
+  /// Sends to the backend; the answer goes to `on:answer:` under `step`.
+  ask: selector :: Symbol with: args :: List then: step :: Symbol -> Nil =>
+    self.awaiting := step
+    self.call := BackendCall send: selector to: self.backend args: args
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    call := self.call
+    call isNil ifTrue: [^nil]
+    answer := call answerIn: msg
+    answer isNil ifTrue: [^nil]
+    self.call := nil
+    step := self.awaiting
+    [self on: step answer: answer]
+      on: Error
+      do: [:e | self failWith: e doing: "handling the backend's answer"]
+    nil
+
+  on: step :: Symbol answer: answer :: Result(Object, Object) -> Nil =>
+    step match: [
+      #session -> self onSession: answer;
+      #turn -> self onTurnSent: answer;
+      #step -> self onStep: answer;
+      _ -> self after: step report: (self reportIn: answer)
+    ]
+    nil
+
+  /// Asks the backend for its own summary, then goes on with `after:report:`.
+  /// `SessionReporting` is optional; without it the summary is empty.
+  reportThen: step :: Symbol -> Nil =>
+    self.reports
+      ifTrue: [self ask: #sessionResult with: #() then: step]
+      ifFalse: [self after: step report: SessionResult new]
+
+  reportIn: answer :: Result(Object, Object) -> SessionResult =>
+    answer match: [
+      Result ok: value -> value match: [
+        r :: SessionResult -> r;
+        _ -> SessionResult new
+      ];
+      Result error: _ -> SessionResult new
+    ]
+
+  after: step :: Symbol report: report :: SessionResult -> Nil =>
+    (self accepts: report sessionId) ifFalse: [^nil]
+    step match: [
+      #opened -> self tell: {#ready, self, self.sessionId};
+      #stepped -> self step;
+      _ -> self turnDone: report
+    ]
+    nil
+
+  // --- The session ---
 
   /// A backend resumes when it answers the id it was asked for. One that
   /// can't ignores the request and answers another id (or none).
-  openSession -> Nil =>
-    (self ask: #startSession with: #()) match: [
-      Result error: e -> self failBackend: e doing: "opening the session";
-      Result ok: session -> self opened: (session at: "threadId" ifAbsent: [nil])
+  onSession: answer :: Result(Object, Object) -> Nil =>
+    answer match: [
+      Result ok: opened -> self opened: opened;
+      Result error: e -> self failBackend: e doing: "opening the session"
     ]
 
-  opened: threadId :: Object -> Nil =>
-    (self.mustResume and: [threadId =/= self.resumeId]) ifTrue: [
-      ^self cannotResume: "backend '{self.spec harnessType}' did not resume the recorded session"
+  opened: opened :: Object -> Nil =>
+    threadId := opened match: [
+      Result ok: session -> session at: "threadId" ifAbsent: [nil];
+      Result error: e -> ^self failBackend: e doing: "opening the session"
     ]
+    (self.mustResume and: [threadId =/= self.resumeId]) ifTrue: [^self notResumed]
     self.sessionId := self realId: threadId
-    self tell: {#ready, self, self.sessionId}
+    self reportThen: #opened
+
+  notResumed -> Nil =>
+    self cannotResume: "backend '{self.spec harnessType}' did not resume the recorded session"
 
   realId: id :: Object -> String | Nil =>
     id match: [
@@ -154,72 +236,90 @@ typed Actor subclass: RunAttempt
       _ -> nil
     ]
 
+  /// Some backends only learn the session id once the first turn is under way,
+  /// and answer the id they were asked for until then. So `startSession` alone
+  /// does not prove a resume; the first id a report gives does, or shows that
+  /// another session was opened. False when this attempt can't go on.
+  accepts: reported :: Object -> Boolean =>
+    id := self realId: reported
+    id isNil ifTrue: [^true]
+    (self.mustResume and: [id =/= self.resumeId]) ifTrue: [
+      self notResumed
+      ^false
+    ]
+    (self isJson: id) ifFalse: [
+      self
+        fail: #runtime_error
+        doing: "reading the session id"
+        detail: "it is not text that can be journaled"
+        retryable: false
+      ^false
+    ]
+    (self.confirmed and: [id =:= self.sessionId]) ifTrue: [^true]
+    self.confirmed := true
+    self.sessionId := id
+    self tell: {#session, id}
+    true
+
+  isJson: value :: Object -> Boolean =>
+    [
+      Json generate: value
+      true
+    ] on: Error do: [:_ | false]
+
   // --- Turns ---
 
   /// Sends one prompt; the outcome arrives at the run as a message.
   turn: turn :: RunTurn -> Nil =>
     self.turnNumber := turn number
     thread := self.sessionId ifNil: [""]
-    (self ask: #startTurn:prompt:title: with: #(thread, turn prompt, turn title)) match: [
-      Result error: e -> self failBackend: e doing: "sending turn {turn number}";
-      _ -> self pump
-    ]
-    nil
+    self ask: #startTurn:prompt:title: with: #(thread, turn prompt, turn title) then: #turn
 
-  pump -> Nil => self step!
+  onTurnSent: answer :: Result(Object, Object) -> Nil =>
+    answer match: [
+      Result error: e -> self failBackend: e doing: "sending turn {self.turnNumber}";
+      Result ok: sent -> sent match: [
+        Result error: e -> self failBackend: e doing: "sending turn {self.turnNumber}";
+        _ -> self step
+      ]
+    ]
 
   /// Reads the next backend event; nil means the turn is still going.
-  step -> Nil =>
-    (self ask: #streamStep with: #()) match: [
-      nil -> self stillGoing;
-      Result error: e -> self failBackend: e doing: "running turn {self.turnNumber}";
-      Result ok: _ -> self turnDone
-    ]
-    nil
+  step -> Nil => self ask: #streamStep with: #() then: #step
 
-  stillGoing -> Nil =>
-    self noteSession: self report
-    self pump
-
-  turnDone -> Nil =>
-    report := self report
-    self noteSession: report
-    counts := report usage
-    usage := #{
-      "inputTokens" => (counts at: "input" ifAbsent: [0]),
-      "outputTokens" => (counts at: "output" ifAbsent: [0]),
-      "totalTokens" => (counts at: "total" ifAbsent: [0])
-    }
-    self tell: {#turnDone, self.turnNumber, usage, report transcript}
-
-  /// The backend's own summary, or an empty one if it does not give any
-  /// (`SessionReporting` is optional).
-  report -> SessionResult =>
-    answer := [
-      (self.backend respondsTo: #sessionResult)
-        ifTrue: [self.backend perform: #sessionResult withArguments: #() timeout: #infinity]
-        ifFalse: [nil]
-    ] on: Error do: [:_ | nil]
+  onStep: answer :: Result(Object, Object) -> Nil =>
     answer match: [
-      r :: SessionResult -> r;
-      _ -> SessionResult new
+      Result error: e -> self failBackend: e doing: "running turn {self.turnNumber}";
+      Result ok: event -> event match: [
+        nil -> self reportThen: #stepped;
+        Result error: e -> self failBackend: e doing: "running turn {self.turnNumber}";
+        Result ok: _ -> self turnOver
+      ]
     ]
 
-  /// Some backends only learn the session id once the first turn is under way.
-  noteSession: report :: SessionResult -> Nil =>
-    id := self realId: report sessionId
-    (id isNil or: [id =:= self.sessionId]) ifTrue: [^nil]
-    self.sessionId := id
-    self tell: {#session, id}
+  /// The run hears it before the report is asked for: whatever goes wrong from
+  /// here on, this turn must not be sent again.
+  turnOver -> Nil =>
+    self tell: {#turnOver, self.turnNumber}
+    self reportThen: #over
 
-  // --- Backend calls ---
-
-  /// Sends to the backend, waiting as long as it takes. A backend that died,
-  /// or that raises, answers as a `Result error:`.
-  ask: selector :: Symbol with: args :: List -> Object =>
-    [self.backend perform: selector withArguments: args timeout: #infinity]
-      on: Error
-      do: [:e | Result error: e]
+  turnDone: report :: SessionResult -> Nil =>
+    counts :: Dynamic := report usage
+    usage := [
+      #{
+        "inputTokens" => (counts at: "input" ifAbsent: [0]),
+        "outputTokens" => (counts at: "output" ifAbsent: [0]),
+        "totalTokens" => (counts at: "total" ifAbsent: [0])
+      }
+    ] on: Error do: [:_ | nil]
+    (usage notNil and: [self isJson: #(usage, report transcript)]) ifFalse: [
+      ^self
+        fail: #runtime_error
+        doing: "recording turn {self.turnNumber}"
+        detail: "the backend's usage or transcript can't be journaled"
+        retryable: false
+    ]
+    self tell: {#turnDone, self.turnNumber, usage, report transcript}
 
   failBackend: e :: Object doing: what :: String -> Nil =>
     self fail: #runtime_error doing: what detail: (self describe: e) retryable: true
