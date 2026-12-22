@@ -288,15 +288,24 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   writes them afresh.
 - **Secrets.** Refer to a secret by name, as `${NAME}`. An agent gets those of its
   own worker. It can't have the name of a variable that programs need, such as
-  `PATH` or `HOME`. Any other secret that the definition declares is blank in its
-  environment, so a worker that needs one has to declare it too, also if that is
-  the key its CLI signs in with. All of them are masked in the journal and the
+  `PATH` or `HOME`. It doesn't get any other secret that the definition declares,
+  so a worker that needs one has to declare it too, also if that is the key its
+  CLI signs in with. All of them are masked in the journal and the
   log, except values of fewer than 4 characters. What you type is not masked: a
-  secret in a prompt or in an answer stays in the journal. The rest of the service's environment is passed on to the agent as it is, so
-  don't start the service with secrets that the definition doesn't declare. An
-  agent can also read what the service's user can read, such as a `.env` file. Values written out in the
+  secret in a prompt or in an answer stays in the journal. Values written out in the
   `env` or `headers` of an MCP server are masked in the journal and the log. Those
   in its `args` are not: if the agent repeats one, it can end up in there.
+- **An agent's environment** holds its worker's secrets and these variables of the
+  service, if they are set: `PATH`, `HOME`, `LANG`, `LC_ALL`, `TERM`, `TMPDIR`,
+  `TZ`, `USER`, `LOGNAME`, `SHELL`, `SSH_AUTH_SOCK`, `CLAUDE_CONFIG_DIR`,
+  `CODEX_HOME`, `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` (also in
+  lower case), `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Anything
+  else that an agent or an MCP server needs goes under the worker's `secrets`,
+  even if it is no secret, such as the settings for another API provider.
+- **An agent can read files.** It runs as the service's user with that user's
+  `HOME`, which is how Claude Code and Codex find their login. So it can read what
+  lies in there, such as SSH keys and other logins, and any `.env` file that this
+  user can read.
 - **Setup commands and git** don't get the service's environment, only the
   secrets of the workers whose setup it is and these variables: `PATH`, `HOME`,
   `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `TZ`, `USER` and `SSH_AUTH_SOCK`. So a clone
