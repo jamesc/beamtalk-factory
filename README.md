@@ -317,6 +317,9 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   http://127.0.0.1:8630/api/tasks                  # starts a task
 ```
 
+- **Token counts can be incomplete**, when an agent did not report on a turn.
+  `usage` then has `"incomplete": true`, and its numbers are only what is known;
+  they are `null` if nothing is.
 - **When a task can't be started**, the answer says what to do. 400: the request
   is wrong. 503 with `Retry-After`: not now, for example while the definition is
   loading. 504: no answer came, and the task may exist, so look before you try
