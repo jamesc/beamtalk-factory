@@ -5,7 +5,9 @@
 # Speaks enough of the claude CLI's stream-JSON for the run tests: an answer
 # to `initialize`, then for each user message an init, a reply holding the token,
 # and a result. With <tmp>/silent it doesn't answer `initialize`.
-# A prompt with HANG gets no answer. Runs in <tmp>/ws/<key>; its process (and
+# With <tmp>/rejectedkey its turn fails with that file's text as the result.
+# A prompt with HANG gets no answer, one with GARBLED two lines that are no JSON,
+# and one with SURROGATE a result with half a surrogate pair in it. Runs in <tmp>/ws/<key>; its process (and
 # group) id goes to <tmp>/pid. With <tmp>/forgotten it knows no session to
 # resume and exits, once <tmp>/held is gone; with <tmp>/swapped it resumes
 # another one; with <tmp>/rejected it fails the first turn of a resume with that
@@ -54,7 +56,19 @@ while read -r line; do
     echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["'"$rejected"'"]}'
     exit 1
   fi
-  case "$line" in *HANG*) exec sleep 600 ;; esac
+  if [ -e ../../rejectedkey ]; then
+    echo '{"type":"result","subtype":"success","is_error":true,"result":"'"$(cat ../../rejectedkey)"'"}'
+    exit 1
+  fi
+  case "$line" in *HANG*) exec sleep 600 ;; *GARBLED*)
+    echo '{"type":"assistant",'
+    echo '{"type":"result",'
+    exec sleep 600 ;;
+  esac
+  case "$line" in *SURROGATE*)
+    printf '%s\n' '{"type":"result","subtype":"success","result":"cut \ud83d"}'
+    continue ;;
+  esac
   # Ignores the request to end, so it lives until it is killed.
   case "$line" in *STUBBORN*)
     trap '' TERM
