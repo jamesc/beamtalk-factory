@@ -524,7 +524,7 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   the commit it started from, so new files and what the agent committed are in
   there. Files that `.gitignore` names are not, and a repository inside a clone,
   such as a submodule, is only named in `notShown`. A clone's `problem` says why
-  something is missing. All `patch` texts together have at most 400,000 bytes
+  something is missing. Of all patches together you get the first 400,000 bytes
   (`truncated` says if one was cut), while `stat` lists up to 200 files. Secrets that the
   definition names are masked. The service doesn't use the git configuration of the
   clone, where an agent can enter programs to run, nor yours. For files kept in Git
