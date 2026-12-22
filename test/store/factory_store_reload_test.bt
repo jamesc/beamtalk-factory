@@ -1,0 +1,88 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `FactoryStore` under hot code loading.
+///
+/// Serial, because it reloads the classes the other store tests are using.
+TestCase subclass: FactoryStoreReloadTest
+  field: root :: String = ""
+
+  class serial -> Boolean => true
+
+  setUp =>
+    self.root := FactoryTreeFixture create: FactoryTreeFixture newBase
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    File deleteAll: self.root ++ "-code"
+    #(".gate", ".loading") do: [:suffix | File delete: self.root ++ suffix]
+    nil
+
+  until: block =>
+    deadline := (Time monotonic: #millisecond) + 10000
+    [block value] whileFalse: [
+      (Time monotonic: #millisecond) > deadline ifTrue: [self fail: "condition not reached in 10 s"]
+      Timer sleep: 10
+    ]
+
+  /// Loads two changed versions of each module one after the other, purging
+  /// the code before the current one, so that nothing of the original is left.
+  /// Each version has one more function: the VM re-binds old closures to a
+  /// module that is loaded again unchanged, which would hide a stale one.
+  reloadTwice: modules =>
+    #(1, 2) do: [:version |
+      dir := self.root ++ "-code/v{version}"
+      File mkdirAll: dir
+      modules do: [:m |
+        core := (File readAll: "_build/dev/ebin/{m}.core") unwrap
+        extra := "'reload_marker_{version}'/0"
+        whole := (core replaceFirst: "' [" with: "' [{extra}, ") trim
+        body := (whole take: whole size - 3) ++ extra ++ " = fun () -> {version}"
+        File writeAll: dir ++ "/{m}.core" contents: body ++ (String fromCodePoint: 10) ++ "end"
+      ]
+      Erlang os cmd: "cd {dir} && erlc *.core"
+      modules do: [:m | self load: dir ++ "/" ++ m]
+    ]
+
+  load: path =>
+    module := Erlang erlang binary_to_existing_atom: (path split: "/") last
+    beam := (File readBinary: path ++ ".beam") unwrap
+    Erlang code purge: module
+    loaded := Erlang code load_binary: module filename: #() binary: beam
+    self assert: loaded equals: {#module, module}
+
+  startLoadingTwo =>
+    store := FactoryStore spawnWith: #{
+      #root => self.root,
+      #pollMs => 20,
+      #loader => StoreGateLoader
+    }
+    self until: [store current notNil]
+    File writeAll: self.root ++ ".gate" contents: ""
+    File writeAll: self.root ++ "/factory.yaml" contents: (FactoryTreeFixture factoryYaml: "two")
+    self until: [File exists: self.root ++ ".loading"]
+    store
+
+  testTheStoreOutlivesTwoReloadsDuringALoad =>
+    store := self startLoadingTwo
+    sub := StoreStubSubscriber spawn
+    store subscribe: sub
+    self reloadTwice: #("bt@factory@store@factory_store")
+    self assert: store isAlive
+    self assert: store current name equals: "one"
+    File delete: self.root ++ ".gate"
+    self until: [store current name =:= "two"]
+    self until: [sub seen size =:= 1]
+    sub stop
+    store stop
+
+  /// The load's own process may be ended by the VM; the next look loads again.
+  testReloadingTheLoadJobDuringALoadLosesNothing =>
+    store := self startLoadingTwo
+    self reloadTwice: #("bt@factory@store@factory_load_job")
+    self assert: store current name equals: "one"
+    File delete: self.root ++ ".gate"
+    self until: [store current name =:= "two"]
+    self assert: store problems equals: #()
+    store stop
