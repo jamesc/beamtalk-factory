@@ -50,17 +50,22 @@ Do what the task says, then stop.
 EOF
 ```
 
-**3. Start the service** and give it a task. The first start also builds the
-project:
+**3. Start the service.** The first start also builds the project:
 
 ```bash
 cd beamtalk-factory
 export FACTORY_ROOT="$PWD/../my-factory"
 beamtalk run .
+```
+
+Then give it a task. Each time you run this, it starts another one:
+
+```bash
 beamtalk run --connect Main main: -- start "Create a file hello.txt that says hello"
 ```
 
-That prints the task's id. Ask how it is going until it says `no open tasks`:
+That prints the task's id and the definition it uses, such as
+`<task>  my-factory, no blueprint`. Ask how it is going until it says `no open tasks`:
 
 ```bash
 beamtalk run --connect Main main: -- status
@@ -109,6 +114,11 @@ blueprint:
         - stage: end
           when: There are none.
 ```
+
+The service needs no restart for this. `start` uses the definition as it is on disk
+at that moment and says so, here with `my-factory, blueprint with 2 stages`. If the
+edit is refused, `start` and `status` say why, and no new task starts until it is
+corrected.
 
 A stage may name another worker. It then gets an agent of its own, with that
 worker's settings, which is told the task and why the work came to it; the outputs
@@ -188,7 +198,10 @@ workspace's directory under `~/.beamtalk/workspaces`.
 With settings that can't work, or a data directory that another service is
 using, the command exits with status 1 and names a `startup.log`, which holds
 the reason. A definition that doesn't load doesn't stop the service: `status`
-says what is wrong, and it goes on once that is mended.
+says what is wrong, and it goes on once that is mended. After an edit that is
+refused, open tasks go on with the last good definition, but no new task starts.
+A `retry` right after an edit can still use the workers' settings from before it,
+for a few seconds.
 
 | Variable | Meaning | Default |
 |---|---|---|
@@ -205,14 +218,15 @@ Commands go to that service with `--connect`. One that is sent while the service
 is still starting waits for it, up to 10 seconds:
 
 ```bash
-beamtalk run --connect Main main: -- start "Fix the login page"   # prints the task's id
+beamtalk run --connect Main main: -- start "Fix the login page"   # prints the task's id and definition
 beamtalk run --connect Main main: -- status
 beamtalk run --connect Main main: -- cancel <task>
 beamtalk run --connect Main main: -- retry <task>
 beamtalk run --connect Main main: -- answer <task> <gate>@<number> <text>
 ```
 
-or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
+or, from a program or `beamtalk repl`, `FactoryService start:`, `begin:` (which also
+says which definition the task uses), `status`,
 `cancel:`, `retry:` and `answer:gate:text:who:through:opened:`. `beamtalk workspace stop` stops the service.
 
 - **Status** lists what is wrong with the settings or the definition, and every

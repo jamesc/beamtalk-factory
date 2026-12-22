@@ -15,6 +15,9 @@
 ///   version in place. Each failure is logged as `file:field: rule`, and
 ///   `problems` answers them until a load succeeds. A message is logged only
 ///   for `#unsupported`, which says what is supported.
+/// - `lookNow` doesn't wait for the next poll: it answers whether the tree that
+///   is on disk now is good. Until it has held still, the store looks every
+///   `settleMs`.
 /// - A load that takes longer than `loadTimeoutMs` is stopped and tried again.
 /// - Subscribers are sent `factoryChanged:` for each new version. A reload that
 ///   yields an equal `Factory` sends nothing.
@@ -37,6 +40,10 @@ typed Server subclass: FactoryStore
   state: loader :: Object = FactoryCheck
   state: pollMs :: Integer = 2000
   state: loadTimeoutMs :: Integer = 300000
+  state: settleMs :: Integer = 250
+  /// How long `lookNow` may take. A call to an actor times out after 5 s, and
+  /// the `Dispatcher` has more to do in that time.
+  state: lookNowMs :: Integer = 3000
   state: factory :: Factory | Nil = nil
   state: loadProblems :: List(LoadError | ValidationError) = #()
   /// Why the last look itself failed, or nil.
@@ -52,6 +59,11 @@ typed Server subclass: FactoryStore
   state: jobRef :: Reference | Nil = nil
   state: jobTag :: Reference | Nil = nil
   state: deadline :: Timer | Nil = nil
+  state: nextLook :: Timer | Nil = nil
+  /// Who waits in `lookNow` for a look to begin, and for one that has begun
+  /// since they asked.
+  state: asking :: List(ReplyTo) = #()
+  state: watching :: List(ReplyTo) = #()
 
   /// The factory may hold literal values in `mcpServers`, which must not show
   /// in status dumps or crash reports.
@@ -72,6 +84,12 @@ typed Server subclass: FactoryStore
     place := error field isEmpty ifTrue: [error path] ifFalse: ["{error path}:{error field}"]
     "{place}: {error rule}"
 
+  /// `lineFor:`, and what is supported if that is what is wrong. No other message
+  /// is shown, as it could quote a file.
+  class textFor: error :: LoadError | ValidationError -> String =>
+    line := self lineFor: error
+    error rule =:= #unsupported ifTrue: ["{line} ({error message})"] ifFalse: [line]
+
   initialize -> Nil =>
     self.root := (File absolutePath: self.root) unwrap
     self continueWith: #look
@@ -83,6 +101,47 @@ typed Server subclass: FactoryStore
     nil
 
   // --- For readers ---
+
+  /// Looks at the tree as it is now, and loads it if it has changed. Answers what
+  /// is wrong with it; if nothing is, `current` is that tree or a later one.
+  /// Raises `#resource_error` if that can't be said within `lookNowMs`.
+  lookNow -> List(LoadError | ValidationError) =>
+    waiter := self deferReply
+    // Otherwise a look for the others is under way or about to begin.
+    first := self hasWaiters not and: [self.job isNil]
+    self.asking := self.asking add: waiter
+    Timer send: {#lookOverdue, waiter} to: self after: self.lookNowMs
+    first ifTrue: [self lookAfter: (self isChanging ifTrue: [self.settleMs] ifFalse: [0])]
+    #()
+
+  hasWaiters -> Boolean => (self.asking ++ self.watching) isNotEmpty
+
+  /// Whether the last look found another tree than the one before.
+  isChanging -> Boolean => self.unsettled > 0
+
+  /// `waiter` is about to time out.
+  lookOverdue: waiter :: ReplyTo -> Nil =>
+    (self.asking ++ self.watching includes: waiter) ifFalse: [^nil]
+    self.asking := self.asking reject: [:w | w =:= waiter]
+    self.watching := self.watching reject: [:w | w =:= waiter]
+    err :: Error := FactoryError
+      kind: #resource_error
+      class: #FactoryStore
+      selector: #lookNow
+      hint: self whyNoAnswer
+    waiter replyError: err
+    nil
+
+  whyNoAnswer -> String =>
+    problem := self.jobProblem
+    problem isNil ifFalse: [
+      ^"the factory definition in {self.root} can't be read: {problem message}; try again in a moment"
+    ]
+    self isChanging
+      ifTrue: ["the factory definition in {self.root} keeps changing; try again when it is saved"]
+      ifFalse: [
+        "the factory definition in {self.root} is still being loaded; try again in a moment"
+      ]
 
   /// The directory it watches.
   root -> String => self.root
@@ -125,6 +184,7 @@ typed Server subclass: FactoryStore
     msg match: [
       #look -> self look;
       {#loadTooLong, tag} -> self tooLong: tag;
+      {#lookOverdue, waiter} -> self lookOverdue: waiter;
       {#DOWN, ref, #process, pid, _} -> self down: ref pid: pid;
       _ -> nil
     ]
@@ -132,6 +192,9 @@ typed Server subclass: FactoryStore
 
   look -> Nil =>
     self.job isNil ifFalse: [^nil]
+    self cancelNextLook
+    self.watching := self.watching ++ self.asking
+    self.asking := #()
     tag := Reference new
     {job, ref} := FactoryLoadJob spawnMonitoredWith: #{
       #store => self,
@@ -162,7 +225,19 @@ typed Server subclass: FactoryStore
       {#failed, kind} -> self jobFailed: "the load raised an error ({kind})" after: previous;
       _ -> nil
     ]
+    outcome match: [
+      {#unchanged, _} -> self answerWatching;
+      {#loaded, _, _} -> self answerWatching;
+      _ -> nil
+    ]
     self lookLater
+
+  /// The look that they waited for has seen the tree hold still.
+  answerWatching -> Nil =>
+    problems := self.loadProblems
+    self.watching do: [:waiter | waiter reply: problems]
+    self.watching := #()
+    nil
 
   down: ref :: Object pid: pid :: Pid -> Nil =>
     ref =:= self.jobRef ifTrue: [
@@ -193,8 +268,18 @@ typed Server subclass: FactoryStore
     self.deadline := nil
 
   lookLater -> Nil =>
-    Timer send: #look to: self after: self.pollMs
+    self
+      lookAfter: (self hasWaiters ifTrue: [self.pollMs min: self.settleMs] ifFalse: [self.pollMs])
+
+  lookAfter: ms :: Integer -> Nil =>
+    self cancelNextLook
+    self.nextLook := Timer send: #look to: self after: ms
     nil
+
+  cancelNextLook -> Nil =>
+    timer := self.nextLook
+    timer isNil ifFalse: [timer cancel]
+    self.nextLook := nil
 
   settled: stamp :: String -> Nil =>
     self.seen := stamp
@@ -235,10 +320,6 @@ typed Server subclass: FactoryStore
     problem =:= previous ifFalse: [Logger error: "factory {self.root}: {why}"]
     nil
 
-  /// A message could quote a file, so only that of `#unsupported`, which says
-  /// what is supported, is logged.
   log: error :: LoadError | ValidationError -> Nil =>
-    line := FactoryStore lineFor: error
-    text := error rule =:= #unsupported ifTrue: ["{line} ({error message})"] ifFalse: [line]
-    Logger error: "factory {self.root}: {text}"
+    Logger error: "factory {self.root}: {FactoryStore textFor: error}"
     nil
