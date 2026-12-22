@@ -12,10 +12,79 @@ foreman. Blueprints aren't supported yet. **Automations aren't supported yet:**
 no trigger provider is registered, so a factory with an automation, enabled or not, is
 refused at load.
 
+## Try it
+
+From nothing to one finished task on your own Mac (or Linux), with Claude Code as
+the agent. It uses your Claude account.
+
+**1. Install** Erlang/OTP 28 or 29 and the edge build of Beamtalk, which exists for
+Macs with Apple silicon and for Linux on x86-64. You also need git and
+[Claude Code](https://claude.com/claude-code).
+
+```bash
+brew install erlang
+curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --edge
+export PATH="$HOME/.beamtalk/bin:$PATH"
+beamtalk doctor     # checks the installation
+claude              # sign in once, then leave it with /exit
+```
+
+**2. Get this project**, and next to it make the smallest factory, with one worker
+and no repositories:
+
+```bash
+git clone https://github.com/jamesc/beamtalk-factory.git
+mkdir -p my-factory/workers/foreman
+cat > my-factory/factory.yaml <<'EOF'
+schemaVersion: "0.2.0"
+name: my-factory
+repositories: []
+workerDefaults:
+  model: sonnet
+EOF
+cat > my-factory/workers/foreman/worker.md <<'EOF'
+---
+workerRole: foreman
+---
+Do what the task says, then stop.
+EOF
+```
+
+**3. Start the service** and give it a task. The first start also builds the
+project:
+
+```bash
+cd beamtalk-factory
+export FACTORY_ROOT="$PWD/../my-factory"
+beamtalk run .
+beamtalk run --connect Main main: -- start "Create a file hello.txt that says hello"
+```
+
+That prints the task's id. Ask how it is going until it says `no open tasks`:
+
+```bash
+beamtalk run --connect Main main: -- status
+```
+
+**4. Look at the work.** Each task has a directory named after its id, and a
+journal that ends with `TaskCompleted`, or `TaskFailed` and the reason:
+
+```bash
+cat .factory/workspaces/*/hello.txt
+tail -n 1 .factory/journal/*.jsonl
+```
+
+To stop a task, use `beamtalk run --connect Main main: -- cancel <task>`. To stop
+the service, use `beamtalk workspace stop`; open tasks go on at the next start.
+
+The agent may change files in its workspace. Whatever it would have to ask
+permission for, such as most shell commands, is refused for now.
+
 ## Building
 
-Needs a recent nightly build of Beamtalk; CI uses the latest. One from 18 December
-2026 is too old: it builds the project but refuses the `--connect` commands below.
+Needs a build of Beamtalk from 22 December 2026 or later, such as the edge build.
+Older ones build the project and pass its tests, but refuse the `--connect`
+commands below. That includes the nightly build of 20 December.
 
 ```bash
 just build
