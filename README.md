@@ -376,7 +376,8 @@ workers:
   and the like are refused unless `other` is allowed too. Entries are plain words:
   no quotes, commas, brackets or shell operators. `cd` goes in a call of its own
   before a git command. `just check-permissions` tries all this against the CLI that
-  you have; run it after an update.
+  you have. Run it before you first rely on `commands`, and after every update of the
+  CLI, which can also update itself.
 - **The file is yours, not the factory's.** The service doesn't start if the file is
   inside `FACTORY_ROOT` or `FACTORY_DATA`, if others can write to it
   (`chmod go-w`), or if anything in it isn't understood. It is read once, at the
