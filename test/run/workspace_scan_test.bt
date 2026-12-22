@@ -6,6 +6,8 @@
 TestCase subclass: WorkspaceScanTest
   field: tmpDir :: String = ""
 
+  class testTimeouts => #{#testARealProcessWithLsof => 120000}
+
   setUp =>
     self.tmpDir := (File absolutePath: "target/bt-test-tmp/scan-" ++ (Uuid v4) asString) unwrap
     File mkdirAll: self.tmpDir ++ "/self"
@@ -78,22 +80,85 @@ TestCase subclass: WorkspaceScanTest
       self assert: (WorkspaceScan inLsof: output path: "/private/tmp/ws1" node: "78") equals: nil
     ]
 
-  // --- This machine ---
+  // --- Asking lsof ---
 
-  /// Both ways find the same process. Where `lsof` is missing, asking it tells
-  /// nothing.
-  testARealProcess =>
+  /// Puts an `lsof` with this shell script in a directory, and answers that.
+  fakeLsof: script =>
+    File writeAll: self.tmpDir ++ "/lsof" contents: "#!/bin/sh\n{script}\n"
+    Erlang file change_mode: self.tmpDir ++ "/lsof" with: 493
+    self.tmpDir
+
+  /// A list with this node in it, and `sh (11)` in `/ws1`.
+  list =>
+    "printf 'p{System pid}\\ncbeam.smp\\nfcwd\\nn/\\np11\\ncsh\\nfcwd\\nn/ws1\\n'"
+
+  look: script =>
+    WorkspaceScan lsof: "/ws1" in: (self fakeLsof: script) limit: 20000
+
+  testACompleteListCounts =>
+    self
+      assert: (self look: self list) unwrap
+      equals: #("sh (11)")
+    self
+      assert: (self look: self list ++ "; echo 'lsof: x' >&2; exit 1") unwrap
+      equals: #("sh (11)")
+
+  testAFailedLookSaysWhy =>
+    self
+      assert: (self look: self list ++ "; echo 'lsof: no /dev' >&2; echo more >&2; exit 3") error
+      equals: "lsof gave no complete list (exit status 3, lsof: no /dev)"
+    self
+      assert: (self look: "exit 1") error
+      equals: "lsof gave no complete list (exit status 1, no error message)"
+    self
+      assert: (self look: self list ++ "; kill -9 $$") error
+      equals: "lsof gave no complete list (exit status 137, no error message)"
+
+  testALookThatTakesTooLongSaysSo =>
+    bin := self fakeLsof: "exec /bin/sleep 5"
+    self
+      assert: (WorkspaceScan lsof: "/ws1" in: bin limit: 300) error
+      equals: "lsof took longer than 300 ms"
+
+  testAMissingLsofIsNamed =>
+    self
+      assert: (WorkspaceScan lsof: "/ws1" in: self.tmpDir limit: 20000) error
+      equals: WorkspaceScan notThere
+
+  /// The first look fails, the second doesn't.
+  testAFailedLookIsRepeatedOnce =>
+    count := self.tmpDir ++ "/count"
+    seen := "echo x >> {count}; "
+    bin := self fakeLsof: seen ++ "[ -e {count}.2 ] || \{ : > {count}.2; exit 1; }; " ++ self list
+    self assert: (WorkspaceScan askLsof: "/ws1" in: bin limit: 20000) equals: #("sh (11)")
+    self assert: (File readAll: count) unwrap equals: "x\nx\n"
+    bin := self fakeLsof: seen ++ "exit 1"
+    self assert: (WorkspaceScan askLsof: "/ws1" in: bin limit: 20000) equals: nil
+    self assert: (File readAll: count) unwrap equals: "x\nx\nx\nx\n"
+
+  // --- This machine ---
+  realProcess =>
     ws := self.tmpDir ++ "/ws1"
     File mkdirAll: ws
-    proc := (Subprocess open: "/bin/sh" args: #("-c", "echo $$; exec sleep 600") dir: ws) unwrap
+    (Subprocess open: "/bin/sh" args: #("-c", "echo $$; exec sleep 600") dir: ws) unwrap
+
+  /// Once the line is there, so is the process, as `sh` or already as `sleep`.
+  assertFound: found pid: pid =>
+    self assert: (#(#("sleep ({pid})"), #("sh ({pid})")) includes: found)
+
+  testARealProcess =>
+    proc := self realProcess
     pid := proc readLine
-    deadline := (Time monotonic: #millisecond) + 10000
-    expected := #("sleep ({pid})")
-    [(WorkspaceScan processesIn: ws) =:= expected] whileFalse: [
-      (Time monotonic: #millisecond) > deadline ifTrue: [self fail: "not found in 10 s"]
-    ]
-    hasLsof := (OS run: "which lsof") isEmpty not
-    self
-      assert: (WorkspaceScan processesIn: ws procRoot: self.tmpDir ++ "/none")
-      equals: (hasLsof ifTrue: [expected] ifFalse: [nil])
+    self assertFound: (WorkspaceScan processesIn: self.tmpDir ++ "/ws1") pid: pid
+    proc close
+
+  /// The limit of a real look is not what is tested here, so a slow machine gets
+  /// all the time there is. Where `lsof` is missing, that is the answer.
+  testARealProcessWithLsof =>
+    proc := self realProcess
+    pid := proc readLine
+    look := WorkspaceScan lsof: self.tmpDir ++ "/ws1" in: WorkspaceScan lsofPath limit: 100000
+    look isError
+      ifTrue: [self assert: look error equals: WorkspaceScan notThere]
+      ifFalse: [self assertFound: look unwrap pid: pid]
     proc close

@@ -27,33 +27,27 @@ typed Actor subclass: WorkspaceScan
   /// How long `lsof` may take.
   class limitMs -> Integer => 10000
 
+  /// Where `lsof` is; that is not on every `PATH`.
+  class lsofPath -> String => "/usr/sbin:/usr/bin:/sbin:/bin"
+
   /// The programs a node runs for itself, and `lsof` itself. They have the
   /// node's current directory, which could be in a workspace.
   class helpers -> List(String) => #("erl_child_setup", "inet_gethost", "lsof")
 
   /// The processes in `path`, such as `"bash (123)"`, or nil if there is no way
-  /// to tell. That leaves only the lease to protect a workspace, so it is logged,
-  /// once.
+  /// to tell. That leaves only the lease to protect a workspace, so it is logged.
   class processesIn: path :: String -> List(String) | Nil =>
-    found := [self processesIn: path procRoot: "/proc"]
+    [self processesIn: path procRoot: "/proc"]
       on: Error
       do: [:e |
         Logger error: "looking for processes in a workspace failed: {e message}"
         nil
       ]
-    found isNil ifTrue: [
-      PersistentTerm
-        at: #factory_workspace_not_scanned
-        ifAbsentPut: [
-          Logger warning: "neither /proc nor lsof can be read, so a run can't tell whether an earlier agent still works in its workspace"
-          true
-        ]
-    ]
-    found
 
   class processesIn: path :: String procRoot: procRoot :: String -> List(String) | Nil =>
-    (self linkAt: procRoot ++ "/self/cwd") isNil ifFalse: [^self inProc: procRoot path: path]
-    self inLsof: self lsof path: path
+    (self linkAt: procRoot ++ "/self/cwd") isNil
+      ifTrue: [self askLsof: path in: self lsofPath limit: self limitMs]
+      ifFalse: [self inProc: procRoot path: path]
 
   // --- /proc ---
 
@@ -94,12 +88,80 @@ typed Actor subclass: WorkspaceScan
 
   // --- lsof ---
 
-  /// One command without `;`, as `OS run:` runs only the first of several.
-  /// `lsof` is not on every `PATH`, and writes a name that is not plain ASCII
-  /// as it is only in a UTF-8 locale.
-  class lsof -> String =>
-    command := "env PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=en_US.UTF-8 lsof -w -a -d cwd -Fpcn 2>/dev/null"
-    [OS run: command timeout: self limitMs] on: Error do: [:_ | ""]
+  /// Asks `lsof`, and a second time if that failed. A machine without it is
+  /// logged once, every failure when it happens.
+  class askLsof: path :: String
+      in: searchPath :: String
+      limit: ms :: Integer -> List(String) | Nil =>
+    #(
+      "asking lsof again",
+      "the run starts without knowing whether an earlier agent still works in its workspace"
+    )
+      do: [:next |
+        (self lsof: path in: searchPath limit: ms) match: [
+          Result ok: found -> ^found;
+          Result error: why -> [
+            why =:= self notThere ifTrue: [
+              self logNoLsof
+              ^nil
+            ]
+            Logger warning: "looking for processes in a workspace failed: {why}; {next}"
+          ] value
+        ]
+      ]
+    nil
+
+  class notThere -> String => "lsof was not found"
+
+  class logNoLsof -> Nil =>
+    PersistentTerm
+      at: #factory_workspace_not_scanned
+      ifAbsentPut: [
+        Logger warning: "there is neither /proc nor lsof, so a run can't tell whether an earlier agent still works in its workspace"
+        true
+      ]
+    nil
+
+  /// One look: the processes in `path`, or why there is no answer.
+  class lsof: path :: String
+      in: searchPath :: String
+      limit: ms :: Integer -> Result(List(String), String) =>
+    [self resultOf: (OS run: (self lsofCommand: searchPath) timeout: ms) path: path]
+      on: Error
+      do: [:e |
+        Result error: (e kind =:= #timeout
+          ifTrue: ["lsof took longer than {ms} ms"]
+          ifFalse: ["the output of lsof can't be read: {e message}"]
+        )
+      ]
+
+  /// After the list comes a line `=<exit status> <first line of the errors>`.
+  ///
+  /// `-b` keeps `lsof` from checking every mounted file system, which takes most
+  /// of its time and waits for a network disk that doesn't answer. The current
+  /// directories don't depend on it, neither on Linux nor on macOS.
+  ///
+  /// `lsof` writes a name that is not plain ASCII as it is only in a UTF-8
+  /// locale. The shell leaves the node's directory, or it would count as working
+  /// there. Nothing is looked up on the node's own `PATH`.
+  class lsofCommand: searchPath :: String -> String =>
+    look := "err=$(lsof -b -w -a -d cwd -Fpcn 2>&1 >&3 3>&-); code=$?"
+    say := "printf ""\n=%s %s"" ""$code"" ""$\{err%%\n*}"""
+    "/bin/sh -c 'cd /; PATH=""{searchPath}""; LC_ALL=en_US.UTF-8; export PATH LC_ALL; exec 3>&1; {look}; {say}'"
+
+  /// `lsof` prints its list only when it is complete, and also ends with 1 when
+  /// there is just something it could not look at. Any other end may have cut
+  /// the list off.
+  class resultOf: output :: String path: path :: String -> Result(List(String), String) =>
+    end := output lines isEmpty ifTrue: [""] ifFalse: [output lines last]
+    (end startsWith: "=") ifFalse: [^Result error: "the output of lsof was cut off"]
+    status := (end drop: 1) split: " " |> first
+    said := (end drop: status size + 1) trim take: 200
+    status =:= "127" ifTrue: [^Result error: self notThere]
+    found := (#("0", "1") includes: status) ifTrue: [self inLsof: output path: path] ifFalse: [nil]
+    found isNil ifFalse: [^Result ok: found]
+    detail := said isEmpty ifTrue: ["no error message"] ifFalse: [said]
+    Result error: "lsof gave no complete list (exit status {status}, {detail})"
 
   /// Reads `lsof -Fpcn`: for each process the lines `p<pid>`, `c<name>`, `fcwd`
   /// and `n<directory>`. This node has a directory too, so without it the
