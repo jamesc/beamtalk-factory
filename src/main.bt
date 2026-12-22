@@ -11,6 +11,8 @@
 /// beamtalk run --connect Main main: -- answer <task> <gate>@<number> <text>
 /// ```
 ///
+/// A `<task>` is its id, or a beginning or end of it that only one open task has.
+///
 /// `--connect` sends the command to the service that `beamtalk run .` started
 /// for this project. If that is still coming up, the command waits for it a few
 /// seconds. A command that fails raises, so that the shell gets an exit status
@@ -34,7 +36,10 @@ typed Object subclass: Main
       "  cancel <task>    stop a task and close it", "  retry <task>     let a held task go on",
       "  answer <task> <gate>@<number> <text>",
       "                   answer the question that a task waits with at a gate; `status`",
-      "                   shows the question and its number"
+      "                   shows the question and its number. Without <task> if only one",
+      "                   task waits at that gate",
+      "<task> is the id, or a beginning or end of it that only one open task has;",
+      "`status` shows a short one in brackets"
     )
 
   class lines: list :: List(String) -> String =>
@@ -44,11 +49,14 @@ typed Object subclass: Main
     args isEmpty ifTrue: [^self usage]
     rest := args rest
     count := rest size
+    // An id has no @, so this is a question whose task is left out.
+    asked := count > 1 and: [self isQuestion: rest first]
     args first match: [
       "start" when: [count > 0] -> self start: (rest join: " ");
       "status" when: [count =:= 0] -> self status;
       "cancel" when: [count =:= 1] -> self cancel: rest first;
       "retry" when: [count =:= 1] -> self retry: rest first;
+      "answer" when: [asked] -> self answerQuestion: rest first of: nil text: (rest rest join: " ");
       "answer" when: [count > 2] ->
         self answerQuestion: (rest at: 2) of: rest first text: ((rest drop: 2) join: " ");
       "help" -> self usage;
@@ -64,12 +72,15 @@ typed Object subclass: Main
   /// Raises an error of the same kind that says whether to correct the command,
   /// try it again later, or look first.
   class start: prompt :: String -> String =>
-    [(self service begin: prompt) text]
+    started := [self service begin: prompt]
       on: Error
       do: [:e |
         kind :: ExceptionKind := e kind
         Error signalKind: kind class: #Main selector: #main: hint: (StartRefusal from: e) text
       ]
+    // It is started, so nothing that fails from here on may hide its id.
+    short := [FactoryService openTasks shortFor: started taskId] on: Error do: [:_ | started taskId]
+    started textWith: short
 
   class service -> FactoryService class =>
     FactoryService awaitStart: self startMs
@@ -87,7 +98,8 @@ typed Object subclass: Main
     ]
     self report: status
 
-  class cancel: id :: String -> String =>
+  class cancel: task :: String -> String =>
+    id := self service openTasks taskFor: task
     self cancelled: id how: (self service cancel: id)
 
   class cancelled: id :: String how: how :: Symbol -> String =>
@@ -95,24 +107,33 @@ typed Object subclass: Main
       ifTrue: ["task {id} is cancelled"]
       ifFalse: ["task {id} was over before it could be cancelled ({how})"]
 
-  class retry: id :: String -> String =>
+  class retry: task :: String -> String =>
+    id := self service openTasks taskFor: task
     (self service retry: id)
       ifTrue: ["task {id} goes on"]
       ifFalse: ["task {id} is not held; nothing to do"]
 
   /// The number is that of the event that opened the gate. A gate can be opened
   /// again with a new question, for which an answer to the old one must not count.
-  class answerQuestion: question :: String of: id :: String text: text :: String -> String =>
-    (question matchesRegex: "@[0-9]\{1,18}\\z") ifFalse: [
+  /// `task` is nil if only one can be meant.
+  class answerQuestion: question :: String
+      of: task :: String | Nil
+      text: text :: String -> String =>
+    (self isQuestion: question) ifFalse: [
       Error
         signalKind: #argument_error
         class: #Main
         selector: #main:
-        hint: "say which question this answers, as in `answer {id} {question}@<number> <text>`; `status` shows the question that is open, with its number"
+        hint: "say which question this answers, as in `answer {task} {question}@<number> <text>`; `status` shows the question that is open, with its number"
     ]
     number := (question split: "@") last
     gate := question take: question size - number size - 1
+    open := self service openTasks
+    id := task isNil ifTrue: [open taskAtGate: gate] ifFalse: [open taskFor: task]
     self answerGate: gate opened: number asInteger of: id text: text
+
+  class isQuestion: text :: String -> Boolean =>
+    text matchesRegex: "@[0-9]\{1,18}\\z"
 
   /// The command runs inside the service, so all it knows of the person is the
   /// account of the service.
@@ -138,30 +159,36 @@ typed Object subclass: Main
   /// person can do below it.
   class report: status :: FactoryStatus -> String =>
     problems := status problems collect: [:p :: String | "problem: {p}"]
+    open := OpenTasks tasks: status tasks
     tasks := status tasks flatMap: [:t :: TaskStatus |
-      self linesFor: t tokens: (status tokens at: t taskId ifAbsent: [nil])
+      count := status tokens at: t taskId ifAbsent: [nil]
+      self linesFor: t short: (open shortFor: t taskId) tokens: count
     ]
     none := (tasks isEmpty and: [problems isEmpty]) ifTrue: [#("no open tasks")] ifFalse: [#()]
     self lines: problems ++ tasks ++ none
 
-  class linesFor: t :: TaskStatus tokens: count :: TokenCount | Nil -> List(String) =>
+  class linesFor: t :: TaskStatus
+      short: short :: String
+      tokens: count :: TokenCount | Nil -> List(String) =>
     // Without a blueprint the stage is the worker, which says nothing new.
     stage := (t stage isNil or: [t route isNil]) ifTrue: [""] ifFalse: ["  stage {t stage}"]
-    first := "{t taskId}  {t phase}{stage}  attempt {t attempt}"
+    name := StartedTask name: t taskId short: short
+    first := "{name}  {t phase}{stage}  attempt {t attempt}"
     reason := t reason isNil ifTrue: [#()] ifFalse: [#("    reason: {t reason}")]
     action := t action isNil ifTrue: [#()] ifFalse: [#("    to do: {t action}")]
     route := t route isNil ifTrue: [#()] ifFalse: [#("    came by: {t route}")]
     tokens := count isNil ifTrue: [#()] ifFalse: [#("    tokens: {count summary}")]
     refused := t refused collect: [:line | "    refused: {line}"]
-    #(first) ++ route ++ tokens ++ reason ++ action ++ refused ++ (self linesForGate: t)
+    #(first) ++ route ++ tokens ++ reason ++ action ++ refused
+      ++ (self linesForGate: t short: short)
 
-  class linesForGate: t :: TaskStatus -> List(String) =>
+  class linesForGate: t :: TaskStatus short: short :: String -> List(String) =>
     gate := t gate
     (gate isNil or: [t phase =/= #gate]) ifTrue: [^#()]
     why := gate reason isNil ifTrue: [#()] ifFalse: [#("    the agent's reason: {gate reason}")]
     asks := "    gate {gate name} asks: {self indented: gate prompt}"
     form := "    an answer gives: {self indented: gate outputs}"
-    #(asks) ++ why ++ #(form, "    to do: answer {t taskId} {gate name}@{gate event} <text>")
+    #(asks) ++ why ++ #(form, "    to do: answer {short} {gate name}@{gate event} <text>")
 
   class indented: text :: String -> String =>
     text trim lines join: (String fromCodePoint: 10) ++ "      "
