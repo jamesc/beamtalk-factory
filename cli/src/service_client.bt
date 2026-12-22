@@ -1,0 +1,72 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ServiceClient — asks one running factory service.
+///
+/// ## Examples
+/// <!-- btskip: needs a service -->
+/// ```beamtalk
+/// (ServiceClient port: 8630 project: "/srv/f" data: "/srv/f/.factory") get: "/api/service"
+/// ```
+typed Value subclass: ServiceClient
+  field: port :: Integer
+  /// The folder it was started in, and its data directory.
+  field: project :: String = ""
+  field: data :: String = ""
+
+  /// The service gives up sooner than this, so that it can say why.
+  class timeoutMs -> Integer => 60000
+
+  url: path :: String -> String => "http://127.0.0.1:{self.port}{path}"
+
+  get: path :: String -> Result(Dictionary, CommandFailure) =>
+    self get: path timeout: ServiceClient timeoutMs
+
+  get: path :: String timeout: ms :: Integer -> Result(Dictionary, CommandFailure) =>
+    (HTTPClient request: #get url: (self url: path) options: #{#timeout => ms}) match: [
+      Result ok: response -> self read: response unclear: 1;
+      Result error: e -> Result error: (CommandFailure noService: (self noAnswer: e))
+    ]
+
+  /// Without an answer it is not known whether it was done, unless there was
+  /// nobody to ask.
+  post: path :: String body: body :: Dictionary -> Result(Dictionary, CommandFailure) =>
+    options := #{
+      #headers => #(#("content-type", "application/json")),
+      #body => (Json generate: body),
+      #timeout => ServiceClient timeoutMs
+    }
+    (HTTPClient request: #post url: (self url: path) options: options) match: [
+      Result ok: response -> self read: response unclear: 4;
+      Result error: e ->
+        (e message includesSubstring: "Could not open connection")
+          ifTrue: [Result error: (CommandFailure noService: (self noAnswer: e))]
+          ifFalse: [
+            Result error: (CommandFailure unclear: "the factory did not answer, so it may have been done or not; look with `factory status` before you try again"
+            )
+          ]
+    ]
+
+  noAnswer: e :: Exception -> String =>
+    "the factory in {self.project} does not answer ({e message}); try again in a moment"
+
+  read: response :: HTTPResponse
+      unclear: unclear :: Integer -> Result(Dictionary, CommandFailure) =>
+    parsed := (Json parse: response body) match: [
+      Result ok: d :: Dictionary -> d;
+      _ -> #{}
+    ]
+    (response status >= 200 and: [response status < 300]) ifTrue: [^Result ok: parsed]
+    found := parsed at: "error" ifAbsent: [nil]
+    {code, why} := found match: [
+      #{"code" => code :: String, "message" => message :: String} -> {code, message};
+      _ -> {"failed", "the factory answered with status {response status}"}
+    ]
+    Result error: (CommandFailure new: #{
+      #exitCode => (response status =:= 504 ifTrue: [unclear] ifFalse: [1]),
+      #code => code,
+      #temporary => (response status >= 500),
+      #text => why,
+      #body => parsed
+    }
+    )
