@@ -1,0 +1,101 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task that is started right after an edit of the definition. The store of
+/// these tests looks at the tree by itself only once an hour.
+TestCase subclass: StartAfterEditTest
+  field: fx = nil
+
+  tearDown => self.fx isNil ifFalse: [self.fx close]
+
+  /// Parts that have loaded a definition without a blueprint.
+  with: sessions store: options =>
+    (TaskFixture sessions: sessions store: (#{#pollMs => 3600000} merge: options)) loaded
+
+  edit: yaml =>
+    FactoryTreeFixture write: self.fx settings root file: "factory.yaml" text: yaml
+
+  /// One stage, with a gate that is always asked.
+  gateYaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start:", "    to: one", "  stages:", "    one:",
+        "      worker: foreman", "      prompt: Do one.", "      gates:", "        signoff:",
+        "          prompt: Is that right?", "          outputs: approved", "      to: end"
+      )
+      )
+
+  refusalOf: block =>
+    [
+      block value
+      nil
+    ] on: Error do: [:e | e]
+
+  testTheTaskStopsAtAGateThatWasJustAdded =>
+    self.fx := self with: #(#{#turns => #(#ok), #repeats => true}) store: #{}
+    self edit: self gateYaml
+    id := self.fx start: "p"
+    self.fx until: [#(#gate, #over) includes: (self.fx phaseOf: id)]
+    self assert: (self.fx phaseOf: id) equals: #gate
+    self assert: (self.fx statusOf: id) gate name equals: "signoff"
+
+  testTheStartSaysWhichDefinitionItUses =>
+    self.fx := self with: #(#{#turns => #(#quiet)}, #{#turns => #(#quiet)}) store: #{}
+    plain := self.fx dispatcher begin: "a"
+    self assert: plain definition equals: "f, no blueprint"
+    self edit: self gateYaml
+    started := self.fx dispatcher begin: "b"
+    self assert: started definition equals: "f, blueprint with 1 stage"
+    self assert: started text equals: "{started taskId}  f, blueprint with 1 stage"
+    self assert: (self.fx journal task: started taskId) isOpen
+
+  testARefusedEditStartsNothing =>
+    self.fx := self with: #(#{#turns => #(#ok)}) store: #{}
+    self edit: "name: f\n"
+    refusal := self refusalOf: [self.fx start: "p"]
+    self assert: refusal kind equals: #resource_error
+    self assert: (refusal hint includesSubstring: "was changed, but is refused")
+    self assert: (refusal hint includesSubstring: "factory.yaml:schemaVersion")
+    self assert: self.fx journal tasks equals: #()
+    // The last good version stays for tasks that are open.
+    self assert: self.fx store current name equals: "f"
+    self edit: TaskFixture factoryYaml
+    self.fx awaitClosed: (self.fx start: "p")
+
+  testATreeThatKeepsChangingStartsNothing =>
+    self.fx := self
+      with: #(#{#turns => #(#ok)})
+      store: #{#loader => StoreRestlessLoader, #settleMs => 5, #lookNowMs => 200}
+    restless := self.fx settings root ++ ".restless"
+    File writeAll: restless contents: ""
+    self edit: self gateYaml
+    refusal := self refusalOf: [self.fx start: "p"]
+    self assert: refusal kind equals: #resource_error
+    self assert: (refusal hint includesSubstring: "keeps changing")
+    self assert: self.fx journal tasks equals: #()
+    File delete: restless
+    self assert: (self.fx dispatcher begin: "p") definition equals: "f, blueprint with 1 stage"
+
+  /// Neither the store nor the dispatcher waits for the look itself.
+  testOthersAreAnsweredDuringASlowLook =>
+    self.fx := self with: #(#{#turns => #(#ok)}) store: #{#loader => StoreGateLoader}
+    root := self.fx settings root
+    File writeAll: root ++ ".gate" contents: ""
+    self edit: self gateYaml
+    call := PendingCall send: #start: to: self.fx dispatcher withArguments: #("p")
+    self.fx until: [File exists: root ++ ".loading"]
+    self assert: self.fx dispatcher status equals: #()
+    self assert: self.fx store current blueprint equals: nil
+    File delete: root ++ ".gate"
+    self.fx until: [self.fx dispatcher status size =:= 1]
+    id := self.fx dispatcher status first taskId
+    self.fx until: [(self.fx phaseOf: id) =:= #gate]
+    self assert: call notNil
+
+  testADeadStoreIsToldAtOnce =>
+    self.fx := self with: #() store: #{}
+    self.fx store kill
+    refusal := self refusalOf: [self.fx start: "p"]
+    self assert: refusal kind equals: #resource_error
+    self assert: (refusal hint includesSubstring: "try again")
+    self assert: self.fx dispatcher isAlive

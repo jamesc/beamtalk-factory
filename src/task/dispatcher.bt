@@ -5,7 +5,9 @@
 ///
 /// - **Recovery.** When it starts, every open task of the journal that has no
 ///   actor gets one. That is the restart of the service, and of this actor.
-/// - **Start.** `start:` answers the new task's id once `TaskCreated` is on disk.
+/// - **Start.** `start:` has the store look at the definition first, so that an
+///   edit a moment ago counts. It answers the new task's id once `TaskCreated` is
+///   on disk.
 /// - **Slots.** At most `maxRuns` tasks run an agent at a time; the others
 ///   queue, the oldest first. A task that waits or is held has no slot.
 /// - **Crashes.** A task whose actor crashes is started again after a backoff
@@ -43,6 +45,8 @@ typed Server subclass: Dispatcher
   state: broken :: List(String) = #()
   /// Who waits for which task to be cancelled.
   state: cancels :: Dictionary(String, List(ReplyTo)) = #{}
+  /// Tasks that wait for the store to look at the definition.
+  state: starts :: List(WantedStart) = #()
 
   /// How often in a row the journal could not say which tasks are open.
   state: recoverFailures :: Integer = 0
@@ -124,43 +128,83 @@ typed Server subclass: Dispatcher
 
   // --- For people and triggers ---
 
-  /// Starts a task for the factory's foreman; answers its id. Raises
-  /// `#argument_error` for a request that can't work, and `#resource_error` if
-  /// it can't be done now.
+  /// Starts a task for the foreman of the factory definition that is on disk now;
+  /// answers its id. Raises `#argument_error` for a request that can't work, and
+  /// `#resource_error` if it can't be done now, also when the definition is
+  /// refused.
   start: prompt :: String -> String =>
+    self want: prompt described: false
+    ""
+
+  /// As `start:`, but also says which definition the task has.
+  begin: prompt :: String -> StartedTask =>
+    self want: prompt described: true
+    StartedTask taskId: "" definition: ""
+
+  /// The caller gets its answer later: first the store looks at the definition.
+  want: prompt :: String described: described :: Boolean -> Nil =>
     prompt trim isEmpty ifTrue: [self refuse: #start: because: "the prompt is empty"]
+    look := PendingCall send: #lookNow to: self.store
+    self.starts := self.starts
+      add: (WantedStart prompt: prompt starter: self deferReply described: described look: look)
+    nil
+
+  /// Whether `msg` is what the store says for one of the wanted tasks.
+  takeLook: msg :: Object -> Boolean =>
+    self.starts do: [:wanted |
+      answer := wanted look answerIn: msg
+      answer isNil ifFalse: [
+        self.starts := self.starts reject: [:w | w =:= wanted]
+        [self start: wanted after: answer] on: Error do: [:e | wanted starter replyError: e]
+        ^true
+      ]
+    ]
+    false
+
+  start: wanted :: WantedStart after: look :: Result(Object, Exception) -> Nil =>
+    look match: [
+      Result ok: problems -> problems isEmpty ifFalse: [(self refused: problems) signal];
+      Result error: e -> (self unavailable: (self whyNoLook: e) selector: #start:) signal
+    ]
     factory := self.store current
+    // Only if the store was restarted since it answered.
     factory isNil ifTrue: [
-      problems := (self.store problems collect: [:p | FactoryStore lineFor: p]) join: "; "
-      why := problems isEmpty ifTrue: ["still loading"] ifFalse: [problems]
-      next := self.store isLoading
-        ifTrue: ["try again in a moment"]
-        ifFalse: ["correct it, then try again"]
-      (self
-        unavailable: "no factory definition has loaded from {self.settings root} ({why}); {next}"
-        selector: #start:
+      ^(self unavailable: "the definition is being loaded again; try again" selector: #start:
       ) signal
     ]
     blueprint := factory blueprint
     created := blueprint isNil
-      ifTrue: [JournalEvent taskCreated: "manual" prompt: prompt target: factory foreman]
+      ifTrue: [JournalEvent taskCreated: "manual" prompt: wanted prompt target: factory foreman]
       ifFalse: [
         JournalEvent
           taskCreated: "manual"
-          prompt: prompt
+          prompt: wanted prompt
           target: factory foreman
           blueprint: (BlueprintCodec encode: blueprint)
       ]
     id := self nextId
-    starter := self deferReply
-    started := self launch: id with: #{#creating => created, #starter => starter}
+    answer := wanted described ifTrue: [StartedTask id: id from: factory] ifFalse: [id]
+    started := self
+      launch: id
+      with: #{#creating => created, #starter => wanted starter, #startAnswer => answer}
     started ifFalse: [
-      starter replyError: (self
-        unavailable: "its actor could not be started; try again in a moment"
-        selector: #start:
-      )
+      (self unavailable: "its actor could not be started; try again in a moment" selector: #start:
+      ) signal
     ]
-    id
+    nil
+
+  refused: problems :: List(LoadError | ValidationError) -> Error =>
+    why := (problems collect: [:p | FactoryStore textFor: p]) join: "; "
+    root := self.settings root
+    what := self.store current isNil
+      ifTrue: ["no factory definition has loaded from {root}"]
+      ifFalse: ["the factory definition in {root} was changed, but is refused"]
+    self unavailable: "{what} ({why}); correct it, then try again" selector: #start:
+
+  whyNoLook: e :: Exception -> String =>
+    e kind =:= #resource_error
+      ifTrue: [e hint ifNil: [e message]]
+      ifFalse: ["the store of the factory definition is restarting; try again in a moment"]
 
   /// Greater than every id so far, as the queue and the status sort by id. The
   /// first one looks at the journal, closed tasks included, and at the tasks
@@ -420,6 +464,8 @@ typed Server subclass: Dispatcher
     nil
 
   handleInfo: msg :: Object -> Nil =>
+    // First, as the death of the store is a #DOWN too.
+    (self takeLook: msg) ifTrue: [^nil]
     msg match: [
       {#DOWN, ref, #process, _, reason} -> self down: ref reason: reason;
       {#relaunch, id} -> self relaunch: id;
