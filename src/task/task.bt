@@ -59,7 +59,7 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// until that works, and then compares positions: the event is there, or it is
 /// appended again, or records are missing and the task is held.
 ///
-/// **It never waits.** Every call to the journal is a `BackendCall`, so no
+/// **It never waits.** Every call to the journal is a `PendingCall`, so no
 /// method runs while a disk is slow, and this class can be reloaded any number
 /// of times. Messages of the run queue up meanwhile, and none is lost.
 typed Server subclass: Task
@@ -81,7 +81,7 @@ typed Server subclass: Task
 
   // Writing it.
   state: outbox :: List(JournalEvent) = #()
-  state: call :: BackendCall | Nil = nil
+  state: call :: PendingCall | BackendCall | Nil = nil
   /// What `call` is for: `#load`, `#append`, `#reload`, `#compare` or
   /// `#lostRecords`; or `#backoff` until the next try, or `#none`.
   state: awaiting :: Symbol = #load
@@ -395,13 +395,11 @@ typed Server subclass: Task
     self.outbox := self.outbox add: event
     self pump
 
-  /// Asks the journal; the answer goes to `on:answer:`.
+  /// Asks the journal; the answer goes to `on:answer:`, also if its process is
+  /// gone for the moment.
   ask: selector :: Symbol with: args :: List then: step :: Symbol -> Nil =>
     self.awaiting := step
-    sent := [BackendCall send: selector to: self.journal args: args] on: Error do: [:_ | nil]
-    self.call := sent
-    // Its process is gone for the moment.
-    sent isNil ifTrue: [self journalFailed: "the journal is not running"]
+    self.call := PendingCall send: selector to: self.journal withArguments: args
     nil
 
   load -> Nil => self ask: #events: with: #(self.taskId) then: #load
@@ -413,7 +411,7 @@ typed Server subclass: Task
     self.outbox isEmpty ifTrue: [^self advance]
     self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
 
-  on: step :: Symbol answer: answer :: Result(Object, Object) -> Nil =>
+  on: step :: Symbol answer: answer :: Result(Object, Exception) -> Nil =>
     answer match: [
       Result ok: value -> step match: [
         #load -> self loaded: value;
@@ -426,17 +424,14 @@ typed Server subclass: Task
     ]
     nil
 
-  on: step :: Symbol failed: e :: Object -> Nil =>
-    kind := e match: [
-      x :: Exception -> x kind;
-      _ -> nil
-    ]
+  on: step :: Symbol failed: e :: Exception -> Nil =>
     // Nothing was ever recorded under this id.
-    (step =:= #load and: [kind =:= #not_found]) ifTrue: [^self over]
+    (step =:= #load and: [e kind =:= #not_found]) ifTrue: [^self over]
     self
-      journalFailed: (e match: [
-        x :: Exception -> x hint ifNil: [x message];
-        other -> other displayString
+      journalFailed: (e kind match: [
+        #actor_dead -> "the journal is not running";
+        #no_such_process -> "the journal is not running";
+        _ -> e hint ifNil: [e message]
       ]
       )
 
