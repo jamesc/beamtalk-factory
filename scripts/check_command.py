@@ -3,17 +3,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runs each command of `factory` against a real service.
 
-usage: scripts/check_command.py [command]
+usage: scripts/check_command.py <command>
 
-Builds the command from cli/ as an escript, or takes the one that is given. Starts a copy of the built project with
-`beamtalk run .` and the stand-in for the claude CLI (test/fixtures/slow_claude.sh),
-and uses the command as a script and as a person at a terminal would.
+`just check-cli` builds the command from cli/ and gives it to this. It starts a copy
+of the built project with `beamtalk run .` and the stand-in for the claude CLI
+(test/fixtures/slow_claude.sh), and uses the command as a script and as a person at a
+terminal would.
 """
 
 import json
 import os
 import pty
-import shutil
 import signal
 import subprocess
 import sys
@@ -177,19 +177,13 @@ def check_all(factory, service, base):
         check("Ctrl-C ends watch", False, "still running after 10 s")
 
 
-def build(base):
-    shutil.copytree(PROJECT + "/cli", base + "/cli", ignore=shutil.ignore_patterns("_build", "target"))
-    subprocess.run(["beamtalk", "build", "--escript", "--entry", "FactoryCommand main:", "-o", "factory"],
-                   cwd=base + "/cli", check=True)
-    return base + "/cli/factory"
-
-
 def main():
+    if len(sys.argv) != 2:
+        sys.exit("usage: scripts/check_command.py <command>")
     base = os.path.realpath(tempfile.mkdtemp(prefix="factory-command-"))
     service = Service(base)
     try:
-        path = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else build(base)
-        check_all(Command(path, service), service, base)
+        check_all(Command(os.path.abspath(sys.argv[1]), service), service, base)
     finally:
         service.remove()
     if failures:
