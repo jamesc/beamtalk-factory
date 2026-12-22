@@ -43,17 +43,21 @@ start at all says why in `startup.log` there.
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 
-Until there is a command line, talk to it from `beamtalk repl`:
+Commands go to that service with `--connect`:
 
-```beamtalk
-id := FactoryService start: "Fix the login page"
-FactoryService status
-FactoryService cancel: id
+```bash
+beamtalk run --connect Main main: -- start "Fix the login page"   # prints the task's id
+beamtalk run --connect Main main: -- status
+beamtalk run --connect Main main: -- cancel <task>
+beamtalk run --connect Main main: -- retry <task>
 ```
+
+or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
+`cancel:` and `retry:`. `beamtalk workspace stop` stops the service.
 
 - **Status** lists what is wrong with the settings or the definition, and every
   open task. A `#held` task waits for a person; its `reason` and `action` say
-  why and what to do. `FactoryService retry: id` lets it go on.
+  why and what to do. `retry` lets it go on.
 - **One service per data directory**, on one machine. A second one refuses to
   start. The lock of a killed service doesn't get in the way.
 - **After a restart**, also after `kill -9`, every open task goes on from its
