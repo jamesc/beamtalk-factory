@@ -1,0 +1,220 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The JSON API over a stub journal and a stub dispatcher.
+TestCase subclass: DashboardApiTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  list => self.fx json: (self.fx get: "/api/tasks")
+
+  task: id => self.fx json: (self.fx get: "/api/tasks/" ++ id)
+
+  testAnEmptyFactory =>
+    body := self list
+    self assert: (body at: "tasks") equals: #()
+    self assert: (body at: "total") equals: 0
+    self assert: (body at: "pages") equals: 1
+
+  testAMissingJournalDirectoryIsEmpty =>
+    File deleteAll: self.fx journalDir
+    self assert: (self list at: "total") equals: 0
+
+  testTheListHasEveryTaskWithStatusPositionAndTokens =>
+    self.fx write: "a-running" events: (self.fx running: "do a" turns: 1)
+    done := (self.fx running: "do b" turns: 1)
+      ++ #(
+        (JournalEvent stageCompleted: "foreman" outputs: #{}),
+        (JournalEvent taskCompleted: "completed")
+      )
+    self.fx
+      write: "b-done"
+      events: done
+    self.fx
+      write: "c-failed"
+      events: (self.fx running: "do c" turns: 0) ++ #((JournalEvent taskFailed: "it broke"))
+    self.fx dispatcher report: #(TaskStatus new: #{#taskId => "a-running", #phase => #running})
+    body := self list
+    tasks := body at: "tasks"
+    // newest id first
+    self assert: (tasks collect: [:t | t at: "id"]) equals: #("c-failed", "b-done", "a-running")
+    self assert: (tasks collect: [:t | t at: "status"]) equals: #("failed", "completed", "running")
+    self assert: (body at: "live")
+    running := tasks at: 3
+    self
+      assert: (running at: "prompt")
+      equals: "do a"
+    self
+      assert: (running at: "stage")
+      equals: "foreman"
+    self
+      assert: (running at: "attempt")
+      equals: 1
+    self
+      assert: (running at: "turns")
+      equals: 1
+    self
+      assert: (running at: "usage")
+      equals: #{"inputTokens" => 10, "outputTokens" => 5, "totalTokens" => 15}
+    self
+      assert: ((tasks at: 1) at: "reason")
+      equals: "it broke"
+
+  testAHeldTaskSaysWhyAndWhatToDo =>
+    self.fx write: "t-1" events: (self.fx running: "p" turns: 0)
+    self.fx dispatcher report: #(
+      TaskStatus new: #{
+        #taskId => "t-1",
+        #phase => #held,
+        #reason => "no luck",
+        #action => "retry it"
+      }
+    )
+    task := self task: "t-1"
+    self assert: (task at: "status") equals: "held"
+    self assert: (task at: "reason") equals: "no luck"
+    self assert: (task at: "action") equals: "retry it"
+
+  testADeadDispatcherStillListsTheJournal =>
+    self.fx write: "t-1" events: (self.fx running: "p" turns: 0)
+    self.fx dispatcher stop
+    body := self list
+    self deny: (body at: "live")
+    self assert: (((body at: "tasks") at: 1) at: "status") equals: "open"
+
+  /// Both backends report the session's totals with every turn.
+  testTokensCountEachSessionOnce =>
+    events := (self.fx running: "p" turns: 2)
+      ++ #(
+        (JournalEvent
+          runStarted: "foreman-1"
+          worker: "foreman"
+          backend: "claude-code"
+          sessionId: "session-2"
+          workspace: "/work/w"
+        ),
+        (self.fx turn: 3 input: 1 output: 1)
+      )
+    self.fx write: "t-1" events: events
+    task := self task: "t-1"
+    self
+      assert: (task at: "usage")
+      equals: #{"inputTokens" => 21, "outputTokens" => 11, "totalTokens" => 32}
+
+  testTokensPerStage =>
+    events := (self.fx running: "p" turns: 1)
+      ++ #(
+        (JournalEvent stageEntered: "review" attempt: 1),
+        (JournalEvent
+          runStarted: "review-1"
+          worker: "reviewer"
+          backend: "codex"
+          sessionId: "s"
+          workspace: "/w"
+        ),
+        (JournalEvent
+          runTurnCompleted: "review-1"
+          turn: 1
+          usage: #{"inputTokens" => 7, "outputTokens" => 1, "totalTokens" => 8}
+          transcript: nil
+        )
+      )
+    self.fx write: "t-1" events: events
+    task := self task: "t-1"
+    self
+      assert: ((task at: "stages")
+        collect: [:s | #(s at: "stage", (s at: "usage") at: "totalTokens")]
+      )
+      equals: #(#("foreman", 15), #("review", 8))
+    self
+      assert: (task at: "usage")
+      equals: #{"inputTokens" => 17, "outputTokens" => 6, "totalTokens" => 23}
+    self
+      assert: ((task at: "runs") collect: [:r | r at: "worker"])
+      equals: #("foreman", "reviewer")
+
+  testTheRecordsArePaged =>
+    self.fx write: "t-1" events: (self.fx running: "p" turns: 120)
+    newest := (self task: "t-1") at: "journal"
+    self assert: (newest at: "pages") equals: 3
+    self assert: (newest at: "page") equals: 3
+    self assert: ((newest at: "records") collect: [:r | r at: "id"]) equals: (101 to: 123) asList
+    oldest := (self.fx json: (self.fx get: "/api/tasks/t-1" query: #{"page" => "1"})) at: "journal"
+    self assert: ((oldest at: "records") collect: [:r | r at: "id"]) equals: (1 to: 50) asList
+    past := (self.fx json: (self.fx get: "/api/tasks/t-1" query: #{"page" => "99"})) at: "journal"
+    self assert: (past at: "page") equals: 3
+
+  testTheListIsPaged =>
+    1 to: 26 do: [:n | self.fx write: "t-{n + 100}" events: #(self.fx created: "p")]
+    self assert: ((self list at: "tasks") size) equals: 25
+    second := self.fx json: (self.fx get: "/api/tasks" query: #{"page" => "2"})
+    self assert: ((second at: "tasks") collect: [:t | t at: "id"]) equals: #("t-101")
+
+  testAFileThatCantBeReadOnShowsWhatIsGood =>
+    self.fx write: "t-1" events: (self.fx running: "p" turns: 1)
+    path := self.fx journalDir ++ "/t-1.jsonl"
+    text := (File readAll: path) unwrap
+    (File writeAll: path contents: text ++ "not json" ++ (String fromCodePoint: 10)) unwrap
+    task := self task: "t-1"
+    self assert: (task at: "events") equals: 4
+    self assert: ((task at: "fault") includesSubstring: "record 5")
+
+  /// A record that is being written has no newline yet, and is no fault.
+  testAHalfWrittenRecordIsLeftForLater =>
+    self.fx write: "t-1" events: #(self.fx created: "p")
+    path := self.fx journalDir ++ "/t-1.jsonl"
+    text := (File readAll: path) unwrap
+    (File writeAll: path contents: text ++ "\{""v"":1,") unwrap
+    task := self task: "t-1"
+    self assert: (task at: "events") equals: 1
+    self assert: (task at: "fault") equals: nil
+
+  testWhatIsNotThereIsNotFound =>
+    self assert: (self.fx get: "/api/tasks/nope") status equals: 404
+    self assert: (self.fx get: "/api/nothing") status equals: 404
+
+  testStart =>
+    response := self
+      post: "\{""prompt"":""Fix it""}"
+      type: "application/json; charset=utf-8"
+      headers: #()
+    self assert: response status equals: 201
+    self assert: (self.fx json: response) equals: #{"id" => "new-task-1"}
+    self assert: self.fx dispatcher prompts equals: #("Fix it")
+
+  testStartSaysWhyItDidnt =>
+    response := self post: "\{""prompt"":"" ""}" type: "application/json" headers: #()
+    self assert: response status equals: 400
+    self assert: (response body includesSubstring: "the prompt is empty")
+    self assert: (self post: "[1]" type: "application/json" headers: #()) status equals: 400
+    self assert: (self post: "not json" type: "application/json" headers: #()) status equals: 400
+    self assert: (self post: "\{}" type: "application/json" headers: #()) status equals: 400
+    self assert: self.fx dispatcher prompts equals: #()
+
+  testStartIsProtectedAgainstOtherSites =>
+    self assert: (self statusFrom: nil type: "text/plain") equals: 415
+    self assert: (self statusFrom: "http://evil.example" type: "application/json") equals: 403
+    self assert: (self statusFrom: "null" type: "application/json") equals: 403
+    self assert: self.fx dispatcher prompts equals: #()
+    self assert: (self statusFrom: "http://localhost:8630" type: "application/json") equals: 201
+
+  /// The status of a start from a page of `origin`, or from no page if nil.
+  statusFrom: origin type: type =>
+    headers := origin isNil ifTrue: [#()] ifFalse: [#(#("origin", origin))]
+    response := self post: "\{""prompt"":""p""}" type: type headers: headers
+    response status
+
+  post: body type: type headers: headers =>
+    self.fx
+      request: "POST"
+      path: "/api/tasks"
+      headers: #(#("content-type", type)) ++ headers
+      body: body
+      query: #{}
