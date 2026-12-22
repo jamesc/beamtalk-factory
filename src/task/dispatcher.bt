@@ -5,10 +5,13 @@
 ///
 /// - **Start.** `start:` answers the new task's id once `TaskCreated` is on disk.
 /// - **Slots.** At most `maxRuns` tasks run an agent at a time; the others
-///   queue, first come first served. A task that waits or is held has no slot.
+///   queue, the oldest first. A task that waits or is held has no slot.
 /// - **Crashes.** A task whose actor crashes is started again after a backoff
 ///   and goes on from its journal. After `maxCrashes` crashes in a row it is
 ///   held: `retry:` starts it again.
+/// - **Cancelling.** A task that is being cancelled stays so when its actor
+///   crashes: the next one is told too. If none can be started, the caller gets
+///   an error and the task is held.
 ///
 /// It keeps nothing that matters: when it is restarted itself, it asks the
 /// tasks that are still there.
@@ -27,6 +30,8 @@ typed Server subclass: Dispatcher
   state: startedAt :: Dictionary(String, Integer) = #{}
   /// Tasks that crashed too often.
   state: broken :: List(String) = #()
+  /// Who waits for which task to be cancelled.
+  state: cancels :: Dictionary(String, List(ReplyTo)) = #{}
 
   class maxCrashes -> Integer => 5
 
@@ -54,7 +59,7 @@ typed Server subclass: Dispatcher
     self watch: task as: known
     slot := [task slot] on: Error do: [:_ | #none]
     slot =:= #held ifTrue: [self.running := self.running add: known]
-    slot =:= #wanted ifTrue: [self.queue := self.queue add: known]
+    slot =:= #wanted ifTrue: [self.queue := (self.queue add: known) sort]
     nil
 
   // --- For people and triggers ---
@@ -75,13 +80,13 @@ typed Server subclass: Dispatcher
     ]
     id := (Uuid v7) asString
     starter := self deferReply
-    self
+    started := self
       launch: id
       with: #{
         #creating => (JournalEvent taskCreated: "manual" prompt: prompt target: factory foreman),
         #starter => starter
       }
-    (self.tasks includesKey: id) ifFalse: [
+    started ifFalse: [
       starter replyError: (self unavailable: "the task could not be started" selector: #start:)
     ]
     id
@@ -91,27 +96,26 @@ typed Server subclass: Dispatcher
   cancel: id :: String -> Symbol =>
     self checkOpen: id selector: #cancel:
     waiter := self deferReply
-    self.broken := self.broken reject: [:b | b =:= id]
-    // One that has crashed has no actor.
-    (self.tasks includesKey: id) ifFalse: [self launch: id with: #{}]
+    waiters := self.cancels at: id ifAbsent: [#()]
+    self.cancels := self.cancels at: id put: (waiters add: waiter)
     task := self.tasks at: id ifAbsent: [nil]
-    task isNil
-      ifTrue: [
-        waiter
-          replyError: (self unavailable: "task {id} can't be reached; try again" selector: #cancel:)
-      ]
-      ifFalse: [task cancelFor: waiter!]
+    // One that has crashed has no actor; `watch:as:` tells the new one.
+    task isNil ifTrue: [self startAgain: id] ifFalse: [task cancelFor: waiter!]
     #TaskCancelled
+
+  /// Starts a crashed task because a person asks for it. If that fails, it stays
+  /// down until a person asks again.
+  startAgain: id :: String -> Boolean =>
+    self.crashes := self.crashes removeKey: id
+    self.broken := self.broken reject: [:b | b =:= id]
+    (self launch: id with: #{}) ifTrue: [^true]
+    self hold: id because: "its actor could not be started"
+    false
 
   /// Lets a held task go on. False if it was not held.
   retry: id :: String -> Boolean =>
     self checkOpen: id selector: #retry:
-    self.crashes := self.crashes removeKey: id
-    (self.broken includes: id) ifTrue: [
-      self.broken := self.broken reject: [:b | b =:= id]
-      self launch: id with: #{}
-      ^true
-    ]
+    (self.broken includes: id) ifTrue: [^self startAgain: id]
     task := self.tasks at: id ifAbsent: [nil]
     task isNil ifTrue: [false] ifFalse: [task retry]
 
@@ -131,7 +135,7 @@ typed Server subclass: Dispatcher
       action: nil
     (self.broken includes: id) ifTrue: [
       ^(blank withPhase: #held)
-        |> withReason: "its actor crashed {Dispatcher maxCrashes + 1} times in a row"
+        |> withReason: "its actor kept crashing or could not be started"
         |> withAction: "look at the log for the cause, then retry or cancel the task"
     ]
     task := self.tasks at: id ifAbsent: [nil]
@@ -165,7 +169,7 @@ typed Server subclass: Dispatcher
   // --- For the tasks ---
   wantSlot: id :: String -> Nil =>
     ((self.queue includes: id) or: [self.running includes: id])
-      ifFalse: [self.queue := self.queue add: id]
+      ifFalse: [self.queue := (self.queue add: id) sort]
     (self.running includes: id) ifTrue: [self grant: id]
     self dispense
 
@@ -195,7 +199,8 @@ typed Server subclass: Dispatcher
     name := self registeredName
     name isNil ifTrue: [self] ifFalse: [(Actor named: name) unwrap]
 
-  launch: id :: String with: extra :: Dictionary -> Nil =>
+  /// Whether the task has an actor now.
+  launch: id :: String with: extra :: Dictionary -> Boolean =>
     args := extra merge: #{
       #taskId => id,
       #journal => self.journal,
@@ -205,16 +210,20 @@ typed Server subclass: Dispatcher
     }
     started := [self.pool startChild: args] on: Error do: [:e | Result error: e]
     started match: [
-      Result ok: task -> self watch: task as: id;
-      Result error: _ -> (extra includesKey: #creating) ifFalse: [self crashed: id]
+      Result ok: task -> [
+        self watch: task as: id
+        true
+      ] value;
+      Result error: _ -> false
     ]
-    nil
 
   watch: task :: Task as: id :: String -> Nil =>
     self.tasks := self.tasks at: id put: task
     self.startedAt := self.startedAt at: id put: self now
     ref := [task monitor] on: Error do: [:_ | nil]
-    ref isNil ifTrue: [self crashed: id] ifFalse: [self.monitors := self.monitors at: ref put: id]
+    ref isNil ifTrue: [^self crashed: id]
+    self.monitors := self.monitors at: ref put: id
+    (self.cancels at: id ifAbsent: [#()]) do: [:waiter | task cancelFor: waiter!]
     nil
 
   handleInfo: msg :: Object -> Nil =>
@@ -234,6 +243,7 @@ typed Server subclass: Dispatcher
     reason =:= #normal ifTrue: [
       self.crashes := self.crashes removeKey: id
       self.startedAt := self.startedAt removeKey: id
+      self.cancels := self.cancels removeKey: id
       ^nil
     ]
     self crashed: id
@@ -246,16 +256,23 @@ typed Server subclass: Dispatcher
       ifFalse: [self.crashes at: id ifAbsent: [0]]
     count := before + 1
     self.crashes := self.crashes at: id put: count
-    count > Dispatcher maxCrashes ifTrue: [
-      self.broken := self.broken add: id
-      Logger
-        error: "task {id} is held: its actor crashed {count} times in a row; retry or cancel it"
-      ^nil
-    ]
+    count > Dispatcher maxCrashes
+      ifTrue: [^self hold: id because: "its actor crashed {count} times in a row"]
     Logger warning: "task {id}: its actor crashed; starting it again"
     Timer send: {#relaunch, id} to: self after: (self.settings backoff intervalForAttempt: count)
     nil
 
+  /// Leaves the task alone until a person acts, and says so to those who are
+  /// waiting for it to be cancelled.
+  hold: id :: String because: why :: String -> Nil =>
+    self.broken := self.broken add: id
+    Logger error: "task {id} is held: {why}; retry or cancel it"
+    err := self unavailable: "task {id} is not cancelled: {why}; try again" selector: #cancel:
+    (self.cancels at: id ifAbsent: [#()]) do: [:waiter | waiter replyError: err]
+    self.cancels := self.cancels removeKey: id
+    nil
+
   relaunch: id :: String -> Nil =>
     ((self.tasks includesKey: id) or: [self.broken includes: id]) ifTrue: [^nil]
-    self launch: id with: #{}
+    (self launch: id with: #{}) ifFalse: [self crashed: id]
+    nil

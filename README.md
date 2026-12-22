@@ -59,7 +59,7 @@ FactoryService cancel: id
   new attempt sends the prompt again in the same workspace. A turn whose end is
   in the journal is never sent again.
 - **Not yet:** open tasks are not picked up again after the service itself
-  restarts.
+  restarts, and an agent doesn't get its worker's skills.
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.
