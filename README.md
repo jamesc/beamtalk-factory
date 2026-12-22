@@ -8,10 +8,8 @@ A Beamtalk application.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman, or through the factory's blueprint. Of a blueprint, only stages that
-the blueprint's own worker does are supported yet: a stage of another worker,
-one with stages of its own, and one with a gate are refused when a task is
-started, and the message names the stage. **Automations aren't supported yet:**
+foreman, or through the factory's blueprint. Gates in a blueprint aren't supported
+yet: `start` refuses such a blueprint and names the stage. **Automations aren't supported yet:**
 no trigger provider is registered, so a factory with an automation, enabled or not, is
 refused at load.
 
@@ -111,6 +109,11 @@ blueprint:
           when: There are none.
 ```
 
+A stage may name another worker. It then gets an agent of its own, with that
+worker's settings, which is told the task and why the work came to it; the outputs
+of earlier stages it gets if the stage declares `inputs`. A stage with `stages` of
+its own is driven by its worker in the same way.
+
 `status` then also shows the stage, and how the task got there:
 
 ```text
@@ -200,6 +203,13 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   answer is refused and asked for again; after three refusals in a row the task is
   held. What agents wrote is quoted as data in later prompts, but an agent can
   still be talked into a wrong choice, so don't take one for a safeguard.
+- **One workspace for a task.** All agents of a task work in the same directory,
+  one after the other: the one that decides is stopped while a stage of another
+  worker runs, and goes on in its session after that. The first of them builds the
+  workspace with the repositories and the runner's setup commands of all workers
+  in the blueprint, so the `requiredRepos` of a worker say what is there for it,
+  not what it is kept from. All secrets those setup commands need must be set from
+  the start; an agent only gets those of its own worker.
 - **What agents write is in the journal.** For a task with a blueprint, the last
   message of each turn is kept, up to 32 KiB, since later stages work from it.
   Values of the secrets the run was given are masked in it first. That can't know
