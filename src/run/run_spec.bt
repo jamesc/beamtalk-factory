@@ -1,0 +1,125 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// RunSpec — everything a `Run` needs to know: the worker's effective
+/// settings, where to work, and the limits.
+///
+/// Secrets appear here by name only. Their values are resolved inside each
+/// attempt, just before use, so a spec can be held, printed and inspected.
+/// `backendConfig` and `mcpServers` must not contain secret values: refer to
+/// them as `${NAME}`.
+///
+/// Limits (milliseconds):
+///
+/// - `runTimeoutMs`: the whole run, from start, idle time and backoff included.
+/// - `turnTimeoutMs`: one turn.
+/// - `stallTimeoutMs`: a turn with no backend event for this long; nil turns
+///   the check off (for a backend that reports no events).
+/// - `startTimeoutMs`: opening the backend session.
+/// - `setupTimeoutMs`: each git or setup command.
+/// - `leaseTimeoutMs`: waiting for another run to let go of the workspace.
+/// - `leaseGraceMs`: how long a stopped run keeps the workspace to itself.
+///   Stopping an agent gives its processes about 2 s before they are killed.
+typed Value subclass: RunSpec
+  field: runId :: String
+  field: worker :: String
+  field: harnessType :: String
+  field: root :: String
+  /// Names the workspace directory; runs with the same key share it.
+  field: workspaceKey :: String
+  field: os :: String = "linux"
+  field: setupCommands :: List(String) = #()
+  field: repositories :: List(Dictionary) = #()
+  field: secretNames :: List(String) = #()
+  field: dotEnvPath :: String | Nil = nil
+  field: backendConfig :: Dictionary = #{}
+  field: model :: String | Nil = nil
+  field: reasoning :: String | Nil = nil
+  field: systemPrompt :: String | Nil = nil
+  field: mcpServers :: Dictionary = #{}
+  field: runTimeoutMs :: Integer = 21600000
+  field: turnTimeoutMs :: Integer = 3600000
+  field: stallTimeoutMs :: Integer | Nil = 300000
+  field: startTimeoutMs :: Integer = 60000
+  field: setupTimeoutMs :: Integer = 600000
+  field: leaseTimeoutMs :: Integer = 30000
+  field: leaseGraceMs :: Integer = 3000
+  /// Backoff and the number of attempts, counted over the whole run.
+  field: retry :: RetryPolicy = (RetryPolicy new: #{
+    #initialInterval => 10000,
+    #maximumInterval => 300000,
+    #maximumAttempts => 3
+  }
+  )
+  /// The recorded session to pick up, or nil for a new one.
+  field: resume :: RunResume | Nil = nil
+
+  /// The one true path of `root`: absolute, with no `.`, `..`, doubled or
+  /// trailing `/`, and symbolic links followed. Two spellings of one directory
+  /// must give one workspace. What does not exist yet is kept as written.
+  absoluteRoot -> String =>
+    todo := (File absolutePath: self.root) unwrap split: "/"
+    done := ""
+    hops := 0
+    [todo isEmpty] whileFalse: [
+      part := todo first
+      todo := todo rest
+      (part isEmpty or: [part =:= "."]) ifFalse: [
+        part =:= ".."
+          ifTrue: [done := self parentOf: done]
+          ifFalse: [
+            target := hops < 40 ifTrue: [self linkAt: done ++ "/" ++ part] ifFalse: [nil]
+            target isNil
+              ifTrue: [done := done ++ "/" ++ part]
+              ifFalse: [
+                hops := hops + 1
+                (target startsWith: "/") ifTrue: [done := ""]
+                todo := (target split: "/") ++ todo
+              ]
+          ]
+      ]
+    ]
+    done isEmpty ifTrue: ["/"] ifFalse: [done]
+
+  parentOf: path :: String -> String =>
+    parts := path split: "/"
+    (parts take: parts size - 1) join: "/"
+
+  /// Where the symbolic link `path` points, or nil if it is not one.
+  linkAt: path :: String -> String | Nil =>
+    (Erlang file read_link_all: path) match: [
+      Result ok: target -> self textOf: target;
+      Result error: _ -> nil
+    ]
+
+  /// The values of `secretNames`, or one error naming those missing.
+  secretValues -> Result(Dictionary, Exception) =>
+    path := self.dotEnvPath
+    path isNil
+      ifTrue: [SecretResolver resolveAll: self.secretNames]
+      ifFalse: [SecretResolver resolveAll: self.secretNames dotEnv: path]
+
+  /// The worker's runner. Its root is absolute, so the journal records a
+  /// workspace path that still means the same after a restart elsewhere.
+  runnerWith: values :: Dictionary(String, String) -> Result(LocalRunner, Exception) =>
+    (LocalRunner root: self absoluteRoot os: self.os setup: self.setupCommands env: values)
+      map: [:runner | runner withTimeoutMs: self.setupTimeoutMs]
+
+  optionsWith: values :: Dictionary(String, String) -> SessionOptions =>
+    SessionOptions
+      model: self.model
+      reasoning: self.reasoning
+      systemPrompt: self.systemPrompt
+      mcpServers: self.mcpServers
+      env: values
+
+  printString -> String =>
+    "a RunSpec({self.runId}, worker: {self.worker}, harness: {self.harnessType})"
+
+  displayString -> String => self printString
+
+  textOf: name :: Object -> String | Nil =>
+    name match: [
+      s :: String -> s;
+      _ -> nil
+    ]

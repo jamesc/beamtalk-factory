@@ -1,0 +1,113 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// RunStubDirector — scripts the sessions of `RunStubBackend` and records them.
+///
+/// `sessions` holds one script per session, in order. Tests wait on it instead
+/// of sleeping: `awaitPrompt:` and `awaitGone:` answer when it has happened.
+Server subclass: RunStubDirector
+  state: sessions :: List(Dynamic) = #()
+  state: configs :: List = #()
+  state: workspaces :: List = #()
+  state: prompts :: List = #()
+  state: refs :: List = #()
+  state: gone = 0
+  state: ids = 0
+  state: waiters :: List = #()
+  /// With `holdSpawn`, a backend's constructor waits until `releaseSpawn`.
+  state: holdSpawn = false
+  state: spawns = 0
+  /// The most backends that were ever alive at once.
+  state: mostAlive = 0
+  state: held = nil
+  state: heldStep = nil
+
+  spawned: backend =>
+    self.refs := self.refs add: backend monitor
+    self.spawns := self.spawns + 1
+    self.mostAlive := self.mostAlive max: self.spawns - self.gone
+    self wake
+    self.holdSpawn ifTrue: [self.held := self deferReply]
+    nil
+
+  releaseSpawn =>
+    self.holdSpawn := false
+    self.held reply: nil
+
+  holdStep =>
+    self.heldStep := self deferReply
+    self wake
+
+  releaseStep => self.heldStep reply: nil
+
+  /// Answers once a backend is inside a `#held` step.
+  awaitHeld => self await: #held count: 1
+
+  opened: _backend config: config workspace: ws =>
+    self.configs := self.configs add: config
+    self.workspaces := self.workspaces add: ws
+    script := self.sessions first
+    // The last script is used again and again when it says so.
+    (script at: #repeats ifAbsent: [false]) ifFalse: [self.sessions := self.sessions rest]
+    script
+
+  newId =>
+    self.ids := self.ids + 1
+    "session-{self.ids}"
+
+  prompted: prompt =>
+    self.prompts := self.prompts add: prompt
+    self wake
+
+  handleInfo: msg =>
+    msg match: [
+      {#DOWN, ref, #process, _, _} -> self down: ref;
+      _ -> nil
+    ]
+
+  down: ref =>
+    (self.refs includes: ref) ifTrue: [
+      self.gone := self.gone + 1
+      self wake
+    ]
+
+  configs => self.configs
+
+  workspaces => self.workspaces
+
+  prompts => self.prompts
+
+  gone => self.gone
+
+  spawns => self.spawns
+
+  mostAlive => self.mostAlive
+
+  /// Answers once `n` prompts have been sent.
+  awaitPrompt: n => self await: #prompts count: n
+
+  /// Answers once `n` backends have ended.
+  awaitGone: n => self await: #gone count: n
+
+  /// Answers once `n` backends have been spawned.
+  awaitSpawned: n => self await: #spawns count: n
+
+  await: what count: n =>
+    self.waiters := self.waiters add: {what, n, self deferReply}
+    self wake
+
+  wake =>
+    self.waiters := self.waiters reject: [:w |
+      {what, n, reply} := w
+      have := what match: [
+        #gone -> self.gone;
+        #spawns -> self.spawns;
+        #held -> self.heldStep isNil ifTrue: [0] ifFalse: [1];
+        #prompts -> self.prompts size
+      ]
+      have >= n and: [
+        reply reply: true
+        true
+      ]
+    ]
+    nil
