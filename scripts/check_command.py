@@ -156,11 +156,19 @@ def check_all(factory, service, base):
 
     code, out, err = factory("retry", "h-444444")
     check("retry lets a held task go on", code == 0 and "goes on" in out, (code, out, err))
+    code, out = factory.typing("n", "cancel", "c-333333")
+    check("cancel asks a person first", code == 1 and "for good?" in out, (code, out))
     code, out, err = factory("cancel", "c-333333")
     check("cancel", code == 0 and "is cancelled" in out, (code, out, err))
     code, out, err = factory("cancel", "c-333333")
     check("a task that is over can't be cancelled", code == 1, (code, out, err))
     factory("cancel", again)
+
+    code, out, err = factory("status", "--all")
+    over = out.partition("tasks that are over")[2]
+    long = [line for line in out.split("\n") if len(line) > 80]
+    check("status --all lists the tasks that are over",
+          code == 0 and "completed" in over and "333333  cancelled" in over and not long, (code, out, err))
 
     code, out, err = factory("dance")
     check("wrong usage has the exit code 2", code == 2, (code, out, err))

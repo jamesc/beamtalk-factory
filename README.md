@@ -362,6 +362,7 @@ A short command for the same things, from any folder. It needs Erlang on the `PA
 just install-cli                    # builds it and copies it to ~/.local/bin/factory
 factory start "Fix the login page"
 factory status                      # problems, and every open task, in 80 columns
+factory status --all                # also the tasks that are over, 25 at a time
 factory watch                       # a line for each new thing; with a task until that is over
 factory diff 9f0914                 # what was changed in its workspace, also once it is over
 factory approve 9f0914              # shows the question, asks, then answers "approved"
@@ -378,6 +379,7 @@ factory open 9f0914                 # its page of the dashboard in the browser
   dashboard's port, so it can't reach a service with `FACTORY_DASHBOARD_PORT=off`;
   there the longer form above still works.
 - **A text that an open task has already** starts nothing until you say yes.
+- **`cancel`** can't be undone, so at a terminal it shows the task and asks first.
 - **In a script** nothing is asked. `start` then refuses such a text unless there is
   `--again`, and an answer needs the number of its question, as in
   `factory approve 9f0914 --question 8`, so that it can't answer a later one.
@@ -547,6 +549,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/service` | which service this is, and its problems |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=9f0914` the one that this part of its id names |
+| `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=9f0914` | the same, but if no open task has it also one that is over |
 | `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, see below |
