@@ -89,14 +89,14 @@ TestCase subclass: DashboardApiTest
     self deny: (body at: "live")
     self assert: (((body at: "tasks") at: 1) at: "status") equals: "open"
 
-  /// Both backends report the session's totals with every turn.
+  /// Codex reports the session's totals with every turn.
   testTokensCountEachSessionOnce =>
     events := (self.fx running: "p" turns: 2)
       ++ #(
         (JournalEvent
           runStarted: "foreman-1"
           worker: "foreman"
-          backend: "claude-code"
+          backend: "codex"
           sessionId: "session-2"
           workspace: "/work/w"
         ),
@@ -120,7 +120,7 @@ TestCase subclass: DashboardApiTest
     session := JournalEvent
       runStarted: "foreman-1"
       worker: "foreman"
-      backend: "claude-code"
+      backend: "codex"
       sessionId: "session-2"
       workspace: "/work/w"
     self.fx write: "t-2" events: first ++ #(session, (self.fx turn: 2 input: 7 output: 1))
@@ -171,6 +171,114 @@ TestCase subclass: DashboardApiTest
     self
       assert: ((task at: "runs") collect: [:r | r at: "worker"])
       equals: #("foreman", "reviewer")
+
+  turn: n total: total for: purpose of: stage =>
+    usage := #{"inputTokens" => total, "outputTokens" => 0, "totalTokens" => total}
+    event := JournalEvent runTurnCompleted: "foreman-1" turn: n usage: usage transcript: nil
+    event asked: purpose stage: stage
+
+  /// One session goes through several stages. Its usage grows with every turn, and
+  /// a turn counts under the stage it was for.
+  testTokensOfStagesThatShareASession =>
+    events := (self.fx running: "p" turns: 0)
+      ++ #(
+        (self turn: 1 total: 10 for: #stage of: "write"),
+        (self turn: 2 total: 15 for: #route of: "write"),
+        (self turn: 3 total: 35 for: #stage of: "check"),
+        (self turn: 4 total: 36 for: #route of: "check"),
+        (self turn: 5 total: 76 for: #stage of: "write")
+      )
+    self.fx write: "t-1" events: events
+    stages := (self task: "t-1") at: "stages"
+    self
+      assert: (stages collect: [:s | #(s at: "stage", (s at: "usage") at: "totalTokens")])
+      equals: #(#("write", 50), #("(routing)", 6), #("check", 20))
+
+  /// The third turn's count includes the second's, which nobody reported.
+  testTokensOfATurnNobodyReportedOnAreNotAnotherStages =>
+    unknown := #{"inputTokens" => nil, "outputTokens" => nil, "totalTokens" => nil}
+    lost := (JournalEvent runTurnCompleted: "foreman-1" turn: 2 usage: unknown transcript: nil)
+      asked: #stage
+      stage: "check"
+    first := (self.fx running: "p" turns: 0)
+      ++ #((self turn: 1 total: 10 for: #stage of: "write"), lost)
+    self.fx
+      write: "t-1"
+      events: first
+        ++ #(
+          (self turn: 3 total: 35 for: #stage of: "write"),
+          (self turn: 4 total: 40 for: #stage of: "write")
+        )
+    page := (self.fx get: "/tasks/t-1") body
+    self assert: (page includesSubstring: "<td>write</td><td>at least 15 in, 0 out, 15 total</td>")
+    self assert: (page includesSubstring: "<td>check</td><td>unknown</td>")
+    self
+      assert: (page includesSubstring: "<td>(several stages)</td><td>25 in, 0 out, 25 total</td>")
+    // the same stage tried again: all of it is its own
+    self.fx write: "t-2" events: first ++ #((self turn: 3 total: 35 for: #stage of: "check"))
+    page := (self.fx get: "/tasks/t-2") body
+    self assert: (page includesSubstring: "<td>check</td><td>at least 25 in, 0 out, 25 total</td>")
+    self deny: (page includesSubstring: "(several stages)")
+
+  started: run backend: backend session: session =>
+    JournalEvent runStarted: run worker: "w" backend: backend sessionId: session workspace: "/w"
+
+  turn: n of: run total: total for: purpose of: stage =>
+    usage := #{"inputTokens" => total, "outputTokens" => 0, "totalTokens" => total}
+    event := JournalEvent runTurnCompleted: run turn: n usage: usage transcript: nil
+    event asked: purpose stage: stage
+
+  /// The stages of a task as `name summary`, and its total.
+  tokensOf: events =>
+    self.fx write: "t-1" events: events
+    digest := JournalReader digest: self.fx journalDir task: "t-1" from: nil
+    (digest stageUsage collect: [:pair |
+      {stage, count} := pair
+      "{stage}: {count total}{count complete ifTrue: [""] ifFalse: ["+"]}"
+    ]
+    ) add: "task: {digest usage total}{digest usage complete ifTrue: [""] ifFalse: ["+"]}"
+
+  /// Claude Code reports each turn's own tokens.
+  testTokensOfABackendThatCountsByTurn =>
+    events := (self.fx running: "p" turns: 0 backend: "claude-code")
+      ++ #(
+        (self turn: 1 total: 1000 for: #stage of: "a"),
+        (self turn: 2 total: 300 for: #route of: "a"),
+        (self turn: 3 total: 800 for: #stage of: "b")
+      )
+    self
+      assert: (self tokensOf: events)
+      equals: #("a: 1000", "(routing): 300", "b: 800", "task: 2100")
+
+  /// A stage of each backend, each with a turn nobody reported on, and both
+  /// sessions resumed after a restart, which starts no new run in the journal.
+  testTokensOfATaskWithBothBackends =>
+    events := #(
+      (self.fx created: "p"),
+      (self started: "c" backend: "claude-code" session: "s-1"),
+      (self turn: 1 of: "c" total: 1000 for: #stage of: "a"),
+      (self turn: 2 of: "c" total: nil for: #route of: "a"),
+      (self started: "x" backend: "codex" session: "s-2"),
+      (self turn: 1 of: "x" total: 50 for: #stage of: "b"),
+      (self turn: 2 of: "x" total: nil for: #stage of: "b"),
+      (self started: "c" backend: "claude-code" session: "s-1"),
+      (self turn: 3 of: "c" total: 200 for: #stage of: "a"),
+      (self started: "x" backend: "codex" session: "s-2"),
+      (self turn: 3 of: "x" total: 90 for: #stage of: "b"),
+      (self turn: 4 of: "x" total: 100 for: #route of: "b")
+    )
+    // Codex' total covers its lost turn; Claude's stays unknown
+    self
+      assert: (self tokensOf: events)
+      equals: #("a: 1200", "(routing): 10+", "b: 90+", "task: 1300+")
+
+  testTokensOfAnUnknownBackendAreTheLeastItCanBe =>
+    events := (self.fx running: "p" turns: 0 backend: "duo")
+      ++ #(
+        (self turn: 1 total: 1000 for: #stage of: "a"),
+        (self turn: 2 total: 1200 for: #stage of: "b")
+      )
+    self assert: (self tokensOf: events) equals: #("a: 1000+", "b: 200+", "task: 1200+")
 
   testTheRecordsArePaged =>
     self.fx write: "t-1" events: (self.fx running: "p" turns: 120)

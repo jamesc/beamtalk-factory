@@ -14,6 +14,9 @@ type FactoryResult = Result(Factory, List(LoadError | ValidationError))
 /// field where the value is written. The message lists what is registered, and
 /// for a trigger names the provider.
 ///
+/// A secret can't have the name of a variable that every program needs, such as
+/// `PATH`: an agent gets the secrets of others as blanks.
+///
 /// A worker with a `model` and no `harness` runs on the runtime's default
 /// harness, which is not checked here.
 typed Object subclass: FactoryCheck
@@ -37,7 +40,7 @@ typed Object subclass: FactoryCheck
       harnessesOf: factory
       tree: tree
       registry: registry
-    ) ++ (self triggersOf: factory providers: providers)
+    ) ++ (self triggersOf: factory providers: providers) ++ (self secretsOf: tree)
     errors isEmpty ifTrue: [Result ok: factory] ifFalse: [Result error: errors]
 
   // --- Harnesses ---
@@ -77,6 +80,51 @@ typed Object subclass: FactoryCheck
     // The tree has resolved, so this is a mapping or absent.
     written :: Dynamic := resource data at: "harness" ifAbsent: [nil]
     written notNil and: [(written at: "type" ifAbsent: [nil]) notNil]
+
+  // --- Secrets ---
+
+  /// Variables that programs rely on, which a secret must not be named after:
+  /// also the one that the runner sets, and those that name a file which a shell
+  /// runs first.
+  class reservedNames -> List(String) =>
+    LocalRunner passedEnvNames
+      ++ #("LOGNAME", "SHELL", "PWD", "GIT_TERMINAL_PROMPT", "ENV", "BASH_ENV")
+
+  /// Looks at the files as written, so an error names the place. A secret is
+  /// named in a list `secrets` or a field `secretName`, at any depth.
+  class secretsOf: tree :: FactoryTree -> List(ValidationError) =>
+    tree resources flatMap: [:r :: Resource | self secretsIn: r data field: "" of: r path]
+
+  class secretsIn: value :: Object
+      field: field :: String
+      of: path :: String -> List(ValidationError) =>
+    value match: [
+      m :: YamlMapping -> self secretsIn: m asDictionary field: field of: path;
+      d :: Dictionary -> d keys flatMap: [:key |
+        inner := field isEmpty ifTrue: ["{key}"] ifFalse: ["{field}.{key}"]
+        self namesAt: key value: (d at: key) field: inner of: path
+      ];
+      l :: List -> l flatMap: [:each :: Object | self secretsIn: each field: "{field}[]" of: path];
+      _ -> #()
+    ]
+
+  class namesAt: key :: Object
+      value: value :: Object
+      field: field :: String
+      of: path :: String -> List(ValidationError) =>
+    names :: List(Object) := {key, value} match: [
+      {"secrets", l :: List} -> l;
+      {"secretName", s :: String} -> #(s);
+      {"registryCredentialSecretName", s :: String} -> #(s);
+      _ -> ^self secretsIn: value field: field of: path
+    ]
+    (names select: [:name | self reservedNames includes: name]) collect: [:name |
+      ValidationError
+        path: path
+        field: field
+        rule: #unsupported
+        message: "a secret can't be named {name}, which has a meaning for other programs; use another name"
+    ]
 
   // --- Triggers ---
   class triggersOf: factory :: Factory
