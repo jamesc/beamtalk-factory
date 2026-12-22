@@ -125,11 +125,13 @@ worker's settings, which is told the task and why the work came to it; the outpu
 of earlier stages it gets if the stage declares `inputs`. A stage with `stages` of
 its own is driven by its worker in the same way.
 
-`status` then also shows the stage, and how the task got there:
+`status` then also shows the stage, how the task got there, and the tokens of its
+turns so far:
 
 ```text
 t-1  running  stage write  attempt 1
     came by: check -> write: The greeting has a typo.
+    tokens: 10 in, 61204 cache read, 9870 cache write, 812 out, 71896 total
 ```
 
 **A gate** is a question to a person after a stage. With a `when` the agent decides
@@ -150,6 +152,7 @@ The task then waits, for as long as it takes, with no agent and no run slot:
 ```text
 t-1  gate  stage write  attempt 1
     came by: check -> write: The greeting has a typo.
+    tokens: 10 in, 61204 cache read, 9870 cache write, 812 out, 71896 total
     gate signoff asks: The change deletes something. Is that right?
     the agent's reason: hello.txt is replaced.
     an answer gives: 'approved', or 'revise' and what to do instead
@@ -479,11 +482,20 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
 ```
 
 - **Token counts can be incomplete**, when an agent did not report on a turn.
-  `usage` then has `"incomplete": true`, and its numbers are only what is known;
+  In the JSON, `usage` then has `"incomplete": true`, and its numbers are only what is known;
   they are `null` if nothing is. A later count that includes such a turn of
   another stage is listed under `(several stages)`.
-- **Tokens are the backend's own figures.** Those of Claude Code leave out its
-  subagents and the input it had cached, so they are lower than what was used.
+- **What a token count covers.** For Claude Code it is all that the session used,
+  subagents included. The parts are apart, since they cost very differently: `in`
+  is input that was neither read from the cache nor written to it, `cache read` is
+  usually the largest and the cheapest, and the total is the sum of all four. For
+  Codex it is the total of its thread, which doesn't tell cached input apart. That,
+  and turns that an older build of the factory recorded, is marked `cache not
+  reported`; in the JSON the two cache figures are `null` then. Those older counts
+  of Claude Code also lack its subagents.
+- **At least** stands before a count of which something is missing, for example
+  when Claude Code was killed in a turn: its totals can start again at zero then,
+  and what that turn used isn't known.
 - **When a task can't be started**, the answer says what to do. 400: the request
   is wrong. 503 with `Retry-After`: not now, for example while the definition is
   loading. 504: no answer came, and the task may exist, so look before you try

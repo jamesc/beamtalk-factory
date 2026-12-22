@@ -1,0 +1,202 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The tokens of a task whose journal has the running totals of a session, with
+/// subagents and cached input. Older journals don't; see `DashboardApiTest`.
+///
+/// A line is `<stage>: <input>/<read from cache>/<written to cache>/<output>`,
+/// with `+` if it is incomplete and `?` if the cache is not known.
+TestCase subclass: TokenFiguresTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown => self.fx close
+
+  counts: input output: output =>
+    #{"inputTokens" => input, "outputTokens" => output, "totalTokens" => input + output}
+
+  /// A turn with its own counts; `session` is the running total as `#(input,
+  /// read, written, output)`, or nil for a turn without one.
+  turn: n stage: stage own: own session: session =>
+    {input, output} := own
+    usage := (self counts: input output: output) at: "scope" put: "turn"
+    session isNil ifFalse: [
+      total := session inject: 0 into: [:a :b | a + b]
+      usage := usage
+        at: "session"
+        put: #{
+          "inputTokens" => (session at: 1),
+          "cacheReadTokens" => (session at: 2),
+          "cacheCreationTokens" => (session at: 3),
+          "outputTokens" => (session at: 4),
+          "totalTokens" => total
+        }
+    ]
+    self turn: n stage: stage usage: usage
+
+  turn: n stage: stage usage: usage =>
+    event := JournalEvent runTurnCompleted: "foreman-1" turn: n usage: usage transcript: nil
+    event asked: #stage stage: stage
+
+  /// As a build before this one recorded it.
+  oldTurn: n stage: stage own: own =>
+    {input, output} := own
+    self turn: n stage: stage usage: (self counts: input output: output)
+
+  digestOf: turns =>
+    id := "t-" ++ (System uniqueId) printString
+    self.fx write: id events: (self.fx running: "p" turns: 0 backend: "claude-code") ++ turns
+    JournalReader digest: self.fx journalDir task: id from: nil
+
+  lineFor: name count: c =>
+    known := c complete ifTrue: [""] ifFalse: ["+"]
+    cache := c cacheKnown ifTrue: [""] ifFalse: ["?"]
+    "{name}: {c input}/{c cacheRead}/{c cacheCreation}/{c output}{known}{cache}"
+
+  linesOf: turns =>
+    digest := self digestOf: turns
+    stages := digest stageUsage collect: [:pair |
+      {name, count} := pair
+      self lineFor: name count: count
+    ]
+    self assertAddsUp: digest
+    stages add: (self lineFor: "task" count: digest usage)
+
+  assertAddsUp: digest =>
+    sum := TokenCount
+      sum: (digest stageUsage collect: [:pair |
+        {_, count} := pair
+        count
+      ]
+      )
+    all := digest usage
+    #(#input, #output, #cacheRead, #cacheCreation, #total)
+      do: [:key | self assert: (sum perform: key) equals: (all perform: key)]
+
+  /// The owner's first task with a gate, with the cache figures split at will.
+  testEachStageGetsWhatItAddedToTheSession =>
+    self
+      assert: (self linesOf: #(
+        (self turn: 1 stage: "write" own: {4, 402} session: #(4, 60000, 20000, 402)),
+        (self turn: 2 stage: "check" own: {2, 57} session: #(6, 100000, 25000, 459)),
+        (self turn: 3 stage: "write" own: {4, 520} session: #(10, 200000, 40000, 979)),
+        (self turn: 4 stage: "check" own: {2, 49} session: #(12, 246768, 41485, 1028))
+      )
+      )
+      equals: #(
+        "write: 8/160000/35000/922", "check: 4/86768/6485/106", "task: 12/246768/41485/1028"
+      )
+
+  testSubagentsCount =>
+    self
+      assert: (self linesOf: #((self turn: 1 stage: "a" own: {4, 10} session: #(9, 50, 5, 90))))
+      equals: #("a: 9/50/5/90", "task: 9/50/5/90")
+
+  testAnOldJournalSaysThatItDoesNotKnowTheCache =>
+    self
+      assert: (self linesOf: #(
+        (self oldTurn: 1 stage: "a" own: {4, 10}),
+        (self oldTurn: 2 stage: "b" own: {2, 5})
+      )
+      )
+      equals: #("a: 4/0/0/10?", "b: 2/0/0/5?", "task: 6/0/0/15?")
+
+  /// The first running total also has what the turns before it left out, and
+  /// nobody knows of which stage that was.
+  testAJournalThatChangesInTheMiddleOfATask =>
+    self
+      assert: (self linesOf: #(
+        (self oldTurn: 1 stage: "a" own: {4, 10}),
+        (self turn: 2 stage: "b" own: {2, 5} session: #(6, 700, 70, 15)),
+        (self turn: 3 stage: "b" own: {1, 1} session: #(7, 800, 80, 16))
+      )
+      )
+      equals: #(
+        "a: 4/0/0/10?", "b: 1/100/10/1+", "(several stages): 2/700/70/5", "task: 7/800/80/16"
+      )
+
+  /// The totals start again at zero when the process before was killed. What it
+  /// used in its last turn is lost.
+  testTotalsThatWentDownAreAddedAndIncomplete =>
+    self
+      assert: (self linesOf: #(
+        (self turn: 1 stage: "a" own: {4, 100} session: #(4, 500, 50, 100)),
+        (self turn: 2 stage: "b" own: {2, 20} session: #(2, 300, 0, 20)),
+        (self turn: 3 stage: "b" own: {2, 30} session: #(4, 600, 0, 50))
+      )
+      )
+      equals: #("a: 4/500/50/100", "b: 4/600/0/50+", "task: 8/1100/50/150+")
+
+  /// Totals that grew by less than the turn itself used can't be right. Whether
+  /// they started again isn't known, so the smaller figure counts.
+  testTotalsThatGrewTooLittleAreIncomplete =>
+    self
+      assert: (self linesOf: #(
+        (self turn: 1 stage: "a" own: {4, 10} session: #(4, 500, 50, 10)),
+        (self turn: 2 stage: "b" own: {4, 90} session: #(4, 600, 60, 90))
+      )
+      )
+      equals: #("a: 4/500/50/10", "b: 0/100/10/80+", "task: 4/600/60/90+")
+
+  testATurnWithoutAReportIsInTheNextTotal =>
+    unknown := #{"inputTokens" => nil, "outputTokens" => nil, "totalTokens" => nil}
+    self
+      assert: (self linesOf: #(
+        (self turn: 1 stage: "a" own: {4, 10} session: #(4, 500, 50, 10)),
+        (self turn: 2 stage: "b" usage: unknown),
+        (self turn: 3 stage: "c" own: {1, 5} session: #(8, 900, 90, 25))
+      )
+      )
+      equals: #(
+        "a: 4/500/50/10", "b: 0/0/0/0+?", "c: 0/0/0/0+", "(several stages): 4/400/40/15",
+        "task: 8/900/90/25"
+      )
+
+  testTheScopeInTheJournalCountsNotTheNameOfTheBackend =>
+    more := (self counts: 100 output: 10) at: "scope" put: "session"
+    self
+      assert: (self linesOf: #(
+        (self turn: 1 stage: "a" usage: ((self counts: 60 output: 5) at: "scope" put: "session")),
+        (self turn: 2 stage: "b" usage: more)
+      )
+      )
+      equals: #("a: 60/0/0/5?", "b: 40/0/0/5?", "task: 100/0/0/10?")
+
+  testTheTextShowsThePartsApart =>
+    all := TokenCount new: #{
+      #input => 12,
+      #cacheRead => 246768,
+      #cacheCreation => 41485,
+      #output => 1028,
+      #total => 289293
+    }
+    self
+      assert: all summary
+      equals: "12 in, 246768 cache read, 41485 cache write, 1028 out, 289293 total"
+    old := TokenCount new: #{#input => 12, #output => 1028, #total => 1040, #cacheKnown => false}
+    self
+      assert: old summary
+      equals: "12 in, 1028 out, 1040 total, cache not reported"
+    self
+      assert: (all + old) summary
+      equals: "at least 24 in, 246768 cache read, 41485 cache write, 2056 out, 290333 total"
+
+  testTheJsonHasThePartsApart =>
+    digest := self digestOf: #((self turn: 1 stage: "a" own: {4, 10} session: #(4, 500, 50, 10)))
+    self
+      assert: digest usage asJson
+      equals: #{
+        "inputTokens" => 4,
+        "cacheReadTokens" => 500,
+        "cacheCreationTokens" => 50,
+        "outputTokens" => 10,
+        "totalTokens" => 564
+      }
+    old := digest usage withCacheKnown: false
+    self assert: (old asJson at: "incomplete")
+    none := (self digestOf: #((self oldTurn: 1 stage: "a" own: {4, 10}))) usage asJson
+    self assert: (none at: "cacheReadTokens") equals: nil
+    self deny: (none includesKey: "incomplete")
