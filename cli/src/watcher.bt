@@ -1,0 +1,132 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Watcher — writes a line for each new thing that happens to the open tasks, or
+/// to one task until it is over. It asks the service once a second, and waits for
+/// it if it is gone for a while, as at a restart.
+///
+/// ## Examples
+/// <!-- btskip: needs a service -->
+/// ```beamtalk
+/// (Watcher screen: Terminal new finder: (ServiceFinder forData: nil)) watch: nil
+/// ```
+typed Value subclass: Watcher
+  field: screen :: Screen
+  field: finder :: ServiceFinder
+  field: json :: Boolean = false
+  field: intervalMs :: Integer = 1000
+  /// Rounds without a service until it gives up.
+  field: patience :: Integer = 60
+  /// How often it asks, or nil for no end. For tests.
+  field: rounds :: Integer | Nil = nil
+
+  class screen: screen :: Screen finder: finder :: ServiceFinder -> Watcher =>
+    self new: #{#screen => screen, #finder => finder}
+
+  /// The exit code: 0 if the task `only` is completed, 1 if it ended otherwise.
+  watch: only :: Dictionary | Nil
+      with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    current := client
+    // For each task the number of its last record that was seen, and its state.
+    seen :: Dictionary(String, Tuple) := #{}
+    first := true
+    missed := 0
+    round := 0
+    [self.rounds isNil or: [round < self.rounds]] whileTrue: [
+      round := round + 1
+      (self tasks: only seen: seen with: current) match: [
+        Result ok: tasks -> [
+          missed > 0 ifTrue: [self.screen sayError: "the factory answers again"]
+          missed := 0
+          tasks do: [:task :: Dictionary |
+            id := task at: "id"
+            known := seen at: id ifAbsent: [nil]
+            before := known ifNil: [first ifTrue: [self greet: task] ifFalse: [{0, ""}]]
+            seen := seen at: id put: (self news: task after: before with: current)
+          ]
+          first := false
+          ended := tasks detect: [:task | only notNil and: [self isOver: task]] ifNone: [nil]
+          ended isNil
+            ifFalse: [^Result ok: ((ended at: "status") =:= "completed" ifTrue: [0] ifFalse: [1])]
+          over := tasks select: [:task | self isOver: task]
+          over do: [:task | seen := seen removeKey: (task at: "id")]
+        ] value;
+        Result error: failure -> [
+          failure exitCode =:= 3 ifFalse: [^Result error: failure]
+          missed =:= 0 ifTrue: [self.screen sayError: "the factory does not answer; waiting for it"]
+          missed := missed + 1
+          missed > self.patience ifTrue: [^Result error: failure]
+          current := (self.finder find) valueOr: current
+        ] value
+      ]
+      self.screen pause: self.intervalMs
+    ]
+    Result ok: 0
+
+  isOver: task :: Dictionary -> Boolean =>
+    #("completed", "failed", "cancelled") includes: (task at: "status" ifAbsent: [""])
+
+  /// The tasks to look at in this round: those that are open, and those that were
+  /// a moment ago.
+  tasks: only :: Dictionary | Nil
+      seen: seen :: Dictionary(String, Tuple)
+      with: client :: ServiceClient -> Result(List(Dictionary), CommandFailure) =>
+    only isNil
+      ifFalse: [^(client get: "/api/tasks/{only at: "id"}") map: [:task :: Dictionary | #(task)]]
+    open := client get: "/api/tasks?open=true"
+    open isError ifTrue: [^Result error: open error]
+    tasks :: List(Dictionary) := open unwrap at: "tasks"
+    ids := tasks collect: [:task | task at: "id"]
+    seen keys sort do: [:id |
+      (ids includes: id) ifFalse: [
+        gone := client get: "/api/tasks/{id}"
+        gone isError ifTrue: [^Result error: gone error]
+        tasks := tasks add: gone unwrap
+      ]
+    ]
+    Result ok: tasks
+
+  /// What is known at the start is not told again, only where it stands.
+  greet: task :: Dictionary -> Tuple(Integer, String) =>
+    self.json
+      ifTrue: [self.screen say: (Json generate: (task removeKey: "journal"))]
+      ifFalse: [self.screen say: (TaskText headOf: task)]
+    {task at: "events", TaskText stateOf: task}
+
+  /// Tells what is new, and answers what is known now.
+  news: task :: Dictionary
+      after: before :: Tuple(Integer, String)
+      with: client :: ServiceClient -> Tuple(Integer, String) =>
+    {last, state} := before
+    count :: Integer := task at: "events"
+    more := count > last
+    [more] whileTrue: [
+      more := false
+      (client get: "/api/tasks/{task at: "id"}?after={last}") match: [
+        Result ok: #{"journal" => journal} -> [
+          records :: List(Dictionary) := journal at: "records"
+          records do: [:record | self tell: record of: task]
+          records isEmpty ifFalse: [
+            last := records last at: "id"
+            more := journal at: "more"
+          ]
+        ] value;
+        _ -> nil
+      ]
+    ]
+    now := TaskText stateOf: task
+    (now =:= "held" and: [state =/= now and: [self.json not]]) ifTrue: [
+      why := (task at: "reason" ifAbsent: [nil]) ifNil: [""]
+      self.screen say: (TaskText line: "is held and needs you: {why}" of: task)
+    ]
+    {last, now}
+
+  /// Whether it said something.
+  tell: record :: Dictionary of: task :: Dictionary -> Boolean =>
+    self.json ifTrue: [
+      self.screen say: (Json generate: record)
+      ^true
+    ]
+    line := TaskText record: record of: task
+    line isNil ifFalse: [self.screen say: line]
+    line notNil

@@ -1,0 +1,443 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The whole command against a stand-in for the service.
+TestCase subclass: FactoryCommandTest
+  field: dir = nil
+  field: stub = nil
+
+  setUp =>
+    self.dir := (File absolutePath: "target/bt-test-tmp/command-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.dir) unwrap
+    self.stub := FactoryStub spawn
+    port := self.stub open
+    entry := #{
+      "api" => 1,
+      "id" => "one",
+      "port" => port,
+      "data" => "/p/.factory",
+      "project" => "/p"
+    }
+    (File writeAll: self.dir ++ "/a.json" contents: (Json generate: entry)) unwrap
+    self on: "GET /api/service" reply: 200 json: #{"id" => "one", "problems" => #()}
+    self
+
+  tearDown =>
+    [self.stub close] on: Error do: [:_ | nil]
+    self.stub stop
+    File deleteAll: self.dir
+    self
+
+  on: request reply: status json: json =>
+    self.stub on: request reply: #({status, json})
+
+  error: code message: message -> Dictionary =>
+    #{"error" => #{"code" => code, "message" => message}}
+
+  screen => ScreenStub spawn
+
+  /// The exit code, what was said, and the errors, each as one text.
+  run: args => self run: args on: self screen
+
+  run: args on: screen =>
+    command := FactoryCommand
+      line: (CommandLine parse: args) unwrap
+      screen: screen
+      finder: (ServiceFinder dir: self.dir here: "/p" data: nil)
+    code := command run
+    {code, screen said join: "\n", screen errors join: "\n"}
+
+  task -> Dictionary =>
+    #{
+      "id" => "aaaa-123456",
+      "short" => "123456",
+      "status" => "running",
+      "stage" => "foreman",
+      "attempt" => 1,
+      "prompt" => "Fix the login page",
+      "events" => 3
+    }
+
+  waiting -> Dictionary =>
+    self task merge: #{
+      "status" => "gate",
+      "gate" => #{
+        "name" => "signoff",
+        "event" => 7,
+        "prompt" => "Is that right?",
+        "reason" => "It deletes a file.",
+        "outputs" => "'approved', or 'revise'"
+      }
+    }
+
+  open: tasks =>
+    self on: "GET /api/tasks?open=true" reply: 200 json: #{"tasks" => tasks}
+
+  named: task =>
+    self on: "GET /api/tasks?open=true&task=123456" reply: 200 json: #{"tasks" => #(task)}
+    self on: "GET /api/tasks?task=123456" reply: 200 json: #{"tasks" => #(task)}
+
+  answerRequest => "POST /api/tasks/aaaa-123456/answer"
+
+  answerable =>
+    self named: self waiting
+    self on: self answerRequest reply: 200 json: #{"id" => "aaaa-123456", "recorded" => true}
+
+  // --- Usage ---
+  testHelpAndWrongUse =>
+    {code, said, _} := self run: #()
+    self assert: code equals: 0
+    self assert: (said includesSubstring: "usage: factory")
+    self assert: (said lines allSatisfy: [:l | l size <= 80])
+    {code2, said2, why} := self run: #("cancel")
+    self assert: {code2, said2} equals: {2, ""}
+    self assert: (why includesSubstring: "factory cancel <task>")
+    {code3, _, why3} := self run: #("dance")
+    self assert: code3 equals: 2
+    self assert: (why3 includesSubstring: "dance")
+    {code4, _, _} := self run: #("cancel", "a/b")
+    self assert: code4 equals: 2
+    self assert: self.stub requests equals: #()
+
+  testNoService =>
+    self on: "GET /api/service" reply: 200 json: #{"id" => "two"}
+    {code, said, why} := self run: #("status")
+    self assert: {code, said} equals: {3, ""}
+    self assert: (why includesSubstring: "no factory is running")
+    {code2, json, _} := self run: #("status", "--json")
+    self assert: code2 equals: 3
+    failure :: Dictionary := (Json parse: json) unwrap
+    self assert: (failure at: "exit") equals: 3
+
+  // --- start ---
+  testStart =>
+    answer := #{"id" => "aaaa-123456", "short" => "123456", "definition" => "f, no blueprint"}
+    self on: "POST /api/tasks" reply: 201 json: answer
+    {code, said, _} := self run: #("start", "Fix", "it")
+    self
+      assert: {code, said}
+      equals: {0, "aaaa-123456  (123456)  f, no blueprint"}
+    self
+      assert: (self.stub sent: "POST /api/tasks")
+      equals: #(#{"prompt" => "Fix it", "ifNotOpen" => true})
+    {_, json, _} := self run: #("start", "--again", "--json", "Fix it")
+    self
+      assert: (Json parse: json) unwrap
+      equals: answer
+    self
+      assert: (self.stub sent: "POST /api/tasks") last
+      equals: #{"prompt" => "Fix it", "ifNotOpen" => false}
+
+  alreadyOpen =>
+    open := (self error: "already_open" message: "x") merge: #{
+      "id" => "aaaa-123456",
+      "short" => "123456"
+    }
+    self.stub
+      on: "POST /api/tasks"
+      reply: #({409, open}, {201, #{"id" => "bbbb-222222", "short" => "222222"}})
+
+  testATextThatIsOpenAlreadyIsAskedAbout =>
+    self alreadyOpen
+    screen := ScreenStub typing: #("y")
+    {code, said, _} := self run: #("start", "Fix it") on: screen
+    self assert: {code, said} equals: {0, "bbbb-222222  (222222)"}
+    self assert: (screen questions first includesSubstring: "123456")
+    self assert: ((self.stub sent: "POST /api/tasks") last at: "ifNotOpen") equals: false
+
+  testATextThatIsOpenAlreadyAndNobodyWantsAnother =>
+    #("n", "") do: [:said |
+      self alreadyOpen
+      {code, _, _} := self run: #("start", "Fix it") on: (ScreenStub typing: #(said))
+      self assert: code equals: 1
+    ]
+    self assert: (self.stub sent: "POST /api/tasks") size equals: 2
+
+  testATextThatIsOpenAlreadyWithoutATerminal =>
+    self alreadyOpen
+    {code, _, why} := self run: #("start", "Fix it")
+    self assert: code equals: 1
+    self assert: (why includesSubstring: "--again")
+
+  // --- status ---
+  testStatus =>
+    self
+      on: "GET /api/service"
+      reply: 200
+      json: #{"id" => "one", "problems" => #("definition: factory.yaml is gone")}
+    usage := #{
+      "inputTokens" => 10,
+      "cacheReadTokens" => 20,
+      "outputTokens" => 5,
+      "totalTokens" => 35
+    }
+    self open: #(
+      self task,
+      (self waiting merge: #{
+        "stage" => "write",
+        "route" => "check -> write: A typo.",
+        "usage" => usage
+      }
+      )
+    )
+    {code, said, _} := self run: #("status")
+    self
+      assert: code
+      equals: 0
+    self
+      assert: said lines
+      equals: #(
+        "problem: definition: factory.yaml is gone",
+        "123456  running  attempt 1  Fix the login page",
+        "123456  gate  stage write  attempt 1  Fix the login page",
+        "    came by: check -> write: A typo.", "    tokens: 10 in, 20 cache read, 5 out, 35 total",
+        "    gate signoff asks (question 7): Is that right?",
+        "    the agent's reason: It deletes a file.",
+        "    an answer gives: 'approved', or 'revise'",
+        "    to do: factory approve 123456, or revise or answer 123456 ""<text>"""
+      )
+
+  testStatusWithoutTasks =>
+    self open: #()
+    {code, said, _} := self run: #("status")
+    self assert: {code, said} equals: {0, "no open tasks"}
+
+  /// Whatever an agent writes.
+  testNoLineOfStatusIsLongerThanATerminal =>
+    long := "word " repeat: 60
+    solid := "x" repeat: 300
+    task := self waiting merge: #{
+      "prompt" => long,
+      "stage" => solid,
+      "route" => solid,
+      "reason" => long,
+      "action" => solid,
+      "refused" => #(long, solid),
+      "gate" => #{
+        "name" => solid,
+        "event" => 7,
+        "prompt" => long,
+        "reason" => solid,
+        "outputs" => long
+      }
+    }
+    self open: #(task)
+    {_, said, _} := self run: #("status")
+    self assert: (said lines select: [:l | l size > 80]) equals: #()
+
+  // --- Answers ---
+  testApproveShowsTheQuestionAndAsks =>
+    self answerable
+    screen := ScreenStub typing: #("y")
+    {code, said, _} := self run: #("approve", "123456") on: screen
+    self assert: code equals: 0
+    self assert: (said includesSubstring: "Is that right?")
+    self assert: (said includesSubstring: "task 123456 goes on")
+    self assert: (screen questions first includesSubstring: "approved")
+    self
+      assert: (self.stub sent: self answerRequest)
+      equals: #(#{"gate" => "signoff", "event" => 7, "answer" => "approved"})
+
+  testNothingIsAnsweredWithoutAYes =>
+    self answerable
+    {code, _, _} := self run: #("approve", "123456") on: (ScreenStub typing: #("no"))
+    self assert: code equals: 1
+    {code2, _, _} := self run: #("approve", "123456") on: (ScreenStub typing: #())
+    self assert: code2 equals: 1
+    // without a terminal the question has to be named
+    {code3, _, why} := self run: #("approve", "123456")
+    self assert: code3 equals: 2
+    self assert: (why includesSubstring: "--question")
+    self assert: (self.stub sent: self answerRequest) equals: #()
+
+  testReviseAndAnswerWithANumber =>
+    self answerable
+    self run: #("revise", "123456", "keep", "it", "--question", "6")
+    self run: #("answer", "123456", "maybe", "--question", "7")
+    self
+      assert: (self.stub sent: self answerRequest)
+      equals: #(
+        #{"gate" => "signoff", "event" => 6, "answer" => "revise: keep it"},
+        #{"gate" => "signoff", "event" => 7, "answer" => "maybe"}
+      )
+
+  testATaskThatAsksNothing =>
+    self named: self task
+    {code, _, why} := self run: #("approve", "123456")
+    self assert: code equals: 1
+    self assert: (why includesSubstring: "running")
+
+  // --- cancel, retry, open ---
+  testCancelAndRetry =>
+    self named: self task
+    path := "POST /api/tasks/aaaa-123456/"
+    self
+      on: path ++ "cancel"
+      reply: 200
+      json: #{"id" => "aaaa-123456", "outcome" => "TaskCancelled"}
+    self
+      on: path ++ "retry"
+      reply: 200
+      json: #{"id" => "aaaa-123456", "wasHeld" => false}
+    self assert: (self run: #("cancel", "123456")) equals: {0, "task 123456 is cancelled", ""}
+    {code, said, _} := self run: #("retry", "123456")
+    self assert: code equals: 0
+    self assert: (said includesSubstring: "not held")
+
+  testWhatTheServiceRefuses =>
+    self
+      on: "GET /api/tasks?open=true&task=123456"
+      reply: 400
+      json: (self error: "bad_request" message: "no open task has it")
+    {code, _, why} := self run: #("cancel", "123456")
+    self assert: {code, why} equals: {1, "factory: no open task has it"}
+
+  /// It may be done or not, so a script must be able to tell.
+  testWithoutAClearAnswer =>
+    self named: self task
+    self
+      on: "POST /api/tasks/aaaa-123456/cancel"
+      reply: 504
+      json: (self error: "no_answer" message: "not known")
+    {code, _, _} := self run: #("cancel", "123456")
+    self assert: code equals: 4
+
+  testOpen =>
+    screen := ScreenStub typing: #()
+    self named: self task
+    {code, said, _} := self run: #("open", "123456") on: screen
+    self assert: code equals: 0
+    self assert: (said endsWith: "/tasks/aaaa-123456")
+    self assert: screen opened equals: #(said)
+    quiet := self screen
+    self run: #("open") on: quiet
+    self assert: quiet opened equals: #()
+
+  // --- diff ---
+  changes: repositories =>
+    self named: self task
+    self
+      on: "GET /api/tasks/aaaa-123456/diff"
+      reply: 200
+      json: #{"id" => "aaaa-123456", "repositories" => repositories}
+
+  repository -> Dictionary =>
+    #{
+      "name" => "app",
+      "commit" => "4f",
+      "stat" => " a | 2 +-\n",
+      "patch" => "diff --git a/a b/a\n-one\n+two \n",
+      "truncated" => false,
+      "notShown" => #(),
+      "problem" => nil
+    }
+
+  testDiff =>
+    self changes: #(self repository)
+    {code, said, _} := self run: #("diff", "123456")
+    self assert: {code, said} equals: {0, " a | 2 +-\n\ndiff --git a/a b/a\n-one\n+two "}
+
+  testDiffOfSeveralRepositories =>
+    same := self repository merge: #{"name" => "same", "stat" => "", "patch" => ""}
+    cut := self repository merge: #{"truncated" => true, "notShown" => #("sub")}
+    self changes: #(cut, same)
+    {code, said, _} := self run: #("diff", "123456")
+    self assert: code equals: 0
+    self assert: (said includesSubstring: "== app ==")
+    self assert: (said includesSubstring: "only the beginning")
+    self assert: (said includesSubstring: "sub is a repository of its own")
+    self assert: (said includesSubstring: "== same ==\nnothing is changed")
+
+  testDiffWithAProblem =>
+    self changes: #(self repository merge: #{"problem" => "its directory is gone", "patch" => ""})
+    {code, _, why} := self run: #("diff", "123456")
+    self assert: {code, why} equals: {1, "factory: app: its directory is gone"}
+
+  // --- watch ---
+  watch: only rounds: rounds on: screen =>
+    finder := ServiceFinder dir: self.dir here: "/p" data: nil
+    watcher := (Watcher screen: screen finder: finder) withRounds: rounds
+    watcher watch: only with: finder find unwrap
+
+  record: id kind: kind data: data =>
+    #{"id" => id, "task" => "aaaa-123456", "kind" => kind, "data" => data}
+
+  since: n records: records more: more =>
+    self
+      on: "GET /api/tasks/aaaa-123456?after={n}"
+      reply: 200
+      json: #{"journal" => #{"records" => records, "more" => more}}
+
+  testWatchTellsWhatIsNewUntilTheTaskIsOver =>
+    ended := self task merge: #{"status" => "completed", "events" => 6}
+    held := self task merge: #{"status" => "held", "reason" => "It is stuck."}
+    self.stub
+      on: "GET /api/tasks/aaaa-123456"
+      reply: #({200, self task}, {200, held}, {200, held}, {200, ended})
+    self
+      since: 3
+      records: #(self record: 4 kind: "StageCompleted" data: #{"stage" => "foreman"})
+      more: true
+    self
+      since: 4
+      records: #(
+        (self record: 5 kind: "SomethingNew" data: #{}),
+        (self record: 6 kind: "TaskCompleted" data: #{})
+      )
+      more: false
+    screen := self screen
+    result := self watch: self task rounds: 9 on: screen
+    self
+      assert: result unwrap
+      equals: 0
+    self
+      assert: screen said
+      equals: #(
+        "123456  running  attempt 1  Fix the login page",
+        "123456  is held and needs you: It is stuck.", "123456  has done stage foreman",
+        "123456  is completed"
+      )
+
+  testWatchOfATaskThatFails =>
+    failed := self task merge: #{"status" => "failed", "events" => 4}
+    self.stub on: "GET /api/tasks/aaaa-123456" reply: #({200, self task}, {200, failed})
+    self
+      since: 3
+      records: #(self record: 4 kind: "TaskFailed" data: #{"reason" => "no"})
+      more: false
+    self assert: (self watch: self task rounds: 9 on: self screen) unwrap equals: 1
+
+  /// One that is new is told from its beginning, and one that is gone to its end.
+  testWatchOfAllTasks =>
+    self.stub
+      on: "GET /api/tasks?open=true"
+      reply: #(
+        {200, #{"tasks" => #()}},
+        {200, #{"tasks" => #(self task)}},
+        {200, #{"tasks" => #()}}
+      )
+    self
+      on: "GET /api/tasks/aaaa-123456"
+      reply: 200
+      json: (self task merge: #{"status" => "cancelled", "events" => 4})
+    self
+      since: 0
+      records: #(self record: 3 kind: "TaskCreated" data: #{"prompt" => "Fix it"})
+      more: false
+    self
+      since: 3
+      records: #(self record: 4 kind: "TaskCancelled" data: #{"reason" => "cancelled"})
+      more: false
+    screen := self screen
+    self watch: nil rounds: 5 on: screen
+    self assert: screen said equals: #("123456  is new: Fix it", "123456  is cancelled: cancelled")
+
+  testWatchWaitsForAServiceThatIsGone =>
+    finder := ServiceFinder dir: self.dir here: "/p" data: nil
+    client := finder find unwrap
+    self.stub close
+    screen := self screen
+    watcher := (Watcher screen: screen finder: finder) withPatience: 3
+    result := watcher watch: nil with: client
+    self assert: result error exitCode equals: 3
+    self assert: screen errors size equals: 1

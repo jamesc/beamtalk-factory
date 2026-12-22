@@ -1,0 +1,303 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// FactoryCommand — the command `factory`, by which a person or a script uses a
+/// running factory service from any folder. The service does the work; this asks
+/// it over its JSON API.
+///
+/// ## Examples
+/// <!-- btskip: ends the program -->
+/// ```beamtalk
+/// FactoryCommand main: #("status")
+/// ```
+typed Value subclass: FactoryCommand
+  field: line :: CommandLine
+  field: screen :: Screen
+  field: finder :: ServiceFinder
+
+  class main: args :: List(String) -> Nil =>
+    screen := Terminal new
+    code := [self run: args on: screen]
+      on: Error
+      do: [:e |
+        screen sayError: "factory: this command has a mistake: {e message}"
+        4
+      ]
+    Program exit: code
+
+  class usage -> String =>
+    #(
+      "usage: factory <command> [options]", "", "  start <text>             start a task",
+      "  status                   problems, and every open task",
+      "  watch [<task>]           a line for each new thing that happens",
+      "  diff <task>              what was changed in the task's workspace",
+      "  approve <task>           answer ""approved"" to the question the task waits with",
+      "  revise <task> <text>     answer ""revise: <text>""",
+      "  answer <task> <text>     answer in other words",
+      "  cancel <task>            stop a task and close it",
+      "  retry <task>             let a held task go on",
+      "  open [<task>]            open the dashboard in the browser", "",
+      "<task> is the id, or a beginning or end of it that only one task has, like the",
+      "short one that `status` shows.", "",
+      "  --json             JSON instead of text; nothing is asked",
+      "  --again            start: also if an open task has the same text",
+      "  --question <n>     approve, revise, answer: the number of the question that",
+      "                     `status` showed. Nothing is asked then",
+      "  --data <folder>    the factory with this data directory, as FACTORY_DATA.",
+      "                     Otherwise the one of the folder you are in, or the only one", "",
+      "exit codes: 0 done, 1 refused or failed, 2 wrong usage, 3 no factory is",
+      "running, 4 not known whether it was done"
+    ) join: "\n"
+
+  class run: args :: List(String) on: screen :: Screen -> Integer =>
+    (CommandLine parse: args) match: [
+      Result ok: line ->
+        (self new: #{
+          #line => line,
+          #screen => screen,
+          #finder => (ServiceFinder forData: line data)
+        }
+        ) run;
+      Result error: failure -> [
+        line := CommandLine new withJson: (args includes: "--json")
+        (self new: #{#line => line, #screen => screen, #finder => (ServiceFinder forData: nil)})
+          fail: failure
+      ] value
+    ]
+
+  /// The exit code.
+  run -> Integer =>
+    words := self.line words
+    (self.line help or: [words isEmpty or: [words first =:= "help"]]) ifTrue: [
+      self.screen say: FactoryCommand usage
+      ^0
+    ]
+    self command match: [
+      Result ok: code -> code;
+      Result error: failure -> self fail: failure
+    ]
+
+  fail: failure :: CommandFailure -> Integer =>
+    self.line json
+      ifTrue: [self.screen say: (Json generate: failure asJson)]
+      ifFalse: [
+        lines := PlainText wrap: failure text head: "factory: " indent: 2
+        self.screen sayError: (lines join: "\n")
+      ]
+    failure exitCode
+
+  command -> Result(Integer, CommandFailure) =>
+    name := self.line words first
+    rest := self.line words rest
+    count := rest size
+    text := (rest drop: 1) join: " "
+    name match: [
+      "start" when: [count > 0] -> self asking: [:c | self start: (rest join: " ") with: c];
+      "status" when: [count =:= 0] -> self asking: [:c | self status: c];
+      "watch" when: [count =:= 0] -> self asking: [:c | self watcher watch: nil with: c];
+      "watch" when: [count =:= 1] ->
+        self on: rest first do: [:c :t | self watcher watch: t with: c];
+      "diff" when: [count =:= 1] -> self on: rest first do: [:c :t | self diff: t with: c];
+      "approve" when: [count =:= 1] -> self answer: "approved" to: rest first;
+      "revise" when: [count > 1] -> self answer: "revise: {text}" to: rest first;
+      "answer" when: [count > 1] -> self answer: text to: rest first;
+      "cancel" when: [count =:= 1] -> self onOpen: rest first do: [:c :t | self cancel: t with: c];
+      "retry" when: [count =:= 1] -> self onOpen: rest first do: [:c :t | self retry: t with: c];
+      "open" when: [count =:= 0] -> self asking: [:c | self open: (c url: "/")];
+      "open" when: [count =:= 1] ->
+        self on: rest first do: [:c :t | self open: (c url: "/tasks/{t at: "id"}")];
+      _ -> self refuse: (self wrongUse: name)
+    ]
+
+  wrongUse: name :: String -> CommandFailure =>
+    line := FactoryCommand usage lines detect: [:l | l startsWith: "  {name} "] ifNone: [nil]
+    CommandFailure usage: (line isNil
+      ifTrue: ["there is no command '{name}'; `factory help` lists them"]
+      ifFalse: ["wrong use of {name}; it is `factory {(line take: 26) trim}`"]
+    )
+
+  refuse: failure :: CommandFailure -> Result(Integer, CommandFailure) =>
+    Result error: failure
+
+  // --- Finding the service and the task ---
+  asking: block :: Block(ServiceClient, Result(Integer, CommandFailure))
+      -> Result(Integer, CommandFailure) =>
+    self.finder find match: [
+      Result ok: client -> block value: client;
+      Result error: failure -> self refuse: failure
+    ]
+
+  on: part :: String
+      do: block :: Block(ServiceClient, Dictionary, Result(Integer, CommandFailure))
+      -> Result(Integer, CommandFailure) =>
+    self on: part query: "task={part}" do: block
+
+  /// As `on:do:`, but only for a task that isn't over.
+  onOpen: part :: String
+      do: block :: Block(ServiceClient, Dictionary, Result(Integer, CommandFailure))
+      -> Result(Integer, CommandFailure) =>
+    self on: part query: "open=true&task={part}" do: block
+
+  on: part :: String
+      query: query :: String
+      do: block :: Block(ServiceClient, Dictionary, Result(Integer, CommandFailure))
+      -> Result(Integer, CommandFailure) =>
+    (part matchesRegex: "^[A-Za-z0-9._-]+\\z")
+      ifFalse: [^self refuse: (CommandFailure usage: "'{part}' is no part of a task's id")]
+    self asking: [:client :: ServiceClient |
+      (client get: "/api/tasks?{query}") match: [
+        Result error: failure -> self refuse: failure;
+        Result ok: listed -> (listed at: "tasks") match: [
+          #(task) -> block value: client value: task;
+          _ -> self refuse: (CommandFailure refused: "the task {part} is over")
+        ]
+      ]
+    ]
+
+  // --- The commands ---
+
+  /// Says `text`, or with `--json` what the service answered.
+  done: answer :: Dictionary text: text :: String -> Result(Integer, CommandFailure) =>
+    self.screen say: (self.line json ifTrue: [Json generate: answer] ifFalse: [text])
+    Result ok: 0
+
+  start: text :: String with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    self start: text again: self.line again with: client
+
+  start: text :: String
+      again: again :: Boolean
+      with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    body := #{"prompt" => text, "ifNotOpen" => again not}
+    (client post: "/api/tasks" body: body) match: [
+      Result ok: answer -> self done: answer text: (self started: answer);
+      Result error: failure ->
+        failure code =:= "already_open"
+          ifTrue: [self start: text besides: failure with: client]
+          ifFalse: [self refuse: failure]
+    ]
+
+  /// `failure` names the open task with the same text.
+  start: text :: String
+      besides: failure :: CommandFailure
+      with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    what := "task {TaskText nameOf: failure body} is open and has the same text"
+    self mayAsk ifFalse: [
+      why := "nothing was started: {what}; use --again to start another one"
+      ^self refuse: (failure withText: why)
+    ]
+    (self confirm: "{what}. Start another one?")
+      ifTrue: [self start: text again: true with: client]
+      ifFalse: [self refuse: (CommandFailure refused: "nothing was started")]
+
+  /// The whole id first and two blanks after it, for scripts.
+  started: answer :: Dictionary -> String =>
+    id := answer at: "id"
+    name := TaskText nameOf: answer
+    short := name =:= id ifTrue: [""] ifFalse: ["({name})  "]
+    lines := PlainText
+      wrap: (answer at: "definition" ifAbsent: [""])
+      head: "{id}  {short}"
+      indent: 4
+    lines isEmpty ifTrue: [("{id}  {short}") trim] ifFalse: [lines join: "\n"]
+
+  status: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    service := client get: "/api/service"
+    service isError ifTrue: [^self refuse: service error]
+    listed := client get: "/api/tasks?open=true"
+    listed isError ifTrue: [^self refuse: listed error]
+    tasks :: List(Dictionary) := listed unwrap at: "tasks"
+    lines := TaskText status: service unwrap tasks: tasks
+    self done: #{"service" => service unwrap, "tasks" => tasks} text: (lines join: "\n")
+
+  watcher -> Watcher =>
+    (Watcher screen: self.screen finder: self.finder) withJson: self.line json
+
+  diff: task :: Dictionary with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    asked := client get: "/api/tasks/{task at: "id"}/diff"
+    asked isError ifTrue: [^self refuse: asked error]
+    found :: List(Dictionary) := asked unwrap at: "repositories"
+    lines := found flatMap: [:each | TaskText changes: each named: found size > 1]
+    self
+      done: asked unwrap
+      text: (found isEmpty ifTrue: ["the task has no repository"] ifFalse: [lines join: "\n"])
+    problems := found select: [:each | (each at: "problem" ifAbsent: [nil]) notNil]
+    problems isEmpty ifTrue: [^Result ok: 0]
+    self.line json ifTrue: [^Result ok: 1]
+    self refuse: (CommandFailure
+      refused: ((problems collect: [:each | "{each at: "name"}: {each at: "problem"}"]) join: "\n")
+    )
+
+  answer: text :: String to: part :: String -> Result(Integer, CommandFailure) =>
+    self
+      onOpen: part
+      do: [:client :task |
+        (task at: "gate" ifAbsent: [nil]) match: [
+          #{"name" => gate, "event" => event} ->
+            self answer: text to: task gate: gate event: event with: client;
+          _ ->
+            self refuse: (CommandFailure refused: "task {TaskText nameOf: task} waits for no answer; it is {TaskText stateOf: task}"
+            )
+        ]
+      ]
+
+  /// The number goes with the answer, so that the service refuses it if there is
+  /// another question by then.
+  answer: text :: String
+      to: task :: Dictionary
+      gate: gate :: String
+      event: event :: Integer
+      with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    name := TaskText nameOf: task
+    seen := self.line question
+    (seen isNil and: [self mayAsk not]) ifTrue: [
+      ^self refuse: (CommandFailure
+        usage: "say which question this answers, with --question <n>; `factory status` shows it"
+      )
+    ]
+    seen isNil ifTrue: [
+      self.screen say: ((TaskText questionOf: task) join: "\n")
+      (self confirm: "Answer ""{PlainText cut: text to: 200}""?")
+        ifFalse: [^self refuse: (CommandFailure refused: "nothing was answered")]
+    ]
+    body := #{"gate" => gate, "event" => (seen ifNil: [event]), "answer" => text}
+    (client post: "/api/tasks/{task at: "id"}/answer" body: body) match: [
+      Result ok: answer -> self done: answer text: "the answer is recorded; task {name} goes on";
+      Result error: failure -> self refuse: failure
+    ]
+
+  cancel: task :: Dictionary with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    name := TaskText nameOf: task
+    (client post: "/api/tasks/{task at: "id"}/cancel" body: #{}) match: [
+      Result ok: answer -> [
+        how := answer at: "outcome" ifAbsent: [""]
+        text := how =:= "TaskCancelled"
+          ifTrue: ["task {name} is cancelled"]
+          ifFalse: ["task {name} was over before it could be cancelled ({how})"]
+        self done: answer text: text
+      ] value;
+      Result error: failure -> self refuse: failure
+    ]
+
+  retry: task :: Dictionary with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    name := TaskText nameOf: task
+    (client post: "/api/tasks/{task at: "id"}/retry" body: #{}) match: [
+      Result ok: answer -> [
+        text := (answer at: "wasHeld" ifAbsent: [false])
+          ifTrue: ["task {name} goes on"]
+          ifFalse: ["task {name} is not held; nothing to do"]
+        self done: answer text: text
+      ] value;
+      Result error: failure -> self refuse: failure
+    ]
+
+  /// Without a person in front of it there is no browser to open.
+  open: url :: String -> Result(Integer, CommandFailure) =>
+    self mayAsk ifTrue: [self.screen open: url]
+    self done: #{"url" => url} text: url
+
+  // --- Asking ---
+  mayAsk -> Boolean => self.line json not and: [self.screen isInteractive]
+
+  confirm: question :: String -> Boolean =>
+    said := self.screen ask: "{question} [y/N] "
+    #("y", "yes") includes: (said ifNil: [""]) trim lowercase

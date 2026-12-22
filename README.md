@@ -510,6 +510,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/service` | which service this is, and its problems |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=9f0914` the one that this part of its id names |
+| `GET /api/tasks?task=9f0914` | the same, but if no open task has it also one that is over |
 | `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise) |

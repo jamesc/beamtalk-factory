@@ -1,0 +1,122 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ServiceFinder — which running factory a command is for.
+///
+/// Each service has a file in `~/.factory/services`. A file of one that was killed
+/// is left over, so only one whose port answers with the same `id` counts. Of
+/// those it is
+///
+/// 1. the one with the data directory `data`, if that is given,
+/// 2. the one whose project folder holds the current directory, the innermost
+///    first,
+/// 3. the only one.
+///
+/// ## Examples
+/// <!-- btskip: needs a service -->
+/// ```beamtalk
+/// ServiceFinder forData: nil |> find
+/// ```
+typed Value subclass: ServiceFinder
+  field: dir :: String = ""
+  field: here :: String = ""
+  field: data :: String | Nil = nil
+
+  /// The version of the API that this command knows.
+  class api -> Integer => 1
+
+  /// `given` is that of the option `--data`.
+  class forData: given :: String | Nil -> ServiceFinder =>
+    data := given ifNil: [System getEnv: "FACTORY_DATA"]
+    self new: #{
+      #dir => (System getEnv: "HOME" default: "") ++ "/.factory/services",
+      #here => File cwd,
+      #data => ((data isNil or: [data trim isEmpty])
+        ifTrue: [nil]
+        ifFalse: [(File absolutePath: data) valueOr: data]
+      )
+    }
+
+  find -> Result(ServiceClient, CommandFailure) =>
+    entries := self entries
+    wanted := self.data
+    chosen := wanted isNil
+      ifTrue: [self nearest: (entries select: [:e | self isRunning: e])]
+      ifFalse: [entries select: [:e | (e at: "data") =:= wanted and: [self isRunning: e]]]
+    chosen match: [
+      #() -> self none: entries;
+      #(entry) -> self use: entry;
+      _ -> self several: chosen
+    ]
+
+  /// The files that can be read. Another program may have written something else.
+  entries -> List(Dictionary) =>
+    names := (File listDirectory: self.dir) valueOr: #()
+    (names sort select: [:name | name endsWith: ".json"]) flatMap: [:name |
+      text := (File readAll: "{self.dir}/{name}") valueOr: ""
+      (Json parse: text) match: [
+        Result ok: #{"id" => _ :: String, "data" => _ :: String, "project" => _ :: String} ->
+          #((Json parse: text) unwrap);
+        _ -> #()
+      ]
+    ]
+
+  isRunning: entry :: Dictionary -> Boolean =>
+    port := entry at: "port" ifAbsent: [nil]
+    (port isKindOf: Integer) ifFalse: [^false]
+    client := ServiceClient port: port project: "" data: ""
+    (client get: "/api/service" timeout: 5000) match: [
+      Result ok: found -> (found at: "id" ifAbsent: [nil]) =:= (entry at: "id");
+      _ -> false
+    ]
+
+  /// Those whose folder is the closest above, or all if there is none.
+  nearest: entries :: List(Dictionary) -> List(Dictionary) =>
+    around := entries select: [:e |
+      folder := e at: "project"
+      self.here =:= folder or: [self.here startsWith: folder ++ "/"]
+    ]
+    around isEmpty ifTrue: [^entries]
+    longest := around inject: 0 into: [:most :e | most max: (e at: "project") size]
+    around select: [:e | (e at: "project") size =:= longest]
+
+  use: entry :: Dictionary -> Result(ServiceClient, CommandFailure) =>
+    api := entry at: "api" ifAbsent: [0]
+    api =:= ServiceFinder api ifFalse: [
+      old := api < ServiceFinder api
+        ifTrue: [
+          "the factory in {entry at: "project"} is older than this command; update it and start it again"
+        ]
+        ifFalse: [
+          "this command is older than the factory in {entry at: "project"}; install it again from there"
+        ]
+      ^Result error: (CommandFailure refused: old)
+    ]
+    Result ok: (ServiceClient
+      port: (entry at: "port")
+      project: (entry at: "project")
+      data: (entry at: "data")
+    )
+
+  none: entries :: List(Dictionary) -> Result(ServiceClient, CommandFailure) =>
+    wanted := self.data
+    known := wanted isNil
+      ifTrue: [self nearest: entries]
+      ifFalse: [entries select: [:e | (e at: "data") =:= wanted]]
+    what := wanted isNil
+      ifTrue: ["no factory is running"]
+      ifFalse: ["no factory is running with the data directory {wanted}"]
+    where := known match: [
+      #(entry) -> "in {entry at: "project"}";
+      _ -> "in its folder"
+    ]
+    off := known anySatisfy: [:e | (e at: "port" ifAbsent: [nil]) isNil]
+    more := off
+      ifTrue: ["; one that runs with its dashboard off can't be reached by this command"]
+      ifFalse: [""]
+    Result error: (CommandFailure noService: "{what}; start it with `beamtalk run .` {where}{more}")
+
+  several: entries :: List(Dictionary) -> Result(ServiceClient, CommandFailure) =>
+    lines := entries collect: [:e | "  --data {e at: "data"}"]
+    Result error: (CommandFailure usage: "several factories are running; go to the folder of one, or say which:\n{lines join: "\n"}"
+    )
