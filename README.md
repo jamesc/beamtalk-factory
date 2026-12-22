@@ -8,8 +8,7 @@ A Beamtalk application.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman, or through the factory's blueprint. Gates in a blueprint aren't supported
-yet: `start` refuses such a blueprint and names the stage. **Automations aren't supported yet:**
+foreman, or through the factory's blueprint with its gates. **Automations aren't supported yet:**
 no trigger provider is registered, so a factory with an automation, enabled or not, is
 refused at load.
 
@@ -121,6 +120,37 @@ t-1  running  stage write  attempt 1
     came by: check -> write: The greeting has a typo.
 ```
 
+**A gate** is a question to a person after a stage. With a `when` the agent decides
+whether to ask, without one it is always asked:
+
+```yaml
+    write:
+      # as above, and:
+      gates:
+        signoff:
+          when: The change deletes something.
+          prompt: The change deletes something. Is that right?
+          outputs: "'approved', or 'revise' and what to do instead"
+```
+
+The task then waits, for as long as it takes, with no agent and no run slot:
+
+```text
+t-1  gate  stage write  attempt 1
+    came by: check -> write: The greeting has a typo.
+    gate signoff asks: The change deletes something. Is that right?
+    the agent's reason: hello.txt is replaced.
+    an answer gives: 'approved', or 'revise' and what to do instead
+    to do: answer t-1 signoff <text>
+```
+
+Look at the stage's output in the journal or at its work in the task's workspace, then
+answer in your own words:
+
+```bash
+beamtalk run --connect Main main: -- answer t-1 signoff "revise: keep the old greeting too"
+```
+
 ## Building
 
 Needs a build of Beamtalk from 22 December 2026 or later, such as the edge build.
@@ -169,10 +199,11 @@ beamtalk run --connect Main main: -- start "Fix the login page"   # prints the t
 beamtalk run --connect Main main: -- status
 beamtalk run --connect Main main: -- cancel <task>
 beamtalk run --connect Main main: -- retry <task>
+beamtalk run --connect Main main: -- answer <task> <gate> <text>
 ```
 
 or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
-`cancel:` and `retry:`. `beamtalk workspace stop` stops the service.
+`cancel:`, `retry:` and `answer:gate:text:who:through:opened:`. `beamtalk workspace stop` stops the service.
 
 - **Status** lists what is wrong with the settings or the definition, and every
   open task. A `#held` task waits for a person; its `reason` and `action` say
@@ -210,6 +241,16 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   in the blueprint, so the `requiredRepos` of a worker say what is there for it,
   not what it is kept from. All secrets those setup commands need must be set from
   the start; an agent only gets those of its own worker.
+- **Answers at a gate.** Only an answer to the question that is open counts. The
+  journal keeps it word for word, unmasked, with who gave it and through what; from
+  the command line that is the account the service runs under. The agents get it in
+  the same words, but it is an agent that reads it and picks the way on. `status`
+  shows its choice and its reason after that, and `cancel` stops a task that took
+  the wrong one.
+- **A gate doesn't hold back an agent with a shell.** Whoever can run commands
+  under your account can also run `answer`. Such commands of an agent are refused
+  by default, so keep it so for a factory whose gates matter. The journal can't
+  tell such an answer from yours.
 - **What agents write is in the journal.** For a task with a blueprint, the last
   message of each turn is kept, up to 32 KiB, since later stages work from it.
   Values of the secrets the run was given are masked in it first. That can't know

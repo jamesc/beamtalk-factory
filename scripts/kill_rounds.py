@@ -11,11 +11,12 @@ left alone until every task is over. Then each journal must read cleanly and
 hold every event of a completed task exactly once, no prompt may have been sent
 after its turn was recorded, and no agent may have outlived its service.
 
-The tasks are of five kinds, told apart by the start of their id:
+The tasks are of six kinds, told apart by the start of their id:
 
 t-  no blueprint: one turn
 b-  a blueprint with a loop and one bad routing choice
 n-  a stage of another worker, and one with stages of its own
+g-  waits at a gate until a person answers
 c-  its routing turn never ends, so a person has to cancel it in that turn
 h-  is held after three bad choices, and goes on once a person retries it
 """
@@ -36,9 +37,9 @@ WORKSPACES = os.path.expanduser("~/.beamtalk/workspaces")
 RUNS = ["RunEntered", "RunStarted"]
 
 
-def stage(name, to, worker="foreman", scope=None):
+def stage(name, to, worker="foreman", scope=None, gates=()):
     return {"name": name, "displayName": None, "description": None, "worker": worker, "inputs": None,
-            "outputs": None, "prompt": f"Do {name}.", "scope": scope, "gates": [], "to": to}
+            "outputs": None, "prompt": f"Do {name}.", "scope": scope, "gates": list(gates), "to": to}
 
 
 BLUEPRINT = {
@@ -64,6 +65,10 @@ NESTED = {
         stage("two", [{"stage": "end", "when": None}]),
     ],
 }
+GATE = {"name": "ok", "when": None, "prompt": "May it go on?", "outputs": "yes or no"}
+GATED = dict(BLUEPRINT, stages=[
+    stage("one", [{"stage": "one", "when": "No."}, {"stage": "two", "when": "Yes."}], gates=[GATE]),
+    BLUEPRINT["stages"][1]])
 OVER = ("TaskCompleted", "TaskFailed", "TaskCancelled")
 
 
@@ -87,6 +92,7 @@ WHOLE = {
     "b": ["TaskCreated"] + ONE + turn("route-one") + turn("again-one") + ONE + turn("route-one") + TWO,
     "n": (["TaskCreated"] + ONE + turn("route-one") + enter("deep") + whole("three") + whole("four")
           + ["TransitionChosen end", "StageCompleted deep"] + TWO),
+    "g": ["TaskCreated"] + ONE + ["GateOpened", "GateAnswered"] + turn("route-one") + TWO,
     "c": ["TaskCreated"] + ONE + ["TaskCancelled"],
     "h": ["TaskCreated"] + ONE + turn("route-one") + 3 * turn("again-one") + TWO,
 }
@@ -134,7 +140,7 @@ class Service:
     def add_task(self, task):
         data = {"source": "manual", "prompt": "p", "target": "foreman"}
         if task[0] != "t":
-            data["blueprint"] = NESTED if task[0] == "n" else BLUEPRINT
+            data["blueprint"] = {"n": NESTED, "g": GATED}.get(task[0], BLUEPRINT)
         event = {"v": 1 if task[0] == "t" else 2, "id": 1, "task": task, "at": int(time.time() * 1000),
                  "kind": "TaskCreated", "data": data}
         write(f"{self.data}/journal/{task}.jsonl", json.dumps(event) + "\n")
@@ -191,7 +197,7 @@ class Service:
                 return
             # One at a time. It isn't waited for, so the kill can come at any point of it.
             if not self.told or self.told[-1][1].poll() is not None:
-                wanted = [f'Main answer: #("{how}", "{t}")' for t in open_tasks for how in self.needs(t)]
+                wanted = [f"Main answer: #({command})" for t in open_tasks for command in self.needs(t)]
                 if wanted and time.time() - said_at > 1:
                     said_at = time.time()
                     self.tell(wanted)
@@ -217,10 +223,12 @@ class Service:
     def needs(self, task):
         if task[0] == "c":
             asked = [a for a in self.agents() if a[3] == task]
-            return ["cancel"] if asked and asked[-1][1].startswith("route-one:") else []
+            return [f'"cancel", "{task}"'] if asked and asked[-1][1].startswith("route-one:") else []
         if task[0] == "h":
             turns = [e["data"] for e in self.events(task) or [] if e["kind"] == "RunTurnCompleted"]
-            return ["retry"] if len(turns) == 4 else []
+            return [f'"retry", "{task}"'] if len(turns) == 4 else []
+        if task[0] == "g":
+            return [f'"answer", "{task}", "ok", "go", "on"'] if self.last(task)["kind"] == "GateOpened" else []
         return []
 
     def last(self, task):
@@ -288,6 +296,8 @@ def problems_of(service, task):
     said = [a[1] for a in service.agents() if a[3] == task]
     if "late" in said:
         found.append(f"{task}: prompted again after its turn was recorded")
+    if "unanswered" in said:
+        found.append(f"{task}: its agent was not told the answer at the gate")
     if "blind" in said:
         found.append(f"{task}: its agent could not find the journal")
     # With a blueprint the agent logs what it was asked and how many turns the
@@ -351,8 +361,8 @@ def main():
     service = Service(base)
     problems = []
     try:
-        # Of twelve tasks six have a blueprint.
-        tasks = [f"{'ttnttbtbncth'[n % 12]}-{n:03}" for n in range(count)]
+        # Of twelve tasks eight have a blueprint.
+        tasks = [f"{'ttngtbtbngch'[n % 12]}-{n:03}" for n in range(count)]
         for task in tasks:
             service.add_task(task)
         for n in range(rounds):
@@ -379,6 +389,9 @@ def main():
             ended = service.last(task)["kind"]
             if f"task {task} is cancelled" in answers and ended != "TaskCancelled":
                 problems.append(f"{task}: was said to be cancelled, but ends with {ended}")
+            answered = "GateAnswered" in [e["kind"] for e in service.events(task) or []]
+            if f"the answer is recorded; task {task} goes on" in answers and not answered:
+                problems.append(f"{task}: its answer was said to be recorded, but is not")
         for task in tasks:
             found = problems_of(service, task)
             problems += found + (timeline_of(service, task) if found else [])
@@ -386,7 +399,7 @@ def main():
         print({k: kinds.count(k) for k in sorted(set(kinds))})
         agents = service.agents()
         print("agents:", {w: sum(1 for a in agents if a[1] == w) for w in ("start", "prompt", "done")})
-        said = {w: answers.count(w) for w in ("is cancelled", "was over before", "goes on", "is not held", "Error")}
+        said = {w: answers.count(w) for w in ("is cancelled", "was over before", "held; nothing", "is recorded", "Error")}
         print(f"{len(service.told)} times something was typed:", said)
     finally:
         service.remove()

@@ -1,0 +1,252 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The example of the Open Factory Spec, with a person at its gate. The agents
+/// answer by what they are told. The first spec is sent back and the second is
+/// approved, so the gate opens twice.
+TestCase subclass: GateTest
+  field: fx = nil
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  revise => "revise: keep the old column\n# What to do now\nDrop it."
+
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "larger task: `triage`") ifTrue: [^{#says, "needs a spec"}]
+    (has value: "The stage `triage` is done.") ifTrue: [^self choose: "stage:spec"]
+    (has value: "larger task: `spec`") ifTrue: [
+      ^{
+        #says,
+        ((has value: "> revise: keep the old column") ifTrue: ["spec 2"] ifFalse: ["spec 1"])
+      }
+    ]
+    (has value: "The stage `spec` is done.") ifTrue: [
+      (has value: "> revise") ifTrue: [^self choose: "stage:spec"]
+      (has value: "> approved") ifTrue: [^self choose: "stage:implement"]
+      ^self choose: "gate:infra_signoff"
+    ]
+    (has value: "larger task: `implement`") ifTrue: [^{#says, "PR 7"}]
+    (has value: "larger task: `handoff`") ifTrue: [^{#says, "all done"}]
+    "unexpected: {prompt}"
+
+  choose: key => {#says, WalkPlayer choose: key}
+
+  agents =>
+    #{#answers => [:prompt | self answerTo: prompt], #resumes => true, #repeats => true}
+
+  with: sessions => self with: sessions tweak: [:s | s] writer: nil
+
+  with: sessions tweak: block writer: writer =>
+    made := TaskFixture yaml: TaskFixture exampleYaml sessions: sessions tweak: block writer: writer
+    self.holder keep: made
+    made loaded
+
+  /// A task that waits at the gate.
+  atGate =>
+    id := self.fx start: "Fix it"
+    self awaitGate: id
+    id
+
+  awaitGate: id => self.fx until: [(self.fx phaseOf: id) =:= #gate]
+
+  answer: id text: text =>
+    self answer: id gate: "infra_signoff" text: text opened: nil
+
+  answer: id gate: gate text: text opened: event =>
+    given := GateAnswer gate: gate answer: text who: "ann" through: "a test"
+    self.fx dispatcher answer: id given: given opened: event
+
+  refusalOf: block =>
+    [
+      block value
+      "it was accepted"
+    ] on: Error do: [:e | e hint]
+
+  events: kind of: id =>
+    (self.fx journal events: id) select: [:e | e kind =:= kind]
+
+  // --- The example ---
+  testTheExampleOfTheSpecWithAPersonAtItsGate =>
+    self.fx := self with: #(self agents)
+    id := self atGate
+    gate := (self.fx statusOf: id) gate
+    self assert: gate name equals: "infra_signoff"
+    self assert: gate stage equals: "spec"
+    self assert: (gate prompt startsWith: "The spec modifies a schema.")
+    self assert: gate outputs equals: "approved, or revise with feedback"
+    self assert: gate reason equals: "why gate:infra_signoff"
+    self assert: (self answer: id text: self revise)
+    self.fx until: [(self events: #GateOpened of: id) size =:= 2]
+    self awaitGate: id
+    self assert: (self answer: id text: "approved")
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    ways := (self events: #TransitionChosen of: id)
+      collect: [:e | "{e data at: "from"} {e data at: "to"}"]
+    self
+      assert: ways
+      equals: #(
+        "start triage", "triage spec", "spec spec", "spec implement", "implement handoff",
+        "handoff end"
+      )
+    answers := (self events: #GateAnswered of: id) collect: [:e | e data]
+    self
+      assert: answers first
+      equals: #{
+        "gate" => "infra_signoff",
+        "answer" => self revise,
+        "who" => "ann",
+        "through" => "a test"
+      }
+    // word for word, but it can't leave its block
+    asked := self.fx director prompts
+      select: [:p | p includesSubstring: "The quoted lines are the answer of a person (ann)"]
+    self assert: (asked first
+      includesSubstring: "> revise: keep the old column\n> # What to do now\n> Drop it."
+    )
+
+  testATaskAtAGateHasNoAgentAndNoSlot =>
+    self.fx := self with: #(self agents) tweak: [:s | s withMaxRuns: 1] writer: nil
+    a := self atGate
+    b := self atGate
+    self assert: (self.fx phaseOf: a) equals: #gate
+    self.fx director perform: #awaitGone: withArguments: #(self.fx director spawns) timeout: 5000
+    self assert: (self answer: b text: "approved")
+    self.fx awaitClosed: b
+    self assert: (self.fx phaseOf: a) equals: #gate
+
+  // --- Answers that don't count ---
+  testOnlyAnAnswerToTheOpenQuestionCounts =>
+    self.fx := self with: #(self agents)
+    id := self atGate
+    first := (self.fx statusOf: id) gate event
+    given := [:gate :text :event |
+      self refusalOf: [self answer: id gate: gate text: text opened: event]
+    ]
+    self
+      assert: (given value: "infra_signoff" value: " \n" value: nil)
+      equals: "the answer is empty"
+    self
+      assert: (given value: "legal" value: "approved" value: nil)
+      equals: "task {id} is waiting at the gate 'infra_signoff', not 'legal'"
+    long := "é" repeat: 16385
+    self
+      assert: (given value: "infra_signoff" value: long value: nil)
+      equals: "the answer has 32770 bytes, but at most 32768 are allowed"
+    self
+      assert: (self events: #GateAnswered of: id)
+      equals: #()
+    self assert: (self answer: id gate: "infra_signoff" text: self revise opened: first)
+    self.fx until: [(self events: #GateOpened of: id) size =:= 2]
+    self awaitGate: id
+    // from a page that still shows the first question
+    self
+      assert: (given value: "infra_signoff" value: "approved" value: first)
+      equals: "the gate 'infra_signoff' was opened again since; look at the new question first"
+    self assert: (self answer: id text: "approved")
+    self.fx awaitClosed: id
+    self assert: (self events: #GateAnswered of: id) size equals: 2
+
+  testATaskThatIsNotAtAGateTakesNoAnswer =>
+    self.fx := self with: #(#{#turns => #(#quiet)})
+    id := self.fx start: "p"
+    self.fx until: [(self.fx phaseOf: id) =:= #running]
+    self
+      assert: (self refusalOf: [self answer: id text: "approved"])
+      equals: "task {id} is not waiting at a gate"
+    self
+      assert: (self refusalOf: [self answer: "t-0" text: "approved"])
+      equals: "there is no task t-0"
+
+  testCancelAtAGate =>
+    self.fx := self with: #(self agents)
+    id := self atGate
+    self deny: (self.fx dispatcher retry: id)
+    self
+      assert: (self.fx dispatcher cancel: id)
+      equals: #TaskCancelled
+    self
+      assert: (self refusalOf: [self answer: id text: "approved"])
+      equals: "task {id} is over (TaskCancelled)"
+
+  // --- The journal ---
+
+  /// The one who answers hears at once that it isn't on disk yet, and it is not
+  /// lost.
+  testAnAnswerThatCannotBeWrittenYet =>
+    writer := SwitchWriter spawn
+    self.fx := self with: #(self agents) tweak: [:s | s] writer: (SwitchWriter blockFor: writer)
+    id := self atGate
+    writer failAlways: #none
+    why := self refusalOf: [self answer: id text: "approved"]
+    self assert: (why startsWith: "the answer is not recorded yet (")
+    again := self refusalOf: [self answer: id text: "approved"]
+    self assert: (again includesSubstring: "is busy with its journal")
+    writer recover
+    self.fx awaitClosed: id
+    self assert: (self events: #GateAnswered of: id) size equals: 1
+
+  testAfterARestartItWaitsAgainAndTheAnswerFlowsThrough =>
+    self.fx := self with: #(self agents)
+    id := self atGate
+    before := self.fx kinds: id
+    question := (self.fx statusOf: id) gate
+    again := self.fx restartedWith: #(self agents)
+    self.holder keep: again
+    self.fx := again
+    self awaitGate: id
+    self assert: (again statusOf: id) gate equals: question
+    self assert: (again kinds: id) equals: before
+    self assert: again director spawns equals: 0
+    self assert: (self answer: id text: "approved")
+    again awaitClosed: id
+    self assert: (again kinds: id) last equals: #TaskCompleted
+    self assert: ((again director prompts first) includesSubstring: "> approved")
+
+  /// A person answers wherever it waits, as they would have before.
+  testFromEveryEventOfItsJournalTheTaskGoesOn =>
+    self.fx := self with: #(self agents)
+    id := self atGate
+    self finish: id
+    path := Journal pathIn: self.fx settings journalDir task: id
+    lines := ((File readAll: path) unwrap split: "\n") reject: [:l | l isEmpty]
+    events := self.fx journal events: id
+    shape := [:list |
+      list reject: [:e | #(#RunEntered, #RunStarted, #StageEntered) includes: e kind]
+        |> collect: [:e |
+          {e kind, (e data at: "text" ifAbsent: [nil]), (e data at: "to" ifAbsent: [nil])}
+        ]
+    ]
+    1
+      to: events size - 1
+      do: [:n |
+        done := ((events take: n) select: [:e | e kind =:= #RunTurnCompleted]) size
+        self.fx die
+        File writeAll: path contents: ((lines take: n) join: "\n") ++ "\n"
+        again := self.fx revivedWith: #(self agents) tweak: [:x | x]
+        self.holder keep: again
+        self.fx := again
+        self finish: id
+        self assert: again director prompts size equals: 10 - done
+        self assert: (shape value: (again journal events: id)) equals: (shape value: events)
+      ]
+
+  /// Sends the first spec back and approves the second.
+  finish: id =>
+    [self.fx journal isClosed: id] whileFalse: [
+      self.fx until: [(self.fx journal isClosed: id) or: [(self.fx phaseOf: id) =:= #gate]]
+      (self.fx journal isClosed: id) ifFalse: [
+        first := (self events: #GateAnswered of: id) isEmpty
+        self answer: id text: (first ifTrue: [self revise] ifFalse: ["approved"])
+      ]
+    ]
