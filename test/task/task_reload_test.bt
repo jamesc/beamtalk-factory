@@ -1,0 +1,118 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `Task`, `Dispatcher` and the service under hot code loading.
+///
+/// Serial, because it reloads classes the other tests are using.
+TestCase subclass: TaskReloadTest
+  field: fx = nil
+  field: holder = nil
+
+  class serial -> Boolean => true
+
+  /// Compiling takes most of the time here, so both tests use one build.
+  setUpOnce =>
+    base := (File absolutePath: "target/bt-test-tmp/code-" ++ (Uuid v4) asString) unwrap
+    self buildVersionsIn: base
+    base
+
+  tearDownOnce => File deleteAll: self suiteFixture
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  with: sessions tweak: block writer: writer =>
+    made := TaskFixture sessions: sessions tweak: block writer: writer
+    self.holder keep: made
+    made loaded
+
+  /// Every class with code or data in the live processes of a task.
+  modules =>
+    #(
+      "task@task", "task@dispatcher", "task@task_supervisor", "task@task_status", "task@worker_run",
+      "service@factory_settings", "service@directory_lock", "service@factory_supervisor",
+      "service@factory_service", "service@factory_status", "journal@journal",
+      "journal@journal_event", "journal@task_state", "run@run", "run@backend_call"
+    )
+      collect: [:name | "bt@factory@" ++ name]
+
+  /// Loads two changed versions of each class one after the other, purging the
+  /// code before the current one, so that nothing of the original is left. Each
+  /// version has one more function: the VM re-binds old closures to a module
+  /// that is loaded again unchanged, which would hide a stale one.
+  buildVersionsIn: base =>
+    #(1, 2) do: [:version |
+      dir := base ++ "/v{version}"
+      File mkdirAll: dir
+      self modules do: [:m |
+        core := (File readAll: "_build/dev/ebin/{m}.core") unwrap
+        extra := "'reload_marker_{version}'/0"
+        whole := (core replaceFirst: "' [" with: "' [{extra}, ") trim
+        body := (whole take: whole size - 3) ++ extra ++ " = fun () -> {version}"
+        File writeAll: dir ++ "/{m}.core" contents: body ++ (String fromCodePoint: 10) ++ "end"
+      ]
+    ]
+    Erlang os cmd: "cd {base} && ls v*/*.core | xargs -P 4 -n 1 sh -c 'cd $(dirname $0) && erlc $(basename $0)'"
+
+  reloadTwice =>
+    #(1, 2)
+      do: [:version | self modules do: [:m | self load: self suiteFixture ++ "/v{version}/" ++ m]]
+
+  load: path =>
+    module := Erlang erlang binary_to_existing_atom: (path split: "/") last
+    beam := (File readBinary: path ++ ".beam") unwrap
+    Erlang code purge: module
+    loaded := Erlang code load_binary: module filename: #() binary: beam
+    self assert: loaded equals: {#module, module}
+
+  whole =>
+    #(#TaskCreated, #StageEntered, #RunStarted, #RunTurnCompleted, #StageCompleted, #TaskCompleted)
+
+  /// One task in its turn and one in the queue.
+  testRunningAndQueuedTasksOutliveTwoReloads =>
+    self.fx := self
+      with: #(#{#turns => #(#held)}, #{#turns => #(#ok)})
+      tweak: [:s | s withMaxRuns: 1]
+      writer: nil
+    actor := self.fx dispatcher pid
+    a := self.fx start: "a"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    b := self.fx start: "b"
+    self.fx until: [(self.fx phaseOf: b) =:= #queued]
+    first := (self.fx taskFor: a) pid
+    self reloadTwice
+    self assert: (self.fx taskFor: a) pid equals: first
+    self assert: self.fx dispatcher pid equals: actor
+    self assert: (self.fx phaseOf: a) equals: #running
+    self.fx director releaseStep
+    self.fx awaitClosed: b
+    self assert: (self.fx kinds: a) equals: self whole
+    self assert: (self.fx kinds: b) equals: self whole
+    self assert: self.fx director prompts equals: #("a", "b")
+
+  /// A task whose finished turn could not be written yet.
+  testATaskWaitingForTheJournalOutlivesTwoReloads =>
+    writer := SwitchWriter spawn
+    self.fx := self
+      with: #(#{#turns => #(#held)})
+      tweak: [:s | s]
+      writer: (SwitchWriter blockFor: writer)
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    self.fx until: [writer writes =:= 3]
+    writer failAlways: #none
+    self.fx director releaseStep
+    self.fx until: [(self.fx phaseOf: id) =:= #recording]
+    self reloadTwice
+    self assert: (self.fx phaseOf: id) equals: #recording
+    writer recover
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) equals: self whole
+    self assert: self.fx director prompts equals: #("p")

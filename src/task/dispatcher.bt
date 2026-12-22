@@ -1,0 +1,261 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Dispatcher — starts tasks, watches them, and hands out run slots.
+///
+/// - **Start.** `start:` answers the new task's id once `TaskCreated` is on disk.
+/// - **Slots.** At most `maxRuns` tasks run an agent at a time; the others
+///   queue, first come first served. A task that waits or is held has no slot.
+/// - **Crashes.** A task whose actor crashes is started again after a backoff
+///   and goes on from its journal. After `maxCrashes` crashes in a row it is
+///   held: `retry:` starts it again.
+///
+/// It keeps nothing that matters: when it is restarted itself, it asks the
+/// tasks that are still there.
+typed Server subclass: Dispatcher
+  state: settings :: FactorySettings
+  /// The siblings; by default those registered by `FactorySupervisor`.
+  late state: journal :: Journal
+  late state: store :: FactoryStore
+  late state: pool :: TaskSupervisor
+  state: tasks :: Dictionary(String, Task) = #{}
+  state: monitors :: Dictionary(Reference, String) = #{}
+  state: running :: List(String) = #()
+  state: queue :: List(String) = #()
+  /// Crashes in a row, and when each task was last started.
+  state: crashes :: Dictionary(String, Integer) = #{}
+  state: startedAt :: Dictionary(String, Integer) = #{}
+  /// Tasks that crashed too often.
+  state: broken :: List(String) = #()
+
+  class maxCrashes -> Integer => 5
+
+  /// A task that ran for this long since its last crash counts from zero.
+  class crashWindowMs -> Integer => 600000
+
+  now -> Integer => Time monotonic: #millisecond
+
+  initialize -> Nil =>
+    self continueWith: #begin
+    nil
+
+  begin -> Nil =>
+    (self hasField: #journal) ifFalse: [self.journal := (Journal named: #factory_journal) unwrap]
+    (self hasField: #store) ifFalse: [self.store := (FactoryStore named: #factory_store) unwrap]
+    (self hasField: #pool) ifFalse: [self.pool := (TaskSupervisor named: #factory_tasks) unwrap]
+    self.pool children do: [:task | self adopt: task]
+    self dispense
+
+  /// Takes over a task started by an earlier dispatcher.
+  adopt: task :: Task -> Nil =>
+    // One that ends just now is no longer of interest, or is found crashed.
+    known := [task status taskId] on: Error do: [:_ | nil]
+    known isNil ifTrue: [^nil]
+    self watch: task as: known
+    slot := [task slot] on: Error do: [:_ | #none]
+    slot =:= #held ifTrue: [self.running := self.running add: known]
+    slot =:= #wanted ifTrue: [self.queue := self.queue add: known]
+    nil
+
+  // --- For people and triggers ---
+
+  /// Starts a task for the factory's foreman; answers its id.
+  start: prompt :: String -> String =>
+    prompt trim isEmpty ifTrue: [self refuse: #start: because: "the prompt is empty"]
+    factory := self.store current
+    factory isNil ifTrue: [
+      problems := (self.store problems collect: [:p | FactoryStore lineFor: p]) join: "; "
+      why := problems isEmpty ifTrue: ["still loading"] ifFalse: [problems]
+      self
+        refuse: #start:
+        because: "no factory definition has loaded from {self.settings root} ({why})"
+    ]
+    factory blueprint isNil ifFalse: [
+      self refuse: #start: because: "the factory has a blueprint, which this version can't run"
+    ]
+    id := (Uuid v7) asString
+    starter := self deferReply
+    self
+      launch: id
+      with: #{
+        #creating => (JournalEvent taskCreated: "manual" prompt: prompt target: factory foreman),
+        #starter => starter
+      }
+    (self.tasks includesKey: id) ifFalse: [
+      starter replyError: (self unavailable: "the task could not be started" selector: #start:)
+    ]
+    id
+
+  /// Closes an open task and stops its run. Answers how it ended:
+  /// `#TaskCancelled`, unless it was over before that.
+  cancel: id :: String -> Symbol =>
+    self checkOpen: id selector: #cancel:
+    waiter := self deferReply
+    self.broken := self.broken reject: [:b | b =:= id]
+    // One that has crashed has no actor.
+    (self.tasks includesKey: id) ifFalse: [self launch: id with: #{}]
+    task := self.tasks at: id ifAbsent: [nil]
+    task isNil
+      ifTrue: [
+        waiter
+          replyError: (self unavailable: "task {id} can't be reached; try again" selector: #cancel:)
+      ]
+      ifFalse: [task cancelFor: waiter!]
+    #TaskCancelled
+
+  /// Lets a held task go on. False if it was not held.
+  retry: id :: String -> Boolean =>
+    self checkOpen: id selector: #retry:
+    self.crashes := self.crashes removeKey: id
+    (self.broken includes: id) ifTrue: [
+      self.broken := self.broken reject: [:b | b =:= id]
+      self launch: id with: #{}
+      ^true
+    ]
+    task := self.tasks at: id ifAbsent: [nil]
+    task isNil ifTrue: [false] ifFalse: [task retry]
+
+  /// Every open task, oldest first.
+  status -> List(TaskStatus) =>
+    (self.journal openTasks collect: [:state | self statusOf: state])
+      sort: [:a :b | a taskId < b taskId]
+
+  statusOf: state :: TaskState -> TaskStatus =>
+    id := state taskId
+    blank := TaskStatus
+      taskId: id
+      phase: #restarting
+      attempt: state attempt
+      turns: state turns
+      reason: nil
+      action: nil
+    (self.broken includes: id) ifTrue: [
+      ^(blank withPhase: #held)
+        |> withReason: "its actor crashed {Dispatcher maxCrashes + 1} times in a row"
+        |> withAction: "look at the log for the cause, then retry or cancel the task"
+    ]
+    task := self.tasks at: id ifAbsent: [nil]
+    task isNil ifTrue: [^blank]
+    [task status] on: Error do: [:_ | blank]
+
+  checkOpen: id :: String selector: selector :: Symbol -> Nil =>
+    state := self.journal task: id
+    state isNil ifTrue: [
+      Error
+        signalKind: #not_found
+        class: #Dispatcher
+        selector: selector
+        hint: "there is no task {id}"
+    ]
+    state isClosed
+      ifTrue: [self refuse: selector because: "task {id} is over ({state terminalKind})"]
+    nil
+
+  refuse: selector :: Symbol because: why :: String -> Nil =>
+    Error signalKind: #argument_error class: #Dispatcher selector: selector hint: why
+
+  unavailable: why :: String selector: selector :: Symbol -> Error =>
+    err :: Error := FactoryError
+      kind: #resource_error
+      class: #Dispatcher
+      selector: selector
+      hint: why
+    err
+
+  // --- For the tasks ---
+  wantSlot: id :: String -> Nil =>
+    ((self.queue includes: id) or: [self.running includes: id])
+      ifFalse: [self.queue := self.queue add: id]
+    (self.running includes: id) ifTrue: [self grant: id]
+    self dispense
+
+  releaseSlot: id :: String -> Nil =>
+    self.running := self.running reject: [:r | r =:= id]
+    self.queue := self.queue reject: [:q | q =:= id]
+    self dispense
+
+  dispense -> Nil =>
+    [self.queue isEmpty not and: [self.running size < self.settings maxRuns]] whileTrue: [
+      id := self.queue first
+      self.queue := self.queue rest
+      self.running := self.running add: id
+      self grant: id
+    ]
+    nil
+
+  grant: id :: String -> Nil =>
+    task := self.tasks at: id ifAbsent: [nil]
+    task isNil ifFalse: [task slotGranted!]
+    nil
+
+  // --- The actors ---
+
+  /// This actor by its registered name if it has one, which outlives it.
+  handle -> Actor =>
+    name := self registeredName
+    name isNil ifTrue: [self] ifFalse: [(Actor named: name) unwrap]
+
+  launch: id :: String with: extra :: Dictionary -> Nil =>
+    args := extra merge: #{
+      #taskId => id,
+      #journal => self.journal,
+      #store => self.store,
+      #dispatcher => self handle,
+      #settings => self.settings
+    }
+    started := [self.pool startChild: args] on: Error do: [:e | Result error: e]
+    started match: [
+      Result ok: task -> self watch: task as: id;
+      Result error: _ -> (extra includesKey: #creating) ifFalse: [self crashed: id]
+    ]
+    nil
+
+  watch: task :: Task as: id :: String -> Nil =>
+    self.tasks := self.tasks at: id put: task
+    self.startedAt := self.startedAt at: id put: self now
+    ref := [task monitor] on: Error do: [:_ | nil]
+    ref isNil ifTrue: [self crashed: id] ifFalse: [self.monitors := self.monitors at: ref put: id]
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      {#DOWN, ref, #process, _, reason} -> self down: ref reason: reason;
+      {#relaunch, id} -> self relaunch: id;
+      _ -> nil
+    ]
+    nil
+
+  down: ref :: Reference reason: reason :: Object -> Nil =>
+    id := self.monitors at: ref ifAbsent: [nil]
+    id isNil ifTrue: [^nil]
+    self.monitors := self.monitors removeKey: ref
+    self.tasks := self.tasks removeKey: id
+    self releaseSlot: id
+    reason =:= #normal ifTrue: [
+      self.crashes := self.crashes removeKey: id
+      self.startedAt := self.startedAt removeKey: id
+      ^nil
+    ]
+    self crashed: id
+
+  crashed: id :: String -> Nil =>
+    self.tasks := self.tasks removeKey: id
+    lived := self now - (self.startedAt at: id ifAbsent: [self now])
+    before := lived > Dispatcher crashWindowMs
+      ifTrue: [0]
+      ifFalse: [self.crashes at: id ifAbsent: [0]]
+    count := before + 1
+    self.crashes := self.crashes at: id put: count
+    count > Dispatcher maxCrashes ifTrue: [
+      self.broken := self.broken add: id
+      Logger
+        error: "task {id} is held: its actor crashed {count} times in a row; retry or cancel it"
+      ^nil
+    ]
+    Logger warning: "task {id}: its actor crashed; starting it again"
+    Timer send: {#relaunch, id} to: self after: (self.settings backoff intervalForAttempt: count)
+    nil
+
+  relaunch: id :: String -> Nil =>
+    ((self.tasks includesKey: id) or: [self.broken includes: id]) ifTrue: [^nil]
+    self launch: id with: #{}

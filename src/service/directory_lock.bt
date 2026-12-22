@@ -1,0 +1,97 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// DirectoryLock — keeps a second service out of a data directory.
+///
+/// Two services on one directory would repair, that is rewrite, journal files
+/// the other is still writing. The holder keeps a socket open on the loopback
+/// interface and writes its port to `<dir>/service.lock`. A lock counts as held
+/// while that port takes connections. The operating system closes it with the
+/// process, however that ends, so a killed service never blocks the next one.
+///
+/// Limits:
+/// - It works on one machine (and one network namespace), not across a file
+///   system shared by several.
+/// - If another program happens to get the port of a killed service, the lock
+///   looks held. The error names the file to delete.
+///
+/// ## Examples
+/// <!-- btskip: writes to the directory -->
+/// ```beamtalk
+/// lock := DirectoryLock spawnWith: #{#dir => "/srv/factory-data"}
+/// lock port
+/// ```
+typed Actor subclass: DirectoryLock
+  state: dir :: String
+  /// How long to wait before checking that the lock is still ours. Two
+  /// services that find the same stale lock can both replace it; the last one
+  /// wins, and the other sees that here.
+  state: settleMs :: Integer = 200
+  late state: socket :: Port
+  late state: port :: Integer
+
+  class loopback -> Tuple => {127, 0, 0, 1}
+
+  /// Whether the service that wrote `text` still runs. Only a refused
+  /// connection shows that it doesn't.
+  class isHeld: text :: String -> Boolean =>
+    portText := (text split: " ") first
+    (portText matchesRegex: "^[0-9]+$") ifFalse: [^false]
+    portText asInteger > 65535 ifTrue: [^false]
+    (Erlang gen_tcp
+      connect: self loopback
+      with: portText asInteger
+      with: #(#binary, {#active, false})
+      with: 1000
+    ) match: [
+      Result ok: connection -> [
+        Erlang gen_tcp close: connection
+        true
+      ] value;
+      Result error: e -> (e message includesSubstring: "econnrefused") not
+    ]
+
+  initialize -> Nil =>
+    (File mkdirAll: self.dir) isError ifTrue: [self refuse: "cannot create {self.dir}"]
+    options := #(#binary, {#ip, DirectoryLock loopback}, {#active, false})
+    self.socket := (Erlang gen_tcp listen: 0 with: options) unwrap
+    self.port := (Erlang inet port: self.socket) unwrap
+    self take: 5
+    Timer sleep: self.settleMs
+    self isOurs ifFalse: [self refuseBusy]
+    nil
+
+  path -> String => self.dir ++ "/service.lock"
+
+  port -> Integer => self.port
+
+  text -> String => "{self.port} {System pid}"
+
+  isOurs -> Boolean =>
+    (File readAll: self path) match: [
+      Result ok: found -> found =:= self text;
+      Result error: _ -> false
+    ]
+
+  /// Creates the lock file whole or not at all, by linking a finished one.
+  take: tries :: Integer -> Nil =>
+    tries =:= 0 ifTrue: [^self refuseBusy]
+    mine := self path ++ ".{self.port}"
+    (File writeAll: mine contents: self text) isError
+      ifTrue: [^self refuse: "cannot write to {self.dir}"]
+    linked := Erlang file make_link: mine with: self path
+    File delete: mine
+    linked isOk ifTrue: [^nil]
+    (File exists: self path) ifFalse: [^self refuse: "cannot create {self path}"]
+    found := (File readAll: self path) valueOr: ""
+    (DirectoryLock isHeld: found) ifTrue: [^self refuseBusy]
+    // Still the one that was checked, not one that replaced it since.
+    ((File readAll: self path) valueOr: "") =:= found ifTrue: [File delete: self path]
+    self take: tries - 1
+
+  refuseBusy -> Nil =>
+    self refuse: "another service is using {self.dir}; stop it, or set FACTORY_DATA to another directory (if none is running, delete {self path})"
+
+  refuse: why :: String -> Nil =>
+    Logger error: "factory: {why}"
+    Error signalKind: #resource_error class: #DirectoryLock selector: #initialize hint: why

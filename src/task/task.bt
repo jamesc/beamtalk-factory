@@ -1,0 +1,467 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Task — one piece of work, from its first journal event to its last.
+///
+/// The only writer of its journal file. Without a blueprint a task has one
+/// stage, named after its worker, and one planned turn: its prompt.
+///
+/// ```text
+/// TaskCreated → StageEntered → RunStarted → RunTurnCompleted → StageCompleted → TaskCompleted
+/// ```
+///
+/// or `TaskFailed` / `TaskCancelled` at any point.
+///
+/// **Everything follows from the journal.** `position` is the fold of the
+/// events that are on disk, and `nextStep` decides from it alone what comes
+/// next. So a task that is new, one whose run died and one whose actor crashed
+/// all go on the same way. A stage is done when all its planned turns are on
+/// disk; it is never run again after that. When a run ends before that, the
+/// stage is entered again as the next attempt.
+///
+/// **A turn can run twice.** The journal doesn't record that a turn was sent,
+/// only that it ended. When a run, this actor or the node dies during a turn,
+/// or before its end is on disk, the prompt is sent again.
+///
+/// **Limit.** After `maxAttempts` attempts in a row without a completed turn
+/// (counted from the journal, so restarts don't reset it) the task is held.
+///
+/// **Appends.** One at a time, in order, and the next step waits for the last
+/// one. After a failed append nobody knows whether the event is on disk, so the
+/// task asks the journal to `reload` (which repairs the file), with a backoff
+/// until that works, and then compares positions: the event is there, or it is
+/// appended again, or records are missing and the task is held.
+///
+/// **It never waits.** Every call to the journal is a `BackendCall`, so no
+/// method runs while a disk is slow, and this class can be reloaded any number
+/// of times. Messages of the run queue up meanwhile, and none is lost.
+typed Server subclass: Task
+  state: taskId :: String
+  state: journal :: Journal
+  state: store :: FactoryStore
+  state: dispatcher :: Actor
+  state: settings :: FactorySettings
+  /// The first event of a new task, and who waits to hear that it is on disk.
+  state: creating :: JournalEvent | Nil = nil
+  state: starter :: ReplyTo | Nil = nil
+
+  // What the journal has.
+  state: position :: TaskState = TaskState new
+  state: prompt :: String = ""
+
+  // Writing it.
+  state: outbox :: List(JournalEvent) = #()
+  state: call :: BackendCall | Nil = nil
+  /// What `call` is for: `#load`, `#append`, `#reload` or `#compare`; or
+  /// `#backoff` until the next try, or `#none`.
+  state: awaiting :: Symbol = #load
+  /// Failures in a row.
+  state: failures :: Integer = 0
+  state: journalProblem :: String | Nil = nil
+
+  // The run.
+  state: run :: Run | Nil = nil
+  state: runRef :: Reference | Nil = nil
+  state: sent :: Integer = 0
+  state: outcome :: RunOutcome | Nil = nil
+  /// This attempt is on disk and its run has not been started yet.
+  state: entered :: Boolean = false
+  /// `#none`, `#wanted` or `#held`.
+  state: slot :: Symbol = #none
+
+  // Not getting on.
+  state: waitingFor :: String | Nil = nil
+  state: heldFor :: String | Nil = nil
+  state: heldAction :: String | Nil = nil
+  /// A person allowed one attempt beyond the limit.
+  state: allowed :: Boolean = false
+  state: cancelling :: Boolean = false
+  state: cancellers :: List(ReplyTo) = #()
+
+  initialize -> Nil =>
+    self.position := TaskState forTask: self.taskId
+    self continueWith: #begin
+    nil
+
+  begin -> Nil =>
+    event := self.creating
+    event isNil ifTrue: [^self load]
+    self.prompt := event data at: "prompt"
+    self.awaiting := #none
+    self write: event
+
+  // --- For the dispatcher ---
+
+  /// `#none`, `#wanted` or `#held`.
+  slot -> Symbol => self.slot
+
+  slotGranted -> Nil =>
+    self.slot =:= #wanted ifFalse: [
+      self.slot =:= #none ifTrue: [self.dispatcher releaseSlot: self.taskId!]
+      ^nil
+    ]
+    self.slot := #held
+    self pump
+
+  status -> TaskStatus =>
+    TaskStatus
+      taskId: self.taskId
+      phase: self phase
+      attempt: self.position attempt
+      turns: self.position turns
+      reason: (self.heldFor ifNil: [self.journalProblem ifNil: [self.waitingFor]])
+      action: self.heldAction
+
+  phase -> Symbol =>
+    self.heldFor notNil ifTrue: [^#held]
+    self.journalProblem notNil ifTrue: [^#recording]
+    self.cancelling ifTrue: [^#cancelling]
+    self.run notNil ifTrue: [^#running]
+    self.waitingFor notNil ifTrue: [^#waiting]
+    self.slot =:= #wanted ifTrue: [#queued] ifFalse: [#starting]
+
+  /// Stops the run and closes the task. `waiter` hears how the task ended once
+  /// that is on disk: `#TaskCancelled`, unless it was over already.
+  cancelFor: waiter :: ReplyTo -> Nil =>
+    self.cancellers := self.cancellers add: waiter
+    self.cancelling := true
+    self unhold
+    self stopRun
+    self pump
+
+  /// Lets a held task go on, for one more attempt if it was at the limit.
+  retry -> Boolean =>
+    self.heldFor isNil ifTrue: [^false]
+    self unhold
+    self.allowed := true
+    self load
+    true
+
+  unhold -> Nil =>
+    self.heldFor := nil
+    self.heldAction := nil
+
+  // --- RunOwner ---
+  run: runId :: String journal: event :: JournalEvent -> Nil =>
+    runId =:= self runId ifTrue: [self write: event]
+    nil
+
+  run: _runId :: String event: _event :: RunEvent -> Nil => nil
+
+  run: runId :: String finished: result :: RunOutcome -> Nil =>
+    runId =:= self runId ifFalse: [^nil]
+    self dropRun
+    self.outcome := result
+    self pump
+
+  // --- Messages ---
+  handleInfo: msg :: Object -> Nil =>
+    call := self.call
+    answer := call isNil ifTrue: [nil] ifFalse: [call answerIn: msg]
+    answer isNil ifFalse: [
+      step := self.awaiting
+      self.call := nil
+      self.awaiting := #none
+      ^self on: step answer: answer
+    ]
+    msg match: [
+      {#DOWN, ref, #process, _, _} -> self down: ref;
+      #journalAgain -> self journalAgain;
+      #lookAgain -> self lookAgain;
+      _ -> nil
+    ]
+    nil
+
+  /// The run was killed or crashed. What it reported before that has arrived.
+  down: ref :: Reference -> Nil =>
+    ref =:= self.runRef ifFalse: [^nil]
+    self dropRun
+    self pump
+
+  // --- The journal ---
+  write: event :: JournalEvent -> Nil =>
+    self.outbox := self.outbox add: event
+    self pump
+
+  /// Asks the journal; the answer goes to `on:answer:`.
+  ask: selector :: Symbol with: args :: List then: step :: Symbol -> Nil =>
+    self.awaiting := step
+    sent := [BackendCall send: selector to: self.journal args: args] on: Error do: [:_ | nil]
+    self.call := sent
+    // Its process is gone for the moment.
+    sent isNil ifTrue: [self journalFailed: "the journal is not running"]
+    nil
+
+  load -> Nil => self ask: #events: with: #(self.taskId) then: #load
+
+  /// Writes the next event, or when all are on disk goes on.
+  pump -> Nil =>
+    self.awaiting =:= #none ifFalse: [^nil]
+    self.outbox isEmpty ifTrue: [^self advance]
+    self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
+
+  on: step :: Symbol answer: answer :: Result(Object, Object) -> Nil =>
+    answer match: [
+      Result ok: value -> step match: [
+        #load -> self loaded: value;
+        #append -> self recorded: (self.position applying: value);
+        #reload -> self ask: #task: with: #(self.taskId) then: #compare;
+        _ -> self compare: value
+      ];
+      Result error: e -> self on: step failed: e
+    ]
+    nil
+
+  on: step :: Symbol failed: e :: Object -> Nil =>
+    kind := e match: [
+      x :: Exception -> x kind;
+      _ -> nil
+    ]
+    // Nothing was ever recorded under this id.
+    (step =:= #load and: [kind =:= #not_found]) ifTrue: [^self over: nil]
+    self
+      journalFailed: (e match: [
+        x :: Exception -> x hint ifNil: [x message];
+        other -> other displayString
+      ]
+      )
+
+  loaded: events :: List(JournalEvent) -> Nil =>
+    events isEmpty ifTrue: [^self over: nil]
+    self journalWorks
+    self.prompt := events first data at: "prompt"
+    self.position := events
+      inject: (TaskState forTask: self.taskId)
+      into: [:state :event | state applying: event]
+    self pump
+
+  /// The first event of the outbox is on disk, which makes `position` this.
+  recorded: position :: TaskState -> Nil =>
+    self journalWorks
+    self.position := position
+    self.outbox := self.outbox rest
+    starter := self.starter
+    starter isNil ifFalse: [
+      starter reply: self.taskId
+      self.starter := nil
+    ]
+    self pump
+
+  journalWorks -> Nil =>
+    self.failures := 0
+    self.journalProblem := nil
+
+  /// Repairs the file at once, then again after each backoff.
+  journalFailed: why :: String -> Nil =>
+    self.call := nil
+    self.failures := self.failures + 1
+    self.failures =:= 1 ifTrue: [
+      Logger warning: "task {self.taskId}: {why}"
+      self.journalProblem := why
+      self.awaiting := #backoff
+      ^self journalAgain
+    ]
+    self isNew ifTrue: [
+      ^self notCreated: "whether task {self.taskId} was recorded isn't known ({why}); if it was, it starts with the next restart of the service"
+    ]
+    self.awaiting := #backoff
+    Timer
+      send: #journalAgain
+      to: self
+      after: (self.settings backoff intervalForAttempt: self.failures - 1)
+    nil
+
+  journalAgain -> Nil =>
+    self.awaiting =:= #backoff ifFalse: [^nil]
+    self ask: #reload with: #() then: #reload
+
+  /// Whether the event that failed is on disk after all. This task is the only
+  /// writer, so one event more than before is that event.
+  compare: found :: TaskState | Nil -> Nil =>
+    last := found isNil ifTrue: [0] ifFalse: [found lastEventId]
+    expected := self.position lastEventId
+    // It was reading, or had nothing to write.
+    self.outbox isEmpty ifTrue: [^self load]
+    (last =:= (expected + 1) and: [found notNil]) ifTrue: [^self recorded: found]
+    last =:= expected ifFalse: [^self lostRecords: found]
+    self isNew ifTrue: [^self notCreated: "the journal could not be written: {self.journalProblem}"]
+    self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
+
+  lostRecords: found :: TaskState | Nil -> Nil =>
+    last := found isNil ifTrue: [0] ifFalse: [found lastEventId]
+    self
+      holdFor: "the journal file ends at event {last}, but event {self.position lastEventId} had been written"
+      action: "compare the file with its .corrupt copy, then retry or cancel the task"
+    self.outbox := #()
+    self.position := found isNil ifTrue: [TaskState forTask: self.taskId] ifFalse: [found]
+    self journalWorks
+    self.cancelling ifTrue: [self pump]
+    nil
+
+  // --- A task that did not come to be ---
+  isNew -> Boolean =>
+    self.creating notNil and: [self.position lastEventId =:= 0]
+
+  notCreated: why :: String -> Nil =>
+    err :: Error := FactoryError kind: #resource_error class: #Task selector: #start: hint: why
+    starter := self.starter
+    starter isNil ifFalse: [starter replyError: err]
+    self over: nil
+
+  // --- Going on ---
+
+  /// Everything is on disk; does the next thing, if nothing is under way.
+  advance -> Nil =>
+    self.position isClosed ifTrue: [^self over: self.position terminalKind]
+    self.cancelling ifTrue: [
+      self.position lastEventId =:= 0 ifTrue: [^self over: nil]
+      ^self write: (JournalEvent taskCancelled: "cancelled by a person")
+    ]
+    self.heldFor isNil ifFalse: [^nil]
+    self.run isNil ifFalse: [^self sendTurn]
+    self nextStep
+
+  nextStep -> Nil =>
+    position := self.position
+    position stageCompleted ifTrue: [^self write: (JournalEvent taskCompleted: "completed")]
+    self plannedTurnsDone
+      ifTrue: [^self write: (JournalEvent stageCompleted: self stage outputs: #{})]
+    outcome := self.outcome
+    self.outcome := nil
+    (outcome notNil and: [outcome status =:= #failed])
+      ifTrue: [^self write: (JournalEvent taskFailed: (self reasonFrom: outcome error))]
+    (position gate notNil or: [position nextStage notNil]) ifTrue: [
+      ^self
+        holdFor: "its journal has events of a blueprint, which this version can't run"
+        action: "run it with a version that can, or cancel it"
+    ]
+    (self mayLaunch) ifFalse: [^nil]
+    self.entered
+      ifTrue: [self launch]
+      ifFalse: [
+        self.entered := true
+        self.allowed := false
+        self write: (JournalEvent stageEntered: self stage attempt: position attempt + 1)
+      ]
+
+  /// Whether a run can start now. If not, says why and sees to it that the task
+  /// comes back here.
+  mayLaunch -> Boolean =>
+    limit := self.settings maxAttempts
+    (self.entered not and: [self.allowed not and: [self.position attemptsWithoutTurn >= limit]])
+      ifTrue: [
+        self
+          holdFor: "{self.position attemptsWithoutTurn} attempts in a row ended without a completed turn"
+          action: "look at the log for the cause, then retry or cancel the task"
+        ^false
+      ]
+    spec := self spec
+    spec isError ifTrue: [
+      self waitFor: spec error
+      ^false
+    ]
+    self.waitingFor := nil
+    self.slot =:= #held ifTrue: [^true]
+    self.slot := #wanted
+    self.dispatcher wantSlot: self.taskId!
+    false
+
+  /// The definition is not there or doesn't fit. A slot isn't kept for that.
+  waitFor: why :: String -> Nil =>
+    why =:= self.waitingFor ifFalse: [Logger warning: "task {self.taskId} is waiting: {why}"]
+    self.waitingFor := why
+    self releaseSlot
+    Timer send: #lookAgain to: self after: self.settings backoff initialInterval
+    nil
+
+  lookAgain -> Nil => self.waitingFor isNil ifTrue: [nil] ifFalse: [self pump]
+
+  holdFor: why :: String action: action :: String -> Nil =>
+    self.heldFor := why
+    self.heldAction := action
+    self.waitingFor := nil
+    Logger error: "task {self.taskId} is held: {why}; {action}"
+    self stopRun
+    self releaseSlot
+
+  releaseSlot -> Nil =>
+    self.slot =:= #none ifTrue: [^nil]
+    self.slot := #none
+    self.dispatcher releaseSlot: self.taskId!
+    nil
+
+  reasonFrom: err :: Exception | Nil -> String =>
+    err isNil ifTrue: [^"the run failed"]
+    // The run has masked it.
+    "{err kind}: {err hint}" take: 1000
+
+  // --- The stage and its run ---
+  stage -> String =>
+    self.position stage ifNil: [self.position target ifNil: [""]]
+
+  /// One per attempt, so that the journal tells which attempt a run belongs to.
+  runId -> String => "{self stage}-{self.position attempt}"
+
+  /// The prompts of the stage, in order.
+  plannedTurns -> List(String) => #(self.prompt)
+
+  /// How many turns of this attempt are on disk.
+  turnsDone -> Integer =>
+    self.position runId =:= self runId ifTrue: [self.position turns] ifFalse: [0]
+
+  plannedTurnsDone -> Boolean => self turnsDone >= self plannedTurns size
+
+  spec -> Result(RunSpec, String) =>
+    current := [self.store current] on: Error do: [:_ | nil]
+    WorkerRun of: self stage in: current task: self.taskId runId: self runId settings: self.settings
+
+  launch -> Nil =>
+    spec := self spec
+    spec isError ifTrue: [^self waitFor: spec error]
+    self.entered := false
+    self.sent := 0
+    started := Run start: spec unwrap owner: self registry: self.settings registry
+    self.run := started
+    self.runRef := started monitor
+    self sendTurn
+
+  /// Sends the next planned turn once the one before it is on disk. After the
+  /// last the run has nothing to wait for.
+  sendTurn -> Nil =>
+    planned := self plannedTurns
+    (self.sent < planned size and: [self.sent =:= self turnsDone]) ifFalse: [^nil]
+    self.sent := self.sent + 1
+    run := self.run
+    run isNil ifTrue: [^nil]
+    // If the run has died, its monitor says so.
+    [
+      run turn: (planned at: self.sent) title: self.taskId
+      self.sent =:= planned size ifTrue: [run finish]
+    ] on: Error do: [:_ | nil]
+    nil
+
+  dropRun -> Nil =>
+    ref := self.runRef
+    ref isNil ifFalse: [ref demonitor]
+    self.run := nil
+    self.runRef := nil
+
+  /// Stops the run; it cleans up by itself, also after this task has ended.
+  stopRun -> Nil =>
+    run := self.run
+    run isNil ifTrue: [^nil]
+    self dropRun
+    run cancel!
+    nil
+
+  // --- The end ---
+  over: how :: Symbol | Nil -> Nil =>
+    gone :: Error := FactoryError
+      kind: #not_found
+      class: #Task
+      selector: #cancel:
+      hint: "there is no task {self.taskId}"
+    self.cancellers
+      do: [:waiter | how isNil ifTrue: [waiter replyError: gone] ifFalse: [waiter reply: how]]
+    self stop
+    nil
