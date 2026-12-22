@@ -319,6 +319,115 @@ TestCase subclass: TaskRecoveryTest
       assert: (Erlang maps get: #recoverFailures with: (Erlang sys get_state: waiting pid))
       equals: 0
 
+  // --- Something else is in the workspace ---
+
+  /// Starts a process there, which stays until the test ends or `leave:`.
+  occupy =>
+    dir := self runner workspacePath: "t-1"
+    File mkdirAll: dir
+    left := (Subprocess open: "sh" args: #("-c", "echo in; exec sleep 60") dir: dir) unwrap
+    left readLine
+    left
+
+  /// As `start:`, but a run doesn't wait long for its workspace.
+  startImpatient: sessions =>
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    given := TaskFixture settingsIn: self.base director: director
+    options := (given runOptions at: #leaseTimeoutMs put: 30) at: #leaseGraceMs put: 0
+    made := TaskFixture
+      on: self.base
+      settings: (given withRunOptions: options)
+      director: director
+      writer: nil
+    self.holder keep: made
+    made
+
+  busyRunsIn: fx =>
+    task := fx taskFor: "t-1"
+    task isNil
+      ifTrue: [0]
+      ifFalse: [Erlang maps get: #busyRuns with: (Erlang sys get_state: task pid)]
+
+  awaitBusy: n in: fx =>
+    fx until: [(self busyRunsIn: fx) >= n and: [(fx phaseOf: "t-1") =:= #waiting]]
+
+  testABusyWorkspaceIsNotAnAttempt =>
+    self record: #(self created) as: "t-1"
+    left := self occupy
+    fx := self startImpatient: #(self ok)
+    self awaitBusy: 4 in: fx
+    status := fx statusOf: "t-1"
+    self assert: (status reason includesSubstring: "still in use by sleep")
+    self assert: status attempt equals: 1
+    self assert: fx director spawns equals: 0
+    self assert: (fx kinds: "t-1") equals: #(#TaskCreated, #StageEntered)
+    left close
+    fx awaitClosed: "t-1"
+    self
+      assert: (fx kinds: "t-1")
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #RunTurnCompleted, #StageCompleted, #TaskCompleted
+      )
+
+  /// As when the node is killed during the turn, and its agent works on.
+  testAResumeWaitsForTheOldAgent =>
+    self record: #(self created, self entered: 1, self started) as: "t-1"
+    self makeWorkspace
+    left := self occupy
+    fx := self startImpatient: #(#{#turns => #(#ok), #resumes => true})
+    self awaitBusy: 4 in: fx
+    self assert: (fx statusOf: "t-1") attempt equals: 1
+    left close
+    fx awaitClosed: "t-1"
+    self
+      assert: self prompts
+      equals: #("p")
+    self
+      assert: (fx director configs first at: "resumeSessionId")
+      equals: "session-9"
+    self
+      assert: (fx kinds: "t-1")
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #RunStarted, #RunTurnCompleted, #StageCompleted,
+        #TaskCompleted
+      )
+
+  testRestartedWhileAResumeWaitsForTheWorkspace =>
+    self record: #(self created, self entered: 1, self started) as: "t-1"
+    self makeWorkspace
+    left := self occupy
+    fx := self startImpatient: #()
+    self awaitBusy: 1 in: fx
+    again := fx restartedWith: #(#{#turns => #(#ok), #resumes => true})
+    self.holder keep: again
+    left close
+    again awaitClosed: "t-1"
+    self
+      assert: again director prompts
+      equals: #("p")
+    self
+      assert: (again director configs first at: "resumeSessionId")
+      equals: "session-9"
+    self
+      assert: (again kinds: "t-1")
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #RunStarted, #RunStarted, #RunTurnCompleted,
+        #StageCompleted, #TaskCompleted
+      )
+
+  /// The agent crashed and left a process behind, so starting over does count.
+  testABusyWorkspaceAfterAnAgentIsAnAttempt =>
+    self record: #(self created) as: "t-1"
+    fx := self startImpatient: #(#{#turns => #(#breaks)}, #{#turns => #(#ok), #resumes => true})
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    left := self occupy
+    fx director releaseStep
+    self awaitBusy: 2 in: fx
+    self assert: (fx kinds: "t-1") equals: #(#TaskCreated, #StageEntered, #RunStarted, #RunStarted)
+    left close
+    fx awaitClosed: "t-1"
+    self assert: self prompts equals: #("p", "p")
+
   testADispatcherStartsTasksThatHaveNoActor =>
     fx := (self start: #(#{#turns => #(#quiet)}, #{#turns => #(#ok), #resumes => true})) loaded
     id := fx start: "p"

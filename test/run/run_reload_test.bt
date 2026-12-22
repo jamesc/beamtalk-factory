@@ -25,7 +25,10 @@ TestCase subclass: RunReloadTest
 
   /// The classes with code or data in a live run's processes.
   liveModules =>
-    #("run", "run_attempt", "run_guard", "run_event_sink", "run_event", "run_turn", "backend_call")
+    #(
+      "run", "run_attempt", "run_guard", "run_event_sink", "run_event", "run_turn", "backend_call",
+      "workspace_lease", "workspace_scan"
+    )
       collect: [:name | "bt@factory@run@" ++ name]
 
   /// Builds two changed versions of `liveModules`. The code must differ: the VM
@@ -168,7 +171,53 @@ TestCase subclass: RunReloadTest
     self reload: 2
     self assert: (self wait: d for: #awaitGone: with: #(1))
 
+  /// The guard keeps looking whether the workspace is quiet; a look may be lost
+  /// with a reload, but not the run.
+  testARunWaitingForItsWorkspaceOutlivesTwoReloads =>
+    self buildVersions
+    ws := self.tmpDir ++ "/ws/t-1"
+    File mkdirAll: ws
+    left := (Subprocess open: "/bin/sleep" args: #("600") dir: ws) unwrap
+    d := RunStubDirector spawnWith: #{#sessions => #(#{#turns => #(#ok)})}
+    run := Run
+      start: (self spec: "stub" config: #{"director" => d})
+      owner: self.owner
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+    run turn: "one" title: "T"
+    run finish
+    guard := Erlang maps get: #guard map: (Erlang sys get_state: run pid)
+    leased := [Erlang maps get: #leased map: (Erlang sys get_state: guard pid)]
+    self until: leased
+    self reload: 1
+    self reload: 2
+    self assert: guard isAlive
+    self assert: run status phase equals: #preparing
+    left close
+    out := self wait: self.owner for: #awaitOutcome with: #()
+    self assert: out status equals: #completed
+    self assert: out attempts equals: 1
+
   // --- The real Claude backend ---
+
+  /// Everything that knew of the agent is killed at once, and the agent takes
+  /// the 2 s it gets. The next run has only the system to ask.
+  testTheNextRunWaitsForAnAgentNobodyKnows =>
+    lost := Run start: self claudeSpec owner: RunStubOwner spawn
+    lost turn: "STUBBORN" title: "T"
+    self until: [File exists: self.tmpDir ++ "/stubborn"]
+    state := Erlang sys get_state: lost pid
+    guard := Erlang maps get: #guard map: state
+    attempt := Erlang maps get: #attempt map: state
+    // Held still, none of them can clean up after another.
+    #(lost, guard, attempt) do: [:actor | Erlang sys suspend: actor pid]
+    #(lost, guard, attempt) do: [:actor | actor kill]
+    (Erlang maps get: #using map: state) do: [:actor | actor kill]
+    run := Run start: self claudeSpec owner: self.owner
+    run turn: "two" title: "T"
+    run finish
+    out := self wait: self.owner for: #awaitOutcome with: #()
+    self assert: out status equals: #completed
+    self deny: (File exists: self.tmpDir ++ "/overlap")
 
   /// Runs one turn and answers the spec that resumes it.
   recordedClaude =>

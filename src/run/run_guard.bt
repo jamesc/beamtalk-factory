@@ -13,9 +13,16 @@
 /// It never waits for either of them, so its class can be reloaded at any
 /// time. If the guard itself is killed, the `Run` stops what is left.
 ///
-/// The workspace lease is a `global` lock held by this process: a run started
-/// to replace a killed one waits until the old agent is gone. The guard keeps
-/// it for `leaseGraceMs` after stopping, to cover those 2 s.
+/// Before it starts the attempt, the workspace has to be free: no other attempt
+/// holds the `WorkspaceLease`, and no process works in the directory (see
+/// `WorkspaceScan`), whoever started it. So a run started to replace a killed
+/// one waits until the old agent is gone. If that takes longer than
+/// `leaseTimeoutMs`, the run ends as `#workspaceBusy`. Nothing is killed for it,
+/// and no agent starts next to another process.
+///
+/// The attempt holds the lease as well, so it lasts until both have ended. The
+/// guard keeps it for `leaseGraceMs` after stopping. That covers the 2 s where
+/// the system can't be asked, and an agent that changed to another directory.
 typed Server subclass: RunGuard
   state: run :: Pid
   state: tag :: Reference
@@ -23,7 +30,7 @@ typed Server subclass: RunGuard
   state: registry :: BackendRegistry
   state: resumeId :: String | Nil = nil
   state: mustResume :: Boolean = false
-  /// `#waiting` for the workspace, `#live`, `#reaping` (asked to stop while the
+  /// `#waiting` for a free workspace, `#live`, `#reaping` (asked to stop while the
   /// attempt creates its backend), `#stopping` the backend, or `#released`.
   state: phase :: Symbol = #waiting
   /// Whether the attempt is creating a backend it has not handed over yet.
@@ -34,13 +41,20 @@ typed Server subclass: RunGuard
   state: backend :: Actor | Nil = nil
   /// The `stopProcess` under way.
   state: stopCall :: BackendCall | Nil = nil
-  /// When to stop waiting for the lease.
+  /// Whether this process has the lease.
+  state: leased :: Boolean = false
+  /// The look at the workspace's processes under way.
+  state: scanRef :: Reference | Nil = nil
+  /// When to stop waiting for the workspace.
   state: giveUpAt :: Integer = 0
 
   /// The worker's `mcpServers` and `backendConfig` can hold literal secrets.
   class secretState -> List(Symbol) => #(#spec)
 
   class pollMs -> Integer => 50
+
+  /// The same while processes work in the workspace; asking costs more.
+  class scanPollMs -> Integer => 200
 
   /// How long a backend gets to stop by itself before it is killed.
   class stopMs -> Integer => 2500
@@ -72,6 +86,7 @@ typed Server subclass: RunGuard
 
   down: ref :: Reference reason: reason :: Object -> Nil =>
     ref =:= self.runRef ifTrue: [^self reap]
+    (self.scanRef notNil and: [ref =:= self.scanRef]) ifTrue: [^self scanDied]
     ref =:= self.attemptRef ifFalse: [^nil]
     self.attempt := nil
     self reapIfWaiting
@@ -99,20 +114,45 @@ typed Server subclass: RunGuard
 
   // --- Starting ---
 
-  /// Takes the workspace, or tries again shortly, until `leaseTimeoutMs`.
+  /// Takes the workspace and looks whether it is quiet, or tries again shortly,
+  /// until `leaseTimeoutMs`.
   acquire -> Nil =>
     self.phase =:= #waiting ifFalse: [^nil]
-    self lockWorkspace ifTrue: [^self startAttempt]
-    self now >= self.giveUpAt
-      ifTrue: [self failed: "workspace '{self.spec workspaceKey}' is still in use by another run"]
-      ifFalse: [Timer send: #acquire to: self after: RunGuard pollMs]
+    self.leased ifFalse: [self.leased := (WorkspaceLease of: self.spec tag: self.tag) take]
+    self.leased ifTrue: [^self scan]
+    self tryAgainAfter: RunGuard pollMs because: "another run"
+
+  scan -> Nil =>
+    {scan, ref} := WorkspaceScan spawnMonitoredWith: #{
+      #guard => self,
+      #path => (WorkspaceLease of: self.spec tag: self.tag) path
+    }
+    self.scanRef := ref
+    scan run!
     nil
 
-  lockWorkspace -> Boolean =>
-    root := Digest sha256: self.spec absoluteRoot
-    key := Digest sha256: self.spec workspaceKey
-    resource := {#factory_run_workspace, root, key}
-    Erlang global set_lock: {resource, Pid current} nodes: #(Erlang erlang node) retries: 0
+  /// The processes in the workspace; nil if the system can't tell, and then only
+  /// the lease protects it.
+  scanned: found :: List(String) | Nil -> Nil =>
+    (self.phase =:= #waiting and: [self.scanRef notNil]) ifFalse: [^nil]
+    self.scanRef := nil
+    (found isNil or: [found isEmpty]) ifTrue: [^self startAttempt]
+    more := found size > 5 ifTrue: [" and {found size - 5} more"] ifFalse: [""]
+    self tryAgainAfter: RunGuard scanPollMs because: ((found take: 5) join: ", ") ++ more
+
+  /// Killed, for example by the VM after two reloads.
+  scanDied -> Nil =>
+    self.scanRef := nil
+    self.phase =:= #waiting ifFalse: [^nil]
+    self tryAgainAfter: RunGuard scanPollMs because: "processes that could not be listed"
+
+  tryAgainAfter: ms :: Integer because: user :: String -> Nil =>
+    self now >= self.giveUpAt ifFalse: [
+      Timer send: #acquire to: self after: ms
+      ^nil
+    ]
+    why := "workspace '{self.spec workspaceKey}' is still in use by {user}"
+    self.run send: {#attempt, self.tag, {#busy, (self errorFor: why)}}
 
   startAttempt -> Nil =>
     self.phase := #live
