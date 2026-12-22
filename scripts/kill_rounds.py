@@ -230,7 +230,9 @@ class Service:
             turns = [e["data"] for e in self.events(task) or [] if e["kind"] == "RunTurnCompleted"]
             return [f'"retry", "{task}"'] if len(turns) == 4 else []
         if task[0] == "g":
-            return [f'"answer", "{task}", "ok", "go", "on"'] if self.last(task)["kind"] == "GateOpened" else []
+            last = self.last(task)
+            asked = f"ok@{last.get('id')}"
+            return [f'"answer", "{task}", "{asked}", "go", "on"'] if last["kind"] == "GateOpened" else []
         return []
 
     def last(self, task):
