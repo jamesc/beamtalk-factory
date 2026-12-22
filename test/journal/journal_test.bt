@@ -33,11 +33,8 @@ TestCase subclass: JournalTest
   /// A writer that writes half of the record, then reports a full disk.
   tornWriter -> Block(Binary, String, Result(Nil, String)) =>
     [:data :path |
-      half := Erlang binary
-        part: data
-        with: 0
-        with: (Erlang erlang div: (Erlang erlang byte_size: data) with: 2)
-      File appendBinary: path contents: half
+      bytes := Binary fromIolist: data
+      File appendBinary: path contents: (bytes part: 0 size: (bytes size div: 2))
       Result error: "no space left on device"
     ]
 
@@ -211,8 +208,10 @@ TestCase subclass: JournalTest
     self start: "t-2" on: j
     j stop
     record := ((JournalEvent stageEntered: "café" attempt: 1) stamped: 5 task: "t-1" at: 1) encode
-    {at, _} := Erlang binary match: record with: "é"
-    cut := Erlang binary part: record with: 0 with: at + 1
+    bytes := Binary fromIolist: record
+    at := bytes indexOf: (Binary fromIolist: "é")
+    // one byte into the two-byte é
+    cut := bytes part: 0 size: at + 1
     File appendBinary: (self fileFor: "t-1") contents: cut
     j2 := self open
     self assert: (j2 events: "t-1") size equals: 4
@@ -312,3 +311,86 @@ TestCase subclass: JournalTest
     self should: [self open] raise: #instantiation_error
     self assert: (File readAll: path) unwrap equals: before
     self deny: (File exists: path ++ ".corrupt")
+
+  // --- Failed syncs and failed repairs ---
+
+  /// A writer whose first write reaches the file but fails to sync.
+  syncFailsOnce -> Block(Binary, String, Result(Nil, String)) =>
+    marker := self.dir ++ "/sync-failed"
+    [:data :path |
+      (File exists: marker)
+        ifTrue: [JournalWriter append: data to: path]
+        ifFalse: [
+          File writeAll: marker contents: ""
+          File appendBinary: path contents: data
+          Result error: "fsync failed"
+        ]
+    ]
+
+  testReloadWritesAgainAFileWhoseSyncFailed =>
+    j := Journal spawnWith: #{#dataDir => self.dir, #writer => self syncFailsOnce}
+    created := JournalEvent taskCreated: "m" prompt: "p" target: "t"
+    self should: [j append: created task: "t-1"] raise: #resource_error
+    path := self fileFor: "t-1"
+    // a second name for the file as it is now: a rewrite leaves it behind
+    Erlang file make_link: path new: path ++ ".unsynced"
+    self assert: j reload isEmpty
+    File appendBinary: path ++ ".unsynced" contents: "old file"
+    self deny: ((File readAll: path) unwrap includesSubstring: "old file")
+    self
+      assert: (j task: "t-1") lastEventId
+      equals: 1
+    self
+      assert: (j append: (JournalEvent stageEntered: "a" attempt: 1) task: "t-1") eventId
+      equals: 2
+    j stop
+
+  testAFailedResyncRefusesAppendsUntilALaterReload =>
+    j := Journal spawnWith: #{#dataDir => self.dir, #writer => self syncFailsOnce}
+    created := JournalEvent taskCreated: "m" prompt: "p" target: "t"
+    self should: [j append: created task: "t-1"] raise: #resource_error
+    path := self fileFor: "t-1"
+    File mkdirAll: path ++ ".tmp"
+    self assert: j reload size equals: 1
+    self assert: (j faults first reason includesSubstring: "cannot sync")
+    self assert: (j task: "t-1") lastEventId equals: 1
+    stage := JournalEvent stageEntered: "a" attempt: 1
+    self should: [j append: stage task: "t-1"] raise: #resource_error
+    File deleteAll: path ++ ".tmp"
+    self assert: j reload isEmpty
+    self assert: (j append: stage task: "t-1") eventId equals: 2
+    j stop
+
+  testAFileThatCannotBeRepairedDoesNotStopTheOthers =>
+    // the bad tail cannot be saved for one task, the file cannot be cut for another
+    j := self open
+    self start: "t-1" on: j
+    self start: "t-2" on: j
+    self start: "t-3" on: j
+    j stop
+    nl := String fromCodePoint: 10
+    File appendBinary: (self fileFor: "t-1") contents: "junk" ++ nl
+    File appendBinary: (self fileFor: "t-2") contents: "junk" ++ nl
+    File mkdirAll: (self fileFor: "t-1") ++ ".corrupt"
+    File mkdirAll: (self fileFor: "t-2") ++ ".tmp"
+    j2 := self open
+    self
+      assert: (j2 faults collect: [:f | f file])
+      equals: #((self fileFor: "t-1"), (self fileFor: "t-2"))
+    self assert: (j2 faults first reason includesSubstring: "repair failed")
+    stage := JournalEvent stageCompleted: "work" outputs: #{}
+    self assert: (j2 append: stage task: "t-3") eventId equals: 5
+    #("t-1", "t-2") do: [:id |
+      self assert: (j2 events: id) size equals: 4
+      self should: [j2 append: stage task: id] raise: #resource_error
+    ]
+    File deleteAll: (self fileFor: "t-1") ++ ".corrupt"
+    File deleteAll: (self fileFor: "t-2") ++ ".tmp"
+    self assert: j2 reload size equals: 2
+    self assert: (j2 append: stage task: "t-1") eventId equals: 5
+    self assert: (j2 append: stage task: "t-2") eventId equals: 5
+    // its tail was saved before the cut failed: the retries saved it once only
+    saved := (File readAll: (self fileFor: "t-2") ++ ".corrupt") unwrap
+    self assert: saved equals: "junk" ++ nl
+    self assert: j2 reload isEmpty
+    j2 stop
