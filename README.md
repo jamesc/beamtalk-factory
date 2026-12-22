@@ -67,10 +67,28 @@ FactoryService cancel: id
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
   delete it and retry the task, or cancel it.
-- **Not yet:** an agent doesn't get its worker's skills.
+- **Skills** are written into the task's workspace directory, next to the
+  checkouts and not into them, so they don't show in a checkout's `git status`:
+  `.claude/skills` for Claude Code, `.agents/skills` for Codex. Each agent start
+  writes them afresh.
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.
+
+### On your own machine
+
+- **Your personal skills come first.** In Claude Code a skill in your
+  `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`) replaces a worker's skill
+  whose folder has the same name. The log then has a warning that names it. Only
+  the folder names there are looked at. Codex offers the agent both.
+- **Data inside a repository.** `FACTORY_DATA` is `.factory` in the directory
+  the service starts in. If that is in a git repository, `git status` there shows
+  one untracked directory, `.factory/`, with the journals, the workspaces and the
+  skills in it. `git add .` would add it. Put `.factory/` into the repository's
+  `.gitignore` or `.git/info/exclude`, or set `FACTORY_DATA` to a directory
+  outside. (This repository ignores it.) An agent may then also find that
+  repository's own skills, as both CLIs look in the parent directories up to the
+  root of a repository.
 
 ## License
 

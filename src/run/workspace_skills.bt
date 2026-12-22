@@ -1,0 +1,218 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// WorkspaceSkills — puts a worker's skills where its agent looks for them.
+///
+/// | Harness | Directory in the workspace |
+/// |---|---|
+/// | `claude-code` | `.claude/skills/<name>/` |
+/// | `codex` | `.agents/skills/<name>/` |
+///
+/// The agent starts in the workspace directory, and the repositories are
+/// checked out below it. So the skills are outside every checkout and never show
+/// in its `git status`.
+///
+/// **Ours or not.** `list` is a file outside the workspace that names the skill
+/// folders written here. Each `install` deletes those and writes the current
+/// ones afresh, so a changed skill arrives and a removed one goes. The list is
+/// written before the folders. Whatever a crash leaves is therefore on it, and
+/// the next `install` starts over.
+///
+/// **What it refuses**, before it touches anything, with an `#argument_error`:
+/// a skill whose files would leave its folder or overwrite each other; a
+/// directory that is a symbolic link or lies in a checkout; and a skill folder
+/// of the same name that it didn't write.
+///
+/// **Same name elsewhere.** Nothing is overwritten. Claude Code uses these for
+/// the plain name, and a skill in a checkout as `<directory>:<name>`; Codex
+/// doesn't look into a checkout below its working directory. In Claude Code a
+/// personal skill, or one of the machine's administrator, wins over these:
+/// `hiddenBy:` finds the personal ones.
+///
+/// The caller must hold the `WorkspaceLease`.
+typed Value subclass: WorkspaceSkills
+  field: workspace :: String
+  field: list :: String
+  field: directory :: String
+  field: skills :: List(Skill) = #()
+
+  /// Where the agent of each harness looks, from its working directory.
+  class directories -> Dictionary(String, String) =>
+    #{"claude-code" => ".claude/skills", "codex" => ".agents/skills"}
+
+  /// The directory for `harness`, or nil if that isn't known.
+  class directoryFor: harness :: String -> String | Nil =>
+    self directories at: harness ifAbsent: [nil]
+
+  // --- Installing ---
+
+  /// Makes the skill folders match `skills`. `fresh` says that the workspace was
+  /// just built, so that a list of an earlier one means nothing.
+  install: fresh :: Boolean -> Result(Boolean, Exception) =>
+    (fresh and: [File exists: self.list]) ifTrue: [
+      dropped := File delete: self.list
+      dropped isError
+        ifTrue: [^Result error: (self errorOf: #resource_error hint: dropped error message)]
+    ]
+    ours := self listed
+    wanted := self.skills collect: [:s | self.directory ++ "/" ++ s name]
+    (ours isEmpty and: [wanted isEmpty]) ifTrue: [^Result ok: true]
+    why := self objectionTo: wanted ours: ours
+    why isNil ifFalse: [^Result error: (self errorOf: #argument_error hint: why)]
+    [self replace: ours with: wanted]
+      on: Error
+      do: [:e | ^Result error: (self errorOf: #resource_error hint: (e hint ifNil: [e message]))]
+    Result ok: true
+
+  replace: ours :: List(String) with: wanted :: List(String) -> Boolean =>
+    self record: (ours ++ wanted) unique
+    ours do: [:folder | self remove: folder]
+    self.skills do: [:skill | self write: skill]
+    self record: wanted
+
+  write: skill :: Skill -> Boolean =>
+    folder := "{self.workspace}/{self.directory}/{skill name}"
+    skill files keysAndValuesDo: [:path :file |
+      target := folder ++ "/" ++ path
+      (File mkdirAll: (self parentOf: target)) unwrap
+      (File writeBinary: target contents: file content) unwrap
+      file executable ifTrue: [(Erlang file change_mode: target with: 493) unwrap]
+    ]
+    true
+
+  remove: folder :: String -> Boolean =>
+    path := self.workspace ++ "/" ++ folder
+    (self exists: path) ifTrue: [(File deleteAll: path) unwrap]
+    true
+
+  // --- The list ---
+
+  /// The folders written here before. The agent can reach this file, so a line
+  /// that names anything but a skill folder is ignored: it would be deleted.
+  listed -> List(String) =>
+    (File readAll: self.list) match: [
+      Result ok: text -> text lines select: [:line | self isSkillFolder: line];
+      Result error: _ -> #()
+    ]
+
+  isSkillFolder: line :: String -> Boolean =>
+    WorkspaceSkills directories values anySatisfy: [:known |
+      (line startsWith: known ++ "/") and: [self isName: (line drop: known size + 1)]
+    ]
+
+  /// Whole or not at all: the new list replaces the old one.
+  record: folders :: List(String) -> Boolean =>
+    (File mkdirAll: (self parentOf: self.list)) unwrap
+    (File writeAll: self.list ++ ".new" contents: (folders join: "\n")) unwrap
+    (File rename: self.list ++ ".new" to: self.list) unwrap
+    true
+
+  // --- Checks ---
+
+  /// Why the skills can't be written, or nil.
+  objectionTo: wanted :: List(String) ours: ours :: List(String) -> String | Nil =>
+    self.skills do: [:skill |
+      why := self objectionToFilesOf: skill
+      why isNil ifFalse: [^why]
+    ]
+    (self clashIn: (self.skills collect: [:s | s name])) ifTrue: [^"two skills have the same name"]
+    used := (ours collect: [:folder | self parentOf: folder]) ++ #(self.directory)
+    used unique do: [:each |
+      why := self objectionToDirectory: each
+      why isNil ifFalse: [^why]
+    ]
+    wanted do: [:folder |
+      ((self exists: self.workspace ++ "/" ++ folder) and: [(ours includes: folder) not]) ifTrue: [
+        ^"'{folder}' is already in the workspace and was not put there for the worker; rename the skill, or remove the folder (a setup command may create it)"
+      ]
+    ]
+    nil
+
+  objectionToFilesOf: skill :: Skill -> String | Nil =>
+    (self isName: skill name) ifFalse: [^"'{skill name}' can't be the name of a skill's folder"]
+    paths := skill files keys asList
+    paths do: [:path |
+      (self staysInside: path)
+        ifFalse: [^"skill '{skill name}' has a file outside its folder: '{path}'"]
+    ]
+    (self clashIn: paths) ifTrue: [
+      ^"skill '{skill name}' has files whose names differ only in upper and lower case or in their Unicode form, or a file named like a directory"
+    ]
+    nil
+
+  /// The rule of the Agent Skills format, which leaves no room for a path.
+  isName: name :: String -> Boolean =>
+    name size <= 64 and: [name matchesRegex: "^[a-z0-9]+(-[a-z0-9]+)*\\z"]
+
+  staysInside: path :: String -> Boolean =>
+    parts := path split: "/"
+    (path includesSubstring: (String fromCodePoint: 0)) not
+      and: [(parts anySatisfy: [:part | #("", ".", "..") includes: part]) not]
+
+  /// Whether two of `paths` are one file on a disk that, like a Mac's, takes
+  /// upper and lower case and the Unicode forms of a letter for the same; or one
+  /// is a directory of another.
+  clashIn: paths :: List(String) -> Boolean =>
+    folded := paths collect: [:path | self fold: path]
+    files := folded asSet
+    files size < paths size or: [
+      folded anySatisfy: [:path |
+        parts := path split: "/"
+        (1 to: parts size - 1) anySatisfy: [:n | files includes: ((parts take: n) join: "/")]
+      ]
+    ]
+
+  fold: path :: String -> String =>
+    form :: Binary := Erlang unicode characters_to_nfc_binary: path lowercase
+    form asString unwrap
+
+  /// Each step down to `wanted` must be a plain directory, or not there yet,
+  /// and not a checkout.
+  objectionToDirectory: wanted :: String -> String | Nil =>
+    at := self.workspace
+    steps := wanted split: "/"
+    (self exists: at ++ "/.git") ifTrue: [
+      ^"the workspace directory is itself a checkout, so skills would show up in its commits"
+    ]
+    steps do: [:step |
+      at := at ++ "/" ++ step
+      (Erlang file read_link: at) isOk
+        ifTrue: [^"'{wanted}' in the workspace is, or goes through, a symbolic link"]
+      ((self exists: at) and: [(File isDirectory: at) not])
+        ifTrue: [^"'{wanted}' in the workspace is not a directory"]
+      (self exists: at ++ "/.git")
+        ifTrue: [^"'{wanted}' lies in a checkout; give that repository another 'name'"]
+    ]
+    nil
+
+  // --- Personal skills ---
+
+  /// The names of the skills that the agent won't use, because the person whose
+  /// account it runs under has one of the same name. `env` is the agent's own
+  /// environment. Only the names of the folders are looked at. Codex offers both.
+  hiddenBy: env :: Dictionary(String, String) -> List(String) =>
+    self.directory =:= ".claude/skills" ifFalse: [^#()]
+    home := self variable: "HOME" in: env
+    config := (self variable: "CLAUDE_CONFIG_DIR" in: env)
+      ifNil: [home isNil ifTrue: [^#()] ifFalse: [home ++ "/.claude"]]
+    personal := (File listDirectory: config ++ "/skills") match: [
+      Result ok: names -> names;
+      Result error: _ -> #()
+    ]
+    (self.skills collect: [:s | s name]) select: [:name | personal includes: name]
+
+  variable: name :: String in: env :: Dictionary(String, String) -> String | Nil =>
+    env at: name ifAbsent: [System getEnv: name]
+
+  // --- Helpers ---
+
+  /// Whether there is anything at `path`: also a symbolic link that leads
+  /// nowhere, or a special file.
+  exists: path :: String -> Boolean => (Erlang file read_link_info: path) isOk
+
+  parentOf: path :: String -> String =>
+    parts := path split: "/"
+    (parts take: parts size - 1) join: "/"
+
+  errorOf: kind :: ExceptionKind hint: hint :: String -> Exception =>
+    FactoryError kind: kind class: #WorkspaceSkills selector: #install: hint: hint

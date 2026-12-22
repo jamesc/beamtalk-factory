@@ -28,6 +28,9 @@ if [ -e ../../pid ] && ps -o stat= -p "$(cat ../../pid)" | grep -qv '^Z'; then
   touch ../../overlap
 fi
 echo $$ > ../../pid
+# The skills it finds when it starts.
+rm -rf ../../skills-seen
+[ -d .claude/skills ] && cp -Rp .claude/skills ../../skills-seen
 echo '{"type":"system","subtype":"hook"}'
 while read -r line; do
   if [ -n "$rejected" ]; then

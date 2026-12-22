@@ -1,0 +1,195 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `WorkspaceSkills` on a plain directory. For a whole run see `RunReloadTest`.
+TestCase subclass: WorkspaceSkillsTest
+  field: tmpDir :: String = ""
+
+  setUp =>
+    self.tmpDir := (File absolutePath: "target/bt-test-tmp/skills-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.tmpDir ++ "/ws"
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  // --- Helpers ---
+  skill: name files: files =>
+    Skill new: #{
+      #name => name,
+      #files => (files
+        collect: [:text | SkillFile content: (Binary fromIolist: text) executable: false]
+      )
+    }
+
+  skill: name =>
+    self skill: name files: #{"SKILL.md" => name, "docs/a.md" => "a"}
+
+  install: skills => self install: skills for: "claude-code" fresh: false
+
+  install: skills for: harness fresh: fresh =>
+    (WorkspaceSkills
+      workspace: self.tmpDir ++ "/ws"
+      list: self.tmpDir ++ "/.skills/ws"
+      directory: (WorkspaceSkills directories at: harness)
+      skills: skills
+    ) install: fresh
+
+  at: path => self.tmpDir ++ "/ws/" ++ path
+
+  write: path =>
+    parts := (self at: path) split: "/"
+    File mkdirAll: ((parts take: parts size - 1) join: "/")
+    File writeAll: (self at: path) contents: "theirs"
+
+  /// The files of the workspace, by path.
+  files =>
+    (OS run: "sh -c 'cd {self.tmpDir}/ws && find . ! -type d | sort'") lines
+      reject: [:line | line isEmpty]
+
+  assertRefused: skills because: text =>
+    before := self files
+    result := self install: skills
+    self assert: result isError
+    self assert: result error kind equals: #argument_error
+    self assert: (result error hint includesSubstring: text)
+    self assert: self files equals: before
+
+  // --- Writing ---
+  testFoldersFollowTheSkills =>
+    self assert: (self install: #((self skill: "a"), (self skill: "b"))) isOk
+    self write: ".claude/skills/a/left-by-the-agent"
+    self assert: (self install: #((self skill: "a" files: #{"SKILL.md" => "new"}))) isOk
+    self assert: self files equals: #("./.claude/skills/a/SKILL.md")
+    self assert: (File readAll: (self at: ".claude/skills/a/SKILL.md")) unwrap equals: "new"
+    self assert: (self install: #()) isOk
+    self assert: self files equals: #()
+
+  testAnotherHarnessMovesThem =>
+    self install: #((self skill: "a"))
+    self assert: (self install: #((self skill: "a")) for: "codex" fresh: false) isOk
+    self assert: self files equals: #("./.agents/skills/a/SKILL.md", "./.agents/skills/a/docs/a.md")
+
+  testOtherFilesNextToThemStay =>
+    self write: ".claude/settings.json"
+    self write: ".claude/skills/theirs/SKILL.md"
+    self install: #((self skill: "a"))
+    self install: #()
+    self assert: self files equals: #("./.claude/settings.json", "./.claude/skills/theirs/SKILL.md")
+
+  // --- Interrupted ---
+
+  /// A file that can't be written stops it halfway.
+  testWhatAnInterruptedWriteLeavesIsOurs =>
+    long := "x" repeat: 300
+    broken := self skill: "a" files: (#{"SKILL.md" => "half"} at: long put: "x")
+    result := self install: #(broken)
+    self assert: result error kind equals: #resource_error
+    self assert: (File isDirectory: (self at: ".claude/skills/a"))
+    self assert: (self install: #((self skill: "a"))) isOk
+    self assert: self files equals: #("./.claude/skills/a/SKILL.md", "./.claude/skills/a/docs/a.md")
+
+  testAnInterruptedDeletionIsFinished =>
+    self install: #((self skill: "a"), (self skill: "b"))
+    File delete: (self at: ".claude/skills/a/SKILL.md")
+    File deleteAll: (self at: ".claude/skills/b")
+    self assert: (self install: #((self skill: "b"))) isOk
+    self assert: self files equals: #("./.claude/skills/b/SKILL.md", "./.claude/skills/b/docs/a.md")
+
+  /// The list of a workspace that is gone says nothing about the new one.
+  testARebuiltWorkspaceStartsWithoutAList =>
+    #(#(), #((self skill: "b"))) do: [:skills |
+      self install: #((self skill: "a"))
+      File deleteAll: self.tmpDir ++ "/ws"
+      self write: ".claude/skills/a/SKILL.md"
+      self assert: (self install: skills for: "claude-code" fresh: true) isOk
+      self assert: (self install: #()) isOk
+      self assert: self files equals: #("./.claude/skills/a/SKILL.md")
+      File deleteAll: self.tmpDir ++ "/ws/.claude"
+    ]
+
+  /// The agent can write to the list.
+  testTheListCanNotDeleteAnythingElse =>
+    self install: #((self skill: "a"))
+    self write: "app/file"
+    lines := #(
+      "app", "../ws/app", ".claude/skills/../../app", ".claude/skills/", "", ".claude/skills/a"
+    )
+    File writeAll: self.tmpDir ++ "/.skills/ws" contents: (lines join: "\n")
+    self assert: (self install: #()) isOk
+    self assert: self files equals: #("./app/file")
+
+  // --- Refused ---
+  testAFolderOfTheSameNameIsNotOverwritten =>
+    self write: ".claude/skills/a/SKILL.md"
+    self assertRefused: #((self skill: "b"), (self skill: "a")) because: "already in the workspace"
+
+  testLinksAreNotFollowed =>
+    File mkdirAll: self.tmpDir ++ "/home/skills"
+    #(".claude", ".claude/skills") do: [:link |
+      File mkdirAll: (self at: ".claude")
+      (link =:= ".claude") ifTrue: [File deleteAll: (self at: ".claude")]
+      Erlang file make_symlink: self.tmpDir ++ "/home" with: (self at: link)
+      self assertRefused: #((self skill: "a")) because: "symbolic link"
+      // `File delete:` can't remove a link to a directory.
+      File deleteAll: (self at: link)
+    ]
+    self assert: (File listDirectory: self.tmpDir ++ "/home") unwrap equals: #("skills")
+
+  /// Written before the agent turned the directory into a link.
+  testOurFoldersAreNotDeletedThroughALink =>
+    self install: #((self skill: "a"))
+    File rename: (self at: ".claude") to: self.tmpDir ++ "/home"
+    Erlang file make_symlink: self.tmpDir ++ "/home" with: (self at: ".claude")
+    self assertRefused: #() because: "symbolic link"
+    self assert: (File exists: self.tmpDir ++ "/home/skills/a/SKILL.md")
+
+  testCheckoutsAreLeftAlone =>
+    self write: ".claude/.git/HEAD"
+    self assertRefused: #((self skill: "a")) because: "lies in a checkout"
+    File deleteAll: (self at: ".claude")
+    self write: ".git"
+    self assertRefused: #((self skill: "a")) because: "itself a checkout"
+
+  testNamesThatLeaveTheFolder =>
+    #("..", ".", "", "a/b", "/etc", "A", "a\n")
+      do: [:name | self assertRefused: #((self skill: name)) because: "can't be the name"]
+    #("../x", "/etc/x", "a/../../x", "a//x", "./x", "a/", "a" ++ (String fromCodePoint: 0))
+      do: [:path |
+        self
+          assertRefused: #((self skill: "a" files: (#{} at: path put: "x")))
+          because: "outside its folder"
+      ]
+
+  /// On a Mac each pair is one file.
+  testNamesThatAreOneFileOnAMac =>
+    composed := String fromCodePoint: 233
+    split := "e" ++ (String fromCodePoint: 769)
+    #(
+      #{"Read.md" => "1", "read.md" => "2"},
+      ((#{} at: composed put: "1") at: split put: "2"),
+      #{"docs" => "1", "Docs/a" => "2"}
+    )
+      do: [:files | self assertRefused: #((self skill: "a" files: files)) because: "differ only"]
+    self assertRefused: #((self skill: "a"), (self skill: "a")) because: "same name"
+
+  // --- Personal skills ---
+  hidden: harness env: env =>
+    (WorkspaceSkills
+      workspace: "/none"
+      list: "/none"
+      directory: (WorkspaceSkills directories at: harness)
+      skills: #((self skill: "a"), (self skill: "b"))
+    ) hiddenBy: env
+
+  testPersonalSkillsOfTheSameNameAreFound =>
+    File mkdirAll: self.tmpDir ++ "/.claude/skills/b"
+    File mkdirAll: self.tmpDir ++ "/other/skills/a"
+    home := #{"HOME" => self.tmpDir}
+    self assert: (self hidden: "codex" env: home) equals: #()
+    other := home at: "CLAUDE_CONFIG_DIR" put: self.tmpDir ++ "/other"
+    self assert: (self hidden: "claude-code" env: other) equals: #("a")
+    // Only without that variable in the environment of the tests themselves.
+    (System getEnv: "CLAUDE_CONFIG_DIR") isNil
+      ifTrue: [self assert: (self hidden: "claude-code" env: home) equals: #("b")]
