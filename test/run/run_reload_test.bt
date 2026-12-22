@@ -31,38 +31,8 @@ TestCase subclass: RunReloadTest
     )
       collect: [:name | "bt@factory@run@" ++ name]
 
-  /// Builds two changed versions of `liveModules`. The code must differ: the VM
-  /// re-binds old closures to a module that is loaded again unchanged, which
-  /// would hide a stale one. So each version is made from the compiler's Core
-  /// output with one more function.
   buildVersions =>
-    #(1, 2) do: [:version |
-      dir := self.tmpDir ++ "/v{version}"
-      File mkdirAll: dir
-      self liveModules do: [:m |
-        core := (File readAll: "_build/dev/ebin/{m}.core") unwrap
-        File writeAll: dir ++ "/{m}.core" contents: (self changed: core version: version)
-      ]
-    ]
-    // Two compilers side by side.
-    Erlang os cmd: "cd {self.tmpDir} && for v in v1 v2; do (cd $v && erlc *.core) & done; wait"
-
-  /// Loads a built version, purging the code before the current one. Loading
-  /// both leaves nothing of the original.
-  reload: version =>
-    self liveModules do: [:m | self load: self.tmpDir ++ "/v{version}/" ++ m]
-
-  changed: core version: version =>
-    extra := "'reload_marker_{version}'/0"
-    whole := (core replaceFirst: "' [" with: "' [{extra}, ") trim
-    (whole take: whole size - 3) ++ extra ++ " = fun () -> {version}\nend\n"
-
-  load: path =>
-    module := Erlang erlang binary_to_existing_atom: (path split: "/") last
-    beam := (File readBinary: path ++ ".beam") unwrap
-    Erlang code purge: module
-    loaded := Erlang code load_binary: module filename: #() binary: beam
-    self assert: loaded equals: {#module, module}
+    ReloadFixture build: self liveModules in: self.tmpDir ++ "/code"
 
   spec: harness config: config =>
     RunSpec new: #{
@@ -94,13 +64,12 @@ TestCase subclass: RunReloadTest
 
   // --- Hot code loading ---
   testARunOutlivesTwoReloadsBetweenTurns =>
-    self buildVersions
+    code := self buildVersions
     run := Run start: self claudeSpec owner: self.owner
     run turn: "one" title: "T"
     self wait: self.owner for: #awaitTurn: with: #(1)
     before := self.owner events size
-    self reload: 1
-    self reload: 2
+    code loadTwice
     run turn: "two" title: "T"
     run finish
     out := self wait: self.owner for: #awaitOutcome with: #()
@@ -112,7 +81,7 @@ TestCase subclass: RunReloadTest
     self assert: self.owner events size equals: 6
 
   testATurnGoesOnAcrossReloads =>
-    self buildVersions
+    code := self buildVersions
     d := RunStubDirector spawnWith: #{#sessions => #(#{#turns => #(#busy)})}
     run := Run
       start: (self spec: "stub" config: #{"director" => d})
@@ -122,7 +91,7 @@ TestCase subclass: RunReloadTest
     #(1, 2) do: [:version |
       seen := self.owner events size
       self until: [self.owner events size > (seen + 2)]
-      self reload: version
+      code load: version
     ]
     seen := self.owner events size
     self until: [self.owner events size > (seen + 2)]
@@ -134,7 +103,7 @@ TestCase subclass: RunReloadTest
   /// The backend is busy with one call through both reloads, and could not
   /// resume, so losing the attempt would lose the run.
   testAnAttemptWaitingForItsBackendOutlivesTwoReloads =>
-    self buildVersions
+    code := self buildVersions
     d := RunStubDirector spawnWith: #{#sessions => #(#{#turns => #(#ok, #held, #ok)})}
     run := Run
       start: ((self spec: "stub" config: #{"director" => d})
@@ -146,8 +115,7 @@ TestCase subclass: RunReloadTest
     run turn: "two" title: "T"
     run finish
     self wait: d for: #awaitHeld with: #()
-    self reload: 1
-    self reload: 2
+    code loadTwice
     d releaseStep
     out := self wait: self.owner for: #awaitOutcome with: #()
     self assert: out status equals: #completed
@@ -156,7 +124,7 @@ TestCase subclass: RunReloadTest
     self assert: d prompts equals: #("one", "two")
 
   testAGuardStoppingAHungBackendOutlivesTwoReloads =>
-    self buildVersions
+    code := self buildVersions
     d := RunStubDirector spawnWith: #{#sessions => #(#{#turns => #(#quiet), #hangsOnStop => true})}
     run := Run
       start: (self spec: "stub" config: #{"director" => d})
@@ -167,14 +135,13 @@ TestCase subclass: RunReloadTest
     // with the run dead, only the guard knows the backend
     run kill
     self wait: d for: #awaitPrompt: with: #(2)
-    self reload: 1
-    self reload: 2
+    code loadTwice
     self assert: (self wait: d for: #awaitGone: with: #(1))
 
   /// The guard keeps looking whether the workspace is quiet; a look may be lost
   /// with a reload, but not the run.
   testARunWaitingForItsWorkspaceOutlivesTwoReloads =>
-    self buildVersions
+    code := self buildVersions
     ws := self.tmpDir ++ "/ws/t-1"
     File mkdirAll: ws
     // Its first line says that it has got to the directory.
@@ -190,8 +157,7 @@ TestCase subclass: RunReloadTest
     guard := Erlang maps get: #guard map: (Erlang sys get_state: run pid)
     leased := [Erlang maps get: #leased map: (Erlang sys get_state: guard pid)]
     self until: leased
-    self reload: 1
-    self reload: 2
+    code loadTwice
     self assert: guard isAlive
     self assert: run status phase equals: #preparing
     left close

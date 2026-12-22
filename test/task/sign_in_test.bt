@@ -35,11 +35,13 @@ TestCase subclass: SignInTest
     self assert: found size equals: 1
     found first
 
-  /// `n` tasks of which the first is held, as nobody is signed in.
+  /// `n` tasks, of which one is held, as nobody is signed in. That one comes
+  /// first in the answer; any of them may have got the slot first.
   start: n in: fx =>
     ids := (1 to: n) collect: [:i | fx start: "p{i}"]
     fx until: [(self held: fx) size =:= 1]
-    ids asList
+    first := (self held: fx) first taskId
+    #(first) ++ (ids asList reject: [:id | id =:= first])
 
   // --- Tests ---
   testOneRetryLetsTenTasksGoOn =>
@@ -60,7 +62,7 @@ TestCase subclass: SignInTest
     ids := (1 to: 10) collect: [:i | fx start: "p{i}"]
     fx until: [(self held: fx) isEmpty not]
     // Whatever still runs ends too.
-    fx until: [(fx dispatcher status detect: [:t | t phase =:= #running] ifNone: [nil]) isNil]
+    fx until: [fx dispatcher status allSatisfy: [:t | #(#held, #queued) includes: t phase]]
     count := fx director spawns
     self assert: count <= 4
     self assert: (self held: fx) size equals: count
@@ -122,19 +124,58 @@ TestCase subclass: SignInTest
     fx until: [(fx phaseOf: other) =:= #held]
     self assert: fx dispatcher signInProblems equals: #()
 
-  /// The tasks find a dispatcher by its name, as in the service.
   testANewDispatcherKnowsThePause =>
-    fx := self runs: 1 sessions: #(self signedOut, self always: (self turn: #ok))
-    fx dispatcher stop
-    name := #sign_in_test_dispatcher
-    old := fx withDispatcher: (fx newDispatcher: name)
+    old := self named: #(self signedOut, self always: (self turn: #ok)) runs: 1
     ids := self start: 2 in: old
-    old dispatcher kill
-    again := fx withDispatcher: (fx newDispatcher: name)
+    fx := self restarted: old
+    self assert: ((self problem: fx) includesSubstring: "(1 waiting)")
+    fx dispatcher retry: ids first
+    ids do: [:id | fx awaitClosed: id]
+
+  /// The parts with a named dispatcher, by which tasks find the next one.
+  named: sessions runs: n =>
+    fx := self runs: n sessions: sessions
+    fx dispatcher stop
+    fx withDispatcher: (fx newDispatcher: #sign_in_test_dispatcher)
+
+  restarted: fx =>
+    // Killed already in some tests, which changes nothing.
+    [fx dispatcher kill] on: Error do: [:_ | nil]
+    again := fx withDispatcher: (fx newDispatcher: #sign_in_test_dispatcher)
     self.holder keep: again
-    self assert: ((self problem: again) includesSubstring: "(1 waiting)")
-    again dispatcher retry: ids first
-    ids do: [:id | again awaitClosed: id]
+    again
+
+  testANewDispatcherKnowsTheTest =>
+    old := self named: #(self signedOut, self turn: #held, self always: (self turn: #ok)) runs: 2
+    a := old start: "a"
+    old until: [(self held: old) size =:= 1]
+    b := old start: "b"
+    old dispatcher retry: a
+    old director awaitHeld
+    fx := self restarted: old
+    self assert: ((self problem: fx) endsWith: "task {a} is trying it now")
+    self assert: (fx phaseOf: b) equals: #queued
+    fx director releaseStep
+    #(a, b) do: [:id | fx awaitClosed: id]
+
+  /// The model answers while there is no dispatcher to hear it.
+  testANewDispatcherHearsThatTheSignInWorks =>
+    sessions := #(self signedOut, self turn: #lateAnswers, self turn: #ok)
+    old := self named: sessions runs: 2
+    a := old start: "a"
+    old until: [(self held: old) size =:= 1]
+    b := old start: "b"
+    old dispatcher retry: a
+    old director awaitHeld
+    old dispatcher kill
+    task := old taskFor: a
+    self assert: task signInRetry equals: #trying
+    old director releaseStep
+    old until: [task signInRetry =:= #works]
+    fx := self restarted: old
+    fx awaitClosed: b
+    self assert: (fx phaseOf: a) equals: #running
+    self assert: fx dispatcher signInProblems equals: #()
 
   isFromModel: method raw: raw usage: usage =>
     (RunEvent fromBackend: #{"method" => method, "raw" => raw, "usage" => usage}) isFromModel
