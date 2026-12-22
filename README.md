@@ -17,13 +17,13 @@ refused at load.
 From nothing to one finished task on your own Mac (or Linux), with Claude Code as
 the agent. It uses your Claude account.
 
-**1. Install** Erlang/OTP 28 or 29 and the edge build of Beamtalk, which exists for
+**1. Install** Erlang/OTP 28 or 29 and the nightly build of Beamtalk, which exists for
 Macs with Apple silicon and for Linux on x86-64. You also need git and
 [Claude Code](https://claude.com/claude-code).
 
 ```bash
 brew install erlang
-curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --edge
+curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --nightly
 export PATH="$HOME/.beamtalk/bin:$PATH"
 beamtalk doctor     # checks the installation
 claude              # sign in once, then leave it with /exit
@@ -157,9 +157,10 @@ older question is refused.
 
 ## Building
 
-Needs a build of Beamtalk from 22 December 2026 or later, such as the edge build.
-Older ones build the project and pass its tests, but refuse the `--connect`
-commands below. That includes the nightly build of 20 December.
+Needs the nightly build of Beamtalk of 22 December 2026 (`0.10.0-nightly+c091257`)
+or a later one; `beamtalk --version` shows yours. `min-beamtalk` in `beamtalk.toml`
+can only say 0.10.0, which older nightlies are too. With one of those, no git or
+setup command starts.
 
 ```bash
 just build
@@ -296,6 +297,11 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   agent can also read what the service's user can read, such as a `.env` file. Values written out in the
   `env` or `headers` of an MCP server are masked in the journal and the log. Those
   in its `args` are not: if the agent repeats one, it can end up in there.
+- **Setup commands and git** don't get the service's environment, only the
+  secrets of the workers whose setup it is and these variables: `PATH`, `HOME`,
+  `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `TZ`, `USER` and `SSH_AUTH_SOCK`. So a clone
+  signs in with what git finds under `HOME`, such as a credential helper or an SSH
+  key. A login never gets into the clone's `.git/config`.
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.

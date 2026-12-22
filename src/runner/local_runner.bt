@@ -25,10 +25,9 @@
 /// - Commands start with a clean environment: a short allow-list (PATH, HOME,
 ///   LANG, LC_ALL, TERM, TMPDIR, TZ, USER, SSH_AUTH_SOCK) plus the runner's
 ///   `env`. Nothing else from the BEAM's environment is visible to them.
-/// - The environment reaches the command through a pipe to its shell, never as
-///   process arguments, which any user of the machine can list. So every name
-///   in `env` must be one a shell can set: letters, digits and `_`, not
-///   starting with a digit.
+/// - That environment is handed over by `Subprocess`, never as process
+///   arguments, which any user of the machine can list. Every name in `env` must
+///   be one a shell can set: letters, digits and `_`, not starting with a digit.
 /// - Every command has a deadline (`timeoutMs`) enforced here, reads stdin
 ///   from /dev/null and cannot prompt for git credentials. On expiry (or when
 ///   a command's output file passes `outputLimitBytes`, 8 MB by default,
@@ -48,8 +47,11 @@
 ///   `env:`, and like every `env` value they are then masked in errors.
 /// - Values in `env` are secrets: command text and output are masked
 ///   (longest value first; each line of a multi-line value too; values under
-///   4 characters are not masked) and the values are never printed. A token
-///   embedded in a clone URL is written to `.git/config` by git.
+///   4 characters are not masked) and the values are never printed.
+/// - A login in an `https` clone URL is cut out of it (see `CloneUrl`): git gets
+///   it through its environment, for that host and that checkout only. It is not
+///   in process arguments, not in the clone's `.git/config`, and is masked like
+///   an `env` value. So what runs in the workspace later has no login from it.
 Value subclass: LocalRunner
   field: root :: String
   field: setupCommands :: List(String) = #()
@@ -379,19 +381,30 @@ Value subclass: LocalRunner
     target := absWs ++ "/" ++ name
     validation := self validate: target within: absWs
     validation isError ifTrue: [^validation]
-    clone := self run: "git" args: #("clone", "--quiet", "--", url, target) in: absWs
-    clone succeeded ifFalse: [^Result error: (self gitError: "clone" outcome: clone)]
+    source := CloneUrl from: url
+    git := self withLoginOf: source
+    clone := git run: "git" args: #("clone", "--quiet", "--", source bare, target) in: absWs
+    clone succeeded ifFalse: [^Result error: (git gitError: "clone" outcome: clone)]
     (ref isKindOf: String) ifTrue: [
-      checkout := self run: "git" args: #("checkout", "--quiet", ref, "--") in: target
+      // with the login too: this can fetch files that a filter left out
+      checkout := git run: "git" args: #("checkout", "--quiet", ref, "--") in: target
       checkout succeeded
-        ifFalse: [^Result error: (self gitError: "checkout of {ref}" outcome: checkout)]
+        ifFalse: [^Result error: (git gitError: "checkout of {ref}" outcome: checkout)]
     ]
     Result ok: target
+
+  /// This runner, with the login of `source` as part of its secret environment.
+  withLoginOf: source :: CloneUrl -> LocalRunner =>
+    own := self.secrets values
+    count := (Coerce int: (own at: "GIT_CONFIG_COUNT" ifAbsent: [nil]) default: 0) ifNil: [0]
+    login := source gitEnvAfter: count
+    login isEmpty ifTrue: [^self]
+    self withSecrets: (SecretEnv from: (own merge: login))
 
   repositoryName: repo :: Dictionary url: url :: String -> String =>
     explicit := repo at: "name" ifAbsent: [nil]
     (explicit isKindOf: String) ifTrue: [^self sanitizeIdentifier: explicit]
-    trimmed := url
+    trimmed := (CloneUrl from: url) bare
     [trimmed endsWith: "/"] whileTrue: [trimmed := trimmed take: trimmed size - 1]
     last := (trimmed split: "/") last
     base := (last endsWith: ".git") ifTrue: [last take: last size - 4] ifFalse: [last]
@@ -434,31 +447,9 @@ Value subclass: LocalRunner
     own keys asList do: [:name | merged := merged at: name put: (own at: name)]
     merged at: "GIT_TERMINAL_PROMPT" put: "0"
 
-  /// `env` as `export` statements for `/bin/sh`, each value single-quoted.
-  exportScript: env :: Dictionary(String, String) -> String =>
-    statements := env keys asList sort
-      collect: [:name | "export {name}='" ++ ((env at: name) replaceAll: "'" with: "'\\''") ++ "'"]
-    statements join: (String fromCodePoint: 10)
-
-  /// The shell that runs a command: prints its process id, reads a line count
-  /// and that many lines of `export` statements from stdin, then sends output
-  /// to the log (`$0`), detaches stdin and `exec`s the command (`$@`).
-  wrapperScript -> String =>
-    #(
-      "echo $$", "IFS= read -r count || exit 125", "block=", "while [ ""$count"" -gt 0 ]; do",
-      "  IFS= read -r line || exit 125", "  block=""$block$line", """", "  count=$((count - 1))",
-      "done", "exec >>""$0"" 2>&1 </dev/null", "eval ""$block""", "exec ""$@"""
-    ) join: (String fromCodePoint: 10)
-
-  /// Writes the environment to the wrapper's stdin. The exception is dropped:
-  /// it can carry the line being written, and so the secrets.
-  sendEnv: script :: String to: proc :: Subprocess -> Boolean =>
-    nl := String fromCodePoint: 10
-    count := (script split: nl) size
-    [
-      proc writeLine: "{count}" ++ nl ++ script
-      true
-    ] on: Error do: [:e | false]
+  /// The shell that runs a command: prints its process id, sends output to the
+  /// log (`$0`), detaches stdin and `exec`s the command (`$@`).
+  wrapperScript -> String => "echo $$; exec >>""$0"" 2>&1 </dev/null; exec ""$@"""
 
   /// Runs a command to completion in `dir` with stderr merged into stdout,
   /// stdin from /dev/null, a clean environment, no git credential prompts,
@@ -469,31 +460,14 @@ Value subclass: LocalRunner
   /// and reads back only the end. The wrapper prints its own process id first:
   /// it is the process group's id, as the shell `exec`s the command.
   run: command :: String args: args :: List(String) in: dir :: String -> ProcessOutcome =>
-    env := self cleanEnv
-    env keys asList do: [:name |
-      (LocalRunner isShellName: name) ifFalse: [
-        ^ProcessOutcome exitCode: -1 output: "" abortedFor: "env name a shell cannot set: '{name}'"
-      ]
-    ]
     key := self logKeyFor: dir
     prepared := self prepareLog: key
     prepared isError
       ifTrue: [^ProcessOutcome exitCode: -1 output: "" abortedFor: prepared error hint]
     outFile := prepared unwrap
-    wrapped := #("-c", "exec env -i /bin/sh -c ""$0"" ""$@""", self wrapperScript, outFile, command)
-      ++ args
-    outcome := (Subprocess open: "/bin/sh" args: wrapped dir: dir) match: [
-      Result ok: proc -> (self sendEnv: (self exportScript: env) to: proc)
-        ifTrue: [self await: proc output: outFile]
-        ifFalse: [
-          groupId := self readGroupId: proc
-          self stop: proc
-          self awaitGroupGone: groupId
-          ProcessOutcome
-            exitCode: -1
-            output: ""
-            abortedFor: "the environment could not be passed to the command"
-        ];
+    wrapped := #("-c", self wrapperScript, outFile, command) ++ args
+    outcome := (Subprocess open: "/bin/sh" args: wrapped cleanEnv: self cleanEnv dir: dir) match: [
+      Result ok: proc -> self await: proc output: outFile;
       Result error: e ->
         ProcessOutcome
           exitCode: -1
