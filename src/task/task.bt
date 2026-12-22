@@ -40,6 +40,10 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// only that it ended. When a run, this actor or the node dies during a turn,
 /// or before its end is on disk, the prompt is sent again.
 ///
+/// **At a gate** the task does nothing until a person answers: it has no run and
+/// no slot, and after a restart it waits again. The answer goes into the journal
+/// before anything follows from it.
+///
 /// **Limit.** After `maxAttempts` attempts or resumes in a row without a
 /// completed turn (counted from the journal, so restarts don't reset it) the
 /// task is held.
@@ -137,6 +141,11 @@ typed Server subclass: Task
   state: modelSeen :: Boolean = false
   /// Who waits to hear whether the held task goes on.
   state: retriers :: List(ReplyTo) = #()
+  /// Who waits to hear that their answer at the gate is on disk.
+  state: answerers :: List(ReplyTo) = #()
+  /// The last answer that was taken, and the event of the question it is for.
+  state: taken :: GateAnswer | Nil = nil
+  state: takenFor :: Integer = 0
 
   initialize -> Nil =>
     self.position := TaskState forTask: self.taskId
@@ -190,6 +199,7 @@ typed Server subclass: Task
       action: self.heldAction
       stage: self stage
       route: (self.walk isNil ifTrue: [nil] ifFalse: [self.walk lastRoute])
+      gate: self openedGate
 
   phase -> Symbol =>
     self.heldFor notNil ifTrue: [^#held]
@@ -197,6 +207,7 @@ typed Server subclass: Task
     self.cancelling ifTrue: [^#cancelling]
     self.run notNil ifTrue: [^#running]
     self.waitingFor notNil ifTrue: [^#waiting]
+    self openedGate notNil ifTrue: [^#gate]
     self.slot =:= #wanted ifTrue: [#queued] ifFalse: [#starting]
 
   /// Stops the run and closes the task. The dispatcher tells those who asked,
@@ -239,6 +250,73 @@ typed Server subclass: Task
     self.retriers := #()
     waiters do: [:waiter | waiter reply: true]
     nil
+
+  /// Records what a person answered, and goes on. `event` is the id of the
+  /// `GateOpened` that they saw, or nil for whichever is open. `waiter` hears
+  /// true once the answer is on disk, or why there is none. The same answer to
+  /// the same question again, as after a double click, is taken for the first.
+  answer: given :: GateAnswer opened: event :: Integer | Nil for: waiter :: ReplyTo -> Nil =>
+    again := event notNil and: [self.takenFor =:= event and: [self.taken =:= given]]
+    onItsWay := self.outbox anySatisfy: [:e :: JournalEvent | e kind =:= #GateAnswered]
+    (again and: [onItsWay not]) ifTrue: [
+      waiter reply: true
+      ^nil
+    ]
+    (again and: [self.heldFor isNil]) ifTrue: [
+      self.answerers := self.answerers add: waiter
+      ^nil
+    ]
+    why := self objectionTo: given opened: event
+    why isNil ifFalse: [
+      refusal :: Error := FactoryError
+        kind: #argument_error
+        class: #Task
+        selector: #answer:
+        hint: why
+      waiter replyError: refusal
+      ^nil
+    ]
+    self.answerers := #(waiter)
+    self.taken := given
+    self.takenFor := self openGateEvent
+    self write: (JournalEvent
+      gateAnswered: given gate
+      answer: given answer
+      who: given who
+      through: given through
+    )
+
+  objectionTo: given :: GateAnswer opened: event :: Integer | Nil -> String | Nil =>
+    problem := given problem
+    problem isNil ifFalse: [^problem]
+    self.heldFor isNil ifFalse: [^"task {self.taskId} is held: {self.heldFor}; {self.heldAction}"]
+    open := self openedGate
+    open isNil ifTrue: [^"task {self.taskId} is not waiting at a gate"]
+    open name =:= given gate ifFalse: [
+      ^"task {self.taskId} is waiting at the gate '{open name}', not '{given gate take: 100}'"
+    ]
+    (event isNil or: [event =:= open event])
+      ifFalse: [^"the gate '{open name}' was opened again since; look at the new question first"]
+    // An answer that is being written, or a journal that can't be.
+    (self.awaiting =:= #none and: [self.outbox isEmpty])
+      ifTrue: [nil]
+      ifFalse: ["task {self.taskId} is busy with its journal; look at its status, then try again"]
+
+  /// The event of the question that is open, or 0.
+  openGateEvent -> Integer =>
+    open := self openedGate
+    open isNil ifTrue: [0] ifFalse: [open event]
+
+  /// Tells those who answered how that went.
+  answered: err :: Error | Nil -> Nil =>
+    waiters := self.answerers
+    self.answerers := #()
+    waiters do: [:waiter | err isNil ifTrue: [waiter reply: true] ifFalse: [waiter replyError: err]]
+    nil
+
+  answerNotRecorded: why :: String -> Nil =>
+    err :: Error := FactoryError kind: #resource_error class: #Task selector: #answer: hint: why
+    self answered: err
 
   isHeld -> Boolean => self.heldFor notNil and: [self.cancelling not]
 
@@ -409,6 +487,7 @@ typed Server subclass: Task
     self journalWorks
     self apply: event
     self.outbox := self.outbox rest
+    event kind =:= #GateAnswered ifTrue: [self answered: nil]
     (#(#RunTurnCompleted, #StageEntered) includes: event kind) ifTrue: [self.goAhead := false]
     starter := self.starter
     starter isNil ifFalse: [
@@ -434,6 +513,7 @@ typed Server subclass: Task
     self isNew ifTrue: [
       ^self notCreated: "whether task {self.taskId} was recorded isn't known ({why}); if it was, it starts with the next restart of the service"
     ]
+    self answerNotRecorded: "the answer is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that: look at the status of the task before you answer again"
     self retryRefused: "the journal can't be read or written ({why}); the task goes on once it can"
     self.awaiting := #backoff
     Timer
@@ -466,6 +546,8 @@ typed Server subclass: Task
       holdFor: "the journal file ends at event {last}, but event {self.position lastEventId} had been written"
       action: "compare the file with its .corrupt copy, then retry or cancel the task"
     self.outbox := #()
+    // So the same answer can be given again.
+    self.taken := nil
     self.position := found isNil ifTrue: [TaskState forTask: self.taskId] ifFalse: [found]
     self journalWorks
     self.cancelling ifTrue: [self pump]
@@ -536,7 +618,9 @@ typed Server subclass: Task
       x :: CompleteStage -> self write: (JournalEvent stageCompleted: x stage outputs: x outputs);
       x :: TakeTransition ->
         self write: (JournalEvent transitionChosen: x from to: x to reason: x reason);
-      x :: OpenGate -> self write: (JournalEvent gateOpened: x stage gate: x gate prompt: x prompt);
+      x :: OpenGate ->
+        self
+          write: (JournalEvent gateOpened: x stage gate: x gate prompt: x prompt reason: x reason);
       _ :: AwaitGate -> self endRun ifTrue: [self releaseSlot];
       _ :: FinishTask ->
         self endRun ifTrue: [self write: (JournalEvent taskCompleted: "completed")];
@@ -703,6 +787,7 @@ typed Server subclass: Task
     self.waitingFor := nil
     Logger error: "task {self.taskId} is held: {why}; {action}"
     self retryRefused: "task {self.taskId} is still held: {why}; {action}"
+    self answerNotRecorded: "the answer is not recorded, since task {self.taskId} is held now: {why}; {action}. Look at the task's status after that"
     self stopRun
     self releaseSlot
 
@@ -722,6 +807,10 @@ typed Server subclass: Task
   stage -> String | Nil =>
     walk := self.walk
     walk isNil ifTrue: [nil] ifFalse: [walk stage]
+
+  openedGate -> OpenedGate | Nil =>
+    walk := self.walk
+    walk isNil ifTrue: [nil] ifFalse: [walk openedGate]
 
   isBlueprint -> Boolean =>
     walk := self.walk

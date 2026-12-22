@@ -55,6 +55,10 @@ while read -r line; do
   if [ ! -e "$journal" ]; then note blind
   elif [ -n "$asked" ]; then note "$asked:$turns"
   elif [ "$turns" -gt 0 ]; then note late; fi
+  case "$key:$asked:$line" in
+    g-*:route-one:*'> go on'*) ;;
+    g-*:route-one:*) note unanswered ;;
+  esac
   case "$key:$asked:$turns" in
     b-*:route-one:1) choose stage:nowhere ;;
     b-*:again-one:*) choose stage:one ;;
