@@ -16,15 +16,25 @@
 /// events that are on disk, and `nextStep` decides from it alone what comes
 /// next. So a task that is new, one whose run died and one whose actor crashed
 /// all go on the same way. A stage is done when all its planned turns are on
-/// disk; it is never run again after that. When a run ends before that, the
-/// stage is entered again as the next attempt.
+/// disk; it is never run again after that.
+///
+/// **A run that ended early** is resumed if the journal has its session and the
+/// worker's harness is still the same. The journal then gets the run's
+/// `RunStarted` once more. Without a session, or if the backend can't resume
+/// it, the stage is entered again as the next attempt.
 ///
 /// **A turn can run twice.** The journal doesn't record that a turn was sent,
 /// only that it ended. When a run, this actor or the node dies during a turn,
 /// or before its end is on disk, the prompt is sent again.
 ///
-/// **Limit.** After `maxAttempts` attempts in a row without a completed turn
-/// (counted from the journal, so restarts don't reset it) the task is held.
+/// **Limit.** After `maxAttempts` attempts or resumes in a row without a
+/// completed turn (counted from the journal, so restarts don't reset it) the
+/// task is held.
+///
+/// **Lost records.** If the journal had to move whole records out of the task's
+/// file, one of them may have said that a turn, or the task, was over. The task
+/// is held until a person removes the quarantine file. A last record that was
+/// cut off while it was written is no such case: nobody was told of it.
 ///
 /// **Appends.** One at a time, in order, and the next step waits for the last
 /// one. After a failed append nobody knows whether the event is on disk, so the
@@ -52,8 +62,8 @@ typed Server subclass: Task
   // Writing it.
   state: outbox :: List(JournalEvent) = #()
   state: call :: BackendCall | Nil = nil
-  /// What `call` is for: `#load`, `#append`, `#reload` or `#compare`; or
-  /// `#backoff` until the next try, or `#none`.
+  /// What `call` is for: `#load`, `#append`, `#reload`, `#compare` or
+  /// `#lostRecords`; or `#backoff` until the next try, or `#none`.
   state: awaiting :: Symbol = #load
   /// Failures in a row.
   state: failures :: Integer = 0
@@ -64,8 +74,12 @@ typed Server subclass: Task
   state: runRef :: Reference | Nil = nil
   state: sent :: Integer = 0
   state: outcome :: RunOutcome | Nil = nil
-  /// This attempt is on disk and its run has not been started yet.
+  /// This attempt or resume is on disk and its run has not been started yet.
   state: entered :: Boolean = false
+  /// It is a resume.
+  state: resuming :: Boolean = false
+  /// The backend couldn't resume the session of this attempt.
+  state: sessionLost :: Boolean = false
   /// `#none`, `#wanted` or `#held`.
   state: slot :: Symbol = #none
 
@@ -137,6 +151,8 @@ typed Server subclass: Task
     self load
     true
 
+  isHeld -> Boolean => self.heldFor notNil and: [self.cancelling not]
+
   unhold -> Nil =>
     self.heldFor := nil
     self.heldAction := nil
@@ -152,6 +168,8 @@ typed Server subclass: Task
     runId =:= self runId ifFalse: [^nil]
     self dropRun
     self.outcome := result
+    // An attempt that a person allowed is still due if this one never began.
+    result status =:= #cannotResume ifFalse: [self.allowed := false]
     self pump
 
   // --- Messages ---
@@ -176,6 +194,7 @@ typed Server subclass: Task
   down: ref :: Reference -> Nil =>
     ref =:= self.runRef ifFalse: [^nil]
     self dropRun
+    self.allowed := false
     self pump
 
   // --- The journal ---
@@ -197,6 +216,7 @@ typed Server subclass: Task
   /// Writes the next event, or when all are on disk goes on.
   pump -> Nil =>
     self.awaiting =:= #none ifFalse: [^nil]
+    self isHeld ifTrue: [^nil]
     self.outbox isEmpty ifTrue: [^self advance]
     self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
 
@@ -206,6 +226,7 @@ typed Server subclass: Task
         #load -> self loaded: value;
         #append -> self recorded: (self.position applying: value);
         #reload -> self ask: #task: with: #(self.taskId) then: #compare;
+        #lostRecords -> self holdIfRecordsAreLost: value =:= true;
         _ -> self compare: value
       ];
       Result error: e -> self on: step failed: e
@@ -233,7 +254,7 @@ typed Server subclass: Task
     self.position := events
       inject: (TaskState forTask: self.taskId)
       into: [:state :event | state applying: event]
-    self pump
+    self askForLostRecords
 
   /// The first event of the outbox is on disk, which makes `position` this.
   recorded: position :: TaskState -> Nil =>
@@ -285,7 +306,8 @@ typed Server subclass: Task
     (last =:= (expected + 1) and: [found notNil]) ifTrue: [^self recorded: found]
     last =:= expected ifFalse: [^self lostRecords: found]
     self isNew ifTrue: [^self notCreated: "the journal could not be written: {self.journalProblem}"]
-    self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
+    // The file may only now have been repaired.
+    self askForLostRecords
 
   lostRecords: found :: TaskState | Nil -> Nil =>
     last := found isNil ifTrue: [0] ifFalse: [found lastEventId]
@@ -297,6 +319,23 @@ typed Server subclass: Task
     self journalWorks
     self.cancelling ifTrue: [self pump]
     nil
+
+  /// The journal reads the quarantine file, so that a slow disk doesn't keep
+  /// this task from its messages.
+  askForLostRecords -> Nil =>
+    self ask: #lostRecords: with: #(self.taskId) then: #lostRecords
+
+  /// Holds the task if records are lost, and goes on if not. A task that is
+  /// over, or is being cancelled, has no work that could be done twice.
+  holdIfRecordsAreLost: lost :: Boolean -> Nil =>
+    path := Journal pathIn: self.settings journalDir task: self.taskId
+    (lost and: [(self.position isClosed or: [self.cancelling]) not]) ifTrue: [
+      self journalWorks
+      self
+        holdFor: "records of its journal could not be read, and may have said that work was done"
+        action: "look at {path}.corrupt; then delete it and retry the task, or cancel the task"
+    ]
+    self pump
 
   // --- A task that did not come to be ---
   isNew -> Boolean =>
@@ -317,12 +356,16 @@ typed Server subclass: Task
       self.position lastEventId =:= 0 ifTrue: [^self over: nil]
       ^self write: (JournalEvent taskCancelled: "cancelled by a person")
     ]
-    self.heldFor isNil ifFalse: [^nil]
     self.run isNil ifFalse: [^self sendTurn]
     self nextStep
 
   nextStep -> Nil =>
     position := self.position
+    self isFromBlueprint ifTrue: [
+      ^self
+        holdFor: "its journal has events of a blueprint, which this version can't run"
+        action: "run it with a version that can, or cancel it"
+    ]
     position stageCompleted ifTrue: [^self write: (JournalEvent taskCompleted: "completed")]
     self plannedTurnsDone
       ifTrue: [^self write: (JournalEvent stageCompleted: self stage outputs: #{})]
@@ -330,31 +373,55 @@ typed Server subclass: Task
     self.outcome := nil
     (outcome notNil and: [outcome status =:= #failed])
       ifTrue: [^self write: (JournalEvent taskFailed: (self reasonFrom: outcome error))]
-    (position gate notNil or: [position nextStage notNil]) ifTrue: [
-      ^self
-        holdFor: "its journal has events of a blueprint, which this version can't run"
-        action: "run it with a version that can, or cancel it"
+    (outcome notNil and: [outcome status =:= #cannotResume]) ifTrue: [self.sessionLost := true]
+    self mayLaunch ifFalse: [^nil]
+    self.entered ifTrue: [self launch] ifFalse: [self enter]
+
+  /// Whether another stage than the task's only one was entered, or left.
+  isFromBlueprint -> Boolean =>
+    position := self.position
+    (position gate notNil or: [position nextStage notNil])
+      or: [position stage notNil and: [position stage =/= position target]]
+
+  /// Records the next attempt, or that the last one is resumed.
+  enter -> Nil =>
+    position := self.position
+    spec := self spec
+    spec isError ifTrue: [^self waitFor: spec error]
+    self.entered := true
+    self.resuming := self canResumeWith: spec unwrap
+    self.resuming ifTrue: [
+      ^self write: (JournalEvent
+        runStarted: self runId
+        worker: spec unwrap worker
+        backend: spec unwrap harnessType
+        sessionId: (position sessionId ifNil: [""])
+        workspace: (position workspace ifNil: [""])
+      )
     ]
-    (self mayLaunch) ifFalse: [^nil]
-    self.entered
-      ifTrue: [self launch]
-      ifFalse: [
-        self.entered := true
-        self.allowed := false
-        self write: (JournalEvent stageEntered: self stage attempt: position attempt + 1)
-      ]
+    self.sessionLost := false
+    self write: (JournalEvent stageEntered: self stage attempt: position attempt + 1)
+
+  /// Whether the run of this attempt left a session that `spec`'s backend made.
+  canResumeWith: spec :: RunSpec -> Boolean =>
+    position := self.position
+    session := position sessionId ifNil: [""]
+    recorded := position runId =:= self runId and: [session isEmpty not]
+    recorded and: [self.sessionLost not and: [position backend =:= spec harnessType]]
 
   /// Whether a run can start now. If not, says why and sees to it that the task
   /// comes back here.
   mayLaunch -> Boolean =>
     limit := self.settings maxAttempts
-    (self.entered not and: [self.allowed not and: [self.position attemptsWithoutTurn >= limit]])
-      ifTrue: [
-        self
-          holdFor: "{self.position attemptsWithoutTurn} attempts in a row ended without a completed turn"
-          action: "look at the log for the cause, then retry or cancel the task"
-        ^false
-      ]
+    // A resume that was refused and the attempt after it count as one.
+    refused := self.sessionLost and: [self.position resumed]
+    tried := self.position attemptsWithoutTurn - (refused ifTrue: [1] ifFalse: [0])
+    (self.entered not and: [self.allowed not and: [tried >= limit]]) ifTrue: [
+      self
+        holdFor: "{tried} attempts in a row ended without a completed turn"
+        action: "look at the log for the cause, then retry or cancel the task"
+      ^false
+    ]
     spec := self spec
     spec isError ifTrue: [
       self waitFor: spec error
@@ -416,11 +483,17 @@ typed Server subclass: Task
     WorkerRun of: self stage in: current task: self.taskId runId: self runId settings: self.settings
 
   launch -> Nil =>
-    spec := self spec
-    spec isError ifTrue: [^self waitFor: spec error]
+    made := self spec
+    made isError ifTrue: [^self waitFor: made error]
+    spec := made unwrap
     self.entered := false
-    self.sent := 0
-    started := Run start: spec unwrap owner: self registry: self.settings registry
+    self.resuming ifTrue: [
+      // The worker may have got another harness since.
+      (self canResumeWith: spec) ifFalse: [^self enter]
+      spec := spec withResume: (RunResume fromTaskState: self.position)
+    ]
+    self.sent := self turnsDone
+    started := Run start: spec owner: self registry: self.settings registry
     self.run := started
     self.runRef := started monitor
     self sendTurn

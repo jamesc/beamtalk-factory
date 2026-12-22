@@ -22,6 +22,7 @@ just build
 
 ```bash
 just test
+just kill-rounds    # kills a real service with kill -9 at random moments
 ```
 
 ## Running
@@ -39,7 +40,7 @@ start at all says why in `startup.log` there.
 | `FACTORY_ROOT` | the factory definition, the directory with `factory.yaml` | none: required |
 | `FACTORY_DATA` | journal and workspaces | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
-| `FACTORY_MAX_ATTEMPTS` | attempts in a row without a completed turn before a task is held | 3 |
+| `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 
 Until there is a command line, talk to it from `beamtalk repl`:
@@ -55,11 +56,18 @@ FactoryService cancel: id
   why and what to do. `FactoryService retry: id` lets it go on.
 - **One service per data directory**, on one machine. A second one refuses to
   start. The lock of a killed service doesn't get in the way.
-- **A turn can run twice.** When an agent run or its task dies during a turn, a
-  new attempt sends the prompt again in the same workspace. A turn whose end is
-  in the journal is never sent again.
-- **Not yet:** open tasks are not picked up again after the service itself
-  restarts, and an agent doesn't get its worker's skills.
+- **After a restart**, also after `kill -9`, every open task goes on from its
+  journal. An interrupted run is resumed if its session is known and the worker
+  still has the same harness, or else entered again as the next attempt.
+- **A turn can run twice.** The journal says that a turn ended, not that it was
+  sent. When an agent run, its task or the service dies during a turn, the prompt
+  is sent again, in the same workspace. A turn whose end is in the journal is
+  never sent again.
+- **Damaged journals.** Lines that can't be read are moved to
+  `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
+  may have said that work was done, so the task is held: look at the file, then
+  delete it and retry the task, or cancel it.
+- **Not yet:** an agent doesn't get its worker's skills.
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.
