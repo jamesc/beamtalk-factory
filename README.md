@@ -261,7 +261,7 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   message of each turn is kept, up to 32 KiB, since later stages work from it.
   Values of the secrets that the definition declares are masked in it first. That
   can't know other secrets, such as one the agent read from a file, nor one that the agent
-  splits up or encodes. A choice from the list is kept even if it looks like a
+  splits up or encodes, nor a value of fewer than 4 characters. A choice from the list is kept even if it looks like a
   secret, since its words are those of the definition. So the journal's directory
   and files are readable by their owner only (0700 and 0600); a service that finds
   others changes them.
@@ -286,10 +286,12 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   `.claude/skills` for Claude Code, `.agents/skills` for Codex. Each agent start
   writes them afresh.
 - **Secrets.** Refer to a secret by name, as `${NAME}`. An agent gets those of its
-  own worker. Any other secret that the definition declares is blank in its
+  own worker. It can't have the name of a variable that programs need, such as
+  `PATH` or `HOME`. Any other secret that the definition declares is blank in its
   environment, so a worker that needs one has to declare it too, also if that is
   the key its CLI signs in with. All of them are masked in the journal and the
-  log. The rest of the service's environment is passed on to the agent as it is, so
+  log, except values of fewer than 4 characters. What you type is not masked: a
+  secret in a prompt or in an answer stays in the journal. The rest of the service's environment is passed on to the agent as it is, so
   don't start the service with secrets that the definition doesn't declare. An
   agent can also read what the service's user can read, such as a `.env` file. Values written out in the
   `env` or `headers` of an MCP server are masked in the journal and the log. Those
@@ -322,6 +324,8 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   `usage` then has `"incomplete": true`, and its numbers are only what is known;
   they are `null` if nothing is. A later count that includes such a turn of
   another stage is listed under `(several stages)`.
+- **Tokens are the backend's own figures.** Those of Claude Code leave out its
+  subagents and the input it had cached, so they are lower than what was used.
 - **When a task can't be started**, the answer says what to do. 400: the request
   is wrong. 503 with `Retry-After`: not now, for example while the definition is
   loading. 504: no answer came, and the task may exist, so look before you try
