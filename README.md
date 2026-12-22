@@ -208,8 +208,8 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 - **Status** lists what is wrong with the settings or the definition, and every
   open task. A `#held` task waits for a person; its `reason` and `action` say
   why and what to do. `retry` lets it go on, or says why it can't. If nobody
-  is signed in to the agent's CLI, its tasks are held until you sign in and `retry`
-  each of them. `status`
+  is signed in to the agent's CLI, no more agents of that kind are started: sign
+  in, then `retry` one held task, and the others follow. `status`
   itself fails when no service is running, which is also so once it has given up
   after more than 10 crashes in a minute. `beamtalk run .` starts it again.
 - **Cancel** stops the agent at once. If that can't be recorded, since the disk is
@@ -242,11 +242,11 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   not what it is kept from. All secrets those setup commands need must be set from
   the start; an agent only gets those of its own worker.
 - **Answers at a gate.** Only an answer to the question that is open counts. The
-  journal keeps it word for word, unmasked, with who gave it and through what; from
-  the command line that is the account the service runs under. The agents get it in
-  the same words, but it is an agent that reads it and picks the way on. `status`
-  shows its choice and its reason after that, and `cancel` stops a task that took
-  the wrong one.
+  journal keeps it word for word, unmasked, with who gave it and through what; so
+  don't put a secret in an answer. From the command line, "who" is the account
+  the service runs under. The agents get the answer in the same words, but it is an
+  agent that reads it and picks the way on. `status` shows its choice and its reason
+  after that, and `cancel` stops a task that took the wrong one.
 - **A gate doesn't hold back an agent with a shell.** Whoever can run commands
   under your account can also run `answer`. Such commands of an agent are refused
   by default, so keep it so for a factory whose gates matter. The journal can't
