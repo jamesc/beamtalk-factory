@@ -82,5 +82,5 @@ while read -r line; do
   esac
   echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
   echo '{"type":"assistant","text":"'"$RUN_TEST_TOKEN"'"}'
-  echo '{"type":"result","subtype":"success","usage":{"input_tokens":5,"output_tokens":6}}'
+  echo '{"type":"result","subtype":"success","usage":{"input_tokens":5,"output_tokens":6},"modelUsage":{"m":{"inputTokens":7,"outputTokens":8,"cacheReadInputTokens":90,"cacheCreationInputTokens":10}}}'
 done

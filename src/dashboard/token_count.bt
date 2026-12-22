@@ -1,9 +1,14 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// TokenCount — the tokens of one or more turns. If some of them are not known,
-/// since a backend didn't report on a turn, it is not `complete`, and the
-/// numbers are those that are known.
+/// TokenCount — the tokens of one or more turns.
+///
+/// `input` is what was neither read from the cache nor written to it, if
+/// `cacheKnown`. If not, a backend didn't tell the cached input apart: it may be
+/// left out, or be part of `input`. `total` is the sum of the other four.
+///
+/// If some tokens are not known, since a backend didn't report on a turn, it is
+/// not `complete`, and the numbers are those that are known.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -11,23 +16,48 @@
 /// ```
 typed Value subclass: TokenCount
   field: input :: Integer = 0
+  field: cacheRead :: Integer = 0
+  field: cacheCreation :: Integer = 0
   field: output :: Integer = 0
   field: total :: Integer = 0
   field: complete :: Boolean = true
+  field: cacheKnown :: Boolean = true
 
   /// From the `usage` of a journal record.
   class fromUsage: usage :: Object -> TokenCount =>
     usage match: [
       d :: Dictionary ->
-        TokenCount
-          input: (self numberAt: "inputTokens" in: d)
-          output: (self numberAt: "outputTokens" in: d)
-          total: (self numberAt: "totalTokens" in: d)
-          complete: (#("inputTokens", "outputTokens", "totalTokens")
-            allSatisfy: [:key | (d at: key ifAbsent: [nil]) isKindOf: Integer]
-          );
-      _ -> TokenCount new: #{#complete => false}
+        TokenCount new: #{
+          #input => (self numberAt: "inputTokens" in: d),
+          #output => (self numberAt: "outputTokens" in: d),
+          #total => (self numberAt: "totalTokens" in: d),
+          #complete => (self has: #("inputTokens", "outputTokens", "totalTokens") in: d),
+          #cacheKnown => false
+        };
+      _ -> TokenCount new: #{#complete => false, #cacheKnown => false}
     ]
+
+  /// From the `session` in it; nil if there is none.
+  class fromSession: session :: Object -> TokenCount | Nil =>
+    session match: [
+      #{
+        "inputTokens" => input :: Integer,
+        "cacheReadTokens" => read :: Integer,
+        "cacheCreationTokens" => written :: Integer,
+        "outputTokens" => output :: Integer,
+        "totalTokens" => total :: Integer
+      } -> TokenCount new: #{
+        #input => input,
+        #cacheRead => read,
+        #cacheCreation => written,
+        #output => output,
+        #total => total
+      };
+      _ -> nil
+    ]
+
+  class has: keys :: List(String) in: d :: Dictionary -> Boolean =>
+    keys allSatisfy: [:key | (d at: key ifAbsent: [nil]) isKindOf: Integer]
 
   class numberAt: key :: String in: d :: Dictionary -> Integer =>
     (d at: key ifAbsent: [0]) match: [
@@ -38,53 +68,89 @@ typed Value subclass: TokenCount
   class sum: counts :: List(TokenCount) -> TokenCount =>
     counts inject: TokenCount new into: [:acc :: TokenCount :each :: TokenCount | acc + each]
 
-  /// A dashboard keeps counts of the build before this one was loaded.
-  complete -> Boolean =>
-    (self hasField: #complete) ifTrue: [self.complete] ifFalse: [true]
-
   + other :: TokenCount -> TokenCount =>
     TokenCount
       input: self.input + other input
+      cacheRead: self.cacheRead + other cacheRead
+      cacheCreation: self.cacheCreation + other cacheCreation
       output: self.output + other output
       total: self.total + other total
-      complete: (self complete and: [other complete])
+      complete: (self.complete and: [other complete])
+      cacheKnown: (self.cacheKnown and: [other cacheKnown])
 
   /// What was added since `earlier`, a count of the same session.
   - earlier :: TokenCount -> TokenCount =>
     TokenCount
       input: self.input - earlier input
+      cacheRead: self.cacheRead - earlier cacheRead
+      cacheCreation: self.cacheCreation - earlier cacheCreation
       output: self.output - earlier output
       total: self.total - earlier total
-      complete: self complete
+      complete: self.complete
+      cacheKnown: self.cacheKnown
 
   /// The larger of each count. `other` is a later total of the same session,
   /// which includes the turns before it: if it is known, all are.
   atLeast: other :: TokenCount -> TokenCount =>
     TokenCount
       input: (self larger: self.input than: other input)
+      cacheRead: (self larger: self.cacheRead than: other cacheRead)
+      cacheCreation: (self larger: self.cacheCreation than: other cacheCreation)
       output: (self larger: self.output than: other output)
       total: (self larger: self.total than: other total)
       complete: other complete
+      cacheKnown: other cacheKnown
 
   larger: a :: Integer than: b :: Integer -> Integer =>
     a > b ifTrue: [a] ifFalse: [b]
 
+  /// Whether none of its counts is smaller than that of `other`.
+  covers: other :: TokenCount -> Boolean =>
+    self.input >= other input and: [
+      self.output >= other output
+        and: [self.cacheRead >= other cacheRead and: [self.cacheCreation >= other cacheCreation]]
+    ]
+
   /// Nothing at all is known.
   isUnknown -> Boolean =>
-    self complete not and: [self.input + self.output + self.total =:= 0]
+    self.complete not and: [self hasCache not and: [self.input + self.output + self.total =:= 0]]
+
+  hasCache -> Boolean => self.cacheRead + self.cacheCreation > 0
+
+  /// Whether every number is all there is. A cache that nobody reported on is said
+  /// to be so, and doesn't make the others wrong.
+  isExact -> Boolean =>
+    self.complete and: [self.cacheKnown or: [self hasCache not]]
 
   asJson -> Dictionary =>
-    self isUnknown ifTrue: [
-      ^#{"inputTokens" => nil, "outputTokens" => nil, "totalTokens" => nil, "incomplete" => true}
-    ]
-    known :: Dictionary(String, Object) := #{
+    none :: Dictionary(String, Object) := #{
+      "inputTokens" => nil,
+      "cacheReadTokens" => nil,
+      "cacheCreationTokens" => nil,
+      "outputTokens" => nil,
+      "totalTokens" => nil
+    }
+    self isUnknown ifTrue: [^none at: "incomplete" put: true]
+    known := none merge: #{
       "inputTokens" => self.input,
       "outputTokens" => self.output,
       "totalTokens" => self.total
     }
-    self complete ifTrue: [known] ifFalse: [known at: "incomplete" put: true]
+    (self.cacheKnown or: [self hasCache]) ifTrue: [
+      known := known merge: #{
+        "cacheReadTokens" => self.cacheRead,
+        "cacheCreationTokens" => self.cacheCreation
+      }
+    ]
+    self isExact ifTrue: [known] ifFalse: [known at: "incomplete" put: true]
 
+  /// The parts, since cached input costs much less than other input to read.
   summary -> String =>
     self isUnknown ifTrue: [^"unknown"]
-    known := "{self.input} in, {self.output} out, {self.total} total"
-    self complete ifTrue: [known] ifFalse: ["at least {known}"]
+    shown := self.cacheKnown or: [self hasCache]
+    cache := shown
+      ifTrue: ["{self.cacheRead} cache read, {self.cacheCreation} cache write, "]
+      ifFalse: [""]
+    note := shown ifTrue: [""] ifFalse: [", cache not reported"]
+    known := "{self.input} in, {cache}{self.output} out, {self.total} total{note}"
+    self isExact ifTrue: [known] ifFalse: ["at least {known}"]
