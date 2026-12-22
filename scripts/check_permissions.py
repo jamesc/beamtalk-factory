@@ -149,6 +149,25 @@ class Model(http.server.BaseHTTPRequestHandler):
             f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode())
 
 
+# The worker's own MCP server. Its tools are refused too, as nobody listed them.
+MCP = """
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    r = {}
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}},
+             "serverInfo": {"name": "own", "version": "1"}}
+    if m["method"] == "tools/list":
+        r = {"tools": [{"name": n, "description": "d", "inputSchema": {"type": "object", "properties": {}},
+                        "annotations": {"readOnlyHint": n == "look"}} for n in ("look", "act")]}
+    if m["method"] == "tools/call":
+        r = {"content": [{"type": "text", "text": "ran"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"""
+
 # What the setup commands run, in the workspace. $1 is where the files go that
 # show that something ran.
 SETUP = r"""
@@ -193,12 +212,14 @@ class Service:
         for name in ["beamtalk.toml", "beamtalk.lock"]:
             shutil.copy(f"{PROJECT}/{name}", self.copy)
         write(base + "/setup.sh", SETUP)
+        write(base + "/mcp.py", MCP)
         tree = base + "/tree"
         write(tree + "/factory.yaml", 'schemaVersion: "0.2.0"\nname: f\nrepositories: []\nworkerDefaults:\n  model: m\n')
         write(tree + "/runners/r.yaml", f"setupCommands:\n  - bash {base}/setup.sh {self.ran}\n"
               "platform:\n  os: linux\n  linux:\n    dockerImage: x\n")
         write(tree + "/workers/foreman/worker.md",
               "---\nworkerRole: foreman\nrunner: r\nharness:\n  type: claude-code\n"
+              f"mcpServers:\n  own:\n    command: python3\n    args:\n      - {base}/mcp.py\n"
               "secrets:\n  - ANTHROPIC_BASE_URL\n  - ANTHROPIC_API_KEY\n---\nDo work.\n")
         write(tree + "/skills/plain/SKILL.md", "---\nname: plain\ndescription: plain\n---\nTHE-SKILL\n")
         write(tree + "/permissions.yaml", "default:\n  level: all\n")
@@ -266,6 +287,8 @@ def check(level):
     calls = [("Bash", {"command": c, "description": "x"}, one if level == "edit" else two) for c, one, two in CALLS]
     calls += [
         ("Write", {"file_path": outside, "content": "x"}, False),
+        ("mcp__own__look", {}, False),
+        ("mcp__own__act", {}, False),
         ("Skill", {"skill": "plain"}, True),
     ]
     server.calls = [(name, given) for name, given, _ in calls]

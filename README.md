@@ -395,7 +395,11 @@ only what the agents need.
   claims otherwise.
 - **What isn't covered.** The setup commands and the `mcpServers` of a definition run
   as programs of your user, whatever the level is. So only run a definition that you
-  trust.
+  trust: a definition can't raise what its agents may do, but it can run programs
+  itself.
+- **MCP tools.** Below `all`, an agent can't use the tools of its worker's own
+  `mcpServers`. The servers start, but each call is refused and shown like any other.
+  There is no level in between yet.
 - **Git.** Below `all`, an agent doesn't get your ssh agent (`SSH_AUTH_SOCK`), as
   that opens every repository you can reach, and git ignores a bare repository that
   lies in a checkout, as its settings could run programs. The agent can't change a
