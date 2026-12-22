@@ -19,6 +19,10 @@ while [ $# -gt 0 ]; do
   fi
   shift
 done
+# Is the agent before this one still alive? A zombie is not.
+if [ -e ../../pid ] && ps -o stat= -p "$(cat ../../pid)" | grep -qv '^Z'; then
+  touch ../../overlap
+fi
 echo $$ > ../../pid
 echo '{"type":"system","subtype":"hook"}'
 while read -r line; do
@@ -27,6 +31,12 @@ while read -r line; do
     exit 1
   fi
   case "$line" in *HANG*) exec sleep 600 ;; esac
+  # Ignores the request to end, so it lives until it is killed.
+  case "$line" in *STUBBORN*)
+    trap '' TERM
+    touch ../../stubborn
+    while :; do sleep 0.05; done ;;
+  esac
   case "$line$([ -e ../../forgotten ] && echo again)" in *again) ;; *DIE*)
     echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
     touch ../../forgotten

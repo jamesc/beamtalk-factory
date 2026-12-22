@@ -770,19 +770,25 @@ TestCase subclass: RunTest
     self assert: (self wait: d for: #awaitGone: with: #(1))
     self until: [run isAlive not]
 
+  /// How a run with an owner of its own ends.
+  outcomeOf: spec =>
+    other := RunStubOwner spawn
+    run := Run
+      start: spec
+      owner: other
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+    run finish
+    self wait: other for: #awaitOutcome with: #()
+
+  // --- Sharing a workspace ---
   testTwoRunsNeverShareAWorkspace =>
     d := self director: #(#{#turns => #(#quiet)})
     first := self start: (self spec: d)
     first turn: "one" title: "T"
     self wait: d for: #awaitPrompt: with: #(1)
-    other := RunStubOwner spawn
-    one := RetryPolicy new: #{#maximumAttempts => 1}
-    Run
-      start: (((self spec: d) withLeaseTimeoutMs: 120) withRetry: one)
-      owner: other
-      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
-    out := self wait: other for: #awaitOutcome with: #()
-    self assert: out status equals: #failed
+    out := self outcomeOf: ((self spec: d) withLeaseTimeoutMs: 120)
+    self assert: out status equals: #workspaceBusy
+    self assert: out attempts equals: 1
     self assert: (out error hint includesSubstring: "in use by another run")
     self assert: d configs size equals: 1
     first cancel
@@ -794,18 +800,10 @@ TestCase subclass: RunTest
     first := self start: (self spec: d)
     first turn: "one" title: "T"
     self wait: d for: #awaitPrompt: with: #(1)
-    one := RetryPolicy new: #{#maximumAttempts => 1}
     #("/ws/", "/./x/../ws", "//ws", "/link") do: [:spelling |
-      other := RunStubOwner spawn
-      Run
-        start: ((self spec: d) withRoot: self.tmpDir ++ spelling
-          |> withLeaseTimeoutMs: 60
-          |> withRetry: one
-        )
-        owner: other
-        registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
-      out := self wait: other for: #awaitOutcome with: #()
-      self assert: out status equals: #failed
+      out := self
+        outcomeOf: ((self spec: d) withRoot: self.tmpDir ++ spelling |> withLeaseTimeoutMs: 60)
+      self assert: out status equals: #workspaceBusy
       self assert: (out error hint includesSubstring: "in use by another run")
     ]
     first cancel
@@ -851,3 +849,54 @@ TestCase subclass: RunTest
     self assert: out status equals: #failed
     self assert: out attempts equals: 1
     self assert: (out error hint includesSubstring: "RUN_TEST_NOT_SET")
+
+  /// With the run and its guard killed, the attempt still prepares the workspace.
+  testAWorkspaceBeingPreparedIsNotFreeWhenItsRunAndGuardAreKilled =>
+    d := self director: #(#{})
+    setup := "touch {self.tmpDir}/preparing; until [ -e {self.tmpDir}/go ]; do sleep 0.02; done"
+    lost := self start: ((self spec: d) withSetupCommands: #(setup))
+    self until: [File exists: self.tmpDir ++ "/preparing"]
+    guard := self slotOf: lost named: #guard
+    Erlang sys suspend: lost pid
+    guard kill
+    lost kill
+    self until: [guard isAlive not and: [lost isAlive not]]
+    out := self outcomeOf: ((self spec: d) withLeaseTimeoutMs: 300)
+    self assert: out status equals: #workspaceBusy
+    self assert: (out error hint includesSubstring: "in use by another run")
+    File writeAll: self.tmpDir ++ "/go" contents: ""
+    self assert: (self outcomeOf: (self spec: d)) status equals: #completed
+    // the abandoned attempt never got to its agent
+    self assert: d spawns equals: 1
+
+  /// The process has its own session, so no process group leads to it.
+  testAProcessLeftInTheWorkspaceIsNamedAndNotKilled =>
+    d := self director: #(#{})
+    ws := self.tmpDir ++ "/ws/t-1/deep"
+    File mkdirAll: ws
+    pidFile := self.tmpDir ++ "/left"
+    script := "echo $$ > {pidFile}.new; mv {pidFile}.new {pidFile}; exec sleep 600"
+    Subprocess open: "setsid" args: #("sh", "-c", script) dir: ws
+    self until: [File exists: pidFile]
+    left := (File readAll: pidFile) unwrap trim
+    self until: [(File readAll: "/proc/{left}/comm") unwrap trim =:= "sleep"]
+    out := self outcomeOf: ((self spec: d) withLeaseTimeoutMs: 300)
+    self assert: out status equals: #workspaceBusy
+    self assert: (out error hint endsWith: "is still in use by sleep ({left})")
+    self assert: d spawns equals: 0
+    self assert: (File isDirectory: "/proc/{left}")
+    OS run: "kill {left}"
+    self assert: (self outcomeOf: (self spec: d)) status equals: #completed
+
+  testCancelWhileWaitingForTheWorkspace =>
+    ws := self.tmpDir ++ "/ws/t-1"
+    File mkdirAll: ws
+    left := (Subprocess open: "/bin/sleep" args: #("600") dir: ws) unwrap
+    run := self start: (self spec: (self director: #()))
+    self until: [
+      guard := self slotOf: run named: #guard
+      guard notNil and: [self slotOf: guard named: #leased]
+    ]
+    run cancel
+    self assert: self outcome status equals: #cancelled
+    left close
