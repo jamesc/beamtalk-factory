@@ -358,17 +358,20 @@ workers:
 | Level | What the agent may do |
 |---|---|
 | `edit` | Read and change files in the task's workspace, and what Claude Code allows with that: commands that only read, and simple ones such as `mkdir`, `rm`, `mv` and `sed` on files there. This is what a worker has if nobody says otherwise. |
-| `commands` | The same, and the commands you list. |
+| `commands` | The same, and the commands you list. If one of them runs files of the workspace, as tests and builds do, the agent can write those first, and so run anything as your user. |
 | `all` | Everything, without a question: any command, any file, the network. |
 
-- **`edit` is the only level that holds an agent back.** A test, a build or a
-  `Justfile` is a program, and the agent can write it. So once it may run
-  `just test`, it can run anything it puts in there, as your user. **An agent with
-  a shell can read whatever the service's user can read**, such as SSH keys and
-  other logins, send it elsewhere, change this file for the next start, and answer
-  at a gate. The list keeps an honest agent to its task, and makes a talked-into
-  one work harder; it is no sandbox. For one, run the service in a container or
-  under a user of its own that has only what the agents need.
+**`commands` prevents accidents and actions that nobody asked for. It is no sandbox
+against a hostile agent or repository.** With `just test` listed, an agent can change
+the `Justfile` or a test and then run it. That code has all the rights of the
+service's user: the network, and files outside the workspace too. The same goes for
+the tests of a repository that you don't trust, even if the agent changes nothing.
+Against that, run the service in a container, or under a user of its own that has
+only what the agents need.
+
+- **An agent with a shell can read whatever the service's user can read**, such as
+  SSH keys and other logins. It can also send that elsewhere, change this file for
+  the next start, and answer at a gate.
 - **How a command is matched.** Exactly, word by word. ` *` at the end stands for
   any arguments, and then you trust every option of that program: `make *` can run
   anything, `git commit *` can put any file that you can read into the message.
