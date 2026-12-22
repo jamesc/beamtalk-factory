@@ -223,6 +223,105 @@ TestCase subclass: RunTest
     self assert: out attempts equals: 1
     self assert: out completedTurns equals: 2
 
+  // --- The report on a turn that is over ---
+  usageOf: event => (event data at: "usage") at: "totalTokens"
+
+  turnEvents => self.owner journaled select: [:e | e kind =:= #RunTurnCompleted]
+
+  /// Lets a timer that is armed run out now.
+  expire: which of: run =>
+    {_, ref} := (self slotOf: run named: #timers) at: which
+    run pid send: {#deadline, which, ref}
+
+  /// Lets each limit of the turn that still runs pass, if any does.
+  expireTurnOf: run =>
+    #(#turn, #stall, #unread) do: [:which |
+      ((self slotOf: run named: #timers) includesKey: which) ifTrue: [self expire: which of: run]
+    ]
+
+  /// The turn's own limits pass while the backend works on its report.
+  testAReportThatComesAfterTheTurnsLimitCounts =>
+    #(#ok, #held) do: [:act |
+      self.owner := RunStubOwner spawn
+      d := self director: #(#{#turns => #(act), #result => #held})
+      one := RetryPolicy new: #{#maximumAttempts => 1}
+      run := self start: (((self spec: d) withRetry: one) withStallTimeoutMs: 60000)
+      run turn: "one" title: "T"
+      self wait: d for: #awaitHeld with: #()
+      act =:= #held ifTrue: [
+        // it ends only after the run has begun to give up on it
+        self expire: #turn of: run
+        self until: [(self slotOf: run named: #timers) includesKey: #unread]
+        d releaseStep
+        self wait: d for: #awaitHeld with: #()
+      ]
+      self until: [self slotOf: run named: #turnOver]
+      self expireTurnOf: run
+      run finish
+      d releaseStep
+      out := self outcome
+      self assert: out status equals: #completed
+      self assert: out attempts equals: 1
+      self assert: (self turnEvents collect: [:e | self usageOf: e]) equals: #(7)
+      self assert: (self turnEvents first data at: "transcript") equals: "/transcripts/session-1"
+    ]
+
+  /// The last attempt, and there is more to do. `result` says what becomes of
+  /// the report on the first turn.
+  endWithoutReport: result expiring: expires =>
+    self.owner := RunStubOwner spawn
+    d := self director: #(
+      #{#turns => #(#ok), #result => result},
+      #{#turns => #(#ok), #resumes => true}
+    )
+    one := RetryPolicy new: #{#initialInterval => 60000, #maximumAttempts => 1}
+    run := self start: ((self spec: d) withRetry: one)
+    run turn: "one" title: "T"
+    run turn: "two" title: "T"
+    run finish
+    expires ifTrue: [
+      self until: [(self slotOf: run named: #timers) includesKey: #report]
+      self expire: #report of: run
+    ]
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out completedTurns equals: 2
+    self assert: d prompts equals: #("one", "two")
+    self assert: ((d configs at: 2) at: "resumeSessionId") equals: "session-1"
+    self assert: (self turnEvents collect: [:e | self usageOf: e]) equals: #(nil, 7)
+
+  testATurnWithoutAReportIsNoFailedAttempt =>
+    self endWithoutReport: #hang expiring: true
+    self endWithoutReport: #crash expiring: false
+
+  testARunWhoseReportNeverComesEndsSoonAfterTheTurn =>
+    run := self start: (self spec: self reportingNever)
+    run turn: "one" title: "T"
+    run finish
+    // `awaitOutcome` would give up long before the run's limit
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: (self usageOf: self turnEvents first) equals: nil
+
+  /// Neither a limit of the turn before nor that of its report.
+  testATimerOfAnEarlierTurnDoesNotEndALaterOne =>
+    d := self director: #(#{#turns => #(#ok, #held)})
+    d holdNextSpawn
+    run := self start: (self spec: d)
+    run turn: "one" title: "T"
+    run turn: "two" title: "T"
+    d releaseSpawn
+    self wait: d for: #awaitHeld with: #()
+    self deny: ((self slotOf: run named: #timers) includesKey: #report)
+    #(#report, #turn, #stall, #unread)
+      do: [:which | run pid send: {#deadline, which, Reference new}]
+    d releaseStep
+    run finish
+    out := self outcome
+    self assert: out status equals: #completed
+    self assert: out attempts equals: 1
+    self assert: (self turnEvents collect: [:e | self usageOf: e]) equals: #(7, 7)
+
   testTheRunDeadlineEndsTheRunWithoutARetry =>
     d := self director: #(#{#turns => #(#busy)})
     run := self start: ((self spec: d) withRunTimeoutMs: 400)
@@ -456,7 +555,7 @@ TestCase subclass: RunTest
     self assert: d prompts equals: #("one")
 
   testADeadlineWithNothingLeftToDoCompletesTheRun =>
-    #(#turn, #run) do: [:which |
+    #(#report, #run) do: [:which |
       self.owner := RunStubOwner spawn
       spec := self spec: self reportingNever
       run := self overButUnreported: spec
