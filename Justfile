@@ -16,6 +16,10 @@ test:
 kill-rounds rounds="6" tasks="24": build
     python3 scripts/kill_rounds.py {{rounds}} {{tasks}}
 
+# Try to get past the permissions of an agent, with the real Claude Code CLI
+check-permissions: build
+    python3 scripts/check_permissions.py
+
 # Check formatting
 fmt:
     beamtalk fmt-check

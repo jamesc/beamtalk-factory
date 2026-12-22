@@ -1,0 +1,92 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Where the file may be.
+TestCase subclass: PermissionsPlaceTest
+  field: dir :: String = ""
+
+  setUp =>
+    base := File tempDirectory ++ "/factory-permissions-"
+      ++ (Random nextInteger: 1000000000) asString
+    #("/tree/workers", "/data", "/etc") do: [:sub | (File mkdirAll: base ++ sub) unwrap]
+    self.dir := base
+    self
+
+  tearDown => File deleteAll: self.dir
+
+  read: path =>
+    PermissionsFile
+      read: self.dir ++ path
+      outside: #{"FACTORY_ROOT" => self.dir ++ "/tree", "FACTORY_DATA" => self.dir ++ "/data"}
+
+  write: path =>
+    (File writeAll: self.dir ++ path contents: "default:\n  level: all\n") unwrap
+    (File setMode: self.dir ++ path mode: 8r644) unwrap
+
+  testAFileOutsideIsRead =>
+    self write: "/etc/p.yaml"
+    self assert: ((self read: "/etc/p.yaml") unwrap for: "x") level equals: #all
+    // not inside, though the name starts the same
+    self write: "/tree.yaml"
+    self assert: (self read: "/tree.yaml") isOk
+
+  testAMissingFileIsAProblem =>
+    self assert: (self read: "/etc/none.yaml") error equals: #("the file can't be read")
+    self assert: (self read: "/etc") isError
+
+  testAFileThatOthersCanWriteToIsRefused =>
+    self write: "/etc/p.yaml"
+    (File makeSymlink: self.dir ++ "/etc/link.yaml" to: "p.yaml") unwrap
+    #(8r664, 8r646) do: [:mode |
+      (File setMode: self.dir ++ "/etc/p.yaml" mode: mode) unwrap
+      #("/etc/p.yaml", "/etc/link.yaml") do: [:path |
+        self
+          assert: (((self read: path) error join: " ") includesSubstring: "other users can write")
+      ]
+    ]
+
+  /// Whoever can write to a directory can put another file in the place of this one.
+  testAFileThatOthersCanReplaceIsRefused =>
+    (File mkdirAll: self.dir ++ "/open/own") unwrap
+    self write: "/open/own/p.yaml"
+    self write: "/etc/p.yaml"
+    (File makeSymlink: self.dir ++ "/open/link.yaml" to: "../etc/p.yaml") unwrap
+    paths := #("/open/own/p.yaml", "/open/link.yaml")
+    #(8r775, 8r757) do: [:mode |
+      (File setMode: self.dir ++ "/open" mode: mode) unwrap
+      paths do: [:path |
+        self
+          assert: (((self read: path) error join: " ") includesSubstring: "other users can replace")
+      ]
+      self assert: (self read: "/etc/p.yaml") isOk
+    ]
+    // sticky, which `File setMode:mode:` can't set, or only the owner's
+    #("1777", "755") do: [:mode |
+      Erlang os cmd: "chmod {mode} '{self.dir}/open'"
+      paths do: [:path | self assert: (self read: path) isOk]
+    ]
+
+  /// A definition must not bring its own permissions, whichever way leads there.
+  testAFileInTheDefinitionOrTheDataIsRefused =>
+    self write: "/tree/p.yaml"
+    self write: "/data/p.yaml"
+    (File makeSymlink: self.dir ++ "/etc/link.yaml" to: "../tree/p.yaml") unwrap
+    (File makeSymlink: self.dir ++ "/way" to: self.dir ++ "/tree") unwrap
+    inside := #(
+      "/tree/p.yaml", "/tree/workers/../p.yaml", "/etc/../tree//p.yaml", "/etc/link.yaml",
+      "/way/p.yaml", "/TREE/p.yaml"
+    )
+    missed := inside reject: [:path |
+      result := self read: path
+      result isError and: [(result error join: " ") includesSubstring: "FACTORY_ROOT"]
+    ]
+    self assert: missed equals: #()
+    self assert: (((self read: "/data/p.yaml") error join: " ") includesSubstring: "FACTORY_DATA")
+
+  testWhereTheDefinitionIsALinkItsTargetCounts =>
+    self write: "/tree/p.yaml"
+    (File makeSymlink: self.dir ++ "/current" to: "tree") unwrap
+    read := PermissionsFile
+      read: self.dir ++ "/tree/p.yaml"
+      outside: #{"FACTORY_ROOT" => self.dir ++ "/current"}
+    self assert: read isError
