@@ -743,26 +743,49 @@ Value subclass: LocalRunner
 
   /// Waits (up to 4 s) until no process of the group `groupId` is left.
   awaitGroupGone: groupId :: Integer | Nil -> Boolean =>
+    self awaitGroupGone: groupId procRoot: "/proc"
+
+  /// As `awaitGroupGone:`, with `/proc` found at `procRoot`. Where it has no
+  /// readable `stat` files (macOS has no `/proc`), `ps` is asked instead.
+  awaitGroupGone: groupId :: Integer | Nil procRoot: procRoot :: String -> Boolean =>
     groupId isNil ifTrue: [^true]
+    hasProc := (File readBinary: procRoot ++ "/self/stat") isOk
     deadline := self now + 4000
-    [(self groupAlive: groupId) and: [self now < deadline]] whileTrue: [Erlang timer sleep: 50]
+    [
+      alive := hasProc
+        ifTrue: [self groupAlive: groupId procRoot: procRoot]
+        ifFalse: [self psGroupAlive: groupId]
+      alive and: [self now < deadline]
+    ] whileTrue: [Erlang timer sleep: 50]
     true
 
-  /// True while a live (not zombie) process belongs to group `groupId`, read
-  /// from `/proc`, so that it depends on no tool being installed. A dead group
-  /// leader stays a zombie for a while, so `kill -0 -pgid` would answer true
-  /// long after the work has stopped.
-  groupAlive: groupId :: Integer -> Boolean =>
-    (File listDirectory: "/proc") match: [
-      Result ok: names -> names anySatisfy: [:name | self isLiveMember: name of: groupId];
-      Result error: _ -> false
+  /// True while a live (not zombie) process belongs to group `groupId`. A dead
+  /// group leader stays a zombie for a while, so `kill -0 -pgid` would answer
+  /// true long after the work has stopped. Reading `/proc` depends on no tool
+  /// being installed; if it cannot be listed, `ps` is asked.
+  groupAlive: groupId :: Integer procRoot: procRoot :: String -> Boolean =>
+    (File listDirectory: procRoot) match: [
+      Result ok: names ->
+        names anySatisfy: [:name | self isLiveMember: name of: groupId procRoot: procRoot];
+      Result error: _ -> self psGroupAlive: groupId
     ]
+
+  /// The same, from `ps`. If `ps` cannot answer, the group is assumed alive.
+  psGroupAlive: groupId :: Integer -> Boolean =>
+    answer :: String := Erlang os cmd: "ps -A -o pgid= -o stat= 2>/dev/null; echo rc=$?"
+    (answer endsWith: "rc=0\n") ifFalse: [^true]
+    answer lines anySatisfy: [:line | self isLivePsLine: line of: groupId]
+
+  isLivePsLine: line :: String of: groupId :: Integer -> Boolean =>
+    tokens := (line trim split: " ") select: [:t | t isEmpty not]
+    tokens size >= 2
+      and: [tokens first == groupId printString and: [(tokens last startsWith: "Z") not]]
 
   /// `/proc/<name>/stat` is `pid (command) state parent group ...`; the command
   /// may hold spaces and parentheses, so the fields are those after the last `)`.
-  isLiveMember: name :: String of: groupId :: Integer -> Boolean =>
+  isLiveMember: name :: String of: groupId :: Integer procRoot: procRoot :: String -> Boolean =>
     (name matchesRegex: "^[0-9]+$") ifFalse: [^false]
-    (File readBinary: "/proc/{name}/stat") match: [
+    (File readBinary: "{procRoot}/{name}/stat") match: [
       Result ok: stat -> self isLiveStat: stat asStringUnchecked of: groupId;
       Result error: _ -> false
     ]
