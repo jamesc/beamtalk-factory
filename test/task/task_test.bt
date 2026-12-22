@@ -27,6 +27,10 @@ TestCase subclass: TaskTest
     self.holder keep: made
     made
 
+  waitingMessages =>
+    {_, count} := Erlang erlang process_info: (Erlang erlang self) with: #message_queue_len
+    count
+
   ok => #{#turns => #(#ok)}
 
   quiet => #{#turns => #(#quiet)}
@@ -254,8 +258,12 @@ TestCase subclass: TaskTest
     self.fx := self with: #(#{#turns => #(#quiet)})
     id := self.fx start: "p"
     self.fx until: [self.fx director prompts size =:= 1]
+    before := self waitingMessages
     self assert: (self.fx dispatcher cancel: id) equals: #TaskCancelled
     self assert: (self.fx kinds: id) last equals: #TaskCancelled
+    // it is answered once: a second answer would stay in the mailbox
+    Timer sleep: 200
+    self assert: self waitingMessages equals: before
     self.fx director perform: #awaitGone: withArguments: #(1) timeout: 5000
     self should: [self.fx dispatcher cancel: id] raise: #argument_error
     self should: [self.fx dispatcher cancel: "nope"] raise: #not_found
@@ -292,6 +300,23 @@ TestCase subclass: TaskTest
     TaskFixture write: "stub" in: root
     self.fx awaitClosed: id
     self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  testATaskThatWaitsForItsWorkerGivesUpItsSlot =>
+    self.fx := self with: #(self quiet, self ok) tweak: [:s | s withMaxRuns: 1] writer: nil
+    a := self.fx start: "a"
+    self.fx until: [self.fx director prompts size =:= 1]
+    root := self.fx settings root
+    File deleteAll: root ++ "/workers/foreman"
+    FactoryTreeFixture
+      write: root
+      file: "workers/boss/worker.md"
+      text: (FactoryTreeFixture worker: "stub")
+    self.fx until: [self.fx store current foreman =:= "boss"]
+    self killRunOf: a
+    self.fx until: [(self.fx phaseOf: a) =:= #waiting]
+    b := self.fx start: "b"
+    self.fx awaitClosed: b
+    self assert: (self.fx phaseOf: a) equals: #waiting
 
   // --- Crashes of the actor ---
   testACrashedTaskGoesOn =>
@@ -392,6 +417,76 @@ TestCase subclass: TaskTest
     Erlang erlang resume_process: dispatcher pid
     self.fx until: [answer held notNil]
     self assert: answer held equals: #TaskCompleted
+
+  /// It stays cancelled, but the caller doesn't get a bare timeout.
+  testACancelThatCannotBeRecordedSaysSo =>
+    writer := SwitchWriter spawn
+    self.fx := self
+      with: #(#{#turns => #(#quiet)})
+      tweak: [:s | s]
+      writer: (SwitchWriter blockFor: writer)
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 1]
+    self.fx until: [(self.fx kinds: id) last =:= #RunStarted]
+    Erlang sys
+      replace_state: self.fx dispatcher pid
+      with: [:state | Erlang maps put: #cancelNoticeMs with: 300 with: state]
+    writer failAlways: #none
+    caught := [
+      self.fx dispatcher cancel: id
+      nil
+    ] on: Error do: [:e | e]
+    self assert: caught kind equals: #resource_error
+    self assert: (caught hint includesSubstring: "not recorded yet")
+    self assert: (caught hint includesSubstring: "disk full")
+    self.fx director perform: #awaitGone: withArguments: #(1) timeout: 5000
+    writer recover
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+
+  /// Both runs have the same run id, so what the old one still says could be
+  /// taken for the word of the new one.
+  testARunThatIsEndingIsNotMixedUpWithTheNext =>
+    self.fx := self with: #(
+      #{#turns => #(#quiet), #hangsOnStop => true},
+      #{#turns => #(#ok), #resumes => true}
+    )
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 1]
+    self.fx until: [(self.fx kinds: id) last =:= #RunStarted]
+    task := self.fx taskFor: id
+    old := self runOf: task
+    task holdFor: "a test" action: "none"
+    self assert: (self.fx dispatcher retry: id)
+    self.fx until: [self.fx director spawns =:= 2]
+    self deny: (Erlang erlang is_process_alive: old)
+    self.fx awaitClosed: id
+    self
+      assert: (self.fx kinds: id)
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #RunStarted, #RunTurnCompleted, #StageCompleted,
+        #TaskCompleted
+      )
+
+  /// Whatever a stopped run still says must not decide about the next one.
+  testWhatAStoppedRunReportsIsIgnored =>
+    self.fx := self with: #(#{#turns => #(#quiet)}, #{#turns => #(#ok), #resumes => true})
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 1]
+    self.fx until: [(self.fx kinds: id) last =:= #RunStarted]
+    runId := (self.fx journal events: id) last data at: "runId"
+    task := self.fx taskFor: id
+    task holdFor: "a test" action: "none"
+    task run: runId finished: (RunOutcome new: #{#status => #cannotResume})!
+    self assert: (self.fx dispatcher retry: id)
+    self.fx awaitClosed: id
+    // the session is resumed, so the stage is not entered again
+    self
+      assert: (self.fx kinds: id)
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #RunStarted, #RunTurnCompleted, #StageCompleted,
+        #TaskCompleted
+      )
 
   // --- Appends that fail ---
 

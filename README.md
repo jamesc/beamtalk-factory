@@ -14,6 +14,9 @@ refused at load.
 
 ## Building
 
+Needs a nightly build of Beamtalk from 22 December 2026 or later. One from
+18 December builds the project but refuses the `--connect` commands below.
+
 ```bash
 just build
 ```
@@ -62,7 +65,12 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 
 - **Status** lists what is wrong with the settings or the definition, and every
   open task. A `#held` task waits for a person; its `reason` and `action` say
-  why and what to do. `retry` lets it go on.
+  why and what to do. `retry` lets it go on, or says why it can't. `status`
+  itself fails when no service is running, which is also so once it has given up
+  after more than 10 crashes in a minute. `beamtalk run .` starts it again.
+- **Cancel** stops the agent at once. If that can't be recorded, since the disk is
+  full for example, the command says so after some seconds. The task is closed as
+  soon as it can be, but goes on if the service is restarted before that.
 - **One service per data directory**, on one machine. A second one refuses to
   start. The lock of a killed service doesn't get in the way.
 - **After a restart**, also after `kill -9`, every open task goes on from its
@@ -76,6 +84,9 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
   delete it and retry the task, or cancel it.
+- **Secrets.** Refer to a secret by name, as `${NAME}`. Values written out in the
+  `env` or `headers` of an MCP server are masked in the journal and the log. Those
+  in its `args` are not: if the agent repeats one, it can end up in there.
 - **Not yet:** an agent doesn't get its worker's skills.
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the

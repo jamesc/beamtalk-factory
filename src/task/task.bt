@@ -72,6 +72,9 @@ typed Server subclass: Task
   // The run.
   state: run :: Run | Nil = nil
   state: runRef :: Reference | Nil = nil
+  /// The monitor of a run that was told to stop and hasn't ended. No other run
+  /// starts before that, since both would have the same run id.
+  state: leaving :: Reference | Nil = nil
   state: sent :: Integer = 0
   state: outcome :: RunOutcome | Nil = nil
   /// This attempt or resume is on disk and its run has not been started yet.
@@ -90,7 +93,8 @@ typed Server subclass: Task
   /// A person allowed one attempt beyond the limit.
   state: allowed :: Boolean = false
   state: cancelling :: Boolean = false
-  state: cancellers :: List(ReplyTo) = #()
+  /// Who waits to hear whether the held task goes on.
+  state: retriers :: List(ReplyTo) = #()
 
   initialize -> Nil =>
     self.position := TaskState forTask: self.taskId
@@ -134,22 +138,39 @@ typed Server subclass: Task
     self.waitingFor notNil ifTrue: [^#waiting]
     self.slot =:= #wanted ifTrue: [#queued] ifFalse: [#starting]
 
-  /// Stops the run and closes the task. `waiter` hears how the task ended once
-  /// that is on disk: `#TaskCancelled`, unless it was over already.
-  cancelFor: waiter :: ReplyTo -> Nil =>
-    self.cancellers := self.cancellers add: waiter
+  /// Stops the run and closes the task. The dispatcher tells those who asked,
+  /// once this actor has ended.
+  cancel -> Nil =>
     self.cancelling := true
     self unhold
     self stopRun
     self pump
 
   /// Lets a held task go on, for one more attempt if it was at the limit.
-  retry -> Boolean =>
-    self.heldFor isNil ifTrue: [^false]
+  /// `waiter` hears false if it was not held, true once the journal has shown
+  /// nothing against it, or the reason why it is held again.
+  retryFor: waiter :: ReplyTo -> Nil =>
+    self.heldFor isNil ifTrue: [
+      waiter reply: false
+      ^nil
+    ]
+    self.retriers := self.retriers add: waiter
     self unhold
     self.allowed := true
     self load
-    true
+
+  retryRefused: why :: String -> Nil =>
+    err :: Error := FactoryError kind: #resource_error class: #Task selector: #retry: hint: why
+    waiters := self.retriers
+    self.retriers := #()
+    waiters do: [:waiter | waiter replyError: err]
+    nil
+
+  retryWorked -> Nil =>
+    waiters := self.retriers
+    self.retriers := #()
+    waiters do: [:waiter | waiter reply: true]
+    nil
 
   isHeld -> Boolean => self.heldFor notNil and: [self.cancelling not]
 
@@ -159,13 +180,14 @@ typed Server subclass: Task
 
   // --- RunOwner ---
   run: runId :: String journal: event :: JournalEvent -> Nil =>
-    runId =:= self runId ifTrue: [self write: event]
+    (self.run notNil and: [runId =:= self runId]) ifTrue: [self write: event]
     nil
 
   run: _runId :: String event: _event :: RunEvent -> Nil => nil
 
   run: runId :: String finished: result :: RunOutcome -> Nil =>
-    runId =:= self runId ifFalse: [^nil]
+    // Without a run this comes from one that was told to stop.
+    (self.run notNil and: [runId =:= self runId]) ifFalse: [^nil]
     self dropRun
     self.outcome := result
     // An attempt that a person allowed is still due if this one never began.
@@ -192,6 +214,10 @@ typed Server subclass: Task
 
   /// The run was killed or crashed. What it reported before that has arrived.
   down: ref :: Reference -> Nil =>
+    ref =:= self.leaving ifTrue: [
+      self.leaving := nil
+      ^self pump
+    ]
     ref =:= self.runRef ifFalse: [^nil]
     self dropRun
     self.allowed := false
@@ -239,7 +265,7 @@ typed Server subclass: Task
       _ -> nil
     ]
     // Nothing was ever recorded under this id.
-    (step =:= #load and: [kind =:= #not_found]) ifTrue: [^self over: nil]
+    (step =:= #load and: [kind =:= #not_found]) ifTrue: [^self over]
     self
       journalFailed: (e match: [
         x :: Exception -> x hint ifNil: [x message];
@@ -248,7 +274,7 @@ typed Server subclass: Task
       )
 
   loaded: events :: List(JournalEvent) -> Nil =>
-    events isEmpty ifTrue: [^self over: nil]
+    events isEmpty ifTrue: [^self over]
     self journalWorks
     self.prompt := events first data at: "prompt"
     self.position := events
@@ -285,6 +311,7 @@ typed Server subclass: Task
     self isNew ifTrue: [
       ^self notCreated: "whether task {self.taskId} was recorded isn't known ({why}); if it was, it starts with the next restart of the service"
     ]
+    self retryRefused: "the journal can't be read or written ({why}); the task goes on once it can"
     self.awaiting := #backoff
     Timer
       send: #journalAgain
@@ -336,6 +363,8 @@ typed Server subclass: Task
         action: "look at {path}.corrupt; then delete it and retry the task, or cancel the task"
     ]
     self pump
+    self isHeld ifFalse: [self retryWorked]
+    nil
 
   // --- A task that did not come to be ---
   isNew -> Boolean =>
@@ -345,15 +374,15 @@ typed Server subclass: Task
     err :: Error := FactoryError kind: #resource_error class: #Task selector: #start: hint: why
     starter := self.starter
     starter isNil ifFalse: [starter replyError: err]
-    self over: nil
+    self over
 
   // --- Going on ---
 
   /// Everything is on disk; does the next thing, if nothing is under way.
   advance -> Nil =>
-    self.position isClosed ifTrue: [^self over: self.position terminalKind]
+    self.position isClosed ifTrue: [^self over]
     self.cancelling ifTrue: [
-      self.position lastEventId =:= 0 ifTrue: [^self over: nil]
+      self.position lastEventId =:= 0 ifTrue: [^self over]
       ^self write: (JournalEvent taskCancelled: "cancelled by a person")
     ]
     self.run isNil ifFalse: [^self sendTurn]
@@ -412,6 +441,7 @@ typed Server subclass: Task
   /// Whether a run can start now. If not, says why and sees to it that the task
   /// comes back here.
   mayLaunch -> Boolean =>
+    self.leaving isNil ifFalse: [^false]
     limit := self.settings maxAttempts
     // A resume that was refused and the attempt after it count as one.
     refused := self.sessionLost and: [self.position resumed]
@@ -448,6 +478,7 @@ typed Server subclass: Task
     self.heldAction := action
     self.waitingFor := nil
     Logger error: "task {self.taskId} is held: {why}; {action}"
+    self retryRefused: "task {self.taskId} is still held: {why}; {action}"
     self stopRun
     self releaseSlot
 
@@ -520,21 +551,18 @@ typed Server subclass: Task
     self.runRef := nil
 
   /// Stops the run; it cleans up by itself, also after this task has ended.
+  /// What it still reports is ignored.
   stopRun -> Nil =>
     run := self.run
     run isNil ifTrue: [^nil]
-    self dropRun
+    self.leaving := self.runRef
+    self.run := nil
+    self.runRef := nil
     run cancel!
     nil
 
   // --- The end ---
-  over: how :: Symbol | Nil -> Nil =>
-    gone :: Error := FactoryError
-      kind: #not_found
-      class: #Task
-      selector: #cancel:
-      hint: "there is no task {self.taskId}"
-    self.cancellers
-      do: [:waiter | how isNil ifTrue: [waiter replyError: gone] ifFalse: [waiter reply: how]]
+  over -> Nil =>
+    self retryRefused: "task {self.taskId} is over"
     self stop
     nil
