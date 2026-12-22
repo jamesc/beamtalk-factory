@@ -2,8 +2,9 @@
 # Copyright 2026 factory authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Speaks enough of the claude CLI's stream-JSON for the run tests: a boot event,
-# then for each user message an init, a reply holding the token, and a result.
+# Speaks enough of the claude CLI's stream-JSON for the run tests: an answer
+# to `initialize`, then for each user message an init, a reply holding the token,
+# and a result. With <tmp>/silent it doesn't answer `initialize`.
 # A prompt with HANG gets no answer. Runs in <tmp>/ws/<key>; its process (and
 # group) id goes to <tmp>/pid. With <tmp>/forgotten it knows no session to
 # resume and exits, once <tmp>/held is gone; with <tmp>/swapped it resumes
@@ -28,8 +29,13 @@ if [ -e ../../pid ] && ps -o stat= -p "$(cat ../../pid)" | grep -qv '^Z'; then
   touch ../../overlap
 fi
 echo $$ > ../../pid
-echo '{"type":"system","subtype":"hook"}'
 while read -r line; do
+  # Like the real CLI: nothing is printed before this request or a prompt.
+  case "$line" in *'"subtype":"initialize"'*)
+    [ -e ../../silent ] ||
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"agents-initialize","response":{}}}'
+    continue ;;
+  esac
   if [ -n "$rejected" ]; then
     echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["'"$rejected"'"]}'
     exit 1
