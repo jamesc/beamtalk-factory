@@ -118,6 +118,7 @@ says what is wrong, and it goes on once that is mended.
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
+| `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
 
 Commands go to that service with `--connect`. One that is sent while the service
 is still starting waits for it, up to 10 seconds:
@@ -169,6 +170,33 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.
+
+### The dashboard
+
+While the service runs, <http://127.0.0.1:8630/> lists its tasks with their
+status, position and token usage, and has a form that starts a task. Each task
+has a page with its runs, its tokens per stage and its journal. Apart from
+starting a task it only reads. It shows what the journal holds, where secrets
+are masked already, and what `status` says of open tasks.
+
+The same data is JSON:
+
+```bash
+curl http://127.0.0.1:8630/api/tasks?page=1        # newest first, 25 to a page
+curl http://127.0.0.1:8630/api/tasks/<task>        # runs, stages, newest records
+curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
+  http://127.0.0.1:8630/api/tasks                  # starts a task
+```
+
+- **Who can use it.** It listens on the loopback address only and has no login:
+  every program and user on the machine can read it and start tasks, and that
+  includes an agent that is allowed to make HTTP requests. Turn it off with
+  `FACTORY_DASHBOARD_PORT=off` where that matters.
+- **Other web pages** can't use it through your browser: requests must name
+  127.0.0.1 or localhost as `Host`, a POST from another origin is refused, the
+  form needs its token and the API takes `application/json` only.
+- **A port that is taken** doesn't stop the service. The log and `status` say
+  so, and the dashboard appears once the port is free.
 
 ### On your own machine
 

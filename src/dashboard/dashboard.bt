@@ -1,0 +1,124 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Dashboard — the HTTP dashboard on 127.0.0.1: the list of tasks, one page per
+/// task, a form that starts a task, and a JSON API (`DashboardApi`).
+///
+/// It shows what the journal holds, which is masked already, and what
+/// `FactoryService status` says of open tasks. Its only write is starting a
+/// task. Requests are answered in their own processes, from
+/// `DashboardHandler`; this actor owns the listener, the form's token and what
+/// has been read of the journal files.
+///
+/// A port that is taken doesn't stop the service: it is logged, `problem` says
+/// so (and with it `status`), and the port is tried again after a while.
+///
+/// ## Examples
+/// <!-- btskip: opens a port -->
+/// ```beamtalk
+/// app := Dashboard spawnWith: #{#wanted => 0, #journalDir => "data/journal"}
+/// app port
+/// ```
+typed Server subclass: Dashboard
+  /// The port to listen on; 0 for one the system picks.
+  state: wanted :: Integer = 0
+  state: journalDir :: String = ""
+  state: dispatcher :: Actor | Nil = nil
+  /// Milliseconds before a port that was taken is tried again.
+  state: retryMs :: Integer = 5000
+  state: server :: HTTPServer | Nil = nil
+  state: problem :: String | Nil = nil
+  state: digests :: Dictionary(String, TaskDigest) = #{}
+  /// The ids in `digests`, the one kept longest ago first.
+  state: recent :: List(String) = #()
+  state: token :: String = ""
+  state: waiters :: List(ReplyTo) = #()
+
+  /// How many tasks' digests are kept; one that was dropped is read again.
+  class keptDigests -> Integer => 200
+
+  class secretState -> List(Symbol) => #(#token)
+
+  initialize -> Nil =>
+    self.token := (Uuid v4) asString
+    self listen
+    nil
+
+  terminate: _reason :: Object -> Nil =>
+    server := self.server
+    server isNil ifFalse: [[server stop] on: Error do: [:_ | nil]]
+    nil
+
+  /// The port listened on, or 0 while there is none.
+  port -> Integer =>
+    server := self.server
+    server isNil ifTrue: [0] ifFalse: [server port]
+
+  /// Why there is no dashboard, or nil.
+  problem -> String | Nil => self.problem
+
+  /// Answers true once it listens.
+  awaitListening -> Boolean =>
+    self.server isNil ifFalse: [^true]
+    self.waiters := self.waiters add: self deferReply
+    true
+
+  context -> DashboardContext =>
+    DashboardContext new: #{
+      #journalDir => self.journalDir,
+      #port => self port,
+      #token => self.token,
+      #app => self handle,
+      #dispatcher => self.dispatcher
+    }
+
+  digestOf: id :: String -> TaskDigest | Nil =>
+    self.digests at: id ifAbsent: [nil]
+
+  keep: digest :: TaskDigest -> Nil =>
+    id := digest taskId
+    self.digests := self.digests at: id put: digest
+    self.recent := (self.recent reject: [:other :: String | other =:= id]) add: id
+    self.recent size > Dashboard keptDigests ifTrue: [
+      self.digests := self.digests removeKey: self.recent first
+      self.recent := self.recent rest
+    ]
+    nil
+
+  /// This actor by its registered name if it has one, which outlives it.
+  handle -> Dynamic =>
+    name := self registeredName
+    name isNil ifTrue: [self] ifFalse: [(Actor named: name) unwrap]
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      #listen -> self listen;
+      _ -> nil
+    ]
+    nil
+
+  listen -> Nil =>
+    self.server isNil ifFalse: [^nil]
+    app := self handle
+    handler := [:request :: HTTPRequest | DashboardHandler handle: request context: app context]
+    started := [HTTPServer start: self.wanted handler: handler options: #{#bind => "127.0.0.1"}]
+      on: Exception
+      do: [:_ | nil]
+    started isNil ifTrue: [^self unavailable]
+    // Ends with this actor, and the port with it.
+    Erlang erlang link: started pid
+    self.server := started
+    self.problem := nil
+    Logger info: "factory: dashboard at http://127.0.0.1:{started port}/"
+    waiters := self.waiters
+    self.waiters := #()
+    waiters do: [:waiter | waiter reply: true]
+    nil
+
+  unavailable -> Nil =>
+    self.problem isNil ifTrue: [
+      self.problem := "dashboard: can't listen on 127.0.0.1:{self.wanted} (is the port taken?); tasks run without it. Set FACTORY_DASHBOARD_PORT to another port, or to off"
+      Logger error: "factory: {self.problem}"
+    ]
+    Timer send: #listen to: self after: self.retryMs
+    nil
