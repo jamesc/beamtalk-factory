@@ -32,8 +32,12 @@ FACTORY_ROOT=/srv/my-factory beamtalk run .
 ```
 
 starts the service in the background. Its log is `workspace.log` in the
-workspace's directory under `~/.beamtalk/workspaces`; a service that could not
-start at all says why in `startup.log` there.
+workspace's directory under `~/.beamtalk/workspaces`.
+
+With settings that can't work, or a data directory that another service is
+using, the command exits with status 1 and names a `startup.log`, which holds
+the reason. A definition that doesn't load doesn't stop the service: `status`
+says what is wrong, and it goes on once that is mended.
 
 | Variable | Meaning | Default |
 |---|---|---|
