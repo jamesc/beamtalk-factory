@@ -500,16 +500,28 @@ has a page with its runs, its tokens per stage and its journal. Turns in which a
 agent chose the way on count as `(routing)`, not for a stage. The page of a
 task that waits at a gate has the question in full and a form for the answer. An
 answer from a page that shows an earlier question is refused: reload it. Apart
-from that and from starting a task the dashboard only reads. It shows what the journal holds, where secrets
-are masked already, and what `status` says of open tasks.
+from that and from starting a task the pages only read. They show what the journal
+holds, where secrets are masked already, and what `status` says of open tasks.
 
-The same data is JSON:
+The same data is JSON, and programs can do there what the command line can:
+
+| Request | What it does |
+|---|---|
+| `GET /api/service` | which service this is, and its problems |
+| `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
+| `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=9f0914` the one that this part of its id names |
+| `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
+| `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise) |
+| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers |
+| `POST /api/tasks/<task>/cancel` | stops and closes it |
+| `POST /api/tasks/<task>/retry` | lets a held one go on |
+
+`<task>` is the whole id. A POST needs `Content-Type: application/json` and a body,
+if only `{}`:
 
 ```bash
-curl http://127.0.0.1:8630/api/tasks?page=1        # newest first, 25 to a page
-curl http://127.0.0.1:8630/api/tasks/<task>        # runs, stages, newest records
 curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
-  http://127.0.0.1:8630/api/tasks                  # starts a task
+  http://127.0.0.1:8630/api/tasks
 ```
 
 - **Token counts can be incomplete**, when an agent did not report on a turn.
@@ -527,16 +539,24 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
 - **At least** stands before a count of which something is missing, for example
   when Claude Code was killed in a turn: its totals can start again at zero then,
   and what that turn used isn't known.
-- **When a task can't be started**, the answer says what to do. 400: the request
+- **When something can't be done**, the answer says what to do. 400: the request
   is wrong. 503 with `Retry-After`: not now, for example while the definition is
-  loading. 504: no answer came, and the task may exist, so look before you try
+  loading. 504: no answer came, and it may have been done, so look before you try
   again.
 - **Who can use it.** It listens on the loopback address only and has no login:
-  every program and user on the machine can read it, start tasks and answer at a
-  gate, and that includes an agent that is allowed to make HTTP requests. The
-  journal says of such an answer only that it came through the dashboard. Turn it
+  every program and user on the machine can read it, start, cancel and retry
+  tasks and answer at a gate, and that includes an agent that is allowed to make HTTP requests. The
+  journal says of such an answer only that it came through the dashboard or the JSON API. Turn it
   off with `FACTORY_DASHBOARD_PORT=off` where that matters, as for a factory
   whose gates do.
+- **How a program finds the service.** While it runs there is a file for it in
+  `~/.factory/services`, which only your user can read: the dashboard's `port` on
+  127.0.0.1 (`null` while there is none), the `data` directory, the `project`
+  folder it was started in, and an `id` that `GET /api/service` answers too. If
+  that has another `id`, or nothing answers, the file is left over from a service
+  that was killed. The `secret` in it is for a login that doesn't exist yet: today
+  nothing asks for it, so it protects nothing. A service that got this build by
+  `:sync` has the file from its next start on.
 - **Other web pages** can't use it through your browser: requests must name
   127.0.0.1 or localhost as `Host`, a POST from another origin is refused, the
   form needs its token and the API takes `application/json` only.

@@ -1,0 +1,106 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ServiceEntry — tells other programs of the same user where this service is.
+///
+/// It keeps a JSON file in `~/.factory/services`, one for each data directory:
+///
+/// ```text
+/// api      the version of the JSON API
+/// id       another one for each start; `GET /api/service` answers the same
+/// port     of the dashboard on 127.0.0.1, null while there is none
+/// secret   known to nobody but the user of the service
+/// data, root, project   its data, its definition, and where it was started
+/// ```
+///
+/// A service that is killed leaves its file. Whoever reads one can tell by asking
+/// the port for the `id`. The next service with the same data replaces it.
+///
+/// The API does not ask for the secret yet: see `DashboardGuard`.
+///
+/// If the file can't be written, that is logged and the service runs without it.
+///
+/// ## Examples
+/// <!-- btskip: writes a file -->
+/// ```beamtalk
+/// entry := ServiceEntry spawnWith: #{#dir => "/home/ann/.factory/services", #data => "/srv/data"}
+/// entry listening: 8630
+/// ```
+typed Server subclass: ServiceEntry
+  /// Nil for no file, as in tests.
+  state: dir :: String | Nil = nil
+  state: data :: String = ""
+  state: root :: String = ""
+  state: id :: String = ""
+  state: secret :: String = ""
+  state: port :: Integer | Nil = nil
+
+  /// Raise it when a program made for the old API can't use the new one.
+  class api -> Integer => 1
+
+  class secretState -> List(Symbol) => #(#secret)
+
+  initialize -> Nil =>
+    self.id := (Uuid v4) asString
+    // Two of 122 random bits each, which nobody can guess.
+    self.secret := (Digest sha256: (Uuid v4) asString ++ (Uuid v4) asString) asHex
+    self write
+    // After a crash of this actor the dashboard is still there.
+    self continueWith: #findDashboard
+    nil
+
+  findDashboard -> Nil =>
+    found := [(Dashboard named: #factory_dashboard) unwrap port] on: Error do: [:_ | 0]
+    found =:= 0 ifFalse: [self listening: found]
+    nil
+
+  terminate: _reason :: Object -> Nil =>
+    path := self path
+    path isNil ifTrue: [^nil]
+    // Another service may have replaced it since.
+    ((File readAll: path) valueOr: "") =:= self text ifTrue: [File delete: path]
+    nil
+
+  /// The dashboard listens on `port` now.
+  listening: port :: Integer -> Nil =>
+    self.port := port
+    self write
+
+  /// All but the secret.
+  description -> Dictionary =>
+    #{
+      "api" => ServiceEntry api,
+      "id" => self.id,
+      "data" => self.data,
+      "root" => self.root,
+      "project" => File cwd
+    }
+
+  path -> String | Nil =>
+    dir := self.dir
+    dir isNil ifTrue: [^nil]
+    "{dir}/{(Digest sha256: self.data) asHex take: 16}.json"
+
+  text -> String =>
+    Json generate: (self description merge: #{"port" => self.port, "secret" => self.secret})
+
+  /// Replaces the file as a whole, so that nobody reads half of one. It is closed
+  /// to others before the secret is in it.
+  write -> Nil =>
+    dir := self.dir
+    path := self path
+    (dir isNil or: [path isNil]) ifTrue: [^nil]
+    next := "{path}.{self.id}"
+    done := (File mkdirAll: dir) andThen: [:_ | File setMode: dir mode: 448]
+      |> andThen: [:_ | File writeAll: next contents: ""]
+      |> andThen: [:_ | File setMode: next mode: 384]
+      |> andThen: [:_ | File writeAll: next contents: self text]
+      |> andThen: [:_ | File rename: next to: path]
+    done match: [
+      Result ok: _ -> nil;
+      Result error: e -> [
+        File delete: next
+        Logger warning: "factory: {path} can't be written, so other programs don't find this service: {e message}"
+      ] value
+    ]
+    nil

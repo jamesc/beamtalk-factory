@@ -1,0 +1,170 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The parts of the JSON API that the command line needs, over stubs.
+TestCase subclass: CommandApiTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  post: path body: body =>
+    self post: path body: body headers: #(#("content-type", "application/json"))
+
+  post: path body: body headers: headers =>
+    self.fx request: "POST" path: path headers: headers body: (Json generate: body) query: #{}
+
+  get: path query: query => self.fx json: (self.fx get: path query: query)
+
+  /// The status, and the code of the error or the whole body.
+  outcomeOf: response =>
+    body := self.fx json: response
+    error := body at: "error" ifAbsent: [nil]
+    {response status, error isNil ifTrue: [body] ifFalse: [error at: "code"]}
+
+  answer => #{"gate" => "signoff", "event" => 8, "answer" => "approved"}
+
+  testAnAnswer =>
+    response := self post: "/api/tasks/t-1/answer" body: self answer
+    self assert: (self outcomeOf: response) equals: {200, #{"id" => "t-1", "recorded" => true}}
+    #(id, given, event) := self.fx dispatcher answers first
+    self assert: {id, event} equals: {"t-1", 8}
+    self assert: {given gate, given answer} equals: {"signoff", "approved"}
+    self assert: given through equals: "the JSON API"
+
+  /// Without the question's number it would count for whatever is asked now.
+  testAnAnswerSaysWhichQuestionItIsFor =>
+    #("gate", "event", "answer") do: [:key |
+      response := self post: "/api/tasks/t-1/answer" body: (self answer removeKey: key)
+      self assert: (self outcomeOf: response) equals: {400, "bad_request"}
+    ]
+    response := self post: "/api/tasks/t-1/answer" body: (self answer at: "event" put: 0)
+    self assert: response status equals: 400
+    self assert: self.fx dispatcher answers equals: #()
+
+  testCancelAndRetry =>
+    response := self post: "/api/tasks/t-1/cancel" body: #{}
+    self
+      assert: (self outcomeOf: response)
+      equals: {200, #{"id" => "t-1", "outcome" => "TaskCancelled"}}
+    response := self post: "/api/tasks/t-1/retry" body: #{}
+    self assert: (self outcomeOf: response) equals: {200, #{"id" => "t-1", "wasHeld" => true}}
+    self assert: self.fx dispatcher commands equals: #({#cancel, "t-1"}, {#retry, "t-1"})
+
+  commands => #({"answer", self answer}, {"cancel", #{}}, {"retry", #{}})
+
+  testACommandSaysWhyItFailed =>
+    self commands do: [:pair |
+      {name, body} := pair
+      path := "/api/tasks/t-1/{name}"
+      #(
+        {#argument_error, 400, "bad_request"},
+        {#not_found, 404, "not_found"},
+        {#resource_error, 503, "unavailable"},
+        {#timeout_error, 504, "no_answer"}
+      )
+        do: [:each |
+          {kind, status, code} := each
+          self.fx dispatcher failWith: kind
+          response := self post: path body: body
+          self assert: (self outcomeOf: response) equals: {status, code}
+        ]
+      self.fx dispatcher failWith: nil
+      self assert: (self post: "/api/tasks/..%2Fx/{name}" body: body) status equals: 404
+    ]
+
+  testCommandsAreProtectedAgainstOtherSites =>
+    json := #("content-type", "application/json")
+    self commands do: [:pair |
+      {name, body} := pair
+      path := "/api/tasks/t-1/{name}"
+      foreign := self post: path body: body headers: #(json, #("origin", "http://evil.example"))
+      self assert: foreign status equals: 403
+      form := self post: path body: body headers: #(#("content-type", "text/plain"))
+      self assert: form status equals: 415
+      self assert: (self.fx get: path) status equals: 405
+    ]
+    self assert: self.fx dispatcher commands equals: #()
+    self assert: self.fx dispatcher answers equals: #()
+
+  testStartOnlyIfNoOpenTaskHasTheText =>
+    body := #{"prompt" => "Fix it", "ifNotOpen" => true}
+    self
+      assert: (self outcomeOf: (self post: "/api/tasks" body: body))
+      equals: {201, #{"id" => "new-task-1"}}
+    second := self post: "/api/tasks" body: body
+    self
+      assert: (self outcomeOf: second)
+      equals: {409, "already_open"}
+    self
+      assert: ((self.fx json: second) at: "id")
+      equals: "new-task-1"
+    self
+      assert: self.fx dispatcher prompts
+      equals: #("Fix it")
+    // whoever doesn't ask for that starts another
+    self
+      assert: (self post: "/api/tasks" body: (body at: "ifNotOpen" put: false)) status
+      equals: 201
+    self
+      assert: (self post: "/api/tasks" body: (body at: "ifNotOpen" put: "x")) status
+      equals: 400
+
+  open: ids =>
+    ids do: [:id | self.fx write: id events: (self.fx running: "p" turns: 0)]
+    self.fx dispatcher
+      report: (ids collect: [:id | TaskStatus new: #{#taskId => id, #phase => #running}])
+
+  testOnlyTheOpenTasks =>
+    self.fx write: "z-done" events: #(self.fx created: "p", (JournalEvent taskFailed: "no"))
+    ids := (1 to: 30) asList collect: [:n | "a-{n + 100}"]
+    self open: ids
+    body := self get: "/api/tasks" query: #{"open" => "true"}
+    self assert: ((body at: "tasks") collect: [:t | t at: "id"]) equals: ids
+    self assert: (body at: "total") equals: 30
+
+  testATaskByAPartOfItsId =>
+    one := "01a29f6c-3bc7-738d-b105-9b018d9f0914"
+    self open: #(one, "01a29f6c-3bd9-7a01-8c44-52d07be1c3aa")
+    body := self get: "/api/tasks" query: #{"open" => "true", "task" => "9f0914"}
+    #(task) := body at: "tasks"
+    self assert: (task at: "id") equals: one
+    self assert: (task at: "short") equals: "9f0914"
+    several := self.fx get: "/api/tasks" query: #{"open" => "true", "task" => "01a2"}
+    self assert: (self outcomeOf: several) equals: {400, "bad_request"}
+    self assert: (several body includesSubstring: "2 open tasks")
+
+  testTheOpenTasksAreNotGuessedWithoutTheService =>
+    self open: #("t-1")
+    self.fx dispatcher stop
+    response := self.fx get: "/api/tasks" query: #{"open" => "true"}
+    self assert: (self outcomeOf: response) equals: {503, "unavailable"}
+
+  newer: after =>
+    journal := (self get: "/api/tasks/t-1" query: #{"after" => after}) at: "journal"
+    {(journal at: "records") collect: [:r | r at: "id"], journal at: "more"}
+
+  testTheRecordsSinceOne =>
+    self.fx write: "t-1" events: (self.fx running: "p" turns: 60)
+    self assert: (self newer: "61") equals: {#(62, 63), false}
+    self assert: (self newer: "63") equals: {#(), false}
+    self assert: (self newer: "99") equals: {#(), false}
+    self assert: (self newer: "48") equals: {#(49, 50), true}
+    self assert: (self newer: "50") equals: {(51 to: 63) asList, false}
+    self assert: (self newer: "0") equals: {(1 to: 50) asList, true}
+
+  testWhichServiceThisIs =>
+    entry := ServiceEntry spawnWith: #{#data => "/srv/data", #root => "/srv/tree"}
+    response := DashboardApi service: (self.fx context withService: entry)
+    body := self.fx json: response
+    entry stop
+    self assert: (body at: "api") equals: ServiceEntry api
+    self assert: (body at: "data") equals: "/srv/data"
+    self assert: (body at: "id") size equals: 36
+    self assert: ((body at: "problems") isKindOf: List)
+    self deny: (body includesKey: "secret")
