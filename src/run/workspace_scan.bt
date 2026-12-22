@@ -1,0 +1,151 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// WorkspaceScan — asks the operating system which processes work in a
+/// workspace, that is, have their current directory in it.
+///
+/// An agent or a setup command can outlive the actors that started it: for a
+/// moment after they were killed, or for long if it left its process group.
+/// Asking the system also finds what an earlier node left behind.
+///
+/// It reads `/proc`, and where there is none (macOS) the output of `lsof`. An
+/// actor of its own, because `lsof` can take seconds: it tells the `guard` with
+/// `scanned:`, and ends.
+///
+/// Every process counts, also a person's shell. Nothing is ever killed. Not
+/// seen are:
+///
+/// - a process that has changed to a directory outside the workspace,
+/// - a process of another user.
+///
+/// Left out are this node and its own helpers. A process is described by its
+/// name and id only, because its arguments may hold secrets.
+typed Actor subclass: WorkspaceScan
+  state: guard :: RunGuard
+  state: path :: String
+
+  /// How long `lsof` may take.
+  class limitMs -> Integer => 10000
+
+  /// The programs a node runs for itself, and `lsof` itself. They have the
+  /// node's current directory, which could be in a workspace.
+  class helpers -> List(String) => #("erl_child_setup", "inet_gethost", "lsof")
+
+  /// The processes in `path`, such as `"bash (123)"`, or nil if there is no way
+  /// to tell. That leaves only the lease to protect a workspace, so it is logged,
+  /// once.
+  class processesIn: path :: String -> List(String) | Nil =>
+    found := [self processesIn: path procRoot: "/proc"]
+      on: Error
+      do: [:e |
+        Logger error: "looking for processes in a workspace failed: {e message}"
+        nil
+      ]
+    found isNil ifTrue: [
+      PersistentTerm
+        at: #factory_workspace_not_scanned
+        ifAbsentPut: [
+          Logger warning: "neither /proc nor lsof can be read, so a run can't tell whether an earlier agent still works in its workspace"
+          true
+        ]
+    ]
+    found
+
+  class processesIn: path :: String procRoot: procRoot :: String -> List(String) | Nil =>
+    (self linkAt: procRoot ++ "/self/cwd") isNil ifFalse: [^self inProc: procRoot path: path]
+    self inLsof: self lsof path: path
+
+  // --- /proc ---
+
+  /// What can't be read is another user's, or has just ended.
+  class inProc: procRoot :: String path: path :: String -> List(String) | Nil =>
+    (File listDirectory: procRoot) match: [
+      Result ok: names -> names select: [:pid |
+        (pid matchesRegex: "^[0-9]+$") and: [self is: procRoot ++ "/" ++ pid ++ "/cwd" in: path]
+      ]
+        |> collect: [:pid | {pid, (self nameAt: procRoot ++ "/" ++ pid ++ "/comm")}]
+        |> select: [:entry | self counts: entry]
+        |> collect: [:entry | self describe: entry];
+      Result error: _ -> nil
+    ]
+
+  class is: link :: String in: path :: String -> Boolean =>
+    cwd := self linkAt: link
+    cwd notNil and: [self isPath: cwd in: path]
+
+  /// Where a symbolic link points; nil if it can't be read.
+  class linkAt: link :: String -> String | Nil =>
+    (Erlang file read_link_all: link) match: [
+      Result ok: target -> self textOf: target;
+      Result error: _ -> nil
+    ]
+
+  class textOf: name :: Object -> String | Nil =>
+    name match: [
+      s :: String -> s;
+      _ -> nil
+    ]
+
+  class nameAt: file :: String -> String =>
+    (File readAll: file) match: [
+      Result ok: name -> name trim;
+      Result error: _ -> "?"
+    ]
+
+  // --- lsof ---
+
+  /// One command without `;`, as `OS run:` runs only the first of several.
+  /// `lsof` is not on every `PATH`, and writes a name that is not plain ASCII
+  /// as it is only in a UTF-8 locale.
+  class lsof -> String =>
+    command := "env PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=en_US.UTF-8 lsof -w -a -d cwd -Fpcn 2>/dev/null"
+    [OS run: command timeout: self limitMs] on: Error do: [:_ | ""]
+
+  /// Reads `lsof -Fpcn`: for each process the lines `p<pid>`, `c<name>`, `fcwd`
+  /// and `n<directory>`. This node has a directory too, so without it the
+  /// output is not the whole list. Upper and lower case are not told apart,
+  /// since a disk that needs `lsof` rarely does; `LocalRunner` never gives two
+  /// workspaces names that differ only by that.
+  class inLsof: output :: String path: path :: String -> List(String) | Nil =>
+    self inLsof: output path: path node: System pid printString
+
+  class inLsof: output :: String path: path :: String node: node :: String -> List(String) | Nil =>
+    wanted := path lowercase
+    pid := ""
+    name := "?"
+    complete := false
+    found :: List(String) := #()
+    output lines do: [:line |
+      rest := line drop: 1
+      (line startsWith: "p") ifTrue: [
+        pid := rest
+        name := "?"
+        pid =:= node ifTrue: [complete := true]
+      ]
+      (line startsWith: "c") ifTrue: [name := rest]
+      ((line startsWith: "n") and: [self isPath: rest lowercase in: wanted]) ifTrue: [
+        entry := {pid, name}
+        (pid =/= node and: [self counts: entry])
+          ifTrue: [found := found add: (self describe: entry)]
+      ]
+    ]
+    complete ifTrue: [found] ifFalse: [nil]
+
+  // --- Both ---
+
+  /// Whether `cwd` is `path` or below it. `/proc` marks a deleted directory.
+  class isPath: cwd :: String in: path :: String -> Boolean =>
+    cwd =:= path or: [(cwd startsWith: path ++ "/") or: [cwd =:= (path ++ " (deleted)")]]
+
+  class counts: entry :: Tuple -> Boolean =>
+    {pid, name} := entry
+    pid =/= System pid printString and: [(self helpers includes: name) not]
+
+  class describe: entry :: Tuple -> String =>
+    {pid, name} := entry
+    "{name} ({pid})"
+
+  run -> Nil =>
+    self.guard scanned: (WorkspaceScan processesIn: self.path)!
+    self stop
+    nil
