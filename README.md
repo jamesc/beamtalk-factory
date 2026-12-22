@@ -17,6 +17,11 @@ refused at load.
 From nothing to one finished task on your own Mac (or Linux), with Claude Code as
 the agent. It uses your Claude account.
 
+**This doesn't work everywhere yet.** The factory gives up on Claude Code if that
+prints nothing in its first 5 seconds, and normally it doesn't, unless a
+`SessionStart` hook is configured. The task then fails or is held. A fix is on its
+way in `beamtalk-agents`.
+
 **1. Install** Erlang/OTP 28 or 29 and the edge build of Beamtalk, which exists for
 Macs with Apple silicon and for Linux on x86-64. You also need git and
 [Claude Code](https://claude.com/claude-code).
