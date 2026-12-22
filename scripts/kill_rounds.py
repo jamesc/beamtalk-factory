@@ -81,7 +81,7 @@ class Service:
         return None
 
     def is_ours(self, pid):
-        return self.copy.encode() in read_bytes(f"/proc/{pid}/cmdline")
+        return self.copy in command_lines([pid]).get(pid, "")
 
     def start(self):
         out = open(self.base + "/out", "w")
@@ -110,8 +110,8 @@ class Service:
         return [(int(at), what, int(pid), task) for at, what, pid, task in found]
 
     def live_agents(self):
-        mark = (self.base + "/bin/claude").encode()
-        return [p for p in {pid for _, _, pid, _ in self.agents()} if mark in read_bytes(f"/proc/{p}/cmdline")]
+        running = command_lines({pid for _, _, pid, _ in self.agents()})
+        return [pid for pid, line in running.items() if self.base + "/bin/claude" in line]
 
     def remove(self):
         pid = self.pid()
@@ -125,12 +125,13 @@ class Service:
         shutil.rmtree(self.base, ignore_errors=True)
 
 
-def read_bytes(path):
-    try:
-        with open(path, "rb") as f:
-            return f.read()
-    except OSError:
-        return b""
+def command_lines(pids):
+    """Those of `pids` that are running, with their command lines (Linux and macOS)."""
+    if not pids:
+        return {}
+    listed = subprocess.run(["ps", "-ww", "-o", "pid=,command=", "-p", ",".join(map(str, pids))],
+                            capture_output=True, text=True).stdout
+    return {int(line.split()[0]): line for line in listed.splitlines()}
 
 
 def problems_of(service, task):
