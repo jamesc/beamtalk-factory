@@ -1,0 +1,375 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a walk says comes next.
+type Decision =
+  | EnterStage | SendTurn | CompleteStage | TakeTransition | OpenGate | AwaitGate | FinishTask
+  | HoldTask
+
+/// Where a walk is; `BlueprintWalk` says what each one means.
+type WalkPlace =
+  | #start | #moving | #working | #closing | #worked | #done | #gate | #finished | #foreign
+
+/// BlueprintWalk — where a task is in its blueprint, and what comes next.
+///
+/// It is the fold of the task's journal events: `applying:` answers the walk
+/// after one more, and `next` the one thing to do now. Whoever carries that out
+/// records the event that goes with it, applies it here, and asks again.
+///
+/// The same events always give the same decision. So a task that was killed
+/// between two events goes on from the last one, and never has a recorded turn
+/// done again: what the agent said is in `RunTurnCompleted`, and the outputs or
+/// the choice are read from there each time.
+///
+/// It knows nothing of processes, run slots, workspaces or agent sessions, and
+/// it reads no files, so that something other than `Task` could drive it too.
+///
+/// **Routing.** After a stage come its gates, in their order, then its edges.
+/// With nothing to judge there is no question: a gate without a condition opens,
+/// and a single edge is taken. Otherwise the scope's worker chooses between the
+/// gates up to the next one without a condition and what follows them. A choice
+/// that is not on the list is refused and asked for again. After `maxRefused`
+/// refusals the task is held.
+///
+/// **Loops.** After every `maxStages` stages that were entered, the task is held.
+typed Value subclass: BlueprintWalk
+  field: blueprint :: Scope
+  field: request :: String
+  field: maxStages :: Integer = 50
+
+  /// - `#start`: at the start of the scope in `stage`, or of the blueprint.
+  /// - `#moving`: a transition to `target` was chosen.
+  /// - `#working`: `stage` was entered, and its work is not done.
+  /// - `#closing`: the scope in `stage` reached its end.
+  /// - `#worked`: the work of `stage` is done, and `text` is what came of it.
+  /// - `#done`: `stage` is completed; its gates and edges come next.
+  /// - `#gate`: waiting at `gate`.
+  /// - `#finished`: the blueprint reached its end.
+  /// - `#foreign`: the events don't fit the blueprint.
+  field: place :: WalkPlace = #start
+  field: stage :: String | Nil = nil
+  field: target :: String = ""
+  field: text :: String = ""
+  field: gate :: String = ""
+
+  /// How often each stage was entered, and how many were in all, not counting
+  /// new attempts at the same visit.
+  field: attempts :: Dictionary(String, Integer) = #{}
+  field: visits :: Integer = 0
+  /// The latest output of each completed stage, and their names, latest last.
+  field: outputs :: Dictionary(String, String) = #{}
+  field: completed :: List(String) = #()
+  field: arrivals :: Dictionary(String, StageArrival) = #{}
+  field: lastRoute :: String | Nil = nil
+
+  // The question that is open.
+  /// Gates of the stage that are over with, by position.
+  field: passed :: Integer = 0
+  field: answers :: List(GateAnswer) = #()
+  field: choice :: RoutingChoice | Nil = nil
+  field: refused :: Integer = 0
+  field: refusal :: String | Nil = nil
+
+  class maxRefused -> Integer => 3
+
+  isBlueprint -> Boolean => true
+
+  // --- The fold ---
+  applying: event :: JournalEvent -> BlueprintWalk =>
+    d := event data
+    event kind match: [
+      #StageEntered -> self entered: (d at: "stage") attempt: (d at: "attempt");
+      #RunTurnCompleted ->
+        self turned: (d at: "purpose" ifAbsent: [""]) text: (d at: "text" ifAbsent: [nil]);
+      #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
+      #TransitionChosen -> self moved: (d at: "to") reason: (d at: "reason");
+      #GateOpened -> (self withPlace: #gate) withGate: (d at: "gate");
+      #GateAnswered ->
+        self
+          answered: (GateAnswer gate: (d at: "gate") answer: (d at: "answer") who: (d at: "who"));
+      _ -> self
+    ]
+
+  foreign -> BlueprintWalk => self withPlace: #foreign
+
+  entered: name :: String attempt: attempt :: Integer -> BlueprintWalk =>
+    found := self stageNamed: name
+    found isNil ifTrue: [^self foreign]
+    self withStage: name
+      |> withPlace: (found scope isNil ifTrue: [#working] ifFalse: [#start])
+      |> withAttempts: (self.attempts at: name put: attempt)
+      |> withVisits: self.visits + (self.place =:= #moving ifTrue: [1] ifFalse: [0])
+      |> withoutQuestion
+
+  turned: purpose :: String text: said :: Object -> BlueprintWalk =>
+    text := said match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+    purpose =:= "route" ifFalse: [^(self withPlace: #worked) withText: text]
+    (self question read: text) match: [
+      Result ok: choice -> self withChoice: choice;
+      Result error: why -> (self withRefused: self.refused + 1) withRefusal: why
+    ]
+
+  completed: name :: String outputs: outputs :: Dictionary -> BlueprintWalk =>
+    (self stageNamed: name) isNil ifTrue: [^self foreign]
+    text := (outputs at: "text" ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+    self withStage: name
+      |> withPlace: #done
+      |> withOutputs: (self.outputs at: name put: text)
+      |> withCompleted: ((self.completed reject: [:n | n =:= name]) add: name)
+      |> withoutQuestion
+
+  moved: to :: String reason: reason :: String -> BlueprintWalk =>
+    from := self origin
+    here := (self withLastRoute: "{from} -> {to}: {reason}") withoutQuestion
+    to =:= "end" ifTrue: [
+      holder := self holderOf: self scope
+      ^holder isNil
+        ifTrue: [here withPlace: #finished]
+        ifFalse: [(here withPlace: #closing) withStage: holder name]
+    ]
+    (self scope stage: to) isNil ifTrue: [^self foreign]
+    arrival := StageArrival from: from reason: reason answers: self.answers
+    here withPlace: #moving |> withTarget: to |> withArrivals: (self.arrivals at: to put: arrival)
+
+  answered: answer :: GateAnswer -> BlueprintWalk =>
+    names := self gates collect: [:g :: GateSpec | g name]
+    at := (1 to: names size) detect: [:i | (names at: i) =:= answer gate] ifNone: [nil]
+    at isNil ifTrue: [^self foreign]
+    kept := self.answers add: answer
+    self withoutQuestion |> withPlace: #done |> withPassed: at |> withAnswers: kept
+
+  withoutQuestion -> BlueprintWalk =>
+    self withChoice: nil |> withRefused: 0 |> withRefusal: nil |> withPassed: 0 |> withAnswers: #()
+
+  // --- What comes next ---
+  next -> Decision =>
+    self.place matchExhaustive: [
+      #start -> self route;
+      #done -> self route;
+      #moving -> self enterTarget;
+      #working -> self work;
+      #closing -> self close;
+      #worked -> CompleteStage stage: self stageName outputs: #{"text" => self.text};
+      #gate -> AwaitGate stage: self stageName gate: self.gate;
+      #finished -> FinishTask new;
+      #foreign ->
+        HoldTask
+          reason: "its journal does not fit the blueprint it was started with"
+          action: "look at its journal, then cancel the task"
+          otherwise: nil
+    ]
+
+  enterTarget -> Decision =>
+    found := self stageAt: self.target
+    mode := found scope isNil ifTrue: [found run] ifFalse: [#scope]
+    entry := EnterStage
+      stage: self.target
+      worker: found worker
+      mode: mode
+      attempt: (self.attempts at: self.target ifAbsent: [0]) + 1
+    (self.visits > 0 and: [self.visits % self.maxStages =:= 0]) ifFalse: [^entry]
+    HoldTask
+      reason: "it has entered {self.visits} stages, so it may be in a loop"
+      action: "look at its journal, then retry it for up to {self.maxStages} more, or cancel it"
+      otherwise: entry
+
+  work -> Decision =>
+    s := self stageAt: self stageName
+    child := s run =:= #child
+    SendTurn
+      session: (child ifTrue: ["{s name}-{self attempt}"] ifFalse: [self scopeSession])
+      worker: s worker
+      purpose: #stage
+      stage: s name
+      prompt: (BlueprintPrompt stage: s facts: (self factsForWork: s))
+      choices: #()
+      child: child
+
+  /// A nested scope hands over what its worker says, or if nobody declared what
+  /// that should be, what its last stage did.
+  close -> Decision =>
+    s := self stageAt: self stageName
+    inner := s scope ifNil: [self.blueprint]
+    s outputs isNil ifTrue: [
+      ^CompleteStage stage: s name outputs: #{"text" => (self.outputs at: self.completed last)}
+    ]
+    SendTurn
+      session: (self sessionOf: s)
+      worker: inner worker
+      purpose: #outputs
+      stage: s name
+      prompt: (BlueprintPrompt outputsOf: s facts: (self factsIn: inner))
+      choices: #()
+      child: false
+
+  route -> Decision =>
+    options := self options
+    chosen := self.choice ifNil: [
+      options size =:= 1
+        ifTrue: [RoutingChoice key: options first key reason: "there is no other way"]
+        ifFalse: [nil]
+    ]
+    chosen isNil ifFalse: [^self follow: chosen]
+    ask := SendTurn
+      session: self scopeSession
+      worker: self scope worker
+      purpose: #route
+      stage: (self.stage ifNil: ["start"])
+      prompt: (BlueprintPrompt
+        route: self question
+        after: (self.place =:= #start ifTrue: [nil] ifFalse: [self.stage])
+        facts: (self factsIn: self scope)
+          ++ (self.answers collect: [:a | BlueprintPrompt answer: a])
+        refusal: self.refusal
+      )
+      choices: (options collect: [:o :: RoutingOption | o key])
+      child: false
+    self.refused < BlueprintWalk maxRefused ifTrue: [^ask]
+    HoldTask
+      reason: "its agent gave {self.refused} answers that could not be used when asked how to go on after '{self origin}'; the last: {self.refusal ifNil: [""]}"
+      action: "look at its journal, then retry it to ask once more, or cancel it"
+      otherwise: ask
+
+  follow: chosen :: RoutingChoice -> Decision =>
+    opened := chosen isGate
+      ifTrue: [self gateNamed: chosen name]
+      ifFalse: [chosen key =:= "none" ifTrue: [self openGate] ifFalse: [nil]]
+    opened isNil
+      ifTrue: [TakeTransition from: self origin to: chosen name reason: chosen reason]
+      ifFalse: [OpenGate stage: self stageName gate: opened name prompt: opened prompt]
+
+  // --- The question ---
+  question -> RoutingQuestion => RoutingQuestion options: self options
+
+  /// The gates of the stage that has just ended; none at the start of a scope.
+  gates -> List(GateSpec) =>
+    self.place =:= #start ifTrue: [^#()]
+    (self stageAt: self stageName) gates
+
+  gatesLeft -> List(GateSpec) => self gates drop: self.passed
+
+  gateNamed: name :: String -> GateSpec | Nil =>
+    self gatesLeft detect: [:g :: GateSpec | g name =:= name] ifNone: [nil]
+
+  /// The next gate that opens without a condition, or nil.
+  openGate -> GateSpec | Nil =>
+    self gatesLeft detect: [:g :: GateSpec | g when isNil] ifNone: [nil]
+
+  options -> List(RoutingOption) =>
+    judged := self gatesLeft takeWhile: [:g :: GateSpec | g when notNil]
+    gates := judged collect: [:g :: GateSpec |
+      RoutingOption key: "gate:{g name}" condition: "a person has to decide first. {g when}"
+    ]
+    self openGate isNil ifTrue: [^gates ++ self edgeOptions]
+    gates add: (RoutingOption key: "none" condition: "none of the above holds")
+
+  /// One per target; a target that is listed twice has either condition.
+  edgeOptions -> List(RoutingOption) =>
+    edges := self.place =:= #start
+      ifTrue: [self scope start]
+      ifFalse: [(self stageAt: self stageName) to]
+    // `unique` would sort them, and their order counts.
+    targets :: List(String) := edges
+      inject: #()
+      into: [:acc :e | (acc includes: e stage) ifTrue: [acc] ifFalse: [acc add: e stage]]
+    targets collect: [:name |
+      same := edges select: [:e :: EdgeSpec | e stage =:= name]
+      conditions := same collect: [:e :: EdgeSpec | e when ifNil: ["none of the above holds"]]
+      RoutingOption
+        key: (name =:= "end" ifTrue: ["end"] ifFalse: ["stage:{name}"])
+        condition: (conditions join: " Or: ")
+    ]
+
+  // --- Facts for the prompts ---
+  factsIn: scope :: Scope -> List(String) =>
+    around := self scopesAround: scope
+    held := around flatMap: [:s :: Scope | s stages collect: [:each :: Stage | each name]]
+    seen := self.completed select: [:name | held includes: name]
+    #(BlueprintPrompt request: self.request) ++ (self arrivalsInto: scope)
+      ++ (seen collect: [:name | BlueprintPrompt output: (self.outputs at: name) of: name])
+
+  /// Why the scopes around were entered.
+  arrivalsInto: scope :: Scope -> List(String) =>
+    (self scopesAround: scope) flatMap: [:s :: Scope |
+      holder := self holderOf: s
+      holder isNil ifTrue: [#()] ifFalse: [self arrivalAt: holder name]
+    ]
+
+  arrivalAt: name :: String -> List(String) =>
+    found := self.arrivals at: name ifAbsent: [nil]
+    found isNil ifTrue: [#()] ifFalse: [BlueprintPrompt arrival: found at: name]
+
+  /// Another worker gets the earlier outputs if its stage declares `inputs`, and
+  /// always what it did itself the last time.
+  factsForWork: s :: Stage -> List(String) =>
+    scope := self scope
+    all := (s run =:= #inline or: [s inputs notNil])
+      ifTrue: [self factsIn: scope]
+      ifFalse: [
+        own := self.outputs at: s name ifAbsent: [nil]
+        before := own isNil ifTrue: [#()] ifFalse: [#(BlueprintPrompt output: own of: s name)]
+        #(BlueprintPrompt request: self.request) ++ (self arrivalsInto: scope) ++ before
+      ]
+    all ++ (self arrivalAt: s name)
+
+  // --- The graph ---
+  stageName -> String => self.stage ifNil: [""]
+
+  stageNamed: name :: String -> Stage | Nil =>
+    self.blueprint allStages detect: [:s :: Stage | s name =:= name] ifNone: [nil]
+
+  /// One that is known to be there.
+  stageAt: name :: String -> Stage =>
+    (self stageNamed: name) match: [
+      s :: Stage -> s;
+      _ ->
+        Error
+          signalKind: #not_found
+          class: #BlueprintWalk
+          selector: #stageAt:
+          hint: "the blueprint has no stage '{name}'"
+    ]
+
+  attempt -> Integer => self.attempts at: self stageName ifAbsent: [0]
+
+  /// The scope whose worker decides now.
+  scope -> Scope =>
+    name := self.stage
+    name isNil ifTrue: [^self.blueprint]
+    self.place =:= #start ifTrue: [^(self stageAt: name) scope ifNil: [self.blueprint]]
+    (self.blueprint scopeOf: name) ifNil: [self.blueprint]
+
+  /// The stage that holds `scope`, or nil for the blueprint itself.
+  holderOf: scope :: Scope -> Stage | Nil =>
+    first := (scope stages collect: [:s :: Stage | s name]) first
+    self.blueprint allStages
+      detect: [:s :: Stage |
+        inner := s scope
+        inner notNil and: [(inner stage: first) notNil]
+      ]
+      ifNone: [nil]
+
+  /// `scope` and those it is in, the outermost first.
+  scopesAround: scope :: Scope -> List(Scope) =>
+    holder := self holderOf: scope
+    holder isNil ifTrue: [^#(scope)]
+    outer := (self.blueprint scopeOf: holder name) ifNil: [self.blueprint]
+    (self scopesAround: outer) add: scope
+
+  /// What the journal calls the place the next transition starts from.
+  origin -> String =>
+    self.place =:= #start ifTrue: ["start"] ifFalse: [self stageName]
+
+  scopeSession -> String =>
+    holder := self holderOf: self scope
+    holder isNil ifTrue: ["start"] ifFalse: [self sessionOf: holder]
+
+  /// One per visit of the stage that holds the scope. No stage name has a `/`.
+  sessionOf: holder :: Stage -> String =>
+    "{holder name}/{self.attempts at: holder name ifAbsent: [0]}"

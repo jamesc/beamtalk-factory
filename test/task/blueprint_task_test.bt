@@ -1,0 +1,625 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task that goes through a blueprint, with a stub backend, a real journal and
+/// a real store. What the walk itself decides is in `BlueprintWalkTest`.
+TestCase subclass: BlueprintTaskTest
+  field: fx = nil
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  with: sessions => self with: sessions tweak: [:s | s]
+
+  with: sessions tweak: block =>
+    made := TaskFixture
+      sessions: sessions
+      tweak: [:s |
+        FactoryTreeFixture write: s root file: "factory.yaml" text: TaskFixture blueprintYaml
+        block value: s
+      ]
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  choose: key => {#says, WalkPlayer choose: key}
+
+  /// One session that does all of it, with one more round in `one`.
+  whole =>
+    #{
+      #turns => #(
+        {#says, "first"},
+        self choose: "stage:one",
+        {#says, "second"},
+        self choose: "stage:two",
+        {#says, "the end"}
+      )
+    }
+
+  wholeKinds =>
+    #(
+      #TaskCreated, #TransitionChosen, #StageEntered, #RunEntered, #RunStarted, #RunTurnCompleted,
+      #StageCompleted, #RunTurnCompleted, #TransitionChosen, #StageEntered, #RunTurnCompleted,
+      #StageCompleted, #RunTurnCompleted, #TransitionChosen, #StageEntered, #RunTurnCompleted,
+      #StageCompleted, #TransitionChosen, #TaskCompleted
+    )
+
+  events: kind of: id =>
+    (self.fx journal events: id) select: [:e | e kind =:= kind]
+
+  /// The turns on disk as `"<purpose> <stage>"`.
+  turnsOf: id =>
+    (self events: #RunTurnCompleted of: id)
+      collect: [:e | "{e data at: "purpose"} {e data at: "stage"}"]
+
+  awaitHeld: id => self.fx until: [(self.fx phaseOf: id) =:= #held]
+
+  // --- The whole way ---
+  testInlineStagesShareOneSession =>
+    self.fx := self with: #(self whole)
+    id := self.fx start: "Fix it"
+    self.fx awaitClosed: id
+    self
+      assert: (self.fx kinds: id)
+      equals: self wholeKinds
+    self
+      assert: self.fx director spawns
+      equals: 1
+    self
+      assert: (self turnsOf: id)
+      equals: #("stage one", "route one", "stage one", "route one", "stage two")
+    outputs := (self events: #StageCompleted of: id)
+      collect: [:e | (e data at: "outputs") at: "text"]
+    self assert: outputs equals: #("first", "second", "the end")
+    ways := (self events: #TransitionChosen of: id)
+      collect: [:e | "{e data at: "from"} {e data at: "to"} {e data at: "reason"}"]
+    self
+      assert: ways
+      equals: #(
+        "start one there is no other way", "one one why stage:one", "one two why stage:two",
+        "two end there is no other way"
+      )
+    runs := (self events: #RunTurnCompleted of: id) collect: [:e | e data at: "runId"]
+    self assert: runs asSet asList equals: #("start/1")
+    self assert: ((self.fx journal events: id) allSatisfy: [:e | e version =:= 2])
+
+  testATaskWithoutABlueprintKeepsTheOldFormat =>
+    made := TaskFixture sessions: #(#{#turns => #({#says, "secret plans"})})
+    self.holder keep: made
+    self.fx := made loaded
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    self assert: ((self.fx journal events: id) allSatisfy: [:e | e version =:= 1])
+    data := (self events: #RunTurnCompleted of: id) first data
+    self assert: data keys sort equals: #("runId", "transcript", "turn", "usage")
+
+  testStatusShowsTheStageAndHowItGotThere =>
+    self.fx := self with: #(#{#turns => #({#says, "1"}, self choose: "stage:two", #quiet)})
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 3]
+    status := self.fx statusOf: id
+    self assert: status phase equals: #running
+    self assert: status stage equals: "two"
+    self assert: status route equals: "one -> two: why stage:two"
+
+  testASecretInAnOutputIsMaskedBeforeItIsCut =>
+    long := ("x" repeat: 32760) ++ "hunter2-hunter2" ++ ("y" repeat: 100)
+    self.fx := self
+      with: #(
+        #{#turns => #({#says, long}, self choose: "stage:two", {#says, "token hunter2-hunter2"})}
+      )
+      tweak: [:s |
+        File writeAll: s root ++ "-env" contents: "TASK_TEST_TOKEN=hunter2-hunter2\n"
+        more := #{#secretNames => #("TASK_TEST_TOKEN"), #dotEnvPath => s root ++ "-env"}
+        s withRunOptions: (s runOptions merge: more)
+      ]
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    text := (File readAll: (Journal pathIn: self.fx settings journalDir task: id)) unwrap
+    self assert: (text includesSubstring: "[cut here: the whole message has")
+    self assert: (text includesSubstring: "token ")
+    self deny: (text includesSubstring: "hunt")
+
+  /// The same, with another task in the queue. The retried task is the one that
+  /// tries the sign-in, from the middle of its blueprint.
+  testARetryInTheMiddleOfABlueprintEndsThePause =>
+    whole := #{
+      #turns => #({#says, "1"}, {#says, WalkPlayer choose: "stage:two"}, {#says, "2"}),
+      #resumes => true
+    }
+    self.fx := self
+      with: #(
+        #{#turns => #({#says, "1"}, "not signed in"), #resumes => true},
+        #{#turns => #({#says, WalkPlayer choose: "stage:two"}, {#says, "2"}), #resumes => true},
+        whole
+      )
+      tweak: [:s | s withMaxRuns: 1]
+    a := self.fx start: "a"
+    self.fx until: [(self.fx phaseOf: a) =:= #held]
+    b := self.fx start: "b"
+    self.fx until: [(self.fx phaseOf: b) =:= #queued]
+    self assert: self.fx dispatcher signInProblems size equals: 1
+    self assert: self.fx director spawns equals: 1
+    self assert: (self.fx dispatcher retry: a)
+    self.fx awaitClosed: a
+    self.fx awaitClosed: b
+    self assert: (self.fx kinds: a) last equals: #TaskCompleted
+    self assert: (self.fx kinds: b) last equals: #TaskCompleted
+    self assert: self.fx dispatcher signInProblems equals: #()
+
+  /// The sign-in runs out in a routing turn: only that turn is asked again.
+  testASignInThatEndsInARoutingTurnHoldsTheTask =>
+    self.fx := self with: #(
+      #{#turns => #({#says, "1"}, "not signed in")},
+      #{#turns => #(self choose: "stage:two", {#says, "2"}), #resumes => true}
+    )
+    id := self.fx start: "p"
+    self awaitHeld: id
+    status := self.fx statusOf: id
+    self assert: (status reason startsWith: "the agent is not signed in (")
+    self assert: (self.fx dispatcher retry: id)
+    self.fx awaitClosed: id
+    self assert: (self turnsOf: id) equals: #("stage one", "route one", "stage two")
+    self assert: self.fx director prompts size equals: 4
+
+  // --- What this version can't run ---
+  testStartNamesTheStageItCannotRun =>
+    self.fx := self with: #()
+    yaml := TaskFixture blueprintYaml
+      replaceFirst: "    two:\n      worker: foreman"
+      with: "    two:\n      worker: helper"
+    root := self.fx settings root
+    FactoryTreeFixture
+      write: root
+      file: "workers/helper/worker.md"
+      text: "---\ndescription: h\n---\nHelp.\n"
+    FactoryTreeFixture
+      write: root
+      file: "factory.yaml"
+      text: yaml
+    self.fx until: [(self.fx store current worker: "helper") notNil]
+    hint := [self.fx start: "p"] on: Error do: [:e | e hint]
+    self assert: (hint includesSubstring: "stage 'two' has another worker")
+    self assert: self.fx journal tasks equals: #()
+
+  testStartRefusesGatesAndNestedStages =>
+    self.fx := self with: #()
+    root := self.fx settings root
+    FactoryTreeFixture
+      write: root
+      file: "workers/helper/worker.md"
+      text: "---\ndescription: h\n---\nHelp.\n"
+    two := "    two:\n      worker: foreman\n      prompt: Do two.\n"
+    gated := two
+      ++ "      gates:\n        ok:\n          prompt: Good?\n          outputs: yes or no\n"
+    nested := "    two:\n      worker: helper\n      start:\n        to: a\n      stages:\n        a:\n"
+      ++ "          worker: helper\n          prompt: Do a.\n          to: end\n"
+    #({gated, "stage 'two' has gates"}, {nested, "stage 'two' has stages of its own"}) do: [:pair |
+      {text, expected} := pair
+      yaml := TaskFixture blueprintYaml replaceFirst: two with: text
+      FactoryTreeFixture write: root file: "factory.yaml" text: yaml
+      self.fx until: [
+        hint := [self.fx start: "p"] on: Error do: [:e | e hint]
+        hint includesSubstring: expected
+      ]
+    ]
+
+  // --- Routing ---
+  testABadChoiceIsAskedAgainInTheSameSession =>
+    self.fx := self with: #(
+      #{#turns => #({#says, "1"}, {#says, "two"}, #ok, self choose: "stage:two", {#says, "2"})}
+    )
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    self
+      assert: (self.fx kinds: id) last
+      equals: #TaskCompleted
+    self
+      assert: self.fx director spawns
+      equals: 1
+    self
+      assert: (self turnsOf: id)
+      equals: #("stage one", "route one", "route one", "route one", "stage two")
+
+  testThreeBadChoicesHoldTheTaskAlsoOverARestart =>
+    bad := {#says, "whatever"}
+    self.fx := self with: #(#{#turns => #({#says, "1"}, bad, bad, bad)})
+    id := self.fx start: "p"
+    self awaitHeld: id
+    self assert: ((self.fx statusOf: id) reason
+      includesSubstring: "gave 3 answers that could not be used"
+    )
+    // its agent is gone and its slot is free
+    self.fx director perform: #awaitGone: withArguments: #(1) timeout: 5000
+    again := self.fx restartedWith: #(
+      #{#turns => #(bad), #resumes => true},
+      #{#turns => #(self choose: "stage:two", {#says, "2"}), #resumes => true}
+    )
+    self.holder keep: again
+    self.fx := again
+    self awaitHeld: id
+    self assert: again director spawns equals: 0
+    // each retry is one more question
+    self assert: (again dispatcher retry: id)
+    again until: [
+      status := again statusOf: id
+      status phase =:= #held and: [status reason includesSubstring: "gave 4 answers"]
+    ]
+    self assert: again director prompts size equals: 1
+    self assert: (again dispatcher retry: id)
+    again awaitClosed: id
+    self assert: (again kinds: id) last equals: #TaskCompleted
+
+  /// The parts, and a task held after three bad choices; `next` are the sessions
+  /// after that.
+  heldAtARoute: next => self heldAtARoute: next tweak: [:s | s]
+
+  heldAtARoute: next tweak: block =>
+    bad := {#says, "whatever"}
+    made := self with: #(#{#turns => #({#says, "1"}, bad, bad, bad)}) ++ next tweak: block
+    id := made start: "p"
+    made until: [(made phaseOf: id) =:= #held]
+    self assert: made director prompts size equals: 4
+    {made, id}
+
+  rest =>
+    #{#turns => #(self choose: "stage:two", {#says, "2"}), #resumes => true}
+
+  /// The question that a person allowed was not answered, so it is still due.
+  testARetriedRouteWhoseAgentIsNotSignedIn =>
+    {made, id} := self heldAtARoute: #(#{#turns => #("not signed in"), #resumes => true}, self rest)
+    self.fx := made
+    self assert: (self.fx dispatcher retry: id)
+    self.fx until: [
+      status := self.fx statusOf: id
+      status phase =:= #held and: [status reason startsWith: "the agent is not signed in ("]
+    ]
+    self assert: (self.fx dispatcher retry: id)
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: self.fx director prompts size equals: 7
+
+  /// The next dispatcher knows only what the task tells it.
+  testARetriedRouteOutlivesItsDispatcher =>
+    other := #{#turns => #(#held, self choose: "stage:two", {#says, "2"}), #resumes => true}
+    {made, id} := self heldAtARoute: #(other, self rest) tweak: [:s | s withMaxRuns: 1]
+    made dispatcher stop
+    made := made withDispatcher: (made newDispatcher: #blueprint_test_dispatcher)
+    self.fx := made
+    made until: [(made phaseOf: id) =:= #held]
+    b := made start: "b"
+    made director awaitHeld
+    self assert: (made dispatcher retry: id)
+    self assert: (made phaseOf: id) equals: #queued
+    made dispatcher kill
+    self.fx := made withDispatcher: (made newDispatcher: #blueprint_test_dispatcher)
+    self assert: (self.fx phaseOf: id) equals: #queued
+    made director releaseStep
+    #(id, b) do: [:each |
+      self.fx awaitClosed: each
+      self assert: (self.fx kinds: each) last equals: #TaskCompleted
+    ]
+    self assert: self.fx dispatcher signInProblems equals: #()
+
+  testARetriedRouteWhoseRunFails =>
+    {made, id} := self heldAtARoute: #(#{#turns => #("boom"), #resumes => true, #repeats => true})
+    self.fx := made
+    self assert: (self.fx dispatcher retry: id)
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskFailed
+    self assert: self.fx director prompts size equals: 6
+
+  testARetriedRouteWhoseRunIsKilled =>
+    {made, id} := self heldAtARoute: #(#{#turns => #(#quiet), #resumes => true}, self rest)
+    self.fx := made
+    self assert: (self.fx dispatcher retry: id)
+    self.fx until: [self.fx director prompts size =:= 5]
+    self killRunOf: id
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: self.fx director prompts size equals: 7
+
+  // --- The limits of its one run ---
+
+  /// Each of these agents does one turn and then fails. Two failures in a row
+  /// would be the limit.
+  testErrorsThatPassDoNotAddUpOverTheStages =>
+    self.fx := self with: #(
+      #{#turns => #({#says, "1"}, "boom")},
+      #{#turns => #(self choose: "stage:one", "boom"), #resumes => true},
+      #{#turns => #({#says, "1"}, "boom"), #resumes => true},
+      self rest
+    )
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  testTheTimeLimitIsForEachTurn =>
+    self.fx := self with: #(#{#turns => #({#holds, "1"}, #quiet)})
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    first := self runTimerOf: id
+    self.fx director releaseStep
+    self.fx until: [self.fx director prompts size =:= 2]
+    second := self runTimerOf: id
+    self deny: first =:= second
+    run := self runOf: id
+    run send: {#deadline, #run, first}
+    self assert: (self.fx phaseOf: id) equals: #running
+    run send: {#deadline, #run, second}
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskFailed
+
+  runOf: id =>
+    run := Erlang maps get: #run with: (Erlang sys get_state: (self.fx taskFor: id) pid)
+    run pid
+
+  runTimerOf: id =>
+    timers := Erlang maps get: #timers with: (Erlang sys get_state: (self runOf: id))
+    {_, ref} := timers at: #run
+    ref
+
+  // --- What an agent said is of that turn ---
+  testATurnWithoutTextHasNoneOfAnEarlierOne =>
+    self.fx := self with: #(
+      #{#turns => #({#says, "1"}, self choose: "stage:one", #ok, self choose: "stage:two", #ok)}
+    )
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    texts := (self events: #RunTurnCompleted of: id) collect: [:e | e data at: "text"]
+    self assert: (texts at: 3) equals: nil
+    self assert: (texts at: 5) equals: nil
+
+  /// Parsing the agent's JSON would bring back what its escapes hide.
+  testASecretInTheReasonIsMaskedHoweverItIsWritten =>
+    secret := "pa""ss\\wo/rd ne-1"
+    answer := [:reason | {#says, "\{""choice"": ""stage:one"", ""reason"": ""it is {reason}!""}"}]
+    self.fx := self
+      with: #(
+        #{
+          #turns => #(
+            {#says, "1"},
+            {#says, Json generate: #{"choice" => "stage:one", "reason" => "it is {secret}!"}},
+            {#says, "2"},
+            answer value: "pa\\""ss\\\\wo\\/rd ne-1",
+            {#says, "3"},
+            answer value: "pa\\u0022ss\\u005Cwo/rd ne-1",
+            {#says, "4"},
+            answer value: "pa\\""ss\\\\wo/rd\\u200bne-1",
+            {#says, "5"},
+            self choose: "stage:two",
+            {#says, "6"}
+          )
+        }
+      )
+      tweak: [:s |
+        File writeAll: s root ++ "-env" contents: "TASK_TEST_TOKEN='{secret}'\n"
+        more := #{#secretNames => #("TASK_TEST_TOKEN"), #dotEnvPath => s root ++ "-env"}
+        s withRunOptions: (s runOptions merge: more)
+      ]
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    reasons := (self events: #TransitionChosen of: id) collect: [:e | e data at: "reason"]
+    self
+      assert: reasons
+      equals: #(
+        "there is no other way", "it is ***!", "it is ***!", "it is ***!", "it is ***!",
+        "why stage:two", "there is no other way"
+      )
+    text := (File readAll: (Journal pathIn: self.fx settings journalDir task: id)) unwrap
+    #("ne-1", "005C") do: [:part | self deny: (text includesSubstring: part)]
+
+  /// Masking the answer would spoil the key in it, or the JSON: `\nope` is a line
+  /// break and `ope`.
+  testASecretThatLooksLikeAPartOfAnAnswerDoesNotSpoilIt =>
+    answer := [:reason | {#says, "\{""choice"": ""stage:one"", ""reason"": ""{reason}""}"}]
+    self.fx := self
+      with: #(
+        #{
+          #turns => #(
+            {#says, "1"},
+            answer value: "the stage is it",
+            {#says, "2"},
+            answer value: "yes\\nope",
+            {#says, "3"},
+            {#says, "\{""choice"": ""stage:nope"", ""reason"": ""x""}"},
+            self choose: "stage:two",
+            {#says, "4"}
+          )
+        }
+      )
+      tweak: [:s |
+        File writeAll: s root ++ "-env" contents: "TASK_TEST_TOKEN=stage\nTASK_TEST_OTHER=nope\n"
+        names := #("TASK_TEST_TOKEN", "TASK_TEST_OTHER")
+        s withRunOptions: (s runOptions merge: #{
+          #secretNames => names,
+          #dotEnvPath => s root ++ "-env"
+        }
+        )
+      ]
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    moves := self events: #TransitionChosen of: id
+    self
+      assert: (moves collect: [:e | e data at: "to"])
+      equals: #("one", "one", "one", "two", "end")
+    self
+      assert: (moves collect: [:e | e data at: "reason"])
+      equals: #(
+        "there is no other way", "the *** is it", "yes ope", "why ***:two", "there is no other way"
+      )
+    texts := (self events: #RunTurnCompleted of: id) collect: [:e | e data at: "text"]
+    // a choice that isn't on the list is only text of the agent, so it is masked
+    self assert: (texts at: 6) equals: "\{""choice"": ""***:***"", ""reason"": ""x""}"
+
+  testALoopIsHeldAndARetryGoesOn =>
+    self.fx := self
+      with: #(
+        #{
+          #turns => #(
+            {#says, "1"},
+            self choose: "stage:one",
+            {#says, "1"},
+            self choose: "stage:two"
+          )
+        },
+        #{#turns => #({#says, "2"}), #resumes => true}
+      )
+      tweak: [:s | s withMaxStages: 2]
+    id := self.fx start: "p"
+    self awaitHeld: id
+    self assert: ((self.fx statusOf: id) reason includesSubstring: "entered 2 stages")
+    self assert: (self.fx dispatcher retry: id)
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  /// The limit is counted from the journal.
+  testALoopIsStillHeldAfterARestart =>
+    self.fx := self
+      with: #(
+        #{
+          #turns => #(
+            {#says, "1"},
+            self choose: "stage:one",
+            {#says, "1"},
+            self choose: "stage:two"
+          )
+        }
+      )
+      tweak: [:s | s withMaxStages: 2]
+    id := self.fx start: "p"
+    self awaitHeld: id
+    again := self.fx
+      restartedWith: #(#{#turns => #({#says, "2"}), #resumes => true})
+      tweak: [:s | s withMaxStages: 2]
+    self.holder keep: again
+    self.fx := again
+    self awaitHeld: id
+    self assert: ((again statusOf: id) reason includesSubstring: "entered 2 stages")
+    self assert: again director spawns equals: 0
+    self assert: (again dispatcher retry: id)
+    again awaitClosed: id
+    self assert: (again kinds: id) last equals: #TaskCompleted
+
+  testCancelDuringARoutingTurn =>
+    self.fx := self with: #(#{#turns => #({#says, "1"}, #quiet)})
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 2]
+    self assert: (self.fx dispatcher cancel: id) equals: #TaskCancelled
+    self assert: (self turnsOf: id) equals: #("stage one")
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+
+  // --- Sessions ---
+  killRunOf: id =>
+    task := self.fx taskFor: id
+    run := Erlang maps get: #run with: (Erlang sys get_state: task pid)
+    Erlang erlang exit: run pid with: #kill
+
+  testAKilledRunIsResumedForTheTurnItWasDoing =>
+    self.fx := self with: #(
+      #{#turns => #({#says, "1"}, #quiet)},
+      #{#turns => #(self choose: "stage:two", {#says, "2"}), #resumes => true}
+    )
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 2]
+    self killRunOf: id
+    self.fx awaitClosed: id
+    self assert: (self turnsOf: id) equals: #("stage one", "route one", "stage two")
+    prompts := self.fx director prompts
+    self assert: (prompts at: 3) equals: (prompts at: 2)
+    self assert: (self.fx director configs last at: "resumeSessionId") equals: "session-1"
+
+  /// The next one knows nothing, so it is told everything again.
+  testALostSessionIsReplacedAndTheStageIsNotDoneAgain =>
+    self.fx := self with: #(
+      #{#turns => #({#says, "found it"}, #quiet)},
+      #{#refuses => "unknown_session"},
+      #{#turns => #(self choose: "stage:two", {#says, "2"})}
+    )
+    id := self.fx start: "Fix it"
+    self.fx until: [self.fx director prompts size =:= 2]
+    self killRunOf: id
+    self.fx awaitClosed: id
+    self assert: (self turnsOf: id) equals: #("stage one", "route one", "stage two")
+    entered := (self events: #RunEntered of: id) collect: [:e | e data at: "runId"]
+    self assert: entered equals: #("start/1", "start/2")
+    self assert: ((self.fx director prompts at: 3) includesSubstring: "> found it")
+    self assert: ((self.fx director prompts at: 3) includesSubstring: "> Fix it")
+
+  testAttemptsWithoutATurnHoldTheTask =>
+    quiet := #{#turns => #(#quiet)}
+    lost := #{#refuses => "unknown_session"}
+    self.fx := self with: #(quiet, lost, quiet, lost, quiet)
+    id := self.fx start: "p"
+    #(1, 2, 3) do: [:n |
+      self.fx until: [self.fx director prompts size =:= n]
+      self killRunOf: id
+    ]
+    self awaitHeld: id
+    self
+      assert: (self.fx statusOf: id) reason
+      equals: "3 attempts in a row ended without a completed turn"
+
+  testAFailedRunFailsTheTask =>
+    self.fx := self with: #(
+      #{#turns => #({#says, "1"}, "boom")},
+      #{#turns => #("boom"), #resumes => true, #repeats => true}
+    )
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskFailed
+
+  // --- The definition changes ---
+  testATaskKeepsTheBlueprintItWasStartedWith =>
+    self.fx := self with: #(#{#turns => #({#holds, "1"}, self choose: "stage:two", {#says, "2"})})
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    FactoryTreeFixture
+      write: self.fx settings root
+      file: "factory.yaml"
+      text: TaskFixture factoryYaml
+    self.fx until: [self.fx store current blueprint isNil]
+    self.fx director releaseStep
+    self.fx awaitClosed: id
+    self assert: (self turnsOf: id) equals: #("stage one", "route one", "stage two")
+
+  // --- Killed anywhere ---
+
+  /// Starts the service on the first `n` events of a finished task and lets it
+  /// run to the end again. The agents of this service do what is left.
+  testFromEveryEventOfItsJournalTheTaskGoesOnWithoutARecordedTurn =>
+    self.fx := self with: #(self whole)
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    script := self whole at: #turns
+    path := Journal pathIn: self.fx settings journalDir task: id
+    lines := ((File readAll: path) unwrap split: "\n") reject: [:l | l isEmpty]
+    events := self.fx journal events: id
+    1
+      to: events size - 1
+      do: [:n |
+        done := ((events take: n) select: [:e | e kind =:= #RunTurnCompleted]) size
+        self.fx die
+        File writeAll: path contents: ((lines take: n) join: "\n") ++ "\n"
+        again := self.fx
+          revivedWith: #(#{#turns => (script drop: done), #resumes => true})
+          tweak: [:x | x]
+        self.holder keep: again
+        self.fx := again
+        again awaitClosed: id
+        self assert: again director prompts size equals: script size - done
+        self assert: (self turnsOf: id) size equals: script size
+        kinds := (again kinds: id) reject: [:k | #(#RunEntered, #RunStarted) includes: k]
+        expected := self wholeKinds reject: [:k | #(#RunEntered, #RunStarted) includes: k]
+        self assert: kinds equals: expected
+      ]

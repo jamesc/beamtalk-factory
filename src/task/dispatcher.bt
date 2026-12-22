@@ -56,6 +56,18 @@ typed Server subclass: Dispatcher
   /// A task that ran for this long since its last crash counts from zero.
   class crashWindowMs -> Integer => 600000
 
+  /// The first thing in `blueprint` that this version can't run, or nil.
+  class unsupportedIn: blueprint :: Scope -> String | Nil =>
+    blueprint stages do: [:s :: Stage |
+      s scope isNil
+        ifFalse: [^"stage '{s name}' has stages of its own, which this version can't run"]
+      s run =:= #child ifTrue: [
+        ^"stage '{s name}' has another worker than the blueprint, which this version can't run"
+      ]
+      s gates isEmpty ifFalse: [^"stage '{s name}' has gates, which this version can't run"]
+    ]
+    nil
+
   now -> Integer => Time monotonic: #millisecond
 
   initialize -> Nil =>
@@ -141,17 +153,21 @@ typed Server subclass: Dispatcher
         selector: #start:
       ) signal
     ]
-    factory blueprint isNil ifFalse: [
-      self refuse: #start: because: "the factory has a blueprint, which this version can't run"
-    ]
+    blueprint := factory blueprint
+    unsupported := blueprint isNil ifTrue: [nil] ifFalse: [Dispatcher unsupportedIn: blueprint]
+    unsupported isNil ifFalse: [self refuse: #start: because: unsupported]
+    created := blueprint isNil
+      ifTrue: [JournalEvent taskCreated: "manual" prompt: prompt target: factory foreman]
+      ifFalse: [
+        JournalEvent
+          taskCreated: "manual"
+          prompt: prompt
+          target: factory foreman
+          blueprint: (BlueprintCodec encode: blueprint)
+      ]
     id := self nextId
     starter := self deferReply
-    started := self
-      launch: id
-      with: #{
-        #creating => (JournalEvent taskCreated: "manual" prompt: prompt target: factory foreman),
-        #starter => starter
-      }
+    started := self launch: id with: #{#creating => created, #starter => starter}
     started ifFalse: [
       starter replyError: (self
         unavailable: "its actor could not be started; try again in a moment"
@@ -239,6 +255,8 @@ typed Server subclass: Dispatcher
       turns: state turns
       reason: nil
       action: nil
+      stage: state stage
+      route: nil
     (self.broken includes: id) ifTrue: [
       ^(blank withPhase: #held)
         |> withReason: "its actor kept crashing or could not be started"
@@ -287,10 +305,13 @@ typed Server subclass: Dispatcher
 
   // --- For the tasks ---
 
-  /// `retried` if a person asked for the task to go on.
+  /// Asked before every run. A task that has a slot keeps it, unless its next
+  /// run is of a harness that gets no agent now. `retried` if a person asked for
+  /// the task to go on.
   wantSlot: id :: String harness: harness :: String retried: retried :: Boolean -> Nil =>
     self.harnesses := self.harnesses at: id put: harness
     self pausesNow: (self.pauses wants: id harness: harness retried: retried)
+    (self isBlocked: id) ifTrue: [self.running := self.running reject: [:r | r =:= id]]
     ((self.queue includes: id) or: [self.running includes: id])
       ifFalse: [self.queue := (self.queue add: id) sort]
     (self.running includes: id) ifTrue: [self grant: id]

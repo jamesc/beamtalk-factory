@@ -347,7 +347,7 @@ TestCase subclass: JournalTest
     path := self fileFor: "t-1"
     newer := (((JournalEvent stageEntered: "x" attempt: 1) stamped: 5 task: "t-1" at: 1) asJson
       at: "v"
-      put: 2
+      put: 3
     )
     File appendBinary: path contents: (Json generate: newer) ++ (String fromCodePoint: 10)
     before := (File readAll: path) unwrap
@@ -355,6 +355,110 @@ TestCase subclass: JournalTest
     self should: [self open] raise: #instantiation_error
     self assert: (File readAll: path) unwrap equals: before
     self deny: (File exists: path ++ ".corrupt")
+
+  /// A service with many finished tasks must still start quickly: each has its
+  /// whole blueprint in its file, here with 100 KB of prompts.
+  testManyTasksWithLargeBlueprintsLoadQuickly =>
+    stages := (1 to: 20) collect: [:n |
+      GraphFixture
+        leaf: "s{n}"
+        worker: "w"
+        to: (n =:= 20 ifTrue: ["end"] ifFalse: ["s{n + 1}"])
+        with: #{"prompt" => ("Do it.\n" repeat: 730)}
+    ]
+    graph := GraphFixture scope: "w" start: "s1" stages: (List withAll: stages)
+    j := self open
+    id := "t-0"
+    created := JournalEvent taskCreated: "manual" prompt: "p" target: "w" blueprint: graph
+    j append: created task: id
+    j append: (JournalEvent taskCompleted: "completed") task: id
+    j stop
+    whole := (File readAll: (self fileFor: id)) unwrap
+    self assert: whole size > 100000
+    1
+      to: 200
+      do: [:n |
+        text := whole replaceAll: """t-0""" with: """t-{n}"""
+        File writeAll: (self fileFor: "t-{n}") contents: text
+      ]
+    began := Time monotonic: #millisecond
+    again := self open
+    elapsed := (Time monotonic: #millisecond) - began
+    self assert: again tasks size equals: 201
+    self assert: (again tasks allSatisfy: [:t | t isClosed])
+    self assert: elapsed < 3000
+    back := (again events: "t-7") first data at: "blueprint"
+    self assert: (BlueprintCodec decode: back) isOk
+    again stop
+
+  /// The person who went back to an older build has to learn what to do.
+  testTheRefusalOfANewerFormatNamesTheTaskAndTheWayOut =>
+    line := Json generate: (((JournalEvent taskCompleted: "x") stamped: 1 task: "t-7" at: 1) asJson
+      at: "v"
+      put: 3
+    )
+    hint := [
+      JournalEvent decode: line
+      ""
+    ] on: Error do: [:e | e hint]
+    self assert: (hint includesSubstring: "task t-7")
+    self assert: (hint includesSubstring: "Use the newer build, or move that task's file out")
+
+  // --- Formats and permissions ---
+  versionsIn: id =>
+    lines := ((File readAll: (self fileFor: id)) unwrap split: (String fromCodePoint: 10))
+      reject: [:l | l isEmpty]
+    lines collect: [:l | (JournalEvent decode: l) unwrap version]
+
+  /// An older build must be able to go on with tasks that have no blueprint.
+  testAFileKeepsTheFormatOfItsFirstRecord =>
+    j := self open
+    self start: "plain" on: j
+    j
+      append: (JournalEvent
+        taskCreated: "manual"
+        prompt: "p"
+        target: "foreman"
+        blueprint: #{"worker" => "foreman"}
+      )
+      task: "graph"
+    j
+      append: (JournalEvent stageEntered: "one" attempt: 1 mode: #inline)
+      task: "graph"
+    j stop
+    again := self open
+    again append: (JournalEvent stageCompleted: "work" outputs: #{}) task: "plain"
+    again append: (JournalEvent runEntered: "start/1" worker: "w" scope: "start") task: "graph"
+    again stop
+    self assert: (self versionsIn: "plain") equals: #(1, 1, 1, 1, 1)
+    self assert: (self versionsIn: "graph") equals: #(2, 2, 2)
+
+  /// The permission bits of `path`, as in `chmod`.
+  modeOf: path =>
+    info := (Erlang file read_file_info: path) unwrap
+    (Erlang erlang element: 8 with: info) bitAnd: 511
+
+  testOnlyTheOwnerCanReadTheJournal =>
+    j := self open
+    self start: "t-1" on: j
+    self assert: (self modeOf: self.dir) equals: 448
+    self assert: (self modeOf: (self fileFor: "t-1")) equals: 384
+    j stop
+
+  testFilesOfAnEarlierBuildAreClosedToOthers =>
+    j := self open
+    self start: "t-1" on: j
+    self start: "t-2" on: j
+    j stop
+    Erlang file change_mode: self.dir with: 493
+    #("t-1", "t-2") do: [:id | Erlang file change_mode: (self fileFor: id) with: 420]
+    // the second is written anew, since its end is missing
+    File appendBinary: (self fileFor: "t-2") contents: "half"
+    (self open) stop
+    self assert: (self modeOf: self.dir) equals: 448
+    self assert: (self modeOf: (self fileFor: "t-1")) equals: 384
+    self assert: (self modeOf: (self fileFor: "t-2")) equals: 384
+    self assert: (self modeOf: (self fileFor: "t-2") ++ ".corrupt") equals: 384
 
   // --- Failed syncs and failed repairs ---
 

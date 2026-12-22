@@ -36,6 +36,10 @@ typed Server subclass: RunAttempt
   late state: secrets :: Ets
   state: sessionId :: String | Nil = nil
   state: turnNumber :: Integer = 0
+  /// What the agent may choose from in this turn.
+  state: choices :: List(String) = #()
+  /// The agent's last message in this turn, masked and then cut.
+  state: said :: String | Nil = nil
   /// Whether the backend itself has reported the session id.
   state: confirmed :: Boolean = false
   /// Whether the backend has `sessionResult`.
@@ -48,6 +52,8 @@ typed Server subclass: RunAttempt
 
   /// The worker's `mcpServers` and `backendConfig` can hold literal secrets.
   class secretState -> List(Symbol) => #(#spec)
+
+  class maxReasonBytes -> Integer => 4000
 
   // --- Reporting ---
   tell: payload :: Object -> Nil => self.run send: {#attempt, self.tag, payload}
@@ -195,7 +201,7 @@ typed Server subclass: RunAttempt
       ifTrue: [self.spec backendConfig]
       ifFalse: [self.spec backendConfig at: "resumeSessionId" put: self.resumeId]
     @expect type
-    sink :: Block(Dictionary, Object) := RunEventSink run: self.run tag: self.tag
+    sink :: Block(Dictionary, Object) := RunEventSink run: self.run attempt: self pid tag: self.tag
     // The guard won't kill this process from here until `backend:`, because the
     // backend would be alive with nobody else knowing it. One gap is left: this
     // process killed by something else before the constructor below answers, or
@@ -237,6 +243,10 @@ typed Server subclass: RunAttempt
       _ -> false
     ]
     guardDied ifTrue: [^self abandon]
+    msg match: [
+      {#said, text} -> [^self note: text] value;
+      _ -> nil
+    ]
     call := self.call
     call isNil ifTrue: [^nil]
     answer := call answerIn: msg
@@ -247,6 +257,47 @@ typed Server subclass: RunAttempt
       on: Error
       do: [:e | self failWith: e doing: "handling the backend's answer"]
     nil
+
+  /// Keeps what the agent said last. It comes before the end of the turn, since
+  /// both are sent by the backend. Cut before it is masked, a secret could lose
+  /// the part it is known by.
+  note: text :: String -> Nil =>
+    self.said := [MessageText cut: (self answerIn: text) to: MessageText maxBytes]
+      on: Error
+      do: [:_ | "(withheld: it could not be masked)"]
+    nil
+
+  /// `text` masked. Its choice must survive that: a secret can be a word such as
+  /// `stage`, or match across an escape and break the JSON. So if it doesn't, the
+  /// answer is written anew, with the key as the definition has it.
+  answerIn: text :: String -> String =>
+    masked := self safe: text
+    self.choices isEmpty ifTrue: [^masked]
+    given := (AnswerObject in: text) ifNil: [#{}]
+    choice := given at: "choice" ifAbsent: [nil]
+    key := self.choices detect: [:c | c =:= choice] ifNone: [nil]
+    kept := (AnswerObject in: masked) ifNil: [#{}]
+    (key isNil or: [(kept at: "choice" ifAbsent: [nil]) =:= key]) ifTrue: [^masked]
+    reason := (given at: "reason" ifAbsent: [nil]) match: [
+      s :: String -> self mask: (AnswerObject plain: (self mask: s));
+      _ -> ""
+    ]
+    Json generate: #{
+      "choice" => key,
+      "reason" => (MessageText startOf: reason bytes: self class maxReasonBytes)
+    }
+
+  /// `text` masked. A reason in it is later shown as one plain line, and making
+  /// it one can put together what a line break kept apart; so that is tried here.
+  safe: text :: String -> String =>
+    masked := self mask: text
+    reason := (AnswerObject in: masked) match: [
+      #{"reason" => given :: String} -> AnswerObject plain: given;
+      _ -> ""
+    ]
+    (self mask: reason) =:= reason
+      ifTrue: [masked]
+      ifFalse: ["(withheld: it has a secret in it that could not be masked)"]
 
   /// Nobody would stop this agent any more, so it must not go on.
   abandon -> Nil =>
@@ -355,6 +406,8 @@ typed Server subclass: RunAttempt
   /// Sends one prompt; the outcome arrives at the run as a message.
   turn: turn :: RunTurn -> Nil =>
     self.turnNumber := turn number
+    self.said := nil
+    self.choices := turn choices
     thread := self.sessionId ifNil: [""]
     self ask: #startTurn:prompt:title: with: #(thread, turn prompt, turn title) then: #turn
 
@@ -415,6 +468,7 @@ typed Server subclass: RunAttempt
   /// The run hears it before the report is asked for: whatever goes wrong from
   /// here on, this turn must not be sent again.
   turnOver -> Nil =>
+    self tell: {#said, self.said}
     self tell: {#turnOver, self.turnNumber}
     self reportThen: #over
 

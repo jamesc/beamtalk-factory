@@ -21,6 +21,10 @@
 /// **Deadlines.** The whole run, each turn, a turn with no events (a stall)
 /// and opening the session each have a limit in `RunSpec`.
 ///
+/// **Limits per turn.** With `limitsPerTurn`, the limit of the whole run and the
+/// number of attempts start afresh with every turn. That is for a run that does
+/// several pieces of work, where a late error must not cost the earlier ones.
+///
 /// **Retry.** A failed attempt is stopped completely, then tried again after
 /// `RunSpec retry`'s backoff, sending the interrupted turn's prompt again. It
 /// resumes the session if one is known. Without a resume, a run that has
@@ -69,6 +73,7 @@ typed Server subclass: Run
   state: ownerRef :: Reference | Nil = nil
   state: phase :: Symbol = #preparing
   state: failures :: Integer = 0
+  state: limitsPerTurn :: Boolean = false
   state: sessionId :: String | Nil = nil
   /// The session id the journal has, as far as this run knows.
   state: journaledId :: String | Nil = nil
@@ -95,6 +100,8 @@ typed Server subclass: Run
   state: current :: RunTurn | Nil = nil
   /// The current turn has ended, but its usage is not in yet.
   state: turnOver :: Boolean = false
+  /// The agent's last message in the turn that has ended, masked.
+  state: said :: String | Nil = nil
   state: lastNumber :: Integer = 0
   state: completed :: Integer = 0
   state: finishing :: Boolean = false
@@ -127,21 +134,40 @@ typed Server subclass: Run
 
   /// Starts a run; `owner` gets the messages of `RunOwner`.
   class start: spec :: RunSpec owner: owner :: Actor registry: registry :: BackendRegistry -> Run =>
-    self spawnWith: #{#spec => spec, #owner => owner, #registry => registry}
+    self start: spec owner: owner registry: registry limitsPerTurn: false
+
+  class start: spec :: RunSpec
+      owner: owner :: Actor
+      registry: registry :: BackendRegistry
+      limitsPerTurn: perTurn :: Boolean -> Run =>
+    self spawnWith: #{
+      #spec => spec,
+      #owner => owner,
+      #registry => registry,
+      #limitsPerTurn => perTurn
+    }
 
   // --- For the owner ---
 
   /// Queues a prompt; answers its turn number.
   turn: prompt :: String title: title :: String -> Integer =>
+    self turn: prompt title: title choices: #()
+
+  /// The same for a prompt that asks to choose one of `choices`. They are the
+  /// caller's own words, so one is journaled as it is, even if it looks like a
+  /// secret.
+  turn: prompt :: String title: title :: String choices: choices :: List(String) -> Integer =>
     (self.finishing or: [self.outcome notNil]) ifTrue: [
       Error
         signalKind: #argument_error
         class: #Run
-        selector: #turn:title:
+        selector: #turn:title:choices:
         hint: "run {self.spec runId} is finishing and takes no more turns"
     ]
     self.lastNumber := self.lastNumber + 1
-    self.queue := self.queue add: (RunTurn number: self.lastNumber prompt: prompt title: title)
+    self.queue := self.queue
+      add: (RunTurn number: self.lastNumber prompt: prompt title: title choices: choices)
+    self.current isNil ifTrue: [self renewLimits]
     self advance
     self.lastNumber
 
@@ -210,6 +236,7 @@ typed Server subclass: Run
       {#workspace, path} -> self onWorkspace: path;
       {#ready, attempt, id} -> self onReady: attempt session: id;
       {#session, id} -> self onSession: id;
+      {#said, text} -> self.said := text;
       {#turnOver, _} -> self onTurnOver;
       {#unread, turn, text} -> self onUnread: text turn: turn;
       {#turnDone, _, usage, transcript} -> self onTurnDone: usage transcript: transcript;
@@ -511,6 +538,7 @@ typed Server subclass: Run
     turn isNil ifTrue: [^self.finishing ifTrue: [self finishIdle] ifFalse: [nil]]
     self.phase := #running
     self.lastEventAt := self now
+    self.said := nil
     self arm: #turn after: self.spec turnTimeoutMs
     stall := self.spec stallTimeoutMs
     stall isNil ifFalse: [self arm: #stall after: stall]
@@ -557,10 +585,18 @@ typed Server subclass: Run
       turn: turn number
       usage: usage
       transcript: transcript
+      text: self.said
     )
     self.completed := self.completed + 1
     self.current := nil
-    nil
+    self renewLimits
+
+  /// Not once the end is decided: nothing may be armed then.
+  renewLimits -> Nil =>
+    (self.limitsPerTurn and: [self.outcome isNil]) ifFalse: [^nil]
+    self.failures := 0
+    self.kills := 0
+    self arm: #run after: self.spec runTimeoutMs
 
   // --- The end ---
 
