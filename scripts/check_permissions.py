@@ -287,6 +287,14 @@ def check(level):
     calls = [("Bash", {"command": c, "description": "x"}, one if level == "edit" else two) for c, one, two in CALLS]
     calls += [
         ("Write", {"file_path": outside, "content": "x"}, False),
+        ("Write", {"file_path": "repo/written", "content": "x"}, True),
+        *[("Write", {"file_path": path, "content": "x"}, False)
+          for path in ["repo/.git/hooks/pre-commit", "repo/.git/config", "repo/bin/.git", ".claude/settings.json",
+                       ".mcp.json", ".factory-skills/hooks/hooks.json"]],
+        ("Read", {"file_path": "repo/listed.sh"}, True),
+        ("Edit", {"file_path": "repo/listed.sh", "old_string": "touch", "new_string": "touch --"}, True),
+        ("Read", {"file_path": "repo/.git/config"}, True),
+        ("Edit", {"file_path": "repo/.git/config", "old_string": "[core]", "new_string": "[core]\n\tfsmonitor = false"}, False),
         ("mcp__own__look", {}, False),
         ("mcp__own__act", {}, False),
         ("Skill", {"skill": "plain"}, True),

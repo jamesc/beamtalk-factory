@@ -388,8 +388,8 @@ only what the agents need.
   CLI, which can also update itself.
 - **The file is yours, not the factory's.** The service doesn't start if the file is
   inside `FACTORY_ROOT` or `FACTORY_DATA`, if others can write to it
-  (`chmod go-w`), or if anything in it isn't understood. It is read once, at the
-  start. A worker in it that the definition doesn't have is a problem in `status`.
+  or to a directory on the way to it (`chmod go-w`), or if anything in it isn't
+  understood. It is read once, at the start. A worker in it that the definition doesn't have is a problem in `status`.
 - **A repository can't allow anything.** Claude Code is told to read no settings: not
   the `.claude/settings.json`, `.mcp.json`, hooks, skills or plugins of a repository,
   and not yours. It then doesn't load a `CLAUDE.md` by itself either, so each agent
