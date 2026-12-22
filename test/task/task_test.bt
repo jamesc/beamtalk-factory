@@ -1,0 +1,412 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `Task` and `Dispatcher` with a stub backend, a real journal and a real store.
+TestCase subclass: TaskTest
+  field: fx = nil
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  /// Starts the parts and waits for the definition.
+  with: sessions => self with: sessions tweak: [:s | s] writer: nil
+
+  with: sessions tweak: block writer: writer =>
+    (self make: sessions tweak: block writer: writer) loaded
+
+  make: sessions tweak: block writer: writer =>
+    made := TaskFixture sessions: sessions tweak: block writer: writer
+    self.holder keep: made
+    made
+
+  ok => #{#turns => #(#ok)}
+
+  whole =>
+    #(#TaskCreated, #StageEntered, #RunStarted, #RunTurnCompleted, #StageCompleted, #TaskCompleted)
+
+  // --- One task ---
+  testAForemanOnlyFactoryCompletesATask =>
+    self.fx := self with: #(self ok)
+    id := self.fx start: "Fix it"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) equals: self whole
+    self assert: self.fx director prompts equals: #("Fix it")
+    events := self.fx journal events: id
+    self
+      assert: events first data
+      equals: #{"source" => "manual", "prompt" => "Fix it", "target" => "foreman"}
+    self
+      assert: (events at: 2) data
+      equals: #{"stage" => "foreman", "attempt" => 1}
+    self
+      assert: ((events at: 3) data at: "runId")
+      equals: "foreman-1"
+    self
+      assert: ((events at: 3) data at: "workspace")
+      equals: self.fx settings workspacesDir ++ "/" ++ id
+    self.fx until: [self.fx pool count =:= 0]
+    self assert: self.fx dispatcher status equals: #()
+
+  testStartIsRefusedWithoutAPrompt =>
+    self.fx := self with: #()
+    self should: [self.fx start: "  "] raise: #argument_error
+    self assert: self.fx journal tasks equals: #()
+
+  testStartIsRefusedWithoutADefinition =>
+    self.fx := self
+      make: #()
+      tweak: [:s |
+        File deleteAll: s root
+        s
+      ]
+      writer: nil
+    self.fx until: [self.fx store problems isEmpty not]
+    self should: [self.fx start: "p"] raise: #argument_error
+    self assert: self.fx journal tasks equals: #()
+
+  testStartIsRefusedForABlueprint =>
+    self.fx := self with: #()
+    FactoryTreeFixture
+      write: self.fx settings root
+      file: "factory.yaml"
+      text: TaskFixture factoryYaml
+        ++ (FactoryTreeFixture lines: #(
+          "blueprint:", "  worker: foreman", "  start:", "    to: one", "  stages:", "    one:",
+          "      worker: foreman", "      prompt: Go.", "      to: end"
+        )
+        )
+    self.fx until: [self.fx store current blueprint notNil or: [self.fx store problems isEmpty not]]
+    self assert: self.fx store problems equals: #()
+    self should: [self.fx start: "Go"] raise: #argument_error
+
+  testAFailedRunFailsTheTask =>
+    self.fx := self with: #(#{#turns => #("boom"), #repeats => true})
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskFailed
+    self assert: (((self.fx journal events: id) last data at: "reason") includesSubstring: "boom")
+
+  testASecretInAFailureIsNotJournaled =>
+    self.fx := self
+      with: #(#{#turns => #("bad hunter2-hunter2"), #repeats => true})
+      tweak: [:s |
+        File writeAll: s root ++ "-env" contents: "TASK_TEST_TOKEN=hunter2-hunter2\n"
+        more := #{#secretNames => #("TASK_TEST_TOKEN"), #dotEnvPath => s root ++ "-env"}
+        s withRunOptions: (s runOptions merge: more)
+      ]
+      writer: nil
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    reason := (self.fx journal events: id) last data at: "reason"
+    self assert: (reason includesSubstring: "bad")
+    self deny: (reason includesSubstring: "hunter2")
+
+  // --- Runs that end early ---
+  testAKilledRunIsReplacedByTheNextAttempt =>
+    self.fx := self with: #(#{#turns => #(#quiet)}, self ok)
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 1]
+    self killRunOf: id
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self attemptsOf: id) equals: #(1, 2)
+    self assert: self.fx director mostAlive equals: 1
+
+  killRunOf: id =>
+    owner := self.fx taskFor: id
+    Erlang erlang exit: (self runOf: owner) with: #kill
+
+  /// The run's pid, from the actor's state.
+  runOf: task =>
+    (Erlang maps get: #run with: (Erlang sys get_state: task pid)) pid
+
+  attemptsOf: id =>
+    entered := (self.fx journal events: id) select: [:e | e kind =:= #StageEntered]
+    entered collect: [:e | e data at: "attempt"]
+
+  testThreeAttemptsWithoutATurnHoldTheTask =>
+    self.fx := self with: #(#{#turns => #(#quiet), #repeats => true})
+    id := self.fx start: "p"
+    #(1, 2, 3) do: [:n |
+      self.fx until: [self.fx director prompts size =:= n]
+      self killRunOf: id
+    ]
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    held := self.fx statusOf: id
+    self assert: held reason equals: "3 attempts in a row ended without a completed turn"
+    self assert: (held action includesSubstring: "retry or cancel")
+    self assert: (self attemptsOf: id) equals: #(1, 2, 3)
+    // a person may allow one more, and then one more
+    self assert: (self.fx dispatcher retry: id)
+    self.fx until: [self.fx director prompts size =:= 4]
+    self killRunOf: id
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    self assert: (self attemptsOf: id) equals: #(1, 2, 3, 4)
+    self assert: (self.fx dispatcher cancel: id) equals: #TaskCancelled
+
+  // --- Slots ---
+  testTasksAboveTheCapQueueInOrder =>
+    self.fx := self
+      with: #(#{#turns => #(#held)}, self ok, self ok)
+      tweak: [:s | s withMaxRuns: 1]
+      writer: nil
+    a := self.fx start: "a"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    b := self.fx start: "b"
+    c := self.fx start: "c"
+    self.fx until: [(self.fx phaseOf: c) =:= #queued]
+    self assert: (self.fx phaseOf: a) equals: #running
+    self assert: (self.fx phaseOf: b) equals: #queued
+    self assert: (self.fx dispatcher status collect: [:t | t taskId]) equals: #(a, b, c)
+    self assert: self.fx director spawns equals: 1
+    self.fx director releaseStep
+    self.fx awaitClosed: c
+    self assert: self.fx director prompts equals: #("a", "b", "c")
+    self assert: self.fx director mostAlive equals: 1
+
+  testAHeldTaskGivesUpItsSlot =>
+    self.fx := self
+      with: #(#{#turns => #(#quiet)}, self ok)
+      tweak: [:s | (s withMaxRuns: 1) withMaxAttempts: 1]
+      writer: nil
+    a := self.fx start: "a"
+    self.fx until: [self.fx director prompts size =:= 1]
+    b := self.fx start: "b"
+    self killRunOf: a
+    self.fx awaitClosed: b
+    self assert: (self.fx phaseOf: a) equals: #held
+
+  testANewDispatcherKeepsTheSlotsAndTheQueue =>
+    self.fx := self
+      with: #(#{#turns => #(#held)}, self ok)
+      tweak: [:s | s withMaxRuns: 1]
+      writer: nil
+    a := self.fx start: "a"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    b := self.fx start: "b"
+    self.fx until: [(self.fx phaseOf: b) =:= #queued]
+    self.fx dispatcher kill
+    self.fx := self.fx withDispatcher: self.fx newDispatcher
+    self.holder keep: self.fx
+    self assert: (self.fx phaseOf: a) equals: #running
+    self assert: (self.fx phaseOf: b) equals: #queued
+    self assert: self.fx director spawns equals: 1
+    self.fx director releaseStep
+    self.fx awaitClosed: b
+    self assert: self.fx director prompts equals: #("a", "b")
+    self assert: self.fx director mostAlive equals: 1
+
+  // --- Cancel ---
+  testCancelStopsARunningTask =>
+    self.fx := self with: #(#{#turns => #(#quiet)})
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 1]
+    self assert: (self.fx dispatcher cancel: id) equals: #TaskCancelled
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+    self.fx director perform: #awaitGone: withArguments: #(1) timeout: 5000
+    self should: [self.fx dispatcher cancel: id] raise: #argument_error
+    self should: [self.fx dispatcher cancel: "nope"] raise: #not_found
+
+  testCancelClosesAQueuedTask =>
+    self.fx := self with: #(#{#turns => #(#quiet)}) tweak: [:s | s withMaxRuns: 1] writer: nil
+    self.fx start: "a"
+    self.fx until: [self.fx director prompts size =:= 1]
+    b := self.fx start: "b"
+    self.fx until: [(self.fx phaseOf: b) =:= #queued]
+    self assert: (self.fx dispatcher cancel: b) equals: #TaskCancelled
+    self assert: (self.fx kinds: b) equals: #(#TaskCreated, #TaskCancelled)
+
+  // --- The definition ---
+  testATaskWaitsForItsWorker =>
+    self.fx := self with: #(#{#turns => #(#quiet)}, self ok)
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 1]
+    // the foreman gets another name while a run is under way
+    root := self.fx settings root
+    File deleteAll: root ++ "/workers/foreman"
+    FactoryTreeFixture
+      write: root
+      file: "workers/boss/worker.md"
+      text: (FactoryTreeFixture worker: "stub")
+    self.fx until: [self.fx store current foreman =:= "boss"]
+    self assert: (self.fx phaseOf: id) equals: #running
+    self killRunOf: id
+    self.fx until: [(self.fx phaseOf: id) =:= #waiting]
+    self
+      assert: (self.fx statusOf: id) reason
+      equals: "the factory definition has no worker 'foreman'"
+    File deleteAll: root ++ "/workers/boss"
+    TaskFixture write: "stub" in: root
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  // --- Crashes of the actor ---
+  testACrashedTaskGoesOn =>
+    self.fx := self with: #(#{#turns => #(#quiet)}, self ok)
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 1]
+    (self.fx taskFor: id) kill
+    self.fx awaitClosed: id
+    self assert: (self attemptsOf: id) equals: #(1, 2)
+    self assert: self.fx director mostAlive equals: 1
+
+  testATaskThatKeepsCrashingIsHeldAndTheOthersGoOn =>
+    self.fx := self
+      with: #(#{#turns => #(#quiet), #repeats => true})
+      tweak: [:s | s withMaxAttempts: 100]
+      writer: nil
+    other := self.fx start: "other"
+    self.fx until: [self.fx director prompts size =:= 1]
+    id := self.fx start: "p"
+    6 timesRepeat: [
+      self.fx until: [(self.fx taskFor: id) notNil]
+      (self.fx taskFor: id) kill
+      self.fx until: [(self.fx taskFor: id) isNil]
+    ]
+    self assert: (self.fx phaseOf: id) equals: #held
+    self assert: ((self.fx statusOf: id) reason includesSubstring: "crashing")
+    self assert: (self.fx phaseOf: other) equals: #running
+    self assert: (self.fx dispatcher cancel: id) equals: #TaskCancelled
+
+  /// Crashes the task until it is held, and answers its id.
+  brokenTask =>
+    id := self.fx start: "p"
+    6 timesRepeat: [
+      self.fx until: [(self.fx taskFor: id) notNil]
+      (self.fx taskFor: id) kill
+      self.fx until: [(self.fx taskFor: id) isNil]
+    ]
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    id
+
+  testACancelThatFailsDoesNotStartTheTaskAgain =>
+    self.fx := self
+      with: #(#{#turns => #(#quiet), #repeats => true})
+      tweak: [:s | s withMaxAttempts: 100]
+      writer: nil
+    id := self brokenTask
+    // it was held so long ago that its crashes don't count any more
+    longAgo := #{} at: id put: -1000000000000
+    Erlang sys
+      replace_state: self.fx dispatcher pid
+      with: [:state | Erlang maps put: #startedAt with: longAgo with: state]
+    self.fx pool stop
+    self should: [self.fx dispatcher cancel: id] raise: #resource_error
+    self assert: (self.fx phaseOf: id) equals: #held
+    self assert: (self.fx journal isClosed: id) equals: false
+
+  /// The person who cancelled hears of the end, whichever actor got there.
+  testACancelSurvivesACrashOfTheTask =>
+    writer := SwitchWriter spawn
+    self.fx := self
+      with: #(#{#turns => #(#quiet), #repeats => true})
+      tweak: [:s | s]
+      writer: (SwitchWriter blockFor: writer)
+    id := self.fx start: "p"
+    self.fx until: [self.fx director prompts size =:= 1]
+    writer failAlways: #none
+    dispatcher := self.fx dispatcher
+    answer := Holder spawn
+    [answer keep: (dispatcher cancel: id)] fork
+    self.fx until: [(self.fx phaseOf: id) =:= #recording]
+    (self.fx taskFor: id) kill
+    writer recover
+    self.fx until: [answer held notNil]
+    self assert: answer held equals: #TaskCancelled
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+
+  // --- Appends that fail ---
+
+  /// Runs a task whose `n`-th write fails with `mode`, and answers its kinds.
+  kindsWhenWrite: n fails: mode =>
+    writer := SwitchWriter spawn
+    self.fx := self
+      with: #(#{#turns => #(#held)})
+      tweak: [:s | s]
+      writer: (SwitchWriter blockFor: writer)
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    self.fx until: [writer writes =:= n]
+    writer fail: mode
+    self.fx director releaseStep
+    self.fx awaitClosed: id
+    self assert: writer writes > n
+    // it reads back clean, so no event is in it twice
+    self assert: ((Journal loadDirectory: self.fx settings journalDir) at: #faults) equals: #()
+    self assert: self.fx director prompts equals: #("p")
+    self.fx kinds: id
+
+  testAnEventThatWasNotWrittenIsAppendedAgain =>
+    self assert: (self kindsWhenWrite: 3 fails: #none) equals: self whole
+
+  testAnEventWrittenInPartIsAppendedAgain =>
+    self assert: (self kindsWhenWrite: 3 fails: #half) equals: self whole
+
+  testAnEventThatReachedTheDiskIsNotAppendedAgain =>
+    self assert: (self kindsWhenWrite: 3 fails: #whole) equals: self whole
+
+  testATaskGoesOnWhenTheJournalWorksAgain =>
+    writer := SwitchWriter spawn
+    self.fx := self
+      with: #(#{#turns => #(#held)})
+      tweak: [:s | s]
+      writer: (SwitchWriter blockFor: writer)
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    self.fx until: [writer writes =:= 3]
+    writer failAlways: #none
+    self.fx director releaseStep
+    self.fx until: [writer writes >= 6]
+    self assert: (self.fx phaseOf: id) equals: #recording
+    self assert: ((self.fx statusOf: id) reason includesSubstring: "disk full")
+    writer recover
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) equals: self whole
+
+  testATaskThatCouldNotBeRecordedIsNotStarted =>
+    writer := SwitchWriter spawnWith: #{#mode => #half}
+    self.fx := self with: #() tweak: [:s | s] writer: (SwitchWriter blockFor: writer)
+    self should: [self.fx start: "p"] raise: #resource_error
+    self assert: self.fx journal tasks equals: #()
+    self.fx until: [self.fx pool count =:= 0]
+
+  testATaskWhoseRecordReachedTheDiskIsStartedOnce =>
+    writer := SwitchWriter spawnWith: #{#mode => #whole}
+    self.fx := self with: #(self ok) tweak: [:s | s] writer: (SwitchWriter blockFor: writer)
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) equals: self whole
+
+  testATaskWhoseRecordsAreLostIsHeld =>
+    writer := SwitchWriter spawn
+    self.fx := self
+      with: #(#{#turns => #(#held)})
+      tweak: [:s | s]
+      writer: (SwitchWriter blockFor: writer)
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    self.fx until: [writer writes =:= 3]
+    path := Journal pathIn: self.fx settings journalDir task: id
+    whole := (File readAll: path) unwrap
+    nl := String fromCodePoint: 10
+    File writeAll: path contents: (whole split: nl) first ++ nl
+    writer fail: #none
+    self.fx director releaseStep
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    self
+      assert: (self.fx statusOf: id) reason
+      equals: "the journal file ends at event 1, but event 3 had been written"
+    self
+      assert: (self.fx dispatcher cancel: id)
+      equals: #TaskCancelled
+    self
+      assert: (self.fx kinds: id)
+      equals: #(#TaskCreated, #TaskCancelled)

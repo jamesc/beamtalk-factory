@@ -1,0 +1,118 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The parts of a service without its supervisor or registered names, so that
+/// tests can run side by side: a factory tree whose foreman runs on
+/// `RunStubBackend`, a journal, a store, a pool and a dispatcher.
+Value subclass: TaskFixture
+  field: base = nil
+  field: director = nil
+  field: settings = nil
+  field: journal = nil
+  field: store = nil
+  field: pool = nil
+  field: dispatcher = nil
+
+  /// A foreman-only tree under `base`, with a stub registered as its harness.
+  class settingsIn: base director: director =>
+    root := base ++ "/factory"
+    FactoryTreeFixture write: root file: "factory.yaml" text: self factoryYaml
+    self write: "stub" in: root
+    FactorySettings new: #{
+      #root => root,
+      #data => base ++ "/data",
+      #registry => (BackendRegistry standard register: "stub" class: RunStubBackend),
+      #backoff => (RetryPolicy new: #{#initialInterval => 20, #maximumInterval => 50}),
+      #runOptions => #{
+        #backendConfig => #{"director" => director},
+        #leaseGraceMs => 0,
+        #retry => (RetryPolicy new: #{#initialInterval => 10, #maximumAttempts => 2})
+      }
+    }
+
+  /// The repository is deferred, so that no run clones it.
+  class factoryYaml =>
+    FactoryTreeFixture lines: #(
+      "schemaVersion: ""0.2.0""", "name: f", "repositories:", "  - owner: acme", "    name: app",
+      "    deferred: true", "workerDefaults:", "  model: m"
+    )
+
+  /// (Re)writes the foreman with another harness.
+  class write: harness in: root =>
+    FactoryTreeFixture
+      write: root
+      file: "workers/foreman/worker.md"
+      text: (FactoryTreeFixture worker: harness)
+
+  class newBase =>
+    (File absolutePath: "target/bt-test-tmp/task-" ++ (Uuid v4) asString) unwrap
+
+  /// Starts the parts. `sessions` scripts the backend; `writer` is the journal's.
+  class sessions: sessions tweak: block writer: writer =>
+    base := self newBase
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    settings := block value: (self settingsIn: base director: director)
+    journal := Journal spawnWith: #{#dataDir => settings journalDir, #writer => writer}
+    store := FactoryStore spawnWith: #{
+      #root => settings root,
+      #registry => settings registry,
+      #pollMs => 20
+    }
+    pool := TaskSupervisor spawn
+    made := self new: #{
+      #base => base,
+      #director => director,
+      #settings => settings,
+      #journal => journal,
+      #store => store,
+      #pool => pool
+    }
+    made withDispatcher: made newDispatcher
+
+  class sessions: sessions =>
+    self sessions: sessions tweak: [:s | s] writer: nil
+
+  newDispatcher =>
+    Dispatcher spawnWith: #{
+      #settings => self.settings,
+      #journal => self.journal,
+      #store => self.store,
+      #pool => self.pool
+    }
+
+  loaded =>
+    self until: [self.store current notNil]
+    self
+
+  start: prompt => self.dispatcher start: prompt
+
+  kinds: id => (self.journal events: id) collect: [:e | e kind]
+
+  statusOf: id =>
+    self.dispatcher status detect: [:t | t taskId =:= id] ifNone: [nil]
+
+  phaseOf: id =>
+    found := self statusOf: id
+    found isNil ifTrue: [#over] ifFalse: [found phase]
+
+  taskFor: id =>
+    self.pool children
+      detect: [:t |
+        (([t status] on: Error do: [:_ | nil]) ifNil: [""]) =/= "" and: [t status taskId =:= id]
+      ]
+      ifNone: [nil]
+
+  awaitClosed: id => self until: [self.journal isClosed: id]
+
+  /// Asks again until `block` holds; raises after 20 s.
+  until: block =>
+    deadline := (Time monotonic: #millisecond) + 5000
+    [block value] whileFalse: [
+      (Time monotonic: #millisecond) > deadline ifTrue: [self error: "condition not reached in 5 s"]
+      Timer sleep: 5
+    ]
+
+  close =>
+    #(self.dispatcher, self.pool, self.store, self.journal, self.director)
+      do: [:each | [each stop] on: Error do: [:_ | nil]]
+    File deleteAll: self.base

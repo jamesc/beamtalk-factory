@@ -1,0 +1,136 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The whole tree under `FactorySupervisor`, reached by its registered names.
+///
+/// Serial, because the names exist once per node.
+TestCase subclass: FactoryServiceTest
+  field: holder = nil
+
+  class serial -> Boolean => true
+
+  setUp =>
+    self.holder := Holder spawnWith: #{#held => #()}
+    self
+
+  tearDown =>
+    self.holder held do: [:each | [each value] on: Error do: [:_ | nil]]
+    self.holder stop
+    self
+
+  later: block => self.holder keep: #(block) ++ self.holder held
+
+  settingsWith: sessions =>
+    base := TaskFixture newBase
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    self later: [
+      director stop
+      File deleteAll: base
+    ]
+    TaskFixture settingsIn: base director: director
+
+  directorOf: settings =>
+    (settings runOptions at: #backendConfig) at: "director"
+
+  start: settings =>
+    sup := FactorySupervisor spawnWith: settings
+    self later: [sup stop]
+    sup
+
+  until: block =>
+    deadline := (Time monotonic: #millisecond) + 10000
+    [[block value] on: Error do: [:_ | false]] whileFalse: [
+      (Time monotonic: #millisecond) > deadline ifTrue: [self fail: "condition not reached in 10 s"]
+      Timer sleep: 10
+    ]
+
+  ready => self until: [FactoryService status problems isEmpty]
+
+  journal => (Journal named: #factory_journal) unwrap
+
+  phases => FactoryService status tasks collect: [:t | t phase]
+
+  testAForemanOnlyFactoryCompletesATask =>
+    self start: (self settingsWith: #(#{#turns => #(#ok)}))
+    self ready
+    id := FactoryService start: "Fix it"
+    self until: [self journal isClosed: id]
+    self
+      assert: ((self journal events: id) collect: [:e | e kind])
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #RunTurnCompleted, #StageCompleted, #TaskCompleted
+      )
+    self
+      assert: FactoryService status
+      equals: FactoryStatus new
+
+  /// A task goes on whichever part of the service dies during its turn, and
+  /// the turn isn't sent again.
+  testARunningTaskOutlivesTheOtherParts =>
+    settings := self settingsWith: #(#{#turns => #(#held)})
+    self start: settings
+    self ready
+    id := FactoryService start: "p"
+    director := self directorOf: settings
+    director perform: #awaitHeld withArguments: #() timeout: 5000
+    #(#factory_lock, #factory_journal, #factory_store, #factory_dispatcher) do: [:name |
+      part := (Actor named: name) unwrap pid
+      Erlang erlang exit: part with: #kill
+      self until: [
+        now := (Actor named: name) unwrap pid
+        now =/= part
+      ]
+    ]
+    self ready
+    self until: [self phases =:= #(#running)]
+    director releaseStep
+    self until: [self journal isClosed: id]
+    self assert: (self journal events: id) last kind equals: #TaskCompleted
+    self assert: director prompts equals: #("p")
+
+  testCancelAndRetryReachTheTask =>
+    settings := self settingsWith: #(#{#turns => #(#quiet)})
+    self start: settings
+    self ready
+    id := FactoryService start: "p"
+    self until: [self phases =:= #(#running)]
+    self deny: (FactoryService retry: id)
+    self assert: (FactoryService cancel: id) equals: #TaskCancelled
+    self assert: FactoryService status tasks equals: #()
+
+  testASecondServiceOnTheDirectoryDoesNotStart =>
+    settings := self settingsWith: #()
+    lock := DirectoryLock spawnWith: #{#dir => settings data}
+    self later: [lock stop]
+    self should: [FactorySupervisor spawnWith: settings] raise: #supervisor_start_failed
+    self assert: (Journal named: #factory_journal) isError
+
+  testARootThatDoesNotLoadShowsInTheStatus =>
+    settings := self settingsWith: #()
+    File deleteAll: settings root
+    self start: settings
+    self until: [
+      found := FactoryService status problems
+      found size =:= 1 and: [(found first includesSubstring: "still loading") not]
+    ]
+    self
+      assert: FactoryService status problems
+      equals: #("definition in {settings root}: .: unreadable")
+    self should: [FactoryService start: "p"] raise: #argument_error
+
+  testMissingSettingsShowInTheStatus =>
+    before := System getEnv: "FACTORY_ROOT"
+    System unsetEnv: "FACTORY_ROOT"
+    self later: [before isNil ifFalse: [System setEnv: "FACTORY_ROOT" value: before]]
+    sup := FactorySupervisor spawn
+    self later: [sup stop]
+    self
+      assert: sup count
+      equals: 0
+    self
+      assert: FactoryService status problems
+      equals: #("FACTORY_ROOT is not set: it names the directory that holds factory.yaml")
+    self should: [FactoryService start: "p"] raise: #resource_error
+
+  testWithoutAServiceTheStatusSaysSo =>
+    self assert: FactoryService status problems size equals: 1
