@@ -263,6 +263,10 @@ class Service:
                 shutil.rmtree(os.path.dirname(meta), ignore_errors=True)
                 if os.path.exists(os.path.dirname(meta) + ".lock"):
                     os.remove(os.path.dirname(meta) + ".lock")
+        # A killed service leaves the file that says where it is.
+        for entry in glob.glob(os.path.expanduser("~/.factory/services/*.json")):
+            if f'"{self.data}"' in read(entry):
+                os.remove(entry)
         shutil.rmtree(self.base, ignore_errors=True)
 
 

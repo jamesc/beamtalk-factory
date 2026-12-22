@@ -47,6 +47,8 @@ typed Server subclass: Dispatcher
   state: cancels :: Dictionary(String, List(ReplyTo)) = #{}
   /// Tasks that wait for the store to look at the definition.
   state: starts :: List(WantedStart) = #()
+  /// What was asked for in the open tasks, as far as `startNew:` needed it.
+  state: prompts :: Dictionary(String, String) = #{}
 
   /// How often in a row the journal could not say which tasks are open.
   state: recoverFailures :: Integer = 0
@@ -133,21 +135,58 @@ typed Server subclass: Dispatcher
   /// `#resource_error` if it can't be done now, also when the definition is
   /// refused.
   start: prompt :: String -> String =>
-    self want: prompt described: false
+    self want: (self wish: prompt described: false)
     ""
 
   /// As `start:`, but also says which definition the task has.
   begin: prompt :: String -> StartedTask =>
-    self want: prompt described: true
+    self want: (self wish: prompt described: true)
     StartedTask taskId: "" definition: ""
 
+  /// As `start:`, unless an open task has the same text. Answers `{#started, id}`,
+  /// or `{#open, id}` with the id of that one. Two at once can't both start one,
+  /// since this actor looks and starts in one go.
+  startNew: prompt :: String -> Tuple(Symbol, String) =>
+    self want: ((self wish: prompt described: false) withUnlessOpen: true)
+    {#started, ""}
+
   /// The caller gets its answer later: first the store looks at the definition.
-  want: prompt :: String described: described :: Boolean -> Nil =>
+  wish: prompt :: String described: described :: Boolean -> WantedStart =>
     prompt trim isEmpty ifTrue: [self refuse: #start: because: "the prompt is empty"]
     look := PendingCall send: #lookNow to: self.store
-    self.starts := self.starts
-      add: (WantedStart prompt: prompt starter: self deferReply described: described look: look)
+    WantedStart new: #{
+      #prompt => prompt,
+      #starter => self deferReply,
+      #described => described,
+      #look => look
+    }
+
+  want: wanted :: WantedStart -> Nil =>
+    self.starts := self.starts add: wanted
     nil
+
+  /// The id of the open task that asks for the same as `prompt`, or nil.
+  openWith: prompt :: String -> String | Nil =>
+    recorded := [self.journal openTasks collect: [:state :: TaskState | state taskId]]
+      on: Error
+      do: [:_ |
+        (self unavailable: "the journal does not answer; try again in a moment" selector: #start:
+        ) signal
+      ]
+    // One that was just started may not be recorded yet, and one that is over may
+    // still have its actor.
+    starting := self.tasks keys select: [:id | (self.journal task: id) isNil]
+    ids := (recorded ++ starting) sort
+    known :: Dictionary(String, String) := #{}
+    ids do: [:id |
+      text := self.prompts at: id ifAbsent: [self promptOf: id]
+      text isNil ifFalse: [known := known at: id put: text]
+    ]
+    self.prompts := known
+    ids detect: [:id | (known at: id ifAbsent: [nil]) =:= prompt trim] ifNone: [nil]
+
+  promptOf: id :: String -> String | Nil =>
+    [((self.journal events: id) first data at: "prompt") trim] on: Error do: [:_ | nil]
 
   /// Whether `msg` is what the store says for one of the wanted tasks.
   takeLook: msg :: Object -> Boolean =>
@@ -172,6 +211,11 @@ typed Server subclass: Dispatcher
       ^(self unavailable: "the definition is being loaded again; try again" selector: #start:
       ) signal
     ]
+    same := wanted unlessOpen ifTrue: [self openWith: wanted prompt] ifFalse: [nil]
+    same isNil ifFalse: [
+      wanted starter reply: {#open, same}
+      ^nil
+    ]
     blueprint := factory blueprint
     created := blueprint isNil
       ifTrue: [JournalEvent taskCreated: "manual" prompt: wanted prompt target: factory foreman]
@@ -183,10 +227,13 @@ typed Server subclass: Dispatcher
           blueprint: (BlueprintCodec encode: blueprint)
       ]
     id := self nextId
-    answer := wanted described ifTrue: [StartedTask id: id from: factory] ifFalse: [id]
+    answer := wanted described
+      ifTrue: [StartedTask id: id from: factory]
+      ifFalse: [wanted unlessOpen ifTrue: [{#started, id}] ifFalse: [id]]
     started := self
       launch: id
       with: #{#creating => created, #starter => wanted starter, #startAnswer => answer}
+    self.prompts := self.prompts at: id put: wanted prompt trim
     started ifFalse: [
       (self unavailable: "its actor could not be started; try again in a moment" selector: #start:
       ) signal
