@@ -68,6 +68,10 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 - **After a restart**, also after `kill -9`, every open task goes on from its
   journal. An interrupted run is resumed if its session is known and the worker
   still has the same harness, or else entered again as the next attempt.
+- **A busy workspace.** No agent starts while another process, such as the agent of
+  a killed service or your own shell, works in the task's workspace. After 30 s
+  the task gives up its slot, `status` names the process, and the task tries again
+  after a while. That doesn't count as an attempt.
 - **A turn can run twice.** The journal says that a turn ended, not that it was
   sent. When an agent run, its task or the service dies during a turn, the prompt
   is sent again, in the same workspace. A turn whose end is in the journal is
