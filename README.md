@@ -418,10 +418,11 @@ only what the agents need.
   than `A-Z`, `a-z`, `0-9`, `_` and `-` in it become `_`. Nothing else can be listed:
   no `Bash` or `WebFetch`, no patterns. **You allow a tool by its name; the definition
   says which program is behind that name.** So this too needs a definition that you
-  trust. The program runs as your user, or somewhere else, and isn't held back by the
-  level: a tool that fetches any address or runs commands gives the agent the network
-  or a shell. A listed tool of a server that the worker doesn't have is a problem in
-  `status`.
+  trust. **To list a tool is to trust its server fully:** the server runs outside the
+  levels, with all the rights of the service's user (one with a `url`, with those it
+  has where it runs), and does what it likes when it is called. A tool that fetches
+  any address or runs commands also gives the agent the network or a shell. A listed
+  tool of a server that the worker doesn't have is a problem in `status`.
 - **Git.** Below `all`, an agent doesn't get your ssh agent (`SSH_AUTH_SOCK`), as
   that opens every repository you can reach, and git ignores a bare repository that
   lies in a checkout, as its settings could run programs. The agent can't change a

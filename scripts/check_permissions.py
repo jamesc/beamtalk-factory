@@ -149,7 +149,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode())
 
 
-# The worker's own MCP server. Of its tools only `look` is listed.
+# The worker's own MCP server, under three names. Of `own` only `look` is listed, of
+# `whole` everything, and of `whole2` nothing.
 MCP = """
 import json, sys
 for line in sys.stdin:
@@ -221,14 +222,15 @@ class Service:
               "platform:\n  os: linux\n  linux:\n    dockerImage: x\n")
         write(tree + "/workers/foreman/worker.md",
               "---\nworkerRole: foreman\nrunner: r\nharness:\n  type: claude-code\n"
-              f"mcpServers:\n  own:\n    command: python3\n    args:\n      - {base}/mcp.py\n"
+              "mcpServers:\n" + "".join(f"  {name}:\n    command: python3\n    args:\n      - {base}/mcp.py\n"
+                                       for name in ("own", "whole", "whole2")) +
               "secrets:\n  - ANTHROPIC_BASE_URL\n  - ANTHROPIC_API_KEY\n---\nDo work.\n")
         write(tree + "/skills/plain/SKILL.md", "---\nname: plain\ndescription: plain\n---\nTHE-SKILL\n")
         write(tree + "/permissions.yaml", "default:\n  level: all\n")
         lines = ["default:", f"  level: {level}"]
         if level == "commands":
             lines += ["  commands:"] + [f"    - {command}" for command in LISTED]
-        lines += ["  tools:", "    - mcp__own__look"]
+        lines += ["  tools:", "    - mcp__own__look", "    - mcp__whole"]
         write(base + "/permissions.yaml", "\n".join(lines) + "\n", 0o600)
         # An account of its own: nothing of the person who runs this is read or changed.
         write(base + "/home/.claude/settings.json", '{"permissions":{"allow":["Bash(perl:*)"]}}')
@@ -301,6 +303,9 @@ def check(level):
         ("mcp__own__look", {}, True),
         ("mcp__own__act", {}, False),
         ("mcp__own__look_more", {}, False),
+        ("mcp__whole__look", {}, True),
+        ("mcp__whole__act", {}, True),
+        ("mcp__whole2__look", {}, False),
         ("Skill", {"skill": "plain"}, True),
     ]
     server.calls = [(name, given) for name, given, _ in calls]
