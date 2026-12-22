@@ -37,18 +37,20 @@ TestCase subclass: ChildRunTest
   agents =>
     #{#answers => [:prompt | self answerTo: prompt], #resumes => true, #repeats => true}
 
-  with: sessions =>
+  with: sessions => self with: sessions reviewer: "stub" tweak: [:s | s]
+
+  with: sessions reviewer: harness tweak: block =>
     made := TaskFixture
       sessions: sessions
       tweak: [:s |
         FactoryTreeFixture write: s root file: "factory.yaml" text: TaskFixture childYaml
-        #("helper", "reviewer") do: [:name |
+        #{"helper" => "stub", "reviewer" => harness} keysAndValuesDo: [:name :type |
           FactoryTreeFixture
             write: s root
             file: "workers/{name}/worker.md"
-            text: "---\ndescription: {name}\nharness:\n  type: stub\n---\nHelp.\n"
+            text: "---\ndescription: {name}\nharness:\n  type: {type}\n---\nHelp.\n"
         ]
-        s
+        block value: s
       ]
       writer: nil
     self.holder keep: made
@@ -175,3 +177,45 @@ TestCase subclass: ChildRunTest
           assert: ((self turnsOf: id) collect: [:t | (t split: " ") take: 2])
           equals: (self wholeTurns collect: [:t | (t split: " ") take: 2])
       ]
+
+  // --- Signing in ---
+
+  /// Nobody is signed in to the reviewer's CLI. Tasks still get as far as they
+  /// can with the other one, then make room; one retry lets all go on.
+  testAStageWhoseHarnessIsPausedWaitsWithoutASlot =>
+    door := Holder spawn
+    agents := self agents
+      at: #answers
+      put: [:prompt |
+        refused := (prompt includesSubstring: "larger task: `check`") and: [door held isNil]
+        refused ifTrue: ["not signed in"] ifFalse: [self answerTo: prompt]
+      ]
+    self.fx := self
+      with: #(agents)
+      reviewer: "other"
+      tweak: [:s |
+        (s withMaxRuns: 1) withRegistry: (s registry register: "other" class: RunStubBackend)
+      ]
+    a := self.fx start: "a"
+    self.fx until: [(self.fx phaseOf: a) =:= #held]
+    self assert: ((self.fx statusOf: a) action
+      includesSubstring: "sign in to the CLI of harness 'other'"
+    )
+    b := self.fx start: "b"
+    c := self.fx start: "c"
+    self.fx until: [
+      (self.fx dispatcher signInProblems first)
+        includesSubstring: "to other, so no agent is started for it (2 waiting)"
+    ]
+    self assert: (self.fx phaseOf: b) equals: #queued
+    self assert: (self turnsOf: b) equals: (self wholeTurns take: 3)
+    self assert: (self turnsOf: c) equals: (self wholeTurns take: 3)
+    door keep: true
+    self assert: (self.fx dispatcher retry: a)
+    #(a, b, c) do: [:id |
+      self.fx awaitClosed: id
+      self assert: (self.fx kinds: id) last equals: #TaskCompleted
+      self assert: (self turnsOf: id) last equals: self wholeTurns last
+    ]
+    self assert: self.fx dispatcher signInProblems equals: #()
+    door stop
