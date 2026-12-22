@@ -126,8 +126,11 @@ class Service:
         # Without the lock file the first build looks up and builds every dependency again.
         for name in ["beamtalk.toml", "beamtalk.lock"]:
             shutil.copy(f"{PROJECT}/{name}", self.copy)
-        os.makedirs(base + "/bin")
-        shutil.copy(PROJECT + "/test/fixtures/slow_claude.sh", base + "/bin/claude")
+        # An agent doesn't get the variables of the service, so the path of the log
+        # is written into it.
+        first, rest = read(PROJECT + "/test/fixtures/slow_claude.sh").split("\n", 1)
+        write(base + "/bin/claude", f"{first}\nFAKE_LOG='{self.log}'\n{rest}")
+        os.chmod(base + "/bin/claude", 0o755)
         write(base + "/tree/factory.yaml", 'schemaVersion: "0.2.0"\nname: f\nrepositories:\n'
               "  - owner: acme\n    name: app\n    deferred: true\nworkerDefaults:\n  model: m\n")
         write(base + "/tree/workers/foreman/worker.md",
@@ -136,7 +139,7 @@ class Service:
             write(f"{base}/tree/workers/{name}/worker.md",
                   f"---\ndescription: {name}\nharness:\n  type: claude-code\n---\nDo work.\n")
         self.env = dict(os.environ, FACTORY_ROOT=base + "/tree", FACTORY_DATA=self.data,
-                        FACTORY_MAX_ATTEMPTS="100000", FACTORY_MAX_RUNS="8", FAKE_LOG=self.log,
+                        FACTORY_MAX_ATTEMPTS="100000", FACTORY_MAX_RUNS="8",
                         PATH=base + "/bin:" + os.environ["PATH"])
 
     def add_task(self, task):
@@ -402,6 +405,8 @@ def main():
         kinds = [e["kind"] for t in tasks for e in service.events(t) or []]
         print({k: kinds.count(k) for k in sorted(set(kinds))})
         agents = service.agents()
+        if not agents:
+            problems.append("no agent logged anything, so nothing could be checked with their log")
         print("agents:", {w: sum(1 for a in agents if a[1] == w) for w in ("start", "prompt", "done")})
         said = {w: answers.count(w) for w in ("is cancelled", "was over before", "held; nothing", "is recorded", "Error")}
         print(f"{len(service.told)} times something was typed:", said)
