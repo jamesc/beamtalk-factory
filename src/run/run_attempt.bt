@@ -47,6 +47,8 @@ typed Server subclass: RunAttempt
   /// The backend call under way, and which step its answer belongs to.
   state: call :: BackendCall | Nil = nil
   state: awaiting :: Symbol = #none
+  /// The question of `askUnread`, and for which turn. It goes beside `call`.
+  state: unread :: Tuple(Integer, BackendCall) | Nil = nil
 
   /// The worker's `mcpServers` and `backendConfig` can hold literal secrets.
   class secretState -> List(Symbol) => #(#spec)
@@ -82,15 +84,21 @@ typed Server subclass: RunAttempt
 
   /// Reports that the agent needs a person to sign in, and ends this attempt.
   signedOut: e :: Object doing: what :: String -> Nil =>
-    detail := AgentSignIn reasonIn: (self describe: e)
+    detail := AgentSignIn reasonIn: (self describe: e) harness: self.spec harnessType
     self tell: {#signedOut, (self errorOf: #resource_error doing: what detail: detail)}
     self stop
     nil
 
   errorOf: kind :: Symbol doing: what :: String detail: text :: String -> Exception =>
-    safe := [self mask: text] on: Error do: [:_ | "(detail withheld: it could not be masked)"]
     known :: ExceptionKind := kind
-    FactoryError kind: known class: #Run selector: #attempt hint: what ++ ": " ++ safe
+    FactoryError
+      kind: known
+      class: #Run
+      selector: #attempt
+      hint: what ++ ": " ++ (self maskOrWithhold: text)
+
+  maskOrWithhold: text :: String -> String =>
+    [self mask: text] on: Error do: [:_ | "(detail withheld: it could not be masked)"]
 
   /// A retry can't mend a missing secret, an unknown harness or a bad setting.
   failWith: e :: Exception doing: what :: String -> Nil =>
@@ -231,6 +239,7 @@ typed Server subclass: RunAttempt
     nil
 
   handleInfo: msg :: Object -> Nil =>
+    (self isUnreadAnswer: msg) ifTrue: [^nil]
     guardDied := msg match: [
       {#DOWN, ref, #process, _, _} -> ref =:= self.guardRef;
       _ -> false
@@ -424,6 +433,38 @@ typed Server subclass: RunAttempt
         Result error: e -> self failBackend: e doing: "running turn {self.turnNumber}";
         Result ok: _ -> self turnOver
       ]
+    ]
+
+  /// The run is about to give up on the turn. Asks the backend for its own
+  /// error for that, which can say that it could not read some of the output.
+  /// The run gets `{#unread, turn, text}`, with nil if there is nothing to say.
+  askUnread -> Nil =>
+    call := BackendCall send: #turnTimeout to: self.backend args: #()
+    self.unread := {self.turnNumber, call}
+    nil
+
+  /// Whether `msg` answers that question; if so, passes it on.
+  isUnreadAnswer: msg :: Object -> Boolean =>
+    asked := self.unread
+    asked isNil ifTrue: [^false]
+    {turn, call} := asked
+    answer := call answerIn: msg
+    answer isNil ifTrue: [^false]
+    self.unread := nil
+    text := answer match: [
+      Result ok: e -> self detailOf: e;
+      Result error: _ -> nil
+    ]
+    self tell: {#unread, turn, (text isNil ifTrue: [nil] ifFalse: [self maskOrWithhold: text])}
+    true
+
+  detailOf: e :: Object -> String | Nil =>
+    e match: [
+      a :: AgentError -> a detail match: [
+        text :: String -> text;
+        _ -> nil
+      ];
+      _ -> nil
     ]
 
   /// The run hears it before the report is asked for: whatever goes wrong from
