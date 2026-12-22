@@ -1,0 +1,122 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a task does with calls that its agent was refused, and with a level that
+/// its harness can't keep to.
+TestCase subclass: RefusedTaskTest
+  field: fx = nil
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  with: sessions tweak: block =>
+    made := TaskFixture sessions: sessions tweak: block writer: nil
+    self.holder keep: made
+    made loaded
+
+  call: id command: text =>
+    #{"tool_name" => "Bash", "tool_use_id" => id, "tool_input" => #{"command" => text}}
+
+  refusedIn: id =>
+    turns := (self.fx journal events: id) select: [:e | e kind =:= #RunTurnCompleted]
+    turns collect: [:e | (RefusedCalls fromJson: (e data at: "refused" ifAbsent: [nil])) lines]
+
+  testARefusedCallIsInTheJournalOnce =>
+    calls := #((self call: "1" command: "just test"), (self call: "2" command: "just test"))
+    self.fx := self with: #(#{#turns => #({#denied, calls})}, #{#turns => #(#ok)}) tweak: [:s | s]
+    id := self.fx start: "p"
+    self.fx awaitClosed: id
+    self assert: (self refusedIn: id) equals: #(#("Bash: just test (2 times)"))
+    // and not in that of a task that had none
+    other := self.fx start: "p"
+    self.fx awaitClosed: other
+    turn := (self.fx journal events: other) detect: [:e | e kind =:= #RunTurnCompleted]
+    self deny: (turn data includesKey: "refused")
+
+  /// The turn that it happened in never ended, so the next one has it.
+  testStatusShowsItBeforeTheTurnEnds =>
+    calls := #((self call: "1" command: "just test"))
+    self.fx := self
+      with: #(#{#turns => #({#deniedThenFails, calls})}, #{#turns => #(#held)})
+      tweak: [:s | s]
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    self assert: (self.fx statusOf: id) refused equals: #("Bash: just test")
+    self.fx director releaseStep
+    self.fx awaitClosed: id
+    self assert: (self refusedIn: id) equals: #(#("Bash: just test"))
+
+  /// An earlier build knew nothing of permissions or refused calls.
+  testATaskOfAnEarlierBuildGoesOn =>
+    calls := #((self call: "1" command: "just test"))
+    self.fx := self with: #(#{#turns => #(#held)}, #{#turns => #({#denied, calls})}) tweak: [:s | s]
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    task := self.fx taskFor: id
+    OlderShape in: task without: #{#TaskState => #(#refused), #FactorySettings => #(#permissions)}
+    self assert: (self.fx statusOf: id) refused equals: #()
+    self.fx director releaseStep
+    self.fx awaitClosed: id
+    self assert: (self refusedIn: id) equals: #(#())
+
+  slotOf: pid named: name =>
+    Erlang maps get: name map: (Erlang sys get_state: pid)
+
+  /// Takes `slot` from `pid`, as if an earlier build had started it, and then
+  /// does what the runtime does with a live actor when its class was reloaded.
+  upgrade: pid module: module without: slot =>
+    Erlang sys replace_state: pid with: [:state | Erlang maps remove: slot map1: state]
+    self deny: (Erlang maps is_key: slot map: (Erlang sys get_state: pid))
+    Erlang beamtalk_hot_reload trigger_code_change: module pids: #(pid) extra: #{#module => module}
+
+  /// The refusal comes after the build that has the slots for it was loaded into
+  /// a running turn.
+  testActorsOfAnEarlierBuildTakeARefusal =>
+    calls := #((self call: "1" command: "just test"), (self call: "2" command: "git push"))
+    self.fx := self with: #(#{#turns => #({#heldThenDenied, calls})}) tweak: [:s | s]
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    task := (self.fx taskFor: id) pid
+    run := (self slotOf: task named: #run) pid
+    attempt := (self slotOf: run named: #attempt) pid
+    self upgrade: attempt module: #'bt@factory@run@run_attempt' without: #refusedIds
+    self upgrade: task module: #'bt@factory@task@task' without: #refused
+    self.fx director releaseStep
+    self.fx awaitClosed: id
+    self assert: (self refusedIn: id) equals: #(#("Bash: just test", "Bash: git push"))
+    self assert: self.fx director spawns equals: 1
+
+  /// It says why, and an agent is never started.
+  testAWorkerWhoseHarnessCanNotKeepToItsLevelWaits =>
+    self.fx := self
+      with: #(#{#turns => #(#ok)})
+      tweak: [:s |
+        TaskFixture write: "codex" in: s root
+        s withPermissions: AgentPermissions new
+      ]
+    id := self.fx start: "p"
+    self.fx until: [(self.fx phaseOf: id) =:= #waiting]
+    reason := (self.fx statusOf: id) reason
+    #("'foreman'", "'edit'", "'codex'", "FACTORY_PERMISSIONS")
+      do: [:part | self assert: (reason includesSubstring: part)]
+    self assert: self.fx director spawns equals: 0
+
+  /// The name may be misspelt, and the worker meant has the default.
+  testPermissionsForAnUnknownWorkerAreAProblem =>
+    named := #{"foreman" => AgentPermission all, "foremann" => AgentPermission edit}
+    self.fx := self
+      with: #()
+      tweak: [:s |
+        s withPermissions: (AgentPermissions default: AgentPermission all workers: named)
+      ]
+    problems := self.fx dispatcher permissionProblems
+    self assert: problems size equals: 1
+    self assert: (problems first includesSubstring: "no worker 'foremann'")
