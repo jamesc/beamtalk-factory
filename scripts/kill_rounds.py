@@ -95,7 +95,9 @@ class Service:
         os.makedirs(self.copy)
         for name in ["_build", "src"]:
             shutil.copytree(f"{PROJECT}/{name}", f"{self.copy}/{name}")
-        shutil.copy(PROJECT + "/beamtalk.toml", self.copy)
+        # Without the lock file the first build looks up and builds every dependency again.
+        for name in ["beamtalk.toml", "beamtalk.lock"]:
+            shutil.copy(f"{PROJECT}/{name}", self.copy)
         os.makedirs(base + "/bin")
         shutil.copy(PROJECT + "/test/fixtures/slow_claude.sh", base + "/bin/claude")
         write(base + "/tree/factory.yaml", 'schemaVersion: "0.2.0"\nname: f\nrepositories:\n'
