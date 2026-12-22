@@ -1,0 +1,223 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Uses the real `git`.
+TestCase subclass: WorkspaceDiffTest
+  field: base = nil
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/diff-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.base) unwrap
+    self git: #("init", "--quiet", "app") in: self.base
+    self write: "origin.txt" text: "" in: self.base
+    app := self.base ++ "/app"
+    self write: "a.txt" text: "one\n" in: app
+    self write: "gone.txt" text: "gone\n" in: app
+    self write: ".gitignore" text: "*.log\n" in: app
+    self commit: app
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    self
+
+  runner => LocalRunner new: #{#root => self.base ++ "/ws"}
+
+  runnerWith: secrets => self runner withSecrets: (SecretEnv from: secrets)
+
+  git: args in: dir =>
+    done := (LocalRunner new: #{#root => self.base ++ "/tool"}) run: "git" args: args in: dir
+    self assert: done succeeded
+    done output
+
+  commit: dir =>
+    self
+      git: #("add", "-A")
+      in: dir
+    self
+      git: #("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "c")
+      in: dir
+
+  write: name text: text in: dir =>
+    (File writeAll: "{dir}/{name}" contents: text) unwrap
+
+  prepare => self prepare: #(#{"url" => self.base ++ "/app"})
+
+  /// The workspace of `t-1`, and its first clone.
+  prepare: repositories =>
+    ws := (self runner prepare: "t-1" repositories: repositories) unwrap at: "path"
+    ws ++ "/app"
+
+  changes => ((WorkspaceDiff runner: self runner) of: "t-1") unwrap
+
+  app => self changes first
+
+  refusal => ((WorkspaceDiff runner: self runner) of: "t-1") error hint
+
+  testNothingChanged =>
+    self prepare
+    found := self app
+    self assert: found name equals: "app"
+    self assert: found commit size equals: 40
+    self assert: {found stat, found patch, found truncated} equals: {"", "", false}
+    self assert: {found notShown, found problem} equals: {#(), nil}
+
+  testChangedNewAndDeletedFiles =>
+    clone := self prepare
+    self write: "a.txt" text: "two\n" in: clone
+    self write: "new.txt" text: "fresh\n" in: clone
+    self write: "x.log" text: "noise\n" in: clone
+    (File delete: clone ++ "/gone.txt") unwrap
+    patch := self app patch
+    self assert: (patch includesSubstring: "-one\n+two\n")
+    self assert: (patch includesSubstring: "+fresh")
+    self assert: (patch includesSubstring: "deleted file mode")
+    self deny: (patch includesSubstring: "x.log")
+    self assert: (self app stat includesSubstring: "3 files changed")
+
+  testWhatTheAgentCommittedCountsToo =>
+    clone := self prepare
+    self write: "a.txt" text: "two\n" in: clone
+    self commit: clone
+    self assert: (self app patch includesSubstring: "+two")
+
+  /// It has an index of its own.
+  testTheCloneStaysAsItIs =>
+    clone := self prepare
+    self write: "new.txt" text: "fresh\n" in: clone
+    self changes
+    self assert: (self git: #("status", "--short") in: clone) equals: "?? new.txt"
+    self deny: (File isDirectory: self runner root ++ "/.diffs/t-1")
+
+  /// `git status` in the clone would run these.
+  testProgramsNamedInTheCloneAreNotRun =>
+    clone := self prepare
+    ran := self.base ++ "/ran"
+    evil := "sh -c 'touch {ran}; cat'"
+    self git: #("config", "core.fsmonitor", evil) in: clone
+    self git: #("config", "filter.f.clean", evil) in: clone
+    self git: #("config", "diff.f.command", evil) in: clone
+    self git: #("config", "diff.f.textconv", evil) in: clone
+    self write: ".gitattributes" text: "* filter=f diff=f\n" in: clone
+    self write: "a.txt" text: "two\n" in: clone
+    self assert: (self app patch includesSubstring: "+two")
+    self deny: (File exists: ran)
+
+  testRepositoriesInsideAreNamedButNotLookedInto =>
+    clone := self prepare
+    self git: #("init", "--quiet", "empty") in: clone
+    self git: #("init", "--quiet", "inner") in: clone
+    self write: "f" text: "x" in: clone ++ "/inner"
+    self commit: clone ++ "/inner"
+    self write: "a.txt" text: "two\n" in: clone
+    found := self app
+    self assert: (found patch includesSubstring: "+two")
+    self assert: found notShown equals: #("inner")
+    self assert: (found problem includesSubstring: "empty/")
+
+  testAChangedSubmoduleIsNotLookedInto =>
+    app := self.base ++ "/app"
+    self git: #("init", "--quiet", "sub") in: self.base
+    self write: "f" text: "x" in: self.base ++ "/sub"
+    self commit: self.base ++ "/sub"
+    self git: #("clone", "--quiet", "{self.base}/sub", "sub") in: app
+    self commit: app
+    clone := self prepare
+    ran := self.base ++ "/ran"
+    self git: #("init", "--quiet") in: clone ++ "/sub"
+    self git: #("config", "core.fsmonitor", "touch {ran}") in: clone ++ "/sub"
+    self write: "a.txt" text: "two\n" in: clone
+    found := self app
+    self assert: (found patch includesSubstring: "+two")
+    self assert: found notShown equals: #("sub")
+    self deny: (File exists: ran)
+
+  testSecretsAreMasked =>
+    clone := self prepare
+    self write: "a.txt" text: "token = s3cr3t-value\n" in: clone
+    runner := self runnerWith: #{"TOKEN" => "s3cr3t-value"}
+    patch := ((WorkspaceDiff runner: runner) of: "t-1") unwrap first patch
+    self assert: (patch includesSubstring: "+token = ***")
+
+  testALargeOneIsCutAtALine =>
+    clone := self prepare
+    self write: "big.txt" text: ("0123456789\n" repeat: 200) in: clone
+    diff := (WorkspaceDiff runner: self runner) withLimit: 1000
+    found := (diff of: "t-1") unwrap first
+    self assert: found truncated
+    self assert: found patch size <= 1000
+    self assert: (found patch endsWith: "+0123456789\n")
+    self assert: (found stat includesSubstring: "200")
+
+  /// All repositories together, so the answer has a limit.
+  testTheLimitIsForAllRepositories =>
+    clone := self prepare: #(
+      #{"url" => self.base ++ "/app"},
+      #{"url" => self.base ++ "/app", "name" => "zwei"}
+    )
+    text := "0123456789\n" repeat: 50
+    self write: "big.txt" text: text in: clone
+    self write: "big.txt" text: text in: clone ++ "/../zwei"
+    diff := (WorkspaceDiff runner: self runner) withLimit: 1000
+    #(one, two) := (diff of: "t-1") unwrap
+    self assert: {one name, one truncated} equals: {"app", false}
+    self assert: {two name, two truncated} equals: {"zwei", true}
+    self assert: one patch size + two patch size <= 1000
+
+  testBytesThatAreNotText =>
+    clone := self prepare
+    (File writeBinary: clone ++ "/a.txt" contents: (Binary fromBytes: #(228, 10))) unwrap
+    self assert: (self app patch includesSubstring: "+{String fromCodePoint: 65533}")
+
+  testARepositoryWithoutACommit =>
+    self git: #("init", "--quiet", "bare") in: self.base
+    ws := (self runner prepare: "t-1" repositories: #(#{"url" => self.base ++ "/bare"})) unwrap
+    self write: "first.txt" text: "hello\n" in: (ws at: "path") ++ "/bare"
+    self assert: (self app patch includesSubstring: "+hello")
+
+  // --- What can't be shown ---
+  testACloneThatIsGoneOrALink =>
+    clone := self prepare
+    self write: "secret.txt" text: "private\n" in: self.base ++ "/ws"
+    (File rename: clone to: clone ++ "2") unwrap
+    self assert: (self app problem includesSubstring: "is gone")
+    (Erlang file make_symlink: self.base ++ "/ws" new: clone) unwrap
+    found := self app
+    self assert: (found problem includesSubstring: "is gone")
+    self assert: found patch equals: ""
+
+  testAnUnusableGitDirectory =>
+    clone := self prepare
+    (File deleteAll: clone ++ "/.git") unwrap
+    self assert: (self app problem includesSubstring: "git")
+
+  testNoWorkspace =>
+    self assert: (self refusal includesSubstring: "has no workspace")
+
+  /// One that was built before the commits were recorded.
+  testAnOlderWorkspace =>
+    self prepare
+    (File delete: (self runner basesFile: "t-1")) unwrap
+    self assert: (self refusal includesSubstring: "not known")
+
+  testAWorkspaceWithoutRepositories =>
+    (self runner prepare: "t-1" repositories: #()) unwrap
+    self assert: self changes equals: #()
+
+  testTheCommitsGoWithTheWorkspace =>
+    self prepare
+    file := self runner basesFile: "t-1"
+    self assert: (File exists: file)
+    (self runner remove: "t-1") unwrap
+    self deny: (File exists: file)
+
+  testAllOfThemIsJson =>
+    clone := self prepare
+    self write: "a.txt" text: "two\n" in: clone
+    json := self app asJson
+    self
+      assert: json keys sort
+      equals: #("commit", "name", "notShown", "patch", "problem", "stat", "truncated")
+    self
+      assert: (Json parse: (Json generate: json)) unwrap
+      equals: json
