@@ -4,8 +4,8 @@
 /// RunSummary — one run of a task, as its journal tells it.
 ///
 /// What a backend reports with a turn is that turn's tokens or those of the
-/// session so far; see `BackendUsage`. Such a session counts once, with its
-/// largest figures. A run whose session changed counts each session.
+/// session so far, or both; see `ReportedUsage`. A running total counts for the
+/// session as a whole. A run whose session changed counts each session.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -20,16 +20,16 @@ typed Value subclass: RunSummary
   field: workspace :: String = ""
   field: startedAt :: Integer = 0
   field: turns :: Integer = 0
-  /// The sessions before the current one.
+  /// The sessions before the current one, and what the current one had used when
+  /// its total started again.
   field: earlier :: TokenCount = TokenCount new
   field: current :: TokenCount = TokenCount new
-  /// The stages of the turns since the last count of this session, if that is a
-  /// running total: nobody reported on them, so the next count includes theirs.
+  /// The stages of the turns since the last running total of this session. The
+  /// next one has what they left out: all of it if nobody reported on them, or
+  /// else subagents and cached input.
   field: uncounted :: List(String) = #()
 
   usage -> TokenCount => self.earlier + self.current
-
-  scope -> UsageScope => BackendUsage scopeOf: self.backend
 
   /// A further `RunStarted` of this run.
   withSession: id :: String -> RunSummary =>
@@ -42,29 +42,60 @@ typed Value subclass: RunSummary
           |> withUncounted: #()
       ]
 
-  /// What a turn that was reported as `usage` adds. Of a backend that nobody
-  /// knows, that is the least it can be, whichever way it counts.
-  addedBy: usage :: TokenCount -> TokenCount =>
-    self scope matchExhaustive: [
-      #turn -> usage;
-      #session -> (self.current atLeast: usage) - self.current;
-      #unknown -> ((self.current atLeast: usage) - self.current) withComplete: false
+  /// What a turn with this report adds. Of a backend that nobody knows, that is
+  /// the least it can be, whichever way it counts.
+  addedBy: report :: ReportedUsage -> TokenCount =>
+    whole := report session
+    whole isNil ifFalse: [
+      (self hasRestartedBefore: whole) ifTrue: [^whole withComplete: false]
+      grown := whole - self.current
+      ^(self isPlausible: report) ifTrue: [grown] ifFalse: [grown withComplete: false]
+    ]
+    own := report own
+    report scope matchExhaustive: [
+      #turn -> own;
+      #session -> (self.current atLeast: own) - self.current;
+      #unknown -> ((self.current atLeast: own) - self.current) withComplete: false
     ]
 
-  withTurn: usage :: TokenCount for: turnStage :: String -> RunSummary =>
+  withTurn: report :: ReportedUsage for: turnStage :: String -> RunSummary =>
     more := self withTurns: self.turns + 1
-    self scope matchExhaustive: [
-      #turn -> more withCurrent: self.current + usage;
-      #session ->
-        more withCurrent: (self.current atLeast: usage)
-          |> withUncounted: (self leftBy: usage for: turnStage);
-      #unknown ->
-        more withCurrent: ((self.current atLeast: usage) withComplete: false)
-          |> withUncounted: (self leftBy: usage for: turnStage)
+    whole := report session
+    whole isNil ifFalse: [
+      next := more withCurrent: whole |> withUncounted: #()
+      (self hasRestartedBefore: whole) ifTrue: [^next withEarlier: (self usage withComplete: false)]
+      ^(self isPlausible: report)
+        ifTrue: [next]
+        ifFalse: [next withEarlier: (self.earlier withComplete: false)]
     ]
+    own := report own
+    report scope matchExhaustive: [
+      #turn ->
+        more withCurrent: self.current + own |> withUncounted: (self uncountedWith: turnStage);
+      #session ->
+        more withCurrent: (self.current atLeast: own)
+          |> withUncounted: (self leftBy: own for: turnStage);
+      #unknown ->
+        more withCurrent: ((self.current atLeast: own) withComplete: false)
+          |> withUncounted: (self leftBy: own for: turnStage)
+    ]
+
+  /// Whether a session's total went down. It started again at zero, as when the
+  /// agent's process was killed, so what was counted before comes on top. What the
+  /// killed process used last isn't known.
+  hasRestartedBefore: whole :: TokenCount -> Boolean =>
+    (whole covers: self.current) not
+
+  /// Whether the session's total grew by what the turn itself used, at least. If
+  /// not, it may have started again too, and then `current` is not in it.
+  isPlausible: report :: ReportedUsage -> Boolean =>
+    whole := report session
+    whole isNil or: [whole covers: self.current + report own]
 
   leftBy: usage :: TokenCount for: turnStage :: String -> List(String) =>
-    usage complete ifTrue: [^#()]
+    usage complete ifTrue: [#()] ifFalse: [self uncountedWith: turnStage]
+
+  uncountedWith: turnStage :: String -> List(String) =>
     (self.uncounted includes: turnStage)
       ifTrue: [self.uncounted]
       ifFalse: [self.uncounted add: turnStage]
