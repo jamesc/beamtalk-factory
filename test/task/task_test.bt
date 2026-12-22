@@ -405,7 +405,12 @@ TestCase subclass: TaskTest
     task := self.fx taskFor: id
     answer := Holder spawn
     Erlang sys suspend: journal pid
-    [answer keep: ([dispatcher cancel: id] on: Error do: [:e | e message])] fork
+    [
+      how := [dispatcher cancel: id] on: Error do: [:e | e message]
+      // long enough for a second answer to come
+      Timer sleep: 200
+      answer keep: {how, self waitingMessages}
+    ] fork
     self.fx until: [
       {_, waiting} := Erlang erlang process_info: journal pid with: #message_queue_len
       waiting > 0
@@ -416,7 +421,7 @@ TestCase subclass: TaskTest
     self.fx until: [task isAlive not]
     Erlang erlang resume_process: dispatcher pid
     self.fx until: [answer held notNil]
-    self assert: answer held equals: #TaskCompleted
+    self assert: answer held equals: {#TaskCompleted, 0}
 
   /// It stays cancelled, but the caller doesn't get a bare timeout.
   testACancelThatCannotBeRecordedSaysSo =>
@@ -432,6 +437,7 @@ TestCase subclass: TaskTest
       replace_state: self.fx dispatcher pid
       with: [:state | Erlang maps put: #cancelNoticeMs with: 300 with: state]
     writer failAlways: #none
+    before := self waitingMessages
     caught := [
       self.fx dispatcher cancel: id
       nil
@@ -443,6 +449,8 @@ TestCase subclass: TaskTest
     writer recover
     self.fx awaitClosed: id
     self assert: (self.fx kinds: id) last equals: #TaskCancelled
+    Timer sleep: 200
+    self assert: self waitingMessages equals: before
 
   /// Both runs have the same run id, so what the old one still says could be
   /// taken for the word of the new one.
@@ -467,6 +475,37 @@ TestCase subclass: TaskTest
         #TaskCreated, #StageEntered, #RunStarted, #RunStarted, #RunTurnCompleted, #StageCompleted,
         #TaskCompleted
       )
+
+  testARetryThatIsOvertakenByACancelSaysSo =>
+    self.fx := self with: #(self quiet)
+    id := self.fx start: "p"
+    self.fx until: [(self.fx kinds: id) last =:= #RunStarted]
+    task := self.fx taskFor: id
+    task holdFor: "a test" action: "none"
+    dispatcher := self.fx dispatcher
+    journal := self.fx journal
+    answer := Holder spawn
+    // the stopped run has said its last word, so the next message is the retry
+    self.fx until: [(Erlang maps get: #leaving with: (Erlang sys get_state: task pid)) isNil]
+    // the retry asks the journal, which doesn't answer before the cancel comes
+    Erlang sys suspend: task pid
+    [answer keep: ([dispatcher retry: id] on: Error do: [:e | e hint])] fork
+    self awaitMessage: 1 at: task
+    [[dispatcher cancel: id] on: Error do: [:_ | nil]] fork
+    self awaitMessage: 2 at: task
+    Erlang sys suspend: journal pid
+    Erlang sys resume: task pid
+    self.fx until: [answer held notNil]
+    Erlang sys resume: journal pid
+    self assert: answer held equals: "task {id} is being cancelled"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+
+  awaitMessage: n at: actor =>
+    self.fx until: [
+      {_, waiting} := Erlang erlang process_info: actor pid with: #message_queue_len
+      waiting >= n
+    ]
 
   /// Whatever a stopped run still says must not decide about the next one.
   testWhatAStoppedRunReportsIsIgnored =>

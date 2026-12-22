@@ -14,8 +14,8 @@ refused at load.
 
 ## Building
 
-Needs a nightly build of Beamtalk from 22 December 2026 or later. One from
-18 December builds the project but refuses the `--connect` commands below.
+Needs a recent nightly build of Beamtalk; CI uses the latest. One from 18 December
+2026 is too old: it builds the project but refuses the `--connect` commands below.
 
 ```bash
 just build
