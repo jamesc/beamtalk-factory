@@ -11,6 +11,10 @@
 /// - **Crashes.** A task whose actor crashes is started again after a backoff
 ///   and goes on from its journal. After `maxCrashes` crashes in a row it is
 ///   held: `retry:` starts it again.
+/// - **Signing in.** When a task finds that nobody is signed in to its agent's
+///   CLI, no other task with that harness gets a slot (`SignInPauses`). A person
+///   retries any of the held tasks; as soon as its agent hears from the model,
+///   the queue and the other tasks held for this go on too.
 /// - **Cancelling.** A task that is being cancelled stays so when its actor
 ///   crashes: the next one is told too. If none can be started, the caller gets
 ///   an error and the task is held.
@@ -29,6 +33,9 @@ typed Server subclass: Dispatcher
   state: queue :: List(String) = #()
   /// The last id given out by this actor; nil before its first.
   state: lastId :: String | Nil = nil
+  /// The harness each queued task wants a slot for.
+  state: harnesses :: Dictionary(String, String) = #{}
+  state: pauses :: SignInPauses = SignInPauses new
   /// Crashes in a row, and when each task was last started.
   state: crashes :: Dictionary(String, Integer) = #{}
   state: startedAt :: Dictionary(String, Integer) = #{}
@@ -93,6 +100,10 @@ typed Server subclass: Dispatcher
     slot := [task slot] on: Error do: [:_ | #none]
     slot =:= #held ifTrue: [self.running := self.running add: known]
     slot =:= #wanted ifTrue: [self.queue := (self.queue add: known) sort]
+    harness := [task harness] on: Error do: [:_ | ""]
+    self.harnesses := self.harnesses at: known put: harness
+    ([task isSignedOut] on: Error do: [:_ | false])
+      ifTrue: [self.pauses := self.pauses signedOut: known of: harness]
     nil
 
   // --- For people and triggers ---
@@ -234,8 +245,23 @@ typed Server subclass: Dispatcher
       hint: why
     err
 
+  /// One line for each harness that gets no agent now, and what to do.
+  signInProblems -> List(String) =>
+    self.pauses harnesses collect: [:harness |
+      waiting := self.queue count: [:id | self isBlocked: id by: harness]
+      test := self.pauses testOf: harness
+      next := test isNil
+        ifTrue: ["{AgentSignIn stepFor: harness}, then retry one held task; the others follow"]
+        ifFalse: ["task {test} is trying it now"]
+      "nobody is signed in to {harness}, so no agent is started for it ({waiting} waiting): {next}"
+    ]
+
   // --- For the tasks ---
-  wantSlot: id :: String -> Nil =>
+
+  /// `retried` if a person asked for the task to go on.
+  wantSlot: id :: String harness: harness :: String retried: retried :: Boolean -> Nil =>
+    self.harnesses := self.harnesses at: id put: harness
+    self pausesNow: (self.pauses wants: id harness: harness retried: retried)
     ((self.queue includes: id) or: [self.running includes: id])
       ifFalse: [self.queue := (self.queue add: id) sort]
     (self.running includes: id) ifTrue: [self grant: id]
@@ -244,14 +270,43 @@ typed Server subclass: Dispatcher
   releaseSlot: id :: String -> Nil =>
     self.running := self.running reject: [:r | r =:= id]
     self.queue := self.queue reject: [:q | q =:= id]
+    self pausesNow: (self.pauses left: id)
     self dispense
 
   dispense -> Nil =>
-    [self.queue isEmpty not and: [self.running size < self.settings maxRuns]] whileTrue: [
-      id := self.queue first
-      self.queue := self.queue rest
-      self.running := self.running add: id
-      self grant: id
+    free := self.settings maxRuns - self.running size
+    free <= 0 ifTrue: [^nil]
+    ready := (self.queue reject: [:id | self isBlocked: id]) take: free
+    self.queue := self.queue reject: [:id | ready includes: id]
+    self.running := self.running ++ ready
+    ready do: [:id | self grant: id]
+    nil
+
+  isBlocked: id :: String -> Boolean =>
+    self.pauses blocks: id harness: (self.harnesses at: id ifAbsent: [""])
+
+  isBlocked: id :: String by: harness :: String -> Boolean =>
+    (self.harnesses at: id ifAbsent: [""]) =:= harness and: [self isBlocked: id]
+
+  /// The task is about to be held, since nobody is signed in to `harness`.
+  signedOut: id :: String of: harness :: String -> Nil =>
+    (self.pauses isPaused: harness)
+      ifFalse: [Logger warning: "nobody is signed in to {harness}: no new agent is started for it"]
+    self pausesNow: (self.pauses signedOut: id of: harness)
+
+  /// The model has answered the task's agent.
+  signInWorks: id :: String of: harness :: String -> Nil =>
+    (self.pauses testOf: harness) =:= id ifFalse: [^nil]
+    self pausesNow: (self.pauses over: harness)
+    self dispense
+
+  /// Lets those go on that were waiting for a pause which is over.
+  pausesNow: next :: SignInPauses -> Nil =>
+    ended := self.pauses harnesses reject: [:harness | next isPaused: harness]
+    self.pauses := next
+    ended do: [:harness |
+      Logger info: "agents are started for {harness} again"
+      self.tasks do: [:task :: Task | task goOnAfterSignIn: harness!]
     ]
     nil
 
@@ -310,6 +365,9 @@ typed Server subclass: Dispatcher
     self.monitors := self.monitors removeKey: ref
     self.tasks := self.tasks removeKey: id
     self releaseSlot: id
+    self.harnesses := self.harnesses removeKey: id
+    self pausesNow: (self.pauses gone: id)
+    self dispense
     reason =:= #normal ifTrue: [
       self.crashes := self.crashes removeKey: id
       self.startedAt := self.startedAt removeKey: id
