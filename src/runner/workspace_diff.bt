@@ -15,7 +15,10 @@
 /// - Secrets of `runner` are masked. Of all patches together at most
 ///   `limit` bytes are read, up to the end of a line. The text can be longer,
 ///   as each byte that is not UTF-8 becomes a character of three.
-/// - An agent that is at work can change files meanwhile.
+/// - An agent runs as the same user, so it can also have written the record of the
+///   commits. One that names anything but a clone in this workspace is refused.
+/// - An agent that is at work can change files meanwhile, and the workspace can be
+///   removed. Then the result says what could not be read.
 ///
 /// ## Examples
 /// <!-- btskip: needs a workspace -->
@@ -31,6 +34,21 @@ typed Value subclass: WorkspaceDiff
 
   class runner: runner :: LocalRunner -> WorkspaceDiff =>
     self new: #{#runner => runner}
+
+  /// For the workspaces of `spec`, with the secrets it names masked. Reads them, so
+  /// this is for the process that wants the answer. Raises if they can't be read.
+  class spec: spec :: RunSpec -> WorkspaceDiff =>
+    values := spec otherSecretValues
+    values isError ifTrue: [
+      (FactoryError
+        kind: #resource_error
+        class: #WorkspaceDiff
+        selector: #spec:
+        hint: "the secrets to mask can't be read: {values error message}"
+      ) signal
+    ]
+    self
+      runner: (LocalRunner new: #{#root => spec root, #secrets => (SecretEnv from: values unwrap)})
 
   /// `$1` is the clone, `$2` the commit and `$3` a directory for the results.
   /// Of a submodule git would read the configuration, so it is told to skip those.
@@ -63,6 +81,16 @@ typed Value subclass: WorkspaceDiff
         refuse: #not_found
         because: "it is not known what was changed in {runner workspacePath: identifier}: an older build made it, which did not record the commits it started from"
     ]
+    (bases allSatisfy: [:base :: RepositoryChanges | self isUsable: base]) ifFalse: [
+      ^self
+        refuse: #resource_error
+        because: "{runner basesFile: key} can't be used: the service did not write what it says"
+    ]
+    (runner isSymlink: (runner workspacePath: identifier)) ifTrue: [
+      ^self
+        refuse: #resource_error
+        because: "{runner workspacePath: identifier} is a link, which is not followed"
+    ]
     own := LocalRunner new: #{
       #root => (File absolutePath: "{runner root}/.diffs/{key}") unwrap,
       #timeoutMs => self.timeoutMs
@@ -81,14 +109,23 @@ typed Value subclass: WorkspaceDiff
       because: why :: String -> Result(List(RepositoryChanges), Exception) =>
     Result error: (FactoryError kind: kind class: #WorkspaceDiff selector: #of: hint: why)
 
+  /// Whether it names a directory right in the workspace, and a commit by its hash.
+  isUsable: base :: RepositoryChanges -> Boolean =>
+    named := (base name matchesRegex: "^[^/\\x\{0}]+\\z")
+      and: [(#(".", "..") includes: base name) not]
+    named and: [base commit matchesRegex: "^[0-9a-f]\{40,64}\\z"]
+
   basesOf: key :: String -> List(RepositoryChanges) | Nil =>
     text := (File readAll: (self.runner basesFile: key)) valueOr: ""
     (Json parse: text) match: [
       Result ok: found -> found match: [
-        list :: List ->
-          list collect: [:each :: Dynamic |
-            RepositoryChanges name: (each at: "name") commit: (each at: "commit")
-          ];
+        list :: List -> list collect: [:each :: Dynamic |
+          each match: [
+            #{"name" => name :: String, "commit" => commit :: String} ->
+              RepositoryChanges name: name commit: commit;
+            _ -> RepositoryChanges name: "" commit: ""
+          ]
+        ];
         _ -> nil
       ];
       Result error: _ -> nil
