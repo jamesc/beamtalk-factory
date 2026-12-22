@@ -159,7 +159,8 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
-  delete it and retry the task, or cancel it.
+  delete it and retry the task, or cancel it. A file that starts with an unknown
+  format (its `v`) is left as it is, and `status` names it.
 - **Skills** are written into the task's workspace directory, next to the
   checkouts and not into them, so they don't show in a checkout's `git status`:
   `.claude/skills` for Claude Code, `.agents/skills` for Codex. Each agent start

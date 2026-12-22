@@ -21,6 +21,8 @@
 /// file is cut back to the good part, and a warning naming the file is logged.
 /// See `faults`. Other tasks load normally. A record written by a newer format
 /// version instead raises `wire_version_unsupported` and touches nothing. A file
+/// whose first record has an unknown format that isn't newer, such as 0, is left
+/// as it is and has a fault: a repair would cut it to nothing. A file
 /// that cannot be repaired (full disk, say) does not stop the others loading:
 /// its good records are indexed, the fault says so, and the task refuses appends
 /// until a later `reload` repairs it.
@@ -116,11 +118,31 @@ typed Actor subclass: Journal
             ifTrue: [Journal resync: id bytes: bytes in: dir]
             ifFalse: [#[nil, true]]
         ]
-        ifFalse: [Journal repair: scan task: id bytes: bytes in: dir]
+        ifFalse: [
+          (scan goodSize =:= 0 and: [Journal isForeign: bytes])
+            ifTrue: [#[Journal foreign: id in: dir, false]]
+            ifFalse: [Journal repair: scan task: id bytes: bytes in: dir]
+        ]
       fault isNil ifFalse: [faults := faults add: fault]
       written ifFalse: [unrepaired := unrepaired add: id]
     ]
     #{#index => index, #faults => faults, #unrepaired => unrepaired}
+
+  /// Whether the first record has a format that is neither known nor newer.
+  class isForeign: bytes :: Binary -> Boolean =>
+    lines := Erlang binary split: bytes with: (String fromCodePoint: 10)
+    JournalEvent hasUnknownFormat: lines first
+
+  class foreignReason -> String =>
+    "it starts with a format that this build doesn't know; the file is left as it is"
+
+  class foreign: id :: String in: dir :: String -> JournalFault =>
+    self
+      unrepaired: (self pathIn: dir task: id)
+      line: 1
+      reason: self foreignReason
+      dropped: 0
+      quarantine: ""
 
   class bytesOf: id :: String in: dir :: String -> Binary =>
     path := self pathIn: dir task: id
@@ -334,8 +356,17 @@ typed Actor subclass: Journal
         (self.index includesKey: id) not and: [Journal lostRecords: id in: self.dataDir]
       ]
 
+  /// Tasks whose file was left as it is, as it has a format that isn't known.
+  foreignTasks -> List(String) =>
+    found := self.faults select: [:f :: JournalFault | f reason =:= Journal foreignReason]
+    found collect: [:f :: JournalFault |
+      name := f file drop: self.dataDir size + 1
+      name take: name size - 6
+    ]
+
   /// The id of every task that has a record, readable or not.
-  taskIds -> List(String) => self.index keys ++ self unreadableTasks
+  taskIds -> List(String) =>
+    self.index keys ++ self unreadableTasks ++ self foreignTasks
 
   /// Every task in the journal, ordered by id.
   tasks -> List(TaskState) =>
