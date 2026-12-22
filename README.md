@@ -195,7 +195,8 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   is sent again, in the same workspace. A turn whose end is in the journal is
   never sent again.
 - **Blueprints.** A task keeps the blueprint it was started with; a change to the
-  definition only counts for new tasks. Where the way on depends on a judgement,
+  definition only counts for new tasks. A run's time limit (6 hours) and its three
+  attempts count for each turn. Where the way on depends on a judgement,
   the agent is asked in a turn of its own and has to pick from a list. Any other
   answer is refused and asked for again; after three refusals in a row the task is
   held. What agents wrote is quoted as data in later prompts, but an agent can
@@ -203,7 +204,8 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 - **What agents write is in the journal.** For a task with a blueprint, the last
   message of each turn is kept, up to 32 KiB, since later stages work from it.
   Values of the secrets the run was given are masked in it first. That can't know
-  other secrets, such as one the agent read from a file. So the journal's directory
+  other secrets, such as one the agent read from a file, nor one that the agent
+  splits up or encodes. So the journal's directory
   and files are readable by their owner only (0700 and 0600); a service that finds
   others changes them.
 - **Going back to an older build.** Files of tasks with a blueprint have format 2.
