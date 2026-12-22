@@ -118,6 +118,18 @@ typed Server subclass: Task
   /// A person allowed one attempt beyond the limit.
   state: allowed :: Boolean = false
   state: cancelling :: Boolean = false
+  /// A person asked for it to go on, and the dispatcher has not heard it yet.
+  state: retried :: Boolean = false
+  /// The harness of the last run, or of the next once it is known.
+  state: harness :: String = ""
+  /// The harness that the slot was given for, until a run has started with it.
+  /// Every run asks anew: the next one may be of another harness, or nobody may
+  /// be signed in to this one any more.
+  state: slotFor :: String = ""
+  /// It is held since nobody is signed in to `harness`.
+  state: signedOut :: Boolean = false
+  /// The dispatcher knows that the model has answered this run.
+  state: modelSeen :: Boolean = false
   /// Who waits to hear whether the held task goes on.
   state: retriers :: List(ReplyTo) = #()
 
@@ -137,12 +149,24 @@ typed Server subclass: Task
   /// `#none`, `#wanted` or `#held`.
   slot -> Symbol => self.slot
 
+  harness -> String => self.harness
+
+  isSignedOut -> Boolean => self.signedOut
+
+  /// The sign-in to `harness` works again, so a task held for that goes on.
+  goOnAfterSignIn: harness :: String -> Nil =>
+    (self isHeld and: [self.signedOut and: [self.harness =:= harness]]) ifFalse: [^nil]
+    self unhold
+    self.allowed := true
+    self load
+
   slotGranted -> Nil =>
     self.slot =:= #wanted ifFalse: [
       self.slot =:= #none ifTrue: [self.dispatcher releaseSlot: self.taskId!]
       ^nil
     ]
     self.slot := #held
+    self.slotFor := self.harness
     self pump
 
   status -> TaskStatus =>
@@ -184,6 +208,7 @@ typed Server subclass: Task
     self.retriers := self.retriers add: waiter
     self unhold
     self.allowed := true
+    self.retried := true
     self load
 
   retryRefused: why :: String -> Nil =>
@@ -204,11 +229,14 @@ typed Server subclass: Task
   unhold -> Nil =>
     self.heldFor := nil
     self.heldAction := nil
+    self.signedOut := false
+    nil
 
   // --- RunOwner ---
   run: runId :: String journal: event :: JournalEvent -> Nil =>
     (self isCurrent: runId) ifFalse: [^nil]
     event kind =:= #RunTurnCompleted ifFalse: [^self write: event]
+    self noteModel
     asked := self.asked
     self.asked := nil
     self.allowed := false
@@ -219,7 +247,16 @@ typed Server subclass: Task
   isCurrent: runId :: String -> Boolean =>
     self.run notNil and: [runId =:= self.runId]
 
-  run: _runId :: String event: _event :: RunEvent -> Nil => nil
+  run: runId :: String event: event :: RunEvent -> Nil =>
+    ((self isCurrent: runId) and: [event isFromModel]) ifTrue: [self noteModel]
+    nil
+
+  /// Tells the dispatcher once per run that somebody is signed in.
+  noteModel -> Nil =>
+    self.modelSeen ifTrue: [^nil]
+    self.modelSeen := true
+    self.dispatcher signInWorks: self.taskId of: self.harness!
+    nil
 
   run: runId :: String finished: result :: RunOutcome -> Nil =>
     (self isCurrent: runId) ifFalse: [^nil]
@@ -503,20 +540,18 @@ typed Server subclass: Task
     (outcome notNil and: [outcome status =:= #cannotResume]) ifTrue: [self.sessionLost := true]
     (outcome notNil and: [outcome status =:= #workspaceBusy]) ifTrue: [^self comeBack: outcome]
     outcome isNil ifFalse: [self.busyRuns := 0]
-    (outcome notNil and: [outcome status =:= #signedOut]) ifTrue: [
-      ^self
-        holdFor: "the agent is not signed in ({self reasonFrom: outcome error})"
-        action: (self signInAdviceFor: x worker)
-    ]
+    (outcome notNil and: [outcome status =:= #signedOut]) ifTrue: [^self holdForSignIn: outcome]
     (self mayLaunch: x worker) ifFalse: [^nil]
     self.entered ifTrue: [self launch: x] ifFalse: [self enter: x]
 
-  signInAdviceFor: worker :: String -> String =>
-    harnessType := (self specFor: worker run: "") match: [
-      Result ok: spec -> spec harnessType;
-      Result error: _ -> self.settings defaultHarness
-    ]
-    AgentSignIn adviceFor: harnessType
+  /// The dispatcher hears it before the slot is free, so that it doesn't start
+  /// the next agent.
+  holdForSignIn: outcome :: RunOutcome -> Nil =>
+    self.dispatcher signedOut: self.taskId of: self.harness!
+    self.signedOut := true
+    self
+      holdFor: "the agent is not signed in ({self reasonFrom: outcome error})"
+      action: (AgentSignIn adviceFor: self.harness)
 
   /// Something else was in the workspace, so the run never got to its agent. The
   /// same attempt or resume is started again later; that needs no new event and
@@ -589,9 +624,12 @@ typed Server subclass: Task
       ^false
     ]
     self.waitingFor := nil
-    self.slot =:= #held ifTrue: [^true]
+    next := spec unwrap harnessType
+    (self.slot =:= #held and: [self.slotFor =:= next]) ifTrue: [^true]
     self.slot := #wanted
-    self.dispatcher wantSlot: self.taskId!
+    self.harness := next
+    self.dispatcher wantSlot: self.taskId harness: self.harness retried: self.retried!
+    self.retried := false
     false
 
   /// The definition is not there or doesn't fit. A slot isn't kept for that.
@@ -664,6 +702,9 @@ typed Server subclass: Task
       (found notNil and: [self can: x resumeWith: spec]) ifFalse: [^self enter: x]
       spec := spec withResume: (RunResume of: found)
     ]
+    self.harness := spec harnessType
+    self.slotFor := ""
+    self.modelSeen := false
     started := Run start: spec owner: self registry: self.settings registry
     self.run := started
     self.runRef := started monitor
