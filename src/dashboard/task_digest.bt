@@ -1,0 +1,115 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TaskDigest — what the dashboard keeps about one journal file, so that a page
+/// reads only what was added since the last look, and only the records it shows.
+///
+/// `offset` is the length of the good records read so far. `checkpoints` holds
+/// where every `pageSize`th record starts, so a page of events is read alone.
+///
+/// ## Examples
+/// ```beamtalk
+/// (TaskDigest forTask: "t-1") eventCount // => 0
+/// ```
+typed Value subclass: TaskDigest
+  field: taskId :: String = ""
+  field: offset :: Integer = 0
+  field: state :: TaskState = TaskState new
+  field: source :: String = ""
+  /// The start of the prompt.
+  field: prompt :: String = ""
+  field: createdAt :: Integer = 0
+  field: updatedAt :: Integer = 0
+  /// The reason or outcome of the terminal record.
+  field: ending :: String = ""
+  field: runs :: List(RunSummary) = #()
+  field: checkpoints :: List(Integer) = #()
+  /// Why reading stopped before the end of the file, or nil.
+  field: fault :: String | Nil = nil
+
+  class pageSize -> Integer => 50
+
+  /// How much of a prompt or reason a digest keeps.
+  class excerptSize -> Integer => 500
+
+  class forTask: id :: String -> TaskDigest =>
+    TaskDigest new: #{#taskId => id, #state => (TaskState forTask: id)}
+
+  eventCount -> Integer => self.state lastEventId
+
+  pageCount -> Integer =>
+    count := self.checkpoints size
+    count < 1 ifTrue: [1] ifFalse: [count]
+
+  /// `wanted`, or the last page if there are fewer.
+  pageNear: wanted :: Integer -> Integer =>
+    wanted > self pageCount ifTrue: [self pageCount] ifFalse: [wanted]
+
+  usage -> TokenCount =>
+    TokenCount sum: (self.runs collect: [:r :: RunSummary | r usage])
+
+  /// The tokens of each stage, in the order the stages first ran.
+  usageByStage -> List(Tuple(String, TokenCount)) =>
+    stages := (self.runs collect: [:r :: RunSummary | r stage]) unique
+    stages collect: [:stage :: String |
+      mine := self.runs select: [:r :: RunSummary | r stage =:= stage]
+      {stage, (TokenCount sum: (mine collect: [:r :: RunSummary | r usage]))}
+    ]
+
+  /// The digest after `event`, a record of `bytes` bytes with its newline.
+  applying: event :: JournalEvent size: bytes :: Integer -> TaskDigest =>
+    state := self.state applying: event
+    next := self withState: state
+      |> withOffset: self.offset + bytes
+      |> withUpdatedAt: event timestamp
+    (self eventCount % TaskDigest pageSize) =:= 0
+      ifTrue: [next := next withCheckpoints: (next checkpoints add: self.offset)]
+    data := event data
+    event kind match: [
+      #TaskCreated ->
+        next withSource: (self excerptAt: "source" in: data)
+          |> withPrompt: (self excerptAt: "prompt" in: data)
+          |> withCreatedAt: event timestamp;
+      #RunStarted -> next withRunStarted: data at: event timestamp;
+      #RunTurnCompleted -> next withRunTurn: data;
+      #TaskCompleted -> next withEnding: (self excerptAt: "outcome" in: data);
+      #TaskFailed -> next withEnding: (self excerptAt: "reason" in: data);
+      #TaskCancelled -> next withEnding: (self excerptAt: "reason" in: data);
+      _ -> next
+    ]
+
+  excerptAt: key :: String in: data :: Dictionary -> String =>
+    (self textAt: key in: data) take: TaskDigest excerptSize
+
+  textAt: key :: String in: data :: Dictionary -> String =>
+    (data at: key ifAbsent: [nil]) match: [
+      s :: String -> s;
+      nil -> "";
+      other -> other printString
+    ]
+
+  withRunStarted: data :: Dictionary at: time :: Integer -> TaskDigest =>
+    id := self textAt: "runId" in: data
+    session := self textAt: "sessionId" in: data
+    (self.runs anySatisfy: [:r :: RunSummary | r runId =:= id])
+      ifTrue: [^self withRun: id do: [:r :: RunSummary | r withSession: session]]
+    run := RunSummary new: #{
+      #runId => id,
+      #stage => (self.state stage ifNil: [self.state target ifNil: [""]]),
+      #worker => (self textAt: "worker" in: data),
+      #backend => (self textAt: "backend" in: data),
+      #sessionId => session,
+      #workspace => (self textAt: "workspace" in: data),
+      #startedAt => time
+    }
+    self withRuns: (self.runs add: run)
+
+  withRunTurn: data :: Dictionary -> TaskDigest =>
+    id := self textAt: "runId" in: data
+    usage := TokenCount fromUsage: (data at: "usage" ifAbsent: [nil])
+    self withRun: id do: [:r :: RunSummary | r withTurn: usage]
+
+  withRun: id :: String do: change :: Block(RunSummary, RunSummary) -> TaskDigest =>
+    self withRuns: (self.runs
+      collect: [:r :: RunSummary | r runId =:= id ifTrue: [change value: r] ifFalse: [r]]
+    )

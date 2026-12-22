@@ -1,0 +1,179 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The HTML pages, and the checks every request goes through.
+TestCase subclass: DashboardPagesTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  page: path => (self.fx get: path) body
+
+  script => "<script>alert(1)</script>"
+
+  testAnEmptyFactory =>
+    response := self.fx get: "/"
+    self assert: response status equals: 200
+    self assert: (response body includesSubstring: "No tasks yet.")
+    self assert: (response body includesSubstring: "value=""secret-token""")
+
+  testRunningCompletedAndFailedTasks =>
+    self.fx
+      write: "a-running"
+      events: (self.fx running: "do a" turns: 1)
+    self.fx
+      write: "b-done"
+      events: (self.fx running: "do b" turns: 1) ++ #((JournalEvent taskCompleted: "completed"))
+    self.fx
+      write: "c-failed"
+      events: (self.fx running: "do c" turns: 0) ++ #((JournalEvent taskFailed: "it broke"))
+    self.fx dispatcher report: #(TaskStatus new: #{#taskId => "a-running", #phase => #running})
+    index := self page: "/"
+    #("a-running", "running", "completed", "failed", "it broke", "do b", "15 total")
+      do: [:part | self assert: (index includesSubstring: part)]
+    running := self page: "/tasks/a-running"
+    #("session-1", "/work/w", "RunTurnCompleted", "foreman, attempt 1", "claude-code")
+      do: [:part | self assert: (running includesSubstring: part)]
+    self assert: ((self page: "/tasks/c-failed") includesSubstring: "it broke")
+    self assert: ((self page: "/tasks/b-done") includesSubstring: "completed")
+
+  testAPromptAndAnAgentMessageAreEscaped =>
+    events := #(
+      self.fx created: "prompt " ++ self script,
+      (JournalEvent stageEntered: self script attempt: 1),
+      (JournalEvent
+        runStarted: self script
+        worker: self script
+        backend: self script
+        sessionId: self script
+        workspace: self script
+      ),
+      (JournalEvent stageCompleted: self script outputs: #{"summary" => self script}),
+      (JournalEvent taskFailed: "the agent said " ++ self script)
+    )
+    self.fx write: "t-1" events: events
+    self.fx dispatcher report: #()
+    #("/", "/tasks/t-1") do: [:path |
+      html := self page: path
+      self deny: (html includesSubstring: "<script")
+      self assert: (html includesSubstring: "&lt;script&gt;alert(1)&lt;/script&gt;")
+    ]
+
+  testTextFromTheLiveServiceIsEscaped =>
+    self.fx write: "t-1" events: (self.fx running: "p" turns: 0)
+    self.fx dispatcher report: #(
+      TaskStatus new: #{
+        #taskId => "t-1",
+        #phase => #held,
+        #reason => self script,
+        #action => self script
+      }
+    )
+    #("/", "/tasks/t-1") do: [:path | self deny: ((self page: path) includesSubstring: "<script")]
+
+  testEscapingCoversQuotesAndCombiningMarks =>
+    quote := """"
+    // a combining mark after a quote or an angle bracket must not hide it
+    mark := String fromCodePoint: 824
+    text := Html text: "<" ++ mark ++ ">" ++ quote ++ mark ++ "'&"
+    #("<", ">", quote, "'") do: [:ch | self deny: (text includesSubstring: ch)]
+    self assert: (Html text: "a&b<c>'""") equals: "a&amp;b&lt;c&gt;&#39;&quot;"
+
+  testATaskIdCannotLeaveTheJournal =>
+    // a journal file beside the directory, which no id may reach
+    (File writeAll: self.fx base ++ "/secret.jsonl" contents: "TOPSECRET") unwrap
+    #(
+      "/tasks/..%2Fsecret", "/tasks/%2E%2E%2Fsecret", "/tasks/..", "/tasks/.", "/tasks/.hidden",
+      "/tasks/a%00b", "/tasks/../secret", "/api/tasks/..%2Fsecret", "/api/tasks/../../secret"
+    )
+      do: [:path |
+        response := self.fx get: path
+        self assert: response status equals: 404
+        self deny: (response body includesSubstring: "TOPSECRET")
+      ]
+    self assert: (JournalReader digest: self.fx journalDir task: "../secret" from: nil) equals: nil
+    self deny: (JournalReader isTaskId: "a/b")
+
+  testHostMustNameThisMachine =>
+    self assert: (self getWithHost: "127.0.0.1:8630") status equals: 200
+    self assert: (self getWithHost: "localhost:8630") status equals: 200
+    #(
+      "evil.example:8630", "evil.example", "127.0.0.1", "127.0.0.1:1", "127.0.0.1.evil.example:8630"
+    )
+      do: [:host | self assert: (self getWithHost: host) status equals: 403]
+    self
+      assert: (self getWithHeaders: #()) status
+      equals: 403
+    self
+      assert: (self getWithHeaders: #(#("host", "127.0.0.1:8630"), #("host", "evil.example"))
+      ) status
+      equals: 403
+
+  getWithHost: host => self getWithHeaders: #(#("host", host))
+
+  getWithHeaders: headers =>
+    DashboardHandler
+      handle: (HTTPRequest new: #{#method => "GET", #path => "/", #headers => headers})
+      context: self.fx context
+
+  form: body headers: headers =>
+    self.fx
+      request: "POST"
+      path: "/tasks"
+      headers: #(#("content-type", "application/x-www-form-urlencoded")) ++ headers
+      body: body
+      query: #{}
+
+  testTheFormStartsATask =>
+    response := self
+      form: "token=secret-token&prompt=Fix+%3Cit%3E"
+      headers: #(#("origin", "http://127.0.0.1:8630"))
+    self assert: response status equals: 303
+    self assert: (response headers includes: #("location", "/tasks/new-task-1"))
+    self assert: self.fx dispatcher prompts equals: #("Fix <it>")
+
+  testTheFormIsProtectedAgainstOtherSites =>
+    self
+      assert: (self form: "prompt=p" headers: #()) status
+      equals: 403
+    self
+      assert: (self form: "token=guess&prompt=p" headers: #()) status
+      equals: 403
+    self
+      assert: (self
+        form: "token=secret-token&prompt=p"
+        headers: #(#("origin", "http://evil.example"))
+      ) status
+      equals: 403
+    self
+      assert: self.fx dispatcher prompts
+      equals: #()
+
+  testARefusedPromptIsSaid =>
+    response := self form: "token=secret-token&prompt=+" headers: #()
+    self assert: response status equals: 400
+    self assert: (response body includesSubstring: "the prompt is empty")
+
+  testPagesCannotBeFramedOrRunScripts =>
+    headers := (self.fx get: "/") headers
+    self assert: (headers includes: #("x-frame-options", "DENY"))
+    policy := (headers detect: [:h | h first =:= "content-security-policy"]) last
+    self assert: (policy includesSubstring: "default-src 'none'")
+    self assert: (policy includesSubstring: "frame-ancestors 'none'")
+
+  testOnlyKnownMethodsAndPaths =>
+    self
+      assert: (self.fx request: "DELETE" path: "/" headers: #() body: "" query: #{}) status
+      equals: 405
+    self
+      assert: (self.fx get: "/nope") status
+      equals: 404
+    self
+      assert: (self.fx get: "/tasks/nope") status
+      equals: 404

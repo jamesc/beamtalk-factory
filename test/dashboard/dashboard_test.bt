@@ -1,0 +1,106 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The `Dashboard` actor on a real socket, on a port the system picks.
+TestCase subclass: DashboardTest
+  field: fx = nil
+  field: holder = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.holder := Holder spawnWith: #{#held => #()}
+    self
+
+  tearDown =>
+    self.holder held do: [:each | [each value] on: Error do: [:_ | nil]]
+    self.holder stop
+    self.fx close
+    self
+
+  later: block => self.holder keep: #(block) ++ self.holder held
+
+  start: port => self start: port retryMs: 60000
+
+  start: port retryMs: ms =>
+    app := Dashboard spawnWith: #{
+      #wanted => port,
+      #journalDir => self.fx journalDir,
+      #dispatcher => self.fx dispatcher,
+      #retryMs => ms
+    }
+    self later: [app stop]
+    app
+
+  url: app path: path => "http://127.0.0.1:{app port}{path}"
+
+  /// A socket that holds a port until it is closed.
+  blocker =>
+    socket := (Erlang gen_tcp listen: 0 with: #(#binary, {#ip, {127, 0, 0, 1}})) unwrap
+    self later: [Erlang gen_tcp close: socket]
+    socket
+
+  portOf: socket => (Erlang inet port: socket) unwrap
+
+  connects: host port: port =>
+    (Erlang gen_tcp connect: host with: port with: #(#binary, {#active, false}) with: 1000) match: [
+      Result ok: connection -> [
+        Erlang gen_tcp close: connection
+        true
+      ] value;
+      Result error: _ -> false
+    ]
+
+  testItServesThePagesAndTheApiAndStartsATask =>
+    self.fx write: "t-1" events: (self.fx running: "p" turns: 1)
+    app := self start: 0
+    index := (HTTPClient get: (self url: app path: "/")) unwrap
+    self assert: index status equals: 200
+    self assert: (index body includesSubstring: "t-1")
+    listed := (HTTPClient get: (self url: app path: "/api/tasks")) unwrap
+    self assert: ((self.fx json: listed) at: "total") equals: 1
+    html :: String := index body
+    after := (html split: "name=""token"" value=""") at: 2
+    token := (after split: """") first
+    posted := (HTTPClient
+      post: (self url: app path: "/tasks")
+      headers: #(#("content-type", "application/x-www-form-urlencoded"))
+      body: "token={token}&prompt=go"
+    ) unwrap
+    self assert: posted status equals: 303
+    self assert: self.fx dispatcher prompts equals: #("go")
+
+  testItListensOnTheLoopbackAddressOnly =>
+    app := self start: 0
+    self assert: (self connects: {127, 0, 0, 1} port: app port)
+    self deny: (self connects: {127, 0, 0, 2} port: app port)
+
+  testATakenPortIsAProblemAndNotACrash =>
+    taken := self portOf: self blocker
+    app := self start: taken
+    self assert: app port equals: 0
+    self assert: (app problem includesSubstring: "127.0.0.1:{taken}")
+    self assert: app isAlive
+
+  testItListensOnceThePortIsFree =>
+    socket := self blocker
+    taken := self portOf: socket
+    app := self start: taken retryMs: 10
+    self assert: app port equals: 0
+    Erlang gen_tcp close: socket
+    self assert: app awaitListening
+    self assert: app port equals: taken
+    self assert: app problem equals: nil
+
+  testStoppingItFreesThePort =>
+    app := self start: 0
+    port := app port
+    app stop
+    self deny: (self connects: {127, 0, 0, 1} port: port)
+
+  testKillingItFreesThePortForTheNextOne =>
+    app := self start: 0
+    port := app port
+    app kill
+    next := self start: port retryMs: 10
+    self assert: next awaitListening
+    self assert: next port equals: port
