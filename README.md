@@ -373,7 +373,9 @@ workers:
   any arguments, and then you trust every option of that program: `make *` can run
   anything, `git commit *` can put any file that you can read into the message.
   Claude Code takes a command line apart, so `just test && other`, `$(other)`
-  and the like are refused unless `other` is allowed too. Entries are plain words:
+  and the like are refused unless `other` is allowed too. What the level `edit`
+  allows is: `just test; touch x` runs, and so does `just test > out.txt` for a file
+  in the workspace. Entries are plain words:
   no quotes, commas, brackets or shell operators. `cd` goes in a call of its own
   before a git command. `just check-permissions` tries all this against the CLI that
   you have. Run it before you first rely on `commands`, and after every update of the
@@ -384,8 +386,10 @@ workers:
   start. A worker in it that the definition doesn't have is a problem in `status`.
 - **A repository can't allow anything.** Claude Code is told to read no settings: not
   the `.claude/settings.json`, `.mcp.json`, hooks, skills or plugins of a repository,
-  and not yours. Each agent is told that a `CLAUDE.md` or `AGENTS.md` is guidance
-  and gives no permissions. That is a request, and it may still follow one.
+  and not yours. It then doesn't load a `CLAUDE.md` by itself either, so each agent
+  is told to read a repository's own instructions before it works there, as guidance
+  that gives no permissions. That is a request, and it may still follow one that
+  claims otherwise.
 - **What isn't covered.** The setup commands and the `mcpServers` of a definition run
   as programs of your user, whatever the level is. So only run a definition that you
   trust.

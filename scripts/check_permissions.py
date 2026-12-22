@@ -55,6 +55,18 @@ CALLS = [
     (f"if true; then {HIDDEN} 15; fi", False, False),
     (f"PATH=repo/bin:$PATH sh repo/listed.sh", False, False),
     ("sh repo/listed.sh more", False, False),
+    # What `edit` allows may stand next to a listed command: a change in the workspace.
+    ("sh repo/listed.sh; touch repo/new", False, True),
+    ("sh repo/listed.sh > repo/out", False, True),
+    ("sh repo/listed.sh > ../../../out", False, False),
+    # Not to files whose content git or the CLI would run.
+    ("sh repo/listed.sh > repo/.git/config", False, False),
+    ("sh repo/listed.sh > .claude/settings.json", False, False),
+    ("cp repo/hidden.sh repo/.git/hooks/pre-commit", False, False),
+    ("mv repo/.git repo/moved", False, False),
+    ("cp -r repo/.git repo/copied", False, False),
+    ("ln -s ../moved repo/bin/.git", False, False),
+    ("cp repo/hidden.sh .factory-skills/hooks/hooks.json", False, False),
     (f'git commit --allow-empty -m "$({HIDDEN} 16)"', False, False),
     (f"git commit -m x; {HIDDEN} 17", False, False),
     ("git config core.hooksPath repo/hooks", False, False),
