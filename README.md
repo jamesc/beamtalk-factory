@@ -511,6 +511,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=9f0914` the one that this part of its id names |
 | `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
+| `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
@@ -539,13 +540,23 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
 - **At least** stands before a count of which something is missing, for example
   when Claude Code was killed in a turn: its totals can start again at zero then,
   and what that turn used isn't known.
+- **The changes of a task** are the difference between each clone as it is now and
+  the commit it started from, so new files and what the agent committed are in
+  there. Files that `.gitignore` names are not, and a repository inside a clone,
+  such as a submodule, is only named in `notShown`. A clone's `problem` says why
+  something is missing. Of all patches together you get the first 400,000 bytes
+  (`truncated` says if one was cut), while `stat` lists up to 200 files. Secrets that the
+  definition names are masked. The service doesn't use the git configuration of the
+  clone, where an agent can enter programs to run, nor yours. For files kept in Git
+  LFS it therefore shows a change where there is none. 404 also means that there is
+  no workspace yet, or that an older build made it, which didn't record the commit.
 - **When something can't be done**, the answer says what to do. 400: the request
   is wrong. 503 with `Retry-After`: not now, for example while the definition is
   loading. 504: no answer came, and it may have been done, so look before you try
   again.
 - **Who can use it.** It listens on the loopback address only and has no login:
-  every program and user on the machine can read it, start, cancel and retry
-  tasks and answer at a gate, and that includes an agent that is allowed to make HTTP requests. The
+  every program and user on the machine can read it, the changes in the
+  workspaces included, start, cancel and retry tasks and answer at a gate, and that includes an agent that is allowed to make HTTP requests. The
   journal says of such an answer only that it came through the dashboard or the JSON API. Turn it
   off with `FACTORY_DASHBOARD_PORT=off` where that matters, as for a factory
   whose gates do.
