@@ -1,0 +1,171 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+TestCase subclass: FactoryStoreTest
+  field: root :: String = ""
+
+  setUp =>
+    self.root := FactoryTreeFixture create: FactoryTreeFixture newBase
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    File deleteAll: self.root ++ "-moved"
+    #(".gate", ".loading", ".raise") do: [:suffix | File delete: self.root ++ suffix]
+    nil
+
+  write: path text: text =>
+    FactoryTreeFixture write: self.root file: path text: text
+
+  rename: name =>
+    self write: "factory.yaml" text: (FactoryTreeFixture factoryYaml: name)
+
+  until: block =>
+    deadline := (Time monotonic: #millisecond) + 10000
+    [block value] whileFalse: [
+      (Time monotonic: #millisecond) > deadline ifTrue: [self fail: "condition not reached in 10 s"]
+      Timer sleep: 10
+    ]
+
+  storeWith: options =>
+    FactoryStore spawnWith: (#{#root => self.root, #pollMs => 20} merge: options)
+
+  loadedStore =>
+    store := self storeWith: #{}
+    self until: [store current notNil]
+    store
+
+  places: store => store problems collect: [:e | FactoryStore lineFor: e]
+
+  testInitialLoad =>
+    store := self loadedStore
+    self assert: store current name equals: "one"
+    self assert: store problems equals: #()
+    store stop
+
+  testReloadOnChangeTellsSubscribers =>
+    store := self loadedStore
+    sub := StoreStubSubscriber spawn
+    self assert: (store subscribe: sub) name equals: "one"
+    store subscribe: sub
+    self rename: "two"
+    self until: [sub seen isEmpty not]
+    self assert: (sub seen collect: [:f | f name]) equals: #("two")
+    self assert: store current name equals: "two"
+    sub stop
+    store stop
+
+  testAnEditThatChangesNothingTellsNobody =>
+    store := self loadedStore
+    sub := StoreStubSubscriber spawn
+    store subscribe: sub
+    self write: "factory.yaml" text: (FactoryTreeFixture factoryYaml: "one # a comment")
+    Timer sleep: 200
+    self assert: sub seen equals: #()
+    sub stop
+    store stop
+
+  testUnsubscribeAndDeadSubscribers =>
+    store := self loadedStore
+    gone := StoreStubSubscriber spawn
+    left := StoreStubSubscriber spawn
+    store subscribe: gone
+    store subscribe: left
+    gone stop
+    store unsubscribe: left
+    self rename: "two"
+    self until: [store current name =:= "two"]
+    self assert: left seen equals: #()
+    left stop
+    store stop
+
+  testABrokenEditKeepsTheLastGoodVersionAndReports =>
+    store := self loadedStore
+    self write: "factory.yaml" text: "name: [unclosed"
+    self until: [store problems isEmpty not]
+    self assert: store current name equals: "one"
+    self assert: (store problems first path) equals: "factory.yaml"
+    self rename: "two"
+    self until: [store current name =:= "two"]
+    self assert: store problems equals: #()
+    store stop
+
+  testAnUnsupportedHarnessKeepsTheLastGoodVersion =>
+    store := self loadedStore
+    self write: "workers/foreman/worker.md" text: (FactoryTreeFixture worker: "duo")
+    self until: [store problems isEmpty not]
+    self
+      assert: (self places: store)
+      equals: #("workers/foreman/worker.md:harness.type: unsupported")
+    self
+      assert: store current workers first settings harness type
+      equals: "claude-code"
+    store stop
+
+  testABrokenTreeAtStartHasNoVersionUntilFixed =>
+    self write: "factory.yaml" text: "name: [unclosed"
+    store := self storeWith: #{}
+    self until: [store problems isEmpty not]
+    self assert: store current equals: nil
+    self rename: "one"
+    self until: [store current notNil]
+    store stop
+
+  testARemovedFileKeepsTheLastGoodVersion =>
+    store := self loadedStore
+    File delete: self.root ++ "/workers/foreman/worker.md"
+    self until: [store problems isEmpty not]
+    self assert: store current workers size equals: 1
+    store stop
+
+  testAMissingRootKeepsTheLastGoodVersionAndRecovers =>
+    store := self loadedStore
+    sub := StoreStubSubscriber spawn
+    store subscribe: sub
+    File rename: self.root to: self.root ++ "-moved"
+    self until: [store problems isEmpty not]
+    self assert: store current name equals: "one"
+    File rename: self.root ++ "-moved" to: self.root
+    self until: [store problems isEmpty]
+    self assert: sub seen equals: #()
+    sub stop
+    store stop
+
+  testReadersAndSubscribersDoNotWaitForASlowLoad =>
+    store := self storeWith: #{#loader => StoreGateLoader}
+    self until: [store current notNil]
+    File writeAll: self.root ++ ".gate" contents: ""
+    self rename: "two"
+    self until: [File exists: self.root ++ ".loading"]
+    sub := StoreStubSubscriber spawn
+    started := Time monotonic: #millisecond
+    self assert: store current name equals: "one"
+    self assert: (store subscribe: sub) name equals: "one"
+    self assert: (Time monotonic: #millisecond) - started < 1000
+    File delete: self.root ++ ".gate"
+    self until: [sub seen isEmpty not]
+    self assert: store current name equals: "two"
+    sub stop
+    store stop
+
+  testALoadThatDoesNotEndIsStoppedAndTriedAgain =>
+    File writeAll: self.root ++ ".gate" contents: ""
+    store := self storeWith: #{#loader => StoreGateLoader, #loadTimeoutMs => 200}
+    self until: [store problems isEmpty not]
+    self assert: store problems first rule equals: #load_failed
+    File delete: self.root ++ ".gate"
+    self until: [store current notNil]
+    self assert: store problems equals: #()
+    store stop
+
+  testALoadThatRaisesLeavesTheStoreRunning =>
+    store := self storeWith: #{#loader => StoreGateLoader}
+    self until: [store current notNil]
+    File writeAll: self.root ++ ".raise" contents: ""
+    self rename: "two"
+    self until: [store problems isEmpty not]
+    self assert: store current name equals: "one"
+    self deny: (store problems first message includesSubstring: "SECRET-VALUE")
+    File delete: self.root ++ ".raise"
+    self until: [store current name =:= "two"]
+    store stop

@@ -1,0 +1,236 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// FactoryStore — holds the factory that the runtime is running: loads its tree
+/// through `ofs`, watches it for changes, and keeps the last good version.
+///
+/// Every `pollMs` a `FactoryLoadJob` looks at the tree, so this actor never
+/// reads a file and `current` answers at once, however slow or large the tree.
+///
+/// - A change is loaded once two looks in a row see the same tree, so a file
+///   saved in two steps is not read half written (a save that pauses for more
+///   than `pollMs` still can be; `ofs` refuses most half files).
+/// - A load that fails, for a broken or removed file, a missing root or an
+///   unsupported harness or provider (`FactoryCheck`), leaves the last good
+///   version in place. Each failure is logged as `file:field: rule`, and
+///   `problems` answers them until a load succeeds. A message is logged only
+///   for `#unsupported`, which says what is supported.
+/// - A load that takes longer than `loadTimeoutMs` is stopped and tried again.
+/// - Subscribers are sent `factoryChanged:` for each new version. A reload that
+///   yields an equal `Factory` sends nothing.
+///
+/// A store that its supervisor restarts has no subscribers: they subscribe again.
+/// The state holds no blocks, so this class can be reloaded under a running load.
+///
+/// ## Examples
+/// <!-- btskip: needs a factory tree on disk -->
+/// ```beamtalk
+/// store := FactoryStore watch: "path/to/factory"
+/// store current       // => the Factory, or nil until one has loaded
+/// store problems
+/// ```
+typed Server subclass: FactoryStore
+  state: root :: String = "."
+  state: registry :: BackendRegistry = BackendRegistry standard
+  state: providers :: TriggerProviders = TriggerProviders standard
+  /// Answers `load:registry:providers:`, as `FactoryCheck` does.
+  state: loader :: Object = FactoryCheck
+  state: pollMs :: Integer = 2000
+  state: loadTimeoutMs :: Integer = 300000
+  state: factory :: Factory | Nil = nil
+  state: loadProblems :: List(LoadError | ValidationError) = #()
+  /// Why the last look itself failed, or nil.
+  state: jobProblem :: LoadError | Nil = nil
+  state: seen :: String | Nil = nil
+  state: tried :: String | Nil = nil
+  /// How many looks in a row found the tree changing.
+  state: unsettled :: Integer = 0
+  /// Subscribers by pid, and the monitors on them.
+  state: subscribers :: Dictionary(Pid, Actor) = #{}
+  state: monitors :: Dictionary(Pid, Reference) = #{}
+  state: job :: FactoryLoadJob | Nil = nil
+  state: jobRef :: Reference | Nil = nil
+  state: jobTag :: Reference | Nil = nil
+  state: deadline :: Timer | Nil = nil
+
+  /// The factory may hold literal values in `mcpServers`, which must not show
+  /// in status dumps or crash reports.
+  class secretState -> List(Symbol) => #(#factory)
+
+  class secretSelectors -> List(Symbol) => #(#current, #subscribe:)
+
+  /// How many changing looks in a row are worth a warning.
+  class unsettledLimit -> Integer => 30
+
+  /// Watches the factory rooted at `root` with the standard backends and providers.
+  class watch: root :: String -> FactoryStore =>
+    self spawnWith: #{#root => root}
+
+  /// Where an error is and the rule it breaks, as `file:field: rule`.
+  class lineFor: error :: LoadError | ValidationError -> String =>
+    place := error field isEmpty ifTrue: [error path] ifFalse: ["{error path}:{error field}"]
+    "{place}: {error rule}"
+
+  initialize -> Nil =>
+    self.root := (File absolutePath: self.root) unwrap
+    self continueWith: #look
+    nil
+
+  terminate: _reason :: Object -> Nil =>
+    job := self.job
+    job isNil ifFalse: [job kill]
+    nil
+
+  // --- For readers ---
+
+  /// The last good version, or nil when none has loaded yet.
+  current -> Factory | Nil => self.factory
+
+  /// What kept the latest tree from loading; empty when it loaded.
+  problems -> List(LoadError | ValidationError) =>
+    job := self.jobProblem
+    job isNil ifTrue: [self.loadProblems] ifFalse: [self.loadProblems add: job]
+
+  /// Sends `subscriber` `factoryChanged:` for every later version, and answers
+  /// the current one, so none is missed in between. Subscribing twice is once.
+  subscribe: subscriber :: Actor -> Factory | Nil =>
+    key := subscriber pid
+    (self.subscribers includesKey: key) ifFalse: [
+      self.subscribers := self.subscribers at: key put: subscriber
+      self.monitors := self.monitors at: key put: subscriber monitor
+    ]
+    self.factory
+
+  unsubscribe: subscriber :: Actor -> Nil =>
+    key := subscriber pid
+    ref := self.monitors at: key ifAbsent: [nil]
+    ref isNil ifFalse: [ref demonitor]
+    self forget: key
+
+  forget: key :: Pid -> Nil =>
+    self.subscribers := self.subscribers removeKey: key
+    self.monitors := self.monitors removeKey: key
+    nil
+
+  // --- Looking ---
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      #look -> self look;
+      {#polled, tag, outcome} -> self polled: tag outcome: outcome;
+      {#loadTooLong, tag} -> self tooLong: tag;
+      {#DOWN, ref, #process, pid, _} -> self down: ref pid: pid;
+      _ -> nil
+    ]
+    nil
+
+  look -> Nil =>
+    self.job isNil ifFalse: [^nil]
+    tag := Reference new
+    {job, ref} := FactoryLoadJob spawnMonitoredWith: #{
+      #store => self pid,
+      #tag => tag,
+      #root => self.root,
+      #loader => self.loader,
+      #registry => self.registry,
+      #providers => self.providers,
+      #seen => self.seen,
+      #tried => self.tried
+    }
+    self.job := job
+    self.jobRef := ref
+    self.jobTag := tag
+    self.deadline := Timer send: {#loadTooLong, tag} to: self after: self.loadTimeoutMs
+    nil
+
+  polled: tag :: Object outcome: outcome :: Object -> Nil =>
+    tag =:= self.jobTag ifFalse: [^nil]
+    self endJob
+    previous := self.jobProblem
+    self.jobProblem := nil
+    outcome match: [
+      {#unchanged, stamp} -> self settled: stamp;
+      {#changing, stamp} -> self changing: stamp;
+      {#loaded, stamp, result} -> self loaded: result stamp: stamp;
+      {#failed, kind} -> self jobFailed: "the load raised an error ({kind})" after: previous;
+      _ -> nil
+    ]
+    self lookLater
+
+  down: ref :: Object pid: pid :: Pid -> Nil =>
+    ref =:= self.jobRef ifTrue: [
+      previous := self.jobProblem
+      self endJob
+      self jobFailed: "the load ended unexpectedly" after: previous
+      ^self lookLater
+    ]
+    self forget: pid
+
+  tooLong: tag :: Object -> Nil =>
+    tag =:= self.jobTag ifFalse: [^nil]
+    job := self.job
+    previous := self.jobProblem
+    self endJob
+    job isNil ifFalse: [job kill]
+    self jobFailed: "the load did not finish within {self.loadTimeoutMs} ms" after: previous
+    self lookLater
+
+  endJob -> Nil =>
+    ref := self.jobRef
+    ref isNil ifFalse: [ref demonitor]
+    timer := self.deadline
+    timer isNil ifFalse: [timer cancel]
+    self.job := nil
+    self.jobRef := nil
+    self.jobTag := nil
+    self.deadline := nil
+
+  lookLater -> Nil =>
+    Timer send: #look to: self after: self.pollMs
+    nil
+
+  settled: stamp :: String -> Nil =>
+    self.seen := stamp
+    self.unsettled := 0
+    nil
+
+  changing: stamp :: String -> Nil =>
+    self.seen := stamp
+    self.unsettled := self.unsettled + 1
+    self.unsettled =:= FactoryStore unsettledLimit ifTrue: [
+      Logger warning: "factory {self.root}: the tree keeps changing, so it is not reloaded"
+    ]
+    nil
+
+  loaded: result :: FactoryResult stamp: stamp :: String -> Nil =>
+    self settled: stamp
+    self.tried := stamp
+    result match: [
+      Result ok: factory -> self publish: factory;
+      Result error: errors -> self reject: errors
+    ]
+
+  publish: factory :: Factory -> Nil =>
+    self.loadProblems := #()
+    factory =:= self.factory ifTrue: [^nil]
+    self.factory := factory
+    self.subscribers values do: [:subscriber | subscriber factoryChanged: factory!]
+    nil
+
+  reject: errors :: List(LoadError | ValidationError) -> Nil =>
+    self.loadProblems := errors
+    errors do: [:e | self log: e]
+
+  /// Retried at every look, so logged only when it is not what the last look said.
+  jobFailed: why :: String after: previous :: LoadError | Nil -> Nil =>
+    problem := LoadError path: "." line: nil kind: #load_failed message: why
+    self.jobProblem := problem
+    problem =:= previous ifFalse: [Logger error: "factory {self.root}: {why}"]
+    nil
+
+  /// A message could quote a file, so only that of `#unsupported`, which says
+  /// what is supported, is logged.
+  log: error :: LoadError | ValidationError -> Nil =>
+    line := FactoryStore lineFor: error
+    text := error rule =:= #unsupported ifTrue: ["{line} ({error message})"] ifFalse: [line]
+    Logger error: "factory {self.root}: {text}"
+    nil
