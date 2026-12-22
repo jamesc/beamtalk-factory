@@ -29,12 +29,16 @@
 /// bad settings are not retried, nor is the run deadline. An attempt that was
 /// killed from outside does not count, up to `maxKills` times.
 ///
+/// Once `finish` was called and the last turn is over, there is nothing left to
+/// retry: the run ends as `#completed`, whatever happens to the attempt then.
+///
 /// **Resume.** It counts as done when the backend itself reports the session
 /// id; some only do so during the turn. If the last attempt never got that
 /// far, the run ends as `#cannotResume`, not `#failed`. With no completed
 /// turns there is nothing to lose, so the next attempt opens a new session.
-/// A backend that says it does not know the session (`unknown_session`) gets
-/// the same treatment at once, without a retry or a backoff.
+/// A backend that says it does not know the session (`unknown_session`) or that
+/// it can't resume any (`resume_unsupported`) gets the same treatment at once,
+/// without a retry or a backoff.
 ///
 /// **Journal events.** `RunStarted` is sent once the backend's session id is
 /// known, which for some backends is during the first turn, and again only if
@@ -80,6 +84,8 @@ typed Server subclass: Run
   state: lastNumber :: Integer = 0
   state: completed :: Integer = 0
   state: finishing :: Boolean = false
+  /// Whether the last turn that ended here surely ran in this run's session.
+  state: settled :: Boolean = false
   // Timers by name: {timer, ref}
   state: timers :: Dictionary = #{}
   state: lastEventAt :: Integer = 0
@@ -118,7 +124,8 @@ typed Server subclass: Run
   /// Ends the run as `#completed` once the queued turns are done.
   finish -> Nil =>
     self.finishing := true
-    self advance
+    self completeIfDone ifFalse: [self advance]
+    nil
 
   /// Stops the run now. Answers at once; `#cancelled` follows when everything
   /// it started has been stopped.
@@ -184,7 +191,7 @@ typed Server subclass: Run
       {#cannotResume, err} -> self conclude: #cannotResume error: err;
       {#failed, err, retryable} -> self failed: err retryable: retryable;
       {#killed, err} -> self killed: err;
-      {#unknownSession, err} -> self unknownSession: err;
+      {#sessionGone, err} -> self sessionGone: err;
       _ -> nil
     ]
     nil
@@ -256,13 +263,7 @@ typed Server subclass: Run
     live ifFalse: [^nil]
     self.timers := self.timers removeKey: name
     name match: [
-      #run ->
-        self
-          conclude: #failed
-          error: (self
-            errorOf: #timeout_error
-            hint: "run timed out after {self.spec runTimeoutMs} ms"
-          );
+      #run -> self runTimedOut;
       #start -> self timedOut: "the session did not open within {self.spec startTimeoutMs} ms";
       #turn -> self timedOut: "the turn timed out after {self.spec turnTimeoutMs} ms";
       #stall -> self checkStall;
@@ -271,6 +272,12 @@ typed Server subclass: Run
       _ -> nil
     ]
     nil
+
+  runTimedOut -> Nil =>
+    self settleTurn
+    self completeIfDone ifTrue: [^nil]
+    hint := "run timed out after {self.spec runTimeoutMs} ms"
+    self conclude: #failed error: (self errorOf: #timeout_error hint: hint)
 
   timedOut: hint :: String -> Nil =>
     self failed: (self errorOf: #timeout_error hint: hint) retryable: true
@@ -350,6 +357,7 @@ typed Server subclass: Run
   /// Stops the attempt, then retries after a backoff or gives up.
   failed: err :: Exception retryable: retryable :: Boolean -> Nil =>
     self settleTurn
+    self completeIfDone ifTrue: [^nil]
     self.lastError := err
     retryable ifFalse: [^self conclude: #failed error: err]
     // Asked to resume, got as far as the backend, and never saw the session.
@@ -369,19 +377,20 @@ typed Server subclass: Run
     self.kills := self.kills + 1
     self.kills > Run maxKills ifTrue: [^self failed: err retryable: true]
     self settleTurn
+    self completeIfDone ifTrue: [^nil]
     self.lastError := err
     Logger warning: "run {self.spec runId}: attempt {self.launches} was killed"
     self stopAttempt
 
-  /// The backend says the session does not exist, so asking again is no use.
+  /// The backend says it can't resume the session, so asking again is no use.
   /// A new one can take its place, unless it would miss completed turns.
-  unknownSession: err :: Exception -> Nil =>
+  sessionGone: err :: Exception -> Nil =>
     self settleTurn
     self mustResume ifTrue: [^self conclude: #cannotResume error: err]
     self.lastError := err
     self.sessionId := nil
     self.relaunchNow := true
-    Logger warning: "run {self.spec runId}: the session is gone, opening a new one"
+    Logger warning: "run {self.spec runId}: the session can't be resumed, opening a new one"
     self stopAttempt
 
   stopAttempt -> Nil =>
@@ -450,12 +459,16 @@ typed Server subclass: Run
   /// Records a turn that ended without the backend getting to report on it.
   settleTurn -> Nil =>
     self.turnOver ifFalse: [^nil]
+    // A resume the backend never confirmed may have been another session. The
+    // next attempt finds out.
+    self.settled := self mustResume not or: [self.confirmed]
     self
       completeTurn: #{"inputTokens" => 0, "outputTokens" => 0, "totalTokens" => 0}
       transcript: nil
 
   onTurnDone: usage :: Dictionary transcript: transcript :: String | Nil -> Nil =>
     self.current isNil ifTrue: [^nil]
+    self.settled := true
     self completeTurn: usage transcript: transcript
     self.phase := #idle
     self advance
@@ -479,6 +492,15 @@ typed Server subclass: Run
     nil
 
   // --- The end ---
+
+  /// Ends the run if its owner wants no more and every turn is over, so that no
+  /// new attempt can turn finished work into a failure. Answers whether it did.
+  /// A run that has had no turn yet still has to show that its session opens.
+  completeIfDone -> Boolean =>
+    done := (self.finishing and: [self.settled]) and: [self.current isNil and: [self.queue isEmpty]]
+    done ifFalse: [^false]
+    self conclude: #completed error: nil
+    true
 
   /// Decides the outcome (the first decision stands) and stops the attempt.
   conclude: status :: Symbol error: err :: Exception | Nil -> Nil =>
