@@ -1,0 +1,113 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// RunPlainStubBackend — an `AgentBackend` that does what its `RunStubDirector`
+/// says. It has no `sessionResult`, which is optional; `RunStubBackend` does.
+///
+/// Its session script is a dictionary: `#turns` lists what each turn does,
+/// `#resumes` whether it honours `resumeSessionId`, `#lateId` whether the id
+/// only shows once a turn is under way (`#atEnd`: once it is over).
+///
+/// - `#ok`: one event, then done.
+/// - `#quiet`: no events, never ends.
+/// - `#busy`: events for ever.
+/// - `#hang`: the actor blocks, so it can't even be asked to stop.
+/// - `#crash`: the actor dies in the middle of the turn.
+/// - `#held`: ends once the director's `releaseStep` lets it.
+/// - `#unknown`: the turn fails with the kind "unknown_session".
+/// - a String: the turn fails with that text.
+///
+/// `#hangsOnStop` makes `stopProcess` block. `#echoes` answers the asked-for id
+/// from `startSession` whatever happens later, as `ClaudeBackend` does.
+/// `#refuses` names the error kind `startSession` fails with.
+Actor subclass: RunPlainStubBackend
+  state: director = nil
+  state: config :: Dictionary = #{}
+  state: workspace = nil
+  state: onEvent = nil
+  state: script :: Dictionary(Symbol, Dynamic) = #{}
+  state: turns :: List = #()
+  state: act = nil
+  state: id = nil
+  state: shown = false
+
+  class start: ws config: config onEvent: callback =>
+    backend := self spawnWith: #{
+      #director => (config at: "director"),
+      #config => config,
+      #workspace => ws,
+      #onEvent => callback
+    }
+    // Lets a test act while the backend is alive but not yet handed back.
+    (config at: "director") perform: #spawned: withArguments: #(backend) timeout: #infinity
+    backend
+
+  startSession =>
+    self.script := self.director opened: self config: self.config workspace: self.workspace
+    self.turns := self.script at: #turns ifAbsent: [#()]
+    asked := self.config at: "resumeSessionId" ifAbsent: [nil]
+    resumes := self.script at: #resumes ifAbsent: [false]
+    self.id := (asked notNil and: [resumes]) ifTrue: [asked] ifFalse: [self.director newId]
+    refusal := self.script at: #refuses ifAbsent: [nil]
+    refusal isNil ifFalse: [^self refuse: refusal]
+    late := (self.script at: #lateId ifAbsent: [false]) =/= false
+    self.shown := late not
+    echoed := asked notNil and: [self.script at: #echoes ifAbsent: [false]]
+    Result ok: #{
+      "threadId" => (echoed ifTrue: [asked] ifFalse: [late ifTrue: [""] ifFalse: [self.id]])
+    }
+
+  startTurn: _session prompt: prompt title: _title =>
+    self.act := self.turns first
+    self.turns := self.turns rest
+    self.director prompted: prompt
+    Result ok: #{}
+
+  streamStep =>
+    // A session that does not exist never shows an id.
+    self.act =:= #unknown ifTrue: [^self refuse: "unknown_session"]
+    self.shown ifFalse: [
+      self.shown := true
+      (self.script at: #lateId) =:= #atEnd ifFalse: [^nil]
+    ]
+    self.act match: [
+      #ok -> self done;
+      #quiet -> self pause;
+      #busy -> self busy;
+      #hang -> Timer sleep: 600000;
+      #crash -> self kill;
+      #held -> self held;
+      text -> Result error: (AgentError new: #{#kind => "stub", #detail => text})
+    ]
+
+  done =>
+    self emit
+    Result ok: #{"status" => "completed"}
+
+  refuse: kind =>
+    Result error: (AgentError new: #{#kind => kind, #detail => "no such session"})
+
+  held =>
+    self.director perform: #holdStep withArguments: #() timeout: #infinity
+    self done
+
+  busy =>
+    self emit
+    self pause
+
+  // Paces the pump, as a real backend's one-second read does.
+  pause =>
+    Timer sleep: 5
+    nil
+
+  emit =>
+    self.onEvent value: #{"method" => "assistant", "raw" => #{}, "usage" => nil}
+
+  turnTimeout => AgentError new: #{#kind => "turn_timeout"}
+
+  stopProcess =>
+    (self.script at: #hangsOnStop ifAbsent: [false]) ifTrue: [
+      self.director prompted: #stopping
+      Timer sleep: 600000
+    ]
+    nil
