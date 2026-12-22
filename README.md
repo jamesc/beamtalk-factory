@@ -369,6 +369,8 @@ workers:
       - git add *
 ```
 
+A list of `tools` can stand next to `level`; see **MCP tools** below.
+
 | Level | What the agent may do |
 |---|---|
 | `edit` | Read and change files in the task's workspace, and what Claude Code allows with that: commands that only read, and simple ones such as `mkdir`, `rm`, `mv` and `sed` on files there. This is what a worker has if nobody says otherwise. |
@@ -411,9 +413,27 @@ only what the agents need.
   as programs of your user, whatever the level is. So only run a definition that you
   trust: a definition can't raise what its agents may do, but it can run programs
   itself.
-- **MCP tools.** Below `all`, an agent can't use the tools of its worker's own
-  `mcpServers`. The servers start, but each call is refused and shown like any other.
-  There is no level in between yet.
+- **MCP tools.** Below `all`, an agent can only use the tools of its worker's own
+  `mcpServers` that you list under `tools`, with the level `edit` or `commands`:
+
+  ```yaml
+  workers:
+    triage:
+      level: edit
+      tools:
+        - mcp__linear__get_issue
+  ```
+
+  A name is `mcp__<server>__<tool>`, as `status` shows it when a call was refused, or
+  `mcp__<server>` for all tools of a server, also those it gets later. Letters other
+  than `A-Z`, `a-z`, `0-9`, `_` and `-` in it become `_`. Nothing else can be listed:
+  no `Bash` or `WebFetch`, no patterns. **You allow a tool by its name; the definition
+  says which program is behind that name.** So this too needs a definition that you
+  trust. **To list a tool is to trust its server fully:** the server runs outside the
+  levels, with all the rights of the service's user (one with a `url`, with those it
+  has where it runs), and does what it likes when it is called. A tool that fetches
+  any address or runs commands also gives the agent the network or a shell. A listed
+  tool of a server that the worker doesn't have is a problem in `status`.
 - **Git.** Below `all`, an agent doesn't get your ssh agent (`SSH_AUTH_SOCK`), as
   that opens every repository you can reach, and git ignores a bare repository that
   lies in a checkout, as its settings could run programs. The agent can't change a
