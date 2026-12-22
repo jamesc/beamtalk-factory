@@ -1,22 +1,34 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
+/// What tells a task its next step.
+type TaskWalk = BlueprintWalk | WorkerWalk
+
 /// Task — one piece of work, from its first journal event to its last.
 ///
 /// The only writer of its journal file. Without a blueprint a task has one
-/// stage, named after its worker, and one planned turn: its prompt.
+/// stage, named after its worker, and one turn: its prompt.
 ///
 /// ```text
 /// TaskCreated → StageEntered → RunStarted → RunTurnCompleted → StageCompleted → TaskCompleted
 /// ```
 ///
-/// or `TaskFailed` / `TaskCancelled` at any point.
+/// or `TaskFailed` / `TaskCancelled` at any point. With one, `BlueprintWalk` says
+/// what comes next; this actor carries it out and records it.
 ///
-/// **Everything follows from the journal.** `position` is the fold of the
-/// events that are on disk, and `nextStep` decides from it alone what comes
-/// next. So a task that is new, one whose run died and one whose actor crashed
-/// all go on the same way. A stage is done when all its planned turns are on
-/// disk; it is never run again after that.
+/// **Everything follows from the journal.** `position` and `walk` are folds of
+/// the events that are on disk, and they alone decide what comes next. So a task
+/// that is new, one whose run died and one whose actor crashed all go on the
+/// same way. A turn that is on disk is never sent again.
+///
+/// **The blueprint** is the one in `TaskCreated`. A definition that changes
+/// later doesn't change the way of a task that is under way. The settings of a
+/// worker are looked up each time a run starts.
+///
+/// **One run at a time.** The turns of one session go to one run, as long as
+/// they follow each other. Before anything else happens, such as a run for
+/// another session, the run is ended; its session is resumed when it is needed
+/// again.
 ///
 /// **A run that ended early** is resumed if the journal has its session and the
 /// worker's harness is still the same. The journal then gets the run's
@@ -57,7 +69,10 @@ typed Server subclass: Task
 
   // What the journal has.
   state: position :: TaskState = TaskState new
-  state: prompt :: String = ""
+  /// Nil until the first event is on disk.
+  state: walk :: TaskWalk | Nil = nil
+  /// Why the first event's blueprint can't be used.
+  state: walkProblem :: String | Nil = nil
 
   // Writing it.
   state: outbox :: List(JournalEvent) = #()
@@ -75,7 +90,14 @@ typed Server subclass: Task
   /// The monitor of a run that was told to stop and hasn't ended. No other run
   /// starts before that, since both would have the same run id.
   state: leaving :: Reference | Nil = nil
-  state: sent :: Integer = 0
+  state: runId :: String = ""
+  /// The session that `run` is for; see `SendTurn`.
+  state: runSession :: String = ""
+  /// The turn that the run is working on.
+  state: asked :: SendTurn | Nil = nil
+  /// The run was told to end and hasn't yet.
+  state: ending :: Boolean = false
+  /// How a run ended that still had a turn to do.
   state: outcome :: RunOutcome | Nil = nil
   /// This attempt or resume is on disk and its run has not been started yet.
   state: entered :: Boolean = false
@@ -106,7 +128,6 @@ typed Server subclass: Task
   begin -> Nil =>
     event := self.creating
     event isNil ifTrue: [^self load]
-    self.prompt := event data at: "prompt"
     self.awaiting := #none
     self write: event
 
@@ -131,6 +152,8 @@ typed Server subclass: Task
       turns: self.position turns
       reason: (self.heldFor ifNil: [self.journalProblem ifNil: [self.waitingFor]])
       action: self.heldAction
+      stage: self stage
+      route: (self.walk isNil ifTrue: [nil] ifFalse: [self.walk lastRoute])
 
   phase -> Symbol =>
     self.heldFor notNil ifTrue: [^#held]
@@ -183,16 +206,24 @@ typed Server subclass: Task
 
   // --- RunOwner ---
   run: runId :: String journal: event :: JournalEvent -> Nil =>
-    (self.run notNil and: [runId =:= self runId]) ifTrue: [self write: event]
-    nil
+    (self isCurrent: runId) ifFalse: [^nil]
+    event kind =:= #RunTurnCompleted ifFalse: [^self write: event]
+    asked := self.asked
+    self.asked := nil
+    self.allowed := false
+    (asked isNil or: [self isBlueprint not]) ifTrue: [^self write: event plain]
+    self write: (event asked: asked purpose stage: asked stage)
+
+  /// Without a run this comes from one that was told to stop.
+  isCurrent: runId :: String -> Boolean =>
+    self.run notNil and: [runId =:= self.runId]
 
   run: _runId :: String event: _event :: RunEvent -> Nil => nil
 
   run: runId :: String finished: result :: RunOutcome -> Nil =>
-    // Without a run this comes from one that was told to stop.
-    (self.run notNil and: [runId =:= self runId]) ifFalse: [^nil]
+    (self isCurrent: runId) ifFalse: [^nil]
+    self.outcome := self.asked isNil ifTrue: [nil] ifFalse: [result]
     self dropRun
-    self.outcome := result
     // An attempt that a person allowed is still due if this one never began.
     result status =:= #cannotResume ifFalse: [self.allowed := false]
     self pump
@@ -253,7 +284,7 @@ typed Server subclass: Task
     answer match: [
       Result ok: value -> step match: [
         #load -> self loaded: value;
-        #append -> self recorded: (self.position applying: value);
+        #append -> self recorded: value;
         #reload -> self ask: #task: with: #(self.taskId) then: #compare;
         #lostRecords -> self holdIfRecordsAreLost: value =:= true;
         _ -> self compare: value
@@ -279,16 +310,40 @@ typed Server subclass: Task
   loaded: events :: List(JournalEvent) -> Nil =>
     events isEmpty ifTrue: [^self over]
     self journalWorks
-    self.prompt := events first data at: "prompt"
-    self.position := events
-      inject: (TaskState forTask: self.taskId)
-      into: [:state :event | state applying: event]
+    self.position := TaskState forTask: self.taskId
+    self.walk := nil
+    events do: [:event | self apply: event]
     self askForLostRecords
 
-  /// The first event of the outbox is on disk, which makes `position` this.
-  recorded: position :: TaskState -> Nil =>
+  apply: event :: JournalEvent -> Nil =>
+    self.position := self.position applying: event
+    walk := self.walk
+    self.walk := walk isNil ifTrue: [self walkFrom: event] ifFalse: [walk applying: event]
+    nil
+
+  /// The walk of a task that begins with `event`.
+  walkFrom: event :: JournalEvent -> TaskWalk =>
+    request := event data at: "prompt"
+    recorded := event data at: "blueprint" ifAbsent: [nil]
+    plain := WorkerWalk new: #{#worker => event data at: "target", #request => request}
+    recorded isNil ifTrue: [^plain]
+    (BlueprintCodec decode: recorded) match: [
+      Result ok: blueprint ->
+        BlueprintWalk new: #{
+          #blueprint => blueprint,
+          #request => request,
+          #maxStages => self.settings maxStages
+        };
+      Result error: why -> [
+        self.walkProblem := why
+        plain withPlace: #foreign
+      ] value
+    ]
+
+  /// The first event of the outbox is on disk, as `event`.
+  recorded: event :: JournalEvent -> Nil =>
     self journalWorks
-    self.position := position
+    self apply: event
     self.outbox := self.outbox rest
     starter := self.starter
     starter isNil ifFalse: [
@@ -333,7 +388,8 @@ typed Server subclass: Task
     expected := self.position lastEventId
     // It was reading, or had nothing to write.
     self.outbox isEmpty ifTrue: [^self load]
-    (last =:= (expected + 1) and: [found notNil]) ifTrue: [^self recorded: found]
+    (last =:= (expected + 1) and: [found notNil])
+      ifTrue: [^self recorded: (self.outbox first withEventId: last)]
     last =:= expected ifFalse: [^self lostRecords: found]
     self isNew ifTrue: [^self notCreated: "the journal could not be written: {self.journalProblem}"]
     // The file may only now have been repaired.
@@ -388,19 +444,57 @@ typed Server subclass: Task
       self.position lastEventId =:= 0 ifTrue: [^self over]
       ^self write: (JournalEvent taskCancelled: "cancelled by a person")
     ]
-    self.run isNil ifFalse: [^self sendTurn]
-    self nextStep
-
-  nextStep -> Nil =>
-    position := self.position
-    self isFromBlueprint ifTrue: [
-      ^self
-        holdFor: "its journal has events of a blueprint, which this version can't run"
-        action: "run it with a version that can, or cancel it"
+    (self.run notNil and: [self.asked notNil or: [self.ending]]) ifTrue: [^nil]
+    walk := self.walk
+    walk isNil ifTrue: [^nil]
+    decision := walk next
+    decision match: [
+      hold :: HoldTask -> self hold: hold;
+      other -> self carryOut: other
     ]
-    position stageCompleted ifTrue: [^self write: (JournalEvent taskCompleted: "completed")]
-    self plannedTurnsDone
-      ifTrue: [^self write: (JournalEvent stageCompleted: self stage outputs: #{})]
+    nil
+
+  hold: decision :: HoldTask -> Nil =>
+    next := decision otherwise
+    (self.allowed and: [next notNil]) ifTrue: [^self carryOut: next]
+    self endRun ifFalse: [^nil]
+    self holdFor: (self.walkProblem ifNil: [decision reason]) action: decision action
+
+  carryOut: decision :: Decision -> Nil =>
+    decision matchExhaustive: [
+      x :: EnterStage -> self enterStage: x;
+      x :: SendTurn -> self askFor: x;
+      x :: CompleteStage -> self write: (JournalEvent stageCompleted: x stage outputs: x outputs);
+      x :: TakeTransition ->
+        self write: (JournalEvent transitionChosen: x from to: x to reason: x reason);
+      x :: OpenGate -> self write: (JournalEvent gateOpened: x stage gate: x gate prompt: x prompt);
+      _ :: AwaitGate -> self endRun ifTrue: [self releaseSlot];
+      _ :: FinishTask ->
+        self endRun ifTrue: [self write: (JournalEvent taskCompleted: "completed")];
+      x :: HoldTask -> self hold: x
+    ]
+    nil
+
+  /// Entering a stage of another worker is that worker's first attempt, so it is
+  /// recorded when a run can start.
+  enterStage: x :: EnterStage -> Nil =>
+    x mode =:= #child
+      ifFalse: [^self write: (JournalEvent stageEntered: x stage attempt: x attempt mode: x mode)]
+    (self endRun and: [self mayLaunch: x worker]) ifFalse: [^nil]
+    self newRunIsEntered
+    self write: (self childEntered: x stage attempt: x attempt)
+
+  childEntered: stage :: String attempt: attempt :: Integer -> JournalEvent =>
+    self isBlueprint
+      ifTrue: [JournalEvent stageEntered: stage attempt: attempt mode: #child]
+      ifFalse: [JournalEvent stageEntered: stage attempt: attempt]
+
+  /// Sends a turn to the run of its session, or first gets that run going.
+  askFor: x :: SendTurn -> Nil =>
+    self.run isNil ifFalse: [
+      self.runSession =:= x session ifTrue: [self send: x] ifFalse: [self endRun]
+      ^nil
+    ]
     outcome := self.outcome
     self.outcome := nil
     (outcome notNil and: [outcome status =:= #failed])
@@ -408,8 +502,8 @@ typed Server subclass: Task
     (outcome notNil and: [outcome status =:= #cannotResume]) ifTrue: [self.sessionLost := true]
     (outcome notNil and: [outcome status =:= #workspaceBusy]) ifTrue: [^self comeBack: outcome]
     outcome isNil ifFalse: [self.busyRuns := 0]
-    self mayLaunch ifFalse: [^nil]
-    self.entered ifTrue: [self launch] ifFalse: [self enter]
+    (self mayLaunch: x worker) ifFalse: [^nil]
+    self.entered ifTrue: [self launch: x] ifFalse: [self enter: x]
 
   /// Something else was in the workspace, so the run never got to its agent. The
   /// same attempt or resume is started again later; that needs no new event and
@@ -422,41 +516,45 @@ typed Server subclass: Task
       waitFor: (self reasonFrom: outcome error)
       thenAfter: (self.settings backoff intervalForAttempt: self.busyRuns - 1)
 
-  /// Whether another stage than the task's only one was entered, or left.
-  isFromBlueprint -> Boolean =>
+  /// Records the next attempt, or that the last run is resumed.
+  enter: x :: SendTurn -> Nil =>
     position := self.position
-    (position gate notNil or: [position nextStage notNil])
-      or: [position stage notNil and: [position stage =/= position target]]
-
-  /// Records the next attempt, or that the last one is resumed.
-  enter -> Nil =>
-    position := self.position
-    spec := self spec
+    spec := self specFor: x worker run: (self runIdFor: x)
     spec isError ifTrue: [^self waitFor: spec error]
-    self.entered := true
-    self.resuming := self canResumeWith: spec unwrap
-    self.resuming ifTrue: [
+    (self can: x resumeWith: spec unwrap) ifTrue: [
+      self.entered := true
+      self.resuming := true
       ^self write: (JournalEvent
-        runStarted: self runId
+        runStarted: (self runIdFor: x)
         worker: spec unwrap worker
         backend: spec unwrap harnessType
         sessionId: (position sessionId ifNil: [""])
         workspace: (position workspace ifNil: [""])
       )
     ]
-    self.sessionLost := false
-    self write: (JournalEvent stageEntered: self stage attempt: position attempt + 1)
+    self newRunIsEntered
+    x child ifTrue: [^self write: (self childEntered: x stage attempt: position attempt + 1)]
+    count := position scopeRuns at: x session ifAbsent: [0]
+    self
+      write: (JournalEvent runEntered: "{x session}/{count + 1}" worker: x worker scope: x session)
 
-  /// Whether the run of this attempt left a session that `spec`'s backend made.
-  canResumeWith: spec :: RunSpec -> Boolean =>
+  newRunIsEntered -> Nil =>
+    self.entered := true
+    self.resuming := false
+    self.sessionLost := false
+    nil
+
+  /// Whether the last run was one of `x`'s session, and left something that
+  /// `spec`'s backend can go on with.
+  can: x :: SendTurn resumeWith: spec :: RunSpec -> Boolean =>
     position := self.position
     session := position sessionId ifNil: [""]
-    recorded := position runId =:= self runId and: [session isEmpty not]
+    recorded := position runId =:= (self runIdFor: x) and: [session isEmpty not]
     recorded and: [self.sessionLost not and: [position backend =:= spec harnessType]]
 
   /// Whether a run can start now. If not, says why and sees to it that the task
   /// comes back here.
-  mayLaunch -> Boolean =>
+  mayLaunch: worker :: String -> Boolean =>
     self.leaving isNil ifFalse: [^false]
     limit := self.settings maxAttempts
     // A resume that was refused and the attempt after it count as one.
@@ -468,7 +566,7 @@ typed Server subclass: Task
         action: "look at the log for the cause, then retry or cancel the task"
       ^false
     ]
-    spec := self spec
+    spec := self specFor: worker run: ""
     spec isError ifTrue: [
       self waitFor: spec error
       ^false
@@ -513,61 +611,76 @@ typed Server subclass: Task
     "{err kind}: {err hint}" take: 1000
 
   // --- The stage and its run ---
-  stage -> String =>
-    self.position stage ifNil: [self.position target ifNil: [""]]
+  stage -> String | Nil =>
+    walk := self.walk
+    walk isNil ifTrue: [nil] ifFalse: [walk stage]
 
-  /// One per attempt, so that the journal tells which attempt a run belongs to.
-  runId -> String => "{self stage}-{self.position attempt}"
+  isBlueprint -> Boolean =>
+    walk := self.walk
+    walk notNil and: [walk isBlueprint]
 
-  /// The prompts of the stage, in order.
-  plannedTurns -> List(String) => #(self.prompt)
+  /// The run of a session: one per attempt, so that the journal tells which
+  /// attempt a run belongs to.
+  runIdFor: x :: SendTurn -> String =>
+    count := self.position scopeRuns at: x session ifAbsent: [0]
+    x child ifTrue: [x session] ifFalse: ["{x session}/{count}"]
 
-  /// How many turns of this attempt are on disk.
-  turnsDone -> Integer =>
-    self.position runId =:= self runId ifTrue: [self.position turns] ifFalse: [0]
-
-  plannedTurnsDone -> Boolean => self turnsDone >= self plannedTurns size
-
-  spec -> Result(RunSpec, String) =>
+  specFor: worker :: String run: runId :: String -> Result(RunSpec, String) =>
     current := [self.store current] on: Error do: [:_ | nil]
-    WorkerRun of: self stage in: current task: self.taskId runId: self runId settings: self.settings
+    WorkerRun of: worker in: current task: self.taskId runId: runId settings: self.settings
 
-  launch -> Nil =>
-    made := self spec
+  launch: x :: SendTurn -> Nil =>
+    made := self specFor: x worker run: (self runIdFor: x)
     made isError ifTrue: [^self waitFor: made error]
     spec := made unwrap
     self.entered := false
     self.resuming ifTrue: [
       // The worker may have got another harness since.
-      (self canResumeWith: spec) ifFalse: [^self enter]
+      (self can: x resumeWith: spec) ifFalse: [^self enter: x]
       spec := spec withResume: (RunResume fromTaskState: self.position)
     ]
-    self.sent := self turnsDone
     started := Run start: spec owner: self registry: self.settings registry
     self.run := started
     self.runRef := started monitor
-    self sendTurn
+    self.runId := spec runId
+    self.runSession := x session
+    self send: x
 
-  /// Sends the next planned turn once the one before it is on disk. After the
-  /// last the run has nothing to wait for.
-  sendTurn -> Nil =>
-    planned := self plannedTurns
-    (self.sent < planned size and: [self.sent =:= self turnsDone]) ifFalse: [^nil]
-    self.sent := self.sent + 1
+  /// The run of a stage's own session has nothing to wait for after its turn.
+  send: x :: SendTurn -> Nil =>
     run := self.run
     run isNil ifTrue: [^nil]
+    self.asked := x
+    self.ending := x child
     // If the run has died, its monitor says so.
     [
-      run turn: (planned at: self.sent) title: self.taskId
-      self.sent =:= planned size ifTrue: [run finish]
+      run turn: x prompt title: self.taskId
+      x child ifTrue: [run finish]
     ] on: Error do: [:_ | nil]
     nil
+
+  /// Whether no run is left. If there is one, it is told to end, and the task
+  /// comes back here once it has.
+  endRun -> Boolean =>
+    run := self.run
+    run isNil ifTrue: [^self.leaving isNil]
+    self.ending ifFalse: [
+      self.ending := true
+      [run finish] on: Error do: [:_ | nil]
+    ]
+    false
 
   dropRun -> Nil =>
     ref := self.runRef
     ref isNil ifFalse: [ref demonitor]
+    self forgetRun
+
+  forgetRun -> Nil =>
     self.run := nil
     self.runRef := nil
+    self.asked := nil
+    self.ending := false
+    nil
 
   /// Stops the run; it cleans up by itself, also after this task has ended.
   /// What it still reports is ignored.
@@ -575,8 +688,7 @@ typed Server subclass: Task
     run := self.run
     run isNil ifTrue: [^nil]
     self.leaving := self.runRef
-    self.run := nil
-    self.runRef := nil
+    self forgetRun
     run cancel!
     nil
 

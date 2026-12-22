@@ -14,7 +14,9 @@
 /// A second `RunStarted` with the same run and session says that the run was
 /// resumed; its turns go on counting. `attemptsWithoutTurn` counts every start
 /// of an agent: attempts and resumes. A resume that the backend couldn't do is
-/// followed by the next attempt, and the two count as one.
+/// followed by the next attempt, and the two count as one. In a blueprint the
+/// worker of a scope does several stages in one session. There `RunEntered` is
+/// the attempt, and a `StageEntered` counts only if its `mode` is `child`.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -24,6 +26,8 @@
 typed Value subclass: TaskState
   field: taskId :: String = ""
   field: lastEventId :: Integer = 0
+  /// The format of the file, which its first record sets.
+  field: format :: Integer = 1
   field: status :: Symbol = #open
   field: terminalKind :: Symbol | Nil = nil
   field: target :: String | Nil = nil
@@ -39,6 +43,8 @@ typed Value subclass: TaskState
   field: turns :: Integer = 0
   /// Attempts and resumes since the last completed turn, over all runs.
   field: attemptsWithoutTurn :: Integer = 0
+  /// How many runs each scope's session has had; see `JournalEvent runEntered:`.
+  field: scopeRuns :: Dictionary(String, Integer) = #{}
   /// The last thing recorded is that the run was resumed.
   field: resumed :: Boolean = false
   field: gate :: String | Nil = nil
@@ -55,18 +61,9 @@ typed Value subclass: TaskState
     base := self withLastEventId: event eventId
     event isTerminal ifTrue: [^(base withStatus: #closed) withTerminalKind: event kind]
     event kind match: [
-      #TaskCreated -> base withTarget: (d at: "target");
-      #StageEntered ->
-        base withStage: (d at: "stage")
-          |> withAttempt: (d at: "attempt")
-          |> withStageCompleted: false
-          |> withNextStage: nil
-          |> withGate: nil
-          |> withAttemptsWithoutTurn: self.attemptsWithoutTurn + (self.resumed
-            ifTrue: [0]
-            ifFalse: [1]
-          )
-          |> withResumed: false;
+      #TaskCreated -> (base withTarget: (d at: "target")) withFormat: event version;
+      #StageEntered -> self stageEntered: d from: base;
+      #RunEntered -> self runEntered: d from: base;
       #RunStarted -> self runStarted: d from: base;
       #RunTurnCompleted ->
         base withTurns: self.turns + 1 |> withAttemptsWithoutTurn: 0 |> withResumed: false;
@@ -77,9 +74,35 @@ typed Value subclass: TaskState
       _ -> base
     ]
 
+  stageEntered: d :: Dictionary(String, Dynamic) from: base :: TaskState -> TaskState =>
+    entered := base withStage: (d at: "stage")
+      |> withAttempt: (d at: "attempt")
+      |> withStageCompleted: false
+      |> withNextStage: nil
+      |> withGate: nil
+    (d at: "mode" ifAbsent: ["child"]) =:= "child"
+      ifTrue: [self countedAttempt: entered]
+      ifFalse: [entered]
+
+  countedAttempt: state :: TaskState -> TaskState =>
+    more := self.resumed ifTrue: [0] ifFalse: [1]
+    (state withAttemptsWithoutTurn: self.attemptsWithoutTurn + more) withResumed: false
+
+  runEntered: d :: Dictionary(String, Dynamic) from: base :: TaskState -> TaskState =>
+    scope := d at: "scope"
+    count := (self.scopeRuns at: scope ifAbsent: [0]) + 1
+    self countedAttempt: base
+      |> withScopeRuns: (self.scopeRuns at: scope put: count)
+      |> withRunId: (d at: "runId")
+      |> withWorker: (d at: "worker")
+      |> withBackend: nil
+      |> withSessionId: nil
+      |> withWorkspace: nil
+      |> withTurns: 0
+
   runStarted: d :: Dictionary(String, Dynamic) from: base :: TaskState -> TaskState =>
     sameRun := (d at: "runId") =:= self.runId
-    again := sameRun and: [(d at: "sessionId") =:= self.sessionId]
+    again := sameRun and: [self.backend notNil and: [(d at: "sessionId") =:= self.sessionId]]
     base withRunId: (d at: "runId")
       |> withWorker: (d at: "worker")
       |> withBackend: (d at: "backend")

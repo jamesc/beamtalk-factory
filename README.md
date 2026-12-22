@@ -8,7 +8,10 @@ A Beamtalk application.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman. Blueprints aren't supported yet. **Automations aren't supported yet:**
+foreman, or through the factory's blueprint. Of a blueprint, only stages that
+the blueprint's own worker does are supported yet: a stage of another worker,
+one with stages of its own, and one with a gate are refused when a task is
+started, and the message names the stage. **Automations aren't supported yet:**
 no trigger provider is registered, so a factory with an automation, enabled or not, is
 refused at load.
 
@@ -80,6 +83,41 @@ the service, use `beamtalk workspace stop`; open tasks go on at the next start.
 The agent may change files in its workspace. Whatever it would have to ask
 permission for, such as most shell commands, is refused for now.
 
+### With a blueprint
+
+A `blueprint` in `factory.yaml` splits the work into stages, and the agent decides
+after each one how to go on. This one writes, looks at the result, and writes
+again until it is good:
+
+```yaml
+blueprint:
+  worker: foreman
+  start:
+    to: write
+  stages:
+    write:
+      worker: foreman
+      prompt: Do what the task says.
+      outputs: What was changed, and why.
+      to: check
+    check:
+      worker: foreman
+      prompt: Look for mistakes in the work so far. Don't mend them.
+      outputs: The mistakes, or that there are none.
+      to:
+        - stage: write
+          when: There are mistakes.
+        - stage: end
+          when: There are none.
+```
+
+`status` then also shows the stage, and how the task got there:
+
+```text
+t-1  running  stage write  attempt 1
+    came by: check -> write: The greeting has a typo.
+```
+
 ## Building
 
 Needs a build of Beamtalk from 22 December 2026 or later, such as the edge build.
@@ -94,7 +132,7 @@ just build
 
 ```bash
 just test
-just kill-rounds    # kills a real service with kill -9 at random moments
+just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
 ```
 
 ## Running
@@ -117,6 +155,7 @@ says what is wrong, and it goes on once that is mended.
 | `FACTORY_DATA` | journal and workspaces | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
+| `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it is held as a possible loop; a retry allows as many again | 50 |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 
 Commands go to that service with `--connect`. One that is sent while the service
@@ -153,6 +192,22 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   sent. When an agent run, its task or the service dies during a turn, the prompt
   is sent again, in the same workspace. A turn whose end is in the journal is
   never sent again.
+- **Blueprints.** A task keeps the blueprint it was started with; a change to the
+  definition only counts for new tasks. Where the way on depends on a judgement,
+  the agent is asked in a turn of its own and has to pick from a list. Any other
+  answer is refused and asked for again; after three refusals in a row the task is
+  held. What agents wrote is quoted as data in later prompts, but an agent can
+  still be talked into a wrong choice, so don't take one for a safeguard.
+- **What agents write is in the journal.** For a task with a blueprint, the last
+  message of each turn is kept, up to 32 KiB, since later stages work from it.
+  Values of the secrets the run was given are masked in it first. That can't know
+  other secrets, such as one the agent read from a file. So the journal's directory
+  and files are readable by their owner only (0700 and 0600); a service that finds
+  others changes them.
+- **Going back to an older build.** Files of tasks with a blueprint have format 2.
+  A build from before blueprints doesn't start with one in the journal
+  directory: finish or cancel those tasks, and move their files away first. All
+  other files keep format 1.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then

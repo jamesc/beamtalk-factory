@@ -7,7 +7,7 @@
 ///
 ///     {"v":1,"id":3,"task":"t-1","at":1766300000000,"kind":"StageEntered","data":{...}}
 ///
-/// `v` is the format version, `id` the event id (1, 2, 3, ... per task, so
+/// `v` is the format version (see `currentVersion`), `id` the event id (1, 2, 3, ... per task, so
 /// unique within a task), `at` the wall-clock time in milliseconds. `data`
 /// holds the fields of the event kind, listed in `schema`. Run fields name a
 /// backend by its `harness.type` string and carry the backend's own session
@@ -30,14 +30,21 @@ typed Value subclass: JournalEvent
   field: kind :: Symbol = #unknown
   field: data :: Dictionary = #{}
 
-  /// The format version this build writes. Newer files are refused.
-  class currentVersion -> Integer => 1
+  /// The newest format this build reads; files of a newer one are refused.
+  ///
+  /// - 1: tasks without a blueprint.
+  /// - 2: tasks with one, which is in `TaskCreated`. An older build would run
+  ///   such a task without it, and cut off events it doesn't know.
+  ///
+  /// All records of a file have the version of its first.
+  class currentVersion -> Integer => 2
 
   /// Required `data` keys for each event kind.
   class schema -> Dictionary =>
     #{
       #TaskCreated => #("source", "prompt", "target"),
       #StageEntered => #("stage", "attempt"),
+      #RunEntered => #("runId", "worker", "scope"),
       #RunStarted => #("runId", "worker", "backend", "sessionId", "workspace"),
       #RunTurnCompleted => #("runId", "turn", "usage", "transcript"),
       #StageCompleted => #("stage", "outputs"),
@@ -65,8 +72,30 @@ typed Value subclass: JournalEvent
       target: target :: String -> JournalEvent =>
     self kind: #TaskCreated data: #{"source" => source, "prompt" => prompt, "target" => target}
 
+  /// A task with a blueprint, in the form of `BlueprintCodec`.
+  class taskCreated: source :: String
+      prompt: prompt :: String
+      target: target :: String
+      blueprint: blueprint :: Dictionary -> JournalEvent =>
+    self
+      kind: #TaskCreated
+      data: #{"source" => source, "prompt" => prompt, "target" => target, "blueprint" => blueprint}
+
   class stageEntered: stage :: String attempt: attempt :: Integer -> JournalEvent =>
     self kind: #StageEntered data: #{"stage" => stage, "attempt" => attempt}
+
+  /// `mode` says who does the work of a blueprint's stage; see `EnterStage`.
+  class stageEntered: stage :: String
+      attempt: attempt :: Integer
+      mode: mode :: Symbol -> JournalEvent =>
+    self kind: #StageEntered data: #{"stage" => stage, "attempt" => attempt, "mode" => mode}
+
+  /// An agent of the worker that drives a scope is about to start with a new
+  /// session. `scope` names the session it stands for; see `SendTurn`.
+  class runEntered: runId :: String
+      worker: worker :: String
+      scope: scope :: String -> JournalEvent =>
+    self kind: #RunEntered data: #{"runId" => runId, "worker" => worker, "scope" => scope}
 
   /// A run (one agent session) started. `sessionId` is the backend's own id,
   /// or nil if it has none yet.
@@ -94,6 +123,16 @@ typed Value subclass: JournalEvent
     self
       kind: #RunTurnCompleted
       data: #{"runId" => runId, "turn" => turn, "usage" => usage, "transcript" => transcript}
+
+  /// The same with `text`, the agent's last message, which is only kept for a
+  /// task with a blueprint; see `asked:stage:` and `plain`.
+  class runTurnCompleted: runId :: String
+      turn: turn :: Integer
+      usage: usage :: Dictionary
+      transcript: transcript :: String | Nil
+      text: text :: String | Nil -> JournalEvent =>
+    base := self runTurnCompleted: runId turn: turn usage: usage transcript: transcript
+    base withData: (base data at: "text" put: text)
 
   class stageCompleted: stage :: String outputs: outputs :: Dictionary -> JournalEvent =>
     self kind: #StageCompleted data: #{"stage" => stage, "outputs" => outputs}
@@ -127,7 +166,12 @@ typed Value subclass: JournalEvent
   class kind: kind :: Symbol data: data :: Dictionary -> JournalEvent =>
     normal := self normalised: data
     (self problemWith: kind data: normal) match: [
-      nil -> JournalEvent new: #{#kind => kind, #data => normal};
+      nil ->
+        JournalEvent new: #{
+          #kind => kind,
+          #data => normal,
+          #version => ((normal includesKey: "blueprint") ifTrue: [2] ifFalse: [1])
+        };
       why -> Error signalKind: #argument_error class: #JournalEvent selector: #kind:data: hint: why
     ]
 
@@ -190,12 +234,13 @@ typed Value subclass: JournalEvent
     (parsed isKindOf: Dictionary) ifFalse: [^Result error: "record is not a JSON object"]
     version := parsed at: "v" ifAbsent: [nil]
     (version isKindOf: Integer) ifFalse: [^Result error: "missing or non-integer 'v'"]
+    named := parsed at: "task" ifAbsent: [nil]
     version > self currentVersion ifTrue: [
       ^Error
         signalKind: #wire_version_unsupported
         class: #JournalEvent
         selector: #decode:
-        hint: "journal record has version {version}; this build reads up to {self currentVersion}"
+        hint: "the journal of task {named} has format {version}, from a newer build; this one reads up to {self currentVersion}. Use the newer build, or move that task's file out of the journal directory to go on without the task"
     ]
     version < 1 ifTrue: [^Result error: "invalid version {version}"]
     id := parsed at: "id" ifAbsent: [nil]
@@ -223,6 +268,15 @@ typed Value subclass: JournalEvent
         );
       why -> Result error: why
     ]
+
+  /// Without `text`.
+  plain -> JournalEvent => self withData: (self.data removeKey: "text")
+
+  /// This `RunTurnCompleted` with what a blueprint needs to go on from it: what
+  /// the turn was for.
+  asked: purpose :: Symbol stage: stage :: String -> JournalEvent =>
+    more := #{"purpose" => purpose asString, "stage" => stage}
+    self withData: (self.data merge: more)
 
   // --- Wire format ---
   isTerminal -> Boolean => JournalEvent terminalKinds includes: self.kind

@@ -10,6 +10,13 @@ claude CLI (test/fixtures/slow_claude.sh). After the last round the service is
 left alone until every task is over. Then each journal must read cleanly and
 hold every event of a completed task exactly once, no prompt may have been sent
 after its turn was recorded, and no agent may have outlived its service.
+
+The tasks are of four kinds, told apart by the start of their id:
+
+t-  no blueprint: one turn
+b-  a blueprint with a loop and one bad routing choice
+c-  its routing turn never ends, so a person has to cancel it in that turn
+h-  is held after three bad choices, and goes on once a person retries it
 """
 
 import glob
@@ -25,7 +32,42 @@ import time
 
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKSPACES = os.path.expanduser("~/.beamtalk/workspaces")
-ONCE = ["TaskCreated", "RunTurnCompleted", "StageCompleted", "TaskCompleted"]
+RUNS = ["RunEntered", "RunStarted"]
+
+
+def stage(name, to):
+    return {"name": name, "displayName": None, "description": None, "worker": "foreman", "inputs": None,
+            "outputs": None, "prompt": f"Do {name}.", "scope": None, "gates": [], "to": to}
+
+
+BLUEPRINT = {
+    "worker": "foreman",
+    "start": [{"stage": "one", "when": None}],
+    "stages": [stage("one", [{"stage": "one", "when": "Once more."}, {"stage": "two", "when": "It is good."}]),
+               stage("two", [{"stage": "end", "when": None}])],
+}
+
+
+OVER = ("TaskCompleted", "TaskFailed", "TaskCancelled")
+
+
+def turn(what):
+    return ["RunTurnCompleted " + what]
+
+
+def enter(name):
+    return [f"TransitionChosen {name}", f"StageEntered {name}"]
+
+
+ONE = enter("one") + turn("stage-one") + ["StageCompleted one"]
+TWO = enter("two") + turn("stage-two") + ["StageCompleted two", "TransitionChosen end", "TaskCompleted"]
+# What the journal of each kind of task must say, without the starts of runs.
+WHOLE = {
+    "t": ["TaskCreated", "StageEntered foreman", "RunTurnCompleted", "StageCompleted foreman", "TaskCompleted"],
+    "b": ["TaskCreated"] + ONE + turn("route-one") + turn("again-one") + ONE + turn("route-one") + TWO,
+    "c": ["TaskCreated"] + ONE + ["TaskCancelled"],
+    "h": ["TaskCreated"] + ONE + turn("route-one") + 3 * turn("again-one") + TWO,
+}
 
 
 def write(path, text):
@@ -49,6 +91,7 @@ class Service:
         self.data = base + "/data"
         self.log = base + "/agents.log"
         self.client = None
+        self.told = []
         os.makedirs(self.copy)
         for name in ["_build", "src"]:
             shutil.copytree(f"{PROJECT}/{name}", f"{self.copy}/{name}")
@@ -60,12 +103,15 @@ class Service:
         write(base + "/tree/workers/foreman/worker.md",
               "---\nworkerRole: foreman\nharness:\n  type: claude-code\n---\nDo work.\n")
         self.env = dict(os.environ, FACTORY_ROOT=base + "/tree", FACTORY_DATA=self.data,
-                        FACTORY_MAX_ATTEMPTS="100000", FAKE_LOG=self.log,
+                        FACTORY_MAX_ATTEMPTS="100000", FACTORY_MAX_RUNS="8", FAKE_LOG=self.log,
                         PATH=base + "/bin:" + os.environ["PATH"])
 
     def add_task(self, task):
-        event = {"v": 1, "id": 1, "task": task, "at": int(time.time() * 1000), "kind": "TaskCreated",
-                 "data": {"source": "manual", "prompt": "p", "target": "foreman"}}
+        data = {"source": "manual", "prompt": "p", "target": "foreman"}
+        if task[0] != "t":
+            data["blueprint"] = BLUEPRINT
+        event = {"v": 1 if task[0] == "t" else 2, "id": 1, "task": task, "at": int(time.time() * 1000),
+                 "kind": "TaskCreated", "data": data}
         write(f"{self.data}/journal/{task}.jsonl", json.dumps(event) + "\n")
 
     def pid(self):
@@ -99,6 +145,61 @@ class Service:
         os.kill(pid, signal.SIGKILL)
         self.client.kill()
         self.client.wait()
+
+    def await_prompt(self):
+        """Waits until an agent has got a prompt from this service."""
+        before = len(self.prompts())
+        end = time.time() + 20
+        while len(self.prompts()) == before and time.time() < end:
+            time.sleep(0.05)
+
+    def prompts(self):
+        return [a for a in self.agents() if a[1] == "prompt"]
+
+    def tell_for(self, seconds, tasks):
+        """Does what a person would do for the tasks that need one, until all are over."""
+        end = time.time() + seconds
+        said_at = 0
+        while time.time() < end:
+            open_tasks = [t for t in tasks if self.last(t)["kind"] not in OVER]
+            if not open_tasks:
+                return
+            # One at a time. It isn't waited for, so the kill can come at any point of it.
+            if not self.told or self.told[-1][1].poll() is not None:
+                wanted = [f'Main answer: #("{how}", "{t}")' for t in open_tasks for how in self.needs(t)]
+                if wanted and time.time() - said_at > 1:
+                    said_at = time.time()
+                    self.tell(wanted)
+            time.sleep(max(0, min(0.1, end - time.time())))
+
+    def tell(self, commands):
+        path = f"{self.base}/told-{len(self.told)}"
+        write(path + ".in", "\n".join(commands) + "\n")
+        with open(path + ".in") as given, open(path, "w") as out:
+            self.told.append((path, subprocess.Popen(
+                ["beamtalk", "workspace", "attach", "--no-color"], cwd=self.copy, env=self.env,
+                stdin=given, stdout=out, stderr=out)))
+
+    def answers(self):
+        """All that the service said to these commands."""
+        for _, client in self.told:
+            try:
+                client.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                client.kill()
+        return "\n".join(read(path) for path, _ in self.told)
+
+    def needs(self, task):
+        if task[0] == "c":
+            asked = [a for a in self.agents() if a[3] == task]
+            return ["cancel"] if asked and asked[-1][1].startswith("route-one:") else []
+        if task[0] == "h":
+            turns = [e["data"] for e in self.events(task) or [] if e["kind"] == "RunTurnCompleted"]
+            return ["retry"] if len(turns) == 4 else []
+        return []
+
+    def last(self, task):
+        return (self.events(task) or [{"kind": ""}])[-1]
 
     def events(self, task):
         lines = read(f"{self.data}/journal/{task}.jsonl").split("\n")
@@ -139,10 +240,11 @@ def problems_of(service, task):
     if events is None:
         return [f"{task}: the file doesn't end with a whole record"]
     kinds = [e["kind"] for e in events]
-    found = [f"{task}: {kinds.count(k)} x {k} in {kinds}" for k in ONCE if kinds.count(k) != 1]
+    named = names_of(events)
+    found = [] if named == WHOLE[task[0]] else [f"{task}: the journal says {named}"]
     if [e["id"] for e in events] != list(range(1, len(events) + 1)):
         found.append(f"{task}: ids are not in sequence")
-    if kinds[-1] != "TaskCompleted":
+    if kinds[-1] not in OVER:
         found.append(f"{task}: ends with {kinds[-1]} {events[-1]['data']}")
     if "\n" in read(f"{service.data}/journal/{task}.jsonl.corrupt"):
         found.append(f"{task}: whole records were lost")
@@ -163,7 +265,44 @@ def problems_of(service, task):
         found.append(f"{task}: prompted again after its turn was recorded")
     if "blind" in said:
         found.append(f"{task}: its agent could not find the journal")
+    # With a blueprint the agent logs what it was asked and how many turns the
+    # journal had then. That must be the very turn that was recorded next.
+    turns = [n.split()[-1] for n in named if n.startswith("RunTurnCompleted")]
+    if task[0] == "c":
+        turns.append("route-one")
+    for what in said:
+        name, colon, count = what.partition(":")
+        if colon and turns[int(count):int(count) + 1] != [name]:
+            found.append(f"{task}: was asked {name} when {count} turns were recorded, which are {turns}")
+    outputs = [e["data"]["outputs"].get("text") for e in events if e["kind"] == "StageCompleted"]
+    texts = [e["data"].get("text") for e in events if name_of(e).startswith("RunTurnCompleted stage-")]
+    if task[0] != "t" and (outputs != texts or None in texts):
+        found.append(f"{task}: the outputs {outputs} are not what the agents said: {texts}")
     return found
+
+
+def name_of(event):
+    """The kind of an event, and of which stage or turn it is."""
+    data = event["data"]
+    if data.get("purpose"):
+        return f"{event['kind']} {data['purpose']}-{data['stage']}"
+    named = {"StageEntered": "stage", "StageCompleted": "stage", "TransitionChosen": "to"}.get(event["kind"])
+    return f"{event['kind']} {data[named]}" if named else event["kind"]
+
+
+def names_of(events):
+    """The names of all but the starts of runs.
+
+    A question asked once more is `again-`, not `route-`. Without a blueprint a
+    new attempt enters the stage again, which counts as one.
+    """
+    names = []
+    for name in [name_of(e) for e in events if e["kind"] not in RUNS]:
+        if name == "StageEntered foreman" and names[-1:] == [name]:
+            continue
+        again = name.replace(" route-", " again-")
+        names.append(again if names and names[-1] in (name, again) and again != name else name)
+    return names
 
 
 def timeline_of(service, task):
@@ -183,13 +322,18 @@ def main():
     service = Service(base)
     problems = []
     try:
-        tasks = [f"t-{n:03}" for n in range(count)]
+        # Of twelve tasks four have a blueprint.
+        tasks = [f"{'tttttbtbtcth'[n % 12]}-{n:03}" for n in range(count)]
         for task in tasks:
             service.add_task(task)
         for n in range(rounds):
             pid = service.start()
-            # Starting takes about two seconds of this.
-            time.sleep(random.uniform(1, 5))
+            if n % 3 == 0:
+                # Often still starting, which takes about two seconds.
+                time.sleep(random.uniform(0.5, 3))
+            else:
+                service.await_prompt()
+                service.tell_for(random.uniform(0, 4), tasks)
             service.kill(pid)
             time.sleep(0.5)
             orphans = service.live_agents()
@@ -200,11 +344,12 @@ def main():
             events = sum(len(service.events(t) or []) for t in tasks)
             print(f"round {n + 1}: {events} events, {len(orphans)} agents still up after 0.5 s", flush=True)
         service.start()
-        end = time.time() + 60 + 2 * count
-        while time.time() < end:
-            if all((service.events(t) or [{}])[-1].get("kind") in ("TaskCompleted", "TaskFailed") for t in tasks):
-                break
-            time.sleep(0.2)
+        service.tell_for(60 + 2 * count, tasks)
+        answers = service.answers()
+        for task in tasks:
+            ended = service.last(task)["kind"]
+            if f"task {task} is cancelled" in answers and ended != "TaskCancelled":
+                problems.append(f"{task}: was said to be cancelled, but ends with {ended}")
         for task in tasks:
             found = problems_of(service, task)
             problems += found + (timeline_of(service, task) if found else [])
@@ -212,6 +357,8 @@ def main():
         print({k: kinds.count(k) for k in sorted(set(kinds))})
         agents = service.agents()
         print("agents:", {w: sum(1 for a in agents if a[1] == w) for w in ("start", "prompt", "done")})
+        said = {w: answers.count(w) for w in ("is cancelled", "was over before", "goes on", "is not held", "Error")}
+        print(f"{len(service.told)} times something was typed:", said)
     finally:
         service.remove()
     print("\n".join(problems) or "ok: every task ended exactly once")

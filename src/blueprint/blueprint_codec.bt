@@ -1,0 +1,114 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// BlueprintCodec — a resolved blueprint as JSON data and back.
+///
+/// A task keeps the blueprint it was started with in its journal, so the form
+/// here is part of the journal's format.
+typed Object subclass: BlueprintCodec
+
+  class encode: scope :: Scope -> Dictionary =>
+    #{
+      "worker" => scope worker,
+      "start" => (self encodeEdges: scope start),
+      "stages" => (scope stages collect: [:s :: Stage | self encodeStage: s])
+    }
+
+  class encodeStage: s :: Stage -> Dictionary =>
+    inner := s scope
+    #{
+      "name" => s name,
+      "displayName" => s displayName,
+      "description" => s description,
+      "worker" => s worker,
+      "inputs" => s inputs,
+      "outputs" => s outputs,
+      "prompt" => s prompt,
+      "scope" => (inner isNil ifTrue: [nil] ifFalse: [self encode: inner]),
+      "gates" => (s gates collect: [:g :: GateSpec |
+        #{"name" => g name, "when" => g when, "prompt" => g prompt, "outputs" => g outputs}
+      ]
+      ),
+      "to" => (self encodeEdges: s to)
+    }
+
+  class encodeEdges: edges :: List(EdgeSpec) -> List(Dictionary) =>
+    edges collect: [:e :: EdgeSpec | #{"stage" => e stage, "when" => e when}]
+
+  /// The blueprint in `data`, or why there is none. Every edge of the answer
+  /// leads to a stage of its scope or to `end`.
+  class decode: data :: Object -> Result(Scope, String) =>
+    (Result tryDo: [self scopeFrom: data])
+      mapError: [:e | "the recorded blueprint can't be read: {e hint ifNil: [e message]}"]
+
+  class scopeFrom: data :: Object -> Scope =>
+    d := self map: data
+    worker := self text: "worker" in: d
+    stages := (self list: "stages" in: d)
+      collect: [:s :: Object | self stageFrom: s scopeWorker: worker]
+    start := self edgesFrom: "start" in: d
+    names := (stages collect: [:s :: Stage | s name]) add: "end"
+    (stages inject: start into: [:acc :s | acc ++ s to]) do: [:e :: EdgeSpec |
+      (names includes: e stage) ifFalse: [self fail: "an edge leads to an unknown stage"]
+    ]
+    Scope worker: worker start: start stages: stages
+
+  class stageFrom: data :: Object scopeWorker: outer :: String -> Stage =>
+    d := self map: data
+    worker := self text: "worker" in: d
+    inner := d at: "scope" ifAbsent: [nil]
+    prompt := self optional: "prompt" in: d
+    (inner isNil and: [prompt isNil]) ifTrue: [self fail: "a stage has no prompt"]
+    Stage new: #{
+      #name => (self text: "name" in: d),
+      #displayName => (self optional: "displayName" in: d),
+      #description => (self optional: "description" in: d),
+      #worker => worker,
+      #run => (worker =:= outer ifTrue: [#inline] ifFalse: [#child]),
+      #inputs => (self optional: "inputs" in: d),
+      #outputs => (self optional: "outputs" in: d),
+      #prompt => prompt,
+      #scope => (inner isNil ifTrue: [nil] ifFalse: [self scopeFrom: inner]),
+      #gates => ((self list: "gates" in: d) collect: [:g :: Object | self gateFrom: g]),
+      #to => (self edgesFrom: "to" in: d)
+    }
+
+  class gateFrom: data :: Object -> GateSpec =>
+    d := self map: data
+    GateSpec
+      name: (self text: "name" in: d)
+      when: (self optional: "when" in: d)
+      prompt: (self text: "prompt" in: d)
+      outputs: (self text: "outputs" in: d)
+
+  class edgesFrom: key :: String in: d :: Dictionary -> List(EdgeSpec) =>
+    edges := (self list: key in: d) collect: [:e :: Object |
+      m := self map: e
+      EdgeSpec stage: (self text: "stage" in: m) when: (self optional: "when" in: m)
+    ]
+    edges isEmpty ifTrue: [self fail: "'{key}' has no edge"]
+    edges
+
+  class map: value :: Object -> Dictionary =>
+    value match: [
+      d :: Dictionary -> d;
+      _ -> self fail: "it is not made of maps"
+    ]
+
+  class text: key :: String in: d :: Dictionary -> String =>
+    (d at: key ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> self fail: "'{key}' is not text"
+    ]
+
+  class optional: key :: String in: d :: Dictionary -> String | Nil =>
+    (d at: key ifAbsent: [nil]) isNil ifTrue: [nil] ifFalse: [self text: key in: d]
+
+  class list: key :: String in: d :: Dictionary -> List =>
+    (d at: key ifAbsent: [nil]) match: [
+      l :: List -> l;
+      _ -> self fail: "'{key}' is not a list"
+    ]
+
+  class fail: why :: String -> Never =>
+    Error signalKind: #argument_error class: #BlueprintCodec selector: #decode: hint: why
