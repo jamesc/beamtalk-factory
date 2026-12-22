@@ -28,7 +28,8 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// **One run at a time.** The turns of one session go to one run, as long as
 /// they follow each other. Before anything else happens, such as a run for
 /// another session, the run is ended; its session is resumed when it is needed
-/// again.
+/// again. So the worker of a scope isn't running while a stage of another worker
+/// is, and all of them can share one workspace and one run slot.
 ///
 /// **A run that ended early** is resumed if the journal has its session and the
 /// worker's harness is still the same. The journal then gets the run's
@@ -510,8 +511,8 @@ typed Server subclass: Task
     ]
     (self.run notNil and: [self.asked notNil or: [self.ending]]) ifTrue: [^nil]
     walk := self.walk
-    // A task that a build without walks left here.
-    walk isNil ifTrue: [^self load]
+    // An earlier build left the task here.
+    (walk isNil or: [self.position isOld]) ifTrue: [^self load]
     // Before the walk is asked: it may want to hold the task for a question that
     // this run was about to ask again.
     self settleOutcome ifFalse: [^nil]
@@ -618,15 +619,16 @@ typed Server subclass: Task
     position := self.position
     spec := self specFor: x worker run: (self runIdFor: x)
     spec isError ifTrue: [^self waitFor: spec error]
-    (self can: x resumeWith: spec unwrap) ifTrue: [
+    found := self recordedFor: x
+    (found notNil and: [self can: x resumeWith: spec unwrap]) ifTrue: [
       self.entered := true
       self.resuming := true
       ^self write: (JournalEvent
         runStarted: (self runIdFor: x)
         worker: spec unwrap worker
         backend: spec unwrap harnessType
-        sessionId: (position sessionId ifNil: [""])
-        workspace: (position workspace ifNil: [""])
+        sessionId: (found sessionId ifNil: [""])
+        workspace: (found workspace ifNil: [""])
       )
     ]
     self newRunIsEntered
@@ -641,13 +643,16 @@ typed Server subclass: Task
     self.sessionLost := false
     nil
 
-  /// Whether the last run was one of `x`'s session, and left something that
-  /// `spec`'s backend can go on with.
+  /// The run of `x`'s session that the journal has, if an agent started in it.
+  recordedFor: x :: SendTurn -> RecordedRun | Nil =>
+    self.position runs at: (self runIdFor: x) ifAbsent: [nil]
+
+  /// Whether that run left something that `spec`'s backend can go on with.
   can: x :: SendTurn resumeWith: spec :: RunSpec -> Boolean =>
-    position := self.position
-    session := position sessionId ifNil: [""]
-    recorded := position runId =:= (self runIdFor: x) and: [session isEmpty not]
-    recorded and: [self.sessionLost not and: [position backend =:= spec harnessType]]
+    found := self recordedFor: x
+    found isNil ifTrue: [^false]
+    session := found sessionId ifNil: [""]
+    self.sessionLost not and: [session isEmpty not and: [found backend =:= spec harnessType]]
 
   /// Whether a run can start now. If not, says why and sees to it that the task
   /// comes back here.
@@ -672,6 +677,8 @@ typed Server subclass: Task
     next := spec unwrap harnessType
     (self.slot =:= #held and: [self.slotFor =:= next]) ifTrue: [^true]
     self.slot := #wanted
+    // The retry was a test of the harness the task was held for, not of this one.
+    next =:= self.harness ifFalse: [self.retriesSignIn := false]
     self.harness := next
     self.dispatcher wantSlot: self.taskId harness: self.harness retried: self.retried!
     self.retried := false
@@ -728,7 +735,14 @@ typed Server subclass: Task
 
   specFor: worker :: String run: runId :: String -> Result(RunSpec, String) =>
     current := [self.store current] on: Error do: [:_ | nil]
-    WorkerRun of: worker in: current task: self.taskId runId: runId settings: self.settings
+    walk := self.walk
+    WorkerRun
+      of: worker
+      sharedWith: (walk isNil ifTrue: [#()] ifFalse: [walk workers])
+      in: current
+      task: self.taskId
+      runId: runId
+      settings: self.settings
 
   launch: x :: SendTurn -> Nil =>
     made := self specFor: x worker run: (self runIdFor: x)
@@ -737,8 +751,9 @@ typed Server subclass: Task
     self.entered := false
     self.resuming ifTrue: [
       // The worker may have got another harness since.
-      (self can: x resumeWith: spec) ifFalse: [^self enter: x]
-      spec := spec withResume: (RunResume fromTaskState: self.position)
+      found := self recordedFor: x
+      (found notNil and: [self can: x resumeWith: spec]) ifFalse: [^self enter: x]
+      spec := spec withResume: (RunResume of: found)
     ]
     self.harness := spec harnessType
     self.slotFor := ""

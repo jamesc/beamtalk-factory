@@ -49,6 +49,8 @@ while read -r line; do
     *'Choose exactly one'*) asked=route-one ;;
     *'one stage of a larger task: `one`'*) asked=stage-one ;;
     *'one stage of a larger task: `two`'*) asked=stage-two ;;
+    *'one stage of a larger task: `three`'*) asked=stage-three ;;
+    *'one stage of a larger task: `four`'*) asked=stage-four ;;
   esac
   if [ ! -e "$journal" ]; then note blind
   elif [ -n "$asked" ]; then note "$asked:$turns"
@@ -56,6 +58,7 @@ while read -r line; do
   case "$key:$asked:$turns" in
     b-*:route-one:1) choose stage:nowhere ;;
     b-*:again-one:*) choose stage:one ;;
+    n-*:route-one:*) choose stage:deep ;;
     h-*:route-one:* | h-*:again-one:[23]) choose gate:one ;;
     *:route-one:* | *:again-one:*) choose stage:two ;;
   esac

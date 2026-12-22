@@ -1,0 +1,292 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose stages belong to several workers, one of them with stages of its
+/// own. The agents answer by what they are told, not by their turn: so what a
+/// prompt lacks shows, and any agent can go on where another was killed.
+TestCase subclass: ChildRunTest
+  field: fx = nil
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "larger task: `triage`") ifTrue: [^{#says, "broken"}]
+    (has value: "The stage `triage` is done.") ifTrue: [^self choose: "stage:fix"]
+    (has value: "larger task: `write`")
+      ifTrue: [^{#says, ((has value: "> draft") ifTrue: ["final"] ifFalse: ["draft"])}]
+    (has value: "larger task: `check`")
+      ifTrue: [^{#says, ((has value: "> final") ifTrue: ["good"] ifFalse: ["bad"])}]
+    (has value: "The stage `check` is done.")
+      ifTrue: [^self choose: ((has value: "> good") ifTrue: ["end"] ifFalse: ["stage:write"])]
+    (has value: "All parts of the stage `fix` are done.") ifTrue: [^{#says, "mended"}]
+    (has value: "larger task: `note`") ifTrue: [^{#says, "noted"}]
+    "unexpected: {prompt}"
+
+  choose: key => {#says, WalkPlayer choose: key}
+
+  agents =>
+    #{#answers => [:prompt | self answerTo: prompt], #resumes => true, #repeats => true}
+
+  with: sessions => self with: sessions reviewer: "stub" tweak: [:s | s]
+
+  with: sessions reviewer: harness tweak: block =>
+    made := TaskFixture
+      sessions: sessions
+      tweak: [:s |
+        FactoryTreeFixture write: s root file: "factory.yaml" text: TaskFixture childYaml
+        #{"helper" => "stub", "reviewer" => harness} keysAndValuesDo: [:name :type |
+          FactoryTreeFixture
+            write: s root
+            file: "workers/{name}/worker.md"
+            text: "---\ndescription: {name}\nharness:\n  type: {type}\n---\nHelp.\n"
+        ]
+        block value: s
+      ]
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  events: kind of: id =>
+    (self.fx journal events: id) select: [:e | e kind =:= kind]
+
+  turnsOf: id =>
+    (self events: #RunTurnCompleted of: id)
+      collect: [:e | "{e data at: "purpose"} {e data at: "stage"} {e data at: "runId"}"]
+
+  wholeTurns =>
+    #(
+      "stage triage triage-1", "route triage start/1", "stage write fix/1/1", "stage check check-1",
+      "route check fix/1/1", "stage write fix/1/1", "stage check check-2", "route check fix/1/1",
+      "outputs fix fix/1/1", "stage note start/1"
+    )
+
+  // --- The whole way ---
+  testStagesOfOtherWorkersGetRunsOfTheirOwn =>
+    self.fx := self with: #(self agents)
+    id := self.fx start: "Fix it"
+    self.fx awaitClosed: id
+    self assert: (self turnsOf: id) equals: self wholeTurns
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    entered := (self events: #StageEntered of: id)
+      collect: [:e | "{e data at: "stage"} {e data at: "attempt"} {e data at: "mode"}"]
+    self
+      assert: entered
+      equals: #(
+        "triage 1 child", "fix 1 scope", "write 1 inline", "check 1 child", "write 2 inline",
+        "check 2 child", "note 1 inline"
+      )
+
+  /// An agent inherits the environment of the service, where the secrets of all
+  /// workers may be.
+  testAChildGetsNoSecretOfAnotherWorker =>
+    System setEnv: "CHILD_TEST_HELPERS" value: "value-of-the-helper"
+    System setEnv: "CHILD_TEST_REVIEWERS" value: "value-of-the-reviewer"
+    leaks := [:prompt |
+      (prompt includesSubstring: "larger task: `check`")
+        ifTrue: [{#says, "good value-of-the-helper value-of-the-reviewer"}]
+        ifFalse: [self answerTo: prompt]
+    ]
+    self.fx := self
+      with: #(#{#answers => leaks, #resumes => true, #repeats => true})
+      reviewer: "stub"
+      tweak: [:s |
+        #{"helper" => "HELPERS", "reviewer" => "REVIEWERS"} keysAndValuesDo: [:name :secret |
+          FactoryTreeFixture
+            write: s root
+            file: "workers/{name}/worker.md"
+            text: "---\ndescription: {name}\nharness:\n  type: stub\nsecrets:\n  - CHILD_TEST_{secret}\n---\nHelp.\n"
+        ]
+        s
+      ]
+    id := self.fx start: "Fix it"
+    self.fx awaitClosed: id
+    workers := (self events: #RunStarted of: id) collect: [:e | e data at: "worker"]
+    self assert: (workers take: 4) equals: #("helper", "foreman", "helper", "reviewer")
+    envs := self.fx director configs collect: [:c | c at: "env"]
+    helpers := #{"CHILD_TEST_HELPERS" => "value-of-the-helper", "CHILD_TEST_REVIEWERS" => ""}
+    self
+      assert: (envs take: 4)
+      equals: #(
+        helpers,
+        #{"CHILD_TEST_HELPERS" => "", "CHILD_TEST_REVIEWERS" => ""},
+        helpers,
+        #{"CHILD_TEST_HELPERS" => "", "CHILD_TEST_REVIEWERS" => "value-of-the-reviewer"}
+      )
+    text := (File readAll: (Journal pathIn: self.fx settings journalDir task: id)) unwrap
+    self assert: (text includesSubstring: "good *** ***")
+    self deny: (text includesSubstring: "value-of-the")
+
+  /// The agent that decides is ended while a child works, and goes on in its own
+  /// session after that.
+  testOneAgentAtATimeAndEachSessionGoesOn =>
+    self.fx := self with: #(self agents)
+    id := self.fx start: "Fix it"
+    self.fx awaitClosed: id
+    self assert: self.fx director mostAlive equals: 1
+    resumed := self.fx director configs collect: [:c | c at: "resumeSessionId" ifAbsent: ["new"]]
+    self
+      assert: resumed
+      equals: #("new", "new", "new", "new", "session-3", "new", "session-3", "session-2")
+    self
+      assert: self.fx director workspaces asSet size
+      equals: 1
+    workers := (self events: #RunStarted of: id)
+      collect: [:e | "{e data at: "runId"} {e data at: "worker"}"]
+    self
+      assert: workers
+      equals: #(
+        "triage-1 helper", "start/1 foreman", "fix/1/1 helper", "check-1 reviewer",
+        "fix/1/1 helper", "check-2 reviewer", "fix/1/1 helper", "start/1 foreman"
+      )
+
+  testTurnsOfASessionGoOnCounting =>
+    self.fx := self with: #(self agents)
+    id := self.fx start: "Fix it"
+    self.fx awaitClosed: id
+    turns := (self events: #RunTurnCompleted of: id)
+      select: [:e | (e data at: "runId") =:= "fix/1/1"]
+      |> collect: [:e | e data at: "turn"]
+    self assert: turns equals: #(1, 2, 3, 4, 5)
+
+  // --- Lost and killed ---
+
+  /// The session of the one who decides is gone when the child is done.
+  testADecidingAgentWhoseSessionIsLostIsReplaced =>
+    self.fx := self with: #(
+      self agents removeKey: #repeats,
+      self agents removeKey: #repeats,
+      self agents removeKey: #repeats,
+      self agents removeKey: #repeats,
+      #{#refuses => "unknown_session"},
+      self agents
+    )
+    id := self.fx start: "Fix it"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: ((self turnsOf: id) at: 5) equals: "route check fix/1/2"
+    self assert: (self turnsOf: id) size equals: 10
+
+  testAKilledChildIsResumed =>
+    quiet := #{#turns => #(#quiet)}
+    self.fx := self with: #(quiet, self agents)
+    id := self.fx start: "Fix it"
+    self.fx until: [self.fx director prompts size =:= 1]
+    task := self.fx taskFor: id
+    run := Erlang maps get: #run with: (Erlang sys get_state: task pid)
+    Erlang erlang exit: run pid with: #kill
+    self.fx awaitClosed: id
+    self assert: (self turnsOf: id) equals: self wholeTurns
+    self assert: ((self.fx director configs at: 2) at: "resumeSessionId") equals: "session-1"
+
+  testFromEveryEventOfItsJournalTheTaskGoesOnWithoutARecordedTurn =>
+    self.fx := self with: #(self agents)
+    id := self.fx start: "Fix it"
+    self.fx awaitClosed: id
+    path := Journal pathIn: self.fx settings journalDir task: id
+    lines := ((File readAll: path) unwrap split: "\n") reject: [:l | l isEmpty]
+    events := self.fx journal events: id
+    without := [:kinds | kinds reject: [:k | #(#RunEntered, #RunStarted) includes: k]]
+    whole := without value: (events collect: [:e | e kind])
+    1
+      to: events size - 1
+      do: [:n |
+        done := ((events take: n) select: [:e | e kind =:= #RunTurnCompleted]) size
+        self.fx die
+        File writeAll: path contents: ((lines take: n) join: "\n") ++ "\n"
+        again := self.fx revivedWith: #(self agents) tweak: [:x | x]
+        self.holder keep: again
+        self.fx := again
+        again awaitClosed: id
+        self assert: again director prompts size equals: 10 - done
+        // a child whose agent had not started yet is entered again
+        kinds := without value: (again kinds: id)
+        self
+          assert: (kinds reject: [:k | k =:= #StageEntered])
+          equals: (whole reject: [:k | k =:= #StageEntered])
+        self
+          assert: ((self turnsOf: id) collect: [:t | (t split: " ") take: 2])
+          equals: (self wholeTurns collect: [:t | (t split: " ") take: 2])
+      ]
+
+  // --- Signing in ---
+
+  /// Nobody is signed in to the reviewer's CLI. Tasks still get as far as they
+  /// can with the other one, then make room; one retry lets all go on.
+  /// The retry was a test of one harness. A dispatcher that starts later must not
+  /// take it for a test of the next one.
+  testARetryOfASignInIsOverWithTheNextHarness =>
+    door := Holder spawn
+    agents := self agents
+      at: #answers
+      put: [:prompt |
+        refused := (prompt includesSubstring: "larger task: `check`") and: [door held isNil]
+        // the route after `check` belongs to the other harness again
+        (prompt includesSubstring: "The stage `check` is done.")
+          ifTrue: [#held]
+          ifFalse: [refused ifTrue: ["not signed in"] ifFalse: [self answerTo: prompt]]
+      ]
+    made := self
+      with: #(agents)
+      reviewer: "other"
+      tweak: [:s | s withRegistry: (s registry register: "other" class: RunStubBackend)]
+    made dispatcher stop
+    made := made withDispatcher: (made newDispatcher: #child_test_dispatcher)
+    self.fx := made
+    a := made start: "a"
+    made until: [(made phaseOf: a) =:= #held]
+    door keep: true
+    self assert: (made dispatcher retry: a)
+    made director awaitHeld
+    door stop
+    made dispatcher kill
+    self.fx := made withDispatcher: (made newDispatcher: #child_test_dispatcher)
+    self assert: (self.fx phaseOf: a) equals: #running
+    self assert: self.fx dispatcher signInProblems equals: #()
+
+  testAStageWhoseHarnessIsPausedWaitsWithoutASlot =>
+    door := Holder spawn
+    agents := self agents
+      at: #answers
+      put: [:prompt |
+        refused := (prompt includesSubstring: "larger task: `check`") and: [door held isNil]
+        refused ifTrue: ["not signed in"] ifFalse: [self answerTo: prompt]
+      ]
+    self.fx := self
+      with: #(agents)
+      reviewer: "other"
+      tweak: [:s |
+        (s withMaxRuns: 1) withRegistry: (s registry register: "other" class: RunStubBackend)
+      ]
+    a := self.fx start: "a"
+    self.fx until: [(self.fx phaseOf: a) =:= #held]
+    self assert: ((self.fx statusOf: a) action
+      includesSubstring: "sign in to the CLI of harness 'other'"
+    )
+    b := self.fx start: "b"
+    c := self.fx start: "c"
+    self.fx until: [
+      (self.fx dispatcher signInProblems first)
+        includesSubstring: "to other, so no agent is started for it (2 waiting)"
+    ]
+    self assert: (self.fx phaseOf: b) equals: #queued
+    self assert: (self turnsOf: b) equals: (self wholeTurns take: 3)
+    self assert: (self turnsOf: c) equals: (self wholeTurns take: 3)
+    door keep: true
+    self assert: (self.fx dispatcher retry: a)
+    #(a, b, c) do: [:id |
+      self.fx awaitClosed: id
+      self assert: (self.fx kinds: id) last equals: #TaskCompleted
+      self assert: (self turnsOf: id) last equals: self wholeTurns last
+    ]
+    self assert: self.fx dispatcher signInProblems equals: #()
+    door stop

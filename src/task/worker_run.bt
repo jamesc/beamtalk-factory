@@ -15,6 +15,11 @@
 /// - The repositories are the worker's `requiredRepos`, or else those of the
 ///   factory that are not `deferred`. Without a `codeForge` they are on
 ///   github.com.
+/// - The runs of a task share one workspace, which the first of them builds. So
+///   each run brings the repositories and the setup commands of all workers of
+///   the blueprint, each once, and the secrets those commands need.
+/// - Secrets that the definition declares for somebody else are blank in the
+///   agent's environment and masked in what it says.
 /// - A runner's Docker image and machine shape are not honoured yet; its setup
 ///   commands are.
 typed Object subclass: WorkerRun
@@ -25,23 +30,45 @@ typed Object subclass: WorkerRun
       task: task :: String
       runId: runId :: String
       settings: settings :: FactorySettings -> Result(RunSpec, String) =>
+    self of: worker sharedWith: #() in: factory task: task runId: runId settings: settings
+
+  /// `sharers` are all workers that use the same workspace; their order is that
+  /// of the setup. One that the definition no longer has only counts when its own
+  /// run starts.
+  class of: worker :: String
+      sharedWith: sharers :: List(String)
+      in: factory :: Factory | Nil
+      task: task :: String
+      runId: runId :: String
+      settings: settings :: FactorySettings -> Result(RunSpec, String) =>
     factory isNil ifTrue: [^Result error: "no factory definition has loaded from {settings root}"]
     found := factory worker: worker
     found isNil ifTrue: [^Result error: "the factory definition has no worker '{worker}'"]
     own := found settings
     harness := own harness
       ifNil: [Harness type: settings defaultHarness model: own model reasoningLevel: nil auth: nil]
-    runnerName := own runner
-    runner := runnerName isNil ifTrue: [nil] ifFalse: [factory runner: runnerName]
+    names := (sharers includes: worker) ifTrue: [sharers] ifFalse: [sharers add: worker]
+    all := names flatMap: [:name |
+      w := factory worker: name
+      w isNil ifTrue: [#()] ifFalse: [#(w)]
+    ]
+    repositories := self repositoriesOfAll: all in: factory
+    clash := self clashIn: repositories
+    clash isNil ifFalse: [^Result error: clash]
+    secrets := self secretsOf: own harness: harness
     fields := #{
       #runId => runId,
       #worker => worker,
       #harnessType => harness type,
       #root => settings workspacesDir,
       #workspaceKey => task,
-      #setupCommands => (runner isNil ifTrue: [#()] ifFalse: [runner setupCommands]),
-      #repositories => (self repositoriesOf: found in: factory),
-      #secretNames => (self secretsOf: own harness: harness),
+      #setupCommands => (self setupOf: all in: factory),
+      #repositories => repositories,
+      #secretNames => secrets,
+      #setupSecretNames => (self setupSecretsOf: all in: factory without: secrets),
+      #otherSecretNames => ((self secretsDeclaredIn: factory)
+        reject: [:name | secrets includes: name]
+      ),
       #model => harness model,
       #reasoning => harness reasoningLevel,
       #skills => found skills,
@@ -51,9 +78,62 @@ typed Object subclass: WorkerRun
     Result ok: (RunSpec new: (fields merge: settings runOptions))
 
   class secretsOf: own :: Settings harness: harness :: Harness -> List(String) =>
-    auth := harness auth
-    name := auth isNil ifTrue: [nil] ifFalse: [auth secretName]
+    name := self authSecretOf: harness
     name isNil ifTrue: [own secrets] ifFalse: [(own secrets add: name) unique]
+
+  /// Every secret that the definition names, whoever it is for.
+  class secretsDeclaredIn: factory :: Factory -> List(String) =>
+    settings := (factory workers collect: [:w :: Worker | w settings])
+      ++ (factory automations collect: [:a :: Automation | a settings])
+      ++ (factory scorers collect: [:s :: Scorer | s settings])
+    named := (settings collect: [:s :: Settings | self authSecretOf: s harness])
+      ++ (factory webhooks collect: [:w :: WebhookSpec | w secretName])
+      ++ (factory runners collect: [:r :: RunnerSpec | r registryCredentialSecretName])
+    names := factory secrets ++ (settings flatMap: [:s :: Settings | s secrets])
+    named do: [:name | (name isNil or: [name =:= ""]) ifFalse: [names := names add: name]]
+    names unique
+
+  class authSecretOf: harness :: Harness | Nil -> String | Nil =>
+    harness isNil ifTrue: [^nil]
+    auth := harness auth
+    auth isNil ifTrue: [nil] ifFalse: [auth secretName]
+
+  /// The setup commands of the runners of `workers`, each runner once.
+  class setupOf: workers :: List(Worker) in: factory :: Factory -> List(String) =>
+    names := workers
+      inject: #()
+      into: [:acc :w |
+        name := w settings runner
+        (name isNil or: [acc includes: name]) ifTrue: [acc] ifFalse: [acc add: name]
+      ]
+    names flatMap: [:name | (factory runner: name) setupCommands]
+
+  /// What the setup of `workers` needs besides `known`.
+  class setupSecretsOf: workers :: List(Worker)
+      in: factory :: Factory
+      without: known :: List(String) -> List(String) =>
+    needed := workers reject: [:w :: Worker | (self setupOf: #(w) in: factory) isEmpty]
+    names := needed flatMap: [:w :: Worker | w settings secrets]
+    names unique reject: [:name | known includes: name]
+
+  class repositoriesOfAll: workers :: List(Worker) in: factory :: Factory -> List(Dictionary) =>
+    workers
+      inject: #()
+      into: [:acc :w | acc ++ ((self repositoriesOf: w in: factory) reject: [:r | acc includes: r])]
+
+  /// Why `repositories` don't fit in one workspace, or nil.
+  class clashIn: repositories :: List(Dictionary) -> String | Nil =>
+    urls := #{}
+    repositories do: [:r |
+      name := r at: "name"
+      url := r at: "url"
+      other := urls at: name ifAbsent: [nil]
+      other isNil ifFalse: [
+        ^"the workers of this task share a workspace, but need two repositories named '{name}': {other} and {url}"
+      ]
+      urls := urls at: name put: url
+    ]
+    nil
 
   class repositoriesOf: worker :: Worker in: factory :: Factory -> List(Dictionary) =>
     named := worker requiredRepos isEmpty

@@ -12,7 +12,8 @@
 /// `gate`, if any. A run resumes by `sessionId` in `workspace`.
 ///
 /// A second `RunStarted` with the same run and session says that the run was
-/// resumed; its turns go on counting. `attemptsWithoutTurn` counts every start
+/// resumed; its turns go on counting. In a blueprint other runs may have come
+/// between, so `runs` has every one that started, by id. `attemptsWithoutTurn` counts every start
 /// of an agent: attempts and resumes. A resume that the backend couldn't do is
 /// followed by the next attempt, and the two count as one. In a blueprint the
 /// worker of a scope does several stages in one session. There `RunEntered` is
@@ -45,6 +46,7 @@ typed Value subclass: TaskState
   field: attemptsWithoutTurn :: Integer = 0
   /// How many runs each scope's session has had; see `JournalEvent runEntered:`.
   field: scopeRuns :: Dictionary(String, Integer) = #{}
+  field: runs :: Dictionary(String, RecordedRun) = #{}
   /// The last thing recorded is that the run was resumed.
   field: resumed :: Boolean = false
   field: gate :: String | Nil = nil
@@ -55,13 +57,32 @@ typed Value subclass: TaskState
 
   isClosed -> Boolean => self.status =:= #closed
 
-  /// One that a live journal made before a build with these fields was loaded.
-  /// No task of that time had stages with sessions.
-  upgraded -> TaskState => (self withFormat: 1) withScopeRuns: #{}
+  /// Whether an earlier build made it, which a live journal or task still has
+  /// when this one is loaded.
+  isOld -> Boolean => (self hasField: #runs) not
+
+  /// As this build has it. An earlier one knew the last run only.
+  upgraded -> TaskState =>
+    known := (self.runId isNil or: [self.backend isNil])
+      ifTrue: [#{}]
+      ifFalse: [
+        #{
+          self.runId => (RecordedRun
+            worker: (self.worker ifNil: [""])
+            backend: (self.backend ifNil: [""])
+            sessionId: self.sessionId
+            workspace: self.workspace
+            turns: self.turns
+          )
+        }
+      ]
+    self withFormat: ((self hasField: #format) ifTrue: [self.format] ifFalse: [1])
+      |> withScopeRuns: ((self hasField: #scopeRuns) ifTrue: [self.scopeRuns] ifFalse: [#{}])
+      |> withRuns: known
 
   /// The state after `event`. The event id must follow `lastEventId`.
   applying: event :: JournalEvent -> TaskState =>
-    (self hasField: #scopeRuns) ifFalse: [^self upgraded applying: event]
+    self isOld ifTrue: [^self upgraded applying: event]
     d := event data
     base := self withLastEventId: event eventId
     event isTerminal ifTrue: [^(base withStatus: #closed) withTerminalKind: event kind]
@@ -70,8 +91,7 @@ typed Value subclass: TaskState
       #StageEntered -> self stageEntered: d from: base;
       #RunEntered -> self runEntered: d from: base;
       #RunStarted -> self runStarted: d from: base;
-      #RunTurnCompleted ->
-        base withTurns: self.turns + 1 |> withAttemptsWithoutTurn: 0 |> withResumed: false;
+      #RunTurnCompleted -> self turnCompleted: (d at: "runId") from: base;
       #StageCompleted -> base withStageCompleted: true;
       #TransitionChosen -> base withNextStage: (d at: "to");
       #GateOpened -> base withGate: (d at: "gate");
@@ -105,14 +125,33 @@ typed Value subclass: TaskState
       |> withWorkspace: nil
       |> withTurns: 0
 
+  turnCompleted: runId :: String from: base :: TaskState -> TaskState =>
+    known := self.runs at: runId ifAbsent: [nil]
+    runs := known isNil
+      ifTrue: [self.runs]
+      ifFalse: [self.runs at: runId put: (known withTurns: known turns + 1)]
+    base withTurns: self.turns + 1
+      |> withRuns: runs
+      |> withAttemptsWithoutTurn: 0
+      |> withResumed: false
+
   runStarted: d :: Dictionary(String, Dynamic) from: base :: TaskState -> TaskState =>
-    sameRun := (d at: "runId") =:= self.runId
-    again := sameRun and: [self.backend notNil and: [(d at: "sessionId") =:= self.sessionId]]
-    base withRunId: (d at: "runId")
+    id := d at: "runId"
+    known := self.runs at: id ifAbsent: [nil]
+    turns := known isNil ifTrue: [0] ifFalse: [known turns]
+    again := known notNil and: [(d at: "sessionId") =:= known sessionId]
+    run := RecordedRun
+      worker: (d at: "worker")
+      backend: (d at: "backend")
+      sessionId: (d at: "sessionId")
+      workspace: (d at: "workspace")
+      turns: turns
+    base withRunId: id
+      |> withRuns: (self.runs at: id put: run)
       |> withWorker: (d at: "worker")
       |> withBackend: (d at: "backend")
       |> withSessionId: (d at: "sessionId")
       |> withWorkspace: (d at: "workspace")
-      |> withTurns: (sameRun ifTrue: [self.turns] ifFalse: [0])
+      |> withTurns: turns
       |> withAttemptsWithoutTurn: self.attemptsWithoutTurn + (again ifTrue: [1] ifFalse: [0])
       |> withResumed: again

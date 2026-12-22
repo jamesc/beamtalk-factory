@@ -11,10 +11,11 @@ left alone until every task is over. Then each journal must read cleanly and
 hold every event of a completed task exactly once, no prompt may have been sent
 after its turn was recorded, and no agent may have outlived its service.
 
-The tasks are of four kinds, told apart by the start of their id:
+The tasks are of five kinds, told apart by the start of their id:
 
 t-  no blueprint: one turn
 b-  a blueprint with a loop and one bad routing choice
+n-  a stage of another worker, and one with stages of its own
 c-  its routing turn never ends, so a person has to cancel it in that turn
 h-  is held after three bad choices, and goes on once a person retries it
 """
@@ -35,9 +36,9 @@ WORKSPACES = os.path.expanduser("~/.beamtalk/workspaces")
 RUNS = ["RunEntered", "RunStarted"]
 
 
-def stage(name, to):
-    return {"name": name, "displayName": None, "description": None, "worker": "foreman", "inputs": None,
-            "outputs": None, "prompt": f"Do {name}.", "scope": None, "gates": [], "to": to}
+def stage(name, to, worker="foreman", scope=None):
+    return {"name": name, "displayName": None, "description": None, "worker": worker, "inputs": None,
+            "outputs": None, "prompt": f"Do {name}.", "scope": scope, "gates": [], "to": to}
 
 
 BLUEPRINT = {
@@ -48,6 +49,21 @@ BLUEPRINT = {
 }
 
 
+# The foreman decides after `one`, `helper` drives the stages of `deep`, and the
+# others are child runs.
+NESTED = {
+    "worker": "foreman",
+    "start": [{"stage": "one", "when": None}],
+    "stages": [
+        stage("one", [{"stage": "deep", "when": "It is hard."}, {"stage": "end", "when": "It is done."}], "helper"),
+        stage("deep", [{"stage": "two", "when": None}], "helper", {
+            "worker": "helper",
+            "start": [{"stage": "three", "when": None}],
+            "stages": [stage("three", [{"stage": "four", "when": None}], "helper"),
+                       stage("four", [{"stage": "end", "when": None}], "reviewer")]}),
+        stage("two", [{"stage": "end", "when": None}]),
+    ],
+}
 OVER = ("TaskCompleted", "TaskFailed", "TaskCancelled")
 
 
@@ -59,12 +75,18 @@ def enter(name):
     return [f"TransitionChosen {name}", f"StageEntered {name}"]
 
 
-ONE = enter("one") + turn("stage-one") + ["StageCompleted one"]
-TWO = enter("two") + turn("stage-two") + ["StageCompleted two", "TransitionChosen end", "TaskCompleted"]
+def whole(name):
+    return enter(name) + turn("stage-" + name) + ["StageCompleted " + name]
+
+
+ONE = whole("one")
+TWO = whole("two") + ["TransitionChosen end", "TaskCompleted"]
 # What the journal of each kind of task must say, without the starts of runs.
 WHOLE = {
     "t": ["TaskCreated", "StageEntered foreman", "RunTurnCompleted", "StageCompleted foreman", "TaskCompleted"],
     "b": ["TaskCreated"] + ONE + turn("route-one") + turn("again-one") + ONE + turn("route-one") + TWO,
+    "n": (["TaskCreated"] + ONE + turn("route-one") + enter("deep") + whole("three") + whole("four")
+          + ["TransitionChosen end", "StageCompleted deep"] + TWO),
     "c": ["TaskCreated"] + ONE + ["TaskCancelled"],
     "h": ["TaskCreated"] + ONE + turn("route-one") + 3 * turn("again-one") + TWO,
 }
@@ -104,6 +126,9 @@ class Service:
               "  - owner: acme\n    name: app\n    deferred: true\nworkerDefaults:\n  model: m\n")
         write(base + "/tree/workers/foreman/worker.md",
               "---\nworkerRole: foreman\nharness:\n  type: claude-code\n---\nDo work.\n")
+        for name in ["helper", "reviewer"]:
+            write(f"{base}/tree/workers/{name}/worker.md",
+                  f"---\ndescription: {name}\nharness:\n  type: claude-code\n---\nDo work.\n")
         self.env = dict(os.environ, FACTORY_ROOT=base + "/tree", FACTORY_DATA=self.data,
                         FACTORY_MAX_ATTEMPTS="100000", FACTORY_MAX_RUNS="8", FAKE_LOG=self.log,
                         PATH=base + "/bin:" + os.environ["PATH"])
@@ -111,7 +136,7 @@ class Service:
     def add_task(self, task):
         data = {"source": "manual", "prompt": "p", "target": "foreman"}
         if task[0] != "t":
-            data["blueprint"] = BLUEPRINT
+            data["blueprint"] = NESTED if task[0] == "n" else BLUEPRINT
         event = {"v": 1 if task[0] == "t" else 2, "id": 1, "task": task, "at": int(time.time() * 1000),
                  "kind": "TaskCreated", "data": data}
         write(f"{self.data}/journal/{task}.jsonl", json.dumps(event) + "\n")
@@ -278,6 +303,9 @@ def problems_of(service, task):
             found.append(f"{task}: was asked {name} when {count} turns were recorded, which are {turns}")
     outputs = [e["data"]["outputs"].get("text") for e in events if e["kind"] == "StageCompleted"]
     texts = [e["data"].get("text") for e in events if name_of(e).startswith("RunTurnCompleted stage-")]
+    if task[0] == "n":
+        # `deep` hands over what its last stage did.
+        texts[3:3] = texts[2:3]
     if task[0] != "t" and (outputs != texts or None in texts):
         found.append(f"{task}: the outputs {outputs} are not what the agents said: {texts}")
     return found
@@ -295,12 +323,13 @@ def name_of(event):
 def names_of(events):
     """The names of all but the starts of runs.
 
-    A question asked once more is `again-`, not `route-`. Without a blueprint a
-    new attempt enters the stage again, which counts as one.
+    A question asked once more is `again-`, not `route-`. A new attempt of
+    another worker, and of a task without a blueprint, enters the stage again,
+    which counts as one.
     """
     names = []
     for name in [name_of(e) for e in events if e["kind"] not in RUNS]:
-        if name == "StageEntered foreman" and names[-1:] == [name]:
+        if name.startswith("StageEntered") and names[-1:] == [name]:
             continue
         again = name.replace(" route-", " again-")
         names.append(again if names and names[-1] in (name, again) and again != name else name)
@@ -324,8 +353,8 @@ def main():
     service = Service(base)
     problems = []
     try:
-        # Of twelve tasks four have a blueprint.
-        tasks = [f"{'tttttbtbtcth'[n % 12]}-{n:03}" for n in range(count)]
+        # Of twelve tasks six have a blueprint.
+        tasks = [f"{'ttnttbtbncth'[n % 12]}-{n:03}" for n in range(count)]
         for task in tasks:
             service.add_task(task)
         for n in range(rounds):
