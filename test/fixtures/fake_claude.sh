@@ -6,12 +6,15 @@
 # then for each user message an init, a reply holding the token, and a result.
 # A prompt with HANG gets no answer. Runs in <tmp>/ws/<key>; its process (and
 # group) id goes to <tmp>/pid. With <tmp>/forgotten it knows no session to
-# resume and exits; with <tmp>/swapped it resumes another one.
+# resume and exits; with <tmp>/swapped it resumes another one; with
+# <tmp>/rejected it fails the first turn of a resume with that file's text.
 sid=fresh-session
+rejected=
 while [ $# -gt 0 ]; do
   if [ "$1" = --resume ]; then
     sid=$2
     [ -e ../../forgotten ] && exit 1
+    [ -e ../../rejected ] && rejected=$(cat ../../rejected)
     [ -e ../../swapped ] && sid=other-session
   fi
   shift
@@ -19,6 +22,10 @@ done
 echo $$ > ../../pid
 echo '{"type":"system","subtype":"hook"}'
 while read -r line; do
+  if [ -n "$rejected" ]; then
+    echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["'"$rejected"'"]}'
+    exit 1
+  fi
   case "$line" in *HANG*) exec sleep 600 ;; esac
   case "$line$([ -e ../../forgotten ] && echo again)" in *again) ;; *DIE*)
     echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
