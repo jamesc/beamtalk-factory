@@ -142,7 +142,10 @@ typed Server subclass: Task
   /// Who waits to hear whether the held task goes on.
   state: retriers :: List(ReplyTo) = #()
   /// Who waits to hear that their answer at the gate is on disk.
-  state: answerer :: ReplyTo | Nil = nil
+  state: answerers :: List(ReplyTo) = #()
+  /// The last answer that was taken, and the event of the question it is for.
+  state: taken :: GateAnswer | Nil = nil
+  state: takenFor :: Integer = 0
 
   initialize -> Nil =>
     self.position := TaskState forTask: self.taskId
@@ -250,8 +253,19 @@ typed Server subclass: Task
 
   /// Records what a person answered, and goes on. `event` is the id of the
   /// `GateOpened` that they saw, or nil for whichever is open. `waiter` hears
-  /// true once the answer is on disk, or why there is none.
+  /// true once the answer is on disk, or why there is none. The same answer to
+  /// the same question again, as after a double click, is taken for the first.
   answer: given :: GateAnswer opened: event :: Integer | Nil for: waiter :: ReplyTo -> Nil =>
+    again := event notNil and: [self.takenFor =:= event and: [self.taken =:= given]]
+    onItsWay := self.outbox anySatisfy: [:e :: JournalEvent | e kind =:= #GateAnswered]
+    (again and: [onItsWay not]) ifTrue: [
+      waiter reply: true
+      ^nil
+    ]
+    (again and: [self.heldFor isNil]) ifTrue: [
+      self.answerers := self.answerers add: waiter
+      ^nil
+    ]
     why := self objectionTo: given opened: event
     why isNil ifFalse: [
       refusal :: Error := FactoryError
@@ -262,7 +276,9 @@ typed Server subclass: Task
       waiter replyError: refusal
       ^nil
     ]
-    self.answerer := waiter
+    self.answerers := #(waiter)
+    self.taken := given
+    self.takenFor := self openGateEvent
     self write: (JournalEvent
       gateAnswered: given gate
       answer: given answer
@@ -275,7 +291,7 @@ typed Server subclass: Task
     problem isNil ifFalse: [^problem]
     self.heldFor isNil ifFalse: [^"task {self.taskId} is held: {self.heldFor}; {self.heldAction}"]
     open := self openedGate
-    (open isNil or: [self.cancelling]) ifTrue: [^"task {self.taskId} is not waiting at a gate"]
+    open isNil ifTrue: [^"task {self.taskId} is not waiting at a gate"]
     open name =:= given gate ifFalse: [
       ^"task {self.taskId} is waiting at the gate '{open name}', not '{given gate take: 100}'"
     ]
@@ -286,12 +302,16 @@ typed Server subclass: Task
       ifTrue: [nil]
       ifFalse: ["task {self.taskId} is busy with its journal; look at its status, then try again"]
 
-  /// Tells the one who answered how that went.
+  /// The event of the question that is open, or 0.
+  openGateEvent -> Integer =>
+    open := self openedGate
+    open isNil ifTrue: [0] ifFalse: [open event]
+
+  /// Tells those who answered how that went.
   answered: err :: Error | Nil -> Nil =>
-    waiter := self.answerer
-    waiter isNil ifTrue: [^nil]
-    self.answerer := nil
-    err isNil ifTrue: [waiter reply: true] ifFalse: [waiter replyError: err]
+    waiters := self.answerers
+    self.answerers := #()
+    waiters do: [:waiter | err isNil ifTrue: [waiter reply: true] ifFalse: [waiter replyError: err]]
     nil
 
   answerNotRecorded: why :: String -> Nil =>
@@ -526,7 +546,8 @@ typed Server subclass: Task
       holdFor: "the journal file ends at event {last}, but event {self.position lastEventId} had been written"
       action: "compare the file with its .corrupt copy, then retry or cancel the task"
     self.outbox := #()
-    self answerNotRecorded: "the answer was not recorded, since the task's journal is damaged"
+    // So the same answer can be given again.
+    self.taken := nil
     self.position := found isNil ifTrue: [TaskState forTask: self.taskId] ifFalse: [found]
     self journalWorks
     self.cancelling ifTrue: [self pump]
@@ -766,6 +787,7 @@ typed Server subclass: Task
     self.waitingFor := nil
     Logger error: "task {self.taskId} is held: {why}; {action}"
     self retryRefused: "task {self.taskId} is still held: {why}; {action}"
+    self answerNotRecorded: "the answer is not recorded, since task {self.taskId} is held now: {why}; {action}. Look at the task's status after that"
     self stopRun
     self releaseSlot
 
@@ -885,6 +907,5 @@ typed Server subclass: Task
   // --- The end ---
   over -> Nil =>
     self retryRefused: "task {self.taskId} is over"
-    self answerNotRecorded: "task {self.taskId} is over"
     self stop
     nil

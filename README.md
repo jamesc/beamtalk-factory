@@ -141,15 +141,19 @@ t-1  gate  stage write  attempt 1
     gate signoff asks: The change deletes something. Is that right?
     the agent's reason: hello.txt is replaced.
     an answer gives: 'approved', or 'revise' and what to do instead
-    to do: answer t-1 signoff <text>
+    to do: answer t-1 signoff@7 <text>
 ```
 
 Look at the stage's output in the journal or at its work in the task's workspace, then
 answer in your own words:
 
 ```bash
-beamtalk run --connect Main main: -- answer t-1 signoff "revise: keep the old greeting too"
+beamtalk run --connect Main main: -- answer t-1 signoff@7 "revise: keep the old greeting too"
 ```
+
+`signoff@7` is the question that `status` showed. A loop can come to the same gate
+again with other work and a new number, so an answer has to name both, and one to an
+older question is refused.
 
 ## Building
 
@@ -200,7 +204,7 @@ beamtalk run --connect Main main: -- start "Fix the login page"   # prints the t
 beamtalk run --connect Main main: -- status
 beamtalk run --connect Main main: -- cancel <task>
 beamtalk run --connect Main main: -- retry <task>
-beamtalk run --connect Main main: -- answer <task> <gate> <text>
+beamtalk run --connect Main main: -- answer <task> <gate>@<number> <text>
 ```
 
 or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
@@ -242,11 +246,11 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   workspace with the repositories and the runner's setup commands of all workers
   in the blueprint, so the `requiredRepos` of a worker say what is there for it,
   not what it is kept from. All secrets those setup commands need must be set from
-  the start; an agent only gets those of its own worker.
+  the start.
 - **Answers at a gate.** Only an answer to the question that is open counts. The
   journal keeps it word for word, unmasked, with who gave it and through what; so
   don't put a secret in an answer. From the command line, "who" is the account
-  the service runs under. The agents get the answer in the same words, but it is an
+  the service runs under, if its environment names it. The agents get the answer in the same words, but it is an
   agent that reads it and picks the way on. `status` shows its choice and its reason
   after that, and `cancel` stops a task that took the wrong one.
 - **A gate doesn't hold back an agent with a shell.** Whoever can run commands
@@ -255,8 +259,8 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   tell such an answer from yours.
 - **What agents write is in the journal.** For a task with a blueprint, the last
   message of each turn is kept, up to 32 KiB, since later stages work from it.
-  Values of the secrets the run was given are masked in it first. That can't know
-  other secrets, such as one the agent read from a file, nor one that the agent
+  Values of the secrets that the definition declares are masked in it first. That
+  can't know other secrets, such as one the agent read from a file, nor one that the agent
   splits up or encodes. A choice from the list is kept even if it looks like a
   secret, since its words are those of the definition. So the journal's directory
   and files are readable by their owner only (0700 and 0600); a service that finds
@@ -281,7 +285,13 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   checkouts and not into them, so they don't show in a checkout's `git status`:
   `.claude/skills` for Claude Code, `.agents/skills` for Codex. Each agent start
   writes them afresh.
-- **Secrets.** Refer to a secret by name, as `${NAME}`. Values written out in the
+- **Secrets.** Refer to a secret by name, as `${NAME}`. An agent gets those of its
+  own worker. Any other secret that the definition declares is blank in its
+  environment, so a worker that needs one has to declare it too, also if that is
+  the key its CLI signs in with. All of them are masked in the journal and the
+  log. The rest of the service's environment is passed on to the agent as it is, so
+  don't start the service with secrets that the definition doesn't declare. An
+  agent can also read what the service's user can read, such as a `.env` file. Values written out in the
   `env` or `headers` of an MCP server are masked in the journal and the log. Those
   in its `args` are not: if the agent repeats one, it can end up in there.
 - **Workspaces are never deleted.** Each task has its own under
@@ -308,6 +318,10 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   http://127.0.0.1:8630/api/tasks                  # starts a task
 ```
 
+- **When a task can't be started**, the answer says what to do. 400: the request
+  is wrong. 503 with `Retry-After`: not now, for example while the definition is
+  loading. 504: no answer came, and the task may exist, so look before you try
+  again.
 - **Who can use it.** It listens on the loopback address only and has no login:
   every program and user on the machine can read it, start tasks and answer at a
   gate, and that includes an agent that is allowed to make HTTP requests. The
