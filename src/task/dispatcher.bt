@@ -38,6 +38,10 @@ typed Server subclass: Dispatcher
   /// How often in a row the journal could not say which tasks are open.
   state: recoverFailures :: Integer = 0
 
+  /// How long a cancel may take before the caller hears why it isn't done. A
+  /// call to this actor times out after 5 s.
+  state: cancelNoticeMs :: Integer = 4000
+
   class maxCrashes -> Integer => 5
 
   /// A task that ran for this long since its last crash counts from zero.
@@ -119,15 +123,17 @@ typed Server subclass: Dispatcher
     id
 
   /// Closes an open task and stops its run. Answers how it ended:
-  /// `#TaskCancelled`, unless it was over before that.
+  /// `#TaskCancelled`, unless it was over before that. Raises if that can't be
+  /// recorded for some seconds; the task is then cancelled as soon as it can.
   cancel: id :: String -> Symbol =>
     self checkOpen: id selector: #cancel:
     waiter := self deferReply
     waiters := self.cancels at: id ifAbsent: [#()]
     self.cancels := self.cancels at: id put: (waiters add: waiter)
+    Timer send: {#cancelOverdue, id, waiter} to: self after: self.cancelNoticeMs
     task := self.tasks at: id ifAbsent: [nil]
     // One that has crashed has no actor; `watch:as:` tells the new one.
-    task isNil ifTrue: [self startAgain: id] ifFalse: [task cancelFor: waiter!]
+    task isNil ifTrue: [self startAgain: id] ifFalse: [task cancel!]
     #TaskCancelled
 
   /// Starts a crashed task because a person asks for it. If that fails, it stays
@@ -139,12 +145,31 @@ typed Server subclass: Dispatcher
     self hold: id because: "its actor could not be started"
     false
 
-  /// Lets a held task go on. False if it was not held.
+  /// `waiter` is about to time out. The cancel itself stays wanted.
+  cancelOverdue: id :: String for: waiter :: ReplyTo -> Nil =>
+    waiters := self.cancels at: id ifAbsent: [#()]
+    (waiters includes: waiter) ifFalse: [^nil]
+    // The key stays, so that a new actor for the task hears of the cancel too.
+    self.cancels := self.cancels at: id put: (waiters reject: [:w | w =:= waiter])
+    task := self.tasks at: id ifAbsent: [nil]
+    found := [task status reason] on: Error do: [:_ | nil]
+    why := found ifNil: ["the journal has not confirmed it"]
+    waiter replyError: (self
+      unavailable: "the agent of task {id} is stopped, but the cancel is not recorded yet: {why}. It will be once the journal can be written. If the service is restarted before that, the task goes on: cancel it again"
+      selector: #cancel:
+    )
+    nil
+
+  /// Lets a held task go on. False if it was not held. Raises if it is held
+  /// again at once.
   retry: id :: String -> Boolean =>
     self checkOpen: id selector: #retry:
     (self.broken includes: id) ifTrue: [^self startAgain: id]
     task := self.tasks at: id ifAbsent: [nil]
-    task isNil ifTrue: [false] ifFalse: [task retry]
+    task isNil ifTrue: [^false]
+    waiter := self deferReply
+    task retryFor: waiter!
+    true
 
   /// Every open task, oldest first.
   status -> List(TaskStatus) =>
@@ -250,13 +275,14 @@ typed Server subclass: Dispatcher
     ref := [task monitor] on: Error do: [:_ | nil]
     ref isNil ifTrue: [^self crashed: id]
     self.monitors := self.monitors at: ref put: id
-    (self.cancels at: id ifAbsent: [#()]) do: [:waiter | task cancelFor: waiter!]
+    (self.cancels includesKey: id) ifTrue: [task cancel!]
     nil
 
   handleInfo: msg :: Object -> Nil =>
     msg match: [
       {#DOWN, ref, #process, _, reason} -> self down: ref reason: reason;
       {#relaunch, id} -> self relaunch: id;
+      {#cancelOverdue, id, waiter} -> self cancelOverdue: id for: waiter;
       #recover -> self recover;
       _ -> nil
     ]
@@ -275,13 +301,12 @@ typed Server subclass: Dispatcher
     ]
     self crashed: id
 
-  /// Answers those who asked to cancel a task that is over by now. The task has
-  /// told those it knew of, and a second answer does nothing; but it may have
-  /// ended before it heard of all.
+  /// Answers those who asked to cancel a task that is over by now. Only this
+  /// actor does, since a second answer would stay in the caller's mailbox.
   tellWaitersOf: id :: String -> Nil =>
     waiters := self.cancels at: id ifAbsent: [#()]
-    waiters isEmpty ifTrue: [^nil]
     self.cancels := self.cancels removeKey: id
+    waiters isEmpty ifTrue: [^nil]
     state := [self.journal task: id] on: Error do: [:_ | nil]
     how := state isNil ifTrue: [nil] ifFalse: [state terminalKind]
     err := self
