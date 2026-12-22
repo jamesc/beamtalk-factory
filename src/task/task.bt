@@ -117,6 +117,9 @@ typed Server subclass: Task
   state: heldAction :: String | Nil = nil
   /// A person allowed one attempt beyond the limit.
   state: allowed :: Boolean = false
+  /// A person allowed what the walk holds the task for. That is used up by a turn
+  /// or a stage on disk, not by a run that ended without one.
+  state: goAhead :: Boolean = false
   state: cancelling :: Boolean = false
   /// A person asked for it to go on, and the dispatcher has not heard it yet.
   state: retried :: Boolean = false
@@ -208,7 +211,10 @@ typed Server subclass: Task
     self.retriers := self.retriers add: waiter
     self unhold
     self.allowed := true
+    self.goAhead := true
     self.retried := true
+    // What the last run came to may be long out of date.
+    self.outcome := nil
     self load
 
   retryRefused: why :: String -> Nil =>
@@ -243,9 +249,10 @@ typed Server subclass: Task
     (asked isNil or: [self isBlueprint not]) ifTrue: [^self write: event plain]
     self write: (event asked: asked purpose stage: asked stage)
 
-  /// Without a run this comes from one that was told to stop.
+  /// Without a run this comes from one that was told to stop. No id was kept of
+  /// one that an earlier build started before this one was loaded.
   isCurrent: runId :: String -> Boolean =>
-    self.run notNil and: [runId =:= self.runId]
+    self.run notNil and: [runId =:= self.runId or: [self.runId isEmpty]]
 
   run: runId :: String event: event :: RunEvent -> Nil =>
     ((self isCurrent: runId) and: [event isFromModel]) ifTrue: [self noteModel]
@@ -356,8 +363,17 @@ typed Server subclass: Task
   apply: event :: JournalEvent -> Nil =>
     self.position := self.position applying: event
     walk := self.walk
-    self.walk := walk isNil ifTrue: [self walkFrom: event] ifFalse: [walk applying: event]
+    walk isNil ifFalse: [
+      self.walk := walk applying: event
+      ^nil
+    ]
+    // A task from a build without walks gets one from `advance`.
+    event kind =:= #TaskCreated ifTrue: [self.walk := self walkFrom: event]
     nil
+
+  /// The settings may be of a build that had no such limit.
+  maxStages -> Integer =>
+    (self.settings hasField: #maxStages) ifTrue: [self.settings maxStages] ifFalse: [50]
 
   /// The walk of a task that begins with `event`.
   walkFrom: event :: JournalEvent -> TaskWalk =>
@@ -370,7 +386,7 @@ typed Server subclass: Task
         BlueprintWalk new: #{
           #blueprint => blueprint,
           #request => request,
-          #maxStages => self.settings maxStages
+          #maxStages => self maxStages
         };
       Result error: why -> [
         self.walkProblem := why
@@ -383,6 +399,7 @@ typed Server subclass: Task
     self journalWorks
     self apply: event
     self.outbox := self.outbox rest
+    (#(#RunTurnCompleted, #StageEntered) includes: event kind) ifTrue: [self.goAhead := false]
     starter := self.starter
     starter isNil ifFalse: [
       starter reply: self.taskId
@@ -484,7 +501,11 @@ typed Server subclass: Task
     ]
     (self.run notNil and: [self.asked notNil or: [self.ending]]) ifTrue: [^nil]
     walk := self.walk
-    walk isNil ifTrue: [^nil]
+    // A task that a build without walks left here.
+    walk isNil ifTrue: [^self load]
+    // Before the walk is asked: it may want to hold the task for a question that
+    // this run was about to ask again.
+    self settleOutcome ifFalse: [^nil]
     decision := walk next
     decision match: [
       hold :: HoldTask -> self hold: hold;
@@ -494,7 +515,7 @@ typed Server subclass: Task
 
   hold: decision :: HoldTask -> Nil =>
     next := decision otherwise
-    (self.allowed and: [next notNil]) ifTrue: [^self carryOut: next]
+    (self.goAhead and: [next notNil]) ifTrue: [^self carryOut: next]
     self endRun ifFalse: [^nil]
     self holdFor: (self.walkProblem ifNil: [decision reason]) action: decision action
 
@@ -533,16 +554,35 @@ typed Server subclass: Task
       self.runSession =:= x session ifTrue: [self send: x] ifFalse: [self endRun]
       ^nil
     ]
-    outcome := self.outcome
-    self.outcome := nil
-    (outcome notNil and: [outcome status =:= #failed])
-      ifTrue: [^self write: (JournalEvent taskFailed: (self reasonFrom: outcome error))]
-    (outcome notNil and: [outcome status =:= #cannotResume]) ifTrue: [self.sessionLost := true]
-    (outcome notNil and: [outcome status =:= #workspaceBusy]) ifTrue: [^self comeBack: outcome]
-    outcome isNil ifFalse: [self.busyRuns := 0]
-    (outcome notNil and: [outcome status =:= #signedOut]) ifTrue: [^self holdForSignIn: outcome]
     (self mayLaunch: x worker) ifFalse: [^nil]
     self.entered ifTrue: [self launch: x] ifFalse: [self enter: x]
+
+  /// Deals with a run that ended before its turn did. Answers whether the task
+  /// can go on now.
+  settleOutcome -> Boolean =>
+    outcome := self.outcome
+    outcome isNil ifTrue: [^true]
+    self.outcome := nil
+    outcome status =:= #workspaceBusy ifTrue: [
+      self comeBack: outcome
+      ^false
+    ]
+    self.busyRuns := 0
+    outcome status match: [
+      #failed -> [
+        self write: (JournalEvent taskFailed: (self reasonFrom: outcome error))
+        false
+      ] value;
+      #signedOut -> [
+        self holdForSignIn: outcome
+        false
+      ] value;
+      #cannotResume -> [
+        self.sessionLost := true
+        true
+      ] value;
+      _ -> true
+    ]
 
   /// The dispatcher hears it before the slot is free, so that it doesn't start
   /// the next agent.
@@ -705,7 +745,11 @@ typed Server subclass: Task
     self.harness := spec harnessType
     self.slotFor := ""
     self.modelSeen := false
-    started := Run start: spec owner: self registry: self.settings registry
+    started := Run
+      start: spec
+      owner: self
+      registry: self.settings registry
+      limitsPerTurn: self isBlueprint
     self.run := started
     self.runRef := started monitor
     self.runId := spec runId

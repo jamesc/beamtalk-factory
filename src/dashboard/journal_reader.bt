@@ -1,0 +1,142 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// JournalReader — reads journal files for the dashboard.
+///
+/// It never writes or repairs, and never calls the `Journal` actor, so a page
+/// that takes long to render holds up neither the journal nor the tasks. A
+/// record still being written has no newline yet and is left for next time.
+///
+/// ## Examples
+/// <!-- btskip: needs a journal directory -->
+/// ```beamtalk
+/// digest := JournalReader digest: "data/journal" task: "t-1" from: nil
+/// JournalReader events: "data/journal" digest: digest page: 1
+/// ```
+typed Object subclass: JournalReader
+
+  class chunkSize -> Integer => 65536
+
+  /// Whether `id` can name a journal file: nothing that leaves the directory.
+  class isTaskId: id :: String -> Boolean =>
+    [
+      Journal checkTaskId: id
+      true
+    ] on: Error do: [:_ | false]
+
+  /// The ids of the tasks that have a journal file, newest first.
+  class taskIds: dir :: String -> List(String) =>
+    files := (File listDirectory: dir) valueOr: #()
+    names := (files select: [:f :: String | f endsWith: ".jsonl"])
+      collect: [:f :: String | f take: f size - 6]
+    (names select: [:id :: String | self isTaskId: id]) sort reversed
+
+  /// The digest of `id`'s file, reading on from `previous` if that still fits
+  /// the file. Nil if there is no such task.
+  class digest: dir :: String
+      task: id :: String
+      from: previous :: TaskDigest | Nil -> TaskDigest | Nil =>
+    (self isTaskId: id) ifFalse: [^nil]
+    path := Journal pathIn: dir task: id
+    (File isFile: path) ifFalse: [^nil]
+    read := File open: path do: [:handle | self scan: handle task: id from: previous]
+    read match: [
+      Result ok: digest -> digest;
+      Result error: e ->
+        (TaskDigest forTask: id) withFault: "the journal file can't be read: {e message}"
+    ]
+
+  class scan: handle :: FileHandle
+      task: id :: String
+      from: previous :: TaskDigest | Nil -> TaskDigest =>
+    previous isNil ifFalse: [
+      (self stillFits: previous on: handle)
+        ifTrue: [^self scan: handle after: (previous withFault: nil)]
+    ]
+    self scan: handle after: (TaskDigest forTask: id)
+
+  /// Whether the file still has the last record read where it was. A record
+  /// carries its time and number, so another file does not have it there.
+  class stillFits: digest :: TaskDigest on: handle :: FileHandle -> Boolean =>
+    record := digest lastRecord
+    record isNil ifTrue: [^true]
+    expected := Binary fromIolist: #(record, String fromCodePoint: 10)
+    (handle seek: digest offset - expected size) unwrap
+    (handle read: expected size) unwrap =:= expected
+
+  class scan: handle :: FileHandle after: start :: TaskDigest -> TaskDigest =>
+    (handle seek: start offset) unwrap
+    digest := start
+    pending := #()
+    done := false
+    [done] whileFalse: [
+      chunk := (handle read: self chunkSize) unwrap
+      chunk size =:= 0
+        ifTrue: [done := true]
+        ifFalse: [
+          pieces := self split: chunk
+          pieces size =:= 1
+            ifTrue: [pending := pending add: chunk]
+            ifFalse: [
+              first := Binary fromIolist: (pending add: pieces first)
+              lines := #(first) ++ (pieces rest take: pieces size - 2)
+              lines do: [:line :: Binary |
+                digest fault isNil ifTrue: [digest := self accept: line into: digest]
+              ]
+              pending := #(pieces last)
+              digest fault isNil ifFalse: [done := true]
+            ]
+        ]
+    ]
+    digest
+
+  class split: bytes :: Binary -> List(Binary) =>
+    Erlang binary split: bytes with: (String fromCodePoint: 10) with: #(#global)
+
+  /// Takes one record, or notes why it and all after it are left out.
+  class accept: line :: Binary into: digest :: TaskDigest -> TaskDigest =>
+    [
+      (JournalScan accept: line into: digest state task: digest taskId) match: [
+        Result ok: event -> digest applying: event size: line size + 1 |> withLastRecord: line;
+        Result error: why -> digest withFault: "record {digest eventCount + 1}: {why}"
+      ]
+    ] on: Error do: [:e | digest withFault: "record {digest eventCount + 1}: {e message}"]
+
+  /// The records of page `page` (1 is the oldest), at most `TaskDigest pageSize`.
+  class events: dir :: String
+      digest: digest :: TaskDigest
+      page: page :: Integer -> List(JournalEvent) =>
+    marks := digest checkpoints
+    (page < 1 or: [page > marks size]) ifTrue: [^#()]
+    start := marks at: page
+    finish := page < marks size ifTrue: [marks at: page + 1] ifFalse: [digest offset]
+    read := File
+      open: (Journal pathIn: dir task: digest taskId)
+      do: [:handle | self bytes: handle from: start count: finish - start]
+    bytes := read valueOr: ""
+    (self split: bytes) flatMap: [:line :: Binary |
+      line size =:= 0
+        ifTrue: [#()]
+        ifFalse: [
+          (JournalEvent decode: line) match: [
+            Result ok: event -> #(event);
+            Result error: _ -> #()
+          ]
+        ]
+    ]
+
+  class bytes: handle :: FileHandle from: start :: Integer count: count :: Integer -> Binary =>
+    (handle seek: start) unwrap
+    parts := #()
+    left := count
+    [left > 0] whileTrue: [
+      chunk := (handle read: (left < self chunkSize ifTrue: [left] ifFalse: [self chunkSize])
+      ) unwrap
+      chunk size =:= 0
+        ifTrue: [left := 0]
+        ifFalse: [
+          parts := parts add: chunk
+          left := left - chunk size
+        ]
+    ]
+    Binary fromIolist: parts
