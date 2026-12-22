@@ -50,13 +50,17 @@ Do what the task says, then stop.
 EOF
 ```
 
-**3. Start the service** and give it a task. The first start also builds the
-project:
+**3. Start the service.** The first start also builds the project:
 
 ```bash
 cd beamtalk-factory
 export FACTORY_ROOT="$PWD/../my-factory"
 beamtalk run .
+```
+
+Then give it a task. Each time you run this, it starts another one:
+
+```bash
 beamtalk run --connect Main main: -- start "Create a file hello.txt that says hello"
 ```
 
@@ -193,6 +197,8 @@ using, the command exits with status 1 and names a `startup.log`, which holds
 the reason. A definition that doesn't load doesn't stop the service: `status`
 says what is wrong, and it goes on once that is mended. After an edit that is
 refused, open tasks go on with the last good definition, but no new task starts.
+A `retry` right after an edit can still use the workers' settings from before it,
+for a few seconds.
 
 | Variable | Meaning | Default |
 |---|---|---|
