@@ -190,6 +190,7 @@ says what is wrong, and it goes on once that is mended.
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it is held as a possible loop; a retry allows as many again | 50 |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
+| `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
 
 Commands go to that service with `--connect`. One that is sent while the service
 is still starting waits for it, up to 10 seconds:
@@ -229,7 +230,8 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
   is sent again, in the same workspace. A turn whose end is in the journal is
   never sent again.
 - **Blueprints.** A task keeps the blueprint it was started with; a change to the
-  definition only counts for new tasks. Where the way on depends on a judgement,
+  definition only counts for new tasks. A run's time limit (6 hours) and its three
+  attempts count for each turn. Where the way on depends on a judgement,
   the agent is asked in a turn of its own and has to pick from a list. Any other
   answer is refused and asked for again; after three refusals in a row the task is
   held. What agents wrote is quoted as data in later prompts, but an agent can
@@ -254,7 +256,8 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 - **What agents write is in the journal.** For a task with a blueprint, the last
   message of each turn is kept, up to 32 KiB, since later stages work from it.
   Values of the secrets the run was given are masked in it first. That can't know
-  other secrets, such as one the agent read from a file. So the journal's directory
+  other secrets, such as one the agent read from a file, nor one that the agent
+  splits up or encodes. So the journal's directory
   and files are readable by their owner only (0700 and 0600); a service that finds
   others changes them.
 - **Going back to an older build.** Files of tasks with a blueprint have format 2.
@@ -275,6 +278,33 @@ or, from a program or `beamtalk repl`, `FactoryService start:`, `status`,
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.
+
+### The dashboard
+
+While the service runs, <http://127.0.0.1:8630/> lists its tasks with their
+status, position and token usage, and has a form that starts a task. Each task
+has a page with its runs, its tokens per stage and its journal. Apart from
+starting a task it only reads. It shows what the journal holds, where secrets
+are masked already, and what `status` says of open tasks.
+
+The same data is JSON:
+
+```bash
+curl http://127.0.0.1:8630/api/tasks?page=1        # newest first, 25 to a page
+curl http://127.0.0.1:8630/api/tasks/<task>        # runs, stages, newest records
+curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
+  http://127.0.0.1:8630/api/tasks                  # starts a task
+```
+
+- **Who can use it.** It listens on the loopback address only and has no login:
+  every program and user on the machine can read it and start tasks, and that
+  includes an agent that is allowed to make HTTP requests. Turn it off with
+  `FACTORY_DASHBOARD_PORT=off` where that matters.
+- **Other web pages** can't use it through your browser: requests must name
+  127.0.0.1 or localhost as `Host`, a POST from another origin is refused, the
+  form needs its token and the API takes `application/json` only.
+- **A port that is taken** doesn't stop the service. The log and `status` say
+  so, and the dashboard appears once the port is free.
 
 ### On your own machine
 
