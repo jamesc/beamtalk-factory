@@ -1,0 +1,206 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PermissionsFile — reads what agents may do from the file that the variable
+/// `FACTORY_PERMISSIONS` names:
+///
+/// ```yaml
+/// default:
+///   level: edit
+/// workers:
+///   coder:
+///     level: commands
+///     commands:
+///       - just test
+///       - git commit *
+/// ```
+///
+/// Both keys may be left out. Whatever is not understood is a problem, and none
+/// is passed over: a key that is ignored could be one that was meant to narrow
+/// something.
+///
+/// The file must lie outside the factory definition and the data directory. The
+/// first may come from a repository that others can change, and agents work in
+/// the second. Nor may other users be able to write to it, or to put another file
+/// in its place.
+///
+/// A problem names the place in the file and never what is written there, since
+/// a command could hold a token.
+typed Object subclass: PermissionsFile
+
+  /// The permissions in `path`, or every problem with it. `forbidden` are the
+  /// directories it must not be in, each with what it is.
+  class read: path :: String
+      outside: forbidden :: Dictionary(String, String) -> Result(AgentPermissions, List(String)) =>
+    inside := forbidden keys sort select: [:what | RealPath is: path in: (forbidden at: what)]
+    inside isEmpty ifFalse: [
+      ^Result error: (inside collect: [:what |
+        "the file is inside {what}; keep it where neither a repository nor an agent can change it"
+      ]
+      )
+    ]
+    (self isWritableByOthers: path)
+      ifTrue: [^Result error: #("other users can write to the file; run chmod go-w on it")]
+    (self isReplaceableByOthers: path) ifTrue: [
+      ^Result error: #(
+        "other users can replace the file; run chmod go-w on each directory on the way to it"
+      )
+    ]
+    (File readAll: path) match: [
+      Result ok: text -> self parse: text;
+      Result error: _ -> Result error: #("the file can't be read")
+    ]
+
+  /// By the group or by everybody. Windows has no such modes.
+  class isWritableByOthers: path :: String -> Boolean =>
+    ((self modeOf: path) bitAnd: 8r022) =/= 0
+
+  /// Who can write to a directory can rename what is in it, unless the directory
+  /// is sticky, as `/tmp` is. That goes for each one on the way, also on the way to
+  /// a link.
+  class isReplaceableByOthers: path :: String -> Boolean =>
+    written := File absolutePath: path
+    ways := (written match: [
+      Result ok: full -> #(full, RealPath of: path);
+      Result error: _ -> #(RealPath of: path)
+    ]
+    )
+    ways anySatisfy: [:way :: String |
+      parts := way split: "/"
+      (1 to: parts size - 1) anySatisfy: [:n :: Integer |
+        mode := self modeOf: ((parts take: n) join: "/") ++ "/"
+        (mode bitAnd: 8r022) =/= 0 and: [(mode bitAnd: 8r1000) =:= 0]
+      ]
+    ]
+
+  /// 0 if it can't be said; reading the file then fails too.
+  class modeOf: path :: String -> Integer =>
+    // `File info:` describes a link itself.
+    (File info: (RealPath of: path)) match: [
+      Result ok: info -> info mode ifNil: [0];
+      Result error: _ -> 0
+    ]
+
+  class parse: text :: String -> Result(AgentPermissions, List(String)) =>
+    // An empty file is most likely one that was not finished.
+    (YamlFile parse: text path: "permissions" lineOffset: 0 allowEmpty: false) match: [
+      Result ok: map -> self from: map;
+      Result error: errors -> Result error: (errors collect: [:e :: LoadError | self lineFor: e])
+    ]
+
+  /// Without the parser's message, which can quote the file.
+  class lineFor: e :: LoadError -> String =>
+    what := e kind match: [
+      #duplicate_key -> "a key occurs twice";
+      #not_a_mapping -> "it must have the keys 'default' or 'workers'";
+      #multiple_documents -> "it must be one YAML document";
+      _ -> "it is not valid YAML"
+    ]
+    e line isNil ifTrue: [what] ifFalse: ["line {e line}: {what}"]
+
+  class from: map :: Dictionary -> Result(AgentPermissions, List(String)) =>
+    problems := self strangeKeysIn: map known: #("default", "workers") at: "the file"
+    default := AgentPermission edit
+    (map includesKey: "default") ifTrue: [
+      (self permission: (map at: "default") at: "'default'") match: [
+        Result ok: p -> default := p;
+        Result error: found -> problems := problems ++ found
+      ]
+    ]
+    workers := #{}
+    given := (map at: "workers" ifAbsent: [#{}]) match: [
+      d :: Dictionary -> d;
+      _ -> [
+        problems := problems add: "'workers' must be a map from the name of a worker"
+        #{}
+      ] value
+    ]
+    names := given keys asList
+    1
+      to: names size
+      do: [:n |
+        name := names at: n
+        (self isName: name)
+          ifFalse: [problems := problems add: "key {n} of 'workers' is not the name of a worker"]
+          ifTrue: [
+            (self permission: (given at: name) at: "worker '{name}'") match: [
+              Result ok: p -> workers := workers at: name put: p;
+              Result error: found -> problems := problems ++ found
+            ]
+          ]
+      ]
+    problems isEmpty
+      ifTrue: [Result ok: (AgentPermissions default: default workers: workers)]
+      ifFalse: [Result error: problems]
+
+  /// The name of a directory in `workers/`.
+  class isName: name :: Object -> Boolean =>
+    name match: [
+      s :: String -> s matchesRegex: "^[A-Za-z0-9][A-Za-z0-9._-]\{0,127}\\z";
+      _ -> false
+    ]
+
+  class permission: given :: Object at: place :: String -> Result(AgentPermission, List(String)) =>
+    given match: [
+      map :: Dictionary -> self permissionFrom: map at: place;
+      _ -> Result error: #("{place} must be a map with the key 'level'")
+    ]
+
+  class permissionFrom: map :: Dictionary
+      at: place :: String -> Result(AgentPermission, List(String)) =>
+    problems := self strangeKeysIn: map known: #("level", "commands") at: place
+    level := (map at: "level" ifAbsent: [nil]) match: [
+      s :: String -> AgentPermission levelNamed: s;
+      _ -> nil
+    ]
+    level isNil
+      ifTrue: [problems := problems add: "the 'level' of {place} must be edit, commands or all"]
+    commands :: List(String) := #()
+    level =:= #commands
+      ifTrue: [
+        (self commandsIn: map at: place) match: [
+          Result ok: list -> commands := list;
+          Result error: found -> problems := problems ++ found
+        ]
+      ]
+      ifFalse: [
+        (level notNil and: [map includesKey: "commands"]) ifTrue: [
+          problems := problems
+            add: "{place} lists 'commands', which only count with the level commands"
+        ]
+      ]
+    problems isEmpty ifFalse: [^Result error: problems]
+    level match: [
+      #all -> Result ok: AgentPermission all;
+      #commands -> Result ok: (AgentPermission commands: commands);
+      _ -> Result ok: AgentPermission edit
+    ]
+
+  class commandsIn: map :: Dictionary at: place :: String -> Result(List(String), List(String)) =>
+    list := (map at: "commands" ifAbsent: [nil]) match: [
+      l :: List -> l;
+      _ -> #()
+    ]
+    list isEmpty ifTrue: [^Result error: #("{place} needs a list of 'commands'")]
+    commands :: List(String) := #()
+    problems :: List(String) := #()
+    1
+      to: list size
+      do: [:n |
+        good := (list at: n) match: [
+          s :: String -> (AgentPermission isCommand: s) ifTrue: [s] ifFalse: [nil];
+          _ -> nil
+        ]
+        good isNil
+          ifTrue: [
+            problems := problems add: "command {n} of {place} must be plain words with one space between them, and may end in ' *' for any arguments; no quotes, brackets, commas or shell operators"
+          ]
+          ifFalse: [commands := commands add: good]
+      ]
+    problems isEmpty ifTrue: [Result ok: commands] ifFalse: [Result error: problems]
+
+  class strangeKeysIn: map :: Dictionary
+      known: known :: List(String)
+      at: place :: String -> List(String) =>
+    strange := map keys asList reject: [:key | known includes: key]
+    strange isEmpty ifTrue: [#()] ifFalse: [#("{place} has a key other than {known join: " and "}")]
