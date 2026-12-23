@@ -337,29 +337,32 @@ entered, no agent starts. A definition can only ask for that: each repository ne
 entry in the operator's permissions file, which names the token's variable. Without one the
 definition is refused at load, and so is one that gives an agent that token.
 
-1. **Look.** `PushClone` finds the commit in the agent's clone by reading files. Git
-   doesn't run there, since a repository's settings can name programs. A repository of
-   the service's own borrows the clone's objects and nothing else, and a second one
-   fetches the commit from it and the default branch from the remote. The user's git
-   settings and hooks don't count either.
-2. **Refuse** commits without common history, and changes below `.github/workflows` in any
-   commit, unless the entry allows them.
+1. **Look.** `PushClone` copies the objects and refs of the agent's clone into a
+   repository of the service's own, and nothing else: only ordinary files, no settings and
+   no links. Git doesn't run in the clone, since a repository's settings can name programs.
+   A second repository fetches the default branch from the remote and then the commit from
+   the copy, and git computes all ids again. The user's git settings and hooks don't count
+   either. `PushLimits` bounds what an agent could blow up.
+2. **Refuse** commits without common history or with a known secret in a name or message,
+   and changes below `.github/workflows` in any commit, unless the entry allows them.
 3. **Ask**, unless the entry says `ask: false`. The question is a gate of the stage's own,
-   with the commit, its files and the pull request's text, written by the service. No agent reads the answer to
+   with the commit, its files, its messages and the pull request's text. No agent reads the answer to
    decide on the push: `yes` or `approved` pushes, anything else doesn't and becomes the
    stage's output.
 4. **Push** that commit, if a new look finds the same as was shown; else ask again. The
    branch is `factory/<task>`, never forced. Then the pull request is opened.
 
-Before all that it asks the host for a pull request with this commit, open or not. If there
-is one, an earlier try got that far, and nothing more is to be done.
+Before all that it asks the host for a pull request with this commit, open or merged. If
+there is one, an earlier try got that far, and nothing more is to be done. If a person
+closed it, the task is held.
 
 A `PushJob` does this in a process of its own. After a crash all of it is done again, which
 changes nothing that was already done. A host is behind the protocol `CodeForge`; GitHub is
 the only one so far, GitLab is meant to follow.
 
 What stays: a pushed branch can run code in the repository's CI, and an agent that can run
-code outside a sandbox can read the service's environment and answer the question.
+code outside a sandbox can answer the question, and read the token in the environment of the
+service, or of git while that talks to GitHub.
 
 ### Dashboard, JSON API and the command `factory`
 

@@ -570,7 +570,7 @@ allow itself anything. The file is read once, when the service starts.
 
 - **It asks you first**, as at a gate named `push`: in `status`, `watch` and on the
   dashboard. It shows the commit, the changed files, and the title and text of the pull
-  request, and says which files are links, submodules or larger than 1 MB. Only `yes` or `approved` (which
+  request, all commit messages, and says which files are links, submodules or 1 MB and more. Only `yes` or `approved` (which
   is what `factory approve` sends) pushes. With any other answer nothing is pushed, and
   the blueprint goes on from that stage with what you said.
 - **Only what was shown is pushed.** If the agent's branch has moved since, or anything
@@ -578,15 +578,18 @@ allow itself anything. The file is read once, when the service starts.
 - **Where to:** the branch `factory/<task>`, new or moved forward. Never with force, no
   tags, and it never merges. The pull request goes to the default branch. Its title and
   text come from the commits. One that is open already is used again, and so is one that
-  had this very commit and was merged or closed.
-- **Git never runs in the agent's clone.** The service reads the commit from there into
+  had this very commit and was merged. If somebody closed that one, the task is held.
+- **Git never runs in the agent's clone.** The service copies the commits from there into
   a repository of its own, below `FACTORY_DATA/push`. So hooks, programs and addresses
   that an agent wrote into its clone do nothing. The address is the one in the
   definition.
-- **The token** goes to git and to GitHub's API, and nowhere else. A definition that
+- **The token** goes to GitHub's API and to the git commands that talk to GitHub, through
+  their environment, and nowhere else. A definition that
   names it as a secret of an agent is refused, and it is masked in what agents say.
 - **Not pushed:** changes below `.github/workflows` in any of the commits, unless the
-  entry allows them, and commits that share no history with the default branch.
+  entry allows them; a file name or commit message with a secret that the service knows;
+  commits that share no history with the default branch; and very much at once, such as
+  more than 250 commits or 10,000 files.
 - **If it fails**, a fault of the network or of GitHub is tried again, up to
   `FACTORY_MAX_ATTEMPTS` times. Then, and at once for what only you can mend, the task is held.
 - **One repository per such worker**, on github.com. If the factory has several, name it
@@ -596,8 +599,8 @@ allow itself anything. The file is read once, when the service starts.
 **What this doesn't protect from.** A pushed branch can run code in the repository's CI,
 with whatever that CI may do: look at the changed files before you say yes. And an
 agent that can run code outside a sandbox (the levels `commands` with tests or builds,
-and `all`) runs as the service's user. It can read the service's environment, with the
-token in it, and answer a question itself. Against that, run the service in a container or under
+and `all`) runs as the service's user. It can read the environment of the service, and of
+git while that pushes, with the token in it, and answer a question itself. Against that, run the service in a container or under
 another user, or use Codex with the level `edit`. Give the token the one repository only.
 
 ### An example that opens a pull request
