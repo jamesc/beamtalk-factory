@@ -696,7 +696,7 @@ haven't yet, do [Try it](#try-it) first, up to a finished task.
    ```
 
 6. **Look at what would be pushed.** Ctrl-C ends `watch`, not the task. `<task>` is the
-   short name that `status` shows. Look at changes to the `Justfile`, tests and build
+   number that `status` shows. Look at changes to the `Justfile`, tests and build
    files with care: they have already run, and they run again for whoever checks out the
    branch.
 
