@@ -346,10 +346,14 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    either. `PushLimits` bounds what an agent could blow up.
 2. **Refuse** commits without common history or with a known secret in a name or message,
    and changes below `.github/workflows` in any commit, unless the entry allows them.
+   What an agent can mend (`PushRefusal`) becomes the stage's output, so that the
+   blueprint can send the work back; after two returns in a row, and for anything else,
+   the task is held.
 3. **Ask**, unless the entry says `ask: false`. The question is a gate of the stage's own,
    with the commit, its files, its messages and the pull request's text. The job writes the
    changes of that commit down, from the service's own repository, and `factory diff` shows
-   those while the question is open (`OfferedChanges`). No agent reads the answer to
+   those while the question is open (`OfferedChanges`), and each commit's if there are
+   several. The question names files with other contents in an earlier commit. No agent reads the answer to
    decide on the push: `yes` or `approved` pushes, something like `ok` is asked for again,
    anything else doesn't push and becomes the stage's output.
 4. **Push** that commit, if a new look finds the same as was shown; else ask again. The

@@ -571,13 +571,16 @@ allow itself anything. The file is read once, when the service starts.
 - **It asks you first**, as at a gate named `push`: in `status`, `watch` and on the
   dashboard. It shows the commit, the changed files, and all commit messages, and the
   title and text of the pull request. It says which files are workflows, links,
-  submodules, or 1 MB and more. Only `yes` or `approved` (which is what
+  submodules, or 1 MB and more. With several commits it also names the files that
+  only an earlier one has, or that have other contents in one: GitHub gets every commit,
+  so a password that a later commit took out again is still published. Only `yes` or `approved` (which is what
   `factory approve` sends) pushes. After something like `ok` or `yes please` it asks
   for a clear answer. With any other answer that commit is not pushed, and the
   blueprint goes on from that stage with what you said.
 - **`factory diff` shows that commit** while the question is open, compared to the
   default branch, and says so in its first line. It comes from the service's own copy,
-  so it doesn't matter what has changed in the agent's clone since. At other times
+  so it doesn't matter what has changed in the agent's clone since. If there are several
+  commits, the changes of each follow, the oldest first. At other times
   `factory diff` shows the workspace as it is.
 - **Only what was shown is pushed.** If the agent's branch has moved since, or anything
   else of it has changed, it asks again.
@@ -591,16 +594,21 @@ allow itself anything. The file is read once, when the service starts.
   definition.
 - **The token** goes to GitHub's API and to the git commands that talk to GitHub,
   through their environment, and nowhere else. A definition that names a token of this
-  file as a secret is refused, whether or not it pushes, and a run whose secret has the
-  value of one doesn't start. The tokens are masked in what agents say and in diffs.
+  file as a secret is refused, whether or not it pushes, and a run doesn't start if one of
+  its secrets has the value of a token in it. The tokens are masked in what agents say and in diffs.
 - **Not pushed:** changes below `.github/workflows` in any of the commits, unless the
   entry allows them; a file name or commit message with a secret that the service knows;
   commits that share no history with the default branch; files of more than 100 MiB,
   which GitHub doesn't take; and very much at once, such as more than 250 commits or
   10,000 files.
+- **What an agent can mend**, such as nothing to push, a workflow, or a secret in a
+  message, goes back to the blueprint: the reason becomes the output of the stage. So
+  give the stage a way back to the work, as the example has. After two returns in a row
+  the task is held.
 - **If it fails**, a fault of the network or of GitHub is tried again, up to
   `FACTORY_MAX_ATTEMPTS` times. Then, and at once for what only you can mend, the task
-  is held.
+  is held, and `status` says why. Mend it, then `factory retry <task>`. For another
+  token, stop the service and start it with the new one; the task goes on.
 - **One repository per such worker**, on github.com. If the factory has several, name it
   in the worker's `requiredRepos`. The worker can't lead a blueprint, have stages below
   it or be started by an automation.
@@ -624,39 +632,88 @@ machine, but not the token, which is in there too.
 ### An example that opens a pull request
 
 `examples/pull-request` works on a real repository: one worker changes the code,
-tests and commits it, and then the service asks you and opens the pull request. It is
-set up for `jamesc/beamtalk-yaml`; for another repository change its owner and name in
-`factory.yaml` and `permissions.yaml`, and its name in `runners/checkout.yaml` and in
-the prompts.
+tests and commits it, and then the service asks you and opens the pull request. If you
+haven't yet, do [Try it](#try-it) first, up to a finished task.
 
-1. **On GitHub**, protect `main` of that repository: a rule that wants a pull
-   request and an approval, for administrators too. Then make a fine-grained
-   personal access token for that one repository, with read and write access to
-   `Contents` and `Pull requests` and nothing else, that ends after some days.
-2. **On your machine** you need `just` and whatever the tests of the repository need.
-3. **Copy both parts** out of this project, look through them, and start the service
-   with the token. `read` keeps it out of your shell's history. Its agent runs the
-   repository's tests, so first read
-   [what this doesn't protect from](#pushing-finished-work):
+1. **On GitHub**, choose a repository that you trust. Protect its default branch: a rule that wants a pull request and an approval, for
+   administrators too. Then make a fine-grained personal access token (Settings,
+   Developer settings) for that one repository, with read and write access to `Contents`
+   and `Pull requests` and nothing else, that ends after some days.
+2. **On your machine** you need `just` (`brew install just`) and whatever the tests of
+   the repository need. For a private repository, `git clone` has to work without asking
+   for a password. In the directory of this project, install
+   [the command `factory`](#the-command-factory), which goes to `~/.local/bin`, and stop
+   the service if it runs:
+
+   ```bash
+   just install-cli
+   export PATH="$HOME/.local/bin:$PATH"
+   beamtalk workspace stop
+   ```
+
+3. **Copy both parts** out of this project, and put in your repository instead of
+   `jamesc/beamtalk-yaml`:
 
    ```bash
    mkdir -p ~/.config/factory && chmod 700 ~/.config/factory
    cp examples/pull-request/permissions.yaml ~/.config/factory/
    chmod 600 ~/.config/factory/permissions.yaml
    cp -R examples/pull-request/factory ../pull-request-factory
-   export FACTORY_PERMISSIONS=~/.config/factory/permissions.yaml
-   export FACTORY_ROOT="$PWD/../pull-request-factory"
-   read -rs GH_TOKEN && export GH_TOKEN
-   beamtalk run .
+   OWNER=your-name REPO=your-repository
+   perl -pi -e "s/jamesc/$OWNER/g; s/beamtalk-yaml/$REPO/g" \
+     ~/.config/factory/permissions.yaml \
+     $(find ../pull-request-factory -type f)
    ```
 
-4. **Start a task**, with the text of a small issue. When `status` shows the question,
-   look at what would be pushed, with `factory diff <task>`. Look at changes to the `Justfile`, tests
-   and build files with care: they have already run, and they run again for whoever
-   checks out the branch.
-5. **Answer** `yes`, or what should be different, or that you want no pull request. With
-   `yes`, the journal and the dashboard then show the pull request's address.
-6. **Afterwards** see what was refused, in the journal, and delete the token.
+   Look through them. If the tests run with something else than `just test`, change that
+   in `workers/coder/worker.md` and in the permissions. The agent runs the repository's
+   tests, so first read [what this doesn't protect from](#pushing-finished-work).
+4. **Give the service the token.** Run this line alone, paste the token and press Enter.
+   Nothing shows, and it doesn't get into your shell's history:
+
+   ```bash
+   read -rs GH_TOKEN && export GH_TOKEN
+   ```
+
+   Then start the service in the same terminal:
+
+   ```bash
+   export FACTORY_PERMISSIONS=~/.config/factory/permissions.yaml
+   export FACTORY_ROOT="$PWD/../pull-request-factory"
+   beamtalk run .
+   factory status
+   ```
+
+   If the service doesn't start, `beamtalk run` names a file with the reason, such as a
+   mistake in the permissions. What is wrong with the definition is in `status`.
+5. **Start a task**, with the text of a small issue, and wait for the question:
+
+   ```bash
+   factory start "Say in the README how to run the tests"
+   factory watch
+   ```
+
+6. **Look at what would be pushed.** Ctrl-C ends `watch`, not the task. `<task>` is the
+   short name that `status` shows. Look at changes to the `Justfile`, tests and build
+   files with care: they have already run, and they run again for whoever checks out the
+   branch.
+
+   ```bash
+   factory diff <task>
+   ```
+
+7. **Answer.** Nothing is on GitHub before the first of these:
+
+   ```bash
+   factory approve <task>                     # pushes and opens the pull request
+   factory revise <task> "leave the Justfile alone"    # back to the agent
+   factory answer <task> "no pull request, please"     # ends the task
+   ```
+
+   After a yes, `factory watch <task>` and the dashboard show the address of the pull
+   request.
+8. **Afterwards** see what was refused, in the journal, stop the service with
+   `beamtalk workspace stop`, and delete the token on GitHub.
 
 ### The dashboard
 
