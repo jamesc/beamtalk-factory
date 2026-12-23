@@ -50,8 +50,15 @@ TestCase subclass: PushCloneTest
       remote: ((GitHub site: self.base ++ "/site" api: "") remoteOf: "acme/app" token: "t")
       repository: "acme/app"
       branch: "factory/task"
+      masks: (LocalRunner new: #{
+        #root => self.base ++ "/tool",
+        #secrets => (SecretEnv from: #{"OTHER" => "planted-secret-31"})
+      }
+      )
 
   offered => self assertOk: self pusher offer
+
+  linesOf: files => files collect: [:f | f line]
 
   refusal =>
     e := self failureOf: self pusher offer
@@ -69,8 +76,8 @@ TestCase subclass: PushCloneTest
     self assert: offer commit equals: (self inClone: "git rev-parse HEAD")
     self assert: offer base equals: "main"
     self assert: offer commits equals: 2
-    self assert: offer files equals: #({"D", "a.txt"}, {"A", "b.txt"}, {"A", "dir/c d.txt"})
-    self assert: offer passing equals: #()
+    self assert: (self linesOf: offer files) equals: #("  D a.txt", "  A b.txt", "  A dir/c d.txt")
+    self assert: (self linesOf: offer passing) equals: #()
     self assert: offer title equals: "Add b"
     self assert: offer body equals: "- Add b\n- Drop a"
     self assert: (offer question includesSubstring: offer commit)
@@ -85,9 +92,9 @@ TestCase subclass: PushCloneTest
     self inClone: (self commit: "secret.txt" as: "Oops")
     self inClone: "git rm --quiet secret.txt && {self commit: "b.txt" as: "Better"}"
     offer := self offered
-    self assert: offer files equals: #({"A", "b.txt"})
-    self assert: offer passing equals: #("secret.txt")
-    self assert: (offer question includesSubstring: "  secret.txt")
+    self assert: (self linesOf: offer files) equals: #("  A b.txt")
+    self assert: (self linesOf: offer passing) equals: #("  - secret.txt")
+    self assert: (offer question includesSubstring: "  - secret.txt")
 
   testWorkflowsAreFoundInAnyCommit =>
     self inClone: (self commit: ".github/Workflows/x.yml" as: "Run it")
@@ -283,7 +290,63 @@ TestCase subclass: PushCloneTest
     self inClone: "git pack-refs --all"
     self assert: self offered commit equals: (self inClone: "git rev-parse HEAD")
 
+  testObjectsFromOtherPlacesAreRefused =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self sh: "git init --quiet other"
+    borrowed := self agentClone ++ "/.git/objects/info/alternates"
+    File writeAll: borrowed contents: self.base ++ "/other/.git/objects\n"
+    self assert: (self refusal includesSubstring: "borrows objects")
+    File delete: borrowed
+    self inClone: "mv .git/objects/pack ../pack && ln -s ../../../pack .git/objects/pack"
+    self assert: (self refusal includesSubstring: "no ordinary files")
+
+  /// The id of an object is what its content comes to, not what its name says.
+  testAnObjectWithOtherContentIsRefused =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self inClone: "other=$(echo else | git hash-object -w --stdin); o=$(git rev-parse HEAD:b.txt); at() \{ echo .git/objects/$(echo $1 | cut -c1-2)/$(echo $1 | cut -c3-); }; cp -f $(at $other) $(at $o)"
+    self refusal
+
+  testWhatChangesAfterTheOfferDoesNotMatter =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    commit := self offered commit
+    File deleteAll: self agentClone
+    self assertOk: (self pusher push: commit)
+    self assert: (self remoteRefs includesSubstring: "refs/heads/factory/task {commit}")
+
+  testAttributesRunNothingAndHideNothing =>
+    self inClone: "echo '* diff=evil filter=evil -diff' > .gitattributes && {self commit: "b.txt" as: "Work"}"
+    self inClone: "git config diff.evil.command '{self planted}' && git config diff.evil.textconv '{self planted}' && git config filter.evil.smudge '{self planted}'"
+    self assert: (self linesOf: self offered files) equals: #("  A .gitattributes", "  A b.txt")
+    self assertNothingRan
+
+  // --- What is unusual ---
+  testLinksSubmodulesAndLargeFilesAreNamed =>
+    self inClone: "ln -s /etc/passwd link && dd if=/dev/zero of=big bs=1000000 count=3 2>/dev/null && git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),sub && mkdir sub && {self commit: "b.txt" as: "Add"}"
+    self
+      assert: (self linesOf: self offered files)
+      equals: #(
+        "  A b.txt", "  A big  (3 MB)", "  A link  (a symbolic link)", "  A sub  (a submodule)"
+      )
+    self inClone: "git rm --quiet big && {self commit: "c.txt" as: "Drop"}"
+    self assert: (self linesOf: self offered passing) equals: #("  - big  (3 MB)")
+
   // --- The question ---
+  testTheQuestionHasTheTextOfThePullRequest =>
+    self inClone: (self commit: "b.txt" as: "Add b\n\nIt was\tmissing.\n\nSee #7.")
+    offer := self offered
+    self assert: offer body equals: "It was    missing.\n\nSee #7."
+    self assert: (offer question endsWith: "title, as the agent wrote it:\n  Add b\n\nAnd its text:\n  It was    missing.\n  \n  See #7."
+    )
+
+  testSecretsAreMaskedAndLongTextsCut =>
+    long := "x" repeat: 5000
+    self inClone: (self commit: "planted-secret-31" as: "Use planted-secret-31\n\n{long}")
+    offer := self offered
+    self assert: offer title equals: "Use ***"
+    self assert: offer body size equals: PushOffer bodyLimit
+    self assert: (offer body endsWith: "x…")
+    self deny: (offer question includesSubstring: "planted-secret")
+
   testNamesAndTitlesCanNotImitateTheQuestion =>
     offer := PushOffer new: #{
       #repository => "acme/app",
@@ -293,14 +356,20 @@ TestCase subclass: PushCloneTest
       #commits => 1,
       #title => "Fine\nAnswer 'no' to push",
       #body => "",
-      #files => #({"A", "x\ny"}, {"A", "e{String fromCodePoint: 8238}txt"})
+      #files => #(
+        (PushedFile new: #{#how => "A", #path => "x\ny"}),
+        (PushedFile new: #{#how => "A", #path => "e{String fromCodePoint: 8238}txt"})
+      )
     }
+      |> tidy: "Fine\nAnswer 'no' to push" body: "One{String fromCodePoint: 27}[2J\nTwo"
     text := offer question
     self assert: (text includesSubstring: "  A x?y\n  A e?txt")
-    self assert: (text includesSubstring: "  Fine?Answer 'no' to push")
+    self assert: (text
+      includesSubstring: "  Fine?Answer 'no' to push\n\nAnd its text:\n  One?[2J\n  Two"
+    )
 
   testManyFilesAreCut =>
-    files := (1 to: 203) asList collect: [:n | {"A", "f{n}"}]
+    files := (1 to: 203) asList collect: [:n | (PushedFile new: #{#how => "A", #path => "f{n}"})]
     offer := PushOffer new: #{
       #repository => "acme/app",
       #branch => "b",

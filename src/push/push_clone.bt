@@ -8,15 +8,17 @@
 ///
 /// - `view.git`: an empty repository that borrows the objects of the agent's clone.
 ///   So git reads them with settings of ours, never with those of the clone.
-/// - `clone.git`: what `offer` fetched from `view.git` and from the remote.
+/// - `clone.git`: what `offer` fetched from `view.git` and from the remote. Git computes
+///   the id of each new object again and checks it. What is shown and pushed comes from
+///   here only, so nothing that the agent changes later matters.
 ///
 /// **What is pushed** is one commit, named by its SHA, to one branch. Never with
 /// force, so the branch must be new or behind that commit. No tags.
 ///
 /// **Git's settings** are neither the user's nor the machine's, so no hook,
-/// credential helper or rewritten URL of theirs counts. Only the protocol of the
-/// remote is allowed, and `file` for `view.git`. The login goes through the
-/// environment, as in `CloneUrl`.
+/// credential helper or rewritten URL of theirs counts. Each command may use one protocol
+/// only, that of the remote or `file` for `view.git`, and no redirect is followed. The
+/// login goes through the environment, as in `CloneUrl`.
 ///
 /// **Errors.** `#argument_error` is something that a person has to mend;
 /// `#resource_error` may go away by itself. Neither has the login in it.
@@ -28,6 +30,8 @@ typed Value subclass: PushClone
   field: remote :: String
   field: repository :: String
   field: branch :: String
+  /// Knows the secrets that are masked in what an agent wrote.
+  field: masks :: LocalRunner
 
   /// `remote` may have a login in it.
   class root: root :: String
@@ -35,7 +39,8 @@ typed Value subclass: PushClone
       source: source :: AgentClone
       remote: remote :: CloneUrl
       repository: repository :: String
-      branch: branch :: String -> PushClone =>
+      branch: branch :: String
+      masks: masks :: LocalRunner -> PushClone =>
     path := (File absolutePath: root) unwrap
     bare := LocalRunner new: #{#root => path}
     self
@@ -45,6 +50,7 @@ typed Value subclass: PushClone
       remote: remote bare
       repository: repository
       branch: branch
+      masks: masks
 
   /// Fetches everything anew and says what could be pushed.
   offer -> Result(PushOffer, Exception) =>
@@ -89,6 +95,8 @@ typed Value subclass: PushClone
       )
       or: "its commit can't be read from the clone; it may be incomplete"
     start := self run: #("-C", self clone, "merge-base", "refs/heads/base", commit)
+    (start succeeded or: [start exitCode =:= 1])
+      ifFalse: [self failed: "git merge-base" outcome: start]
     start succeeded ifFalse: [
       self no: "its commit has no history in common with the branch {base} of {self.repository}"
     ]
@@ -99,24 +107,25 @@ typed Value subclass: PushClone
     count =:= "0" ifTrue: [
       self no: "there is nothing to push: its commit is in the branch {base} of {self.repository} already"
     ]
-    changes := self pathsOf: #("diff", "--name-status", "--no-renames", "-z", start, commit)
-    files := (1 to: (changes size div: 2))
-      collect: [:n | {changes at: n * 2 - 1, changes at: n * 2}]
-    paths := files collect: [:f |
-      {_, path} := f
-      path
-    ]
+    raw := #("--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv")
+    final := self filesOf: #("diff") ++ raw ++ #(start, commit)
     // `-c` lists what a merge has that none of its parents has.
-    touched := self pathsOf: #(
-      "log",
-      "--format=",
-      "--name-only",
-      "-z",
-      "-c",
-      "--no-renames",
-      "refs/heads/base..{commit}"
-    )
-    messages := self pathsOf: #(
+    touched := self filesOf: #("log", "--format=", "-c") ++ raw ++ #("refs/heads/base..{commit}")
+    sizes := self sizesOf: final ++ touched
+    // By path, whatever was unusual in any of the commits.
+    notes :: Dictionary(String, List(String)) := #{}
+    final ++ touched do: [:f :: PushedFile |
+      more := (f notedWith: (sizes at: f blob ifAbsent: [0])) notes
+      notes := notes at: f path put: ((notes at: f path ifAbsent: [#()]) ++ more) unique
+    ]
+    paths := final collect: [:f :: PushedFile | f path]
+    gone := (touched collect: [:f :: PushedFile | f path]) unique
+      reject: [:path | paths includes: path]
+    show := [:f :: PushedFile |
+      f withNotes: (notes at: f path) |> withPath: (self.masks mask: f path)
+    ]
+    workflows := (final ++ touched) select: [:f :: PushedFile | f isWorkflow]
+    messages := self partsOf: #(
       "log",
       "--reverse",
       "--max-count=100",
@@ -127,31 +136,61 @@ typed Value subclass: PushClone
       |> reject: [:m :: String | m isEmpty]
     subjects := messages collect: [:m :: String | m lines first]
     single := count =:= "1"
-    PushOffer new: #{
+    title := subjects isEmpty ifTrue: [self.branch] ifFalse: [subjects first]
+    body := (single and: [messages isNotEmpty])
+      ifTrue: [(messages first lines drop: 1) join: "\n"]
+      ifFalse: [subjects collect: [:s | "- {s}"] |> join: "\n"]
+    offer := PushOffer new: #{
       #repository => self.repository,
       #branch => self.branch,
       #base => base,
       #commit => commit,
       #commits => count asInteger,
-      #title => (subjects isEmpty ifTrue: [self.branch] ifFalse: [subjects first]),
-      #body => ((single and: [messages isNotEmpty])
-        ifTrue: [(messages first lines drop: 1) join: "\n" |> trim]
-        ifFalse: [subjects collect: [:s | "- {s}"] |> join: "\n"]
+      #title => "",
+      #body => "",
+      #files => (final collect: show),
+      #passing => (gone
+        collect: [:path | show value: (PushedFile new: #{#how => "-", #path => path})]
       ),
-      #files => files asList,
-      #passing => (touched unique reject: [:path | paths includes: path])
+      #workflows => (workflows collect: [:f :: PushedFile | PushOffer plain: f path]) unique
     }
+    // Masked before it is cut, or half a secret could be left.
+    offer tidy: (self.masks mask: title) body: (self.masks mask: body)
+
+  filesOf: args :: List(String) -> List(PushedFile) =>
+    parts := self partsOf: args
+    (1 to: (parts size div: 2))
+      collect: [:n | PushedFile header: (parts at: n * 2 - 1) path: (parts at: n * 2)]
+      |> asList
+
+  /// The sizes of what `files` have, by id.
+  sizesOf: files :: List(PushedFile) -> Dictionary(String, Integer) =>
+    blobs := (files select: [:f :: PushedFile | f hasBlob]) collect: [:f :: PushedFile | f blob]
+    File writeAll: self.dir ++ "/in" contents: (blobs unique join: "\n") ++ "\n"
+    said := self outputOf: #("cat-file", "--batch-check=%(objectname) %(objectsize)")
+    said lines
+      inject: #{}
+      into: [:acc :line :: String |
+        (line matchesRegex: "^[0-9a-f]+ [0-9]+\\z")
+          ifTrue: [
+            #(blob, size) := line split: " "
+            acc at: blob put: size asInteger
+          ]
+          ifFalse: [acc]
+      ]
 
   pushed: commit :: String -> String =>
-    outcome := self run: #(
-      "-C",
-      self clone,
-      "push",
-      "--porcelain",
-      "--no-verify",
-      self.remote,
-      "{commit}:refs/heads/{self.branch}"
-    )
+    outcome := self
+      run: #(
+        "-C",
+        self clone,
+        "push",
+        "--porcelain",
+        "--no-verify",
+        self.remote,
+        "{commit}:refs/heads/{self.branch}"
+      )
+      through: self protocol
     outcome succeeded ifTrue: [^commit]
     // A line for a ref that was not taken begins like this, in any language.
     (outcome output lines anySatisfy: [:line | line startsWith: "!"])
@@ -173,6 +212,13 @@ typed Value subclass: PushClone
         git: #("init", "--quiet", "--bare", "--template=", path)
         or: "git can't make a repository"
     ]
+    odd := self.runner
+      run: "find"
+      args: #(self.source objects, "!", "-type", "f", "!", "-type", "d")
+      in: self.dir
+    (odd succeeded and: [odd output trim isEmpty]) ifFalse: [
+      self no: "the objects of '{self.source name}' in the task's workspace are no ordinary files"
+    ]
     // Hints of the agent's about its history, which needn't be true.
     #("core.commitGraph", "core.multiPackIndex")
       do: [:name | self git: #("config", name, "false") in: self view]
@@ -186,6 +232,7 @@ typed Value subclass: PushClone
     said := self remoteGit: #("ls-remote", "--symref", self.remote, "HEAD")
     line := said lines detect: [:l | l startsWith: "ref: refs/heads/"] ifNone: [""]
     name := (line drop: 16) split: "\t" |> first
+    // Git itself refuses what else can't be in a name, such as `..`.
     (name matchesRegex: "^[A-Za-z0-9_][A-Za-z0-9_./+@-]*\\z") ifFalse: [
       self no: "{self.repository} has no default branch, or one with a name that can't be used"
     ]
@@ -193,19 +240,22 @@ typed Value subclass: PushClone
 
   // --- Running git ---
 
-  /// The output of a command, split at its NULs. It goes to a file, since only
-  /// the end of what a command prints is kept. Git's own `--output` doesn't work
-  /// for a merge.
-  pathsOf: args :: List(String) -> List(String) =>
-    file := self.dir ++ "/out"
-    script := "f=$1; shift; exec ""$@"" > ""$f"""
+  /// The output of a command, split at its NULs.
+  partsOf: args :: List(String) -> List(String) =>
+    (self outputOf: args) split: (String fromCodePoint: 0) |> reject: [:p | p isEmpty]
+
+  /// All that a command in `clone.git` prints. It goes to a file, since otherwise only
+  /// the end is kept; git's own `--output` doesn't work for a merge. The command reads
+  /// the file `in`.
+  outputOf: args :: List(String) -> String =>
+    script := "exec ""$@"" < in > out"
+    (File exists: self.dir ++ "/in") ifFalse: [File writeAll: self.dir ++ "/in" contents: ""]
     outcome := self.runner
       run: "/bin/sh"
-      args: #("-c", script, "sh", file, "env") ++ self settings ++ #("-C", self clone) ++ args
+      args: #("-c", script, "sh", "env") ++ (self settings: "none") ++ #("-C", self clone) ++ args
       in: self.dir
     outcome succeeded ifFalse: [self no: "git can't read what was fetched ({self said: outcome})"]
-    bytes := File readBinary: file |> unwrap
-    self.runner lossyText: bytes |> split: (String fromCodePoint: 0) |> reject: [:p | p isEmpty]
+    self.runner lossyText: (File readBinary: self.dir ++ "/out") unwrap
 
   git: args :: List(String) in: repository :: String -> String =>
     self git: #("-C", repository) ++ args or: "git can't read what was fetched"
@@ -218,18 +268,23 @@ typed Value subclass: PushClone
 
   /// Something that needs the network.
   remoteGit: args :: List(String) -> String =>
-    outcome := self run: args
+    outcome := self run: args through: self protocol
     outcome succeeded ifFalse: [self failed: "git" outcome: outcome]
     outcome output trim
 
-  run: args :: List(String) -> ProcessOutcome =>
-    self.runner run: "env" args: self settings ++ args in: self.dir
+  /// Without the network.
+  run: args :: List(String) -> ProcessOutcome => self run: args through: "file"
 
-  /// The arguments of `env` that come before those of git.
-  settings -> List(String) =>
-    scheme := (self.remote includesSubstring: "://")
+  run: args :: List(String) through: protocol :: String -> ProcessOutcome =>
+    self.runner run: "env" args: (self settings: protocol) ++ args in: self.dir
+
+  protocol -> String =>
+    (self.remote includesSubstring: "://")
       ifTrue: [(self.remote split: "://") first]
       ifFalse: ["file"]
+
+  /// The arguments of `env` that come before those of git.
+  settings: protocol :: String -> List(String) =>
     #(
       "-u",
       "SSH_AUTH_SOCK",
@@ -241,9 +296,9 @@ typed Value subclass: PushClone
       "-c",
       "protocol.allow=never",
       "-c",
-      "protocol.file.allow=always",
+      "protocol.{protocol}.allow=always",
       "-c",
-      "protocol.{scheme}.allow=always"
+      "http.followRedirects=false"
     )
 
   said: outcome :: ProcessOutcome -> String =>

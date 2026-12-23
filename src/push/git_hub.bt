@@ -10,11 +10,6 @@ typed Value subclass: GitHub
   field: site :: String = "https://github.com"
   field: api :: String = "https://api.github.com"
 
-  /// The most characters of a pull request's title and text.
-  class titleLimit -> Integer => 250
-
-  class bodyLimit -> Integer => 30000
-
   host -> String => "github.com"
 
   remoteOf: repository :: String token: token :: String -> CloneUrl =>
@@ -22,24 +17,83 @@ typed Value subclass: GitHub
     (bare startsWith: "http") ifFalse: [^CloneUrl from: bare]
     CloneUrl bare: bare username: "x-access-token" password: token
 
+  pullRequestWith: commit :: String
+      from: branch :: String
+      in: repository :: String
+      token: token :: String -> Result(String, Exception) =>
+    self find: commit from: branch in: repository orOpen: false token: token
+
   pullRequestFor: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
-    owner := (offer repository split: "/") first
-    head := "{owner}:{offer branch}" urlEncoded
-    path := "/repos/{offer repository}/pulls"
-    (self ask: #get path: "{path}?state=open&head={head}" body: "" token: token) match: [
-      Result error: e -> ^Result error: e;
-      Result ok: found :: List -> found isEmpty ifFalse: [^self addressIn: found first];
-      _ -> nil
+    before := self knownFor: offer token: token
+    before match: [
+      Result ok: "" -> nil;
+      _ -> ^before
     ]
     fields := #{
-      "title" => (offer title take: GitHub titleLimit),
-      "body" => (offer body take: GitHub bodyLimit),
+      "title" => offer title,
+      "body" => offer body,
       "head" => offer branch,
       "base" => offer base
     }
+    path := "/repos/{offer repository}/pulls"
     (self ask: #post path: path body: (Json generate: fields) token: token) match: [
       Result ok: made -> self addressIn: made;
-      Result error: e -> Result error: e
+      Result error: e -> [
+        // GitHub refuses a second open one for a branch. Another job of this task, whose
+        // end nobody heard of, may have opened it just now.
+        after := self knownFor: offer token: token
+        after match: [
+          Result ok: url when: [url =/= ""] -> after;
+          _ -> Result error: e
+        ]
+      ] value
+    ]
+
+  knownFor: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
+    self find: offer commit from: offer branch in: offer repository orOpen: true token: token
+
+  /// "" if there is none. An open one comes before others.
+  find: commit :: String
+      from: branch :: String
+      in: repository :: String
+      orOpen: anyOpen :: Boolean
+      token: token :: String -> Result(String, Exception) =>
+    owner := (repository split: "/") first
+    head := "{owner}:{branch}" urlEncoded
+    path := "/repos/{repository}/pulls?state=all&per_page=100&head={head}"
+    (self ask: #get path: path body: "" token: token) match: [
+      Result error: e -> Result error: e;
+      Result ok: answer -> self pullIn: answer at: commit orOpen: anyOpen
+    ]
+
+  pullIn: answer :: Object
+      at: commit :: String
+      orOpen: anyOpen :: Boolean -> Result(String, Exception) =>
+    answer match: [
+      found :: List -> [
+        open := found select: [:pull :: Object |
+          (self isOpen: pull) and: [anyOpen or: [self is: pull at: commit]]
+        ]
+        same := found select: [:pull :: Object | self is: pull at: commit]
+        fits := open ++ same
+        fits isEmpty ifTrue: [Result ok: ""] ifFalse: [self addressIn: fits first]
+      ] value;
+      _ -> self failed: #resource_error because: "GitHub's answer could not be read"
+    ]
+
+  isOpen: pull :: Object -> Boolean =>
+    pull match: [
+      #{"state" => "open"} -> true;
+      _ -> false
+    ]
+
+  is: pull :: Object at: commit :: String -> Boolean =>
+    pull match: [
+      #{"head" => head} -> head match: [
+        #{"sha" => sha} -> sha =:= commit;
+        _ -> false
+      ];
+      _ -> false
     ]
 
   addressIn: pull :: Object -> Result(String, Exception) =>
@@ -90,8 +144,9 @@ typed Value subclass: GitHub
         Result error: _ -> self failed: #resource_error because: "GitHub's answer could not be read"
       ]
     ]
-    // Too many requests, or a fault of its own.
-    kind := (status =:= 429 or: [status >= 500])
+    // Too many requests, which GitHub also says with a 403, or a fault of its own.
+    limited := status =:= 403 and: [said lowercase includesSubstring: "rate limit"]
+    kind := (limited or: [status =:= 429 or: [status >= 500]])
       ifTrue: [#resource_error]
       ifFalse: [#argument_error]
     self failed: kind because: "GitHub refused the pull request (status {status}){said}"
