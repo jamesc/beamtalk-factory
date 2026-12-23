@@ -1,0 +1,161 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHub — pushes to github.com and opens pull requests through its API.
+///
+/// The token needs to write contents and pull requests of the repository, and
+/// `workflows` if the operator allows changes to those.
+typed Value subclass: GitHub
+  /// Tests give a directory and a server of their own.
+  field: site :: String = "https://github.com"
+  field: api :: String = "https://api.github.com"
+
+  host -> String => "github.com"
+
+  remoteOf: repository :: String token: token :: String -> CloneUrl =>
+    bare := "{self.site}/{repository}.git"
+    (bare startsWith: "http") ifFalse: [^CloneUrl from: bare]
+    CloneUrl bare: bare username: "x-access-token" password: token
+
+  pullRequestWith: commit :: String
+      from: branch :: String
+      in: repository :: String
+      token: token :: String -> Result(String, Exception) =>
+    self find: commit from: branch in: repository orOpen: false token: token
+
+  pullRequestFor: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
+    before := self knownFor: offer token: token
+    before match: [
+      Result ok: "" -> nil;
+      _ -> ^before
+    ]
+    fields := #{
+      "title" => offer title,
+      "body" => offer body,
+      "head" => offer branch,
+      "base" => offer base
+    }
+    path := "/repos/{offer repository}/pulls"
+    (self ask: #post path: path body: (Json generate: fields) token: token) match: [
+      Result ok: made -> self addressIn: made;
+      Result error: e -> [
+        // GitHub refuses a second open one for a branch. Another job of this task, whose
+        // end nobody heard of, may have opened it just now.
+        after := self knownFor: offer token: token
+        after match: [
+          Result ok: url when: [url =/= ""] -> after;
+          _ -> Result error: e
+        ]
+      ] value
+    ]
+
+  knownFor: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
+    self find: offer commit from: offer branch in: offer repository orOpen: true token: token
+
+  /// "" if there is none. An open one comes before others. One that a person closed is an
+  /// error: they don't want it.
+  find: commit :: String
+      from: branch :: String
+      in: repository :: String
+      orOpen: anyOpen :: Boolean
+      token: token :: String -> Result(String, Exception) =>
+    owner := (repository split: "/") first
+    head := "{owner}:{branch}" urlEncoded
+    path := "/repos/{repository}/pulls?state=all&per_page=100&head={head}"
+    (self ask: #get path: path body: "" token: token) match: [
+      Result error: e -> Result error: e;
+      Result ok: answer ->
+        self pullIn: answer at: commit from: "{repository}:{branch}" orOpen: anyOpen
+    ]
+
+  pullIn: answer :: Object
+      at: commit :: String
+      from: head :: String
+      orOpen: anyOpen :: Boolean -> Result(String, Exception) =>
+    answer match: [
+      all :: List -> [
+        // GitHub ignores a filter that it doesn't understand.
+        ours := (all collect: [:pull :: Object | FoundPull from: pull])
+          select: [:pull :: FoundPull | pull head lowercase =:= head lowercase]
+        fits := ours select: [:pull :: FoundPull |
+          pull commit =:= commit or: [anyOpen and: [pull state =:= #open]]
+        ]
+        self choose: fits
+      ] value;
+      _ -> self failed: #resource_error because: "GitHub's answer could not be read"
+    ]
+
+  choose: pulls :: List(FoundPull) -> Result(String, Exception) =>
+    #(#open, #merged) do: [:state |
+      pulls do: [:pull :: FoundPull | pull state =:= state ifTrue: [^Result ok: pull url]]
+    ]
+    pulls isEmpty ifTrue: [^Result ok: ""]
+    self
+      failed: #argument_error
+      because: "somebody closed the pull request of this commit, {pulls first url}; reopen it, or cancel the task"
+
+  addressIn: pull :: Object -> Result(String, Exception) =>
+    pull match: [
+      #{"html_url" => url :: String} -> Result ok: url;
+      _ -> self failed: #resource_error because: "GitHub's answer could not be read"
+    ]
+
+  /// The JSON that GitHub answers.
+  ask: method :: Symbol
+      path: path :: String
+      body: body :: String
+      token: token :: String -> Result(Object, Exception) =>
+    // Not quoted back: an error about a header could hold it.
+    (token matchesRegex: "^[!-~]+\\z")
+      ifFalse: [^self failed: #argument_error because: "the token has characters that no token has"]
+    options := #{
+      #headers => #(
+        #("authorization", "Bearer " ++ token),
+        #("accept", "application/vnd.github+json"),
+        #("content-type", "application/json"),
+        #("user-agent", "factory"),
+        #("x-github-api-version", "2022-11-28")
+      ),
+      #body => body
+    }
+    answer := [HTTPClient request: method url: self.api ++ path options: options]
+      on: Error
+      do: [:e | ^self failed: #resource_error because: "GitHub could not be asked ({e kind})"]
+    answer match: [
+      Result ok: response -> self read: response token: token;
+      Result error: e ->
+        self
+          failed: #resource_error
+          because: "GitHub could not be reached: {self hide: token in: e message}"
+    ]
+
+  read: response :: HTTPResponse token: token :: String -> Result(Object, Exception) =>
+    status := response status
+    parsed := response bodyAsJson
+    said := parsed match: [
+      Result ok: #{"message" => text :: String} -> ": {(self hide: token in: text) take: 500}";
+      _ -> ""
+    ]
+    (status >= 200 and: [status < 300]) ifTrue: [
+      ^parsed match: [
+        Result ok: value -> Result ok: value;
+        Result error: _ -> self failed: #resource_error because: "GitHub's answer could not be read"
+      ]
+    ]
+    // Too many requests, which GitHub also says with a 403, or a fault of its own.
+    waits := response headers anySatisfy: [:pair |
+      #(name, value) := pair
+      name lowercase =:= "retry-after"
+        or: [name lowercase =:= "x-ratelimit-remaining" and: [value =:= "0"]]
+    ]
+    limited := status =:= 403 and: [waits or: [said lowercase includesSubstring: "rate limit"]]
+    kind := (limited or: [status =:= 429 or: [status >= 500]])
+      ifTrue: [#resource_error]
+      ifFalse: [#argument_error]
+    self failed: kind because: "GitHub refused the pull request (status {status}){said}"
+
+  hide: token :: String in: text :: String -> String =>
+    text replaceAll: token with: "***"
+
+  failed: kind :: ExceptionKind because: why :: String -> Result(Never, Exception) =>
+    Result error: (FactoryError kind: kind class: #GitHub selector: #pullRequest hint: why)
