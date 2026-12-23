@@ -64,10 +64,10 @@ Then give it a task. Each time you run this, it starts another one:
 beamtalk run --connect Main main: -- start "Create a file hello.txt that says hello"
 ```
 
-That prints the task's id, a short form of it, and the definition it uses:
+That prints the task's id, its number, and the definition it uses:
 
 ```text
-01a29f6c-3bc7-738d-b105-9b018d9f0914  (9f0914)  my-factory, no blueprint
+01a29f6c-3bc7-738d-b105-9b018d9f0914  (1)  my-factory, no blueprint
 ```
 
 Ask how it is going until it says `no open tasks`:
@@ -134,7 +134,7 @@ its own is driven by its worker in the same way.
 turns so far:
 
 ```text
-01a29f6c-3bc7-738d-b105-9b018d9f0914  (9f0914)  running  stage write  attempt 1
+01a29f6c-3bc7-738d-b105-9b018d9f0914  (1)  running  stage write  attempt 1
     came by: check -> write: The greeting has a typo.
     tokens: 10 in, 61204 cache read, 9870 cache write, 812 out, 71896 total
 ```
@@ -155,27 +155,29 @@ whether to ask, without one it is always asked:
 The task then waits, for as long as it takes, with no agent and no run slot:
 
 ```text
-01a29f6c-3bc7-738d-b105-9b018d9f0914  (9f0914)  gate  stage write  attempt 1
+01a29f6c-3bc7-738d-b105-9b018d9f0914  (1)  gate  stage write  attempt 1
     came by: check -> write: The greeting has a typo.
     tokens: 10 in, 61204 cache read, 9870 cache write, 812 out, 71896 total
     gate signoff asks: The change deletes something. Is that right?
     the reason: hello.txt is replaced.
     an answer gives: 'approved', or 'revise' and what to do instead
-    to do: answer 9f0914 signoff@7 <text>
+    to do: answer 1 signoff@7 <text>
 ```
 
 Look at the stage's output in the journal or at its work in the task's workspace, then
 answer in your own words:
 
 ```bash
-beamtalk run --connect Main main: -- answer 9f0914 signoff@7 "revise: keep the old greeting too"
+beamtalk run --connect Main main: -- answer 1 signoff@7 "revise: keep the old greeting too"
 ```
 
-`9f0914` is the short form of the task's id. `answer`, `cancel` and `retry` take any
-beginning or end of an id that only one open task has; if several have it, nothing
-happens and they are listed. If only one task waits at `signoff`, `answer signoff@7
-"approved"` is enough. Scripts should keep the whole id, since a new task can make a
-short one ambiguous.
+`1` is the task's number. Each new task of a data directory gets the next one, also
+after a restart, and one that is over keeps its own. (Only if you delete the newest
+journals are their numbers given out again.) `answer`, `cancel` and `retry` also take
+the id, or any beginning or end of it that only one open task has: up to five digits
+are a number, unless the first is 0, and anything else is a part of an id. Tasks from
+before there were numbers have none and are shown with the end of their id. If only one
+task waits at `signoff`, `answer signoff@7 "approved"` is enough.
 
 `signoff@7` is the question that `status` showed. A loop can come to the same gate
 again with other work and a new number, so an answer has to name both, and one to an
@@ -379,13 +381,13 @@ factory start "Fix the login page"
 factory status                      # problems, and every open task, in 80 columns
 factory status --all                # also the tasks that are over, 25 at a time
 factory watch                       # a line for each new thing; with a task until that is over
-factory diff 9f0914                 # what was changed in its workspace, also once it is over
-factory approve 9f0914              # shows the question, asks, then answers "approved"
-factory revise 9f0914 "keep the old greeting too"
-factory answer 9f0914 "yes, but only the first one"
-factory cancel 9f0914
-factory retry 9f0914
-factory open 9f0914                 # its page of the dashboard in the browser
+factory diff 1                      # what was changed in its workspace, also once it is over
+factory approve 1                   # shows the question, asks, then answers "approved"
+factory revise 1 "keep the old greeting too"
+factory answer 1 "yes, but only the first one"
+factory cancel 1
+factory retry 1
+factory open 1                      # its page of the dashboard in the browser
 ```
 
 - **Which factory it uses.** The one whose data directory `--data` or
@@ -397,7 +399,7 @@ factory open 9f0914                 # its page of the dashboard in the browser
 - **`cancel`** can't be undone, so at a terminal it shows the task and asks first.
 - **In a script** nothing is asked. `start` then refuses such a text unless there is
   `--again`, and an answer needs the number of its question, as in
-  `factory approve 9f0914 --question 8`, so that it can't answer a later one.
+  `factory approve 1 --question 8`, so that it can't answer a later one.
 - **`--json`** gives JSON instead of text, one object, or with `watch` one on each
   line: first the tasks as they are, then each new record of the journal.
 - **Exit codes:** 0 done, 1 refused or failed (`watch` with a task: it ended, but
@@ -660,9 +662,9 @@ The same data is JSON, and programs can do there what the command line can:
 |---|---|
 | `GET /api/service` | which service this is, and its problems |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
-| `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=9f0914` the one that this part of its id names |
+| `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
-| `GET /api/tasks?task=9f0914` | the same, but if no open task has it also one that is over |
+| `GET /api/tasks?task=3` | the same, but if no open task has it also one that is over |
 | `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise) |
