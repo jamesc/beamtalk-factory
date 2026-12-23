@@ -109,7 +109,7 @@ def check_all(factory, service, base):
     started = answer.get("id", "none")
     code, out, err = factory("watch", started)
     check("watch of a task ends with it", code == 0 and "completed" in out, (code, out, err))
-    name = started[-6:]
+    name = str(service.events(started)[0]["data"].get("number", "none"))
     end = time.time() + 20
     while f"{name}  is completed" not in read(told.name) and time.time() < end:
         time.sleep(0.5)
@@ -118,8 +118,8 @@ def check_all(factory, service, base):
           f"{name}  is new: say hello" in out and f"{name}  is completed" in out, out)
     code, out, err = factory("diff", started)
     check("diff works for a task that is over", code == 0, (code, out, err))
-    code, out, err = factory("open", started)
-    check("open says the address", code == 0 and out.strip().endswith("/tasks/" + started), (code, out, err))
+    code, out, err = factory("open", name)
+    check("open takes the number and says the address", code == 0 and out.strip().endswith("/tasks/" + started), (code, out, err))
 
     code, out, err = factory("start", "p")
     check("start refuses a text that is open", code == 1 and "--again" in err, (code, out, err))

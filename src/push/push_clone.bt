@@ -25,8 +25,8 @@
 /// **The login** is in the environment of the three commands that need the network, and of
 /// no other. See `CloneUrl`.
 ///
-/// **What an agent could blow up** has the bounds of `PushLimits`. The files of each commit
-/// are counted before any two are compared, since git compares in memory.
+/// **What an agent could blow up** has the bounds of `PushLimits`. The parents and the files
+/// of each commit are counted before any two are compared, since git compares in memory.
 ///
 /// **Errors.** `#argument_error` is something that a person has to mend;
 /// `#resource_error` may go away by itself. Neither has the login in it.
@@ -66,35 +66,69 @@ typed Value subclass: PushClone
       secrets: secrets
       limits: limits
 
+  /// The least characters of a value, or of a line of one, that counts as a secret here.
+  class secretSize -> Integer => 12
+
   /// Copies what the clone has now, and answers the commit that is checked out. This
   /// begins everything anew.
-  take -> Result(String, Exception) => Result tryDo: [self taken]
+  take -> Result(String, Exception) =>
+    (Result tryDo: [self check]) match: [
+      Result ok: _ -> self clearing: (Result tryDo: [self taken]);
+      Result error: e -> Result error: e
+    ]
 
   /// Fetches `commit`, which `take` has answered, and says what pushing it would do.
   offer: commit :: String -> Result(PushOffer, Exception) =>
-    Result tryDo: [self offered: commit]
+    (Result tryDo: [self check: commit]) match: [
+      Result ok: _ -> self clearing: (Result tryDo: [self offered: commit]);
+      Result error: e -> Result error: e
+    ]
 
   /// Pushes `commit`, which `offer:` has fetched. Doing it again is no error.
   push: commit :: String -> Result(String, Exception) =>
     Result tryDo: [self pushed: commit]
+
+  /// The copies can be large, so they don't stay after a refusal. A fault that may go away
+  /// leaves them, for another try.
+  clearing: outcome :: Result -> Result =>
+    outcome match: [
+      Result error: e -> e kind =:= #resource_error ifFalse: [self remove];
+      _ -> nil
+    ]
+    outcome
 
   /// Deletes all of it.
   remove -> Boolean => (File deleteAll: self.dir) isOk
 
   // --- Taking ---
   taken -> String =>
-    self check
     self remove
     (File mkdirAll: self.dir ++ "/home")
       ifError: [:e | self raise: #resource_error because: "{self.dir} can't be made: {e message}"]
     (OwnerOnly directory: self.dir)
-    #(self view, self clone)
-      do: [:path | self git: #("init", "--quiet", "--bare", path) or: "git can't make a repository"]
+    #(self view, self clone) do: [:path |
+      // The template could have hooks in it.
+      self
+        git: #("init", "--quiet", "--bare", "--template=", path)
+        or: "git can't make a repository"
+      self limitMemoryIn: path
+    ]
     self copy
     commit := AgentClone headIn: self copied limit: self.limits refBytes
     commit isNil ifTrue: [^self no: "'{self.source name}' has no commit checked out"]
+    File deleteAll: self copied
     self checkObjects
     commit
+
+  /// Git passes no `-c` on to the programs that it starts for a fetch, so these are in the
+  /// repository's own file. It writes larger files as they come, and the others one after
+  /// the other.
+  limitMemoryIn: path :: String -> Boolean =>
+    #(#("core.bigFileThreshold", "1m"), #("pack.threads", "1")) do: [:pair |
+      #(name, value) := pair
+      self git: #("--git-dir", path, "config", name, value) or: "git can't set up a repository"
+    ]
+    true
 
   copied -> String => self.dir ++ "/copied"
 
@@ -103,6 +137,11 @@ typed Value subclass: PushClone
   clone -> String => self.dir ++ "/clone.git"
 
   /// These become arguments of git, so nothing else may be in them.
+  check: commit :: String -> Boolean =>
+    self check
+    (AgentClone isCommit: commit) ifFalse: [self no: "this is no commit"]
+    true
+
   check -> Boolean =>
     (self.repository matchesRegex: "^[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+\\z")
       ifFalse: [self no: "'{self.repository}' is no name of a repository"]
@@ -114,19 +153,29 @@ typed Value subclass: PushClone
 
   /// `tar` takes links and pipes for what they are, and never reads through them. On a
   /// Mac it would add files of its own without `COPYFILE_DISABLE`.
+  ///
+  /// The agent may change its clone at any time, so what was looked at before may be a link
+  /// by now. The shell goes into the directory once, asks where it is, and stays there. The
+  /// system says that, and also where the workspaces are, as the disk has the names.
   copy -> Boolean =>
     problem := self.source problem
     problem isNil ifFalse: [self no: problem]
     self checkFiles: self.source gitDir
     limit := self.limits copyBytes
     done := self
-      sh: "from=$1; to=$2; max=$3; mkdir ""$to"" && cd ""$from"" && set -- HEAD refs objects && if test -e packed-refs; then set -- ""$@"" packed-refs; fi && \{ COPYFILE_DISABLE=1 tar -cf - ""$@""; echo $? > ""$to.code""; } | head -c ""$max"" > ""$to.tar"" && if test $(wc -c < ""$to.tar"") -ge ""$max""; then echo ""too much""; else test $(cat ""$to.code"") = 0 && tar -xf ""$to.tar"" -C ""$to"" && rm ""$to.tar""; fi"
-      with: #(self.source gitDir, self copied, limit asString)
+      sh: "from=$1; above=$2; below=$3; to=$4; max=$5; mkdir ""$to"" && cd ""$from"" && if test ""$(pwd -P)"" != ""$(cd ""$above"" && pwd -P)/$below""; then echo ""it was replaced meanwhile""; exit 1; fi && set -- HEAD refs objects && if test -e packed-refs; then set -- ""$@"" packed-refs; fi && \{ COPYFILE_DISABLE=1 tar -cf - ""$@""; echo $? > ""$to.code""; } | head -c ""$max"" > ""$to.tar"" && if test $(wc -c < ""$to.tar"") -ge ""$max""; then echo ""too much""; elif test ""$(cat ""$to.code"")"" = 1; then echo ""it changed""; else test ""$(cat ""$to.code"")"" = 0 && tar -xf ""$to.tar"" -C ""$to""; code=$?; chmod -R u+rwX ""$to"" && exit $code; fi"
+      with: #(self.source gitDir, self.source above, self.source below, self copied, limit asString)
+    #(".tar", ".code") do: [:end | File delete: self copied ++ end]
     (done output includesSubstring: "too much")
       ifTrue: [self no: "the objects of '{self.source name}' are more than {limit} bytes"]
+    (done output includesSubstring: "it changed") ifTrue: [
+      self
+        raise: #resource_error
+        because: "the .git of '{self.source name}' changed while it was copied"
+    ]
     done succeeded
       ifFalse: [self no: "the objects of '{self.source name}' could not be copied" by: done]
-    // Again, as an agent's process may have changed something in between.
+    // Again, for what has changed in between.
     self checkFiles: self copied
     keep := "cd ""$1/objects"" && find . -type f ! -path './??/*' ! -name '*.pack' ! -name '*.idx' -exec rm -f \{} + && rm -rf ""$2/objects"" && mv ""$1/objects"" ""$2/objects"""
     (self sh: keep with: #(self copied, self view)) succeeded
@@ -143,25 +192,62 @@ typed Value subclass: PushClone
       ifFalse: [self no: "the .git of '{self.source name}' has links or other special files in it"]
     true
 
-  /// Before git reads any commit or directory: it says the sizes without that.
+  /// Before git reads any object: it says the sizes without that. Commits and directories
+  /// it takes into memory as a whole, and also what is packed as a change to another object,
+  /// with that one. Large files that the agent only has lying there are no reason.
   checkObjects -> Boolean =>
-    max := self.limits objectBytes
+    most := self.limits objectBytes asString
+    blob := self.limits blobBytes asString
+    // The names of large files first, and then what is packed as a change to one of them.
+    first := self
+      objects: "NF != 4 \{ print ""no fit""; exit } $2 != ""blob"" && $3 + 0 > most + 0 \{ print ""too large""; exit } $2 == ""blob"" && $3 + 0 > blob + 0 \{ if ($4 ~ /[1-9a-f]/) \{ print ""a change""; exit } print $1 > ""large"" }"
+      most: most
+      blob: blob
+    bad := (first isEmpty and: [File exists: self.dir ++ "/large"])
+      ifTrue: [
+        self
+          objects: "BEGIN \{ while ((getline id < ""large"") > 0) big[id] = 1 } $4 in big \{ print ""a change""; exit }"
+          most: most
+          blob: blob
+      ]
+      ifFalse: [first]
+    File delete: self.dir ++ "/large"
+    // Git can't say all of an object then: an index may leave out what others need.
+    (bad includesSubstring: "no fit")
+      ifTrue: [self no: "a pack in '{self.source name}' doesn't fit its index, or is incomplete"]
+    (bad includesSubstring: "too large")
+      ifTrue: [self no: "a commit or directory in '{self.source name}' has more than {most} bytes"]
+    (bad includesSubstring: "a change") ifTrue: [
+      self no: "a file of more than {blob} bytes in '{self.source name}' is packed as a change to another, which the service doesn't unpack"
+    ]
+    true
+
+  /// What the program for `awk` prints. Each line it gets has the id of an object, its
+  /// type, its size, and the id of the one that it is packed as a change to, or zeros.
+  objects: program :: String most: most :: String blob: blob :: String -> String =>
     list := #(
-      "cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objecttype) %(objectsize)"
+      "--git-dir",
+      self view,
+      "cat-file",
+      "--batch-all-objects",
+      "--unordered",
+      "--batch-check=%(objectname) %(objecttype) %(objectsize) %(deltabase)"
     )
     found := self
-      sh: "max=$1; shift; \{ ""$@""; echo $? > code; } | awk -v max=""$max"" '$1 != ""blob"" && $2 + 0 > max + 0 \{ print ""too large"" }' && exit $(cat code)"
-      with: #(max asString, "env") ++ (self settings: "none") ++ #("--git-dir", self view) ++ list
-    (found output includesSubstring: "too large")
-      ifTrue: [self no: "a commit or directory in '{self.source name}' has more than {max} bytes"]
+      sh: "most=$1; blob=$2; program=$3; shift 3; \{ ""$@""; echo $? > code; } | awk -v most=""$most"" -v blob=""$blob"" ""$program"" > found && if test -s found; then cat found; else exit ""$(cat code)""; fi"
+      with: #(most, blob, program, "env") ++ (self settings: "none") ++ list
+    #("code", "found") do: [:file | File delete: "{self.dir}/{file}"]
     found succeeded
       ifFalse: [self no: "git can't read the objects of '{self.source name}'" by: found]
-    true
+    found output trim
 
   // --- Offering ---
   offered: commit :: String -> PushOffer =>
-    self check
-    (AgentClone isCommit: commit) ifFalse: [self no: "this is no commit"]
+    (File isDirectory: self view)
+      ifFalse: [self no: "nothing was taken from '{self.source name}' to be offered"]
+    self
+      git: #("--git-dir", self clone, "update-ref", "-d", "refs/heads/offered")
+      or: "git can't write"
     base := self defaultBranch
     base =:= self.branch ifTrue: [self no: "{base} is the default branch of {self.repository}"]
     self remoteGit: #(
@@ -189,7 +275,7 @@ typed Value subclass: PushClone
         "--quiet",
         "--",
         self view,
-        "+refs/heads/offered:refs/heads/offered"
+        "+refs/heads/offered:refs/heads/fetched"
       )
       or: incomplete
     start := self run: #("--git-dir", self clone, "merge-base", "refs/heads/base", commit)
@@ -197,7 +283,30 @@ typed Value subclass: PushClone
       self no: "its commit has no history in common with the branch {base} of {self.repository}"
     ]
     start succeeded ifFalse: [self no: "git can't read what was fetched" by: start]
-    self offer: commit base: base from: start output trim
+    offer := self offer: commit base: base from: start output trim
+    // Only now, so that `push:` never takes a commit that was refused.
+    self
+      git: #("--git-dir", self clone, "update-ref", "refs/heads/offered", commit)
+      or: "git can't write"
+    offer
+
+  /// Writes the changes of the commit that was offered to the files `patch` and `stat` in
+  /// `target`. Large files are only named. No attributes of the repository count.
+  writeChangesTo: target :: String -> Result(Boolean, Exception) =>
+    Result tryDo: [
+      max := (WorkspaceDiff new limit + 1) asString
+      range := "refs/heads/base...refs/heads/offered"
+      #(#("stat", #("--stat=76", "--stat-count=200")), #("patch", #("--patch"))) do: [:pair |
+        #(file, how) := pair
+        args := #("--git-dir", self clone, "-c", "core.quotePath=false", "diff") ++ how
+          ++ #("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", range)
+        done := self
+          sh: "max=$1; to=$2; shift 2; \{ ""$@""; echo $? > code; } | head -c ""$max"" > ""$to"" && if test $(wc -c < ""$to"") -lt ""$max""; then exit ""$(cat code)""; fi"
+          with: #(max, "{target}/{file}", "env") ++ (self settings: "none") ++ args
+        done succeeded ifFalse: [self no: "the changes can't be shown" by: done]
+      ]
+      true
+    ]
 
   offer: commit :: String base: base :: String from: start :: String -> PushOffer =>
     range := "refs/heads/base..{commit}"
@@ -211,6 +320,7 @@ typed Value subclass: PushClone
     count > self.limits commits ifTrue: [
       self no: "it has {count} commits that {base} hasn't; the service pushes at most {self.limits commits}"
     ]
+    self checkParentsIn: range
     self checkTreesOf: start and: range
     raw := #("--raw", "-z", "--no-abbrev", "--no-renames")
     final := self filesOf: #("diff") ++ raw ++ #(start, commit)
@@ -225,7 +335,8 @@ typed Value subclass: PushClone
     messages := (self partsOf: #("log", "--reverse", "--format=%B%x00", range))
       |> collect: [:m :: String | m trim]
       |> reject: [:m :: String | m isEmpty]
-    self checkSecretsIn: notes keys ++ messages
+    people := self partsOf: #("log", "--format=%an%x00%ae%x00%cn%x00%ce%x00", range)
+    self checkSecretsIn: notes keys ++ messages ++ people
     PushOffer
       repository: self.repository
       branch: self.branch
@@ -239,12 +350,25 @@ typed Value subclass: PushClone
       ]
       )
 
+  /// Git compares a merge with each of its parents, all in memory. The same one may be
+  /// named any number of times.
+  checkParentsIn: range :: String -> Boolean =>
+    (self outputOf: #("rev-list", "--parents", range)) lines do: [:line :: String |
+      parents := line split: " " |> drop: 1
+      parents size > self.limits parents
+        ifTrue: [self no: "one of its commits has more than {self.limits parents} parents"]
+      parents asSet size < parents size ifTrue: [self no: "one of its commits names a parent twice"]
+    ]
+    true
+
   /// Refuses commits with so many files that git could not compare them. A few small
   /// objects can stand for billions of files. `ls-tree` writes each as it finds it, and
   /// ends when nobody reads on.
   checkTreesOf: start :: String and: range :: String -> Boolean =>
-    script := "max=$1; from=$2; range=$3; shift 3; list=$(""$@"" rev-list ""$range"") || exit 1; for c in ""$from"" $list; do n=$(\{ ""$@"" ls-tree -r -t -z ""$c""; echo $? > code; } | head -c ""$max"" | wc -c); if test $n -ge ""$max""; then echo ""too many files""; exit 0; fi; test $(cat code) = 0 || exit 1; done"
-    found := self
+    script := "max=$1; from=$2; range=$3; shift 3; list=$(""$@"" rev-list ""$range"") || exit 1; for c in ""$from"" $list; do n=$(\{ ""$@"" ls-tree -r -t -z ""$c""; echo $? > code; } | head -c ""$max"" | wc -c); if test $n -ge ""$max""; then echo ""too many files""; exit 0; fi; test ""$(cat code)"" = 0 || exit 1; done"
+    // One command for all of the commits, so it may take longer.
+    patient := self withRunner: (self.runner withTimeoutMs: self.limits timeoutMs * 5)
+    found := patient
       sh: script
       with: #(self.limits treeBytes asString, start, range, "env") ++ (self settings: "none")
         ++ #("--git-dir", self clone)
@@ -269,6 +393,12 @@ typed Value subclass: PushClone
   /// What is unusual about each path, in any of the commits.
   notesOf: files :: List(PushedFile) -> Dictionary(String, List(String)) =>
     sizes := self sizesOf: files
+    files do: [:f :: PushedFile |
+      size := sizes at: f blob ifAbsent: [0]
+      size > self.limits blobBytes ifTrue: [
+        self no: "'{PushOffer plain: f path}' has {size div: 1000000} MB, which is more than GitHub takes"
+      ]
+    ]
     notes :: Dictionary(String, List(String)) := #{}
     files do: [:f :: PushedFile |
       more := f notesWith: (sizes at: f blob ifAbsent: [0])
@@ -296,19 +426,22 @@ typed Value subclass: PushClone
       ]
 
   /// What is pushed can't be masked. This only looks at names and messages, not at what
-  /// is in the files.
+  /// is in the files. A short value would be found in honest work.
   checkSecretsIn: texts :: List(String) -> Boolean =>
     all := texts join: "\n"
-    (self.secrets mask: all) =:= all ifFalse: [
-      self
-        no: "a secret that the service knows is in the names of its files or in its commit messages"
+    self.secrets secrets values keysAndValuesDo: [:name :: String :value :: String |
+      parts := (value lines add: value)
+        select: [:part :: String | part size >= PushClone secretSize]
+      (parts anySatisfy: [:part :: String | all includesSubstring: part]) ifTrue: [
+        self no: "the value of {name}, a secret that the service knows, is in the names of its files, its commit messages or the names of its authors"
+      ]
     ]
     true
 
   // --- Pushing ---
   pushed: commit :: String -> String =>
-    self check
-    (AgentClone isCommit: commit) ifFalse: [self no: "this is no commit"]
+    self check: commit
+    (File isDirectory: self clone) ifFalse: [self no: "commit {commit} was not offered"]
     known := self run: #("--git-dir", self clone, "rev-parse", "--verify", "refs/heads/offered")
     (known succeeded and: [known output trim =:= commit])
       ifFalse: [self no: "commit {commit} is not the one that was offered"]
@@ -350,7 +483,7 @@ typed Value subclass: PushClone
     max := self.limits outputBytes
     (File exists: self.dir ++ "/in") ifFalse: [File writeAll: self.dir ++ "/in" contents: ""]
     outcome := self
-      sh: "max=$1; shift; \{ ""$@"" < in; echo $? > code; } | head -c ""$max"" > out && if test $(wc -c < out) -ge ""$max""; then echo ""too much""; else exit $(cat code); fi"
+      sh: "max=$1; shift; \{ ""$@"" < in; echo $? > code; } | head -c ""$max"" > out && if test $(wc -c < out) -ge ""$max""; then echo ""too much""; else exit ""$(cat code)""; fi"
       with: #(max asString, "env") ++ (self settings: "none") ++ #("--git-dir", self clone) ++ args
     outcome succeeded ifFalse: [self no: "git can't read what was fetched" by: outcome]
     (outcome output includesSubstring: "too much") ifTrue: [
@@ -392,12 +525,17 @@ typed Value subclass: PushClone
   /// The arguments of `env` that come before those of git. In `HOME` git looks for the
   /// user's settings, and curl for logins. The texts of errors are in the language of
   /// `LC_ALL`.
+  ///
+  /// `GIT_ALLOC_LIMIT` is one that git has for its own tests: no single object may take more
+  /// memory. The programs that git starts have it too. It is the last barrier, behind the
+  /// checks of sizes, and more than the largest file that GitHub takes.
   settings: protocol :: String -> List(String) =>
     #(
       "GIT_CONFIG_NOSYSTEM=1",
       "GIT_ALLOW_PROTOCOL={protocol}",
       "HOME={self.dir}/home",
       "LC_ALL=C",
+      "GIT_ALLOC_LIMIT=256m",
       "git"
     )
 
@@ -406,6 +544,9 @@ typed Value subclass: PushClone
 
   /// A command that needs the network has failed.
   failed: outcome :: ProcessOutcome -> Never =>
+    (outcome output matchesRegex: "returned error: 30[1278]") ifTrue: [
+      self no: "{self.repository} has another name now, or is elsewhere; use its present name in the definition and the permissions ({self said: outcome})"
+    ]
     refused := outcome output matchesRegex: "Authentication failed|could not read Username|returned error: 40[0134]|[Rr]epository .*not found"
     self
       raise: (refused ifTrue: [#argument_error] ifFalse: [#resource_error])
