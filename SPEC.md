@@ -207,11 +207,11 @@ watches them and starts a crashed one again after a backoff. After more than
 
 **Secrets.** `SecretResolver` is no process, only functions that turn a name into
 its value from the service's environment. An attempt calls them just before it
-uses the values, so a task and its journal hold names only. An agent gets the secrets of its
-own worker and a short list of variables, and nothing else of the service's
-environment. Values that the definition declares as secrets are masked in the
-journal and the log, except those of fewer than 4 characters. What a person types
-in a prompt or an answer is not masked.
+uses the values, so a task and its journal hold names only. An agent gets the
+secrets of its own worker and a short list of variables, and nothing else of the
+service's environment. Values that the definition declares as secrets are masked in
+the journal and the log, except those of fewer than 4 characters. What a person
+types in a prompt or an answer is not masked.
 
 **Runtime settings.** The spec has no field for these, so they are environment
 variables of the service (`FactorySettings`):
@@ -336,8 +336,9 @@ that `GET /api/service` answers too.
 `factory` is a program of its own (`cli/`, an escript). It finds the service by that
 file and speaks HTTP to it: start, status, watch, diff, answer, cancel, retry, open.
 It needs Erlang, but neither Beamtalk nor this project's folder. At a terminal it
-asks before it answers at a gate or cancels, but never in a script. The service's own commands (`beamtalk run --connect
-Main main: -- ...`) also work with the dashboard off.
+asks before it answers at a gate or cancels, but never in a script. The service's
+own commands (`beamtalk run --connect Main main: -- ...`) also work with the
+dashboard off.
 
 ### Blueprint execution
 
@@ -368,7 +369,8 @@ something else could drive it later.
    question shows in `status`, in `factory watch` and on the dashboard. The answer
    is free text, recorded word for word with who gave it and through what. It has to
    name the question it answers, so one to an older question is refused. The
-   routing turn then gets it, so an agent reads it and picks the way on.
+   routing turn then gets it, so an agent reads it and picks the way on. With a
+   single edge there is nothing to pick, and only the next stage gets the answer.
 6. A nested scope is the same procedure run by the nested scope's worker.
    Reaching `end` returns to the parent. If the stage declares `outputs`, that
    worker sums them up in one more turn; else the output of the last stage counts.
