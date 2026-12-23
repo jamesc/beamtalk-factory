@@ -335,7 +335,8 @@ The service pushes, not an agent, so that no agent needs a token. A worker with
 `harness.type: factory-push` stands for the service in the blueprint. When its stage is
 entered, no agent starts. A definition can only ask for that: each repository needs an
 entry in the operator's permissions file, which names the token's variable. Without one the
-definition is refused at load, and so is one that gives an agent that token.
+definition is refused at load. So is every definition that names a token of that file as a
+secret, and a run doesn't start if one of its secrets has the value of such a token.
 
 1. **Look.** `PushClone` copies the objects and refs of the agent's clone into a
    repository of the service's own, and nothing else: only ordinary files, no settings and
@@ -346,9 +347,11 @@ definition is refused at load, and so is one that gives an agent that token.
 2. **Refuse** commits without common history or with a known secret in a name or message,
    and changes below `.github/workflows` in any commit, unless the entry allows them.
 3. **Ask**, unless the entry says `ask: false`. The question is a gate of the stage's own,
-   with the commit, its files, its messages and the pull request's text. No agent reads the answer to
-   decide on the push: `yes` or `approved` pushes, anything else doesn't and becomes the
-   stage's output.
+   with the commit, its files, its messages and the pull request's text. The job writes the
+   changes of that commit down, from the service's own repository, and `factory diff` shows
+   those while the question is open (`OfferedChanges`). No agent reads the answer to
+   decide on the push: `yes` or `approved` pushes, something like `ok` is asked for again,
+   anything else doesn't push and becomes the stage's output.
 4. **Push** that commit, if a new look finds the same as was shown; else ask again. The
    branch is `factory/<task>`, never forced. Then the pull request is opened.
 
@@ -360,8 +363,8 @@ A `PushJob` does this in a process of its own. After a crash all of it is done a
 changes nothing that was already done. A host is behind the protocol `CodeForge`; GitHub is
 the only one so far, GitLab is meant to follow.
 
-What stays: a pushed branch can run code in the repository's CI, and an agent that can run
-code outside a sandbox can answer the question, and read the token in the environment of the
+What stays: a pushed branch can run code in the repository's CI, and what runs outside a
+sandbox, such as setup commands, MCP servers and an agent's tests, can answer the question, and read the token in the environment of the
 service, or of git while that talks to GitHub.
 
 ### Dashboard, JSON API and the command `factory`

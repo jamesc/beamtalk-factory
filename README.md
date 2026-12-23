@@ -571,9 +571,14 @@ allow itself anything. The file is read once, when the service starts.
 - **It asks you first**, as at a gate named `push`: in `status`, `watch` and on the
   dashboard. It shows the commit, the changed files, and all commit messages, and the
   title and text of the pull request. It says which files are workflows, links,
-  submodules, or 1 MB and more. Only `yes` or `approved` (which is what `factory approve` sends) pushes. With
-  any other answer nothing is pushed, and the blueprint goes on from that stage with
-  what you said.
+  submodules, or 1 MB and more. Only `yes` or `approved` (which is what
+  `factory approve` sends) pushes. After something like `ok` or `yes please` it asks
+  for a clear answer. With any other answer that commit is not pushed, and the
+  blueprint goes on from that stage with what you said.
+- **`factory diff` shows that commit** while the question is open, compared to the
+  default branch, and says so in its first line. It comes from the service's own copy,
+  so it doesn't matter what has changed in the agent's clone since. At other times
+  `factory diff` shows the workspace as it is.
 - **Only what was shown is pushed.** If the agent's branch has moved since, or anything
   else of it has changed, it asks again.
 - **Where to:** the branch `factory/<task>`, new or moved forward. Never with force, no
@@ -585,12 +590,14 @@ allow itself anything. The file is read once, when the service starts.
   addresses that an agent wrote into its clone do nothing. The address is the one in the
   definition.
 - **The token** goes to GitHub's API and to the git commands that talk to GitHub,
-  through their environment, and nowhere else. A definition that names it as a secret of
-  an agent is refused, and it is masked in what agents say.
+  through their environment, and nowhere else. A definition that names a token of this
+  file as a secret is refused, whether or not it pushes, and a run whose secret has the
+  value of one doesn't start. The tokens are masked in what agents say and in diffs.
 - **Not pushed:** changes below `.github/workflows` in any of the commits, unless the
   entry allows them; a file name or commit message with a secret that the service knows;
-  commits that share no history with the default branch; and very much at once, such as
-  more than 250 commits or 10,000 files.
+  commits that share no history with the default branch; files of more than 100 MiB,
+  which GitHub doesn't take; and very much at once, such as more than 250 commits or
+  10,000 files.
 - **If it fails**, a fault of the network or of GitHub is tried again, up to
   `FACTORY_MAX_ATTEMPTS` times. Then, and at once for what only you can mend, the task
   is held.
@@ -601,11 +608,18 @@ allow itself anything. The file is read once, when the service starts.
 **What this doesn't protect from.** A pushed branch can run code in the repository's CI,
 with whatever that CI may do. The question shows names and messages, not what is in the
 files, and nobody looks there for secrets: `factory diff` shows it. Look before you say
-yes. And an agent that can run code outside a sandbox (the levels `commands` with tests
-or builds, and `all`) runs as the service's user. It can read the environment of the
-service, and of git while that pushes, with the token in it, and answer a question
-itself. Against that, run the service in a container or under another user, or use Codex
-with the level `edit`. Give the token the one repository only.
+yes. And what runs outside a sandbox runs as the service's user. It can read the
+environment of the service, and of git while that pushes, with the token in it, and
+answer a question itself. That is so for
+
+- an agent with the levels `commands`, with tests or builds, or `all`;
+- the `setupCommands` of a definition, and the programs that its `mcpServers` start,
+  whatever the level. So whoever can change the definition can get the token.
+
+No level is a sure protection: it wasn't tested whether the sandbox of Codex at the level
+`edit` hides the environment of other programs. Give the token the one repository only,
+and let it end after some days. A container for the service protects the rest of your
+machine, but not the token, which is in there too.
 
 ### An example that opens a pull request
 
@@ -621,7 +635,9 @@ the prompts.
    `Contents` and `Pull requests` and nothing else, that ends after some days.
 2. **On your machine** you need `just` and whatever the tests of the repository need.
 3. **Copy both parts** out of this project, look through them, and start the service
-   with the token. `read` keeps it out of your shell's history:
+   with the token. `read` keeps it out of your shell's history. Its agent runs the
+   repository's tests, so first read
+   [what this doesn't protect from](#pushing-finished-work):
 
    ```bash
    mkdir -p ~/.config/factory && chmod 700 ~/.config/factory
@@ -635,8 +651,7 @@ the prompts.
    ```
 
 4. **Start a task**, with the text of a small issue. When `status` shows the question,
-   look at the changes, with `factory diff <task>` or in
-   `.factory/workspaces/<task>/beamtalk-yaml`. Look at changes to the `Justfile`, tests
+   look at what would be pushed, with `factory diff <task>`. Look at changes to the `Justfile`, tests
    and build files with care: they have already run, and they run again for whoever
    checks out the branch.
 5. **Answer** `yes`, or what should be different, or that you want no pull request. With
@@ -664,7 +679,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=9f0914` | the same, but if no open task has it also one that is over |
 | `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
-| `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, see below |
+| `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
@@ -693,7 +708,8 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
 - **At least** stands before a count of which something is missing, for example
   when Claude Code was killed in a turn: its totals can start again at zero then,
   and what that turn used isn't known.
-- **The changes of a task** are the difference between each clone as it is now and
+- **The changes of a task**, but for [what would be pushed](#pushing-finished-work), are
+  the difference between each clone as it is now and
   the commit it started from, so new files and what the agent committed are in
   there. Files that `.gitignore` names are not, and a repository inside a clone,
   such as a submodule, is only named in `notShown`. A clone's `problem` says why
