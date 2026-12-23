@@ -312,9 +312,9 @@ says which definition the task uses), `status`,
   old code goes on, and the error says why.
 - **When a new build needs a restart.** After a `git pull`, `:sync` is enough, except
   in these cases:
-  - The service runs on a Beamtalk from before 23 December 2026 (commit `1a6e639`)
-    and a dependency changed: `:sync` doesn't load dependencies there. The edge build
-    `cc3357e` does. What counts is the Beamtalk that the service was started with.
+  - A dependency changed, and the service was started with a Beamtalk that can't load
+    it. Changed Beamtalk packages need one from commit `f969464` on, changed Erlang
+    packages (here only `yamerl`, which `yaml` uses) one from `1a6e639` on.
   - The new build adds a part to the service itself, one that runs all the time.
     `:sync` loads its code but doesn't start it, as with the file described under
     [How a program finds the service](#the-dashboard).

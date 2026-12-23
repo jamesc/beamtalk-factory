@@ -296,8 +296,9 @@ harness start until a person has signed in and retried one of the held tasks.
 task or running a finished turn again. So state from an older build must stay
 usable: new fields have defaults, and messages keep their form. The one exception
 is a turn that ends while a build is loading, which may be sent again. `:sync` loads
-changed dependencies too, with Beamtalk from commit `1a6e639` on. It doesn't start a
-new child of a supervisor, so a build that adds one needs a restart.
+changed dependencies too: Beamtalk packages with Beamtalk from commit `f969464` on,
+Erlang packages from `1a6e639` on. It doesn't start a new child of a supervisor, so a
+build that adds one needs a restart. The README lists all cases that do.
 
 ### What agents may do
 
