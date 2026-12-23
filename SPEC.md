@@ -321,8 +321,12 @@ the rights of the service's user, including answering at a gate. Against a hosti
 agent or repository only a container or a user of its own helps. Setup commands and
 MCP servers run outside the levels, so a definition has to be trusted.
 
-Codex gives its agents full access whatever they are told, so a worker with that
-harness is refused below `all`.
+For Codex, `edit` is its own sandbox: an agent runs any command, but writes only in
+the workspace and has no network. A listed command runs outside the sandbox. If that
+is `git`, it also runs hooks and programs that the agent has put into the clone, so
+`git` shouldn't be listed for Codex.
+
+A worker with any other harness is refused below `all`.
 
 ### Dashboard, JSON API and the command `factory`
 
@@ -397,7 +401,7 @@ changing the journal.
 - A system prompt per session (the worker's Markdown body).
 - MCP server configuration per session.
 - The environment of the subprocess: only what it is given.
-- Permissions per session, for Claude Code.
+- Permissions per session, for Claude Code and Codex.
 - Token usage: for Claude Code with subagents and cached input apart.
 - A registry from `harness.type` to a backend: `claude-code` and `codex`
   today. Any other type is rejected when the factory is loaded.

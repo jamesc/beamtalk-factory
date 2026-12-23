@@ -30,7 +30,7 @@ check-cli: build build-cli
     cd cli && beamtalk test
     python3 scripts/check_command.py cli/factory
 
-# Try to get past the permissions of an agent, with the real Claude Code CLI
+# Try to get past the permissions of an agent, with the real CLIs
 check-permissions: build
     python3 scripts/check_permissions.py
 

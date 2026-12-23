@@ -1,0 +1,73 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// CodexHome — the directory where Codex keeps its files for one worker below
+/// the level `all`, in place of the user's `~/.codex`.
+///
+/// `CodexClient` doesn't start a session if there are rules in that directory,
+/// since they let commands out of the sandbox. Codex writes one when a person
+/// chooses to always allow a command. So the agents get a directory without
+/// the user's rules, settings and instructions, that has only the login.
+///
+/// **The login is a symbolic link** to the user's `auth.json`. Codex renews a
+/// login now and then, which makes the older one worthless, and writes the new one
+/// through the link. With copies, the user or the agents would be signed out. The
+/// link is also there while nobody is signed in, so `codex login` is enough. A
+/// login that Codex keeps in the system's keyring isn't found.
+///
+/// It is kept, since Codex finds a session to resume in there, and lies outside
+/// the workspaces, where a sandboxed agent can't write. All tasks of a worker share
+/// it, as it takes tens of megabytes.
+///
+/// `TMPDIR` is a directory in the workspace, since the sandbox lets commands write
+/// in no other.
+typed Value subclass: CodexHome
+  field: path :: String
+
+  /// `root` is the directory of the workspaces.
+  class of: worker :: String in: root :: String -> CodexHome =>
+    self path: "{root}/.codex/{worker}"
+
+  class temporary -> String => ".factory-tmp"
+
+  /// Makes the directories, and answers `env` with them in it.
+  install: env :: Dictionary workspace: workspace :: String -> Result(Dictionary, Exception) =>
+    temporary := "{workspace}/{CodexHome temporary}"
+    made := (File mkdirAll: self.path)
+      |> andThen: [:_ | File setMode: self.path mode: 8r700]
+      |> andThen: [:_ | File mkdirAll: temporary]
+      |> andThen: [:_ | self link: (self loginIn: env)]
+    made match: [
+      Result ok: _ -> Result ok: (env merge: #{"CODEX_HOME" => self.path, "TMPDIR" => temporary});
+      Result error: e ->
+        Result error: (FactoryError
+          kind: #resource_error
+          class: #CodexHome
+          selector: #install:workspace:
+          hint: "{self.path}: {e message}"
+        )
+    ]
+
+  /// Where Codex would look for the login with `env`, or nil if it can't be said.
+  loginIn: env :: Dictionary -> String | Nil =>
+    given := env at: "CODEX_HOME" ifAbsent: [""]
+    given =/= "" ifTrue: [^"{RealPath of: given}/auth.json"]
+    home := env at: "HOME" ifAbsent: [""]
+    home =:= "" ifTrue: [nil] ifFalse: ["{home}/.codex/auth.json"]
+
+  /// Another run of the worker may do the same at the same time, or its Codex may
+  /// look for the login. So the link is replaced in one step and never missing.
+  link: login :: String | Nil -> Result(Object, Error) =>
+    login isNil ifTrue: [^Result ok: nil]
+    link := "{self.path}/auth.json"
+    (self is: link linkTo: login) ifTrue: [^Result ok: nil]
+    new := "{link}.{Uuid v4 asString}"
+    made := (File makeSymlink: new to: login) andThen: [:_ | File rename: new to: link]
+    made isError ifTrue: [File delete: new]
+    made
+
+  is: link :: String linkTo: login :: String -> Boolean =>
+    (File readLink: link) match: [
+      Result ok: target -> target =:= login;
+      Result error: _ -> false
+    ]
