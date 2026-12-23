@@ -9,41 +9,52 @@ TestCase subclass: ExampleFactoryTest
       load: "examples/pull-request/factory"
       registry: BackendRegistry standard
       providers: TriggerProviders standard
+      permissions: self permissions
     ) unwrap
 
   permissions =>
     text := (File readAll: "examples/pull-request/permissions.yaml") unwrap
     (PermissionsFile parse: text) unwrap
 
-  specFor: name =>
+  settings =>
     given := #{"FACTORY_ROOT" => "examples/pull-request/factory", "FACTORY_DATA" => "/d"}
+    (FactorySettings from: given) unwrap withPermissions: self permissions
+
+  specFor: name =>
     (WorkerRun
       of: name
       sharedWith: #("foreman", "coder", "publisher")
       in: self factory
       task: "t-1"
       runId: "r-1"
-      settings: ((FactorySettings from: given) unwrap withPermissions: self permissions)
+      settings: self settings
     ) unwrap
 
   testThePermissionsFitTheDefinition =>
     known := self factory workers collect: [:w | w name]
     self assert: (self permissions unknownAmong: known) equals: #()
-    levels := #("foreman", "coder", "publisher")
-      collect: [:name | (self permissions for: name) level]
-    self assert: levels equals: #(#edit, #commands, #commands)
+    levels := #("foreman", "coder") collect: [:name | (self permissions for: name) level]
+    self assert: levels equals: #(#edit, #commands)
 
-  /// Pushing comes after the gate, by a worker that the coder shares nothing with
-  /// but the workspace.
-  testOnlyThePublisherCanPush =>
-    self assert: (self specFor: "publisher") secretNames equals: #("GH_TOKEN")
-    self assert: (self specFor: "coder") secretNames equals: #()
-    pushes := (self permissions for: "coder") commands
-      select: [:c | (c includesSubstring: "push") or: [c includesSubstring: "gh "]]
-    self assert: pushes equals: #()
+  testOnlyTheServicePushesAndItAsks =>
+    step := (PushStep of: "publisher" in: self factory task: "t-1" settings: self settings) unwrap
+    self assert: step repository equals: "jamesc/beamtalk-yaml"
+    self assert: step permission ask
+    self deny: step permission workflows
+
+  testNoAgentHasTheTokenOrAPush =>
+    #("foreman", "coder") do: [:name |
+      spec := self specFor: name
+      self assert: spec secretNames equals: #()
+      self assert: spec setupSecretNames equals: #()
+      self assert: spec otherSecretNames equals: #("GH_TOKEN")
+      pushes := (self permissions for: name) commands
+        select: [:c | (c includesSubstring: "push") or: [c includesSubstring: "gh "]]
+      self assert: pushes equals: #()
+    ]
 
   /// The setup commands on a repository made here.
-  testTheCheckoutSignsInWithTheTokenOnly =>
+  testEachTaskHasABranchOfItsOwn =>
     dir := File tempDirectory ++ "/factory-example-" ++ (Uuid v4) asString
     (File mkdirAll: dir) unwrap
     [
@@ -52,11 +63,7 @@ TestCase subclass: ExampleFactoryTest
       source := #{"url" => dir ++ "/source", "name" => "beamtalk-yaml"}
       made := ((spec runnerWith: #{}) unwrap prepare: "t-1" repositories: #(source)) unwrap
       checkout := (made at: "path") ++ "/beamtalk-yaml"
-      run := [:line | (Erlang os cmd: "cd {checkout} && {line}") asString trim]
-      self assert: (run value: "git branch --show-current") equals: "factory/t-1"
-      filled := run value: "printf 'protocol=https\nhost=github.com\n\n' | GH_TOKEN=hunter2 git -c credential.helper='!echo password=mine;:' credential fill"
-      self assert: (filled includesSubstring: "username=x-access-token")
-      self assert: (filled includesSubstring: "password=hunter2")
-      self deny: (filled includesSubstring: "mine")
-      self deny: ((File readAll: checkout ++ "/.git/config") unwrap includesSubstring: "hunter2")
+      branch := (Erlang os cmd: "cd {checkout} && git branch --show-current") asString trim
+      self assert: branch equals: "factory/t-1"
+      self deny: ((File readAll: checkout ++ "/.git/config") unwrap includesSubstring: "credential")
     ] ensure: [File deleteAll: dir]

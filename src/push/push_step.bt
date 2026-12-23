@@ -1,0 +1,109 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PushStep — a worker of the definition with the harness `factory-push`: not an
+/// agent, but the service itself, which pushes the work of a task to a branch and
+/// opens a pull request.
+///
+/// The definition says where in the blueprint that happens and which repository it
+/// is. Whether it may happen at all, with which token and without a question, only
+/// the operator's `PermissionsFile` says.
+///
+/// `problemsIn:permissions:host:` is what `FactoryCheck` refuses a definition for.
+typed Value subclass: PushStep
+  field: worker :: String
+  /// Such as `acme/app`, and the directory of its clone in the workspace.
+  field: repository :: String
+  field: directory :: String
+  field: permission :: PushPermission
+  field: forge :: CodeForge
+  field: task :: String
+  field: workspacesDir :: String
+  field: pushDir :: String
+  /// Everything that has to be masked in what an agent wrote.
+  field: secretNames :: List(String) = #()
+
+  class harness -> String => "factory-push"
+
+  class isHarness: harness :: Harness | Nil -> Boolean =>
+    harness notNil and: [harness type =:= self harness]
+
+  /// The step of `worker` in `task`; nil if that worker is an agent or is not there.
+  class of: worker :: String
+      in: factory :: Factory | Nil
+      task: task :: String
+      settings: settings :: FactorySettings -> Result(PushStep, String) | Nil =>
+    found := factory isNil ifTrue: [nil] ifFalse: [factory worker: worker]
+    (factory isNil or: [found isNil]) ifTrue: [^nil]
+    (self isHarness: found settings harness) ifFalse: [^nil]
+    forge := settings forge
+    problem := self
+      problemWith: found
+      in: factory
+      permissions: settings permissions
+      host: forge host
+    problem isNil ifFalse: [^Result error: "worker '{worker}': {problem}"]
+    repository := (WorkerRun specsOf: found in: factory) first
+    name := "{repository owner}/{repository name}"
+    runner := LocalRunner new: #{#root => settings workspacesDir}
+    Result ok: (PushStep new: #{
+      #worker => worker,
+      #repository => name,
+      #directory => (runner repositoryName: #{"name" => repository name} url: ""),
+      #permission => (settings permissions pushTo: name),
+      #forge => forge,
+      #task => task,
+      #workspacesDir => settings workspacesDir,
+      #pushDir => settings pushDir,
+      #secretNames => (WorkerRun secretsToMaskIn: factory settings: settings)
+    }
+    )
+
+  /// `{worker, why}` for each worker that can't push.
+  class problemsIn: factory :: Factory
+      permissions: permissions :: AgentPermissions
+      host: host :: String -> List(Tuple(Worker, String)) =>
+    pushers := factory workers select: [:w :: Worker | self isHarness: w settings harness]
+    pushers flatMap: [:w :: Worker |
+      why := self problemWith: w in: factory permissions: permissions host: host
+      why isNil ifTrue: [#()] ifFalse: [#({w, why})]
+    ]
+
+  class problemWith: worker :: Worker
+      in: factory :: Factory
+      permissions: permissions :: AgentPermissions
+      host: host :: String -> String | Nil =>
+    name := worker name
+    ((self leadersIn: factory) includes: name) ifTrue: [
+      ^"{self harness} is no agent, so its worker can't lead a blueprint or a stage with stages, or do a task by itself"
+    ]
+    (factory automations anySatisfy: [:a :: Automation | a worker =:= name])
+      ifTrue: [^"{self harness} is no agent, so an automation can't start its worker"]
+    targets := WorkerRun specsOf: worker in: factory
+    targets size =:= 1 ifFalse: [
+      ^"{self harness} pushes to exactly one repository; name it in the worker's requiredRepos"
+    ]
+    repository := targets first
+    given := WorkerRun hostOf: (repository codeForge ifNil: ["github"])
+    given =:= host ifFalse: [^"{self harness} can only push to {host} so far"]
+    full := "{repository owner}/{repository name}"
+    permission := permissions pushTo: full
+    permission isNil ifTrue: [
+      ^"{self harness} needs the operator's permission: an entry '{full}' under 'push' in the file that FACTORY_PERMISSIONS names, read when the service starts"
+    ]
+    // Or an agent would have it.
+    ((WorkerRun secretsDeclaredIn: factory) includes: permission token) ifTrue: [
+      ^"the definition names {permission token}, with which the service pushes, as a secret; no agent may have it"
+    ]
+    nil
+
+  class leadersIn: factory :: Factory -> List(String) =>
+    blueprint := factory blueprint
+    blueprint isNil ifTrue: [^#(factory foreman)]
+    nested := blueprint allStages flatMap: [:s :: Stage |
+      inner := s scope
+      inner isNil ifTrue: [#()] ifFalse: [#(inner worker)]
+    ]
+    #(factory foreman, blueprint worker) ++ nested
+
+  branch -> String => "factory/{self.task}"

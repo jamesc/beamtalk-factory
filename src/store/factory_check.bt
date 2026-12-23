@@ -17,6 +17,10 @@ type FactoryResult = Result(Factory, List(LoadError | ValidationError))
 /// A secret can't have the name of a variable that every program needs, such as
 /// `PATH`: an agent would have to go without it if it is the secret of another.
 ///
+/// A worker whose harness is `factory-push` is no agent but the service itself, and
+/// needs an entry in the operator's permissions; see `PushStep`. Without those it is
+/// refused.
+///
 /// A worker with a `model` and no `harness` runs on the runtime's default
 /// harness, which is not checked here.
 typed Object subclass: FactoryCheck
@@ -25,34 +29,54 @@ typed Object subclass: FactoryCheck
   class load: root :: String
       registry: registry :: BackendRegistry
       providers: providers :: TriggerProviders -> FactoryResult =>
+    self load: root registry: registry providers: providers permissions: AgentPermissions new
+
+  /// The same with what the operator allows.
+  class load: root :: String
+      registry: registry :: BackendRegistry
+      providers: providers :: TriggerProviders
+      permissions: permissions :: AgentPermissions -> FactoryResult =>
     tree := FactoryLoader read: root
     (FactoryResolver resolve: tree) match: [
       Result ok: factory ->
-        self support: factory tree: tree registry: registry providers: providers;
+        self
+          support: factory
+          tree: tree
+          registry: registry
+          providers: providers
+          permissions: permissions;
       Result error: errors -> Result error: errors
     ]
 
   class support: factory :: Factory
       tree: tree :: FactoryTree
       registry: registry :: BackendRegistry
-      providers: providers :: TriggerProviders -> FactoryResult =>
+      providers: providers :: TriggerProviders
+      permissions: permissions :: AgentPermissions -> FactoryResult =>
     errors :: List(LoadError | ValidationError) := (self
       harnessesOf: factory
       tree: tree
       registry: registry
     ) ++ (self triggersOf: factory providers: providers) ++ (self secretsOf: tree)
+      ++ (self pushesOf: factory permissions: permissions)
     errors isEmpty ifTrue: [Result ok: factory] ifFalse: [Result error: errors]
 
   // --- Harnesses ---
   class harnessesOf: factory :: Factory
       tree: tree :: FactoryTree
       registry: registry :: BackendRegistry -> List(ValidationError) =>
-    workers := factory workers
-      flatMap: [:w | self harness: w settings harness in: #(w path) tree: tree registry: registry]
+    workers := factory workers flatMap: [:w |
+      (PushStep isHarness: w settings harness)
+        ifTrue: [#()]
+        ifFalse: [self harness: w settings harness in: #(w path) tree: tree registry: registry]
+    ]
     automations := factory automations flatMap: [:a |
       owner := factory worker: a worker
       files := owner isNil ifTrue: [#(a path)] ifFalse: [#(a path, owner path)]
-      self harness: a settings harness in: files tree: tree registry: registry
+      // If its worker pushes, `pushesOf:permissions:` says that it can't.
+      (owner notNil and: [PushStep isHarness: owner settings harness])
+        ifTrue: [#()]
+        ifFalse: [self harness: a settings harness in: files tree: tree registry: registry]
     ]
     (workers ++ automations) unique
 
@@ -80,6 +104,15 @@ typed Object subclass: FactoryCheck
     // The tree has resolved, so this is a mapping or absent.
     written :: Dynamic := resource data at: "harness" ifAbsent: [nil]
     written notNil and: [(written at: "type" ifAbsent: [nil]) notNil]
+
+  /// The message holds names from the definition and from no other file.
+  class pushesOf: factory :: Factory
+      permissions: permissions :: AgentPermissions -> List(ValidationError) =>
+    found := PushStep problemsIn: factory permissions: permissions host: GitHub new host
+    found collect: [:pair |
+      {worker, why} := pair
+      ValidationError path: worker path field: "harness.type" rule: #unsupported message: why
+    ]
 
   // --- Secrets ---
 

@@ -1,0 +1,405 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose blueprint has a stage of the service's own, which pushes. With the
+/// real git, a bare repository in place of GitHub's and a server in place of its API.
+/// The agent commits a file each time it does its stage.
+TestCase subclass: PushTaskTest
+  field: fx = nil
+  field: holder = nil
+  field: site = nil
+  field: seen = nil
+  field: server = nil
+
+  class token => "ghp-planted-7781"
+
+  setUp =>
+    self.holder := Holder spawn
+    self.site := (File absolutePath: "target/bt-test-tmp/site-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.site ++ "/acme" |> unwrap
+    System setEnv: "FACTORY_TEST_PUSH_TOKEN" value: self class token
+    self
+      sh: "git init --quiet -b main seed && cd seed && echo one > a.txt && git add -A && {self git} commit --quiet -m first && git clone --quiet --bare . ../acme/app.git"
+      in: self.site
+    // What GitHub was asked, and `#status` for what it says to a new pull request.
+    self.seen := Ets new: #factoryPushTaskSeen type: #orderedSet
+    seen := self.seen
+    self.server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest | self answer: request from: seen]
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.server stop
+    self.seen delete
+    File deleteAll: self.site
+    self
+
+  answer: request from: seen =>
+    posted := request method asString uppercase =:= "POST"
+    (posted not and: [seen includesKey: #merged]) ifTrue: [
+      head := "\{""sha"":""{seen at: #merged}""}"
+      pull := "\{""state"":""closed"",""html_url"":""https://github.com/acme/app/pull/7"",""head"":{head}}"
+      ^HTTPResponse new: #{#status => 200, #body => "[{pull}]"}
+    ]
+    posted ifFalse: [
+      found := (seen includesKey: #open)
+        ifTrue: ["[\{""state"":""open"",""html_url"":""https://github.com/acme/app/pull/7""}]"]
+        ifFalse: ["[]"]
+      ^HTTPResponse new: #{#status => 200, #body => found}
+    ]
+    seen at: (System uniqueId) put: request body
+    [seen includesKey: #blocked] whileTrue: [Timer sleep: 5]
+    status := seen at: #status ifAbsent: [201]
+    status =:= 201 ifFalse: [
+      ^HTTPResponse new: #{#status => status, #body => "\{""message"":""no {self class token}""}"}
+    ]
+    seen at: #open put: true
+    HTTPResponse new: #{
+      #status => 201,
+      #body => "\{""html_url"":""https://github.com/acme/app/pull/7""}"
+    }
+
+  git => "git -c user.name=t -c user.email=t@example.com"
+
+  sh: script in: dir =>
+    done := (LocalRunner new: #{#root => self.site ++ "/tool"})
+      run: "/bin/sh"
+      args: #("-c", script)
+      in: dir
+    self assert: done succeeded
+    done output trim
+
+  // --- The parts ---
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start:", "    to: implement", "  stages:",
+        "    implement:", "      worker: helper", "      prompt: Do it and commit it.",
+        "      inputs: What a person said.", "      to: publish", "    publish:",
+        "      worker: pusher", "      prompt: Push it.", "      to:", "        - stage: implement",
+        "          when: Changes were asked for.", "        - stage: end",
+        "          when: It is pushed, or it must not be."
+      )
+      )
+
+  /// The agents. `helper` commits a file in the task's clone.
+  answerTo: prompt workspaces: dir =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "larger task: `implement`") ifTrue: [
+      script := "cd */app && n=$(git rev-list --count HEAD) && echo $n > change-$n.txt && git add -A && {self git} commit --quiet -m ""Change $n"""
+      done := (LocalRunner new: #{#root => self.site ++ "/tool"})
+        run: "/bin/sh"
+        args: #("-c", script)
+        in: dir
+      ^{#says, (done succeeded ifTrue: ["committed"] ifFalse: [done output])}
+    ]
+    (has value: "The stage `publish` is done.") ifTrue: [
+      ^{
+        #says,
+        WalkPlayer choose: ((has value: "change it") ifTrue: ["stage:implement"] ifFalse: ["end"])
+      }
+    ]
+    {#says, "unexpected: {prompt}"}
+
+  agentsOn: dir =>
+    #{
+      #answers => [:prompt | self answerTo: prompt workspaces: dir],
+      #resumes => true,
+      #repeats => true
+    }
+
+  permission =>
+    PushPermission token: "FACTORY_TEST_PUSH_TOKEN" ask: true workflows: false
+
+  tweak: s permission: permission =>
+    FactoryTreeFixture
+      write: s root
+      file: "workers/pusher/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "harness:", "  type: factory-push", "requiredRepos:",
+        "  - owner: acme", "    name: app", "---", "Pushes."
+      )
+      )
+    clone := #{"url" => self.site ++ "/acme/app.git", "name" => "app"}
+    s withForge: (GitHub site: self.site api: "http://127.0.0.1:{self.server port}")
+      |> withPermissions: (s permissions withPushes: #{"acme/app" => permission})
+      |> withRunOptions: (s runOptions at: #repositories put: #(clone))
+
+  with: permission =>
+    base := TaskFixture newBase
+    director := RunStubDirector spawnWith: #{
+      #sessions => #(self agentsOn: base ++ "/data/workspaces")
+    }
+    settings := TaskFixture settingsIn: base director: director
+    FactoryTreeFixture write: settings root file: "factory.yaml" text: self yaml
+    TaskFixture write: "stub" of: "helper" in: settings root
+    made := TaskFixture
+      on: base
+      settings: (self tweak: settings permission: permission)
+      director: director
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  /// A task that asks before its first push.
+  asking =>
+    id := self.fx start: "Add a file"
+    self awaitGate: id
+    id
+
+  awaitGate: id => self.fx until: [(self.fx phaseOf: id) =:= #gate]
+
+  gateOf: id => (self.fx statusOf: id) gate
+
+  answer: id text: text =>
+    given := GateAnswer gate: "push" answer: text who: "ann" through: "a test"
+    self.fx dispatcher answer: id given: given opened: (self gateOf: id) event
+
+  clone: id => "{self.fx settings workspacesDir}/{id}/app"
+
+  headOf: id => self sh: "git rev-parse HEAD" in: (self clone: id)
+
+  /// The commit of the pushed branch, or "".
+  pushed: id =>
+    self
+      sh: "git for-each-ref --format='%(objectname)' refs/heads/factory/{id}"
+      in: self.site ++ "/acme/app.git"
+
+  posts =>
+    (self.seen keys select: [:key | key isKindOf: Integer]) collect: [:key | self.seen at: key]
+
+  events: kind of: id =>
+    (self.fx journal events: id) select: [:e | e kind =:= kind]
+
+  textOf: id =>
+    last := ((self events: #StageCompleted of: id) select: [:e | (e data at: "stage") =:= "publish"]
+    ) last
+    (last data at: "outputs") at: "text"
+
+  /// Neither in the journal nor in anything else below the service's data, apart
+  /// from the environment that git gets.
+  assertNoToken =>
+    found := (LocalRunner new: #{#root => self.site ++ "/tool"})
+      run: "grep"
+      args: #("-r", "-l", self class token, self.fx settings data)
+      in: self.site
+    self assert: found output trim equals: ""
+
+  // --- Asking ---
+  testAPersonSeesTheCommitAndItsFilesAndSaysYes =>
+    self.fx := self with: self permission
+    id := self asking
+    head := self headOf: id
+    gate := self gateOf: id
+    self assert: gate name equals: "push"
+    self assert: gate stage equals: "publish"
+    self assert: (gate prompt
+      includesSubstring: "push commit {head} to the branch factory/{id} of acme/app"
+    )
+    self assert: (gate prompt includesSubstring: "  A change-1.txt")
+    self assert: (self pushed: id) equals: ""
+    self answer: id text: "Yes"
+    self.fx awaitClosed: id
+    self
+      assert: (self.fx kinds: id) last
+      equals: #TaskCompleted
+    self
+      assert: (self pushed: id)
+      equals: head
+    self
+      assert: self posts size
+      equals: 1
+    self
+      assert: (self textOf: id)
+      equals: "Pushed commit {head} to the branch factory/{id} of acme/app. The pull request: https://github.com/acme/app/pull/7"
+    self assertNoToken
+    self deny: (self.fx director configs printString includesSubstring: self class token)
+    self deny: (File exists: "{self.fx settings pushDir}/{id}")
+
+  testAnyOtherAnswerPushesNothingAndGoesToTheAgents =>
+    self.fx := self with: self permission
+    id := self asking
+    self answer: id text: "no, change it"
+    self.fx until: [(self events: #GateOpened of: id) size =:= 2]
+    self awaitGate: id
+    self
+      assert: (self pushed: id)
+      equals: ""
+    self
+      assert: (self textOf: id)
+      equals: "Nothing was pushed to acme/app. ann was asked whether to push commit {self sh: "git rev-parse HEAD~1" in: (self clone: id)} and answered:\nno, change it"
+    asked := self.fx director prompts select: [:p | p includesSubstring: "larger task: `implement`"]
+    self assert: (asked last includesSubstring: "> no, change it")
+    self assert: ((self gateOf: id) prompt includesSubstring: "  A change-1.txt\n  A change-2.txt")
+    self answer: id text: "approved"
+    self.fx awaitClosed: id
+    self assert: (self pushed: id) equals: (self headOf: id)
+
+  testOnlyTheCommitThatWasShownIsPushed =>
+    self.fx := self with: self permission
+    id := self asking
+    self
+      sh: "echo x > sneaked.txt && git add -A && {self git} commit --quiet -m Sneaked"
+      in: (self clone: id)
+    self answer: id text: "yes"
+    self.fx until: [(self events: #GateOpened of: id) size =:= 2]
+    self awaitGate: id
+    self assert: (self pushed: id) equals: ""
+    gate := self gateOf: id
+    self assert: gate reason equals: "what would be pushed is not what was approved"
+    self assert: (gate prompt includesSubstring: "  A sneaked.txt")
+    self answer: id text: "yes"
+    self.fx awaitClosed: id
+    self assert: (self pushed: id) equals: (self headOf: id)
+
+  testTheOperatorCanTurnTheQuestionOff =>
+    self.fx := self with: (self permission withAsk: false)
+    id := self.fx start: "Add a file"
+    self.fx awaitClosed: id
+    self assert: (self events: #GateOpened of: id) equals: #()
+    self assert: (self pushed: id) equals: (self headOf: id)
+    // The stage is not an agent's: it has no run.
+    runs := (self events: #RunStarted of: id) collect: [:e | e data at: "worker"]
+    self assert: runs equals: #("helper", "foreman")
+
+  testAChangedWorkflowHoldsTheTask =>
+    self.fx := self with: self permission
+    id := self asking
+    self
+      sh: "mkdir -p .github/workflows && echo x > .github/workflows/x.yml && git add -A && {self git} commit --quiet -m CI"
+      in: (self clone: id)
+    self answer: id text: "yes"
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    self assert: ((self.fx statusOf: id) reason includesSubstring: ".github/workflows/x.yml")
+    self assert: (self pushed: id) equals: ""
+
+  // --- What goes wrong ---
+  testAFaultOfGitHubIsTriedAgainAndThenHeld =>
+    self.fx := self with: self permission
+    self.seen at: #status put: 502
+    id := self asking
+    self answer: id text: "yes"
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    self assert: self posts size equals: 3
+    reason := (self.fx statusOf: id) reason
+    self assert: (reason includesSubstring: "status 502): no ***")
+    self assertNoToken
+    // It was pushed all the same, and that is no reason not to go on.
+    self.seen at: #status put: 201
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: (self events: #GateOpened of: id) size equals: 1
+    self assert: (self pushed: id) equals: (self headOf: id)
+
+  testAMissingTokenHoldsTheTask =>
+    System setEnv: "FACTORY_TEST_PUSH_TOKEN" value: ""
+    self.fx := self with: self permission
+    id := self.fx start: "Add a file"
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    self assert: ((self.fx statusOf: id) reason includesSubstring: "FACTORY_TEST_PUSH_TOKEN")
+
+  // --- Restarts ---
+  testTheQuestionOutlivesARestart =>
+    self.fx := self with: self permission
+    id := self asking
+    before := self gateOf: id
+    self.fx := self restarted
+    self awaitGate: id
+    self assert: (self gateOf: id) equals: before
+    self answer: id text: "yes"
+    self.fx awaitClosed: id
+    self assert: (self pushed: id) equals: (self headOf: id)
+
+  restarted =>
+    self.fx die
+    old := self.fx settings
+    director := RunStubDirector spawnWith: #{#sessions => #(self agentsOn: old workspacesDir)}
+    settings := TaskFixture settingsIn: self.fx base director: director
+    FactoryTreeFixture write: settings root file: "factory.yaml" text: self yaml
+    made := TaskFixture
+      on: self.fx base
+      settings: (self tweak: settings permission: self permission)
+      director: director
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  /// The pull request is open, but nobody heard of it.
+  testAPushThatWasDoneBeforeAKillIsNotDoneTwice =>
+    self.fx := self with: self permission
+    self.seen at: #status put: 502
+    id := self asking
+    self answer: id text: "yes"
+    self.fx until: [self posts size >= 1]
+    self.fx := self restarted
+    self.seen at: #status put: 201
+    self.seen at: #open put: true
+    count := self posts size
+    self.fx until: [(self.fx phaseOf: id) =:= #held or: [self.fx journal isClosed: id]]
+    (self.fx journal isClosed: id) ifFalse: [self.fx dispatcher retry: id]
+    self.fx awaitClosed: id
+    self assert: self posts size - count <= 1
+    self assert: (self pushed: id) equals: (self headOf: id)
+
+  testATaskThatWaitsToTryAgainCanBeCancelled =>
+    self.fx := self with: self permission
+    self.seen at: #status put: 502
+    id := self asking
+    self answer: id text: "yes"
+    self.fx until: [self posts size >= 1]
+    self.fx dispatcher cancel: id
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+
+  jobOf: id =>
+    Erlang maps get: #pushJob map: (Erlang sys get_state: (self.fx taskFor: id) pid)
+
+  /// As two reloads of a class that it is running do.
+  testAJobThatIsKilledIsStartedAgain =>
+    self.fx := self with: self permission
+    self.seen at: #blocked put: true
+    id := self asking
+    self answer: id text: "yes"
+    self.fx until: [self posts size =:= 1]
+    self assert: (self.fx phaseOf: id) equals: #running
+    (self jobOf: id) kill
+    self.seen removeKey: #blocked
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self events: #GateOpened of: id) size equals: 1
+    self assert: (self pushed: id) equals: (self headOf: id)
+    self deny: (File exists: "{self.fx settings pushDir}/{id}")
+
+  testATaskThatIsPushingCanBeCancelled =>
+    self.fx := self with: self permission
+    self.seen at: #blocked put: true
+    id := self asking
+    self answer: id text: "yes"
+    self.fx until: [self posts size =:= 1]
+    job := self jobOf: id
+    self.fx dispatcher cancel: id
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+    self deny: job isAlive
+    self.seen removeKey: #blocked
+
+  /// The service was killed after its push, and the pull request was merged since. Then
+  /// the default branch has the commit, and there would be nothing to push.
+  testAPullRequestThatWasMergedMeanwhileIsFound =>
+    self.fx := self with: self permission
+    self.seen at: #status put: 502
+    id := self asking
+    head := self headOf: id
+    self answer: id text: "yes"
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    self sh: "git update-ref refs/heads/main {head}" in: self.site ++ "/acme/app.git"
+    self.seen at: #merged put: head
+    count := self posts size
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: ((self textOf: id) endsWith: "https://github.com/acme/app/pull/7")
+    self assert: self posts size equals: count
