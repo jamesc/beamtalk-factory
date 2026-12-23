@@ -1,9 +1,13 @@
 # Open Factory Spec runtime in Beamtalk: design
 
-**Date:** 2026-12-21
-**Status:** Draft for discussion
+**Date:** 2026-12-21, brought in line with the code on 2026-12-23
+**Status:** Phases 1 to 3 are built, the rest is not. [Phases](#phases) says what
+is missing, and [Open questions](#open-questions) what is undecided.
 **Spec:** [warpdotdev/open-factory-spec](https://github.com/warpdotdev/open-factory-spec) v0.2.0
 **Repositories:** [jamesc/beamtalk-factory](https://github.com/jamesc/beamtalk-factory) (the runtime, and this document) and [jamesc/beamtalk-ofs](https://github.com/jamesc/beamtalk-ofs) (the spec library).
+
+This document says how the factory is built and why. How to use it is in
+[README.md](README.md).
 
 ## Summary
 
@@ -55,6 +59,9 @@ Points that shape the design:
   runtime, which uses a separate schema version.
 
 ## Findings
+
+As of 2026-12-21, before anything was built. They are the reasons for the
+decisions above and are not kept up to date.
 
 ### Exdura
 
@@ -142,7 +149,8 @@ Symphony were to stay alive alongside.
 A library with no processes and no I/O beyond reading files.
 
 - **Load.** Walk the tree without following symlinks. Parse YAML files and
-  Markdown-with-frontmatter files. Reject duplicate mapping keys.
+  Markdown-with-frontmatter files. Reject duplicate mapping keys, which the YAML
+  parser itself lets through. Read the skill folders with all their files.
 - **Validate.** Check each file against the field rules of the JSON Schemas,
   then the cross-file invariants in SPEC.md §5: one foreman, runner
   references exist, stage names unique, `end` reachable from `start` in every
@@ -151,10 +159,14 @@ A library with no processes and no I/O beyond reading files.
 - **Resolve.** Apply the inheritance cascade and produce one typed, immutable
   `Factory` value in which every worker, automation and scorer carries its
   effective settings.
+- **Leave to the runtime** which `harness.type` and which trigger `provider` are
+  supported. `ofs` accepts any name, and the runtime checks it against what it has
+  registered (`FactoryCheck`), so a new backend or provider needs no change here.
 - **Report.** Every failure is a value naming the file, the path within it
   and the rule broken. All failures are returned, not only the first.
 
-This is useful on its own as a CI check for a factory repository.
+This is useful on its own as a CI check for a factory repository: `OfsCheck` is
+the command for it.
 
 Validation is hand-written typed decoding, not a general JSON Schema engine.
 A JSON Schema 2020-12 validator is a project in itself and the spec's schemas
@@ -164,98 +176,241 @@ runs an external validator over the same sample trees and compares verdicts.
 ### `factory`: the runtime
 
 ```text
-FactorySupervisor
-├── FactoryStore        loads the tree through ofs; reloads on change; keeps the last good version
-├── Journal             append-only event log per task
-├── SecretResolver      secret names → values from the environment
-├── TriggerSupervisor
-│   ├── LinearPoller    provider: linear
-│   ├── CronScheduler   provider: schedule
-│   └── WebhookReceiver custom webhooks and forge events, over HTTP
-├── TaskSupervisor      dynamic
-│   └── Task            one per task; owns the blueprint position
-│       └── Run         one per worker session; owns a workspace and an agent backend
-├── ScoreSupervisor     judge runs, sampled
-└── Dashboard           HTTP: tasks, stages, gates, scores, JSON API
+FactorySupervisor             one for one
+├── DirectoryLock             one service per data directory
+├── Journal                   append-only event log per task
+├── FactoryStore              loads the tree through ofs; reloads on change; keeps the last good version
+├── TaskSupervisor            dynamic; restarts nothing itself
+│   └── Task                  one per open task; owns the blueprint position
+├── Dispatcher                starts tasks, restarts crashed ones, hands out run slots
+├── ServiceEntry              the file by which other programs find this service
+└── DashboardSupervisor       temporary: if it gives up, the tasks go on
+    └── Dashboard             HTTP: pages and JSON API
+
+not supervised:
+Run ── RunGuard ── RunAttempt ── agent backend      one Run per agent session
 ```
+
+The children find each other by registered name, so the crash of one doesn't
+restart the others. Later phases add a supervisor for triggers (Linear, cron,
+webhooks) and one for judge runs.
+
+**Runs are not supervised.** What a crashed run needs is a decision, not a
+restart: resume the session, enter the stage again, or give up. Its task makes it,
+from the journal. So the task watches its run, the run watches the task, and a
+guard for each attempt watches the run. Whichever dies, the agent is stopped.
+
+**Tasks are not restarted by their supervisor** either: one that keeps crashing
+would use up the restart limit and take all others with it. The `Dispatcher`
+watches them and starts a crashed one again after a backoff. After more than
+5 crashes in a row it holds the task for a person.
+
+**Secrets.** `SecretResolver` is no process, only functions that turn a name into
+its value from the service's environment. An attempt calls them just before it
+uses the values, so a task and its journal hold names only. An agent gets the
+secrets of its own worker and a short list of variables, and nothing else of the
+service's environment. Values that the definition declares as secrets are masked in
+the journal and the log, except those of fewer than 4 characters. What a person
+types in a prompt or an answer is not masked.
+
+**Runtime settings.** The spec has no field for these, so they are environment
+variables of the service (`FactorySettings`):
+
+| Setting | Default |
+|---|---|
+| Agent runs at the same time (`FACTORY_MAX_RUNS`) | 4 |
+| Attempts or resumes in a row without a completed turn before a task is held (`FACTORY_MAX_ATTEMPTS`) | 3 |
+| Stages a task enters before it is held as a possible loop (`FACTORY_MAX_STAGES`) | 50 |
+| Harness of a worker with a `model` and no `harness` (`FACTORY_DEFAULT_HARNESS`) | `claude-code` |
+| Port of the dashboard, or `off` (`FACTORY_DASHBOARD_PORT`) | 8630 |
+| File that says what agents may do (`FACTORY_PERMISSIONS`) | none: `edit` for all |
+
+`FACTORY_ROOT` names the definition and `FACTORY_DATA` the data directory.
 
 **Task.** A task is one piece of work entering the factory. Its actor holds
 the blueprint position and is the only writer of that task's journal. With no
-blueprint, a task is a single foreman run.
+blueprint, a task is a single foreman run: one stage, named after the foreman,
+with the task's text as its only turn. A task that can't go on without a person is
+*held*: `status` says why and what to do, and `retry` lets it go on.
 
-**Run.** A run is one agent session for one worker. It prepares a workspace
-through the worker's runner, starts the backend chosen by `harness.type`,
-sends turns and streams events. Stages that share a worker share a run.
+**Definition.** A start has the store look at the tree first, so an edit made a
+moment ago counts. While the tree on disk is refused, no new task starts. Open
+tasks go on with the last good version. A task's blueprint is the one it started
+with; the settings of its workers are looked up each time a run starts.
+
+**Run.** A run is one agent session for one worker. It prepares the workspace,
+starts the backend registered for `harness.type`, sends turns and streams events.
+A task has one run at a time. The turns of one session share a run as long as they
+follow each other. When a turn of another session is due, the run is ended, and its
+session is resumed once it is needed again.
+
+**Workspace.** One directory per task, shared by all its workers, one after the
+other. So a later stage finds the files of the earlier ones. The first run builds
+it, with the repositories and the runners' setup commands of all workers in the
+blueprint. No agent starts while another process works in it. Workspaces are never
+deleted, whatever the outcome; removing them is up to a person.
 
 **Journal.** One append-only file per task plus an in-memory index, the same
-shape as Exdura's event store. Events:
+shape as Exdura's event store. A record is on disk before anything follows from it.
+Events, with their required fields:
 
 ```text
-TaskCreated       source, prompt, target (worker or stage)
-StageEntered      stage, attempt
-RunStarted        worker, backend session id, workspace
-RunTurnCompleted  usage, transcript reference
+TaskCreated       source, prompt, target (the foreman); with a blueprint also blueprint
+StageEntered      stage, attempt; in a blueprint also mode (child, inline, scope)
+RunEntered        run id, worker, scope: a new session for a scope's worker is about to start
+RunStarted        run id, worker, backend, backend session id, workspace
+RunTurnCompleted  run id, turn, usage, transcript reference; in a blueprint also
+                  the agent's last message, the stage and the purpose of the turn
 StageCompleted    stage, outputs
 TransitionChosen  from, to, reason
-GateOpened        stage, gate, prompt
-GateAnswered      gate, answer, who
-TaskCompleted | TaskFailed | TaskCancelled
+GateOpened        stage, gate, prompt; the agent's reason if it had a choice
+GateAnswered      gate, answer, who, through (the command line, the dashboard, ...)
+TaskCompleted     outcome
+TaskFailed        reason
+TaskCancelled     reason
 ```
 
-**Recovery.** At start, the runtime reads the journal and restarts a `Task`
+A turn's record also lists what its agent wanted to do and was not allowed to.
+Files of tasks with a blueprint have format 2, all others format 1. Records that
+can't be read are moved aside. If whole records were lost that way, the task is
+held.
+
+**Recovery.** At start, the `Dispatcher` reads the journal and starts a `Task`
 actor for every task without a terminal event, at its recorded position. A
 task waiting at a gate simply waits again. A run that was interrupted resumes
-its agent session by id in the same workspace when the backend supports it
-(`ClaudeBackend` already takes a resume id), and otherwise re-enters the stage
-with the attempt number raised, which is Symphony's retry behaviour.
+its agent session by id in the same workspace if the journal has the id and the
+worker still has the same harness. Otherwise, a stage with a session of its own is
+entered again with the attempt number raised, and a scope's worker goes on in a new
+session. That works because each prompt holds all the facts its turn needs.
+
+**A turn can run twice.** The journal says that a turn ended, not that it was
+sent. If the run, its task or the service dies during a turn, the prompt is sent
+again. A turn whose end is in the journal is never sent again. The prompt can't be
+recorded as sent in the same step as sending it, so one of the two has to be
+possible: a turn done twice, or one that is lost.
+
+**Signing in.** If nobody is signed in to an agent's CLI, no more agents of that
+harness start until a person has signed in and retried one of the held tasks.
+
+**Hot code loading.** Any class can be reloaded while tasks run, without losing a
+task or running a finished turn again. So state from an older build must stay
+usable: new fields have defaults, and messages keep their form. The one exception
+is a turn that ends while a build is loading, which may be sent again. A build that
+changes a dependency needs a restart, since `:sync` doesn't load dependencies.
+
+### What agents may do
+
+Nobody is there to ask when an agent wants to do something, so the operator says
+beforehand what the agents of each worker may do. That is a file outside the
+definition and the data directory. A definition can't raise what its agents may do.
+
+| Level | Meaning |
+|---|---|
+| `edit` | Read and change files in the workspace, and the simple commands that Claude Code allows with that. The default. |
+| `commands` | The same, and the listed commands |
+| `all` | Everything |
+
+With `edit` and `commands`, single tools of the worker's own MCP servers can be
+listed too.
+
+**`commands` is no sandbox.** It prevents accidents and actions nobody asked for.
+An agent that may run the tests can write what the tests do, and that runs with all
+the rights of the service's user, including answering at a gate. Against a hostile
+agent or repository only a container or a user of its own helps. Setup commands and
+MCP servers run outside the levels, so a definition has to be trusted.
+
+Codex gives its agents full access whatever they are told, so a worker with that
+harness is refused below `all`.
+
+### Dashboard, JSON API and the command `factory`
+
+The dashboard listens on 127.0.0.1. Its pages show tasks, runs, tokens per stage
+and journals, start a task and answer at a gate. The JSON API does the same, and
+cancels and retries. **There is no login:** every program and user on the machine
+can use it. Requests of other web pages are refused.
+
+`ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
+only the service's user can read. It has the port, the data directory and an id
+that `GET /api/service` answers too.
+
+`factory` is a program of its own (`cli/`, an escript). It finds the service by that
+file and speaks HTTP to it: start, status, watch, diff, answer, cancel, retry, open.
+It needs Erlang, but neither Beamtalk nor this project's folder. At a terminal it
+asks before it answers at a gate or cancels, but never in a script. The service's
+own commands (`beamtalk run --connect Main main: -- ...`) also work with the
+dashboard off.
 
 ### Blueprint execution
 
 The runtime drives the graph. The agent supplies judgment only.
 
-1. On entering a leaf stage, the task sends the stage prompt, with the
-   declared `inputs` drawn from earlier outputs, as a turn. It goes to the
-   scope worker's own run if the stage is inline, or to a new child run if the
-   stage names a different worker.
-2. When the turn ends, the task records the stage's `outputs`.
-3. If a gate's `when` may hold, or the stage has more than one outgoing edge,
-   the task sends the scope worker a short routing turn: the candidate gates
-   and edges with their conditions, and a request for a structured choice.
-4. The task validates the choice against the graph. An edge that does not
-   exist is refused and asked again, a bounded number of times.
-5. An open gate journals `GateOpened`, notifies a human, and waits for
-   `GateAnswered`. The answer is then available to the routing turn.
+The graph is fixed when the task starts: `TaskCreated` holds it, and a later
+change of the definition counts for new tasks only. `BlueprintWalk` computes the
+next step from the journal's events alone and knows nothing of processes, so
+something else could drive it later.
+
+1. On entering a leaf stage, the task sends the stage prompt as a turn. If the
+   stage is inline, it goes to the session of the scope's worker. If the stage
+   names a different worker, it goes to a new session of that worker, which gets
+   the task's text, why the work came to it and its own last output if it did the
+   stage before. The outputs of other stages it gets only if the stage declares
+   `inputs`.
+2. The agent's last message is the stage's output. The task records it, up to
+   32 KiB.
+3. Then come the stage's gates in their order, then its edges. If there is nothing
+   to judge, nobody is asked: a gate without `when` opens, and a single edge is
+   taken. Otherwise the task sends the scope's worker a short routing turn: the
+   candidate gates and edges with their conditions, and a request for a JSON
+   object with a choice from that list and a reason.
+4. The task validates the choice against the list. Any other answer is refused and
+   asked for again. After 3 refusals in a row the task is held.
+5. An open gate journals `GateOpened`, and the task waits for `GateAnswered`, for as
+   long as it takes, without an agent or a run slot. Nobody is notified: the
+   question shows in `status`, in `factory watch` and on the dashboard. The answer
+   is free text, recorded word for word with who gave it and through what. It has to
+   name the question it answers, so one to an older question is refused. The
+   routing turn then gets it, so an agent reads it and picks the way on. With a
+   single edge there is nothing to pick, and only the next stage gets the answer.
 6. A nested scope is the same procedure run by the nested scope's worker.
-   Reaching `end` returns to the parent, which evaluates the wrapper's `to`.
+   Reaching `end` returns to the parent. If the stage declares `outputs`, that
+   worker sums them up in one more turn; else the output of the last stage counts.
+   The parent then evaluates the wrapper's gates and `to`.
+
+After every 50 stages entered (`FACTORY_MAX_STAGES`), the task is held as a
+possible loop. A retry allows as many again. What agents and people wrote is quoted
+as data in later prompts. An agent can still be talked into a wrong choice, so
+routing is no safeguard.
 
 The spec says the enclosing scope's worker drives the scope. Here the worker
 makes every decision and the runtime carries them out and keeps the record.
 That is my reading of "drives"; the alternative is to give the worker tools to
 move itself through the graph, over an MCP server hosted by the runtime. The
 turn-based form needs no MCP hosting and leaves the position authoritative in
-one place, so it comes first. The tool form can be added later without
+one place, so it is what is built. The tool form can be added later without
 changing the journal.
 
-### Changes needed in `agents`
+### What `agents` provides
 
 - Model and reasoning level per session.
 - A system prompt per session (the worker's Markdown body).
 - MCP server configuration per session.
-- Extra environment for the subprocess (resolved secrets).
-- A mapping from `harness.type` to a backend: `claude-code` and `codex`
+- The environment of the subprocess: only what it is given.
+- Permissions per session, for Claude Code.
+- Token usage: for Claude Code with subagents and cached input apart.
+- A registry from `harness.type` to a backend: `claude-code` and `codex`
   today. Any other type is rejected when the factory is loaded.
 
 ## Scope of the first version
 
-| Area | First version | Behaviour otherwise |
+| Area | First version | Today |
 |---|---|---|
-| Factory, workers, skills, inheritance | Full | |
-| Blueprint: stages, transitions, gates, nested scopes | Full | |
-| Automations: `linear`, `schedule`, custom webhooks | Yes | Other providers rejected at load |
-| Runners: local workspace with setup commands | Yes | Docker image honoured later; macOS and Windows rejected |
-| `networkPolicy` | No | Any non-null policy rejected, since it cannot be enforced |
-| `hooks` | No | Rejected, as the spec requires |
-| `mcpServers`, `secrets` | Yes | |
+| Factory, workers, skills, inheritance | Full | Built |
+| Blueprint: stages, transitions, gates, nested scopes | Full | Built |
+| `mcpServers`, `secrets` | Yes | Built |
+| Runners: local workspace with setup commands | Yes | Built. Docker image and machine shape are ignored; macOS and Windows runners rejected at load |
+| Automations: `linear`, `schedule`, custom webhooks | Yes | Not built: a factory with any automation, also a disabled one, is rejected at load |
+| `networkPolicy` | No | Any non-null policy rejected at load, since it cannot be enforced |
+| `hooks` | No | Rejected at load, as the spec requires |
 | Scorers | Second phase | Loaded and validated; not run |
 | Benchmarks | Third phase | Loaded and validated; not run |
 | Imports and `extends` from Git | Third phase | Rejected at load |
@@ -265,36 +420,50 @@ changing the journal.
 
 ## Phases
 
-1. **`ofs`.** Loader, validator, resolver, and a command that checks a tree.
+1. **`ofs`.** *Built.* Loader, validator, resolver, and a command that checks a tree.
    Done when the spec's own doc examples and a set of deliberately broken
    trees give the expected verdicts.
-2. **Single-worker runtime.** Factory store, journal, local runner, run actor,
+2. **Single-worker runtime.** *Built.* Factory store, journal, local runner, run actor,
    manual task start, dashboard. Done when a foreman-only factory completes a
    task and survives a restart mid-run.
-3. **Blueprint.** Stages, routing turns, child runs, gates. Done when the
+3. **Blueprint.** *Built.* Stages, routing turns, child runs, gates. Done when the
    spec's triage → spec → implement → handoff example runs end to end with a
    gate answered from the dashboard.
-4. **Automations.** Linear polling, cron, webhooks.
+4. **Automations.** Linear polling, cron, webhooks. Gates also surface as Linear
+   comments.
 5. **Scorers**, then **benchmarks**.
 6. **Docker runners** and **Git imports**.
 
 Phases 1 to 3 are the bulk of the work. Phases 4 to 6 are each smaller but
 carry more operational detail.
 
+## Decided
+
+By the owner on 2026-12-21, on the questions this document first left open:
+
+1. **Where gates surface.** On the dashboard first, and with phase 4 also as a
+   comment on the Linear issue, with the reply read back as the answer. Both give the
+   same `GateAnswered` event.
+2. **Warp's runtime schema.** Not a goal: only factories written to the open spec.
+3. **Exdura after its rewrite.** The factory keeps its own journal. Moving tasks onto
+   Exdura is considered again only once
+   [BT-6645](https://linear.app/beamtalk/issue/BT-6645) has landed, and only if
+   retries, timers or heartbeats become painful to maintain.
+4. **The n8n factory.** Out of scope.
+5. **YAML duplicate keys.** `ofs` detects them itself, since yamerl keeps the last one
+   without a word.
+
+Also a consideration of the owner's, with no work planned: the factory may one day use
+the GitLab Duo CLI as an agent backend and GitLab flows to run a blueprint. So
+backends and trigger providers are registered by name, journal fields belong to no
+one backend, and `BlueprintWalk` doesn't depend on how it is carried out.
+
 ## Open questions
 
-1. **Where gates surface.** Dashboard only, or also as a comment on the
-   originating Linear issue with the reply read back as the answer?
-2. **Warp's runtime schema.** Is running factories written for Warp a goal,
-   or only factories written to the open spec?
-3. **Exdura after its rewrite.** Once BT-6645 lands, Exdura will run long
-   activities concurrently and resume at start. Keep the factory's own journal,
-   as this document proposes, or run each task as an Exdura workflow whose
-   stages are activities? The journal is simpler and has no dependency; Exdura
-   would give retries, timers and heartbeats without writing them again.
-4. **The n8n factory.** Linear has `n8n` and `n8n-plan-approved` labels that
-   send an issue through an existing n8n software factory. This document was
-   written without looking at it. What it already does, and whether this
-   runtime replaces it or sits beside it, is not yet answered.
-5. **YAML duplicate keys.** The spec requires rejecting them. Whether the
-   `yaml` package (yamerl) does so by default is unverified.
+1. **Task numbers.** Should each task have a short number for the command line, next
+   to its id? Today any beginning or end of an id that only one task has will do.
+2. **A login for the dashboard and the JSON API.** Today there is none. The service's
+   file already holds a secret that only its user can read, but nothing asks for it.
+3. **Pushing finished work.** Should the factory itself push a branch or open a pull
+   request? Today only an agent can, if its worker has the commands and the token for
+   it, as in `examples/pull-request`.
