@@ -291,21 +291,29 @@ typed Value subclass: PushClone
       or: "git can't write"
     offer
 
-  /// Writes the changes of the commit that was offered to the files `patch` and `stat` in
-  /// `target`. Large files are only named. No attributes of the repository count.
+  /// Writes the changes of the commit that was offered to the files `patch` and `stat` in `target`,
+  /// and those of each commit to `commits`. Large files are only named. No attributes of the
+  /// repository count.
   writeChangesTo: target :: String -> Result(Boolean, Exception) =>
     Result tryDo: [
       max := (WorkspaceDiff new limit + 1) asString
       range := "refs/heads/base...refs/heads/offered"
-      #(#("stat", #("--stat=76", "--stat-count=200")), #("patch", #("--patch"))) do: [:pair |
-        #(file, how) := pair
-        args := #("--git-dir", self clone, "-c", "core.quotePath=false", "diff") ++ how
-          ++ #("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", range)
-        done := self
-          sh: "max=$1; to=$2; shift 2; \{ ""$@""; echo $? > code; } | head -c ""$max"" > ""$to"" && if test $(wc -c < ""$to"") -lt ""$max""; then exit ""$(cat code)""; fi"
-          with: #(max, "{target}/{file}", "env") ++ (self settings: "none") ++ args
-        done succeeded ifFalse: [self no: "the changes can't be shown" by: done]
-      ]
+      // The agent's title is indented, so that it can't pass for the next commit.
+      each := #("log", "--reverse", "-c", "--patch", "--format=commit %H%n    %s%n")
+      #(
+        #("stat", #("diff", "--stat=76", "--stat-count=200"), range),
+        #("patch", #("diff", "--patch"), range),
+        #("commits", each, "refs/heads/base..refs/heads/offered")
+      )
+        do: [:pair |
+          #(file, how, what) := pair
+          args := #("--git-dir", self clone, "-c", "core.quotePath=false") ++ how
+            ++ #("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", what)
+          done := self
+            sh: "max=$1; to=$2; shift 2; \{ ""$@""; echo $? > code; } | head -c ""$max"" > ""$to"" && if test $(wc -c < ""$to"") -lt ""$max""; then exit ""$(cat code)""; fi"
+            with: #(max, "{target}/{file}", "env") ++ (self settings: "none") ++ args
+          done succeeded ifFalse: [self no: "the changes can't be shown" by: done]
+        ]
       true
     ]
 
@@ -338,18 +346,33 @@ typed Value subclass: PushClone
       |> reject: [:m :: String | m isEmpty]
     people := self partsOf: #("log", "--format=%an%x00%ae%x00%cn%x00%ce%x00", range)
     self checkSecretsIn: notes keys ++ messages ++ people
-    PushOffer
-      repository: self.repository
-      branch: self.branch
-      base: base
-      commit: commit
-      commits: count
-      messages: messages
-      files: (final collect: [:f :: PushedFile | f withNotes: (notes at: f path)])
-      passing: (gone collect: [:path :: String |
-        PushedFile new: #{#how => "-", #path => path, #notes => (notes at: path)}
+    named := [:path :: String |
+      PushedFile new: #{#how => "-", #path => path, #notes => (notes at: path)}
+    ]
+    PushOffer new: #{
+      #repository => self.repository,
+      #branch => self.branch,
+      #base => base,
+      #commit => commit,
+      #commits => count,
+      #messages => messages,
+      #files => (final collect: [:f :: PushedFile | f withNotes: (notes at: f path)]),
+      #passing => (gone collect: named),
+      #earlier => ((self earlierOf: touched than: final) collect: named)
+    }
+
+  /// The paths of `final` where one of the commits puts something else.
+  earlierOf: touched :: List(PushedFile) than: final :: List(PushedFile) -> List(String) =>
+    last := final inject: #{} into: [:acc :f :: PushedFile | acc at: f path put: f]
+    other := touched select: [:f :: PushedFile |
+      f how =/= "D" and: [
+        (last at: f path ifAbsent: [nil]) match: [
+          end :: PushedFile -> end blob =/= f blob or: [end mode =/= f mode];
+          _ -> false
+        ]
       ]
-      )
+    ]
+    (other collect: [:f :: PushedFile | f path]) unique sort
 
   /// Git compares a merge with each of its parents, all in memory. The same one may be
   /// named any number of times.
