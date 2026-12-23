@@ -159,7 +159,7 @@ The task then waits, for as long as it takes, with no agent and no run slot:
     came by: check -> write: The greeting has a typo.
     tokens: 10 in, 61204 cache read, 9870 cache write, 812 out, 71896 total
     gate signoff asks: The change deletes something. Is that right?
-    the agent's reason: hello.txt is replaced.
+    the reason: hello.txt is replaced.
     an answer gives: 'approved', or 'revise' and what to do instead
     to do: answer 9f0914 signoff@7 <text>
 ```
@@ -227,7 +227,7 @@ for a few seconds.
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it is held as a possible loop; a retry allows as many again | 50 |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
-| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) | none: `edit` for all |
+| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) | none: `edit` for all, no pushes |
 
 Commands go to that service with `--connect`. One that is sent while the service
 is still starting waits for it, up to 10 seconds:
@@ -495,12 +495,9 @@ only what the agents need.
   that opens every repository you can reach, and git ignores a bare repository that
   lies in a checkout, as its settings could run programs. The agent can't change a
   checkout's `.git/config` or hooks, unless by a program that it may run.
-- **Pushing.** Never list `git push *`: with `--receive-pack=<program>` it runs any
-  program. Only list `git push origin HEAD`, in just these words, and only if `main` is protected on the server,
-  the token is limited to the one repository, and the agent is on a branch of its
-  own. Git may also sign in with a credential helper of yours, which the example
-  below shuts out. `gh pr create *` can publish any file through
-  `--body-file`, `gh pr create --fill` can't.
+- **Pushing.** Let the service do it, see
+  [Pushing finished work](#pushing-finished-work). Never list `git push *`: with
+  `--receive-pack=<program>` it runs any program.
 - **Other harnesses** than `claude-code` and `codex` need the level `all`; with another
   one the worker's tasks wait, and `status` says why.
 - **`all` as root** is refused by Claude Code itself: use another user.
@@ -529,10 +526,9 @@ Code.
   it. An agent can put hooks there, and programs into `.git/config`, and a
   listed `git commit` or `git push` then runs them outside the sandbox.
   `git -c core.hooksPath=/dev/null` stops the hooks, but not the programs. A second
-  repository that the agent creates inside the clone can do the same. Let a
-  worker with Claude Code commit and push, or do it yourself: fetch from
-  the agent's clone into one of your own, and push from there. The agent can commit
-  in the sandbox without any listed command.
+  repository that the agent creates inside the clone can do the same. The agent can
+  commit in the sandbox without any listed command, and the service pushes; see
+  [Pushing finished work](#pushing-finished-work).
 - **Its own `CODEX_HOME`.** Below `all`, a worker's agents don't use your `~/.codex`
   (or the service's `CODEX_HOME`): a session doesn't start with rules
   (`rules/*.rules`) in it, which Codex writes when you choose to always allow a
@@ -545,22 +541,103 @@ Code.
   agents write in `/tmp`.
 - **Checked** with Codex 0.179.0 on Linux, by `just check-permissions`.
 
+### Pushing finished work
+
+The service itself can push the work of a task and open a pull request. No agent needs a
+token or `git push` for that. It takes two things.
+
+**In the factory definition**, a worker with the harness `factory-push`, and a stage of
+the blueprint for it. No agent is started for that worker; its prompt is not used.
+
+```yaml
+# workers/publisher/worker.md has, between its --- lines:
+harness:
+  type: factory-push
+```
+
+**In your permissions file**, an entry for the repository:
+
+```yaml
+push:
+  jamesc/beamtalk-yaml:
+    token: GH_TOKEN      # the variable that holds the token
+    ask: true            # the default: ask before each push
+    workflows: false     # the default: refuse changes below .github/workflows
+```
+
+Without the entry the definition is refused, and the error names it. A definition can't
+allow itself anything. The file is read once, when the service starts.
+
+- **It asks you first**, as at a gate named `push`: in `status`, `watch` and on the
+  dashboard. It shows the commit, the changed files, and all commit messages, and the
+  title and text of the pull request. It says which files are workflows, links,
+  submodules, or 1 MB and more. Only `yes` or `approved` (which is what
+  `factory approve` sends) pushes. After something like `ok` or `yes please` it asks
+  for a clear answer. With any other answer that commit is not pushed, and the
+  blueprint goes on from that stage with what you said.
+- **`factory diff` shows that commit** while the question is open, compared to the
+  default branch, and says so in its first line. It comes from the service's own copy,
+  so it doesn't matter what has changed in the agent's clone since. At other times
+  `factory diff` shows the workspace as it is.
+- **Only what was shown is pushed.** If the agent's branch has moved since, or anything
+  else of it has changed, it asks again.
+- **Where to:** the branch `factory/<task>`, new or moved forward. Never with force, no
+  tags, and it never merges. The pull request goes to the default branch. Its title and
+  text come from the commits. One that is open already is used again, and so is one that
+  had this very commit and was merged. If somebody closed that one, the task is held.
+- **Git never runs in the agent's clone.** The service copies the commits from there
+  into a repository of its own, below `FACTORY_DATA/push`. So hooks, programs and
+  addresses that an agent wrote into its clone do nothing. The address is the one in the
+  definition.
+- **The token** goes to GitHub's API and to the git commands that talk to GitHub,
+  through their environment, and nowhere else. A definition that names a token of this
+  file as a secret is refused, whether or not it pushes, and a run whose secret has the
+  value of one doesn't start. The tokens are masked in what agents say and in diffs.
+- **Not pushed:** changes below `.github/workflows` in any of the commits, unless the
+  entry allows them; a file name or commit message with a secret that the service knows;
+  commits that share no history with the default branch; files of more than 100 MiB,
+  which GitHub doesn't take; and very much at once, such as more than 250 commits or
+  10,000 files.
+- **If it fails**, a fault of the network or of GitHub is tried again, up to
+  `FACTORY_MAX_ATTEMPTS` times. Then, and at once for what only you can mend, the task
+  is held.
+- **One repository per such worker**, on github.com. If the factory has several, name it
+  in the worker's `requiredRepos`. The worker can't lead a blueprint, have stages below
+  it or be started by an automation.
+
+**What this doesn't protect from.** A pushed branch can run code in the repository's CI,
+with whatever that CI may do. The question shows names and messages, not what is in the
+files, and nobody looks there for secrets: `factory diff` shows it. Look before you say
+yes. And what runs outside a sandbox runs as the service's user. It can read the
+environment of the service, and of git while that pushes, with the token in it, and
+answer a question itself. That is so for
+
+- an agent with the levels `commands`, with tests or builds, or `all`;
+- the `setupCommands` of a definition, and the programs that its `mcpServers` start,
+  whatever the level. So whoever can change the definition can get the token.
+
+No level is a sure protection: it wasn't tested whether the sandbox of Codex at the level
+`edit` hides the environment of other programs. Give the token the one repository only,
+and let it end after some days. A container for the service protects the rest of your
+machine, but not the token, which is in there too.
+
 ### An example that opens a pull request
 
 `examples/pull-request` works on a real repository: one worker changes the code,
-tests and commits it, you look at it and answer at a gate, and only then another
-worker pushes the branch and opens the pull request. It is set up for
-`jamesc/beamtalk-yaml`; for another repository change its name in `factory.yaml`,
-in `runners/checkout.yaml` and in the prompts.
+tests and commits it, and then the service asks you and opens the pull request. It is
+set up for `jamesc/beamtalk-yaml`; for another repository change its owner and name in
+`factory.yaml` and `permissions.yaml`, and its name in `runners/checkout.yaml` and in
+the prompts.
 
 1. **On GitHub**, protect `main` of that repository: a rule that wants a pull
    request and an approval, for administrators too. Then make a fine-grained
    personal access token for that one repository, with read and write access to
    `Contents` and `Pull requests` and nothing else, that ends after some days.
-2. **On your machine** you need `gh`, `just` and whatever the tests of the repository
-   need. `gh` needn't be signed in.
+2. **On your machine** you need `just` and whatever the tests of the repository need.
 3. **Copy both parts** out of this project, look through them, and start the service
-   with the token. `read` keeps it out of your shell's history:
+   with the token. `read` keeps it out of your shell's history. Its agent runs the
+   repository's tests, so first read
+   [what this doesn't protect from](#pushing-finished-work):
 
    ```bash
    mkdir -p ~/.config/factory && chmod 700 ~/.config/factory
@@ -573,18 +650,13 @@ in `runners/checkout.yaml` and in the prompts.
    beamtalk run .
    ```
 
-4. **Check the sign-in** with a task that changes nothing, such as `start "Say what
-   this repository is for, change nothing"`. If it ends up held because nobody is
-   signed in, the agent doesn't find the login of your `claude`. Answer `stop` at
-   the gate.
-5. **Start the real task**, with the text of a small issue. When `status` shows the
-   gate, look at the commits in `.factory/workspaces/<task>/beamtalk-yaml` before you
-   answer. Look at changes to the `Justfile`, tests and build files with care: they
-   have already run, and they run again for whoever checks out the branch.
+4. **Start a task**, with the text of a small issue. When `status` shows the question,
+   look at what would be pushed, with `factory diff <task>`. Look at changes to the `Justfile`, tests
+   and build files with care: they have already run, and they run again for whoever
+   checks out the branch.
+5. **Answer** `yes`, or what should be different, or that you want no pull request. With
+   `yes`, the journal and the dashboard then show the pull request's address.
 6. **Afterwards** see what was refused, in the journal, and delete the token.
-
-What the gate is worth here: the worker that writes the code has neither the token nor
-a push among its commands. But it can run tests, so see above for what it could do.
 
 ### The dashboard
 
@@ -607,7 +679,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=9f0914` | the same, but if no open task has it also one that is over |
 | `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
-| `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, see below |
+| `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
@@ -636,7 +708,8 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
 - **At least** stands before a count of which something is missing, for example
   when Claude Code was killed in a turn: its totals can start again at zero then,
   and what that turn used isn't known.
-- **The changes of a task** are the difference between each clone as it is now and
+- **The changes of a task**, but for [what would be pushed](#pushing-finished-work), are
+  the difference between each clone as it is now and
   the commit it started from, so new files and what the agent committed are in
   there. Files that `.gitignore` names are not, and a repository inside a clone,
   such as a submodule, is only named in `notShown`. A clone's `problem` says why
@@ -664,6 +737,8 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   that was killed. The `secret` in it is for a login that doesn't exist yet: today
   nothing asks for it, so it protects nothing. A service that got this build by
   `:sync` has the file from its next start on.
+- **Only this machine** can reach it: it listens on 127.0.0.1, and there is no
+  setting for another address, since it has no login yet.
 - **Other web pages** can't use it through your browser: requests must name
   127.0.0.1 or localhost as `Host`, a POST from another origin is refused, the
   form needs its token and the API takes `application/json` only.

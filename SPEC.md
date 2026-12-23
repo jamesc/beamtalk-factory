@@ -256,14 +256,15 @@ Events, with their required fields:
 
 ```text
 TaskCreated       source, prompt, target (the foreman); with a blueprint also blueprint
-StageEntered      stage, attempt; in a blueprint also mode (child, inline, scope)
+StageEntered      stage, attempt; in a blueprint also mode (child, inline, scope, service)
 RunEntered        run id, worker, scope: a new session for a scope's worker is about to start
 RunStarted        run id, worker, backend, backend session id, workspace
 RunTurnCompleted  run id, turn, usage, transcript reference; in a blueprint also
                   the agent's last message, the stage and the purpose of the turn
 StageCompleted    stage, outputs
 TransitionChosen  from, to, reason
-GateOpened        stage, gate, prompt; the agent's reason if it had a choice
+GateOpened        stage, gate, prompt; the agent's reason if it had a choice; before a
+                  push also the commit, the repository and the branch
 GateAnswered      gate, answer, who, through (the command line, the dashboard, ...)
 TaskCompleted     outcome
 TaskFailed        reason
@@ -327,6 +328,44 @@ is `git`, it also runs hooks and programs that the agent has put into the clone,
 `git` shouldn't be listed for Codex.
 
 A worker with any other harness is refused below `all`.
+
+### Pushing finished work
+
+The service pushes, not an agent, so that no agent needs a token. A worker with
+`harness.type: factory-push` stands for the service in the blueprint. When its stage is
+entered, no agent starts. A definition can only ask for that: each repository needs an
+entry in the operator's permissions file, which names the token's variable. Without one the
+definition is refused at load. So is every definition that names a token of that file as a
+secret, and a run doesn't start if one of its secrets has the value of such a token.
+
+1. **Look.** `PushClone` copies the objects and refs of the agent's clone into a
+   repository of the service's own, and nothing else: only ordinary files, no settings and
+   no links. Git doesn't run in the clone, since a repository's settings can name programs.
+   A second repository fetches the default branch from the remote and then the commit from
+   the copy, and git computes all ids again. The user's git settings and hooks don't count
+   either. `PushLimits` bounds what an agent could blow up.
+2. **Refuse** commits without common history or with a known secret in a name or message,
+   and changes below `.github/workflows` in any commit, unless the entry allows them.
+3. **Ask**, unless the entry says `ask: false`. The question is a gate of the stage's own,
+   with the commit, its files, its messages and the pull request's text. The job writes the
+   changes of that commit down, from the service's own repository, and `factory diff` shows
+   those while the question is open (`OfferedChanges`). No agent reads the answer to
+   decide on the push: `yes` or `approved` pushes, something like `ok` is asked for again,
+   anything else doesn't push and becomes the stage's output.
+4. **Push** that commit, if a new look finds the same as was shown; else ask again. The
+   branch is `factory/<task>`, never forced. Then the pull request is opened.
+
+Before all that it asks the host for a pull request with this commit, open or merged. If
+there is one, an earlier try got that far, and nothing more is to be done. If a person
+closed it, the task is held.
+
+A `PushJob` does this in a process of its own. After a crash all of it is done again, which
+changes nothing that was already done. A host is behind the protocol `CodeForge`; GitHub is
+the only one so far, GitLab is meant to follow.
+
+What stays: a pushed branch can run code in the repository's CI, and what runs outside a
+sandbox, such as setup commands, MCP servers and an agent's tests, can answer the question, and read the token in the environment of the
+service, or of git while that talks to GitHub.
 
 ### Dashboard, JSON API and the command `factory`
 
@@ -445,7 +484,8 @@ carry more operational detail.
 
 ## Decided
 
-By the owner on 2026-12-21, on the questions this document first left open:
+By the owner, on the questions this document first left open (1 to 5 on 2026-12-21, 6 and 7
+on 2026-12-23):
 
 1. **Where gates surface.** On the dashboard first, and with phase 4 also as a
    comment on the Linear issue, with the reply read back as the answer. Both give the
@@ -458,6 +498,10 @@ By the owner on 2026-12-21, on the questions this document first left open:
 4. **The n8n factory.** Out of scope.
 5. **YAML duplicate keys.** `ofs` detects them itself, since yamerl keeps the last one
    without a word.
+6. **Pushing finished work.** The service does it, as a step of the blueprint that the
+   operator has to allow, and it asks before each push unless the operator turns that off.
+7. **A login for the dashboard and the JSON API.** Not until it has to be reached from
+   another machine. Until then it listens on 127.0.0.1 only.
 
 Also a consideration of the owner's, with no work planned: the factory may one day use
 the GitLab Duo CLI as an agent backend and GitLab flows to run a blueprint. So
@@ -466,10 +510,5 @@ one backend, and `BlueprintWalk` doesn't depend on how it is carried out.
 
 ## Open questions
 
-1. **Task numbers.** Should each task have a short number for the command line, next
-   to its id? Today any beginning or end of an id that only one task has will do.
-2. **A login for the dashboard and the JSON API.** Today there is none. The service's
-   file already holds a secret that only its user can read, but nothing asks for it.
-3. **Pushing finished work.** Should the factory itself push a branch or open a pull
-   request? Today only an agent can, if its worker has the commands and the token for
-   it, as in `examples/pull-request`.
+None at the moment. Short task numbers for the command line are decided and not built yet:
+today any beginning or end of an id that only one task has will do.

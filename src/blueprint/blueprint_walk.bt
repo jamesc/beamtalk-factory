@@ -8,7 +8,8 @@ type Decision =
 
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
-  | #start | #moving | #working | #closing | #worked | #done | #gate | #finished | #foreign
+  | #start | #moving | #working | #asking | #closing | #worked | #done | #gate | #finished
+  | #foreign
 
 /// BlueprintWalk — where a task is in its blueprint, and what comes next.
 ///
@@ -40,6 +41,7 @@ typed Value subclass: BlueprintWalk
   /// - `#start`: at the start of the scope in `stage`, or of the blueprint.
   /// - `#moving`: a transition to `target` was chosen.
   /// - `#working`: `stage` was entered, and its work is not done.
+  /// - `#asking`: as `#working`, but waiting for the answer to `push`.
   /// - `#closing`: the scope in `stage` reached its end.
   /// - `#worked`: the work of `stage` is done, and `text` is what came of it.
   /// - `#done`: `stage` is completed; its gates and edges come next.
@@ -74,6 +76,12 @@ typed Value subclass: BlueprintWalk
   field: refused :: Integer = 0
   field: refusal :: String | Nil = nil
 
+  /// The question before a push, and its answer, in the stage that is under way.
+  field: push :: PushQuestion | Nil = nil
+
+  /// The commits that a person has allowed to be pushed.
+  field: approved :: List(String) = #()
+
   class maxRefused -> Integer => 3
 
   isBlueprint -> Boolean => true
@@ -92,11 +100,7 @@ typed Value subclass: BlueprintWalk
         self turned: (d at: "purpose" ifAbsent: [""]) text: (d at: "text" ifAbsent: [nil]);
       #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
       #TransitionChosen -> self moved: (d at: "to") reason: (d at: "reason");
-      #GateOpened ->
-        self withPlace: #gate
-          |> withGate: (d at: "gate")
-          |> withGateEvent: event eventId
-          |> withGateReason: (d at: "reason" ifAbsent: [nil]);
+      #GateOpened -> self opened: event;
       #GateAnswered ->
         self answered: (GateAnswer
           gate: (d at: "gate")
@@ -107,6 +111,27 @@ typed Value subclass: BlueprintWalk
       _ -> self
     ]
 
+  opened: event :: JournalEvent -> BlueprintWalk =>
+    asked := PushQuestion from: event
+    asked isNil ifFalse: [
+      ^self.place =:= #working
+        ifTrue: [self withPlace: #asking |> withPush: asked]
+        ifFalse: [self foreign]
+    ]
+    d := event data
+    self withPlace: #gate
+      |> withGate: (d at: "gate")
+      |> withGateEvent: event eventId
+      |> withGateReason: (d at: "reason" ifAbsent: [nil])
+
+  /// A walk that an earlier build made has no such field.
+  push -> PushQuestion | Nil =>
+    (self hasField: #push) ifTrue: [self.push] ifFalse: [nil]
+
+  /// See `push`.
+  approved -> List(String) =>
+    (self hasField: #approved) ifTrue: [self.approved] ifFalse: [#()]
+
   foreign -> BlueprintWalk => self withPlace: #foreign
 
   entered: name :: String attempt: attempt :: Integer -> BlueprintWalk =>
@@ -116,6 +141,7 @@ typed Value subclass: BlueprintWalk
       |> withPlace: (found scope isNil ifTrue: [#working] ifFalse: [#start])
       |> withAttempts: (self.attempts at: name put: attempt)
       |> withVisits: self.visits + (self.place =:= #moving ifTrue: [1] ifFalse: [0])
+      |> withPush: nil
       |> withoutQuestion
 
   turned: purpose :: String text: said :: Object -> BlueprintWalk =>
@@ -160,6 +186,14 @@ typed Value subclass: BlueprintWalk
     here withPlace: #moving |> withTarget: to |> withArrivals: (self.arrivals at: to put: arrival)
 
   answered: answer :: GateAnswer -> BlueprintWalk =>
+    asked := self push
+    (self.place =:= #asking and: [asked notNil]) ifTrue: [
+      given := asked withAnswer: answer
+      here := self withPlace: #working |> withPush: given
+      ^given isApproved
+        ifTrue: [here withApproved: (self approved add: asked commit)]
+        ifFalse: [here]
+    ]
     names := self gates collect: [:g :: GateSpec | g name]
     at := (1 to: names size) detect: [:i | (names at: i) =:= answer gate] ifNone: [nil]
     at isNil ifTrue: [^self foreign]
@@ -176,6 +210,7 @@ typed Value subclass: BlueprintWalk
       #done -> self route;
       #moving -> self enterTarget;
       #working -> self work;
+      #asking -> AwaitGate stage: self stageName gate: PushQuestion gate;
       #closing -> self close;
       #worked -> CompleteStage stage: self stageName outputs: #{"text" => self.text};
       #gate -> AwaitGate stage: self stageName gate: self.gate;
@@ -212,6 +247,7 @@ typed Value subclass: BlueprintWalk
       prompt: (BlueprintPrompt stage: s facts: (self factsForWork: s))
       choices: #()
       child: child
+      push: self push
 
   /// A nested scope hands over what its worker says, or if nobody declared what
   /// that should be, what its last stage did.
@@ -229,6 +265,7 @@ typed Value subclass: BlueprintWalk
       prompt: (BlueprintPrompt outputsOf: s facts: (self factsIn: inner) ++ self answerFacts)
       choices: #()
       child: false
+      push: nil
 
   route -> Decision =>
     options := self options
@@ -251,6 +288,7 @@ typed Value subclass: BlueprintWalk
       )
       choices: (options collect: [:o :: RoutingOption | o key])
       child: false
+      push: nil
     self.refused < BlueprintWalk maxRefused ifTrue: [^ask]
     HoldTask
       reason: "its agent gave {self.refused} answers that could not be used when asked how to go on after '{self origin}'; the last: {self.refusal ifNil: [""]}"
@@ -273,6 +311,8 @@ typed Value subclass: BlueprintWalk
 
   /// What a person is asked now, or nil.
   openedGate -> OpenedGate | Nil =>
+    asked := self push
+    (self.place =:= #asking and: [asked notNil]) ifTrue: [^asked openedIn: self stageName]
     self.place =:= #gate ifFalse: [^nil]
     found := (self stageAt: self stageName) gates
       detect: [:g :: GateSpec | g name =:= self.gate]

@@ -44,6 +44,11 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// no slot, and after a restart it waits again. The answer goes into the journal
 /// before anything follows from it.
 ///
+/// **A stage of the service's own.** A stage whose worker is a `PushStep` has no
+/// agent and no slot. A `PushJob` looks at the work and, unless the operator said
+/// otherwise, the task first asks a person, as at a gate. If the job, this actor or
+/// the node dies, it is all done again; what was pushed already stays as it is.
+///
 /// **Limit.** After `maxAttempts` attempts or resumes in a row without a
 /// completed turn (counted from the journal, so restarts don't reset it) the
 /// task is held.
@@ -114,6 +119,12 @@ typed Server subclass: Task
   state: sessionLost :: Boolean = false
   /// `#none`, `#wanted` or `#held`.
   state: slot :: Symbol = #none
+
+  // The push.
+  state: pushJob :: PushJob | Nil = nil
+  state: pushCall :: PendingCall | Nil = nil
+  /// Failures in a row that may go away.
+  state: pushFailures :: Integer = 0
 
   /// What the agents were refused since the last turn that ended.
   state: refused :: RefusedCalls = RefusedCalls new
@@ -220,7 +231,7 @@ typed Server subclass: Task
     self.heldFor notNil ifTrue: [^#held]
     self.journalProblem notNil ifTrue: [^#recording]
     self.cancelling ifTrue: [^#cancelling]
-    self.run notNil ifTrue: [^#running]
+    (self.run notNil or: [self.pushCall notNil]) ifTrue: [^#running]
     self.waitingFor notNil ifTrue: [^#waiting]
     self openedGate notNil ifTrue: [^#gate]
     self.slot =:= #wanted ifTrue: [#queued] ifFalse: [#starting]
@@ -249,6 +260,7 @@ typed Server subclass: Task
     self.allowed := true
     self.goAhead := true
     self.retried := true
+    self.pushFailures := 0
     // What the last run came to may be long out of date.
     self.outcome := nil
     self load
@@ -312,10 +324,19 @@ typed Server subclass: Task
     ]
     (event isNil or: [event =:= open event])
       ifFalse: [^"the gate '{open name}' was opened again since; look at the new question first"]
+    (self isAskedToPush and: [PushQuestion isUnclear: given answer]) ifTrue: [
+      ^"nothing is done yet, as '{given answer trim take: 40}' is not clear: only 'yes' or 'approved' pushes the commit. If it must not be pushed, say 'no', or what is to be done instead"
+    ]
     // An answer that is being written, or a journal that can't be.
     (self.awaiting =:= #none and: [self.outbox isEmpty])
       ifTrue: [nil]
       ifFalse: ["task {self.taskId} is busy with its journal; look at its status, then try again"]
+
+  isAskedToPush -> Boolean =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk place =:= #asking;
+      _ -> false
+    ]
 
   /// The event of the question that is open, or 0.
   openGateEvent -> Integer =>
@@ -384,6 +405,13 @@ typed Server subclass: Task
 
   // --- Messages ---
   handleInfo: msg :: Object -> Nil =>
+    push := self.pushCall
+    pushed := push isNil ifTrue: [nil] ifFalse: [push answerIn: msg]
+    pushed isNil ifFalse: [
+      self.pushCall := nil
+      self.pushJob := nil
+      ^self pushEnded: pushed
+    ]
     call := self.call
     answer := call isNil ifTrue: [nil] ifFalse: [call answerIn: msg]
     answer isNil ifFalse: [
@@ -608,6 +636,7 @@ typed Server subclass: Task
       ^self write: (JournalEvent taskCancelled: "cancelled by a person")
     ]
     (self.run notNil and: [self.asked notNil or: [self.ending]]) ifTrue: [^nil]
+    self.pushCall isNil ifFalse: [^nil]
     walk := self.walk
     // An earlier build left the task here.
     (walk isNil or: [self.position isOld]) ifTrue: [^self load]
@@ -649,7 +678,17 @@ typed Server subclass: Task
   enterStage: x :: EnterStage -> Nil =>
     x mode =:= #child
       ifFalse: [^self write: (JournalEvent stageEntered: x stage attempt: x attempt mode: x mode)]
-    (self endRun and: [self mayLaunch: x worker]) ifFalse: [^nil]
+    self endRun ifFalse: [^nil]
+    (self pushStepOf: x worker) match: [
+      nil -> nil;
+      Result ok: _ -> [
+        self.waitingFor := nil
+        self releaseSlot
+        ^self write: (JournalEvent stageEntered: x stage attempt: x attempt mode: #service)
+      ] value;
+      Result error: why -> ^self waitFor: why
+    ]
+    (self mayLaunch: x worker) ifFalse: [^nil]
     self newRunIsEntered
     self write: (self childEntered: x stage attempt: x attempt)
 
@@ -664,8 +703,85 @@ typed Server subclass: Task
       self.runSession =:= x session ifTrue: [self send: x] ifFalse: [self endRun]
       ^nil
     ]
+    // Any other turn needs an agent, and `mayLaunch:` then says that this is none.
+    step := x child ifTrue: [self pushStepOf: x worker] ifFalse: [nil]
+    step isNil ifFalse: [^self push: x by: step]
     (self mayLaunch: x worker) ifFalse: [^nil]
     self.entered ifTrue: [self launch: x] ifFalse: [self enter: x]
+
+  // --- Pushing ---
+
+  /// Nil if `worker` is an agent.
+  pushStepOf: worker :: String -> Result(PushStep, String) | Nil =>
+    current := [self.store current] on: Error do: [:_ | nil]
+    PushStep of: worker in: current task: self.taskId settings: self.settings
+
+  push: x :: SendTurn by: found :: Result(PushStep, String) -> Nil =>
+    self.leaving isNil ifFalse: [^nil]
+    found isError ifTrue: [^self waitFor: found error]
+    step := found unwrap
+    asked := x push
+    given := asked isNil ifTrue: [nil] ifFalse: [asked answer]
+    (given notNil and: [asked isApproved not]) ifTrue: [
+      text := "Commit {asked commit} was not pushed to {asked repository}. {given who} was asked about it and answered:\n{given answer}{self approvedBefore: asked branch}"
+      ^self write: (JournalEvent stageCompleted: x stage outputs: #{"text" => text})
+    ]
+    self.waitingFor := nil
+    self releaseSlot
+    job := PushJob spawn
+    self.pushJob := job
+    self.pushCall := PendingCall send: #run:question: to: job withArguments: #(step, asked)
+    nil
+
+  /// The push itself may have worked even if the pull request then failed.
+  approvedBefore: branch :: String -> String =>
+    commits := self.walk match: [
+      walk :: BlueprintWalk -> walk approved;
+      _ -> #()
+    ]
+    commits isEmpty ifTrue: [^""]
+    "\n\nCommit {commits last} was approved before, and may be on the branch {branch} already."
+
+  pushEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    stage := self stage ifNil: [""]
+    answer match: [
+      Result ok: {#ask, question} -> [
+        self.pushFailures := 0
+        self write: (question eventIn: stage)
+      ] value;
+      Result ok: {#pushed, outputs} -> [
+        self.pushFailures := 0
+        self write: (JournalEvent stageCompleted: stage outputs: outputs)
+      ] value;
+      Result error: e -> self pushFailed: e;
+      _ -> nil
+    ]
+    nil
+
+  /// What a person has to mend holds the task at once, anything else after
+  /// `maxAttempts` failures in a row.
+  pushFailed: e :: Exception -> Nil =>
+    why := "nothing could be pushed or no pull request opened: {e hint ifNil: [e message]}"
+      take: 1000
+    self.pushFailures := self.pushFailures + 1
+    lasting := #(#argument_error, #not_found) includes: e kind
+    (lasting or: [self.pushFailures >= self.settings maxAttempts])
+      ifTrue: [self holdFor: why action: "mend the cause, then retry or cancel the task"]
+      ifFalse: [
+        self
+          waitFor: why
+          thenAfter: (self.settings backoff intervalForAttempt: self.pushFailures - 1)
+      ]
+
+  /// A `git push` that has begun may still reach the server.
+  stopPush -> Nil =>
+    job := self.pushJob
+    call := self.pushCall
+    self.pushJob := nil
+    self.pushCall := nil
+    call isNil ifFalse: [call cancel]
+    job isNil ifFalse: [[job kill] on: Error do: [:_ | nil]]
+    nil
 
   /// Deals with a run that ended before its turn did. Answers whether the task
   /// can go on now.
@@ -913,6 +1029,7 @@ typed Server subclass: Task
   /// Stops the run; it cleans up by itself, also after this task has ended.
   /// What it still reports is ignored.
   stopRun -> Nil =>
+    self stopPush
     run := self.run
     run isNil ifTrue: [^nil]
     self.leaving := self.runRef
@@ -923,5 +1040,7 @@ typed Server subclass: Task
   // --- The end ---
   over -> Nil =>
     self retryRefused: "task {self.taskId} is over"
+    // Left there by a job that was stopped.
+    File deleteAll: "{self.settings pushDir}/{self.taskId}"
     self stop
     nil

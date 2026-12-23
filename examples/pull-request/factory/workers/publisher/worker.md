@@ -1,13 +1,7 @@
 ---
 description: Pushes the branch and opens the pull request.
-secrets:
-  - GH_TOKEN
+harness:
+  type: factory-push
 ---
-The repository is in `beamtalk-yaml`, with the work committed on a branch of its
-own. Run these, one at a time and exactly as they are here:
-
-1. `cd beamtalk-yaml`
-2. `git push origin HEAD`
-3. `gh pr create --fill`
-
-Change no files. If one of them fails, stop and say what it printed.
+No agent: the service does this itself. It needs an entry for the repository under
+`push` in the operator's permissions, which also names the token.

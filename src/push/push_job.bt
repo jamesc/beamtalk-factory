@@ -1,0 +1,126 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PushJob — does one `PushStep` in a process of its own, so that its task never
+/// waits for git or GitHub. It ends after its one answer.
+///
+/// Each job works in a directory of its own and deletes only that at its end, since one may
+/// still be at work whose task has crashed. A new job deletes what others left; one that
+/// is still at work then fails, and nobody waits for it. Doing it all again is no error:
+/// the branch is there already, and so is the pull request.
+///
+/// When it asks, it leaves the changes there for whoever wants to look at them; see
+/// `OfferedChanges`.
+///
+/// The token never gets into this actor's state or a message.
+typed Actor subclass: PushJob
+
+  /// Pushes if nobody has to be asked, or if `question` was answered with yes and
+  /// all is still as it was shown. Answers
+  ///
+  /// - `{#ask, question}`: a person has to answer this first;
+  /// - `{#pushed, outputs}`: it is pushed, and `outputs` are those of the stage.
+  ///
+  /// An `#argument_error` or `#not_found` is something that a person has to mend.
+  run: step :: PushStep question: question :: PushQuestion | Nil -> Tuple =>
+    waiter := self deferReply
+    (self do: step question: question) match: [
+      Result ok: outcome -> waiter reply: outcome;
+      Result error: e -> [
+        problem :: Error := e
+        waiter replyError: problem
+      ] value
+    ]
+    self stop
+    {#none}
+
+  do: step :: PushStep question: question :: PushQuestion | Nil -> Result(Tuple, Exception) =>
+    [
+      token := (SecretResolver resolve: step permission token) unwrap
+      mask := self maskFor: step token: token
+      root := "{step pushDir}/{step task}"
+      File deleteAll: root
+      clone := PushClone
+        root: root
+        task: (Uuid v4) asString
+        source: (AgentClone
+          workspace: ((LocalRunner new: #{#root => step workspacesDir}) workspacePath: step task)
+          name: step directory
+        )
+        remote: (step forge remoteOf: step repository token: token)
+        repository: step repository
+        branch: step branch
+        secrets: mask
+        limits: PushLimits new
+      [
+        [Result ok: (self run: step question: question clone: clone token: token)]
+          on: Error
+          do: [:e | Result error: (self masked: e by: mask)]
+      ]
+        ensure: [clone remove]
+    ] on: Error do: [:e | Result error: e]
+
+  run: step :: PushStep
+      question: question :: PushQuestion | Nil
+      clone: clone :: PushClone
+      token: token :: String -> Tuple =>
+    asked := (question notNil and: [question isApproved]) ifTrue: [question] ifFalse: [nil]
+    // An earlier job may have done it, without its task hearing of it. The branch may even
+    // be merged by now, and then there would be nothing to push.
+    commit := asked isNil ifTrue: [clone take unwrap] ifFalse: [asked commit]
+    known := step forge pullRequestWith: commit from: step branch in: step repository token: token
+    known unwrap isEmpty ifFalse: [^self pushed: commit by: step at: known unwrap]
+    // What was approved counts only if the clone still has it.
+    now := asked isNil ifTrue: [commit] ifFalse: [clone take unwrap]
+    offer := (clone offer: now) unwrap
+    changed := offer workflows
+    (changed isEmpty or: [step permission workflows]) ifFalse: [
+      self refuse: "its commits change workflows of GitHub ({(changed take: 10) join: ", "}), which the entry '{step repository}' under 'push' in the operator's permissions does not allow"
+    ]
+    (step permission ask and: [asked isNil or: [(asked isAbout: offer) not]]) ifTrue: [
+      (OfferedChanges in: "{step pushDir}/{step task}" commit: offer commit)
+        write: offer
+        from: clone
+        named: step directory
+      ^{
+        #ask,
+        PushQuestion new: #{
+          #commit => offer commit,
+          #repository => offer repository,
+          #branch => offer branch,
+          #prompt => offer question,
+          #reason => (asked isNil
+            ifTrue: [nil]
+            ifFalse: ["what would be pushed is not what was approved"]
+          )
+        }
+      }
+    ]
+    (clone push: offer commit) unwrap
+    self pushed: offer commit by: step at: (step forge pullRequestFor: offer token: token) unwrap
+
+  pushed: commit :: String by: step :: PushStep at: url :: String -> Tuple =>
+    text := "Pushed commit {commit} to the branch {step branch} of {step repository}. The pull request: {url}"
+    {#pushed, #{"text" => text, "commit" => commit, "pullRequest" => url}}
+
+  /// Masks what an agent may have copied into a file name or a message.
+  maskFor: step :: PushStep token: token :: String -> LocalRunner =>
+    values := #{step permission token => token}
+    step secretNames do: [:name |
+      (SecretResolver resolve: name) match: [
+        Result ok: value -> values := values at: name put: value;
+        Result error: _ -> nil
+      ]
+    ]
+    LocalRunner new: #{#root => step pushDir, #secrets => (SecretEnv from: values)}
+
+  masked: e :: Exception by: mask :: LocalRunner -> Exception =>
+    kind :: ExceptionKind := e kind
+    FactoryError
+      kind: kind
+      class: #PushJob
+      selector: #run:question:
+      hint: (mask mask: (e hint ifNil: [e message]))
+
+  refuse: why :: String -> Never =>
+    Error signalKind: #argument_error class: #PushJob selector: #run:question: hint: why

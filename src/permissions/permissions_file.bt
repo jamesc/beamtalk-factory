@@ -15,9 +15,15 @@
 ///       - git commit *
 ///     tools:
 ///       - mcp__linear__get_issue
+/// push:
+///   acme/app:
+///     token: GH_TOKEN
+///     ask: true
+///     workflows: false
 /// ```
 ///
-/// Both keys may be left out. Whatever is not understood is a problem, and none
+/// `push` is not about agents: it lets the service itself push to a repository, see
+/// `PushPermission`. Every key may be left out. Whatever is not understood is a problem, and none
 /// is passed over: a key that is ignored could be one that was meant to narrow
 /// something.
 ///
@@ -94,14 +100,14 @@ typed Object subclass: PermissionsFile
   class lineFor: e :: LoadError -> String =>
     what := e kind match: [
       #duplicate_key -> "a key occurs twice";
-      #not_a_mapping -> "it must have the keys 'default' or 'workers'";
+      #not_a_mapping -> "it must have the keys 'default', 'workers' or 'push'";
       #multiple_documents -> "it must be one YAML document";
       _ -> "it is not valid YAML"
     ]
     e line isNil ifTrue: [what] ifFalse: ["line {e line}: {what}"]
 
   class from: map :: Dictionary -> Result(AgentPermissions, List(String)) =>
-    problems := self strangeKeysIn: map known: #("default", "workers") at: "the file"
+    problems := self strangeKeysIn: map known: #("default", "workers", "push") at: "the file"
     default := AgentPermission edit
     (map includesKey: "default") ifTrue: [
       (self permission: (map at: "default") at: "'default'") match: [
@@ -131,9 +137,82 @@ typed Object subclass: PermissionsFile
             ]
           ]
       ]
+    pushes := (self pushesIn: map) match: [
+      Result ok: found -> found;
+      Result error: found -> [
+        problems := problems ++ found
+        #{}
+      ] value
+    ]
     problems isEmpty
-      ifTrue: [Result ok: (AgentPermissions default: default workers: workers)]
+      ifTrue: [
+        Result
+          ok: (AgentPermissions new: #{#default => default, #workers => workers, #pushes => pushes})
+      ]
       ifFalse: [Result error: problems]
+
+  class pushesIn: map :: Dictionary -> Result(Dictionary(String, PushPermission), List(String)) =>
+    (map includesKey: "push") ifFalse: [^Result ok: #{}]
+    given := (map at: "push") match: [
+      d :: Dictionary -> d;
+      _ -> ^Result error: #("'push' must be a map from a repository, <owner>/<name>")
+    ]
+    pushes :: Dictionary(String, PushPermission) := #{}
+    problems :: List(String) := #()
+    names := given keys asList
+    1
+      to: names size
+      do: [:n |
+        name := names at: n
+        (self isRepository: name)
+          ifFalse: [
+            problems := problems add: "key {n} of 'push' is not a repository, <owner>/<name>"
+          ]
+          ifTrue: [
+            (pushes keys anySatisfy: [:other :: String | other lowercase =:= name lowercase])
+              ifTrue: [problems := problems add: "'push' has the repository '{name}' twice"]
+            (self push: (given at: name) at: "push '{name}'") match: [
+              Result ok: p -> pushes := pushes at: name put: p;
+              Result error: found -> problems := problems ++ found
+            ]
+          ]
+      ]
+    problems isEmpty ifTrue: [Result ok: pushes] ifFalse: [Result error: problems]
+
+  class isRepository: name :: Object -> Boolean =>
+    name match: [
+      s :: String -> s matchesRegex: "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+\\z";
+      _ -> false
+    ]
+
+  class push: given :: Object at: place :: String -> Result(PushPermission, List(String)) =>
+    map := given match: [
+      d :: Dictionary -> d;
+      _ -> ^Result error: #("{place} must be a map with the key 'token'")
+    ]
+    problems := self strangeKeysIn: map known: #("token", "ask", "workflows") at: place
+    token := (map at: "token" ifAbsent: [nil]) match: [
+      s :: String -> (SecretResolver isName: s) ifTrue: [s] ifFalse: [""];
+      _ -> ""
+    ]
+    // Most likely the token itself, so it isn't quoted.
+    token isEmpty ifTrue: [
+      problems := problems
+        add: "the 'token' of {place} must be the name of the environment variable that holds it"
+    ]
+    (FactoryCheck reservedNames includes: token) ifTrue: [
+      problems := problems add: "the 'token' of {place} is a variable that other programs use"
+    ]
+    #("ask", "workflows") do: [:key |
+      (#(true, false) includes: (map at: key ifAbsent: [true]))
+        ifFalse: [problems := problems add: "'{key}' of {place} must be true or false"]
+    ]
+    problems isEmpty ifFalse: [^Result error: problems]
+    Result ok: (PushPermission
+      token: token
+      ask: (map at: "ask" ifAbsent: [true])
+      workflows: (map at: "workflows" ifAbsent: [false])
+    )
 
   /// The name of a directory in `workers/`.
   class isName: name :: Object -> Boolean =>

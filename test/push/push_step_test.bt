@@ -1,0 +1,234 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Which definitions with a `factory-push` worker load.
+TestCase subclass: PushStepTest
+  field: root :: String = ""
+
+  setUp =>
+    self.root := FactoryTreeFixture create: FactoryTreeFixture newBase
+    self write: "factory.yaml" text: (self yaml: "pusher")
+    self worker: "pusher" lines: #()
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    nil
+
+  write: path text: text =>
+    FactoryTreeFixture write: self.root file: path text: text
+
+  worker: name lines: more =>
+    self
+      write: "workers/{name}/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "harness:", "  type: factory-push"
+      ) ++ more ++ #("---", "Pushes.")
+      )
+
+  yaml: worker =>
+    FactoryTreeFixture lines: #(
+      "schemaVersion: ""0.2.0""",
+      "name: one",
+      "repositories:",
+      "  - owner: acme",
+      "    name: app",
+      "workerDefaults:",
+      "  harness:",
+      "    type: claude-code",
+      "    model: m",
+      "blueprint:",
+      "  worker: foreman",
+      "  start:",
+      "    to: publish",
+      "  stages:",
+      "    publish:",
+      "      worker: {worker}",
+      "      prompt: Push it.",
+      "      to: end"
+    )
+
+  permissions =>
+    AgentPermissions new withPushes: #{
+      "acme/app" => (PushPermission token: "FACTORY_TEST_TOKEN" ask: true workflows: false)
+    }
+
+  settings =>
+    FactorySettings new: #{#root => self.root, #data => "/d", #permissions => self permissions}
+
+  loadWith: permissions =>
+    FactoryCheck
+      load: self.root
+      registry: BackendRegistry standard
+      providers: TriggerProviders standard
+      permissions: permissions
+
+  refusal =>
+    found := self loadWith: self permissions
+    self assert: found isError
+    self
+      assert: (FactoryStore lineFor: found error first)
+      equals: "workers/pusher/worker.md:harness.type: unsupported"
+    found error first message
+
+  testItLoadsWithAnEntry =>
+    factory := self assertOk: (self loadWith: self permissions)
+    settings := self settings
+    step := (PushStep of: "pusher" in: factory task: "t-1" settings: settings) unwrap
+    self assert: step repository equals: "acme/app"
+    self assert: step directory equals: "app"
+    self assert: step branch equals: "factory/t-1"
+    self assert: step permission token equals: "FACTORY_TEST_TOKEN"
+    self assert: (PushStep of: "foreman" in: factory task: "t-1" settings: settings) equals: nil
+
+  testWithoutAnEntryItIsRefusedAndTheEntryNamed =>
+    found := self loadWith: AgentPermissions new
+    self assert: found isError
+    message := found error first message
+    self assert: (message includesSubstring: "'acme/app' under 'push'")
+    self assert: (message includesSubstring: "FACTORY_PERMISSIONS")
+    // and so it is for whoever says nothing about permissions
+    self assert: (FactoryCheck
+      load: self.root
+      registry: BackendRegistry standard
+      providers: TriggerProviders standard
+    ) isError
+
+  testAnEntryForAnotherOwnerDoesNotCount =>
+    self
+      write: "factory.yaml"
+      text: ((self yaml: "pusher") replaceAll: "owner: acme" with: "owner: evil")
+    self assert: (self refusal includesSubstring: "'evil/app'")
+
+  testAnAgentMayNotHaveTheToken =>
+    self
+      write: "workers/helper/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "secrets: [FACTORY_TEST_TOKEN]", "---", "Do."
+      )
+      )
+    self assert: self tokenRefusal equals: #("workers/helper/worker.md:secrets: unsupported")
+
+  tokenRefusal => self tokenRefusalWith: self permissions
+
+  tokenRefusalWith: permissions =>
+    found := self loadWith: permissions
+    self assert: found isError
+    found error do: [:e | self assert: (e message includesSubstring: "no agent may have it")]
+    found error collect: [:e | FactoryStore lineFor: e]
+
+  /// Whether or not the definition has a worker that pushes.
+  testATokenIsRefusedWithoutAWorkerThatPushes =>
+    self
+      write: "factory.yaml"
+      text: ((self yaml: "pusher") split: "blueprint:") first ++ "secrets: [FACTORY_TEST_TOKEN]\n"
+    File deleteAll: self.root ++ "/workers/pusher"
+    self assert: self tokenRefusal equals: #("factory.yaml:secrets: unsupported")
+
+  testTheTokenOfAnotherRepositoryIsRefused =>
+    self
+      write: "workers/helper/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "harness:", "  type: claude-code", "  model: m", "  auth:",
+        "    source: secret", "    secretName: OTHER_TOKEN", "---", "Do."
+      )
+      )
+    self assertOk: (self loadWith: self permissions)
+    both := AgentPermissions new withPushes: (self permissions pushes
+      at: "acme/other"
+      put: (PushPermission token: "OTHER_TOKEN" ask: true workflows: false)
+    )
+    self
+      assert: (self tokenRefusalWith: both)
+      equals: #("workers/helper/worker.md:harness.auth.secretName: unsupported")
+
+  /// As if a definition got past that check.
+  testNoRunGetsATokenEvenIfTheDefinitionNamesIt =>
+    self
+      write: "workers/foreman/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "workerRole: foreman", "secrets: [FACTORY_TEST_TOKEN, MINE]",
+        "runner: one", "---", "Do."
+      )
+      )
+    self
+      write: "runners/one.yaml"
+      text: "platform:\n  os: linux\n  linux:\n    dockerImage: none\nsetupCommands:\n  - 'true'\n"
+    without := AgentPermissions new withPushes: #{
+      "acme/app" => (PushPermission token: "ANOTHER" ask: true workflows: false)
+    }
+    factory := self assertOk: (self loadWith: without)
+    made := self
+      assertOk: (WorkerRun of: "foreman" in: factory task: "t-1" runId: "r" settings: self settings)
+    self assert: made secretNames equals: #("MINE")
+    self assert: made setupSecretNames equals: #()
+    self assert: (made otherSecretNames includes: "FACTORY_TEST_TOKEN")
+    self assert: made pushTokenNames equals: #("FACTORY_TEST_TOKEN")
+
+  /// The operator's file may have changed since the definition was loaded.
+  testTheStepLooksAtThePermissionsAgain =>
+    factory := self assertOk: (self loadWith: self permissions)
+    refused := PushStep
+      of: "pusher"
+      in: factory
+      task: "t-1"
+      settings: (self settings withPermissions: AgentPermissions new)
+    self assert: refused isError
+    self assert: (refused error includesSubstring: "'acme/app' under 'push'")
+
+  testItPushesToExactlyOneRepositoryOnGitHub =>
+    one := self yaml: "pusher"
+    here := "    name: app\n"
+    self
+      write: "factory.yaml"
+      text: (one replaceFirst: here with: here ++ "  - owner: acme\n    name: web\n")
+    self assert: (self refusal includesSubstring: "exactly one repository")
+    self
+      write: "factory.yaml"
+      text: (one replaceFirst: here with: here ++ "    codeForge: gitlab.com\n")
+    self assert: (self refusal includesSubstring: "only push to github.com")
+
+  testItCanNotLead =>
+    self write: "workers/foreman/worker.md" text: (FactoryTreeFixture worker: "factory-push")
+    found := self loadWith: self permissions
+    self assert: found isError
+    self assert: (found error first message includesSubstring: "can't lead")
+
+  testAnAutomationCanNotStartIt =>
+    self
+      write: "automations/nightly/automation.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "worker: pusher", "triggers:", "  - provider: linear", "    event: issue_created",
+        "---", "Go."
+      )
+      )
+    found := FactoryCheck
+      load: self.root
+      registry: BackendRegistry standard
+      providers: (TriggerProviders standard register: "linear" trigger: Object)
+      permissions: self permissions
+    self assert: found isError
+    messages := found error collect: [:e | e message]
+    hint := messages select: [:m | m includesSubstring: "an automation can't start"]
+    self assert: messages equals: hint
+    self assert: hint size equals: 1
+
+  testItIsNeverRunAsAnAgentAndAgentsDoNotGetTheToken =>
+    factory := self assertOk: (self loadWith: self permissions)
+    settings := self settings
+    made := WorkerRun of: "pusher" in: factory task: "t-1" runId: "r" settings: settings
+    self assert: made isError
+    self assert: (made error includesSubstring: "is no agent")
+    foreman := self
+      assertOk: (WorkerRun of: "foreman" in: factory task: "t-1" runId: "r" settings: settings)
+    self assert: foreman secretNames equals: #()
+    // so it is masked in what the agent says, and never in its environment
+    self assert: foreman otherSecretNames equals: #("FACTORY_TEST_TOKEN")
+
+  testSettingsAndPermissionsOfAnEarlierBuild =>
+    settings := OlderShape
+      strip: self settings
+      added: #{#FactorySettings => #(#forge), #AgentPermissions => #(#pushes)}
+    self assert: settings forge host equals: "github.com"
+    self assert: (settings permissions pushTo: "acme/app") equals: nil
+    self assert: settings permissions tokenNames equals: #()
