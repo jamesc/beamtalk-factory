@@ -307,9 +307,23 @@ says which definition the task uses), `status`,
   such as with `code:load_binary`: that skips the migration of what the running
   tasks hold, and they crash. If you can't tell when a turn ends, stop the
   service and start it with the new build.
-  `:sync` doesn't load dependencies. If a new build changes one in
-  `beamtalk.toml`, stop the service between turns and start it again. Open tasks
-  go on; one that was held in between needs a retry.
+  `:sync` also fetches, builds and loads dependencies that changed in
+  `beamtalk.toml`, and names them. If one can't be built, nothing is loaded, the
+  old code goes on, and the error says why.
+- **When a new build needs a restart.** After a `git pull`, `:sync` is enough, except
+  in these cases:
+  - A dependency changed, and the service was started with a Beamtalk that can't load
+    it. Changed Beamtalk packages need one from commit `f969464` on, changed Erlang
+    packages (here only `yamerl`, which `yaml` uses) one from `1a6e639` on.
+  - The new build adds a part to the service itself, one that runs all the time.
+    `:sync` loads its code but doesn't start it, as with the file described under
+    [How a program finds the service](#the-dashboard).
+  - A setting changed: the variables and the permissions file are read at the start.
+  - `:sync` refuses, and its error says that a restart is needed.
+
+  To restart, enter `beamtalk workspace stop` between turns, then `beamtalk run .`
+  with the same variables. Open tasks go on. One that was held in between needs a
+  retry.
 - **Going back to an older build.** Files of tasks with a blueprint have format 2.
   A build from before blueprints doesn't start with one in the journal
   directory: finish or cancel those tasks, and move their files away first. All
