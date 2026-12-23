@@ -29,7 +29,8 @@
 /// of each commit are counted before any two are compared, since git compares in memory.
 ///
 /// **Errors.** `#argument_error` is something that a person has to mend;
-/// `#resource_error` may go away by itself. Neither has the login in it.
+/// `#resource_error` may go away by itself; what an agent can mend is a `PushRefusal`.
+/// None has the login in it.
 typed Value subclass: PushClone
   /// For commands without the network, and for the others, with the login.
   field: runner :: LocalRunner
@@ -115,7 +116,7 @@ typed Value subclass: PushClone
     ]
     self copy
     commit := AgentClone headIn: self copied limit: self.limits refBytes
-    commit isNil ifTrue: [^self no: "'{self.source name}' has no commit checked out"]
+    commit isNil ifTrue: [^self mend: "'{self.source name}' has no commit checked out"]
     File deleteAll: self copied
     self checkObjects
     commit
@@ -280,7 +281,7 @@ typed Value subclass: PushClone
       or: incomplete
     start := self run: #("--git-dir", self clone, "merge-base", "refs/heads/base", commit)
     start exitCode =:= 1 ifTrue: [
-      self no: "its commit has no history in common with the branch {base} of {self.repository}"
+      self mend: "its commit has no history in common with the branch {base} of {self.repository}"
     ]
     start succeeded ifFalse: [self no: "git can't read what was fetched" by: start]
     offer := self offer: commit base: base from: start output trim
@@ -290,21 +291,29 @@ typed Value subclass: PushClone
       or: "git can't write"
     offer
 
-  /// Writes the changes of the commit that was offered to the files `patch` and `stat` in
-  /// `target`. Large files are only named. No attributes of the repository count.
+  /// Writes the changes of the commit that was offered to the files `patch` and `stat` in `target`,
+  /// and those of each commit to `commits`. Large files are only named. No attributes of the
+  /// repository count.
   writeChangesTo: target :: String -> Result(Boolean, Exception) =>
     Result tryDo: [
       max := (WorkspaceDiff new limit + 1) asString
       range := "refs/heads/base...refs/heads/offered"
-      #(#("stat", #("--stat=76", "--stat-count=200")), #("patch", #("--patch"))) do: [:pair |
-        #(file, how) := pair
-        args := #("--git-dir", self clone, "-c", "core.quotePath=false", "diff") ++ how
-          ++ #("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", range)
-        done := self
-          sh: "max=$1; to=$2; shift 2; \{ ""$@""; echo $? > code; } | head -c ""$max"" > ""$to"" && if test $(wc -c < ""$to"") -lt ""$max""; then exit ""$(cat code)""; fi"
-          with: #(max, "{target}/{file}", "env") ++ (self settings: "none") ++ args
-        done succeeded ifFalse: [self no: "the changes can't be shown" by: done]
-      ]
+      // The agent's title is indented, so that it can't pass for the next commit.
+      each := #("log", "--reverse", "-c", "--patch", "--format=commit %H%n    %s%n")
+      #(
+        #("stat", #("diff", "--stat=76", "--stat-count=200"), range),
+        #("patch", #("diff", "--patch"), range),
+        #("commits", each, "refs/heads/base..refs/heads/offered")
+      )
+        do: [:pair |
+          #(file, how, what) := pair
+          args := #("--git-dir", self clone, "-c", "core.quotePath=false") ++ how
+            ++ #("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", what)
+          done := self
+            sh: "max=$1; to=$2; shift 2; \{ ""$@""; echo $? > code; } | head -c ""$max"" > ""$to"" && if test $(wc -c < ""$to"") -lt ""$max""; then exit ""$(cat code)""; fi"
+            with: #(max, "{target}/{file}", "env") ++ (self settings: "none") ++ args
+          done succeeded ifFalse: [self no: "the changes can't be shown" by: done]
+        ]
       true
     ]
 
@@ -315,10 +324,10 @@ typed Value subclass: PushClone
       or: "git can't read what was fetched"
     ) asInteger
     count =:= 0 ifTrue: [
-      self no: "there is nothing to push: its commit is in the branch {base} of {self.repository} already"
+      self mend: "there is nothing to push: its commit is in the branch {base} of {self.repository} already"
     ]
     count > self.limits commits ifTrue: [
-      self no: "it has {count} commits that {base} hasn't; the service pushes at most {self.limits commits}"
+      self mend: "it has {count} commits that {base} hasn't; the service pushes at most {self.limits commits}"
     ]
     self checkParentsIn: range
     self checkTreesOf: start and: range
@@ -328,7 +337,7 @@ typed Value subclass: PushClone
     touched := self filesOf: #("log", "--format=", "-c") ++ raw ++ #(range)
     notes := self notesOf: final ++ touched
     notes size > self.limits files
-      ifTrue: [self no: "its commits change more than {self.limits files} files"]
+      ifTrue: [self mend: "its commits change more than {self.limits files} files"]
     paths := final inject: #{} into: [:acc :f :: PushedFile | acc at: f path put: true]
     gone := (touched inject: #{} into: [:acc :f :: PushedFile | acc at: f path put: true]) keys
       reject: [:path | paths includesKey: path]
@@ -337,18 +346,33 @@ typed Value subclass: PushClone
       |> reject: [:m :: String | m isEmpty]
     people := self partsOf: #("log", "--format=%an%x00%ae%x00%cn%x00%ce%x00", range)
     self checkSecretsIn: notes keys ++ messages ++ people
-    PushOffer
-      repository: self.repository
-      branch: self.branch
-      base: base
-      commit: commit
-      commits: count
-      messages: messages
-      files: (final collect: [:f :: PushedFile | f withNotes: (notes at: f path)])
-      passing: (gone collect: [:path :: String |
-        PushedFile new: #{#how => "-", #path => path, #notes => (notes at: path)}
+    named := [:path :: String |
+      PushedFile new: #{#how => "-", #path => path, #notes => (notes at: path)}
+    ]
+    PushOffer new: #{
+      #repository => self.repository,
+      #branch => self.branch,
+      #base => base,
+      #commit => commit,
+      #commits => count,
+      #messages => messages,
+      #files => (final collect: [:f :: PushedFile | f withNotes: (notes at: f path)]),
+      #passing => (gone collect: named),
+      #earlier => ((self earlierOf: touched than: final) collect: named)
+    }
+
+  /// The paths of `final` where one of the commits puts something else.
+  earlierOf: touched :: List(PushedFile) than: final :: List(PushedFile) -> List(String) =>
+    last := final inject: #{} into: [:acc :f :: PushedFile | acc at: f path put: f]
+    other := touched select: [:f :: PushedFile |
+      f how =/= "D" and: [
+        (last at: f path ifAbsent: [nil]) match: [
+          end :: PushedFile -> end blob =/= f blob or: [end mode =/= f mode];
+          _ -> false
+        ]
       ]
-      )
+    ]
+    (other collect: [:f :: PushedFile | f path]) unique sort
 
   /// Git compares a merge with each of its parents, all in memory. The same one may be
   /// named any number of times.
@@ -356,8 +380,9 @@ typed Value subclass: PushClone
     (self outputOf: #("rev-list", "--parents", range)) lines do: [:line :: String |
       parents := line split: " " |> drop: 1
       parents size > self.limits parents
-        ifTrue: [self no: "one of its commits has more than {self.limits parents} parents"]
-      parents asSet size < parents size ifTrue: [self no: "one of its commits names a parent twice"]
+        ifTrue: [self mend: "one of its commits has more than {self.limits parents} parents"]
+      parents asSet size < parents size
+        ifTrue: [self mend: "one of its commits names a parent twice"]
     ]
     true
 
@@ -374,7 +399,7 @@ typed Value subclass: PushClone
         ++ #("--git-dir", self clone)
     found succeeded ifFalse: [self no: "git can't read what was fetched" by: found]
     (found output includesSubstring: "too many files")
-      ifTrue: [self no: "one of its commits has too many files for the service to compare"]
+      ifTrue: [self mend: "one of its commits has too many files for the service to compare"]
     true
 
   filesOf: args :: List(String) -> List(PushedFile) =>
@@ -396,7 +421,7 @@ typed Value subclass: PushClone
     files do: [:f :: PushedFile |
       size := sizes at: f blob ifAbsent: [0]
       size > self.limits blobBytes ifTrue: [
-        self no: "'{PushOffer plain: f path}' has {size div: 1000000} MB, which is more than GitHub takes"
+        self mend: "'{PushOffer plain: f path}' has {size div: 1000000} MB, which is more than GitHub takes"
       ]
     ]
     notes :: Dictionary(String, List(String)) := #{}
@@ -433,7 +458,7 @@ typed Value subclass: PushClone
       parts := (value lines add: value)
         select: [:part :: String | part size >= PushClone secretSize]
       (parts anySatisfy: [:part :: String | all includesSubstring: part]) ifTrue: [
-        self no: "the value of {name}, a secret that the service knows, is in the names of its files, its commit messages or the names of its authors"
+        self mend: "the value of {name}, a secret that the service knows, is in the names of its files, its commit messages or the names of its authors"
       ]
     ]
     true
@@ -455,6 +480,10 @@ typed Value subclass: PushClone
       "{commit}:refs/heads/{self.branch}"
     )
     outcome succeeded ifTrue: [^commit]
+    // Git's words for a branch that the agent has not only added to.
+    (outcome output matchesRegex: "non-fast-forward|fetch first") ifTrue: [
+      self mend: "the branch was not taken: it has commits from an earlier push that are not in the clone any more, and the service never replaces any ({self said: outcome})"
+    ]
     // A line for a ref that was not taken begins like this.
     (outcome output lines anySatisfy: [:line | line startsWith: "!"])
       ifTrue: [self no: "the branch was not taken: {self said: outcome}"]
@@ -487,12 +516,11 @@ typed Value subclass: PushClone
       with: #(max asString, "env") ++ (self settings: "none") ++ #("--git-dir", self clone) ++ args
     outcome succeeded ifFalse: [self no: "git can't read what was fetched" by: outcome]
     (outcome output includesSubstring: "too much") ifTrue: [
-      self
-        no: "its commits change too much for the service to show ({max} bytes of names or messages)"
+      self mend: "its commits change too much for the service to show ({max} bytes of names or messages)"
     ]
     (File readAll: self.dir ++ "/out") match: [
       Result ok: text -> text;
-      Result error: _ -> self no: "the names of its files or its commit messages are no UTF-8"
+      Result error: _ -> self mend: "the names of its files or its commit messages are no UTF-8"
     ]
 
   sh: script :: String with: args :: List(String) -> ProcessOutcome =>
@@ -557,6 +585,9 @@ typed Value subclass: PushClone
     self
       raise: (outcome abortedFor isNil ifTrue: [#argument_error] ifFalse: [#resource_error])
       because: "{why} ({self said: outcome})"
+
+  /// An agent can mend it.
+  mend: why :: String -> Never => PushRefusal signal: why
 
   no: why :: String -> Never => self raise: #argument_error because: why
 

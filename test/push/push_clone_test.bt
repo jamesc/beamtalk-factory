@@ -79,8 +79,12 @@ TestCase subclass: PushCloneTest
 
   refusalOf: pusher =>
     e := self failureOf: (self offerOf: pusher)
-    self assert: e kind equals: #argument_error
-    e hint
+    self deny: e kind =:= #resource_error
+    e hint ifNil: [e message]
+
+  /// Whether an agent can mend what `offer:` and `take` refuse now.
+  isMendable =>
+    PushRefusal isMendable: (self failureOf: (self offerOf: self pusher))
 
   remoteRefs =>
     self sh: "git for-each-ref --format='%(refname) %(objectname)'" in: self site
@@ -112,6 +116,33 @@ TestCase subclass: PushCloneTest
     self assert: (self linesOf: offer files) equals: #("  A b.txt")
     self assert: (self linesOf: offer passing) equals: #("  - secret.txt")
     self assert: (offer question includesSubstring: "  - secret.txt")
+
+  /// What stood there in between goes to GitHub too, and the final files don't show it.
+  testAFileWithOtherContentsInEarlierCommitsIsNamed =>
+    self inClone: "echo private > b.txt && echo private > a.txt && {self commit: "c.txt" as: "One"}"
+    self inClone: "echo public > b.txt && git checkout --quiet HEAD~1 -- a.txt && {self commit: "d.txt" as: "Two"}"
+    offer := self offered
+    self assert: (self linesOf: offer earlier) equals: #("  - b.txt")
+    self assert: (self linesOf: offer passing) equals: #("  - a.txt")
+    self assert: (offer question includesSubstring: "other contents in earlier ones")
+    self assert: (offer question includesSubstring: "  - b.txt")
+
+  /// It ends as deleted, but its contents are in the commits.
+  testAFileThatIsChangedAndThenDeletedIsNamed =>
+    self inClone: "echo private >> a.txt && {self commit: "b.txt" as: "One"}"
+    self inClone: "git rm --quiet a.txt && {self commit: "c.txt" as: "Two"}"
+    self assert: (self linesOf: self offered earlier) equals: #("  - a.txt")
+
+  testOneCommitHasNothingEarlier =>
+    self inClone: (self commit: "b.txt" as: "One")
+    self assert: self offered earlier isEmpty
+    self deny: (self offered question includesSubstring: "other contents")
+
+  /// What only the merge itself has counts, and so does what a side had before.
+  testAMergeHidesNoEarlierContents =>
+    self inClone: "git checkout --quiet -b side && echo private > b.txt && {self commit: "s.txt" as: "Side"}"
+    self inClone: "git checkout --quiet - && {self commit: "m.txt" as: "Here"} && git merge --quiet --no-commit side && echo mixed > b.txt && git add -A && git -c user.name=t -c user.email=t@example.com commit --quiet -m Merge"
+    self assert: (self linesOf: self offered earlier) equals: #("  - b.txt")
 
   testWorkflowsAreFoundInAnyCommit =>
     self inClone: (self commit: ".github/Workflows/x.yml" as: "Run it")
@@ -184,6 +215,25 @@ TestCase subclass: PushCloneTest
     self inClone: "o=$(git rev-parse HEAD:b.txt); rm -f .git/objects/$(echo $o | cut -c1-2)/$(echo $o | cut -c3-) && git config remote.origin.promisor true && git config remote.origin.partialclonefilter blob:none && git config remote.origin.uploadpack ""{self planted};false"""
     self assert: (self refusal includesSubstring: "incomplete")
     self assertNothingRan
+
+  /// What an agent did in its work, it can do better. The rest is for a person.
+  testWhatAnAgentCanMend =>
+    self assert: self isMendable
+    self assert: (self refusal includesSubstring: "nothing to push")
+    self inClone: (self commit: "b.txt" as: "Use planted-secret-31")
+    self assert: self isMendable
+    self inClone: "git reset --quiet --hard HEAD~1 && {self commit: "b.txt" as: "Work"}"
+    #(PushLimits new withCommits: 0, PushLimits new withFiles: 0, PushLimits new withOutputBytes: 9)
+      do: [:limits |
+        e := self failureOf: (self offerOf: (self pusherFor: limits))
+        self assert: (PushRefusal isMendable: e)
+      ]
+    self inClone: "git checkout --quiet --orphan other && {self commit: "c.txt" as: "Alone"}"
+    self assert: self isMendable
+    self inClone: "rm .git/HEAD && mkfifo .git/HEAD"
+    self deny: self isMendable
+    self sh: "rm -rf ws/task/app"
+    self deny: self isMendable
 
   // --- What is pushed ---
   testOnlyTheCommitThatWasOfferedIsPushed =>
@@ -259,8 +309,8 @@ TestCase subclass: PushCloneTest
     self assertOk: (self pusher push: first)
     self inClone: "git reset --quiet --hard HEAD~1 && {self commit: "c.txt" as: "Instead"}"
     e := self failureOf: (self pusher push: self offered commit)
-    self assert: e kind equals: #argument_error
-    self assert: (e hint includesSubstring: "not taken")
+    self assert: (PushRefusal isMendable: e)
+    self assert: (e message includesSubstring: "not taken")
     self assert: (self remoteRefs includesSubstring: "refs/heads/factory/task {first}")
 
   // --- What an agent can plant ---
@@ -669,15 +719,16 @@ TestCase subclass: PushCloneTest
     self assert: (self refusal includesSubstring: "a secret")
 
   offerWith: files messages: messages =>
-    PushOffer
-      repository: "acme/app"
-      branch: "factory/task"
-      base: "main"
-      commit: "c1"
-      commits: messages size
-      messages: messages
-      files: files
-      passing: #()
+    PushOffer new: #{
+      #repository => "acme/app",
+      #branch => "factory/task",
+      #base => "main",
+      #commit => "c1",
+      #commits => messages size,
+      #messages => messages,
+      #files => files,
+      #passing => #()
+    }
 
   testNamesAndTitlesCanNotImitateTheQuestion =>
     files := #("x\ny", "e{String fromCodePoint: 8238}txt")

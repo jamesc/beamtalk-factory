@@ -97,7 +97,10 @@ TestCase subclass: PushTaskTest
   answerTo: prompt workspaces: dir =>
     has := [:text | prompt includesSubstring: text]
     (has value: "larger task: `implement`") ifTrue: [
-      script := "cd */app && n=$(git rev-list --count HEAD) && echo $n > change-$n.txt && git add -A && {self git} commit --quiet -m ""Change $n"""
+      undo := ((self.seen includesKey: #mends) and: [has value: "x.yml"])
+        ifTrue: ["git reset --quiet --hard HEAD~1 && "]
+        ifFalse: [""]
+      script := "cd */app && {undo}n=$(git rev-list --count HEAD) && echo $n > change-$n.txt && git add -A && {self git} commit --quiet -m ""Change $n"""
       done := (LocalRunner new: #{#root => self.site ++ "/tool"})
         run: "/bin/sh"
         args: #("-c", script)
@@ -105,10 +108,8 @@ TestCase subclass: PushTaskTest
       ^{#says, (done succeeded ifTrue: ["committed"] ifFalse: [done output])}
     ]
     (has value: "The stage `publish` is done.") ifTrue: [
-      ^{
-        #says,
-        WalkPlayer choose: ((has value: "change it") ifTrue: ["stage:implement"] ifFalse: ["end"])
-      }
+      back := (has value: "change it") or: [has value: "clone was not pushed"]
+      ^{#says, WalkPlayer choose: (back ifTrue: ["stage:implement"] ifFalse: ["end"])}
     ]
     {#says, "unexpected: {prompt}"}
 
@@ -225,7 +226,7 @@ TestCase subclass: PushTaskTest
       equals: "Pushed commit {head} to the branch factory/{id} of acme/app. The pull request: https://github.com/acme/app/pull/7"
     self assertNoToken
     self deny: (self.fx director configs printString includesSubstring: self class token)
-    self deny: (File exists: "{self.fx settings pushDir}/{id}")
+    self.fx until: [(File isDirectory: "{self.fx settings pushDir}/{id}") not]
 
   testAnyOtherAnswerPushesNothingAndGoesToTheAgents =>
     self.fx := self with: self permission
@@ -326,6 +327,9 @@ TestCase subclass: PushTaskTest
       in: (self clone: id)
     // The question is about the commit before.
     before := self diffOf: id
+    // Nobody else on the machine reads it; the secrets in it are masked only for a diff.
+    shownDir := "{self.fx settings pushDir}/{id}/shown"
+    self assert: (self sh: "ls -ld shown | cut -c1-10" in: shownDir ++ "/..") equals: "drwx------"
     self deny: ((before at: "patch") includesSubstring: "EVIL")
     self assert: ((before at: "patch") includesSubstring: "change-1.txt")
     self answer: id text: "yes"
@@ -357,6 +361,42 @@ TestCase subclass: PushTaskTest
     self.fx awaitClosed: id
     self.fx until: [(File isDirectory: "{self.fx settings pushDir}/{id}") not]
     self assert: ((self diffOf: id) at: "offered") equals: nil
+
+  /// A text of the first commit that the second one takes out is published all the same.
+  testTheDiffShowsEachCommit =>
+    self.fx := self with: self permission
+    id := self asking
+    self assert: ((self diffOf: id) at: "commits") equals: ""
+    self
+      sh: "echo PRIVATE > b.txt && git add -A && {self git} commit --quiet -m First && echo public > b.txt && {self git} commit --quiet -a -m Second"
+      in: (self clone: id)
+    self answer: id text: "yes"
+    self.fx until: [(self events: #GateOpened of: id) size =:= 2]
+    self awaitGate: id
+    shown := self diffOf: id
+    self deny: ((shown at: "patch") includesSubstring: "PRIVATE")
+    each := shown at: "commits"
+    self assert: (each includesSubstring: "+PRIVATE")
+    self assert: (each includesSubstring: "-PRIVATE")
+    self assert: (each includesSubstring: "commit {self headOf: id}\n    Second\n")
+    self assert: ((self gateOf: id) prompt includesSubstring: "  - b.txt")
+
+  /// The service may have ended before the task could delete what it had for its push.
+  testWhatClosedTasksLeftIsDeletedAtTheStart =>
+    self.fx := self with: self permission
+    over := self asking
+    self answer: over text: "yes"
+    self.fx awaitClosed: over
+    self.fx until: [(File isDirectory: "{self.fx settings pushDir}/{over}") not]
+    dir := self.fx settings pushDir
+    self.fx := self restartedAfter: [
+      #(over, "mine") do: [:name |
+        (File mkdirAll: "{dir}/{name}/shown") unwrap
+        (File writeAll: "{dir}/{name}/shown/patch" contents: "+x") unwrap
+      ]
+    ]
+    self.fx until: [(File isDirectory: "{dir}/{over}") not]
+    self assert: (File isDirectory: "{dir}/mine")
 
   testADiffThatIsGoneIsNotReplacedByAnother =>
     self.fx := self with: self permission
@@ -458,16 +498,44 @@ TestCase subclass: PushTaskTest
     runs := (self events: #RunStarted of: id) collect: [:e | e data at: "worker"]
     self assert: runs equals: #("helper", "foreman")
 
-  testAChangedWorkflowHoldsTheTask =>
-    self.fx := self with: self permission
+  /// The agent commits a workflow after the question, and a person says yes.
+  sneakingAWorkflow =>
     id := self asking
     self
       sh: "mkdir -p .github/workflows && echo x > .github/workflows/x.yml && git add -A && {self git} commit --quiet -m CI"
       in: (self clone: id)
     self answer: id text: "yes"
+    id
+
+  testWhatAnAgentCanMendGoesBackToIt =>
+    self.fx := self with: self permission
+    self.seen at: #mends put: true
+    id := self sneakingAWorkflow
+    self.fx until: [(self events: #GateOpened of: id) size =:= 2]
+    self awaitGate: id
+    self assert: (self pushed: id) equals: ""
+    said := self textOf: id
+    self assert: (said startsWith: "The commit in the clone was not pushed to acme/app: ")
+    self assert: (said includesSubstring: ".github/workflows/x.yml")
+    self deny: ((self gateOf: id) prompt includesSubstring: "x.yml")
+    self answer: id text: "yes"
+    self.fx awaitClosed: id
+    self assert: (self pushed: id) equals: (self headOf: id)
+
+  /// Also over a restart: the count is in the journal.
+  testItDoesNotGoBackForever =>
+    self.fx := self with: self permission
+    id := self sneakingAWorkflow
     self.fx until: [(self.fx phaseOf: id) =:= #held]
+    self assert: (self returnsOf: id) equals: 2
     self assert: ((self.fx statusOf: id) reason includesSubstring: ".github/workflows/x.yml")
     self assert: (self pushed: id) equals: ""
+    self.fx := self restarted
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    self assert: (self returnsOf: id) equals: 2
+
+  returnsOf: id =>
+    ((self events: #StageCompleted of: id) select: [:e | (e data at: "stage") =:= "publish"]) size
 
   // --- What goes wrong ---
   testAFaultOfGitHubIsTriedAgainAndThenHeld =>
@@ -567,7 +635,7 @@ TestCase subclass: PushTaskTest
     self assert: (self.fx kinds: id) last equals: #TaskCompleted
     self assert: (self events: #GateOpened of: id) size equals: 1
     self assert: (self pushed: id) equals: (self headOf: id)
-    self deny: (File exists: "{self.fx settings pushDir}/{id}")
+    self.fx until: [(File isDirectory: "{self.fx settings pushDir}/{id}") not]
 
   testATaskThatIsPushingCanBeCancelled =>
     self.fx := self with: self permission
