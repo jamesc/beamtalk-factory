@@ -88,9 +88,13 @@ typed Value subclass: PushClone
   push: commit :: String -> Result(String, Exception) =>
     Result tryDo: [self pushed: commit]
 
-  /// The copies can be large, so they don't stay after a refusal or an error.
+  /// The copies can be large, so they don't stay after a refusal. A fault that may go away
+  /// leaves them, for another try.
   clearing: outcome :: Result -> Result =>
-    outcome isError ifTrue: [self remove]
+    outcome match: [
+      Result error: e -> e kind =:= #resource_error ifFalse: [self remove];
+      _ -> nil
+    ]
     outcome
 
   /// Deletes all of it.
@@ -151,15 +155,16 @@ typed Value subclass: PushClone
   /// Mac it would add files of its own without `COPYFILE_DISABLE`.
   ///
   /// The agent may change its clone at any time, so what was looked at before may be a link
-  /// by now. The shell goes into the directory once, asks where it is, and stays there.
+  /// by now. The shell goes into the directory once, asks where it is, and stays there. The
+  /// system says that, and also where the workspaces are, as the disk has the names.
   copy -> Boolean =>
     problem := self.source problem
     problem isNil ifFalse: [self no: problem]
     self checkFiles: self.source gitDir
     limit := self.limits copyBytes
     done := self
-      sh: "from=$1; real=$2; to=$3; max=$4; mkdir ""$to"" && cd ""$from"" && if test ""$(pwd -P)"" != ""$real""; then echo ""it was replaced meanwhile""; exit 1; fi && set -- HEAD refs objects && if test -e packed-refs; then set -- ""$@"" packed-refs; fi && \{ COPYFILE_DISABLE=1 tar -cf - ""$@""; echo $? > ""$to.code""; } | head -c ""$max"" > ""$to.tar"" && if test $(wc -c < ""$to.tar"") -ge ""$max""; then echo ""too much""; elif test ""$(cat ""$to.code"")"" = 1; then echo ""it changed""; else test ""$(cat ""$to.code"")"" = 0 && tar -xf ""$to.tar"" -C ""$to""; code=$?; chmod -R u+rwX ""$to"" && exit $code; fi"
-      with: #(self.source gitDir, self.source realGitDir, self copied, limit asString)
+      sh: "from=$1; above=$2; below=$3; to=$4; max=$5; mkdir ""$to"" && cd ""$from"" && if test ""$(pwd -P)"" != ""$(cd ""$above"" && pwd -P)/$below""; then echo ""it was replaced meanwhile""; exit 1; fi && set -- HEAD refs objects && if test -e packed-refs; then set -- ""$@"" packed-refs; fi && \{ COPYFILE_DISABLE=1 tar -cf - ""$@""; echo $? > ""$to.code""; } | head -c ""$max"" > ""$to.tar"" && if test $(wc -c < ""$to.tar"") -ge ""$max""; then echo ""too much""; elif test ""$(cat ""$to.code"")"" = 1; then echo ""it changed""; else test ""$(cat ""$to.code"")"" = 0 && tar -xf ""$to.tar"" -C ""$to""; code=$?; chmod -R u+rwX ""$to"" && exit $code; fi"
+      with: #(self.source gitDir, self.source above, self.source below, self copied, limit asString)
     #(".tar", ".code") do: [:end | File delete: self copied ++ end]
     (done output includesSubstring: "too much")
       ifTrue: [self no: "the objects of '{self.source name}' are more than {limit} bytes"]
@@ -195,7 +200,7 @@ typed Value subclass: PushClone
     blob := self.limits blobBytes asString
     // The names of large files first, and then what is packed as a change to one of them.
     first := self
-      objects: "$2 != ""blob"" && $3 + 0 > most + 0 \{ print ""too large""; exit } $2 == ""blob"" && $3 + 0 > blob + 0 \{ if ($4 ~ /[1-9a-f]/) \{ print ""a change""; exit } print $1 > ""large"" }"
+      objects: "NF != 4 \{ print ""no fit""; exit } $2 != ""blob"" && $3 + 0 > most + 0 \{ print ""too large""; exit } $2 == ""blob"" && $3 + 0 > blob + 0 \{ if ($4 ~ /[1-9a-f]/) \{ print ""a change""; exit } print $1 > ""large"" }"
       most: most
       blob: blob
     bad := (first isEmpty and: [File exists: self.dir ++ "/large"])
@@ -207,6 +212,9 @@ typed Value subclass: PushClone
       ]
       ifFalse: [first]
     File delete: self.dir ++ "/large"
+    // Git can't say all of an object then: an index may leave out what others need.
+    (bad includesSubstring: "no fit")
+      ifTrue: [self no: "a pack in '{self.source name}' doesn't fit its index, or is incomplete"]
     (bad includesSubstring: "too large")
       ifTrue: [self no: "a commit or directory in '{self.source name}' has more than {most} bytes"]
     (bad includesSubstring: "a change") ifTrue: [
@@ -235,6 +243,8 @@ typed Value subclass: PushClone
 
   // --- Offering ---
   offered: commit :: String -> PushOffer =>
+    (File isDirectory: self view)
+      ifFalse: [self no: "nothing was taken from '{self.source name}' to be offered"]
     self
       git: #("--git-dir", self clone, "update-ref", "-d", "refs/heads/offered")
       or: "git can't write"
@@ -497,12 +507,17 @@ typed Value subclass: PushClone
   /// The arguments of `env` that come before those of git. In `HOME` git looks for the
   /// user's settings, and curl for logins. The texts of errors are in the language of
   /// `LC_ALL`.
+  ///
+  /// `GIT_ALLOC_LIMIT` is one that git has for its own tests: no single object may take more
+  /// memory. The programs that git starts have it too. It is the last barrier, behind the
+  /// checks of sizes, and more than the largest file that GitHub takes.
   settings: protocol :: String -> List(String) =>
     #(
       "GIT_CONFIG_NOSYSTEM=1",
       "GIT_ALLOW_PROTOCOL={protocol}",
       "HOME={self.dir}/home",
       "LC_ALL=C",
+      "GIT_ALLOC_LIMIT=256m",
       "git"
     )
 
