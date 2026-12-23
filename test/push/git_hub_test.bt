@@ -1,0 +1,117 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Against a server that stands in for GitHub's API.
+TestCase subclass: GitHubTest
+
+  class token => "ghp-planted-7781"
+
+  offer =>
+    PushOffer new: #{
+      #repository => "acme/app",
+      #branch => "factory/task",
+      #base => "main",
+      #commit => "c1",
+      #commits => 1,
+      #title => "Add b",
+      #body => "Why.",
+      #files => #({"A", "b"})
+    }
+
+  /// Answers `{result, seen}`; `block` gives `{status, body}` for a request, and
+  /// `seen` holds `{method, target, authorization, body}` of each.
+  ask: block => self ask: block token: self class token
+
+  ask: block token: token =>
+    seen := Ets new: #factoryGitHubSeen type: #orderedSet
+    server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        login := request headers
+          detect: [:pair | (pair at: 1) lowercase == "authorization"]
+          ifNone: [#("", "")]
+        seen at: seen size + 1 put: {request method, request path, login at: 2, request body}
+        {status, body} := block value: request
+        HTTPResponse new: #{#status => status, #body => body}
+      ]
+    [
+      hub := GitHub site: "" api: "http://127.0.0.1:{server port}"
+      result := hub pullRequestFor: self offer token: token
+      {result, seen keys collect: [:key | seen at: key]}
+    ]
+      ensure: [
+        server stop
+        seen delete
+      ]
+
+  testAPullRequestIsOpened =>
+    {result, seen} := self ask: [:request |
+      (self isPost: request)
+        ifTrue: [{201, "\{""html_url"":""https://github.com/acme/app/pull/7""}"}]
+        ifFalse: [{200, "[]"}]
+    ]
+    self assert: (self assertOk: result) equals: "https://github.com/acme/app/pull/7"
+    self assert: seen size equals: 2
+    #(_, posted) := seen
+    {_, path, login, body} := posted
+    self
+      assert: path
+      equals: "/repos/acme/app/pulls"
+    self
+      assert: login
+      equals: "Bearer " ++ self class token
+    self
+      assert: (Json parse: body) unwrap
+      equals: #{"title" => "Add b", "body" => "Why.", "head" => "factory/task", "base" => "main"}
+
+  isPost: request => request method asString uppercase =:= "POST"
+
+  testAnOpenOneIsNotOpenedAgain =>
+    {result, seen} := self
+      ask: [:_ | {200, "[\{""html_url"":""https://github.com/acme/app/pull/3""}]"}]
+    self assert: (self assertOk: result) equals: "https://github.com/acme/app/pull/3"
+    self assert: seen size equals: 1
+
+  testARefusalNeedsAPersonAndAFaultDoesNot =>
+    #(
+      {401, #argument_error},
+      {404, #argument_error},
+      {422, #argument_error},
+      {429, #resource_error},
+      {502, #resource_error}
+    )
+      do: [:row |
+        {status, kind} := row
+        {result, _} := self ask: [:_ | {status, "\{""message"":""no: {self class token}""}"}]
+        e := self failureOf: result
+        self assert: e kind equals: kind
+        self assert: (e hint includesSubstring: "status {status}): no: ***")
+        self deny: (e printString includesSubstring: self class token)
+      ]
+
+  testAnAnswerThatIsNoJsonIsAnError =>
+    {result, _} := self ask: [:_ | {200, "<html>"}]
+    self assert: (self failureOf: result) kind equals: #resource_error
+
+  testATokenThatCanNotBeAHeaderIsNotShown =>
+    {result, seen} := self ask: [:_ | {200, "[]"}] token: "two\nlines"
+    e := self failureOf: result
+    self assert: e kind equals: #argument_error
+    self deny: (e hint includesSubstring: "lines")
+    self assert: seen size equals: 0
+
+  testAServerThatIsNotThereMayComeBack =>
+    e := self failureOf: ((GitHub site: "" api: "http://127.0.0.1:1")
+      pullRequestFor: self offer
+      token: self class token
+    )
+    self assert: e kind equals: #resource_error
+
+  testTheLoginOfGitIsApartFromTheUrl =>
+    url := GitHub new remoteOf: "acme/app" token: self class token
+    self assert: url bare equals: "https://github.com/acme/app.git"
+    self assert: url password equals: self class token
+
+  failureOf: result =>
+    self assert: result isError
+    result error

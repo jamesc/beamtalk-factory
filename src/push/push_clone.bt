@@ -1,0 +1,258 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PushClone — takes the commit of an agent's clone into a repository of the
+/// service's own, and pushes it from there.
+///
+/// Below `root`, which no agent works in, each task has a directory with
+///
+/// - `view.git`: an empty repository that borrows the objects of the agent's clone.
+///   So git reads them with settings of ours, never with those of the clone.
+/// - `clone.git`: what `offer` fetched from `view.git` and from the remote.
+///
+/// **What is pushed** is one commit, named by its SHA, to one branch. Never with
+/// force, so the branch must be new or behind that commit. No tags.
+///
+/// **Git's settings** are neither the user's nor the machine's, so no hook,
+/// credential helper or rewritten URL of theirs counts. Only the protocol of the
+/// remote is allowed, and `file` for `view.git`. The login goes through the
+/// environment, as in `CloneUrl`.
+///
+/// **Errors.** `#argument_error` is something that a person has to mend;
+/// `#resource_error` may go away by itself. Neither has the login in it.
+typed Value subclass: PushClone
+  field: runner :: LocalRunner
+  /// The directory of the task.
+  field: dir :: String
+  field: source :: AgentClone
+  field: remote :: String
+  field: repository :: String
+  field: branch :: String
+
+  /// `remote` may have a login in it.
+  class root: root :: String
+      task: task :: String
+      source: source :: AgentClone
+      remote: remote :: CloneUrl
+      repository: repository :: String
+      branch: branch :: String -> PushClone =>
+    path := (File absolutePath: root) unwrap
+    bare := LocalRunner new: #{#root => path}
+    self
+      runner: (bare withLoginOf: remote)
+      dir: (bare workspacePath: task)
+      source: source
+      remote: remote bare
+      repository: repository
+      branch: branch
+
+  /// Fetches everything anew and says what could be pushed.
+  offer -> Result(PushOffer, Exception) =>
+    self.source head match: [
+      Result ok: commit -> Result tryDo: [self offer: commit];
+      Result error: e -> Result error: e
+    ]
+
+  /// Pushes `commit`, which an `offer` has fetched. Doing it again is no error.
+  push: commit :: String -> Result(String, Exception) =>
+    Result tryDo: [self pushed: commit]
+
+  /// Deletes what `offer` made.
+  remove -> Boolean => (File deleteAll: self.dir) isOk
+
+  // --- The steps, which raise ---
+  offer: commit :: String -> PushOffer =>
+    self prepare: commit
+    base := self defaultBranch
+    self remoteGit: #(
+      "-C",
+      self clone,
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      self.remote,
+      "+refs/heads/{base}:refs/heads/base"
+    )
+    // After the remote's, so only commits that it hasn't are checked: old history
+    // needn't be as `fsckObjects` wants it.
+    self
+      git: #(
+        "-C",
+        self clone,
+        "-c",
+        "transfer.fsckObjects=true",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        self view,
+        "+refs/heads/offered:refs/heads/offered"
+      )
+      or: "its commit can't be read from the clone; it may be incomplete"
+    start := self run: #("-C", self clone, "merge-base", "refs/heads/base", commit)
+    start succeeded ifFalse: [
+      self no: "its commit has no history in common with the branch {base} of {self.repository}"
+    ]
+    self offer: commit base: base from: start output trim
+
+  offer: commit :: String base: base :: String from: start :: String -> PushOffer =>
+    count := self git: #("rev-list", "--count", "refs/heads/base..{commit}") in: self clone
+    count =:= "0" ifTrue: [
+      self no: "there is nothing to push: its commit is in the branch {base} of {self.repository} already"
+    ]
+    changes := self pathsOf: #("diff", "--name-status", "--no-renames", "-z", start, commit)
+    files := (1 to: (changes size div: 2))
+      collect: [:n | {changes at: n * 2 - 1, changes at: n * 2}]
+    paths := files collect: [:f |
+      {_, path} := f
+      path
+    ]
+    // `-c` lists what a merge has that none of its parents has.
+    touched := self pathsOf: #(
+      "log",
+      "--format=",
+      "--name-only",
+      "-z",
+      "-c",
+      "--no-renames",
+      "refs/heads/base..{commit}"
+    )
+    messages := self pathsOf: #(
+      "log",
+      "--reverse",
+      "--max-count=100",
+      "--format=%B%x00",
+      "refs/heads/base..{commit}"
+    )
+      |> collect: [:m :: String | m trim]
+      |> reject: [:m :: String | m isEmpty]
+    subjects := messages collect: [:m :: String | m lines first]
+    single := count =:= "1"
+    PushOffer new: #{
+      #repository => self.repository,
+      #branch => self.branch,
+      #base => base,
+      #commit => commit,
+      #commits => count asInteger,
+      #title => (subjects isEmpty ifTrue: [self.branch] ifFalse: [subjects first]),
+      #body => ((single and: [messages isNotEmpty])
+        ifTrue: [(messages first lines drop: 1) join: "\n" |> trim]
+        ifFalse: [subjects collect: [:s | "- {s}"] |> join: "\n"]
+      ),
+      #files => files asList,
+      #passing => (touched unique reject: [:path | paths includes: path])
+    }
+
+  pushed: commit :: String -> String =>
+    outcome := self run: #(
+      "-C",
+      self clone,
+      "push",
+      "--porcelain",
+      "--no-verify",
+      self.remote,
+      "{commit}:refs/heads/{self.branch}"
+    )
+    outcome succeeded ifTrue: [^commit]
+    // A line for a ref that was not taken begins like this, in any language.
+    (outcome output lines anySatisfy: [:line | line startsWith: "!"])
+      ifTrue: [self no: "the branch was not taken: {self said: outcome}"]
+      ifFalse: [self failed: "git push" outcome: outcome]
+
+  // --- The repositories ---
+  view -> String => self.dir ++ "/view.git"
+
+  clone -> String => self.dir ++ "/clone.git"
+
+  prepare: commit :: String -> String =>
+    self remove
+    (File mkdirAll: self.dir ++ "/home")
+      ifError: [:e | self raise: #resource_error because: "{self.dir} can't be made: {e message}"]
+    (OwnerOnly directory: self.dir)
+    #(self view, self clone) do: [:path |
+      self
+        git: #("init", "--quiet", "--bare", "--template=", path)
+        or: "git can't make a repository"
+    ]
+    // Hints of the agent's about its history, which needn't be true.
+    #("core.commitGraph", "core.multiPackIndex")
+      do: [:name | self git: #("config", name, "false") in: self view]
+    File writeAll: self view ++ "/objects/info/alternates" contents: self.source objects ++ "\n"
+    self
+      git: #("-C", self view, "update-ref", "refs/heads/offered", commit)
+      or: "its commit can't be read from the clone; it may be incomplete"
+
+  /// The branch that pull requests go to.
+  defaultBranch -> String =>
+    said := self remoteGit: #("ls-remote", "--symref", self.remote, "HEAD")
+    line := said lines detect: [:l | l startsWith: "ref: refs/heads/"] ifNone: [""]
+    name := (line drop: 16) split: "\t" |> first
+    (name matchesRegex: "^[A-Za-z0-9_][A-Za-z0-9_./+@-]*\\z") ifFalse: [
+      self no: "{self.repository} has no default branch, or one with a name that can't be used"
+    ]
+    name
+
+  // --- Running git ---
+
+  /// The output of a command, split at its NULs. It goes to a file, since only
+  /// the end of what a command prints is kept. Git's own `--output` doesn't work
+  /// for a merge.
+  pathsOf: args :: List(String) -> List(String) =>
+    file := self.dir ++ "/out"
+    script := "f=$1; shift; exec ""$@"" > ""$f"""
+    outcome := self.runner
+      run: "/bin/sh"
+      args: #("-c", script, "sh", file, "env") ++ self settings ++ #("-C", self clone) ++ args
+      in: self.dir
+    outcome succeeded ifFalse: [self no: "git can't read what was fetched ({self said: outcome})"]
+    bytes := File readBinary: file |> unwrap
+    self.runner lossyText: bytes |> split: (String fromCodePoint: 0) |> reject: [:p | p isEmpty]
+
+  git: args :: List(String) in: repository :: String -> String =>
+    self git: #("-C", repository) ++ args or: "git can't read what was fetched"
+
+  /// Its output; if it fails, a person has to act.
+  git: args :: List(String) or: problem :: String -> String =>
+    outcome := self run: args
+    outcome succeeded ifFalse: [self no: "{problem} ({self said: outcome})"]
+    outcome output trim
+
+  /// Something that needs the network.
+  remoteGit: args :: List(String) -> String =>
+    outcome := self run: args
+    outcome succeeded ifFalse: [self failed: "git" outcome: outcome]
+    outcome output trim
+
+  run: args :: List(String) -> ProcessOutcome =>
+    self.runner run: "env" args: self settings ++ args in: self.dir
+
+  /// The arguments of `env` that come before those of git.
+  settings -> List(String) =>
+    scheme := (self.remote includesSubstring: "://")
+      ifTrue: [(self.remote split: "://") first]
+      ifFalse: ["file"]
+    #(
+      "-u",
+      "SSH_AUTH_SOCK",
+      "GIT_CONFIG_NOSYSTEM=1",
+      "GIT_CONFIG_GLOBAL=/dev/null",
+      "HOME={self.dir}/home",
+      "XDG_CONFIG_HOME={self.dir}/home",
+      "git",
+      "-c",
+      "protocol.allow=never",
+      "-c",
+      "protocol.file.allow=always",
+      "-c",
+      "protocol.{scheme}.allow=always"
+    )
+
+  said: outcome :: ProcessOutcome -> String =>
+    outcome abortedFor ifNil: [outcome output trim take: 1000]
+
+  failed: what :: String outcome: outcome :: ProcessOutcome -> Never =>
+    self raise: #resource_error because: "{what} failed for {self.repository}: {self said: outcome}"
+
+  no: why :: String -> Never => self raise: #argument_error because: why
+
+  raise: kind :: ExceptionKind because: why :: String -> Never =>
+    Error signalKind: kind class: #PushClone selector: #offer hint: why

@@ -1,0 +1,104 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHub — pushes to github.com and opens pull requests through its API.
+///
+/// The token needs to write contents and pull requests of the repository, and
+/// `workflows` if the operator allows changes to those.
+typed Value subclass: GitHub
+  /// Tests give a directory and a server of their own.
+  field: site :: String = "https://github.com"
+  field: api :: String = "https://api.github.com"
+
+  /// The most characters of a pull request's title and text.
+  class titleLimit -> Integer => 250
+
+  class bodyLimit -> Integer => 30000
+
+  host -> String => "github.com"
+
+  remoteOf: repository :: String token: token :: String -> CloneUrl =>
+    bare := "{self.site}/{repository}.git"
+    (bare startsWith: "http") ifFalse: [^CloneUrl from: bare]
+    CloneUrl bare: bare username: "x-access-token" password: token
+
+  pullRequestFor: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
+    owner := (offer repository split: "/") first
+    head := "{owner}:{offer branch}" urlEncoded
+    path := "/repos/{offer repository}/pulls"
+    (self ask: #get path: "{path}?state=open&head={head}" body: "" token: token) match: [
+      Result error: e -> ^Result error: e;
+      Result ok: found :: List -> found isEmpty ifFalse: [^self addressIn: found first];
+      _ -> nil
+    ]
+    fields := #{
+      "title" => (offer title take: GitHub titleLimit),
+      "body" => (offer body take: GitHub bodyLimit),
+      "head" => offer branch,
+      "base" => offer base
+    }
+    (self ask: #post path: path body: (Json generate: fields) token: token) match: [
+      Result ok: made -> self addressIn: made;
+      Result error: e -> Result error: e
+    ]
+
+  addressIn: pull :: Object -> Result(String, Exception) =>
+    pull match: [
+      #{"html_url" => url :: String} -> Result ok: url;
+      _ -> self failed: #resource_error because: "GitHub's answer could not be read"
+    ]
+
+  /// The JSON that GitHub answers.
+  ask: method :: Symbol
+      path: path :: String
+      body: body :: String
+      token: token :: String -> Result(Object, Exception) =>
+    // Not quoted back: an error about a header could hold it.
+    (token matchesRegex: "^[!-~]+\\z")
+      ifFalse: [^self failed: #argument_error because: "the token has characters that no token has"]
+    options := #{
+      #headers => #(
+        #("authorization", "Bearer " ++ token),
+        #("accept", "application/vnd.github+json"),
+        #("content-type", "application/json"),
+        #("user-agent", "factory"),
+        #("x-github-api-version", "2022-11-28")
+      ),
+      #body => body
+    }
+    answer := [HTTPClient request: method url: self.api ++ path options: options]
+      on: Error
+      do: [:e | ^self failed: #resource_error because: "GitHub could not be asked ({e kind})"]
+    answer match: [
+      Result ok: response -> self read: response token: token;
+      Result error: e ->
+        self
+          failed: #resource_error
+          because: "GitHub could not be reached: {self hide: token in: e message}"
+    ]
+
+  read: response :: HTTPResponse token: token :: String -> Result(Object, Exception) =>
+    status := response status
+    parsed := response bodyAsJson
+    said := parsed match: [
+      Result ok: #{"message" => text :: String} -> ": {self hide: token in: (text take: 500)}";
+      _ -> ""
+    ]
+    (status >= 200 and: [status < 300]) ifTrue: [
+      ^parsed match: [
+        Result ok: value -> Result ok: value;
+        Result error: _ -> self failed: #resource_error because: "GitHub's answer could not be read"
+      ]
+    ]
+    // Too many requests, or a fault of its own.
+    kind := (status =:= 429 or: [status >= 500])
+      ifTrue: [#resource_error]
+      ifFalse: [#argument_error]
+    self failed: kind because: "GitHub refused the pull request (status {status}){said}"
+
+  hide: token :: String in: text :: String -> String =>
+    text replaceAll: token with: "***"
+
+  failed: kind :: ExceptionKind because: why :: String -> Result(Never, Exception) =>
+    Result
+      error: (FactoryError kind: kind class: #GitHub selector: #pullRequestFor:token: hint: why)
