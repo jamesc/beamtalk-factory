@@ -255,7 +255,8 @@ shape as Exdura's event store. A record is on disk before anything follows from 
 Events, with their required fields:
 
 ```text
-TaskCreated       source, prompt, target (the foreman); with a blueprint also blueprint
+TaskCreated       source, prompt, target (the foreman); if it has one, number; with a
+                  blueprint also blueprint
 StageEntered      stage, attempt; in a blueprint also mode (child, inline, scope, service)
 RunEntered        run id, worker, scope: a new session for a scope's worker is about to start
 RunStarted        run id, worker, backend, backend session id, workspace
@@ -507,6 +508,11 @@ on 2026-12-23):
 7. **A login for the dashboard and the JSON API.** Not until it has to be reached from
    another machine. Until then it listens on 127.0.0.1 only.
 
+8. **Task numbers.** People call a task by a short number. The dispatcher gives each new
+   one the next, per data directory, and writes it into `TaskCreated`; there is no
+   counter besides the journal. A start that fails can leave a gap. Numbers end at 99999,
+   since more digits would look like a part of an id.
+
 Also a consideration of the owner's, with no work planned: the factory may one day use
 the GitLab Duo CLI as an agent backend and GitLab flows to run a blueprint. So
 backends and trigger providers are registered by name, journal fields belong to no
@@ -514,5 +520,4 @@ one backend, and `BlueprintWalk` doesn't depend on how it is carried out.
 
 ## Open questions
 
-None at the moment. Short task numbers for the command line are decided and not built yet:
-today any beginning or end of an id that only one task has will do.
+None at the moment.
