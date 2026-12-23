@@ -159,7 +159,7 @@ The task then waits, for as long as it takes, with no agent and no run slot:
     came by: check -> write: The greeting has a typo.
     tokens: 10 in, 61204 cache read, 9870 cache write, 812 out, 71896 total
     gate signoff asks: The change deletes something. Is that right?
-    the agent's reason: hello.txt is replaced.
+    the reason: hello.txt is replaced.
     an answer gives: 'approved', or 'revise' and what to do instead
     to do: answer 9f0914 signoff@7 <text>
 ```
