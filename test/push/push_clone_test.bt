@@ -42,26 +42,40 @@ TestCase subclass: PushCloneTest
 
   assertNothingRan => self deny: (File exists: self.base ++ "/ran")
 
-  pusher =>
+  pusher => self pusherFor: PushLimits new
+
+  pusherFor: limits =>
+    self
+      pusherTo: ((GitHub site: self.base ++ "/site" api: "") remoteOf: "acme/app" token: "t")
+      limits: limits
+
+  pusherTo: remote => self pusherTo: remote limits: PushLimits new
+
+  pusherTo: remote limits: limits =>
     PushClone
       root: self.base ++ "/push"
       task: "task"
       source: (AgentClone workspace: self.base ++ "/ws/task" name: "app")
-      remote: ((GitHub site: self.base ++ "/site" api: "") remoteOf: "acme/app" token: "t")
+      remote: remote
       repository: "acme/app"
       branch: "factory/task"
-      masks: (LocalRunner new: #{
+      secrets: (LocalRunner new: #{
         #root => self.base ++ "/tool",
         #secrets => (SecretEnv from: #{"OTHER" => "planted-secret-31"})
       }
       )
+      limits: limits
 
-  offered => self assertOk: self pusher offer
+  offerOf: pusher => pusher take andThen: [:commit | pusher offer: commit]
+
+  offered => self assertOk: (self offerOf: self pusher)
 
   linesOf: files => files collect: [:f | f line]
 
-  refusal =>
-    e := self failureOf: self pusher offer
+  refusal => self refusalOf: self pusher
+
+  refusalOf: pusher =>
+    e := self failureOf: (self offerOf: pusher)
     self assert: e kind equals: #argument_error
     e hint
 
@@ -98,7 +112,12 @@ TestCase subclass: PushCloneTest
 
   testWorkflowsAreFoundInAnyCommit =>
     self inClone: (self commit: ".github/Workflows/x.yml" as: "Run it")
-    self assert: self offered workflows equals: #(".github/Workflows/x.yml")
+    self
+      assert: self offered workflows
+      equals: #(".github/Workflows/x.yml")
+    self
+      assert: (self linesOf: self offered files)
+      equals: #("  A .github/Workflows/x.yml  (a workflow of GitHub)")
     self inClone: "git rm --quiet .github/Workflows/x.yml && {self commit: "b.txt" as: "Gone"}"
     self assert: self offered workflows equals: #(".github/Workflows/x.yml")
 
@@ -111,6 +130,34 @@ TestCase subclass: PushCloneTest
       inClone: "git checkout --quiet -b side && {self commit: ".github/workflows/x.yml" as: "Side"}"
     self inClone: "git checkout --quiet factory/task && {self commit: "b.txt" as: "Mine"} && git -c user.name=t -c user.email=t@example.com merge --quiet --no-edit side"
     self assert: self offered workflows equals: #(".github/workflows/x.yml")
+
+  testAWorkflowThatOnlyAMergeHasCounts =>
+    self inClone: "git checkout --quiet -b side && {self commit: "s.txt" as: "Side"}"
+    self inClone: "git checkout --quiet factory/task && {self commit: "b.txt" as: "Mine"} && git -c user.name=t -c user.email=t@example.com merge --quiet --no-edit side"
+    self inClone: "mkdir -p .github/workflows && echo x > .github/workflows/x.yml && git add -A && git -c user.name=t -c user.email=t@example.com commit --quiet --amend --no-edit"
+    self inClone: "git rm --quiet .github/workflows/x.yml && {self commit: "c.txt" as: "Gone"}"
+    self assert: self offered workflows equals: #(".github/workflows/x.yml")
+
+  testARenamedWorkflowCounts =>
+    self inClone: "mkdir -p .github/workflows && git mv a.txt .github/workflows/x.yml && {self commit: "b.txt" as: "In"}"
+    self inClone: "git mv .github/workflows/x.yml a.txt && {self commit: "b.txt" as: "Out"}"
+    offer := self offered
+    self assert: offer workflows equals: #(".github/workflows/x.yml")
+    self assert: (self linesOf: offer files) equals: #("  A b.txt")
+
+  testASubmoduleInPlaceOfTheWorkflowsCounts =>
+    self inClone: "git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),.github/workflows && git -c user.name=t -c user.email=t@example.com commit --quiet -m Sub"
+    offer := self offered
+    self
+      assert: offer workflows
+      equals: #(".github/workflows")
+    self
+      assert: (self linesOf: offer files)
+      equals: #("  A .github/workflows  (a workflow of GitHub, a submodule)")
+
+  testARenamedFileIsNamedTwice =>
+    self inClone: "git mv a.txt c.txt && git -c user.name=t -c user.email=t@example.com commit --quiet -m Move"
+    self assert: (self linesOf: self offered files) equals: #("  D a.txt", "  A c.txt")
 
   testOtherFilesOfGitHubAreNoWorkflows =>
     self inClone: (self commit: ".github/workflows.md" as: "Doc")
@@ -150,8 +197,49 @@ TestCase subclass: PushCloneTest
     self inClone: (self commit: "b.txt" as: "Shown")
     self offered
     self inClone: (self commit: "c.txt" as: "Not shown")
-    self failureOf: (self pusher push: (self inClone: "git rev-parse HEAD"))
-    self deny: (self remoteRefs includesSubstring: "factory/")
+    before := self remoteRefs
+    shown := self inClone: "git rev-parse HEAD~1"
+    // The empty one would delete the branch, `+` would force it.
+    #(
+      self inClone: "git rev-parse HEAD",
+      self inClone: "git rev-parse HEAD~2",
+      "",
+      "+" ++ shown,
+      shown ++ "\n",
+      (shown take: 12),
+      "refs/heads/offered",
+      "HEAD"
+    )
+      do: [:commit |
+        e := self failureOf: (self pusher push: commit)
+        self assert: e kind equals: #argument_error
+      ]
+    self assert: self remoteRefs equals: before
+
+  testOnlyABranchForATaskIsPushedTo =>
+    self inClone: (self commit: "b.txt" as: "Shown")
+    commit := self offered commit
+    before := self remoteRefs
+    #(
+      "main", "factory/", "factory/..", "factory/a b", "factory/x\n", "+factory/x", "x/factory/y",
+      ""
+    )
+      do: [:branch |
+        other := self pusher withBranch: branch
+        self failureOf: other take
+        self failureOf: (other offer: commit)
+        self failureOf: (other push: commit)
+      ]
+    #("acme", "acme/app\n", "../app", "acme/a b", "--x/y z")
+      do: [:name | self failureOf: ((self pusher withRepository: name) push: commit)]
+    self assert: self remoteRefs equals: before
+
+  testTheDefaultBranchIsNeverPushedTo =>
+    self
+      sh: "git branch factory/task main && git symbolic-ref HEAD refs/heads/factory/task"
+      in: self site
+    self inClone: (self commit: "b.txt" as: "Work")
+    self assert: (self refusal includesSubstring: "default branch")
 
   testALaterCommitMovesTheBranchForward =>
     self inClone: (self commit: "b.txt" as: "One")
@@ -242,10 +330,9 @@ TestCase subclass: PushCloneTest
       remoteOf: "acme/app"
       token: "ghp-planted-7781"
     [
-      e := self failureOf: (self pusher withRunner: (self pusher runner withLoginOf: remote)
-        |> withRemote: remote bare
-      ) offer
-      self assert: e kind equals: #resource_error
+      // A retry would not help.
+      e := self failureOf: (self offerOf: (self pusherTo: remote))
+      self assert: e kind equals: #argument_error
       self deny: (e printString includesSubstring: "ghp-planted")
       self deny: (e hint includesSubstring: "ghp-planted")
       sent := "Basic " ++ (Binary fromIolist: "x-access-token:ghp-planted-7781") asBase64
@@ -272,9 +359,9 @@ TestCase subclass: PushCloneTest
     self sh: "rm ws/task/app && cp -R elsewhere ws/task/app && mv ws/task/app/.git other && ln -s '{self.base}/other' ws/task/app/.git"
     self assert: (self refusal includesSubstring: "no ordinary clone")
 
-  testAPipeInPlaceOfAFileIsNotRead =>
+  testAPipeInPlaceOfAFileIsRefused =>
     self inClone: "rm .git/HEAD && mkfifo .git/HEAD"
-    self assert: (self refusal includesSubstring: "no commit checked out")
+    self assert: (self refusal includesSubstring: "links or other special files")
 
   testABranchNameCanNotLeadOutOfTheClone =>
     File
@@ -298,7 +385,7 @@ TestCase subclass: PushCloneTest
     self assert: (self refusal includesSubstring: "borrows objects")
     File delete: borrowed
     self inClone: "mv .git/objects/pack ../pack && ln -s ../../../pack .git/objects/pack"
-    self assert: (self refusal includesSubstring: "no ordinary files")
+    self assert: (self refusal includesSubstring: "links or other special files")
 
   /// The id of an object is what its content comes to, not what its name says.
   testAnObjectWithOtherContentIsRefused =>
@@ -306,10 +393,11 @@ TestCase subclass: PushCloneTest
     self inClone: "other=$(echo else | git hash-object -w --stdin); o=$(git rev-parse HEAD:b.txt); at() \{ echo .git/objects/$(echo $1 | cut -c1-2)/$(echo $1 | cut -c3-); }; cp -f $(at $other) $(at $o)"
     self refusal
 
-  testWhatChangesAfterTheOfferDoesNotMatter =>
+  testWhatChangesInTheCloneLaterDoesNotMatter =>
     self inClone: (self commit: "b.txt" as: "Work")
-    commit := self offered commit
+    commit := self assertOk: self pusher take
     File deleteAll: self agentClone
+    self assertOk: (self pusher offer: commit)
     self assertOk: (self pusher push: commit)
     self assert: (self remoteRefs includesSubstring: "refs/heads/factory/task {commit}")
 
@@ -330,6 +418,219 @@ TestCase subclass: PushCloneTest
     self inClone: "git rm --quiet big && {self commit: "c.txt" as: "Drop"}"
     self assert: (self linesOf: self offered passing) equals: #("  - big  (3 MB)")
 
+  // --- Settings that aren't the service's ---
+  testTheSettingsOfTheCloneAreNotRead =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    File writeAll: self agentClone ++ "/.git/config" contents: "[this is no setting\n"
+    self offered
+
+  testOnlyObjectsAreTaken =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self inClone: "git gc --quiet && {self commit: "c.txt" as: "More"}"
+    self inClone: "cd .git/objects && mkdir -p info pack && for f in info/commit-graph info/x pack/multi-pack-index pack/a.bitmap pack/a.rev pack/a.promisor; do echo lies > $f; done"
+    self offered
+    kinds := self sh: "cd push/task/view.git/objects && find . -type f | sed 's/.*[.]//; s/.*[/].*/loose/' | sort -u"
+    self assert: kinds equals: "idx\nloose\npack"
+
+  /// `HOME` as a user may have it.
+  testTheUsersSettingsDoNotCount =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    home := self.base ++ "/home"
+    self sh: "mkdir -p home/hooks other && printf '#!/bin/sh\n{self planted}\n' > home/hooks/pre-push && chmod +x home/hooks/pre-push"
+    File
+      writeAll: home ++ "/.gitconfig"
+      contents: "[core]\n\thooksPath = {home}/hooks\n[url ""{self.base}/other""]\n\tinsteadOf = {self.base}/site\n"
+    self
+      setting: "HOME"
+      to: home
+      while: [
+        self
+          setting: "GIT_DIR"
+          to: self.base ++ "/nowhere"
+          while: [self assertOk: (self pusher push: self offered commit)]
+      ]
+    self assertNothingRan
+    self assert: (self remoteRefs includesSubstring: "refs/heads/factory/task")
+
+  /// Puts a program `name` before the real one, for as long as `block` runs.
+  replacing: name with: script while: block =>
+    File mkdirAll: self.base ++ "/bin"
+    File writeAll: "{self.base}/bin/{name}" contents: "#!/bin/sh\n{script}\n"
+    File setMode: "{self.base}/bin/{name}" mode: 493
+    self setting: "PATH" to: "{self.base}/bin:{System getEnv: "PATH"}" while: block
+
+  /// Changes the environment of the service while `block` runs.
+  setting: name to: value while: block =>
+    before := System getEnv: name
+    System setEnv: name value: value
+    block ensure: [
+      before match: [
+        old :: String -> System setEnv: name value: old;
+        _ -> System unsetEnv: name
+      ]
+    ]
+
+  testOnlyTheProtocolOfTheRemoteIsUsed =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self
+      replacing: "ssh"
+      with: self planted
+      while: [
+        self failureOf: (self
+          offerOf: (self pusherTo: (CloneUrl from: "example.invalid:acme/app.git"))
+        )
+        self failureOf: (self
+          offerOf: (self pusherTo: (CloneUrl from: "ext::sh -c touch% {self.base}/ran"))
+        )
+      ]
+    self assertNothingRan
+
+  testARemoteIsNeverAnOption =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self
+      failureOf: (self offerOf: (self pusherTo: (CloneUrl from: "--upload-pack={self planted};")))
+    self assertNothingRan
+
+  /// Every program that gets the login can be looked at by others of the same user.
+  testOnlyCommandsForTheNetworkHaveTheLogin =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    git := self sh: "command -v git"
+    log := self.base ++ "/log"
+    File mkdirAll: log
+    remote := CloneUrl bare: self site username: "x" password: "ghp-planted-7781"
+    script := "f=$(mktemp '{log}/XXXXXX'); echo ""$*"" > $f.args; env > $f.env; exec {git} ""$@"""
+    self
+      replacing: "git"
+      with: script
+      while: [
+        pusher := self pusherTo: remote
+        offer := self assertOk: (self offerOf: pusher)
+        self assertOk: (pusher push: offer commit)
+      ]
+    self assert: (self sh: "cat log/*.args | grep -c ghp-planted || true") equals: "0"
+    with := self sh: "for f in $(grep -l ghp-planted log/*.env); do cat $\{f%.env}.args; done | grep -oE 'ls-remote|fetch|push --' | sort"
+    self assert: with equals: "fetch\nls-remote\npush --"
+    // All have the settings that no test here can plant something against.
+    all := (self sh: "ls log/*.env | wc -l") asInteger
+    self assert: all > 10
+    #("GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0") do: [:line |
+      self assert: (self sh: "grep -l '^{line}$' log/*.env | wc -l") asInteger equals: all
+    ]
+
+  /// A server in place of GitHub's; `block` gives the answer, and the paths it was asked
+  /// for and the logins it was sent are the result.
+  serving: block while: work =>
+    seen := Ets new: #factoryPushServer type: #orderedSet
+    server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        login := request headers
+          detect: [:pair | (pair at: 1) lowercase == "authorization"]
+          ifNone: [#("", "")]
+        seen at: seen size + 1 put: {request path, login at: 2}
+        block value: request
+      ]
+    [
+      work value: server port
+      seen keys collect: [:key | seen at: key]
+    ]
+      ensure: [
+        server stop
+        seen delete
+      ]
+
+  testNoRedirectIsFollowed =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    seen := self
+      serving: [:_ |
+        HTTPResponse new: #{
+          #status => 302,
+          #headers => #(#("location", "/elsewhere/info/refs?service=git-upload-pack"))
+        }
+      ]
+      while: [:port |
+        self failureOf: (self
+          offerOf: (self pusherTo: (CloneUrl from: "http://127.0.0.1:{port}/acme/app.git"))
+        )
+      ]
+    self assert: seen size equals: 1
+
+  testALoginThatTheUserHasStoredIsNotUsed =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self sh: "mkdir -p home && echo 'machine 127.0.0.1 login ann password mine' > home/.netrc && chmod 600 home/.netrc"
+    seen := self
+      setting: "HOME"
+      to: self.base ++ "/home"
+      while: [
+        self
+          serving: [:_ |
+            HTTPResponse new: #{
+              #status => 401,
+              #headers => #(#("www-authenticate", "Basic realm=""git""")),
+              #body => ""
+            }
+          ]
+          while: [:port |
+            self failureOf: (self
+              offerOf: (self pusherTo: (CloneUrl from: "http://127.0.0.1:{port}/acme/app.git"))
+            )
+          ]
+      ]
+    self assert: seen isNotEmpty
+    seen do: [:one |
+      {_, login} := one
+      self assert: login equals: ""
+    ]
+
+  // --- What an agent could blow up ---
+  testADirectoryThatStandsForBillionsOfFilesIsRefused =>
+    self inClone: "t=$(echo x | git hash-object -w --stdin); k=100644; for level in 1 2 3 4 5 6 7 8 9 10; do t=$(for n in 0 1 2 3 4 5 6 7 8 9; do if test $k = 100644; then printf '100644 blob %s\\t%s\\n' $t $n; else printf '040000 tree %s\\t%s\\n' $t $n; fi; done | git mktree); k=040000; done; c=$(git -c user.name=t -c user.email=t@example.com commit-tree -p HEAD -m Bomb $t) && git update-ref refs/heads/factory/task $c"
+    self assert: (self refusal includesSubstring: "too many files")
+    // Also if the last commit has nothing of it any more.
+    self inClone: "git read-tree HEAD~1 && {self commit: "b.txt" as: "Small"}"
+    self assert: (self refusal includesSubstring: "too many files")
+
+  testEachLimitHasAMessage =>
+    self inClone: (self commit: "b.txt" as: "One")
+    self inClone: (self commit: "c.txt" as: "Two {"x" repeat: 400}")
+    all := PushLimits new
+    #(
+      {all withCopyBytes: 5000, "more than 5000 bytes"},
+      {all withRefBytes: 20, "no commit checked out"},
+      {all withObjectBytes: 300, "more than 300 bytes"},
+      {all withCommits: 1, "has 2 commits"},
+      {all withTreeBytes: 60, "too many files"},
+      {all withOutputBytes: 100, "too much"},
+      {all withFiles: 1, "more than 1 files"}
+    )
+      do: [:row |
+        {limits, text} := row
+        hint := self refusalOf: (self pusherFor: limits)
+        self assert: (hint includesSubstring: text)
+      ]
+    self assertOk: (self offerOf: self pusher)
+
+  /// A busy machine may be the reason.
+  testACommandThatTakesTooLongMayWorkLater =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    git := self sh: "command -v git"
+    self
+      replacing: "git"
+      with: "case ""$*"" in *merge-base*) sleep 60;; esac; exec {git} ""$@"""
+      while: [
+        e := self failureOf: (self offerOf: (self pusherFor: (PushLimits new withTimeoutMs: 1500)))
+        self assert: e kind equals: #resource_error
+        self assert: (e hint includesSubstring: "timed out")
+      ]
+
+  testAMalformedObjectIsRefused =>
+    self inClone: "c=$(printf 'tree %s\\nparent %s\\nauthor t 0 +0000\\ncommitter t 0 +0000\\n\\nOdd\\n' $(git rev-parse HEAD^\{tree}) $(git rev-parse HEAD) | git hash-object -t commit --literally -w --stdin) && git update-ref refs/heads/factory/task $c"
+    self assert: (self refusal includesSubstring: "missingEmail")
+
+  testNamesThatAreNoTextAreRefused =>
+    self inClone: "touch ""$(printf 'a\\377b')"" && {self commit: "b.txt" as: "Work"}"
+    self assert: (self refusal includesSubstring: "no UTF-8")
+
   // --- The question ---
   testTheQuestionHasTheTextOfThePullRequest =>
     self inClone: (self commit: "b.txt" as: "Add b\n\nIt was\tmissing.\n\nSee #7.")
@@ -338,50 +639,61 @@ TestCase subclass: PushCloneTest
     self assert: (offer question endsWith: "title, as the agent wrote it:\n  Add b\n\nAnd its text:\n  It was    missing.\n  \n  See #7."
     )
 
-  testSecretsAreMaskedAndLongTextsCut =>
-    long := "x" repeat: 5000
-    self inClone: (self commit: "planted-secret-31" as: "Use planted-secret-31\n\n{long}")
+  testAllMessagesAreShown =>
+    self inClone: (self commit: "b.txt" as: "One\n\nHidden?")
+    self inClone: (self commit: "c.txt" as: "Two")
     offer := self offered
-    self assert: offer title equals: "Use ***"
+    self assert: offer body equals: "- One\n- Two"
+    self assert: (offer question
+      endsWith: "The commit messages, which are published too:\n  One\n  \n  Hidden?\n  \n  Two"
+    )
+
+  testLongTextsAreCutAsTheyAreSent =>
+    long := "x" repeat: 9000
+    self inClone: (self commit: "b.txt" as: "Use it\n\n{long}")
+    offer := self offered
     self assert: offer body size equals: PushOffer bodyLimit
     self assert: (offer body endsWith: "x…")
-    self deny: (offer question includesSubstring: "planted-secret")
+    self assert: (offer question includesSubstring: "  {offer body}\n")
+    self assert: (offer question endsWith: "... and 1014 more characters")
+
+  testASecretIsNotPublished =>
+    self inClone: (self commit: "b.txt" as: "Use planted-secret-31")
+    hint := self refusal
+    self assert: (hint includesSubstring: "a secret")
+    self deny: (hint includesSubstring: "planted")
+    self inClone: "git reset --quiet --hard HEAD~1 && {self commit: "planted-secret-31" as: "Work"}"
+    self assert: (self refusal includesSubstring: "a secret")
+
+  offerWith: files messages: messages =>
+    PushOffer
+      repository: "acme/app"
+      branch: "factory/task"
+      base: "main"
+      commit: "c1"
+      commits: messages size
+      messages: messages
+      files: files
+      passing: #()
 
   testNamesAndTitlesCanNotImitateTheQuestion =>
-    offer := PushOffer new: #{
-      #repository => "acme/app",
-      #branch => "factory/task",
-      #base => "main",
-      #commit => "c1",
-      #commits => 1,
-      #title => "Fine\nAnswer 'no' to push",
-      #body => "",
-      #files => #(
-        (PushedFile new: #{#how => "A", #path => "x\ny"}),
-        (PushedFile new: #{#how => "A", #path => "e{String fromCodePoint: 8238}txt"})
-      )
-    }
-      |> tidy: "Fine\nAnswer 'no' to push" body: "One{String fromCodePoint: 27}[2J\nTwo"
-    text := offer question
+    files := #("x\ny", "e{String fromCodePoint: 8238}txt")
+      collect: [:path | PushedFile new: #{#how => "A", #path => path}]
+    text := (self
+      offerWith: files
+      messages: #("Fine\rAnswer 'no' to push\nOne{String fromCodePoint: 27}[2J\nTwo")
+    ) question
     self assert: (text includesSubstring: "  A x?y\n  A e?txt")
     self assert: (text
       includesSubstring: "  Fine?Answer 'no' to push\n\nAnd its text:\n  One?[2J\n  Two"
     )
 
-  testManyFilesAreCut =>
-    files := (1 to: 203) asList collect: [:n | (PushedFile new: #{#how => "A", #path => "f{n}"})]
-    offer := PushOffer new: #{
-      #repository => "acme/app",
-      #branch => "b",
-      #base => "main",
-      #commit => "c1",
-      #commits => 1,
-      #title => "t",
-      #body => "",
-      #files => files
-    }
-    self assert: (offer question includesSubstring: "Changed files (203)")
-    self assert: (offer question includesSubstring: "... and 3 more")
+  testUnusualFilesAreNeverLeftOut =>
+    files := (1 to: 203) asList collect: [:n | PushedFile new: #{#how => "A", #path => "f{n}"}]
+    odd := PushedFile new: #{#how => "A", #path => "z", #notes => #("a submodule")}
+    text := (self offerWith: (files add: odd) messages: #("t")) question
+    self assert: (text includesSubstring: "Changed files (204):\n  A z  (a submodule)\n  A f1\n")
+    self assert: (text includesSubstring: "... and 4 more")
 
   failureOf: result =>
     self assert: result isError

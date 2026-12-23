@@ -13,9 +13,9 @@ TestCase subclass: GitHubTest
       #base => "main",
       #commit => "c1",
       #commits => 1,
-      #title => "Add b",
-      #body => "Why.",
-      #files => #()
+      #messages => #("Add b\n\nWhy."),
+      #files => #(),
+      #passing => #()
     }
 
   /// Answers `{result, seen}`; `block` gives `{status, body}` for a request, and
@@ -31,8 +31,11 @@ TestCase subclass: GitHubTest
           detect: [:pair | (pair at: 1) lowercase == "authorization"]
           ifNone: [#("", "")]
         seen at: seen size + 1 put: {request method, request path, login at: 2, request body}
-        {status, body} := block value: request
-        HTTPResponse new: #{#status => status, #body => body}
+        (block value: request) match: [
+          {status, body, headers} ->
+            HTTPResponse new: #{#status => status, #body => body, #headers => headers};
+          {status, body} -> HTTPResponse new: #{#status => status, #body => body}
+        ]
       ]
     [
       hub := GitHub site: "" api: "http://127.0.0.1:{server port}"
@@ -66,27 +69,70 @@ TestCase subclass: GitHubTest
 
   isPost: request => request method asString uppercase =:= "POST"
 
-  testAnOpenOneIsNotOpenedAgain =>
-    {result, seen} := self ask: [:_ |
-      {200, "[\{""state"":""open"",""html_url"":""https://github.com/acme/app/pull/3""}]"}
-    ]
-    self assert: (self assertOk: result) equals: "https://github.com/acme/app/pull/3"
-    self assert: seen size equals: 1
+  /// One of the list that GitHub answers.
+  pull: number state: state commit: sha =>
+    self pull: number state: state commit: sha head: "factory/task" of: "acme/app"
 
-  /// One that was merged or closed since, too: a second one would be for nothing.
-  testOneWithTheSameCommitIsNotOpenedAgain =>
-    closed := [:sha |
-      "[\{""state"":""closed"",""html_url"":""https://github.com/acme/app/pull/5"",""head"":\{""sha"":""{sha}""}}]"
-    ]
-    {result, seen} := self ask: [:_ | {200, closed value: "c1"}]
-    self assert: (self assertOk: result) equals: "https://github.com/acme/app/pull/5"
-    self assert: seen size equals: 1
-    {other, _} := self ask: [:request |
+  pull: number state: state commit: sha head: branch of: repository =>
+    merged := state =:= "merged"
+    Json generate: #{
+      "state" => (merged ifTrue: ["closed"] ifFalse: [state]),
+      "merged_at" => (merged ifTrue: ["2026-01-01T00:00:00Z"] ifFalse: [nil]),
+      "html_url" => "https://github.com/acme/app/pull/{number}",
+      "head" => #{"sha" => sha, "ref" => branch, "repo" => #{"full_name" => repository}}
+    }
+
+  /// What comes of it if GitHub lists `pulls`, and how often GitHub was asked.
+  among: pulls =>
+    {result, seen} := self ask: [:request |
       (self isPost: request)
-        ifTrue: [{201, "\{""html_url"":""https://github.com/acme/app/pull/6""}"}]
-        ifFalse: [{200, closed value: "c0"}]
+        ifTrue: [{201, "\{""html_url"":""https://github.com/acme/app/pull/7""}"}]
+        ifFalse: [{200, "[{pulls join: ","}]"}]
     ]
-    self assert: (self assertOk: other) equals: "https://github.com/acme/app/pull/6"
+    {result, seen size}
+
+  testAnOpenOneIsNotOpenedAgain =>
+    {result, count} := self among: #(
+      self pull: 2 state: "closed" commit: "c0",
+      self pull: 3 state: "open" commit: "c0"
+    )
+    self assert: (self assertOk: result) equals: "https://github.com/acme/app/pull/3"
+    self assert: count equals: 1
+
+  testAMergedOneWithTheSameCommitIsNotOpenedAgain =>
+    {result, count} := self among: #(self pull: 5 state: "merged" commit: "c1")
+    self assert: (self assertOk: result) equals: "https://github.com/acme/app/pull/5"
+    self assert: count equals: 1
+    {other, _} := self among: #(self pull: 5 state: "merged" commit: "c0")
+    self assert: (self assertOk: other) equals: "https://github.com/acme/app/pull/7"
+
+  testOneThatAPersonClosedStaysClosed =>
+    {result, count} := self among: #(self pull: 5 state: "closed" commit: "c1")
+    e := self failureOf: result
+    self assert: e kind equals: #argument_error
+    self assert: (e hint includesSubstring: "closed the pull request of this commit, https://github.com/acme/app/pull/5"
+    )
+    self assert: count equals: 1
+
+  testOneIsFoundByItsCommit =>
+    list := "[{self pull: 3 state: "open" commit: "c1"}]"
+    server := HTTPServer start: 0 handler: [:_ | HTTPResponse new: #{#status => 200, #body => list}]
+    [
+      hub := GitHub site: "" api: "http://127.0.0.1:{server port}"
+      found := #("c1", "c0") collect: [:commit |
+        self assertOk: (hub pullRequestWith: commit from: "factory/task" in: "acme/app" token: "t")
+      ]
+      self assert: found equals: #("https://github.com/acme/app/pull/3", "")
+    ] ensure: [server stop]
+
+  testThoseOfOthersDoNotCount =>
+    {result, _} := self among: #(
+      self pull: 1 state: "open" commit: "c1" head: "factory/task" of: "eve/app",
+      self pull: 2 state: "open" commit: "c1" head: "main" of: "acme/app",
+      "\{""state"":""open"",""head"":null}",
+      "null"
+    )
+    self assert: (self assertOk: result) equals: "https://github.com/acme/app/pull/7"
 
   testAnAnswerThatIsNoListOpensNothing =>
     {result, seen} := self ask: [:_ | {200, "\{}"}]
@@ -98,8 +144,19 @@ TestCase subclass: GitHubTest
       ask: [:_ | {403, "\{""message"":""You have exceeded a secondary rate limit""}"}]
     self assert: (self failureOf: result) kind equals: #resource_error
 
+  testNoRequestsLeftGoesAway =>
+    #(#("retry-after", "60"), #("X-RateLimit-Remaining", "0")) do: [:header |
+      {result, _} := self ask: [:_ | {403, "\{}", #(header)}]
+      self assert: (self failureOf: result) kind equals: #resource_error
+    ]
+
+  testATokenIsHiddenBeforeALongTextIsCut =>
+    text := ("x" repeat: 490) ++ self class token
+    {result, _} := self ask: [:_ | {404, "\{""message"":""{text}""}"}]
+    self deny: ((self failureOf: result) hint includesSubstring: "ghp-")
+
   testNoRedirectIsFollowed =>
-    {result, seen} := self ask: [:_ | {302, "\{}"}]
+    {result, seen} := self ask: [:_ | {302, "\{}", #(#("location", "/elsewhere"))}]
     self assert: (self failureOf: result) kind equals: #argument_error
     self assert: seen size equals: 1
 
@@ -115,9 +172,7 @@ TestCase subclass: GitHubTest
           ]
           ifFalse: [
             open
-              ifTrue: [
-                {200, "[\{""state"":""open"",""html_url"":""https://github.com/acme/app/pull/4""}]"}
-              ]
+              ifTrue: [{200, "[{self pull: 4 state: "open" commit: "c1"}]"}]
               ifFalse: [{200, "[]"}]
           ]
       ]
