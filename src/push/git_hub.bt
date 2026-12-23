@@ -52,7 +52,8 @@ typed Value subclass: GitHub
   knownFor: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
     self find: offer commit from: offer branch in: offer repository orOpen: true token: token
 
-  /// "" if there is none. An open one comes before others.
+  /// "" if there is none. An open one comes before others. One that a person closed is an
+  /// error: they don't want it.
   find: commit :: String
       from: branch :: String
       in: repository :: String
@@ -63,38 +64,35 @@ typed Value subclass: GitHub
     path := "/repos/{repository}/pulls?state=all&per_page=100&head={head}"
     (self ask: #get path: path body: "" token: token) match: [
       Result error: e -> Result error: e;
-      Result ok: answer -> self pullIn: answer at: commit orOpen: anyOpen
+      Result ok: answer ->
+        self pullIn: answer at: commit from: "{repository}:{branch}" orOpen: anyOpen
     ]
 
   pullIn: answer :: Object
       at: commit :: String
+      from: head :: String
       orOpen: anyOpen :: Boolean -> Result(String, Exception) =>
     answer match: [
-      found :: List -> [
-        open := found select: [:pull :: Object |
-          (self isOpen: pull) and: [anyOpen or: [self is: pull at: commit]]
+      all :: List -> [
+        // GitHub ignores a filter that it doesn't understand.
+        ours := (all collect: [:pull :: Object | FoundPull from: pull])
+          select: [:pull :: FoundPull | pull head lowercase =:= head lowercase]
+        fits := ours select: [:pull :: FoundPull |
+          pull commit =:= commit or: [anyOpen and: [pull state =:= #open]]
         ]
-        same := found select: [:pull :: Object | self is: pull at: commit]
-        fits := open ++ same
-        fits isEmpty ifTrue: [Result ok: ""] ifFalse: [self addressIn: fits first]
+        self choose: fits
       ] value;
       _ -> self failed: #resource_error because: "GitHub's answer could not be read"
     ]
 
-  isOpen: pull :: Object -> Boolean =>
-    pull match: [
-      #{"state" => "open"} -> true;
-      _ -> false
+  choose: pulls :: List(FoundPull) -> Result(String, Exception) =>
+    #(#open, #merged) do: [:state |
+      pulls do: [:pull :: FoundPull | pull state =:= state ifTrue: [^Result ok: pull url]]
     ]
-
-  is: pull :: Object at: commit :: String -> Boolean =>
-    pull match: [
-      #{"head" => head} -> head match: [
-        #{"sha" => sha} -> sha =:= commit;
-        _ -> false
-      ];
-      _ -> false
-    ]
+    pulls isEmpty ifTrue: [^Result ok: ""]
+    self
+      failed: #argument_error
+      because: "somebody closed the pull request of this commit, {pulls first url}; reopen it, or cancel the task"
 
   addressIn: pull :: Object -> Result(String, Exception) =>
     pull match: [
@@ -135,7 +133,7 @@ typed Value subclass: GitHub
     status := response status
     parsed := response bodyAsJson
     said := parsed match: [
-      Result ok: #{"message" => text :: String} -> ": {self hide: token in: (text take: 500)}";
+      Result ok: #{"message" => text :: String} -> ": {(self hide: token in: text) take: 500}";
       _ -> ""
     ]
     (status >= 200 and: [status < 300]) ifTrue: [
@@ -145,7 +143,12 @@ typed Value subclass: GitHub
       ]
     ]
     // Too many requests, which GitHub also says with a 403, or a fault of its own.
-    limited := status =:= 403 and: [said lowercase includesSubstring: "rate limit"]
+    waits := response headers anySatisfy: [:pair |
+      #(name, value) := pair
+      name lowercase =:= "retry-after"
+        or: [name lowercase =:= "x-ratelimit-remaining" and: [value =:= "0"]]
+    ]
+    limited := status =:= 403 and: [waits or: [said lowercase includesSubstring: "rate limit"]]
     kind := (limited or: [status =:= 429 or: [status >= 500]])
       ifTrue: [#resource_error]
       ifFalse: [#argument_error]
@@ -155,5 +158,4 @@ typed Value subclass: GitHub
     text replaceAll: token with: "***"
 
   failed: kind :: ExceptionKind because: why :: String -> Result(Never, Exception) =>
-    Result
-      error: (FactoryError kind: kind class: #GitHub selector: #pullRequestFor:token: hint: why)
+    Result error: (FactoryError kind: kind class: #GitHub selector: #pullRequest hint: why)

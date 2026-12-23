@@ -1,81 +1,72 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// AgentClone — the clone that an agent worked in, read without running git
-/// there.
+/// AgentClone — the clone that an agent worked in.
 ///
 /// The agent can write everything in it, and git runs programs that a
 /// repository's own settings name: hooks, `core.sshCommand`, `credential.helper`,
 /// an `ext::` remote, or the `uploadpack` of a remote that missing objects are
-/// fetched from, which even a plain `git fetch <clone>` can start. So this only
-/// finds out which commit is checked out and where the objects are. `PushClone`
-/// has git read those from a repository of the service's own.
-///
-/// What the objects hold can still come from anywhere that the service's user can
-/// read, as an agent can link other files into its clone.
+/// fetched from, which even a plain `git fetch <clone>` can start. So git never runs
+/// there. `PushClone` copies the objects and refs, and only reads the copy, as the
+/// agent may still change its own.
 typed Value subclass: AgentClone
   /// The directory that holds the task's clones, and the name of this one.
   field: workspace :: String
   field: name :: String
 
-  /// The commit that is checked out.
-  head -> Result(String, Exception) =>
-    self isPlain ifFalse: [
-      ^self no: "'{self.name}' in the task's workspace is no ordinary clone (it is missing, or parts of it are links)"
-    ]
-    // Objects of other repositories, which may be anywhere on the machine.
-    (#("alternates", "http-alternates")
-      anySatisfy: [:file | (File info: "{self objects}/info/{file}") isOk]
-    )
-      ifTrue: [
-        ^self no: "'{self.name}' in the task's workspace borrows objects of another repository"
-      ]
-    first := (self read: "HEAD") trim
-    (self isCommit: first) ifTrue: [^Result ok: first]
+  /// The commit that is checked out, from the copy of `HEAD` and the refs in `dir`, which
+  /// has only ordinary files. Nil if there is none.
+  class headIn: dir :: String limit: bytes :: Integer -> String | Nil =>
+    first := (self read: "{dir}/HEAD" limit: bytes) trim
+    (self isCommit: first) ifTrue: [^first]
     ref := (first startsWith: "ref: ") ifTrue: [first drop: 5] ifFalse: [""]
-    (self isBranch: ref) ifFalse: [^self no: "'{self.name}' has no commit checked out"]
-    loose := (self read: ref) trim
-    commit := (self isCommit: loose) ifTrue: [loose] ifFalse: [self packed: ref]
-    commit isNil ifTrue: [^self no: "'{self.name}' has no commit checked out"]
-    Result ok: commit
+    (self isBranch: ref) ifFalse: [^nil]
+    loose := (self read: "{dir}/{ref}" limit: bytes) trim
+    (self isCommit: loose) ifTrue: [^loose]
+    line := (self read: "{dir}/packed-refs" limit: bytes) lines
+      detect: [:l | l endsWith: " " ++ ref]
+      ifNone: [""]
+    packed := (line split: " ") first
+    (self isCommit: packed) ifTrue: [packed] ifFalse: [nil]
 
-  objects -> String => self gitDir ++ "/objects"
-
-  gitDir -> String => "{self.workspace}/{self.name}/.git"
-
-  /// Whether the clone and its `.git` are directories where they should be, and
-  /// not links to others.
-  isPlain -> Boolean =>
-    (File isDirectory: self objects) and: [
-      (RealPath of: self objects) =:= "{RealPath of: self.workspace}/{self.name}/.git/objects"
-    ]
-
-  isCommit: text :: String -> Boolean => text matchesRegex: "^[0-9a-f]\{40}\\z"
+  class isCommit: text :: String -> Boolean =>
+    text matchesRegex: "^[0-9a-f]\{40}\\z"
 
   /// A name that can't lead out of the directory.
-  isBranch: ref :: String -> Boolean =>
+  class isBranch: ref :: String -> Boolean =>
     (ref matchesRegex: "^refs/heads/[A-Za-z0-9_][A-Za-z0-9_./+@-]*\\z")
       and: [(ref includesSubstring: "..") not]
 
-  packed: ref :: String -> String | Nil =>
-    line := (self read: "packed-refs") lines detect: [:l | l endsWith: " " ++ ref] ifNone: [nil]
-    commit := line isNil ifTrue: [""] ifFalse: [(line split: " ") first]
-    (self isCommit: commit) ifTrue: [commit] ifFalse: [nil]
-
-  /// The text of a file in `.git`, or "" if it is anything but a regular file: a
-  /// pipe would never end. `File info:` doesn't follow a link.
-  read: file :: String -> String =>
-    path := "{self gitDir}/{file}"
-    (RealPath of: path) =:= "{RealPath of: self gitDir}/{file}" ifFalse: [^""]
-    regular := (File info: path) match: [
-      Result ok: info -> info type =:= #file;
-      Result error: _ -> false
+  /// "" if there is no such file, or it is larger than `bytes`.
+  class read: path :: String limit: bytes :: Integer -> String =>
+    size := (File info: path) match: [
+      Result ok: info -> info size;
+      Result error: _ -> bytes + 1
     ]
-    regular ifFalse: [^""]
+    size > bytes ifTrue: [^""]
     (File readAll: path) match: [
       Result ok: text -> text;
       Result error: _ -> ""
     ]
 
-  no: why :: String -> Result(String, Exception) =>
-    Result error: (FactoryError kind: #argument_error class: #AgentClone selector: #head hint: why)
+  gitDir -> String =>
+    "{(File absolutePath: self.workspace) unwrap}/{self.name}/.git"
+
+  /// Why it can't be used, as far as that shows before it is copied; or nil.
+  problem -> String | Nil =>
+    self isPlain ifFalse: [
+      ^"'{self.name}' in the task's workspace is no ordinary clone (it is missing, or parts of it are links)"
+    ]
+    lent := #("alternates", "http-alternates")
+      anySatisfy: [:file | (File info: "{self gitDir}/objects/info/{file}") isOk]
+    lent
+      ifTrue: ["'{self.name}' in the task's workspace borrows objects of another repository"]
+      ifFalse: [nil]
+
+  /// Whether the clone and its `.git` are directories where they should be, and
+  /// not links to others.
+  isPlain -> Boolean =>
+    (File isDirectory: self gitDir ++ "/objects") and: [
+      (RealPath of: self gitDir ++ "/objects"
+      ) =:= "{RealPath of: self.workspace}/{self.name}/.git/objects"
+    ]
