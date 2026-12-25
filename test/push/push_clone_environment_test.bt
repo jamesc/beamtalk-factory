@@ -1,0 +1,170 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+PushCloneCase subclass: PushCloneEnvironmentTest
+
+  class serial -> Boolean => true
+
+  /// `HOME` as a user may have it.
+  testTheUsersSettingsDoNotCount =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    home := self.base ++ "/home"
+    self sh: "mkdir -p home/hooks other && printf '#!/bin/sh\n{self planted}\n' > home/hooks/pre-push && chmod +x home/hooks/pre-push"
+    File
+      writeAll: home ++ "/.gitconfig"
+      contents: "[core]\n\thooksPath = {home}/hooks\n[url ""{self.base}/other""]\n\tinsteadOf = {self.base}/site\n"
+    self
+      setting: "HOME"
+      to: home
+      while: [
+        self
+          setting: "GIT_DIR"
+          to: self.base ++ "/nowhere"
+          while: [self assertOk: (self pusher push: self offered commit)]
+      ]
+    self assertNothingRan
+    self assert: (self remoteRefs includesSubstring: "refs/heads/factory/task")
+
+  testOnlyTheProtocolOfTheRemoteIsUsed =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self
+      replacing: "ssh"
+      with: self planted
+      while: [
+        self failureOf: (self
+          offerOf: (self pusherTo: (CloneUrl from: "example.invalid:acme/app.git"))
+        )
+        self failureOf: (self
+          offerOf: (self pusherTo: (CloneUrl from: "ext::sh -c touch% {self.base}/ran"))
+        )
+      ]
+    self assertNothingRan
+
+  /// Every program that gets the login can be looked at by others of the same user.
+  testOnlyCommandsForTheNetworkHaveTheLogin =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    git := self sh: "command -v git"
+    log := self.base ++ "/log"
+    File mkdirAll: log
+    remote := CloneUrl bare: self site username: "x" password: "ghp-planted-7781"
+    script := "f=$(mktemp '{log}/XXXXXX'); echo ""$*"" > $f.args; env > $f.env; exec {git} ""$@"""
+    self
+      replacing: "git"
+      with: script
+      while: [
+        pusher := self pusherTo: remote
+        offer := self assertOk: (self offerOf: pusher)
+        self assertOk: (pusher push: offer commit)
+      ]
+    self assert: (self sh: "cat log/*.args | grep -c ghp-planted || true") equals: "0"
+    with := self sh: "for f in $(grep -l ghp-planted log/*.env); do cat $\{f%.env}.args; done | grep -oE 'ls-remote|fetch|push --' | sort"
+    self assert: with equals: "fetch\nls-remote\npush --"
+    // All have the settings that no test here can plant something against.
+    #("GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0") do: [:line |
+      without := self sh: "for f in $(grep -L '^{line}$' log/*.env); do cat $\{f%.env}.args; done"
+      self assert: without equals: ""
+    ]
+
+  testALoginThatTheUserHasStoredIsNotUsed =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self sh: "mkdir -p home && echo 'machine 127.0.0.1 login ann password mine' > home/.netrc && chmod 600 home/.netrc"
+    seen := self
+      setting: "HOME"
+      to: self.base ++ "/home"
+      while: [
+        self
+          serving: [:_ |
+            HTTPResponse new: #{
+              #status => 401,
+              #headers => #(#("www-authenticate", "Basic realm=""git""")),
+              #body => ""
+            }
+          ]
+          while: [:port |
+            self failureOf: (self
+              offerOf: (self pusherTo: (CloneUrl from: "http://127.0.0.1:{port}/acme/app.git"))
+            )
+          ]
+      ]
+    self assert: seen isNotEmpty
+    seen do: [:one |
+      {_, login} := one
+      self assert: login equals: ""
+    ]
+
+  /// A busy machine may be the reason.
+  testACommandThatTakesTooLongMayWorkLater =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    git := self sh: "command -v git"
+    self
+      replacing: "git"
+      with: "case ""$*"" in *merge-base*) sleep 60;; esac; exec {git} ""$@"""
+      while: [
+        e := self failureOf: (self offerOf: (self pusherFor: (PushLimits new withTimeoutMs: 1500)))
+        self assert: e kind equals: #resource_error
+        self assert: (e hint includesSubstring: "timed out")
+      ]
+
+  /// Each git may only have so much memory; a Mac doesn't enforce it.
+  testLargeFilesAreNotTakenIntoMemory =>
+    self inClone: "dd if=/dev/zero of=big bs=1000000 count=90 2>/dev/null && {self commit: "b.txt" as: "Large"}"
+    git := self sh: "command -v git"
+    self
+      replacing: "git"
+      with: "ulimit -v 80000 2>/dev/null\nexec {git} ""$@"""
+      while: [
+        self assert: (self linesOf: self offered files) equals: #("  A b.txt", "  A big  (90 MB)")
+      ]
+
+  /// So that a retry works.
+  testAFaultOfTheNetworkLeavesWhatWasTaken =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    commit := self assertOk: self pusher take
+    git := self sh: "command -v git"
+    self
+      replacing: "git"
+      with: "case ""$*"" in *ls-remote*) echo 'Could not resolve host' >&2; exit 128;; esac; exec {git} ""$@"""
+      while: [
+        e := self failureOf: (self pusher offer: commit)
+        self assert: e kind equals: #resource_error
+      ]
+    offer := self assertOk: (self pusher offer: commit)
+    self assertOk: (self pusher push: offer commit)
+
+  /// The name leads to another clone right after it was looked at.
+  testACloneThatIsSwappedWhileItIsCopiedIsNotRead =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self sh: "cp -R ws/task/app other"
+    self sh: (self commit: "private.txt" as: "Private") in: self.base ++ "/other"
+    find := self sh: "command -v find"
+    self
+      replacing: "find"
+      with: "{find} ""$@""\ns=$?\nif test ! -L '{self agentClone}/.git'; then mv '{self agentClone}/.git' '{self agentClone}/was' && ln -s '{self.base}/other/.git' '{self agentClone}/.git'; fi\nexit $s"
+      while: [
+        e := self failureOf: self pusher take
+        self assert: (e hint includesSubstring: "could not be copied (it was replaced meanwhile)")
+      ]
+    self assert: (File isDirectory: self agentClone ++ "/was")
+
+  /// The agent may be at work still, so the next try can succeed.
+  testAFileThatChangesWhileItIsCopiedIsTriedAgain =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self
+      replacing: "tar"
+      with: "exit 1"
+      while: [
+        e := self failureOf: self pusher take
+        self assert: e kind equals: #resource_error
+        self assert: (e hint includesSubstring: "changed while")
+      ]
+
+  /// It could have hooks in it, and those of a push would run with the login.
+  testTheTemplateOfGitIsNotUsed =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self sh: "mkdir -p template/hooks && printf '#!/bin/sh\n{self planted}\n' > template/hooks/pre-push && chmod +x template/hooks/pre-push"
+    git := self sh: "command -v git"
+    self
+      replacing: "git"
+      with: "export GIT_TEMPLATE_DIR='{self.base}/template'\nexec {git} ""$@"""
+      while: [self assertOk: (self pusher push: self offered commit)]
+    self assertNothingRan

@@ -1,0 +1,164 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the tests of PushClone share.
+TestCase subclass: PushCloneCase
+  field: base = nil
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/push-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.base ++ "/site/acme" |> unwrap
+    self sh: "git init --quiet -b main seed && cd seed && {self commit: "a.txt" as: "first"} && git clone --quiet --bare . ../site/acme/app.git"
+    self sh: "git clone --quiet site/acme/app.git ws/task/app && cd ws/task/app && git checkout --quiet -b factory/task"
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    self
+
+  /// A shell command that commits `file`.
+  commit: file as: message =>
+    "mkdir -p ""$(dirname '{file}')"" && echo ""{message}"" >> '{file}' && git add -A && git -c user.name=t -c user.email=t@example.com commit --quiet -m '{message}'"
+
+  sh: script => self sh: script in: self.base
+
+  sh: script in: dir =>
+    done := (LocalRunner new: #{#root => self.base ++ "/tool"})
+      run: "/bin/sh"
+      args: #("-c", script)
+      in: dir
+    self assert: done output equals: (done succeeded ifTrue: [done output] ifFalse: ["succeeds"])
+    done output trim
+
+  agentClone => self.base ++ "/ws/task/app"
+
+  site => self.base ++ "/site/acme/app.git"
+
+  inClone: script => self sh: script in: self agentClone
+
+  planted => "touch '{self.base}/ran'"
+
+  assertNothingRan => self deny: (File exists: self.base ++ "/ran")
+
+  pusher => self pusherFor: PushLimits new
+
+  pusherFor: limits =>
+    self
+      pusherTo: ((GitHub site: self.base ++ "/site" api: "") remoteOf: "acme/app" token: "t")
+      limits: limits
+
+  pusherTo: remote => self pusherTo: remote limits: PushLimits new
+
+  pusherTo: remote limits: limits =>
+    PushClone
+      root: self.base ++ "/push"
+      task: "task"
+      source: (AgentClone workspace: self.base ++ "/ws/task" name: "app")
+      remote: remote
+      repository: "acme/app"
+      branch: "factory/task"
+      secrets: (LocalRunner new: #{
+        #root => self.base ++ "/tool",
+        #secrets => (SecretEnv from: #{"OTHER" => "planted-secret-31"})
+      }
+      )
+      limits: limits
+
+  offerOf: pusher => pusher take andThen: [:commit | pusher offer: commit]
+
+  offered => self assertOk: (self offerOf: self pusher)
+
+  linesOf: files => files collect: [:f | f line]
+
+  refusal => self refusalOf: self pusher
+
+  refusalOf: pusher =>
+    e := self failureOf: (self offerOf: pusher)
+    self deny: e kind =:= #resource_error
+    e hint ifNil: [e message]
+
+  /// Whether an agent can mend what `offer:` and `take` refuse now.
+  isMendable =>
+    PushRefusal isMendable: (self failureOf: (self offerOf: self pusher))
+
+  remoteRefs =>
+    self sh: "git for-each-ref --format='%(refname) %(objectname)'" in: self site
+
+  /// As a section of git's configuration, without git.
+  setting: name value: value =>
+    parts := name split: "."
+    section := parts first
+    key := parts last
+    middle := (name drop: section size + 1) take: name size - section size - key size - 2
+    head := (parts size > 2) ifTrue: ["[{section} ""{middle}""]"] ifFalse: ["[{section}]"]
+    "{head}\n\t{key} = ""{value}""\n"
+
+  /// Puts a program `name` before the real one, for as long as `block` runs.
+  replacing: name with: script while: block =>
+    File mkdirAll: self.base ++ "/bin"
+    File writeAll: "{self.base}/bin/{name}" contents: "#!/bin/sh\n{script}\n"
+    File setMode: "{self.base}/bin/{name}" mode: 493
+    self setting: "PATH" to: "{self.base}/bin:{System getEnv: "PATH"}" while: block
+
+  /// Changes the environment of the service while `block` runs.
+  setting: name to: value while: block =>
+    before := System getEnv: name
+    System setEnv: name value: value
+    block ensure: [
+      before match: [
+        old :: String -> System setEnv: name value: old;
+        _ -> System unsetEnv: name
+      ]
+    ]
+
+  /// A server in place of GitHub's; `block` gives the answer, and the paths it was asked
+  /// for and the logins it was sent are the result.
+  serving: block while: work =>
+    seen := Ets new: #factoryPushServer type: #orderedSet
+    server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        login := request headers
+          detect: [:pair | (pair at: 1) lowercase == "authorization"]
+          ifNone: [#("", "")]
+        seen at: seen size + 1 put: {request path, login at: 2}
+        block value: request
+      ]
+    [
+      work value: server port
+      seen keys collect: [:key | seen at: key]
+    ]
+      ensure: [
+        server stop
+        seen delete
+      ]
+
+  offerWith: files messages: messages =>
+    PushOffer new: #{
+      #repository => "acme/app",
+      #branch => "factory/task",
+      #base => "main",
+      #commit => "c1",
+      #commits => messages size,
+      #messages => messages,
+      #files => files,
+      #passing => #()
+    }
+
+  // --- What the second review found ---
+
+  /// Commits what is checked out with these parents, in git's own words.
+  mergeOf: parents =>
+    self inClone: "c=$(\{ echo ""tree $(git rev-parse HEAD^\{tree})""; {parents}; printf 'author t <t@example.com> 0 +0000\\ncommitter t <t@example.com> 0 +0000\\n\\nMerge\\n'; } | git hash-object -t commit -w --stdin) && git update-ref refs/heads/factory/task $c"
+
+  /// `pusher` with these secrets.
+  pusherKnowing: values =>
+    self pusher withSecrets: (LocalRunner new: #{
+      #root => self.base ++ "/tool",
+      #secrets => (SecretEnv from: values)
+    }
+    )
+
+  failureOf: result =>
+    self assert: result isError
+    result error

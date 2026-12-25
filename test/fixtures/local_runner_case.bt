@@ -1,0 +1,98 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the tests of LocalRunner share.
+TestCase subclass: LocalRunnerCase
+  field: tmpDir = "target/bt-test-tmp/runner"
+
+  setUp =>
+    File deleteAll: self.tmpDir
+    File mkdirAll: self.tmpDir
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  /// Asserts the Result is an error and answers the error.
+  errorOf: result :: Result -> Exception =>
+    self assert: result isError
+    result error
+
+  runner: commands :: List(String) -> LocalRunner =>
+    self assertOk: (LocalRunner root: self.tmpDir ++ "/ws" os: "linux" setup: commands env: #{})
+
+  nl => String fromCodePoint: 10
+
+  runner: commands :: List(String)
+      env: env :: Dictionary(String, String)
+      timeoutMs: ms :: Integer -> LocalRunner =>
+    r := self
+      assertOk: (LocalRunner root: self.tmpDir ++ "/ws" os: "linux" setup: commands env: env)
+    r withTimeoutMs: ms
+
+  /// A one-commit repository with a `v1` tag and a later commit on the default branch.
+  makeRepo -> String =>
+    repo := (File absolutePath: self.tmpDir) unwrap ++ "/origin"
+    File mkdirAll: repo
+    git := LocalRunner new: #{#root => self.tmpDir}
+    git run: "git" args: #("init", "--quiet") in: repo
+    git run: "git" args: #("config", "user.email", "t@example.com") in: repo
+    git run: "git" args: #("config", "user.name", "t") in: repo
+    File writeAll: repo ++ "/a.txt" contents: "one"
+    git run: "git" args: #("add", ".") in: repo
+    git run: "git" args: #("commit", "--quiet", "-m", "one") in: repo
+    git run: "git" args: #("tag", "v1") in: repo
+    File writeAll: repo ++ "/a.txt" contents: "two"
+    git run: "git" args: #("commit", "--quiet", "-am", "two") in: repo
+    repo
+
+  /// Runs `prepare:` for `id` in a fresh process and answers its Result.
+  otherProcessPrepares: r :: LocalRunner id: id :: String -> Result =>
+    table := Ets new: #factoryRunnerTestOther type: #set
+    [table at: #result put: (r prepare: id repositories: #())] fork
+    50 timesRepeat: [(table at: #result) isNil ifTrue: [Timer sleep: 100]]
+    result := table at: #result
+    table delete
+    result
+
+  /// Loads a differently compiled build of `module` from its Core Erlang
+  /// file, as a hot upgrade would.
+  loadChangedCode: module :: Symbol options: extra :: List(Symbol) -> Nil =>
+    utf8 :: Binary := Erlang unicode characters_to_binary: (Erlang code which: module)
+    beamPath := utf8 asStringUnchecked
+    // Erlang's compiler wants a charlist path, which a String is not
+    corePath := (Erlang unicode characters_to_binary: (beamPath replaceAll: ".beam" with: ".core"))
+    pathBytes :: Binary := corePath
+    {_, _, beam} := Erlang compile file: pathBytes toBytes with: #(#from_core, #binary) ++ extra
+    Erlang code purge: module
+    // identical code would keep old funs valid and prove nothing
+    original := self assertOk: (File readBinary: beamPath)
+    self deny: (Erlang code module_md5: beam) =:= (Erlang code module_md5: original)
+    Erlang code load_binary: module with: utf8 toBytes with: beam
+    nil
+
+  assertGroupWaitedFor: procRoot :: String =>
+    git := LocalRunner new: #{#root => self.tmpDir}
+    proc := (Subprocess open: "/bin/sh" args: #("-c", "echo $$; exec sleep 1") dir: ".") unwrap
+    groupId :: Integer := git readGroupId: proc
+    self assert: (git psGroupAlive: groupId)
+    git awaitGroupGone: groupId procRoot: procRoot
+    self deny: (git psGroupAlive: groupId)
+    git stop: proc
+
+  /// Runs `block` with a directory holding the script `name` first on the
+  /// BEAM's PATH.
+  withTool: name :: String script: body :: String during: block :: Block -> Object =>
+    bin := (File absolutePath: self.tmpDir) unwrap ++ "/bin"
+    File mkdirAll: bin
+    File writeAll: bin ++ "/" ++ name contents: "#!/bin/sh" ++ self nl ++ body ++ self nl
+    (File setMode: bin ++ "/" ++ name mode: 8r755) unwrap
+    oldPath := System getEnv: "PATH" default: "/usr/bin:/bin"
+    System setEnv: "PATH" value: bin ++ ":" ++ oldPath
+    block ensure: [System setEnv: "PATH" value: oldPath]
+
+  /// Polls (up to 10 s) until `condition` answers true.
+  waitFor: condition :: Block -> Nil =>
+    200 timesRepeat: [condition value ifFalse: [Timer sleep: 50]]
+    self assert: condition value

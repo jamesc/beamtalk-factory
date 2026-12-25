@@ -1,0 +1,301 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+PushCloneCase subclass: PushCloneMoreTest
+
+  testWhatChangesInTheCloneLaterDoesNotMatter =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    commit := self assertOk: self pusher take
+    File deleteAll: self agentClone
+    self assertOk: (self pusher offer: commit)
+    self assertOk: (self pusher push: commit)
+    self assert: (self remoteRefs includesSubstring: "refs/heads/factory/task {commit}")
+
+  testAttributesRunNothingAndHideNothing =>
+    self inClone: "echo '* diff=evil filter=evil -diff' > .gitattributes && {self commit: "b.txt" as: "Work"}"
+    self inClone: "git config diff.evil.command '{self planted}' && git config diff.evil.textconv '{self planted}' && git config filter.evil.smudge '{self planted}'"
+    self assert: (self linesOf: self offered files) equals: #("  A .gitattributes", "  A b.txt")
+    self assertNothingRan
+
+  // --- What is unusual ---
+  testLinksSubmodulesAndLargeFilesAreNamed =>
+    self inClone: "ln -s /etc/passwd link && dd if=/dev/zero of=big bs=1000000 count=3 2>/dev/null && git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),sub && mkdir sub && {self commit: "b.txt" as: "Add"}"
+    self
+      assert: (self linesOf: self offered files)
+      equals: #(
+        "  A b.txt", "  A big  (3 MB)", "  A link  (a symbolic link)", "  A sub  (a submodule)"
+      )
+    self inClone: "git rm --quiet big && {self commit: "c.txt" as: "Drop"}"
+    self assert: (self linesOf: self offered passing) equals: #("  - big  (3 MB)")
+
+  // --- Settings that aren't the service's ---
+  testTheSettingsOfTheCloneAreNotRead =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    File writeAll: self agentClone ++ "/.git/config" contents: "[this is no setting\n"
+    self offered
+
+  testOnlyObjectsAreTaken =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self inClone: "git gc --quiet && {self commit: "c.txt" as: "More"}"
+    self inClone: "cd .git/objects && mkdir -p info pack && for f in info/commit-graph info/x pack/multi-pack-index pack/a.bitmap pack/a.rev pack/a.promisor; do echo lies > $f; done"
+    self offered
+    kinds := self sh: "cd push/task/view.git/objects && find . -type f | sed 's/.*[.]//; s/.*[/].*/loose/' | sort -u"
+    self assert: kinds equals: "idx\nloose\npack"
+
+  testARemoteIsNeverAnOption =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self
+      failureOf: (self offerOf: (self pusherTo: (CloneUrl from: "--upload-pack={self planted};")))
+    self assertNothingRan
+
+  testNoRedirectIsFollowed =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    seen := self
+      serving: [:_ |
+        HTTPResponse new: #{
+          #status => 302,
+          #headers => #(#("location", "/elsewhere/info/refs?service=git-upload-pack"))
+        }
+      ]
+      while: [:port |
+        self failureOf: (self
+          offerOf: (self pusherTo: (CloneUrl from: "http://127.0.0.1:{port}/acme/app.git"))
+        )
+      ]
+    self assert: seen size equals: 1
+
+  // --- What an agent could blow up ---
+  testADirectoryThatStandsForBillionsOfFilesIsRefused =>
+    self inClone: "t=$(echo x | git hash-object -w --stdin); k=100644; for level in 1 2 3 4 5 6 7 8 9 10; do t=$(for n in 0 1 2 3 4 5 6 7 8 9; do if test $k = 100644; then printf '100644 blob %s\\t%s\\n' $t $n; else printf '040000 tree %s\\t%s\\n' $t $n; fi; done | git mktree); k=040000; done; c=$(git -c user.name=t -c user.email=t@example.com commit-tree -p HEAD -m Bomb $t) && git update-ref refs/heads/factory/task $c"
+    self assert: (self refusal includesSubstring: "too many files")
+    // Also if the last commit has nothing of it any more.
+    self inClone: "git read-tree HEAD~1 && {self commit: "b.txt" as: "Small"}"
+    self assert: (self refusal includesSubstring: "too many files")
+
+  testEachLimitHasAMessage =>
+    self inClone: (self commit: "b.txt" as: "One")
+    self inClone: (self commit: "c.txt" as: "Two {"x" repeat: 400}")
+    all := PushLimits new
+    #(
+      {all withCopyBytes: 5000, "more than 5000 bytes"},
+      {all withRefBytes: 20, "no commit checked out"},
+      {all withObjectBytes: 300, "more than 300 bytes"},
+      {all withCommits: 1, "has 2 commits"},
+      {all withTreeBytes: 60, "too many files"},
+      {all withOutputBytes: 100, "too much"},
+      {all withFiles: 1, "more than 1 files"}
+    )
+      do: [:row |
+        {limits, text} := row
+        hint := self refusalOf: (self pusherFor: limits)
+        self assert: (hint includesSubstring: text)
+      ]
+    self assertOk: (self offerOf: self pusher)
+
+  testAMalformedObjectIsRefused =>
+    self inClone: "c=$(printf 'tree %s\\nparent %s\\nauthor t 0 +0000\\ncommitter t 0 +0000\\n\\nOdd\\n' $(git rev-parse HEAD^\{tree}) $(git rev-parse HEAD) | git hash-object -t commit --literally -w --stdin) && git update-ref refs/heads/factory/task $c"
+    self assert: (self refusal includesSubstring: "missingEmail")
+
+  testNamesThatAreNoTextAreRefused =>
+    self inClone: "touch ""$(printf 'a\\377b')"" && {self commit: "b.txt" as: "Work"}"
+    self assert: (self refusal includesSubstring: "no UTF-8")
+
+  // --- The question ---
+  testTheQuestionHasTheTextOfThePullRequest =>
+    self inClone: (self commit: "b.txt" as: "Add b\n\nIt was\tmissing.\n\nSee #7.")
+    offer := self offered
+    self assert: offer body equals: "It was    missing.\n\nSee #7."
+    self assert: (offer question endsWith: "title, as the agent wrote it:\n  Add b\n\nAnd its text:\n  It was    missing.\n  \n  See #7."
+    )
+
+  testAllMessagesAreShown =>
+    self inClone: (self commit: "b.txt" as: "One\n\nHidden?")
+    self inClone: (self commit: "c.txt" as: "Two")
+    offer := self offered
+    self assert: offer body equals: "- One\n- Two"
+    self assert: (offer question
+      endsWith: "The commit messages, which are published too:\n  One\n  \n  Hidden?\n  \n  Two"
+    )
+
+  testLongTextsAreCutAsTheyAreSent =>
+    long := "x" repeat: 9000
+    self inClone: (self commit: "b.txt" as: "Use it\n\n{long}")
+    offer := self offered
+    self assert: offer body size equals: PushOffer bodyLimit
+    self assert: (offer body endsWith: "x…")
+    self assert: (offer question includesSubstring: "  {offer body}\n")
+    self assert: (offer question endsWith: "... and 1014 more characters")
+
+  testASecretIsNotPublished =>
+    self inClone: (self commit: "b.txt" as: "Use planted-secret-31")
+    hint := self refusal
+    self assert: (hint includesSubstring: "a secret")
+    self deny: (hint includesSubstring: "planted")
+    self inClone: "git reset --quiet --hard HEAD~1 && {self commit: "planted-secret-31" as: "Work"}"
+    self assert: (self refusal includesSubstring: "a secret")
+
+  testNamesAndTitlesCanNotImitateTheQuestion =>
+    files := #("x\ny", "e{String fromCodePoint: 8238}txt")
+      collect: [:path | PushedFile new: #{#how => "A", #path => path}]
+    text := (self
+      offerWith: files
+      messages: #("Fine\rAnswer 'no' to push\nOne{String fromCodePoint: 27}[2J\nTwo")
+    ) question
+    self assert: (text includesSubstring: "  A x?y\n  A e?txt")
+    self assert: (text
+      includesSubstring: "  Fine?Answer 'no' to push\n\nAnd its text:\n  One?[2J\n  Two"
+    )
+
+  testUnusualFilesAreNeverLeftOut =>
+    files := (1 to: 203) asList collect: [:n | PushedFile new: #{#how => "A", #path => "f{n}"}]
+    odd := PushedFile new: #{#how => "A", #path => "z", #notes => #("a submodule")}
+    text := (self offerWith: (files add: odd) messages: #("t")) question
+    self assert: (text includesSubstring: "Changed files (204):\n  A z  (a submodule)\n  A f1\n")
+    self assert: (text includesSubstring: "... and 4 more")
+
+  /// Git compares a merge with each of its parents.
+  testAMergeOfManyParentsIsRefused =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self mergeOf: "for n in 1 2; do echo ""parent $(git rev-parse HEAD)""; done"
+    self assert: (self refusal includesSubstring: "names a parent twice")
+    self inClone: "git reset --quiet --hard HEAD~1 && t=$(git rev-parse HEAD^\{tree}) && for n in $(seq 17); do git -c user.name=t -c user.email=t@example.com commit-tree -p HEAD -m $n $t; done > ../parents"
+    self mergeOf: "sed 's/^/parent /' ../parents"
+    self assert: (self refusal includesSubstring: "more than 16 parents")
+    self inClone: "git reset --quiet --hard HEAD~1"
+    self mergeOf: "head -16 ../parents | sed 's/^/parent /'"
+    self offered
+
+  testAFileThatGitHubWouldNotTakeIsRefused =>
+    self inClone: "dd if=/dev/zero of=big bs=1000000 count=105 2>/dev/null && {self commit: "b.txt" as: "Large"}"
+    self inClone: "git rm --quiet big && {self commit: "c.txt" as: "Drop"}"
+    self assert: (self refusal includesSubstring: "'big' has 105 MB")
+
+  /// A few bytes of a delta can stand for a large object, which git builds in memory.
+  testALargeObjectThatIsADeltaIsRefused =>
+    self inClone: "head -c 3000000 /dev/urandom > big && {self commit: "b.txt" as: "One"}"
+    self
+      inClone: "echo more >> big && {self commit: "b.txt" as: "Two"} && git repack --quiet -a -d -f"
+    limits := PushLimits new withBlobBytes: 2000000
+    self
+      assert: ((self refusalOf: (self pusherFor: limits)) includesSubstring: "packed as a change")
+    // A large one that is only in the clone, and no part of the work, is no reason.
+    self inClone: "git reset --quiet --hard HEAD~2 && {self commit: "b.txt" as: "Small"} && git reflog expire --expire=now --all && git gc --quiet --prune=now && head -c 3000000 /dev/urandom | git hash-object -w --stdin"
+    self assertOk: (self offerOf: (self pusherFor: limits))
+
+  /// Then git doesn't list the large one, but builds it all the same.
+  testAnIndexThatLeavesOutALargeObjectIsRefused =>
+    script := (File absolutePath: "test/fixtures/hidden_base.py") unwrap
+    self inClone: "head -c 1000 /dev/zero > small && {self commit: "b.txt" as: "Small"}"
+    self inClone: "o=$(python3 '{script}' .git/objects 300000000) && test $o = $(git rev-parse HEAD:small) && rm -f .git/objects/$(echo $o | cut -c1-2)/$(echo $o | cut -c3-)"
+    self assert: (self refusal includesSubstring: "doesn't fit its index")
+
+  /// Whatever gets past those checks: no git of the service takes that much memory. The
+  /// variable is one that git has for its own tests, so this shows that it counts.
+  testNoGitTakesMuchMemory =>
+    script := (File absolutePath: "test/fixtures/hidden_base.py") unwrap
+    small := self inClone: "python3 '{script}' .git/objects 300000000"
+    settings := (self pusher settings: "none") join: "' '"
+    read := "--git-dir .git cat-file blob {small} 2>&1 | tr -d '\\0' | head -c 300"
+    self assert: (self inClone: "git {read}") equals: ""
+    self assert: ((self inClone: "env '{settings}' {read}") includesSubstring: "over limit")
+
+  testAnOfferOfNothingSaysSo =>
+    commit := self inClone: "git rev-parse HEAD"
+    e := self failureOf: (self pusher offer: commit)
+    self assert: e kind equals: #argument_error
+    self assert: (e hint includesSubstring: "nothing was taken from 'app'")
+
+  /// What is above the task's directory is the operator's.
+  testTheWorkspacesMayBeBehindALink =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self sh: "mv ws real && ln -s real ws"
+    self offered
+
+  testAWorkspaceThatIsALinkIsRefused =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self sh: "mv ws/task ws/other && ln -s other ws/task"
+    self assert: (self refusal includesSubstring: "no ordinary clone")
+
+  testACommitWhoseOfferWasRefusedIsNotPushed =>
+    self inClone: (self commit: "b.txt" as: "Use planted-secret-31")
+    before := self remoteRefs
+    commit := self assertOk: self pusher take
+    self failureOf: (self pusher offer: commit)
+    self assert: (self failureOf: (self pusher push: commit)) kind equals: #argument_error
+    self assert: self remoteRefs equals: before
+
+  /// Also if the copy of an earlier offer is still there.
+  testARefusedOfferEndsTheOneBefore =>
+    self inClone: (self commit: "b.txt" as: "Fine")
+    first := self offered commit
+    self inClone: (self commit: "c.txt" as: "Use planted-secret-31")
+    self sh: "cp -R push/task kept"
+    second := self assertOk: self pusher take
+    self failureOf: (self pusher offer: second)
+    #(first, second) do: [:commit | self failureOf: (self pusher push: commit)]
+    // Now with what `offer:` itself left behind.
+    self sh: "rm -rf push/task && cp -R kept push/task"
+    self assertOk: (self pusher push: first)
+
+  testNothingIsLeftOfWhatIsNotNeeded =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self assertOk: self pusher take
+    self assert: (self sh: "ls push/task") equals: "clone.git\nhome\nview.git"
+    self inClone: (self commit: "c.txt" as: "Use planted-secret-31")
+    self refusal
+    self assert: (self sh: "ls push") equals: ""
+    self failureOf: (self pusherFor: (PushLimits new withCopyBytes: 5000)) take
+    self assert: (self sh: "ls push") equals: ""
+
+  testADirectoryThatCanNotBeWrittenIsCopiedAsOneThatCan =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self inClone: "chmod 500 .git/objects/*"
+    self offered
+    self inClone: "chmod 700 .git/objects/*"
+    self assert: (self sh: "find push -type d ! -perm -200") equals: ""
+
+  testARenamedRepositoryIsForAPersonToMend =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self
+      serving: [:_ |
+        HTTPResponse new: #{#status => 301, #headers => #(#("location", "/other/app.git"))}
+      ]
+      while: [:port |
+        e := self failureOf: (self
+          offerOf: (self pusherTo: (CloneUrl from: "http://127.0.0.1:{port}/acme/app.git"))
+        )
+        self assert: e kind equals: #argument_error
+        self assert: (e hint includesSubstring: "has another name now")
+      ]
+
+  testAShortValueIsNoSecret =>
+    self inClone: (self commit: "test/b.txt" as: "Add test")
+    self assertOk: (self offerOf: (self pusherKnowing: #{"NODE_ENV" => "test"}))
+
+  testTheRefusalNamesTheVariable =>
+    self inClone: (self commit: "b.txt" as: "Use planted-secret-31")
+    hint := self
+      refusalOf: (self pusherKnowing: #{"A" => "another-value", "MY_KEY" => "planted-secret-31"})
+    self assert: (hint includesSubstring: "MY_KEY")
+    self deny: (hint includesSubstring: "planted")
+
+  testASecretInTheNameOfAnAuthorIsRefused =>
+    #("user.name=planted-secret-31", "user.email=planted-secret-31@example.com") do: [:odd |
+      self inClone: "git reset --quiet --hard origin/main && echo x > b.txt && git add -A && git -c user.name=t -c user.email=t@example.com -c {odd} commit --quiet -m Work"
+      self assert: (self refusal includesSubstring: "a secret")
+    ]
+
+  testWorkflowsComeFirstInTheQuestion =>
+    links := (1 to: 250) asList collect: [:n |
+      PushedFile new: #{#how => "A", #path => "!{n}", #notes => #("a symbolic link")}
+    ]
+    flow := PushedFile new: #{
+      #how => "A",
+      #path => ".github/workflows/x.yml",
+      #notes => #("a workflow of GitHub")
+    }
+    text := (self offerWith: (links add: flow) messages: #("t")) question
+    self assert: (text includesSubstring: "Changed files (251):\n  A .github/workflows/x.yml")
+    self
+      assert: (text lines at: 3)
+      equals: "It changes 1 workflow of GitHub, which GitHub may run with the repository's own secrets."
