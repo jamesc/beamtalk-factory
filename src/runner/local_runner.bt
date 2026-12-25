@@ -58,6 +58,8 @@
 /// - Commits in a clone are the agent's: later commands sign nothing there with the user's
 ///   key, run no hooks of the user and open no editor. The clone's own configuration says
 ///   so, and setup commands can change it, for example to set up the repository's hooks.
+///   Repositories that commands make, submodules too, start with the same configuration:
+///   it is in `root/.git-template`, which `GIT_TEMPLATE_DIR` names.
 Value subclass: LocalRunner
   field: root :: String
   field: setupCommands :: List(String) = #()
@@ -109,6 +111,25 @@ Value subclass: LocalRunner
   /// which nobody is there.
   class editorEnv -> Dictionary(String, String) =>
     #{"GIT_EDITOR" => "true", "GIT_SEQUENCE_EDITOR" => "true"}
+
+  /// The settings of git by which commits, tags and pushes are signed unasked.
+  class signingSettings -> List(String) =>
+    #("commit.gpgSign", "tag.gpgSign", "tag.forceSignAnnotated", "push.gpgSign")
+
+  class templateIn: root :: String -> String =>
+    (File absolutePath: root) unwrap ++ "/.git-template"
+
+  /// What git finds in the environment of each command and agent whose workspace is in
+  /// `root`. Without a template there git would warn, so then it isn't named.
+  class gitEnvIn: root :: String -> Dictionary(String, String) =>
+    template := self templateIn: root
+    (File isDirectory: template)
+      ifTrue: [self editorEnv at: "GIT_TEMPLATE_DIR" put: template]
+      ifFalse: [self editorEnv]
+
+  /// The names in `gitEnvIn:`.
+  class gitEnvNames -> List(String) =>
+    #("GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_TEMPLATE_DIR")
 
   /// Names only: env values are secrets.
   printString -> String =>
@@ -236,6 +257,11 @@ Value subclass: LocalRunner
     locked := self lock: key
     locked isError ifTrue: [^locked]
     self cleanLog: key
+    template := self writeTemplate
+    template isError ifTrue: [
+      self unlock: key
+      ^template
+    ]
     [self build: key path: wsPath repositories: repositories] ensure: [self unlock: key]
 
   /// Describes the first two repositories whose directory names differ only
@@ -453,15 +479,13 @@ Value subclass: LocalRunner
 
   /// Options of `git clone` for the clone's configuration.
   noSigning -> List(String) =>
-    #("commit.gpgSign", "tag.gpgSign", "tag.forceSignAnnotated", "push.gpgSign")
-      flatMap: [:name | #("--config", "{name}=false")]
+    LocalRunner signingSettings flatMap: [:name | #("--config", "{name}=false")]
 
   /// If the user has a directory of hooks for all repositories, sets the clone's own one
   /// again. For any other user nothing is set, as programs that install hooks, such as
   /// pre-commit, refuse to where `core.hooksPath` is.
   keepOwnHooksOf: clone :: String -> Result(String, Exception) =>
-    users := self run: "git" args: #("config", "--get", "core.hooksPath") in: clone
-    users succeeded ifFalse: [^Result ok: clone]
+    (self hasHooksPathIn: clone) ifFalse: [^Result ok: clone]
     set := self
       run: "git"
       args: #("config", "--local", "core.hooksPath", clone ++ "/.git/hooks")
@@ -469,6 +493,44 @@ Value subclass: LocalRunner
     set succeeded
       ifTrue: [Result ok: clone]
       ifFalse: [Result error: (self gitError: "config" outcome: set)]
+
+  /// Whether git, started in `dir`, has a directory of hooks from any configuration.
+  hasHooksPathIn: dir :: String -> Boolean =>
+    found := self run: "git" args: #("-C", dir, "config", "--get", "core.hooksPath") in: self.root
+    found succeeded
+
+  /// Writes what git copies into each repository that a command makes. All workspaces of
+  /// the root share it, so a new text replaces the old one at once. The directory of hooks
+  /// can only be a relative one here, which git looks for in the work tree. So where the
+  /// user has one for all repositories, a submodule or a bare repository runs only hooks
+  /// for which it sets `core.hooksPath` itself.
+  writeTemplate -> Result(Dictionary, Exception) =>
+    dir := LocalRunner templateIn: self.root
+    made := #("hooks", "info") collect: [:name | File mkdirAll: "{dir}/{name}"]
+    made do: [:one | one isError ifTrue: [^self templateFailure: one error]]
+    signing := LocalRunner signingSettings collect: [:name |
+      #[section, key] := (name split: ".") asArray
+      "[{section}]\n\t{key} = false\n"
+    ]
+    hooks := (self hasHooksPathIn: "/") ifTrue: ["[core]\n\thooksPath = .git/hooks\n"] ifFalse: [""]
+    text := (signing join: "") ++ hooks
+    file := dir ++ "/config"
+    ((File readAll: file) valueOr: "") =:= text ifTrue: [^Result ok: #{}]
+    // not in the template itself, from which git may be copying
+    new := "{self.root}/.git-template-{System uniqueId}"
+    written := (File writeAll: new contents: text) andThen: [:_ | File rename: new to: file]
+    written isError ifTrue: [
+      File deleteAll: new
+      ^self templateFailure: written error
+    ]
+    Result ok: #{}
+
+  templateFailure: e :: Exception -> Result(Dictionary, Exception) =>
+    Result error: (self
+      failure: #resource_error
+      selector: #prepare:repositories:
+      hint: "cannot write the template for git repositories: {e message}"
+    )
 
   /// This runner, with the login of `source` as part of its secret environment.
   withLoginOf: source :: CloneUrl -> LocalRunner =>
@@ -512,10 +574,10 @@ Value subclass: LocalRunner
     locked isError ifTrue: [^locked]
     [self discard: wsPath key: key] ensure: [self unlock: key]
 
-  /// The environment commands run with: `editorEnv` and the allow-list, then the runner's
+  /// The environment commands run with: `gitEnvIn:` and the allow-list, then the runner's
   /// own env (which wins), then `GIT_TERMINAL_PROMPT=0`. Callers must not print it.
   cleanEnv -> Dictionary(String, String) =>
-    merged := LocalRunner editorEnv
+    merged := LocalRunner gitEnvIn: self.root
     LocalRunner passedEnvNames do: [:name |
       value := System getEnv: name
       value isNil ifFalse: [merged := merged at: name put: value]
