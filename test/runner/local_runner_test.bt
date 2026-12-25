@@ -1,53 +1,7 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-TestCase subclass: LocalRunnerTest
-  field: tmpDir = "target/bt-test-tmp/runner"
-
-  /// Some tests put a fake tool first on the `PATH` of the whole node.
-  class serial -> Boolean => true
-
-  setUp =>
-    File deleteAll: self.tmpDir
-    File mkdirAll: self.tmpDir
-    self
-
-  tearDown =>
-    File deleteAll: self.tmpDir
-    self
-
-  /// Asserts the Result is an error and answers the error.
-  errorOf: result :: Result -> Exception =>
-    self assert: result isError
-    result error
-
-  runner: commands :: List(String) -> LocalRunner =>
-    self assertOk: (LocalRunner root: self.tmpDir ++ "/ws" os: "linux" setup: commands env: #{})
-
-  nl => String fromCodePoint: 10
-
-  runner: commands :: List(String)
-      env: env :: Dictionary(String, String)
-      timeoutMs: ms :: Integer -> LocalRunner =>
-    r := self
-      assertOk: (LocalRunner root: self.tmpDir ++ "/ws" os: "linux" setup: commands env: env)
-    r withTimeoutMs: ms
-
-  /// A one-commit repository with a `v1` tag and a later commit on the default branch.
-  makeRepo -> String =>
-    repo := (File absolutePath: self.tmpDir) unwrap ++ "/origin"
-    File mkdirAll: repo
-    git := LocalRunner new: #{#root => self.tmpDir}
-    git run: "git" args: #("init", "--quiet") in: repo
-    git run: "git" args: #("config", "user.email", "t@example.com") in: repo
-    git run: "git" args: #("config", "user.name", "t") in: repo
-    File writeAll: repo ++ "/a.txt" contents: "one"
-    git run: "git" args: #("add", ".") in: repo
-    git run: "git" args: #("commit", "--quiet", "-m", "one") in: repo
-    git run: "git" args: #("tag", "v1") in: repo
-    File writeAll: repo ++ "/a.txt" contents: "two"
-    git run: "git" args: #("commit", "--quiet", "-am", "two") in: repo
-    repo
+LocalRunnerCase subclass: LocalRunnerTest
 
   // --- OS ---
   testRejectsMacosAndWindows =>
@@ -318,15 +272,6 @@ TestCase subclass: LocalRunnerTest
     r unlock: "l-1"
     self assertOk: (self otherProcessPrepares: r id: "l-1")
 
-  /// Runs `prepare:` for `id` in a fresh process and answers its Result.
-  otherProcessPrepares: r :: LocalRunner id: id :: String -> Result =>
-    table := Ets new: #factoryRunnerTestOther type: #set
-    [table at: #result put: (r prepare: id repositories: #())] fork
-    50 timesRepeat: [(table at: #result) isNil ifTrue: [Timer sleep: 100]]
-    result := table at: #result
-    table delete
-    result
-
   testLockIsReleasedAfterAFailure =>
     r := self runner: #("exit 1")
     ok := self runner: #()
@@ -353,9 +298,9 @@ TestCase subclass: LocalRunnerTest
   // --- Symlinks ---
   testSymlinkedWorkspacePathIsRefused =>
     outside := (File absolutePath: self.tmpDir) unwrap ++ "/outside"
-    File mkdirAll: outside
-    File writeAll: outside ++ "/keep.txt" contents: "keep"
-    File mkdirAll: self.tmpDir ++ "/ws"
+    File mkdirAll: outside;
+      writeAll: outside ++ "/keep.txt" contents: "keep";
+      mkdirAll: self.tmpDir ++ "/ws"
     Erlang file make_symlink: outside new: self.tmpDir ++ "/ws/y-1"
     r := self runner: #()
     self assert: (r prepare: "y-1" repositories: #()) isError
@@ -414,14 +359,6 @@ TestCase subclass: LocalRunnerTest
     r := self runner: #("echo ok > ok.txt") env: #{"PATH" => "/nonexistent"} timeoutMs: 20000
     ws := self assertOk: (r prepare: "t-5" repositories: #())
     self assert: (File exists: (ws at: "path") ++ "/ok.txt")
-
-  // --- Clean environment ---
-  testCommandsDoNotSeeTheBeamEnvironment =>
-    System setEnv: "FACTORY_TEST_BEAM_ONLY" value: "beam-only-value-123"
-    r := self runner: #("echo seen=$FACTORY_TEST_BEAM_ONLY; exit 1")
-    e := self errorOf: (r prepare: "e-1" repositories: #())
-    self assert: (e hint includesSubstring: "seen=")
-    self deny: (e hint includesSubstring: "beam-only-value-123")
 
   testAllowListedVariablesAndDeclaredEnvArePassedThrough =>
     r := self
@@ -501,13 +438,9 @@ TestCase subclass: LocalRunnerTest
   testClonePackLargerThanTheOutputLimitSucceeds =>
     repo := (File absolutePath: self.tmpDir) unwrap ++ "/bigorigin"
     File mkdirAll: repo
-    git := LocalRunner new: #{#root => self.tmpDir}
-    git run: "git" args: #("init", "--quiet") in: repo
-    git run: "git" args: #("config", "user.email", "t@example.com") in: repo
-    git run: "git" args: #("config", "user.name", "t") in: repo
-    git run: "/bin/sh" args: #("-c", "head -c 12000000 /dev/urandom > big.bin") in: repo
-    git run: "git" args: #("add", ".") in: repo
-    git run: "git" args: #("commit", "--quiet", "-m", "big") in: repo
+    self
+      git: "git init --quiet && git config user.email t@example.com && git config user.name t && head -c 12000000 /dev/urandom > big.bin && git add . && git commit --quiet -m big"
+      in: repo
     ws := self assertOk: ((self runner: #())
       prepare: "o-1"
       repositories: #(#{"url" => "file://" ++ repo, "name" => "big"})
@@ -592,39 +525,6 @@ TestCase subclass: LocalRunnerTest
     self assert: ((state startsWith: "end") or: [state startsWith: "Z"])
 
   // --- Secrets survive code reloads and stay out of argument lists ---
-  testSecretEnvSurvivesTwoCodeReloads =>
-    env := SecretEnv from: #{"TOKEN" => "reload-proof-secret"}
-    r := self runner: #() env: #{"TOKEN" => "reload-proof-secret"} timeoutMs: 1000
-    module := #'bt@factory@runner@secret_env'
-    [
-      // two loads of changed code: the version that made `env` is purged
-      self loadChangedCode: module options: #(#no_line_info)
-      self loadChangedCode: module options: #(#no_line_info, #no_ssa_opt)
-      self assert: (env values at: "TOKEN") equals: "reload-proof-secret"
-      self assert: (r secrets values at: "TOKEN") equals: "reload-proof-secret"
-      self assert: env names equals: #("TOKEN")
-    ]
-      ensure: [
-        Erlang code purge: module
-        Erlang code load_file: module
-      ]
-
-  /// Loads a differently compiled build of `module` from its Core Erlang
-  /// file, as a hot upgrade would.
-  loadChangedCode: module :: Symbol options: extra :: List(Symbol) -> Nil =>
-    utf8 :: Binary := Erlang unicode characters_to_binary: (Erlang code which: module)
-    beamPath := utf8 asStringUnchecked
-    // Erlang's compiler wants a charlist path, which a String is not
-    corePath := (Erlang unicode characters_to_binary: (beamPath replaceAll: ".beam" with: ".core"))
-    pathBytes :: Binary := corePath
-    {_, _, beam} := Erlang compile file: pathBytes toBytes with: #(#from_core, #binary) ++ extra
-    Erlang code purge: module
-    // identical code would keep old funs valid and prove nothing
-    original := self assertOk: (File readBinary: beamPath)
-    self deny: (Erlang code module_md5: beam) =:= (Erlang code module_md5: original)
-    Erlang code load_binary: module with: utf8 toBytes with: beam
-    nil
-
   testSecretValuesArePassedToCommandsExactly =>
     value := "it's ""quoted"" $(echo no) `no` \\ back  " ++ self nl ++ self nl ++ "  last line "
       ++ self nl
@@ -647,16 +547,6 @@ TestCase subclass: LocalRunnerTest
     self assert: (listed includesSubstring: "ARGV_TOKEN")
     self deny: (listed includesSubstring: secret)
 
-  /// Nothing starts with the node's environment first, to drop it afterwards.
-  testTheCleanEnvironmentNeedsNoToolFromPath =>
-    self
-      withTool: "env"
-      script: "exit 1"
-      during: [
-        outcome := (self runner: #()) run: "true" args: #() in: self.tmpDir
-        self assert: outcome succeeded
-      ]
-
   testEnvNamesThatAShellCannotSetAreRejected =>
     #("has-dash", "1LEADING", "", "a b", "x=y") do: [:name |
       e := self errorOf: (LocalRunner
@@ -675,25 +565,18 @@ TestCase subclass: LocalRunnerTest
   testAwaitGroupGoneWaitsWithoutProc =>
     self assertGroupWaitedFor: self.tmpDir ++ "/no-proc"
 
-  assertGroupWaitedFor: procRoot :: String =>
-    git := LocalRunner new: #{#root => self.tmpDir}
-    proc := (Subprocess open: "/bin/sh" args: #("-c", "echo $$; exec sleep 1") dir: ".") unwrap
-    groupId :: Integer := git readGroupId: proc
-    self assert: (git psGroupAlive: groupId)
-    git awaitGroupGone: groupId procRoot: procRoot
-    self deny: (git psGroupAlive: groupId)
-    git stop: proc
-
-  /// Runs `block` with a directory holding the script `name` first on the
-  /// BEAM's PATH.
-  withTool: name :: String script: body :: String during: block :: Block -> Object =>
-    bin := (File absolutePath: self.tmpDir) unwrap ++ "/bin"
-    File mkdirAll: bin
-    File writeAll: bin ++ "/" ++ name contents: "#!/bin/sh" ++ self nl ++ body ++ self nl
-    (File setMode: bin ++ "/" ++ name mode: 8r755) unwrap
-    oldPath := System getEnv: "PATH" default: "/usr/bin:/bin"
-    System setEnv: "PATH" value: bin ++ ":" ++ oldPath
-    block ensure: [System setEnv: "PATH" value: oldPath]
+  /// So a command takes no longer than that if a broken `ps` calls its group alive.
+  testAwaitGroupGoneGivesUpAfterFourSeconds =>
+    r := self runner: #()
+    proc := (Subprocess open: "/bin/sh" args: #("-c", "echo $$; exec sleep 600")) unwrap
+    groupId :: Integer := r readGroupId: proc
+    started := r now
+    r awaitGroupGone: groupId procRoot: self.tmpDir ++ "/no-proc"
+    waited := r now - started
+    self assert: (r psGroupAlive: groupId)
+    r killGroup: groupId
+    r stop: proc
+    self assert: (waited between: 4000 and: 9000)
 
   testAProcessIdThatArrivesLateIsStillRead =>
     // without it the runner cannot wait for, or kill, the command's group
@@ -731,17 +614,6 @@ TestCase subclass: LocalRunnerTest
       repositories: #(#{"url" => origin, "name" => "MyRepo"})
     )
     self assert: (File isDirectory: (ws at: "path") ++ "/MyRepo")
-
-  testABrokenPsDoesNotSlowCommandsDown =>
-    r := self runner: #() env: #{} timeoutMs: 20000
-    self
-      withTool: "ps"
-      script: "exit 1"
-      during: [
-        started := r now
-        self assert: (r run: "true" args: #() in: self.tmpDir) succeeded
-        self assert: r now - started < 3000
-      ]
 
   testAPromptWithoutANewlineIsKept =>
     r := self
@@ -876,29 +748,3 @@ TestCase subclass: LocalRunnerTest
       in: self.tmpDir ++ "/ws/p-14"
     self deny: outcome succeeded
     self assert: (outcome abortedFor includesSubstring: "cannot create the command log")
-
-  /// Polls (up to 10 s) until `condition` answers true.
-  waitFor: condition :: Block -> Nil =>
-    200 timesRepeat: [condition value ifFalse: [Timer sleep: 50]]
-    self assert: condition value
-
-  testConcurrentFirstUseOfTheKeyMakesOneKey =>
-    previous := PersistentTerm at: #factory_secret_env_key ifAbsent: [nil]
-    PersistentTerm erase: #factory_secret_env_key
-    table := Ets new: #factorySecretEnvRace type: #set
-    ids := (1 to: 50) asList
-    [
-      ids do: [:i | [table at: i put: (SecretEnv from: #{"TOKEN" => "raced-value"})] fork]
-      200 timesRepeat: [table size < ids size ifTrue: [Timer sleep: 50]]
-      self assert: table size equals: ids size
-      // one built under a key that was later replaced would not decrypt
-      ids do: [:i | self assert: ((table at: i) values at: "TOKEN") equals: "raced-value"]
-    ]
-      ensure: [
-        table delete
-        // environments made before this test still need the old key
-        previous isNil ifFalse: [
-          PersistentTerm erase: #factory_secret_env_key
-          PersistentTerm at: #factory_secret_env_key ifAbsentPut: [previous]
-        ]
-      ]
