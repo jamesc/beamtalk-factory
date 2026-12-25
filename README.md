@@ -369,7 +369,10 @@ says which definition the task uses), `status`,
   Your git hooks don't run then, and none are copied from a template directory. The
   clone is made with `core.autocrlf=false`. Commits that setup commands and agents
   make in it aren't signed with your key and don't run your hooks, but have your name
-  as their author; hooks that a repository sets up itself do run.
+  as their author; hooks that a repository sets up itself do run. The same goes for
+  submodules and other repositories that they make. For that `GIT_TEMPLATE_DIR` names a
+  template of the factory, so `git init --template` still works, but
+  `init.templateDir` has no effect.
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.
