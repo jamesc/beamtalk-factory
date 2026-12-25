@@ -139,6 +139,92 @@ TestCase subclass: WorkspaceDiffTest
     self assert: (self app patch includesSubstring: "+two")
     self deny: (File exists: ran)
 
+  // --- Git LFS ---
+
+  /// What Git LFS commits for a file with the contents `text`.
+  pointer: text =>
+    hash := (Digest sha256: text) asHex
+    "version https://git-lfs.github.com/spec/v1\noid sha256:{hash}\nsize {text size}\n"
+
+  /// The clone of a repository that has `names` in Git LFS, as a checkout with
+  /// git-lfs leaves it: with the contents, which are each file's name.
+  prepareLfs: names =>
+    app := self.base ++ "/app"
+    names do: [:name | self write: name text: (self pointer: name) in: app]
+    self commit: app
+    self write: ".gitattributes" text: "*.bin filter=lfs diff=lfs merge=lfs -text\n" in: app
+    self commit: app
+    // A git-lfs of whoever runs this would look for the contents, which nobody has.
+    runner := self runnerWith: #{"GIT_LFS_SKIP_SMUDGE" => "1"}
+    ws := (runner prepare: "t-1" repositories: #(#{"url" => app})) unwrap at: "path"
+    names do: [:name | self write: name text: name in: ws ++ "/app"]
+    ws ++ "/app"
+
+  testAnUnchangedLfsFileIsNoChange =>
+    self prepareLfs: #("a.bin", "b.bin")
+    self assert: {self app stat, self app patch, self app problem} equals: {"", "", nil}
+
+  testChangedNewAndDeletedLfsFilesShowTheirSizes =>
+    clone := self prepareLfs: #("same.bin", "changed.bin", "gone.bin")
+    self write: "changed.bin" text: "other contents" in: clone
+    self write: "new.bin" text: "new contents" in: clone
+    self write: "empty.bin" text: "" in: clone
+    (File delete: clone ++ "/gone.bin") unwrap
+    found := self app
+    #("-size 11\n", "+size 14\n") do: [:line | self assert: (found patch includesSubstring: line)]
+    self assert: (found patch includesSubstring: "+size 12\n")
+    self assert: (found patch includesSubstring: "deleted file mode")
+    self deny: (found patch includesSubstring: "contents")
+    self deny: (found patch includesSubstring: "same.bin")
+    self assert: (found stat includesSubstring: "4 files changed")
+
+  /// As without git-lfs, where a checkout has only the pointers.
+  testAPointerInPlaceOfAnLfsFileIsNoChange =>
+    clone := self prepareLfs: #("a.bin", "b.bin")
+    self write: "a.bin" text: (self pointer: "a.bin") in: clone
+    self assert: self app patch equals: ""
+    self write: "a.bin" text: (self pointer: "other") in: clone
+    self assert: (self app patch includesSubstring: "+oid sha256:")
+
+  /// It was committed before the attribute, or without git-lfs.
+  testAnLfsFileCommittedWithItsContentsIsComparedByThem =>
+    self write: "a.bin" text: "real" in: self.base ++ "/app"
+    clone := self prepareLfs: #()
+    self assert: self app patch equals: ""
+    self write: "a.bin" text: "changed" in: clone
+    self assert: (self app patch includesSubstring: "+size 7\n")
+
+  testAFileThatOnlyLooksLikeAPointerIsComparedByItsContents =>
+    self write: "a.txt" text: (self pointer: "text") in: self.base ++ "/app"
+    clone := self prepareLfs: #()
+    self assert: self app patch equals: ""
+    self write: "a.txt" text: "text" in: clone
+    self assert: (self app patch includesSubstring: "+text")
+
+  /// The agent chooses the names, and one gets to the shell that runs our filter.
+  testNamesOfLfsFilesAreNotRun =>
+    names := #(
+      "$(touch ran).bin", "`touch ran`.bin", "; touch ran; .bin", "'; touch ran; '.bin",
+      """; touch ran; "".bin", "'$(touch ran)'.bin", "\n touch ran\n.bin", "-x.bin",
+      "| touch ran #.bin"
+    )
+    clone := self prepareLfs: names
+    self assert: {self app patch, self app problem} equals: {"", nil}
+    names do: [:name | self write: name text: "changed" in: clone]
+    self assert: (self app stat includesSubstring: "{names size} files changed")
+    #(clone, self base) do: [:dir | self deny: (File exists: dir ++ "/ran")]
+    self deny: (File exists: "ran")
+
+  testTheLfsFilterOfTheCloneDoesNotRun =>
+    clone := self prepareLfs: #("a.bin")
+    ran := self.base ++ "/ran"
+    #("clean", "smudge", "process")
+      do: [:name | self git: #("config", "filter.lfs.{name}", "touch {ran}; cat") in: clone]
+    self git: #("config", "diff.lfs.textconv", "touch {ran}; cat") in: clone
+    self write: "a.bin" text: "changed" in: clone
+    self assert: (self app patch includesSubstring: "+size 7\n")
+    self deny: (File exists: ran)
+
   testRepositoriesInsideAreNamedButNotLookedInto =>
     clone := self prepare
     self git: #("init", "--quiet", "empty") in: clone

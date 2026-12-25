@@ -10,6 +10,7 @@
 ///   an agent can write it. So git gets a directory and an index of its own, in
 ///   `<root>/.diffs/<key>`, and takes only the objects from the clone. The user's
 ///   git configuration is not read either. The clone is not touched.
+/// - Of a file in Git LFS the pointer is compared, which has its hash and size.
 /// - Files that a `.gitignore` names are left out. So is what is in a repository
 ///   inside the clone, such as a submodule: it is only named.
 /// - Secrets of `runner` are masked. Of all patches together at most
@@ -55,18 +56,53 @@ typed Value subclass: WorkspaceDiff
   /// Of a submodule git would read the configuration, so it is told to skip those.
   class script -> String =>
     #(
-      "set -e", "export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 HOME=""$3""",
-      "git init --quiet --bare --template= ""$3/git""", "mkdir -p ""$3/git/objects/info""",
+      "set -e",
+      "export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 HOME=""$3""",
+      "git init --quiet --bare --template= ""$3/git""",
+      "mkdir -p ""$3/git/objects/info""",
       "printf '%s\\n' ""$1/.git/objects"" > ""$3/git/objects/info/alternates""",
-      "export GIT_DIR=""$3/git"" GIT_WORK_TREE=""$1""", "git config core.bare false",
-      "git config core.quotePath false", "git config core.bigFileThreshold 5m",
-      "git config advice.addEmbeddedRepo false", "cd ""$1""", "git read-tree ""$2""",
+      "export GIT_DIR=""$3/git"" GIT_WORK_TREE=""$1""",
+      "git config core.bare false",
+      "git config core.quotePath false",
+      "git config core.bigFileThreshold 5m",
+      "git config advice.addEmbeddedRepo false",
+      "export WORK=""$3"" COMMIT=""$2""",
+      "cat > ""$3/pointer"" <<'END'",
+      self pointerScript,
+      "END",
+      // Git puts `%f` in single quotes itself, whatever is in the name. More quotes around
+      // it would undo that.
+      "git config filter.lfs.clean 'sh ""$WORK/pointer"" %f'",
+      "git config filter.lfs.required true",
+      "cd ""$1""",
+      "git read-tree ""$2""",
       "git ls-files -s | grep '^160000' | cut -f2- | git update-index --skip-worktree --stdin",
       "git add -A --ignore-errors . 2> ""$3/unread"" || true",
       "git ls-files -s | grep '^160000' | cut -f2- > ""$3/nested""",
       "changes() \{ git diff --cached --no-ext-diff --no-textconv --no-color ""$@""; }",
       "changes --stat=76 --stat-count=200 --output=""$3/stat"" ""$2""",
       "changes --output=""$3/patch"" ""$2"""
+    ) join: "\n"
+
+  /// Stands in for `git-lfs` as the filter of files with `filter=lfs`: writes the pointer
+  /// that it would commit for the contents on stdin, as the commit has only that. `$1` is
+  /// the file. Contents that are the committed ones, or a pointer, stay as they are.
+  class pointerScript -> String =>
+    #(
+      "set -e",
+      "if command -v sha256sum > /dev/null; then sum() \{ sha256sum; }",
+      "else sum() \{ openssl dgst -sha256 -r; }; fi",
+      "hash() \{ sum | cut -c1-64; }",
+      // The contents can be large, so they are read once and never kept.
+      "\{ \{ tee /dev/fd/3 | wc -c > ""$WORK/size""; } 3>&1 | \{ tee /dev/fd/4 | hash > ""$WORK/hash""; } 4>&1 | \{ dd bs=1 count=1024 2> /dev/null > ""$WORK/head""; cat > /dev/null; }; }",
+      "size=$(($(cat ""$WORK/size"")))",
+      "hash=$(cat ""$WORK/hash"")",
+      "test ""$\{#hash}"" = 64",
+      "old=""$COMMIT:$1""",
+      "if test ""$(git cat-file -s ""$old"" 2> /dev/null)"" = ""$size"" && test ""$(git cat-file blob ""$old"" | hash)"" = ""$hash""; then git cat-file blob ""$old""",
+      "elif test ""$size"" = 0; then :",
+      "elif test ""$size"" -lt 1024 && test ""$(head -n 1 ""$WORK/head"")"" = ""version https://git-lfs.github.com/spec/v1""; then cat ""$WORK/head""",
+      "else printf 'version https://git-lfs.github.com/spec/v1\\noid sha256:%s\\nsize %s\\n' ""$hash"" ""$size""; fi"
     ) join: "\n"
 
   /// The changes in each clone of the workspace `identifier`, or why there is
