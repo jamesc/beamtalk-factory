@@ -216,6 +216,55 @@ LocalRunnerCase subclass: LocalRunnerTest
     self assert: (self assertOk: (File listDirectory: clone ++ "/.git/hooks")) equals: #()
     self assert: (File isDirectory: clone ++ "/.git/info")
 
+  /// A home whose git settings sign, open an editor and run hooks. Each of these programs
+  /// adds its name to `HOME/ran` and fails.
+  hostileRunner: commands :: List(String) -> LocalRunner =>
+    r := self runnerOfUser: "[user]\n\tname = Owner\n\temail = owner@example.com\n[commit]\n\tgpgSign = true\n[tag]\n\tgpgSign = true\n\tforceSignAnnotated = true\n[push]\n\tgpgSign = true\n[gpg]\n\tprogram = HOME/hooks/sign\n[core]\n\teditor = HOME/hooks/editor\n\thooksPath = HOME/hooks\n[sequence]\n\teditor = HOME/hooks/editor\n"
+    home := (File absolutePath: self.tmpDir) unwrap ++ "/home"
+    File mkdirAll: home ++ "/hooks"
+    #("sign", "editor", "pre-commit", "commit-msg", "post-commit", "pre-push") do: [:name |
+      program := "{home}/hooks/{name}"
+      File writeAll: program contents: "#!/bin/sh\necho {name} >> {home}/ran\nexit 1\n"
+      File setMode: program mode: 8r755
+    ]
+    r withSetupCommands: commands
+
+  /// What the settings of the user would spoil, as a setup command or an agent runs it.
+  commitScript -> String =>
+    "set -e; cd origin; echo new > b.txt; git add b.txt; git commit --quiet -m new; git commit --quiet --amend; git tag -a -m t new; git rebase --quiet --interactive --force-rebase HEAD~1; git init --quiet --bare ../far.git; git push --quiet ../far.git HEAD:refs/heads/new"
+
+  testCommitsAreNotSignedAndRunNoHooksOfTheUser =>
+    origin := self makeRepo
+    r := self hostileRunner: #(self commitScript)
+    clone := self cloneOf: origin by: r
+    path := clone take: clone size - "/origin" size
+    // later commands too, not only those of the setup
+    again := "rm -rf far.git; " ++ (self commitScript replaceAll: "b.txt" with: "c.txt")
+    outcome := r run: "/bin/sh" args: #("-c", again replaceAll: " new;" with: " new2;") in: path
+    self assert: outcome output equals: ""
+    self assert: outcome succeeded
+    self deny: (File exists: self.tmpDir ++ "/home/ran")
+    log := r run: "git" args: #("log", "-3", "--format=%s %an <%ae> %G?") in: clone
+    self assert: (log output includesSubstring: "new Owner <owner@example.com> N")
+
+  /// The two ways to set up hooks: in `.git/hooks`, and in a directory of the repository.
+  testHooksOfTheRepositoryRun =>
+    origin := self makeRepo
+    r := self hostileRunner: #(
+      "printf '#!/bin/sh\necho own >> ../../own\n' > origin/.git/hooks/pre-commit; chmod +x origin/.git/hooks/pre-commit",
+      "cd origin; mkdir sub; cd sub; git commit --quiet --allow-empty -m a",
+      "cd origin; mkdir .husky; mv .git/hooks/pre-commit .husky; git config core.hooksPath .husky; git commit --quiet --allow-empty -m b"
+    )
+    self cloneOf: origin by: r
+    self assert: (self assertOk: (File readAll: self.tmpDir ++ "/ws/own")) equals: "own\nown\n"
+    self deny: (File exists: self.tmpDir ++ "/home/ran")
+
+  /// The program pre-commit installs no hook where `core.hooksPath` is set.
+  testNoHooksPathIsSetForAUserWithoutOne =>
+    clone := self cloneOf: self makeRepo by: (self runnerOfUser: "")
+    config := self assertOk: (File readAll: clone ++ "/.git/config")
+    self deny: (config includesSubstring: "hooksPath")
+
   /// Git LFS is one: without it a checkout has only pointers.
   testTheUsersFiltersRun =>
     origin := self makeRepo
