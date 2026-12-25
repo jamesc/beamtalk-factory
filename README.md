@@ -17,13 +17,13 @@ refused at load.
 From nothing to one finished task on your own Mac (or Linux), with Claude Code as
 the agent. It uses your Claude account.
 
-**1. Install** Erlang/OTP 28 or 29 and the nightly build of Beamtalk, which exists for
-Macs with Apple silicon and for Linux on x86-64. You also need git and
+**1. Install** Erlang/OTP 28 or 29 and Beamtalk 0.10.0 or later, which exists for
+Macs and for Linux on x86-64. You also need git and
 [Claude Code](https://claude.com/claude-code).
 
 ```bash
 brew install erlang
-curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --nightly
+curl -fsSL https://beamtalk.dev/install.sh | sh
 export PATH="$HOME/.beamtalk/bin:$PATH"
 beamtalk doctor     # checks the installation
 claude              # sign in once, then leave it with /exit
@@ -185,10 +185,9 @@ older question is refused.
 
 ## Building
 
-Needs the nightly build of Beamtalk of 22 December 2026 (`0.10.0-nightly+c091257`)
-or a later one; `beamtalk --version` shows yours. `min-beamtalk` in `beamtalk.toml`
-can only say 0.10.0, which older nightlies are too. With one of those, no git or
-setup command starts.
+Needs Beamtalk 0.10.0 or later; `beamtalk --version` shows yours. A nightly build of
+0.10.0 from before 22 December 2026 won't do, though `min-beamtalk` in `beamtalk.toml`
+can't tell: with one of those, no git or setup command starts.
 
 ```bash
 just build
