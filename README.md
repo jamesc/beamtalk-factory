@@ -367,7 +367,9 @@ says which definition the task uses), `status`,
   signs in with what git finds under `HOME`, such as a credential helper or an SSH
   key. A login never gets into the clone's `.git/config`.
   Your git hooks don't run then, and none are copied from a template directory. The
-  clone is made with `core.autocrlf=false`.
+  clone is made with `core.autocrlf=false`. Commits that setup commands and agents
+  make in it aren't signed with your key and don't run your hooks, but have your name
+  as their author; hooks that a repository sets up itself do run.
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.

@@ -55,6 +55,9 @@
 /// - A checkout uses the user's git settings, as logins, other URLs, proxies and filters
 ///   such as Git LFS come from there. But it runs no hooks of the user and leaves none in
 ///   the clone, and it writes files with the line ends that the repository asks for.
+/// - Commits in a clone are the agent's: later commands sign nothing there with the user's
+///   key, run no hooks of the user and open no editor. The clone's own configuration says
+///   so, and setup commands can change it, for example to set up the repository's hooks.
 Value subclass: LocalRunner
   field: root :: String
   field: setupCommands :: List(String) = #()
@@ -101,6 +104,11 @@ Value subclass: LocalRunner
   /// Variables the runner passes through from the BEAM's environment.
   class passedEnvNames -> List(String) =>
     #("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "SSH_AUTH_SOCK")
+
+  /// With these git takes a message as it is instead of opening the user's editor, for
+  /// which nobody is there.
+  class editorEnv -> Dictionary(String, String) =>
+    #{"GIT_EDITOR" => "true", "GIT_SEQUENCE_EDITOR" => "true"}
 
   /// Names only: env values are secrets.
   printString -> String =>
@@ -412,7 +420,7 @@ Value subclass: LocalRunner
     clone := git
       run: "git"
       args: self withoutHooks
-        ++ #("clone", "--quiet", "--template=", "--config", "core.autocrlf=false")
+        ++ #("clone", "--quiet", "--template=", "--config", "core.autocrlf=false") ++ self noSigning
         ++ #("--", source bare, target)
       in: absWs
     clone succeeded ifFalse: [^Result error: (git gitError: "clone" outcome: clone)]
@@ -427,6 +435,8 @@ Value subclass: LocalRunner
         )
       ]
     ]
+    hooks := self keepOwnHooksOf: target
+    hooks isError ifTrue: [^hooks]
     (ref isKindOf: String) ifTrue: [
       // with the login too: this can fetch files that a filter left out
       checkout := git
@@ -440,6 +450,25 @@ Value subclass: LocalRunner
 
   /// Options of git that keep the hooks of the user from running.
   withoutHooks -> List(String) => #("-c", "core.hooksPath=/dev/null")
+
+  /// Options of `git clone` for the clone's configuration.
+  noSigning -> List(String) =>
+    #("commit.gpgSign", "tag.gpgSign", "tag.forceSignAnnotated", "push.gpgSign")
+      flatMap: [:name | #("--config", "{name}=false")]
+
+  /// If the user has a directory of hooks for all repositories, sets the clone's own one
+  /// again. For any other user nothing is set, as programs that install hooks, such as
+  /// pre-commit, refuse to where `core.hooksPath` is.
+  keepOwnHooksOf: clone :: String -> Result(String, Exception) =>
+    users := self run: "git" args: #("config", "--get", "core.hooksPath") in: clone
+    users succeeded ifFalse: [^Result ok: clone]
+    set := self
+      run: "git"
+      args: #("config", "--local", "core.hooksPath", clone ++ "/.git/hooks")
+      in: clone
+    set succeeded
+      ifTrue: [Result ok: clone]
+      ifFalse: [Result error: (self gitError: "config" outcome: set)]
 
   /// This runner, with the login of `source` as part of its secret environment.
   withLoginOf: source :: CloneUrl -> LocalRunner =>
@@ -483,10 +512,10 @@ Value subclass: LocalRunner
     locked isError ifTrue: [^locked]
     [self discard: wsPath key: key] ensure: [self unlock: key]
 
-  /// The environment commands run with: the allow-list, then the runner's own
-  /// env (which wins), then `GIT_TERMINAL_PROMPT=0`. Callers must not print it.
+  /// The environment commands run with: `editorEnv` and the allow-list, then the runner's
+  /// own env (which wins), then `GIT_TERMINAL_PROMPT=0`. Callers must not print it.
   cleanEnv -> Dictionary(String, String) =>
-    merged := #{}
+    merged := LocalRunner editorEnv
     LocalRunner passedEnvNames do: [:name |
       value := System getEnv: name
       value isNil ifFalse: [merged := merged at: name put: value]
