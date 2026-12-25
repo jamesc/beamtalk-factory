@@ -59,7 +59,8 @@
 ///   key, run no hooks of the user and open no editor. The clone's own configuration says
 ///   so, and setup commands can change it, for example to set up the repository's hooks.
 ///   Repositories that commands make, submodules too, start with the same configuration:
-///   it is in `root/.git-template`, which `GIT_TEMPLATE_DIR` names.
+///   it is in `root/.git-templates`, and `GIT_TEMPLATE_DIR` names it. Each workspace has a
+///   template of its own, made anew by `prepare:`, as git also copies any hook in there.
 Value subclass: LocalRunner
   field: root :: String
   field: setupCommands :: List(String) = #()
@@ -116,18 +117,18 @@ Value subclass: LocalRunner
   class signingSettings -> List(String) =>
     #("commit.gpgSign", "tag.gpgSign", "tag.forceSignAnnotated", "push.gpgSign")
 
-  class templateIn: root :: String -> String =>
-    (File absolutePath: root) unwrap ++ "/.git-template"
+  class templateIn: root :: String key: key :: String -> String =>
+    (File absolutePath: root) unwrap ++ "/.git-templates/" ++ key
 
-  /// What git finds in the environment of each command and agent whose workspace is in
-  /// `root`. Without a template there git would warn, so then it isn't named.
-  class gitEnvIn: root :: String -> Dictionary(String, String) =>
-    template := self templateIn: root
+  /// What git finds in the environment of each command and agent in the workspace `key`.
+  /// Git would warn of a template that isn't there, so then none is named.
+  class gitEnvIn: root :: String key: key :: String -> Dictionary(String, String) =>
+    template := self templateIn: root key: key
     (File isDirectory: template)
       ifTrue: [self editorEnv at: "GIT_TEMPLATE_DIR" put: template]
       ifFalse: [self editorEnv]
 
-  /// The names in `gitEnvIn:`.
+  /// The names in `gitEnvIn:key:`.
   class gitEnvNames -> List(String) =>
     #("GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_TEMPLATE_DIR")
 
@@ -257,11 +258,6 @@ Value subclass: LocalRunner
     locked := self lock: key
     locked isError ifTrue: [^locked]
     self cleanLog: key
-    template := self writeTemplate
-    template isError ifTrue: [
-      self unlock: key
-      ^template
-    ]
     [self build: key path: wsPath repositories: repositories] ensure: [self unlock: key]
 
   /// Describes the first two repositories whose directory names differ only
@@ -284,9 +280,11 @@ Value subclass: LocalRunner
       path: wsPath :: String
       repositories: repositories :: List(Dictionary) -> Result(Dictionary, Exception) =>
     ((File isDirectory: wsPath) and: [File exists: (self readyMarker: key)])
-      ifTrue: [^Result ok: #{"path" => wsPath, "created_now" => false}]
+      ifTrue: [^(self writeTemplate: key) map: [:_ | #{"path" => wsPath, "created_now" => false}]]
     cleaned := self discard: wsPath key: key
     cleaned isError ifTrue: [^cleaned]
+    template := self writeTemplate: key
+    template isError ifTrue: [^template]
     mk := File mkdirAll: wsPath
     mk isError ifTrue: [
       ^Result error: (self
@@ -335,6 +333,7 @@ Value subclass: LocalRunner
       ]
     ]
     File deleteAll: (self basesFile: key)
+    File deleteAll: (LocalRunner templateIn: self.root key: key)
     (self pathExists: wsPath) ifTrue: [
       (File deleteAll: wsPath) isError ifTrue: [
         ^Result error: (self
@@ -499,13 +498,16 @@ Value subclass: LocalRunner
     found := self run: "git" args: #("-C", dir, "config", "--get", "core.hooksPath") in: self.root
     found succeeded
 
-  /// Writes what git copies into each repository that a command makes. All workspaces of
-  /// the root share it, so a new text replaces the old one at once. The directory of hooks
-  /// can only be a relative one here, which git looks for in the work tree. So where the
-  /// user has one for all repositories, a submodule or a bare repository runs only hooks
-  /// for which it sets `core.hooksPath` itself.
-  writeTemplate -> Result(Dictionary, Exception) =>
-    dir := LocalRunner templateIn: self.root
+  /// Makes what git copies into each repository that a command makes in the workspace `key`, with
+  /// nothing in it of what was there. The directory of hooks can only be a relative one here, which
+  /// git looks for in the work tree. So where the user has one for all repositories, a submodule or
+  /// a bare repository runs only hooks for which it sets `core.hooksPath` itself.
+  writeTemplate: key :: String -> Result(Dictionary, Exception) =>
+    dir := LocalRunner templateIn: self.root key: key
+    ((self pathExists: dir) or: [self isSymlink: dir]) ifTrue: [
+      cleared := File deleteAll: dir
+      cleared isError ifTrue: [^self templateFailure: cleared error]
+    ]
     made := #("hooks", "info") collect: [:name | File mkdirAll: "{dir}/{name}"]
     made do: [:one | one isError ifTrue: [^self templateFailure: one error]]
     signing := LocalRunner signingSettings collect: [:name |
@@ -514,15 +516,8 @@ Value subclass: LocalRunner
     ]
     hooks := (self hasHooksPathIn: "/") ifTrue: ["[core]\n\thooksPath = .git/hooks\n"] ifFalse: [""]
     text := (signing join: "") ++ hooks
-    file := dir ++ "/config"
-    ((File readAll: file) valueOr: "") =:= text ifTrue: [^Result ok: #{}]
-    // not in the template itself, from which git may be copying
-    new := "{self.root}/.git-template-{System uniqueId}"
-    written := (File writeAll: new contents: text) andThen: [:_ | File rename: new to: file]
-    written isError ifTrue: [
-      File deleteAll: new
-      ^self templateFailure: written error
-    ]
+    written := File writeAll: dir ++ "/config" contents: text
+    written isError ifTrue: [^self templateFailure: written error]
     Result ok: #{}
 
   templateFailure: e :: Exception -> Result(Dictionary, Exception) =>
@@ -574,10 +569,10 @@ Value subclass: LocalRunner
     locked isError ifTrue: [^locked]
     [self discard: wsPath key: key] ensure: [self unlock: key]
 
-  /// The environment commands run with: `gitEnvIn:` and the allow-list, then the runner's
-  /// own env (which wins), then `GIT_TERMINAL_PROMPT=0`. Callers must not print it.
-  cleanEnv -> Dictionary(String, String) =>
-    merged := LocalRunner gitEnvIn: self.root
+  /// The environment of commands in the workspace `key`: `gitEnvIn:key:` and the allow-list, then
+  /// the runner's own env (which wins), then `GIT_TERMINAL_PROMPT=0`. Callers must not print it.
+  cleanEnvFor: key :: String -> Dictionary(String, String) =>
+    merged := LocalRunner gitEnvIn: self.root key: key
     LocalRunner passedEnvNames do: [:name |
       value := System getEnv: name
       value isNil ifFalse: [merged := merged at: name put: value]
@@ -605,7 +600,8 @@ Value subclass: LocalRunner
       ifTrue: [^ProcessOutcome exitCode: -1 output: "" abortedFor: prepared error hint]
     outFile := prepared unwrap
     wrapped := #("-c", self wrapperScript, outFile, command) ++ args
-    outcome := (Subprocess open: "/bin/sh" args: wrapped cleanEnv: self cleanEnv dir: dir) match: [
+    outcome := (Subprocess open: "/bin/sh" args: wrapped cleanEnv: (self cleanEnvFor: key) dir: dir
+    ) match: [
       Result ok: proc -> self await: proc output: outFile;
       Result error: e ->
         ProcessOutcome
