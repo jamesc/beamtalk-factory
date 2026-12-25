@@ -33,3 +33,41 @@ LocalRunnerCase subclass: LocalRunnerEnvironmentTest
         self assert: (r run: "true" args: #() in: self.tmpDir) succeeded
         self assert: r now - started < 3000
       ]
+
+  testSecretEnvSurvivesTwoCodeReloads =>
+    env := SecretEnv from: #{"TOKEN" => "reload-proof-secret"}
+    r := self runner: #() env: #{"TOKEN" => "reload-proof-secret"} timeoutMs: 1000
+    module := #'bt@factory@runner@secret_env'
+    [
+      // two loads of changed code: the version that made `env` is purged
+      self loadChangedCode: module options: #(#no_line_info)
+      self loadChangedCode: module options: #(#no_line_info, #no_ssa_opt)
+      self assert: (env values at: "TOKEN") equals: "reload-proof-secret"
+      self assert: (r secrets values at: "TOKEN") equals: "reload-proof-secret"
+      self assert: env names equals: #("TOKEN")
+    ]
+      ensure: [
+        Erlang code purge: module
+        Erlang code load_file: module
+      ]
+
+  testConcurrentFirstUseOfTheKeyMakesOneKey =>
+    previous := PersistentTerm at: #factory_secret_env_key ifAbsent: [nil]
+    PersistentTerm erase: #factory_secret_env_key
+    table := Ets new: #factorySecretEnvRace type: #set
+    ids := (1 to: 50) asList
+    [
+      ids do: [:i | [table at: i put: (SecretEnv from: #{"TOKEN" => "raced-value"})] fork]
+      200 timesRepeat: [table size < ids size ifTrue: [Timer sleep: 50]]
+      self assert: table size equals: ids size
+      // one built under a key that was later replaced would not decrypt
+      ids do: [:i | self assert: ((table at: i) values at: "TOKEN") equals: "raced-value"]
+    ]
+      ensure: [
+        table delete
+        // environments made before this test still need the old key
+        previous isNil ifFalse: [
+          PersistentTerm erase: #factory_secret_env_key
+          PersistentTerm at: #factory_secret_env_key ifAbsentPut: [previous]
+        ]
+      ]
