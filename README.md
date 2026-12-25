@@ -777,8 +777,10 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   something is missing. Of all patches together you get the first 400,000 bytes
   (`truncated` says if one was cut), while `stat` lists up to 200 files. Secrets that the
   definition names are masked. The service doesn't use the git configuration of the
-  clone, where an agent can enter programs to run, nor yours. For files kept in Git
-  LFS it therefore shows a change where there is none. 404 also means that there is
+  clone, where an agent can enter programs to run, nor yours. Of a changed file
+  in Git LFS you see the hash and the size, not the contents. Each clone may take 20
+  seconds; with well over 1,000 files in Git LFS that may not be enough, and `problem`
+  says that it can't be compared. 404 also means that there is
   no workspace yet, or that an older build made it, which didn't record the commit.
 - **When something can't be done**, the answer says what to do. 400: the request
   is wrong. 503 with `Retry-After`: not now, for example while the definition is
