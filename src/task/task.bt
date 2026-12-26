@@ -49,6 +49,11 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// otherwise, the task first asks a person, as at a gate. If the job, this actor or
 /// the node dies, it is all done again; what was pushed already stays as it is.
 ///
+/// **Exit checks.** The commands that have to pass before a stage is left are run by
+/// the service too, in a `CheckJob`. A check has no agent but a slot, as it is work for
+/// the machine like a run. What came of it is on disk before anything follows from it. If
+/// the job, this actor or the node dies meanwhile, the check is run again.
+///
 /// **After other tasks.** One that waits for others (`Dependency`) has no slot, no
 /// run and no workspace before the first stage. The dispatcher finds out how it
 /// stands with them (`dependency:`); each result goes into the journal before
@@ -130,6 +135,14 @@ typed Server subclass: Task
   state: pushCall :: PendingCall | Nil = nil
   /// Failures in a row that may go away.
   state: pushFailures :: Integer = 0
+
+  // The exit check.
+  state: checkJob :: CheckJob | Nil = nil
+  state: checkCall :: PendingCall | Nil = nil
+  /// That it starts is on disk, and nothing came of it yet.
+  state: checkEntered :: Boolean = false
+  /// Failures in a row to run one at all, that may go away.
+  state: checkFailures :: Integer = 0
 
   /// What the agents were refused since the last turn that ended.
   state: refused :: RefusedCalls = RefusedCalls new
@@ -243,6 +256,14 @@ typed Server subclass: Task
       number: self number
       after: self after
       mission: self mission
+      check: self checkLine
+
+  /// What there is to say of the exit checks, or nil.
+  checkLine -> String | Nil =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk checkLine;
+      _ -> nil
+    ]
 
   /// With the news about those that it still waits for.
   after -> List(Dependency) =>
@@ -265,7 +286,7 @@ typed Server subclass: Task
     self.heldFor notNil ifTrue: [^#held]
     self.journalProblem notNil ifTrue: [^#recording]
     self.cancelling ifTrue: [^#cancelling]
-    (self.run notNil or: [self.pushCall notNil]) ifTrue: [^#running]
+    (self.run notNil or: [self.pushCall notNil or: [self.checkCall notNil]]) ifTrue: [^#running]
     self.waitingFor notNil ifTrue: [^#waiting]
     self openedGate notNil ifTrue: [^#gate]
     self.slot =:= #wanted ifTrue: [#queued] ifFalse: [#starting]
@@ -295,6 +316,7 @@ typed Server subclass: Task
     self.goAhead := true
     self.retried := true
     self.pushFailures := 0
+    self.checkFailures := 0
     changeable := self.position after select: [:d :: Dependency | d mayChange]
     self.asksAgain := changeable collect: [:d :: Dependency | d taskId]
     // What the last run came to may be long out of date.
@@ -448,6 +470,13 @@ typed Server subclass: Task
       self.pushJob := nil
       ^self pushEnded: pushed
     ]
+    check := self.checkCall
+    checked := check isNil ifTrue: [nil] ifFalse: [check answerIn: msg]
+    checked isNil ifFalse: [
+      self.checkCall := nil
+      self.checkJob := nil
+      ^self checkEnded: checked
+    ]
     call := self.call
     answer := call isNil ifTrue: [nil] ifFalse: [call answerIn: msg]
     answer isNil ifFalse: [
@@ -571,7 +600,8 @@ typed Server subclass: Task
     // Also what a person said about them.
     (event kind =:= #DependencyFound and: [self hasFindingsToWrite not])
       ifTrue: [self answered: nil]
-    (#(#RunTurnCompleted, #StageEntered) includes: event kind) ifTrue: [self.goAhead := false]
+    (#(#RunTurnCompleted, #StageEntered, #CheckStarted) includes: event kind)
+      ifTrue: [self.goAhead := false]
     starter := self.starter
     starter isNil ifFalse: [
       starter reply: (self.startAnswer ifNil: [self.taskId])
@@ -675,7 +705,7 @@ typed Server subclass: Task
       ^self write: (JournalEvent taskCancelled: "cancelled by a person")
     ]
     (self.run notNil and: [self.asked notNil or: [self.ending]]) ifTrue: [^nil]
-    self.pushCall isNil ifFalse: [^nil]
+    (self.pushCall isNil and: [self.checkCall isNil]) ifFalse: [^nil]
     walk := self.walk
     // An earlier build left the task here.
     (walk isNil or: [self.position isOld]) ifTrue: [^self load]
@@ -819,6 +849,7 @@ typed Server subclass: Task
       _ :: AwaitGate -> self endRun ifTrue: [self releaseSlot];
       _ :: FinishTask ->
         self endRun ifTrue: [self write: (JournalEvent taskCompleted: "completed")];
+      x :: RunCheck -> self runCheck: x;
       x :: HoldTask -> self hold: x
     ]
     nil
@@ -869,7 +900,7 @@ typed Server subclass: Task
   push: x :: SendTurn by: found :: Result(PushStep, String) -> Nil =>
     self.leaving isNil ifFalse: [^nil]
     found isError ifTrue: [^self waitFor: found error]
-    step := found unwrap
+    step := found unwrap withChecks: self checked
     asked := x push
     given := asked isNil ifTrue: [nil] ifFalse: [asked answer]
     (given notNil and: [asked isApproved not]) ifTrue: [
@@ -940,6 +971,83 @@ typed Server subclass: Task
           waitFor: why
           thenAfter: (self.settings backoff intervalForAttempt: self.pushFailures - 1)
       ]
+
+  /// What the exit checks of this task came to; the last of each.
+  checked -> List(CheckResult) =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk checked;
+      _ -> #()
+    ]
+
+  // --- Exit checks ---
+
+  /// Its agent has to be gone, as neither works next to the other. If the operator's
+  /// permissions or the definition changed since the task began, it waits.
+  runCheck: x :: RunCheck -> Nil =>
+    self endRun ifFalse: [^nil]
+    current := [self.store current] on: Error do: [:_ | nil]
+    walk := self.walk
+    made := CheckStep
+      of: x
+      sharedWith: (walk isNil ifTrue: [#()] ifFalse: [walk workers])
+      in: current
+      task: self.taskId
+      settings: self.settings
+    made isError ifTrue: [^self waitFor: made error]
+    step := made unwrap
+    self.waitingFor := nil
+    (self hasSlotFor: CheckStep slotName) ifFalse: [^nil]
+    self.checkEntered ifFalse: [
+      self.checkEntered := true
+      ^self write: (JournalEvent checkStarted: x stage run: step command directory: step directory)
+    ]
+    job := CheckJob spawn
+    self.checkJob := job
+    self.checkCall := PendingCall send: #run:owner: to: job withArguments: #(step, self)
+    nil
+
+  checkEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    answer match: [
+      Result ok: {#done, result :: CheckResult} -> [
+        self.checkFailures := 0
+        self.busyRuns := 0
+        self.checkEntered := false
+        self write: (result eventIn: (self stage ifNil: [""]))
+      ] value;
+      Result ok: {#busy, why} -> [
+        self.busyRuns := self.busyRuns + 1
+        self
+          waitFor: "{why}"
+          thenAfter: (self.settings backoff intervalForAttempt: self.busyRuns - 1)
+      ] value;
+      Result error: e -> self checkFailed: e;
+      _ -> nil
+    ]
+    nil
+
+  /// The command was not even started, or its job died. As `pushFailed:`.
+  checkFailed: e :: Exception -> Nil =>
+    why := "the exit check could not be run: {e hint ifNil: [e message]}" take: 1000
+    self.checkFailures := self.checkFailures + 1
+    lasting := #(#argument_error, #not_found) includes: e kind
+    (lasting or: [self.checkFailures >= self.settings maxAttempts])
+      ifTrue: [self holdFor: why action: "mend the cause, then retry or cancel the task"]
+      ifFalse: [
+        self
+          waitFor: why
+          thenAfter: (self.settings backoff intervalForAttempt: self.checkFailures - 1)
+      ]
+
+  /// Its processes go with the job; see `CheckGuard`.
+  stopCheck -> Nil =>
+    job := self.checkJob
+    call := self.checkCall
+    self.checkJob := nil
+    self.checkCall := nil
+    self.checkEntered := false
+    call isNil ifFalse: [call cancel]
+    job isNil ifFalse: [[job kill] on: Error do: [:_ | nil]]
+    nil
 
   /// A `git push` that has begun may still reach the server.
   stopPush -> Nil =>
@@ -1058,7 +1166,11 @@ typed Server subclass: Task
       ^false
     ]
     self.waitingFor := nil
-    next := spec unwrap harnessType
+    self hasSlotFor: spec unwrap harnessType
+
+  /// Whether the task has a slot for `next`, the harness of a run or `CheckStep slotName`.
+  /// If not, asks for one.
+  hasSlotFor: next :: String -> Boolean =>
     (self.slot =:= #held and: [self.slotFor =:= next]) ifTrue: [^true]
     self.slot := #wanted
     // The retry was a test of the harness the task was held for, not of this one.
@@ -1200,6 +1312,7 @@ typed Server subclass: Task
   /// What it still reports is ignored.
   stopRun -> Nil =>
     self stopPush
+    self stopCheck
     run := self.run
     run isNil ifTrue: [^nil]
     self.leaving := self.runRef
