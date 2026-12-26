@@ -612,11 +612,11 @@ first.
 6. **`repository`** for a task. Can be done at any time.
 7. **`factory mission plan`.** It starts a task for one worker without the blueprint. Today a
    task always starts with the foreman, and the last message of a task without a blueprint
-   isn't kept. The planner is an ordinary worker of your definition, with the level `edit`. The
-   planner is told the names of your repositories and checks. A plan that isn't valid goes back
-   to it, three times at most. Until then, let any agent
-   session of yours write the file.
-8. **`replan: true`**.
+   isn't kept. The planner is an ordinary worker of your definition, with the level `edit`,
+   and is told the names of your repositories and checks. A plan that isn't valid goes back
+   to it, three times at most. Until this step is built, any agent session of yours can
+   write the file.
+8. **`replan: true`**, as in the campaign above.
 
 **I would stop after step 3 and use it for a real epic** before deciding on the rest.
 
