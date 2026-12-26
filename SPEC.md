@@ -525,9 +525,10 @@ attempt, like the skills.
 ### Dashboard, JSON API and the command `factory`
 
 The dashboard listens on 127.0.0.1. It opens on the inbox, where a person answers all that
-waits for them. Its other pages list the tasks and missions, show the stages of a task or the waves of
-a mission with what has happened, runs, tokens and journals, and start a task. The JSON API does the same, and starts and cancels missions. **There is no login:** every program and user on the machine
-can use it. Requests of other web pages are refused.
+waits for them. Its other pages list the tasks and missions, show the stages of a task or
+the waves of a mission with what has happened, runs, tokens and journals, and start a task.
+The JSON API does the same, and starts and cancels missions. **There is no login:** every
+program and user on the machine can use it. Requests of other web pages are refused.
 
 What waits for a person is one list (`Inbox`, `GET /api/inbox`): gates, pushes, held tasks,
 questions of missions, and missions at a limit. It is computed from the journals and from
