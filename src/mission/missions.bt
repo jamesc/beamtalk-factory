@@ -1,0 +1,538 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Missions — carries out the open missions: starts their tasks when it is their
+/// turn, records what comes of each, and asks a person when it needs one.
+///
+/// What comes next is computed from the recorded events (`MissionState nextStep`).
+/// Everything is recorded before anything follows from it, so after a crash of this
+/// actor or of the service it goes on from the files.
+///
+/// - **Tasks.** The `Dispatcher` starts them. A `MissionKey` goes with each, and
+///   if the answer got lost it is asked again, and answers the task that is there.
+/// - **News.** The dispatcher says how it stands with the tasks that are under way,
+///   as it does for a task that waits for others: met, failed, or not decided yet.
+///   Each tick tells it again which those are, so a new dispatcher knows it too.
+/// - **Trouble.** If a task can't be started, it is tried again after a while. If
+///   the journal can't be written, all is read again. One mission that can't be
+///   read or fails here doesn't stop the others.
+///
+/// It never waits for the dispatcher to start or cancel something, and the
+/// dispatcher never waits for it.
+typed Server subclass: Missions
+  state: settings :: FactorySettings
+  /// The journal of the missions, and that of the tasks.
+  late state: journal :: Journal
+  late state: taskJournal :: Journal
+  late state: dispatcher :: Dispatcher
+  /// The open ones, by id; nil until they are read.
+  state: open :: Dictionary(String, MissionState) | Nil = nil
+  /// Those that this build can't go on with, and why.
+  state: broken :: Dictionary(String, String) = #{}
+  /// A write failed, so the files have to be read again.
+  state: isDamaged :: Boolean = false
+
+  /// The task that each mission has asked for, and since when.
+  state: calls :: Dictionary(String, Tuple) = #{}
+  /// The cancels that are under way, by task.
+  state: cancels :: Dictionary(String, PendingCall) = #{}
+  /// Why the last start of a mission didn't work, how often in a row, and when it is
+  /// tried again.
+  state: troubles :: Dictionary(String, String) = #{}
+  state: failures :: Dictionary(String, Integer) = #{}
+  state: notBefore :: Dictionary(String, Integer) = #{}
+  /// What was last said about a task that isn't decided yet.
+  state: news :: Dictionary(String, String) = #{}
+
+  state: tickMs :: Integer = 5000
+  /// How long a start may take until it is asked for again.
+  state: startMs :: Integer = 60000
+
+  now -> Integer => Time monotonic: #millisecond
+
+  initialize -> Nil =>
+    self continueWith: #begin
+    nil
+
+  begin -> Nil =>
+    (self hasField: #journal)
+      ifFalse: [self.journal := (Journal named: #factory_mission_journal) unwrap]
+    (self hasField: #taskJournal)
+      ifFalse: [self.taskJournal := (Journal named: #factory_journal) unwrap]
+    (self hasField: #dispatcher)
+      ifFalse: [self.dispatcher := (Dispatcher named: #factory_dispatcher) unwrap]
+    self tick
+
+  tick -> Nil =>
+    self look
+    Timer send: #tick to: self after: self.tickMs
+    nil
+
+  /// Goes on with every mission as far as that is possible now.
+  look -> Nil =>
+    self load
+    open := self.open
+    open isNil ifTrue: [^nil]
+    open keys asList do: [:id | self goOn: id]
+    nil
+
+  /// Reads the open missions, unless that is done and nothing went wrong since.
+  load -> Nil =>
+    (self.open notNil and: [self.isDamaged not]) ifTrue: [^nil]
+    found := [
+      self.isDamaged ifTrue: [self.journal reload]
+      self.journal openTasks collect: [:state :: TaskState | state taskId]
+    ]
+      on: Error
+      do: [:e |
+        Logger warning: "missions: the journal does not answer: {e hint ifNil: [e message]}"
+        ^nil
+      ]
+    open :: Dictionary(String, MissionState) := #{}
+    broken :: Dictionary(String, String) := #{}
+    found do: [:id |
+      (self read: id) match: [
+        Result ok: state -> open := open at: id put: state;
+        Result error: why -> broken := broken at: id put: why
+      ]
+    ]
+    self.open := open
+    self.broken := broken
+    self.isDamaged := false
+    nil
+
+  read: id :: String -> Result(MissionState, String) =>
+    [Result ok: (MissionState of: (self.journal events: id))]
+      on: Error
+      do: [:e | Result error: (e hint ifNil: [e message])]
+
+  // --- For people ---
+
+  /// Starts a mission and answers its id. If `unlessOpen`, an open one with the same
+  /// name is enough; its id is then answered as `{#open, id}`.
+  begin: plan :: MissionPlan
+      unlessOpen: unlessOpen :: Boolean
+      by: who :: String
+      through: through :: String -> Tuple(Symbol, String) =>
+    open := self opened
+    same := open values asList
+      detect: [:s :: MissionState | s plan name =:= plan name]
+      ifNone: [nil]
+    (unlessOpen and: [same notNil]) ifTrue: [^{#open, same missionId}]
+    last := self.journal taskIds inject: 0 into: [:most :id | most max: (MissionState numberIn: id)]
+    id := "M{last + 1}"
+    event := JournalEvent
+      kind: #MissionCreated
+      data: #{"plan" => plan asRecord, "who" => who, "through" => through}
+    self write: event in: id
+    self soon
+    {#started, id}
+
+  pause: id :: String by: who :: String through: through :: String -> Boolean =>
+    state := self openedWith: id
+    state isCancelling ifTrue: [self refuse: "{id} is being cancelled"]
+    state pausedFor isNil ifFalse: [self refuse: "{id} is paused already"]
+    self
+      write: (JournalEvent
+        kind: #MissionPaused
+        data: #{"reason" => "you paused it", "who" => who, "through" => through}
+      )
+      in: id
+    true
+
+  /// `tasks` and `tokens` are new limits, or nil for those that it has.
+  resume: id :: String
+      tasks: tasks :: Integer | Nil
+      tokens: tokens :: Integer | Nil
+      by: who :: String
+      through: through :: String -> Boolean =>
+    state := self openedWith: id
+    state isCancelling ifTrue: [self refuse: "{id} is being cancelled"]
+    state pausedFor isNil ifTrue: [self refuse: "{id} is not paused"]
+    next := state withTaskLimit: (tasks ifNil: [state taskLimit])
+      |> withTokenLimit: (tokens ifNil: [state tokenLimit])
+      |> withPausedFor: nil
+    why := self limitReachedBy: next
+    why isNil ifFalse: [self refuse: "{id} would pause again at once: {why}"]
+    self
+      write: (JournalEvent
+        kind: #MissionResumed
+        data: #{
+          "taskLimit" => next taskLimit,
+          "tokenLimit" => next tokenLimit,
+          "who" => who,
+          "through" => through
+        }
+      )
+      in: id
+    self soon
+    true
+
+  /// Ends a mission for good. True once that is recorded; its tasks are cancelled after
+  /// that.
+  cancel: id :: String by: who :: String through: through :: String -> Boolean =>
+    state := self openedWith: id
+    state isCancelling ifTrue: [^true]
+    self
+      write: (JournalEvent kind: #MissionCancelling data: #{"who" => who, "through" => through})
+      in: id
+    self soon
+    true
+
+  /// Answers the question `number` of a mission. True once that is recorded. The same
+  /// answer to the same question again, as after a double click, is taken for the first.
+  answer: id :: String
+      question: number :: Integer
+      text: text :: String
+      by: who :: String
+      through: through :: String -> Boolean =>
+    given := MissionAnswer in: text
+    known := self stateOf: id
+    known isNil ifTrue: [self unknown: id]
+    (known answers at: number ifAbsent: [nil]) =:= given asText ifTrue: [^true]
+    state := self openedWith: id
+    (state questions includes: number)
+      ifFalse: [self refuse: "question {number} of {id} is not open; look at the mission"]
+    choices := state choicesFor: number
+    (choices includes: given kind) ifFalse: [
+      self refuse: "an answer to question {number} of {id} begins with one of these words: {MissionAnswer choices: choices}"
+    ]
+    self
+      write: (JournalEvent
+        kind: #MissionAnswered
+        data: #{
+          "question" => number,
+          "answer" => given kind,
+          "words" => given words,
+          "who" => who,
+          "through" => through
+        }
+      )
+      in: id
+    self soon
+    true
+
+  /// The mission `id`, open or over, or nil.
+  stateOf: id :: String -> MissionState | Nil =>
+    found := self opened at: id ifAbsent: [nil]
+    found isNil ifFalse: [^found]
+    (self.journal task: id) isNil ifTrue: [^nil]
+    MissionState of: (self.journal events: id)
+
+  /// The ids of all, the newest first.
+  ids -> List(String) =>
+    found := self.journal tasks collect: [:s :: TaskState | s taskId]
+    found sort: [:a :b | (MissionState numberIn: a) > (MissionState numberIn: b)]
+
+  /// The open ones, the oldest first.
+  openMissions -> List(MissionState) =>
+    self opened values asList
+      sort: [:a :b | (MissionState numberIn: a missionId) < (MissionState numberIn: b missionId)]
+
+  /// What is known about the tasks under way that isn't recorded, by task.
+  newsOfTasks -> Dictionary(String, String) => self.news
+
+  /// Why a mission can't start its next task at the moment, by mission.
+  troublesOfMissions -> Dictionary(String, String) => self.troubles
+
+  /// What is wrong, a line for each.
+  problems -> List(String) =>
+    self.open isNil ifTrue: [^#("missions: their journal is not read yet")]
+    self.broken keys asList sort
+      collect: [:id | "mission {id} does not go on: {self.broken at: id}"]
+
+  // --- Refusals ---
+  opened -> Dictionary(String, MissionState) =>
+    self load
+    open := self.open
+    (open isNil or: [self.isDamaged]) ifTrue: [
+      Error
+        signalKind: #resource_error
+        class: #Missions
+        selector: #opened
+        hint: "the journal of the missions does not answer; try again in a moment"
+    ]
+    open
+
+  openedWith: id :: String -> MissionState =>
+    found := self opened at: id ifAbsent: [nil]
+    found isNil ifFalse: [^found]
+    why := self.broken at: id ifAbsent: [nil]
+    why isNil ifFalse: [self refuse: "this build can't go on with {id}: {why}"]
+    (self.journal task: id) isNil ifTrue: [self unknown: id]
+    self refuse: "{id} is over"
+
+  unknown: id :: String -> Never =>
+    Error
+      signalKind: #not_found
+      class: #Missions
+      selector: #mission:
+      hint: "there is no mission {id take: 40}"
+
+  refuse: why :: String -> Never =>
+    Error signalKind: #argument_error class: #Missions selector: #mission: hint: why
+
+  // --- Recording ---
+  write: event :: JournalEvent in: id :: String -> MissionState =>
+    stamped := [self.journal append: event task: id]
+      on: Error
+      do: [:e |
+        // A change made here would be undone by the error, so a message does it.
+        Timer send: #damaged to: self after: 0
+        e signal
+      ]
+    before := (self.open ifNil: [#{}]) at: id ifAbsent: [MissionState new]
+    after := before applying: stamped
+    open := self.open ifNil: [#{}]
+    self.open := after isOpen ifTrue: [open at: id put: after] ifFalse: [open removeKey: id]
+    after
+
+  // --- Going on ---
+  soon -> Nil =>
+    Timer send: #look to: self after: 0
+    nil
+
+  /// As far as `id` can go now. An error stays with this mission; it is tried again
+  /// at the next tick.
+  goOn: id :: String -> Nil =>
+    [
+      self tellWanted: id
+      more := true
+      [more] whileTrue: [more := self step: id]
+    ]
+      on: Error
+      do: [:e |
+        why := e hint ifNil: [e message]
+        Logger warning: "mission {id}: {why}"
+        self.troubles := self.troubles at: id put: why
+      ]
+    nil
+
+  /// Tells the dispatcher which tasks the mission waits for.
+  tellWanted: id :: String -> Nil =>
+    state := (self.open ifNil: [#{}]) at: id ifAbsent: [nil]
+    under := (state isNil or: [state isCancelling]) ifTrue: [#()] ifFalse: [state under]
+    ids := under flatMap: [:t :: MissionTask |
+      task := t taskId
+      task isNil ifTrue: [#()] ifFalse: [#(task)]
+    ]
+    self.dispatcher mission: id waitsFor: ids for: self!
+    nil
+
+  /// Does the next step of a mission. True if there may be another one at once.
+  step: id :: String -> Boolean =>
+    state := (self.open ifNil: [#{}]) at: id ifAbsent: [nil]
+    state isNil ifTrue: [^false]
+    self dropOldCall: id
+    // Until it is known what came of that, nothing else is decided.
+    (self.calls includesKey: id) ifTrue: [^false]
+    state nextStep match: [
+      #wait -> false;
+      #cancel -> self cancelTasksOf: id;
+      #pause -> self pause: id because: state whyAtTaskLimit;
+      #ask -> self record: #MissionAsked data: #{"prompt" => "is the goal reached?"} in: id;
+      #complete -> self end: id as: #MissionCompleted data: #{"outcome" => "approved"};
+      t :: MissionTask -> self start: t in: state;
+      _ -> false
+    ]
+
+  record: kind :: Symbol data: data :: Dictionary in: id :: String -> Boolean =>
+    self write: (JournalEvent kind: kind data: data) in: id
+    true
+
+  pause: id :: String because: why :: String -> Boolean =>
+    self
+      record: #MissionPaused
+      data: #{"reason" => why, "who" => "the service", "through" => "a limit"}
+      in: id
+
+  end: id :: String as: kind :: Symbol data: data :: Dictionary -> Boolean =>
+    self record: kind data: data in: id
+    self.troubles := self.troubles removeKey: id
+    self.failures := self.failures removeKey: id
+    self.notBefore := self.notBefore removeKey: id
+    self tellWanted: id
+    false
+
+  start: t :: MissionTask in: state :: MissionState -> Boolean =>
+    id := state missionId
+    self now < (self.notBefore at: id ifAbsent: [self now]) ifTrue: [^false]
+    why := self limitReachedBy: state
+    why isNil ifFalse: [^self pause: id because: why]
+    key := t nextKey: id
+    call := PendingCall
+      send: #startFor:prompt:
+      to: self.dispatcher
+      withArguments: #(key, t plan promptFor: state plan goal words: t words)
+    self.calls := self.calls at: id put: {call, key, self now}
+    false
+
+  /// Why `state` may start no more tasks, or nil.
+  limitReachedBy: state :: MissionState -> String | Nil =>
+    state isAllSettled ifTrue: [^nil]
+    state isAtTaskLimit ifTrue: [^state whyAtTaskLimit]
+    limit := state tokenLimit
+    limit isNil ifTrue: [^nil]
+    used := self tokensOf: state missionId
+    used < limit
+      ifTrue: [nil]
+      ifFalse: ["its tasks have used {used} tokens, and {limit} is the limit"]
+
+  /// What the tasks of a mission have used, without what was read from a cache. Some
+  /// backends don't tell that apart, and then all counts.
+  tokensOf: id :: String -> Integer =>
+    dir := self.taskJournal directory
+    self tasksOf: id
+      |> inject: 0
+         into: [:sum :state :: TaskState |
+           digest := JournalReader digest: dir task: state taskId from: nil
+           usage := digest isNil ifTrue: [TokenCount new] ifFalse: [digest usage]
+           sum + usage total - usage cacheRead
+         ]
+
+  /// Every task that was started for the mission, also one that it doesn't know of yet.
+  tasksOf: id :: String -> List(TaskState) =>
+    self.taskJournal tasks select: [:state :: TaskState |
+      key := state mission
+      key notNil and: [key mission =:= id]
+    ]
+
+  /// An answer that doesn't come is asked for again.
+  dropOldCall: id :: String -> Nil =>
+    found := self.calls at: id ifAbsent: [nil]
+    found isNil ifTrue: [^nil]
+    {call, _, since} := found
+    self now - since < self.startMs ifTrue: [^nil]
+    call cancel
+    self.calls := self.calls removeKey: id
+    nil
+
+  /// Whether `msg` is what the dispatcher says about a start.
+  takeStart: msg :: Object -> Boolean =>
+    self.calls keys asList do: [:id |
+      {call, key, _} := self.calls at: id
+      answer := call answerIn: msg
+      answer isNil ifFalse: [
+        self.calls := self.calls removeKey: id
+        answer match: [
+          Result ok: task -> self begun: key as: task;
+          Result error: e -> self notBegun: id because: (e hint ifNil: [e message])
+        ]
+        ^true
+      ]
+    ]
+    false
+
+  begun: key :: MissionKey as: task :: String -> Nil =>
+    id := key mission
+    self.failures := self.failures removeKey: id
+    self.notBefore := self.notBefore removeKey: id
+    self.troubles := self.troubles removeKey: id
+    [
+      state := self.taskJournal task: task
+      number := state isNil ifTrue: [nil] ifFalse: [state number]
+      self
+        record: #MissionTaskStarted
+        data: #{"name" => key name, "try" => key attempt, "task" => task, "number" => number}
+        in: id
+    ]
+      on: Error
+      do: [:e |
+        // It is asked for again, and answers the same task.
+        ^self notBegun: id because: (e hint ifNil: [e message])
+      ]
+    self goOn: id
+
+  notBegun: id :: String because: why :: String -> Nil =>
+    count := (self.failures at: id ifAbsent: [0]) + 1
+    wait := self.settings backoff intervalForAttempt: count
+    self.failures := self.failures at: id put: count
+    self.notBefore := self.notBefore at: id put: self now + wait
+    self.troubles := self.troubles at: id put: why
+    Timer send: #look to: self after: wait + 1
+    nil
+
+  // --- What becomes of the tasks ---
+
+  /// From the dispatcher.
+  found: found :: DependencyFinding -> Nil =>
+    open := self.open
+    open isNil ifTrue: [^nil]
+    open values asList do: [:state :: MissionState |
+      state under do: [:t :: MissionTask |
+        t taskId =:= found taskId ifTrue: [^self found: found about: t in: state]
+      ]
+    ]
+    nil
+
+  found: found :: DependencyFinding about: t :: MissionTask in: state :: MissionState -> Nil =>
+    state isCancelling ifTrue: [^nil]
+    found state =:= #waiting ifTrue: [
+      self.news := self.news at: found taskId put: found how
+      ^nil
+    ]
+    self.news := self.news removeKey: found taskId
+    [
+      self
+        record: #MissionTaskEnded
+        data: #{
+          "name" => t name,
+          "try" => t tries,
+          "task" => found taskId,
+          "state" => (found state =:= #met ifTrue: ["met"] ifFalse: ["failed"]),
+          "how" => found how,
+          "pullRequests" => (found pullRequests collect: [:a :: PullAnswer | a asJson])
+        }
+        in: state missionId
+    ]
+      on: Error
+      do: [:_ |
+        // It is told again: a tick tells the dispatcher that this one is still awaited.
+        ^nil
+      ]
+    self goOn: state missionId
+
+  // --- Cancelling ---
+
+  /// Cancels the tasks that are open, and ends the mission once there is none and none
+  /// is being started. They are looked up in their journal, since the last one may have
+  /// been started without this actor having heard of it.
+  cancelTasksOf: id :: String -> Boolean =>
+    (self.dispatcher isStartingFor: id) ifTrue: [^false]
+    open := (self tasksOf: id) select: [:state :: TaskState | state isOpen]
+    open isEmpty
+      ifTrue: [^self end: id as: #MissionCancelled data: #{"reason" => "a person cancelled it"}]
+    open do: [:state :: TaskState |
+      task := state taskId
+      (self.cancels includesKey: task) ifFalse: [
+        call := PendingCall send: #cancel: to: self.dispatcher withArguments: #(task)
+        self.cancels := self.cancels at: task put: call
+      ]
+    ]
+    false
+
+  /// Whether `msg` is what the dispatcher says about a cancel. If it didn't work, the
+  /// next tick asks again.
+  takeCancel: msg :: Object -> Boolean =>
+    self.cancels keys asList do: [:task |
+      answer := (self.cancels at: task) answerIn: msg
+      answer isNil ifFalse: [
+        self.cancels := self.cancels removeKey: task
+        answer isOk ifTrue: [self soon]
+        ^true
+      ]
+    ]
+    false
+
+  handleInfo: msg :: Object -> Nil =>
+    ((self takeStart: msg) or: [self takeCancel: msg]) ifTrue: [^nil]
+    msg match: [
+      #tick -> self tick;
+      #look -> self look;
+      #damaged -> [
+        self.isDamaged := true
+        self look
+      ] value;
+      _ -> nil
+    ]
+    nil

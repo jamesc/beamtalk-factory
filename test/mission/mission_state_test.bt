@@ -1,0 +1,164 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a mission does next, from its events alone.
+TestCase subclass: MissionStateTest
+
+  plan: text => (PlanReader read: text) unwrap
+
+  /// `b` waits for `a`; `c` is in a wave of its own.
+  text =>
+    "mission: m\ngoal: g\nwaves:\n  - name: one\n    tasks:\n      a: \{text: do a}\n      b: \{text: do b, after: [a]}\n      x: \{text: do x}\n  - name: two\n    tasks:\n      c: \{text: do c}\n"
+
+  state => self stateOf: self text
+
+  stateOf: text =>
+    created := JournalEvent
+      kind: #MissionCreated
+      data: #{"plan" => (self plan: text) asRecord, "who" => "ann", "through" => "a test"}
+    MissionState new applying: (created stamped: 1 task: "M1" at: 5)
+
+  on: state kind: kind data: data =>
+    event := JournalEvent kind: kind data: data
+    state applying: (event stamped: state lastEventId + 1 task: "M1" at: 6)
+
+  start: name in: state =>
+    tries := (state taskNamed: name) tries + 1
+    self
+      on: state
+      kind: #MissionTaskStarted
+      data: #{"name" => name, "try" => tries, "task" => "t-{name}-{tries}", "number" => 4}
+
+  end: name as: how in: state =>
+    self
+      on: state
+      kind: #MissionTaskEnded
+      data: #{"name" => name, "try" => 1, "task" => "t", "state" => how, "how" => "so"}
+
+  meet: names in: state =>
+    names inject: state into: [:s :name | self end: name as: "met" in: (self start: name in: s)]
+
+  answer: words to: number in: state =>
+    given := MissionAnswer in: words
+    self
+      on: state
+      kind: #MissionAnswered
+      data: #{
+        "question" => number,
+        "answer" => given kind,
+        "words" => given words,
+        "who" => "ann",
+        "through" => "a test"
+      }
+
+  names: tasks => tasks collect: [:t | t name]
+
+  testTheOrderOfThePlan =>
+    s := self state
+    self assert: s status equals: "running"
+    self assert: (self names: s ready) equals: #("a", "x")
+    self assert: s nextStep name equals: "a"
+    s := self start: "a" in: s
+    self assert: s nextStep name equals: "x"
+    s := self start: "x" in: s
+    self assert: s nextStep equals: #wait
+    s := self end: "a" as: "met" in: s
+    self assert: s nextStep name equals: "b"
+    s := self end: "x" as: "met" in: s
+    // The wave isn't over yet, so `c` has to wait.
+    s := self start: "b" in: s
+    self assert: s nextStep equals: #wait
+    s := self end: "b" as: "met" in: s
+    self assert: s nextStep name equals: "c"
+
+  testAtMostSoManyAtOnce =>
+    text := "mission: m\ngoal: g\nlimits: \{atOnce: 1}\nwaves:\n  - name: one\n    tasks:\n      a: \{text: do a}\n      b: \{text: do b}\n"
+    s := self start: "a" in: (self stateOf: text)
+    self assert: s nextStep equals: #wait
+    // One that failed takes no room.
+    self assert: (self end: "a" as: "failed" in: s) nextStep name equals: "b"
+
+  testAFailedTaskAsks =>
+    s := self end: "a" as: "failed" in: (self start: "a" in: self state)
+    self assert: s questions equals: #(3)
+    // An independent one goes on.
+    self assert: s nextStep name equals: "x"
+    s := self meet: #("x") in: s
+    self assert: s nextStep equals: #wait
+    self assert: s status equals: "asking"
+    again := self answer: "again: use tabs: not blanks" to: 3 in: s
+    self assert: again questions equals: #()
+    self assert: again nextStep name equals: "a"
+    self assert: again nextStep words equals: "use tabs: not blanks"
+    self assert: (again nextStep nextKey: "M1") attempt equals: 2
+    without := self answer: "without" to: 3 in: s
+    self assert: without nextStep name equals: "b"
+
+  testTheOwnerDecidesAtTheEnd =>
+    s := self meet: #("a", "b", "x", "c") in: self state
+    self assert: s nextStep equals: #ask
+    s := self on: s kind: #MissionAsked data: #{"prompt" => "?"}
+    number := s lastEventId
+    self assert: s nextStep equals: #wait
+    self assert: s questions equals: #(number)
+    self assert: s status equals: "asking"
+    self assert: (self answer: "approved" to: number in: s) nextStep equals: #complete
+    no := self answer: "no: the old one is there" to: number in: s
+    self assert: no nextStep equals: #wait
+    self assert: no pausedFor equals: "the goal is not reached, as you said: the old one is there"
+
+  testTheLimitOfTasks =>
+    text := "mission: m\ngoal: g\nlimits: \{tasks: 1}\nwaves:\n  - name: one\n    tasks:\n      a: \{text: do a}\n      b: \{text: do b}\n"
+    s := self start: "a" in: (self stateOf: text)
+    self assert: s nextStep equals: #pause
+    s := self
+      on: s
+      kind: #MissionPaused
+      data: #{"reason" => s whyAtTaskLimit, "who" => "w", "through" => "t"}
+    self assert: s nextStep equals: #wait
+    self assert: s status equals: "paused"
+    s := self
+      on: s
+      kind: #MissionResumed
+      data: #{"taskLimit" => 2, "tokenLimit" => nil, "who" => "w", "through" => "t"}
+    self assert: s nextStep name equals: "b"
+
+  testTwiceThePlanIsTheDefault =>
+    self assert: self state taskLimit equals: 8
+    self assert: self state plan atOnce equals: 3
+    self assert: self state tokenLimit equals: nil
+
+  testCancelling =>
+    s := self on: self state kind: #MissionCancelling data: #{"who" => "w", "through" => "t"}
+    self assert: s nextStep equals: #cancel
+    s := self on: s kind: #MissionCancelled data: #{"reason" => "r"}
+    self assert: s status equals: "cancelled"
+    self assert: s nextStep equals: #wait
+
+  // --- Limits in the file ---
+  limits: text =>
+    PlanReader read: "mission: m\ngoal: g\nlimits: {text}\nwaves:\n  - name: one\n    tasks:\n      a: \{text: do a}\n"
+
+  testLimitsAreRead =>
+    plan := (self limits: "\{atOnce: 2, tasks: 5, tokens: 20M}") unwrap
+    self assert: #(plan atOnce, plan taskLimit, plan tokenLimit) equals: #(2, 5, 20000000)
+    self assert: (self limits: "\{tokens: 500k}") unwrap tokenLimit equals: 500000
+    self assert: (self limits: "\{tokens: 7}") unwrap tokenLimit equals: 7
+
+  testWrongLimitsAreAllNamed =>
+    self
+      assert: (self limits: "\{atOnce: 0, tasks: many, tokens: 3G, euros: 4}") error
+      equals: #(
+        "'limits' has an unknown field 'euros'; it can have atOnce, tasks, tokens",
+        "'atOnce' of 'limits' must be a whole number of at least 1",
+        "'tasks' of 'limits' must be a whole number of at least 1",
+        "'tokens' of 'limits' must be a whole number, or one such as 500k or 20M"
+      )
+    self
+      assert: (self limits: "3") error
+      equals: #("'limits' of the plan must have a line for each limit, as `atOnce: 3`")
+
+  testAPlanIsTheSameAfterTheJournal =>
+    plan := self plan: self text
+    record :: Dynamic := (Json parse: (Json generate: plan asRecord)) unwrap
+    self assert: (MissionPlan from: record) equals: (plan withTaskLimit: 8)

@@ -1,0 +1,225 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a mission has to do next; see `MissionState nextStep`.
+type MissionStep = #wait | #cancel | #ask | #complete | #pause | MissionTask
+
+/// MissionState — a mission as its journal has it: the fold of its events. What
+/// comes next follows from this alone, so that it is the same after a crash.
+///
+/// | Event | What it says |
+/// |---|---|
+/// | `MissionCreated` | a person started it, with this plan |
+/// | `MissionTaskStarted` | a task was started for a part of the plan |
+/// | `MissionTaskEnded` | that is met, or it has failed; its number is then that of the question |
+/// | `MissionAsked` | nothing is left to do; is the goal reached? |
+/// | `MissionAnswered` | what a person said to a question |
+/// | `MissionPaused`, `MissionResumed` | by a person, or at a limit |
+/// | `MissionCancelling` | a person ends it; its tasks are being cancelled |
+/// | `MissionCompleted`, `MissionCancelled` | it is over |
+///
+/// ## Examples
+/// ```beamtalk
+/// MissionState isId: "M12"    // => true
+/// ```
+typed Value subclass: MissionState
+  field: missionId :: String = ""
+  field: lastEventId :: Integer = 0
+  field: plan :: MissionPlan = MissionPlan new
+  /// In the order of the plan.
+  field: tasks :: List(MissionTask) = #()
+  field: terminalKind :: Symbol | Nil = nil
+  /// How many tasks it has started, and how many it may.
+  field: starts :: Integer = 0
+  field: taskLimit :: Integer = 0
+  field: tokenLimit :: Integer | Nil = nil
+  /// Why it starts no more tasks for now, or nil.
+  field: pausedFor :: String | Nil = nil
+  field: isCancelling :: Boolean = false
+  /// The number of the question whether the goal is reached, while it is open.
+  field: goalQuestion :: Integer | Nil = nil
+  field: isApproved :: Boolean = false
+  /// What was answered to each question.
+  field: answers :: Dictionary(Integer, String) = #{}
+  field: createdAt :: Integer = 0
+  field: updatedAt :: Integer = 0
+
+  class isId: text :: String -> Boolean =>
+    text matchesRegex: "^M[1-9][0-9]\{0,8}\\z"
+
+  /// The number in such an id, or 0.
+  class numberIn: id :: String -> Integer =>
+    (self isId: id) ifTrue: [(id drop: 1) asInteger] ifFalse: [0]
+
+  class of: events :: List(JournalEvent) -> MissionState =>
+    events
+      inject: self new
+      into: [:state :: MissionState :event :: JournalEvent | state applying: event]
+
+  // --- The fold ---
+  applying: event :: JournalEvent -> MissionState =>
+    d := event data
+    base := self withLastEventId: event eventId |> withUpdatedAt: event timestamp
+    event isTerminal
+      ifTrue: [^base withTerminalKind: event kind |> withPausedFor: nil |> withGoalQuestion: nil]
+    event kind match: [
+      #MissionCreated -> self created: d by: event from: base;
+      #MissionTaskStarted -> self started: d from: base;
+      #MissionTaskEnded -> self ended: d as: event eventId from: base;
+      #MissionAsked -> base withGoalQuestion: event eventId;
+      #MissionAnswered -> self answered: d from: base;
+      #MissionPaused -> base withPausedFor: (d at: "reason");
+      #MissionResumed ->
+        base withPausedFor: nil
+          |> withTaskLimit: (d at: "taskLimit")
+          |> withTokenLimit: (d at: "tokenLimit");
+      #MissionCancelling -> base withIsCancelling: true;
+      _ -> base
+    ]
+
+  created: d :: Dictionary(String, Dynamic)
+      by: event :: JournalEvent
+      from: base :: MissionState -> MissionState =>
+    plan := MissionPlan from: (d at: "plan")
+    all := plan waves flatMap: [:wave :: PlanWave |
+      wave tasks collect: [:t :: PlannedTask | MissionTask new: #{#plan => t, #wave => wave name}]
+    ]
+    base withMissionId: event taskId
+      |> withPlan: plan
+      |> withTasks: all
+      |> withTaskLimit: plan mostTasks
+      |> withTokenLimit: plan tokenLimit
+      |> withCreatedAt: event timestamp
+
+  started: d :: Dictionary(String, Dynamic) from: base :: MissionState -> MissionState =>
+    base withStarts: self.starts + 1
+      |> change: (d at: "name")
+         by: [:t :: MissionTask |
+           t withState: #started
+             |> withTries: (d at: "try")
+             |> withTaskId: (d at: "task")
+             |> withNumber: (d at: "number")
+             |> withHow: ""
+             |> withPullRequests: #()
+         ]
+
+  ended: d :: Dictionary(String, Dynamic)
+      as: number :: Integer
+      from: base :: MissionState -> MissionState =>
+    met := (d at: "state") =:= "met"
+    base
+      change: (d at: "name")
+      by: [:t :: MissionTask |
+        t withState: (met ifTrue: [#met] ifFalse: [#failed])
+          |> withHow: (d at: "how")
+          |> withPullRequests: (d at: "pullRequests" ifAbsent: [#()])
+          |> withQuestion: (met ifTrue: [nil] ifFalse: [number])
+      ]
+
+  answered: d :: Dictionary(String, Dynamic) from: base :: MissionState -> MissionState =>
+    given := MissionAnswer kind: (d at: "answer") words: (d at: "words")
+    question := d at: "question"
+    next := base withAnswers: (self.answers at: question put: given asText)
+    given kind match: [
+      "approved" -> next withGoalQuestion: nil |> withIsApproved: true;
+      "no" -> next withGoalQuestion: nil
+        |> withPausedFor: (given words isEmpty
+          ifTrue: ["the goal is not reached, as you said"]
+          ifFalse: ["the goal is not reached, as you said: {given words}"]
+        );
+      _ ->
+        next withTasks: (self.tasks collect: [:t :: MissionTask |
+          t question =:= question ifTrue: [self task: t after: given] ifFalse: [t]
+        ]
+        )
+    ]
+
+  task: t :: MissionTask after: given :: MissionAnswer -> MissionTask =>
+    base := t withQuestion: nil
+    given kind =:= "again"
+      ifTrue: [base withState: #planned |> withWords: given words]
+      ifFalse: [
+        base withState: #dropped
+          |> withHow: (given words isEmpty ifTrue: [t how] ifFalse: [given words])
+      ]
+
+  change: name :: String by: block :: Block(MissionTask, MissionTask) -> MissionState =>
+    self withTasks: (self.tasks
+      collect: [:t :: MissionTask | t name =:= name ifTrue: [block value: t] ifFalse: [t]]
+    )
+
+  // --- What is known ---
+  isOpen -> Boolean => self.terminalKind isNil
+
+  /// `running`, `asking` if nothing goes on without a person, `paused`, `cancelling`,
+  /// `completed` or `cancelled`.
+  status -> String =>
+    self.terminalKind =:= #MissionCompleted ifTrue: [^"completed"]
+    self.terminalKind =:= #MissionCancelled ifTrue: [^"cancelled"]
+    self.isCancelling ifTrue: [^"cancelling"]
+    self.pausedFor notNil ifTrue: [^"paused"]
+    (self questions isNotEmpty and: [self under isEmpty and: [self ready isEmpty]])
+      ifTrue: ["asking"]
+      ifFalse: ["running"]
+
+  taskNamed: name :: String -> MissionTask | Nil =>
+    self.tasks detect: [:t :: MissionTask | t name =:= name] ifNone: [nil]
+
+  /// Those that a task is under way for.
+  under -> List(MissionTask) => self in: #started
+
+  in: state :: MissionTaskState -> List(MissionTask) =>
+    self.tasks select: [:t :: MissionTask | t state =:= state]
+
+  /// Those that may be started now, if there is room: in the first wave that isn't
+  /// over, and after all that they wait for.
+  ready -> List(MissionTask) =>
+    self.plan waves do: [:wave :: PlanWave |
+      names := wave tasks collect: [:t :: PlannedTask | t name]
+      own := self.tasks select: [:t :: MissionTask | names includes: t name]
+      settled := own select: [:t :: MissionTask | t isSettled]
+        |> collect: [:t :: MissionTask | t name]
+      settled size < own size ifTrue: [
+        ^own select: [:t :: MissionTask |
+          t state =:= #planned
+            and: [t plan after allSatisfy: [:name :: String | settled includes: name]]
+        ]
+      ]
+    ]
+    #()
+
+  isAllSettled -> Boolean =>
+    self.tasks allSatisfy: [:t :: MissionTask | t isSettled]
+
+  /// The numbers of the questions that a person can answer now.
+  questions -> List(Integer) =>
+    (self isOpen not or: [self.isCancelling]) ifTrue: [^#()]
+    failed := (self in: #failed) flatMap: [:t :: MissionTask |
+      number := t question
+      number isNil ifTrue: [#()] ifFalse: [#(number)]
+    ]
+    goal := self.goalQuestion
+    goal isNil ifTrue: [failed] ifFalse: [failed add: goal]
+
+  /// The answers that the question `number` takes.
+  choicesFor: number :: Integer -> List(String) =>
+    number =:= self.goalQuestion ifTrue: [MissionAnswer forGoal] ifFalse: [MissionAnswer forTask]
+
+  // --- What comes next ---
+
+  /// A `MissionTask` is to be started. The limit of tokens isn't known here: it is
+  /// looked at before that.
+  nextStep -> MissionStep =>
+    self isOpen ifFalse: [^#wait]
+    self.isCancelling ifTrue: [^#cancel]
+    self.isApproved ifTrue: [^#complete]
+    self.pausedFor notNil ifTrue: [^#wait]
+    self isAllSettled ifTrue: [^self.goalQuestion isNil ifTrue: [#ask] ifFalse: [#wait]]
+    (self ready isEmpty or: [self under size >= self.plan atOnce]) ifTrue: [^#wait]
+    self isAtTaskLimit ifTrue: [^#pause]
+    self ready first
+
+  isAtTaskLimit -> Boolean => self.starts >= self.taskLimit
+
+  whyAtTaskLimit -> String =>
+    "it has started {self.starts} tasks, and {self.taskLimit} is the limit"
