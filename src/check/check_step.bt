@@ -1,0 +1,79 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// CheckStep — one exit check of a stage, ready to run: a command, the repository it
+/// runs in, and the workspace and environment.
+///
+/// `command` is plain words with one space between them. No shell reads it, so nothing
+/// in it means anything but itself.
+///
+/// Its environment is that of a runner's setup commands with the `secrets` of the
+/// stage's worker, and nothing else: no secret of another worker, not the one that its
+/// agent signs in with, and never a token that the service pushes with. All of those are
+/// masked in the output.
+typed Value subclass: CheckStep
+  field: command :: String
+  /// The clone's directory in the workspace.
+  field: directory :: String
+  /// The run of the stage's worker, for the workspace and the names of the secrets.
+  field: spec :: RunSpec
+  field: timeoutMs :: Integer = 3600000
+
+  /// The variable that marks each process of a check, however far it went from its parent.
+  class markName -> String => "FACTORY_CHECK"
+
+  /// `spec` is that of an agent of the worker; `secrets` are the names in the worker's
+  /// own `secrets`.
+  class command: command :: String
+      in: directory :: String
+      spec: spec :: RunSpec
+      secrets: secrets :: List(String) -> CheckStep =>
+    tokens := spec pushTokenNames
+    own := secrets reject: [:name | tokens includes: name]
+    others := (spec secretNames ++ spec setupSecretNames) ++ spec otherSecretNames
+    fields := #{
+      #command => command,
+      #directory => directory,
+      #spec => (spec withSecretNames: own
+        |> withSetupSecretNames: #()
+        |> withOtherSecretNames: (others unique reject: [:name | own includes: name])
+      )
+    }
+    self new: fields
+
+  /// A log of a build is long, and only its end is kept.
+  class outputLimitBytes -> Integer => 100000000
+
+  /// A time such as `60m` for people.
+  class timeText: ms :: Integer -> String =>
+    ms % 3600000 =:= 0 ifTrue: [^"{ms div: 3600000}h"]
+    ms % 60000 =:= 0 ifTrue: [^"{ms div: 60000}m"]
+    ms % 1000 =:= 0 ifTrue: ["{ms div: 1000}s"] ifFalse: ["{ms} ms"]
+
+  words -> List(String) => self.command split: " "
+
+  program -> String => self words first
+
+  arguments -> List(String) => self words rest
+
+  /// The same for each check of a task, in any run of the service: at most one runs at a
+  /// time, so what has it belongs to this one or was left by an earlier one.
+  mark -> String =>
+    (Digest sha256: "{self.spec absoluteRoot}\n{self.spec workspaceKey}") asHex take: 32
+
+  workspace -> String =>
+    (LocalRunner new: #{#root => self.spec absoluteRoot}) workspacePath: self.spec workspaceKey
+
+  path -> String => "{self workspace}/{self.directory}"
+
+  /// The runner for the command. `values` are the worker's secrets, `hidden` those that
+  /// are only masked.
+  runnerWith: values :: Dictionary(String, String)
+      hiding: hidden :: Dictionary(String, String) -> LocalRunner =>
+    LocalRunner new: #{
+      #root => self.spec absoluteRoot,
+      #secrets => (SecretEnv from: (values at: CheckStep markName put: self mark)),
+      #hidden => (SecretEnv from: hidden),
+      #timeoutMs => self.timeoutMs,
+      #outputLimitBytes => CheckStep outputLimitBytes
+    }
