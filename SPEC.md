@@ -293,7 +293,8 @@ What a person asks for through the dashboard or the JSON API also has `who` and 
 `TaskCreated`, `TaskCancelled` and a `DependencyFound` that drops a task. A retry has no event of its
 own, since older builds take a kind that they don't know for damage. So the next event has
 `retried`, a list of who asked. If the service ends or the task's actor crashes before that, it is lost. Of several who
-cancel a task, the record names the first, or nobody if that was the service itself, such as for a mission.
+cancel a task, the record names the first whose name is known. If the service itself was the first, because
+the mission was cancelled, it names nobody, and `reason` says so.
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
@@ -515,10 +516,13 @@ them, so it needs no network.
 
 A worker can get plugins for Claude Code, from a repository at a full commit. The Open
 Factory Spec has none, so they are declared under its extension key, `x-beamtalk`; other
-runtimes ignore that. *Being built:* the parts below exist, but no definition can name a
-plugin yet.
+runtimes ignore that. `ofs` checks the declaration. A worker with another harness than Claude
+Code is refused.
 
 **Fetching** is that of the [imports](#imports-from-other-repositories), with the same cache.
+Only plugins that a worker has are fetched. `WorkerPlugins` then puts what each worker gets
+into the loaded definition, by the worker's permission level. So a run needs neither the cache
+nor the network, and a plugin that is refused is a problem of the definition.
 
 **The agent gets a copy** that the factory made (`PluginReader`), never the fetched
 directory. The copy has what is known to be harmless. A component that a later version of
@@ -579,6 +583,15 @@ the resume of a mission why it was paused.
 The pages are made in the service and have no scripts. One with a field to type in
 doesn't load itself again. What an agent or a person wrote is shown as text, never as
 markup, and is a link only if all of it is an address with http or https.
+
+**The configuration** (`/config`, `GET /api/config`) is read only: it shows the definition, what the
+operator allows, and the settings. It is made of what the `FactoryStore` (`DefinitionReport`) and the
+`FactorySettings` hold already, so opening it reads no files of the definition, fetches nothing and starts no program. The
+store keeps the last good version and also the one that was refused, which is shown if there is
+no good one. Everything passes `Redaction` before it becomes a page or JSON, and what it hides leaves a
+fixed mark that doesn't tell its length. A part of an address, a command or an argument is hidden unless it is known to be
+harmless. In free text that can't be done: values that the definition gives as secrets
+and those of the environment are hidden there, and what has the form of a key.
 
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id
@@ -746,7 +759,7 @@ changing the journal.
 | Benchmarks | Third phase | Loaded and validated; not run |
 | Imports of skills from Git | Yes | [Built](#imports-from-other-repositories) |
 | Imports of all else, and `extends` | Third phase | Rejected at load |
-| Plugins for Claude Code | Yes, as an extension | [Being built](#agent-plugins) |
+| Plugins for Claude Code | Yes, as an extension | [Built](#agent-plugins) |
 | Warp-hosted components (`warp/…`) | Never | Rejected at load |
 
 "Rejected at load" always names the file and field.

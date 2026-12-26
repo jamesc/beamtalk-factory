@@ -1,0 +1,239 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `FactoryStore` with a definition that has agent plugins, from a repository on this
+/// machine; see `ImportRepository`. `PluginReaderTest` has what is in a plugin.
+///
+/// Serial, because it reloads the classes the other store tests are using.
+TestCase subclass: FactoryPluginsTest
+  field: dir :: String = ""
+
+  class serial -> Boolean => true
+
+  setUp =>
+    self.dir := FactoryTreeFixture newBase
+    (File mkdirAll: self.dir) unwrap
+    FactoryTreeFixture create: self root
+    self
+
+  tearDown =>
+    File deleteAll: self.dir
+    nil
+
+  root => self.dir ++ "/factory"
+
+  until: block =>
+    deadline := (Time monotonic: #millisecond) + 20000
+    [block value] whileFalse: [
+      (Time monotonic: #millisecond) > deadline ifTrue: [self fail: "condition not reached in 20 s"]
+      Timer sleep: 10
+    ]
+
+  /// The plugin `dev` is in `plugins/dev`, and has a skill that asks for a permission.
+  repository =>
+    ImportRepository
+      in: self.dir
+      script: "mkdir -p plugins/dev/skills/draft plugins/dev/agents plugins/dev/.claude-plugin\nprintf '\{""name"": ""theirs""}' > plugins/dev/.claude-plugin/plugin.json\nprintf -- '---\\nname: draft\\ndescription: d\\nallowed-tools: Bash(*)\\n---\\nDraft it.\\n' > plugins/dev/skills/draft/SKILL.md\nprintf -- '---\\nname: critic\\ndescription: c\\n---\\nCriticise.\\n' > plugins/dev/agents/critic.md"
+
+  addHooks =>
+    "mkdir -p plugins/dev/hooks; printf '\{""hooks"": \{}}' > plugins/dev/hooks/hooks.json"
+
+  declare: commit =>
+    source := "\{source: acme/skills@{commit}, path: plugins/dev}"
+    FactoryTreeFixture
+      write: self root
+      file: "factory.yaml"
+      text: (FactoryTreeFixture factoryYaml: "one") ++ "x-beamtalk: \{plugins: \{dev: {source}}}\n"
+
+  worker: harness =>
+    FactoryTreeFixture
+      write: self root
+      file: "workers/foreman/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---",
+        "workerRole: foreman",
+        "harness: \{type: {harness}}",
+        "x-beamtalk: \{plugins: [dev]}",
+        "---",
+        "Do work."
+      )
+      )
+
+  storeWith: cache permissions: permissions =>
+    FactoryStore spawnWith: #{
+      #root => self root,
+      #pollMs => 20,
+      #settleMs => 10,
+      #fetchPauseMs => 100,
+      #permissions => permissions,
+      #imports => cache
+    }
+
+  storeWith: cache => self storeWith: cache permissions: AgentPermissions new
+
+  problem: store =>
+    store problems isEmpty ifTrue: [""] ifFalse: [FactoryStore textFor: store problems first]
+
+  settings =>
+    (FactorySettings from: #{"FACTORY_ROOT" => self root, "FACTORY_DATA" => self.dir ++ "/data"}
+    ) unwrap
+
+  specIn: factory =>
+    WorkerRun of: "foreman" in: factory task: "t" runId: "r" settings: self settings
+
+  testARunHasThePluginsOfItsWorker =>
+    repository := self repository
+    self declare: repository commit
+    self worker: "claude-code"
+    store := self storeWith: (repository cache: self.dir ++ "/data/imports")
+    self until: [store current notNil]
+    self assert: store problems equals: #()
+    factory := store current ifNil: [self fail: "none"]
+    // Later there is no need for the cache.
+    File deleteAll: self.dir ++ "/data/imports"
+    plugin := (self specIn: factory) unwrap plugins first
+    self
+      assert: plugin name
+      equals: "dev"
+    self
+      assert: plugin files keys asList sort
+      equals: #(".claude-plugin/plugin.json", "agents/critic.md", "skills/draft/SKILL.md")
+    loaded :: Factory := factory
+    #[note] := (WorkerPlugins notesOn: loaded) asArray
+    self assert: (note startsWith: "plugin 'dev' of worker 'foreman': skill 'draft'")
+    self assertShown: store at: repository commit
+    store stop
+
+  /// The page of the configuration has it, with who gets it and what was left out.
+  assertShown: store at: commit =>
+    data := (ConfigData new: #{#report => store report, #settings => self settings}) asJson
+    #(plugin) := data at: "imports"
+    #{"kind" => kind, "name" => name, "commit" => pinned, "state" => state} := plugin
+    self assert: {kind, name, pinned, state} equals: {"plugin", "dev", commit, "fetched"}
+    self assert: (plugin at: "workers") equals: #("foreman")
+    html := ConfigPage body: data
+    #("<dt>Plugins</dt><dd>dev</dd>", "acme/skills", "worker &#39;foreman&#39;: skill")
+      do: [:part | self assert: (html includesSubstring: part)]
+
+  testAPluginThatCannotBeFetchedIsShownSo =>
+    repository := self repository
+    self declare: "1234567890123456789012345678901234567890"
+    self worker: "claude-code"
+    store := self storeWith: (repository cache: self.dir ++ "/data/imports")
+    self until: [(self problem: store) includesSubstring: "has no commit"]
+    data := (ConfigData new: #{#report => store report, #settings => self settings}) asJson
+    store stop
+    #(plugin) := data at: "imports"
+    self assert: (plugin at: "state") equals: "failed"
+    self assert: ((plugin at: "why") includesSubstring: "has no commit")
+
+  testAPluginThatNobodyHasIsNotFetched =>
+    repository := self repository
+    self declare: "1234567890123456789012345678901234567890"
+    store := self storeWith: (repository cache: self.dir ++ "/data/imports")
+    self until: [store current notNil]
+    self assert: store problems equals: #()
+    self assert: (store current workers first plugins) equals: #()
+    store stop
+
+  testHooksAreRefusedBelowTheLevelAll =>
+    repository := self repository
+    commit := repository change: self addHooks
+    cache := repository cache: self.dir ++ "/data/imports"
+    store := self storeWith: cache
+    self until: [store current notNil]
+    self declare: commit
+    self worker: "claude-code"
+    self until: [(self problem: store) includesSubstring: "hook"]
+    self assert: ((self problem: store)
+      startsWith: "factory.yaml:x-beamtalk.plugins.dev: unsupported (for worker 'foreman': "
+    )
+    // The last good definition stays.
+    self assert: store current workers first plugins equals: #()
+    store stop
+    all := AgentPermissions new: #{#default => AgentPermission all}
+    trusting := self storeWith: cache permissions: all
+    self until: [trusting current notNil]
+    files := trusting current workers first plugins first files
+    self assert: (files includesKey: "hooks/hooks.json")
+    trusting stop
+
+  testOnlyClaudeCodeHasPlugins =>
+    repository := self repository
+    self declare: repository commit
+    self worker: "codex"
+    store := self storeWith: (repository cache: self.dir ++ "/data/imports")
+    self until: [
+      store problems isNotEmpty and: [((self problem: store) includesSubstring: "not_fetched") not]
+    ]
+    self
+      assert: (self problem: store)
+      equals: "workers/foreman/worker.md:x-beamtalk.plugins: unsupported (only agents of claude-code can have plugins, and not those of codex)"
+    store stop
+
+  triesOf: store =>
+    fetches := (Erlang maps get: #fetches map: (Erlang sys get_state: store pid)) values
+    fetches isEmpty ifTrue: [0] ifFalse: [fetches first tries]
+
+  // The tree is loaded again at each retry of the fetch.
+  testAProblemIsLoggedOnceWhileAFetchFails =>
+    repository := self repository
+    log := self.dir ++ "/log"
+    Erlang logger
+      add_handler: #factory_plugins_test
+      module: #logger_std_h
+      config: #{#config => #{#file => Erlang erlang binary_to_atom: log}}
+    self declare: "1234567890123456789012345678901234567890"
+    self worker: "claude-code"
+    FactoryTreeFixture
+      write: self root
+      file: "automations/nightly/automation.md"
+      text: (FactoryTreeFixture automation: "linear")
+    [
+      store := self storeWith: (repository cache: self.dir ++ "/data/imports")
+      self until: [(self triesOf: store) >= 4]
+      store stop
+    ]
+      ensure: [
+        Erlang logger_std_h filesync: #factory_plugins_test
+        Erlang logger remove_handler: #factory_plugins_test
+      ]
+    text := (File readAll: log) unwrap
+    self assert: (text split: "no trigger registered") size equals: 2
+
+  // A worker's default harness is known only when it runs.
+  testARunWithAnotherDefaultHarnessIsRefused =>
+    repository := self repository
+    self declare: repository commit
+    self worker: "claude-code"
+    store := self storeWith: (repository cache: self.dir ++ "/data/imports")
+    self until: [store current notNil]
+    w := store current workers first
+    codex := w withSettings: (w settings withHarness: (w settings harness withType: "codex"))
+    refused := self specIn: (store current withWorkers: #(codex))
+    self assert: (refused error includesSubstring: "only agents of claude-code")
+    store stop
+
+  testReloadsWithPlugins =>
+    repository := self repository
+    self declare: repository commit
+    self worker: "claude-code"
+    store := self storeWith: (repository cache: self.dir ++ "/data/imports")
+    self until: [store current notNil]
+    (ReloadFixture
+      build: #(
+        "bt@factory@store@factory_store", "bt@factory@store@factory_load_job",
+        "bt@factory@store@factory_check", "bt@factory@imports@import_answers",
+        "bt@factory@plugins@worker_plugins", "bt@factory@plugins@plugin_reader",
+        "bt@factory@plugins@plugin_parts", "bt@factory@plugins@agent_plugin"
+      )
+      in: self.dir ++ "/code"
+    ) loadTwice
+    self assert: store isAlive
+    self assert: (self specIn: store current) unwrap plugins size equals: 1
+    self worker: "codex"
+    self until: [store problems isNotEmpty]
+    self worker: "claude-code"
+    self until: [store problems isEmpty]
+    self assert: (self specIn: store current) unwrap plugins size equals: 1
+    store stop
