@@ -707,7 +707,9 @@ says so and goes on.
 - *Commits of others.* The branch is never forced. If it has commits that the task doesn't, or is in
   conflict, `PushClone` packs what the agent's clone lacks into a bundle next to it, as an agent has no
   access to the host. The prompt has the two git commands. A push that is refused for that reason gives the same. If the
-  task's commit is no longer in the branch, somebody has rewritten it, and the task is held.
+  task's commit is no longer in the branch, somebody has rewritten it, and the task is held. The commands in the prompt
+  also move `origin/<default branch>` in the clone, so that whoever compares the work with it sees only the
+  task's.
 - *With what right.* The step of the stage that pushed is looked up anew in the current definition and permissions, and
   its token is used. At load, the check is refused on a stage of the service's own and in a blueprint that never pushes.
 
