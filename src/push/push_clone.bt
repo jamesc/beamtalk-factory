@@ -73,28 +73,6 @@ typed Value subclass: PushClone
   class newsNameFor: directory :: String -> String =>
     "{directory}-pull-request.bundle"
 
-  /// How an agent gets at what is in `file`: the default branch, the branch of the pull request,
-  /// or both.
-  class notesFor: file :: String base: base :: Boolean branch: branch :: Boolean -> List(String) =>
-    how := [:ref :: String |
-      "Run `git fetch ../{file} refs/heads/{ref}` in the clone, and then `git merge FETCH_HEAD`"
-    ]
-    others := branch
-      ifTrue: [
-        #(
-          "Others have added commits to the branch of the pull request that your clone lacks. Take them in before anything else, or the push is refused. {how value: "pull"}. Don't rebase, and don't undo their commits."
-        )
-      ]
-      ifFalse: [#()]
-    target := base
-      ifTrue: [
-        #(
-          "The branch is in conflict with the one it goes to. {how value: "base"}. Solve the conflicts so that both sides keep what they are for, and commit the merge. Don't rebase."
-        )
-      ]
-      ifFalse: [#()]
-    others ++ target
-
   /// Copies what the clone has now, and answers the commit that is checked out. This
   /// begins everything anew.
   take -> Result(String, Exception) =>
@@ -187,7 +165,9 @@ typed Value subclass: PushClone
     known abortedFor isNil ifFalse: [self no: "git can't read what was fetched" by: known]
     known succeeded ifTrue: [#added] ifFalse: [#replaced]
 
+  /// Answers the name of the default branch.
   fetchPull -> String =>
+    base := self defaultBranch
     self remoteGit: #(
       "--git-dir",
       self clone,
@@ -195,18 +175,52 @@ typed Value subclass: PushClone
       "--quiet",
       "--",
       self.remote,
-      "+refs/heads/{self defaultBranch}:refs/heads/base",
+      "+refs/heads/{base}:refs/heads/base",
       "+refs/heads/{self.branch}:refs/heads/pull"
     )
+    base
 
   /// Writes the last commits of the pull request's branch and of the default branch, with all that
-  /// `commit` lacks, to a file next to the agent's clone, and answers the file's name. The agent
-  /// has `commit`, and maybe no way to the remote.
-  handOver: commit :: String -> String =>
+  /// `commit` lacks, to a file next to the agent's clone, and answers what to tell the agent. It
+  /// has `commit`, and maybe no way to the remote. `conflict` is one with the default branch, and
+  /// `others` are commits on the pull request's.
+  handOver: commit :: String
+      conflict: conflict :: Boolean
+      others: others :: Boolean -> List(String) =>
     self check: commit
     self made
-    self fetchPull
-    self pack: commit
+    self offer: commit conflict: conflict others: others
+
+  offer: commit :: String conflict: conflict :: Boolean others: others :: Boolean -> List(String) =>
+    base := self fetchPull
+    file := self pack: commit
+    // What the clone calls the default branch has to move with it. Otherwise whoever compares the
+    // work with that takes the commits that came in with a merge for the task's.
+    moves := "refs/heads/base:refs/remotes/origin/{base}"
+    taken := others
+      ifTrue: [
+        #(
+          "Others have added commits to the branch of the pull request that your clone lacks. Take them in before anything else, or the push is refused. Run `git fetch ../{file} refs/heads/pull` in the clone, and then `git merge FETCH_HEAD`. Don't rebase, and don't undo their commits."
+        )
+      ]
+      ifFalse: [#()]
+    conflict ifTrue: [
+      ^taken add: "The branch is in conflict with the one it goes to. Run `git fetch ../{file} {moves}` in the clone, and then `git merge FETCH_HEAD`. Solve the conflicts so that both sides keep what they are for, and commit the merge. Don't rebase."
+    ]
+    (others and: [self lacksBase: commit]) ifFalse: [^taken]
+    taken add: "Their commits may have {base} in them. So run `git fetch ../{file} {moves}` after the merge, for all that compares your work with it."
+
+  /// Whether the default branch has commits that `commit` lacks. Only then it is in the file.
+  lacksBase: commit :: String -> Boolean =>
+    known := self run: #(
+      "--git-dir",
+      self clone,
+      "merge-base",
+      "--is-ancestor",
+      "refs/heads/base",
+      commit
+    )
+    known succeeded not
 
   pack: commit :: String -> String =>
     file := self.dir ++ "/news.bundle"
@@ -621,8 +635,7 @@ typed Value subclass: PushClone
     // Git's words for a branch that the agent has not only added to.
     (outcome output matchesRegex: "non-fast-forward|fetch first") ifTrue: [
       why := "the branch was not taken: it has commits that are not in the clone, and the service never replaces any ({self said: outcome})"
-      self fetchPull
-      notes := PushClone notesFor: (self pack: commit) base: false branch: true
+      notes := self offer: commit conflict: false others: true
       self mend: "{why}. {notes join: " "}"
     ]
     // A line for a ref that was not taken begins like this.
