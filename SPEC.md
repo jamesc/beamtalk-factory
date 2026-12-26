@@ -285,7 +285,8 @@ TaskCancelled     reason
 What a person asks for through the dashboard or the JSON API also has `who` and `through`, in
 `TaskCreated`, `TaskCancelled` and a `DependencyFound` that drops a task. A retry has no event of its
 own, since older builds take a kind that they don't know for damage. So the next event has
-`retried`, a list of who asked. If the service ends before that, it is lost.
+`retried`, a list of who asked. If the service ends or the task's actor crashes before that, it is lost. Of several who
+cancel a task, the record names the first, or nobody if that was the service itself, such as for a mission.
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
@@ -503,7 +504,7 @@ them, so it needs no network.
 The dashboard listens on 127.0.0.1. Its pages show tasks, runs, tokens per stage
 and journals, start a task and answer at a gate. The JSON API does the same, and
 cancels and retries. **There is no login on this port:** every program and user on the machine
-can use it. Requests of other web pages are refused, and those that a proxy passed on.
+can use it. Requests of other web pages are refused, and those with a header that a proxy adds.
 
 **Other devices** use a second port on 127.0.0.1, which is off by default. `tailscale serve`
 ends HTTPS, passes requests on to it, and names the user of the device in
@@ -511,7 +512,7 @@ ends HTTPS, passes requests on to it, and names the user of the device in
 passwords or sessions.
 
 - Every request there is refused unless it has exactly one such header, with a login on the
-  operator's list. That comes before anything else, so no `Host` or path gets around it.
+  operator's list. The web server reads and parses the request, and then this comes before anything else, so no `Host` or path gets around it.
 - `Host` must be the public address, and all but GET and HEAD need its `Origin`. Each port
   has a form token of its own.
 - `TailscaleLogin` alone decides who somebody is, so another login, such as OAuth, can replace it.

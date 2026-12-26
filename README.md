@@ -1053,8 +1053,10 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   setting for another address. Other devices use
   [a port of their own](#the-dashboard-on-your-phone), which has a login.
 - **Other web pages** can't use it through your browser: requests must name
-  127.0.0.1 or localhost as `Host` and not come through a proxy, a POST from another origin is refused, the
+  127.0.0.1 or localhost as `Host`, a POST from another origin is refused, the
   form needs its token and the API takes `application/json` only.
+- **A proxy** can't pass requests on to it, if it adds a header that says so, such as
+  `X-Forwarded-For` or `Via`. `tailscale serve` does, unless it forwards plain TCP.
 - **A port that is taken** doesn't stop the service. The log and `status` say
   so, and the dashboard appears once the port is free.
 
@@ -1101,18 +1103,21 @@ lets in the logins that you name, on a second port, and nobody else.
 **To turn it off**, enter `tailscale serve --https=443 off`, and start the service again without the
 `FACTORY_REMOTE_` variables. The first alone already ends the access from other devices.
 
-- **Every request needs a login that is on the list**, the JSON API and error pages
-  included. Devices with a tag have none, nor does what comes through Funnel, so they are
+- **Every request needs a login that is on the list**, the JSON API and the pages for errors
+  included. It is checked once a request has arrived in full, so what is no valid HTTP gets a short
+  error of the web server instead, which says nothing about the factory. Devices with a tag have none, nor does what comes through Funnel, so they are
   refused. A login that isn't plain ASCII can't be used.
 - **The journal has the login** as `who`, with an answer, a start, a cancel and the commands
   for a mission. A retry has no record of its own: the next record of the task names who
   asked for it, under `retried`. The agents are told who answered at a gate, so they see that login.
-- **Whoever holds the unlocked phone** can use the dashboard, as there is no password besides
-  Tailscale's login.
+  The tasks that a mission cancels don't name anybody; the mission's own journal does.
+- **Every device signed in with a login on the list** gets in, not only your phone, and so does
+  whoever holds it unlocked: there is no password besides Tailscale's login.
 - **It is no protection from programs on this machine**, the agents included. They can call
   the second port and make up the header with the login, so `who` in the journal
   is no proof against them. They can already use the first port without one.
-  `FACTORY_DASHBOARD_PORT=off` turns only the first one off.
+  `FACTORY_DASHBOARD_PORT=off` turns only the first one off. If an agent must not be able to answer
+  a gate, use neither port.
 - **Only use `tailscale serve` as above.** With `--tcp` or `--tls-terminated-tcp` it
   passes on what a device sends without looking at it. Any device that reaches it could then make up a
   login, and the factory can't tell. Don't put another proxy in front of this port either.
