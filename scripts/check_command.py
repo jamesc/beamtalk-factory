@@ -209,8 +209,9 @@ waves:
       make: {text: Make the greeting.}
       doc: {text: Describe the greeting.}
   - name: clean
+    ask: true
     tasks:
-      tidy: {text: Tidy up.}
+      tidy: {text: Tidy up., ask: true}
 """
 
 
@@ -330,7 +331,22 @@ class MissionCheck:
         check("resume with a higher limit", code == 0, (code, out, err))
         self.restart()
 
-        seen = self.until(lambda m: m["status"] == "asking")
+        # The last wave asks, and then its task does.
+        for wanted in ["may wave clean start, with tidy?", "may tidy start?"]:
+            seen = self.until(lambda m: any(wanted in q["prompt"] for q in m["questions"]))
+            asked = seen["questions"]
+            before = self.created()
+            self.restart()
+            time.sleep(2)
+            seen = self.show()
+            check(f"it asks '{wanted}' once, and starts nothing without an answer",
+                  len(asked) == 1 and seen["questions"] == asked and self.created() == before,
+                  (asked, seen))
+            code, out = factory.typing("y", "approve", "M1")
+            check("approve lets it go on", code == 0 and wanted in " ".join(out.split()), (code, out))
+            self.restart()
+
+        seen = self.until(lambda m: any("goal" in q["prompt"] for q in m["questions"]))
         self.restart()
         code, out, err = factory("mission", "show", "M1")
         check("at the end it asks whether the goal is reached",

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// What a mission has to do next; see `MissionState nextStep`.
-type MissionStep = #wait | #cancel | #ask | #complete | #pause | MissionTask
+type MissionStep = #wait | #cancel | #ask | #complete | #pause | MissionTask | MissionApproval
 
 /// MissionState — a mission as its journal has it: the fold of its events. What
 /// comes next follows from this alone, so that it is the same after a crash.
@@ -12,6 +12,7 @@ type MissionStep = #wait | #cancel | #ask | #complete | #pause | MissionTask
 /// | `MissionCreated` | a person started it, with this plan |
 /// | `MissionTaskStarted` | a task was started for a part of the plan |
 /// | `MissionTaskEnded` | that is met, or it has failed; its number is then that of the question |
+/// | `MissionStepAsked` | may this wave, or this task, start? Its plan says `ask: true` |
 /// | `MissionAsked` | nothing is left to do; is the goal reached? |
 /// | `MissionAnswered` | what a person said to a question |
 /// | `MissionPaused`, `MissionResumed` | by a person, or at a limit |
@@ -38,6 +39,10 @@ typed Value subclass: MissionState
   field: isCancelling :: Boolean = false
   /// The number of the question whether the goal is reached, while it is open.
   field: goalQuestion :: Integer | Nil = nil
+  /// The steps that a person is being asked about, by the number of the question, and
+  /// those that a person has approved.
+  field: asked :: Dictionary(Integer, MissionApproval) = #{}
+  field: approvals :: List(MissionApproval) = #()
   field: isApproved :: Boolean = false
   /// What was answered to each question.
   field: answers :: Dictionary(Integer, String) = #{}
@@ -66,6 +71,7 @@ typed Value subclass: MissionState
       #MissionCreated -> self created: d by: event from: base;
       #MissionTaskStarted -> self started: d from: base;
       #MissionTaskEnded -> self ended: d as: event eventId from: base;
+      #MissionStepAsked -> self asked: d as: event eventId from: base;
       #MissionAsked -> base withGoalQuestion: event eventId;
       #MissionAnswered -> self answered: d from: base;
       #MissionPaused -> base withPausedFor: (d at: "reason");
@@ -116,10 +122,24 @@ typed Value subclass: MissionState
           |> withQuestion: (met ifTrue: [nil] ifFalse: [number])
       ]
 
+  /// The plan has the step as it is asked about.
+  asked: d :: Dictionary(String, Dynamic)
+      as: number :: Integer
+      from: base :: MissionState -> MissionState =>
+    wave := self.plan waves at: (d at: "wave")
+    name := d at: "task"
+    task := wave tasks detect: [:t :: PlannedTask | t name =:= name] ifNone: [nil]
+    step := MissionApproval wave: wave task: task prompt: (d at: "prompt")
+    base withAsked: (self.asked at: number put: step)
+
   answered: d :: Dictionary(String, Dynamic) from: base :: MissionState -> MissionState =>
     given := MissionAnswer kind: (d at: "answer") words: (d at: "words")
     question := d at: "question"
     next := base withAnswers: (self.answers at: question put: given asText)
+    step := self.asked at: question ifAbsent: [nil]
+    step isNil ifFalse: [
+      ^self step: step answered: given from: (next withAsked: (self.asked removeKey: question))
+    ]
     given kind match: [
       "approved" -> next withGoalQuestion: nil |> withIsApproved: true;
       "no" -> next withGoalQuestion: nil
@@ -127,12 +147,46 @@ typed Value subclass: MissionState
           ifTrue: ["the goal is not reached, as you said"]
           ifFalse: ["the goal is not reached, as you said: {given words}"]
         );
-      _ ->
-        next withTasks: (self.tasks collect: [:t :: MissionTask |
-          t question =:= question ifTrue: [self task: t after: given] ifFalse: [t]
-        ]
-        )
+      _ -> [
+        those := self.tasks select: [:t :: MissionTask | t question =:= question]
+        // To say `again` to one that never ran, after a `no`, is to approve it.
+        steps := given kind =:= "again"
+          ifTrue: [those collect: [:t :: MissionTask | self approvalOf: t]]
+          ifFalse: [#()]
+        next withApprovals: self.approvals ++ steps
+          |> withTasks: (self.tasks collect: [:t :: MissionTask |
+            t question =:= question ifTrue: [self task: t after: given] ifFalse: [t]
+          ]
+          )
+      ] value
     ]
+
+  approvalOf: t :: MissionTask -> MissionApproval =>
+    MissionApproval ofTask: t plan in: PlanWave new
+
+  /// A wave that isn't approved pauses the mission, and `resume` asks again. A task is
+  /// left out; if others wait for it, a person is asked about them as after a failure.
+  step: step :: MissionApproval
+      answered: given :: MissionAnswer
+      from: next :: MissionState -> MissionState =>
+    said := given words isEmpty ifTrue: ["you said no"] ifFalse: ["you said no: {given words}"]
+    task := step task
+    given kind =:= "approved" ifTrue: [
+      done := next withApprovals: (self.approvals add: step)
+      ^task isNil
+        ifTrue: [done]
+        ifFalse: [done change: task name by: [:t :: MissionTask | t withWords: given words]]
+    ]
+    task isNil ifTrue: [^next withPausedFor: "{step step} is not approved; {said}"]
+    awaited := self.tasks
+      anySatisfy: [:t :: MissionTask | t isSettled not and: [t plan after includes: task name]]
+    next
+      change: task name
+      by: [:t :: MissionTask |
+        awaited
+          ifTrue: [t withState: #failed |> withHow: said |> withQuestion: next lastEventId]
+          ifFalse: [t withState: #dropped |> withHow: said]
+      ]
 
   task: t :: MissionTask after: given :: MissionAnswer -> MissionTask =>
     base := t withQuestion: nil
@@ -171,22 +225,72 @@ typed Value subclass: MissionState
   in: state :: MissionTaskState -> List(MissionTask) =>
     self.tasks select: [:t :: MissionTask | t state =:= state]
 
-  /// Those that may be started now, if there is room: in the first wave that isn't
-  /// over, and after all that they wait for.
+  /// Those that may be started now, if there is room.
   ready -> List(MissionTask) =>
-    self.plan waves do: [:wave :: PlanWave |
-      names := wave tasks collect: [:t :: PlannedTask | t name]
-      own := self.tasks select: [:t :: MissionTask | names includes: t name]
-      settled := own select: [:t :: MissionTask | t isSettled]
-        |> collect: [:t :: MissionTask | t name]
-      settled size < own size ifTrue: [
-        ^own select: [:t :: MissionTask |
-          t state =:= #planned
-            and: [t plan after allSatisfy: [:name :: String | settled includes: name]]
-        ]
+    self turn select: [:t :: MissionTask | (self neededFor: t) isNil]
+
+  /// The first wave that isn't over, or nil.
+  waveNow -> PlanWave | Nil =>
+    self.plan waves
+      detect: [:wave :: PlanWave |
+        (self tasksOf: wave) anySatisfy: [:t :: MissionTask | t isSettled not]
       ]
+      ifNone: [nil]
+
+  tasksOf: wave :: PlanWave -> List(MissionTask) =>
+    names := wave tasks collect: [:t :: PlannedTask | t name]
+    self.tasks select: [:t :: MissionTask | names includes: t name]
+
+  /// Those whose turn has come: in the first wave that isn't over, and after all that
+  /// they wait for. A person may still have to approve them.
+  turn -> List(MissionTask) =>
+    wave := self waveNow
+    wave isNil ifTrue: [^#()]
+    own := self tasksOf: wave
+    settled := own select: [:t :: MissionTask | t isSettled]
+      |> collect: [:t :: MissionTask | t name]
+    own select: [:t :: MissionTask |
+      t state =:= #planned
+        and: [t plan after allSatisfy: [:name :: String | settled includes: name]]
     ]
-    #()
+
+  /// What a person has to approve before `t`, whose turn has come, can start, or nil.
+  /// First its wave, unless that has begun. A second try needs no approval: a person
+  /// has asked for it.
+  neededFor: t :: MissionTask -> MissionApproval | Nil =>
+    wave := self waveNow
+    wave isNil ifTrue: [^nil]
+    begun := (self tasksOf: wave) anySatisfy: [:each :: MissionTask | each tries > 0]
+    whole := MissionApproval ofWave: wave
+    (wave ask and: [begun not and: [(whole isIn: self.approvals) not]]) ifTrue: [^whole]
+    one := MissionApproval ofTask: t plan in: wave
+    (t plan ask and: [t tries =:= 0 and: [(one isIn: self.approvals) not]])
+      ifTrue: [one]
+      ifFalse: [nil]
+
+  /// Whether `t` waits for the answer to an open question.
+  isAskedAbout: t :: MissionTask -> Boolean =>
+    needed := self neededFor: t
+    needed notNil and: [needed isIn: self.asked values asList]
+
+  /// The number of a wave in the plan, from 1.
+  numberOf: wave :: PlanWave -> Integer =>
+    waves := self.plan waves
+    (1 to: waves size) detect: [:n :: Integer | (waves at: n) =:= wave] ifNone: [0]
+
+  /// The question about a step: what would start, and what was done so far.
+  promptFor: step :: MissionApproval -> String =>
+    done := self.tasks select: [:t :: MissionTask | t isSettled]
+    merged := done select: [:t :: MissionTask | t isMerged]
+    far := "So far {done size} of {self.tasks size} tasks are done, {merged size} of them merged."
+    task := step task
+    task isNil ifFalse: [
+      text := task text size > 300 ifTrue: ["{task text take: 300}..."] ifFalse: [task text]
+      ^"may {task name} start? {far} Its text: {text}"
+    ]
+    names := step wave tasks collect: [:t :: PlannedTask | t name]
+    more := names size > 10 ifTrue: [" and {names size - 10} more"] ifFalse: [""]
+    "may wave {step wave name} start, with {(names take: 10) join: ", "}{more}? {far}"
 
   /// Why a planned task isn't started yet, for a person.
   whyNotStarted: t :: MissionTask -> String =>
@@ -197,8 +301,9 @@ typed Value subclass: MissionState
       other notNil and: [other isSettled not]
     ]
     before isEmpty ifFalse: [^"waits for {before join: ", "}"]
-    (self ready includes: t) ifFalse: [^"waits for the wave before"]
+    (self turn includes: t) ifFalse: [^"waits for the wave before"]
     self.pausedFor notNil ifTrue: [^"waits: the mission is paused"]
+    (self isAskedAbout: t) ifTrue: [^"waits for your approval"]
     self under size >= self.plan atOnce
       ifTrue: ["waits for room: at most {self.plan atOnce} at once"]
       ifFalse: ["is next"]
@@ -214,25 +319,29 @@ typed Value subclass: MissionState
       number isNil ifTrue: [#()] ifFalse: [#(number)]
     ]
     goal := self.goalQuestion
-    goal isNil ifTrue: [failed] ifFalse: [failed add: goal]
+    open := failed ++ self.asked keys asList sort
+    goal isNil ifTrue: [open] ifFalse: [open add: goal]
 
   /// The answers that the question `number` takes.
   choicesFor: number :: Integer -> List(String) =>
-    number =:= self.goalQuestion ifTrue: [MissionAnswer forGoal] ifFalse: [MissionAnswer forTask]
+    (number =:= self.goalQuestion or: [self.asked includesKey: number])
+      ifTrue: [MissionAnswer forApproval]
+      ifFalse: [MissionAnswer forTask]
 
   // --- What comes next ---
 
-  /// A `MissionTask` is to be started. The limit of tokens isn't known here: it is
-  /// looked at before that.
+  /// A `MissionTask` is to be started, and a `MissionApproval` to be asked for. The limit of tokens
+  /// isn't known here: it is looked at before that.
   nextStep -> MissionStep =>
     self isOpen ifFalse: [^#wait]
     self.isCancelling ifTrue: [^#cancel]
     self.isApproved ifTrue: [^#complete]
     self.pausedFor notNil ifTrue: [^#wait]
     self isAllSettled ifTrue: [^self.goalQuestion isNil ifTrue: [#ask] ifFalse: [#wait]]
-    (self ready isEmpty or: [self under size >= self.plan atOnce]) ifTrue: [^#wait]
+    open := self turn reject: [:t :: MissionTask | self isAskedAbout: t]
+    (open isEmpty or: [self under size >= self.plan atOnce]) ifTrue: [^#wait]
     self isAtTaskLimit ifTrue: [^#pause]
-    self ready first
+    (self neededFor: open first) ifNil: [open first]
 
   isAtTaskLimit -> Boolean => self.starts >= self.taskLimit
 

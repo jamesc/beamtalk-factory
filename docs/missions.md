@@ -100,8 +100,9 @@ done: all-tests
   BT-7212: its pull request is merged, or it ended well and never had one.
 - **`check`** and **`done`** name a check. What that runs is not in the plan (see
   [6](#6-done)).
-- **Later fields:** `ask` on a wave ([3](#3-approval)), `repository` on a task
-  ([7](#7-several-repositories)), and `replan` (the campaign below).
+- **`ask: true`** on a wave or a task: you approve it before it starts ([3](#3-approval)).
+- **Later fields:** `repository` on a task ([7](#7-several-repositories)), and `replan` (the
+  campaign below).
 - **Unknown fields are refused.** So are unknown names in `after`, and cycles. That is
   checked before anything starts.
 
@@ -150,12 +151,42 @@ you couldn't see what comes next, or approve it.
 | A plan from an agent | yes, always |
 | A change you send | yes, in the command |
 | A change from an agent | yes, always |
-| The next wave | no |
+| The next wave, or a task | only with `ask: true` |
 | Each push | as today: `ask` in your permissions file |
 | Each merge | yes, on GitHub |
 
 **Why not each wave:** a wave starts only after you merged the one before, so you have seen
-it. For more, a wave can have `ask: true`.
+it.
+
+**`ask: true`** on a wave or a task makes the mission ask before it starts:
+
+```yaml
+waves:
+  - name: clean
+    ask: true            # before the first task of the wave
+    tasks:
+      remove-old:
+        ask: true        # before this task; the others go on
+        text: Remove the old format.
+```
+
+- **When:** its turn has come, and there is room for it. For a wave the one before is over
+  and its check has passed. For a task all in `after` is met. The question says what would
+  start and what was done so far. It takes no place of `atOnce`.
+- **Answers:** `approved` or `no`, each with your words if you add some. If several questions
+  are open, the answer names one with `--question`.
+
+  | | `approved` | `no` |
+  |---|---|---|
+  | A wave | it starts | the mission pauses, and `resume` asks again |
+  | A task | it starts, and its agent gets your words | it is left out. If others wait for it, the mission asks `again` or `without`, as after a failure; `again` then starts it |
+
+- **An approval is for what was shown.** If the plan of that step changes before it starts,
+  the mission asks again. A wave asks only before its first task, and a task only before its
+  first try, since you ask for the second one yourself.
+- **It is asked once.** The question is in the journal, so a restart doesn't repeat it.
+- **It can't get lost unnoticed.** A changed `ask` is part of the difference that you approve
+  when a plan changes, also in one from an agent. `mission import` never writes it; you add it.
 
 **Why always a plan from an agent:** its texts become the orders of agents that may run
 commands. A planner also reads issues and scan results, which strangers may have written.
@@ -610,7 +641,7 @@ first.
    writes the file. You look at it before you start it. A blocker outside the epic is an error
    that you resolve in the file. It needs a Linear key that can read, in your own shell.
 3. **The loop:** the journal of missions, limits, pause, the question after a failure, the
-   question at the end, `mission show`, the API and a simple page. Needs from BT-7212: asking
+   question at the end, `ask` on waves and tasks, `mission show`, the API and a simple page. Needs from BT-7212: asking
    whether a pull request is merged also when no task waits for it.
 4. **`factory mission change`.**
 5. **Checks**, after a wave and at the end, with `repair`.
@@ -632,7 +663,8 @@ By the owner on 2026-12-26.
 1. **Missions use the factory's own journal, not Exdura.** To be looked at again if missions
    get many timers and retries.
 2. **Epics come first**, steps 1 to 3. The rest is decided after one real epic.
-3. **No question before each wave**, since the owner merges everything.
+3. **No question before each wave**, since the owner merges everything. Each wave and each
+   task can have one, with `ask: true`.
 4. **An agent should look after its open pull request** (failing CI, conflicts, review
    comments). That is an issue of its own after step 3. It helps single tasks too, and
    missions with more than 3 tasks at once need it.
