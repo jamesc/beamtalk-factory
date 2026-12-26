@@ -268,6 +268,10 @@ RunEntered        run id, worker, scope: a new session for a scope's worker is a
 RunStarted        run id, worker, backend, backend session id, workspace
 RunTurnCompleted  run id, turn, usage, transcript reference; in a blueprint also
                   the agent's last message, the stage and the purpose of the turn
+CheckStarted      stage, command, directory of the clone
+CheckEnded        stage, command, directory, result (passed, failed or notRun), exit
+                  status or why it didn't run, time, commit, whether the clone was clean
+                  before, end of the output
 StageCompleted    stage, outputs
 TransitionChosen  from, to, reason
 GateOpened        stage, gate, prompt; the agent's reason if it had a choice; before a
@@ -280,7 +284,8 @@ TaskCancelled     reason
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
-at once; other tasks with a blueprint have format 2, all others format 1. Records that
+at once. Those of tasks whose blueprint has exit checks have format 4, since an older build would
+leave them out. Other tasks with a blueprint have format 2, all others format 1. Records that
 can't be read are moved aside. If whole records were lost that way, the task is
 held.
 
@@ -591,6 +596,34 @@ something else could drive it later.
    worker sums them up in one more turn; else the output of the last stage counts.
    The parent then evaluates the wrapper's gates and `to`.
 
+**Exit checks.** A stage can have `x-beamtalk: exitChecks`, a list of commands. They run
+after step 2, before the stage's gates and edges, and for a nested scope when it has
+reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked.
+
+- *Who gets a failure.* A stage with a prompt goes back to its worker in the same session, with the
+  command, the exit status and the end of the output quoted as data. A stage with stages starts
+  again at its `start`, as nobody in it has a turn open and only its own graph says who
+  does which work; every prompt in it holds the failure until the checks have passed. Its
+  own worker may have only the right to route, so it isn't asked to mend anything. After
+  each new try all checks run again from the first.
+- *When it stops.* Each third failure in a row, of whichever check of the stage, holds the task. A
+  retry runs the checks first, since a person may have mended the cause, and allows as many again. A
+  check that didn't run (not found, too slow, no such clone) holds it at once and doesn't count. A
+  command that starts and then exits 127, such as a script that lacks a tool, did run and failed. One that was
+  under way when the service died is run again.
+- *Who allows it.* `CheckStep` asks the operator's permissions for the worker that drives the stage: an entry
+  that covers the command, at `commands` or `read`, or `all`. `edit` allows none. It is asked at load, where
+  the definition is refused, and again before each run.
+- *How it runs.* `CheckJob` starts the program without a shell, in the clone, under the same lease as an
+  agent's run, so never beside one. It has the environment of setup commands with the worker's own `secrets`;
+  those of others and the push tokens are not in it but are masked in the output. Every process has a mark in
+  its environment, by which all are found and ended, also those left by a service that was killed. macOS has no
+  such list, so there only the process group is ended.
+- *What it says about a commit.* The commit and whether `git status` was empty, untracked files included, are read
+  before the command starts. So `PushJob` can say of each check whether it passed on just the commit it pushes. It
+  tells this and doesn't refuse the push: commits of a later stage are not covered by the checks of this one, and
+  whether that matters is up to the blueprint and to whoever answers the question.
+
 After every 50 stages entered (`FACTORY_MAX_STAGES`), the task is held as a
 possible loop. A retry allows as many again. What agents and people wrote is quoted
 as data in later prompts. An agent can still be talked into a wrong choice, so
@@ -657,7 +690,7 @@ carry more operational detail.
 ## Decided
 
 By the owner, on the questions this document first left open (1 to 5 on 2026-12-21, 6 and 7
-on 2026-12-23, 9 to 11 on 2026-12-26):
+on 2026-12-23, 9 to 11 and 13 on 2026-12-26):
 
 1. **Where gates surface.** On the dashboard first, and with phase 4 also as a
    comment on the Linear issue, with the reply read back as the answer. Both give the
@@ -687,6 +720,8 @@ on 2026-12-23, 9 to 11 on 2026-12-26):
 11. **What a task can wait for.** Only other tasks of the same factory for now.
 12. **Skills from other repositories.** Imports of skills are built before phase 4 (decided
     2026-12-26). The other kinds of components stay in phase 6.
+13. **Exit checks.** The service runs them, not an agent, and only what the operator's
+    permissions file allows.
 
 Also a consideration of the owner's, with no work planned: the factory may one day use
 the GitLab Duo CLI as an agent backend and GitLab flows to run a blueprint. So

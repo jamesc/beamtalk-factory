@@ -1,0 +1,275 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a walk makes of the exit checks of a stage.
+TestCase subclass: ExitCheckWalkTest
+
+  check: command => #{"run" => command, "in" => nil, "timeoutMs" => nil}
+
+  checks: commands =>
+    #{"exitChecks" => (commands collect: [:c | self check: c])}
+
+  /// `build` by another worker, `note` by the foreman.
+  leafs: commands =>
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "build"
+      stages: #(
+        GraphFixture leaf: "build" worker: "coder" to: "note" with: (self checks: commands),
+        GraphFixture leaf: "note" worker: "foreman" to: "end" with: (self checks: #("spell"))
+      )
+    )
+
+  /// `build` with the stages `code` and `tidy`.
+  nested: more =>
+    inner := GraphFixture
+      scope: "coder"
+      start: "code"
+      stages: #(
+        GraphFixture leaf: "code" worker: "coder" to: "tidy",
+        GraphFixture leaf: "tidy" worker: "tidier" to: "end"
+      )
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "build"
+      stages: #(
+        GraphFixture
+          nested: "build"
+          scope: inner
+          to: "end"
+          with: ((self checks: #("ci")) merge: more)
+      )
+    )
+
+  play: walk script: script => WalkPlayer play: walk script: script
+
+  // --- A stage with a prompt ---
+  testChecksRunInTheirOrderBeforeTheStageIsLeft =>
+    #[log, _, walk, _] := self
+      play: (self leafs: #("a", "b"))
+      script: #{
+        "stage build" => #("built"),
+        "check a" => #("passed"),
+        "check b" => #("passed"),
+        "stage note" => #("noted"),
+        "check spell" => #("passed")
+      }
+    self
+      assert: log
+      equals: #(
+        "start -> build", "enter build 1 child", "stage build by coder in build-1",
+        "check `a` (1 of 2) of build for coder", "check `b` (2 of 2) of build for coder",
+        "complete build: built", "build -> note", "enter note 1 inline",
+        "stage note by foreman in start", "check `spell` of note for foreman",
+        "complete note: noted", "note -> end", "finish"
+      )
+    self
+      assert: walk place
+      equals: #finished
+    self
+      assert: walk checkLine
+      equals: nil
+
+  testAFailureGoesToTheWorkersSessionAndThenAllRunAgain =>
+    #[log, _, walk, prompts] := self
+      play: (self leafs: #("a", "b"))
+      script: #{
+        "stage build" => #("built", "mended"),
+        "check a" => #("passed", "passed"),
+        "check b" => #("failed", "passed")
+      }
+    self
+      assert: ((log drop: 2) take: 8)
+      equals: #(
+        "stage build by coder in build-1", "check `a` (1 of 2) of build for coder",
+        "check `b` (2 of 2) of build for coder", "stage build by coder in build-1",
+        "check `a` (1 of 2) of build for coder", "check `b` (2 of 2) of build for coder",
+        "complete build: mended", "build -> note"
+      )
+    mend := prompts last
+    #(
+      "# The check `b` failed", "directory `app`", "Its exit status was 2", "> said by b",
+      "Do build.", "> built", "Fix it", "don't weaken the check"
+    )
+      do: [:part | self assert: (mend includesSubstring: part)]
+    // Nobody hears of it later.
+    self assert: walk failures equals: #{}
+
+  testAStageOfTheScopesOwnWorkerStaysInItsSession =>
+    #[log, _, _, _] := self
+      play: (self leafs: #("a"))
+      script: #{
+        "stage build" => #("built"),
+        "check a" => #("passed"),
+        "stage note" => #("noted", "mended"),
+        "check spell" => #("failed", "passed")
+      }
+    self
+      assert: (log select: [:l | l startsWith: "stage note"])
+      equals: #("stage note by foreman in start", "stage note by foreman in start")
+    self
+      assert: log last
+      equals: "finish"
+
+  failing =>
+    #{
+      "stage build" => #("1", "2", "3", "4", "5", "6"),
+      "check a" => #("failed", "failed", "failed")
+    }
+
+  testTheThirdFailureInARowHoldsTheTask =>
+    #[log, _, walk, _] := self play: (self leafs: #("a")) script: self failing
+    self assert: (log count: [:l | l startsWith: "stage build"]) equals: 3
+    self assert: (log last startsWith: "hold: the exit check `a` in app of stage 'build' failed 3 times in a row, the last time with exit status 2"
+    )
+    hold := walk next
+    self assert: (hold action includesSubstring: "The checks are run again first")
+    self assert: hold otherwise class equals: RunCheck
+    self assert: walk checkLine equals: "`a` in app failed with exit status 2, 3 in a row"
+
+  /// A person may have mended it; if not, the agent gets as many tries again.
+  testAfterARetryTheChecksRunFirst =>
+    #[_, _, held, _] := self play: (self leafs: #("a")) script: self failing
+    begun := held applying: (JournalEvent checkStarted: "build" run: "a" directory: "app")
+    self assert: begun next class equals: RunCheck
+    #[log, _, walk, _] := self play: begun script: self failing
+    self assert: (log count: [:l | l startsWith: "check"]) equals: 3
+    self assert: (log count: [:l | l startsWith: "stage build"]) equals: 2
+    self assert: (log last includesSubstring: "failed 6 times in a row")
+    self assert: walk blocked hasFailed
+
+  testACheckThatDidNotRunIsNoFailure =>
+    #[log, _, walk, _] := self
+      play: (self leafs: #("a"))
+      script: #{"stage build" => #("built"), "check a" => #("notRun")}
+    self
+      assert: log last
+      equals: "hold: the exit check `a` in app of stage 'build' could not run: it was too slow"
+    self
+      assert: walk failures
+      equals: #{}
+    self
+      assert: walk checkLine
+      equals: nil
+
+  /// The session is lost, so the stage begins anew; the prompt still says what failed.
+  testANewAttemptStillHasTheFailure =>
+    #[_, _, walk, _] := self
+      play: (self leafs: #("a"))
+      script: #{"stage build" => #("built"), "check a" => #("failed")}
+    again := walk applying: (JournalEvent stageEntered: "build" attempt: 2 mode: #child)
+    turn := again next
+    self assert: turn session equals: "build-2"
+    self assert: (turn prompt includesSubstring: "# The check `a` failed")
+    self assert: (turn prompt includesSubstring: "Do build.")
+    self assert: (again failures at: "build") equals: (walk failures at: "build")
+
+  // --- A stage with stages ---
+  testTheChecksOfAScopeRunAtItsEndAndStartItAgain =>
+    #[log, _, _, prompts] := self
+      play: (self nested: #{})
+      script: #{
+        "stage code" => #("c1", "c2"),
+        "stage tidy" => #("t1", "t2"),
+        "check ci" => #("failed", "passed")
+      }
+    self
+      assert: (log drop: 2)
+      equals: #(
+        "start -> code", "enter code 1 inline", "stage code by coder in build/1",
+        "complete code: c1", "code -> tidy", "enter tidy 1 child", "stage tidy by tidier in tidy-1",
+        "complete tidy: t1", "tidy -> end", "check `ci` of build for coder", "start -> code",
+        "enter code 2 inline", "stage code by coder in build/1", "complete code: c2",
+        "code -> tidy", "enter tidy 2 child", "stage tidy by tidier in tidy-2", "complete tidy: t2",
+        "tidy -> end", "check `ci` of build for coder", "complete build: t2", "build -> end",
+        "finish"
+      )
+    // Whoever works in the scope hears what failed.
+    self assert: ((prompts at: 3) includesSubstring: "# The check `ci` failed")
+    self assert: ((prompts at: 4) includesSubstring: "# The check `ci` failed")
+
+  testWithOutputsTheChecksComeAfterThem =>
+    #[log, _, _, _] := self
+      play: (self nested: #{"outputs" => "What was built."})
+      script: #{
+        "stage code" => #("c1", "c2"),
+        "stage tidy" => #("t1", "t2"),
+        "outputs build" => #("first", "second"),
+        "check ci" => #("failed", "passed")
+      }
+    self
+      assert: (log select: [:l | (l startsWith: "outputs") or: [l includesSubstring: "build"]]
+        |> drop: 2
+        |> reject: [:l | l startsWith: "stage"]
+      )
+      equals: #(
+        "outputs build by coder in build/1", "check `ci` of build for coder",
+        "outputs build by coder in build/1", "check `ci` of build for coder",
+        "complete build: second", "build -> end"
+      )
+
+  testAScopeIsHeldAfterThreeFailuresToo =>
+    #[log, _, _, _] := self
+      play: (self nested: #{})
+      script: #{
+        "stage code" => #("1", "2", "3", "4"),
+        "stage tidy" => #("1", "2", "3", "4"),
+        "check ci" => #("failed", "failed", "failed", "failed")
+      }
+    self assert: (log last includesSubstring: "of stage 'build' failed 3 times in a row")
+
+  // --- The journal ---
+
+  /// After each event the fold decides the same as after all before it at once.
+  testTheSameEventsGiveTheSameDecisions =>
+    start := self nested: #{}
+    #[_, events, walk, _] := self
+      play: start
+      script: #{
+        "stage code" => #("c1", "c2"),
+        "stage tidy" => #("t1", "t2"),
+        "check ci" => #("failed", "notRun")
+      }
+    again := events
+      inject: start
+      into: [:acc :e |
+        acc applying: (JournalEvent decode: (e stamped: 1 task: "t" at: 1) encode) unwrap
+      ]
+    self assert: again next equals: walk next
+    self assert: again checkLine equals: walk checkLine
+
+  testAnEventAtAnotherPlaceIsForeign =>
+    walk := self leafs: #("a")
+    event := JournalEvent checkStarted: "build" run: "a" directory: "app"
+    self assert: (walk applying: event) place equals: #foreign
+
+  /// A walk in a task that was alive when this build was loaded.
+  testAWalkOfAnEarlierBuildGoesOn =>
+    fields := #(#checksPassed, #failures, #blocked, #checked)
+    old := OlderShape strip: (self leafs: #()) added: #{#BlueprintWalk => fields}
+    #[log, _, walk, _] := self
+      play: old
+      script: #{
+        "stage build" => #("built"),
+        "stage note" => #("noted"),
+        "check spell" => #("passed")
+      }
+    self assert: log last equals: "finish"
+    self assert: walk checked size equals: 1
+
+  // --- What a push says ---
+  about: more =>
+    ((CheckResult
+      new: (#{#run => "ci", #result => #passed, #commit => "c1", #clean => true} merge: more)
+    ) about: "c1"
+    )
+
+  testWhatACheckSaysAboutACommit =>
+    self assert: (self about: #{}) equals: "The exit check `ci` passed on this commit."
+    self assert: ((self about: #{#clean => false})
+      includesSubstring: "NOT passed on this commit as it is"
+    )
+    self assert: ((self about: #{#commit => "c0"}) endsWith: "it last passed on c0.")
+    self
+      assert: ((self about: #{#commit => "c0", #clean => false}) endsWith: "c0 with other changes.")
+    self assert: ((self about: #{#result => #failed}) includesSubstring: "NOT passed")

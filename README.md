@@ -336,8 +336,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   A build from before blueprints doesn't start with one in the journal
   directory: finish or cancel those tasks, and move their files away first. Files of
   tasks that wait or have waited for others have format 3, and the same goes for those
-  and a build from before `--after`, which would otherwise start them at once. All other
-  files keep format 1.
+  and a build from before `--after`, which would otherwise start them at once. Files of
+  tasks with exit checks have format 4, as an older build would leave the checks out. All
+  other files keep format 1.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
@@ -467,6 +468,61 @@ factory open 1                      # its page of the dashboard in the browser
 - `watch` waits up to a minute for a service that starts again.
 - Control characters in what agents wrote are replaced before they reach your
   terminal.
+
+### Checks that a stage has to pass
+
+An agent that says "all tests pass" may be wrong. So a stage can name commands that the
+service runs itself once the stage's agent is done:
+
+```yaml
+    build:
+      worker: coder
+      prompt: Build it and commit it.
+      to: end
+      x-beamtalk:
+        exitChecks:
+          - run: just ci
+            in: my-app      # the repository; may be left out if the task has only one
+            timeout: 30m    # 60m if left out
+```
+
+All of them have to end with exit status 0, in their order, before the stage's gates are
+asked and the task goes on. If one doesn't, the stage's agent gets the command, the exit
+status and the end of the output, in the same session, and then all checks run again.
+After 3 failures in a row the task is held, and `status` says so:
+
+```text
+01a2b43f-e36a-7412-85dd-1f77bc2d56aa  (4)  held  stage build  attempt 1
+    came by: start -> build: there is no other way
+    exit check: `just ci` in my-app failed with exit status 2, 3 in a row
+    reason: the exit check `just ci` in my-app of stage 'build' failed 3 times in a row, the last time with exit status 2
+    to do: look at its output in the task's journal, mend the cause in the task's workspace if the agent can't, then retry the task. The checks are run again first, and the agent gets 2 more tries. Or cancel it
+```
+
+- **Who allows it.** Never the definition. Each `run` needs an entry for the stage's worker
+  in your permissions file, as if its agent ran the command: `just ci` or `just *` under
+  `commands`, with the level `commands` or `read`; or the level `all`. Without one the
+  definition is refused when it is loaded, and the message names the missing entry. With
+  the level `edit` no check can run.
+- **It is no sandbox.** A check runs as the service's user, and what it runs, such as tests,
+  the agent may have written. What is said about `commands` under
+  [What agents may do](#what-agents-may-do) holds here too.
+- **No shell reads the command.** It is words with one space between them. Put pipes, quotes and
+  variables into a script or a recipe, and name that.
+- **The environment** is that of a runner's setup commands with the `secrets` of the stage's worker. The
+  token that the service pushes with isn't in it.
+- **A check that could not run** is not a failed one: the command wasn't found, it took too long,
+  or the task has no such repository any more. The task is held at once, and `status` says why.
+  When a check ends, however it ends, all processes that it started are ended too. (On macOS
+  only those of its process group.)
+- **It counts as a run** for `FACTORY_MAX_RUNS`. `cancel` ends it. If the service is restarted
+  during a check, the check is run again.
+- **On a stage with stages of its own** the checks run when those have reached `end`. After a
+  failure the stage begins again at its `start`, and the agents there are told what failed.
+- **Before a push** the question, and after it the stage's output, say for each check whether it passed on
+  just the commit that is pushed. "NOT passed on this commit as it is" means that there were changes
+  or new files in the clone that are not in the commit.
+- **Other runtimes** of the Open Factory Spec ignore `x-beamtalk`, and so run no checks.
 
 ### What agents may do
 
