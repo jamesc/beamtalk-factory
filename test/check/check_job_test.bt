@@ -1,0 +1,270 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Runs exit checks for real, in a workspace made by hand.
+TestCase subclass: CheckJobTest
+  field: tmpDir :: String = ""
+  field: owner = nil
+
+  class testTimeouts =>
+    #{
+      #testATimeoutEndsWhatLeftTheGroup => 60000,
+      #testACancelEndsWhatLeftTheGroup => 60000,
+      #testADeadTaskEndsItsCheck => 60000
+    }
+
+  setUp =>
+    self.tmpDir := (File absolutePath: "target/bt-test-tmp/check-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self clone
+    self script: "ok" does: "echo fine"
+    File writeAll: self clone ++ "/.gitignore" contents: "/ignored\n"
+    git := TestGit
+      sh: "git init --quiet && git config user.email t@example.com && git config user.name t && git add . && git commit --quiet -m one"
+      in: self clone
+      root: self.tmpDir ++ "/git"
+    self assert: git succeeded
+    self.owner := Holder spawn
+    self
+
+  tearDown =>
+    [self.owner kill] on: Error do: [:_ | nil]
+    CheckProcesses end: (self step: "x") mark
+    File deleteAll: self.tmpDir
+    self
+
+  workspace => self.tmpDir ++ "/ws/t-1"
+
+  clone => self workspace ++ "/app"
+
+  script: name does: body =>
+    path := "{self clone}/{name}"
+    File writeAll: path contents: "#!/bin/sh\n{body}\n"
+    (File setMode: path mode: 8r755) unwrap
+
+  /// As `script:does:`, and committed.
+  committed: name does: body =>
+    self script: name does: body
+    self assert: (TestGit
+      sh: "git add . && git commit --quiet -m more"
+      in: self clone
+      root: self.tmpDir ++ "/git"
+    ) succeeded
+
+  spec: more =>
+    RunSpec new: (#{
+      #runId => "",
+      #worker => "coder",
+      #harnessType => "x",
+      #root => self.tmpDir ++ "/ws",
+      #workspaceKey => "t-1",
+      #leaseTimeoutMs => 300
+    } merge: more
+    )
+
+  step: command => self step: command spec: #{} secrets: #()
+
+  step: command spec: more secrets: secrets =>
+    CheckStep command: command in: "app" spec: (self spec: more) secrets: secrets
+
+  /// What the job answers, from a process that is not killed with it.
+  outcomeOf: step => CheckJob spawn run: step owner: self.owner
+
+  resultOf: step =>
+    (self outcomeOf: step) match: [
+      {#done, result} -> result;
+      other -> self fail: other printString
+    ]
+
+  waitFor: condition =>
+    200 timesRepeat: [condition value ifFalse: [Timer sleep: 50]]
+    self assert: condition value
+
+  head =>
+    (TestGit sh: "git rev-parse HEAD" in: self clone root: self.tmpDir ++ "/git") output trim
+
+  // --- What came of it ---
+  testACheckThatPasses =>
+    result := self resultOf: (self step: "./ok")
+    self assert: result hasPassed
+    self assert: result exitStatus equals: 0
+    self assert: result output equals: "fine"
+    self assert: result commit equals: self head
+    self assert: result clean
+
+  testACheckThatFailsHasItsStatusAndOutput =>
+    self committed: "bad" does: "echo one; echo two >&2; exit 3"
+    result := self resultOf: (self step: "./bad")
+    self assert: result hasFailed
+    self assert: result exitStatus equals: 3
+    self assert: result output equals: "one\ntwo"
+    self assert: result clean
+
+  /// Each word is one argument, and nothing in it means anything.
+  testNoShellReadsTheCommand =>
+    self committed: "args" does: "for a in ""$@""; do echo ""[$a]""; done"
+    result := self resultOf: (self step: "./args a=1 -x --y=%d")
+    self assert: result output equals: "[a=1]\n[-x]\n[--y=%d]"
+
+  testACommandThatIsNotThereDidNotRun =>
+    result := self resultOf: (self step: "no-such-program-here x")
+    self assert: result result equals: #notRun
+    self assert: (result why includesSubstring: "no program 'no-such-program-here' on the PATH")
+    result := self resultOf: (self step: "./nothing")
+    self assert: (result why includesSubstring: "no program './nothing' in app")
+    // There, but not to be run.
+    result := self resultOf: (self step: "./.gitignore")
+    self assert: result result equals: #notRun
+
+  testAMissingCloneDidNotRun =>
+    step := CheckStep command: "ls" in: "other" spec: (self spec: #{}) secrets: #()
+    self assert: ((self resultOf: step) why includesSubstring: "no directory 'other'")
+
+  testALinkIsNoClone =>
+    Erlang file make_symlink: "/" with: self workspace ++ "/other"
+    step := CheckStep command: "ls" in: "other" spec: (self spec: #{}) secrets: #()
+    self assert: ((self resultOf: step) why includesSubstring: "no directory 'other'")
+
+  testOnlyTheEndOfTheOutputIsKept =>
+    self
+      committed: "long"
+      does: "i=0; while [ $i -lt 150 ]; do printf '%0200d\\n' $i; i=$((i+1)); done; echo END"
+    result := self resultOf: (self step: "./long")
+    self assert: (result output size < (CheckResult outputLimit + 100))
+    self assert: (result output startsWith: "[... earlier output omitted]")
+    self assert: (result output endsWith: "END")
+
+  // --- What it was about ---
+  testChangesThatAreNotCommittedAreNoted =>
+    self script: "new" does: "true"
+    self deny: (self resultOf: (self step: "./ok")) clean
+
+  testAnIgnoredFileIsNoChange =>
+    self script: "ignored" does: "true"
+    self assert: (self resultOf: (self step: "./ok")) clean
+
+  /// Such as a report of the check.
+  testAFileThatTheCheckMakesIsNoChange =>
+    self committed: "report" does: "echo x > report.txt"
+    self assert: (self resultOf: (self step: "./report")) clean
+
+  testACheckThatMendsTheFilesIsNotAboutTheCommit =>
+    self committed: "mend" does: "echo 'echo other' >> ok"
+    result := self resultOf: (self step: "./mend")
+    self assert: result hasPassed
+    self deny: result clean
+
+  testACheckThatCommitsIsNotAboutTheCommit =>
+    self committed: "more" does: "git commit --quiet --allow-empty -m more"
+    before := self head
+    result := self resultOf: (self step: "./more")
+    self assert: result commit equals: before
+    self deny: result clean
+
+  // --- The environment ---
+  testItHasOnlyTheSecretsOfItsWorker =>
+    names := #("CHECK_T_OWN", "CHECK_T_AUTH", "CHECK_T_OTHER", "CHECK_T_PUSH")
+    names do: [:name | System setEnv: name value: "value-of-{name}"]
+    self
+      committed: "env"
+      does: "env | grep CHECK_T_ | cut -d= -f1; echo value-of-CHECK_T_OWN value-of-CHECK_T_AUTH value-of-CHECK_T_OTHER value-of-CHECK_T_PUSH"
+    step := self
+      step: "./env"
+      spec: #{
+        #secretNames => #("CHECK_T_OWN", "CHECK_T_AUTH"),
+        #otherSecretNames => #("CHECK_T_OTHER", "CHECK_T_PUSH"),
+        #pushTokenNames => #("CHECK_T_PUSH")
+      }
+      secrets: #("CHECK_T_OWN", "CHECK_T_PUSH")
+    result := [self resultOf: step] ensure: [names do: [:name | System unsetEnv: name]]
+    self assert: result output equals: "CHECK_T_OWN\n*** *** *** ***"
+
+  testAMissingSecretIsForAPerson =>
+    step := self step: "./ok" spec: #{} secrets: #("CHECK_T_NOWHERE")
+    self should: [self outcomeOf: step] raise: #not_found
+
+  // --- Its processes ---
+
+  /// A process in a session of its own, which writes to `file` when it is still there.
+  leaveBehind: file =>
+    "setsid sh -c 'sleep 4; echo late > {file}' >/dev/null 2>&1 &"
+
+  isLinux => File isDirectory: "/proc/self"
+
+  testNothingIsLeftOfACheckThatPassed =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    self committed: "bg" does: (self leaveBehind: self.tmpDir ++ "/late")
+    step := self step: "./bg"
+    self assert: (self resultOf: step) hasPassed
+    self assert: (CheckProcesses with: step mark) equals: #()
+
+  testATimeoutEndsWhatLeftTheGroup =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    self committed: "slow" does: "{self leaveBehind: self.tmpDir ++ "/late"}\necho begun; sleep 30"
+    step := (self step: "./slow") withTimeoutMs: 1000
+    result := self resultOf: step
+    self assert: result result equals: #notRun
+    self assert: result why equals: "it took longer than 1s and was stopped"
+    self assert: result output equals: "begun"
+    self assert: result exitStatus equals: nil
+    self assert: (CheckProcesses with: step mark) equals: #()
+
+  begin: step =>
+    job := CheckJob spawn
+    call := PendingCall send: #run:owner: to: job withArguments: #(step, self.owner)
+    self waitFor: [(CheckProcesses with: step mark) size >= 2]
+    #[job, call]
+
+  testACancelEndsWhatLeftTheGroup =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    self committed: "slow" does: "setsid sleep 60 &\nsleep 60"
+    step := self step: "./slow"
+    #[job, _] := self begin: step
+    job kill
+    self waitFor: [(CheckProcesses with: step mark) isEmpty]
+
+  testADeadTaskEndsItsCheck =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    self committed: "slow" does: "setsid sleep 60 &\nsleep 60"
+    step := self step: "./slow"
+    #[job, _] := self begin: step
+    self.owner kill
+    self waitFor: [(CheckProcesses with: step mark) isEmpty]
+    self waitFor: [job isAlive not]
+
+  /// As after the service was killed in the middle of a check.
+  testWhatAnEarlierCheckLeftIsEnded =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    step := self step: "./ok"
+    left := (Subprocess
+      open: "/bin/sh"
+      args: #("-c", "exec sleep 60")
+      env: #{CheckStep markName => step mark}
+      dir: self clone
+    ) unwrap
+    self waitFor: [(CheckProcesses with: step mark) size =:= 1]
+    self assert: (self resultOf: step) hasPassed
+    self assert: (CheckProcesses with: step mark) equals: #()
+    left close
+
+  // --- The workspace ---
+  testSomethingElseInTheWorkspaceKeepsItOut =>
+    other := (Subprocess open: "/bin/sh" args: #("-c", "exec sleep 60") dir: self clone) unwrap
+    step := self step: "./ok"
+    answer := [self outcomeOf: step] ensure: [other close]
+    answer match: [
+      {#busy, why} -> self assert: (why includesSubstring: "still in use by sleep (");
+      _ -> self fail: answer printString
+    ]
+
+  testARunInTheWorkspaceKeepsItOut =>
+    step := self step: "./ok"
+    lease := WorkspaceLease of: step spec tag: Erlang erlang make_ref
+    self assert: lease take
+    {kind, why} := self outcomeOf: step
+    self assert: kind equals: #busy
+    self assert: why equals: "the workspace is still in use by another run"
+
+  testTimesForPeople =>
+    self
+      assert: (#(7200000, 5400000, 45000, 1500) collect: [:ms | CheckStep timeText: ms])
+      equals: #("2h", "90m", "45s", "1500 ms")
