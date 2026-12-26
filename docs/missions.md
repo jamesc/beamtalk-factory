@@ -361,7 +361,7 @@ M1  running  2 of 4 done  New config format
 | `POST .../M1/answer` | as for a task |
 | `POST .../M1/pause` | also `resume`, `cancel` |
 
-It has no login, as today: every program on the machine can start a mission.
+On the port for this machine it has no login, as today: every program there can start a mission.
 
 ## 9. The engine
 

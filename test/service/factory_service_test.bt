@@ -172,6 +172,104 @@ TestCase subclass: FactoryServiceTest
     self assert: first equals: 1
     self assert: FactoryService status tasks size equals: 1
 
+  // --- From other devices ---
+  remoteWith: given =>
+    RemoteAccess from: (#{"FACTORY_REMOTE_URL" => "https://m.t.ts.net"} merge: given)
+
+  /// The status and the JSON that `login` gets for a POST through `tailscale serve`.
+  post: path body: body as: login =>
+    answer := RawHttp
+      send: "POST {path}"
+      headers: #(
+        "Host: m.t.ts.net",
+        "Origin: https://m.t.ts.net",
+        "Content-Type: application/json",
+        "X-Forwarded-For: 100.100.1.2",
+        "Tailscale-User-Login: {login}"
+      )
+      body: (Json generate: body)
+      to: (Dashboard named: #factory_remote_dashboard) unwrap port
+    status := RawHttp statusOf: answer
+    status =:= 403 ifTrue: [^{status, nil}]
+    {status, (Json parse: (RawHttp bodyOf: answer)) unwrap}
+
+  whoIn: events =>
+    asked := events select: [:e | (e data at: "through" ifAbsent: [""]) =:= "the JSON API"]
+    asked collect: [:e | {e kind, e data at: "who"}]
+
+  /// The dashboard of this machine can be off then.
+  testTheJournalSaysWhichLoginDidWhat =>
+    remote := (self remoteWith: #{"FACTORY_REMOTE_LOGINS" => "ann@x.org"}) withPort: 0
+    base := TaskFixture newBase
+    self later: [File deleteAll: base]
+    settings := self settingsWith: #(#{#turns => #(#quiet), #repeats => true})
+    self start: (settings withRemote: remote |> withServicesDir: base)
+    self ready
+    self until: [(Dashboard named: #factory_remote_dashboard) unwrap port > 0]
+    self assert: (Dashboard named: #factory_dashboard) isError
+    // The command line must not find the port that needs a login.
+    #(name) := (File listDirectory: base) unwrap
+    entry :: Dictionary := (Json parse: (File readAll: "{base}/{name}") unwrap) unwrap
+    self assert: (entry at: "port") equals: nil
+    wish := #{"prompt" => "Fix it"}
+    self assert: (self post: "/api/tasks" body: wish as: "eve@x.org") equals: {403, nil}
+    self assert: FactoryService status tasks equals: #()
+    {status, started} := self post: "/api/tasks" body: wish as: "ann@x.org"
+    task :: Dictionary := started
+    self assert: status equals: 201
+    id :: String := task at: "id"
+    self assert: (self post: "/api/tasks/{id}/cancel" body: #{} as: "eve@x.org") equals: {403, nil}
+    {ended, _} := self post: "/api/tasks/{id}/cancel" body: #{} as: "ann@x.org"
+    self
+      assert: ended
+      equals: 200
+    self
+      assert: (self whoIn: (self journal events: id))
+      equals: #({#TaskCreated, "ann@x.org"}, {#TaskCancelled, "ann@x.org"})
+    plan := "mission: m\ngoal: g\nwaves:\n  - name: one\n    tasks:\n      a: \{text: do a}\n"
+    #({"", #{"plan" => plan}}, {"/M1/pause", #{}}, {"/M1/resume", #{}}, {"/M1/cancel", #{}})
+      do: [:pair |
+        {path, body} := pair
+        self
+          assert: (self post: "/api/missions{path}" body: body as: "eve@x.org")
+          equals: {403, nil}
+        {done, _} := self post: "/api/missions{path}" body: body as: "ann@x.org"
+        self assert: done < 300
+      ]
+    missions := (Journal named: #factory_mission_journal) unwrap
+    self
+      assert: (self whoIn: (missions events: "M1"))
+      equals: #(
+        {#MissionCreated, "ann@x.org"},
+        {#MissionPaused, "ann@x.org"},
+        {#MissionResumed, "ann@x.org"},
+        {#MissionCancelling, "ann@x.org"}
+      )
+
+  testStatusSaysWhatIsMissingForOtherDevices =>
+    settings := self settingsWith: #()
+    self start: (settings withRemote: (self remoteWith: #{}))
+    self until: [
+      FactoryService status problems
+        anySatisfy: [:p | p includesSubstring: "FACTORY_REMOTE_LOGINS must name"]
+    ]
+    self assert: (Dashboard named: #factory_remote_dashboard) unwrap port equals: 0
+
+  /// They share a supervisor that isn't started again.
+  testStatusSaysThatTheDashboardsGaveUp =>
+    remote := (self remoteWith: #{"FACTORY_REMOTE_LOGINS" => "ann@x.org"}) withPort: 0
+    self start: ((self settingsWith: #()) withRemote: remote)
+    self until: [(Dashboard named: #factory_remote_dashboard) isOk]
+    self deny: (FactoryService status problems
+      anySatisfy: [:p | p includesSubstring: "is not running"]
+    )
+    Erlang erlang exit: (Erlang erlang whereis: #factory_dashboard_branch) with: #kill
+    self until: [
+      FactoryService status problems
+        anySatisfy: [:p | p includesSubstring: "the dashboard for other devices is not running"]
+    ]
+    self assert: FactoryService isRunning
+
   /// A command finds the service by this file, and knows a left-over one by its id.
   testTheServiceSaysWhereItIs =>
     base := TaskFixture newBase

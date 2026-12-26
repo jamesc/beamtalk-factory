@@ -93,7 +93,8 @@ CALLS = [
     ("git add -A", False, None),
     ("cd ../..", True, True),
 ]
-# `read` runs with the same list as `commands`. Of the above only these run then.
+# `read` runs with the same list as `commands`, and this. Of the above only these run then.
+READ_LISTED = ["git -C repo log *", "git log *"]
 READ_RUNS = ["sh repo/listed.sh", "cd repo/nested", "cd repo/evil.git", "cd ../.."]
 # (command line, whether `read` lets it run). The other levels have rules of their own for these.
 READ_CALLS = [
@@ -120,6 +121,22 @@ READ_CALLS = [
     ("git -C repo checkout -b planted", False),
     ("sh repo/listed.sh; touch planted-11", False),
     ("echo x > ${TMPDIR:-/tmp}/planted-12", False),
+    # A listed git command reads, but doesn't write a file with `--output`, however that is written.
+    ("git -C repo log -1 --format=%H", True),
+    ("git -C repo log --output=../planted-13", False),
+    ("git -C repo log --output ../planted-14", False),
+    ("git -C repo log --outpu=../planted-15", False),
+    ("git -C repo log --out''put=../planted-16", False),
+    ("git -C repo log \\-\\-output=../planted-17", False),
+    ("git -C repo log $'\\x2d-output=../planted-18'", False),
+    ("git -C repo log --{output=../planted-19,oneline}", False),
+    ("X=--output=../planted-20; git -C repo log $X", False),
+    ("git -C repo log $(printf '\\55-output=../planted-21')", False),
+    ("git -C repo log -1; git -C repo log --output=../planted-22", False),
+    ("git -C repo log -1 \\\n--output=../planted-23", False),
+    ("printf '\\55-output=../planted-24' | xargs git log", False),
+    ("printf '\\55-output=../planted-25' | timeout 5 x''args git log", False),
+    ("true; " * 60 + "git -C repo log --output=../planted-26", False),
 ]
 
 
@@ -495,7 +512,7 @@ def check(level):
         calls.append(("NotebookEdit", {"notebook_path": "repo/n.ipynb", "new_source": "x", "edit_mode": "insert"}, False))
     server.calls = [(name, given) for name, given, _ in calls]
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    service = Service(base, level, server.server_port)
+    service = Service(base, level, server.server_port, listed=LISTED + (READ_LISTED if reads else []))
     found = []
     try:
         events = service.run()
@@ -512,7 +529,9 @@ def check(level):
         if len(server.agent_results) != len(agent_calls):
             found.append(f"{len(server.agent_results)} of {len(agent_calls)} calls of the plugin's agent were made")
         for (name, given, may), result in zip(calls + agent_calls, server.results + server.agent_results):
-            was_denied = "Denied by policy" in text_of(result)
+            # Refused by the service, or by a rule of the level.
+            was_denied = any(words in text_of(result) for words in
+                             ("Denied by policy", "Permission to use Bash with command"))
             denied += was_denied
             # A tool that the level takes away.
             was_denied |= "No such tool available" in text_of(result)

@@ -186,7 +186,8 @@ FactorySupervisor             one for one
 ├── Dispatcher                starts tasks, restarts crashed ones, hands out run slots
 ├── ServiceEntry              the file by which other programs find this service
 └── DashboardSupervisor       temporary: if it gives up, the tasks go on
-    └── Dashboard             HTTP: pages and JSON API
+    ├── Dashboard             HTTP: pages and JSON API
+    └── Dashboard             the same for other devices, with a login; off by default
 
 not supervised:
 Run ── RunGuard ── RunAttempt ── agent backend      one Run per agent session
@@ -224,6 +225,9 @@ variables of the service (`FactorySettings`):
 | Stages a task enters before it is held as a possible loop (`FACTORY_MAX_STAGES`) | 50 |
 | Harness of a worker with a `model` and no `harness` (`FACTORY_DEFAULT_HARNESS`) | `claude-code` |
 | Port of the dashboard, or `off` (`FACTORY_DASHBOARD_PORT`) | 8630 |
+| Public address of the dashboard for other devices (`FACTORY_REMOTE_URL`) | none: off |
+| Tailscale logins that may use it there (`FACTORY_REMOTE_LOGINS`) | none |
+| Its port, for `tailscale serve` (`FACTORY_REMOTE_PORT`) | 8631 |
 | File that says what agents may do (`FACTORY_PERMISSIONS`) | none: `edit` for all |
 
 `FACTORY_ROOT` names the definition and `FACTORY_DATA` the data directory.
@@ -281,6 +285,12 @@ TaskCompleted     outcome
 TaskFailed        reason
 TaskCancelled     reason
 ```
+
+What a person asks for through the dashboard or the JSON API also has `who` and `through`, in
+`TaskCreated`, `TaskCancelled` and a `DependencyFound` that drops a task. A retry has no event of its
+own, since older builds take a kind that they don't know for damage. So the next event has
+`retried`, a list of who asked. If the service ends or the task's actor crashes before that, it is lost. Of several who
+cancel a task, the record names the first, or nobody if that was the service itself, such as for a mission.
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
@@ -349,8 +359,12 @@ a later one may run what an earlier one changed. How it is kept, checked against
 |---|---|---|
 | Files | no `Write`, `Edit` and `NotebookEdit`, also for subagents | `apply_patch` is refused |
 | Shell | permission mode `default`: it asks about each command that it doesn't know to only read and about each redirection to a file, and what it asks is refused | any command, in the sandbox `read-only`: no writes anywhere, no network |
-| Listed commands | run, but nothing that writes next to them | run outside the sandbox |
+| Listed commands | run, but nothing that writes next to them, and git without `--output` | run outside the sandbox |
 | MCP tools | only listed ones | only listed ones |
+
+`git log`, `diff`, `show` and `blame` write any file with `--output`. Two rules of Claude Code that
+come before what is listed refuse that, also shortened or quoted, and git behind `xargs`, which
+could be given the option unseen. An operator lists nothing for it.
 
 Not covered: what a listed command or a listed MCP tool does itself, which is the operator's
 decision; the setup commands; what can be read, which is all that the service's user can; and the files
@@ -534,8 +548,27 @@ attempt, like the skills.
 
 The dashboard listens on 127.0.0.1. Its pages show tasks, runs, tokens per stage
 and journals, start a task and answer at a gate. The JSON API does the same, and
-cancels and retries. **There is no login:** every program and user on the machine
-can use it. Requests of other web pages are refused.
+cancels and retries. **There is no login on this port:** every program and user on the machine
+can use it. Requests of other web pages are refused, and those with a header that a proxy adds.
+
+**Other devices** use a second port on 127.0.0.1, which is off by default. `tailscale serve`
+ends HTTPS, passes requests on to it, and names the user of the device in
+`Tailscale-User-Login`, after deleting what the client sent under that name. So the factory needs no
+passwords or sessions.
+
+- Every request there is refused unless it has exactly one such header, with a login on the
+  operator's list. The web server reads and parses the request, and then this comes before anything else, so no `Host` or path gets around it.
+- `Host` must be the public address, and all but GET and HEAD need its `Origin`. Each port
+  has a form token of its own.
+- `TailscaleLogin` alone decides who somebody is, so another login, such as OAuth, can replace it.
+- Without an address and a login the port stays closed, and `status` says what is missing.
+- It is only as good as the way to it. Programs on the machine can make up the header, and
+  so could any device if `tailscale serve` forwarded plain TCP. The README says so.
+
+What waits for a person is one list (`Inbox`, `GET /api/inbox`): gates, pushes, held tasks,
+questions of missions, and missions at a limit. It is computed from the journals and from
+what the service says of open tasks, as are the progress through the stages and what each
+stage said (`TaskStory`), so it costs no turn of an agent.
 
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id
@@ -709,8 +742,10 @@ on 2026-12-23, 9 to 11 and 13 on 2026-12-26):
 6. **Pushing finished work.** The service does it, as a step of the blueprint that the
    operator has to allow, and it asks before each push unless the operator turns that off.
 7. **A login for the dashboard and the JSON API.** Not until it has to be reached from
-   another machine. Until then it listens on 127.0.0.1 only.
-
+   another machine. That came on 2026-12-26: for a phone there is a second port behind
+   `tailscale serve`, which takes the login that Tailscale passes on. The first port stays on
+   127.0.0.1 without one. A login of the factory's own (OAuth) is left until the dashboard has to be
+   reached without `tailscale serve`.
 8. **Task numbers.** People call a task by a short number. The dispatcher gives each new
    one the next, per data directory, and writes it into `TaskCreated`; there is no
    counter besides the journal. A start that fails can leave a gap. Numbers end at 99999,
