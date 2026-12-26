@@ -57,6 +57,8 @@ typed Server subclass: Dispatcher
   state: broken :: List(String) = #()
   /// Who waits for which task to be cancelled.
   state: cancels :: Dictionary(String, List(ReplyTo)) = #{}
+  /// Who asked first for each of these, if that is known.
+  state: cancellers :: Dictionary(String, Asker) = #{}
   /// Tasks that wait for the store to look at the definition.
   state: starts :: List(WantedStart) = #()
   /// What was asked for in the open tasks, as far as `startNew:` needed it.
@@ -186,14 +188,23 @@ typed Server subclass: Dispatcher
   /// their pull requests are merged. Each is named by its number, its id, or a part of
   /// that. One that isn't there is an `#argument_error`.
   start: prompt :: String after: after :: List(String) -> String =>
-    self want: ((self wish: prompt described: false) withAfter: (self tasksNamed: after))
+    self start: prompt after: after by: nil
+
+  /// `asker` is recorded with the task.
+  start: prompt :: String after: after :: List(String) by: asker :: Asker | Nil -> String =>
+    wish := self wish: prompt described: false
+    self want: (wish withAfter: (self tasksNamed: after) |> withAsker: asker)
     ""
 
   /// As `start:`, but also says which definition the task has.
   begin: prompt :: String -> StartedTask => self begin: prompt after: #()
 
   begin: prompt :: String after: after :: List(String) -> StartedTask =>
-    self want: ((self wish: prompt described: true) withAfter: (self tasksNamed: after))
+    self begin: prompt after: after by: nil
+
+  begin: prompt :: String after: after :: List(String) by: asker :: Asker | Nil -> StartedTask =>
+    wish := self wish: prompt described: true
+    self want: (wish withAfter: (self tasksNamed: after) |> withAsker: asker)
     StartedTask taskId: "" definition: ""
 
   /// As `start:`, unless an open task has the same text. Answers `{#started, id}`,
@@ -209,8 +220,14 @@ typed Server subclass: Dispatcher
     self beginNew: prompt after: #()
 
   beginNew: prompt :: String after: after :: List(String) -> Tuple(Symbol, StartedTask) =>
+    self beginNew: prompt after: after by: nil
+
+  beginNew: prompt :: String
+      after: after :: List(String)
+      by: asker :: Asker | Nil -> Tuple(Symbol, StartedTask) =>
     wish := self wish: prompt described: true
-    self want: (wish withUnlessOpen: true |> withAfter: (self tasksNamed: after))
+    self
+      want: (wish withUnlessOpen: true |> withAfter: (self tasksNamed: after) |> withAsker: asker)
     {#started, StartedTask taskId: "" definition: ""}
 
   /// Starts the task `key` of a mission and answers its id once it is recorded. If
@@ -359,16 +376,16 @@ typed Server subclass: Dispatcher
           target: factory foreman
           blueprint: (BlueprintCodec encode: blueprint)
       ]
+    recorded := created by: wanted asker
+      |> numbered: self nextNumber
+      |> after: wanted after
+      |> for: key
     id := self nextId
     said := wanted described ifTrue: [StartedTask id: id from: factory] ifFalse: [id]
     answer := wanted unlessOpen ifTrue: [{#started, said}] ifFalse: [said]
     started := self
       launch: id
-      with: #{
-        #creating => (((created numbered: self nextNumber) after: wanted after) for: key),
-        #starter => wanted starter,
-        #startAnswer => answer
-      }
+      with: #{#creating => recorded, #starter => wanted starter, #startAnswer => answer}
     self.prompts := self.prompts at: id put: wanted prompt trim
     (key notNil and: [self.tasks includesKey: id]) ifTrue: [self.keys := self.keys at: id put: key]
     started ifFalse: [
@@ -454,23 +471,33 @@ typed Server subclass: Dispatcher
   /// Closes an open task and stops its run. Answers how it ended:
   /// `#TaskCancelled`, unless it was over before that. Raises if that can't be
   /// recorded for some seconds; the task is then cancelled as soon as it can.
-  cancel: id :: String -> Symbol =>
+  cancel: id :: String -> Symbol => self cancel: id by: nil
+
+  /// `asker` is recorded with it.
+  cancel: id :: String by: asker :: Asker | Nil -> Symbol =>
     self checkOpen: id selector: #cancel:
+    // One without a name may have come first, such as from a mission.
+    (asker isNil or: [self.cancellers includesKey: id])
+      ifFalse: [self.cancellers := self.cancellers at: id put: asker]
     waiter := self deferReply
     waiters := self.cancels at: id ifAbsent: [#()]
     self.cancels := self.cancels at: id put: (waiters add: waiter)
     Timer send: {#cancelOverdue, id, waiter} to: self after: self.cancelNoticeMs
     task := self.tasks at: id ifAbsent: [nil]
     // One that has crashed has no actor; `watch:as:` tells the new one.
-    task isNil ifTrue: [self startAgain: id] ifFalse: [task cancel!]
+    task isNil ifTrue: [self startAgain: id by: #()] ifFalse: [self tellCancel: id to: task]
     #TaskCancelled
 
+  tellCancel: id :: String to: task :: Task -> Nil =>
+    task cancelBy: (self.cancellers at: id ifAbsent: [nil])!
+    nil
+
   /// Starts a crashed task because a person asks for it. If that fails, it stays
-  /// down until a person asks again.
-  startAgain: id :: String -> Boolean =>
+  /// down until a person asks again. `askers` are those who had it go on.
+  startAgain: id :: String by: askers :: List(Asker) -> Boolean =>
     self.crashes := self.crashes removeKey: id
     self.broken := self.broken reject: [:b | b =:= id]
-    (self launch: id with: #{}) ifTrue: [^true]
+    (self launch: id with: #{#retries => askers}) ifTrue: [^true]
     self hold: id because: "its actor could not be started"
     false
 
@@ -491,19 +518,26 @@ typed Server subclass: Dispatcher
 
   /// Lets a held task go on. False if it was not held. Raises if it is held
   /// again at once.
-  retry: id :: String -> Boolean =>
+  retry: id :: String -> Boolean => self retry: id by: nil
+
+  /// `asker` is recorded with the next event of the task.
+  retry: id :: String by: asker :: Asker | Nil -> Boolean =>
     self checkOpen: id selector: #retry:
-    (self.broken includes: id) ifTrue: [^self startAgain: id]
+    askers := asker isNil ifTrue: [#()] ifFalse: [#(asker)]
+    (self.broken includes: id) ifTrue: [^self startAgain: id by: askers]
     task := self.tasks at: id ifAbsent: [nil]
     task isNil ifTrue: [^false]
     waiter := self deferReply
-    task retryFor: waiter!
+    task retryFor: waiter by: asker!
     true
 
   /// Lets a task go on without some that it waits for, whether or not it is held for
   /// them. `others` name them as for `start:after:`. True once that is recorded.
   retry: id :: String without: others :: List(String) -> Boolean =>
-    others isEmpty ifTrue: [^self retry: id]
+    self retry: id without: others by: nil
+
+  retry: id :: String without: others :: List(String) by: asker :: Asker | Nil -> Boolean =>
+    others isEmpty ifTrue: [^self retry: id by: asker]
     self checkOpen: id selector: #retry:
     state := self.journal task: id
     known := state isNil ifTrue: [#()] ifFalse: [state after]
@@ -513,7 +547,7 @@ typed Server subclass: Dispatcher
       self refuse: #retry: because: "task {id} is not running at the moment; look at its status"
     ]
     waiter := self deferReply
-    task goOnWithout: (named collect: [:d :: Dependency | d taskId]) for: waiter!
+    task goOnWithout: (named collect: [:d :: Dependency | d taskId]) for: waiter by: asker!
     true
 
   /// Gives the gate at which task `id` waits a person's answer. `event` is the
@@ -553,6 +587,11 @@ typed Server subclass: Dispatcher
   status -> List(TaskStatus) =>
     (self.journal openTasks collect: [:state | self statusOf: state])
       sort: [:a :b | a taskId < b taskId]
+
+  /// The names of the dashboards that the settings ask for.
+  wantedDashboards -> List(Symbol) =>
+    here := self.settings dashboardPort isNil ifTrue: [#()] ifFalse: [#(#factory_dashboard)]
+    self.settings remote isNil ifTrue: [here] ifFalse: [here add: #factory_remote_dashboard]
 
   /// What the permissions say about workers that the definition doesn't have.
   permissionProblems -> List(String) =>
@@ -858,7 +897,7 @@ typed Server subclass: Dispatcher
     ref := [task monitor] on: Error do: [:_ | nil]
     ref isNil ifTrue: [^self crashed: id]
     self.monitors := self.monitors at: ref put: id
-    (self.cancels includesKey: id) ifTrue: [task cancel!]
+    (self.cancels includesKey: id) ifTrue: [self tellCancel: id to: task]
     nil
 
   handleInfo: msg :: Object -> Nil =>
@@ -903,6 +942,7 @@ typed Server subclass: Dispatcher
   tellWaitersOf: id :: String -> Nil =>
     waiters := self.cancels at: id ifAbsent: [#()]
     self.cancels := self.cancels removeKey: id
+    self.cancellers := self.cancellers removeKey: id
     waiters isEmpty ifTrue: [^nil]
     state := [self.journal task: id] on: Error do: [:_ | nil]
     how := state isNil ifTrue: [nil] ifFalse: [state terminalKind]
@@ -934,6 +974,7 @@ typed Server subclass: Dispatcher
     err := self unavailable: "task {id} is not cancelled: {why}; try again" selector: #cancel:
     (self.cancels at: id ifAbsent: [#()]) do: [:waiter | waiter replyError: err]
     self.cancels := self.cancels removeKey: id
+    self.cancellers := self.cancellers removeKey: id
     nil
 
   relaunch: id :: String -> Nil =>
