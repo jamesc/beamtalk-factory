@@ -344,8 +344,12 @@ a later one may run what an earlier one changed. How it is kept, checked against
 |---|---|---|
 | Files | no `Write`, `Edit` and `NotebookEdit`, also for subagents | `apply_patch` is refused |
 | Shell | permission mode `default`: it asks about each command that it doesn't know to only read and about each redirection to a file, and what it asks is refused | any command, in the sandbox `read-only`: no writes anywhere, no network |
-| Listed commands | run, but nothing that writes next to them | run outside the sandbox |
+| Listed commands | run, but nothing that writes next to them, and git without `--output` | run outside the sandbox |
 | MCP tools | only listed ones | only listed ones |
+
+`git log`, `diff`, `show` and `blame` write any file with `--output`. Two rules of Claude Code that
+come before what is listed refuse that, also shortened or quoted, and git behind `xargs`, which
+could be given the option unseen. An operator lists nothing for it.
 
 Not covered: what a listed command or a listed MCP tool does itself, which is the operator's
 decision; the setup commands; what can be read, which is all that the service's user can; and the files
