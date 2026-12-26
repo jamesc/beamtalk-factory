@@ -825,6 +825,11 @@ M1  running  2 of 4 done  New config format
   (`factory answer M1 "again: keep the old flag"`), and `without` goes on without it. Tasks
   that don't wait for it go on meanwhile. If a task is held or waits at a gate, use `retry`
   or `answer` with the task's number, as always.
+- **To look before a step starts**, give its wave or task `ask: true` in the plan. The mission
+  then asks you when its turn has come: `factory approve M1`, or `factory answer M1 "no: ..."`.
+  A `no` to a wave pauses the mission, and `resume` asks again. After a `no` to a task it goes
+  on without that one, and asks what to do if others wait for it. What you say with `approved`
+  goes to the task's agent. Without `ask` nothing is asked before a step.
 - **At the end** it asks whether the goal is reached. `factory approve M1` completes it;
   `factory answer M1 "no: ..."` pauses it, and `resume` asks again.
 - **Limits**, all of which may be left out:

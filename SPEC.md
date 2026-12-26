@@ -477,7 +477,8 @@ Linear and needs no service. A mission has a journal file of its own in `<data>/
 comes next is computed from its events (`MissionState`). Its tasks are ordinary ones. `TaskCreated`
 holds the mission's id, the task's name and the number of the try; the `Dispatcher` looks for that
 key before it starts one, so that a start which is asked for again after a crash finds the task that
-is there. Whether a pull request is merged is found out as for tasks that wait for others.
+is there. Whether a pull request is merged is found out as for tasks that wait for others. A wave or
+task with `ask: true` starts only after a person has approved it (`MissionApproval`).
 
 ### Blueprint execution
 
