@@ -667,6 +667,10 @@ something else could drive it later.
    worker sums them up in one more turn; else the output of the last stage counts.
    The parent then evaluates the wrapper's gates and `to`.
 
+**Named answers.** A gate can have `x-beamtalk: answers`, a list of short texts. The dashboard
+has a button for each, which sends the text word for word. They limit nothing: a person
+can still answer in other words, and the agent that chooses the way on reads either.
+
 **Exit checks.** A stage can have `x-beamtalk: exitChecks`, a list of commands. They run
 after step 2, before the stage's gates and edges, and for a nested scope when it has
 reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked.
