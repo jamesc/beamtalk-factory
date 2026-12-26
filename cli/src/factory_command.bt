@@ -40,14 +40,22 @@ typed Value subclass: FactoryCommand
       "  cancel <task>            stop a task and close it",
       "  retry <task>             let a held task go on",
       "  open [<task>]            open the dashboard in the browser",
-      "  mission start <file>     start all tasks of a plan, in its order",
-      "  mission import <issue>   write such a plan from an epic in Linear", "",
+      "  mission start <file>     carry out a plan of many tasks, in its order",
+      "  mission import <issue>   write such a plan from an epic in Linear",
+      "  mission show <mission>   the plan and where it is",
+      "  mission pause <mission>  start no new tasks of it",
+      "  mission resume <mission> go on, with --tasks or --tokens for a new limit",
+      "  mission cancel <mission> stop it and its open tasks", "",
       "<task> is the number that `status` shows, the id, or a beginning or end of that",
-      "which only one task has.", "", "  --json             JSON instead of text; nothing is asked",
+      "which only one task has. <mission> is such as M1; approve, answer and watch take",
+      "one too.", "", "  --json             JSON instead of text; nothing is asked",
       "  --after <tasks>    start: wait until these, such as 12,13, have ended well",
       "                     and their pull requests are merged",
       "  --without <tasks>  retry: go on without these tasks that it waits for",
-      "  --again            start: also if an open task has the same text",
+      "  --again            start: also if an open task has the same text;",
+      "                     mission start: also if one with that name is open",
+      "  --tasks <n>        mission resume: how many tasks it may start in all",
+      "  --tokens <n>       mission resume: how many tokens they may use, such as 30M",
       "  --page <n>         status: a further page of the tasks that are over",
       "  --question <n>     approve, revise, answer: the number of the question that",
       "                     `status` showed. Nothing is asked then",
@@ -109,7 +117,9 @@ typed Value subclass: FactoryCommand
       "status" when: [count =:= 0] -> self asking: [:c | self status: c];
       "watch" when: [count =:= 0] -> self asking: [:c | self watcher watch: nil with: c];
       "watch" when: [count =:= 1] ->
-        self on: rest first do: [:c :t | self watcher watch: t with: c];
+        (MissionCommand isId: rest first)
+          ifTrue: [(MissionCommand command: self) watch: rest first]
+          ifFalse: [self on: rest first do: [:c :t | self watcher watch: t with: c]];
       "diff" when: [count =:= 1] -> self on: rest first do: [:c :t | self diff: t with: c];
       "approve" when: [count =:= 1] -> self answer: "approved" to: rest first;
       "revise" when: [count > 1] -> self answer: "revise: {text}" to: rest first;
@@ -255,8 +265,14 @@ typed Value subclass: FactoryCommand
     listed := client get: "/api/tasks?open=true"
     listed isError ifTrue: [^self refuse: listed error]
     tasks :: List(Dictionary) := listed unwrap at: "tasks"
-    found := #{"service" => service unwrap, "tasks" => tasks}
-    lines := TaskText status: service unwrap tasks: tasks
+    // one of an older build has none
+    asked := (service unwrap at: "missions" ifAbsent: [false]) =:= true
+      ifTrue: [client get: "/api/missions?open=true"]
+      ifFalse: [Result ok: #{"missions" => #()}]
+    asked isError ifTrue: [^self refuse: asked error]
+    missions :: List(Dictionary) := asked unwrap at: "missions"
+    found := #{"service" => service unwrap, "tasks" => tasks, "missions" => missions}
+    lines := TaskText status: service unwrap tasks: tasks missions: missions
     self.line all ifFalse: [^self done: found text: (lines join: "\n")]
     page := client get: "/api/tasks?over=true&page={self.line page}"
     page isError ifTrue: [^self refuse: page error]
@@ -284,6 +300,7 @@ typed Value subclass: FactoryCommand
     )
 
   answer: text :: String to: part :: String -> Result(Integer, CommandFailure) =>
+    (MissionCommand isId: part) ifTrue: [^(MissionCommand command: self) answer: text to: part]
     self
       onOpen: part
       do: [:client :task |
@@ -373,48 +390,9 @@ typed Value subclass: FactoryCommand
 
   // --- Missions ---
   mission: what :: String with: given :: String -> Result(Integer, CommandFailure) =>
-    what match: [
-      "start" -> self startPlan: given;
-      "import" -> self import: given;
-      _ -> self refuse: (self wrongUse: "mission")
-    ]
-
-  startPlan: path :: String -> Result(Integer, CommandFailure) =>
-    text := File readAll: path
-    text isError
-      ifTrue: [^self refuse: (CommandFailure refused: "{path} can't be read: {text error message}")]
-    (PlanReader read: text unwrap) match: [
-      Result ok: plan -> self asking: [:c | self startPlan: plan with: c];
-      Result error: problems ->
-        self refuse: (CommandFailure
-          refused: ((#("{path} is no plan that can be started:") ++ problems) join: "\n")
-        )
-    ]
-
-  startPlan: plan :: MissionPlan with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
-    again := self.line again
-    service := client get: "/api/service"
-    service isError ifTrue: [^self refuse: service error]
-    // an older one would ignore the order and start all tasks at once
-    (service unwrap at: "after" ifAbsent: [false]) =:= true ifFalse: [
-      ^self refuse: (CommandFailure refused: "this factory runs an older build, in which tasks can't wait for others; restart it"
-      )
-    ]
-    fresh := PlanStart plan: plan client: client
-    looked := again ifTrue: [Result ok: fresh] ifFalse: [fresh look]
-    looked isError ifTrue: [^self refuse: looked error]
-    found :: PlanStart := looked unwrap
-    count := found missing size
-    count =:= 0 ifTrue: [^self done: found asJson text: (found lines join: "\n")]
-    self mayAsk ifTrue: [
-      self.screen say: (found lines join: "\n")
-      (self confirm: (count =:= 1 ifTrue: ["Start 1 task?"] ifFalse: ["Start {count} tasks?"]))
-        ifFalse: [^self refuse: (CommandFailure refused: "nothing was started")]
-    ]
-    (found start: again) match: [
-      Result ok: all -> self done: all asJson text: (all lines join: "\n");
-      Result error: failure -> self refuse: failure
-    ]
+    what =:= "import"
+      ifTrue: [self import: given]
+      ifFalse: [(MissionCommand command: self) run: what with: given]
 
   /// The file goes to the output, and what to know about it is also said beside it.
   import: id :: String -> Result(Integer, CommandFailure) =>
