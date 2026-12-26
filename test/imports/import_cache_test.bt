@@ -1,0 +1,247 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Fetches from a repository on this machine; see `ImportRepository`.
+TestCase subclass: ImportCacheTest
+  field: tmpDir = "target/bt-test-tmp/import-cache"
+
+  class serial -> Boolean => true
+
+  setUp =>
+    File deleteAll: self.tmpDir
+    File mkdirAll: self.tmpDir
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  root => self.tmpDir ++ "/imports"
+
+  repository: script => ImportRepository in: self.tmpDir script: script
+
+  read: entry path: path => (File readAll: "{entry root}/{path}") unwrap
+
+  files: entry => (Ofs scanTree: entry root) at: #files
+
+  whyNot: result =>
+    result match: [
+      Result ok: _ -> "fetched";
+      Result error: why -> why
+    ]
+
+  fetch: repository =>
+    (repository cache: self root) fetch: (repository source: repository commit)
+
+  /// Whether a file below the cache has `text` in it.
+  cacheHolds: text =>
+    outcome := TestGit sh: "grep -r -a -l -- '{text}' ." in: self root root: self.tmpDir
+    outcome succeeded
+
+  testFetchesTheCommitAndThenNeedsNoNetwork =>
+    repository := self repository: "mkdir -p a/b; echo one > a/b/one.txt; echo '#!/bin/sh' > run.sh; chmod +x run.sh; touch empty; printf 'a\\r\\n' > crlf.txt"
+    old := repository commit
+    newer := repository change: "echo two > a/b/one.txt"
+    cache := repository cache: self root
+    source := repository source: old
+    self assert: (cache at: source) isNil
+    entry := (cache fetch: source) unwrap
+    self assert: (self files: entry) sort equals: #("a/b/one.txt", "crlf.txt", "empty", "run.sh")
+    self assert: (self read: entry path: "a/b/one.txt") equals: "one\n"
+    self assert: (self read: entry path: "crlf.txt") equals: "a\r\n"
+    self assert: ((Ofs scanTree: entry root) at: #executables) equals: #("run.sh")
+    self assert: entry skipped equals: #()
+    // Without the repository, what is in the cache still works and the rest doesn't.
+    (File deleteAll: repository dir) unwrap
+    offline := ImportCache at: self root
+    self assert: (offline at: source) equals: entry
+    self assert: (offline fetch: source) unwrap equals: entry
+    self assert: (offline at: (repository source: newer)) isNil
+    self assert: (File listDirectory: self root) unwrap size equals: 2
+
+  testAChangedCacheIsFetchedAnew =>
+    repository := self repository: "echo one > one.txt; echo two > two.txt"
+    cache := repository cache: self root
+    source := repository source: repository commit
+    spoil := [:script |
+      entry := (cache fetch: source) unwrap
+      self assert: (TestGit sh: script in: entry root root: self.tmpDir) succeeded
+      self assert: (cache at: source) isNil
+      again := (cache fetch: source) unwrap
+      self assert: (self files: again) sort equals: #("one.txt", "two.txt")
+      self assert: (self read: again path: "one.txt") equals: "one\n"
+    ]
+    #(
+      "echo uno > one.txt", "rm one.txt", "echo x > more.txt", "chmod +x one.txt",
+      "rm one.txt; ln -s two.txt one.txt", "rm ../manifest.json", "echo '\{' > ../manifest.json",
+      "echo '\{""source"": 1}' > ../manifest.json",
+      "sed -i 's/github.com/other.com/' ../manifest.json"
+    ) do: spoil
+
+  testACrashHalfwayLeavesNothingThatCounts =>
+    repository := self repository: "echo one > one.txt"
+    cache := repository cache: self root
+    source := repository source: repository commit
+    dir := "{self root}/.new/{cache keyOf: source}"
+    (File mkdirAll: dir ++ "/entry/files") unwrap
+    (File writeAll: dir ++ "/entry/files/half.txt" contents: "ha") unwrap
+    self assert: (cache at: source) isNil
+    entry := (cache fetch: source) unwrap
+    self assert: (self files: entry) equals: #("one.txt")
+    self deny: (File exists: dir)
+    (File mkdirAll: dir) unwrap
+    self assert: cache clean
+    self deny: (File exists: dir)
+    self assert: (cache at: source) equals: entry
+
+  testLinksAndSubmodulesAreOnlyNamed =>
+    repository := self repository: "echo one > one.txt; ln -s /etc/passwd link; ln -s .. up; mkdir d; ln -s ../one.txt d/in; git update-index --add --cacheinfo 160000,4b825dc642cb6eb9a060e54bf8d69288fbee4904,sub; printf '[submodule ""sub""]\\n\\tpath = sub\\n\\turl = https://github.com/acme/other.git\\n' > .gitmodules; mkdir sub"
+    entry := (self fetch: repository) unwrap
+    self assert: (self files: entry) sort equals: #(".gitmodules", "one.txt")
+    self assert: entry skipped sort equals: #("d/in", "link", "sub", "up")
+
+  // Not the repository's filters, nor the hooks of the user's git settings.
+  testNothingRuns =>
+    marks := (File absolutePath: self.tmpDir) unwrap ++ "/marks"
+    (File mkdirAll: marks ++ "/hooks") unwrap
+    hook := "#!/bin/sh\ntouch {marks}/hook-ran\n"
+    #("post-checkout", "reference-transaction", "post-index-change", "pre-auto-gc") do: [:name |
+      (File writeAll: "{marks}/hooks/{name}" contents: hook) unwrap
+      (File setMode: "{marks}/hooks/{name}" mode: 8r755) unwrap
+    ]
+    repository := self repository: "echo '* filter=mark ident text eol=crlf' > .gitattributes; printf 'one $Id$\\n' > one.txt"
+    env := repository env merge: #{
+      "GIT_CONFIG_COUNT" => "4",
+      "GIT_CONFIG_KEY_1" => "core.hooksPath",
+      "GIT_CONFIG_VALUE_1" => "{marks}/hooks",
+      "GIT_CONFIG_KEY_2" => "filter.mark.smudge",
+      "GIT_CONFIG_VALUE_2" => "touch {marks}/filter-ran; cat",
+      "GIT_CONFIG_KEY_3" => "filter.mark.required",
+      "GIT_CONFIG_VALUE_3" => "true"
+    }
+    cache := ImportCache new: #{#root => self root, #env => env}
+    entry := (cache fetch: (repository source: repository commit)) unwrap
+    self assert: (self read: entry path: "one.txt") equals: "one $Id$\n"
+    self assert: (File listDirectory: marks) unwrap equals: #("hooks")
+
+  // git lets nobody commit such names, so the tree is written by hand.
+  testUnsafeNamesAreRefused =>
+    repository := self repository: "echo one > one.txt"
+    treeWith := [:mode :name :id |
+      entry := Binary fromIolist: #(mode, " ", name, 0, (Binary fromHex: id) unwrap)
+      (File writeBinary: repository dir ++ "/tree" contents: entry) unwrap
+      repository sh: "tree=$(git hash-object -t tree -w --literally ../../tree); c=$(git -c user.name=t -c user.email=t@example.com commit-tree -m bad $tree); git push --quiet --force ../skills.git $c:refs/heads/main; echo $c"
+    ]
+    blob := repository sh: "git rev-parse HEAD:one.txt"
+    inner := repository sh: "git rev-parse HEAD^\{tree}"
+    #(
+      #("100644", "../out.txt", blob),
+      #("100644", "..", blob),
+      #("40000", "..", inner),
+      #("40000", ".git", inner),
+      #("40000", ".GIT", inner),
+      #("40000", ".", inner),
+      #("100644", "/abs", blob),
+      #("100644", "a\nb", blob),
+      #("120000", "../link", blob)
+    )
+      do: [:row |
+        #[mode, name, id] := row asArray
+        commit := treeWith value: mode value: name value: id
+        result := (repository cache: self root) fetch: (repository source: commit)
+        self assert: ((self whyNot: result) includesSubstring: "isn't safe to write")
+      ]
+    odd := treeWith value: "100644" value: (Binary fromBytes: #(97, 255)) value: blob
+    self
+      assert: (self whyNot: ((repository cache: self root) fetch: (repository source: odd)))
+      equals: "it has a file whose name is no UTF-8"
+    self deny: (File exists: self.tmpDir ++ "/out.txt")
+    self assert: (File listDirectory: self root) unwrap equals: #(".new")
+
+  testLimits =>
+    repository := self repository: "mkdir m; for i in 1 2 3 4 5 6; do head -c 300000 /dev/urandom > m/$i; done; head -c 9000000 /dev/zero > zero; for i in $(seq 20); do echo $i > n$i; done"
+    source := repository source: repository commit
+    why := [:limits |
+      cache := ImportCache new: #{#root => self root, #env => repository env, #limits => limits}
+      self whyNot: (cache fetch: source)
+    ]
+    big := ImportLimits new
+    self
+      assert: (why value: (big withPackBytes: 1000000))
+      equals: "it is larger than 1 MB"
+    self
+      assert: (why value: (big withTotalBytes: 5000000))
+      equals: "its files are larger than 5 MB in all"
+    self
+      assert: (why value: (big withFiles: 26))
+      equals: "it has 27 files; 26 are allowed"
+    self
+      assert: (why value: (big withListBytes: 100))
+      equals: "git can't list its files, or it has more than 10000"
+    self assert: ((why value: (big withTimeoutMs: 1)) startsWith: "it took longer than")
+    self assert: (why value: big) equals: "fetched"
+
+  testOnlyACommitThatIsThere =>
+    repository := self repository: "echo one > one.txt"
+    cache := repository cache: self root
+    none := "1234567890123456789012345678901234567890"
+    self
+      assert: (self whyNot: (cache fetch: (repository source: none)))
+      equals: "the repository has no commit {none}"
+    tag := repository sh: "git -c user.name=t -c user.email=t@example.com tag -a -m t v1 && git push --quiet ../skills.git v1 && git rev-parse v1"
+    self
+      assert: (self whyNot: (cache fetch: (repository source: tag)))
+      equals: "{tag} is no commit there"
+    tree := repository sh: "git rev-parse HEAD^\{tree}"
+    self
+      assert: (self whyNot: (cache fetch: (repository source: tree)))
+      equals: "{tree} is no commit there"
+
+  testNoRepository =>
+    repository := self repository: "echo one > one.txt"
+    (File deleteAll: repository dir ++ "/acme/skills.git") unwrap
+    self
+      assert: (self whyNot: (self fetch: repository))
+      equals: "there is no such repository, or git has no login on this machine that may read it"
+
+  // The user's git settings can hold a login; git's own messages show it.
+  testNoLoginInErrorsAndCache =>
+    secret := "tok-55210"
+    env := #{
+      "GIT_CONFIG_COUNT" => "1",
+      "GIT_CONFIG_KEY_0" => "url.http://me:{secret}@127.0.0.1:1/.insteadOf",
+      "GIT_CONFIG_VALUE_0" => "https://github.com/"
+    }
+    cache := ImportCache new: #{#root => self root, #env => env}
+    source := (PinnedSource
+      host: "github.com"
+      owner: "acme"
+      repo: "skills"
+      at: "1234567890123456789012345678901234567890"
+    ) unwrap
+    why := self whyNot: (cache fetch: source)
+    self assert: why equals: "github.com can't be reached"
+    self deny: (self cacheHolds: secret)
+    repository := self repository: "echo one > one.txt"
+    here := repository env merge: #{
+      "GIT_CONFIG_COUNT" => "2",
+      "GIT_CONFIG_KEY_1" => "http.extraHeader",
+      "GIT_CONFIG_VALUE_1" => "Authorization: {secret}"
+    }
+    (ImportCache new: #{#root => self root, #env => here})
+      fetch: (repository source: repository commit)
+      |> unwrap
+    self deny: (self cacheHolds: secret)
+    self deny: (self cacheHolds: repository dir)
+
+  testOthersOnTheMachineCannotRead =>
+    self fetch: (self repository: "echo one > one.txt")
+    mode := (File info: self root) unwrap mode
+    self assert: (mode bitAnd: 8r077) equals: 0
+
+  testACacheThatCannotBeWritten =>
+    repository := self repository: "echo one > one.txt"
+    (File writeAll: self root contents: "a file") unwrap
+    self
+      assert: (self whyNot: (self fetch: repository))
+      equals: "the cache in {self root} can't be written"

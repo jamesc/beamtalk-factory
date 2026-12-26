@@ -1,0 +1,92 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ImportCache — the repositories that definitions import from, each at one commit.
+///
+/// It is `imports` below the service's data. Each repository has a directory with
+///
+/// - `files`: the files of the commit, written by the service (see `ImportFetch`);
+/// - `manifest.json`: where they are from and what each must be (see `ImportManifest`).
+///
+/// `at:` only looks, so it needs no network and little time. `fetch:` needs both, and
+/// belongs in a process of its own. It works below `.new` and gives the finished
+/// directory its name in one step, so a crash leaves nothing that looks finished;
+/// `clean` removes what it does leave.
+///
+/// A directory that isn't what its manifest says counts as missing, and is fetched anew.
+/// The service never deletes any other. A person may delete all of it: what definitions
+/// still use is then fetched again.
+typed Value subclass: ImportCache
+  field: root :: String
+  field: limits :: ImportLimits = ImportLimits new
+  /// More environment for git, for tests.
+  field: env :: Dictionary(String, String) = #{}
+
+  class at: root :: String -> ImportCache => self new: #{#root => root}
+
+  /// What the cache has of `source`, or nil.
+  at: source :: PinnedSource -> ImportEntry | Nil =>
+    dir := self directoryOf: source
+    (ImportManifest readFrom: dir ++ "/manifest.json") match: [
+      nil -> nil;
+      m ->
+        (m source =:= source identity and: [m matches: dir ++ "/files"])
+          ifTrue: [ImportEntry root: dir ++ "/files" skipped: m skipped]
+          ifFalse: [nil]
+    ]
+
+  /// Fetches `source` unless the cache has it. Two calls for one source must not
+  /// overlap.
+  fetch: source :: PinnedSource -> Result(ImportEntry, String) =>
+    (self at: source) match: [
+      nil -> ImportFault in: [self fetched: source];
+      entry -> Result ok: entry
+    ]
+
+  /// Removes what an earlier service left half done. Nothing may be fetching.
+  clean -> Boolean => (File deleteAll: self workRoot) isOk
+
+  // --- Private ---
+  workRoot -> String => self.root ++ "/.new"
+
+  runner -> LocalRunner =>
+    LocalRunner new: #{
+      #root => self workRoot,
+      #secrets => SecretEnv from: self.env,
+      #timeoutMs => self.limits timeoutMs
+    }
+
+  keyOf: source :: PinnedSource -> String =>
+    (LocalRunner new: #{#root => self.root}) workspaceKey: source identity
+
+  directoryOf: source :: PinnedSource -> String =>
+    "{self.root}/{self keyOf: source}"
+
+  fetched: source :: PinnedSource -> ImportEntry =>
+    dir := "{self workRoot}/{self keyOf: source}"
+    made := #(dir, dir ++ "/entry/files") allSatisfy: [:d |
+      d =:= dir ifTrue: [File deleteAll: dir]
+      (File mkdirAll: d) isOk
+    ]
+    made ifFalse: [ImportFault signal: "the cache in {self.root} can't be written"]
+    OwnerOnly directory: self.root
+    [
+      manifest := (ImportFetch source: source dir: dir runner: self runner limits: self.limits
+      ) writeTo: dir ++ "/entry/files"
+      self keep: manifest from: dir ++ "/entry" of: source
+    ] ensure: [File deleteAll: dir]
+
+  /// The files are compared with what they should be before they count. That finds names
+  /// that are one and the same on this disk, too.
+  keep: manifest :: ImportManifest from: made :: String of: source :: PinnedSource -> ImportEntry =>
+    (manifest matches: made ++ "/files") ifFalse: [
+      ImportFault signal: "its files can't be written as they are; two of their names may be the same on this disk"
+    ]
+    kept := Result tryDo: [
+      manifest writeTo: made ++ "/manifest.json"
+      dir := self directoryOf: source
+      File deleteAll: dir
+      (File rename: made to: dir) unwrap
+    ]
+    kept isError ifTrue: [ImportFault signal: "the cache in {self.root} can't be written"]
+    ImportEntry root: (self directoryOf: source) ++ "/files" skipped: manifest skipped

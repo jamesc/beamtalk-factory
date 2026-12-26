@@ -1,0 +1,246 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+type TreeFile = #{#path => String, #id => String, #size => Integer, #executable => Boolean}
+
+/// ImportFetch — gets the files of one commit out of a repository of somebody else.
+///
+/// **Nothing of the repository runs.** git makes no checkout, as that could run filters
+/// and hooks. It only downloads the objects into a new repository in `dir`; then the
+/// service asks it for the list and the bytes of the files and writes them itself.
+///
+/// **It is the commit that was asked for**: git computes the id of each object that
+/// comes, the source is fetched by the id of the commit, and what came must be a commit
+/// with that id.
+///
+/// **Links and submodules** are not written, only named. Nor is a name that would lead
+/// out of the directory or into `.git`: such a repository is refused as a whole.
+///
+/// **The login** is the user's own, from their git settings, as for the clones of tasks.
+/// The repository in `dir` has no remote, so no URL is stored in it.
+///
+/// **Sizes** have the bounds of `ImportLimits`: a program that writes more is stopped by
+/// the system. `GIT_ALLOC_LIMIT` bounds the memory for one object.
+typed Value subclass: ImportFetch
+  field: source :: PinnedSource
+  field: dir :: String
+  field: runner :: LocalRunner
+  field: limits :: ImportLimits
+
+  /// Writes the files into the empty directory `target`, and says what it wrote.
+  writeTo: target :: String -> ImportManifest =>
+    self download
+    self checkCommit
+    entries := self listing
+    plain := (entries select: [:e | self isFile: e]) collect: [:e | self fileOf: e]
+    skipped := (entries reject: [:e | self isFile: e]) collect: [:e |
+      {_, _, _, _, path} := e
+      path
+    ]
+    total := plain inject: 0 into: [:sum :f | sum + (f at: #size)]
+    total > self.limits totalBytes ifTrue: [
+      ImportFault
+        signal: "its files are larger than {self.limits totalBytes div: 1000000} MB in all"
+    ]
+    ImportManifest
+      source: self.source identity
+      files: (self write: plain to: target)
+      skipped: skipped
+
+  // --- git ---
+  download -> Boolean =>
+    made := self
+      run: #("init", "--quiet", "--bare", "--template=", "--object-format=sha1", "repo.git")
+      upTo: self.limits packBytes
+    made succeeded ifFalse: [
+      made abortedFor isNil ifTrue: [ImportFault signal: "git can't make a repository"]
+      ImportFault signal: self tooSlow
+    ]
+    outcome := self
+      git: #(
+        "-c",
+        "fetch.unpackLimit=1",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "fetch.writeCommitGraph=false",
+        "-c",
+        "pack.threads=1",
+        "-c",
+        "core.bigFileThreshold=1m",
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=30",
+        "fetch",
+        "--quiet",
+        "--depth=1",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+        self.source url,
+        "{self.source commit}:refs/pinned/commit"
+      )
+      upTo: self.limits packBytes
+    outcome succeeded or: [ImportFault signal: (self whyNot: outcome)]
+
+  checkCommit -> Boolean =>
+    outcome := self git: #("cat-file", "-t", "refs/pinned/commit") upTo: 1000000
+    id := self git: #("rev-parse", "--verify", "refs/pinned/commit") upTo: 1000000
+    (outcome succeeded and: [outcome output trim =:= "commit"])
+      ifFalse: [ImportFault signal: "{self.source commit} is no commit there"]
+    (id succeeded and: [id output trim =:= self.source commit])
+      or: [ImportFault signal: "git got another commit than {self.source commit}"]
+
+  /// Each entry of the commit's whole tree, as mode, kind, id, size and path.
+  listing -> List(Tuple) =>
+    outcome := self
+      git: #("ls-tree", "-r", "-z", "-l", "--full-tree", self.source commit)
+      upTo: self.limits listBytes
+      into: "list"
+    outcome succeeded ifFalse: [
+      ImportFault signal: "git can't list its files, or it has more than {self.limits files}"
+    ]
+    raw := (self readFile: "list") split: (Binary fromBytes: #(0))
+    entries := raw select: [:e | e size > 0]
+    entries size > self.limits files
+      ifTrue: [ImportFault signal: "it has {entries size} files; {self.limits files} are allowed"]
+    entries collect: [:e | self entryOf: e]
+
+  entryOf: raw :: Binary -> Tuple =>
+    raw asString isError ifTrue: [ImportFault signal: "it has a file whose name is no UTF-8"]
+    tab := raw indexOf: "\t"
+    tab isNil ifTrue: [ImportFault signal: "git can't list its files"]
+    about := (raw part: 0 size: tab - 1) asStringUnchecked
+    #[mode, kind, id, size] := (about splitRegex: " +") asArray
+    path := (raw part: tab size: raw size - tab) asStringUnchecked
+    (self isSafe: path) ifFalse: [
+      ImportFault signal: "it has a file whose name isn't safe to write: {path printString}"
+    ]
+    {mode, kind, id, size, path}
+
+  /// A path below the directory, not in any `.git`, without control characters.
+  isSafe: path :: String -> Boolean =>
+    parts := path split: "/"
+    (path matchesRegex: "[\\x00-\\x1f\\x7f]") not and: [
+      parts allSatisfy: [:part |
+        (#("", ".", "..", ".git") includes: part lowercase) not and: [part size <= 200]
+      ]
+    ]
+
+  isFile: entry :: Tuple -> Boolean =>
+    {mode, kind, _, _, _} := entry
+    kind =:= "blob" and: [mode =/= "120000"]
+
+  fileOf: entry :: Tuple -> TreeFile =>
+    {mode, _, id, size, path} := entry
+    #{#path => path, #id => id, #size => size asInteger, #executable => mode =:= "100755"}
+
+  // --- Writing ---
+
+  /// git hands over the files one after the other, each behind a line with its id and
+  /// size. No attribute or filter of the repository has a part in it.
+  write: files :: List(TreeFile) to: target :: String -> Dictionary(String, ManifestFile) =>
+    files isEmpty ifTrue: [^#{}]
+    ids := (files collect: [:f | (f at: #id) ++ "\n"]) join: ""
+    self put: ids in: self.dir ++ "/ids"
+    outcome := self
+      git: #("cat-file", "--batch", "--buffer")
+      upTo: self.limits totalBytes + files size * 100
+      into: "bytes"
+    outcome succeeded ifFalse: [ImportFault signal: "git can't read its files"]
+    all := self readFile: "bytes"
+    offset := 0
+    written := #{}
+    files do: [:f |
+      path := f at: #path
+      header := "{f at: #id} blob {f at: #size}\n"
+      bytes := self partOf: all behind: header from: offset size: (f at: #size)
+      offset := offset + header size + (f at: #size) + 1
+      self put: bytes at: path in: target executable: (f at: #executable)
+      written := written
+        at: path
+        put: #{#sha256 => ImportManifest digest: bytes, #executable => f at: #executable}
+    ]
+    written
+
+  partOf: all :: Binary
+      behind: header :: String
+      from: offset :: Integer
+      size: size :: Integer -> Binary =>
+    start := offset + header size
+    all size < (start + size) ifTrue: [ImportFault signal: "git can't read its files"]
+    (all part: offset size: header size) asStringUnchecked =:= header
+      ifFalse: [ImportFault signal: "git can't read its files"]
+    all part: start size: size
+
+  put: bytes :: Binary
+      at: path :: String
+      in: target :: String
+      executable: executable :: Boolean -> Boolean =>
+    full := "{target}/{path}"
+    File mkdirAll: (File parentDirectory: full)
+    self put: bytes in: full
+    (File setMode: full mode: (executable ifTrue: [8r700] ifFalse: [8r600])) isOk
+
+  put: bytes :: Binary in: path :: String -> Boolean =>
+    (File writeBinary: path contents: bytes) isOk
+      or: [ImportFault signal: "its files can't be written to the cache"]
+
+  readFile: name :: String -> Binary =>
+    (File readBinary: "{self.dir}/{name}") match: [
+      Result ok: bytes -> bytes;
+      Result error: _ -> ImportFault signal: "git can't read its files"
+    ]
+
+  // --- Running ---
+  git: args :: List(String) upTo: bytes :: Integer -> ProcessOutcome =>
+    self run: #("--git-dir=repo.git") ++ args upTo: bytes
+
+  /// With the file `ids` as input, if there is one, and the output in the file `name`.
+  git: args :: List(String) upTo: bytes :: Integer into: name :: String -> ProcessOutcome =>
+    self
+      sh: "test -e ids || : > ids; ulimit -f ""$1"" && out=$2 && shift 2 && ""$@"" < ids > ""$out"""
+      with: #(self blocks: bytes, name) ++ self program ++ #("--git-dir=repo.git") ++ args
+
+  run: args :: List(String) upTo: bytes :: Integer -> ProcessOutcome =>
+    self
+      sh: "ulimit -f ""$1"" && shift && ""$@"""
+      with: #(self blocks: bytes) ++ self program ++ args
+
+  /// The limit is in blocks of 512 bytes.
+  blocks: bytes :: Integer -> String => ((bytes div: 512) + 1) asString
+
+  /// Error texts are in the language of `LC_ALL`. Home is the user's: the login is there,
+  /// but no hook of theirs runs either.
+  program -> List(String) =>
+    #("env", "LC_ALL=C", "GIT_ALLOC_LIMIT=256m", "git", "-c", "core.hooksPath=/dev/null")
+
+  sh: script :: String with: args :: List(String) -> ProcessOutcome =>
+    self.runner run: "/bin/sh" args: #("-c", script, "sh") ++ args in: self.dir
+
+  // --- Reasons ---
+  tooSlow -> String =>
+    "it took longer than {self.limits timeoutMs div: 1000} seconds, or git said too much"
+
+  whyNot: outcome :: ProcessOutcome -> String =>
+    said := outcome output
+    outcome abortedFor notNil ifTrue: [^self tooSlow]
+    (said matchesRegex: "not our ref|unadvertised object|[Cc]ouldn't find remote ref")
+      ifTrue: [^"the repository has no commit {self.source commit}"]
+    (said matchesRegex: "Authentication failed|could not read (Username|Password)|returned error: 40[0134]|[Rr]epository .*not found|does not appear to be a git repository|Permission denied"
+    )
+      ifTrue: [^"there is no such repository, or git has no login on this machine that may read it"]
+    (said matchesRegex: "[Cc]ould not resolve|[Ff]ailed to connect|[Cc]ouldn't connect|Connection|timed out|unable to access|early EOF"
+    )
+      ifTrue: [^"{self.source host} can't be reached"]
+    // git's own programs say nothing of it, but leave a file of that size.
+    full := self
+      sh: "find repo.git/objects -type f -size ""+$1c"" | grep -q ."
+      with: #((self.limits packBytes - 1) asString)
+    full succeeded
+      ifTrue: ["it is larger than {self.limits packBytes div: 1000000} MB"]
+      ifFalse: ["git could not fetch it (exit status {outcome exitCode})"]
