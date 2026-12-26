@@ -1,0 +1,123 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PullVerdict — what came of looking at the pull requests of a task.
+///
+/// - `#green`: all is as it should be.
+/// - `#red`: an agent has to mend something.
+/// - `#waiting`: neither is known yet, or a person has to do something. This is never in the
+///   journal.
+/// - `#merged`: a person merged it, so there is nothing more to do.
+/// - `#closed`: a person closed it without that.
+/// - `#rewritten`: somebody replaced commits on its branch.
+///
+/// `why` and `notes` are the service's own words. All else is from others, only quoted to an agent.
+/// The keys of the dictionaries are texts, as they come from the journal.
+typed Value subclass: PullVerdict
+  field: result :: #green | #red | #waiting | #merged | #closed | #rewritten = #waiting
+  field: why :: String = ""
+  /// What an agent has to do about a conflict or commits of others.
+  field: notes :: List(String) = #()
+  /// `name` and `text` of each failed check.
+  field: failed :: List(Dictionary(String, Object)) = #()
+  /// `place` and `comments`, each of which has `author` and `text`.
+  field: threads :: List(Dictionary(String, Object)) = #()
+  /// `author` and `text`.
+  field: reviews :: List(Dictionary(String, Object)) = #()
+  /// How many comments no agent gets, since their authors may not write to the repository.
+  field: leftOut :: Integer = 0
+  /// What an agent gets with this, by a key of the watcher's, and the commit it was about.
+  field: handed :: Dictionary(String, String) = #{}
+
+  class results -> Dictionary(String, Symbol) =>
+    #{
+      "green" => #green,
+      "red" => #red,
+      "merged" => #merged,
+      "closed" => #closed,
+      "rewritten" => #rewritten
+    }
+
+  class waiting: why :: String -> PullVerdict =>
+    self new: #{#result => #waiting, #why => why}
+
+  /// The one in a `PullRequestChecked`.
+  class from: event :: JournalEvent -> PullVerdict =>
+    d := event data
+    get := [:key :: String :other :: Object | (d at: key ifAbsent: [nil]) ifNil: [other]]
+    self new: #{
+      #result => (self results at: (d at: "result") ifAbsent: [#red]),
+      #why => (d at: "why"),
+      #notes => (get value: "notes" value: #()),
+      #failed => (get value: "failed" value: #()),
+      #threads => (get value: "threads" value: #()),
+      #reviews => (get value: "reviews" value: #()),
+      #leftOut => (get value: "leftOut" value: 0),
+      #handed => (get value: "handed" value: #{})
+    }
+
+  /// That of several pull requests: none is green before all are.
+  class of: all :: List(PullVerdict) -> PullVerdict =>
+    result := #(#closed, #rewritten, #waiting, #red, #green)
+      detect: [:r | all anySatisfy: [:v :: PullVerdict | v result =:= r]]
+      ifNone: [#merged]
+    // If something is to be waited for, what is wrong elsewhere can wait too.
+    told := all select: [:v :: PullVerdict |
+      v result =:= result or: [result =:= #green and: [v result =:= #merged]]
+    ]
+    self new: #{
+      #result => result,
+      #why => ((told collect: [:v :: PullVerdict | v why]) join: "; "),
+      #notes => (told flatMap: [:v :: PullVerdict | v notes]),
+      #failed => (told flatMap: [:v :: PullVerdict | v failed]),
+      #threads => (told flatMap: [:v :: PullVerdict | v threads]),
+      #reviews => (told flatMap: [:v :: PullVerdict | v reviews]),
+      #leftOut => (all inject: 0 into: [:n :v :: PullVerdict | n + v leftOut]),
+      #handed => (told inject: #{} into: [:acc :v :: PullVerdict | acc merge: v handed])
+    }
+
+  class maskAll: list :: List(Dictionary(String, Object))
+      by: mask :: LocalRunner -> List(Dictionary(String, Object)) =>
+    list collect: [:d :: Dictionary(String, Object) |
+      d collect: [:each :: Object | self mask: each by: mask]
+    ]
+
+  class mask: value :: Object by: mask :: LocalRunner -> Object =>
+    value match: [
+      s :: String -> mask mask: s;
+      l :: List -> l collect: [:each :: Object | self mask: each by: mask];
+      d :: Dictionary -> d collect: [:each :: Object | self mask: each by: mask];
+      _ -> value
+    ]
+
+  eventIn: stage :: String -> JournalEvent =>
+    JournalEvent
+      pullRequestChecked: stage
+      result: self.result
+      why: self.why
+      more: #{
+        "notes" => self.notes,
+        "failed" => self.failed,
+        "threads" => self.threads,
+        "reviews" => self.reviews,
+        "leftOut" => self.leftOut,
+        "handed" => self.handed
+      }
+
+  isRed -> Boolean => self.result =:= #red
+
+  /// Whether nobody has to do anything about the pull request any more.
+  isSettled -> Boolean => #(#green, #merged) includes: self.result
+
+  /// `why`, and that not everything reaches an agent.
+  line -> String =>
+    self.leftOut =:= 0 ifTrue: [^self.why]
+    what := self.leftOut =:= 1 ifTrue: ["1 comment was"] ifFalse: ["{self.leftOut} comments were"]
+    "{self.why}. {what} left out: the authors may not write to the repository, or are bots that the operator has not listed"
+
+  /// With `mask` over all that others wrote.
+  maskedBy: mask :: LocalRunner -> PullVerdict =>
+    self withWhy: (mask mask: self.why)
+      |> withFailed: (PullVerdict maskAll: self.failed by: mask)
+      |> withThreads: (PullVerdict maskAll: self.threads by: mask)
+      |> withReviews: (PullVerdict maskAll: self.reviews by: mask)

@@ -1,0 +1,181 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the tests of a task share that waits for its pull request. The real git, a bare repository
+/// and a `FakeForge` as the host.
+///
+/// `implement` commits a file each time, and first takes in what the service has put next to the
+/// clone, with the commands from its prompt. `publish` pushes without a question. `verify` waits.
+TestCase subclass: PullTaskCase
+  field: fx = nil
+  field: holder = nil
+  field: site = nil
+  field: book = nil
+  /// Of the push permission.
+  field: allowed = #{}
+  field: pullLines = #()
+  field: maxRuns = 1
+
+  class token => "ghp-planted-9917"
+
+  setUp =>
+    self.holder := Holder spawn
+    self.book := HostBook spawn
+    self.site := (File absolutePath: "target/bt-test-tmp/pull-site-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.site |> unwrap
+    System setEnv: "FACTORY_TEST_PULL_TOKEN" value: self class token
+    self.pullLines := #("          - pullRequest: green", "            otherwise: implement")
+    self
+      sh: "git init --quiet -b main seed && cd seed && echo one > a.txt && git add -A && {self git} commit --quiet -m first && git clone --quiet --bare . ../app.git"
+      in: self.site
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.book stop
+    File deleteAll: self.site
+    self
+
+  git => "git -c user.name=t -c user.email=t@example.com"
+
+  sh: script in: dir =>
+    done := TestGit sh: script in: dir root: self.site ++ "/tool"
+    self assert: done succeeded
+    done output trim
+
+  // --- The host ---
+  passed: name => PullCheck new: #{#name => name, #state => #passed}
+
+  failed: name =>
+    PullCheck new: #{#name => name, #state => #failed, #job => "1"}
+
+  running: name => PullCheck new: #{#name => name, #state => #running}
+
+  comment: id by: author text: text =>
+    PullComment new: #{#id => id, #author => author, #text => text}
+
+  thread: id comments: comments =>
+    PullThread new: #{#id => id, #path => "a.txt", #line => 3, #comments => comments}
+
+  /// Somebody commits `file` to `branch` of the repository.
+  others: file text: text on: branch =>
+    self
+      sh: "rm -rf other && git clone --quiet -b {branch} app.git other && cd other && echo '{text}' > {file} && git add -A && {self git} commit --quiet -m Other && git push --quiet origin {branch}"
+      in: self.site
+
+  pushedHead =>
+    self
+      sh: "git for-each-ref --format='%(objectname)' refs/heads/factory"
+      in: self.site ++ "/app.git"
+
+  // --- The parts ---
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start:", "    to: implement", "  stages:",
+        "    implement:", "      worker: helper", "      prompt: Do it and commit it.",
+        "      inputs: What was wrong.", "      to: publish", "    publish:",
+        "      worker: pusher", "      prompt: Push it.", "      to:", "        - stage: implement",
+        "          when: It was not pushed.", "        - stage: verify",
+        "          when: It is pushed.", "    verify:", "      worker: foreman",
+        "      prompt: Look at it.", "      x-beamtalk:", "        exitChecks:"
+      ) ++ self.pullLines
+        ++ #(
+          "      to:", "        - stage: implement", "          when: It has to be mended.",
+          "        - stage: end", "          when: It is good."
+        )
+      )
+
+  answerTo: prompt workspaces: dir =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "larger task: `implement`") ifTrue: [
+      fetches := #("pull", "base")
+        select: [:ref | has value: "git fetch ../app-pull-request.bundle refs/heads/{ref}"]
+        |> collect: [:ref |
+          "git fetch --quiet ../app-pull-request.bundle refs/heads/{ref} && {self git} merge --quiet -X ours -m Merge FETCH_HEAD && "
+        ]
+      script := "cd $(ls -dt */app | head -1) && {fetches join: ""}n=$(git rev-list --count HEAD) && echo $n > change-$n.txt && echo $n > a.txt && git add -A && {self git} commit --quiet -m ""Change $n"""
+      done := TestGit sh: script in: dir root: self.site ++ "/tool"
+      ^{#says, (done succeeded ifTrue: ["committed"] ifFalse: [done output])}
+    ]
+    (has value: "larger task: `verify`") ifTrue: [^{#says, "looks good"}]
+    (has value: "The stage `publish` is done.") ifTrue: [
+      back := has value: "clone was not pushed"
+      ^{#says, WalkPlayer choose: "stage:{back ifTrue: ["implement"] ifFalse: ["verify"]}"}
+    ]
+    (has value: "The stage `verify` is done.") ifTrue: [
+      back := has value: "NOT green"
+      ^{#says, WalkPlayer choose: (back ifTrue: ["stage:implement"] ifFalse: ["end"])}
+    ]
+    {#says, "unexpected: {prompt}"}
+
+  sessionsOn: base =>
+    dir := base ++ "/data/workspaces"
+    #(
+      #{
+        #answers => [:prompt | self answerTo: prompt workspaces: dir],
+        #resumes => true,
+        #repeats => true
+      }
+    )
+
+  tweak: s =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    TaskFixture write: "stub" of: "helper" in: s root
+    FactoryTreeFixture
+      write: s root
+      file: "workers/pusher/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "harness:", "  type: factory-push", "requiredRepos:",
+        "  - owner: acme", "    name: app", "---", "Pushes."
+      )
+      )
+    push := PushPermission
+      new: (#{#token => "FACTORY_TEST_PULL_TOKEN", #ask => false} merge: self.allowed)
+    clone := #{"url" => self.site ++ "/app.git", "name" => "app"}
+    s withForge: (FakeForge book: self.book path: self.site ++ "/app.git")
+      |> withPermissions: (s permissions withPushes: #{"acme/app" => push})
+      |> withRunOptions: (s runOptions at: #repositories put: #(clone))
+      |> withMergeCheckMs: 20
+      |> withMaxRuns: self.maxRuns
+
+  start =>
+    base := TaskFixture newBase
+    director := RunStubDirector spawnWith: #{#sessions => (self sessionsOn: base)}
+    made := TaskFixture
+      on: base
+      settings: (self tweak: (TaskFixture settingsIn: base director: director))
+      director: director
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  /// New parts, which go on from the disk; the old ones have died.
+  revived =>
+    old := self.fx
+    self.holder keep: nil
+    made := old revivedWith: (self sessionsOn: old base) tweak: [:s | self tweak: s]
+    self.holder keep: made
+    made loaded
+
+  events: kind of: id =>
+    (self.fx journal events: id) select: [:e | e kind =:= kind]
+
+  results: id =>
+    (self events: #PullRequestChecked of: id) collect: [:e | e data at: "result"]
+
+  await: phase of: id => self.fx until: [(self.fx phaseOf: id) =:= phase]
+
+  /// Until the task waits and says `text` about it.
+  awaitSaid: text of: id =>
+    self.fx until: [
+      status := self.fx statusOf: id
+      status phase =:= #waiting
+        and: [status reason notNil and: [status reason includesSubstring: text]]
+    ]
+
+  /// The prompts of `implement`, the first one left out.
+  mending =>
+    (self.fx director prompts select: [:p | p includesSubstring: "larger task: `implement`"]) rest
