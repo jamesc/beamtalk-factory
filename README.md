@@ -213,15 +213,19 @@ workspace's directory under `~/.beamtalk/workspaces`.
 
 With settings that can't work, or a data directory that another service is
 using, the command exits with status 1 and names a `startup.log`, which holds
-the reason. A definition that doesn't load doesn't stop the service: `status`
+the reason. One of them is a `FACTORY_ROOT` without a `factory.yaml` directly in it, such as
+the repository that has the definition in `factory/`. A definition that doesn't load doesn't stop the service: `status`
 says what is wrong, and it goes on once that is mended. After an edit that is
 refused, open tasks go on with the last good definition, but no new task starts.
+Give the definition a directory of its own, or at least one without build output or other clones:
+all files below it are listed when it is loaded. If that takes more than 2 seconds, `status`,
+`start` and the log say so.
 A `retry` right after an edit can still use the workers' settings from before it,
 for a few seconds.
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `FACTORY_ROOT` | the factory definition, the directory with `factory.yaml` | none: required |
+| `FACTORY_ROOT` | the factory definition: the directory that has `factory.yaml` directly in it | none: required |
 | `FACTORY_DATA` | journal, workspaces and what the definition [imports](#skills-from-other-repositories) | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
