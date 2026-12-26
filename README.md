@@ -1031,7 +1031,7 @@ all that waits for you, the longest wait first. That is a push, a question at a 
 the blueprint, a held task, a question of a [mission](#missions-a-plan-of-many-tasks) or one that
 is at its limit. The first of them is beside the list, or below it on a phone, with
 how far the task is, the question, why it is asked, and what helps to decide, such as
-the commit, the changed files and the diff.
+the commit, the changed files, how the exit checks ended, and the diff.
 
 You answer right there. Where the factory knows the answers there are buttons, and
 otherwise a field for your own words, which go to the agent as you typed them. Then the next
@@ -1045,8 +1045,8 @@ that starts a task is there too.
 
 Each **task** has a page with its text and its stages, each with the start of what it said
 last, and a note if it was entered again. Below that is its question, if it has one, with the way
-to the inbox, and what has happened: a line for each stage, way back, question and answer, with who
-and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
+to the inbox, and what has happened: a line for each stage, way back, exit check, question and answer,
+with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
 tokens. All of it comes from the journal and costs no turn of an agent. *Runs, tokens and
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage.
