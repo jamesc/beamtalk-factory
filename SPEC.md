@@ -424,6 +424,10 @@ asks before it answers at a gate or cancels, but never in a script. The service'
 own commands (`beamtalk run --connect Main main: -- ...`) also work with the
 dashboard off.
 
+**Missions** (`docs/missions.md`) are plans of many tasks. So far the command alone knows them:
+`factory mission start` reads a plan and starts each task with the list of those it waits for, and
+`factory mission import` writes a plan from an epic in Linear.
+
 ### Blueprint execution
 
 The runtime drives the graph. The agent supplies judgment only.

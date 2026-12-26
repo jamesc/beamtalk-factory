@@ -770,6 +770,49 @@ haven't yet, do [Try it](#try-it) first, up to a finished task.
 8. **Afterwards** see what was refused, in the journal, stop the service with
    `beamtalk workspace stop`, and delete the token on GitHub.
 
+### Missions: a plan of many tasks
+
+Work that is too large for one task, such as an epic, can be written down as a plan:
+
+```yaml
+mission: New config format
+goal: The command line reads the new format, and the old parser is gone.
+waves:
+  - name: build
+    tasks:
+      parser:
+        text: Build the parser for the new format.
+      cli:
+        after: [parser]
+        text: Use the new parser in the command line.
+  - name: clean
+    tasks:
+      remove-old:
+        text: Remove the old parser.
+```
+
+```bash
+factory mission start plan.yaml                # shows the plan, asks, starts the tasks
+LINEAR_API_KEY=... factory mission import ENG-100 > plan.yaml
+```
+
+- **All tasks are started at once**, but wait for each other: `after` names tasks of the
+  same wave, and a wave waits until all pull requests of the one before are merged. Each
+  agent gets the text of its task and the goal, nothing of the others.
+- **A plan with a mistake starts nothing.** All mistakes are shown together. Fields that
+  [the design](docs/missions.md) has but the factory can't do yet, such as `limits`, are
+  refused too.
+- **If it is cut short**, give the same command again. Tasks with the same text that are
+  open or completed are taken as they are; `--again` starts all of them anew.
+- **`import`** only reads from Linear. It writes the open issues below the given one, named
+  by their ids, and which of them block others. What you should know, such as a blocker
+  outside the epic, is said on the terminal and in comments in the file. Such a blocker
+  stays in `after`, so that the plan isn't started before you decide on it.
+- **The key for Linear** is taken from your shell. It is sent to Linear only, never to the
+  factory, and is in no file or message. A key that can only read is enough.
+- **Look at an imported plan before you start it.** Its texts become the orders of agents,
+  and others may have written them.
+
 ### The dashboard
 
 While the service runs, <http://127.0.0.1:8630/> lists its tasks with their
