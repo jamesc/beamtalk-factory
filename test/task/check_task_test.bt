@@ -1,0 +1,136 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose first stage has an exit check, with a service that dies and people who cancel
+/// and retry.
+CheckTaskCase subclass: CheckTaskTest
+
+  // --- The way of it ---
+  testItFailsTwiceAndThenPassesWithoutAPerson =>
+    self wanted: 3
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self resultsOf: id) equals: #("failed", "failed", "passed")
+    turns := (self events: #RunTurnCompleted of: id)
+      collect: [:e | "{e data at: "stage"} {e data at: "runId"} {e data at: "text"}"]
+    // One session, and the last answer is that of the stage.
+    self
+      assert: turns
+      equals: #(
+        "build build-1 try 1", "build build-1 try 2", "build build-1 try 3", "note start/1 noted"
+      )
+    done := (self events: #StageCompleted of: id) first data
+    self assert: ((done at: "outputs") at: "text") equals: "try 3"
+    ended := (self events: #CheckEnded of: id) first data
+    self assert: (ended at: "exitStatus") equals: 1
+    self assert: (ended at: "output") equals: "have 1"
+    self assert: (ended at: "clean")
+    self assert: ((self.fx director prompts at: 2) includesSubstring: "> have 1")
+    self assert: (self.fx journal events: id) first version equals: 4
+
+  testOneThatKeepsFailingIsHeldAndARetryAllowsAsMany =>
+    self wanted: 5
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    status := self.fx statusOf: id
+    self assert: (status reason
+      includesSubstring: "`./ci` in app of stage 'build' failed 3 times in a row"
+    )
+    self assert: (status action includesSubstring: "retry the task")
+    self assert: status stage equals: "build"
+    self assert: self runs equals: 3
+    // The checks come first, then two more tries.
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: self runs equals: 6
+    self assert: (self resultsOf: id) last equals: "passed"
+
+  testAPersonCanMendItBeforeTheRetry =>
+    self wanted: 100
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    self wanted: 3
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: self runs equals: 4
+    self assert: (self events: #RunTurnCompleted of: id) size equals: 4
+
+  // --- The service dies ---
+  testAServiceThatDiesDuringACheckRunsItAgain =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    self hang
+    self wanted: 2
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx until: [(self processesOf: id) size >= 3]
+    left := self processesOf: id
+    self assert: (self.fx phaseOf: id) equals: #running
+    self assert: (self.fx statusOf: id) check equals: "`./ci`"
+    self.fx die
+    // The service is gone, but what the check started may not be.
+    File delete: self.site ++ "/hang"
+    self.fx := self revived
+    self.fx awaitClosed: id
+    self assert: (self resultsOf: id) equals: #("failed", "passed")
+    self assert: ((self events: #CheckStarted of: id) size >= 3)
+    now := self processesOf: id
+    left do: [:pid | self deny: (now includes: pid)]
+    self assert: (self events: #RunTurnCompleted of: id) size equals: 3
+
+  testAHeldTaskIsStillHeldAfterARestart =>
+    self wanted: 4
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    why := (self.fx statusOf: id) reason
+    self.fx die
+    self.fx := self revived
+    self await: #held of: id
+    self assert: (self.fx statusOf: id) reason equals: why
+    self assert: self runs equals: 3
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: self runs equals: 5
+
+  // --- What can come in between ---
+  testACancelEndsTheCheckAndAllOfIt =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    self hang
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx until: [(self processesOf: id) size >= 3]
+    self.fx dispatcher cancel: id
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+    self.fx until: [(self processesOf: id) isEmpty]
+
+  /// It is not a failed check, so the agent isn't asked.
+  testATimeoutHoldsTheTaskAndSaysSo =>
+    self hang
+    self.fx := self start: ", timeout: 1s" runs: 4
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    status := self.fx statusOf: id
+    self assert: (status reason
+      includesSubstring: "could not run: it took longer than 1s and was stopped"
+    )
+    self assert: (self resultsOf: id) equals: #("notRun")
+    File delete: self.site ++ "/hang"
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: (self resultsOf: id) equals: #("notRun", "passed")
+
+  testACheckTakesARunSlot =>
+    self hang
+    self.fx := self start: "" runs: 1
+    a := self.fx start: "Build it"
+    self.fx until: [self runs =:= 1]
+    b := self.fx start: "Build another"
+    self await: #queued of: b
+    self assert: (self.fx phaseOf: a) equals: #running
+    self.fx dispatcher cancel: a
+    self.fx until: [self runs =:= 2]
+    self assert: (self.fx phaseOf: b) equals: #running

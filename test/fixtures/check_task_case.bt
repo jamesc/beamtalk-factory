@@ -1,0 +1,155 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the tests of a task with an exit check share. Its first stage has the check `./ci`,
+/// with the real git and real processes. The agent writes one more line into `work` each
+/// time it is asked, and `ci` wants as many lines as `wanted` says.
+TestCase subclass: CheckTaskCase
+  field: fx = nil
+  field: holder = nil
+  field: site = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self.site := (File absolutePath: "target/bt-test-tmp/check-site-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.site ++ "/app" |> unwrap
+    // It waits as long as there is a file `hang`; that, `wanted` and `ran` are outside.
+    script := #(
+      "#!/bin/sh",
+      "echo run >> {self.site}/ran",
+      "[ -e {self.site}/hang ] && \{ setsid sleep 60 & sleep 60; }",
+      "have=$(wc -l < work) || exit 9",
+      "echo have $have",
+      "[ $have -ge $(cat {self.site}/wanted) ]"
+    ) join: "\n"
+    File writeAll: self.site ++ "/app/ci" contents: script ++ "\n"
+    self wanted: 1
+    self
+      sh: "chmod 755 ci && git init --quiet -b main && git add -A && {self git} commit --quiet -m first"
+      in: self.site ++ "/app"
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    File deleteAll: self.site
+    self
+
+  git => "git -c user.name=t -c user.email=t@example.com"
+
+  sh: script in: dir =>
+    done := TestGit sh: script in: dir root: self.site ++ "/tool"
+    self assert: done succeeded
+    done output trim
+
+  wanted: n => (File writeAll: self.site ++ "/wanted" contents: "{n}\n") unwrap
+
+  hang => (File writeAll: self.site ++ "/hang" contents: "") unwrap
+
+  /// How often `ci` was started.
+  runs =>
+    (File readAll: self.site ++ "/ran") match: [
+      Result ok: text -> text trim lines size;
+      Result error: _ -> 0
+    ]
+
+  // --- The parts ---
+  yaml: more =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:",
+        "  worker: foreman",
+        "  start:",
+        "    to: build",
+        "  stages:",
+        "    build:",
+        "      worker: helper",
+        "      prompt: Do it.",
+        "      to: note",
+        "      x-beamtalk:",
+        "        exitChecks:",
+        "          - \{run: ./ci{more}}",
+        "    note:",
+        "      worker: foreman",
+        "      prompt: Write a note.",
+        "      to: end"
+      )
+      )
+
+  answerTo: prompt workspaces: dir =>
+    (prompt includesSubstring: "larger task: `note`") ifTrue: [^{#says, "noted"}]
+    script := "cd $(ls -dt */app | head -1) && echo x >> work && git add -A && {self git} commit --quiet -m more && wc -l < work"
+    {#says, "try {(TestGit sh: script in: dir root: self.site ++ "/tool") output trim}"}
+
+  sessionsOn: base =>
+    dir := base ++ "/data/workspaces"
+    #(
+      #{
+        #answers => [:prompt | self answerTo: prompt workspaces: dir],
+        #resumes => true,
+        #repeats => true
+      }
+    )
+
+  tweak: s more: more runs: count =>
+    FactoryTreeFixture
+      write: s root
+      file: "factory.yaml"
+      text: (self yaml: more)
+    FactoryTreeFixture
+      write: s root
+      file: "workers/helper/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "harness:", "  type: stub", "requiredRepos:", "  - owner: acme",
+        "    name: app", "---", "Helps."
+      )
+      )
+    s withRunOptions: (s runOptions
+      at: #repositories
+      put: #(#{"url" => self.site ++ "/app", "name" => "app"})
+    )
+      |> withMaxRuns: count
+
+  start => self start: "" runs: 4
+
+  start: more runs: count =>
+    base := TaskFixture newBase
+    director := RunStubDirector spawnWith: #{#sessions => (self sessionsOn: base)}
+    made := TaskFixture
+      on: base
+      settings: (self
+        tweak: (TaskFixture settingsIn: base director: director)
+        more: more
+        runs: count
+      )
+      director: director
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  /// New parts, which go on from the disk; the old ones have died.
+  revived =>
+    old := self.fx
+    self.holder keep: nil
+    made := old
+      revivedWith: (self sessionsOn: old base)
+      tweak: [:s | self tweak: s more: "" runs: 4]
+    self.holder keep: made
+    made loaded
+
+  events: kind of: id =>
+    (self.fx journal events: id) select: [:e | e kind =:= kind]
+
+  resultsOf: id =>
+    (self events: #CheckEnded of: id) collect: [:e | e data at: "result"]
+
+  await: phase of: id => self.fx until: [(self.fx phaseOf: id) =:= phase]
+
+  mark: id =>
+    root := RealPath of: self.fx settings workspacesDir
+    (Digest sha256: "{root}\n{id}") asHex take: 32
+
+  processesOf: id => CheckProcesses with: (self mark: id)
+
+  isLinux => File isDirectory: "/proc/self"

@@ -41,8 +41,11 @@ typed Value subclass: JournalEvent
   /// - 3: tasks that wait for others, with or without a blueprint. An older build
   ///   would start such a task at once.
   ///
+  /// - 4: tasks whose blueprint has exit checks. An older build would leave a stage
+  ///   without them, and doesn't know their events.
+  ///
   /// All records of a file have the version of its first.
-  class currentVersion -> Integer => 3
+  class currentVersion -> Integer => 4
 
   /// Required `data` keys for each event kind.
   class schema -> Dictionary =>
@@ -52,6 +55,8 @@ typed Value subclass: JournalEvent
       #RunEntered => #("runId", "worker", "scope"),
       #RunStarted => #("runId", "worker", "backend", "sessionId", "workspace"),
       #RunTurnCompleted => #("runId", "turn", "usage", "transcript"),
+      #CheckStarted => #("stage", "run", "directory"),
+      #CheckEnded => #("stage", "run", "directory", "result"),
       #StageCompleted => #("stage", "outputs"),
       #TransitionChosen => #("from", "to", "reason"),
       #GateOpened => #("stage", "gate", "prompt"),
@@ -161,6 +166,21 @@ typed Value subclass: JournalEvent
   class stageCompleted: stage :: String outputs: outputs :: Dictionary -> JournalEvent =>
     self kind: #StageCompleted data: #{"stage" => stage, "outputs" => outputs}
 
+  /// The service is about to run an exit check of `stage`, whose work is done.
+  class checkStarted: stage :: String
+      run: command :: String
+      directory: directory :: String -> JournalEvent =>
+    self kind: #CheckStarted data: #{"stage" => stage, "run" => command, "directory" => directory}
+
+  /// What came of it; see `CheckResult`, whose other fields are in `more`.
+  class checkEnded: stage :: String
+      run: command :: String
+      directory: directory :: String
+      result: result :: Symbol
+      more: more :: Dictionary -> JournalEvent =>
+    base := #{"stage" => stage, "run" => command, "directory" => directory, "result" => result}
+    self kind: #CheckEnded data: (base merge: more)
+
   class transitionChosen: from :: String
       to: to :: String
       reason: reason :: String -> JournalEvent =>
@@ -222,13 +242,14 @@ typed Value subclass: JournalEvent
     normal := self normalised: data
     (self problemWith: kind data: normal) match: [
       nil ->
-        JournalEvent new: #{
-          #kind => kind,
-          #data => normal,
-          #version => ((normal includesKey: "blueprint") ifTrue: [2] ifFalse: [1])
-        };
+        JournalEvent new: #{#kind => kind, #data => normal, #version => (self versionFor: normal)};
       why -> Error signalKind: #argument_error class: #JournalEvent selector: #kind:data: hint: why
     ]
+
+  /// The oldest format that has what is in `data`.
+  class versionFor: data :: Dictionary(String, JsonValue) -> Integer =>
+    blueprint := data at: "blueprint" ifAbsent: [^1]
+    (BlueprintCodec hasExitChecks: blueprint) ifTrue: [4] ifFalse: [2]
 
   class normalised: data :: Dictionary -> Dictionary(String, JsonValue) =>
     text := [Json generate: (self withArraysAsLists: data)]
@@ -344,12 +365,24 @@ typed Value subclass: JournalEvent
   after: tasks :: List(Dependency) -> JournalEvent =>
     tasks isEmpty ifTrue: [^self]
     records := tasks collect: [:d :: Dependency | d asRecord]
-    (self withData: (self.data at: "after" put: records)) withVersion: 3
+    (self withData: (self.data at: "after" put: records)) withVersion: (self.version max: 3)
 
   /// This `TaskCreated` for a task of a mission. Not a required key: older builds
   /// read the record all the same.
   for: key :: MissionKey | Nil -> JournalEvent =>
     key isNil ifTrue: [self] ifFalse: [self withData: (self.data at: "mission" put: key asRecord)]
+
+  /// This `TaskCreated`, `TaskCancelled` or `DependencyFound` with who asked for it.
+  /// Not required keys: older builds read the record all the same.
+  by: asker :: Asker | Nil -> JournalEvent =>
+    asker isNil ifTrue: [self] ifFalse: [self withData: (self.data merge: asker asRecord)]
+
+  /// This event with those who had the task go on since the one before. Not a required
+  /// key: older builds read the record all the same.
+  retriedBy: askers :: List(Asker) -> JournalEvent =>
+    askers isEmpty ifTrue: [^self]
+    records := askers collect: [:a :: Asker | a asRecord]
+    self withData: (self.data at: "retried" put: records)
 
   /// Of a `TaskCreated`, or nil: tasks of an older build have none.
   number -> Integer | Nil =>
