@@ -230,7 +230,8 @@ variables of the service (`FactorySettings`):
 | Its port, for `tailscale serve` (`FACTORY_REMOTE_PORT`) | 8631 |
 | File that says what agents may do (`FACTORY_PERMISSIONS`) | none: `edit` for all |
 
-`FACTORY_ROOT` names the definition and `FACTORY_DATA` the data directory.
+`FACTORY_ROOT` names the definition and `FACTORY_DATA` the data directory. The service doesn't start
+if there is no `factory.yaml` directly in the first.
 
 **Task.** A task is one piece of work entering the factory. Its actor holds
 the blueprint position and is the only writer of that task's journal. With no
@@ -241,7 +242,9 @@ task that can't go on without a person is *held*: `status` says why and what to 
 `retry` lets it go on.
 
 **Definition.** A start has the store look at the tree first, so an edit made a
-moment ago counts. While the tree on disk is refused, no new task starts. Open
+moment ago counts. To see a change, the store reads what `ofs` takes components from, and the files
+whose names are in `factory.yaml`, as prompts can lie anywhere; it neither lists nor reads the rest.
+Loading does list all below the root. While the tree on disk is refused, no new task starts. Open
 tasks go on with the last good version. A task's blueprint is the one it started
 with; the settings of its workers are looked up each time a run starts.
 
@@ -716,7 +719,9 @@ says so and goes on.
 - *Commits of others.* The branch is never forced. If it has commits that the task doesn't, or is in
   conflict, `PushClone` packs what the agent's clone lacks into a bundle next to it, as an agent has no
   access to the host. The prompt has the two git commands. A push that is refused for that reason gives the same. If the
-  task's commit is no longer in the branch, somebody has rewritten it, and the task is held.
+  task's commit is no longer in the branch, somebody has rewritten it, and the task is held. The commands in the prompt
+  also move `origin/<default branch>` in the clone, so that whoever compares the work with it sees only the
+  task's.
 - *With what right.* The step of the stage that pushed is looked up anew in the current definition and permissions, and
   its token is used. At load, the check is refused on a stage of the service's own and in a blueprint that never pushes.
 
