@@ -171,7 +171,7 @@ def check_all(factory, service, base):
 
     code, out, err = factory("remove", "h-444444", "--yes")
     check("remove refuses a held task",
-          code == 1 and "cancel it first" in err and os.path.exists(service.data + "/journal/h-444444.jsonl"),
+          code == 1 and "cancel it first" in " ".join(err.split()) and os.path.exists(service.data + "/journal/h-444444.jsonl"),
           (code, out, err))
     code, out, err = factory("retry", "h-444444")
     check("retry lets a held task go on", code == 0 and "goes on" in out, (code, out, err))
