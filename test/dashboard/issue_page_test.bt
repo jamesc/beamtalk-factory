@@ -141,6 +141,104 @@ TestCase subclass: IssuePageTest
         {"Task", "Cancelled by ann: a change of mind"}
       )
 
+  // --- Cancel and retry ---
+  form: path fields: fields => self form: path fields: fields headers: #()
+
+  form: path fields: fields headers: headers =>
+    self.fx
+      request: "POST"
+      path: path
+      headers: #(#("content-type", "application/x-www-form-urlencoded")) ++ headers
+      body: fields
+      query: #{}
+
+  testCancellingAsksOnceMore =>
+    self.fx write: "t-1" events: self wentBack
+    other := Dependency new: #{#taskId => "t-1"}
+    self.fx write: "t-2" events: #((self.fx created: "Tell them") after: #(other))
+    self.fx dispatcher report: #(
+      TaskStatus new: #{#taskId => "t-1", #phase => #running},
+      TaskStatus new: #{#taskId => "t-2", #phase => #waiting, #after => #(other)}
+    )
+    html := self page: "/tasks/t-1"
+    self has: html all: #("href=""/tasks/t-1/cancel"">Cancel the task …")
+    self deny: (html includesSubstring: "Try again")
+    asked := self page: "/tasks/t-1/cancel"
+    self
+      has: asked
+      all: #(
+        "Cancel the task?", "The agent is stopped at once", "What was pushed stays",
+        "are held then: <a href=""/tasks/t-2"">t-2</a>", "action=""/tasks/t-1/cancel""",
+        "href=""/tasks/t-1"">No, go back</a>"
+      )
+    self deny: (asked includesSubstring: "http-equiv")
+    self assert: self.fx dispatcher commands equals: #()
+    evil := #(#("origin", "http://evil.example"))
+    #({"", #()}, {"token=guess", #()}, {"token=secret-token", evil}) do: [:pair |
+      {fields, headers} := pair
+      refused := self form: "/tasks/t-1/cancel" fields: fields headers: headers
+      self assert: refused status equals: 403
+    ]
+    self assert: self.fx dispatcher commands equals: #()
+    done := self form: "/tasks/t-1/cancel" fields: "token=secret-token"
+    self assert: done status equals: 303
+    self assert: (done headers includes: #("location", "/tasks/t-1"))
+    self
+      assert: self.fx dispatcher commands
+      equals: #({#cancel, "t-1"})
+    self
+      assert: self.fx dispatcher askers
+      equals: #(Asker who: "a user of the dashboard" through: "the dashboard")
+
+  testATaskThatIsOverIsNotCancelled =>
+    self.fx write: "t-1" events: self wentBack ++ #(JournalEvent taskFailed: "no luck")
+    self deny: ((self page: "/tasks/t-1") includesSubstring: "/cancel")
+    late := self.fx get: "/tasks/t-1/cancel"
+    self assert: late status equals: 409
+    self has: late body all: #("over already (failed)")
+    self deny: (late body includesSubstring: "<form")
+    again := self form: "/tasks/t-1/cancel" fields: "token=secret-token"
+    self assert: again status equals: 409
+    self assert: self.fx dispatcher commands equals: #()
+    self.fx write: "t-2" events: #(self.fx created: "p")
+    self.fx dispatcher failWith: #argument_error
+    refused := self form: "/tasks/t-2/cancel" fields: "token=secret-token"
+    self assert: refused status equals: 400
+    self has: refused body all: #("no luck", "href=""/tasks/t-2""")
+    self assert: (self form: "/tasks/t-9/cancel" fields: "token=secret-token") status equals: 404
+
+  testAHeldTaskIsRetriedOnItsPage =>
+    self.fx write: "t-1" events: self wentBack
+    failed := Dependency new: #{#taskId => "t-0", #number => 7, #state => #failed}
+    self.fx dispatcher report: #(
+      TaskStatus new: #{
+        #taskId => "t-1",
+        #phase => #held,
+        #reason => "No <luck>.",
+        #action => "Mend it",
+        #after => #(failed)
+      }
+    )
+    html := self page: "/tasks/t-1"
+    item := (Inbox of: self.fx context) items first
+    self
+      has: html
+      all: #(
+        "No &lt;luck&gt;.",
+        "Mend it",
+        "value=""Try again""",
+        "value=""Go on without 7""",
+        "name=""mark"" value=""{item mark}""",
+        "name=""back"" value=""issue"""
+      )
+    fields := "token=secret-token&back=issue&key={item key}&mark={item mark}&choice="
+    #("Try+again", "Go+on+without+7") do: [:choice |
+      done := self form: "/inbox" fields: fields ++ choice
+      self assert: done status equals: 303
+      self assert: (done headers includes: #("location", "/tasks/t-1"))
+    ]
+    self assert: self.fx dispatcher commands equals: #({#retry, "t-1"}, {#without, "t-0"})
+
   testWhatItDoesNowIsTheLastLine =>
     self.fx write: "t-1" events: self wentBack
     self.fx dispatcher report: #(

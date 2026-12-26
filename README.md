@@ -1056,7 +1056,13 @@ A **mission** has the same page, with its waves in place of the stages, and its 
 A page of something that is open loads itself again every ten seconds, but never while it has a
 field to type in. All of it works on a phone's width and with the keyboard alone, without scripts.
 
-Apart from answering and from starting a task the pages only read. They show what the journal
+**Cancel, retry, pause.** The page of an open task has a way to cancel it, and that of a held one
+also buttons to try again or to go on without a task that failed, as `factory retry` does. The page
+of a mission has pause, go on and cancel. Cancelling can't be undone, so a page of its own
+says what is lost and asks once more. If a task is no longer held, or is held for another reason than the page
+showed, nothing is done, and the page says so. The journal has who did it.
+
+Apart from this, from answering and from starting a task, the pages only read. They show what the journal
 holds, where secrets are masked already, and what `status` says of open tasks.
 
 The same data is JSON, and programs can do there what the command line can:

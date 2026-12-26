@@ -569,6 +569,10 @@ questions of missions, and missions at a limit. It is computed from the journals
 what the service says of open tasks, as are the progress through the stages and what each
 stage said (`TaskStory`), so it costs no turn of an agent. A form names the question that its
 page showed, by task and event. An answer to another one is refused, with what was typed.
+The pages can also cancel and retry a task, and pause, resume and cancel a mission, by the same calls as
+the JSON API and only by POST with the form token. Cancelling is confirmed on a page of its own. The
+journal has no record of a hold, so a retry also names what the task was held for, and
+the resume of a mission why it was paused.
 The pages are made in the service and have no scripts. One with a field to type in
 doesn't load itself again. What an agent or a person wrote is shown as text, never as
 markup, and is a link only if all of it is an address with http or https.
