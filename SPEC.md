@@ -406,6 +406,53 @@ about none if nobody waits. No answer, a missing token or a missing entry is nei
 the reason of the waiting task, and the next question comes later each time, up to 15
 minutes.
 
+### Imports from other repositories
+
+`imports/<alias>.yaml` takes skills from a repository of somebody else (Open Factory Spec
+§4.1). `ofs` reads and checks files only; this is what the factory adds.
+
+**Only a full commit.** A tag or a branch can move, and then what agents are told changes
+without an edit of the definition. So `ofs` refuses anything but 40 hexadecimal digits.
+
+**Who fetches when.** A look at the definition never fetches: it takes what the cache has.
+If something is missing, the definition is refused with "is being fetched" as the reason,
+and the store starts one process for each missing repository. When that is done, the store
+looks again. Meanwhile open tasks go on with the last good version, as with any definition
+that is refused, and no call to the store waits. A fetch that fails is a reason in
+`status`, and is tried again after 10 seconds, then less often, up to every 5 minutes.
+
+**The cache** is `FACTORY_DATA/imports`, one directory for each repository and commit. A
+fetch works in a directory next to them and renames it when all is there. So a crash leaves
+nothing that looks finished, and the next start removes the rest. A manifest has the digest
+of each file and is compared at every use; what doesn't match is fetched again. The service
+never deletes a finished entry, so a definition that goes back to an earlier commit needs no
+network. A person may delete all of it.
+
+**How the files get to `ofs`.** `SkillImports neededBy:` names the repositories,
+`SkillImports add:to:` takes their directories, and `FactoryResolver` checks the imported
+skills like any other.
+
+**Name clashes.** The nearest skill wins: a worker's own, then one of the factory's
+`skills/`, then an imported one. Two imports with a skill of the same name are an error.
+
+**Running tasks.** A run keeps the skills it started with. The next run takes those of the
+definition at that time, as with all settings of a worker. After a restart the cache has
+them, so it needs no network.
+
+**What comes from outside is not trusted.**
+
+- Nothing of the repository runs: no checkout, so no filters; no hooks, submodules or setup.
+  git only downloads the objects and hands over their bytes, and the service writes the files.
+- git computes the id of all it downloads. What came must be a commit with the pinned id.
+- Links and submodules are never written; one in a skill that is taken is an error. A name
+  that leads out of the directory or into `.git` has the repository refused.
+- Limits: 100 MB to download, 50 MB and 10,000 files in all, 2 minutes for each step, 5 MB
+  for each skill.
+- The login is that of the user's git settings, as for the clones of tasks. It is in no file
+  of the cache. Reasons are in words of the service, as git's own can show a login.
+- An imported skill can't raise what an agent may do: the rules for `allowed-tools` and
+  `hooks` are those for the factory's own skills.
+
 ### Dashboard, JSON API and the command `factory`
 
 The dashboard listens on 127.0.0.1. Its pages show tasks, runs, tokens per stage
@@ -508,7 +555,8 @@ changing the journal.
 | `hooks` | No | Rejected at load, as the spec requires |
 | Scorers | Second phase | Loaded and validated; not run |
 | Benchmarks | Third phase | Loaded and validated; not run |
-| Imports and `extends` from Git | Third phase | Rejected at load |
+| Imports of skills from Git | Yes | [Being built](#imports-from-other-repositories); until then rejected at load |
+| Imports of all else, and `extends` | Third phase | Rejected at load |
 | Warp-hosted components (`warp/…`) | Never | Rejected at load |
 
 "Rejected at load" always names the file and field.
