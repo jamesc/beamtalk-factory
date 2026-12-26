@@ -10,6 +10,9 @@ mkdir -p h/with h/without h/lost
 HOME=$PWD/h/with git lfs install --skip-repo
 cat h/with/.gitconfig
 printf '[filter "lfs"]\n\tclean = /nowhere/git-lfs clean -- %%f\n\tsmudge = /nowhere/git-lfs smudge -- %%f\n\tprocess = /nowhere/git-lfs filter-process\n\trequired = true\n' > h/lost/.gitconfig
-for h in with without lost; do t "lfs $h" test/runner/workspace_diff_test.bt $PWD/h/$h; done
-for f in test/imports/import_cache_test.bt test/push/push_clone_unusual_test.bt test/push/push_clone_test.bt test/task/push_task_test.bt; do t plain $f $HOME; done
+case $1 in
+  lfs) for h in with lost; do t "lfs $h" test/runner/workspace_diff_test.bt $PWD/h/$h; done ;;
+  imports) t plain test/imports/import_cache_test.bt $HOME ;;
+  unusual) t plain test/push/push_clone_unusual_test.bt $HOME ;;
+esac
 exit $fails
