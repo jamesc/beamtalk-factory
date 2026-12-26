@@ -4,7 +4,11 @@
 /// GitHub — pushes to github.com and opens pull requests through its API.
 ///
 /// The token needs to write contents and pull requests of the repository, and
-/// `workflows` if the operator allows changes to those.
+/// `workflows` if the operator allows changes to those. To follow the pull request it also has to
+/// read checks, commit statuses and actions, and to write actions if it may run a job again.
+///
+/// `GitHubApi` does the requests, `GitHubReader` and `GitHubTalk` read what is said about a
+/// pull request.
 typed Value subclass: GitHub
   /// Tests give a directory and a server of their own.
   field: site :: String = "https://github.com"
@@ -139,62 +143,94 @@ typed Value subclass: GitHub
       ] value
     ]
 
-  /// The JSON that GitHub answers.
+  // --- After the push ---
+  lookAt: url :: String
+      token: token :: String
+      seen: seen :: SeenAnswers -> Result(Tuple(PullLook, SeenAnswers), Exception) =>
+    repository := self repositoryOf: url
+    repository isNil
+      ifTrue: [^self failed: #argument_error because: "{url} is no pull request on GitHub"]
+    base := "/repos/{repository}"
+    asker := GitHubReader api: (GitHubApi url: self.api) token: token
+    Result tryDo: [
+      {pull, now} := (asker read: "{base}/pulls/{(url split: "/") last}" seen: seen) unwrap
+      found := FoundPull from: pull
+      (found url isEmpty or: [found commit isEmpty])
+        ifTrue: [(self failed: #resource_error because: "GitHub's answer could not be read") unwrap]
+      look := PullLook new: #{
+        #url => url,
+        #state => found state,
+        #commit => found commit,
+        #base => (GitHubReader text: "ref" in: (GitHubReader at: #("base") in: pull)),
+        #conflict => ((GitHubReader at: #("mergeable") in: pull) match: [
+          _ :: True -> #no;
+          _ :: False -> #yes;
+          _ -> #unknown
+        ]
+        )
+      }
+      found state =:= #open
+        ifTrue: [(asker checksOf: look in: base seen: now) unwrap]
+        ifFalse: [{look, now}]
+    ]
+
+  talkAt: url :: String token: token :: String -> Result(PullTalk, Exception) =>
+    repository := self repositoryOf: url
+    repository isNil
+      ifTrue: [^self failed: #argument_error because: "{url} is no pull request on GitHub"]
+    talk := GitHubTalk api: (GitHubApi url: self.api) token: token
+    talk of: repository number: (url split: "/") last asInteger
+
+  canWrite: login :: String
+      in: repository :: String
+      token: token :: String -> Result(Boolean, Exception) =>
+    // It becomes part of a path.
+    (login matchesRegex: "^[A-Za-z0-9_-]+\\z") ifFalse: [^Result ok: false]
+    path := "/repos/{repository}/collaborators/{login}/permission"
+    (self ask: #get path: path body: "" token: token) match: [
+      Result ok: #{"permission" => level} -> Result ok: (#("admin", "write") includes: level);
+      Result ok: _ -> self failed: #resource_error because: "GitHub's answer could not be read";
+      Result error: e ->
+        ((e hint ifNil: [""]) includesSubstring: "(status 404)")
+          ifTrue: [Result ok: false]
+          ifFalse: [Result error: e]
+    ]
+
+  logOf: check :: PullCheck
+      in: repository :: String
+      token: token :: String -> Result(String, Exception) =>
+    check job isEmpty ifTrue: [^Result ok: ""]
+    path := "/repos/{repository}/actions/jobs/{check job}/logs"
+    ((GitHubApi url: self.api) textAt: path token: token) match: [
+      Result ok: text -> Result ok: (GitHubReader endOfLog: text);
+      Result error: e -> Result error: e
+    ]
+
+  rerun: check :: PullCheck
+      in: repository :: String
+      token: token :: String -> Result(Boolean, Exception) =>
+    check job isEmpty ifTrue: [^Result ok: false]
+    path := "/repos/{repository}/actions/jobs/{check job}"
+    job := (self ask: #get path: path body: "" token: token) match: [
+      Result error: e -> ^Result error: e;
+      Result ok: found -> found
+    ]
+    (GitHubReader neverBegan: job) ifFalse: [^Result ok: false]
+    (self ask: #post path: path ++ "/rerun" body: "" token: token) match: [
+      Result ok: _ -> Result ok: true;
+      Result error: e -> Result error: e
+    ]
+
+  resolve: thread :: PullThread
+      saying: text :: String
+      token: token :: String -> Result(Boolean, Exception) =>
+    (GitHubTalk api: (GitHubApi url: self.api) token: token) resolve: thread saying: text
+
   ask: method :: Symbol
       path: path :: String
       body: body :: String
       token: token :: String -> Result(Object, Exception) =>
-    // Not quoted back: an error about a header could hold it.
-    (token matchesRegex: "^[!-~]+\\z")
-      ifFalse: [^self failed: #argument_error because: "the token has characters that no token has"]
-    options := #{
-      #headers => #(
-        #("authorization", "Bearer " ++ token),
-        #("accept", "application/vnd.github+json"),
-        #("content-type", "application/json"),
-        #("user-agent", "factory"),
-        #("x-github-api-version", "2022-11-28")
-      ),
-      #body => body
-    }
-    answer := [HTTPClient request: method url: self.api ++ path options: options]
-      on: Error
-      do: [:e | ^self failed: #resource_error because: "GitHub could not be asked ({e kind})"]
-    answer match: [
-      Result ok: response -> self read: response token: token;
-      Result error: e ->
-        self
-          failed: #resource_error
-          because: "GitHub could not be reached: {self hide: token in: e message}"
-    ]
-
-  read: response :: HTTPResponse token: token :: String -> Result(Object, Exception) =>
-    status := response status
-    parsed := response bodyAsJson
-    said := parsed match: [
-      Result ok: #{"message" => text :: String} -> ": {(self hide: token in: text) take: 500}";
-      _ -> ""
-    ]
-    (status >= 200 and: [status < 300]) ifTrue: [
-      ^parsed match: [
-        Result ok: value -> Result ok: value;
-        Result error: _ -> self failed: #resource_error because: "GitHub's answer could not be read"
-      ]
-    ]
-    // Too many requests, which GitHub also says with a 403, or a fault of its own.
-    waits := response headers anySatisfy: [:pair |
-      #(name, value) := pair
-      name lowercase =:= "retry-after"
-        or: [name lowercase =:= "x-ratelimit-remaining" and: [value =:= "0"]]
-    ]
-    limited := status =:= 403 and: [waits or: [said lowercase includesSubstring: "rate limit"]]
-    kind := (limited or: [status =:= 429 or: [status >= 500]])
-      ifTrue: [#resource_error]
-      ifFalse: [#argument_error]
-    self failed: kind because: "GitHub refused the request (status {status}){said}"
-
-  hide: token :: String in: text :: String -> String =>
-    text replaceAll: token with: "***"
+    (GitHubApi url: self.api) ask: method path: path body: body token: token
 
   failed: kind :: ExceptionKind because: why :: String -> Result(Never, Exception) =>
-    Result error: (FactoryError kind: kind class: #GitHub selector: #pullRequest hint: why)
+    (GitHubApi url: self.api) failed: kind because: why

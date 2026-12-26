@@ -1,0 +1,96 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubTalk — the review threads and reviews of a pull request on GitHub, through GraphQL:
+/// the other API doesn't say which threads are resolved.
+typed Value subclass: GitHubTalk
+  field: api :: GitHubApi
+  field: token :: String
+
+  /// So many hundreds of threads are read.
+  class maxPages -> Integer => 10
+
+  class threads -> String =>
+    "query($owner: String!, $name: String!, $number: Int!, $after: String) \{ repository(owner: $owner, name: $name) \{ pullRequest(number: $number) \{ reviewThreads(first: 100, after: $after) \{ pageInfo \{ hasNextPage endCursor } nodes \{ id isResolved path line originalLine comments(last: 50) \{ nodes \{ id body author \{ __typename login } } } } } latestOpinionatedReviews(first: 100) \{ nodes \{ id state body author \{ __typename login } } } } } }"
+
+  class resolving -> String =>
+    "mutation($thread: ID!) \{ resolveReviewThread(input: \{threadId: $thread}) \{ thread \{ isResolved } } }"
+
+  class replying -> String =>
+    "mutation($thread: ID!, $text: String!) \{ addPullRequestReviewThreadReply(input: \{pullRequestReviewThreadId: $thread, body: $text}) \{ comment \{ id } } }"
+
+  of: repository :: String number: number :: Integer -> Result(PullTalk, Exception) =>
+    Result tryDo: [self of: repository number: number after: nil page: 1]
+
+  of: repository :: String
+      number: number :: Integer
+      after: cursor :: String | Nil
+      page: page :: Integer -> PullTalk =>
+    #(owner, name) := repository split: "/"
+    asked := #{"owner" => owner, "name" => name, "number" => number, "after" => cursor}
+    data := (self.api query: GitHubTalk threads with: asked token: self.token) unwrap
+    pull := GitHubReader at: #("repository", "pullRequest") in: data
+    nodes := GitHubReader at: #("reviewThreads", "nodes") in: pull
+    (nodes isKindOf: List) ifFalse: [self.api unreadable unwrap]
+    open := nodes reject: [:t :: Object | (GitHubReader at: #("isResolved") in: t) =:= true]
+    here := open collect: [:t :: Object | self threadFrom: t]
+    wanting := (GitHubReader listAt: #("latestOpinionatedReviews", "nodes") in: pull)
+      select: [:r :: Object | (GitHubReader text: "state" in: r) =:= "CHANGES_REQUESTED"]
+    info := GitHubReader at: #("reviewThreads", "pageInfo") in: pull
+    (GitHubReader at: #("hasNextPage") in: info) =:= true ifFalse: [
+      ^PullTalk threads: here reviews: (wanting collect: [:r :: Object | self commentFrom: r])
+    ]
+    page >= GitHubTalk maxPages ifTrue: [
+      (self.api
+        failed: #argument_error
+        because: "the pull request has more threads than the service reads"
+      ) unwrap
+    ]
+    next := GitHubReader text: "endCursor" in: info
+    rest := self of: repository number: number after: next page: page + 1
+    rest withThreads: here ++ rest threads
+
+  threadFrom: t :: Object -> PullThread =>
+    comments := GitHubReader listAt: #("comments", "nodes") in: t
+    // One about older lines has only the line that it was about.
+    line := #("line", "originalLine")
+      inject: nil
+      into: [:acc :key |
+        acc ifNil: [
+          (GitHubReader at: #(key) in: t) match: [
+            n :: Integer -> n;
+            _ -> nil
+          ]
+        ]
+      ]
+    PullThread new: #{
+      #id => (GitHubReader text: "id" in: t),
+      #path => (GitHubReader text: "path" in: t),
+      #line => line,
+      #comments => (comments collect: [:c :: Object | self commentFrom: c])
+    }
+
+  /// GraphQL leaves out the `[bot]` that a bot's login has everywhere else. Nobody is the author of
+  /// what a deleted account wrote.
+  commentFrom: c :: Object -> PullComment =>
+    author := GitHubReader at: #("author") in: c
+    login := GitHubReader text: "login" in: author
+    bot := (GitHubReader text: "__typename" in: author) =/= "User" and: [login isEmpty not]
+    PullComment new: #{
+      #id => (GitHubReader text: "id" in: c),
+      #author => ((bot and: [(login endsWith: "[bot]") not])
+        ifTrue: ["{login}[bot]"]
+        ifFalse: [login]
+      ),
+      #text => (GitHubReader text: "body" in: c)
+    }
+
+  /// Resolved first: if the reply is then lost, nobody writes it twice.
+  resolve: thread :: PullThread saying: text :: String -> Result(Boolean, Exception) =>
+    Result tryDo: [
+      about := #{"thread" => thread id}
+      (self.api query: GitHubTalk resolving with: about token: self.token) unwrap
+      reply := about at: "text" put: text
+      (self.api query: GitHubTalk replying with: reply token: self.token) unwrap
+      true
+    ]

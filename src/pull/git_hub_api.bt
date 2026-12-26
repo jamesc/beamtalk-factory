@@ -1,0 +1,207 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubApi — one request at a time to GitHub's API, and what its answer means.
+///
+/// No answer, error text included, has the token in it. An `#argument_error` is something that a
+/// person has to mend; a `#resource_error` may go away by itself. If GitHub wants no more
+/// questions for a while, the error says for how long; see `HostPause`.
+typed Value subclass: GitHubApi
+  field: url :: String = "https://api.github.com"
+
+  /// More than that is no log that anybody reads.
+  class logBytes -> Integer => 50000000
+
+  /// The JSON that GitHub answers.
+  ask: method :: Symbol
+      path: path :: String
+      body: body :: String
+      token: token :: String -> Result(Object, Exception) =>
+    (self send: method path: path body: body headers: #() token: token) match: [
+      Result ok: response -> self read: response token: token;
+      Result error: e -> Result error: e
+    ]
+
+  /// Of a `GET`: `{answer, seen}`. What GitHub says is unchanged doesn't count for its limits.
+  read: path :: String
+      token: token :: String
+      seen: seen :: SeenAnswers -> Result(Tuple(Object, SeenAnswers), Exception) =>
+    mark := seen markOf: path
+    known := mark isNil ifTrue: [#()] ifFalse: [#(#("if-none-match", mark))]
+    sent := self send: #get path: path body: "" headers: known token: token
+    sent match: [
+      Result error: e -> Result error: e;
+      Result ok: response -> self read: response of: path token: token seen: seen
+    ]
+
+  read: response :: HTTPResponse
+      of: path :: String
+      token: token :: String
+      seen: seen :: SeenAnswers -> Result(Tuple(Object, SeenAnswers), Exception) =>
+    (response status =:= 304 and: [(seen markOf: path) notNil])
+      ifTrue: [^Result ok: {seen answerTo: path, seen}]
+    (self read: response token: token) match: [
+      Result error: e -> Result error: e;
+      Result ok: answer -> [
+        next := (self header: "etag" of: response) match: [
+          nil -> seen;
+          fresh -> seen at: path mark: fresh answer: answer
+        ]
+        Result ok: {answer, next}
+      ] value
+    ]
+
+  /// What GraphQL answers under `data`. Only there GitHub says which threads are open.
+  query: text :: String
+      with: variables :: Dictionary
+      token: token :: String -> Result(Dictionary, Exception) =>
+    body := Json generate: #{"query" => text, "variables" => variables}
+    (self ask: #post path: "/graphql" body: body token: token) match: [
+      Result error: e -> Result error: e;
+      Result ok: #{"errors" => errors :: List} -> self refused: errors token: token;
+      Result ok: #{"data" => data :: Dictionary} -> Result ok: data;
+      _ -> self unreadable
+    ]
+
+  refused: errors :: List token: token :: String -> Result(Never, Exception) =>
+    errors isEmpty ifTrue: [^self unreadable]
+    limited := errors anySatisfy: [:e :: Object |
+      e match: [
+        #{"type" => "RATE_LIMITED"} -> true;
+        _ -> false
+      ]
+    ]
+    limited ifTrue: [^self later: 3600000 because: "GitHub wants no more questions for now"]
+    said := errors first match: [
+      #{"message" => text :: String} -> ": {(self hide: token in: text) take: 500}";
+      _ -> ""
+    ]
+    self failed: #argument_error because: "GitHub refused the query{said}"
+
+  /// The text at `path`, for which GitHub names another address. That one doesn't get the token.
+  textAt: path :: String token: token :: String -> Result(String, Exception) =>
+    (self send: #get path: path body: "" headers: #() token: token) match: [
+      Result error: e -> Result error: e;
+      Result ok: response -> response status match: [
+        302 -> self textFrom: ((self header: "location" of: response) ifNil: [""]);
+        200 -> Result ok: (self textIn: response body);
+        _ -> (self read: response token: token) match: [
+          Result error: e -> Result error: e;
+          Result ok: _ -> self unreadable
+        ]
+      ]
+    ]
+
+  textFrom: place :: String -> Result(String, Exception) =>
+    // Tests have a server of their own.
+    ((place startsWith: "https://") or: [place startsWith: "{self.url}/"])
+      ifFalse: [^self unreadable]
+    options := #{#maxBodyBytes => GitHubApi logBytes}
+    got := [HTTPClient request: #get url: place options: options]
+      on: Error
+      do: [:e | ^self failed: #resource_error because: "a log could not be read ({e kind})"]
+    // Its address has a signature in it, so nothing of the answer is said.
+    no := self failed: #resource_error because: "a log could not be read"
+    got match: [
+      Result ok: response ->
+        response status =:= 200 ifTrue: [Result ok: (self textIn: response body)] ifFalse: [no];
+      Result error: _ -> no
+    ]
+
+  textIn: body :: String | Binary -> String =>
+    body match: [
+      s :: String -> s;
+      _ -> "(it is no text)"
+    ]
+
+  send: method :: Symbol
+      path: path :: String
+      body: body :: String
+      headers: more :: List(List(String))
+      token: token :: String -> Result(HTTPResponse, Exception) =>
+    // Not quoted back: an error about a header could hold it.
+    (token matchesRegex: "^[!-~]+\\z")
+      ifFalse: [^self failed: #argument_error because: "the token has characters that no token has"]
+    options := #{
+      #headers => #(
+        #("authorization", "Bearer " ++ token),
+        #("accept", "application/vnd.github+json"),
+        #("content-type", "application/json"),
+        #("user-agent", "factory"),
+        #("x-github-api-version", "2022-11-28")
+      ) ++ more,
+      #body => body
+    }
+    answer := [HTTPClient request: method url: self.url ++ path options: options]
+      on: Error
+      do: [:e | ^self failed: #resource_error because: "GitHub could not be asked ({e kind})"]
+    answer match: [
+      Result ok: response -> Result ok: response;
+      Result error: e ->
+        self
+          failed: #resource_error
+          because: "GitHub could not be reached: {self hide: token in: e message}"
+    ]
+
+  header: name :: String of: response :: HTTPResponse -> String | Nil =>
+    found := response headers
+      detect: [:pair |
+        #(key, _) := pair
+        key lowercase =:= name
+      ]
+      ifNone: [^nil]
+    #(_, value) := found
+    value asString
+
+  read: response :: HTTPResponse token: token :: String -> Result(Object, Exception) =>
+    status := response status
+    // Some orders are only noted, and answered with nothing.
+    (status >= 200 and: [status < 300 and: [response body isEmpty]]) ifTrue: [^Result ok: #{}]
+    parsed := response bodyAsJson
+    said := parsed match: [
+      Result ok: #{"message" => text :: String} -> ": {(self hide: token in: text) take: 500}";
+      _ -> ""
+    ]
+    (status >= 200 and: [status < 300]) ifTrue: [
+      ^parsed match: [
+        Result ok: value -> Result ok: value;
+        Result error: _ -> self unreadable
+      ]
+    ]
+    why := "GitHub refused the request (status {status}){said}"
+    // Too many requests, which GitHub also says with a 403, or a fault of its own.
+    spent := (self header: "x-ratelimit-remaining" of: response) =:= "0"
+    limited := status =:= 429 or: [
+      status =:= 403 and: [
+        spent or: [
+          (self header: "retry-after" of: response) notNil
+            or: [said lowercase includesSubstring: "rate limit"]
+        ]
+      ]
+    ]
+    limited ifTrue: [^self later: (self pauseIn: response spent: spent) because: why]
+    self failed: (status >= 500 ifTrue: [#resource_error] ifFalse: [#argument_error]) because: why
+
+  /// How long GitHub wants to be left alone. A minute is what it asks for if it doesn't say.
+  pauseIn: response :: HTTPResponse spent: spent :: Boolean -> Integer =>
+    number := [:name :: String |
+      text := (self header: name of: response) ifNil: [""]
+      (text matchesRegex: "^[0-9]\{1,12}\\z") ifTrue: [text asInteger] ifFalse: [nil]
+    ]
+    seconds := (number value: "retry-after") ifNil: [
+      reset := spent ifTrue: [number value: "x-ratelimit-reset"] ifFalse: [nil]
+      reset isNil ifTrue: [60] ifFalse: [reset - (Time nowMs div: 1000) + 1]
+    ]
+    ((seconds max: 1) min: 3600) * 1000
+
+  hide: token :: String in: text :: String -> String =>
+    text replaceAll: token with: "***"
+
+  unreadable -> Result(Never, Exception) =>
+    self failed: #resource_error because: "GitHub's answer could not be read"
+
+  failed: kind :: ExceptionKind because: why :: String -> Result(Never, Exception) =>
+    Result error: (FactoryError kind: kind class: #GitHub selector: #ask hint: why)
+
+  later: ms :: Integer because: why :: String -> Result(Never, Exception) =>
+    self failed: #resource_error because: (HostPause tell: why for: ms)
