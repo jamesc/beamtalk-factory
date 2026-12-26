@@ -22,7 +22,8 @@ typed Actor subclass: PushJob
   /// - `{#pushed, outputs}`: it is pushed, and `outputs` are those of the stage;
   /// - `{#returned, outputs}`: an agent has to mend something first.
   ///
-  /// An `#argument_error` or `#not_found` is something that a person has to mend.
+  /// An `#argument_error` or `#not_found` is something that a person has to mend. The
+  /// `hint` of each error first says whether the commit is pushed.
   run: step :: PushStep question: question :: PushQuestion | Nil -> Tuple =>
     waiter := self deferReply
     (self do: step question: question) match: [
@@ -63,7 +64,13 @@ typed Actor subclass: PushJob
           ]
       ]
         ensure: [clone remove]
-    ] on: Error do: [:e | Result error: e]
+    ]
+      on: Error
+      do: [:e |
+        (e errorClass =:= #PushJob)
+          ifTrue: [Result error: e]
+          ifFalse: [Result error: (self failed: e because: "{self nothing}: {self whyOf: e}")]
+      ]
 
   run: step :: PushStep
       question: question :: PushQuestion | Nil
@@ -73,11 +80,15 @@ typed Actor subclass: PushJob
     // An earlier job may have done it, without its task hearing of it. The branch may even
     // be merged by now, and then there would be nothing to push.
     commit := asked isNil ifTrue: [clone take unwrap] ifFalse: [asked commit]
-    known := step forge pullRequestWith: commit from: step branch in: step repository token: token
-    known unwrap isEmpty ifFalse: [^self pushed: commit by: step at: known unwrap]
+    known := (step forge pullRequestWith: commit from: step branch in: step repository token: token
+    ) match: [
+      Result ok: url -> url;
+      Result error: e -> self unpushed: commit from: clone by: e otherwise: self nothing
+    ]
+    known isEmpty ifFalse: [^self pushed: commit by: step at: known]
     // What was approved counts only if the clone still has it.
     now := asked isNil ifTrue: [commit] ifFalse: [clone take unwrap]
-    offer := (clone offer: now) unwrap
+    offer := self offer: now of: step from: clone token: token
     changed := offer workflows
     (changed isEmpty or: [step permission workflows]) ifFalse: [
       PushRefusal signal: "its commits change workflows of GitHub ({(changed take: 10) join: ", "}), which the entry '{step repository}' under 'push' in the operator's permissions does not allow"
@@ -101,8 +112,63 @@ typed Actor subclass: PushJob
         }
       }
     ]
-    (clone push: offer commit) unwrap
-    self pushed: offer commit by: step at: (step forge pullRequestFor: offer token: token) unwrap
+    (clone push: offer commit) ifError: [:e |
+      (PushRefusal isMendable: e)
+        ifTrue: [e signal]
+        ifFalse: [
+          self
+            unpushed: offer commit
+            from: clone
+            by: e
+            otherwise: "it is not known whether commit {offer commit} is pushed to the branch {step branch} of {step repository}"
+        ]
+    ]
+    (step forge pullRequestFor: offer token: token) match: [
+      Result ok: url -> self pushed: offer commit by: step at: url;
+      Result error: e -> self withoutPull: offer commit on: clone by: e
+    ]
+
+  /// With the open pull request, if a person is asked: the push only adds to it then.
+  offer: commit :: String
+      of: step :: PushStep
+      from: clone :: PushClone
+      token: token :: String -> PushOffer =>
+    offer := (clone offer: commit) unwrap
+    step permission ask ifFalse: [^offer]
+    open := (step forge openPullFrom: step branch in: step repository token: token) unwrap
+    open match: [
+      pull :: FoundPull -> (clone offer: offer addingTo: pull) unwrap;
+      _ -> offer
+    ]
+
+  // --- What failed ---
+  nothing -> String => "nothing was pushed this time"
+
+  whyOf: e :: Exception -> String => e hint ifNil: [e message]
+
+  /// The push failed, or it didn't come to one. An earlier try may have pushed `commit`
+  /// all the same, or this one, whose end git didn't hear of. So the remote is asked, and
+  /// `unknown` is said if it doesn't answer.
+  unpushed: commit :: String
+      from: clone :: PushClone
+      by: e :: Exception
+      otherwise: unknown :: String -> Never =>
+    clone pushedCommit match: [
+      Result ok: there when: [there =:= commit] -> self withoutPull: commit on: clone by: e;
+      Result ok: _ ->
+        (self failed: e because: "commit {commit} was not pushed: {self whyOf: e}") signal;
+      Result error: _ -> (self failed: e because: "{unknown}: {self whyOf: e}") signal
+    ]
+
+  withoutPull: commit :: String on: clone :: PushClone by: e :: Exception -> Never =>
+    (self
+      failed: e
+      because: "commit {commit} is pushed to the branch {clone branch} of {clone repository}, but its pull request could not be opened or found: {self whyOf: e}"
+    ) signal
+
+  failed: e :: Exception because: why :: String -> Exception =>
+    kind :: ExceptionKind := e kind
+    FactoryError kind: kind class: #PushJob selector: #run:question: hint: why
 
   pushed: commit :: String by: step :: PushStep at: url :: String -> Tuple =>
     text := "Pushed commit {commit} to the branch {step branch} of {step repository}. The pull request: {url}"
@@ -126,9 +192,7 @@ typed Actor subclass: PushJob
     LocalRunner new: #{#root => step pushDir, #secrets => (SecretEnv from: values)}
 
   masked: e :: Exception by: mask :: LocalRunner -> Exception =>
-    kind :: ExceptionKind := e kind
-    FactoryError
-      kind: kind
-      class: #PushJob
-      selector: #run:question:
-      hint: (mask mask: (e hint ifNil: [e message]))
+    why := e errorClass =:= #PushJob
+      ifTrue: [self whyOf: e]
+      ifFalse: ["{self nothing}: {self whyOf: e}"]
+    self failed: e because: (mask mask: why)

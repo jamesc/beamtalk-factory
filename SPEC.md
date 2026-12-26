@@ -358,7 +358,11 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    blueprint can send the work back; after two returns in a row, and for anything else,
    the task is held.
 3. **Ask**, unless the entry says `ask: false`. The question is a gate of the stage's own,
-   with the commit, its files, its messages and the pull request's text. The job writes the
+   with the commit, its files, its messages and the pull request's text. If a pull request
+   of the branch is open, the push only adds to it and changes neither its title nor its
+   text, which a person may have edited. The question then shows no title and text, but
+   which commits are new and what they change. A yes to opening a new pull request also
+   counts if one is open by then, but not the other way round. The job writes the
    changes of that commit down, from the service's own repository, and `factory diff` shows
    those while the question is open (`OfferedChanges`), and each commit's if there are
    several. The question names files with other contents in an earlier commit. No agent reads the answer to
@@ -370,6 +374,9 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
 Before all that it asks the host for a pull request with this commit, open or merged. If
 there is one, an earlier try got that far, and nothing more is to be done. If a person
 closed it, the task is held.
+
+Each failure says first whether the commit is pushed. If the push failed or didn't begin,
+the job asks the remote for the branch, since an earlier try may have got further.
 
 A `PushJob` does this in a process of its own. After a crash all of it is done again, which
 changes nothing that was already done. A host is behind the protocol `CodeForge`; GitHub is
