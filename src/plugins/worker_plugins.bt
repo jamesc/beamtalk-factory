@@ -1,0 +1,89 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// WorkerPlugins — gives the workers of a factory the plugins that they name.
+///
+/// `ofs` says which plugins a worker has, and where they are. Here each is read from the
+/// cache of the imports and made into what the worker's agent may have; see
+/// `PluginReader`. That depends on the worker's permission level. The result is in the
+/// `files` and `notes` of its `PluginSpec`, so it is part of the definition, like the
+/// skills: a run needs neither the cache nor the network for it.
+typed Value subclass: WorkerPlugins
+  field: answers :: ImportAnswers
+  field: permissions :: AgentPermissions
+
+  /// Whether agents of `harness` can have plugins.
+  class isFor: harness :: String -> Boolean => harness =:= "claude-code"
+
+  class refusal: harness :: String -> String =>
+    "only agents of claude-code can have plugins, and not those of {harness}"
+
+  /// What a person should know about the plugins of `factory`.
+  class notesOn: factory :: Factory -> List(String) =>
+    factory workers flatMap: [:w |
+      (self of: w)
+        flatMap: [:p | p notes collect: [:note | "plugin '{p name}' of worker '{w name}': {note}"]]
+    ]
+
+  /// The plugins of `w`. One that was loaded before a `:sync` to a build with plugins
+  /// doesn't have the field.
+  class of: w :: Worker -> List(PluginSpec) =>
+    (w hasField: #plugins) ifTrue: [w plugins] ifFalse: [#()]
+
+  /// `factory` with the plugins of all its workers, or what is wrong with them.
+  in: factory :: Factory -> Result(Factory, List(ValidationError)) =>
+    done := factory workers collect: [:w | self worker: w]
+    errors := done flatMap: [:r |
+      r match: [
+        Result ok: _ -> #();
+        Result error: found -> found
+      ]
+    ]
+    errors isEmpty ifFalse: [^Result error: errors unique]
+    Result ok: (factory withWorkers: (done collect: [:r | r unwrap]))
+
+  worker: w :: Worker -> Result(Worker, List(ValidationError)) =>
+    w plugins isEmpty ifTrue: [^Result ok: w]
+    harness := w settings harness
+    (harness notNil and: [(WorkerPlugins isFor: harness type) not]) ifTrue: [
+      ^Result error: #(
+        ValidationError
+          path: w path
+          field: "{BeamtalkExtension key}.plugins"
+          rule: #unsupported
+          message: (WorkerPlugins refusal: harness type)
+      )
+    ]
+    done := w plugins collect: [:p | self plugin: p of: w]
+    errors := done flatMap: [:r |
+      r match: [
+        Result ok: _ -> #();
+        Result error: found -> found
+      ]
+    ]
+    errors isEmpty ifFalse: [^Result error: errors]
+    Result ok: (w withPlugins: (done collect: [:r | r unwrap]))
+
+  plugin: p :: PluginSpec of: w :: Worker -> Result(PluginSpec, List(ValidationError)) =>
+    (self.answers entryFor: (ImportAnswers sourceOfPlugin: p)) match: [
+      why :: String -> Result error: #(self error: #not_fetched for: p message: why);
+      entry :: ImportEntry -> [
+        reader := PluginReader
+          name: p name
+          entry: entry
+          directory: p directory
+          wanted: p skills
+          level: (self.permissions for: w name) level
+        reader read match: [
+          Result ok: made -> Result ok: ((p withFiles: made files) withNotes: made notes);
+          Result error: problems ->
+            Result error: (problems collect: [:why |
+              self error: #unsupported for: p message: "for worker '{w name}': {why}"
+            ]
+            )
+        ]
+      ] value
+    ]
+
+  error: rule :: Symbol for: p :: PluginSpec message: message :: String -> ValidationError =>
+    ValidationError path: "factory.yaml" field: p place rule: rule message: message
