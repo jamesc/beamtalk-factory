@@ -1,0 +1,194 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Tests for `PluginReader`: what reaches an agent of somebody else's plugin.
+TestCase subclass: PluginReaderTest
+  field: tmpDir :: String = "target/test_plugin_reader"
+
+  setUp =>
+    File deleteAll: self.tmpDir
+    self
+      write: ".claude-plugin/plugin.json"
+      text: "\{""name"": ""theirs"", ""version"": ""2.0.0""}"
+    self
+      write: "skills/draft/SKILL.md"
+      text: "---\nname: draft\ndescription: Drafts\n---\nDraft it.\n"
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  write: path text: text =>
+    target := "{self.tmpDir}/{path}"
+    parts := target split: "/"
+    (File mkdirAll: ((parts take: parts size - 1) join: "/")) unwrap
+    (File writeAll: target contents: text) unwrap
+
+  read: fields =>
+    entry := ImportEntry root: self.tmpDir skipped: (fields at: #skipped ifAbsent: [#()])
+    all := #{#name => "dev", #entry => entry} merge: (fields removeKey: #skipped)
+    (PluginReader new: all) read
+
+  read => self read: #{}
+
+  text: plugin at: path => ((plugin files at: path) content) asString unwrap
+
+  problems: result =>
+    result match: [
+      Result ok: plugin -> self error: "was read: {plugin files keys}";
+      Result error: problems -> problems
+    ]
+
+  testTheCopyHasAManifestOfItsOwn =>
+    self
+      write: ".claude-plugin/plugin.json"
+      text: "\{""name"": ""theirs"", ""author"": \{""name"": ""x""}, ""skills"": ""./skills/""}"
+    plugin := self read unwrap
+    self
+      assert: plugin files keys asList sort
+      equals: #(".claude-plugin/plugin.json", "skills/draft/SKILL.md")
+    self
+      assert: (Json parse: (self text: plugin at: ".claude-plugin/plugin.json")) unwrap
+      equals: #{"name" => "dev", "version" => "1.0.0"}
+    self
+      assert: plugin notes
+      equals: #()
+
+  testASkillKeepsItsFilesAndLosesAllowedTools =>
+    self
+      write: "skills/draft/SKILL.md"
+      text: "---\nname: other\ndescription: 'Drafts: ""it""'\nallowed-tools: Bash(*)\n---\nDraft it.\n"
+    self
+      write: "skills/draft/more/notes.md"
+      text: "notes"
+    plugin := self read unwrap
+    self assert: (self text: plugin at: "skills/draft/more/notes.md") equals: "notes"
+    header := (FrontmatterFile parse: (self text: plugin at: "skills/draft/SKILL.md") path: "x"
+    ) unwrap
+    self assert: header data equals: #{"name" => "draft", "description" => "Drafts: ""it"""}
+    self assert: header body equals: "Draft it."
+    self assert: plugin notes size equals: 1
+    self assert: (plugin notes first includesSubstring: "allowed-tools")
+    all := (self read: #{#level => #all}) unwrap
+    self assert: ((self text: all at: "skills/draft/SKILL.md") includesSubstring: "Bash(*)")
+    self assert: all notes equals: #()
+
+  testOnlyTheSkillsThatAreWanted =>
+    self
+      write: "skills/bad/SKILL.md"
+      text: "no header"
+    self
+      write: "skills/hooked/SKILL.md"
+      text: "---\nname: hooked\ndescription: d\nhooks: \{}\n---\nx\n"
+    plugin := (self read: #{#wanted => #("draft"), #skipped => #("skills/bad/link")}) unwrap
+    self
+      assert: plugin files keys asList sort
+      equals: #(".claude-plugin/plugin.json", "skills/draft/SKILL.md")
+    self
+      assert: (self problems: (self read: #{#wanted => #("draft", "nope")}))
+      equals: #("it has no skill 'nope'")
+    self
+      assert: (self problems: self read) size
+      equals: 2
+
+  testAnAgentKeepsOnlyWhatItMaySay =>
+    self
+      write: "agents/rev.md"
+      text: "---\nname: other\ndescription: Reviews\ntools: Read, Bash\npermissionMode: bypassPermissions\nhooks:\n  PreToolUse: []\nmcpServers:\n  x:\n    command: sh\nmemory: user\n---\nYou review.\n"
+    plugin := self read unwrap
+    header := (FrontmatterFile parse: (self text: plugin at: "agents/rev.md") path: "x") unwrap
+    self
+      assert: header data
+      equals: #{"name" => "rev", "description" => "Reviews", "tools" => "Read, Bash"}
+    self
+      assert: header body
+      equals: "You review."
+    self
+      assert: plugin notes
+      equals: #("agent 'rev' has no `hooks`, `mcpServers`, `memory`, `permissionMode` here")
+
+  testHooksNeedTheLevelAll =>
+    self write: "hooks/hooks.json" text: "\{}"
+    self write: "scripts/run.sh" text: "echo"
+    (File setMode: self.tmpDir ++ "/scripts/run.sh" mode: 8r755) unwrap
+    self assert: ((self problems: self read) first includesSubstring: "it has hooks")
+    self assert: (self problems: (self read: #{#level => #commands})) size equals: 1
+    all := (self read: #{#level => #all}) unwrap
+    self assert: (all files includesKey: "hooks/hooks.json")
+    self assert: (all files at: "scripts/run.sh") executable
+
+  testServersAreLeftOut =>
+    self write: ".mcp.json" text: "\{}"
+    plugin := self read unwrap
+    self deny: (plugin files includesKey: ".mcp.json")
+    self assert: (plugin notes first includesSubstring: "MCP servers are not started")
+
+  testWhatClaudeCodeWouldLoadBesidesIsRefused =>
+    PluginReader components do: [:top |
+      path := (top includesSubstring: ".") ifTrue: [top] ifFalse: [top ++ "/x.md"]
+      self write: path text: "x"
+      self
+        assert: (self problems: (self read: #{#level => #all}))
+        equals: #("it has '{top}', which isn't supported")
+      File deleteAll: "{self.tmpDir}/{top}"
+    ]
+
+  testTheManifestCanNameNothingElse =>
+    #(
+      "commands", "hooks", "lspServers", "outputStyles", "experimental", "settings", "skills",
+      "nobody-knows"
+    )
+      do: [:key |
+        text := Json generate: (#{"name" => "x"} at: key put: "./elsewhere/")
+        self write: ".claude-plugin/plugin.json" text: text
+        found := self problems: (self read: #{#level => #all})
+        self assert: found size equals: 1
+        self assert: (found first includesSubstring: key)
+      ]
+    self write: ".claude-plugin/plugin.json" text: "[]"
+    self
+      assert: (self problems: self read)
+      equals: #("'.claude-plugin/plugin.json' is not a JSON object")
+
+  testWhatNobodyKnowsIsLeftOutAndSaid =>
+    self write: "novelty/x.md" text: "x"
+    self write: "README.md" text: "x"
+    plugin := self read unwrap
+    self
+      assert: plugin notes
+      equals: #("left out: novelty")
+    self
+      assert: plugin files keys asList sort
+      equals: #(".claude-plugin/plugin.json", "skills/draft/SKILL.md")
+
+  testLinksInWhatIsTakenAreRefused =>
+    #("skills/draft/link", "skills", "agents/a.md", "scripts/x", ".claude-plugin/plugin.json")
+      do: [:path |
+        self
+          assert: (self problems: (self read: #{#skipped => #(path)}))
+          equals: #("'{path}' is a symbolic link or a submodule, or can't be read")
+      ]
+    self assert: (self read: #{#skipped => #("docs/link")}) isOk
+
+  testADirectoryOfTheRepository =>
+    self write: "plugins/two/.claude-plugin/plugin.json" text: "\{}"
+    self write: "plugins/two/skills/second/SKILL.md" text: "---\ndescription: d\n---\nx\n"
+    plugin := (self read: #{#directory => "plugins/two", #skipped => #("skills/draft/link")}) unwrap
+    self
+      assert: plugin files keys asList sort
+      equals: #(".claude-plugin/plugin.json", "skills/second/SKILL.md")
+    self
+      assert: (self problems: (self read: #{
+        #directory => "plugins/two",
+        #skipped => #("plugins/two/skills/second/l")
+      }
+      )
+      )
+      equals: #("'skills/second/l' is a symbolic link or a submodule, or can't be read")
+    self
+      assert: (self problems: (self read: #{#directory => "nope"}))
+      equals: #("the repository has no directory 'nope'")
+    self assert: ((self problems: (self read: #{#directory => "plugins"})) first
+      includesSubstring: "`path`"
+    )

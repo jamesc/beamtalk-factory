@@ -1,7 +1,7 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// WorkspaceSkills — puts a worker's skills where its agent looks for them.
+/// WorkspaceSkills — puts a worker's skills and plugins where its agent looks for them.
 ///
 /// | Harness | Directory in the workspace |
 /// |---|---|
@@ -14,9 +14,10 @@
 ///
 /// **A plugin for Claude Code.** It is told not to read any settings (see
 /// `HarnessPermission`), and then doesn't look for skills either. So they come as
-/// a plugin, which is `.factory-skills`; `pluginPath` is what to start it with. A
-/// plugin can also bring hooks and servers, so nothing in there may be
-/// somebody else's: the whole directory is deleted first, whatever is in it.
+/// a plugin, which is `.factory-skills`. A plugin can also bring hooks and servers, so
+/// nothing in there may be somebody else's: the whole directory is deleted first,
+/// whatever is in it. The worker's `plugins` are written to `.factory-skills/plugins/<name>`,
+/// each a plugin of its own. `pluginPaths` is what to start it with.
 ///
 /// **Ours or not.** `list` is a file outside the workspace that names the skill
 /// folders written here. Each `install` deletes those and writes the current
@@ -40,6 +41,7 @@ typed Value subclass: WorkspaceSkills
   field: list :: String
   field: directory :: String
   field: skills :: List(Skill) = #()
+  field: plugins :: List(AgentPlugin) = #()
 
   /// Where the agent of each harness looks, from its working directory.
   class directories -> Dictionary(String, String) =>
@@ -55,11 +57,15 @@ typed Value subclass: WorkspaceSkills
   class directoryFor: harness :: String -> String | Nil =>
     self directories at: harness ifAbsent: [nil]
 
-  /// The plugin to start Claude Code with, or nil if there is none.
-  pluginPath -> String | Nil =>
-    (self isPlugin and: [self.skills isEmpty not])
-      ifTrue: ["{self.workspace}/{WorkspaceSkills plugin}"]
-      ifFalse: [nil]
+  /// The name of the plugin with the worker's skills.
+  class pluginName -> String => "worker"
+
+  /// The plugins to start Claude Code with.
+  pluginPaths -> List(String) =>
+    self isPlugin ifFalse: [^#()]
+    root := "{self.workspace}/{WorkspaceSkills plugin}"
+    own := self.skills isEmpty ifTrue: [#()] ifFalse: [#(root)]
+    own ++ (self.plugins collect: [:p | "{root}/plugins/{p name}"])
 
   isPlugin -> Boolean => self isInPlugin: self.directory
 
@@ -68,8 +74,8 @@ typed Value subclass: WorkspaceSkills
 
   // --- Installing ---
 
-  /// Makes the skill folders match `skills`. `fresh` says that the workspace was
-  /// just built, so that a list of an earlier one means nothing.
+  /// Makes the skill folders match `skills`, and the plugins `plugins`. `fresh` says that the
+  /// workspace was just built, so that a list of an earlier one means nothing.
   install: fresh :: Boolean -> Result(Boolean, Exception) =>
     (fresh and: [File exists: self.list]) ifTrue: [
       dropped := File delete: self.list
@@ -81,7 +87,8 @@ typed Value subclass: WorkspaceSkills
     ours := read unwrap
     wanted := self.skills collect: [:s | self.directory ++ "/" ++ s name]
     left := self exists: self.workspace ++ "/" ++ WorkspaceSkills plugin
-    (ours isEmpty and: [wanted isEmpty and: [left not]]) ifTrue: [^Result ok: true]
+    nothing := wanted isEmpty and: [self.plugins isEmpty]
+    (ours isEmpty and: [nothing and: [left not]]) ifTrue: [^Result ok: true]
     why := self objectionTo: wanted ours: ours
     why isNil ifFalse: [^Result error: (self errorOf: #argument_error hint: why)]
     [self replace: ours with: wanted]
@@ -94,20 +101,20 @@ typed Value subclass: WorkspaceSkills
     self remove: WorkspaceSkills plugin
     ours do: [:folder | (self isInPlugin: folder) ifFalse: [self remove: folder]]
     (self isPlugin and: [wanted isEmpty not]) ifTrue: [self writeManifest]
-    self.skills do: [:skill | self write: skill]
+    self.skills do: [:skill | self write: skill files to: "{self.directory}/{skill name}"]
+    self.plugins do: [:p | self write: p files to: "{WorkspaceSkills plugin}/plugins/{p name}"]
     self record: wanted
 
   writeManifest -> Boolean =>
     folder := "{self.workspace}/{WorkspaceSkills plugin}/.claude-plugin"
     (File mkdirAll: folder) unwrap
-    text := Json generate: #{"name" => "worker", "version" => "1.0.0"}
+    text := Json generate: #{"name" => WorkspaceSkills pluginName, "version" => "1.0.0"}
     (File writeAll: folder ++ "/plugin.json" contents: text) unwrap
     true
 
-  write: skill :: Skill -> Boolean =>
-    folder := "{self.workspace}/{self.directory}/{skill name}"
-    skill files keysAndValuesDo: [:path :file |
-      target := folder ++ "/" ++ path
+  write: files :: Dictionary(String, SkillFile) to: folder :: String -> Boolean =>
+    files keysAndValuesDo: [:path :file |
+      target := "{self.workspace}/{folder}/{path}"
       (File mkdirAll: (self parentOf: target)) unwrap
       (File writeBinary: target contents: file content) unwrap
       file executable ifTrue: [(File setMode: target mode: 8r755) unwrap]
@@ -159,11 +166,13 @@ typed Value subclass: WorkspaceSkills
       why isNil ifFalse: [^why]
     ]
     (self clashIn: (self.skills collect: [:s | s name])) ifTrue: [^"two skills have the same name"]
+    others := self objectionToPlugins
+    others isNil ifFalse: [^others]
     whyPlugin := self objectionToPlugin
     whyPlugin isNil ifFalse: [^whyPlugin]
     used := (ours collect: [:folder | self parentOf: folder]) ++ #(self.directory)
-    others := used unique reject: [:folder | self isInPlugin: folder]
-    others do: [:each |
+    outside := used unique reject: [:folder | self isInPlugin: folder]
+    outside do: [:each |
       why := self objectionToDirectory: each
       why isNil ifFalse: [^why]
     ]
@@ -172,6 +181,21 @@ typed Value subclass: WorkspaceSkills
       ((self exists: self.workspace ++ "/" ++ folder) and: [(ours includes: folder) not]) ifTrue: [
         ^"'{folder}' is already in the workspace and was not put there for the worker; rename the skill, or remove the folder (a setup command may create it)"
       ]
+    ]
+    nil
+
+  /// Why the worker's plugins can't be written, or nil.
+  objectionToPlugins -> String | Nil =>
+    self.plugins isEmpty ifTrue: [^nil]
+    self isPlugin ifFalse: [^"plugins are for Claude Code only"]
+    names := self.plugins collect: [:p | p name]
+    (names includes: WorkspaceSkills pluginName) ifTrue: [
+      ^"a plugin can't be named '{WorkspaceSkills pluginName}', as the worker's own skills are"
+    ]
+    names unique size < names size ifTrue: [^"two plugins have the same name"]
+    self.plugins do: [:p |
+      why := self objectionToFiles: p files of: "plugin '{p name}'" named: p name
+      why isNil ifFalse: [^why]
     ]
     nil
 
@@ -187,14 +211,18 @@ typed Value subclass: WorkspaceSkills
     "the workspace directory is itself a checkout, so skills would show up in its commits"
 
   objectionToFilesOf: skill :: Skill -> String | Nil =>
-    (self isName: skill name) ifFalse: [^"'{skill name}' can't be the name of a skill's folder"]
-    paths := skill files keys asList
+    self objectionToFiles: skill files of: "skill '{skill name}'" named: skill name
+
+  objectionToFiles: files :: Dictionary(String, SkillFile)
+      of: what :: String
+      named: name :: String -> String | Nil =>
+    (self isName: name) ifFalse: [^"'{name}' can't be the name of a skill's or a plugin's folder"]
+    paths := files keys asList
     paths do: [:path |
-      (self staysInside: path)
-        ifFalse: [^"skill '{skill name}' has a file outside its folder: '{path}'"]
+      (self staysInside: path) ifFalse: [^"{what} has a file outside its folder: '{path}'"]
     ]
     (self clashIn: paths) ifTrue: [
-      ^"skill '{skill name}' has files whose names differ only in upper and lower case or in their Unicode form, or a file named like a directory"
+      ^"{what} has files whose names differ only in upper and lower case or in their Unicode form, or a file named like a directory"
     ]
     nil
 

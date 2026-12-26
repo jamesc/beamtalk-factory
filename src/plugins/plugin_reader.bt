@@ -1,0 +1,296 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PluginReader — makes an `AgentPlugin` of a plugin for Claude Code that was fetched from
+/// somebody else's repository.
+///
+/// | In the plugin | In the copy |
+/// |---|---|
+/// | `skills/<name>/` | those that are wanted; without `allowed-tools` below the level `#all` |
+/// | `agents/<name>.md` | with the fields in `agentFields` only |
+/// | `scripts/` | as it is: skills and agents may refer to it |
+/// | hooks | at the level `#all` only; below it the plugin is refused |
+/// | MCP servers | left out, with a note: the definition should show which servers run |
+/// | what `components` lists, and an unknown field of the manifest | the plugin is refused |
+/// | anything else | left out, with a note |
+///
+/// So a component that a later version of Claude Code invents never reaches an agent.
+///
+/// **Why.** A hook can approve what an agent wants to run, and so get around the operator's
+/// permissions. A skill with `allowed-tools` asks for more than its worker has; Claude Code
+/// then refuses the whole skill, so the field goes and the skill works. An agent of a
+/// plugin can do no more than the worker: Claude Code ignores its `permissionMode`,
+/// `hooks` and `mcpServers`, and here they don't reach it at all.
+///
+/// The manifest and the header of each skill and agent are written anew. What Claude Code
+/// reads is then what was checked, also where two YAML parsers would disagree.
+typed Value subclass: PluginReader
+  /// The name that the definition gives it. Its skills are `<name>:<skill>` for the agent.
+  field: name :: String
+  field: entry :: ImportEntry
+  /// Where the plugin is in the repository; empty for the root.
+  field: directory :: String = ""
+  /// The names of the skills to take, or nil for all.
+  field: wanted :: List(String) | Nil = nil
+  field: level :: Symbol = #edit
+
+  /// What an agent's header may say. All else is dropped, with a note.
+  class agentFields -> List(String) =>
+    #(
+      "name", "description", "tools", "disallowedTools", "model", "skills", "maxTurns", "effort",
+      "color"
+    )
+
+  /// Fields of the manifest that only describe the plugin.
+  class plainFields -> List(String) =>
+    #(
+      "name", "version", "description", "author", "homepage", "repository", "license", "keywords",
+      "displayName", "icon", "category", "tags", "strict", "$schema"
+    )
+
+  /// What else Claude Code loads from the root of a plugin.
+  class components -> List(String) =>
+    #(
+      "SKILL.md", "commands", "output-styles", "themes", "monitors", "workflows", "bin",
+      "settings.json", ".lsp.json"
+    )
+
+  /// What nobody misses in the copy.
+  class plainEntries -> List(String) =>
+    #(
+      "skills", "agents", "scripts", "hooks", ".mcp.json", ".claude-plugin", ".gitignore",
+      ".github", "docs", "tests"
+    )
+
+  // --- Reading ---
+
+  /// The plugin, or everything that is wrong with it.
+  read -> Result(AgentPlugin, List(String)) =>
+    (File isDirectory: self root)
+      ifFalse: [^Result error: #("the repository has no directory '{self.directory}'")]
+    scan := [Ofs scanTree: self root]
+      on: Error
+      do: [:_ | ^Result error: #("its files can't be read")]
+    parts := PluginParts all: #(
+      self manifest: scan,
+      self linksIn: scan,
+      self skillsIn: scan,
+      self agentsIn: scan,
+      self folder: "scripts" in: scan,
+      self hooksIn: scan,
+      self othersIn: scan
+    )
+    parts problems isEmpty
+      ifTrue: [Result ok: (AgentPlugin name: self.name files: parts files notes: parts notes)]
+      ifFalse: [Result error: parts problems]
+
+  // --- Private ---
+  root -> String =>
+    self.directory isEmpty ifTrue: [self.entry root] ifFalse: ["{self.entry root}/{self.directory}"]
+
+  isAll -> Boolean => self.level =:= #all
+
+  filesIn: scan :: Dictionary(Dynamic, Dynamic) -> List(String) =>
+    files :: List(String) := scan at: #files
+    files
+
+  topOf: path :: String -> String => (path split: "/") first
+
+  /// The manifest of the copy says only the name. The plugin's own is read for what it
+  /// would load.
+  manifest: scan :: Dictionary(Dynamic, Dynamic) -> PluginParts =>
+    path := ".claude-plugin/plugin.json"
+    ((self filesIn: scan) includes: path) ifFalse: [
+      ^PluginParts problem: "there is no plugin: '{path}' is missing; if it is in another directory of the repository, say so with `path`"
+    ]
+    read := (File readAll: "{self root}/{path}") andThen: [:text | Json parse: text]
+    read match: [
+      Result ok: fields :: Dictionary ->
+        (PluginParts file: path text: self ownManifest) ++ (self fieldsOf: fields);
+      _ -> PluginParts problem: "'{path}' is not a JSON object"
+    ]
+
+  ownManifest -> String =>
+    Json generate: #{"name" => self.name, "version" => "1.0.0"}
+
+  fieldsOf: manifest :: Dictionary -> PluginParts =>
+    keys := (manifest keys asList reject: [:key | PluginReader plainFields includes: key]) sort
+    PluginParts all: (keys collect: [:key | self entryOf: key value: (manifest at: key)])
+
+  entryOf: key :: String value: value :: Object -> PluginParts =>
+    {key, value} match: [
+      {"mcpServers", _} -> self noteOnServers;
+      {"skills", "./skills/"} -> PluginParts new;
+      {"skills", "./skills"} -> PluginParts new;
+      {"agents", "./agents/"} -> PluginParts new;
+      {"agents", "./agents"} -> PluginParts new;
+      {"hooks", "./hooks/hooks.json"} -> PluginParts new;
+      _ ->
+        PluginParts
+          problem: "its manifest has the field {(key take: 60) printString}, which isn't supported"
+    ]
+
+  noteOnServers -> PluginParts =>
+    PluginParts
+      note: "its MCP servers are not started; list those that are wanted under `mcpServers`"
+
+  /// The cache leaves links and submodules out, so a part with one would be incomplete.
+  linksIn: scan :: Dictionary(Dynamic, Dynamic) -> PluginParts =>
+    below := self.directory isEmpty ifTrue: [""] ifFalse: [self.directory ++ "/"]
+    skipped := self.entry skipped select: [:path | path startsWith: below]
+      |> collect: [:path | path drop: below size]
+    odd :: List(String) := (scan at: #symlinks) ++ (scan at: #special) ++ (scan at: #unreadable)
+    found := (skipped ++ odd) unique sort select: [:path | self isTaken: path]
+    PluginParts new: #{
+      #problems => (found
+        collect: [:path | "'{path}' is a symbolic link or a submodule, or can't be read"]
+      )
+    }
+
+  isTaken: path :: String -> Boolean =>
+    parts := path split: "/"
+    wanted := self.wanted
+    (wanted notNil and: [parts first =:= "skills" and: [parts size > 1]])
+      ifTrue: [wanted includes: (parts at: 2)]
+      ifFalse: [#("skills", "agents", "scripts", "hooks", ".claude-plugin") includes: parts first]
+
+  // --- Skills ---
+  skillsIn: scan :: Dictionary(Dynamic, Dynamic) -> PluginParts =>
+    there := self skillNamesIn: scan
+    wanted := self.wanted ifNil: [there]
+    missing := wanted reject: [:skill | there includes: skill]
+    loaded := FactoryLoader
+      loadSkills: (wanted select: [:skill | there includes: skill]
+        |> collect: [:skill | "skills/{skill}"]
+      )
+      in: self root
+      scan: scan
+      limit: FactoryLoader defaultMaxSkillBytes
+    resources :: List(Resource) := loaded at: #resources
+    errors :: List(LoadError) := loaded at: #errors
+    files :: Dictionary(String, SkillFiles) := loaded at: #files
+    problems := (missing collect: [:skill | "it has no skill '{skill}'"])
+      ++ (errors collect: [:e | "{e path}: {e message}"])
+    (PluginParts new: #{#problems => problems})
+      ++ (PluginParts
+        all: (resources collect: [:r | self skill: r files: (files at: "skills/{r name}")])
+      )
+
+  /// A directory counts even without a `SKILL.md`, which is then an error.
+  skillNamesIn: scan :: Dictionary(Dynamic, Dynamic) -> List(String) =>
+    (self filesIn: scan)
+      select: [:path | (path startsWith: "skills/") and: [(path split: "/") size > 2]]
+      |> collect: [:path | (path split: "/") at: 2]
+      |> unique
+      |> sort
+
+  skill: r :: Resource files: files :: SkillFiles -> PluginParts =>
+    (self isName: r name) ifFalse: [
+      ^PluginParts problem: "{(r name take: 60) printString} can't be the name of a skill's folder"
+    ]
+    header := SpecNode plain: r data
+    (self isAll not and: [header includesKey: "hooks"]) ifTrue: [
+      ^PluginParts problem: "skill '{r name}' has hooks, which can get around the permissions; only a worker with the level 'all' may have it"
+    ]
+    widens := self isAll not and: [header includesKey: "allowed-tools"]
+    kept := (widens ifTrue: [header removeKey: "allowed-tools"] ifFalse: [header])
+      at: "name"
+      put: r name
+    text := self header: kept body: (r body ifNil: [""])
+    moved := #{}
+    files keysAndValuesDo: [:path :file | moved := moved at: "skills/{r name}/{path}" put: file]
+    copy := (PluginParts new: #{#files => moved})
+      ++ (PluginParts file: "skills/{r name}/SKILL.md" text: text)
+    widens ifFalse: [^copy]
+    copy
+      ++ (PluginParts
+        note: "skill '{r name}' has no `allowed-tools` here, which counts only at the level 'all'"
+      )
+
+  // --- Agents ---
+  agentsIn: scan :: Dictionary(Dynamic, Dynamic) -> PluginParts =>
+    paths := (self filesIn: scan) select: [:path | path startsWith: "agents/"]
+    PluginParts all: (paths sort collect: [:path | self agent: path scan: scan])
+
+  agent: path :: String scan: scan :: Dictionary(Dynamic, Dynamic) -> PluginParts =>
+    file := path drop: "agents/" size
+    base := file take: file size - 3
+    ((file endsWith: ".md") and: [self isAgentName: base])
+      ifFalse: [^PluginParts problem: "'{path}' is not an agent of the form 'agents/<name>.md'"]
+    sizes :: Dictionary(String, Integer) := scan at: #sizes
+    (sizes at: path) > 200000 ifTrue: [^PluginParts problem: "'{path}' is larger than 200 kB"]
+    parsed := (File readAll: "{self root}/{path}") match: [
+      Result ok: text -> FrontmatterFile parse: text path: path;
+      Result error: _ -> ^PluginParts problem: "'{path}' can't be read"
+    ]
+    parsed match: [
+      Result ok: p -> self agent: base header: (SpecNode plain: p data) body: (p body ifNil: [""]);
+      Result error: errors ->
+        PluginParts new: #{#problems => (errors collect: [:e | "{e path}: {e message}"])}
+    ]
+
+  agent: base :: String header: header :: Dictionary body: body :: String -> PluginParts =>
+    dropped := (header keys asList reject: [:key | PluginReader agentFields includes: key]) sort
+    kept := header at: "name" put: base
+    dropped do: [:key | kept := kept removeKey: key]
+    copy := PluginParts file: "agents/{base}.md" text: (self header: kept body: body)
+    dropped isEmpty ifTrue: [^copy]
+    names := (dropped collect: [:key | "`{key asString take: 40}`"]) join: ", "
+    copy ++ (PluginParts note: "agent '{base}' has no {names} here")
+
+  // --- The rest ---
+
+  /// All files of a folder, as they are.
+  folder: folder :: String in: scan :: Dictionary(Dynamic, Dynamic) -> PluginParts =>
+    paths := (self filesIn: scan) select: [:path | path startsWith: folder ++ "/"]
+    sizes :: Dictionary(String, Integer) := scan at: #sizes
+    bytes := paths inject: 0 into: [:sum :path | sum + (sizes at: path)]
+    bytes > FactoryLoader defaultMaxSkillBytes
+      ifTrue: [^PluginParts problem: "'{folder}' is larger than 5 MB"]
+    (FactoryLoader readFiles: paths of: folder in: self root scan: scan) match: [
+      Result ok: read -> [
+        files := #{}
+        read keysAndValuesDo: [:path :file | files := files at: "{folder}/{path}" put: file]
+        PluginParts new: #{#files => files}
+      ] value;
+      Result error: _ -> PluginParts problem: "'{folder}' can't be read"
+    ]
+
+  hooksIn: scan :: Dictionary(Dynamic, Dynamic) -> PluginParts =>
+    there := (self filesIn: scan) anySatisfy: [:path | path startsWith: "hooks/"]
+    there ifFalse: [^PluginParts new]
+    self isAll ifTrue: [^self folder: "hooks" in: scan]
+    PluginParts problem: "it has hooks, which can get around the permissions; only a worker with the level 'all' may have it"
+
+  othersIn: scan :: Dictionary(Dynamic, Dynamic) -> PluginParts =>
+    tops := ((self filesIn: scan) collect: [:path | self topOf: path]) unique sort
+    known := tops select: [:top | PluginReader components includes: top]
+    rest := tops reject: [:top |
+      (known includes: top) or: [
+        (PluginReader plainEntries includes: top)
+          or: [top matchesRegex: "^(README|LICENSE|CHANGELOG|NOTICE|CONTRIBUTING)([.].*)?$"]
+      ]
+    ]
+    problems := known collect: [:top | "it has '{top}', which isn't supported"]
+    servers := (tops includes: ".mcp.json") ifTrue: [self noteOnServers] ifFalse: [PluginParts new]
+    left := rest isEmpty
+      ifTrue: [PluginParts new]
+      ifFalse: [
+        PluginParts note: "left out: {(rest take: 10) join: ", "}{rest size > 10 ifTrue: [" and {rest size - 10} more"] ifFalse: [""]}"
+      ]
+    (PluginParts new: #{#problems => problems}) ++ servers ++ left
+
+  // --- Helpers ---
+
+  /// A YAML header with a JSON value for each field, which is YAML too.
+  header: fields :: Dictionary body: body :: String -> String =>
+    lines := fields keys asList sort
+      collect: [:key | "{Json generate: key asString}: {Json generate: (fields at: key)}\n"]
+    "---\n{lines join: ""}---\n{body}\n"
+
+  /// The rule of the Agent Skills format.
+  isName: name :: String -> Boolean =>
+    name size <= 64 and: [name matchesRegex: "^[a-z0-9]+(-[a-z0-9]+)*\\z"]
+
+  isAgentName: name :: String -> Boolean =>
+    name size <= 64 and: [name matchesRegex: "^[A-Za-z0-9][A-Za-z0-9_-]*\\z"]
