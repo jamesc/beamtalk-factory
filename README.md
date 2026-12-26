@@ -288,7 +288,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   journal keeps it word for word, unmasked, with who gave it and through what; so
   don't put a secret in an answer. From the command line, "who" is the account
   the service runs under, if its environment names it. The agents get the answer in the same words, but it is an
-  agent that reads it and picks the way on. `status` shows its choice and its reason
+  agent that reads it and picks the way on. The next stage gets it, and so do later ones that declare
+  `inputs` or are done by the worker of their scope. A stage without `inputs` further on doesn't
+  see it. At the question before a push, any answer but a yes becomes the output of that stage. `status` shows its choice and its reason
   after that, and `cancel` stops a task that took the wrong one.
 - **A gate doesn't hold back an agent with a shell.** Whoever can run commands
   under your account can also run `answer`. An agent with the level `edit` can't.
