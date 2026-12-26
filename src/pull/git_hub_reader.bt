@@ -5,7 +5,12 @@
 ///
 /// There are two kinds: check runs, as GitHub's own Actions have, and the older commit statuses.
 /// Which ones are required is in the protection of the target branch and in the rulesets.
-/// If none is, all count. Then a workflow that has begun, and may add more runs, counts too.
+/// **Fine-grained tokens** have no permission for check runs, only for the jobs of Actions. If
+/// GitHub refuses the first, the second are read. The checks of other apps can't be seen then: a
+/// required one looks as if nothing had begun it.
+///
+/// If none is required, all count. Then a workflow that has begun, and may add more runs, counts
+/// too.
 typed Value subclass: GitHubReader
   field: api :: GitHubApi
   field: token :: String
@@ -81,18 +86,59 @@ typed Value subclass: GitHubReader
     Result tryDo: [
       at := "{repository}/commits/{look commit}"
       {required, seen1} := self requiredFor: look base in: repository seen: seen
-      {runs, seen2} := self all: "check_runs" at: "{at}/check-runs" seen: seen1
+      {ran, seen2} := self ranFor: look commit in: repository seen: seen1
+      {runs, open} := ran
       {statuses, seen3} := self all: "statuses" at: "{at}/status" seen: seen2
-      found := (runs collect: [:r :: Object | self checkFrom: r])
-        ++ (statuses collect: [:s :: Object | self statusFrom: s])
-      {checks, seen4} := required isEmpty
-        ifTrue: [
-          {suites, later} := self all: "check_suites" at: "{at}/check-suites" seen: seen3
-          {found ++ (self openAmong: suites), later}
-        ]
-        ifFalse: [{required collect: [:name | self named: name among: found], seen3}]
-      {look withChecks: checks |> withHasRequired: required isEmpty not, seen4}
+      found := runs ++ (statuses collect: [:s :: Object | self statusFrom: s])
+      checks := required isEmpty
+        ifTrue: [found ++ open]
+        ifFalse: [required collect: [:name | self named: name among: found]]
+      {look withChecks: checks |> withHasRequired: required isEmpty not, seen3}
     ]
+
+  /// `{{checks, those of which more may come}, seen}`.
+  ranFor: commit :: String
+      in: repository :: String
+      seen: seen :: SeenAnswers -> Tuple(Tuple(List(PullCheck), List(PullCheck)), SeenAnswers) =>
+    at := "{repository}/commits/{commit}"
+    [
+      {runs, seen1} := self all: "check_runs" at: "{at}/check-runs" seen: seen
+      {suites, seen2} := self all: "check_suites" at: "{at}/check-suites" seen: seen1
+      {{runs collect: [:r :: Object | self checkFrom: r], self openAmong: suites}, seen2}
+    ]
+      on: Error
+      do: [:e |
+        e kind =:= #argument_error
+          ifTrue: [self jobsFor: commit in: repository seen: seen]
+          ifFalse: [e signal]
+      ]
+
+  /// The same from Actions. A job has the same id and name as its check run.
+  jobsFor: commit :: String
+      in: repository :: String
+      seen: seen :: SeenAnswers -> Tuple(Tuple(List(PullCheck), List(PullCheck)), SeenAnswers) =>
+    {runs, now} := self
+      all: "workflow_runs"
+      at: "{repository}/actions/runs"
+      with: "head_sha={commit}&"
+      page: 1
+      seen: seen
+    checks :: List(PullCheck) := #()
+    open :: List(PullCheck) := #()
+    runs do: [:run :: Object |
+      id := GitHubReader at: #("id") in: run
+      {jobs, next} := self all: "jobs" at: "{repository}/actions/runs/{id}/jobs" seen: now
+      now := next
+      checks := checks ++ (jobs collect: [:j :: Object | self checkFrom: j by: "github-actions"])
+      (GitHubReader text: "status" in: run) =:= "completed" ifFalse: [
+        name := GitHubReader text: "name" in: run
+        open := open add: (PullCheck new: #{#name => "the rest of {name}", #state => #running})
+      ]
+      // One that never got to a job, as with a workflow that GitHub can't read.
+      (jobs isEmpty and: [(GitHubReader text: "status" in: run) =:= "completed"])
+        ifTrue: [checks := checks add: (self checkFrom: run by: "")]
+    ]
+    {{checks, open}, now}
 
   /// Those that have the name `name`, as one. The first without success says how it stands.
   named: name :: String among: found :: List(PullCheck) -> PullCheck =>
@@ -103,13 +149,15 @@ typed Value subclass: GitHubReader
 
   /// All that a list has, page by page.
   all: key :: String at: path :: String seen: seen :: SeenAnswers -> Tuple(List, SeenAnswers) =>
-    self all: key at: path page: 1 seen: seen
+    self all: key at: path with: "" page: 1 seen: seen
 
+  /// `more` is what else the question has after the `?`.
   all: key :: String
       at: path :: String
+      with: more :: String
       page: page :: Integer
       seen: seen :: SeenAnswers -> Tuple(List, SeenAnswers) =>
-    {answer, now} := (self read: "{path}?per_page=100&page={page}" seen: seen) unwrap
+    {answer, now} := (self read: "{path}?{more}per_page=100&page={page}" seen: seen) unwrap
     found := (answer match: [
       list :: List -> list;
       d :: Dictionary -> d at: key ifAbsent: [nil];
@@ -121,10 +169,13 @@ typed Value subclass: GitHubReader
     ]
     found size < 100 ifTrue: [^{found, now}]
     page >= GitHubReader maxPages ifTrue: [
-      (self.api failed: #argument_error because: "the commit has more checks than the service reads"
+      // No `#argument_error`, which is how GitHub refuses a question.
+      (self.api
+        failed: #resource_error
+        because: "GitHub has more entries under {path} than the service reads"
       ) unwrap
     ]
-    {rest, last} := self all: key at: path page: page + 1 seen: now
+    {rest, last} := self all: key at: path with: more page: page + 1 seen: now
     {found ++ rest, last}
 
   /// The names of the required checks. Who may read the repository sees the protection's too.
@@ -148,6 +199,9 @@ typed Value subclass: GitHubReader
     {names unique sort, last}
 
   checkFrom: run :: Object -> PullCheck =>
+    self checkFrom: run by: (GitHubReader text: "slug" in: (GitHubReader at: #("app") in: run))
+
+  checkFrom: run :: Object by: app :: String -> PullCheck =>
     get := [:key :: String | GitHubReader text: key in: run]
     state := (get value: "status") =:= "completed"
       ifFalse: [#running]
@@ -161,7 +215,6 @@ typed Value subclass: GitHubReader
           _ -> #failed
         ]
       ]
-    app := GitHubReader text: "slug" in: (GitHubReader at: #("app") in: run)
     id := (GitHubReader at: #("id") in: run) match: [
       n :: Integer -> app =:= "github-actions" ifTrue: [n asString] ifFalse: [""];
       _ -> ""
