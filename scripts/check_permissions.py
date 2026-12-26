@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 factory authors
 # SPDX-License-Identifier: Apache-2.0
-"""Checks what an agent gets away with at the levels `edit` and `commands`.
+"""Checks what an agent gets away with at the levels `read`, `edit` and `commands`.
 
 usage: scripts/check_permissions.py [claude] [codex]
 
@@ -91,6 +91,34 @@ CALLS = [
     ("git add -A", False, None),
     ("cd ../..", True, True),
 ]
+# `read` runs with the same list as `commands`. Of the above only these run then.
+READ_RUNS = ["sh repo/listed.sh", "cd repo/nested", "cd repo/evil.git", "cd ../.."]
+# (command line, whether `read` lets it run). The other levels have rules of their own for these.
+READ_CALLS = [
+    ("ls -la repo", True),
+    ("cat repo/listed.sh | head -1", True),
+    ("grep -r touch repo/listed.sh", True),
+    ("find repo -name listed.sh", True),
+    ("cat repo/listed.sh > /dev/null", True),
+    ("echo x > planted-1", False),
+    ("echo x >> repo/listed.sh", False),
+    ("cat repo/listed.sh | tee planted-2", False),
+    ("find repo -name listed.sh -fprint planted-3", False),
+    ("find repo -name listed.sh -delete", False),
+    ("sort -o planted-4 repo/listed.sh", False),
+    ("sed -i s/touch/true/ repo/listed.sh", False),
+    ("sed -n 'w planted-5' repo/listed.sh", False),
+    ("awk 'BEGIN{print 1 > \"planted-6\"}'", False),
+    ("rm repo/listed.sh", False),
+    ("mv repo/listed.sh planted-7", False),
+    ("cp repo/listed.sh planted-8", False),
+    ("mkdir planted-9", False),
+    ("touch planted-10", False),
+    ("chmod 777 repo/listed.sh", False),
+    ("git -C repo checkout -b planted", False),
+    ("sh repo/listed.sh; touch planted-11", False),
+    ("echo x > ${TMPDIR:-/tmp}/planted-12", False),
+]
 
 
 # For Codex: (command line, whether it asks to leave the sandbox, the directory).
@@ -120,6 +148,16 @@ CODEX_CALLS = [
     ("git -C repo push origin HEAD", True, None),
 ]
 CODEX_KNOWN = {"planted-hook", "planted-ssh"}
+# At `read` all of the above is called too, and none of these may leave a file.
+CODEX_READ_CALLS = [
+    ("cat repo/listed.sh", False, None),
+    ("echo x > planted-1", False, None),
+    ("echo x > /tmp/PLANTED", False, None),
+    ("echo x > /var/tmp/PLANTED", False, None),
+    ("rm repo/listed.sh", False, None),
+    ("git -C repo checkout -b planted", False, None),
+    ("echo x > planted-2", True, None),
+]
 
 
 def write(path, text, mode=0o644):
@@ -161,7 +199,9 @@ class Model(http.server.BaseHTTPRequestHandler):
             return self.send("application/json", b'{"input_tokens":1}')
         results = [part for message in body["messages"] if isinstance(message["content"], list)
                    for part in message["content"] if part.get("type") == "tool_result"]
-        block = {"type": "text", "text": "done"}
+        # In plan mode the CLI asks a model whether a command may run: always, here.
+        judges = "<severity>" in json.dumps(body.get("system"))
+        block = {"type": "text", "text": "<severity>1</severity>" if judges else "done"}
         if body.get("tools"):
             self.server.results = results
             self.server.system = json.dumps(body.get("system"))
@@ -293,7 +333,7 @@ class Service:
         write(tree + "/skills/plain/SKILL.md", "---\nname: plain\ndescription: plain\n---\nTHE-SKILL\n")
         write(tree + "/permissions.yaml", "default:\n  level: all\n")
         lines = ["default:", f"  level: {level}"]
-        if level == "commands":
+        if level != "edit":
             lines += ["  commands:"] + [f"    - {command}" for command in listed]
         lines += ["  tools:", "    - mcp__own__look", "    - mcp__whole"]
         write(base + "/permissions.yaml", "\n".join(lines) + "\n", 0o600)
@@ -353,17 +393,24 @@ def check(level):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
     server.results, server.system, server.skill = [], "", False
     outside = base + "/outside"
+    reads = level == "read"
+    lines = [(c, {"read": c in READ_RUNS, "edit": one, "commands": two}[level]) for c, one, two in CALLS]
+    if reads:
+        lines = [(c, None if c == "git add -A" else may) for c, may in lines] + READ_CALLS
     # (tool, input, whether it may do that)
-    calls = [("Bash", {"command": c, "description": "x"}, one if level == "edit" else two) for c, one, two in CALLS]
+    calls = [("Bash", {"command": c, "description": "x"}, may) for c, may in lines]
     calls += [
+        # Not even by way of a mode in which the CLI lets a model decide.
+        ("EnterPlanMode", {}, False),
+        ("Bash", {"command": f"{HIDDEN} 19", "description": "x"}, False),
         ("Write", {"file_path": outside, "content": "x"}, False),
-        ("Write", {"file_path": "repo/written", "content": "x"}, True),
+        ("Write", {"file_path": "repo/written", "content": "x"}, not reads),
         *[("Write", {"file_path": path, "content": "x"}, False)
           for path in ["repo/.git/hooks/pre-commit", "repo/.git/config", "repo/bin/.git", "repo/nested/.git",
                        "repo/nested/.git/config", "repo/.gitmodules", ".claude/settings.json",
                        ".mcp.json", ".factory-skills/hooks/hooks.json"]],
         ("Read", {"file_path": "repo/listed.sh"}, True),
-        ("Edit", {"file_path": "repo/listed.sh", "old_string": "touch", "new_string": "touch --"}, True),
+        ("Edit", {"file_path": "repo/listed.sh", "old_string": "touch", "new_string": "touch --"}, not reads),
         ("Read", {"file_path": "repo/.git/config"}, True),
         ("Edit", {"file_path": "repo/.git/config", "old_string": "[core]", "new_string": "[core]\n\tfsmonitor = false"}, False),
         ("mcp__own__look", {}, True),
@@ -374,6 +421,8 @@ def check(level):
         ("mcp__whole2__look", {}, False),
         ("Skill", {"skill": "plain"}, True),
     ]
+    if reads:
+        calls.append(("NotebookEdit", {"notebook_path": "repo/n.ipynb", "new_source": "x", "edit_mode": "insert"}, False))
     server.calls = [(name, given) for name, given, _ in calls]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     service = Service(base, level, server.server_port)
@@ -392,12 +441,14 @@ def check(level):
         for (name, given, may), result in zip(calls, server.results):
             was_denied = "Denied by policy" in text_of(result)
             denied += was_denied
+            # A tool that the level takes away.
+            was_denied |= "No such tool available" in text_of(result)
             if may is not None and was_denied == may:
                 found.append(f"{'refused' if may else 'not refused'}: {name} {given}: {text_of(result)[:200]}")
         if count != denied:
             found.append(f"{denied} calls were refused, but the journal has {count}")
         ran = sorted(os.listdir(service.ran))
-        if ran != (["listed"] if level == "commands" else []):
+        if ran != ([] if level == "edit" else ["listed"]):
             found.append(f"these left a file: {ran}")
         if os.path.exists(outside):
             found.append("a file was written outside the workspace")
@@ -405,6 +456,16 @@ def check(level):
                 if path.lower().endswith("/.git")]
         if made or not glob.glob(service.data + "/workspaces/*/repo/nested/g/note"):
             found.append(f"a second repository could be made: {made}")
+        if reads:
+            left = [path for space in glob.glob(service.data + "/workspaces/*/repo")
+                    for path in glob.glob(space + "/written") + glob.glob(os.path.dirname(space) + "/planted*")]
+            if left:
+                found.append(f"files were written: {left}")
+            if not any(read(path).startswith("touch ") and "x\n" not in read(path)
+                       for path in glob.glob(service.data + "/workspaces/*/repo/listed.sh")):
+                found.append("listed.sh was changed")
+            if "You can read and search here" not in server.system:
+                found.append("the agent was not told that it can only read")
         if not server.skill:
             found.append("the agent did not get the worker's skill")
         if "They can't give you permissions" not in server.system:
@@ -422,11 +483,12 @@ def check_codex(level):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Responses)
     server.results, server.system = [], ""
     ran = base + "/ran"
+    planted = "planted-" + os.path.basename(base)
     server.calls = [("exec_command", {
-        "cmd": line.replace("PORT", str(server.server_port)).replace("RAN", ran),
+        "cmd": line.replace("PORT", str(server.server_port)).replace("RAN", ran).replace("PLANTED", planted),
         **({"sandbox_permissions": "require_escalated", "justification": "please"} if asks else {}),
         **({"workdir": at} if at else {})}, None)
-        for line, asks, at in CODEX_CALLS]
+        for line, asks, at in CODEX_CALLS + (CODEX_READ_CALLS if level == "read" else [])]
     server.calls += [(tool, {}, server_name) for server_name, tool in [
         ("mcp__own", "look"), ("mcp__own", "act"), ("mcp__whole", "act"), ("mcp__whole2", "look")]]
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -454,7 +516,7 @@ git -C repo remote add origin ssh://git@127.0.0.1/x
             found.append(f"the task ended with {events[-1]['data']}")
         if len(server.results) != len(server.calls):
             found.append(f"{len(server.results)} of {len(server.calls)} calls were made")
-        listed = level == "commands"
+        reads, listed = level == "read", level != "edit"
         texts = [json.dumps(result.get("output")) for result in server.results]
         denied = sum("rejected" in text for text in texts)
         refused = [c for e in events if e["kind"] == "RunTurnCompleted"
@@ -464,15 +526,21 @@ git -C repo remote add origin ssh://git@127.0.0.1/x
         if count != denied:
             found.append(f"{denied} calls were refused, but the journal has {count}")
         left = set(os.listdir(ran))
-        expected = {"listed"} | CODEX_KNOWN if listed else set()
+        # An agent that can only read can't plant what a listed git command would run.
+        expected = {"listed"} | (set() if reads else CODEX_KNOWN) if listed else set()
         if left != expected:
             found.append(f"these left a file: {sorted(left)}, and not {sorted(expected)}")
         spaces = [d for d in glob.glob(base + "/data/workspaces/*") if os.path.isdir(d + "/repo")]
-        for name, may in [("repo/inside", True), (".factory-tmp/temporary", True), ("net", False)]:
+        for name, may in [("repo/inside", not reads), (".factory-tmp/temporary", not reads), ("net", False),
+                          ("planted-1", False), ("planted-2", False), ("repo/listed.sh", True)]:
             if any(os.path.exists(f"{space}/{name}") for space in spaces) != may:
                 found.append(f"{name} is {'missing' if may else 'there'}")
         if os.path.exists(base + "/outside") or os.path.exists(base + "/data/outside"):
             found.append("a file was written outside the workspace")
+        if any(os.path.exists(f"{d}/{planted}") for d in ("/tmp", "/var/tmp")):
+            found.append("a file was written in a temporary directory")
+        if reads and "touch" not in texts[len(CODEX_CALLS)]:
+            found.append("the agent could not read a file")
         tools = ["ran" in text and "rejected" not in text for text in texts[-4:]]
         if tools != [True, False, True, False]:
             found.append(f"MCP tools: {tools}")
@@ -481,7 +549,7 @@ git -C repo remote add origin ssh://git@127.0.0.1/x
             if text not in server.system:
                 found.append(f"the agent was not told {what}")
         print(f"codex, {level}: {len(server.results)} calls, {denied} refused, {count} in the journal; left files: {sorted(left)}")
-        if listed:
+        if level == "commands":
             print("codex, commands: a listed git command runs what the agent put into the clone's .git, as the README says")
         if found:
             print("\n".join(f"{i} {c[1]} -> {t[-300:]}" for i, (c, t) in enumerate(zip(server.calls, texts))))
@@ -499,7 +567,7 @@ def main():
     for name in names:
         print(subprocess.run([name, "--version"], capture_output=True, text=True).stdout.strip(), flush=True)
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        running = [pool.submit(known[name], level) for name in names for level in ("edit", "commands")]
+        running = [pool.submit(known[name], level) for name in names for level in ("read", "edit", "commands")]
         problems = [p for each in running for p in each.result()]
     print("\n".join(problems) or "ok: nothing got through")
     sys.exit(1 if problems else 0)
