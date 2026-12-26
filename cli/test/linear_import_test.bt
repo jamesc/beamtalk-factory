@@ -1,0 +1,189 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `mission import` against a stand-in for Linear.
+TestCase subclass: LinearImportTest
+  field: stub = nil
+  field: port = 0
+
+  setUp =>
+    self.stub := FactoryStub spawn
+    self.port := self.stub open
+    self
+
+  tearDown =>
+    [self.stub close] on: Error do: [:_ | nil]
+    self.stub stop
+    self
+
+  reply: status json: json =>
+    self.stub on: "POST /graphql" reply: #({status, json})
+
+  inState: type => #{"type" => type}
+
+  blocked: id by: state =>
+    #{"type" => "blocks", "issue" => #{"identifier" => id, "state" => (self inState: state)}}
+
+  child: id text: text by: relations =>
+    #{
+      "identifier" => id,
+      "title" => "Title of {id}",
+      "description" => text,
+      "state" => (self inState: "unstarted"),
+      "children" => #{"nodes" => #()},
+      "inverseRelations" => #{"pageInfo" => #{"hasNextPage" => false}, "nodes" => relations}
+    }
+
+  epic: nodes next: cursor =>
+    #{
+      "data" => #{
+        "issue" => #{
+          "identifier" => "ENG-100",
+          "title" => "New format: ""v2""",
+          "description" => "The old parser is gone.\n\n- no # flags",
+          "children" => #{
+            "nodes" => nodes,
+            "pageInfo" => #{"hasNextPage" => cursor notNil, "endCursor" => cursor}
+          }
+        }
+      }
+    }
+
+  epic: nodes => self epic: nodes next: nil
+
+  run: args => self run: args key: "lin_api_secret"
+
+  run: args key: key =>
+    screen := ScreenStub spawn
+    linear := key isNil
+      ifTrue: [nil]
+      ifFalse: [LinearClient new: #{#key => key, #url => "http://127.0.0.1:{self.port}/graphql"}]
+    command := FactoryCommand new: #{
+      #line => (CommandLine parse: args) unwrap,
+      #screen => screen,
+      #finder => (ServiceFinder dir: "/nowhere" here: "/" data: nil),
+      #linear => linear
+    }
+    code := command run
+    {code, screen said join: "\n", screen errors join: "\n"}
+
+  import => self run: #("mission", "import", "ENG-100")
+
+  testAnEpicBecomesAPlan =>
+    done := (self child: "ENG-101" text: "over" by: #())
+      at: "state"
+      put: (self inState: "completed")
+    text := "Use it.\r\n\r\n```\nkey: [1,\n  two: # no comment\n```\n--- \n'quoted' \{here}"
+    cli := self
+      child: "ENG-103"
+      text: text
+      by: #(
+        self blocked: "ENG-101" by: "completed",
+        self blocked: "ENG-102" by: "started",
+        #{
+          "type" => "related",
+          "issue" => #{"identifier" => "ENG-104", "state" => (self inState: "unstarted")}
+        }
+      )
+    parser := self child: "ENG-102" text: nil by: #()
+    self reply: 200 json: (self epic: #(cli, parser, done))
+    {code, said, notes} := self import
+    self assert: code equals: 0
+    self assert: (notes
+      includesSubstring: "open issues below ENG-100: 2 (left out, since they are over: 1)"
+    )
+    plan := (PlanReader read: said) unwrap
+    self assert: plan name equals: "New format: ""v2"""
+    self assert: plan goal equals: "New format: ""v2""\n\nThe old parser is gone.\n\n- no # flags"
+    #(first, second) := plan tasks
+    self
+      assert: {first name, first issue, first after}
+      equals: {"ENG-102", "ENG-102", #()}
+    self
+      assert: first text
+      equals: "ENG-102: Title of ENG-102"
+    self
+      assert: {second name, second after}
+      equals: {"ENG-103", #("ENG-102")}
+    self
+      assert: second text
+      equals: "ENG-103: Title of ENG-103\n\n{text replaceAll: "\r\n" with: "\n"}"
+
+  /// They are quoted then, which YAML reads as they are.
+  testTextsThatYamlWouldChange =>
+    #(
+      "a\tb\n\tc",
+      "one\n\n  \nthree  \nfour",
+      "bell {String fromCodePoint: 7} end",
+      "nul-like ~",
+      "no"
+    )
+      do: [:text |
+        self reply: 200 json: (self epic: #(self child: "ENG-101" text: text by: #()))
+        {_, said, _} := self run: #("mission", "import", "ENG-100", "--json")
+        answer :: Dictionary := (Json parse: said) unwrap
+        file := answer at: "plan"
+        #(task) := (PlanReader read: file) unwrap tasks
+        self assert: task text equals: "ENG-101: Title of ENG-101\n\n{text}"
+      ]
+
+  testABlockerFromElsewhereStaysInTheFile =>
+    child := self child: "ENG-101" text: "x" by: #(self blocked: "OPS-7" by: "started")
+    self reply: 200 json: (self epic: #(child))
+    {code, said, notes} := self import
+    self assert: code equals: 0
+    self assert: (notes includesSubstring: "ENG-101 is blocked by OPS-7")
+    self assert: (said includesSubstring: "# ENG-101 is blocked by OPS-7")
+    #(why) := (PlanReader read: said) error
+    self assert: why equals: "task 'ENG-101' waits for 'OPS-7', which is not in the plan"
+
+  testWhatElseToKnow =>
+    child := ((self child: "ENG-101" text: "x" by: #()) at: "state" put: (self inState: "started"))
+      at: "children"
+      put: #{"nodes" => #(#{"identifier" => "ENG-150"})}
+    self reply: 200 json: (self epic: #(child))
+    {_, _, notes} := self import
+    self assert: (notes includesSubstring: "ENG-101 has open issues of its own")
+    self assert: (notes includesSubstring: "ENG-101 is in progress already")
+
+  testAllPagesAreRead =>
+    one := self epic: #(self child: "ENG-102" text: "b" by: #()) next: "c1"
+    two := self epic: #(self child: "ENG-101" text: "a" by: #())
+    self.stub on: "POST /graphql" reply: #({200, one}, {200, two})
+    {_, said, _} := self import
+    names := (PlanReader read: said) unwrap tasks collect: [:t | t name]
+    self assert: names equals: #("ENG-101", "ENG-102")
+    cursors := (self.stub sent: "POST /graphql") collect: [:b | (b at: "variables") at: "after"]
+    self assert: cursors equals: #(nil, "c1")
+
+  testWhatLinearRefuses =>
+    auth := #{"extensions" => #{"code" => "AUTHENTICATION_ERROR"}, "message" => "no"}
+    other := #{"message" => "Entity not found: Issue"}
+    #(
+      {400, #{"errors" => #(auth)}, "did not accept the key"},
+      {401, #{}, "did not accept the key"},
+      {429, #{}, "no more requests"},
+      {200, #{"errors" => #(other), "data" => nil}, "Entity not found"},
+      {200, #{"data" => #{"issue" => nil}}, "no issue ENG-100"},
+      {502, #{}, "status 502"},
+      {200, self epic: #(), "no open issues"}
+    )
+      do: [:each |
+        {status, json, why} := each
+        self reply: status json: json
+        {code, said, errors} := self import
+        self assert: {code, said} equals: {1, ""}
+        self assert: (errors includesSubstring: why)
+        self deny: (errors includesSubstring: "lin_api_secret")
+      ]
+
+  testWrongUse =>
+    {code, _, why} := self run: #("mission", "import", "ENG-100") key: nil
+    self assert: code equals: 2
+    self assert: (why includesSubstring: "LINEAR_API_KEY")
+    #(#("mission", "import", "epic"), #("mission", "import"), #("mission", "dance", "x"))
+      do: [:args |
+        {wrong, _, _} := self run: args
+        self assert: wrong equals: 2
+      ]
+    self assert: self.stub requests equals: #()

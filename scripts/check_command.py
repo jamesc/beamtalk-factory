@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 
-from kill_rounds import PROJECT, Service, read
+from kill_rounds import PROJECT, Service, read, write
 
 failures = []
 
@@ -184,6 +184,8 @@ def check_all(factory, service, base):
     check("status --all lists the tasks that are over",
           code == 0 and "completed" in over and "333333  cancelled" in over and not long, (code, out, err))
 
+    check_plan(factory, service, base)
+
     code, out, err = factory("dance")
     check("wrong usage has the exit code 2", code == 2, (code, out, err))
     piped = subprocess.run(f"'{factory.path}' help | head -1", shell=True, capture_output=True, text=True,
@@ -197,6 +199,50 @@ def check_all(factory, service, base):
     except subprocess.TimeoutExpired:
         os.killpg(watch.pid, signal.SIGKILL)
         check("Ctrl-C ends watch", False, "still running after 10 s")
+
+
+PLAN = """mission: Greetings
+goal: The program greets.
+waves:
+  - name: build
+    tasks:
+      use: {text: Use the greeting., after: [make]}
+      make: {text: Make the greeting.}
+  - name: clean
+    tasks:
+      tidy: {text: Tidy up.}
+"""
+
+
+def check_plan(factory, service, base):
+    plan = base + "/plan.yaml"
+    write(plan, PLAN.replace("[make]", "[made]"))
+    code, out, err = factory("mission", "start", plan)
+    check("a plan with a mistake is refused", code == 1 and "'made', which is not in the plan" in err,
+          (code, out, err))
+    write(plan, PLAN)
+    code, out = factory.typing("n", "mission", "start", plan)
+    check("mission start asks first", code == 1 and "3 tasks in 2 waves" in out and "Start 3 tasks?" in out,
+          (code, out))
+    code, answer = factory.json("mission", "start", plan)
+    ids = {t["name"]: t["id"] for t in answer.get("tasks", [])}
+    check("mission start starts all tasks", code == 0 and len(ids) == 3, (code, answer))
+    code, again = factory.json("mission", "start", plan)
+    check("mission start starts none of them twice",
+          code == 0 and {t["name"]: t["id"] for t in again.get("tasks", [])} == ids
+          and not any(t["started"] for t in again["tasks"]), (code, again))
+    code, out, err = factory("watch", ids.get("tidy", "none"))
+    began = {name: [e["at"] for e in service.events(task) if e["kind"] == "RunStarted"][:1]
+             for name, task in ids.items()}
+    ended = {name: [e["at"] for e in service.events(task) if e["kind"] == "TaskCompleted"]
+             for name, task in ids.items()}
+    check("each task began when those it waits for were completed",
+          code == 0 and ended["make"] <= began["use"] and ended["use"] <= began["tidy"] and ended["tidy"] != [],
+          (code, out, err, began, ended))
+    code, again = factory.json("mission", "start", plan)
+    check("mission start knows completed tasks",
+          code == 0 and [t["id"] for t in again.get("tasks", [])] == [ids["use"], ids["make"], ids["tidy"]],
+          (code, again))
 
 
 def main():

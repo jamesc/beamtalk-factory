@@ -473,8 +473,8 @@ Marked experimental. Agents sometimes forget to mark a task as done, which block
 
 ```text
 $ factory mission import ENG-100 > plan.yaml
-4 open children, 1 done and left out
-$ factory mission start plan.yaml
+open issues below ENG-100: 4 (left out, since they are over: 1)
+$ factory mission start plan.yaml        # after giving the tasks shorter names
 M1 New config format: 4 tasks in 1 wave, 3 at once
 Start it? [y/N] y
 $ factory watch M1
@@ -599,7 +599,7 @@ first.
 
 1. **`factory mission start plan.yaml`**, in the command only. It checks the file and creates
    all tasks with `--after`. A later wave waits for all tasks of the one before. If it is cut
-   short, run it again: tasks that are open already are found by their text. `limits`, `check`
+   short, run it again: tasks that are open or completed already are found by their text. `limits`, `check`
    and `done` are refused, not ignored. There is no `M1` yet, and a failed task is handled as
    in BT-7212.
 2. **`factory mission import`** reads the open children of an epic and what blocks them, and
