@@ -555,7 +555,7 @@ changing the journal.
 | `hooks` | No | Rejected at load, as the spec requires |
 | Scorers | Second phase | Loaded and validated; not run |
 | Benchmarks | Third phase | Loaded and validated; not run |
-| Imports of skills from Git | Yes | [Being built](#imports-from-other-repositories); until then rejected at load |
+| Imports of skills from Git | Yes | [Built](#imports-from-other-repositories) |
 | Imports of all else, and `extends` | Third phase | Rejected at load |
 | Warp-hosted components (`warp/…`) | Never | Rejected at load |
 

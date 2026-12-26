@@ -18,6 +18,10 @@
 ///   is on disk now is good. Until it has held still, the store looks every
 ///   `settleMs`.
 /// - A load that takes longer than `loadTimeoutMs` is stopped and tried again.
+/// - A definition can import skills from other repositories. A look takes them from the
+///   cache only. What isn't there is fetched by an `ImportFetchJob` for each source, and the
+///   definition is refused until that is done. A fetch that fails is tried again, after
+///   `fetchPauseMs` at first.
 /// - Subscribers are sent `factoryChanged:` for each new version. A reload that
 ///   yields an equal `Factory` sends nothing.
 ///
@@ -37,8 +41,12 @@ typed Server subclass: FactoryStore
   state: providers :: TriggerProviders = TriggerProviders standard
   /// Where the service itself may push.
   state: permissions :: AgentPermissions = AgentPermissions new
-  /// Answers `load:registry:providers:permissions:`, as `FactoryCheck` does.
+  /// Answers `load:registry:providers:permissions:imports:`, as `FactoryCheck` does.
   state: loader :: Object = FactoryCheck
+  /// The repositories that definitions import from. A store that an older build started
+  /// has none, and says so if a definition needs it.
+  state: imports :: ImportCache | Nil = nil
+  state: fetchPauseMs :: Integer = 10000
   state: pollMs :: Integer = 2000
   state: loadTimeoutMs :: Integer = 300000
   state: settleMs :: Integer = 250
@@ -53,6 +61,10 @@ typed Server subclass: FactoryStore
   state: tried :: String | Nil = nil
   /// How many looks in a row found the tree changing.
   state: unsettled :: Integer = 0
+  /// What the last tree imports and the cache lacks, by the source's `identity`.
+  state: fetches :: Dictionary(String, ImportFetching) = #{}
+  /// Whether a fetch has ended since the last look began, which may not have seen it.
+  state: fetchEnded :: Boolean = false
   /// Subscribers by pid, and the monitors on them.
   state: subscribers :: Dictionary(Pid, Actor) = #{}
   state: monitors :: Dictionary(Pid, Reference) = #{}
@@ -85,11 +97,13 @@ typed Server subclass: FactoryStore
     place := error field isEmpty ifTrue: [error path] ifFalse: ["{error path}:{error field}"]
     "{place}: {error rule}"
 
-  /// `lineFor:`, and what is supported if that is what is wrong. No other message
-  /// is shown, as it could quote a file.
+  /// `lineFor:`, and what is supported if that is what is wrong, or why an import isn't
+  /// there. No other message is shown, as it could quote a file.
   class textFor: error :: LoadError | ValidationError -> String =>
     line := self lineFor: error
-    error rule =:= #unsupported ifTrue: ["{line} ({error message})"] ifFalse: [line]
+    (#(#unsupported, #not_fetched) includes: error rule)
+      ifTrue: ["{line} ({error message})"]
+      ifFalse: [line]
 
   initialize -> Nil =>
     self.root := (File absolutePath: self.root) unwrap
@@ -99,6 +113,7 @@ typed Server subclass: FactoryStore
   terminate: _reason :: Object -> Nil =>
     job := self.job
     job isNil ifFalse: [job kill]
+    self.fetches values do: [:f | f isRunning ifTrue: [f job kill]]
     nil
 
   // --- For readers ---
@@ -186,6 +201,7 @@ typed Server subclass: FactoryStore
       #look -> self look;
       {#loadTooLong, tag} -> self tooLong: tag;
       {#lookOverdue, waiter} -> self lookOverdue: waiter;
+      {#fetchAgain, key} -> self fetchAgain: key;
       {#DOWN, ref, #process, pid, _} -> self down: ref pid: pid;
       _ -> nil
     ]
@@ -196,6 +212,7 @@ typed Server subclass: FactoryStore
     self cancelNextLook
     self.watching := self.watching ++ self.asking
     self.asking := #()
+    self.fetchEnded := false
     tag := Reference new
     {job, ref} := FactoryLoadJob spawnMonitoredWith: #{
       #store => self,
@@ -205,6 +222,7 @@ typed Server subclass: FactoryStore
       #registry => self.registry,
       #providers => self.providers,
       #permissions => self.permissions,
+      #imports => ImportAnswers cache: self.imports faults: self faults,
       #seen => self.seen,
       #tried => self.tried
     }
@@ -223,13 +241,15 @@ typed Server subclass: FactoryStore
     outcome match: [
       {#unchanged, stamp} -> self settled: stamp;
       {#changing, stamp} -> self changing: stamp;
-      {#loaded, stamp, result} -> self loaded: result stamp: stamp;
+      {#loaded, stamp, result} -> self loaded: result stamp: stamp wanting: #();
+      {#wanting, stamp, result, sources} -> self loaded: result stamp: stamp wanting: sources;
       {#failed, kind} -> self jobFailed: "the load raised an error ({kind})" after: previous;
       _ -> nil
     ]
     outcome match: [
       {#unchanged, _} -> self answerWatching;
       {#loaded, _, _} -> self answerWatching;
+      {#wanting, _, _, _} -> self answerWatching;
       _ -> nil
     ]
     self lookLater
@@ -248,6 +268,9 @@ typed Server subclass: FactoryStore
       self jobFailed: "the load ended unexpectedly" after: previous
       ^self lookLater
     ]
+    fetching := self.fetches values detect: [:f | f ref =:= ref] ifNone: [nil]
+    fetching isNil
+      ifFalse: [^self fetched: fetching tag outcome: {#error, "the fetch ended unexpectedly"}]
     self forget: pid
 
   tooLong: tag :: Object -> Nil =>
@@ -296,9 +319,12 @@ typed Server subclass: FactoryStore
     ]
     nil
 
-  loaded: result :: FactoryResult stamp: stamp :: String -> Nil =>
+  loaded: result :: FactoryResult
+      stamp: stamp :: String
+      wanting: sources :: List(PinnedSource) -> Nil =>
     self settled: stamp
-    self.tried := stamp
+    self.tried := self.fetchEnded ifTrue: [nil] ifFalse: [stamp]
+    self want: sources
     result match: [
       Result ok: factory -> self publish: factory;
       Result error: errors -> self reject: errors
@@ -311,9 +337,78 @@ typed Server subclass: FactoryStore
     self.subscribers values do: [:subscriber | subscriber factoryChanged: factory!]
     nil
 
+  /// The same tree is loaded again after each fetch, so what that says of an import is
+  /// logged once.
   reject: errors :: List(LoadError | ValidationError) -> Nil =>
+    known := self.loadProblems
     self.loadProblems := errors
-    errors do: [:e | self log: e]
+    errors do: [:e | (e rule =:= #not_fetched and: [known includes: e]) ifFalse: [self log: e]]
+
+  // --- Fetching imports ---
+
+  /// Begins to fetch what isn't being fetched yet, and forgets what is no longer wanted. A
+  /// fetch that runs is left to end: what it gets is of use if the import comes back.
+  want: sources :: List(PinnedSource) -> Nil =>
+    keys := sources collect: [:s | s identity]
+    dropped := self.fetches reject: [:f | f isRunning or: [keys includes: f source identity]]
+    dropped values do: [:f | f timer isNil ifFalse: [f timer cancel]]
+    self.fetches := self.fetches reject: [:f | dropped includesKey: f source identity]
+    sources do: [:s |
+      (self.fetches includesKey: s identity)
+        ifFalse: [self fetch: (ImportFetching new: #{#source => s})]
+    ]
+
+  fetch: fetching :: ImportFetching -> Nil =>
+    cache := self.imports
+    cache isNil ifTrue: [^nil]
+    tag := Reference new
+    {job, ref} := ImportFetchJob spawnMonitoredWith: #{
+      #store => self,
+      #tag => tag,
+      #cache => cache,
+      #source => fetching source
+    }
+    self.fetches := self.fetches
+      at: fetching source identity
+      put: (ImportFetching new: #{
+        #source => fetching source,
+        #job => job,
+        #ref => ref,
+        #tag => tag,
+        #fault => fetching fault,
+        #tries => fetching tries + 1
+      }
+      )
+    nil
+
+  fetchAgain: key :: String -> Nil =>
+    fetching := self.fetches at: key ifAbsent: [nil]
+    (fetching isNil or: [fetching isRunning]) ifFalse: [self fetch: fetching]
+    nil
+
+  /// The job of `tag` has ended; what the cache has now shows at the next look.
+  fetched: tag :: Object outcome: outcome :: Tuple -> Nil =>
+    fetching := self.fetches values detect: [:f | f tag =:= tag] ifNone: [nil]
+    (tag isNil or: [fetching isNil]) ifTrue: [^nil]
+    ref := fetching ref
+    ref isNil ifFalse: [ref demonitor]
+    key := fetching source identity
+    outcome match: [
+      {#error, why} -> [
+        pause := fetching pauseFrom: self.fetchPauseMs
+        timer := Timer send: {#fetchAgain, key} to: self after: pause
+        self.fetches := self.fetches at: key put: (fetching failed: why next: timer)
+      ] value;
+      _ -> self.fetches := self.fetches removeKey: key
+    ]
+    self.tried := nil
+    self.fetchEnded := true
+    self.job isNil ifTrue: [self lookAfter: 0]
+    nil
+
+  faults -> Dictionary(String, String) =>
+    failed := self.fetches reject: [:f | f fault isNil]
+    failed collect: [:f | f fault ifNil: [""]]
 
   /// Retried at every look, so logged only when it is not what the last look said.
   jobFailed: why :: String after: previous :: LoadError | Nil -> Nil =>
@@ -323,5 +418,8 @@ typed Server subclass: FactoryStore
     nil
 
   log: error :: LoadError | ValidationError -> Nil =>
-    Logger error: "factory {self.root}: {FactoryStore textFor: error}"
+    line := "factory {self.root}: {FactoryStore textFor: error}"
+    // The first fetch of an import is no fault.
+    under := error rule =:= #not_fetched and: [self.fetches isNotEmpty and: [self faults isEmpty]]
+    under ifTrue: [Logger info: line] ifFalse: [Logger error: line]
     nil
