@@ -5,11 +5,14 @@
 ///
 /// | Level | `claude-code` | `codex` | others |
 /// |---|---|---|---|
+/// | `#read` | permission mode `default`, without the tools that write | its sandbox, read-only | not supported |
 /// | `#edit` | permission mode `acceptEdits` | its sandbox | not supported |
 /// | `#commands` | the same, with a rule for each command | the same, with each command approved | not supported |
 /// | `#all` | permission mode `bypassPermissions` | no sandbox | as the backend does it |
 ///
-/// The MCP tools listed with `#edit` or `#commands` are rules too, which Claude
+/// Commands listed with `#read` are as with `#commands`.
+///
+/// The MCP tools listed below `#all` are rules too, which Claude
 /// Code compares with the whole name; `CodexClient` approves them.
 ///
 /// **The two harnesses differ.** Codex runs any command unasked, but in a sandbox
@@ -27,6 +30,10 @@
 /// **How a command is matched** is up to Claude Code. It takes a command line
 /// apart, and asks about each command in it that no rule allows; `ClaudeBackend`
 /// refuses what is asked. So nothing gets through behind a listed command.
+///
+/// **`#read` with Claude Code.** In the mode `default` it asks before each command
+/// that isn't on its own list of reading ones, and before each redirection to a
+/// file. Its subagents are held to the same.
 typed Object subclass: HarnessPermission
 
   /// Why `worker` can't run on `harness` with `permission`, and what to do, or
@@ -52,9 +59,12 @@ typed Object subclass: HarnessPermission
   /// could widen them.
   class codexRulesFor: permission :: AgentPermission -> Dictionary =>
     #{
-      "sandbox" => (permission level =:= #all
-        ifTrue: ["danger-full-access"]
-        ifFalse: ["workspace-write"]
+      "sandbox" => (permission level matchExhaustive: [
+        #read -> "read-only";
+        #edit -> "workspace-write";
+        #commands -> "workspace-write";
+        #all -> "danger-full-access"
+      ]
       ),
       "approvalPolicy" => "on-request",
       "allowedCommands" => permission commands,
@@ -65,10 +75,19 @@ typed Object subclass: HarnessPermission
   class isSandboxed: harness :: String permission: permission :: AgentPermission -> Boolean =>
     harness =:= "codex" and: [permission level =/= #all]
 
-  /// What such an agent has to know to get a listed command approved, or nil.
+  /// What an agent has to know of its level to work with it, or nil: how to get a
+  /// listed command approved in a sandbox, and that it can't write.
   class adviceFor: harness :: String permission: permission :: AgentPermission -> String | Nil =>
-    (self isSandboxed: harness permission: permission) ifFalse: [^nil]
-    "Your commands run in a sandbox: they have no network, and can only write below the directory you start in. Only ask to run a command outside it if it can't work inside. That is refused unless it is a command you were given leave for, on its own, and started in the directory you start in. So for a repository below that, write `git -C <repository> ...` and don't change the directory."
+    reads := permission level =:= #read
+    (self isSandboxed: harness permission: permission) ifFalse: [
+      ^reads
+        ifTrue: ["You can read and search here, but not change files: you have no tools for that, and a command that writes is refused, also with `>`. So is any other command that does more than read, unless you were given leave for it. Don't look for a way around that."]
+        ifFalse: [nil]
+    ]
+    limits := reads
+      ifTrue: ["they can read, but not write anywhere, also not in a temporary directory, and have no network. You can't change files in another way either."]
+      ifFalse: ["they have no network, and can only write below the directory you start in."]
+    "Your commands run in a sandbox: {limits} Only ask to run a command outside it if it can't work inside. That is refused unless it is a command you were given leave for, on its own, and started in the directory you start in. So for a repository below that, write `git -C <repository> ...` and don't change the directory."
 
   /// See above. An empty list of sources is not the same as none given.
   class isolation -> Dictionary =>
@@ -76,8 +95,17 @@ typed Object subclass: HarnessPermission
 
   class rulesFor: permission :: AgentPermission -> Dictionary =>
     permission level matchExhaustive: [
-      #edit -> self narrow: permission tools;
-      #commands -> self narrow: (self shellRulesFor: permission) ++ permission tools;
+      #read ->
+        self
+          narrow: (self shellRulesFor: permission) ++ permission tools
+          mode: "default"
+          without: #("Write", "Edit", "NotebookEdit");
+      #edit -> self narrow: permission tools mode: "acceptEdits" without: #();
+      #commands ->
+        self
+          narrow: (self shellRulesFor: permission) ++ permission tools
+          mode: "acceptEdits"
+          without: #();
       #all ->
         #{"permissionMode" => "bypassPermissions", "allowedTools" => #(), "disallowedTools" => #()}
     ]
@@ -86,12 +114,16 @@ typed Object subclass: HarnessPermission
     permission commands collect: [:c :: String | "Bash({c})"]
 
   /// `SendMessage` reaches other sessions of Claude Code on the machine, which
-  /// may be allowed more. It would not be asked about.
-  class narrow: rules :: List(String) -> Dictionary =>
+  /// may be allowed more. With `EnterPlanMode` an agent gets into a mode where
+  /// Claude Code lets a model decide about commands, and not the operator. It would
+  /// not be asked about either.
+  class narrow: rules :: List(String)
+      mode: mode :: String
+      without: tools :: List(String) -> Dictionary =>
     #{
-      "permissionMode" => "acceptEdits",
+      "permissionMode" => mode,
       "allowedTools" => rules,
-      "disallowedTools" => #("SendMessage", "ListAgents")
+      "disallowedTools" => tools ++ #("SendMessage", "ListAgents", "EnterPlanMode")
     }
 
   /// The environment of an agent with `permission`, made of what it would have.

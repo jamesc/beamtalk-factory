@@ -316,14 +316,15 @@ definition and the data directory. A definition can't raise what its agents may 
 
 | Level | Meaning |
 |---|---|
+| `read` | Read and search. No tool that writes files, and no command that does, except those that are listed. |
 | `edit` | Read and change files in the workspace, and the simple commands that Claude Code allows with that. The default. |
 | `commands` | The same, and the listed commands |
 | `all` | Everything |
 
-With `edit` and `commands`, single tools of the worker's own MCP servers can be
+Below `all`, single tools of the worker's own MCP servers can be
 listed too.
 
-**`commands` is no sandbox.** It prevents accidents and actions nobody asked for.
+**The levels are no sandbox.** They prevent accidents and actions nobody asked for.
 An agent that may run the tests can write what the tests do, and that runs with all
 the rights of the service's user, including answering at a gate. Against a hostile
 agent or repository only a container or a user of its own helps. Setup commands and
@@ -333,6 +334,28 @@ For Codex, `edit` is its own sandbox: an agent runs any command, but writes only
 the workspace and has no network. A listed command runs outside the sandbox. If that
 is `git`, it also runs hooks and programs that the agent has put into the clone, so
 `git` shouldn't be listed for Codex.
+
+**`read`** is for agents that look and report, since all agents of a task share a workspace and
+a later one may run what an earlier one changed. How it is kept, checked against the real CLIs by
+`scripts/check_permissions.py` (2.1.358 and 0.180.0):
+
+| | Claude Code | Codex |
+|---|---|---|
+| Files | no `Write`, `Edit` and `NotebookEdit`, also for subagents | `apply_patch` is refused |
+| Shell | permission mode `default`: it asks about each command that it doesn't know to only read and about each redirection to a file, and what it asks is refused | any command, in the sandbox `read-only`: no writes anywhere, no network |
+| Listed commands | run, but nothing that writes next to them | run outside the sandbox |
+| MCP tools | only listed ones | only listed ones |
+
+Not covered: what a listed command or a listed MCP tool does itself, which is the operator's
+decision; the setup commands; what can be read, which is all that the service's user can; and the files
+that Claude Code keeps for itself outside the workspace. Which commands only read is up to Claude
+Code. It doesn't take `git log` in a checkout for one, so that has to be listed.
+
+**No plan mode.** Below `all`, Claude Code doesn't have the tool `EnterPlanMode`. With it an agent can
+get into a mode in which a model decides whether a command may run, and not the operator's file.
+
+A permissions file from before `read` means the same as then. An older build refuses one with `read`,
+as it does any level it doesn't know.
 
 A worker with any other harness is refused below `all`.
 
