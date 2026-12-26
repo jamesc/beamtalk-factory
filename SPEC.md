@@ -359,8 +359,12 @@ a later one may run what an earlier one changed. How it is kept, checked against
 |---|---|---|
 | Files | no `Write`, `Edit` and `NotebookEdit`, also for subagents | `apply_patch` is refused |
 | Shell | permission mode `default`: it asks about each command that it doesn't know to only read and about each redirection to a file, and what it asks is refused | any command, in the sandbox `read-only`: no writes anywhere, no network |
-| Listed commands | run, but nothing that writes next to them | run outside the sandbox |
+| Listed commands | run, but nothing that writes next to them, and git without `--output` | run outside the sandbox |
 | MCP tools | only listed ones | only listed ones |
+
+`git log`, `diff`, `show` and `blame` write any file with `--output`. Two rules of Claude Code that
+come before what is listed refuse that, also shortened or quoted, and git behind `xargs`, which
+could be given the option unseen. An operator lists nothing for it.
 
 Not covered: what a listed command or a listed MCP tool does itself, which is the operator's
 decision; the setup commands; what can be read, which is all that the service's user can; and the files
@@ -565,6 +569,10 @@ questions of missions, and missions at a limit. It is computed from the journals
 what the service says of open tasks, as are the progress through the stages and what each
 stage said (`TaskStory`), so it costs no turn of an agent. A form names the question that its
 page showed, by task and event. An answer to another one is refused, with what was typed.
+The pages can also cancel and retry a task, and pause, resume and cancel a mission, by the same calls as
+the JSON API and only by POST with the form token. Cancelling is confirmed on a page of its own. The
+journal has no record of a hold, so a retry also names what the task was held for, and
+the resume of a mission why it was paused.
 The pages are made in the service and have no scripts. One with a field to type in
 doesn't load itself again. What an agent or a person wrote is shown as text, never as
 markup, and is a link only if all of it is an address with http or https.

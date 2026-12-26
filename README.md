@@ -668,10 +668,16 @@ all its commands run in a sandbox that can't write anywhere, also not in a tempo
 and has no network. What that doesn't cover:
 
 - **A command you list can do whatever that program does**, writing files too. That is your
-  decision: `just test` runs the repository's code, and even `git log *` and `git diff *` write a
-  file with `--output=<file>`, or run a program that the repository's `.git/config` names. With
+  decision: `just test` runs the repository's code, and even `git log *` and `git diff *` run a
+  program that the repository's `.git/config` names. With
   Codex a listed command runs outside the sandbox, so list no `git` there: it needs none for
   reading, as `git log` runs in the sandbox.
+- **`--output` of git is refused with Claude Code**, although `git log *`, `git diff *` or
+  `git show *` is listed: with it they would write any file. So is any other git option that begins
+  with `--ou`, and git behind `xargs`, where nobody sees the options. That holds for entries that
+  begin with `git`, and not for other options that write, such as `-o` of `git archive`: list only
+  git commands that read. A file of the repository that is itself named `--output=...` still gets
+  through as `git log *`, with the `*` typed by the agent.
 - **Git with Claude Code.** It takes a checkout in the workspace for a repository it doesn't know,
   and refuses even `git log` there. So list the ones that the agent needs. It has to enter the
   repository with a `cd` in a call of its own first.
@@ -1035,7 +1041,7 @@ all that waits for you, the longest wait first. That is a push, a question at a 
 the blueprint, a held task, a question of a [mission](#missions-a-plan-of-many-tasks) or one that
 is at its limit. The first of them is beside the list, or below it on a phone, with
 how far the task is, the question, why it is asked, and what helps to decide, such as
-the commit, the changed files and the diff.
+the commit, the changed files, how the exit checks ended, and the diff.
 
 You answer right there. Where the factory knows the answers there are buttons, and
 otherwise a field for your own words, which go to the agent as you typed them. Then the next
@@ -1049,8 +1055,8 @@ that starts a task is there too.
 
 Each **task** has a page with its text and its stages, each with the start of what it said
 last, and a note if it was entered again. Below that is its question, if it has one, with the way
-to the inbox, and what has happened: a line for each stage, way back, question and answer, with who
-and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
+to the inbox, and what has happened: a line for each stage, way back, exit check, question and answer,
+with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
 tokens. All of it comes from the journal and costs no turn of an agent. *Runs, tokens and
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage.
@@ -1060,7 +1066,13 @@ A **mission** has the same page, with its waves in place of the stages, and its 
 A page of something that is open loads itself again every ten seconds, but never while it has a
 field to type in. All of it works on a phone's width and with the keyboard alone, without scripts.
 
-Apart from answering and from starting a task the pages only read. They show what the journal
+**Cancel, retry, pause.** The page of an open task has a way to cancel it, and that of a held one
+also buttons to try again or to go on without a task that failed, as `factory retry` does. The page
+of a mission has pause, go on and cancel. Cancelling can't be undone, so a page of its own
+says what is lost and asks once more. If a task is no longer held, or is held for another reason than the page
+showed, nothing is done, and the page says so. The journal has who did it.
+
+Apart from this, from answering and from starting a task, the pages only read. They show what the journal
 holds, where secrets are masked already, and what `status` says of open tasks.
 
 The same data is JSON, and programs can do there what the command line can:
