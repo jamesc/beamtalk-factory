@@ -1,0 +1,196 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// MissionApi — the JSON API for missions.
+///
+/// ```text
+/// GET  /api/missions             all, the newest first
+/// GET  /api/missions?open=true   the open ones, the oldest first
+/// GET  /api/missions/M1          one, with its tasks
+/// GET  /api/missions/M1?after=N  the same with its records after number N
+/// POST /api/missions             {"plan": "<yaml>"} starts one; with "ifNotOpen": true
+///                                only if none with that name is open; with "dryRun": true
+///                                it only says what the plan is
+/// POST /api/missions/M1/answer   {"question": 8, "answer": "again: use tabs"}
+/// POST /api/missions/M1/pause    {}
+/// POST /api/missions/M1/resume   {}, or new limits: {"tasks": 20, "tokens": 30000000}
+/// POST /api/missions/M1/cancel   {}, also its tasks
+/// ```
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// MissionApi show: request context: context id: "M1"
+/// ```
+typed Object subclass: MissionApi
+
+  // There is no login, so the record can only name the way it came.
+  class who -> String => "a user of the JSON API"
+
+  class through -> String => "the JSON API"
+
+  class list: request :: HTTPRequest context: context :: DashboardContext -> HTTPResponse =>
+    isOpen := (request queryParams at: "open" ifAbsent: [""]) =:= "true"
+    found := isOpen ifTrue: [MissionData open: context] ifFalse: [MissionData all: context]
+    CommandApi
+      reply: found
+      as: [:views :: List(MissionView) |
+        #{"missions" => (views collect: [:v :: MissionView | v asSummary])}
+      ]
+
+  class show: request :: HTTPRequest
+      context: context :: DashboardContext
+      id: id :: String -> HTTPResponse =>
+    after := DashboardApi after: request
+    found := MissionData mission: context id: id
+    (after isNil or: [found isError])
+      ifTrue: [^CommandApi reply: found as: [:v :: MissionView | v asJson]]
+    view :: MissionView := found unwrap
+    CommandApi
+      reply: (MissionData recordsOf: id after: after in: context)
+      as: [:events :: List(JournalEvent) |
+        // Only those that the mission above has seen.
+        known := events select: [:e :: JournalEvent | e eventId <= view state lastEventId]
+        view asJson at: "records" put: (known collect: [:e :: JournalEvent | e asJson])
+      ]
+
+  // --- Starting ---
+  class start: request :: HTTPRequest context: context :: DashboardContext -> HTTPResponse =>
+    (JsonBody of: request) match: [
+      Result ok: body -> self startWith: body context: context;
+      Result error: refusal -> refusal
+    ]
+
+  class startWith: body :: Dictionary context: context :: DashboardContext -> HTTPResponse =>
+    wish := {
+      body at: "plan" ifAbsent: [nil],
+      body at: "ifNotOpen" ifAbsent: [false],
+      body at: "dryRun" ifAbsent: [false]
+    }
+    wish match: [
+      {text :: String, unlessOpen :: Boolean, dry :: Boolean} -> (PlanReader read: text) match: [
+        Result ok: plan ->
+          dry
+            ifTrue: [DashboardReply json: 200 value: (self preview: plan)]
+            ifFalse: [self begin: plan unlessOpen: unlessOpen context: context];
+        Result error: problems ->
+          DashboardReply error: 400 code: "bad_plan" message: (problems join: "\n")
+      ];
+      _ ->
+        self bad: "send an object with a string field 'plan', and true or false for 'ifNotOpen' and 'dryRun' if they are in it"
+    ]
+
+  /// The plan as a mission that hasn't begun.
+  class preview: plan :: MissionPlan -> Dictionary =>
+    created := JournalEvent
+      kind: #MissionCreated
+      data: #{"plan" => plan asRecord, "who" => self who, "through" => self through}
+    (MissionView new: #{#state => (MissionState new applying: created)}) asJson
+
+  class begin: plan :: MissionPlan
+      unlessOpen: unlessOpen :: Boolean
+      context: context :: DashboardContext -> HTTPResponse =>
+    done := MissionData try: [
+      (MissionData missionsOf: context)
+        begin: plan
+        unlessOpen: unlessOpen
+        by: self who
+        through: self through
+    ]
+    done match: [
+      Result ok: {#started, id} ->
+        DashboardReply json: 201 value: #{"id" => id, "name" => plan name};
+      Result ok: {_, id} -> [
+        error := #{
+          "code" => "already_open",
+          "message" => "the mission was not started: {id} is open and has the same name"
+        }
+        DashboardReply json: 409 value: #{"id" => id, "error" => error}
+      ] value;
+      _ -> CommandApi reply: done as: [:_ | #{}]
+    ]
+
+  // --- One that is there ---
+  class answer: request :: HTTPRequest
+      context: context :: DashboardContext
+      id: id :: String -> HTTPResponse =>
+    self
+      take: request
+      then: [:body :: Dictionary |
+        body match: [
+          #{"question" => number :: Integer, "answer" => text :: String} -> [
+            done := MissionData try: [
+              (MissionData missionsOf: context)
+                answer: id
+                question: number
+                text: text
+                by: self who
+                through: self through
+            ]
+            CommandApi reply: done as: [:_ | #{"id" => id, "recorded" => true}]
+          ] value;
+          _ -> self bad: "send the string 'answer', and 'question', its number"
+        ]
+      ]
+
+  class pause: request :: HTTPRequest
+      context: context :: DashboardContext
+      id: id :: String -> HTTPResponse =>
+    self
+      take: request
+      then: [:_ |
+        done := MissionData
+          try: [(MissionData missionsOf: context) pause: id by: self who through: self through]
+        CommandApi reply: done as: [:_ | #{"id" => id, "status" => "paused"}]
+      ]
+
+  class resume: request :: HTTPRequest
+      context: context :: DashboardContext
+      id: id :: String -> HTTPResponse =>
+    self
+      take: request
+      then: [:body :: Dictionary |
+        limits := #("tasks", "tokens") collect: [:key | body at: key ifAbsent: [nil]]
+        fits := limits allSatisfy: [:n :: Object |
+          n match: [
+            nil -> true;
+            i :: Integer -> i > 0;
+            _ -> false
+          ]
+        ]
+        fits
+          ifFalse: [self bad: "'tasks' and 'tokens' are whole numbers of at least 1"]
+          ifTrue: [
+            #(tasks, tokens) := limits
+            done := MissionData try: [
+              (MissionData missionsOf: context)
+                resume: id
+                tasks: tasks
+                tokens: tokens
+                by: self who
+                through: self through
+            ]
+            CommandApi reply: done as: [:_ | #{"id" => id, "status" => "running"}]
+          ]
+      ]
+
+  class cancel: request :: HTTPRequest
+      context: context :: DashboardContext
+      id: id :: String -> HTTPResponse =>
+    self
+      take: request
+      then: [:_ |
+        done := MissionData
+          try: [(MissionData missionsOf: context) cancel: id by: self who through: self through]
+        CommandApi reply: done as: [:_ | #{"id" => id, "status" => "cancelling"}]
+      ]
+
+  class take: request :: HTTPRequest
+      then: block :: Block(Dictionary, HTTPResponse) -> HTTPResponse =>
+    (JsonBody of: request) match: [
+      Result ok: body -> block value: body;
+      Result error: refusal -> refusal
+    ]
+
+  class bad: why :: String -> HTTPResponse =>
+    DashboardReply error: 400 code: "bad_request" message: why

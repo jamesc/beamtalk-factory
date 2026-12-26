@@ -1,0 +1,157 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The JSON API for missions, over the real `Missions` with a stand-in for agents.
+TestCase subclass: MissionApiTest
+  field: base = nil
+  field: fx = nil
+  field: journal = nil
+  field: missions = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    director := RunStubDirector spawnWith: #{#sessions => #(#{#turns => #(#ok), #repeats => true})}
+    settings := TaskFixture settingsIn: self.base director: director
+    self.fx := TaskFixture on: self.base settings: settings director: director writer: nil
+    self.fx loaded
+    self.journal := Journal spawnWith: #{#dataDir => settings missionsDir}
+    self.missions := Missions spawnWith: #{
+      #settings => settings,
+      #journal => self.journal,
+      #taskJournal => self.fx journal,
+      #dispatcher => self.fx dispatcher,
+      #tickMs => 40
+    }
+    self
+
+  tearDown =>
+    self.missions stop
+    self.fx close
+    [self.journal stop] on: Error do: [:_ | nil]
+    File deleteAll: self.base
+    self
+
+  request: method path: path body: body query: query =>
+    DashboardHandler
+      handle: (HTTPRequest new: #{
+        #method => method,
+        #path => path,
+        #headers => #(#("host", "127.0.0.1:8630"), #("content-type", "application/json")),
+        #body => body,
+        #queryParams => query
+      }
+      )
+      context: (DashboardContext new: #{
+        #journalDir => self.fx journal directory,
+        #port => 8630,
+        #token => "secret-token",
+        #dispatcher => self.fx dispatcher,
+        #missions => self.missions
+      }
+      )
+
+  post: path body: body =>
+    self read: (self request: "POST" path: path body: (Json generate: body) query: #{})
+
+  get: path => self get: path query: #{}
+
+  get: path query: query =>
+    self read: (self request: "GET" path: path body: "" query: query)
+
+  read: response => {response status, (Json parse: response body) unwrap}
+
+  /// The status, and the code and text of the error.
+  refusalOf: answer =>
+    {status, body} := answer
+    error := body at: "error"
+    {status, error at: "code", error at: "message"}
+
+  text =>
+    "mission: m\ngoal: g\nwaves:\n  - name: one\n    tasks:\n      a: \{text: do a}\n      b: \{text: do b, after: [a]}\n"
+
+  awaitStatus: wanted =>
+    self.fx until: [
+      {_, body} := self get: "/api/missions/M1"
+      (body at: "status" ifAbsent: [nil]) =:= wanted
+    ]
+    {_, body} := self get: "/api/missions/M1"
+    body
+
+  testAMissionOverTheApi =>
+    {status, plan} := self post: "/api/missions" body: #{"plan" => self text, "dryRun" => true}
+    self assert: {status, plan at: "total"} equals: {200, 2}
+    self assert: (plan at: "limits") equals: #{"atOnce" => 3, "tasks" => 4, "tokens" => nil}
+    {_, none} := self get: "/api/missions"
+    self assert: none equals: #{"missions" => #()}
+    {created, answer} := self post: "/api/missions" body: #{"plan" => self text}
+    self assert: {created, answer at: "id"} equals: {201, "M1"}
+    m := self awaitStatus: "asking"
+    self assert: {m at: "done", m at: "started"} equals: {2, 2}
+    self assert: ((m at: "tasks") collect: [:t | t at: "says"]) equals: #("completed", "completed")
+    self assert: ((m at: "usage") at: "totalTokens") equals: 14
+    #(question) := m at: "questions"
+    self assert: (question at: "prompt") equals: "is the goal reached? g"
+    self assert: (question at: "answers") equals: #("approved", "no")
+    {_, listed} := self get: "/api/missions" query: #{"open" => "true"}
+    #(summary) := listed at: "missions"
+    self assert: {summary at: "id", summary at: "status"} equals: {"M1", "asking"}
+    given := #{"question" => (question at: "number"), "answer" => "approved"}
+    {ok, _} := self post: "/api/missions/M1/answer" body: given
+    self assert: ok equals: 200
+    self awaitStatus: "completed"
+    {_, later} := self
+      get: "/api/missions/M1"
+      query: #{"after" => (question at: "number") printString}
+    self
+      assert: ((later at: "records") collect: [:r | r at: "kind"])
+      equals: #("MissionAnswered", "MissionCompleted")
+    // Its tasks say what they belong to.
+    {_, tasks} := self get: "/api/tasks"
+    self assert: ((tasks at: "tasks") collect: [:t | t at: "mission"]) equals: #("M1/b", "M1/a")
+
+  testTheSameNameIsRefusedIfWanted =>
+    self post: "/api/missions" body: #{"plan" => self text}
+    answer := self post: "/api/missions" body: #{"plan" => self text, "ifNotOpen" => true}
+    {status, code, _} := self refusalOf: answer
+    self assert: {status, code} equals: {409, "already_open"}
+
+  testWrongRequests =>
+    {status, code, why} := self
+      refusalOf: (self post: "/api/missions" body: #{"plan" => "mission: m\n"})
+    self assert: {status, code} equals: {400, "bad_plan"}
+    self assert: (why includesSubstring: "goal")
+    #(
+      {"/api/missions", #{}},
+      {"/api/missions", #{"plan" => self text, "dryRun" => 1}},
+      {"/api/missions/M1/answer", #{"answer" => "again"}},
+      {"/api/missions/M1/resume", #{"tasks" => 0}},
+      {"/api/missions/M1/resume", #{"tokens" => "30M"}}
+    )
+      do: [:pair |
+        {path, body} := pair
+        {wrong, kind, _} := self refusalOf: (self post: path body: body)
+        self assert: {wrong, kind} equals: {400, "bad_request"}
+      ]
+    #("answer", "pause", "resume", "cancel") do: [:what |
+      body := #{"question" => 1, "answer" => "again"}
+      {gone, kind, _} := self refusalOf: (self post: "/api/missions/M7/{what}" body: body)
+      self assert: {gone, kind} equals: {404, "not_found"}
+    ]
+    #("M7", "x", "..%2Fx") do: [:id |
+      {gone, _} := self get: "/api/missions/{id}"
+      self assert: gone equals: 404
+    ]
+
+  testPauseResumeAndCancel =>
+    self post: "/api/missions" body: #{"plan" => self text}
+    {_, paused} := self post: "/api/missions/M1/pause" body: #{}
+    self assert: (paused at: "status") equals: "paused"
+    {status, _, why} := self refusalOf: (self post: "/api/missions/M1/pause" body: #{})
+    self assert: {status, why} equals: {400, "M1 is paused already"}
+    {resumed, _} := self post: "/api/missions/M1/resume" body: #{"tasks" => 9}
+    self assert: resumed equals: 200
+    {_, m} := self get: "/api/missions/M1"
+    self assert: ((m at: "limits") at: "tasks") equals: 9
+    {cancelled, _} := self post: "/api/missions/M1/cancel" body: #{}
+    self assert: cancelled equals: 200
+    self awaitStatus: "cancelled"

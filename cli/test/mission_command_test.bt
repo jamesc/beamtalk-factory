@@ -1,0 +1,324 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What `factory` does with missions, against a stand-in for the service.
+TestCase subclass: MissionCommandTest
+  field: dir = nil
+  field: stub = nil
+
+  setUp =>
+    self.dir := (File absolutePath: "target/bt-test-tmp/mission-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.dir) unwrap
+    self.stub := FactoryStub spawn
+    port := self.stub open
+    entry := #{
+      "api" => 1,
+      "id" => "one",
+      "port" => port,
+      "data" => "/p/.factory",
+      "project" => "/p"
+    }
+    (File writeAll: self.dir ++ "/a.json" contents: (Json generate: entry)) unwrap
+    (File writeAll: self plan contents: "mission: m\n") unwrap
+    self serviceWith: #{"missions" => true}
+    self
+
+  tearDown =>
+    [self.stub close] on: Error do: [:_ | nil]
+    self.stub stop
+    File deleteAll: self.dir
+    self
+
+  plan => self.dir ++ "/plan.yaml"
+
+  serviceWith: more =>
+    self on: "GET /api/service" reply: 200 json: (#{"id" => "one", "problems" => #()} merge: more)
+
+  on: request reply: status json: json =>
+    self.stub on: request reply: #({status, json})
+
+  run: args => self run: args on: ScreenStub spawn
+
+  run: args on: screen =>
+    command := FactoryCommand new: #{
+      #line => (CommandLine parse: args) unwrap,
+      #screen => screen,
+      #finder => (ServiceFinder dir: self.dir here: "/p" data: nil)
+    }
+    code := command run
+    {code, screen said join: "\n", screen errors join: "\n"}
+
+  // --- What the service has ---
+  task: name says: says number: number after: after =>
+    #{
+      "name" => name,
+      "wave" => (name =:= "tidy" ifTrue: ["clean"] ifFalse: ["build"]),
+      "says" => says,
+      "state" => (number isNil ifTrue: ["planned"] ifFalse: ["started"]),
+      "number" => number,
+      "after" => after
+    }
+
+  question -> Dictionary =>
+    #{
+      "number" => 9,
+      "prompt" => "errors: its pull request was closed without being merged",
+      "answers" => #("again", "without")
+    }
+
+  goal -> Dictionary =>
+    #{
+      "number" => 14,
+      "prompt" => "is the goal reached? It greets.",
+      "answers" => #("approved", "no")
+    }
+
+  mission -> Dictionary =>
+    #{
+      "id" => "M1",
+      "name" => "New config format",
+      "status" => "running",
+      "reason" => nil,
+      "trouble" => nil,
+      "done" => 1,
+      "total" => 4,
+      "started" => 3,
+      "events" => 9,
+      "questions" => #(self question),
+      "limits" => #{"atOnce" => 3, "tasks" => 12, "tokens" => 20000000},
+      "usage" => #{"totalTokens" => 7100000, "cacheReadTokens" => 1000000, "incomplete" => false},
+      "tasks" => #(
+        self task: "parser" says: "merged" number: 12 after: #(),
+        self task: "cli" says: "running" number: 13 after: #("parser"),
+        self task: "errors" says: "its pull request was closed" number: 14 after: #(),
+        self task: "tidy" says: "waits for the wave before" number: nil after: #()
+      )
+    }
+
+  open: missions =>
+    self on: "GET /api/missions?open=true" reply: 200 json: #{"missions" => missions}
+    self on: "GET /api/tasks?open=true" reply: 200 json: #{"tasks" => #()}
+
+  // --- Looking ---
+  testShow =>
+    self on: "GET /api/missions/M1" reply: 200 json: self mission
+    {code, said, _} := self run: #("mission", "show", "M1")
+    self
+      assert: code
+      equals: 0
+    self
+      assert: said lines asList
+      equals: #(
+        "M1  running  1 of 4 done  New config format",
+        "    tasks: 3 of at most 12, tokens: 6.1M of 20M", " build", "    parser  12  merged",
+        "    cli     13  running", "    errors  14  its pull request was closed", " clean",
+        "    tidy        waits for the wave before",
+        "    question 9: errors: its pull request was closed without being merged",
+        "    to do: factory answer M1 again | without"
+      )
+
+  testStatusHasALineForEachMission =>
+    paused := self mission merge: #{
+      "id" => "M2",
+      "status" => "paused",
+      "reason" => "it has started 12 tasks, and 12 is the limit",
+      "questions" => #()
+    }
+    self open: #(self mission, paused)
+    {code, said, _} := self run: #("status")
+    self
+      assert: code
+      equals: 0
+    self
+      assert: said lines asList
+      equals: #(
+        "M1  running  1 of 4 done  New config format",
+        "    question 9: errors: its pull request was closed without being merged",
+        "    to do: factory answer M1 again | without",
+        "M2  paused  1 of 4 done  New config format",
+        "    reason: it has started 12 tasks, and 12 is the limit",
+        "    to do: factory mission resume M2, or cancel"
+      )
+
+  testStatusOfAnOlderServiceAsksForNoMissions =>
+    self serviceWith: #{}
+    self on: "GET /api/tasks?open=true" reply: 200 json: #{"tasks" => #()}
+    {code, said, _} := self run: #("status")
+    self assert: {code, said} equals: {0, "no open tasks"}
+
+  testNumbersOfTokens =>
+    #({0, "0"}, {999, "999"}, {1000, "1k"}, {999499, "999k"}, {999999, "1M"}, {6149999, "6.1M"})
+      do: [:pair |
+        {n, text} := pair
+        self assert: (MissionText count: n) equals: text
+      ]
+
+  // --- Starting ---
+  preview -> Dictionary =>
+    plain := (self mission at: "tasks") collect: [:t | t at: "number" put: nil]
+    self mission merge: #{
+      "id" => "",
+      "tasks" => plain,
+      "questions" => #(),
+      "limits" => #{"atOnce" => 3, "tasks" => 8, "tokens" => nil}
+    }
+
+  testStartShowsThePlanAndAsks =>
+    self on: "POST /api/missions" reply: 200 json: self preview
+    screen := ScreenStub typing: #("n")
+    {code, said, why} := self run: #("mission", "start", self plan) on: screen
+    self
+      assert: {code, why}
+      equals: {1, "factory: nothing was started"}
+    self
+      assert: said lines asList
+      equals: #(
+        "New config format  4 tasks in 2 waves", "    at most 3 at once, 8 in all with repeats",
+        " build", "    parser", "    cli     after parser", "    errors", " clean", "    tidy"
+      )
+    #(sent) := self.stub sent: "POST /api/missions"
+    self assert: sent equals: #{"plan" => "mission: m\n", "dryRun" => true}
+
+  testStart =>
+    self.stub on: "POST /api/missions" reply: #({200, self preview}, {201, #{"id" => "M1"}})
+    {code, said, _} := self run: #("mission", "start", self plan)
+    self
+      assert: {code, said}
+      equals: {0, "M1  is started; `factory mission show M1` says where it is"}
+    self
+      assert: (self.stub sent: "POST /api/missions") last
+      equals: #{"plan" => "mission: m\n", "ifNotOpen" => true}
+
+  testStartWithOneOpen =>
+    open := #{
+      "error" => #{"code" => "already_open", "message" => "the mission was not started: M1 is open"}
+    }
+    self.stub on: "POST /api/missions" reply: #({200, self preview}, {409, open})
+    {code, _, why} := self run: #("mission", "start", self plan)
+    self assert: code equals: 1
+    self assert: ((PlainText line: why) includesSubstring: "use --again to start another one")
+
+  testAPlanWithMistakes =>
+    wrong := #{
+      "error" => #{"code" => "bad_plan", "message" => "task 'a' needs a 'text'\ntask 'b' too"}
+    }
+    self on: "POST /api/missions" reply: 400 json: wrong
+    {code, _, why} := self run: #("mission", "start", self plan)
+    self assert: code equals: 1
+    self assert: ((PlainText line: why) includesSubstring: "is no plan that can be started:")
+    self assert: (why includesSubstring: "\n  task 'b' too")
+    {code2, _, why2} := self run: #("mission", "start", "/no/such.yaml")
+    self assert: code2 equals: 1
+    self assert: (why2 includesSubstring: "can't be read")
+
+  testAnOlderServiceKnowsNoMissions =>
+    self serviceWith: #{}
+    #(
+      #("mission", "start", self plan),
+      #("mission", "show", "M1"),
+      #("watch", "M1"),
+      #("approve", "M1", "--question", "3")
+    )
+      do: [:args |
+        {code, _, why} := self run: args
+        self assert: code equals: 1
+        self assert: (why includesSubstring: "knows no missions")
+      ]
+
+  // --- Answering ---
+  testApproveShowsTheQuestionAndAsks =>
+    self
+      on: "GET /api/missions/M1"
+      reply: 200
+      json: (self mission at: "questions" put: #(self goal))
+    self
+      on: "POST /api/missions/M1/answer"
+      reply: 200
+      json: #{"recorded" => true}
+    screen := ScreenStub typing: #("y")
+    {code, said, _} := self run: #("approve", "M1") on: screen
+    self assert: code equals: 0
+    self assert: (said includesSubstring: "question 14: is the goal reached?")
+    #(sent) := self.stub sent: "POST /api/missions/M1/answer"
+    self assert: sent equals: #{"question" => 14, "answer" => "approved"}
+
+  testAScriptSaysWhichQuestion =>
+    {code, _, why} := self run: #("answer", "M1", "again")
+    self assert: code equals: 2
+    self assert: (why includesSubstring: "--question <n>")
+    self on: "POST /api/missions/M1/answer" reply: 200 json: #{"recorded" => true}
+    {code2, _, _} := self run: #("answer", "M1", "again:", "use", "tabs", "--question", "9")
+    self assert: code2 equals: 0
+    #(sent) := self.stub sent: "POST /api/missions/M1/answer"
+    self assert: sent equals: #{"question" => 9, "answer" => "again: use tabs"}
+
+  testSeveralQuestionsNeedANumber =>
+    two := self mission at: "questions" put: #(self question, self question at: "number" put: 11)
+    self on: "GET /api/missions/M1" reply: 200 json: two
+    screen := ScreenStub typing: #("y")
+    {code, said, why} := self run: #("answer", "M1", "again") on: screen
+    self assert: code equals: 1
+    self assert: (said includesSubstring: "question 11: ")
+    self assert: (why includesSubstring: "M1 has 2 questions")
+
+  // --- Pause, resume, cancel ---
+  testResumeWithNewLimits =>
+    self on: "POST /api/missions/M1/resume" reply: 200 json: #{}
+    {code, said, _} := self run: #("mission", "resume", "M1", "--tokens", "30M", "--tasks=20")
+    self assert: {code, said} equals: {0, "M1 goes on"}
+    #(sent) := self.stub sent: "POST /api/missions/M1/resume"
+    self assert: sent equals: #{"tasks" => 20, "tokens" => 30000000}
+    self assert: (CommandLine parse: #("--tokens", "30G")) isError
+
+  testPauseAndCancel =>
+    self on: "POST /api/missions/M1/pause" reply: 200 json: #{}
+    self on: "POST /api/missions/M1/cancel" reply: 200 json: #{}
+    self on: "GET /api/missions/M1" reply: 200 json: self mission
+    {code, _, _} := self run: #("mission", "pause", "M1")
+    self assert: code equals: 0
+    {code2, _, why} := self run: #("mission", "cancel", "M1") on: (ScreenStub typing: #("n"))
+    self assert: {code2, why} equals: {1, "factory: nothing was cancelled"}
+    {code3, _, _} := self run: #("mission", "cancel", "M1") on: (ScreenStub typing: #("y"))
+    self assert: code3 equals: 0
+    self assert: ((self.stub requests) count: [:r | r endsWith: "/cancel"]) equals: 1
+    {code4, _, _} := self run: #("mission", "cancel", "12")
+    self assert: code4 equals: 2
+    {code5, _, _} := self run: #("mission", "dance", "M1")
+    self assert: code5 equals: 2
+
+  // --- Watching ---
+  testWatchTellsWhatIsNew =>
+    self on: "GET /api/missions/M1" reply: 200 json: self mission
+    record := [:id :kind :data | #{"id" => id, "kind" => kind, "data" => data}]
+    ended := #{"name" => "cli", "state" => "met", "how" => "merged"}
+    changed := (self mission at: "tasks") collect: [:t |
+      (t at: "name") =:= "cli" ifTrue: [t at: "says" put: "is held: no login"] ifFalse: [t]
+    ]
+    second := self mission merge: #{
+      "events" => 10,
+      "tasks" => changed,
+      "records" => #(
+        record value: 10 value: "MissionAnswered" value: #{"answer" => "again", "words" => "tabs"}
+      )
+    }
+    last := self mission merge: #{
+      "events" => 12,
+      "status" => "completed",
+      "tasks" => #(),
+      "records" => #(
+        record value: 11 value: "MissionTaskEnded" value: ended,
+        record value: 12 value: "MissionCompleted" value: #{}
+      )
+    }
+    self on: "GET /api/missions/M1?after=9" reply: 200 json: second
+    self on: "GET /api/missions/M1?after=10" reply: 200 json: last
+    {code, said, _} := self run: #("watch", "M1")
+    self
+      assert: code
+      equals: 0
+    self
+      assert: (said lines asList drop: 10)
+      equals: #(
+        "M1  got an answer: again: tabs", "M1/cli  is held: no login", "M1  cli is done: merged",
+        "M1  is completed"
+      )

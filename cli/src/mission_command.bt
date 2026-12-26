@@ -1,0 +1,188 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// MissionCommand — what `factory` does with missions.
+///
+/// ## Examples
+/// ```beamtalk
+/// MissionCommand isId: "M1"    // => true
+/// ```
+typed Value subclass: MissionCommand
+  field: command :: FactoryCommand
+
+  /// No task is called like that.
+  class isId: text :: String -> Boolean =>
+    text matchesRegex: "^M[1-9][0-9]\{0,8}\\z"
+
+  line -> CommandLine => self.command line
+
+  refuse: why :: String -> Result(Integer, CommandFailure) =>
+    Result error: (CommandFailure refused: why)
+
+  run: what :: String with: given :: String -> Result(Integer, CommandFailure) =>
+    what match: [
+      "start" -> self start: given;
+      "show" -> self on: given do: [:c | self show: given with: c];
+      "pause" -> self on: given do: [:c | self pause: given with: c];
+      "resume" -> self on: given do: [:c | self resume: given with: c];
+      "cancel" -> self on: given do: [:c | self cancel: given with: c];
+      _ -> Result error: (self.command wrongUse: "mission")
+    ]
+
+  /// With a service that knows missions.
+  on: id :: String
+      do: block :: Block(ServiceClient, Result(Integer, CommandFailure))
+      -> Result(Integer, CommandFailure) =>
+    (MissionCommand isId: id) ifFalse: [
+      ^Result
+        error: (CommandFailure usage: "'{id}' is no mission; they are called M1, M2 and so on")
+    ]
+    self asking: block
+
+  asking: block :: Block(ServiceClient, Result(Integer, CommandFailure))
+      -> Result(Integer, CommandFailure) =>
+    self.command asking: [:client :: ServiceClient |
+      (client get: "/api/service") match: [
+        Result ok: #{"missions" => true} -> block value: client;
+        Result ok: _ ->
+          self refuse: "this factory runs an older build, which knows no missions; restart it";
+        Result error: failure -> Result error: failure
+      ]
+    ]
+
+  // --- The commands ---
+  start: path :: String -> Result(Integer, CommandFailure) =>
+    text := File readAll: path
+    text isError ifTrue: [^self refuse: "{path} can't be read: {text error message}"]
+    self asking: [:client :: ServiceClient |
+      (client post: "/api/missions" body: #{"plan" => text unwrap, "dryRun" => true}) match: [
+        Result ok: plan -> self start: text unwrap planned: plan with: client;
+        Result error: failure ->
+          Result error: (failure code =:= "bad_plan"
+            ifTrue: [failure withText: "{path} is no plan that can be started:\n{failure text}"]
+            ifFalse: [failure]
+          )
+      ]
+    ]
+
+  start: text :: String
+      planned: plan :: Dictionary
+      with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    self.command mayAsk ifTrue: [
+      self.command screen say: ((MissionText preview: plan) join: "\n")
+      (self.command confirm: "Start this mission?") ifFalse: [^self refuse: "nothing was started"]
+    ]
+    body := #{"plan" => text, "ifNotOpen" => self line again not}
+    (client post: "/api/missions" body: body) match: [
+      Result ok: answer -> [
+        id := answer at: "id"
+        self.command
+          done: answer
+          text: "{id}  is started; `factory mission show {id}` says where it is"
+      ] value;
+      Result error: failure ->
+        Result error: (failure code =:= "already_open"
+          ifTrue: [failure withText: "{failure text}; use --again to start another one"]
+          ifFalse: [failure]
+        )
+    ]
+
+  show: id :: String with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    (client get: "/api/missions/{id}") match: [
+      Result ok: m -> self.command done: m text: ((MissionText show: m) join: "\n");
+      Result error: failure -> Result error: failure
+    ]
+
+  pause: id :: String with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    self
+      post: "pause"
+      to: id
+      body: #{}
+      with: client
+      saying: "{id} is paused: it starts no new task, and those that run go on"
+
+  resume: id :: String with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    body :: Dictionary(String, Integer) := #{}
+    tasks := self line tasks
+    tokens := self line tokens
+    tasks isNil ifFalse: [body := body at: "tasks" put: tasks]
+    tokens isNil ifFalse: [body := body at: "tokens" put: tokens]
+    self post: "resume" to: id body: body with: client saying: "{id} goes on"
+
+  cancel: id :: String with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    self.command mayAsk ifTrue: [
+      found := client get: "/api/missions/{id}"
+      found isError ifTrue: [^Result error: found error]
+      self.command screen say: ((MissionText headOf: found unwrap) join: "\n")
+      (self.command confirm: "Stop this mission and its open tasks for good?")
+        ifFalse: [^self refuse: "nothing was cancelled"]
+    ]
+    self
+      post: "cancel"
+      to: id
+      body: #{}
+      with: client
+      saying: "{id} is being cancelled, with its open tasks; what is merged stays"
+
+  post: what :: String
+      to: id :: String
+      body: body :: Dictionary
+      with: client :: ServiceClient
+      saying: text :: String -> Result(Integer, CommandFailure) =>
+    (client post: "/api/missions/{id}/{what}" body: body) match: [
+      Result ok: answer -> self.command done: answer text: text;
+      Result error: failure -> Result error: failure
+    ]
+
+  // --- Answering ---
+
+  /// The number goes with the answer, as for a task. A person sees the question first.
+  answer: text :: String to: id :: String -> Result(Integer, CommandFailure) =>
+    self
+      on: id
+      do: [:client :: ServiceClient |
+        seen := self line question
+        seen notNil
+          ifTrue: [self answer: text to: id question: seen with: client]
+          ifFalse: [self ask: text for: id with: client]
+      ]
+
+  ask: text :: String
+      for: id :: String
+      with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    self.command mayAsk ifFalse: [
+      ^Result error: (CommandFailure usage: "say which question this answers, with --question <n>; `factory mission show {id}` shows it"
+      )
+    ]
+    found := client get: "/api/missions/{id}"
+    found isError ifTrue: [^Result error: found error]
+    (MissionText questionsOf: found unwrap) match: [
+      #() -> self refuse: "{id} waits for no answer; it is {found unwrap at: "status"}";
+      #(q) -> [
+        self.command screen say: ((MissionText questionLines: q) join: "\n")
+        (self.command confirm: "Answer ""{PlainText cut: text to: 200}""?")
+          ifTrue: [self answer: text to: id question: (q at: "number") with: client]
+          ifFalse: [self refuse: "nothing was answered"]
+      ] value;
+      several -> [
+        lines := several flatMap: [:q :: Dictionary | MissionText questionLines: q]
+        self.command screen say: (lines join: "\n")
+        self refuse: "{id} has {several size} questions; say which one with --question <n>"
+      ] value
+    ]
+
+  answer: text :: String
+      to: id :: String
+      question: number :: Integer
+      with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    self
+      post: "answer"
+      to: id
+      body: #{"question" => number, "answer" => text}
+      with: client
+      saying: "the answer is recorded"
+
+  watch: id :: String -> Result(Integer, CommandFailure) =>
+    self
+      on: id
+      do: [:client | (MissionWatcher watcher: self.command watcher) watch: id with: client]
