@@ -24,8 +24,9 @@ type FactoryResult = Result(Factory, List(LoadError | ValidationError))
 /// An exit check of a stage is refused as well if the permissions of the stage's worker
 /// don't have its command; see `CheckStep`.
 ///
-/// The skills that the definition imports come from the cache; see `ImportAnswers`. A source
-/// that isn't there yet is a problem of the definition, with the rule `#not_fetched`.
+/// The skills that the definition imports come from the cache (see `ImportAnswers`), and so
+/// do the plugins of its workers (see `WorkerPlugins`). A source that isn't there yet is a
+/// problem of the definition, with the rule `#not_fetched`.
 ///
 /// A worker with a `model` and no `harness` runs on the runtime's default
 /// harness, which is not checked here.
@@ -55,16 +56,32 @@ typed Object subclass: FactoryCheck
       providers: providers :: TriggerProviders
       permissions: permissions :: AgentPermissions
       imports: imports :: ImportAnswers -> FactoryResult =>
+    // Otherwise all that is below it would be listed, only to find that out.
+    ((File isDirectory: root) and: [(DefinitionRoot hasDefinition: root) not]) ifTrue: [
+      why := (DefinitionRoot problemOf: root) ifNil: ["factory.yaml not found"]
+      ^Result error: #(LoadError path: "factory.yaml" line: nil kind: #missing_file message: why)
+    ]
     tree := imports addTo: (FactoryLoader read: root)
     (FactoryResolver resolve: tree) match: [
-      Result ok: factory ->
-        self
+      Result ok: factory -> [
+        supported := self
           support: factory
           tree: tree
           registry: registry
           providers: providers
-          permissions: permissions;
+          permissions: permissions
+        plugged := (WorkerPlugins answers: imports permissions: permissions) in: factory
+        // All that is wrong at once; and a plugin is fetched while the rest is corrected.
+        errors := (self errorsOf: supported) ++ (self errorsOf: plugged)
+        errors isEmpty ifTrue: [plugged] ifFalse: [Result error: errors]
+      ] value;
       Result error: errors -> Result error: errors
+    ]
+
+  class errorsOf: result :: FactoryResult -> List(LoadError | ValidationError) =>
+    result match: [
+      Result ok: _ -> #();
+      Result error: errors -> errors
     ]
 
   class support: factory :: Factory
@@ -78,8 +95,11 @@ typed Object subclass: FactoryCheck
       registry: registry
     ) ++ (self triggersOf: factory providers: providers)
       ++ (self secretsOf: tree tokens: permissions tokenNames)
-      ++ (self pushesOf: factory permissions: permissions)
-      ++ (self exitChecksOf: factory permissions: permissions) ++ (self pullChecksOf: factory)
+      ++ (self
+        asOne: (self pushesOf: factory permissions: permissions)
+          ++ (self exitChecksOf: factory permissions: permissions)
+        permissions: permissions
+      ) ++ (self pullChecksOf: factory)
     errors isEmpty ifTrue: [Result ok: factory] ifFalse: [Result error: errors]
 
   // --- Harnesses ---
@@ -134,6 +154,21 @@ typed Object subclass: FactoryCheck
       {worker, why} := pair
       ValidationError path: worker path field: "harness.type" rule: #unsupported message: why
     ]
+
+  /// Without a file of permissions, one problem in place of all that come from that.
+  class asOne: errors :: List(ValidationError)
+      permissions: permissions :: AgentPermissions -> List(ValidationError) =>
+    permissions isWithoutFile ifFalse: [^errors]
+    #{"matching" => lacking, "nonMatching" => others} := errors
+      partition: [:e | e message includesSubstring: AgentPermissions file]
+    lacking isEmpty ifTrue: [^errors]
+    places := (lacking collect: [:e | "{e path}:{e field}"]) join: ", "
+    others add: (ValidationError
+      path: "factory.yaml"
+      field: ""
+      rule: #unsupported
+      message: "FACTORY_PERMISSIONS is not set, so nothing may be pushed and the service may run no commands, which this definition needs ({places}). Set it to a file with these permissions and start the service again; {PermissionsFile help}"
+    )
 
   /// Where the service would wait for a pull request that nothing in the blueprint can have opened,
   /// or where nobody could mend what it finds.

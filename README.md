@@ -202,6 +202,10 @@ just kill-rounds    # kills a real service with kill -9 at random moments; about
 just check-permissions    # tries to get past the permissions, with the real CLIs
 ```
 
+CI runs the first three on Linux for each pull request. On macOS it runs them once a week, and
+by hand with `gh workflow run macos.yml`. A red weekly run opens the issue "The weekly macOS
+run failed", or comments on it.
+
 ## Running
 
 ```bash
@@ -213,19 +217,23 @@ workspace's directory under `~/.beamtalk/workspaces`.
 
 With settings that can't work, or a data directory that another service is
 using, the command exits with status 1 and names a `startup.log`, which holds
-the reason. A definition that doesn't load doesn't stop the service: `status`
+the reason. One of them is a `FACTORY_ROOT` without a `factory.yaml` directly in it, such as
+the repository that has the definition in `factory/`. A definition that doesn't load doesn't stop the service: `status`
 says what is wrong, and it goes on once that is mended. `status` also names, all at once and
 before the first task, each variable that isn't set and each program that isn't on the service's
 `PATH`: the secrets of the workers that a stage names, the token for a push, the agents' own
 programs, and those of the exit checks. It can't see what such a program needs in turn, such as
 a Python module, or whether you are signed in. After an edit that is
 refused, open tasks go on with the last good definition, but no new task starts.
+Give the definition a directory of its own, or at least one without build output or other clones:
+all files below it are listed when it is loaded. If that takes more than 2 seconds, `status`,
+`start` and the log say so.
 A `retry` right after an edit can still use the workers' settings from before it,
 for a few seconds.
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `FACTORY_ROOT` | the factory definition, the directory with `factory.yaml` | none: required |
+| `FACTORY_ROOT` | the factory definition: the directory that has `factory.yaml` directly in it | none: required |
 | `FACTORY_DATA` | journal, workspaces and what the definition [imports](#skills-from-other-repositories) | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
@@ -333,6 +341,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   - The service was started by a build from before [imports](#skills-from-other-repositories)
     and the definition is to import something. It runs on without a restart, but refuses
     such a definition and says that it needs one.
+  - It is the same for a definition with [plugins](#plugins-for-claude-code). One that named
+    some while an older build ignored them gets them when you next change a file of it.
   - A setting changed: the variables and the permissions file are read at the start.
   - `:sync` refuses, and its error says that a restart is needed.
 
@@ -432,8 +442,57 @@ rules for the file.
   `hooks`, like your own.
 - A skill with a symbolic link or a submodule in it is refused, and so is a repository of
   more than 50 MB or 10,000 files. A file in Git LFS comes as its pointer only.
-- Other kinds of components can't be imported yet. `OfsCheck`, for the CI of a definition,
+- Only skills can be imported. [Plugins](#plugins-for-claude-code) come in another way. `OfsCheck`, for the CI of a definition,
   has no network: it checks the file but not whether the repository has the skills.
+
+### Plugins for Claude Code
+
+A worker with Claude Code can have plugins from other Git repositories. The Open Factory Spec
+has no plugins, so they go under `x-beamtalk`. `factory.yaml` says which there are, and each
+worker which it has:
+
+```yaml
+# factory.yaml
+x-beamtalk:
+  plugins:
+    dev-workflow: acme/plugins@4b825dc642cb6eb9a060e54bf8d69288fbee4904
+    review:
+      source: acme/tools@4b825dc642cb6eb9a060e54bf8d69288fbee4904
+      path: plugins/review    # where the plugin is in the repository, if not at its root
+      skills: [read-diff]     # only these of its skills
+```
+
+```yaml
+# workers/<name>/worker.md
+x-beamtalk:
+  plugins: [dev-workflow]
+```
+
+**Other runtimes ignore the field.** The definition loads there, but its workers don't have the
+plugins' skills.
+
+The commit, the fetching and the cache are as for
+[imported skills](#skills-from-other-repositories). The agent never gets the repository, but a
+copy that the service makes of what is known to be harmless:
+
+| In the plugin | What the worker gets |
+|---|---|
+| Skills | yes. Below the level `all` without `allowed-tools`, which would let a skill widen its own permissions |
+| Agents | yes. Each can do no more than the worker itself; `permissionMode`, `hooks` and `mcpServers` are taken out |
+| `scripts/` | yes, for the skills. Whether an agent may run one is up to its [permissions](#what-agents-may-do) |
+| MCP servers | no. List those you want under `mcpServers`, so that the definition shows them |
+| Hooks | the plugin is refused below the level `all`: a hook could approve what the agent wants to run |
+| Commands, language servers, output styles, `bin`, settings and the like | the plugin is refused |
+| Anything else, such as documentation | no |
+
+- **`status` says what was left out**, in lines that begin with `note:`. There is nothing to do
+  about them. A plugin that is refused is a problem of the definition, and the last good one
+  stays in use.
+- **Its skills are called `<plugin>:<skill>`**, with the name from `factory.yaml`. If the worker
+  has a skill of the same name itself, only the long name reaches that of the plugin.
+- **An agent may name another model** than the worker's, and then uses that.
+- A worker with Codex and plugins is refused.
+- **Read what you add**, as with imported skills: its texts tell your agents what to do.
 
 ### The command `factory`
 
@@ -1143,7 +1202,7 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, and its problems; `"after": true` says that tasks can wait for others, which older builds would ignore, and `"missions": true` that it knows missions |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, and `"missions": true` that it knows missions |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |

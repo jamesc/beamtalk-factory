@@ -1,0 +1,151 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What can be said of a root before anything below it is looked at, and that nothing
+/// else is looked at.
+TestCase subclass: DefinitionRootTest
+  field: root :: String = ""
+
+  /// The count of `scansIn:` is one for the whole node.
+  class serial -> Boolean => true
+
+  setUp =>
+    self.root := FactoryTreeFixture newBase
+    File mkdirAll: self.root
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    nil
+
+  write: path text: text =>
+    FactoryTreeFixture write: self.root file: path text: text
+
+  /// A tree like that of a repository with build output.
+  fill: dir files: count =>
+    1 to: count do: [:n | self write: "{dir}/{n % 40}/file-{n}" text: "x"]
+
+  check =>
+    FactoryCheck
+      load: self.root
+      registry: BackendRegistry standard
+      providers: TriggerProviders standard
+
+  /// Runs `block`; answers how often a tree was listed meanwhile.
+  scansIn: block =>
+    Erlang code ensure_loaded: #ofs_native
+    Erlang erlang
+      trace_pattern: {#ofs_native, #_, #_}
+      matchspec: true
+      options: #(#local, #call_count)
+    counted := #()
+    [
+      block value
+      counted := #(#scanTree:, #scanTree) collect: [:name |
+        {_, count} := Erlang erlang trace_info: {#ofs_native, name, 1} item: #call_count
+        count
+      ]
+    ]
+      ensure: [
+        Erlang erlang
+          trace_pattern: {#ofs_native, #_, #_}
+          matchspec: false
+          options: #(#local, #call_count)
+      ]
+    counted inject: 0 into: [:a :b | a + b]
+
+  testARootWithADefinition =>
+    self write: "factory.yaml" text: "name: f"
+    self assert: (DefinitionRoot problemOf: self.root) equals: nil
+
+  testARootWithoutADefinition =>
+    self
+      assert: (DefinitionRoot problemOf: self.root)
+      equals: "there is no factory.yaml directly in {self.root}"
+    self
+      assert: (DefinitionRoot problemOf: self.root ++ "/gone")
+      equals: "there is no directory {self.root}/gone"
+
+  testTheDefinitionBelowIsSuggested =>
+    self write: "factory/factory.yaml" text: "name: f"
+    self
+      assert: (DefinitionRoot problemOf: self.root)
+      equals: "there is no factory.yaml directly in {self.root}; {self.root}/factory has one, so set FACTORY_ROOT to that"
+
+  testDotsAreResolved =>
+    self write: "a/b/f" text: ""
+    self write: "c/f" text: ""
+    resolved := [:path | DefinitionRoot resolve: self.root ++ path]
+    self assert: (resolved value: "/a/../c") equals: self.root ++ "/c"
+    self assert: (resolved value: "/a/b/../../c/./") equals: self.root ++ "/c"
+    self assert: (resolved value: "") equals: self.root
+    self assert: (DefinitionRoot resolve: "/..") equals: "/"
+    // There the system goes to where the link points, or nowhere.
+    File makeSymlink: self.root ++ "/link" to: self.root ++ "/a/b"
+    self assert: (resolved value: "/link/../c") equals: self.root ++ "/link/../c"
+    self assert: (resolved value: "/gone/../c") equals: self.root ++ "/gone/../c"
+
+  testALargeTreeWithoutADefinitionIsNotListed =>
+    self fill: "target" files: 2000
+    self fill: "workers" files: 200
+    self assert: (self scansIn: [self check]) equals: 0
+    self assert: (self scansIn: [TreeStamp of: self.root]) equals: 0
+    #(problem) := self check error
+    self
+      assert: (FactoryStore textFor: problem)
+      equals: "factory.yaml: missing_file (there is no factory.yaml directly in {self.root})"
+
+  testTheStampLeavesOutWhatIsNoDefinition =>
+    FactoryTreeFixture create: self.root
+    before := TreeStamp of: self.root
+    self assert: (self scansIn: [TreeStamp of: self.root]) > 0
+    self fill: "target" files: 200
+    self write: "README.md" text: "x"
+    self assert: (TreeStamp of: self.root) equals: before
+
+  testTheStampSeesEveryPartOfADefinition =>
+    FactoryTreeFixture create: self.root
+    self
+      write: "factory.yaml"
+      text: (FactoryTreeFixture factoryYaml: "one")
+        ++ "x-files: [./docs/../prompts/deep/plan.md, top.txt]\n"
+    seen := #(TreeStamp of: self.root)
+    #(
+      "workers/foreman/worker.md", "workers/foreman/skills/s/any.bin", "skills/s/SKILL.md",
+      "skills/s/scripts/run.sh", "runners/r.yaml", "automations/a/automation.md", "imports/i.yaml",
+      "imports/i.yml", "webhooks/w.yaml", "scorers/s/scorer.md", "benchmarks/b/c/t.md",
+      "workers/@a/w/worker.md", "routers/@a/r.yaml", "prompts/deep/plan.md", "top.txt"
+    )
+      do: [:path |
+        #("a", "b") do: [:text |
+          self write: path text: text
+          stamp := TreeStamp of: self.root
+          (seen includes: stamp) ifTrue: [self fail: "a change of {path} is not seen"]
+          seen := seen add: stamp
+        ]
+      ]
+    File delete: self.root ++ "/prompts/deep/plan.md"
+    self deny: (seen includes: (TreeStamp of: self.root))
+
+  /// `"pl\u0061n.md"` is plan.md.
+  testANameWrittenWithAnEscapeCounts =>
+    FactoryTreeFixture create: self.root
+    self
+      write: "factory.yaml"
+      text: (FactoryTreeFixture factoryYaml: "one") ++ "x-plan: ""pl\\u0061n.md""\n"
+    self
+      write: "plan.md"
+      text: "a"
+    before := TreeStamp of: self.root
+    self write: "plan.md" text: "b"
+    self deny: (TreeStamp of: self.root) =:= before
+
+  /// `"one\\ntwo"` names no file, so the rest still stays unread.
+  testAnotherEscapeDoesNotMakeEveryFileCount =>
+    FactoryTreeFixture create: self.root
+    before := self scansIn: [TreeStamp of: self.root]
+    self
+      write: "factory.yaml"
+      text: (FactoryTreeFixture factoryYaml: "one") ++ "x-note: ""one\\ntwo""\n"
+    self fill: "target" files: 200
+    self assert: (self scansIn: [TreeStamp of: self.root]) equals: before
