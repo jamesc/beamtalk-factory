@@ -339,6 +339,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   - The service was started by a build from before [imports](#skills-from-other-repositories)
     and the definition is to import something. It runs on without a restart, but refuses
     such a definition and says that it needs one.
+  - It is the same for a definition with [plugins](#plugins-for-claude-code). One that named
+    some while an older build ignored them gets them when you next change a file of it.
   - A setting changed: the variables and the permissions file are read at the start.
   - `:sync` refuses, and its error says that a restart is needed.
 
@@ -350,7 +352,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   directory: finish or cancel those tasks, and move their files away first. Files of
   tasks that wait or have waited for others have format 3, and the same goes for those
   and a build from before `--after`, which would otherwise start them at once. Files of
-  tasks with exit checks have format 4, as an older build would leave the checks out. All
+  tasks with exit checks have format 4, as an older build would leave the checks out, and
+  those of tasks that wait for their pull request format 5. All
   other files keep format 1.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
@@ -437,8 +440,57 @@ rules for the file.
   `hooks`, like your own.
 - A skill with a symbolic link or a submodule in it is refused, and so is a repository of
   more than 50 MB or 10,000 files. A file in Git LFS comes as its pointer only.
-- Other kinds of components can't be imported yet. `OfsCheck`, for the CI of a definition,
+- Only skills can be imported. [Plugins](#plugins-for-claude-code) come in another way. `OfsCheck`, for the CI of a definition,
   has no network: it checks the file but not whether the repository has the skills.
+
+### Plugins for Claude Code
+
+A worker with Claude Code can have plugins from other Git repositories. The Open Factory Spec
+has no plugins, so they go under `x-beamtalk`. `factory.yaml` says which there are, and each
+worker which it has:
+
+```yaml
+# factory.yaml
+x-beamtalk:
+  plugins:
+    dev-workflow: acme/plugins@4b825dc642cb6eb9a060e54bf8d69288fbee4904
+    review:
+      source: acme/tools@4b825dc642cb6eb9a060e54bf8d69288fbee4904
+      path: plugins/review    # where the plugin is in the repository, if not at its root
+      skills: [read-diff]     # only these of its skills
+```
+
+```yaml
+# workers/<name>/worker.md
+x-beamtalk:
+  plugins: [dev-workflow]
+```
+
+**Other runtimes ignore the field.** The definition loads there, but its workers don't have the
+plugins' skills.
+
+The commit, the fetching and the cache are as for
+[imported skills](#skills-from-other-repositories). The agent never gets the repository, but a
+copy that the service makes of what is known to be harmless:
+
+| In the plugin | What the worker gets |
+|---|---|
+| Skills | yes. Below the level `all` without `allowed-tools`, which would let a skill widen its own permissions |
+| Agents | yes. Each can do no more than the worker itself; `permissionMode`, `hooks` and `mcpServers` are taken out |
+| `scripts/` | yes, for the skills. Whether an agent may run one is up to its [permissions](#what-agents-may-do) |
+| MCP servers | no. List those you want under `mcpServers`, so that the definition shows them |
+| Hooks | the plugin is refused below the level `all`: a hook could approve what the agent wants to run |
+| Commands, language servers, output styles, `bin`, settings and the like | the plugin is refused |
+| Anything else, such as documentation | no |
+
+- **`status` says what was left out**, in lines that begin with `note:`. There is nothing to do
+  about them. A plugin that is refused is a problem of the definition, and the last good one
+  stays in use.
+- **Its skills are called `<plugin>:<skill>`**, with the name from `factory.yaml`. If the worker
+  has a skill of the same name itself, only the long name reaches that of the plugin.
+- **An agent may name another model** than the worker's, and then uses that.
+- A worker with Codex and plugins is refused.
+- **Read what you add**, as with imported skills: its texts tell your agents what to do.
 
 ### The command `factory`
 
@@ -726,6 +778,75 @@ Code.
 - **`TMPDIR`** is `.factory-tmp` in the workspace, since the sandbox doesn't let
   agents write in `/tmp`. With `read` they can't write there either.
 - **Checked** with Codex 0.180.0 on Linux, by `just check-permissions`.
+
+### Waiting until the pull request is green
+
+A stage after the push can wait for the pull request:
+
+```yaml
+    verify:
+      worker: reviewer
+      prompt: Look for mistakes in the commits.
+      to:
+        - stage: build
+          when: Something has to be mended.
+        - stage: end
+          when: It is good.
+      x-beamtalk:
+        exitChecks:
+          - pullRequest: green   # the last entry, after commands if there are any
+            otherwise: build     # where to go if it isn't; one of the stages in `to`
+            timeout: 24h         # the default
+```
+
+When the stage's agent is done, the task waits. No agent runs meanwhile, it takes no place of
+`FACTORY_MAX_RUNS`, and other tasks go on. `status` says what it waits for.
+
+**Green** means, for the last commit of the pull request: every required check has passed, or if
+the repository requires none, every check there is; no review thread is open; no review asks for changes;
+and there is no conflict with the target branch. A required check that hasn't started isn't green. If no
+check has begun after 10 minutes, the repository is taken to have none. Comments that are neither in a
+thread nor a review don't count.
+
+**If it isn't green** once all checks have ended, or at once if there is a conflict, the work goes to the stage
+in `otherwise`. No gate and no agent is asked. Without `otherwise` the stage's `to` is decided as always. The
+agent gets the failed checks with the end of their logs, the open threads with file and line, and the
+reviews. What it commits is pushed to the same pull request, with your question before the push if you have
+that, and then the task waits again.
+
+- **After three times in a row** without green the task is held, and also if nothing came of it within `timeout`.
+  `factory retry` looks again first.
+- **If you merge it**, the stage is over. If you close it, the task is held. The service never merges.
+- **Whose comments count.** Those of people who may write to the repository, and of the bots that you list. Others
+  reach no agent and don't hold anything up; `status` says how many were left out. A comment is quoted to
+  the agent as data. It can't change what the agent may do or where is pushed.
+- **A thread goes to an agent once.** After that you resolve it, or write something more in it, which sends
+  it back once more. The agent can't answer there; what it says is in the stage's output. A review that asks for
+  changes has to be dismissed or replaced by its author.
+- **If you commit to the branch yourself**, the agent merges that. Nothing is ever overwritten. If you rewrite the
+  branch so that the task's commit is gone, the task is held.
+- **How soon it notices.** It asks after a minute, and less often the longer nothing changes, at most 15 minutes
+  apart. No webhook is needed.
+
+In your permissions file the entry of the repository can say more:
+
+```yaml
+push:
+  jamesc/beamtalk-yaml:
+    token: GH_TOKEN
+    bots: ["github-actions[bot]"]  # whose review comments an agent gets; none by default
+    resolve: false                 # true: resolve a thread once a newer commit is pushed
+    rerun: false                   # true: run a job again, once, if none of its own steps began
+```
+
+Without the last two the service only reads. **A fine-grained token** needs, besides what the push needs, read
+access to `Actions` and `Commit statuses`, and write access to `Actions` for `rerun`. GitHub has no
+permission for such a token to read the checks of other apps than its own Actions in a private repository. If one of
+those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
+GitHub refuses a question, `status` says so. None of this has been tried with a real token yet.
+
+An agent needs `git fetch *` and `git merge *` among its `commands` to take in commits of others and to solve
+conflicts. The service puts those commits next to the clone, so neither needs the network.
 
 ### Pushing finished work
 
@@ -1079,7 +1200,7 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, and its problems; `"after": true` says that tasks can wait for others, which older builds would ignore, and `"missions": true` that it knows missions |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, and `"missions": true` that it knows missions |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |

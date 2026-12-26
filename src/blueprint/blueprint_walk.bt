@@ -4,7 +4,7 @@
 /// What a walk says comes next.
 type Decision =
   | EnterStage | SendTurn | CompleteStage | TakeTransition | OpenGate | AwaitGate | FinishTask
-  | HoldTask | RunCheck
+  | HoldTask | RunCheck | AwaitPull
 
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
@@ -38,6 +38,11 @@ type WalkPlace =
 /// stages starts again at its `start`; either way with what the check printed. Of
 /// `maxFailedChecks` failures in a row, the last holds the task, and so does a check that
 /// could not run. If a person lets it go on, the checks are run again first.
+///
+/// **The pull request.** If the stage waits for that, it comes after the commands; see
+/// `PullWait`. If it is not green, the stage is completed all the same, and the work goes on at the
+/// stage that the check names, past gates and without a question. If it names none, the scope's
+/// worker chooses. Until the next push every prompt has what was wrong.
 ///
 /// **Loops.** After every `maxStages` stages that were entered, the task is held.
 typed Value subclass: BlueprintWalk
@@ -103,6 +108,9 @@ typed Value subclass: BlueprintWalk
   /// The last run of every check.
   field: checked :: List(CheckResult) = #()
 
+  /// The pull requests of the task, and what was found out about them.
+  field: pull :: PullWait = PullWait new
+
   class maxRefused -> Integer => 3
 
   class maxFailedChecks -> Integer => 3
@@ -123,6 +131,8 @@ typed Value subclass: BlueprintWalk
         self turned: (d at: "purpose" ifAbsent: [""]) text: (d at: "text" ifAbsent: [nil]);
       #CheckStarted -> self checkStarted;
       #CheckEnded -> self checkEnded: (CheckResult from: event);
+      #PullRequestAwaited -> self pullAwaited: event timestamp;
+      #PullRequestChecked -> self pullChecked: (PullVerdict from: event);
       #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
       #TransitionChosen -> self moved: (d at: "to") reason: (d at: "reason");
       #GateOpened -> self opened: event;
@@ -181,6 +191,16 @@ typed Value subclass: BlueprintWalk
   checked -> List(CheckResult) =>
     (self hasField: #checked) ifTrue: [self.checked] ifFalse: [#()]
 
+  /// See `push`.
+  pull -> PullWait =>
+    (self hasField: #pull) ifTrue: [self.pull] ifFalse: [PullWait new]
+
+  pullAwaited: at :: Integer -> BlueprintWalk =>
+    self hasDoneWork ifTrue: [self withPull: (self pull awaited: at)] ifFalse: [self foreign]
+
+  pullChecked: verdict :: PullVerdict -> BlueprintWalk =>
+    self hasDoneWork ifTrue: [self withPull: (self pull checked: verdict)] ifFalse: [self foreign]
+
   foreign -> BlueprintWalk => self withPlace: #foreign
 
   entered: name :: String attempt: attempt :: Integer -> BlueprintWalk =>
@@ -198,6 +218,7 @@ typed Value subclass: BlueprintWalk
       |> withAttempts: (self.attempts at: name put: attempt)
       |> withVisits: self.visits + (self.place =:= #moving ifTrue: [1] ifFalse: [0])
       |> withPush: nil
+      |> withPull: self pull begun
       |> withoutQuestion
 
   turned: purpose :: String text: said :: Object -> BlueprintWalk =>
@@ -205,7 +226,9 @@ typed Value subclass: BlueprintWalk
       s :: String -> s;
       _ -> ""
     ]
-    purpose =:= "route" ifFalse: [^self withPlace: #worked |> withText: text |> withChecksPassed: 0]
+    purpose =:= "route" ifFalse: [
+      ^self withPlace: #worked |> withText: text |> withChecksPassed: 0 |> withPull: self pull begun
+    ]
     (self question read: text) match: [
       Result ok: choice -> self withChoice: choice;
       Result error: why -> (self withRefused: self.refused + 1) withRefusal: why
@@ -242,7 +265,17 @@ typed Value subclass: BlueprintWalk
     returned := pushed
       ifTrue: [0]
       ifFalse: [back ifTrue: [self returned + 1] ifFalse: [self returned]]
+    pull := (outputs at: "pullRequest" ifAbsent: [nil]) match: [
+      url :: String ->
+        self pull
+          pushed: "{outputs at: "commit" ifAbsent: [""]}"
+          to: url
+          by: name
+          of: (self stageAt: name) worker;
+      _ -> self pull
+    ]
     self withStage: name
+      |> withPull: pull
       |> withReturned: returned
       |> withFailures: (self failures removeKey: name)
       |> withChecksPassed: 0
@@ -258,7 +291,7 @@ typed Value subclass: BlueprintWalk
     here := (self withLastRoute: "{from} -> {to}: {reason}") withoutQuestion
     to =:= "end" ifTrue: [
       holder := self holderOf: self scope
-      here := here withChecksPassed: 0
+      here := here withChecksPassed: 0 |> withPull: self pull begun
       ^holder isNil
         ifTrue: [here withPlace: #finished]
         ifFalse: [
@@ -341,9 +374,8 @@ typed Value subclass: BlueprintWalk
 
   /// The next exit check of the stage, or if all have passed, its end.
   leaveWith: text :: String -> Decision =>
-    checks := (self stageAt: self stageName) exitChecks
-    self checksPassed >= checks size
-      ifTrue: [^CompleteStage stage: self stageName outputs: #{"text" => text}]
+    checks := self checksOf: (self stageAt: self stageName)
+    self checksPassed >= checks size ifTrue: [^self awaitPullOr: text]
     run := self nextCheck: checks
     held := self blocked
     held isNil ifTrue: [^run]
@@ -362,6 +394,49 @@ typed Value subclass: BlueprintWalk
       ifFalse: ["mend the cause, then retry the task, which runs the checks again, or cancel it"]
     HoldTask reason: reason action: action otherwise: run
 
+  /// A stage that an earlier build read has no such field, and neither has the next.
+  checksOf: s :: Stage -> List(ExitCheck) =>
+    (s hasField: #exitChecks) ifTrue: [s exitChecks] ifFalse: [#()]
+
+  pullCheckOf: s :: Stage -> PullRequestCheck | Nil =>
+    (s hasField: #pullRequestCheck) ifTrue: [s pullRequestCheck] ifFalse: [nil]
+
+  /// Nothing is left but the pull request, or the end of the stage.
+  awaitPullOr: text :: String -> Decision =>
+    check := self pullCheckOf: (self stageAt: self stageName)
+    check isNil ifTrue: [^CompleteStage stage: self stageName outputs: #{"text" => text}]
+    pull := self pull
+    (pull isOver or: [pull pulls isEmpty]) ifTrue: [
+      said := pull pulls isEmpty
+        ifTrue: ["The service waited for no pull request, since nothing was pushed."]
+        ifFalse: [
+          pull found isNil
+            ifTrue: ["The service waited for the pull request: {pull ended}."]
+            ifFalse: ["The service waited for the pull request, which is NOT green: {pull whyNow}."]
+        ]
+      ^CompleteStage stage: self stageName outputs: #{"text" => "{text}\n\n{said}"}
+    ]
+    wait := AwaitPull new: #{
+      #stage => self stageName,
+      #pulls => pull pulls,
+      #since => pull since,
+      #timeoutMs => (check timeoutMs ifNil: [PullWait defaultTimeoutMs]),
+      #handed => pull handed
+    }
+    pull isBlocked
+      ifTrue: [HoldTask reason: pull reason action: pull action otherwise: wait]
+      ifFalse: [wait]
+
+  /// Where the work goes since the pull request is not green, or nil.
+  wayBack -> String | Nil =>
+    (self.place =:= #done and: [self pull sendsBack]) ifFalse: [^nil]
+    check := self pullCheckOf: (self stageAt: self stageName)
+    check isNil ifTrue: [nil] ifFalse: [check otherwise]
+
+  pullFacts -> List(String) =>
+    found := self pull found
+    found isNil ifTrue: [#()] ifFalse: [BlueprintPrompt pullRequest: found]
+
   nextCheck: checks :: List(ExitCheck) -> RunCheck =>
     s := self stageAt: self stageName
     inner := s scope
@@ -377,10 +452,10 @@ typed Value subclass: BlueprintWalk
     (self hasDoneWork and: [self blocked isNil]) ifTrue: [
       ^self next match: [
         run :: RunCheck -> run label;
-        _ -> nil
+        _ -> self pull line
       ]
     ]
-    self failures isEmpty ifTrue: [^nil]
+    self failures isEmpty ifTrue: [^self pull line]
     // Of this stage, or else of one that it is in.
     found := self failures at: self stageName ifAbsent: [self failures values first]
     {count, last} := found
@@ -429,6 +504,13 @@ typed Value subclass: BlueprintWalk
       push: nil
 
   route -> Decision =>
+    back := self wayBack
+    back isNil ifFalse: [
+      ^TakeTransition
+        from: self origin
+        to: back
+        reason: "the pull request is not green: {self pull whyNow}"
+    ]
     options := self options
     chosen := self.choice ifNil: [
       options size =:= 1
@@ -445,6 +527,7 @@ typed Value subclass: BlueprintWalk
         route: self question
         after: (self.place =:= #start ifTrue: [nil] ifFalse: [self.stage])
         facts: (self factsIn: self scope besides: self answersHere) ++ self answerFacts
+          ++ self pullFacts
         refusal: self.refusal
       )
       choices: (options collect: [:o :: RoutingOption | o key])
@@ -618,7 +701,7 @@ typed Value subclass: BlueprintWalk
         before := own isNil ifTrue: [#()] ifFalse: [#(BlueprintPrompt output: own of: s name)]
         #(BlueprintPrompt request: self.request) ++ (self arrivalsInto: scope) ++ before
       ]
-    all ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name))
+    all ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name)) ++ self pullFacts
 
   // --- The graph ---
   stageName -> String => self.stage ifNil: [""]

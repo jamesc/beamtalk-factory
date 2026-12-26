@@ -24,8 +24,9 @@ type FactoryResult = Result(Factory, List(LoadError | ValidationError))
 /// An exit check of a stage is refused as well if the permissions of the stage's worker
 /// don't have its command; see `CheckStep`.
 ///
-/// The skills that the definition imports come from the cache; see `ImportAnswers`. A source
-/// that isn't there yet is a problem of the definition, with the rule `#not_fetched`.
+/// The skills that the definition imports come from the cache (see `ImportAnswers`), and so
+/// do the plugins of its workers (see `WorkerPlugins`). A source that isn't there yet is a
+/// problem of the definition, with the rule `#not_fetched`.
 ///
 /// A worker with a `model` and no `harness` runs on the runtime's default
 /// harness, which is not checked here.
@@ -57,14 +58,25 @@ typed Object subclass: FactoryCheck
       imports: imports :: ImportAnswers -> FactoryResult =>
     tree := imports addTo: (FactoryLoader read: root)
     (FactoryResolver resolve: tree) match: [
-      Result ok: factory ->
-        self
+      Result ok: factory -> [
+        supported := self
           support: factory
           tree: tree
           registry: registry
           providers: providers
-          permissions: permissions;
+          permissions: permissions
+        plugged := (WorkerPlugins answers: imports permissions: permissions) in: factory
+        // All that is wrong at once; and a plugin is fetched while the rest is corrected.
+        errors := (self errorsOf: supported) ++ (self errorsOf: plugged)
+        errors isEmpty ifTrue: [plugged] ifFalse: [Result error: errors]
+      ] value;
       Result error: errors -> Result error: errors
+    ]
+
+  class errorsOf: result :: FactoryResult -> List(LoadError | ValidationError) =>
+    result match: [
+      Result ok: _ -> #();
+      Result error: errors -> errors
     ]
 
   class support: factory :: Factory
@@ -79,8 +91,7 @@ typed Object subclass: FactoryCheck
     ) ++ (self triggersOf: factory providers: providers)
       ++ (self secretsOf: tree tokens: permissions tokenNames)
       ++ (self pushesOf: factory permissions: permissions)
-      ++ (self exitChecksOf: factory permissions: permissions)
-      ++ (self pullRequestChecksOf: factory)
+      ++ (self exitChecksOf: factory permissions: permissions) ++ (self pullChecksOf: factory)
     errors isEmpty ifTrue: [Result ok: factory] ifFalse: [Result error: errors]
 
   // --- Harnesses ---
@@ -136,6 +147,50 @@ typed Object subclass: FactoryCheck
       ValidationError path: worker path field: "harness.type" rule: #unsupported message: why
     ]
 
+  /// Where the service would wait for a pull request that nothing in the blueprint can have opened,
+  /// or where nobody could mend what it finds.
+  class pullChecksOf: factory :: Factory -> List(ValidationError) =>
+    blueprint := factory blueprint
+    blueprint isNil ifTrue: [^#()]
+    pushers := (factory workers select: [:w :: Worker | PushStep isHarness: w settings harness])
+      collect: [:w :: Worker | w name]
+    pushes := blueprint allStages anySatisfy: [:s :: Stage | pushers includes: s worker]
+    self pullChecksIn: blueprint at: "blueprint" pushers: pushers pushes: pushes
+
+  class pullChecksIn: scope :: Scope
+      at: field :: String
+      pushers: pushers :: List(String)
+      pushes: pushes :: Boolean -> List(ValidationError) =>
+    scope stages flatMap: [:s :: Stage |
+      here := "{field}.stages.{s name}"
+      why := (pushers includes: s worker)
+        ifTrue: ["its worker '{s worker}' is no agent; put the check on a stage after the push"]
+        ifFalse: [
+          pushes
+            ifTrue: [""]
+            ifFalse: [
+              "no stage has a worker with the harness {PushStep harness}, so there would be no pull request to wait for"
+            ]
+        ]
+      own := (s pullRequestCheck isNil or: [why isEmpty])
+        ifTrue: [#()]
+        ifFalse: [
+          #(
+            ValidationError
+              path: "factory.yaml"
+              field: "{here}.x-beamtalk.exitChecks"
+              rule: #unsupported
+              message: why
+          )
+        ]
+      inner := s scope
+      own
+        ++ (inner isNil
+          ifTrue: [#()]
+          ifFalse: [self pullChecksIn: inner at: "{here}.scope" pushers: pushers pushes: pushes]
+        )
+    ]
+
   /// The commands that the service would run itself; see `CheckStep`.
   class exitChecksOf: factory :: Factory
       permissions: permissions :: AgentPermissions -> List(ValidationError) =>
@@ -144,20 +199,6 @@ typed Object subclass: FactoryCheck
       {field, why} := pair
       ValidationError path: "factory.yaml" field: field rule: #unsupported message: why
     ]
-
-  /// ofs reads `pullRequest: green`, but this build can't wait for it yet. Without this it
-  /// would go on as if there were no such check.
-  class pullRequestChecksOf: factory :: Factory -> List(ValidationError) =>
-    blueprint := factory blueprint
-    blueprint isNil ifTrue: [^#()]
-    blueprint allStages select: [:s :: Stage | s pullRequestCheck notNil]
-      |> collect: [:s :: Stage |
-        ValidationError
-          path: "factory.yaml"
-          field: "blueprint"
-          rule: #unsupported
-          message: "stage '{s name}' has the exit check 'pullRequest: green', which this version can't wait for"
-      ]
 
   // --- Secrets ---
 
