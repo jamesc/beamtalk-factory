@@ -978,12 +978,18 @@ and the page gives you back what you wrote.
 on, that wait for another task or a free place, and that are over. Each says how far it is. The form
 that starts a task is there too.
 
-Each task has a page with its runs, its tokens per stage and its journal. Turns in which an
-agent chose the way on count as `(routing)`, not for a stage. A mission has one with its
-plan, the pull requests and a form for each question that it asks.
+Each **task** has a page with its text and its stages, each with the start of what it said
+last, and a note if it was entered again. Below that is its question, if it has one, with the way
+to the inbox, and what has happened: a line for each stage, way back, question and answer, with who
+and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
+tokens. All of it comes from the journal and costs no turn of an agent. *Runs, tokens and
+journal* leads to all that is recorded. Turns in which an agent chose the way on count as
+`(routing)` there, not for a stage.
 
-A page loads itself again every ten seconds, but never while it has a field to type in. All
-of it works on a phone's width and with the keyboard alone, without scripts.
+A **mission** has the same page, with its waves in place of the stages, and its tasks.
+
+A page of something that is open loads itself again every ten seconds, but never while it has a
+field to type in. All of it works on a phone's width and with the keyboard alone, without scripts.
 
 Apart from answering and from starting a task the pages only read. They show what the journal
 holds, where secrets are masked already, and what `status` says of open tasks.

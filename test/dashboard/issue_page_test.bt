@@ -1,0 +1,151 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The page of one task: its stages, its question, and what has happened.
+TestCase subclass: IssuePageTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  page: path => (self.fx get: path) body
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  /// Who and what of each line of the story of a journal.
+  told: events =>
+    self.fx write: "t-1" events: events
+    digest := JournalReader digest: self.fx journalDir task: "t-1" from: nil
+    digest story lines collect: [:l :: StoryLine | {l who, l what}]
+
+  /// It went back from verify to build once.
+  wentBack =>
+    self.fx
+      built: "# Mend the login\n\nIt fails with <b>."
+      through: #(
+        {"build", "## Done\nIt works."},
+        {"verify", "It fails on Mondays."},
+        {"build", "Also on Mondays now."},
+        {"verify", "All is well."},
+        {"push", nil}
+      )
+
+  testATaskThatWentBackIsTold =>
+    self
+      assert: (self told: self wentBack)
+      equals: #(
+        {"Task", "Started (manual)"},
+        {"Build it", "Done: It works."},
+        {"verify", "It fails on Mondays."},
+        {"verify", "Back to Build it: on to build"},
+        {"Build it", "2nd time. Also on Mondays now."},
+        {"verify", "2nd time. All is well."}
+      )
+
+  testQuestionsAnswersAndTheEndAreTold =>
+    push := #{"commits" => "2", "pull" => ""}
+    after := #(
+      (JournalEvent gateOpened: "push" gate: "push" prompt: "long" reason: nil push: push),
+      (JournalEvent gateAnswered: "push" answer: "yes" who: "ann" through: "the CLI"),
+      (JournalEvent stageEntered: "push" attempt: 2),
+      (JournalEvent stageEntered: "push" attempt: 3),
+      (JournalEvent
+        stageCompleted: "push"
+        outputs: #{"text" => "Pushed.", "pullRequest" => "https://github.com/a/b/pull/7"}
+      ),
+      (JournalEvent taskFailed: "no luck")
+    )
+    self
+      assert: ((self told: self wentBack ++ after) drop: 6)
+      equals: #(
+        {"Question", "Push 2 commits and open a pull request?"},
+        {"Answer", "yes (from ann)"},
+        {"push", "Tried again"},
+        {"push", "Pushed."},
+        {"Task", "Failed: no luck"}
+      )
+    self
+      has: (self page: "/tasks/t-1")
+      all: #(
+        "<dt>Pull request</dt><dd><a href=""https://github.com/a/b/pull/7"">", "<dd>Failed</dd>"
+      )
+
+  testALongStoryKeepsItsEnd =>
+    steps := (1 to: 60) asList flatMap: [:n | #({"build", "b{n}"}, {"verify", "v{n}"})]
+    told := self told: (self.fx built: "p" through: steps)
+    self assert: told size equals: TaskStory most
+    self assert: told last equals: {"verify", "60th time. v60"}
+    // 1 + 120 stages + 59 ways back
+    self has: (self page: "/tasks/t-1") all: #("100 earlier lines are only in the journal")
+
+  testThePageOfATaskThatAsks =>
+    asked := JournalEvent gateOpened: "push" gate: "signoff" prompt: "Is it right?" reason: nil
+    events := self wentBack add: asked
+    self.fx write: "t-1" events: events
+    other := Dependency new: #{#taskId => "t-1"}
+    self.fx write: "t-2" events: #((self.fx created: "Tell them") after: #(other))
+    gate := OpenedGate new: #{
+      #stage => "push",
+      #name => "signoff",
+      #prompt => "Is it right?",
+      #outputs => "yes or no",
+      #event => events size
+    }
+    self.fx dispatcher report: #(
+      TaskStatus new: #{#taskId => "t-1", #phase => #gate, #gate => gate},
+      TaskStatus new: #{#taskId => "t-2", #phase => #waiting, #after => #(other)}
+    )
+    html := self page: "/tasks/t-1"
+    self
+      has: html
+      all: #(
+        "<h1>Mend the login</h1><div class=""text"">It fails with &lt;b&gt;.</div>",
+        "<li class=""done""><b>Build it</b><span>2nd time. Also on Mondays now.</span></li>",
+        "aria-current=""step""><b>push</b>",
+        "href=""/?q=t-1%3A{events size}%3Agate"">Answer</a>",
+        "<dd>Waits for your answer</dd>",
+        "<dt>Holds up</dt><dd><div><a href=""/tasks/t-2"">t-2</a> Tell them</div></dd>",
+        "href=""/tasks/t-1/journal"""
+      )
+    // It has nothing to type in, so it may reload itself.
+    self deny: (html includesSubstring: "<form")
+    self has: html all: #("http-equiv=""refresh"" content=""10;url=/tasks/t-1""")
+
+  testWhatItDoesNowIsTheLastLine =>
+    self.fx write: "t-1" events: self wentBack
+    #(
+      {#running, nil, "<b>push</b><span>Is working</span>"},
+      {#held, "no luck", "<b>Now</b><span>Held: no luck</span>"},
+      {#queued, nil, "<b>Now</b><span>Waits for a free place</span>"}
+    )
+      do: [:row |
+        {phase, reason, line} := row
+        self.fx dispatcher report: #(
+          TaskStatus new: #{#taskId => "t-1", #phase => phase, #reason => reason}
+        )
+        self has: (self page: "/tasks/t-1") all: #(line)
+      ]
+
+  testHostileTextIsEscaped =>
+    evil := "<script>alert(1)</script> "" onmouseover='x' " ++ (String fromCodePoint: 8238)
+    events := (self.fx built: evil ++ "\n" ++ evil through: #({"build", evil}, {"verify", evil}))
+      ++ #(
+        (JournalEvent gateOpened: "verify" gate: "g" prompt: evil reason: evil),
+        (JournalEvent gateAnswered: "g" answer: evil who: evil through: evil),
+        (JournalEvent
+          stageCompleted: "verify"
+          outputs: #{"text" => evil, "pullRequest" => "javascript:alert(1)"}
+        ),
+        (JournalEvent taskFailed: evil)
+      )
+    self.fx write: "t-1" events: events
+    html := self page: "/tasks/t-1"
+    #("<script", "onmouseover='", "href=""javascript", String fromCodePoint: 8238)
+      do: [:part | self deny: (html includesSubstring: part)]
+    self has: html all: #("&lt;script&gt;alert(1)&lt;/script&gt;", "javascript:alert(1)")
