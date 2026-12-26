@@ -355,7 +355,12 @@ Code. It doesn't take `git log` in a checkout for one, so that has to be listed.
 **No plan mode.** Below `all`, Claude Code doesn't have the tool `EnterPlanMode`. With it an agent can
 get into a mode in which a model decides whether a command may run, and not the operator's file.
 
-A permissions file from before `read` means the same as then. An older build refuses one with `read`,
+`commandMinutes` in the permissions file sets `BASH_DEFAULT_TIMEOUT_MS` and
+`BASH_MAX_TIMEOUT_MS` in the agent's environment, whatever the definition declares. It is the operator's to
+say, as the other limits of a run are. While a command runs, Claude Code reports its progress every
+30 seconds, so a long one is no stall. Codex documents no setting for this, so nothing is set there.
+
+A permissions file from before `read` or `commandMinutes` means the same as then. An older build refuses one with `read`,
 as it does any level it doesn't know.
 
 A worker with any other harness is refused below `all`.
@@ -529,8 +534,8 @@ something else could drive it later.
    stage is inline, it goes to the session of the scope's worker. If the stage
    names a different worker, it goes to a new session of that worker, which gets
    the task's text, why the work came to it and its own last output if it did the
-   stage before. The outputs of other stages it gets only if the stage declares
-   `inputs`.
+   stage before. The outputs of other stages, and what people answered at earlier
+   gates, it gets only if the stage declares `inputs`.
 2. The agent's last message is the stage's output. The task records it, up to
    32 KiB.
 3. Then come the stage's gates in their order, then its edges. If there is nothing
@@ -546,7 +551,13 @@ something else could drive it later.
    is free text, recorded word for word with who gave it and through what. It has to
    name the question it answers, so one to an older question is refused. The
    routing turn then gets it, so an agent reads it and picks the way on. With a
-   single edge there is nothing to pick, and only the next stage gets the answer.
+   single edge there is nothing to pick. The next stage gets the answer in any case.
+   After that it is there wherever the outputs of its stage are: for the routing turns,
+   inline stages and stages with `inputs` of the same scope and of those inside it.
+   All answers are kept, also those of earlier visits, oldest first, and the prompt
+   says that a later one counts more, and which were about a result that was replaced
+   since. The spec doesn't say how far an answer goes. It
+   lets the scope's worker pass on `inputs` from its context, and that has the answers.
 6. A nested scope is the same procedure run by the nested scope's worker.
    Reaching `end` returns to the parent. If the stage declares `outputs`, that
    worker sums them up in one more turn; else the output of the last stage counts.
