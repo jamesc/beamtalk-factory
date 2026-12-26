@@ -678,6 +678,12 @@ allow itself anything. The file is read once, when the service starts.
   `factory approve` sends) pushes. After something like `ok` or `yes please` it asks
   for a clear answer. With any other answer that commit is not pushed, and the
   blueprint goes on from that stage with what you said.
+- **A later push of the same task** only adds commits to the pull request that is open.
+  Its title and text stay as they are, since you may have edited them on GitHub. The
+  question says so and names that pull request. It shows the messages of the new commits
+  and the files that they change, and then all files that differ from the default branch.
+  If the branch on GitHub has a commit that the clone doesn't have, the question can't say
+  which commits are new, and shows all of them.
 - **`factory diff` shows that commit** while the question is open, compared to the
   default branch, and says so in its first line. It comes from the service's own copy,
   so it doesn't matter what has changed in the agent's clone since. If there are several
@@ -708,7 +714,10 @@ allow itself anything. The file is read once, when the service starts.
   the task is held.
 - **If it fails**, a fault of the network or of GitHub is tried again, up to
   `FACTORY_MAX_ATTEMPTS` times. Then, and at once for what only you can mend, the task
-  is held, and `status` says why. Mend it, then `factory retry <task>`. For another
+  is held, and `status` says why, and whether the commit is on GitHub: "nothing was pushed
+  this time", "commit … was not pushed", or "commit … is pushed to the branch …, but its
+  pull request could not be opened or found". If GitHub doesn't answer that either, it says
+  that it isn't known. Mend it, then `factory retry <task>`. For another
   token, stop the service and start it with the new one; the task goes on.
 - **One repository per such worker**, on github.com. If the factory has several, name it
   in the worker's `requiredRepos`. The worker can't lead a blueprint, have stages below
