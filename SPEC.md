@@ -146,7 +146,8 @@ Symphony were to stay alive alongside.
 
 ### `ofs`: the spec model
 
-A library with no processes and no I/O beyond reading files.
+A library with no processes and no I/O beyond reading files. What a definition imports
+is given to it as directories, see [Imports](#imports-from-other-repositories).
 
 - **Load.** Walk the tree without following symlinks. Parse YAML files and
   Markdown-with-frontmatter files. Reject duplicate mapping keys, which the YAML
@@ -576,7 +577,7 @@ changing the journal.
 | `hooks` | No | Rejected at load, as the spec requires |
 | Scorers | Second phase | Loaded and validated; not run |
 | Benchmarks | Third phase | Loaded and validated; not run |
-| Imports of skills from Git | Yes | [Being built](#imports-from-other-repositories); until then rejected at load |
+| Imports of skills from Git | Yes | [Built](#imports-from-other-repositories) |
 | Imports of all else, and `extends` | Third phase | Rejected at load |
 | Warp-hosted components (`warp/…`) | Never | Rejected at load |
 
@@ -596,7 +597,7 @@ changing the journal.
 4. **Automations.** Linear polling, cron, webhooks. Gates also surface as Linear
    comments.
 5. **Scorers**, then **benchmarks**.
-6. **Docker runners** and **Git imports**.
+6. **Docker runners**, and **Git imports** of more than skills, which are built.
 
 Phases 1 to 3 are the bulk of the work. Phases 4 to 6 are each smaller but
 carry more operational detail.
@@ -632,6 +633,8 @@ on 2026-12-23, 9 to 11 on 2026-12-26):
 10. **When a dependency fails.** The tasks that wait for it are held and the owner is asked.
     They are not cancelled.
 11. **What a task can wait for.** Only other tasks of the same factory for now.
+12. **Skills from other repositories.** Imports of skills are built before phase 4 (decided
+    2026-12-26). The other kinds of components stay in phase 6.
 
 Also a consideration of the owner's, with no work planned: the factory may one day use
 the GitLab Duo CLI as an agent backend and GitLab flows to run a blueprint. So
