@@ -1,0 +1,98 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PullWatch — waits until something has to be done about the pull requests of one task, in a
+/// process of its own. Its task needs no run slot meanwhile, and never waits for the network.
+///
+/// It asks at once, and then the more rarely the longer nothing has changed. If the code
+/// host wants a pause, it waits at least that long. It ends with its one answer or with its task.
+/// All that it knows it can find out again, so nothing is lost if the service dies.
+///
+/// The tokens never get into this actor's state or a message.
+typed Server subclass: PullWatch
+  state: waiter :: ReplyTo | Nil = nil
+  state: task :: Task | Nil = nil
+  state: taskRef :: Reference | Nil = nil
+  state: step :: PullStep | Nil = nil
+  /// What the last look said, and when that was new.
+  state: line :: String = ""
+  state: changed :: Integer = 0
+  /// How many looks in a row failed.
+  state: failures :: Integer = 0
+
+  /// Answers a `PullVerdict` that is not `#waiting`, or `{#expired, why}` if there was none in
+  /// time. Until then `owner` hears with `pullSaid:` what it waits for.
+  run: step :: PullStep owner: owner :: Task -> Object =>
+    self.waiter := self deferReply
+    self.step := step
+    self.task := owner
+    self.taskRef := owner monitor
+    self.changed := step since
+    Timer send: #look to: self after: 0
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      #look -> self look;
+      {#DOWN, ref, #process, _, _} -> ref =:= self.taskRef ifTrue: [self stop];
+      _ -> nil
+    ]
+    nil
+
+  look -> Nil =>
+    step := self.step
+    step isNil ifTrue: [^nil]
+    ([Result ok: (self lookAt: step)] on: Error do: [:e | Result error: e]) match: [
+      Result ok: verdict -> [
+        self.failures := 0
+        verdict result =:= #waiting
+          ifTrue: [self wait: verdict line atLeast: 0]
+          ifFalse: [self end: verdict]
+      ] value;
+      Result error: e -> self failed: e
+    ]
+    nil
+
+  lookAt: step :: PullStep -> PullVerdict =>
+    looks := step visits collect: [:v :: PullVisit | v look]
+    self.step := step
+      withVisits: (looks collect: [:pair |
+        {_, after} := pair
+        after
+      ]
+      )
+    PullVerdict
+      of: (looks collect: [:pair |
+        {verdict, _} := pair
+        verdict
+      ]
+      )
+
+  /// Whatever it is may go away, also a token that has expired: a person sees it in the status.
+  failed: e :: Exception -> Nil =>
+    self.failures := self.failures + 1
+    step := self.step ifNil: [^nil]
+    more := (step leastMs bitShift: (self.failures - 1 min: 10)) min: step mostMs
+    pause := (HostPause in: e) ifNil: [0]
+    why := e hint ifNil: [e message]
+    self wait: "{step urls} can't be looked at: {why take: 500}" atLeast: (more max: pause)
+
+  wait: why :: String atLeast: least :: Integer -> Nil =>
+    step := self.step ifNil: [^nil]
+    now := Time nowMs
+    now >= step deadline ifTrue: [^self end: {#expired, why}]
+    why =:= self.line ifFalse: [
+      self.line := why
+      self.changed := now
+      self.task pullSaid: why!
+    ]
+    pause := (step pauseAfter: now - self.changed) max: least
+    // A last look when the time is over.
+    Timer send: #look to: self after: (pause min: (step deadline - now max: 1))
+    nil
+
+  end: answer :: Object -> Nil =>
+    waiter := self.waiter
+    waiter isNil ifFalse: [waiter reply: answer]
+    self stop
+    nil
