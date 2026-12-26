@@ -13,11 +13,13 @@
 # journal has by then, such as `route-one:1`, and answers so that the task takes
 # the way that scripts/kill_rounds.py expects. A question that comes back after a
 # bad answer is `again-one`.
-sid=session-$$-$(date +%s%N)
+# Milliseconds; `date` of macOS has none.
+now() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }
+sid=session-$$-$(now)
 key=$(basename "$PWD")
 journal=$(dirname "$(dirname "$PWD")")/journal/$key.jsonl
 lost=
-note() { echo "$(date +%s%3N) $1 $$ $key" >> "$FAKE_LOG"; }
+note() { echo "$(now) $1 $$ $key" >> "$FAKE_LOG"; }
 while [ $# -gt 0 ]; do
   if [ "$1" = --resume ]; then
     sid=$2
@@ -27,7 +29,7 @@ while [ $# -gt 0 ]; do
 done
 note start
 # 0.2 to 1.2 seconds
-pause() { sleep "$(awk -v n="$(date +%N | cut -c1-6)" 'BEGIN { print 0.2 + (n % 1000) / 1000 }')"; }
+pause() { sleep "$(awk -v n="$(now)" 'BEGIN { print 0.2 + (n % 1000) / 1000 }')"; }
 choose() { said='{\\"choice\\":\\"'$1'\\",\\"reason\\":\\"because\\"}'; }
 while read -r line; do
   # Like the real CLI: nothing is printed before this request or a prompt.

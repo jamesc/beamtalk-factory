@@ -12,7 +12,7 @@ factory/
 ├── AGENTS.md              # This file
 ├── .github/
 │   ├── copilot-instructions.md
-│   └── workflows/ci.yml
+│   └── workflows/         # ci.yml, and macos.yml once a week
 ├── .mcp.json              # MCP server config (live REPL for agents)
 ├── README.md
 └── .gitignore

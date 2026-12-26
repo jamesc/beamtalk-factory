@@ -202,6 +202,10 @@ just kill-rounds    # kills a real service with kill -9 at random moments; about
 just check-permissions    # tries to get past the permissions, with the real CLIs
 ```
 
+CI runs the first three on Linux for each pull request. On macOS it runs them once a week, and
+by hand with `gh workflow run macos.yml`. A red weekly run opens the issue "The weekly macOS
+run failed", or comments on it.
+
 ## Running
 
 ```bash
