@@ -14,6 +14,10 @@ typed Value subclass: Inbox
   /// Why something may be missing here, or nil.
   field: problem :: String | Nil = nil
 
+  /// How many tasks and missions are open, and how many tasks an agent works on.
+  field: openCount :: Integer = 0
+  field: workingCount :: Integer = 0
+
   /// How much of a question or a reason is shown as its headline.
   class askSize -> Integer => 160
 
@@ -23,13 +27,16 @@ typed Value subclass: Inbox
     found := (MissionData isThere: context)
       ifTrue: [MissionData open: context]
       ifFalse: [Result ok: #()]
-    {missions, trouble} := found match: [
-      Result ok: views -> {self missionsIn: views, nil};
-      Result error: _ -> {#(), "the service does not say which missions there are"}
+    {missions, count, trouble} := found match: [
+      Result ok: views -> {self missionsIn: views, views size, nil};
+      Result error: _ -> {#(), 0, "the service does not say which missions there are"}
     ]
     all :: List(InboxItem) := tasks ++ missions
+    states :: List(TaskStatus) := live isNil ifTrue: [#()] ifFalse: [live values]
     Inbox new: #{
       #items => (all sort: [:a :: InboxItem :b :: InboxItem | a since <= b since]),
+      #openCount => states size + count,
+      #workingCount => (states select: [:s :: TaskStatus | s phase =:= #running]) size,
       #problem => (live isNil
         ifTrue: [
           trouble isNil
@@ -97,7 +104,8 @@ typed Value subclass: Inbox
       {"Adds to", "pull"},
       {"Title", "title"},
       {"Commit", "commit"},
-      {"Changed files", "files"}
+      {"Changed files", "files"},
+      {"Look out", "unusual"}
     )
     facts := named flatMap: [:pair |
       {name, key} := pair
@@ -139,7 +147,7 @@ typed Value subclass: Inbox
       ]
     answers :: List(Tuple(String, Dictionary)) := #({"Try again", #{"command" => "retry"}})
     self base: view
-      |> withAsk: (Excerpt of: reason to: Inbox askSize)
+      |> withAsk: (Excerpt of: reason to: Inbox askSize) capitalize
       |> withQuestion: reason
       |> withFacts: todo ++ calls
       |> withAnswers: answers ++ without ++ #({"Cancel the task", #{"command" => "cancel"}})
@@ -157,7 +165,12 @@ typed Value subclass: Inbox
     asked add: (self limit: view since: at)
 
   class limit: view :: MissionView since: at :: Integer -> InboxItem =>
-    why := view state pausedFor ifNil: [""]
+    s := view state
+    why := s pausedFor ifNil: [""]
+    // Enough for as many again, if that is what is used up.
+    tasks := s isAtTaskLimit ifTrue: [s taskLimit + s plan mostTasks] ifFalse: [s taskLimit]
+    tokens := s tokenLimit
+    more := (tokens isNil or: [s isAtTaskLimit]) ifTrue: [tokens] ifFalse: [tokens * 2]
     self base: view event: view state lastEventId
       |> withKind: #limit
       |> withSince: at
@@ -165,7 +178,7 @@ typed Value subclass: Inbox
       |> withQuestion: why
       |> withWhy: why
       |> withAnswers: #(
-        {"Go on", #{"command" => "resume"}},
+        {"Go on", #{"command" => "resume", "tasks" => tasks, "tokens" => more}},
         {"Cancel the mission", #{"command" => "cancel"}}
       )
 
@@ -194,22 +207,46 @@ typed Value subclass: Inbox
           {self nameOf: word goal: number =:= s goalQuestion, #{"answer" => word}}
         ]
       )
-    number =:= s goalQuestion ifTrue: [^item withAsk: "Is the goal reached?"]
+    number =:= s goalQuestion ifTrue: [
+      ^item withAsk: "Is the goal reached?"
+        |> withFacts: (item facts add: {
+          "What follows",
+          "A yes ends the mission. ""Not yet"" pauses it."
+        }
+        )
+    ]
     step := s asked at: number ifAbsent: [nil]
     step isNil ifTrue: [^self failure: number of: s on: item]
     task := step task
     task isNil ifFalse: [
       ^item withAsk: "May the task ""{task name}"" start?"
-        |> withFacts: (item facts add: {"Its text", task text})
+        |> withFacts: item facts
+          ++ #(
+            {"Its text", task text},
+            {
+              "What follows",
+              "A yes starts the task, and its agent gets your words. With a no the mission goes on without it, and asks again if other tasks wait for it."
+            }
+          )
     ]
     names := step wave tasks collect: [:t :: PlannedTask | t name]
     item withAsk: "May the wave ""{step wave name}"" start?"
-      |> withFacts: (item facts add: {"Would start", names join: ", "})
+      |> withFacts: item facts
+        ++ #(
+          {"Would start", names join: ", "},
+          {"What follows", "A yes starts the wave. A no pauses the mission."}
+        )
 
   class failure: number :: Integer of: s :: MissionState on: item :: InboxItem -> InboxItem =>
     t := s tasks detect: [:each :: MissionTask | each question =:= number] ifNone: [nil]
     t isNil ifTrue: [^item withAsk: (Excerpt of: item question to: Inbox askSize)]
-    item withAsk: """{t name}"" did not work out. Try it again?" |> withWhy: t how
+    item withAsk: """{t name}"" did not work out. Try it again?"
+      |> withWhy: t how
+      |> withFacts: (item facts add: {
+        "What follows",
+        "A new task gets your words. Or the mission goes on without it."
+      }
+      )
 
   class nameOf: word :: String goal: isGoal :: Boolean -> String =>
     word match: [
@@ -219,6 +256,10 @@ typed Value subclass: Inbox
       "without" -> "Go on without it";
       other -> other
     ]
+
+  /// The item with this key, or nil: it was answered, or something else is asked now.
+  item: key :: String -> InboxItem | Nil =>
+    self.items detect: [:i :: InboxItem | i key =:= key] ifNone: [nil]
 
   asJson -> Dictionary =>
     #{"count" => self.items size, "items" => (self.items collect: [:i :: InboxItem | i asJson])}

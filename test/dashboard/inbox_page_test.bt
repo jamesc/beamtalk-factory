@@ -1,0 +1,271 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The page of the inbox: every kind of question, and what its form does.
+TestCase subclass: InboxPageTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  page: query => (self.fx get: "/" query: query) body
+
+  script => "<script>alert(1)</script>"
+
+  /// Every value as a browser sends it.
+  post: fields =>
+    self post: fields headers: #(#("origin", "http://127.0.0.1:8630"))
+
+  post: fields headers: headers =>
+    pairs := fields keys asList collect: [:key | "{key}={Html address: (fields at: key)}"]
+    self.fx
+      request: "POST"
+      path: "/inbox"
+      headers: #(#("content-type", "application/x-www-form-urlencoded")) ++ headers
+      body: (pairs join: "&")
+      query: #{}
+
+  send: key with: fields =>
+    self post: (fields merge: #{"token" => "secret-token", "key" => key})
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  /// The task `id` waits at the gate `signoff`, whose question is the last record.
+  asks: id prompt: prompt =>
+    opened := JournalEvent
+      gateOpened: "verify"
+      gate: "signoff"
+      prompt: prompt
+      reason: "It is large."
+    events := (self.fx built: "Mend {id}" through: #({"build", "Done."}, {"verify", "All is well."})
+    ) add: opened
+    self.fx write: id events: events
+    TaskStatus new: #{
+      #taskId => id,
+      #phase => #gate,
+      #gate => (OpenedGate new: #{
+        #stage => "verify",
+        #name => "signoff",
+        #prompt => prompt,
+        #outputs => "yes or no",
+        #reason => "It is large.",
+        #event => events size
+      }
+      )
+    }
+
+  asksToPush: id =>
+    question := PushQuestion new: #{
+      #commit => "c1",
+      #repository => "acme/app",
+      #branch => "factory/task",
+      #prompt => "Shall the service push?\n\nAll its files.",
+      #facts => #{
+        "commits" => "2",
+        "pull" => "",
+        "files" => "3",
+        "unusual" => "It changes a workflow."
+      }
+    }
+    events := (self.fx built: "Push {id}" through: #({"build", "a"}, {"verify", "b"}, {"push", nil})
+    ) add: (question eventIn: "push")
+    self.fx write: id events: events
+    gate := (question withEvent: events size) openedIn: "push"
+    TaskStatus new: #{#taskId => id, #phase => #gate, #gate => gate}
+
+  held: id more: more =>
+    self.fx write: id events: (self.fx running: "Hold {id}" turns: 0)
+    TaskStatus new: (#{#taskId => id, #phase => #held, #reason => "No luck."} merge: more)
+
+  testAllKindsOfTasksAreListed =>
+    self.fx dispatcher report: #(
+      self asks: "t-1" prompt: "Is it right?",
+      self asksToPush: "t-2",
+      self held: "t-3" more: #{}
+    )
+    html := self page: #{}
+    self
+      has: html
+      all: #(
+        "3 questions wait for you", "Inbox <span>3</span>", "Issues <span>3</span>",
+        "No agent is working", "Decision", "Push", "Held", "Is it right?",
+        "Push 2 commits and open a pull request?", "No luck.", "href=""/?q=t-2%3A10%3Apush"""
+      )
+    // The first is shown, and nothing takes away what is typed.
+    self
+      has: html
+      all: #("value=""t-1:8:gate""", "<textarea name=""words""")
+    self deny: (html includesSubstring: "http-equiv")
+
+  testAGateHasTheFactsAndAnyAnswer =>
+    self.fx dispatcher report: #(self asks: "t-1" prompt: "Is it right?")
+    html := self page: #{"q" => "t-1:8:gate"}
+    self
+      has: html
+      all: #(
+        "class=""inbox one""", "aria-current=""step""><b>verify</b><span>All is well.</span>",
+        "<h2>Is it right?</h2>", "It is large.", "From verify", "yes or no", "Build it",
+        "value=""secret-token"""
+      )
+    done := self send: "t-1:8:gate" with: #{"words" => "no:\r\n<keep> it "}
+    self assert: done status equals: 303
+    self assert: (done headers includes: #("location", "/?sent=t-1%3A8%3Agate"))
+    given := GateAnswer
+      gate: "signoff"
+      answer: "no:\n<keep> it "
+      who: "a user of the dashboard"
+      through: "the dashboard"
+    self assert: self.fx dispatcher answers equals: #(#("t-1", given, 8))
+
+  testAPushIsAnsweredWithItsButtons =>
+    self.fx dispatcher report: #(self asksToPush: "t-1")
+    html := self page: #{}
+    self
+      has: html
+      all: #(
+        "<dt>Look out</dt><dd><div class=""text"">It changes a workflow.</div>", "acme/app",
+        "All its files.", "value=""yes"" class=""first"">Push it<", "value=""no"">Don&#39;t push<"
+      )
+    self
+      assert: (self send: "t-1:10:push" with: #{"choice" => "yes", "words" => " "}) status
+      equals: 303
+    #(_, given, event) := self.fx dispatcher answers first
+    self assert: {given gate, given answer, event} equals: {"push", "yes", 10}
+    // Words beside a button would be lost.
+    both := self send: "t-1:10:push" with: #{"choice" => "yes", "words" => "but <b> first"}
+    self assert: both status equals: 400
+    self has: both body all: #("Nothing was sent", ">but &lt;b&gt; first</textarea>")
+    self assert: self.fx dispatcher answers size equals: 1
+
+  testAHeldTaskIsRetriedOrCancelled =>
+    failed := Dependency new: #{#taskId => "t-0", #number => 7, #state => #failed}
+    self.fx dispatcher report: #(
+      self held: "t-1" more: #{#action => "Mend it", #after => #(failed)}
+    )
+    html := self page: #{}
+    self has: html all: #("Mend it", "Try again", "Go on without 7", "Cancel the task …")
+    self deny: (html includesSubstring: "<textarea")
+    #("Try again", "Go on without 7", "Cancel the task") do: [:choice |
+      self assert: (self send: "t-1:3:held" with: #{"choice" => choice}) status equals: 303
+    ]
+    self
+      assert: self.fx dispatcher commands
+      equals: #({#retry, "t-1"}, {#without, "t-0"}, {#cancel, "t-1"})
+    #("yes", "") do: [:choice |
+      self assert: (self send: "t-1:3:held" with: #{"choice" => choice}) status equals: 400
+    ]
+    self assert: self.fx dispatcher commands size equals: 3
+
+  testAnAnswerToAnOldQuestionIsRefusedAndKept =>
+    self.fx dispatcher report: #(self asks: "t-1" prompt: "Is it right?")
+    old := self send: "t-1:5:gate" with: #{"words" => "yes, " ++ self script}
+    self assert: old status equals: 409
+    self assert: self.fx dispatcher answers equals: #()
+    self
+      has: old body
+      all: #("so nothing was sent", "readonly>yes, &lt;script&gt;", "<h2>Is it right?</h2>")
+    // It isn't in the field for the question that is asked now.
+    self
+      has: old body
+      all: #("name=""words"" rows=""4""></textarea>")
+    #("", "t-1", "t-1:8", "t-1:8:gate:x", "../x:1:gate", "M1:4:mission")
+      do: [:key | self assert: (self send: key with: #{"words" => "yes"}) status equals: 409]
+    self assert: self.fx dispatcher answers equals: #()
+
+  testARefusedAnswerKeepsWhatWasTyped =>
+    self.fx dispatcher report: #(self asks: "t-1" prompt: "Is it right?")
+    #({#resource_error, 503}, {#timeout_error, 504}) do: [:pair |
+      {kind, status} := pair
+      self.fx dispatcher failWith: kind
+      response := self send: "t-1:8:gate" with: #{"words" => "my words"}
+      self assert: response status equals: status
+      self has: response body all: #("role=""alert""", ">my words</textarea>")
+    ]
+    self.fx dispatcher failWith: nil
+    self assert: (self send: "t-1:8:gate" with: #{"words" => " "}) status equals: 400
+
+  testAServiceThatIsGoneTakesNothing =>
+    self.fx dispatcher report: #(self asks: "t-1" prompt: "Is it right?")
+    self.fx dispatcher stop
+    response := self send: "t-1:8:gate" with: #{"words" => "my words"}
+    self assert: response status equals: 503
+    self has: response body all: #("Nothing was sent", "readonly>my words</textarea>")
+    self has: (self page: #{}) all: #("Something may be missing")
+
+  /// As from a page that was loaded before the service was started again.
+  testAFormWithAnotherTokenSendsNothing =>
+    self.fx dispatcher report: #(self asks: "t-1" prompt: "Is it right?")
+    old := #{"token" => "guess", "key" => "t-1:8:gate", "words" => "my words"}
+    response := self post: old
+    self assert: response status equals: 403
+    self has: response body all: #("out of date", ">my words</textarea>", "value=""secret-token""")
+    evil := #(#("origin", "http://evil.example"))
+    other := self post: (old at: "token" put: "secret-token") headers: evil
+    self assert: other status equals: 403
+    self deny: (other body includesSubstring: "my words")
+    self assert: self.fx dispatcher answers equals: #()
+
+  /// The line about it comes from the journal, and the same form again changes nothing.
+  testAfterAnAnswerTheNextQuestionShows =>
+    asked := self asks: "t-1" prompt: "Is it right?"
+    self.fx dispatcher report: #(self asks: "t-2" prompt: "And this?")
+    answered := JournalEvent
+      gateAnswered: "signoff"
+      answer: "yes, " ++ self script
+      who: "w"
+      through: "t"
+    self.fx write: asked taskId events: #(answered)
+    html := self page: #{"sent" => "t-1:8:gate"}
+    self
+      has: html
+      all: #(
+        "Sent for t-1, Mend t-1: yes, &lt;script&gt;", "<h2>And this?</h2>", "1 question waits"
+      )
+    again := self send: "t-1:8:gate" with: #{"words" => "yes, " ++ self script}
+    self assert: again status equals: 303
+    self assert: (self send: "t-1:8:gate" with: #{"words" => "no"}) status equals: 409
+    self assert: self.fx dispatcher answers equals: #()
+    #("t-9:8:gate", self script, "t-1", "M7:1:mission")
+      do: [:key | self deny: ((self page: #{"sent" => key}) includesSubstring: "Sent for")]
+
+  testHostileTextIsEscaped =>
+    // It would turn what follows round.
+    turned := String fromCodePoint: 8238
+    evil := self script ++ """ onmouseover='x' " ++ turned
+    self.fx dispatcher report: #(
+      self asks: "t-1" prompt: evil,
+      self held: "t-2" more: #{#reason => evil, #action => evil, #refused => #(evil)}
+    )
+    #(#{}, #{"q" => "t-2:3:held"}, #{"q" => evil}, #{"sent" => evil}) do: [:query |
+      html := self page: query
+      self deny: (html includesSubstring: "<script")
+      self deny: (html includesSubstring: "onmouseover='")
+      self deny: (html includesSubstring: turned)
+    ]
+
+  testOnlyWebAddressesAreLinks =>
+    self
+      assert: (Html value: "https://github.com/a/b/pull/7")
+      equals: "<a href=""https://github.com/a/b/pull/7"">https://github.com/a/b/pull/7</a>"
+    #(
+      "javascript:alert(1)", "data:text/html,x", "https://", "//evil.example", "see https://a.b",
+      "https://a.b/ x", "https://a.b\nx"
+    )
+      do: [:text | self deny: ((Html value: text) includesSubstring: "<a ")]
+    self
+      assert: (Html value: "http://a/""><script>")
+      equals: "<a href=""http://a/&quot;&gt;&lt;script&gt;"">http://a/&quot;&gt;&lt;script&gt;</a>"
+
+  testThePatchIsEscapedAndColoured =>
+    self
+      assert: (#("+<b>", "-x", " y", "@@ -1 +1 @@", "") collect: [:l | PatchView line: l])
+      equals: #(
+        "<span class=""a"">+&lt;b&gt;</span>", "<span class=""d"">-x</span>", " y",
+        "<span class=""h"">@@ -1 +1 @@</span>", ""
+      )
