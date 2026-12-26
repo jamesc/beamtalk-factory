@@ -342,7 +342,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   and a build from before `--after`, which would otherwise start them at once. Files of
   tasks with exit checks have format 4, as an older build would leave the checks out, and
   those of tasks that wait for their pull request format 5. All
-  other files keep format 1.
+  other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
+  records of format 6. An older build doesn't start with one of those in the journal directory, and says
+  which task it is.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
@@ -472,6 +474,33 @@ factory open 1                      # its page of the dashboard in the browser
 - `watch` waits up to a minute for a service that starts again.
 - Control characters in what agents wrote are replaced before they reach your
   terminal.
+
+### Telling a task something
+
+You can tell a task something at any time before its end: while its agent works, while it waits or is
+queued, and while it is held. For now only over the [JSON API](#the-dashboard):
+
+```bash
+curl -H 'Content-Type: application/json' -d '{"text": "Keep the old column."}' \
+  http://127.0.0.1:<port>/api/tasks/<task>/tell
+```
+
+It is recorded at once, word for word, with who said it and through what. The answer's `counts` says from when
+it counts:
+
+- **The next turn that does a stage's work gets it, and so does every one after that.** A turn that is under
+  way isn't cut off. When it is over, the same agent gets one more turn for what you said, before the
+  stage's checks and what comes after. A stage that holds other stages, or that pushes, has no
+  agent for that; there the next stage gets it. If no stage follows, no agent does.
+- **It is no answer at a gate**, whatever it says. The question stays open, also the one before a push. The agent that
+  chooses how the work goes on doesn't get it either, so "skip the review" doesn't change the way.
+- **It gives no permission.** What an agent may do is only in your permissions file.
+- **A held task stays held** until you let it go on.
+- **Each time that an agent gets it is in the journal**, before it is sent. After a crash in the middle of a turn that turn is
+  sent again, and then there are two such records.
+
+One instruction can have 32 KiB, and all of a task 64 KiB. The journal keeps them unmasked, so don't put a
+secret in one. As with answers at a gate, a program that runs under your account can send one too.
 
 ### Checks that a stage has to pass
 
@@ -1149,6 +1178,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers |
+| `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
 | `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
 | `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |
 | `POST /api/missions` | `{"plan": "<the file>"}` starts one; with `"ifNotOpen": true` only if no open one has the same name (409 and its `id` otherwise); with `"dryRun": true` it only says what the plan is |
