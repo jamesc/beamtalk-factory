@@ -493,10 +493,13 @@ them, so it needs no network.
 
 A worker can get plugins for Claude Code, from a repository at a full commit. The Open
 Factory Spec has none, so they are declared under its extension key, `x-beamtalk`; other
-runtimes ignore that. *Being built:* the parts below exist, but no definition can name a
-plugin yet.
+runtimes ignore that. `ofs` checks the declaration. A worker with another harness than Claude
+Code is refused.
 
 **Fetching** is that of the [imports](#imports-from-other-repositories), with the same cache.
+Only plugins that a worker has are fetched. `WorkerPlugins` then puts what each worker gets
+into the loaded definition, by the worker's permission level. So a run needs neither the cache
+nor the network, and a plugin that is refused is a problem of the definition.
 
 **The agent gets a copy** that the factory made (`PluginReader`), never the fetched
 directory. The copy has what is known to be harmless. A component that a later version of
@@ -630,7 +633,7 @@ changing the journal.
 | Benchmarks | Third phase | Loaded and validated; not run |
 | Imports of skills from Git | Yes | [Built](#imports-from-other-repositories) |
 | Imports of all else, and `extends` | Third phase | Rejected at load |
-| Plugins for Claude Code | Yes, as an extension | [Being built](#agent-plugins) |
+| Plugins for Claude Code | Yes, as an extension | [Built](#agent-plugins) |
 | Warp-hosted components (`warp/…`) | Never | Rejected at load |
 
 "Rejected at load" always names the file and field.
