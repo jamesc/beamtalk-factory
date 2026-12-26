@@ -1,28 +1,76 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// DashboardGuard — keeps other web pages away from the dashboard.
+/// DashboardGuard — says whether a request gets in, before anything else looks at it.
 ///
-/// A page the user has open anywhere can send requests to the loopback
-/// interface, so:
+/// There are two ports, both on 127.0.0.1. The one for other devices is behind
+/// `tailscale serve`; see `RemoteAccess`. There every request needs a login that is
+/// allowed (`TailscaleLogin` finds it), `Host` must be the public address, and all but
+/// GET and HEAD need its `Origin`, or another web page could use the login.
+///
+/// The port for this machine keeps other web pages away. A page the user has open
+/// anywhere can send requests to the loopback interface, so:
 ///
 /// - **Host** must name the loopback interface and the port, on reads too.
 ///   That is the defence against DNS rebinding, where another site's name
 ///   resolves to 127.0.0.1 and the browser lets its page read the answers.
 /// - **Origin**, which a browser sends with a POST, must be the dashboard's own.
+/// - No header may say that a proxy passed it on. `tailscale serve` leaves `Host` as the
+///   client wrote it, so if it were pointed at this port, that would be no protection.
 ///
 /// The start form also sends back a token, and the JSON API takes only
 /// `application/json`, which another origin can't send without asking first.
 ///
-/// It does not authenticate: any program or user on this machine can use the
-/// dashboard. `ServiceEntry` has a secret that only the service's user can read,
-/// for a check that is still to come.
+/// That port does not authenticate: any program or user on this machine can use it.
+/// Such a program can also call the other one and make up the header with the login.
+/// `ServiceEntry` has a secret that only the service's user can read, for a check that
+/// is still to come.
 ///
 /// ## Examples
 /// ```beamtalk
 /// DashboardGuard hosts: 8630 // => #("127.0.0.1:8630", "localhost:8630")
 /// ```
 typed Object subclass: DashboardGuard
+
+  /// `context` with the login if there is one, or why `request` is refused.
+  class admit: request :: HTTPRequest
+      to: context :: DashboardContext -> Result(DashboardContext, String) =>
+    remote := context remote
+    remote isNil ifTrue: [^self admitLocal: request to: context]
+    remote login loginOf: request
+      |> andThen: [:login :: String | self admitRemote: request as: login to: context]
+
+  class admitRemote: request :: HTTPRequest
+      as: login :: String
+      to: context :: DashboardContext -> Result(DashboardContext, String) =>
+    remote := context remote
+    (self header: "host" of: request) =:= #(remote host)
+      ifFalse: [^Result error: "This dashboard answers to {remote url} only."]
+    ((self onlyReads: request) or: [(self header: "origin" of: request) =:= #(remote url)])
+      ifFalse: [^Result error: "A request from another origin is refused."]
+    Result ok: (context withLogin: login)
+
+  class admitLocal: request :: HTTPRequest
+      to: context :: DashboardContext -> Result(DashboardContext, String) =>
+    port := context port
+    (self isOwnHost: request port: port)
+      ifFalse: [^Result error: "This dashboard answers to 127.0.0.1 and localhost only."]
+    (self isPassedOn: request) ifTrue: [
+      ^Result error: "This port is for this machine only, and the request came through a proxy. `tailscale serve` must point to the port that FACTORY_REMOTE_PORT names."
+    ]
+    ((self onlyReads: request) or: [self isOwnOrigin: request port: port])
+      ifFalse: [^Result error: "A request from another origin is refused."]
+    Result ok: context
+
+  class onlyReads: request :: HTTPRequest -> Boolean =>
+    #("GET", "HEAD") includes: request method
+
+  /// Whether it has a header that `tailscale serve` or Funnel adds to every request.
+  class isPassedOn: request :: HTTPRequest -> Boolean =>
+    request headers anySatisfy: [:pair :: List(String) |
+      name := pair first lowercase
+      (name startsWith: "x-forwarded-") or: [name startsWith: "tailscale-"]
+    ]
 
   class hosts: port :: Integer -> List(String) =>
     own := #("127.0.0.1:{port}", "localhost:{port}")

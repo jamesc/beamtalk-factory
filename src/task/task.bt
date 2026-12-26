@@ -154,6 +154,10 @@ typed Server subclass: Task
   /// or a stage on disk, not by a run that ended without one.
   state: goAhead :: Boolean = false
   state: cancelling :: Boolean = false
+  /// Who asked first for that, if it is known.
+  state: canceller :: Asker | Nil = nil
+  /// Who had it go on since the last event, as far as that is known.
+  state: retries :: List(Asker) = #()
   /// A person asked for it to go on, and the dispatcher has not heard it yet.
   state: retried :: Boolean = false
   /// The harness of the last run, or of the next once it is known.
@@ -272,8 +276,12 @@ typed Server subclass: Task
 
   /// Stops the run and closes the task. The dispatcher tells those who asked,
   /// once this actor has ended.
-  cancel -> Nil =>
+  cancel -> Nil => self cancelBy: nil
+
+  /// `asker` is recorded with it.
+  cancelBy: asker :: Asker | Nil -> Nil =>
     self retryRefused: "task {self.taskId} is being cancelled"
+    self.canceller isNil ifTrue: [self.canceller := asker]
     self.cancelling := true
     self unhold
     self stopRun
@@ -282,11 +290,15 @@ typed Server subclass: Task
   /// Lets a held task go on, for one more attempt if it was at the limit.
   /// `waiter` hears false if it was not held, true once the journal has shown
   /// nothing against it, or the reason why it is held again.
-  retryFor: waiter :: ReplyTo -> Nil =>
+  retryFor: waiter :: ReplyTo -> Nil => self retryFor: waiter by: nil
+
+  /// `asker` is recorded with the next event.
+  retryFor: waiter :: ReplyTo by: asker :: Asker | Nil -> Nil =>
     self.heldFor isNil ifTrue: [
       waiter reply: false
       ^nil
     ]
+    asker isNil ifFalse: [self.retries := self.retries add: asker]
     self.retriers := self.retriers add: waiter
     self.retriesSignIn := self.signedOut
     self.modelSeen := false
@@ -477,7 +489,8 @@ typed Server subclass: Task
 
   // --- The journal ---
   write: event :: JournalEvent -> Nil =>
-    self.outbox := self.outbox add: event
+    self.outbox := self.outbox add: (event retriedBy: self.retries)
+    self.retries := #()
     self pump
 
   /// Asks the journal; the answer goes to `on:answer:`, also if its process is
@@ -672,7 +685,7 @@ typed Server subclass: Task
     self.position isClosed ifTrue: [^self over]
     self.cancelling ifTrue: [
       self.position lastEventId =:= 0 ifTrue: [^self over]
-      ^self write: (JournalEvent taskCancelled: "cancelled by a person")
+      ^self write: ((JournalEvent taskCancelled: "cancelled by a person") by: self.canceller)
     ]
     (self.run notNil and: [self.asked notNil or: [self.ending]]) ifTrue: [^nil]
     self.pushCall isNil ifFalse: [^nil]
@@ -769,6 +782,10 @@ typed Server subclass: Task
 
   /// A person lets it go on without `ids`. `waiter` hears true once that is on disk.
   goOnWithout: ids :: List(String) for: waiter :: ReplyTo -> Nil =>
+    self goOnWithout: ids for: waiter by: nil
+
+  /// `asker` is recorded with it.
+  goOnWithout: ids :: List(String) for: waiter :: ReplyTo by: asker :: Asker | Nil -> Nil =>
     open := self.position after reject: [:d :: Dependency | d isSettled]
     named := open select: [:d :: Dependency | ids includes: d taskId]
     why := self.cancelling
@@ -789,11 +806,12 @@ typed Server subclass: Task
     ]
     self.answerers := self.answerers add: waiter
     events := named collect: [:d :: Dependency |
-      JournalEvent
+      (JournalEvent
         dependencyFound: d taskId
         state: #dropped
         how: "a person let it go on without {d name}"
         pullRequests: #()
+      ) by: asker
     ]
     self.outbox := self.outbox ++ events
     self isHeld ifFalse: [^self pump]

@@ -228,6 +228,9 @@ for a few seconds.
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it is held as a possible loop; a retry allows as many again | 50 |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
+| `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
+| `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
+| `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
 | `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) | none: `edit` for all, no pushes |
 
 Commands go to that service with `--connect`. One that is sent while the service
@@ -1025,7 +1028,7 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   is wrong. 503 with `Retry-After`: not now, for example while the definition is
   loading. 504: no answer came, and it may have been done, so look before you try
   again.
-- **Who can use it.** It listens on the loopback address only and has no login:
+- **Who can use it.** This port listens on the loopback address only and has no login:
   every program and user on the machine can read it, the changes in the
   workspaces included, start, cancel and retry tasks and answer at a gate, and that includes an agent that is allowed to make HTTP requests. The
   journal says of such an answer only that it came through the dashboard or the JSON API. Turn it
@@ -1040,12 +1043,74 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   nothing asks for it, so it protects nothing. A service that got this build by
   `:sync` has the file from its next start on.
 - **Only this machine** can reach it: it listens on 127.0.0.1, and there is no
-  setting for another address, since it has no login yet.
+  setting for another address. Other devices use
+  [a port of their own](#the-dashboard-on-your-phone), which has a login.
 - **Other web pages** can't use it through your browser: requests must name
-  127.0.0.1 or localhost as `Host`, a POST from another origin is refused, the
+  127.0.0.1 or localhost as `Host` and not come through a proxy, a POST from another origin is refused, the
   form needs its token and the API takes `application/json` only.
 - **A port that is taken** doesn't stop the service. The log and `status` say
   so, and the dashboard appears once the port is free.
+
+### The dashboard on your phone
+
+With [Tailscale](https://tailscale.com) on this machine and on your phone, you can use
+the dashboard from there. `tailscale serve` gives it an `https` address that only your
+tailnet can reach, and tells the factory who is signed in on the device. The factory
+lets in the logins that you name, on a second port, and nobody else.
+
+1. **Find the address and your login.** On this machine, `tailscale status --json` shows the
+   address as `DNSName` under `Self` (leave out the dot at the end) and the logins as
+   `LoginName` under `User`.
+2. **Start the service with both.** One that runs needs a restart: `beamtalk workspace stop`
+   first.
+
+   ```bash
+   export FACTORY_REMOTE_URL=https://machine.tailnet.ts.net
+   export FACTORY_REMOTE_LOGINS=ann@example.com
+   beamtalk run .
+   ```
+
+3. **Point Tailscale to the second port**, 8631. If Tailscale says that HTTPS isn't enabled for your
+   tailnet, follow the link that it shows.
+
+   ```bash
+   tailscale serve --bg 8631
+   ```
+
+4. **Check that it works.** `tailscale serve status` must show your address with
+   `proxy http://127.0.0.1:8631`, and the factory's `status` no problem with a
+   `FACTORY_REMOTE_` variable. This has no login, so it must print 403:
+
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8631/
+   ```
+
+   Then open the address on your phone. If you are refused there, the page says why, and
+   with which login you came: `FACTORY_REMOTE_LOGINS` needs it in the same spelling.
+5. **Put it on the home screen.** iPhone: in Safari, Share, then *Add to Home Screen*.
+   Android: in Chrome, the menu, then *Add to Home screen*. Tailscale must be
+   connected on the phone whenever you open it.
+
+**To turn it off**, enter `tailscale serve --https=443 off`, and start the service again without the
+`FACTORY_REMOTE_` variables. The first alone already ends the access from other devices.
+
+- **Every request needs a login that is on the list**, the JSON API and error pages
+  included. Devices with a tag have none, nor does what comes through Funnel, so they are
+  refused. A login that isn't plain ASCII can't be used.
+- **The journal has the login** as `who`, with an answer, a start, a cancel and the commands
+  for a mission. A retry has no record of its own: the next record of the task names who
+  asked for it, under `retried`. The agents are told who answered at a gate, so they see that login.
+- **Whoever holds the unlocked phone** can use the dashboard, as there is no password besides
+  Tailscale's login.
+- **It is no protection from programs on this machine**, the agents included. They can call
+  the second port and make up the header with the login, so `who` in the journal
+  is no proof against them. They can already use the first port without one.
+  `FACTORY_DASHBOARD_PORT=off` turns only the first one off.
+- **Only use `tailscale serve` as above.** With `--tcp` or `--tls-terminated-tcp` it
+  passes on what a device sends without looking at it. Any device that reaches it could then make up a
+  login, and the factory can't tell. Don't put another proxy in front of this port either.
+- **Never point `tailscale serve` or Funnel at the first port**, 8630. The factory refuses requests with
+  the headers that these add, but that port has no login.
 
 ### On your own machine
 
