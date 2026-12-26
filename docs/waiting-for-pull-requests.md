@@ -37,9 +37,11 @@ is data with a position, and needs no replay of code.
 **When to look again:** if a task has to wait for several things at once, if a third thing outside has to be asked
 with rules of its own, or if a wait here loses or repeats something that a test didn't foresee.
 
-**What follows for BT-7227** with the own journal:
+**What was built** with the own journal (`SPEC.md`, "Waiting for the pull request"):
 
-- The task writes an event when what it knows changes, never for a question that changed nothing.
-- The dispatcher asks for all tasks, one question at a time, as it does for merges, and keeps the pauses and the
-  host's `ETag`s in memory. A restart costs one early question for each task.
-- The time limit counts from the push, which is in the journal, so a restart doesn't start it again.
+- The task writes an event when the wait begins and when something came of it, never for a question that changed
+  nothing.
+- Each waiting task has a small process of its own that asks, not the dispatcher. So a slow answer about one pull
+  request holds up no other, and the pauses and the host's `ETag`s go away with the wait. A restart costs one early
+  question for each task.
+- The time limit counts from the beginning of the wait, which is in the journal, so a restart doesn't start it again.
