@@ -184,8 +184,6 @@ def check_all(factory, service, base):
     check("status --all lists the tasks that are over",
           code == 0 and "completed" in over and "333333  cancelled" in over and not long, (code, out, err))
 
-    check_plan(factory, service, base)
-
     code, out, err = factory("dance")
     check("wrong usage has the exit code 2", code == 2, (code, out, err))
     piped = subprocess.run(f"'{factory.path}' help | head -1", shell=True, capture_output=True, text=True,
@@ -203,57 +201,180 @@ def check_all(factory, service, base):
 
 PLAN = """mission: Greetings
 goal: The program greets.
+limits: {atOnce: 2, tasks: 4}
 waves:
   - name: build
     tasks:
       use: {text: Use the greeting., after: [make]}
       make: {text: Make the greeting.}
+      doc: {text: Describe the greeting.}
   - name: clean
     tasks:
       tidy: {text: Tidy up.}
 """
 
 
-def check_plan(factory, service, base):
-    plan = base + "/plan.yaml"
-    write(plan, PLAN.replace("[make]", "[made]"))
-    code, out, err = factory("mission", "start", plan)
-    check("a plan with a mistake is refused", code == 1 and "'made', which is not in the plan" in err,
-          (code, out, err))
-    write(plan, PLAN)
-    code, out = factory.typing("n", "mission", "start", plan)
-    check("mission start asks first", code == 1 and "3 tasks in 2 waves" in out and "Start 3 tasks?" in out,
-          (code, out))
-    code, answer = factory.json("mission", "start", plan)
-    ids = {t["name"]: t["id"] for t in answer.get("tasks", [])}
-    check("mission start starts all tasks", code == 0 and len(ids) == 3, (code, answer))
-    code, again = factory.json("mission", "start", plan)
-    check("mission start starts none of them twice",
-          code == 0 and {t["name"]: t["id"] for t in again.get("tasks", [])} == ids
-          and not any(t["started"] for t in again["tasks"]), (code, again))
-    code, out, err = factory("watch", ids.get("tidy", "none"))
-    began = {name: [e["at"] for e in service.events(task) if e["kind"] == "RunStarted"][:1]
-             for name, task in ids.items()}
-    ended = {name: [e["at"] for e in service.events(task) if e["kind"] == "TaskCompleted"]
-             for name, task in ids.items()}
-    check("each task began when those it waits for were completed",
-          code == 0 and ended["make"] <= began["use"] and ended["use"] <= began["tidy"] and ended["tidy"] != [],
-          (code, out, err, began, ended))
-    code, again = factory.json("mission", "start", plan)
-    check("mission start knows completed tasks",
-          code == 0 and [t["id"] for t in again.get("tasks", [])] == [ids["use"], ids["make"], ids["tidy"]],
-          (code, again))
+class MissionCheck:
+    """One mission from its start to its end, whose service is killed all the time."""
+
+    def __init__(self, factory, service, base):
+        self.factory = factory
+        self.service = service
+        self.plan = base + "/plan.yaml"
+        self.pid = None
+        # While this file is there no agent ends its turn.
+        self.hold = base + "/hold"
+        agent = read(base + "/bin/claude")
+        held = agent.replace("\npause() {", f"\npause() {{ while [ -e '{self.hold}' ] && kill -0 $PPID; do sleep 0.2; done;")
+        assert held != agent
+        write(base + "/bin/claude", held)
+
+    def restart(self):
+        self.service.kill(self.pid)
+        self.up()
+
+    def up(self):
+        self.pid = self.service.start()
+        end = time.time() + 40
+        while self.factory("status")[0] != 0 and time.time() < end:
+            time.sleep(0.2)
+
+    def show(self):
+        return self.factory.json("mission", "show", "M1")[1]
+
+    def until(self, wanted, seconds=90):
+        """The mission once `wanted` holds, or as it was last seen."""
+        end = time.time() + seconds
+        seen = self.show()
+        while not (seen.get("id") and wanted(seen)) and time.time() < end:
+            time.sleep(0.3)
+            seen = self.show()
+        return seen
+
+    def created(self):
+        """Mission, name and try of every task in the journal of the tasks."""
+        found = []
+        for name in sorted(os.listdir(self.service.data + "/journal")):
+            if name.endswith(".jsonl"):
+                key = self.service.events(name[:-6])[0]["data"].get("mission")
+                if key:
+                    found.append((key["id"], key["name"], key["try"]))
+        return sorted(found)
+
+    def run(self):
+        factory = self.factory
+        self.up()
+        write(self.plan, PLAN.replace("[make]", "[made]"))
+        code, out, err = factory("mission", "start", self.plan)
+        check("a plan with a mistake is refused", code == 1 and "'made', which is not in the plan" in err,
+              (code, out, err))
+        write(self.plan, PLAN)
+        code, out = factory.typing("n", "mission", "start", self.plan)
+        check("mission start shows the plan and asks",
+              code == 1 and "4 tasks in 2 waves" in out and "Start this mission?" in out, (code, out))
+        write(self.hold, "")
+        code, answer = factory.json("mission", "start", self.plan)
+        check("mission start", code == 0 and answer.get("id") == "M1", (code, answer))
+        code, out, err = factory("mission", "start", self.plan)
+        check("a mission with the same name isn't started again", code == 1 and "--again" in err, (code, out, err))
+
+        for wait in [0, 0.2, 0.7, 1.5]:
+            time.sleep(wait)
+            self.restart()
+        seen = self.until(lambda m: any(t["says"] == "running" for t in m["tasks"]))
+        under = [t for t in seen["tasks"] if t["state"] == "started"]
+        check("a killed mission goes on, with no more tasks at once than it may", 1 <= len(under) <= 2, seen)
+        code, out, err = factory("status")
+        check("status shows the mission and whose the tasks are",
+              code == 0 and "M1  running" in out and "M1/" in out and max(map(len, out.split("\n"))) <= 80,
+              (code, out, err))
+
+        name = under[0]["name"]
+        factory("cancel", under[0]["id"])
+        seen = self.until(lambda m: m["questions"])
+        asked = seen.get("questions")
+        self.restart()
+        again = self.until(lambda m: m["questions"]).get("questions")
+        check("after a failed task it asks, and still does after a kill",
+              len(asked) == 1 and asked == again and asked[0]["answers"] == ["again", "without"], (asked, again))
+        number = str((asked or [{"number": 0}])[0]["number"])
+        code, out, err = factory("answer", "M1", "yes", "--question", number)
+        check("an answer in other words is refused", code == 1 and "again | without" in " ".join(err.split()), (code, out, err))
+        code, out, err = factory("answer", "M1", "again: say it louder", "--question", number)
+        check("answer lets it try again", code == 0, (code, out, err))
+        factory("answer", "M1", "again: say it louder", "--question", number)
+        self.restart()
+
+        code, out, err = factory("mission", "pause", "M1")
+        check("mission pause", code == 0, (code, out, err))
+        time.sleep(1)
+        before = self.created()
+        os.remove(self.hold)
+        self.restart()
+        seen = self.until(lambda m: not any(t["state"] == "started" for t in m["tasks"]))
+        time.sleep(6)
+        check("a paused mission starts nothing, also after a kill",
+              seen["status"] == "paused" and self.created() == before, (seen, before, self.created()))
+        code, out, err = factory("mission", "resume", "M1")
+        check("mission resume", code == 0, (code, out, err))
+        for wait in [0.3, 1.1]:
+            time.sleep(wait)
+            self.restart()
+
+        seen = self.until(lambda m: m["status"] == "paused")
+        check("it pauses at the limit of tasks",
+              seen["status"] == "paused" and "4 is the limit" in (seen["reason"] or ""), seen)
+        code, out, err = factory("mission", "resume", "M1")
+        check("resume needs a higher limit then", code == 1 and "pause again at once" in err, (code, out, err))
+        code, out, err = factory("mission", "resume", "M1", "--tasks", "9")
+        check("resume with a higher limit", code == 0, (code, out, err))
+        self.restart()
+
+        seen = self.until(lambda m: m["status"] == "asking")
+        self.restart()
+        code, out, err = factory("mission", "show", "M1")
+        check("at the end it asks whether the goal is reached",
+              "4 of 4 done" in out and "is the goal reached? The program greets." in out
+              and max(map(len, out.split("\n"))) <= 80, (seen, out, err))
+        print(out)
+        code, out = factory.typing("y", "approve", "M1")
+        check("approve ends the mission", code == 0 and "is the goal reached?" in out, (code, out))
+        code, out, err = factory("watch", "M1")
+        check("watch of a mission ends with it", code == 0 and "M1  completed" in out, (code, out, err))
+        wanted = sorted([("M1", n, 1) for n in ["doc", "make", "tidy", "use"]] + [("M1", name, 2)])
+        check("no task was started twice", self.created() == wanted, (self.created(), wanted))
+        self.check_cancel()
+
+    def check_cancel(self):
+        factory = self.factory
+        write(self.plan, PLAN.replace("Greetings", "Farewell"))
+        write(self.hold, "")
+        factory.json("mission", "start", self.plan)
+        self.service.kill(self.pid)
+        self.up()
+        code, out, err = factory("mission", "cancel", "M2")
+        self.restart()
+        end = time.time() + 40
+        seen = {}
+        while seen.get("status") != "cancelled" and time.time() < end:
+            time.sleep(0.3)
+            _, seen = factory.json("mission", "show", "M2")
+        _, status = factory.json("status")
+        check("mission cancel also ends its tasks, through a kill",
+              code == 0 and seen.get("status") == "cancelled" and status.get("tasks") == [],
+              (code, out, err, seen, status))
 
 
 def main():
     if len(sys.argv) != 2:
         sys.exit("usage: scripts/check_command.py <command>")
-    base = os.path.realpath(tempfile.mkdtemp(prefix="factory-command-"))
-    service = Service(base)
-    try:
-        check_all(Command(os.path.abspath(sys.argv[1]), service), service, base)
-    finally:
-        service.remove()
+    for part in [check_all, lambda *given: MissionCheck(*given).run()]:
+        base = os.path.realpath(tempfile.mkdtemp(prefix="factory-command-"))
+        service = Service(base)
+        try:
+            part(Command(os.path.abspath(sys.argv[1]), service), service, base)
+        finally:
+            service.remove()
     if failures:
         sys.exit(f"{len(failures)} checks failed")
     print("all checks passed")

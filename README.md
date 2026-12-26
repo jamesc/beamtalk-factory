@@ -834,18 +834,55 @@ waves:
 ```
 
 ```bash
-factory mission start plan.yaml                # shows the plan, asks, starts the tasks
+factory mission start plan.yaml        # shows the plan, asks, and starts it as M1
+factory mission show M1                # the plan and where it is
+factory watch M1                       # a line for each new thing
+factory approve M1                     # at the end: yes, the goal is reached
 LINEAR_API_KEY=... factory mission import ENG-100 > plan.yaml
 ```
 
-- **All tasks are started at once**, but wait for each other: `after` names tasks of the
-  same wave, and a wave waits until all pull requests of the one before are merged. Each
-  agent gets the text of its task and the goal, nothing of the others.
+```text
+$ factory mission show M1
+M1  running  2 of 4 done  New config format
+    tasks: 3 of at most 8, tokens: 6.1M
+ build
+    parser      12  merged
+    cli         13  merged
+    errors      14  its pull request was closed without being merged
+ clean
+    remove-old      waits for the wave before
+    question 9: errors: its pull request was closed without being merged
+    to do: factory answer M1 again | without
+```
+
+- **The service carries it out**, also after a restart. It starts each task once the ones that
+  it waits for are done and their pull requests are merged: those that `after` names, in the
+  same wave, and all of the wave before. Each agent gets the text of its task and the goal,
+  nothing of the others. They are ordinary tasks, which `status` shows with `M1/cli`.
 - **A plan with a mistake starts nothing.** All mistakes are shown together. Fields that
-  [the design](docs/missions.md) has but the factory can't do yet, such as `limits`, are
+  [the design](docs/missions.md) has but the factory can't do yet, such as `check`, are
   refused too.
-- **If it is cut short**, give the same command again. Tasks with the same text that are
-  open or completed are taken as they are; `--again` starts all of them anew.
+- **If a task fails**, is cancelled, or its pull request is closed without a merge, the
+  mission asks you: `again` starts a new one, with your words if you add some
+  (`factory answer M1 "again: keep the old flag"`), and `without` goes on without it. Tasks
+  that don't wait for it go on meanwhile. If a task is held or waits at a gate, use `retry`
+  or `answer` with the task's number, as always.
+- **At the end** it asks whether the goal is reached. `factory approve M1` completes it;
+  `factory answer M1 "no: ..."` pauses it, and `resume` asks again.
+- **Limits**, all of which may be left out:
+
+  ```yaml
+  limits:
+    atOnce: 3      # tasks that aren't merged or over with; 3 if left out
+    tasks: 12      # started in all, with repeats; twice those of the plan if left out
+    tokens: 20M    # without those read from a cache; no limit if left out
+  ```
+
+  At `tasks` or `tokens` it pauses, and `factory mission resume M1 --tasks 20` or
+  `--tokens 30M` goes on. The tokens of a turn count when it ends, so running tasks can go
+  beyond the limit.
+- **`pause`** starts no new task and lets those that run go on. **`cancel`** ends the mission
+  and its open tasks for good. What is merged stays.
 - **`import`** only reads from Linear. It writes the open issues below the given one, named
   by their ids, and which of them block others. What you should know, such as a blocker
   outside the epic, is said on the terminal and in comments in the file. Such a blocker
@@ -870,7 +907,7 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, and its problems; `"after": true` says that tasks can wait for others, which older builds would ignore |
+| `GET /api/service` | which service this is, and its problems; `"after": true` says that tasks can wait for others, which older builds would ignore, and `"missions": true` that it knows missions |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
@@ -879,6 +916,11 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers |
+| `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
+| `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |
+| `POST /api/missions` | `{"plan": "<the file>"}` starts one; with `"ifNotOpen": true` only if no open one has the same name (409 and its `id` otherwise); with `"dryRun": true` it only says what the plan is |
+| `POST /api/missions/M1/answer` | `{"question": 9, "answer": "again: keep the old flag"}` |
+| `POST /api/missions/M1/pause` | also `cancel`, and `resume`, which takes new limits: `{"tasks": 20, "tokens": 30000000}` |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
 | `POST /api/tasks/<task>/retry` | lets a held one go on; with `{"without": [12]}` it no longer waits for that task |
 

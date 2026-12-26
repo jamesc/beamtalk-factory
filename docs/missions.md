@@ -305,14 +305,15 @@ part of its id. Several questions can be open at once, so an answer then needs
 
 ```text
 $ factory mission show M1
-M1  New config format           2 of 4 merged
-    tokens: 6.1M of 20M         tasks: 3 of 12
+M1  running  2 of 4 done  New config format
+    tasks: 3 of at most 12, tokens: 6.1M of 20M
  build
-    parser      12  merged
-    cli         13  merged
-    errors      14  closed, not merged
-    docs            waits for errors
- to do: factory answer M1 again | without
+    parser  12  merged
+    cli     13  merged
+    errors  14  its pull request was closed without being merged
+    docs        waits for errors
+    question 9: errors: its pull request was closed without being merged
+    to do: factory answer M1 again | without
 ```
 
 - **`factory status`** gets one line per open mission, and its tasks say `M1/cli`.
