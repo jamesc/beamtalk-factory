@@ -288,7 +288,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   journal keeps it word for word, unmasked, with who gave it and through what; so
   don't put a secret in an answer. From the command line, "who" is the account
   the service runs under, if its environment names it. The agents get the answer in the same words, but it is an
-  agent that reads it and picks the way on. `status` shows its choice and its reason
+  agent that reads it and picks the way on. The next stage gets it, and so do later ones that declare
+  `inputs` or are done by the worker of their scope. A stage without `inputs` further on doesn't
+  see it. At the question before a push, any answer but a yes becomes the output of that stage. `status` shows its choice and its reason
   after that, and `cancel` stops a task that took the wrong one.
 - **A gate doesn't hold back an agent with a shell.** Whoever can run commands
   under your account can also run `answer`. An agent with the level `edit` can't.
@@ -345,7 +347,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   checkouts and not into them, so they don't show in a checkout's `git status`:
   `.factory-skills` for Claude Code, `.agents/skills` for Codex. Each agent start
   writes them afresh, and deletes everything else in `.factory-skills`. A skill for
-  Claude Code that has `allowed-tools` or `hooks` is refused below the level `all`.
+  Claude Code that has `allowed-tools` or `hooks` loads, but below the level `all` Claude
+  Code refuses to use it.
 - **Secrets.** Refer to a secret by name, as `${NAME}`. An agent gets those of its
   own worker. It can't have the name of a variable that programs need, such as
   `PATH` or `HOME`. It doesn't get any other secret that the definition declares,
@@ -416,8 +419,8 @@ rules for the file.
 - **Read what you import.** A skill tells your agents what to do. The service takes only
   files from the repository and runs nothing in it, but an agent may run a script that comes
   with a skill, as far as its [permissions](#what-agents-may-do) allow. Those are not widened
-  by a skill: one with `allowed-tools` or `hooks` is refused for Claude Code below the level
-  `all`, like your own.
+  by a skill: below the level `all`, Claude Code refuses to use one with `allowed-tools` or
+  `hooks`, like your own.
 - A skill with a symbolic link or a submodule in it is refused, and so is a repository of
   more than 50 MB or 10,000 files. A file in Git LFS comes as its pointer only.
 - Other kinds of components can't be imported yet. `OfsCheck`, for the CI of a definition,
@@ -483,7 +486,8 @@ workers:
     level: read
 ```
 
-A list of `tools` can stand next to `level`; see **MCP tools** below.
+A list of `tools` can stand next to `level`; see **MCP tools** below. So can `commandMinutes`;
+see **Long commands**.
 
 | Level | What the agent may do |
 |---|---|
@@ -556,6 +560,12 @@ only what the agents need.
   that opens every repository you can reach, and git ignores a bare repository that
   lies in a checkout, as its settings could run programs. The agent can't change a
   checkout's `.git/config` or hooks, unless by a program that it may run.
+- **Long commands**, such as a big test suite. Claude Code gives a command 2 minutes, or up to 10
+  if the agent asks for that. After that the command goes on in the background, and the agent may end its
+  turn without having seen the result. `commandMinutes: 30` next to `level` gives each command 30
+  minutes, and the agent can't ask for more; 1 to 50 are possible, since a turn ends after
+  an hour. A command that hangs takes that long too. A command for which the agent itself asks for less time
+  gets less. For Codex it changes nothing, as Codex documents no such setting.
 - **Pushing.** Let the service do it, see
   [Pushing finished work](#pushing-finished-work). Never list `git push *`: with
   `--receive-pack=<program>` it runs any program.
