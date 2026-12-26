@@ -162,27 +162,62 @@ typed Value subclass: FactoryCommand
   onOpen: part :: String
       do: block :: Block(ServiceClient, Dictionary, Result(Integer, CommandFailure))
       -> Result(Integer, CommandFailure) =>
-    self on: part query: "open=true&task={part}" do: block
+    self
+      on: part
+      find: [:client |
+        (self find: part query: "open=true&task={part}" with: client)
+          mapError: [:failure | self whyNotOpen: part failure: failure with: client]
+      ]
+      do: block
+
+  /// `failure`, or if the task is over, that: it is what a person has to know.
+  whyNotOpen: part :: String
+      failure: failure :: CommandFailure
+      with: client :: ServiceClient -> CommandFailure =>
+    failure exitCode =:= 1 ifFalse: [^failure]
+    (self find: part query: "task={part}" with: client) match: [
+      Result ok: task ->
+        (TaskText isOver: task)
+          ifTrue: [
+            failure withText: (TaskText whyOver: task) ++ "\nStart a new one with `factory start`"
+          ]
+          ifFalse: [failure];
+      _ -> failure
+    ]
 
   on: part :: String
       query: query :: String
+      do: block :: Block(ServiceClient, Dictionary, Result(Integer, CommandFailure))
+      -> Result(Integer, CommandFailure) =>
+    self on: part find: [:client | self find: part query: query with: client] do: block
+
+  on: part :: String
+      find: find :: Block(ServiceClient, Result(Dictionary, CommandFailure))
       do: block :: Block(ServiceClient, Dictionary, Result(Integer, CommandFailure))
       -> Result(Integer, CommandFailure) =>
     (self isPart: part) ifFalse: [
       ^self refuse: (CommandFailure usage: "'{part}' is no number or part of an id of a task")
     ]
     self asking: [:client :: ServiceClient |
-      (client get: "/api/tasks?{query}") match: [
+      (find value: client) match: [
         Result error: failure -> self refuse: failure;
-        Result ok: listed -> [
-          tasks :: List(Dictionary) := listed at: "tasks"
-          meant := tasks select: [:task | self is: task meantBy: part]
-          meant match: [
-            #(task) -> block value: client value: task;
-            _ -> self refuse: (CommandFailure refused: "the factory found no such task: {part}")
-          ]
-        ] value
+        Result ok: task -> block value: client value: task
       ]
+    ]
+
+  find: part :: String
+      query: query :: String
+      with: client :: ServiceClient -> Result(Dictionary, CommandFailure) =>
+    (client get: "/api/tasks?{query}") match: [
+      Result error: failure -> Result error: failure;
+      Result ok: listed -> [
+        tasks :: List(Dictionary) := listed at: "tasks"
+        meant := tasks select: [:task | self is: task meantBy: part]
+        meant match: [
+          #(task) -> Result ok: task;
+          _ -> Result error: (CommandFailure refused: "the factory found no such task: {part}")
+        ]
+      ] value
     ]
 
   /// A service that doesn't know the question would list all it has, and one that
@@ -259,7 +294,12 @@ typed Value subclass: FactoryCommand
       wrap: (answer at: "definition" ifAbsent: [""])
       head: "{id}  {short}"
       indent: 4
-    lines isEmpty ifTrue: [("{id}  {short}") trim] ifFalse: [lines join: "\n"]
+    said := lines isEmpty ifTrue: [("{id}  {short}") trim] ifFalse: [lines join: "\n"]
+    self mayAsk
+      ifTrue: [
+        said ++ "\n    `factory watch {name}` follows it, `factory open {name}` shows its page"
+      ]
+      ifFalse: [said]
 
   status: client :: ServiceClient -> Result(Integer, CommandFailure) =>
     service := client get: "/api/service"
@@ -291,13 +331,30 @@ typed Value subclass: FactoryCommand
     }
     lines := unknown ++ (TaskText waiting: inbox tasks: tasks missions: missions)
       ++ (TaskText status: service unwrap tasks: tasks missions: missions)
-    self.line all ifFalse: [^self done: found text: (lines join: "\n")]
+    self.line all ifFalse: [
+      idle := tasks isEmpty and: [missions isEmpty and: [self.line json not]]
+      last := idle ifTrue: [self lastFailed: client] ifFalse: [#()]
+      ^self done: found text: (lines ++ last join: "\n")
+    ]
     page := client get: "/api/tasks?over=true&page={self.line page}"
     page isError ifTrue: [^self refuse: page error]
     over := TaskText over: page unwrap at: Time nowMs
     // a further page is for what is over, so the open tasks are not shown again
     shown := self.line page =:= 1 ifTrue: [lines ++ #("") ++ over] ifFalse: [over]
     self done: (found at: "over" put: page unwrap) text: (shown join: "\n")
+
+  /// The task that was over last, if it has failed. Else a person who looks for it would
+  /// only learn that nothing is open.
+  lastFailed: client :: ServiceClient -> List(String) =>
+    (client get: "/api/tasks?over=true&page=1") match: [
+      Result ok: over -> [
+        tasks :: List(Dictionary) := over at: "tasks" ifAbsent: [#()]
+        last := tasks take: 1 |> select: [:t | (TaskText stateOf: t) =:= "failed"]
+        lines := last flatMap: [:t | TaskText linesOfOver: t at: Time nowMs]
+        lines isEmpty ifTrue: [#()] ifFalse: [#("the last one has failed:") ++ lines]
+      ] value;
+      _ -> #()
+    ]
 
   watcher -> Watcher =>
     (Watcher screen: self.screen finder: self.finder) withJson: self.line json
