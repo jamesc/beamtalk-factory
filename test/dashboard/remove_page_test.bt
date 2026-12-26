@@ -1,0 +1,154 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The pages that delete what is over, over a stand-in for the dispatcher.
+TestCase subclass: RemovePageTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.fx dispatcher workspacesIn: self.fx base ++ "/data"
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  page: path => (self.fx get: path) body
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  form: path fields: fields => self form: path fields: fields headers: #()
+
+  form: path fields: fields headers: headers =>
+    self.fx
+      request: "POST"
+      path: path
+      headers: #(#("content-type", "application/x-www-form-urlencoded")) ++ headers
+      body: fields
+      query: #{}
+
+  over: id => self over: id number: nil
+
+  over: id number: number =>
+    created := number isNil
+      ifTrue: [self.fx created: "Mend <it>"]
+      ifFalse: [(self.fx created: "Mend <it>") numbered: number]
+    self.fx write: id events: #(created, JournalEvent taskCompleted: "completed")
+    self.fx dispatcher report: #()
+    Timer sleep: 2
+
+  testOneTaskAsksFirst =>
+    self over: "t-1" number: 3
+    ws := self.fx base ++ "/data/workspaces/t-1"
+    (File mkdirAll: ws) unwrap
+    (File writeAll: ws ++ "/<b>.txt" contents: "text") unwrap
+    self has: (self page: "/tasks/t-1") all: #("href=""/tasks/t-1/remove"">Remove the task …")
+    asked := self page: "/tasks/t-1/remove"
+    self
+      has: asked
+      all: #(
+        "Remove the task?", "3 Mend &lt;it&gt;", "can't be undone", "What was pushed stays",
+        "were not pushed by the factory, and will be lost:</b><ul><li>it can&#39;t be told",
+        "action=""/tasks/t-1/remove""", "href=""/tasks/t-1"">No, go back</a>"
+      )
+    // Going back comes first.
+    before := (asked split: "Yes, delete it for good") first
+    self assert: (before includesSubstring: "No, go back")
+    self deny: (asked includesSubstring: "http-equiv")
+    evil := #(#("origin", "http://evil.example"))
+    #({"", #()}, {"token=guess", #()}, {"token=secret-token", evil}) do: [:pair |
+      {fields, headers} := pair
+      #("/tasks/t-1/remove", "/issues/remove") do: [:path |
+        self assert: (self form: path fields: fields headers: headers) status equals: 403
+      ]
+    ]
+    self assert: self.fx dispatcher commands equals: #()
+    done := self form: "/tasks/t-1/remove" fields: "token=secret-token"
+    self assert: done status equals: 303
+    self assert: (done headers includes: #("location", "/issues"))
+    self
+      assert: self.fx dispatcher commands
+      equals: #({#remove, "t-1"})
+    self
+      assert: self.fx dispatcher askers
+      equals: #(Asker who: "a user of the dashboard" through: "the dashboard")
+
+  testOneThatCantBeRemoved =>
+    self over: "t-open"
+    refused := self.fx get: "/tasks/t-open/remove"
+    self assert: refused status equals: 409
+    self
+      has: refused body
+      all: #("It can&#39;t be removed now: it is not over yet", "See how it is now")
+    self deny: (refused body includesSubstring: "<form")
+    self.fx dispatcher failWith: #resource_error
+    late := self form: "/tasks/t-open/remove" fields: "token=secret-token"
+    self assert: late status equals: 503
+    #("/tasks/t-9/remove", "/missions/M9/remove") do: [:path |
+      self assert: (self.fx get: path) status equals: 404
+      self assert: (self form: path fields: "token=secret-token") status equals: 404
+    ]
+
+  /// An open task has only the way to cancel it.
+  testAnOpenTaskHasNoButton =>
+    self.fx write: "t-1" events: #(self.fx created: "p")
+    self.fx dispatcher report: #(TaskStatus new: #{#taskId => "t-1", #phase => #running})
+    self deny: ((self page: "/tasks/t-1") includesSubstring: "/remove")
+
+  testAllThatAreOver =>
+    self deny: ((self page: "/issues") includesSubstring: "/issues/remove")
+    self has: (self page: "/issues/remove") all: #("There is nothing to remove")
+    self over: "t-1" number: 1
+    self over: "t-2" number: 2
+    self over: "t-open" number: 3
+    self has: (self page: "/issues") all: #("href=""/issues/remove"">Remove all that are over …")
+    asked := self page: "/issues/remove"
+    self
+      has: asked
+      all: #(
+        "Remove all that are over?", "<a href=""/tasks/t-2"">2</a>, <a href=""/tasks/t-1"">1</a>",
+        "stay as they are:<ul><li><a href=""/tasks/t-open"">3</a>: it is not over yet</li></ul>",
+        "name=""tasks"" value=""t-2,t-1""", "Yes, delete 2 for good"
+      )
+    self assert: self.fx dispatcher commands equals: #()
+    done := self
+      form: "/issues/remove"
+      fields: "token=secret-token&more=0&missions=&tasks=t-2%2Ct-1"
+    self assert: done status equals: 303
+    self assert: (done headers includes: #("location", "/issues"))
+    self assert: self.fx dispatcher commands equals: #({#remove, "t-2"}, {#remove, "t-1"})
+
+  /// Many come in parts, and only what was on the page is deleted.
+  testManyComeInParts =>
+    1 to: RemoveAllPage most + 1 do: [:n | self over: "t-{n}" number: n]
+    asked := self page: "/issues/remove"
+    self
+      has: asked
+      all: #(
+        "Remove the first {RemoveAllPage most} that are over?",
+        "There are more",
+        "name=""more"" value=""1"""
+      )
+    self deny: (asked includesSubstring: "/tasks/t-1""")
+    done := self form: "/issues/remove" fields: "token=secret-token&more=1&tasks=t-5"
+    self assert: (done headers includes: #("location", "/issues/remove"))
+    self assert: self.fx dispatcher commands equals: #({#remove, "t-5"})
+
+  testOneThatFailsIsNamed =>
+    self.fx dispatcher failWith: #resource_error
+    refused := self form: "/issues/remove" fields: "token=secret-token&tasks=t-5"
+    self assert: refused status equals: 409
+    self has: refused body all: #("Not all were removed. t-5: no luck")
+    // One that somebody else has removed by now is none.
+    self.fx dispatcher failWith: #not_found
+    done := self form: "/issues/remove" fields: "token=secret-token&tasks=t-5"
+    self assert: done status equals: 303
+
+  testALinkToARemovedTaskIsNone =>
+    other := Dependency new: #{#taskId => "t-1", #state => #met}
+    self.fx write: "t-2" events: #((self.fx created: "Tell them") after: #(other))
+    html := self page: "/tasks/t-2"
+    self has: html all: #("<span class=""muted"">t-1 (removed)</span>")
+    self deny: (html includesSubstring: "href=""/tasks/t-1""")

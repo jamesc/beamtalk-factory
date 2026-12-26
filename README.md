@@ -532,7 +532,8 @@ factory remove --over 7d            # and all that have been over for 7 days
 A task or a mission that is over stays for as long as you like, and the service never
 deletes one by itself. `factory remove 12`, `factory remove M1` and
 `factory remove --over 7d` do. The time is in days or hours; `--over 0` takes all that are
-over.
+over. On the dashboard the page of such a task or mission has a button for it, and the
+Issues page one for all of them, 25 at a time. A page that says what will be lost comes first.
 
 ```text
 $ factory remove --over 7d
