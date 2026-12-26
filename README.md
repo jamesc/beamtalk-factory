@@ -1268,7 +1268,7 @@ that starts a task is there too.
 
 Each **task** has a page with its text and its stages, each with the start of what it said
 last, and a note if it was entered again. Below that is its question, if it has one, with the way
-to the inbox, and what has happened: a line for each stage, way back, exit check, question and answer,
+to the inbox, what goes on [right now](#the-command-factory), and what has happened: a line for each stage, way back, exit check, question and answer,
 with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
 tokens. Below an exit check that did not pass are the last lines that it printed, and a link to all that the
 journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
