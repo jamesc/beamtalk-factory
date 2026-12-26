@@ -75,12 +75,14 @@ CHECKED = dict(BLUEPRINT, stages=[
          exitChecks=[{"run": "./ci", "in": None, "timeoutMs": None}]),
     BLUEPRINT["stages"][1]])
 # Passes once the stage's agent has answered three times. It logs its processes, and one
-# of them leaves its process group.
+# of them leaves its process group. Not on macOS: that has no `setsid`, and there the service
+# can only find the processes of the group.
 CI = """#!/bin/sh
 key=$(basename "$(dirname "$PWD")")
-note() { echo "$(date +%s%3N) $1 $2 $key" >> 'LOG'; }
+now() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }
+note() { echo "$(now) $1 $2 $key" >> 'LOG'; }
 note check $$
-setsid sleep 30 &
+$(command -v setsid) sleep 30 &
 note check $!
 sleep 1
 echo looked

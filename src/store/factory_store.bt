@@ -17,7 +17,8 @@
 /// - `lookNow` doesn't wait for the next poll: it answers whether the tree that
 ///   is on disk now is good. Until it has held still, the store looks every
 ///   `settleMs`.
-/// - A load that takes longer than `loadTimeoutMs` is stopped and tried again.
+/// - A load that takes longer than `loadTimeoutMs` is stopped and tried again. One that takes
+///   longer than `slowMs` is logged, and `whySlow` says what it is doing.
 /// - A definition can import skills from other repositories. A look takes them from the
 ///   cache only. What isn't there is fetched by an `ImportFetchJob` for each source, and the
 ///   definition is refused until that is done. A fetch that fails is tried again, after
@@ -50,6 +51,11 @@ typed Server subclass: FactoryStore
   state: pollMs :: Integer = 2000
   state: loadTimeoutMs :: Integer = 300000
   state: settleMs :: Integer = 250
+  /// From when on a look is slow. Less than `lookNowMs`, so that whoever waits hears why.
+  state: slowMs :: Integer = 2000
+  /// When the look that is under way began, and how long the last one took.
+  state: lookBegan :: Integer | Nil = nil
+  state: lookTook :: Integer = 0
   /// How long `lookNow` may take. A call to an actor times out after 5 s, and
   /// the `Dispatcher` has more to do in that time.
   state: lookNowMs :: Integer = 3000
@@ -98,15 +104,19 @@ typed Server subclass: FactoryStore
     "{place}: {error rule}"
 
   /// `lineFor:`, and what is supported if that is what is wrong, or why an import isn't
-  /// there. No other message is shown, as it could quote a file.
+  /// there, what is missing, or why the look itself failed. No other message is shown, as it
+  /// could quote a file.
   class textFor: error :: LoadError | ValidationError -> String =>
     line := self lineFor: error
-    (#(#unsupported, #not_fetched) includes: error rule)
+    (#(#unsupported, #not_fetched, #missing_file, #load_failed) includes: error rule)
       ifTrue: ["{line} ({error message})"]
       ifFalse: [line]
 
+  class whatIsSlow -> String =>
+    "Every file below that directory is listed for it, so build output or clones in there make it slow; give the definition a directory of its own"
+
   initialize -> Nil =>
-    self.root := (File absolutePath: self.root) unwrap
+    self.root := DefinitionRoot resolve: self.root
     self continueWith: #look
     nil
 
@@ -150,14 +160,35 @@ typed Server subclass: FactoryStore
 
   whyNoAnswer -> String =>
     problem := self.jobProblem
-    problem isNil ifFalse: [
-      ^"the factory definition in {self.root} can't be read: {problem message}; try again in a moment"
-    ]
+    problem isNil
+      ifFalse: [^"the factory definition in {self.root} can't be read: {problem message}"]
+    // The last look may have been the slow one, and this one has only just begun.
+    slow := self whySlowAfter: (self lookedFor max: self lookTook)
+    slow isNil ifFalse: [^"the factory definition in {self.root}: {slow}"]
     self isChanging
       ifTrue: ["the factory definition in {self.root} keeps changing; try again when it is saved"]
       ifFalse: [
         "the factory definition in {self.root} is still being loaded; try again in a moment"
       ]
+
+  /// Why the look that is under way takes so long, or nil if it doesn't.
+  whySlow -> String | Nil => self whySlowAfter: self lookedFor
+
+  whySlowAfter: ms :: Integer -> String | Nil =>
+    ms < self slowMs ifTrue: [^nil]
+    seconds := ms div: 1000
+    "still loading, after {seconds} s. {FactoryStore whatIsSlow}"
+
+  /// How long the look has taken that is under way.
+  lookedFor -> Integer =>
+    began := (self hasField: #lookBegan) ifTrue: [self.lookBegan] ifFalse: [nil]
+    began isNil ifTrue: [0] ifFalse: [((Time monotonic: #millisecond) - began) max: 1]
+
+  lookTook -> Integer =>
+    (self hasField: #lookTook) ifTrue: [self.lookTook] ifFalse: [0]
+
+  slowMs -> Integer =>
+    (self hasField: #slowMs) ifTrue: [self.slowMs] ifFalse: [2000]
 
   /// The directory it watches.
   root -> String => self.root
@@ -200,6 +231,7 @@ typed Server subclass: FactoryStore
     msg match: [
       #look -> self look;
       {#loadTooLong, tag} -> self tooLong: tag;
+      {#lookSlow, tag} -> self slow: tag;
       {#lookOverdue, waiter} -> self lookOverdue: waiter;
       {#fetchAgain, key} -> self fetchAgain: key;
       {#DOWN, ref, #process, pid, _} -> self down: ref pid: pid;
@@ -230,6 +262,8 @@ typed Server subclass: FactoryStore
     self.jobRef := ref
     self.jobTag := tag
     self.deadline := Timer send: {#loadTooLong, tag} to: self after: self.loadTimeoutMs
+    self.lookBegan := Time monotonic: #millisecond
+    Timer send: {#lookSlow, tag} to: self after: self slowMs
     nil
 
   /// What the job of `tag` found; that of an earlier job is ignored.
@@ -243,7 +277,8 @@ typed Server subclass: FactoryStore
       {#changing, stamp} -> self changing: stamp;
       {#loaded, stamp, result} -> self loaded: result stamp: stamp wanting: #();
       {#wanting, stamp, result, sources} -> self loaded: result stamp: stamp wanting: sources;
-      {#failed, kind} -> self jobFailed: "the load raised an error ({kind})" after: previous;
+      {#failed, kind} ->
+        self jobFailed: "the load raised an error ({kind}); try again in a moment" after: previous;
       _ -> nil
     ]
     outcome match: [
@@ -265,7 +300,7 @@ typed Server subclass: FactoryStore
     ref =:= self.jobRef ifTrue: [
       previous := self.jobProblem
       self endJob
-      self jobFailed: "the load ended unexpectedly" after: previous
+      self jobFailed: "the load ended unexpectedly; try again in a moment" after: previous
       ^self lookLater
     ]
     fetching := self.fetches values detect: [:f | f ref =:= ref] ifNone: [nil]
@@ -279,14 +314,25 @@ typed Server subclass: FactoryStore
     previous := self.jobProblem
     self endJob
     job isNil ifFalse: [job kill]
-    self jobFailed: "the load did not finish within {self.loadTimeoutMs} ms" after: previous
+    seconds := self.loadTimeoutMs div: 1000
+    self
+      jobFailed: "the load did not finish within {seconds} s and is tried again. {FactoryStore whatIsSlow}"
+      after: previous
     self lookLater
+
+  /// Logged when looks become slow, and not for each that is.
+  slow: tag :: Object -> Nil =>
+    (tag =:= self.jobTag and: [self lookTook < self slowMs]) ifFalse: [^nil]
+    Logger warning: "factory {self.root}: {self whySlow ifNil: [FactoryStore whatIsSlow]}"
+    nil
 
   endJob -> Nil =>
     ref := self.jobRef
     ref isNil ifFalse: [ref demonitor]
     timer := self.deadline
     timer isNil ifFalse: [timer cancel]
+    self.lookTook := self lookedFor
+    self.lookBegan := nil
     self.job := nil
     self.jobRef := nil
     self.jobTag := nil
@@ -337,12 +383,12 @@ typed Server subclass: FactoryStore
     self.subscribers values do: [:subscriber | subscriber factoryChanged: factory!]
     nil
 
-  /// The same tree is loaded again after each fetch, so what that says of an import is
-  /// logged once.
+  /// The same tree is loaded again after each fetch, so while there are any, what the last
+  /// load said too is not logged again.
   reject: errors :: List(LoadError | ValidationError) -> Nil =>
     known := self.loadProblems
     self.loadProblems := errors
-    errors do: [:e | (e rule =:= #not_fetched and: [known includes: e]) ifFalse: [self log: e]]
+    errors do: [:e | (self.fetches isNotEmpty and: [known includes: e]) ifFalse: [self log: e]]
 
   // --- Fetching imports ---
 
