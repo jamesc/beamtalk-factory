@@ -658,10 +658,16 @@ all its commands run in a sandbox that can't write anywhere, also not in a tempo
 and has no network. What that doesn't cover:
 
 - **A command you list can do whatever that program does**, writing files too. That is your
-  decision: `just test` runs the repository's code, and even `git log *` and `git diff *` write a
-  file with `--output=<file>`, or run a program that the repository's `.git/config` names. With
+  decision: `just test` runs the repository's code, and even `git log *` and `git diff *` run a
+  program that the repository's `.git/config` names. With
   Codex a listed command runs outside the sandbox, so list no `git` there: it needs none for
   reading, as `git log` runs in the sandbox.
+- **`--output` of git is refused with Claude Code**, although `git log *`, `git diff *` or
+  `git show *` is listed: with it they would write any file. So is any other git option that begins
+  with `--ou`, and git behind `xargs`, where nobody sees the options. That holds for entries that
+  begin with `git`, and not for other options that write, such as `-o` of `git archive`: list only
+  git commands that read. A file of the repository that is itself named `--output=...` still gets
+  through as `git log *`, with the `*` typed by the agent.
 - **Git with Claude Code.** It takes a checkout in the workspace for a repository it doesn't know,
   and refuses even `git log` there. So list the ones that the agent needs. It has to enter the
   repository with a `cd` in a call of its own first.
