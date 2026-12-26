@@ -1,0 +1,445 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Missions with a real journal and dispatcher, a stand-in for the agents and one
+/// for the code host. `killed:` is a `kill -9` of every part.
+TestCase subclass: MissionsTest
+  field: base = nil
+  field: holder = nil
+  field: book = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self.book := ForgeBook spawn
+    System setEnv: "FACTORY_TEST_MERGE_TOKEN" value: "ghp-planted-4410"
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [
+      {fx, journal, missions} := made
+      missions stop
+      fx close
+      [journal stop] on: Error do: [:_ | nil]
+    ]
+    self.holder stop
+    self.book stop
+    File deleteAll: self.base
+    self
+
+  // --- The parts ---
+  tweak: s =>
+    push := PushPermission token: "FACTORY_TEST_MERGE_TOKEN" ask: true workflows: false
+    s withForge: (StubForge book: self.book)
+      |> withPermissions: (s permissions withPushes: #{"acme/app" => push})
+      |> withMergeCheckMs: 60
+      |> withMaxRuns: 8
+
+  service => self service: #(#ok)
+
+  /// `turns` is what each agent does.
+  service: turns =>
+    director := RunStubDirector spawnWith: #{#sessions => (self sessions: turns)}
+    settings := self tweak: (TaskFixture settingsIn: self.base director: director)
+    self with: (TaskFixture on: self.base settings: settings director: director writer: nil)
+
+  sessions: turns => #(#{#turns => turns, #repeats => true})
+
+  with: fx =>
+    fx loaded
+    journal := Journal spawnWith: #{#dataDir => fx settings missionsDir}
+    self missionsOf: fx on: journal
+
+  missionsOf: fx on: journal =>
+    missions := Missions spawnWith: #{
+      #settings => fx settings,
+      #journal => journal,
+      #taskJournal => fx journal,
+      #dispatcher => fx dispatcher,
+      #tickMs => 40
+    }
+    all := {fx, journal, missions}
+    self.holder keep: all
+    all
+
+  killed: parts => self killed: parts turns: #(#ok) meanwhile: [nil]
+
+  killed: parts turns: turns meanwhile: block =>
+    {fx, journal, missions} := parts
+    #(missions, journal)
+      do: [:each | [Erlang erlang exit: each pid with: #kill] on: Error do: [:_ | nil]]
+    fx die
+    block value
+    self with: (fx revivedWith: (self sessions: turns) tweak: [:s | self tweak: s])
+
+  // --- The mission ---
+  plan: tasks => self plan: tasks limits: "\{atOnce: 3}"
+
+  plan: tasks limits: limits =>
+    lines := tasks collect: [:t | "      {t}\n"]
+    (PlanReader read: "mission: m\ngoal: g\nlimits: {limits}\nwaves:\n  - name: one\n    tasks:\n{lines join: ""}"
+    ) unwrap
+
+  begin: plan in: parts =>
+    {_, _, missions} := parts
+    {#started, id} := missions begin: plan unlessOpen: true by: "ann" through: "a test"
+    id
+
+  stateIn: parts =>
+    {_, _, missions} := parts
+    missions stateOf: "M1"
+
+  task: name in: parts => (self stateIn: parts) taskNamed: name
+
+  await: block in: parts =>
+    {fx, _, _} := parts
+    fx until: [[block value: (self stateIn: parts)] on: Error do: [:_ | false]]
+
+  await: name is: what in: parts =>
+    self await: [:s | (s taskNamed: name) state =:= what] in: parts
+
+  answer: text in: parts =>
+    {_, _, missions} := parts
+    #(number) := (self stateIn: parts) questions
+    missions answer: "M1" question: number text: text by: "ann" through: "a test"
+
+  /// The keys of all tasks that the journal has, sorted.
+  keys: parts =>
+    {fx, _, _} := parts
+    found := fx journal tasks collect: [:t | "{t mission label} {t mission attempt}"]
+    found sort
+
+  prompts: parts =>
+    {fx, _, _} := parts
+    fx director prompts
+
+  hintOf: block =>
+    [
+      block value
+      "no error"
+    ] on: Error do: [:e | e hint]
+
+  url: n => "https://github.com/acme/app/pull/{n}"
+
+  /// A task for the mission as an earlier service has left it: over, with its pull
+  /// request `n`.
+  planted: name pull: n in: parts =>
+    {fx, _, _} := parts
+    created := (JournalEvent taskCreated: "manual" prompt: "p" target: "foreman") numbered: n
+    events := #(
+      created for: (MissionKey mission: "M1" name: name attempt: 1),
+      JournalEvent stageEntered: "publish" attempt: 1 mode: #service,
+      JournalEvent stageCompleted: "publish" outputs: #{"pullRequest" => (self url: n)},
+      JournalEvent taskCompleted: "completed"
+    )
+    events do: [:e | fx journal append: e task: "p-{n}"]
+
+  // --- Carrying it out ---
+  testAMissionFromItsStartToItsEnd =>
+    parts := self service
+    {_, _, missions} := parts
+    id := self begin: (self plan: #("b: \{text: do b, after: [a]}", "a: \{text: do a}")) in: parts
+    self assert: id equals: "M1"
+    self await: [:s | s status =:= "asking"] in: parts
+    self assert: (self keys: parts) equals: #("M1/a 1", "M1/b 1")
+    #(first, second) := self prompts: parts
+    self assert: (first startsWith: "do a\n\nThis is one part of a larger goal.")
+    self assert: (second startsWith: "do b")
+    self assert: (self answer: "approved" in: parts)
+    self await: [:s | s status =:= "completed"] in: parts
+    self
+      assert: missions openMissions
+      equals: #()
+    self
+      assert: (self
+        hintOf: [missions answer: "M1" question: 99 text: "approved" by: "ann" through: "a test"]
+      )
+      equals: "M1 is over"
+
+  testItWaitsForTheMerge =>
+    parts := self service
+    self planted: "a" pull: 7 in: parts
+    self begin: (self plan: #("a: \{text: do a}", "b: \{text: do b, after: [a]}")) in: parts
+    {fx, _, missions} := parts
+    fx until: [
+      (missions newsOfTasks at: "p-7" ifAbsent: [""]) includesSubstring: "is not merged yet"
+    ]
+    self assert: (self task: "b" in: parts) state equals: #planned
+    self.book pull: (self url: 7) is: #merged
+    self await: "b" is: #met in: parts
+    self assert: (self task: "a" in: parts) isMerged
+    self assert: (self keys: parts) equals: #("M1/a 1", "M1/b 1")
+
+  testAClosedPullRequestAsks =>
+    parts := self service
+    self planted: "a" pull: 7 in: parts
+    self.book pull: (self url: 7) is: #closed
+    tasks := #("a: \{text: do a}", "b: \{text: do b, after: [a]}", "x: \{text: do x}")
+    self begin: (self plan: tasks) in: parts
+    self await: "a" is: #failed in: parts
+    self await: "x" is: #met in: parts
+    self assert: (self task: "b" in: parts) state equals: #planned
+    self
+      assert: ((self task: "a" in: parts) how includesSubstring: "was closed without being merged")
+    refusal := self hintOf: [self answer: "approved" in: parts]
+    self assert: (refusal endsWith: "of M1 begins with one of these words: again | without")
+    #(number) := (self stateIn: parts) questions
+    self assert: (self answer: "again: use tabs" in: parts)
+    // A second click on the same button.
+    {_, _, missions} := parts
+    self
+      assert: (missions answer: "M1" question: number text: "again: use tabs" by: "b" through: "c")
+    self await: "b" is: #met in: parts
+    self
+      assert: (self keys: parts)
+      equals: #("M1/a 1", "M1/a 2", "M1/b 1", "M1/x 1")
+    self
+      assert: ((self prompts: parts)
+        count: [:p | p endsWith: "What the owner says about it: use tabs"]
+      )
+      equals: 1
+
+  testGoingOnWithoutATask =>
+    parts := self service: #(#quiet)
+    {fx, _, _} := parts
+    self begin: (self plan: #("a: \{text: do a}", "b: \{text: do b, after: [a]}")) in: parts
+    self await: "a" is: #started in: parts
+    fx dispatcher cancel: (self task: "a" in: parts) taskId
+    self await: "a" is: #failed in: parts
+    self answer: "without: not needed" in: parts
+    self await: "b" is: #started in: parts
+    self assert: (self task: "a" in: parts) state equals: #dropped
+    self assert: (self task: "a" in: parts) how equals: "not needed"
+
+  // --- Limits, pause, cancel ---
+  testOnlySoManyAtOnce =>
+    parts := self service: #(#quiet)
+    tasks := (1 to: 5) collect: [:n | "t{n}: \{text: do {n}}"]
+    self begin: (self plan: tasks limits: "\{atOnce: 2}") in: parts
+    self await: [:s | s under size =:= 2] in: parts
+    Timer sleep: 300
+    self assert: (self keys: parts) equals: #("M1/t1 1", "M1/t2 1")
+
+  testItPausesAtTheLimitOfTasks =>
+    parts := self service
+    {_, _, missions} := parts
+    plan := self plan: #("a: \{text: do a}", "b: \{text: do b, after: [a]}") limits: "\{tasks: 1}"
+    self begin: plan in: parts
+    self await: [:s | s status =:= "paused"] in: parts
+    self
+      assert: (self stateIn: parts) pausedFor
+      equals: "it has started 1 tasks, and 1 is the limit"
+    self
+      assert: (self
+        hintOf: [missions resume: "M1" tasks: nil tokens: nil by: "ann" through: "a test"]
+      )
+      equals: "M1 would pause again at once: it has started 1 tasks, and 1 is the limit"
+    missions resume: "M1" tasks: 2 tokens: nil by: "ann" through: "a test"
+    self await: [:s | s status =:= "asking"] in: parts
+
+  testItPausesAtTheLimitOfTokens =>
+    parts := self service
+    {_, _, missions} := parts
+    plan := self plan: #("a: \{text: do a}", "b: \{text: do b, after: [a]}") limits: "\{tokens: 5}"
+    self begin: plan in: parts
+    self await: [:s | s status =:= "paused"] in: parts
+    self
+      assert: (self stateIn: parts) pausedFor
+      equals: "its tasks have used 7 tokens, and 5 is the limit"
+    missions resume: "M1" tasks: nil tokens: 100 by: "ann" through: "a test"
+    self await: [:s | s status =:= "asking"] in: parts
+
+  testPauseLetsRunningTasksGoOn =>
+    parts := self service
+    {_, _, missions} := parts
+    self planted: "a" pull: 7 in: parts
+    self begin: (self plan: #("a: \{text: do a}", "b: \{text: do b, after: [a]}")) in: parts
+    self await: "a" is: #started in: parts
+    missions pause: "M1" by: "ann" through: "a test"
+    self
+      assert: (self hintOf: [missions pause: "M1" by: "ann" through: "a test"])
+      equals: "M1 is paused already"
+    self.book pull: (self url: 7) is: #merged
+    self await: "a" is: #met in: parts
+    Timer sleep: 200
+    self assert: (self keys: parts) equals: #("M1/a 1")
+    after := self killed: parts
+    Timer sleep: 200
+    self assert: (self keys: after) equals: #("M1/a 1")
+    {_, _, next} := after
+    next resume: "M1" tasks: nil tokens: nil by: "ann" through: "a test"
+    self await: "b" is: #met in: after
+
+  testCancelStopsItsTasks =>
+    parts := self service: #(#quiet)
+    {fx, _, missions} := parts
+    self begin: (self plan: #("a: \{text: do a}", "b: \{text: do b}")) in: parts
+    other := fx start: "another task"
+    self await: [:s | s under size =:= 2] in: parts
+    self assert: (missions cancel: "M1" by: "ann" through: "a test")
+    self await: [:s | s status =:= "cancelled"] in: parts
+    self assert: (fx journal openTasks collect: [:t | t taskId]) equals: #(other)
+
+  testTheSameNameIsNotStartedTwice =>
+    parts := self service: #(#quiet)
+    {_, _, missions} := parts
+    plan := self plan: #("a: \{text: do a}")
+    self begin: plan in: parts
+    self
+      assert: (missions begin: plan unlessOpen: true by: "ann" through: "a test")
+      equals: {#open, "M1"}
+    self
+      assert: (missions begin: plan unlessOpen: false by: "ann" through: "a test")
+      equals: {#started, "M2"}
+    self
+      assert: missions ids
+      equals: #("M2", "M1")
+
+  testUnknownMissions =>
+    {_, _, missions} := self service
+    self
+      assert: (missions stateOf: "M9")
+      equals: nil
+    self
+      assert: (self hintOf: [missions cancel: "M9" by: "ann" through: "a test"])
+      equals: "there is no mission M9"
+
+  // --- Crashes ---
+
+  /// The service dies after the task was recorded, but before the mission heard of it.
+  testATaskThatTheMissionDoesNotKnowOfIsTaken =>
+    parts := self service: #(#quiet)
+    {fx, journal, _} := parts
+    self begin: (self plan: #("a: \{text: do a}")) in: parts
+    self await: "a" is: #started in: parts
+    file := "{fx settings missionsDir}/M1.jsonl"
+    after := self
+      killed: parts
+      turns: #(#ok)
+      meanwhile: [
+        // Only the first record is left.
+        lines := (File readAll: file) unwrap split: "\n"
+        (File writeAll: file contents: lines first ++ "\n") unwrap
+      ]
+    self assert: journal notNil
+    self await: [:s | s status =:= "asking"] in: after
+    self assert: (self keys: after) equals: #("M1/a 1")
+
+  /// The same, but a person cancels the mission before it has heard of the task.
+  testCancelFindsATaskThatTheMissionDoesNotKnowOf =>
+    parts := self service: #(#quiet)
+    {fx, _, _} := parts
+    self begin: (self plan: #("a: \{text: do a}")) in: parts
+    self await: "a" is: #started in: parts
+    file := "{fx settings missionsDir}/M1.jsonl"
+    after := self
+      killed: parts
+      turns: #(#quiet)
+      meanwhile: [
+        first := ((File readAll: file) unwrap split: "\n") first
+        cancelling := (JournalEvent
+          kind: #MissionCancelling
+          data: #{"who" => "ann", "through" => "a test"}
+        ) stamped: 2 task: "M1" at: 9
+        (File writeAll: file contents: "{first}\n{cancelling encode}\n") unwrap
+      ]
+    self await: [:s | s status =:= "cancelled"] in: after
+    {next, _, _} := after
+    self assert: next journal openTasks equals: #()
+
+  testAMissionWaitsForItsAnswerThroughARestart =>
+    parts := self service
+    self begin: (self plan: #("a: \{text: do a}")) in: parts
+    self await: [:s | s status =:= "asking"] in: parts
+    questions := (self stateIn: parts) questions
+    after := self killed: parts
+    Timer sleep: 200
+    self assert: (self stateIn: after) questions equals: questions
+    self answer: "approved" in: after
+    self await: [:s | s status =:= "completed"] in: after
+    self assert: (self keys: after) equals: #("M1/a 1")
+
+  /// What a person does for a task that is held, since its run was killed three times.
+  releaseIn: parts =>
+    {fx, _, _} := parts
+    fx dispatcher status do: [:t | t phase =:= #held ifTrue: [fx dispatcher retry: t taskId]]
+
+  /// Killed again and again while it is at work.
+  testNoTaskIsStartedTwice =>
+    parts := self service
+    tasks := (1 to: 8) collect: [:n |
+      n > 2 ifTrue: ["t{n}: \{text: do {n}, after: [t{n - 2}]}"] ifFalse: ["t{n}: \{text: do {n}}"]
+    ]
+    self begin: (self plan: tasks) in: parts
+    #(1, 15, 40, 70, 25, 5) do: [:ms |
+      Timer sleep: ms
+      parts := self killed: parts
+    ]
+    self
+      await: [:s |
+        self releaseIn: parts
+        s status =:= "asking"
+      ]
+      in: parts
+    self assert: (self keys: parts) equals: ((1 to: 8) collect: [:n | "M1/t{n} 1"])
+    self assert: (self stateIn: parts) starts equals: 8
+
+  /// Only the part for missions dies, as with a mistake in it, or only the dispatcher.
+  testItsOwnCrash =>
+    parts := self service
+    {fx, journal, missions} := parts
+    self planted: "a" pull: 7 in: parts
+    self begin: (self plan: #("a: \{text: do a}", "b: \{text: do b, after: [a]}")) in: parts
+    self await: "a" is: #started in: parts
+    missions kill
+    parts := self missionsOf: fx on: journal
+    self.book pull: (self url: 7) is: #merged
+    self await: "b" is: #met in: parts
+    self assert: (self keys: parts) equals: #("M1/a 1", "M1/b 1")
+
+  testADefinitionThatIsRefusedOnlyDelays =>
+    parts := self service
+    {fx, _, missions} := parts
+    file := fx settings root ++ "/factory.yaml"
+    good := (File readAll: file) unwrap
+    (File writeAll: file contents: "schemaVersion: nonsense\n") unwrap
+    self begin: (self plan: #("a: \{text: do a}")) in: parts
+    fx
+      until: [(missions troublesOfMissions at: "M1" ifAbsent: [""]) includesSubstring: "is refused"]
+    self assert: (self keys: parts) equals: #()
+    (File writeAll: file contents: good) unwrap
+    self await: "a" is: #met in: parts
+    self assert: missions troublesOfMissions equals: #{}
+
+  testAJournalThatCannotBeWritten =>
+    parts := self service
+    {fx, _, _} := parts
+    broken := Ets new: #factoryMissionWriter type: #set
+    writer := [:data :path |
+      (broken includesKey: #on)
+        ifTrue: [Result error: "disk full"]
+        ifFalse: [JournalWriter append: data to: path]
+    ]
+    dir := fx settings missionsDir ++ "-other"
+    journal := Journal spawnWith: #{#dataDir => dir, #writer => writer}
+    {_, _, first} := parts
+    first stop
+    parts := self missionsOf: fx on: journal
+    {_, _, missions} := parts
+    broken at: #on put: true
+    said := self hintOf: [
+      missions
+        begin: (self plan: #("a: \{text: do a}"))
+        unlessOpen: true
+        by: "ann"
+        through: "a test"
+    ]
+    self assert: (said includesSubstring: "disk full")
+    broken removeKey: #on
+    fx until: [
+      missions problems isEmpty and: [(self hintOf: [missions openMissions]) =:= "no error"]
+    ]
+    self begin: (self plan: #("a: \{text: do a}")) in: parts
+    self await: "a" is: #met in: parts
+    broken delete

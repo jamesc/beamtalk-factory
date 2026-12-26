@@ -21,6 +21,9 @@
 ///   finds out how it stands with those, for all that wait, from the journal and by
 ///   a `MergeJob` from the code host, and tells them. `AwaitedTasks` bounds how often
 ///   the host is asked; it isn't if nobody waits.
+/// - **Missions.** `startFor:prompt:` starts a task of a mission, or answers the one
+///   that is there with the same `MissionKey`. A mission learns how it stands with its
+///   tasks in the same way as a task that waits for others.
 /// - **Cancelling.** A task that is being cancelled stays so when its actor
 ///   crashes: the next one is told too. If none can be started, the caller gets
 ///   an error and the task is held.
@@ -65,6 +68,12 @@ typed Server subclass: Dispatcher
   state: mergeFor :: String = ""
   /// A `#lookAtAwaited` is on its way.
   state: isLookingAgain :: Boolean = false
+
+  /// The keys of the tasks here that belong to a mission. The journal may not have the
+  /// newest yet.
+  state: keys :: Dictionary(String, MissionKey) = #{}
+  /// Who wants to know about the tasks of missions; nil until it has asked.
+  state: missions :: Missions | Nil = nil
 
   /// How often in a row the journal could not say which tasks are open.
   state: recoverFailures :: Integer = 0
@@ -144,6 +153,8 @@ typed Server subclass: Dispatcher
     self.harnesses := self.harnesses at: known put: harness
     number :: Integer | Nil := [task number] on: Error do: [:_ | nil]
     (number notNil and: [number > self.adoptedNumber]) ifTrue: [self.adoptedNumber := number]
+    key :: MissionKey | Nil := [task mission] on: Error do: [:_ | nil]
+    key isNil ifFalse: [self.keys := self.keys at: known put: key]
     ([task isSignedOut] on: Error do: [:_ | false])
       ifTrue: [self.pauses := self.pauses signedOut: known of: harness]
     nil
@@ -201,6 +212,38 @@ typed Server subclass: Dispatcher
     wish := self wish: prompt described: true
     self want: (wish withUnlessOpen: true |> withAfter: (self tasksNamed: after))
     {#started, StartedTask taskId: "" definition: ""}
+
+  /// Starts the task `key` of a mission and answers its id once it is recorded. If
+  /// there is one with this key, open or over, it is that one.
+  startFor: key :: MissionKey prompt: prompt :: String -> String =>
+    self want: ((self wish: prompt described: false) withMission: key)
+    ""
+
+  /// The id of the task with `key`, or nil. Raises `#resource_error` if there is one
+  /// that isn't recorded yet.
+  taskWith: key :: MissionKey -> String | Nil =>
+    recorded := [self.journal tasks]
+      on: Error
+      do: [:_ |
+        (self unavailable: "the journal does not answer; try again in a moment" selector: #start:
+        ) signal
+      ]
+    found := recorded detect: [:state :: TaskState | state mission =:= key] ifNone: [nil]
+    found isNil ifFalse: [^found taskId]
+    (self.keys values asList includes: key) ifTrue: [
+      (self
+        unavailable: "the task {key label} is being started; try again in a moment"
+        selector: #start:
+      ) signal
+    ]
+    nil
+
+  /// Whether a task of the mission `id` is being started that isn't recorded yet.
+  isStartingFor: id :: String -> Boolean =>
+    wanted := self.starts collect: [:w :: WantedStart | w mission]
+    new := self.keys keys asList reject: [:task | (self.journal task: task) notNil]
+    (wanted ++ (new collect: [:task | self.keys at: task]))
+      anySatisfy: [:key :: (MissionKey | Nil) | key notNil and: [key mission =:= id]]
 
   /// The tasks, open or over, that `names` mean, each once.
   tasksNamed: names :: List(String) -> List(Dependency) =>
@@ -284,6 +327,12 @@ typed Server subclass: Dispatcher
     false
 
   start: wanted :: WantedStart looked: look :: Result(Object, Exception) -> Nil =>
+    key := wanted mission
+    there := key isNil ifTrue: [nil] ifFalse: [self taskWith: key]
+    there isNil ifFalse: [
+      wanted starter reply: there
+      ^nil
+    ]
     look match: [
       Result ok: problems -> problems isEmpty ifFalse: [(self refused: problems) signal];
       Result error: e -> (self unavailable: (self whyNoLook: e) selector: #start:) signal
@@ -316,11 +365,12 @@ typed Server subclass: Dispatcher
     started := self
       launch: id
       with: #{
-        #creating => ((created numbered: self nextNumber) after: wanted after),
+        #creating => (((created numbered: self nextNumber) after: wanted after) for: key),
         #starter => wanted starter,
         #startAnswer => answer
       }
     self.prompts := self.prompts at: id put: wanted prompt trim
+    (key notNil and: [self.tasks includesKey: id]) ifTrue: [self.keys := self.keys at: id put: key]
     started ifFalse: [
       (self unavailable: "its actor could not be started; try again in a moment" selector: #start:
       ) signal
@@ -536,6 +586,7 @@ typed Server subclass: Dispatcher
       refused: state refused lines
       number: state number
       after: state after
+      mission: state mission
     (self.broken includes: id) ifTrue: [
       ^(blank withPhase: #held)
         |> withReason: "its actor kept crashing or could not be started"
@@ -658,7 +709,17 @@ typed Server subclass: Dispatcher
     ]
     self lookAtAwaited
 
+  /// The mission `id` waits for `others`. `asker` hears how it stands with them.
+  mission: id :: String waitsFor: others :: List(String) for: asker :: Missions -> Nil =>
+    self.missions := asker
+    self task: id waitsFor: others
+
   tell: id :: String of: found :: DependencyFinding -> Nil =>
+    (MissionState isId: id) ifTrue: [
+      missions := self.missions
+      missions isNil ifFalse: [missions found: found!]
+      ^nil
+    ]
     task := self.tasks at: id ifAbsent: [nil]
     task isNil ifFalse: [task dependency: found!]
     nil
@@ -821,6 +882,7 @@ typed Server subclass: Dispatcher
     id isNil ifTrue: [^nil]
     self.monitors := self.monitors removeKey: ref
     self.tasks := self.tasks removeKey: id
+    self.keys := self.keys removeKey: id
     self releaseSlot: id
     self.harnesses := self.harnesses removeKey: id
     self pausesNow: (self.pauses gone: id)

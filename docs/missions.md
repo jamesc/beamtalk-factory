@@ -182,6 +182,7 @@ service and not by an agent.
   "at least" then, as today.
 - **Which tokens:** all but those read from the cache. Those are usually most of the total,
   and cheap. Codex doesn't report them apart, so there all count.
+- **`20M` means** 20 million, and `500k` 500 thousand. A plain whole number does too.
 - **No limit in money:** the factory knows no prices.
 
 **Paused** means: no new task and no check starts, and running tasks go on. A mission pauses
@@ -338,8 +339,10 @@ built or measured for this, so **the line counts of new code are estimates**.
 
 ### A. The factory's own journal (chosen)
 
-A `Mission` actor per open mission, and a value that computes the next step from the recorded
-events, as `BlueprintWalk` does for a task. `Journal` gets a second directory for missions, so
+One actor, `Missions`, for all open missions, and a value (`MissionState`) that computes the
+next step from the recorded events, as `BlueprintWalk` does for a task. An actor per mission
+isn't needed: it only starts tasks and records what became of them, and never waits. A mission
+that fails there is tried again at the next tick, and the others go on. `Journal` gets a second directory for missions, so
 an older build never meets their files. It has to learn a second first event
 (`MissionCreated`) and which events end a mission.
 

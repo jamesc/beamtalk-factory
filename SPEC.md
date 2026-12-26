@@ -428,6 +428,13 @@ dashboard off.
 `factory mission start` reads a plan and starts each task with the list of those it waits for, and
 `factory mission import` writes a plan from an epic in Linear.
 
+The service can carry them out too (`Missions`), but nothing starts one there yet: the API and the
+commands follow. A mission has a journal file of its own in `<data>/missions`, and what comes next
+is computed from its events (`MissionState`). Its tasks are ordinary ones. `TaskCreated` holds the
+mission's id, the task's name and the number of the try; the `Dispatcher` looks for that key before
+it starts one, so that a start which is asked for again after a crash finds the task that is there.
+Whether a pull request is merged is found out as for tasks that wait for others.
+
 ### Blueprint execution
 
 The runtime drives the graph. The agent supplies judgment only.
