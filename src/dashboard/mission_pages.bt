@@ -1,0 +1,175 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// MissionPages — the HTML pages about missions. Every value goes through `Html`.
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// MissionPages show: context id: "M1"
+/// ```
+typed Object subclass: MissionPages
+
+  /// The open missions, for the first page. Nothing in a service that has no part for
+  /// them, as after a `:sync`.
+  class openOnes: context :: DashboardContext -> String =>
+    (MissionData isThere: context) ifFalse: [^""]
+    more := "<p>{Html link: "/missions" label: "all missions"}</p>"
+    (MissionData open: context) match: [
+      Result ok: found -> [
+        views := found
+        shown := views isEmpty ifTrue: ["<p>None.</p>"] ifFalse: [self table: views]
+        "<h2>Open missions</h2>{shown}{more}"
+      ] value;
+      Result error: _ ->
+        "<h2>Open missions</h2><p class=""problem"">The service does not say which there are.</p>{more}"
+    ]
+
+  class list: context :: DashboardContext -> HTTPResponse =>
+    (MissionData all: context) match: [
+      Result ok: found -> [
+        views := found
+        body := views isEmpty
+          ifTrue: ["<p>No missions yet. Start one with <code>factory mission start plan.yaml</code>.</p>"]
+          ifFalse: [self table: views]
+        DashboardReply
+          html: 200
+          body: (Html document: "missions" body: "<h2>Missions ({views size})</h2>" ++ body)
+      ] value;
+      Result error: why -> self refused: why
+    ]
+
+  class refused: why :: Tuple(Integer, String) -> HTTPResponse =>
+    {code, message} := why
+    code =:= 404
+      ifTrue: [DashboardReply notFoundPage]
+      ifFalse: [DashboardReply page: code message: message]
+
+  class table: views :: List(MissionView) -> String =>
+    rows := views collect: [:v :: MissionView |
+      s := v state
+      #(
+        (Html link: "/missions/{s missionId}" label: s missionId),
+        (Html text: s plan name),
+        (Html text: s status),
+        (Html text: "{v doneCount} of {s tasks size}"),
+        (Html text: (s questions collect: [:n :: Integer | v promptOf: n] |> join: "; "))
+      )
+    ]
+    Html table: #("mission", "name", "status", "done", "waits for you") rows: rows
+
+  class show: context :: DashboardContext id: id :: String -> HTTPResponse =>
+    (MissionData mission: context id: id) match: [
+      Result ok: found -> [
+        view := found
+        s := view state
+        forms := s questions collect: [:n :: Integer | self form: n of: view context: context]
+        body := (self summary: view) ++ (forms join: "") ++ (self plan: view)
+        // A refresh would take away what a person has typed.
+        refresh := s isOpen and: [forms isEmpty]
+        DashboardReply
+          html: 200
+          body: (Html document: "mission {s missionId}" body: body refresh: refresh)
+      ] value;
+      Result error: why -> self refused: why
+    ]
+
+  class summary: view :: MissionView -> String =>
+    s := view state
+    limit := s tokenLimit
+    usage := view usage
+    tokens := usage isNil ifTrue: [""] ifFalse: [usage summary]
+    bound := limit isNil
+      ifTrue: [""]
+      ifFalse: ["; the limit is {limit} without those read from a cache"]
+    fields := #(
+      #("status", s status),
+      #("goal", s plan goal),
+      #("done", "{view doneCount} of {s tasks size}"),
+      #("tasks started", "{s starts} of at most {s taskLimit}, {s plan atOnce} at once"),
+      #("tokens", tokens ++ bound)
+    )
+    paused := s pausedFor
+    paused isNil ifFalse: [
+      fields := fields add: #("paused", "{paused}\nto go on: factory mission resume {s missionId}")
+    ]
+    trouble := view trouble
+    trouble isNil ifFalse: [fields := fields add: #("problem", trouble)]
+    rows := fields collect: [:pair :: List(String) |
+      #((Html text: pair first), "<pre>{Html text: pair last}</pre>")
+    ]
+    "<h2>Mission {Html text: s missionId}: {Html text: s plan name}</h2>"
+      ++ (Html table: #("", "") rows: rows)
+
+  /// The form names the question, so that a page left open can't answer a later one.
+  class form: number :: Integer
+      of: view :: MissionView
+      context: context :: DashboardContext -> String =>
+    s := view state
+    buttons := (s choicesFor: number) collect: [:word :: String |
+      "<button type=""submit"" name=""answer"" value=""{Html text: word}"">{Html text: word}</button>"
+    ]
+    "<h2>Waiting for your answer (question {number})</h2><pre>{Html text: (view promptOf: number)}</pre>"
+      ++ "<form method=""post"" action=""/missions/{Html text: s missionId}/answer"">"
+      ++ "<input type=""hidden"" name=""token"" value=""{Html text: context token}"">"
+      ++ "<input type=""hidden"" name=""question"" value=""{number}"">"
+      ++ "<label>In your words (may be empty):<br><textarea name=""words"" rows=""3""></textarea></label>"
+      ++ "<br>{buttons join: " "}</form>"
+      ++ "<p>{self meaning: (s choicesFor: number)} Your words go into the journal, so don't put a secret in them.</p>"
+
+  class meaning: choices :: List(String) -> String =>
+    (choices includes: "again")
+      ifTrue: ["<b>again</b> starts a new task, whose agent gets your words. <b>without</b> goes on without it."]
+      ifFalse: ["<b>approved</b> ends the mission. <b>no</b> pauses it."]
+
+  class plan: view :: MissionView -> String =>
+    rows := view state tasks collect: [:t :: MissionTask |
+      task := t taskId
+      number := t number
+      label := number isNil ifTrue: [task ifNil: [""]] ifFalse: [number printString]
+      #(
+        (Html text: t wave),
+        (Html text: t name),
+        (task isNil ifTrue: [""] ifFalse: [Html link: "/tasks/{task}" label: label]),
+        (Html text: (view says: t)),
+        ((self pullRequestsOf: t) join: "<br>"),
+        (Html text: (t plan after join: ", ")),
+        "<pre>{Html text: (t plan text take: 400)}</pre>"
+      )
+    ]
+    "<h2>Plan</h2>"
+      ++ (Html table: #("wave", "name", "task", "state", "pull request", "after", "text") rows: rows
+      )
+
+  class pullRequestsOf: t :: MissionTask -> List(String) =>
+    t pullRequests collect: [:each :: Dictionary |
+      url :: String := each at: "url"
+      // It was an agent's or a stage's output once.
+      (url startsWith: "https://") ifTrue: [Html link: url label: url] ifFalse: [Html text: url]
+    ]
+
+  /// What a person has chosen in the form.
+  class answer: fields :: Dictionary(String, String)
+      context: context :: DashboardContext
+      id: id :: String -> HTTPResponse =>
+    question := fields at: "question" ifAbsent: [""]
+    (question matchesRegex: "^[1-9][0-9]\{0,15}\\z") ifFalse: [
+      ^DashboardReply page: 400 message: "The form doesn't say which question it answers."
+    ]
+    words := (fields at: "words" ifAbsent: [""]) replaceAll: "\r\n" with: "\n" |> trim
+    kind := fields at: "answer" ifAbsent: [""]
+    done := MissionData try: [
+      (MissionData missionsOf: context)
+        answer: id
+        question: question asInteger
+        text: (words isEmpty ifTrue: [kind] ifFalse: ["{kind}: {words}"])
+        by: "a user of the dashboard"
+        through: "the dashboard"
+    ]
+    done match: [
+      Result ok: _ -> DashboardReply redirect: "/missions/{id}";
+      Result error: why -> [
+        {code, message} := why
+        DashboardReply page: code message: "Your answer: {message}"
+      ] value
+    ]
