@@ -21,15 +21,15 @@ typed Value subclass: GitHubReader
   // --- Jobs ---
 
   /// Whether nothing of what the repository wants of `job` has begun, and it is its first try.
-  class neverBegan: job :: Object -> Boolean =>
+  class neverBegan: job :: JsonValue -> Boolean =>
     job match: [
       #{"run_attempt" => 1, "steps" => steps :: List} ->
-        (steps anySatisfy: [:step :: Object | self isOwn: step]) not;
+        (steps anySatisfy: [:step :: JsonValue | self isOwn: step]) not;
       _ -> false
     ]
 
   /// A step of the repository's own that was begun. The others are GitHub's.
-  class isOwn: step :: Object -> Boolean =>
+  class isOwn: step :: JsonValue -> Boolean =>
     name := self text: "name" in: step
     done := self text: "conclusion" in: step
     (#("Set up job", "Initialize containers", "Stop containers", "Complete job") includes: name)
@@ -54,29 +54,30 @@ typed Value subclass: GitHubReader
   // --- JSON of others ---
 
   /// What is in `data` below one key after the other, or nil.
-  class at: keys :: List(String) in: data :: Object -> Object =>
+  class at: keys :: List(String) in: data :: JsonValue -> JsonValue =>
     keys
       inject: data
-      into: [:here :key |
+      into: [:here :: JsonValue :key :: String |
         here match: [
           d :: Dictionary -> d at: key ifAbsent: [nil];
           _ -> nil
         ]
       ]
 
-  class text: key :: String in: map :: Object -> String =>
+  class text: key :: String in: map :: JsonValue -> String =>
     (self at: #(key) in: map) match: [
       s :: String -> s;
       _ -> ""
     ]
 
-  class listAt: keys :: List(String) in: data :: Object -> List =>
+  class listAt: keys :: List(String) in: data :: JsonValue -> List(JsonValue) =>
     (self at: keys in: data) match: [
       list :: List -> list;
       _ -> #()
     ]
 
-  read: path :: String seen: seen :: SeenAnswers -> Result(Tuple(Object, SeenAnswers), Exception) =>
+  read: path :: String
+      seen: seen :: SeenAnswers -> Result(Tuple(JsonValue, SeenAnswers), Exception) =>
     self.api read: path token: self.token seen: seen
 
   /// `look` with its checks. `repository` is the path of that in the API.
@@ -89,7 +90,7 @@ typed Value subclass: GitHubReader
       {ran, seen2} := self ranFor: look commit in: repository withOpen: required isEmpty seen: seen1
       {runs, open} := ran
       {statuses, seen3} := self all: "statuses" at: "{at}/status" seen: seen2
-      found := runs ++ (statuses collect: [:s :: Object | self statusFrom: s])
+      found := runs ++ (statuses collect: [:s :: JsonValue | self statusFrom: s])
       checks := required isEmpty
         ifTrue: [found ++ open]
         ifFalse: [required collect: [:name | self named: name among: found]]
@@ -104,9 +105,9 @@ typed Value subclass: GitHubReader
     at := "{repository}/commits/{commit}"
     [
       {runs, seen1} := self all: "check_runs" at: "{at}/check-runs" seen: seen
-      all ifFalse: [^{{runs collect: [:r :: Object | self checkFrom: r], #()}, seen1}]
+      all ifFalse: [^{{runs collect: [:r :: JsonValue | self checkFrom: r], #()}, seen1}]
       {suites, seen2} := self all: "check_suites" at: "{at}/check-suites" seen: seen1
-      {{runs collect: [:r :: Object | self checkFrom: r], self openAmong: suites}, seen2}
+      {{runs collect: [:r :: JsonValue | self checkFrom: r], self openAmong: suites}, seen2}
     ]
       on: Error
       do: [:e |
@@ -127,11 +128,11 @@ typed Value subclass: GitHubReader
       seen: seen
     checks :: List(PullCheck) := #()
     open :: List(PullCheck) := #()
-    runs do: [:run :: Object |
+    runs do: [:run :: JsonValue |
       id := GitHubReader at: #("id") in: run
       {jobs, next} := self all: "jobs" at: "{repository}/actions/runs/{id}/jobs" seen: now
       now := next
-      checks := checks ++ (jobs collect: [:j :: Object | self checkFrom: j by: "github-actions"])
+      checks := checks ++ (jobs collect: [:j :: JsonValue | self checkFrom: j by: "github-actions"])
       (GitHubReader text: "status" in: run) =:= "completed" ifFalse: [
         name := GitHubReader text: "name" in: run
         open := open add: (PullCheck new: #{#name => "the rest of {name}", #state => #running})
@@ -150,7 +151,9 @@ typed Value subclass: GitHubReader
     same first
 
   /// All that a list has, page by page.
-  all: key :: String at: path :: String seen: seen :: SeenAnswers -> Tuple(List, SeenAnswers) =>
+  all: key :: String
+      at: path :: String
+      seen: seen :: SeenAnswers -> Tuple(List(JsonValue), SeenAnswers) =>
     self all: key at: path with: "" page: 1 seen: seen
 
   /// `more` is what else the question has after the `?`.
@@ -158,7 +161,7 @@ typed Value subclass: GitHubReader
       at: path :: String
       with: more :: String
       page: page :: Integer
-      seen: seen :: SeenAnswers -> Tuple(List, SeenAnswers) =>
+      seen: seen :: SeenAnswers -> Tuple(List(JsonValue), SeenAnswers) =>
     {answer, now} := (self read: "{path}?{more}per_page=100&page={page}" seen: seen) unwrap
     found := (answer match: [
       list :: List -> list;
@@ -186,24 +189,30 @@ typed Value subclass: GitHubReader
       seen: seen :: SeenAnswers -> Tuple(List(String), SeenAnswers) =>
     branch := base urlEncoded
     {info, now} := (self read: "{repository}/branches/{branch}" seen: seen) unwrap
-    old := GitHubReader listAt: #("protection", "required_status_checks", "contexts") in: info
+    contexts := GitHubReader listAt: #("protection", "required_status_checks", "contexts") in: info
+    old := contexts flatMap: [:each :: JsonValue |
+      each match: [
+        name :: String -> #(name);
+        _ -> #()
+      ]
+    ]
     // Plans without rulesets refuse the question.
     {rules, last} := [self all: "rules" at: "{repository}/rules/branches/{branch}" seen: now]
       on: Error
       do: [:e | e kind =:= #argument_error ifTrue: [{#(), now}] ifFalse: [e signal]]
-    new := rules flatMap: [:rule :: Object |
+    new := rules flatMap: [:rule :: JsonValue |
       list := GitHubReader listAt: #("parameters", "required_status_checks") in: rule
       (GitHubReader text: "type" in: rule) =:= "required_status_checks"
-        ifTrue: [list collect: [:each :: Object | GitHubReader text: "context" in: each]]
+        ifTrue: [list collect: [:each :: JsonValue | GitHubReader text: "context" in: each]]
         ifFalse: [#()]
     ]
-    names := (old ++ new) select: [:n :: Object | n =/= "" and: [n isKindOf: String]]
+    names := (old ++ new) reject: [:n :: String | n isEmpty]
     {names unique sort, last}
 
-  checkFrom: run :: Object -> PullCheck =>
+  checkFrom: run :: JsonValue -> PullCheck =>
     self checkFrom: run by: (GitHubReader text: "slug" in: (GitHubReader at: #("app") in: run))
 
-  checkFrom: run :: Object by: app :: String -> PullCheck =>
+  checkFrom: run :: JsonValue by: app :: String -> PullCheck =>
     get := [:key :: String | GitHubReader text: key in: run]
     state := (get value: "status") =:= "completed"
       ifFalse: [#running]
@@ -230,7 +239,7 @@ typed Value subclass: GitHubReader
       #text => ((parts reject: [:p | p isEmpty]) join: "\n") take: 4000
     }
 
-  statusFrom: status :: Object -> PullCheck =>
+  statusFrom: status :: JsonValue -> PullCheck =>
     get := [:key :: String | GitHubReader text: key in: status]
     state := (get value: "state") match: [
       "success" -> #passed;
@@ -245,14 +254,14 @@ typed Value subclass: GitHubReader
 
   /// GitHub also lists apps that never run anything here; those have no runs.
   openAmong: suites :: List -> List(PullCheck) =>
-    open := suites select: [:suite :: Object |
+    open := suites select: [:suite :: JsonValue |
       count := (GitHubReader at: #("latest_check_runs_count") in: suite) match: [
         n :: Integer -> n;
         _ -> 0
       ]
       count > 0 and: [(GitHubReader text: "status" in: suite) =/= "completed"]
     ]
-    open collect: [:suite :: Object |
+    open collect: [:suite :: JsonValue |
       app := GitHubReader text: "name" in: (GitHubReader at: #("app") in: suite)
       PullCheck new: #{#name => "the rest of {app}", #state => #running}
     ]
