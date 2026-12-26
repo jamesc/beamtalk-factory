@@ -222,7 +222,7 @@ for a few seconds.
 | Variable | Meaning | Default |
 |---|---|---|
 | `FACTORY_ROOT` | the factory definition, the directory with `factory.yaml` | none: required |
-| `FACTORY_DATA` | journal and workspaces | `.factory` |
+| `FACTORY_DATA` | journal, workspaces and what the definition [imports](#skills-from-other-repositories) | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it is held as a possible loop; a retry allows as many again | 50 |
@@ -321,6 +321,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   - The new build adds a part to the service itself, one that runs all the time.
     `:sync` loads its code but doesn't start it, as with the file described under
     [How a program finds the service](#the-dashboard).
+  - The service was started by a build from before [imports](#skills-from-other-repositories)
+    and the definition is to import something. It runs on without a restart, but refuses
+    such a definition and says that it needs one.
   - A setting changed: the variables and the permissions file are read at the start.
   - `:sync` refuses, and its error says that a restart is needed.
 
@@ -380,6 +383,45 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
 - **Workspaces are never deleted.** Each task has its own under
   `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
   outcome. Remove those you no longer need by hand.
+
+### Skills from other repositories
+
+A factory can use skills that are kept in another Git repository. Add a file
+`imports/<alias>.yaml` to the definition:
+
+```yaml
+source: acme/skills@4b825dc642cb6eb9a060e54bf8d69288fbee4904
+skills:
+  include: [draft-adr, "review-*"]
+```
+
+Every worker then has these skills, in Claude Code and in Codex. The skills of the
+repository are its folders `skills/<name>/`; if they are below another directory, name that
+with `path`. [ofs' README](https://github.com/jamesc/beamtalk-ofs#importing-skills) has all
+rules for the file.
+
+- **The commit is written out in full**, 40 digits. A tag or a branch is refused: it can
+  move, and then your agents would be told something else without an edit of yours. To
+  update, write another commit.
+- **The service fetches it**, with the login of your own git settings, as for the clones of
+  tasks. A host other than GitHub goes in front, as `gitlab.example.com:acme/skills@...`.
+  Until it is there, and also if it can't be fetched, `status` says so, no new task starts,
+  and open tasks go on with the last good definition. The service tries again by itself.
+- **It is kept** in `<FACTORY_DATA>/imports`, so that neither a restart nor an earlier commit
+  needs the network. You may delete that directory when you like: what is still in use is
+  fetched again.
+- **If a name occurs twice**, a worker's own skill is used before one of the factory's
+  `skills/`, and that before an imported one. Two imports with a skill of the same name are
+  refused; leave it out of one of them with `exclude`.
+- **Read what you import.** A skill tells your agents what to do. The service takes only
+  files from the repository and runs nothing in it, but an agent may run a script that comes
+  with a skill, as far as its [permissions](#what-agents-may-do) allow. Those are not widened
+  by a skill: one with `allowed-tools` or `hooks` is refused for Claude Code below the level
+  `all`, like your own.
+- A skill with a symbolic link or a submodule in it is refused, and so is a repository of
+  more than 50 MB or 10,000 files. A file in Git LFS comes as its pointer only.
+- Other kinds of components can't be imported yet. `OfsCheck`, for the CI of a definition,
+  has no network: it checks the file but not whether the repository has the skills.
 
 ### The command `factory`
 
