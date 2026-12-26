@@ -293,7 +293,8 @@ What a person asks for through the dashboard or the JSON API also has `who` and 
 `TaskCreated`, `TaskCancelled` and a `DependencyFound` that drops a task. A retry has no event of its
 own, since older builds take a kind that they don't know for damage. So the next event has
 `retried`, a list of who asked. If the service ends or the task's actor crashes before that, it is lost. Of several who
-cancel a task, the record names the first, or nobody if that was the service itself, such as for a mission.
+cancel a task, the record names the first whose name is known. If the service itself was the first, because
+the mission was cancelled, it names nobody, and `reason` says so.
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
