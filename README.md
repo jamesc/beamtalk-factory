@@ -347,7 +347,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   checkouts and not into them, so they don't show in a checkout's `git status`:
   `.factory-skills` for Claude Code, `.agents/skills` for Codex. Each agent start
   writes them afresh, and deletes everything else in `.factory-skills`. A skill for
-  Claude Code that has `allowed-tools` or `hooks` is refused below the level `all`.
+  Claude Code that has `allowed-tools` or `hooks` loads, but below the level `all` Claude
+  Code refuses to use it.
 - **Secrets.** Refer to a secret by name, as `${NAME}`. An agent gets those of its
   own worker. It can't have the name of a variable that programs need, such as
   `PATH` or `HOME`. It doesn't get any other secret that the definition declares,
@@ -418,8 +419,8 @@ rules for the file.
 - **Read what you import.** A skill tells your agents what to do. The service takes only
   files from the repository and runs nothing in it, but an agent may run a script that comes
   with a skill, as far as its [permissions](#what-agents-may-do) allow. Those are not widened
-  by a skill: one with `allowed-tools` or `hooks` is refused for Claude Code below the level
-  `all`, like your own.
+  by a skill: below the level `all`, Claude Code refuses to use one with `allowed-tools` or
+  `hooks`, like your own.
 - A skill with a symbolic link or a submodule in it is refused, and so is a repository of
   more than 50 MB or 10,000 files. A file in Git LFS comes as its pointer only.
 - Other kinds of components can't be imported yet. `OfsCheck`, for the CI of a definition,

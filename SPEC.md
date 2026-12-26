@@ -489,6 +489,39 @@ them, so it needs no network.
 - An imported skill can't raise what an agent may do: the rules for `allowed-tools` and
   `hooks` are those for the factory's own skills.
 
+### Agent plugins
+
+A worker can get plugins for Claude Code, from a repository at a full commit. The Open
+Factory Spec has none, so they are declared under its extension key, `x-beamtalk`; other
+runtimes ignore that. *Being built:* the parts below exist, but no definition can name a
+plugin yet.
+
+**Fetching** is that of the [imports](#imports-from-other-repositories), with the same cache.
+
+**The agent gets a copy** that the factory made (`PluginReader`), never the fetched
+directory. The copy has what is known to be harmless. A component that a later version of
+Claude Code invents is therefore left out until somebody has looked at it.
+
+| In the plugin | In the copy |
+|---|---|
+| `skills/` | yes, or those that the definition lists; without `allowed-tools` below the level `all` |
+| `agents/` | yes, with a fixed list of header fields |
+| `scripts/` | yes: skills refer to it. Whether an agent may run one is up to its level |
+| Hooks | only at the level `all`. Below it the plugin is refused, as a hook can approve what an agent wants to run |
+| MCP servers | no; the definition should show under `mcpServers` which ones run |
+| Commands, language servers, monitors, output styles, themes, workflows, programs in `bin`, settings, and any other field of the manifest | the plugin is refused |
+| Anything else | no, and `status` says so |
+
+Manifest and headers are written anew, so that Claude Code reads what was checked.
+
+**An agent of a plugin can do no more than its worker.** Claude Code asks for its calls as
+for those of the worker, and keeps the worker's denied tools from it. It ignores
+`permissionMode`, `hooks` and `mcpServers` in the header of such an agent; the copy doesn't
+have them.
+
+**In the workspace** the copies are `.factory-skills/plugins/<name>`, written afresh at each
+attempt, like the skills.
+
 ### Dashboard, JSON API and the command `factory`
 
 The dashboard listens on 127.0.0.1. It opens on the inbox, where a person answers all that
@@ -606,6 +639,7 @@ changing the journal.
 | Benchmarks | Third phase | Loaded and validated; not run |
 | Imports of skills from Git | Yes | [Built](#imports-from-other-repositories) |
 | Imports of all else, and `extends` | Third phase | Rejected at load |
+| Plugins for Claude Code | Yes, as an extension | [Being built](#agent-plugins) |
 | Warp-hosted components (`warp/…`) | Never | Rejected at load |
 
 "Rejected at load" always names the file and field.
