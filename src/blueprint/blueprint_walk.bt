@@ -72,6 +72,8 @@ typed Value subclass: BlueprintWalk
   field: passed :: Integer = 0
   /// Of a stage and, if it was the last of nested scopes, of those too.
   field: answers :: List(GateAnswer) = #()
+  /// All answers at gates so far, each as `{stage, attempt, answer}`, the oldest first.
+  field: told :: List(Tuple(String, Integer, GateAnswer)) = #()
   field: choice :: RoutingChoice | Nil = nil
   field: refused :: Integer = 0
   field: refusal :: String | Nil = nil
@@ -129,6 +131,10 @@ typed Value subclass: BlueprintWalk
   /// A walk that an earlier build made has no such field.
   push -> PushQuestion | Nil =>
     (self hasField: #push) ifTrue: [self.push] ifFalse: [nil]
+
+  /// See `push`.
+  told -> List(Tuple(String, Integer, GateAnswer)) =>
+    (self hasField: #told) ifTrue: [self.told] ifFalse: [#()]
 
   /// See `push`.
   approved -> List(String) =>
@@ -210,7 +216,11 @@ typed Value subclass: BlueprintWalk
     at := (1 to: names size) detect: [:i | (names at: i) =:= answer gate] ifNone: [nil]
     at isNil ifTrue: [^self foreign]
     kept := self.answers add: answer
-    self withoutQuestion |> withPlace: #done |> withPassed: at |> withAnswers: kept
+    self withoutQuestion
+      |> withPlace: #done
+      |> withPassed: at
+      |> withAnswers: kept
+      |> withTold: (self told add: {self stageName, self attempt, answer})
 
   withoutQuestion -> BlueprintWalk =>
     self withChoice: nil |> withRefused: 0 |> withRefusal: nil |> withPassed: 0 |> withAnswers: #()
@@ -274,7 +284,10 @@ typed Value subclass: BlueprintWalk
       worker: inner worker
       purpose: #outputs
       stage: s name
-      prompt: (BlueprintPrompt outputsOf: s facts: (self factsIn: inner) ++ self answerFacts)
+      prompt: (BlueprintPrompt
+        outputsOf: s
+        facts: (self factsIn: inner besides: self answersHere) ++ self answerFacts
+      )
       choices: #()
       child: false
       push: nil
@@ -295,7 +308,7 @@ typed Value subclass: BlueprintWalk
       prompt: (BlueprintPrompt
         route: self question
         after: (self.place =:= #start ifTrue: [nil] ifFalse: [self.stage])
-        facts: (self factsIn: self scope) ++ self answerFacts
+        facts: (self factsIn: self scope besides: self answersHere) ++ self answerFacts
         refusal: self.refusal
       )
       choices: (options collect: [:o :: RoutingOption | o key])
@@ -381,12 +394,64 @@ typed Value subclass: BlueprintWalk
     ]
 
   // --- Facts for the prompts ---
-  factsIn: scope :: Scope -> List(String) =>
+
+  /// `besides` are the answers that the prompt shows anyway, each as `{stage, answer}`: the stage
+  /// that ended, which also stands for those inside it.
+  factsIn: scope :: Scope besides: shown :: List(Tuple(String, GateAnswer)) -> List(String) =>
     around := self scopesAround: scope
     held := around flatMap: [:s :: Scope | s stages collect: [:each :: Stage | each name]]
     seen := self.completed select: [:name | held includes: name]
     #(BlueprintPrompt request: self.request) ++ (self arrivalsInto: scope)
       ++ (seen collect: [:name | BlueprintPrompt output: (self.outputs at: name) of: name])
+      ++ (self earlierAnswersAt: held besides: shown ++ (self answersInto: around))
+
+  /// What people said at the gates of `stages`, without those in `shown`. Like the outputs of
+  /// these stages it is there for all that comes later, and not only for the next one.
+  earlierAnswersAt: stages :: List(String)
+      besides: shown :: List(Tuple(String, GateAnswer)) -> List(String) =>
+    (self told reject: [:each |
+      {stage, _, answer} := each
+      (self is: answer at: stage in: shown) or: [(stages includes: stage) not]
+    ]
+    )
+      collect: [:each |
+        {stage, attempt, answer} := each
+        again := (self.attempts at: stage ifAbsent: [0]) > attempt
+        BlueprintPrompt earlier: answer at: stage redone: again
+      ]
+
+  /// The same words can be the answer at the gates of several stages, so the stage counts too.
+  is: answer :: GateAnswer
+      at: stage :: String
+      in: shown :: List(Tuple(String, GateAnswer)) -> Boolean =>
+    shown anySatisfy: [:each |
+      {ended, other} := each
+      other =:= answer and: [ended =:= stage or: [self is: stage inside: ended]]
+    ]
+
+  is: name :: String inside: outer :: String -> Boolean =>
+    inner := (self stageNamed: outer) match: [
+      s :: Stage -> s scope;
+      _ -> nil
+    ]
+    inner notNil and: [(inner allStages collect: [:s :: Stage | s name]) includes: name]
+
+  /// Those since the last stage.
+  answersHere -> List(Tuple(String, GateAnswer)) =>
+    self.answers collect: [:a | {self stageName, a}]
+
+  /// Those that `arrivalsInto:` shows.
+  answersInto: scopes :: List(Scope) -> List(Tuple(String, GateAnswer)) =>
+    scopes flatMap: [:s :: Scope |
+      holder := self holderOf: s
+      holder isNil ifTrue: [#()] ifFalse: [self answersAt: holder name]
+    ]
+
+  answersAt: name :: String -> List(Tuple(String, GateAnswer)) =>
+    (self.arrivals at: name ifAbsent: [nil]) match: [
+      a :: StageArrival -> a answers collect: [:each :: GateAnswer | {a from, each}];
+      _ -> #()
+    ]
 
   /// What people said at the gates since the last stage.
   answerFacts -> List(String) =>
@@ -403,12 +468,12 @@ typed Value subclass: BlueprintWalk
     found := self.arrivals at: name ifAbsent: [nil]
     found isNil ifTrue: [#()] ifFalse: [BlueprintPrompt arrival: found at: name]
 
-  /// Another worker gets the earlier outputs if its stage declares `inputs`, and
+  /// Another worker gets the earlier outputs and answers if its stage declares `inputs`, and
   /// always what it did itself the last time.
   factsForWork: s :: Stage -> List(String) =>
     scope := self scope
     all := (s run =:= #inline or: [s inputs notNil])
-      ifTrue: [self factsIn: scope]
+      ifTrue: [self factsIn: scope besides: (self answersAt: s name)]
       ifFalse: [
         own := self.outputs at: s name ifAbsent: [nil]
         before := own isNil ifTrue: [#()] ifFalse: [#(BlueprintPrompt output: own of: s name)]
