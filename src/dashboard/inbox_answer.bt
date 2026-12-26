@@ -1,0 +1,168 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// InboxAnswer — carries out what a person chose or wrote on the page of the inbox.
+///
+/// The form names an item by its `key`, and what is done is taken from that item as it is
+/// now, not from the form. So a page that was left open can't answer a later question, nor
+/// send anything that the factory didn't offer.
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// InboxAnswer send: fields in: context
+/// ```
+typed Object subclass: InboxAnswer
+
+  // There is no login, so the record can only name the way it came.
+  class who -> String => "a user of the dashboard"
+
+  class through -> String => "the dashboard"
+
+  /// What was typed. A browser sends every line break as two characters.
+  class wordsIn: fields :: Dictionary(String, String) -> String =>
+    (fields at: "words" ifAbsent: [""]) replaceAll: "\r\n" with: "\n"
+
+  /// Answers the key of what was answered, or the status and the reason for a page.
+  class send: fields :: Dictionary(String, String)
+      in: context :: DashboardContext -> Result(String, Tuple(Integer, String)) =>
+    key := fields at: "key" ifAbsent: [""]
+    inbox := Inbox of: context
+    item := inbox item: key
+    item isNil ifFalse: [^self send: fields for: item in: context]
+    // The same form may have been sent twice, as by a double click.
+    sent := SentAnswer of: key in: context
+    (sent notNil and: [sent isFor: (self textOf: fields)]) ifTrue: [^Result ok: key]
+    problem := inbox problem
+    problem isNil
+      ifTrue: [
+        Result error: {409, "This doesn't wait for an answer any more, so nothing was sent."}
+      ]
+      ifFalse: [Result error: {503, "Nothing was sent: {problem}. Try again in a moment."}]
+
+  /// The answer that the form gives, as the journal would have it.
+  class textOf: fields :: Dictionary(String, String) -> String =>
+    choice := fields at: "choice" ifAbsent: [""]
+    words := (self wordsIn: fields) trim
+    (#(choice, words) reject: [:part :: String | part isEmpty]) join: ": "
+
+  /// What the button for one of an item's answers sends.
+  class valueOf: pair :: Tuple(String, Dictionary) -> String =>
+    {label, given} := pair
+    given at: "answer" ifAbsent: [label]
+
+  class send: fields :: Dictionary(String, String)
+      for: item :: InboxItem
+      in: context :: DashboardContext -> Result(String, Tuple(Integer, String)) =>
+    words := self wordsIn: fields
+    choice := fields at: "choice" ifAbsent: [""]
+    chosen := item answers detect: [:pair | (self valueOf: pair) =:= choice] ifNone: [nil]
+    (chosen isNil and: [choice isEmpty not])
+      ifTrue: [^self refuse: "That can't be chosen here, so nothing was sent."]
+    given :: Dictionary := chosen match: [
+      {_, what} -> what;
+      _ -> #{}
+    ]
+    done := item kind matchExhaustive: [
+      #push -> self answer: item given: given words: words in: context;
+      #gate -> self answer: item given: given words: words in: context;
+      #mission -> self mission: item given: given words: words in: context;
+      #limit -> self limit: item given: given fields: fields in: context;
+      #held -> self held: item given: given in: context
+    ]
+    done match: [
+      Result ok: _ -> Result ok: item key;
+      Result error: why -> Result error: why
+    ]
+
+  class refuse: why :: String -> Result(Dynamic, Tuple(Integer, String)) =>
+    Result error: {400, why}
+
+  /// The words go to the agent as they are. Beside a button they would be lost.
+  class answer: item :: InboxItem
+      given: given :: Dictionary
+      words: words :: String
+      in: context :: DashboardContext -> Result(Dynamic, Tuple(Integer, String)) =>
+    button := given at: "answer" ifAbsent: [nil]
+    (button notNil and: [words trim isNotEmpty]) ifTrue: [
+      ^self refuse: "Nothing was sent: you wrote something and chose a button that sends ""{button}"" alone. Use Send for your words, or empty the field first."
+    ]
+    answer := GateAnswer
+      gate: (item gate ifNil: [""])
+      answer: (button ifNil: [words])
+      who: self who
+      through: self through
+    self said: (DashboardData answer: context task: item id given: answer opened: item event)
+
+  class said: done :: Result(Dynamic, Tuple(Integer, String))
+      -> Result(Dynamic, Tuple(Integer, String)) =>
+    done match: [
+      Result ok: value -> Result ok: value;
+      Result error: refusal -> [
+        {code, why} := refusal
+        Result error: {code, "Your answer: {why}"}
+      ] value
+    ]
+
+  /// The words go with the choice.
+  class mission: item :: InboxItem
+      given: given :: Dictionary
+      words: words :: String
+      in: context :: DashboardContext -> Result(Dynamic, Tuple(Integer, String)) =>
+    kind := given at: "answer" ifAbsent: [nil]
+    kind isNil ifTrue: [^self refuse: "Choose one of the buttons. Your words go with it."]
+    text := words trim isEmpty ifTrue: [kind] ifFalse: ["{kind}: {words trim}"]
+    self said: (MissionData try: [
+      (MissionData missionsOf: context)
+        answer: item id
+        question: item event
+        text: text
+        by: self who
+        through: self through
+    ]
+    )
+
+  class limit: item :: InboxItem
+      given: given :: Dictionary
+      fields: fields :: Dictionary(String, String)
+      in: context :: DashboardContext -> Result(Dynamic, Tuple(Integer, String)) =>
+    missions := [MissionData missionsOf: context]
+    (given at: "command" ifAbsent: [nil]) match: [
+      "cancel" ->
+        MissionData try: [missions value cancel: item id by: self who through: self through];
+      "resume" -> [
+        limits := #("tasks", "tokens") collect: [:name :: String |
+          text := (fields at: name ifAbsent: [""]) trim
+          text isEmpty
+            ifTrue: [nil]
+            ifFalse: [
+              (text matchesRegex: "^[1-9][0-9]\{0,14}\\z") ifTrue: [text asInteger] ifFalse: [0]
+            ]
+        ]
+        (limits includes: 0)
+          ifTrue: [self refuse: "A limit is a whole number of at least 1. Nothing was changed."]
+          ifFalse: [
+            #(tasks, tokens) := limits
+            MissionData try: [
+              missions value
+                resume: item id
+                tasks: tasks
+                tokens: tokens
+                by: self who
+                through: self through
+            ]
+          ]
+      ] value;
+      _ -> self refuse: "Choose one of the buttons."
+    ]
+
+  class held: item :: InboxItem
+      given: given :: Dictionary
+      in: context :: DashboardContext -> Result(Dynamic, Tuple(Integer, String)) =>
+    without :: List(String) := given at: "without" ifAbsent: [#()]
+    (given at: "command" ifAbsent: [nil]) match: [
+      "cancel" -> DashboardData try: [(DashboardData dispatcherOf: context) cancel: item id];
+      "retry" ->
+        DashboardData try: [(DashboardData dispatcherOf: context) retry: item id without: without];
+      _ -> self refuse: "Choose one of the buttons."
+    ]
