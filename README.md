@@ -899,8 +899,12 @@ status, position and token usage, and has a form that starts a task. Each task
 has a page with its runs, its tokens per stage and its journal. Turns in which an
 agent chose the way on count as `(routing)`, not for a stage. The page of a
 task that waits at a gate has the question in full and a form for the answer. An
-answer from a page that shows an earlier question is refused: reload it. Apart
-from that and from starting a task the pages only read. They show what the journal
+answer from a page that shows an earlier question is refused: reload it.
+
+The open [missions](#missions-a-plan-of-many-tasks) are on the first page too, and each
+has a page with its plan, the pull requests and a form for each question that it asks.
+
+Apart from answering and from starting a task the pages only read. They show what the journal
 holds, where secrets are masked already, and what `status` says of open tasks.
 
 The same data is JSON, and programs can do there what the command line can:
