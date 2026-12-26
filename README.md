@@ -551,7 +551,7 @@ with a task adds its output:
   what a tool that the factory doesn't know was given.
 - **Secrets** that the definition declares are masked before anything leaves the run or the
   check. A line of output shows once it is complete, since half a secret can't be recognized. What
-  looks like a password in a command, such as `TOKEN=...`, is left out as well. A secret that nobody
+  looks like a password in a command, such as `TOKEN=...` or `--password ...`, is left out as well. A secret that nobody
   declared may still be seen in what an agent says or a check prints.
 - **It isn't kept:** not in the journal and not on the disk. There are at most the last 8 steps and
   the last 20 lines of output, each cut to a fixed length. After a restart of the service it begins anew.
