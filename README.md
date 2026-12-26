@@ -486,7 +486,8 @@ workers:
     level: read
 ```
 
-A list of `tools` can stand next to `level`; see **MCP tools** below.
+A list of `tools` can stand next to `level`; see **MCP tools** below. So can `commandMinutes`;
+see **Long commands**.
 
 | Level | What the agent may do |
 |---|---|
@@ -559,6 +560,12 @@ only what the agents need.
   that opens every repository you can reach, and git ignores a bare repository that
   lies in a checkout, as its settings could run programs. The agent can't change a
   checkout's `.git/config` or hooks, unless by a program that it may run.
+- **Long commands**, such as a big test suite. Claude Code gives a command 2 minutes, or up to 10
+  if the agent asks for that. After that the command goes on in the background, and the agent may end its
+  turn without having seen the result. `commandMinutes: 30` next to `level` gives each command 30
+  minutes, and the agent can't ask for more; 1 to 50 are possible, since a turn ends after
+  an hour. A command that hangs takes that long too. A command for which the agent itself asks for less time
+  gets less. For Codex it changes nothing, as Codex documents no such setting.
 - **Pushing.** Let the service do it, see
   [Pushing finished work](#pushing-finished-work). Never list `git push *`: with
   `--receive-pack=<program>` it runs any program.

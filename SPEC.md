@@ -364,7 +364,12 @@ Code. It doesn't take `git log` in a checkout for one, so that has to be listed.
 **No plan mode.** Below `all`, Claude Code doesn't have the tool `EnterPlanMode`. With it an agent can
 get into a mode in which a model decides whether a command may run, and not the operator's file.
 
-A permissions file from before `read` means the same as then. An older build refuses one with `read`,
+`commandMinutes` in the permissions file sets `BASH_DEFAULT_TIMEOUT_MS` and
+`BASH_MAX_TIMEOUT_MS` in the agent's environment, whatever the definition declares. It is the operator's to
+say, as the other limits of a run are. While a command runs, Claude Code reports its progress every
+30 seconds, so a long one is no stall. Codex documents no setting for this, so nothing is set there.
+
+A permissions file from before `read` or `commandMinutes` means the same as then. An older build refuses one with `read`,
 as it does any level it doesn't know.
 
 A worker with any other harness is refused below `all`.
