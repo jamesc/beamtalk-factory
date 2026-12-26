@@ -293,7 +293,8 @@ What a person asks for through the dashboard or the JSON API also has `who` and 
 `TaskCreated`, `TaskCancelled` and a `DependencyFound` that drops a task. A retry has no event of its
 own, since older builds take a kind that they don't know for damage. So the next event has
 `retried`, a list of who asked. If the service ends or the task's actor crashes before that, it is lost. Of several who
-cancel a task, the record names the first, or nobody if that was the service itself, such as for a mission.
+cancel a task, the record names the first whose name is known. If the service itself was the first, because
+the mission was cancelled, it names nobody, and `reason` says so.
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
@@ -710,7 +711,9 @@ says so and goes on.
 - *Commits of others.* The branch is never forced. If it has commits that the task doesn't, or is in
   conflict, `PushClone` packs what the agent's clone lacks into a bundle next to it, as an agent has no
   access to the host. The prompt has the two git commands. A push that is refused for that reason gives the same. If the
-  task's commit is no longer in the branch, somebody has rewritten it, and the task is held.
+  task's commit is no longer in the branch, somebody has rewritten it, and the task is held. The commands in the prompt
+  also move `origin/<default branch>` in the clone, so that whoever compares the work with it sees only the
+  task's.
 - *With what right.* The step of the stage that pushed is looked up anew in the current definition and permissions, and
   its token is used. At load, the check is refused on a stage of the service's own and in a blueprint that never pushes.
 
