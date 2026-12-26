@@ -431,7 +431,7 @@ A short command for the same things, from any folder. It needs Erlang on the `PA
 just install-cli                    # builds it and copies it to ~/.local/bin/factory
 factory start "Fix the login page"
 factory start "Use it in the CLI" --after 12,13   # once those two are merged
-factory status                      # problems, and every open task, in 80 columns
+factory status                      # how many questions wait for you, problems, and every open task
 factory status --all                # also the tasks that are over, 25 at a time
 factory watch                       # a line for each new thing; with a task until that is over
 factory diff 1                      # what was changed in its workspace, also once it is over
@@ -969,6 +969,7 @@ The same data is JSON, and programs can do there what the command line can:
 | Request | What it does |
 |---|---|
 | `GET /api/service` | which service this is, and its problems; `"after": true` says that tasks can wait for others, which older builds would ignore, and `"missions": true` that it knows missions |
+| `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
@@ -984,6 +985,14 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/missions/M1/pause` | also `cancel`, and `resume`, which takes new limits: `{"tasks": 20, "tokens": 30000000}` |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
 | `POST /api/tasks/<task>/retry` | lets a held one go on; with `{"without": [12]}` it no longer waits for that task |
+
+An item of the inbox has a `kind`: `push` (may the service push this commit?), `gate` (any
+other gate of the blueprint), `held` (a task that needs you to go on), `mission` (a question
+of a mission) or `limit` (a mission that has used up its tasks or tokens). Its `ask` is the
+question in a line and `question` all of it. `since` says when it was asked, in milliseconds,
+`why`, `facts` and `stages` help to decide, and `answers` has what the factory knows can be
+said. `task` or `mission` with `event`, and for a task the `gate`, are what an answer has to
+name. If the service can't say all that waits, there is no list, but the status 503.
 
 `<task>` is the whole id. A POST needs `Content-Type: application/json` and a body,
 if only `{}`:

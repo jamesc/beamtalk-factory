@@ -491,6 +491,11 @@ and journals, start a task and answer at a gate. The JSON API does the same, and
 cancels and retries. **There is no login:** every program and user on the machine
 can use it. Requests of other web pages are refused.
 
+What waits for a person is one list (`Inbox`, `GET /api/inbox`): gates, pushes, held tasks,
+questions of missions, and missions at a limit. It is computed from the journals and from
+what the service says of open tasks, as are the progress through the stages and what each
+stage said (`TaskStory`), so it costs no turn of an agent.
+
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id
 that `GET /api/service` answers too.
