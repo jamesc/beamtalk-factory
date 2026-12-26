@@ -191,7 +191,7 @@ waves:
 **Why always a plan from an agent:** its texts become the orders of agents that may run
 commands. A planner also reads issues and scan results, which strangers may have written.
 
-**Where:** `factory approve M1`, or the mission's page on the dashboard. The question shows in
+**Where:** `factory approve M1`, or the inbox of the dashboard. The question shows in
 `status` and `watch`, like a gate. The answers to a mission are fixed words, read by the
 service and not by an agent.
 
