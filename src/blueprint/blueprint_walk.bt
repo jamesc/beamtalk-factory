@@ -4,12 +4,12 @@
 /// What a walk says comes next.
 type Decision =
   | EnterStage | SendTurn | CompleteStage | TakeTransition | OpenGate | AwaitGate | FinishTask
-  | HoldTask
+  | HoldTask | RunCheck
 
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
-  | #start | #moving | #working | #asking | #closing | #worked | #done | #gate | #finished
-  | #foreign
+  | #start | #moving | #working | #asking | #mending | #closing | #worked | #done | #gate
+  | #finished | #foreign
 
 /// BlueprintWalk — where a task is in its blueprint, and what comes next.
 ///
@@ -32,6 +32,13 @@ type WalkPlace =
 /// that is not on the list is refused and asked for again. After `maxRefused`
 /// refusals the task is held.
 ///
+/// **Exit checks.** Once the work of a stage is done, its checks are run one after the
+/// other. All have to pass before the stage is completed. After a failure all of them come
+/// again: a stage with a prompt goes back to its worker, in the same session, and one with
+/// stages starts again at its `start`; either way with what the check printed. Of
+/// `maxFailedChecks` failures in a row, the last holds the task, and so does a check that
+/// could not run. If a person lets it go on, the checks are run again first.
+///
 /// **Loops.** After every `maxStages` stages that were entered, the task is held.
 typed Value subclass: BlueprintWalk
   field: blueprint :: Scope
@@ -42,6 +49,7 @@ typed Value subclass: BlueprintWalk
   /// - `#moving`: a transition to `target` was chosen.
   /// - `#working`: `stage` was entered, and its work is not done.
   /// - `#asking`: as `#working`, but waiting for the answer to `push`.
+  /// - `#mending`: as `#working`, but an exit check of `stage` failed.
   /// - `#closing`: the scope in `stage` reached its end.
   /// - `#worked`: the work of `stage` is done, and `text` is what came of it.
   /// - `#done`: `stage` is completed; its gates and edges come next.
@@ -86,7 +94,18 @@ typed Value subclass: BlueprintWalk
   /// How often in a row a push went back to be mended.
   field: returned :: Integer = 0
 
+  /// How many exit checks of `stage` have passed since its work was done.
+  field: checksPassed :: Integer = 0
+  /// By stage, how often in a row its checks have failed, and the last failure.
+  field: failures :: Dictionary(String, Tuple(Integer, CheckResult)) = #{}
+  /// The last run of a check, if a person has to look at it before anything else.
+  field: blocked :: CheckResult | Nil = nil
+  /// The last run of every check.
+  field: checked :: List(CheckResult) = #()
+
   class maxRefused -> Integer => 3
+
+  class maxFailedChecks -> Integer => 3
 
   isBlueprint -> Boolean => true
 
@@ -102,6 +121,8 @@ typed Value subclass: BlueprintWalk
       #StageEntered -> self entered: (d at: "stage") attempt: (d at: "attempt");
       #RunTurnCompleted ->
         self turned: (d at: "purpose" ifAbsent: [""]) text: (d at: "text" ifAbsent: [nil]);
+      #CheckStarted -> self checkStarted;
+      #CheckEnded -> self checkEnded: (CheckResult from: event);
       #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
       #TransitionChosen -> self moved: (d at: "to") reason: (d at: "reason");
       #GateOpened -> self opened: event;
@@ -144,12 +165,35 @@ typed Value subclass: BlueprintWalk
   returned -> Integer =>
     (self hasField: #returned) ifTrue: [self.returned] ifFalse: [0]
 
+  /// See `push`.
+  checksPassed -> Integer =>
+    (self hasField: #checksPassed) ifTrue: [self.checksPassed] ifFalse: [0]
+
+  /// See `push`.
+  failures -> Dictionary(String, Tuple(Integer, CheckResult)) =>
+    (self hasField: #failures) ifTrue: [self.failures] ifFalse: [#{}]
+
+  /// See `push`.
+  blocked -> CheckResult | Nil =>
+    (self hasField: #blocked) ifTrue: [self.blocked] ifFalse: [nil]
+
+  /// See `push`.
+  checked -> List(CheckResult) =>
+    (self hasField: #checked) ifTrue: [self.checked] ifFalse: [#()]
+
   foreign -> BlueprintWalk => self withPlace: #foreign
 
   entered: name :: String attempt: attempt :: Integer -> BlueprintWalk =>
     found := self stageNamed: name
     found isNil ifTrue: [^self foreign]
+    // A new attempt at the same visit still has the failure to mend.
+    failures := self.place =:= #moving
+      ifTrue: [self failures removeKey: name]
+      ifFalse: [self failures]
     self withStage: name
+      |> withFailures: failures
+      |> withChecksPassed: 0
+      |> withBlocked: nil
       |> withPlace: (found scope isNil ifTrue: [#working] ifFalse: [#start])
       |> withAttempts: (self.attempts at: name put: attempt)
       |> withVisits: self.visits + (self.place =:= #moving ifTrue: [1] ifFalse: [0])
@@ -161,11 +205,31 @@ typed Value subclass: BlueprintWalk
       s :: String -> s;
       _ -> ""
     ]
-    purpose =:= "route" ifFalse: [^(self withPlace: #worked) withText: text]
+    purpose =:= "route" ifFalse: [^self withPlace: #worked |> withText: text |> withChecksPassed: 0]
     (self question read: text) match: [
       Result ok: choice -> self withChoice: choice;
       Result error: why -> (self withRefused: self.refused + 1) withRefusal: why
     ]
+
+  hasDoneWork -> Boolean => #(#worked, #closing) includes: self.place
+
+  checkStarted -> BlueprintWalk =>
+    self hasDoneWork ifTrue: [self withBlocked: nil] ifFalse: [self foreign]
+
+  checkEnded: result :: CheckResult -> BlueprintWalk =>
+    self hasDoneWork ifFalse: [^self foreign]
+    others := self checked reject: [:each :: CheckResult | each isLike: result]
+    here := self withChecked: (others add: result)
+    result hasPassed ifTrue: [^here withChecksPassed: self checksPassed + 1]
+    again := here withChecksPassed: 0
+    result hasFailed ifFalse: [^again withBlocked: result]
+    {before, _} := self failures at: self stageName ifAbsent: [{0, result}]
+    count := before + 1
+    failed := again withFailures: (self failures at: self stageName put: {count, result})
+    count % BlueprintWalk maxFailedChecks =:= 0 ifTrue: [^failed withBlocked: result]
+    (self stageAt: self stageName) scope isNil
+      ifTrue: [failed withPlace: #mending]
+      ifFalse: [(failed withPlace: #start) withoutQuestion]
 
   completed: name :: String outputs: outputs :: Dictionary -> BlueprintWalk =>
     (self stageNamed: name) isNil ifTrue: [^self foreign]
@@ -180,6 +244,8 @@ typed Value subclass: BlueprintWalk
       ifFalse: [back ifTrue: [self returned + 1] ifFalse: [self returned]]
     self withStage: name
       |> withReturned: returned
+      |> withFailures: (self failures removeKey: name)
+      |> withChecksPassed: 0
       |> withPlace: #done
       |> withOutputs: (self.outputs at: name put: text)
       |> withCompleted: ((self.completed reject: [:n | n =:= name]) add: name)
@@ -192,6 +258,7 @@ typed Value subclass: BlueprintWalk
     here := (self withLastRoute: "{from} -> {to}: {reason}") withoutQuestion
     to =:= "end" ifTrue: [
       holder := self holderOf: self scope
+      here := here withChecksPassed: 0
       ^holder isNil
         ifTrue: [here withPlace: #finished]
         ifFalse: [
@@ -233,8 +300,9 @@ typed Value subclass: BlueprintWalk
       #moving -> self enterTarget;
       #working -> self work;
       #asking -> AwaitGate stage: self stageName gate: PushQuestion gate;
+      #mending -> self mend;
       #closing -> self close;
-      #worked -> CompleteStage stage: self stageName outputs: #{"text" => self.text};
+      #worked -> self leaveWith: self.text;
       #gate -> AwaitGate stage: self stageName gate: self.gate;
       #finished -> FinishTask new;
       #foreign ->
@@ -271,14 +339,82 @@ typed Value subclass: BlueprintWalk
       child: child
       push: self push
 
+  /// The next exit check of the stage, or if all have passed, its end.
+  leaveWith: text :: String -> Decision =>
+    checks := (self stageAt: self stageName) exitChecks
+    self checksPassed >= checks size
+      ifTrue: [^CompleteStage stage: self stageName outputs: #{"text" => text}]
+    run := self nextCheck: checks
+    held := self blocked
+    held isNil ifTrue: [^run]
+    {count, _} := self failures at: self stageName ifAbsent: [{0, held}]
+    reason := held hasFailed
+      ifTrue: [
+        "the exit check {held label} of stage '{self stageName}' failed {count} times in a row, the last time with exit status {held exitStatus}"
+      ]
+      ifFalse: [
+        "the exit check {held label} of stage '{self stageName}' could not run: {held why ifNil: ["it ended early"]}"
+      ]
+    action := held hasFailed
+      ifTrue: [
+        "look at its output in the task's journal, mend the cause in the task's workspace if the agent can't, then retry the task. The checks are run again first, and the agent gets {BlueprintWalk maxFailedChecks - 1} more tries. Or cancel it"
+      ]
+      ifFalse: ["mend the cause, then retry the task, which runs the checks again, or cancel it"]
+    HoldTask reason: reason action: action otherwise: run
+
+  nextCheck: checks :: List(ExitCheck) -> RunCheck =>
+    s := self stageAt: self stageName
+    inner := s scope
+    RunCheck
+      stage: s name
+      worker: (inner isNil ifTrue: [s worker] ifFalse: [inner worker])
+      check: (checks at: self checksPassed + 1)
+      position: self checksPassed + 1
+      total: checks size
+
+  /// What a person sees of the exit checks, or nil if there is nothing to say now.
+  checkLine -> String | Nil =>
+    (self hasDoneWork and: [self blocked isNil]) ifTrue: [
+      ^self next match: [
+        run :: RunCheck -> run label;
+        _ -> nil
+      ]
+    ]
+    self failures isEmpty ifTrue: [^nil]
+    // Of this stage, or else of one that it is in.
+    found := self failures at: self stageName ifAbsent: [self failures values first]
+    {count, last} := found
+    "{last label} failed with exit status {last exitStatus}, {count} in a row"
+
+  /// The same session goes on. The prompt has all that a new one needs.
+  mend -> Decision =>
+    s := self stageAt: self stageName
+    child := s run =:= #child
+    SendTurn
+      session: (child ifTrue: ["{s name}-{self attempt}"] ifFalse: [self scopeSession])
+      worker: s worker
+      purpose: #stage
+      stage: s name
+      prompt: (BlueprintPrompt mend: s said: self.text facts: (self factsForWork: s))
+      choices: #()
+      child: child
+      push: nil
+
+  /// The failures that `names` still have to mend.
+  failureFacts: names :: List(String) -> List(String) =>
+    names flatMap: [:name |
+      (self failures at: name ifAbsent: [nil]) match: [
+        {_, result} -> #(BlueprintPrompt failure: result);
+        _ -> #()
+      ]
+    ]
+
   /// A nested scope hands over what its worker says, or if nobody declared what
   /// that should be, what its last stage did.
   close -> Decision =>
     s := self stageAt: self stageName
     inner := s scope ifNil: [self.blueprint]
-    s outputs isNil ifTrue: [
-      ^CompleteStage stage: s name outputs: #{"text" => (self.outputs at: self.completed last)}
-    ]
+    s outputs isNil ifTrue: [^self leaveWith: (self.outputs at: self.completed last)]
     SendTurn
       session: (self sessionOf: s)
       worker: inner worker
@@ -461,7 +597,9 @@ typed Value subclass: BlueprintWalk
   arrivalsInto: scope :: Scope -> List(String) =>
     (self scopesAround: scope) flatMap: [:s :: Scope |
       holder := self holderOf: s
-      holder isNil ifTrue: [#()] ifFalse: [self arrivalAt: holder name]
+      holder isNil
+        ifTrue: [#()]
+        ifFalse: [(self arrivalAt: holder name) ++ (self failureFacts: #(holder name))]
     ]
 
   arrivalAt: name :: String -> List(String) =>
@@ -479,7 +617,7 @@ typed Value subclass: BlueprintWalk
         before := own isNil ifTrue: [#()] ifFalse: [#(BlueprintPrompt output: own of: s name)]
         #(BlueprintPrompt request: self.request) ++ (self arrivalsInto: scope) ++ before
       ]
-    all ++ (self arrivalAt: s name)
+    all ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name))
 
   // --- The graph ---
   stageName -> String => self.stage ifNil: [""]

@@ -228,6 +228,9 @@ for a few seconds.
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it is held as a possible loop; a retry allows as many again | 50 |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
+| `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
+| `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
+| `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
 | `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) | none: `edit` for all, no pushes |
 
 Commands go to that service with `--connect`. One that is sent while the service
@@ -336,8 +339,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   A build from before blueprints doesn't start with one in the journal
   directory: finish or cancel those tasks, and move their files away first. Files of
   tasks that wait or have waited for others have format 3, and the same goes for those
-  and a build from before `--after`, which would otherwise start them at once. All other
-  files keep format 1.
+  and a build from before `--after`, which would otherwise start them at once. Files of
+  tasks with exit checks have format 4, as an older build would leave the checks out. All
+  other files keep format 1.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
@@ -434,7 +438,7 @@ A short command for the same things, from any folder. It needs Erlang on the `PA
 just install-cli                    # builds it and copies it to ~/.local/bin/factory
 factory start "Fix the login page"
 factory start "Use it in the CLI" --after 12,13   # once those two are merged
-factory status                      # problems, and every open task, in 80 columns
+factory status                      # how many questions wait for you, problems, and every open task
 factory status --all                # also the tasks that are over, 25 at a time
 factory watch                       # a line for each new thing; with a task until that is over
 factory diff 1                      # what was changed in its workspace, also once it is over
@@ -467,6 +471,61 @@ factory open 1                      # its page of the dashboard in the browser
 - `watch` waits up to a minute for a service that starts again.
 - Control characters in what agents wrote are replaced before they reach your
   terminal.
+
+### Checks that a stage has to pass
+
+An agent that says "all tests pass" may be wrong. So a stage can name commands that the
+service runs itself once the stage's agent is done:
+
+```yaml
+    build:
+      worker: coder
+      prompt: Build it and commit it.
+      to: end
+      x-beamtalk:
+        exitChecks:
+          - run: just ci
+            in: my-app      # the repository; may be left out if the task has only one
+            timeout: 30m    # 60m if left out
+```
+
+All of them have to end with exit status 0, in their order, before the stage's gates are
+asked and the task goes on. If one doesn't, the stage's agent gets the command, the exit
+status and the end of the output, in the same session, and then all checks run again.
+After 3 failures in a row the task is held, and `status` says so:
+
+```text
+01a2b43f-e36a-7412-85dd-1f77bc2d56aa  (4)  held  stage build  attempt 1
+    came by: start -> build: there is no other way
+    exit check: `just ci` in my-app failed with exit status 2, 3 in a row
+    reason: the exit check `just ci` in my-app of stage 'build' failed 3 times in a row, the last time with exit status 2
+    to do: look at its output in the task's journal, mend the cause in the task's workspace if the agent can't, then retry the task. The checks are run again first, and the agent gets 2 more tries. Or cancel it
+```
+
+- **Who allows it.** Never the definition. Each `run` needs an entry for the stage's worker
+  in your permissions file, as if its agent ran the command: `just ci` or `just *` under
+  `commands`, with the level `commands` or `read`; or the level `all`. Without one the
+  definition is refused when it is loaded, and the message names the missing entry. With
+  the level `edit` no check can run.
+- **It is no sandbox.** A check runs as the service's user, and what it runs, such as tests,
+  the agent may have written. What is said about `commands` under
+  [What agents may do](#what-agents-may-do) holds here too.
+- **No shell reads the command.** It is words with one space between them. Put pipes, quotes and
+  variables into a script or a recipe, and name that.
+- **The environment** is that of a runner's setup commands with the `secrets` of the stage's worker. The
+  token that the service pushes with isn't in it.
+- **A check that could not run** is not a failed one: the command wasn't found, it took too long,
+  or the task has no such repository any more. The task is held at once, and `status` says why.
+  When a check ends, however it ends, all processes that it started are ended too. (On macOS
+  only those of its process group.)
+- **It counts as a run** for `FACTORY_MAX_RUNS`. `cancel` ends it. If the service is restarted
+  during a check, the check is run again.
+- **On a stage with stages of its own** the checks run when those have reached `end`. After a
+  failure the stage begins again at its `start`, and the agents there are told what failed.
+- **Before a push** the question, and after it the stage's output, say for each check whether it passed on
+  just the commit that is pushed. "NOT passed on this commit as it is" means that there were changes
+  or new files in the clone that are not in the commit.
+- **Other runtimes** of the Open Factory Spec ignore `x-beamtalk`, and so run no checks.
 
 ### What agents may do
 
@@ -599,10 +658,16 @@ all its commands run in a sandbox that can't write anywhere, also not in a tempo
 and has no network. What that doesn't cover:
 
 - **A command you list can do whatever that program does**, writing files too. That is your
-  decision: `just test` runs the repository's code, and even `git log *` and `git diff *` write a
-  file with `--output=<file>`, or run a program that the repository's `.git/config` names. With
+  decision: `just test` runs the repository's code, and even `git log *` and `git diff *` run a
+  program that the repository's `.git/config` names. With
   Codex a listed command runs outside the sandbox, so list no `git` there: it needs none for
   reading, as `git log` runs in the sandbox.
+- **`--output` of git is refused with Claude Code**, although `git log *`, `git diff *` or
+  `git show *` is listed: with it they would write any file. So is any other git option that begins
+  with `--ou`, and git behind `xargs`, where nobody sees the options. That holds for entries that
+  begin with `git`, and not for other options that write, such as `-o` of `git archive`: list only
+  git commands that read. A file of the repository that is itself named `--output=...` still gets
+  through as `git log *`, with the `*` typed by the agent.
 - **Git with Claude Code.** It takes a checkout in the workspace for a repository it doesn't know,
   and refuses even `git log` there. So list the ones that the agent needs. It has to enter the
   repository with a `cd` in a call of its own first.
@@ -979,6 +1044,7 @@ The same data is JSON, and programs can do there what the command line can:
 | Request | What it does |
 |---|---|
 | `GET /api/service` | which service this is, and its problems; `"after": true` says that tasks can wait for others, which older builds would ignore, and `"missions": true` that it knows missions |
+| `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
@@ -994,6 +1060,14 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/missions/M1/pause` | also `cancel`, and `resume`, which takes new limits: `{"tasks": 20, "tokens": 30000000}` |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
 | `POST /api/tasks/<task>/retry` | lets a held one go on; with `{"without": [12]}` it no longer waits for that task |
+
+An item of the inbox has a `kind`: `push` (may the service push this commit?), `gate` (any
+other gate of the blueprint), `held` (a task that needs you to go on), `mission` (a question
+of a mission) or `limit` (a mission that has used up its tasks or tokens). Its `ask` is the
+question in a line and `question` all of it. `since` says when it was asked, in milliseconds,
+`why`, `facts` and `stages` help to decide, and `answers` has what the factory knows can be
+said. `task` or `mission` with `event`, and for a task the `gate`, are what an answer has to
+name. If the service can't say all that waits, there is no list, but the status 503.
 
 `<task>` is the whole id. A POST needs `Content-Type: application/json` and a body,
 if only `{}`:
@@ -1035,7 +1109,7 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   is wrong. 503 with `Retry-After`: not now, for example while the definition is
   loading. 504: no answer came, and it may have been done, so look before you try
   again.
-- **Who can use it.** It listens on the loopback address only and has no login:
+- **Who can use it.** This port listens on the loopback address only and has no login:
   every program and user on the machine can read it, the changes in the
   workspaces included, start, cancel and retry tasks and answer at a gate, and that includes an agent that is allowed to make HTTP requests. The
   journal says of such an answer only that it came through the dashboard or the JSON API. Turn it
@@ -1050,12 +1124,79 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   nothing asks for it, so it protects nothing. A service that got this build by
   `:sync` has the file from its next start on.
 - **Only this machine** can reach it: it listens on 127.0.0.1, and there is no
-  setting for another address, since it has no login yet.
+  setting for another address. Other devices use
+  [a port of their own](#the-dashboard-on-your-phone), which has a login.
 - **Other web pages** can't use it through your browser: requests must name
   127.0.0.1 or localhost as `Host`, a POST from another origin is refused, the
   form needs its token and the API takes `application/json` only.
+- **A proxy** can't pass requests on to it, if it adds a header that says so, such as
+  `X-Forwarded-For` or `Via`. `tailscale serve` does, unless it forwards plain TCP.
 - **A port that is taken** doesn't stop the service. The log and `status` say
   so, and the dashboard appears once the port is free.
+
+### The dashboard on your phone
+
+With [Tailscale](https://tailscale.com) on this machine and on your phone, you can use
+the dashboard from there. `tailscale serve` gives it an `https` address that only your
+tailnet can reach, and tells the factory who is signed in on the device. The factory
+lets in the logins that you name, on a second port, and nobody else.
+
+1. **Find the address and your login.** On this machine, `tailscale status --json` shows the
+   address as `DNSName` under `Self` (leave out the dot at the end) and the logins as
+   `LoginName` under `User`.
+2. **Start the service with both.** One that runs needs a restart: `beamtalk workspace stop`
+   first.
+
+   ```bash
+   export FACTORY_REMOTE_URL=https://machine.tailnet.ts.net
+   export FACTORY_REMOTE_LOGINS=ann@example.com
+   beamtalk run .
+   ```
+
+3. **Point Tailscale to the second port**, 8631. If Tailscale says that HTTPS isn't enabled for your
+   tailnet, follow the link that it shows.
+
+   ```bash
+   tailscale serve --bg 8631
+   ```
+
+4. **Check that it works.** `tailscale serve status` must show your address with
+   `proxy http://127.0.0.1:8631`, and the factory's `status` no problem with a
+   `FACTORY_REMOTE_` variable. This has no login, so it must print 403:
+
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8631/
+   ```
+
+   Then open the address on your phone. If you are refused there, the page says why, and
+   with which login you came: `FACTORY_REMOTE_LOGINS` needs it in the same spelling.
+5. **Put it on the home screen.** iPhone: in Safari, Share, then *Add to Home Screen*.
+   Android: in Chrome, the menu, then *Add to Home screen*. Tailscale must be
+   connected on the phone whenever you open it.
+
+**To turn it off**, enter `tailscale serve --https=443 off`, and start the service again without the
+`FACTORY_REMOTE_` variables. The first alone already ends the access from other devices.
+
+- **Every request needs a login that is on the list**, the JSON API and the pages for errors
+  included. It is checked once a request has arrived in full, so what is no valid HTTP gets a short
+  error of the web server instead, which says nothing about the factory. Devices with a tag have none, nor does what comes through Funnel, so they are
+  refused. A login that isn't plain ASCII can't be used.
+- **The journal has the login** as `who`, with an answer, a start, a cancel and the commands
+  for a mission. A retry has no record of its own: the next record of the task names who
+  asked for it, under `retried`. The agents are told who answered at a gate, so they see that login.
+  The tasks that a mission cancels don't name anybody; the mission's own journal does.
+- **Every device signed in with a login on the list** gets in, not only your phone, and so does
+  whoever holds it unlocked: there is no password besides Tailscale's login.
+- **It is no protection from programs on this machine**, the agents included. They can call
+  the second port and make up the header with the login, so `who` in the journal
+  is no proof against them. They can already use the first port without one.
+  `FACTORY_DASHBOARD_PORT=off` turns only the first one off. If an agent must not be able to answer
+  a gate, use neither port.
+- **Only use `tailscale serve` as above.** With `--tcp` or `--tls-terminated-tcp` it
+  passes on what a device sends without looking at it. Any device that reaches it could then make up a
+  login, and the factory can't tell. Don't put another proxy in front of this port either.
+- **Never point `tailscale serve` or Funnel at the first port**, 8630. The factory refuses requests with
+  the headers that these add, but that port has no login.
 
 ### On your own machine
 

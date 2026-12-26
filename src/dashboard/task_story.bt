@@ -1,0 +1,133 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TaskStory — what a person wants to know about a task from its journal: its title, the
+/// stages of its blueprint and what came of each, and the question that was asked last.
+///
+/// It is a fold of the journal's records, which `TaskDigest` keeps. Nothing here costs a
+/// turn of an agent.
+///
+/// ## Examples
+/// ```beamtalk
+/// TaskStory new stages    // => #()
+/// ```
+typed Value subclass: TaskStory
+  field: title :: String = ""
+  /// In the order in which they are reached. Those of a task without a blueprint are
+  /// known once they are entered.
+  field: stages :: List(StageNote) = #()
+  /// The one that was entered last.
+  field: current :: String | Nil = nil
+  /// Whether a transition was chosen since then.
+  field: moved :: Boolean = false
+  /// The stage that was completed last, and the start of what came of it.
+  field: spoke :: String = ""
+  field: output :: String = ""
+  /// The number and the time of the last question, and what a push would do.
+  field: asked :: Integer = 0
+  field: askedAt :: Integer = 0
+  field: push :: Dictionary = #{}
+
+  class titleSize -> Integer => 100
+
+  /// How much of a stage's output is kept: as a note, and whole for the next question.
+  class noteSize -> Integer => 300
+
+  class outputSize -> Integer => 4000
+
+  applying: event :: JournalEvent -> TaskStory =>
+    d := event data
+    event kind match: [
+      #TaskCreated -> self created: d;
+      #StageEntered -> self entered: (d at: "stage");
+      #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
+      #TransitionChosen -> self withMoved: true;
+      #GateOpened -> self withAsked: event eventId
+        |> withAskedAt: event timestamp
+        |> withPush: ((d at: "push" ifAbsent: [nil]) match: [
+          push :: Dictionary -> push;
+          _ -> #{}
+        ]
+        );
+      _ -> self
+    ]
+
+  created: d :: Dictionary -> TaskStory =>
+    prompt := (d at: "prompt") match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+    found := (d at: "blueprint" ifAbsent: [nil]) match: [
+      nil -> #();
+      // The task itself says it if this can't be read.
+      recorded -> (BlueprintCodec decode: recorded) match: [
+        Result ok: scope -> StageNote listOf: scope;
+        Result error: _ -> #()
+      ]
+    ]
+    self withTitle: (Excerpt title: prompt to: TaskStory titleSize) |> withStages: found
+
+  isKnown: name :: String -> Boolean =>
+    self.stages anySatisfy: [:s :: StageNote | s name =:= name]
+
+  /// A stage that holds others is none of `stages`. Those are entered after it.
+  entered: name :: String -> TaskStory =>
+    // Without a blueprint there is nothing else to know the stages from.
+    base := self.stages isEmpty
+      ifTrue: [self withStages: #(StageNote new: #{#name => name})]
+      ifFalse: [self]
+    (base isKnown: name) ifFalse: [^base]
+    base
+      change: name
+      by: [:s :: StageNote |
+        (self.moved or: [s visits =:= 0]) ifTrue: [s withVisits: s visits + 1] ifFalse: [s]
+      ]
+      |> withCurrent: name
+      |> withMoved: false
+
+  completed: name :: String outputs: outputs :: Object -> TaskStory =>
+    text := outputs match: [
+      #{"text" => said :: String} -> said;
+      _ -> ""
+    ]
+    self change: name by: [:s :: StageNote | s withNote: (Excerpt of: text to: TaskStory noteSize)]
+      |> withSpoke: name
+      |> withOutput: (self start: text)
+
+  start: text :: String -> String =>
+    limit := TaskStory outputSize
+    text size <= limit ifTrue: [text] ifFalse: ["{text take: limit}\n… (cut)"]
+
+  change: name :: String by: block :: Block(StageNote, StageNote) -> TaskStory =>
+    self withStages: (self.stages
+      collect: [:s :: StageNote | s name =:= name ifTrue: [block value: s] ifFalse: [s]]
+    )
+
+  /// Where a task is, for each of `stages`: `done`, `current` or `ahead`. After a way back, the
+  /// later ones are ahead again. `isDone` says that the task has ended well.
+  states: isDone :: Boolean -> List(String) =>
+    place := (1 to: self.stages size)
+      detect: [:n :: Integer | (self.stages at: n) name =:= self.current]
+      ifNone: [0]
+    (1 to: self.stages size) collect: [:n :: Integer |
+      was := (self.stages at: n) visits > 0
+      (n =:= place and: [isDone not])
+        ifTrue: ["current"]
+        ifFalse: [(was and: [n <= place]) ifTrue: ["done"] ifFalse: ["ahead"]]
+    ]
+      |> asList
+
+  /// `states:` with the names and notes, as the JSON API has them.
+  progress: isDone :: Boolean -> List(Dictionary) =>
+    states := self states: isDone
+    (1 to: self.stages size) collect: [:n :: Integer |
+      s := self.stages at: n
+      #{
+        "name" => s name,
+        "label" => s label,
+        "state" => (states at: n),
+        "visits" => s visits,
+        "note" => s note
+      }
+    ]
+      |> asList

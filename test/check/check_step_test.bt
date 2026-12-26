@@ -1,0 +1,182 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Which definitions with exit checks load, and what a step is made of.
+TestCase subclass: CheckStepTest
+  field: root :: String = ""
+
+  setUp =>
+    self.root := FactoryTreeFixture create: FactoryTreeFixture newBase
+    self
+      write: "factory.yaml"
+      text: (self yaml: "run: just ci")
+    self
+      write: "workers/coder/worker.md"
+      text: "---\ndescription: d\nsecrets: [CODER_KEY]\n---\nCodes.\n"
+    self
+      write: "workers/triager/worker.md"
+      text: "---\ndescription: d\nsecrets: [TRIAGE_KEY]\n---\nTriages.\n"
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    nil
+
+  write: path text: text =>
+    FactoryTreeFixture write: self.root file: path text: text
+
+  yaml: check => self yaml: check worker: "coder" repositories: #("app")
+
+  yaml: check worker: worker repositories: names =>
+    repositories := names flatMap: [:n | #("  - owner: acme", "    name: {n}")]
+    FactoryTreeFixture lines: #("schemaVersion: ""0.2.0""", "name: one", "repositories:")
+      ++ repositories
+      ++ #(
+        "workerDefaults:",
+        "  harness:",
+        "    type: claude-code",
+        "    model: m",
+        "blueprint:",
+        "  worker: foreman",
+        "  start:",
+        "    to: sort",
+        "  stages:",
+        "    sort:",
+        "      worker: triager",
+        "      prompt: Sort it.",
+        "      to: build",
+        "    build:",
+        "      worker: coder",
+        "      start:",
+        "        to: code",
+        "      stages:",
+        "        code:",
+        "          worker: {worker}",
+        "          prompt: Build it.",
+        "          to: end",
+        "          x-beamtalk:",
+        "            exitChecks:",
+        "              - \{run: ls}",
+        "              - \{{check}}",
+        "      to: end"
+      )
+
+  permissions: commands =>
+    AgentPermissions
+      default: AgentPermission edit
+      workers: #{"coder" => (AgentPermission commands: #("ls") ++ commands)}
+
+  loadWith: permissions =>
+    FactoryCheck
+      load: self.root
+      registry: BackendRegistry standard
+      providers: TriggerProviders standard
+      permissions: permissions
+
+  refusalWith: permissions =>
+    found := self loadWith: permissions
+    self assert: found isError
+    self assert: found error size equals: 1
+    e := found error first
+    self assert: e path equals: "factory.yaml"
+    self assert: e field equals: "blueprint.stages.build.stages.code.x-beamtalk.exitChecks[1].run"
+    e message
+
+  // --- Who allows it ---
+  testItLoadsWithAnEntry =>
+    self assertOk: (self loadWith: (self permissions: #("just ci")))
+    self assertOk: (self loadWith: (self permissions: #("just *")))
+
+  testWithoutAnEntryItIsRefusedAndTheEntryNamed =>
+    message := self refusalWith: (self permissions: #("just ci-changed"))
+    self
+      assert: (message includesSubstring: "the entry 'just ci' in the 'commands' of worker 'coder'")
+    self assert: (message includesSubstring: "FACTORY_PERMISSIONS")
+
+  testAnotherWorkersEntryDoesNotCount =>
+    permissions := AgentPermissions
+      default: AgentPermission edit
+      workers: #{
+        "coder" => (AgentPermission commands: #("ls")),
+        "foreman" => (AgentPermission commands: #("just ci"))
+      }
+    self assert: ((self refusalWith: permissions) includesSubstring: "worker 'coder'")
+
+  testTheDefinitionAloneAllowsNothing =>
+    self assert: (self loadWith: AgentPermissions new) isError
+
+  testTheLevelAllAllowsAny =>
+    self assertOk: (self loadWith: (AgentPermissions default: AgentPermission all workers: #{}))
+
+  // --- Where it runs ---
+  testSeveralRepositoriesNeedAName =>
+    all := AgentPermissions default: AgentPermission all workers: #{}
+    self
+      write: "factory.yaml"
+      text: (self yaml: "run: just ci, in: lib" worker: "coder" repositories: #("app", "lib"))
+    found := self loadWith: all
+    self assert: found isError
+    // The other one, which has no 'in'.
+    self
+      assert: found error first field
+      equals: "blueprint.stages.build.stages.code.x-beamtalk.exitChecks[0].run"
+    self assert: (found error first message includesSubstring: "say in which one with 'in'")
+
+  testARepositoryThatTheTaskDoesNotHaveIsRefused =>
+    self
+      write: "factory.yaml"
+      text: ((self yaml: "run: just ci, in: lib" worker: "coder" repositories: #("app"))
+        replaceAll: "repositories:\n"
+        with: "repositories:\n  - owner: acme\n    name: lib\n    deferred: true\n"
+      )
+    message := self refusalWith: (AgentPermissions default: AgentPermission all workers: #{})
+    self assert: (message includesSubstring: "no repository 'lib'")
+
+  testAStageThatPushesHasNobodyToMendIt =>
+    self
+      write: "workers/pusher/worker.md"
+      text: "---\ndescription: d\nharness:\n  type: factory-push\n---\nPushes.\n"
+    self
+      write: "factory.yaml"
+      text: (self yaml: "run: just ci" worker: "pusher" repositories: #("app"))
+    permissions := (AgentPermissions default: AgentPermission all workers: #{}) withPushes: #{
+      "acme/app" => (PushPermission token: "T" ask: true workflows: false)
+    }
+    found := self loadWith: permissions
+    self assert: found isError
+    self assert: (found error first message includesSubstring: "'pusher' is no agent")
+
+  // --- The step ---
+  stepWith: permissions =>
+    factory := (self loadWith: (self permissions: #("just ci"))) unwrap
+    CheckStep
+      of: (RunCheck new: #{
+        #stage => "code",
+        #worker => "coder",
+        #check => (ExitCheck run: "just ci" in: nil timeoutMs: nil)
+      }
+      )
+      sharedWith: #("foreman", "triager", "coder")
+      in: factory
+      task: "t-1"
+      settings: (FactorySettings new: #{
+        #root => self.root,
+        #data => "/d",
+        #permissions => permissions
+      }
+      )
+
+  testAStep =>
+    step := (self stepWith: (self permissions: #("just ci"))) unwrap
+    self assert: step command equals: "just ci"
+    self assert: step directory equals: "app"
+    self assert: step timeoutMs equals: 3600000
+    self assert: step spec secretNames equals: #("CODER_KEY")
+    self assert: step spec setupSecretNames equals: #()
+    self assert: step spec otherSecretNames equals: #("TRIAGE_KEY")
+
+  /// The service may have been restarted with other permissions since the task began.
+  testThePermissionsOfTheTimeCount =>
+    made := self stepWith: (self permissions: #())
+    self assert: made isError
+    self assert: (made error includesSubstring: "the entry 'just ci'")
