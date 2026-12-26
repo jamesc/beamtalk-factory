@@ -1,0 +1,348 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The port for other devices, over a real socket. Requests are written out by hand, as
+/// `tailscale serve` or somebody who wants to get past the login would send them.
+TestCase subclass: RemoteDashboardTest
+  field: fx = nil
+  field: app = nil
+  field: local = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.fx write: "t-1" events: (self.fx running: "a secret plan" turns: 1)
+    remote := RemoteAccess from: #{
+      "FACTORY_REMOTE_URL" => self url,
+      "FACTORY_REMOTE_LOGINS" => "ann@example.com, bob@github"
+    }
+    self.app := self dashboard: #{#remote => remote}
+    self.local := self dashboard: #{}
+    self
+
+  tearDown =>
+    self.app stop
+    self.local stop
+    self.fx close
+    self
+
+  dashboard: more =>
+    Dashboard spawnWith: (#{
+      #wanted => 0,
+      #journalDir => self.fx journalDir,
+      #dispatcher => self.fx dispatcher
+    } merge: more
+    )
+
+  url => "https://machine.tailnet.ts.net"
+
+  host => "Host: machine.tailnet.ts.net"
+
+  origin => "Origin: https://machine.tailnet.ts.net"
+
+  ann => "Tailscale-User-Login: ann@example.com"
+
+  /// What `tailscale serve` adds besides the login.
+  forwarded =>
+    #(
+      "X-Forwarded-Host: machine.tailnet.ts.net", "X-Forwarded-Proto: https",
+      "X-Forwarded-For: 100.100.1.2"
+    )
+
+  send: first headers: headers body: body to: port =>
+    RawHttp send: first headers: headers body: body to: port
+
+  send: first headers: headers =>
+    self send: first headers: headers body: "" to: self.app port
+
+  statusOf: answer => RawHttp statusOf: answer
+
+  /// It is refused, and the answer says nothing of the factory.
+  assertRefused: answer because: why =>
+    self assert: (self statusOf: answer) equals: 403
+    self assert: (answer includesSubstring: why)
+    self deny: (answer includesSubstring: "secret plan")
+    self deny: (answer includesSubstring: "t-1")
+
+  paths =>
+    #("/", "/tasks/t-1", "/missions", "/api/tasks", "/api/service", "/no/such/page")
+
+  /// A form as a page of the dashboard sends it, with the page's token.
+  post: path fields: fields headers: headers =>
+    form := #("Content-Type: application/x-www-form-urlencoded")
+    self
+      send: "POST {path}"
+      headers: headers ++ form
+      body: "token={self.app context token}&{fields}"
+      to: self.app port
+
+  json: path body: body headers: headers =>
+    self
+      send: "POST {path}"
+      headers: headers ++ #("Content-Type: application/json")
+      body: (Json generate: body)
+      to: self.app port
+
+  // --- Who gets in ---
+  testAnAllowedLoginSeesThePagesAndTheApi =>
+    #(self ann, "tailscale-user-login: bob@github") do: [:login |
+      headers := #(self host, login) ++ self forwarded
+      page := self send: "GET /tasks/t-1" headers: headers
+      self assert: (self statusOf: page) equals: 200
+      self assert: (page includesSubstring: "secret plan")
+      self assert: (page includesSubstring: "width=device-width")
+      self assert: (self statusOf: (self send: "GET /api/tasks" headers: headers)) equals: 200
+    ]
+
+  testWithoutALoginEveryPathIsRefused =>
+    self paths do: [:path |
+      answer := self send: "GET {path}" headers: #(self host) ++ self forwarded
+      self assertRefused: answer because: "has no Tailscale login"
+    ]
+    funnel := #(self host, "Tailscale-Funnel-Request: ?1", "Tailscale-User-Name: Ann")
+    self assertRefused: (self send: "GET /" headers: funnel) because: "has no Tailscale login"
+
+  testWithoutALoginEveryMethodIsRefused =>
+    #("HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "get", "BREW") do: [:method |
+      #("/", "/api/tasks", "/no/such/page") do: [:path |
+        answer := self send: "{method} {path}" headers: #(self host, self origin)
+        self assert: (#(400, 403, 501) includes: (self statusOf: answer))
+        self deny: (answer includesSubstring: "secret plan")
+      ]
+    ]
+    head := self send: "HEAD /" headers: #(self host)
+    self assert: (self statusOf: head) equals: 403
+
+  testTwoLoginsAreRefused =>
+    #(
+      #(self ann, self ann),
+      #(self ann, "Tailscale-User-Login: bob@github"),
+      #("tailscale-user-login: eve@example.com", self ann),
+      #(self ann, "Tailscale_User_Login: ann@example.com"),
+      #("Tailscale-User-Login: ann@example.com, bob@github"),
+      #("Tailscale-User-Login: ann@example.com,ann@example.com")
+    )
+      do: [:logins |
+        answer := self send: "GET /" headers: #(self host) ++ logins
+        self assertRefused: answer because: "read, or there are several"
+      ]
+
+  /// An older tailscale passes on what the client sent with this name.
+  testTheNameWithUnderscoresIsNoLogin =>
+    answer := self send: "GET /" headers: #(self host, "Tailscale_User_Login: ann@example.com")
+    self assertRefused: answer because: "read, or there are several"
+
+  testAMalformedLoginIsRefused =>
+    #(
+      "", " ", "ann", "ann@", "@example.com", "ann@example.com@x", "ann @example.com",
+      "=?utf-8?q?ann@example.com?=", "änn@example.com"
+    )
+      do: [:login |
+        answer := self send: "GET /" headers: #(self host, "Tailscale-User-Login: {login}")
+        self assertRefused: answer because: "read, or there are several"
+      ]
+
+  testALoginThatIsNotOnTheListIsRefused =>
+    #(
+      "eve@example.com", "Ann@example.com", "ann@example.com.evil.example", "xann@example.com",
+      "ann%40example.com@x", "ann@example.co"
+    )
+      do: [:login |
+        #("GET /", "GET /api/tasks", "HEAD /") do: [:line |
+          answer := self send: line headers: #(self host, "Tailscale-User-Login: {login}")
+          self assert: (self statusOf: answer) equals: 403
+        ]
+        answer := self send: "GET /" headers: #(self host, "Tailscale-User-Login: {login}")
+        self assertRefused: answer because: "{login} may not use this dashboard"
+      ]
+
+  testWhatALoginSaysIsEscaped =>
+    answer := self send: "GET /" headers: #(self host, "Tailscale-User-Login: <b>@x")
+    self assertRefused: answer because: "&lt;b&gt;@x may not"
+
+  // --- Host and Origin ---
+  testAnotherHostIsRefusedInSpiteOfTheLogin =>
+    port := self.app port
+    #(
+      "127.0.0.1:{port}",
+      "localhost:{port}",
+      "127.0.0.1",
+      "evil.example",
+      "machine.tailnet.ts.net:{port}",
+      "machine.tailnet.ts.net.evil.example",
+      "other.tailnet.ts.net"
+    )
+      do: [:host |
+        answer := self send: "GET /" headers: #("Host: {host}", self ann)
+        self assertRefused: answer because: "answers to {self url} only"
+        // The one that has no login on the other port has none here either.
+        answer := self send: "GET /" headers: #("Host: {host}")
+        self assertRefused: answer because: "has no Tailscale login"
+      ]
+
+  testNoHostOrTwoAreRefused =>
+    #(#(), #(self host, self host), #(self host, "Host: 127.0.0.1")) do: [:hosts |
+      answer := self send: "GET /" headers: hosts ++ #(self ann)
+      self assert: (#(400, 403) includes: (self statusOf: answer))
+      self deny: (answer includesSubstring: "secret plan")
+    ]
+
+  testAPostNeedsTheOwnOrigin =>
+    origins := #(
+      #(),
+      #("Origin: null"),
+      #("Origin: https://evil.example"),
+      #("Origin: http://machine.tailnet.ts.net"),
+      #("Origin: http://127.0.0.1:{self.app port}"),
+      #(self origin, self origin)
+    )
+    origins do: [:origin |
+      headers := #(self host, self ann) ++ origin
+      form := self post: "/tasks" fields: "prompt=go" headers: headers
+      self assertRefused: form because: "another origin"
+      api := self json: "/api/tasks" body: #{"prompt" => "go"} headers: headers
+      self assertRefused: api because: "another origin"
+    ]
+    self assert: self.fx dispatcher prompts equals: #()
+
+  testAPostNeedsTheTokenOfThisPort =>
+    #(self.local context token, "guess", "") do: [:token |
+      answer := self
+        send: "POST /tasks"
+        headers: #(
+          self host,
+          self ann,
+          self origin,
+          "Content-Type: application/x-www-form-urlencoded"
+        )
+        body: "token={token}&prompt=go"
+        to: self.app port
+      self assert: (self statusOf: answer) equals: 403
+    ]
+    self assert: self.fx dispatcher prompts equals: #()
+
+  testAPostWithoutAnAllowedLoginDoesNothing =>
+    #(#(), #("Tailscale-User-Login: eve@example.com")) do: [:login |
+      headers := #(self host, self origin) ++ login
+      form := self post: "/tasks" fields: "prompt=go" headers: headers
+      self assert: (self statusOf: form) equals: 403
+      #("/api/tasks", "/api/tasks/t-1/cancel", "/api/tasks/t-1/retry") do: [:path |
+        answer := self json: path body: #{"prompt" => "go"} headers: headers
+        self assert: (self statusOf: answer) equals: 403
+      ]
+    ]
+    self assert: self.fx dispatcher prompts equals: #()
+    self assert: self.fx dispatcher commands equals: #()
+
+  // --- What it does for who gets in ---
+  owner => #(self host, self ann, self origin) ++ self forwarded
+
+  /// So that a browser stays at the public address.
+  testNothingNamesAnAddress =>
+    self
+      assert: ((self send: "GET /" headers: self owner) includesSubstring: "127.0.0.1")
+      equals: false
+    answer := self post: "/tasks" fields: "prompt=go" headers: self owner
+    self assert: (self statusOf: answer) equals: 303
+    self assert: (answer lowercase includesSubstring: "location: /tasks/new-task-1\r\n")
+
+  testHeadAnswersWithoutABody =>
+    answer := self send: "HEAD /" headers: self owner
+    self assert: (self statusOf: answer) equals: 200
+    self assert: (answer endsWith: "\r\n\r\n")
+
+  testTheLoginIsWhoAsked =>
+    page := Asker who: "ann@example.com" through: "the dashboard"
+    api := Asker who: "ann@example.com" through: "the JSON API"
+    self post: "/tasks" fields: "prompt=go" headers: self owner
+    #(
+      {"/api/tasks", #{"prompt" => "a"}},
+      {"/api/tasks", #{"prompt" => "b", "ifNotOpen" => true}},
+      {"/api/tasks/t-1/cancel", #{}},
+      {"/api/tasks/t-1/retry", #{}},
+      {"/api/tasks/t-1/retry", #{"without" => #(12)}}
+    )
+      do: [:pair |
+        {path, body} := pair
+        status := self statusOf: (self json: path body: body headers: self owner)
+        self assert: status < 300
+      ]
+    self assert: self.fx dispatcher askers equals: #(page, api, api, api, api, api)
+
+  testTheLoginIsWhoAnswered =>
+    gate := OpenedGate new: #{
+      #stage => "spec",
+      #name => "signoff",
+      #prompt => "Is it right?",
+      #outputs => "yes or no",
+      #event => 8
+    }
+    self.fx dispatcher report: #(
+      TaskStatus new: #{#taskId => "t-1", #phase => #gate, #gate => gate}
+    )
+    self post: "/inbox" fields: "key=t-1:8:gate&words=yes" headers: self owner
+    self
+      json: "/api/tasks/t-1/answer"
+      body: #{"gate" => "signoff", "event" => 8, "answer" => "yes"}
+      headers: self owner
+    given := self.fx dispatcher answers collect: [:each |
+      #(_, answer, _) := each
+      {answer who, answer through}
+    ]
+    self
+      assert: given
+      equals: #({"ann@example.com", "the dashboard"}, {"ann@example.com", "the JSON API"})
+
+  testTheLoginIsWhoAnsweredInTheInbox =>
+    self.fx dispatcher report: #(
+      TaskStatus new: #{#taskId => "t-1", #phase => #held, #reason => "No luck."}
+    )
+    key := (Inbox of: self.app context) items first key
+    #("Cancel+the+task", "Try+again") do: [:choice |
+      sent := self post: "/inbox" fields: "key={key}&choice={choice}" headers: self owner
+      self assert: (self statusOf: sent) equals: 303
+    ]
+    page := Asker who: "ann@example.com" through: "the dashboard"
+    self assert: self.fx dispatcher askers equals: #(page, page)
+
+  // --- The port for this machine ---
+  testTheOtherPortNeedsNoLoginAndRecordsNone =>
+    here := #("Host: 127.0.0.1:{self.local port}")
+    answer := self send: "GET /tasks/t-1" headers: here body: "" to: self.local port
+    self assert: (self statusOf: answer) equals: 200
+    self
+      send: "POST /api/tasks"
+      headers: here ++ #("Content-Type: application/json")
+      body: "\{""prompt"":""go""}"
+      to: self.local port
+    self
+      assert: self.fx dispatcher askers
+      equals: #(Asker who: "a user of the JSON API" through: "the JSON API")
+
+  /// `tailscale serve` leaves `Host` as the client wrote it.
+  testTheOtherPortRefusesWhatAProxyPassesOn =>
+    port := self.local port
+    #("127.0.0.1:{port}", "localhost:{port}", "machine.tailnet.ts.net") do: [:host |
+      #(
+        self ann,
+        "Tailscale-Funnel-Request: ?1",
+        "X-Forwarded-For: 100.100.1.2",
+        "X_Forwarded_For: 1",
+        "Forwarded: for=1",
+        "Via: 1.1 proxy"
+      )
+        do: [:added |
+          answer := self send: "GET /" headers: #("Host: {host}", added) body: "" to: port
+          self assert: (self statusOf: answer) equals: 403
+        ]
+    ]
+
+  // --- Settings ---
+  testWithoutAllSettingsNothingListens =>
+    #("FACTORY_REMOTE_URL", "FACTORY_REMOTE_LOGINS") do: [:missing |
+      given := #{"FACTORY_REMOTE_URL" => self url, "FACTORY_REMOTE_LOGINS" => "ann@example.com"}
+      off := self dashboard: #{#remote => (RemoteAccess from: (given removeKey: missing))}
+      self assert: off port equals: 0
+      self assert: off server equals: nil
+      self assert: (off problem includesSubstring: missing)
+      off stop
+    ]

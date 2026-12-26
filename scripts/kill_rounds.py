@@ -11,7 +11,7 @@ left alone until every task is over. Then each journal must read cleanly and
 hold every event of a completed task exactly once, no prompt may have been sent
 after its turn was recorded, and no agent may have outlived its service.
 
-The tasks are of six kinds, told apart by the start of their id:
+The tasks are of seven kinds, told apart by the start of their id:
 
 t-  no blueprint: one turn
 b-  a blueprint with a loop and one bad routing choice
@@ -19,6 +19,7 @@ n-  a stage of another worker, and one with stages of its own
 g-  waits at a gate until a person answers
 c-  its routing turn never ends, so a person has to cancel it in that turn
 h-  is held after three bad choices, and goes on once a person retries it
+x-  its first stage has an exit check, which fails twice and then passes
 """
 
 import glob
@@ -34,7 +35,7 @@ import time
 
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKSPACES = os.path.expanduser("~/.beamtalk/workspaces")
-RUNS = ["RunEntered", "RunStarted"]
+RUNS = ["RunEntered", "RunStarted", "CheckStarted"]
 
 
 def stage(name, to, worker="foreman", scope=None, gates=()):
@@ -69,6 +70,22 @@ GATE = {"name": "ok", "when": None, "prompt": "May it go on?", "outputs": "yes o
 GATED = dict(BLUEPRINT, stages=[
     stage("one", [{"stage": "one", "when": "No."}, {"stage": "two", "when": "Yes."}], gates=[GATE]),
     BLUEPRINT["stages"][1]])
+CHECKED = dict(BLUEPRINT, stages=[
+    dict(stage("one", [{"stage": "two", "when": None}], "checked"),
+         exitChecks=[{"run": "./ci", "in": None, "timeoutMs": None}]),
+    BLUEPRINT["stages"][1]])
+# Passes once the stage's agent has answered three times. It logs its processes, and one
+# of them leaves its process group.
+CI = """#!/bin/sh
+key=$(basename "$(dirname "$PWD")")
+note() { echo "$(date +%s%3N) $1 $2 $key" >> 'LOG'; }
+note check $$
+setsid sleep 30 &
+note check $!
+sleep 1
+echo looked
+[ $(grep -c '"purpose":"stage"' "../../../journal/$key.jsonl") -ge 3 ]
+"""
 OVER = ("TaskCompleted", "TaskFailed", "TaskCancelled")
 
 
@@ -95,6 +112,8 @@ WHOLE = {
     "g": ["TaskCreated"] + ONE + ["GateOpened", "GateAnswered"] + turn("route-one") + TWO,
     "c": ["TaskCreated"] + ONE + ["TaskCancelled"],
     "h": ["TaskCreated"] + ONE + turn("route-one") + 3 * turn("again-one") + TWO,
+    "x": (["TaskCreated"] + enter("one") + 2 * (turn("stage-one") + ["CheckEnded failed"]) + turn("stage-one")
+          + ["CheckEnded passed", "StageCompleted one"] + TWO),
 }
 
 
@@ -138,15 +157,28 @@ class Service:
         for name in ["helper", "reviewer"]:
             write(f"{base}/tree/workers/{name}/worker.md",
                   f"---\ndescription: {name}\nharness:\n  type: claude-code\n---\nDo work.\n")
+        write(f"{base}/tree/workers/checked/worker.md",
+              "---\ndescription: checked\nharness:\n  type: claude-code\nrequiredRepos:\n"
+              "  - owner: acme\n    name: app\n---\nDo work.\n")
+        write(base + "/permissions.yaml", "workers:\n  checked:\n    level: commands\n    commands:\n      - ./ci\n")
+        write(base + "/acme/app.git/ci", CI.replace("LOG", self.log))
+        os.chmod(base + "/acme/app.git/ci", 0o755)
+        subprocess.run("git init -q -b main && git add -A && git -c user.name=t -c user.email=t@example.com"
+                       " commit -q -m first", shell=True, check=True, cwd=base + "/acme/app.git")
+        # The runner passes PATH on, but no settings of git.
+        write(base + "/bin/git", f"#!/bin/sh\nexec '{shutil.which('git')}' -c"
+              f" 'url.{base}/acme/.insteadOf=https://github.com/acme/' \"$@\"\n")
+        os.chmod(base + "/bin/git", 0o755)
         self.env = dict(os.environ, FACTORY_ROOT=base + "/tree", FACTORY_DATA=self.data,
                         FACTORY_MAX_ATTEMPTS="100000", FACTORY_MAX_RUNS="8",
+                        FACTORY_PERMISSIONS=base + "/permissions.yaml",
                         PATH=base + "/bin:" + os.environ["PATH"])
 
     def add_task(self, task):
         data = {"source": "manual", "prompt": "p", "target": "foreman"}
         if task[0] != "t":
-            data["blueprint"] = {"n": NESTED, "g": GATED}.get(task[0], BLUEPRINT)
-        event = {"v": 1 if task[0] == "t" else 2, "id": 1, "task": task, "at": int(time.time() * 1000),
+            data["blueprint"] = {"n": NESTED, "g": GATED, "x": CHECKED}.get(task[0], BLUEPRINT)
+        event = {"v": {"t": 1, "x": 4}.get(task[0], 2), "id": 1, "task": task, "at": int(time.time() * 1000),
                  "kind": "TaskCreated", "data": data}
         write(f"{self.data}/journal/{task}.jsonl", json.dumps(event) + "\n")
 
@@ -254,6 +286,11 @@ class Service:
         running = command_lines({pid for _, _, pid, _ in self.agents()})
         return [pid for pid, line in running.items() if self.base + "/bin/claude" in line]
 
+    def live_checks(self):
+        """The processes of exit checks that are running."""
+        found = command_lines({pid for _, what, pid, _ in self.agents() if what == "check"})
+        return [pid for pid, line in found.items() if line.split()[1:] in (["/bin/sh", "./ci"], ["sleep", "30"])]
+
     def remove(self):
         pid = self.pid()
         if pid:
@@ -325,6 +362,9 @@ def problems_of(service, task):
     if task[0] == "n":
         # `deep` hands over what its last stage did.
         texts[3:3] = texts[2:3]
+    if task[0] == "x":
+        # Only the last answer counts, the one after which the check passed.
+        texts[0:2] = []
     if task[0] != "t" and (outputs != texts or None in texts):
         found.append(f"{task}: the outputs {outputs} are not what the agents said: {texts}")
     return found
@@ -335,7 +375,7 @@ def name_of(event):
     data = event["data"]
     if data.get("purpose"):
         return f"{event['kind']} {data['purpose']}-{data['stage']}"
-    named = {"StageEntered": "stage", "StageCompleted": "stage", "TransitionChosen": "to"}.get(event["kind"])
+    named = {"StageEntered": "stage", "CheckEnded": "result", "StageCompleted": "stage", "TransitionChosen": "to"}.get(event["kind"])
     return f"{event['kind']} {data[named]}" if named else event["kind"]
 
 
@@ -347,9 +387,14 @@ def names_of(events):
     which counts as one.
     """
     names = []
+    entered = None
     for name in [name_of(e) for e in events if e["kind"] not in RUNS]:
-        if name.startswith("StageEntered") and names[-1:] == [name]:
-            continue
+        if name.startswith("StageEntered"):
+            if name == entered:
+                continue
+            entered = name
+        elif name.startswith("StageCompleted"):
+            entered = None
         again = name.replace(" route-", " again-")
         names.append(again if names and names[-1] in (name, again) and again != name else name)
     return names
@@ -357,7 +402,7 @@ def names_of(events):
 
 def timeline_of(service, task):
     """What the journal and the agents say about a task, in order of time."""
-    lines = [(e["at"], f"journal {e['kind']}") for e in service.events(task) or []]
+    lines = [(e["at"], f"journal {e['kind']} {e['data'].get('reason') or ''}") for e in service.events(task) or []]
     lines += [(at, f"agent {pid} {what}") for at, what, pid, t in service.agents() if t == task]
     return [f"  {at} {text}" for at, text in sorted(lines)]
 
@@ -372,8 +417,8 @@ def main():
     service = Service(base)
     problems = []
     try:
-        # Of twelve tasks eight have a blueprint.
-        tasks = [f"{'ttngtbtbngch'[n % 12]}-{n:03}" for n in range(count)]
+        # Of thirteen tasks nine have a blueprint.
+        tasks = [f"{'txtngtbtbngch'[n % 13]}-{n:03}" for n in range(count)]
         for task in tasks:
             service.add_task(task)
         for n in range(rounds):
@@ -396,6 +441,7 @@ def main():
         service.start()
         service.tell_for(60 + 2 * count, tasks)
         answers = service.answers()
+        problems += [f"process {p} of an exit check was left" for p in service.live_checks()]
         for task in tasks:
             ended = service.last(task)["kind"]
             if f"task {task} is cancelled" in answers and ended != "TaskCancelled":
