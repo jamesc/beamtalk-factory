@@ -1,0 +1,154 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// WorkerConfig — the workers of a definition as the page of the configuration has them: with
+/// what each runs, what it gets, and what it may do by the operator's permissions.
+///
+/// Of a secret there is the name and whether it is set, and of an MCP server where it is; see
+/// `Redaction`.
+typed Value subclass: WorkerConfig
+  /// Nil if no definition is known. Then there is only what the permissions say.
+  field: factory :: Factory | Nil = nil
+  /// Nil if the service doesn't say.
+  field: settings :: FactorySettings | Nil = nil
+
+  // --- What could be a secret ---
+
+  /// The names of the variables that the agent of `w` gets as secrets.
+  class namesOf: w :: Worker -> List(String) =>
+    name := WorkerRun authSecretOf: w settings harness
+    own := w settings secrets
+    (name isNil ifTrue: [own] ifFalse: [own add: name]) unique
+
+  class isSet: name :: String -> Boolean =>
+    (SecretResolver isName: name) and: [((System getEnv: name) ifNil: [""]) isEmpty not]
+
+  /// `name` is nil if what stands there looks like a value.
+  class secret: name :: String -> Dictionary =>
+    isName := Redaction isName: name
+    #{"name" => (isName ifTrue: [name] ifFalse: [nil]), "set" => (isName and: [self isSet: name])}
+
+  permissions -> AgentPermissions =>
+    settings := self.settings
+    settings isNil ifTrue: [AgentPermissions new] ifFalse: [settings permissions]
+
+  asJson -> List(Dictionary) =>
+    factory := self.factory
+    factory isNil ifFalse: [^factory workers collect: [:w :: Worker | self worker: w in: factory]]
+    self permissions workers keys asList sort
+      collect: [:name :: String | #{"name" => name, "permission" => (self permissionOf: name)}]
+
+  /// Of a worker that the permissions don't name.
+  defaultPermission -> Dictionary =>
+    self describe: self permissions default named: false
+
+  worker: w :: Worker in: factory :: Factory -> Dictionary =>
+    own := w settings
+    pushes := PushStep isHarness: own harness
+    harness := own harness
+    settings := self.settings
+    default := settings isNil ifTrue: ["claude-code"] ifFalse: [settings defaultHarness]
+    type := harness isNil ifTrue: [default] ifFalse: [harness type]
+    model := harness isNil ifTrue: [own model] ifFalse: [harness model]
+    runner := factory runner: (own runner ifNil: [""])
+    #{
+      "name" => w name,
+      "file" => w path,
+      "description" => w description,
+      "role" => (w role =:= #custom ifTrue: [nil] ifFalse: [w role asString]),
+      "isService" => pushes,
+      "harness" => type,
+      "harnessIsDefault" => harness isNil,
+      "model" => model,
+      "reasoning" => (harness isNil ifTrue: [nil] ifFalse: [harness reasoningLevel]),
+      "stages" => (self stagesOf: w name in: factory),
+      "instructions" => w prompt,
+      "skills" => (w skills collect: [:s :: Skill |
+        #{"name" => s name, "description" => s description, "from" => (self originOf: s)}
+      ]
+      ),
+      "mcpServers" => (self serversOf: w),
+      "secrets" => (self secretsOf: w),
+      "runner" => (runner isNil
+        ifTrue: [nil]
+        ifFalse: [
+          #{
+            "name" => runner name,
+            "file" => runner path,
+            "setupCommands" => runner setupCommands size
+          }
+        ]
+      ),
+      "repositories" => ((WorkerRun specsOf: w in: factory)
+        collect: [:r :: RepositorySpec | "{r owner}/{r name}"]
+      ),
+      "permission" => (pushes ifTrue: [nil] ifFalse: [self permissionOf: w name]),
+      "refusal" => (pushes
+        ifTrue: [nil]
+        ifFalse: [
+          HarnessPermission objectionTo: (self permissions for: w name) harness: type worker: w name
+        ]
+      )
+    }
+
+  stagesOf: name :: String in: factory :: Factory -> List(String) =>
+    scope := factory blueprint
+    scope isNil ifTrue: [^#()]
+    scope allStages select: [:s :: Stage | s worker =:= name]
+      |> collect: [:s :: Stage | s displayName ifNil: [s name]]
+
+  /// `own`, `shared`, or the name of the import that it comes from.
+  originOf: s :: Skill -> String =>
+    (s folder startsWith: "@") ifTrue: [^(s folder split: "/") first drop: 1]
+    s shared ifTrue: ["shared"] ifFalse: ["own"]
+
+  permissionOf: name :: String -> Dictionary =>
+    self describe: (self permissions for: name) named: (self permissions workers includesKey: name)
+
+  describe: found :: AgentPermission named: named :: Boolean -> Dictionary =>
+    #{
+      "level" => found level asString,
+      "named" => named,
+      "commands" => (found commands collect: [:c :: String | Redaction command: c]),
+      "tools" => found tools,
+      "commandMinutes" => found commandMinutes
+    }
+
+  secretsOf: w :: Worker -> List(Dictionary) =>
+    (WorkerConfig namesOf: w) collect: [:name :: String | WorkerConfig secret: name]
+
+  serversOf: w :: Worker -> List(Dictionary) =>
+    servers := w settings mcpServers
+    permission := self permissions for: w name
+    servers keys asList sort collect: [:name :: String |
+      self
+        server: (servers at: name)
+        called: name
+        tools: (permission level =:= #all
+          ifTrue: [nil]
+          ifFalse: [permission tools select: [:t :: String | AgentPermission tool: t isOf: name]]
+        )
+    ]
+
+  /// `tools` is nil if it may use all of them.
+  server: s :: McpServerSpec
+      called: name :: String
+      tools: tools :: List(String) | Nil -> Dictionary =>
+    given := s command isNil ifTrue: [s headers] ifFalse: [s env]
+    names := given keys asList sort
+    address := s url isNil ifTrue: [nil] ifFalse: [Redaction address: (s url ifNil: [""])]
+    {program, args, hidden} := s command isNil
+      ifTrue: [{nil, #(), 0}]
+      ifFalse: [Redaction program: (s command ifNil: [""]) args: s args]
+    #{
+      "name" => name,
+      "address" => address,
+      "program" => program,
+      "arguments" => args,
+      "hiddenArguments" => hidden,
+      "gives" => (names
+        collect: [:key :: String | (Redaction isKey: key) ifTrue: [key] ifFalse: [Redaction mark]]
+      ),
+      "secrets" => ((Redaction referencesOf: s) collect: [:n :: String | WorkerConfig secret: n]),
+      "tools" => tools
+    }

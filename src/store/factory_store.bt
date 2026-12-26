@@ -41,7 +41,7 @@ typed Server subclass: FactoryStore
   state: providers :: TriggerProviders = TriggerProviders standard
   /// Where the service itself may push.
   state: permissions :: AgentPermissions = AgentPermissions new
-  /// Answers `load:registry:providers:permissions:imports:`, as `FactoryCheck` does.
+  /// Answers `examine:registry:providers:permissions:imports:`, as `FactoryCheck` does.
   state: loader :: Object = FactoryCheck
   /// The repositories that definitions import from. A store that an older build started
   /// has none, and says so if a definition needs it.
@@ -55,6 +55,12 @@ typed Server subclass: FactoryStore
   state: lookNowMs :: Integer = 3000
   state: factory :: Factory | Nil = nil
   state: loadProblems :: List(LoadError | ValidationError) = #()
+  /// What was found in the version that is in use and in the files that were refused since,
+  /// and when; for `report`.
+  state: loaded :: ExaminedTree | Nil = nil
+  state: loadedAt :: Integer | Nil = nil
+  state: refused :: ExaminedTree | Nil = nil
+  state: refusedAt :: Integer | Nil = nil
   /// Why the last look itself failed, or nil.
   state: jobProblem :: LoadError | Nil = nil
   state: seen :: String | Nil = nil
@@ -80,10 +86,10 @@ typed Server subclass: FactoryStore
 
   /// The factory may hold literal values in `mcpServers`, which must not show
   /// in status dumps or crash reports.
-  class secretState -> List(Symbol) => #(#factory)
+  class secretState -> List(Symbol) => #(#factory, #loaded, #refused)
 
   class secretSelectors -> List(Symbol) =>
-    #(#current, #subscribe:, #polled:outcome:)
+    #(#current, #report, #subscribe:, #polled:outcome:)
 
   /// How many changing looks in a row are worth a warning.
   class unsettledLimit -> Integer => 30
@@ -170,6 +176,35 @@ typed Server subclass: FactoryStore
     job := self.jobProblem
     job isNil ifTrue: [self.loadProblems] ifFalse: [self.loadProblems add: job]
 
+  /// Everything about the definition at once, for a person to read.
+  report -> DefinitionReport =>
+    DefinitionReport new: #{
+      #root => self.root,
+      #factory => self.factory,
+      #loaded => self loaded,
+      #loadedAt => self loadedAt,
+      #refused => self refused,
+      #refusedAt => self refusedAt,
+      #problems => self problems,
+      #isLoading => self isLoading
+    }
+
+  /// A store that an earlier build started has none of these until it loads again, which
+  /// `look` sees to.
+  loaded -> ExaminedTree | Nil =>
+    (self hasField: #loaded) ifTrue: [self.loaded] ifFalse: [nil]
+
+  loadedAt -> Integer | Nil =>
+    (self hasField: #loadedAt) ifTrue: [self.loadedAt] ifFalse: [nil]
+
+  refused -> ExaminedTree | Nil =>
+    (self hasField: #refused) ifTrue: [self.refused] ifFalse: [nil]
+
+  refusedAt -> Integer | Nil =>
+    (self hasField: #refusedAt) ifTrue: [self.refusedAt] ifFalse: [nil]
+
+  hasExamined -> Boolean => self loaded notNil or: [self refused notNil]
+
   /// Whether no look has said yet if the tree is any good. A look that failed
   /// itself does not, and is tried again.
   isLoading -> Boolean => self.factory isNil and: [self.loadProblems isEmpty]
@@ -224,7 +259,7 @@ typed Server subclass: FactoryStore
       #permissions => self.permissions,
       #imports => ImportAnswers cache: self.imports faults: self faults,
       #seen => self.seen,
-      #tried => self.tried
+      #tried => (self hasExamined ifTrue: [self.tried] ifFalse: [nil])
     }
     self.job := job
     self.jobRef := ref
@@ -241,15 +276,13 @@ typed Server subclass: FactoryStore
     outcome match: [
       {#unchanged, stamp} -> self settled: stamp;
       {#changing, stamp} -> self changing: stamp;
-      {#loaded, stamp, result} -> self loaded: result stamp: stamp wanting: #();
-      {#wanting, stamp, result, sources} -> self loaded: result stamp: stamp wanting: sources;
+      {#examined, stamp, found, sources} -> self examined: found stamp: stamp wanting: sources;
       {#failed, kind} -> self jobFailed: "the load raised an error ({kind})" after: previous;
       _ -> nil
     ]
     outcome match: [
       {#unchanged, _} -> self answerWatching;
-      {#loaded, _, _} -> self answerWatching;
-      {#wanting, _, _, _} -> self answerWatching;
+      {#examined, _, _, _} -> self answerWatching;
       _ -> nil
     ]
     self lookLater
@@ -319,15 +352,27 @@ typed Server subclass: FactoryStore
     ]
     nil
 
-  loaded: result :: FactoryResult
+  examined: found :: ExaminedTree
       stamp: stamp :: String
       wanting: sources :: List(PinnedSource) -> Nil =>
     self settled: stamp
     self.tried := self.fetchEnded ifTrue: [nil] ifFalse: [stamp]
     self want: sources
-    result match: [
-      Result ok: factory -> self publish: factory;
-      Result error: errors -> self reject: errors
+    found result match: [
+      Result ok: factory -> [
+        self.loaded := found
+        self.loadedAt := Time nowMs
+        self.refused := nil
+        self.refusedAt := nil
+        self publish: factory
+      ] value;
+      Result error: errors -> [
+        self.refused := found
+        // The same files are looked at again after each fetch.
+        (self.loadProblems =:= errors and: [self refusedAt notNil])
+          ifFalse: [self.refusedAt := Time nowMs]
+        self reject: errors
+      ] value
     ]
 
   publish: factory :: Factory -> Nil =>
