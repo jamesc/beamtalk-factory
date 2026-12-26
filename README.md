@@ -1031,7 +1031,7 @@ all that waits for you, the longest wait first. That is a push, a question at a 
 the blueprint, a held task, a question of a [mission](#missions-a-plan-of-many-tasks) or one that
 is at its limit. The first of them is beside the list, or below it on a phone, with
 how far the task is, the question, why it is asked, and what helps to decide, such as
-the commit, the changed files and the diff.
+the commit, the changed files, how the exit checks ended, and the diff.
 
 You answer right there. Where the factory knows the answers there are buttons, and
 otherwise a field for your own words, which go to the agent as you typed them. Then the next
@@ -1043,14 +1043,26 @@ and the page gives you back what you wrote.
 on, that wait for another task or a free place, and that are over. Each says how far it is. The form
 that starts a task is there too.
 
-Each task has a page with its runs, its tokens per stage and its journal. Turns in which an
-agent chose the way on count as `(routing)`, not for a stage. A mission has one with its
-plan, the pull requests and a form for each question that it asks.
+Each **task** has a page with its text and its stages, each with the start of what it said
+last, and a note if it was entered again. Below that is its question, if it has one, with the way
+to the inbox, and what has happened: a line for each stage, way back, exit check, question and answer,
+with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
+tokens. All of it comes from the journal and costs no turn of an agent. *Runs, tokens and
+journal* leads to all that is recorded. Turns in which an agent chose the way on count as
+`(routing)` there, not for a stage.
 
-A page loads itself again every ten seconds, but never while it has a field to type in. All
-of it works on a phone's width and with the keyboard alone, without scripts.
+A **mission** has the same page, with its waves in place of the stages, and its tasks.
 
-Apart from answering and from starting a task the pages only read. They show what the journal
+A page of something that is open loads itself again every ten seconds, but never while it has a
+field to type in. All of it works on a phone's width and with the keyboard alone, without scripts.
+
+**Cancel, retry, pause.** The page of an open task has a way to cancel it, and that of a held one
+also buttons to try again or to go on without a task that failed, as `factory retry` does. The page
+of a mission has pause, go on and cancel. Cancelling can't be undone, so a page of its own
+says what is lost and asks once more. If a task is no longer held, or is held for another reason than the page
+showed, nothing is done, and the page says so. The journal has who did it.
+
+Apart from this, from answering and from starting a task, the pages only read. They show what the journal
 holds, where secrets are masked already, and what `status` says of open tasks.
 
 The same data is JSON, and programs can do there what the command line can:

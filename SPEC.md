@@ -544,10 +544,11 @@ attempt, like the skills.
 ### Dashboard, JSON API and the command `factory`
 
 The dashboard listens on 127.0.0.1. It opens on the inbox, where a person answers all that
-waits for them. Its other pages list the tasks and missions, show runs, tokens per stage and
-journals, and start a task. The JSON API does the same, and starts and cancels missions.
-**There is no login on this port:** every program and user on the machine can use it.
-Requests of other web pages are refused, and those with a header that a proxy adds.
+waits for them. Its other pages list the tasks and missions, show the stages of a task or
+the waves of a mission with what has happened, runs, tokens and journals, and start a task.
+The JSON API does the same, and starts and cancels missions. **There is no login on this
+port:** every program and user on the machine can use it. Requests of other web pages are
+refused, and those with a header that a proxy adds.
 
 **Other devices** use a second port on 127.0.0.1, which is off by default. `tailscale serve`
 ends HTTPS, passes requests on to it, and names the user of the device in
@@ -568,6 +569,10 @@ questions of missions, and missions at a limit. It is computed from the journals
 what the service says of open tasks, as are the progress through the stages and what each
 stage said (`TaskStory`), so it costs no turn of an agent. A form names the question that its
 page showed, by task and event. An answer to another one is refused, with what was typed.
+The pages can also cancel and retry a task, and pause, resume and cancel a mission, by the same calls as
+the JSON API and only by POST with the form token. Cancelling is confirmed on a page of its own. The
+journal has no record of a hold, so a retry also names what the task was held for, and
+the resume of a mission why it was paused.
 The pages are made in the service and have no scripts. One with a field to type in
 doesn't load itself again. What an agent or a person wrote is shown as text, never as
 markup, and is a link only if all of it is an address with http or https.
