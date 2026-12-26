@@ -1077,15 +1077,29 @@ M1  running  2 of 4 done  New config format
 
 ### The dashboard
 
-While the service runs, <http://127.0.0.1:8630/> lists its tasks with their
-status, position and token usage, and has a form that starts a task. Each task
-has a page with its runs, its tokens per stage and its journal. Turns in which an
-agent chose the way on count as `(routing)`, not for a stage. The page of a
-task that waits at a gate has the question in full and a form for the answer. An
-answer from a page that shows an earlier question is refused: reload it.
+While the service runs, <http://127.0.0.1:8630/> opens on the **Inbox**: one list of
+all that waits for you, the longest wait first. That is a push, a question at a gate of
+the blueprint, a held task, a question of a [mission](#missions-a-plan-of-many-tasks) or one that
+is at its limit. The first of them is beside the list, or below it on a phone, with
+how far the task is, the question, why it is asked, and what helps to decide, such as
+the commit, the changed files and the diff.
 
-The open [missions](#missions-a-plan-of-many-tasks) are on the first page too, and each
-has a page with its plan, the pull requests and a form for each question that it asks.
+You answer right there. Where the factory knows the answers there are buttons, and
+otherwise a field for your own words, which go to the agent as you typed them. Then the next
+question shows, with a line that says what was sent for which task. An answer
+belongs to the question that its page showed. If that doesn't wait any more, nothing is sent,
+and the page gives you back what you wrote.
+
+**Issues** has all tasks and missions in groups: those that wait for you, that are being worked
+on, that wait for another task or a free place, and that are over. Each says how far it is. The form
+that starts a task is there too.
+
+Each task has a page with its runs, its tokens per stage and its journal. Turns in which an
+agent chose the way on count as `(routing)`, not for a stage. A mission has one with its
+plan, the pull requests and a form for each question that it asks.
+
+A page loads itself again every ten seconds, but never while it has a field to type in. All
+of it works on a phone's width and with the keyboard alone, without scripts.
 
 Apart from answering and from starting a task the pages only read. They show what the journal
 holds, where secrets are masked already, and what `status` says of open tasks.

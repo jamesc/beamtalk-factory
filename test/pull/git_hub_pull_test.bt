@@ -1,0 +1,478 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What GitHub says about a pull request, from a server that stands in for its API.
+TestCase subclass: GitHubPullTest
+
+  class token => "ghp-planted-7781"
+
+  class url => "https://github.com/acme/app/pull/7"
+
+  /// Answers `{result, seen}`. `pages` is by method and path: the data that is answered, or
+  /// `{status, headers, body}`. What isn't there is a 404. `seen` has what was asked, each as
+  /// `{what, headers, body}`.
+  with: pages ask: question =>
+    seen := Ets new: #factoryGitHubPullSeen type: #orderedSet
+    server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        page := request queryParams at: "page" ifAbsent: [nil]
+        asked := page isNil ifTrue: [""] ifFalse: ["?per_page=100&page={page}"]
+        what := "{request method asString uppercase} {request path}{asked}"
+        seen at: System uniqueId put: {what, request headers, request body}
+        self answerTo: what headers: request headers body: request body from: pages
+      ]
+    [
+      hub := GitHub site: "" api: "http://127.0.0.1:{server port}"
+      result := question value: hub
+      {result, seen keys collect: [:key | seen at: key]}
+    ]
+      ensure: [
+        server stop
+        seen delete
+      ]
+
+  answerTo: what headers: headers body: body from: pages =>
+    found := pages at: what ifAbsent: [{404, #(), #{"message" => "Not Found"}}]
+    reply := found match: [
+      b :: Block -> b value: headers value: body;
+      other -> other
+    ]
+    reply match: [
+      {status, more, data} -> [
+        text := (data isKindOf: String) ifTrue: [data] ifFalse: [Json generate: data]
+        HTTPResponse new: #{#status => status, #headers => more, #body => text}
+      ] value;
+      data -> HTTPResponse new: #{#status => 200, #body => Json generate: data}
+    ]
+
+  // --- How it stands ---
+  run: name result: conclusion =>
+    #{
+      "id" => 11,
+      "name" => name,
+      "status" => (conclusion isNil ifTrue: ["in_progress"] ifFalse: ["completed"]),
+      "conclusion" => conclusion,
+      "app" => #{"slug" => "github-actions"}
+    }
+
+  /// An open pull request without any check.
+  pages =>
+    #{
+      "GET /repos/acme/app/pulls/7" => #{
+        "state" => "open",
+        "html_url" => self class url,
+        "mergeable" => true,
+        "head" => #{"sha" => "c1", "ref" => "factory/t", "repo" => #{"full_name" => "acme/app"}},
+        "base" => #{"ref" => "main"}
+      },
+      "GET /repos/acme/app/branches/main" => #{
+        "name" => "main",
+        "protection" => #{"enabled" => false}
+      },
+      "GET /repos/acme/app/rules/branches/main?per_page=100&page=1" => #(),
+      "GET /repos/acme/app/commits/c1/check-runs?per_page=100&page=1" => #{"check_runs" => #()},
+      "GET /repos/acme/app/commits/c1/status?per_page=100&page=1" => #{"statuses" => #()},
+      "GET /repos/acme/app/commits/c1/check-suites?per_page=100&page=1" => #{"check_suites" => #()}
+    }
+
+  with: pages pull: key is: value =>
+    path := "GET /repos/acme/app/pulls/7"
+    pages at: path put: ((pages at: path) at: key put: value)
+
+  with: pages runs: runs =>
+    pages
+      at: "GET /repos/acme/app/commits/c1/check-runs?per_page=100&page=1"
+      put: #{"check_runs" => runs}
+
+  lookWith: pages =>
+    {result, _} := self
+      with: pages
+      ask: [:hub | hub lookAt: self class url token: self class token seen: SeenAnswers new]
+    {look, _} := self assertOk: result
+    look
+
+  statesWith: pages =>
+    (self lookWith: pages) checks collect: [:c | "{c name}:{c state asString}"]
+
+  testAnOpenOne =>
+    look := self lookWith: self pages
+    self assert: look state equals: #open
+    self assert: look commit equals: "c1"
+    self assert: look base equals: "main"
+    self assert: look conflict equals: #no
+    self assert: look checks equals: #()
+
+  // --- Tokens that may not read check runs ---
+  job: name result: conclusion =>
+    (self run: name result: conclusion) removeKey: "app"
+
+  /// GitHub's answer to a fine-grained token.
+  refusing: pages =>
+    no := {403, #(), #{"message" => "Resource not accessible by personal access token"}}
+    pages
+      |> at: "GET /repos/acme/app/commits/c1/check-runs?per_page=100&page=1" put: no
+      |> at: "GET /repos/acme/app/commits/c1/check-suites?per_page=100&page=1" put: no
+
+  with: pages workflow: status jobs: jobs =>
+    run := #{"id" => 5, "name" => "CI", "status" => status, "conclusion" => "failure"}
+    pages
+      |> at: "GET /repos/acme/app/actions/runs?per_page=100&page=1"
+         put: #{"workflow_runs" => #(run)}
+      |> at: "GET /repos/acme/app/actions/runs/5/jobs?per_page=100&page=1" put: #{"jobs" => jobs}
+
+  testJobsAreReadIfCheckRunsAreRefused =>
+    jobs := #(self job: "ci" result: "success", self job: "lint" result: "failure")
+    done := self with: (self refusing: self pages) workflow: "completed" jobs: jobs
+    self assert: (self statesWith: done) equals: #("ci:passed", "lint:failed")
+    self assert: ((self lookWith: done) checks collect: [:c | c job]) equals: #("11", "11")
+    open := self with: (self refusing: self pages) workflow: "in_progress" jobs: #(jobs first)
+    self assert: (self statesWith: open) equals: #("ci:passed", "the rest of CI:running")
+    none := self with: (self refusing: self pages) workflow: "completed" jobs: #()
+    self assert: (self statesWith: none) equals: #("CI:failed")
+
+  testAFaultOfGitHubIsNoRefusal =>
+    down := {502, #(), #{"message" => "down"}}
+    pages := #{} merge: self pages
+      |> at: "GET /repos/acme/app/commits/c1/check-runs?per_page=100&page=1" put: down
+    {result, asked} := self
+      with: pages
+      ask: [:hub | hub lookAt: self class url token: self class token seen: SeenAnswers new]
+    self assert: result error kind equals: #resource_error
+    self deny: (asked printString includesSubstring: "actions/runs")
+
+  testAnEmptyListOfErrorsIsNoAnswer =>
+    pages := #{"POST /graphql" => #{"errors" => #()}}
+    {result, _} := self with: pages ask: [:hub | hub talkAt: self class url token: self class token]
+    self assert: result error kind equals: #resource_error
+
+  testAConflictAndOneThatIsNotKnownYet =>
+    self
+      assert: (self lookWith: (self with: self pages pull: "mergeable" is: false)) conflict
+      equals: #yes
+    self
+      assert: (self lookWith: (self with: self pages pull: "mergeable" is: nil)) conflict
+      equals: #unknown
+
+  /// Its checks don't matter any more, so nothing else is asked.
+  testOneThatIsOver =>
+    closed := self with: self pages pull: "state" is: "closed"
+    self assert: (self lookWith: closed) state equals: #closed
+    merged := self with: closed pull: "merged_at" is: "2026-01-01T00:00:00Z"
+    {result, seen} := self
+      with: merged
+      ask: [:hub | hub lookAt: self class url token: self class token seen: SeenAnswers new]
+    {look, _} := self assertOk: result
+    self assert: look state equals: #merged
+    self assert: seen size equals: 1
+
+  testWithoutRequiredChecksAllCount =>
+    runs := #(
+      self run: "a" result: "success",
+      self run: "b" result: "skipped",
+      self run: "c" result: "failure",
+      self run: "d" result: nil,
+      self run: "e" result: "timed_out",
+      self run: "f" result: "action_required"
+    )
+    pages := (self with: self pages runs: runs)
+      at: "GET /repos/acme/app/commits/c1/status?per_page=100&page=1"
+      put: #{
+        "statuses" => #(
+          #{"context" => "old", "state" => "error", "description" => "It broke."},
+          #{"context" => "slow", "state" => "pending"}
+        )
+      }
+      |> at: "GET /repos/acme/app/commits/c1/check-suites?per_page=100&page=1"
+         put: #{
+           "check_suites" => #(
+             #{"status" => "queued", "latest_check_runs_count" => 0, "app" => #{"name" => "Idle"}},
+             #{
+               "status" => "in_progress",
+               "latest_check_runs_count" => 2,
+               "app" => #{"name" => "Actions"}
+             }
+           )
+         }
+    self
+      assert: (self statesWith: pages)
+      equals: #(
+        "a:passed", "b:passed", "c:failed", "d:running", "e:failed", "f:running", "old:failed",
+        "slow:running", "the rest of Actions:running"
+      )
+
+  /// From the protection of the branch and from a ruleset. A check that hasn't begun is missing.
+  testOnlyRequiredChecksCountIfThereAreSome =>
+    pages := (self
+      with: self pages
+      runs: #(
+        self run: "ci" result: "success",
+        self run: "ci" result: "failure",
+        self run: "extra" result: "failure"
+      )
+    )
+      at: "GET /repos/acme/app/branches/main"
+      put: #{"protection" => #{"required_status_checks" => #{"contexts" => #("ci")}}}
+      |> at: "GET /repos/acme/app/rules/branches/main?per_page=100&page=1"
+         put: #(
+           #{"type" => "deletion"},
+           #{
+             "type" => "required_status_checks",
+             "parameters" => #{
+               "required_status_checks" => #(#{"context" => "lint"}, #{"context" => "ci"})
+             }
+           }
+         )
+    look := self lookWith: pages
+    self assert: look hasRequired
+    self
+      assert: (look checks collect: [:c | "{c name}:{c state asString}"])
+      equals: #("ci:failed", "lint:missing")
+
+  /// GitHub doesn't count an answer that says that nothing has changed.
+  testWhatIsKnownIsOnlyAskedForChanges =>
+    path := "GET /repos/acme/app/pulls/7"
+    data := self pages at: path
+    pages := #{} merge: self pages
+      |> at: path
+         put: [:headers :_ |
+           (headers anySatisfy: [:h | h =:= #("if-none-match", "W/x")])
+             ifTrue: [{304, #(), ""}]
+             ifFalse: [{200, #(#("etag", "W/x")), data}]
+         ]
+    {result, seen} := self
+      with: pages
+      ask: [:hub |
+        {_, first} := (hub lookAt: self class url token: self class token seen: SeenAnswers new
+        ) unwrap
+        hub lookAt: self class url token: self class token seen: first
+      ]
+    {look, _} := self assertOk: result
+    self
+      assert: look commit
+      equals: "c1"
+    self
+      assert: (seen select: [:each |
+        {what, _, _} := each
+        what =:= path
+      ]
+      ) size
+      equals: 2
+
+  /// The pages of a list are all read.
+  testMoreThanAHundredChecks =>
+    many := (1 to: 100) asList collect: [:n | self run: "n{n}" result: "success"]
+    pages := (self with: self pages runs: many)
+      at: "GET /repos/acme/app/commits/c1/check-runs?per_page=100&page=2"
+      put: #{"check_runs" => #(self run: "last" result: "failure")}
+    self assert: (self statesWith: pages) size equals: 101
+
+  // --- Errors ---
+  errorFor: reply =>
+    {result, _} := self
+      with: (self pages at: "GET /repos/acme/app/pulls/7" put: reply)
+      ask: [:hub | hub lookAt: self class url token: self class token seen: SeenAnswers new]
+    self failureOf: result
+
+  failureOf: result =>
+    result match: [
+      Result ok: value -> self fail: "no error: {value printString}";
+      Result error: e -> e
+    ]
+
+  testALimitSaysForHowLong =>
+    e := self errorFor: {403, #(#("Retry-After", "90")), #{"message" => "slow down"}}
+    self assert: e kind equals: #resource_error
+    self assert: (HostPause in: e) equals: 90000
+    reset := (Time nowMs div: 1000) + 600
+    spent := self errorFor: {
+      403,
+      #(#("x-ratelimit-remaining", "0"), #("x-ratelimit-reset", "{reset}")),
+      #{}
+    }
+    self assert: (HostPause in: spent) > 500000
+    self assert: (HostPause in: spent) <= 601000
+    self assert: (HostPause in: (self errorFor: {429, #(), #{}})) equals: 60000
+
+  testOtherErrorsSayNoTime =>
+    down := self errorFor: {502, #(), ""}
+    self assert: down kind equals: #resource_error
+    self assert: (HostPause in: down) isNil
+    no := self errorFor: {403, #(), #{"message" => "no access for {self class token}"}}
+    self assert: no kind equals: #argument_error
+    self deny: (no hint includesSubstring: self class token)
+
+  // --- What people said ---
+  comment: id by: login type: type =>
+    #{"id" => id, "body" => "text {id}", "author" => #{"login" => login, "__typename" => type}}
+
+  threads: nodes reviews: reviews next: next =>
+    #{
+      "data" => #{
+        "repository" => #{
+          "pullRequest" => #{
+            "reviewThreads" => #{
+              "nodes" => nodes,
+              "pageInfo" => #{"hasNextPage" => next notNil, "endCursor" => next}
+            },
+            "latestOpinionatedReviews" => #{"nodes" => reviews}
+          }
+        }
+      }
+    }
+
+  thread: id resolved: resolved comments: comments =>
+    #{
+      "id" => id,
+      "isResolved" => resolved,
+      "path" => "src/a.bt",
+      "line" => nil,
+      "originalLine" => 12,
+      "comments" => #{"nodes" => comments}
+    }
+
+  testOpenThreadsAndReviewsThatAskForChanges =>
+    ann := self comment: "c1" by: "ann" type: "User"
+    bot := self comment: "c2" by: "helper" type: "Bot"
+    gone := (self comment: "c3" by: "" type: "User") at: "author" put: nil
+    first := self
+      threads: #(
+        self thread: "t1" resolved: false comments: #(ann, bot),
+        self thread: "t2" resolved: true comments: #(ann)
+      )
+      reviews: #(ann at: "state" put: "APPROVED")
+      next: "more"
+    second := self
+      threads: #(self thread: "t3" resolved: false comments: #(gone))
+      reviews: #(ann at: "state" put: "CHANGES_REQUESTED")
+      next: nil
+    {result, _} := self
+      with: #{
+        "POST /graphql" => [:_ :body |
+          (body includesSubstring: """after"":""more""") ifTrue: [second] ifFalse: [first]
+        ]
+      }
+      ask: [:hub | hub talkAt: self class url token: self class token]
+    talk := self assertOk: result
+    self
+      assert: (talk threads collect: [:t | t id])
+      equals: #("t1", "t3")
+    self
+      assert: (talk threads first comments collect: [:c | c author])
+      equals: #("ann", "helper[bot]")
+    self
+      assert: talk threads first line
+      equals: 12
+    self
+      assert: talk threads last comments first author
+      equals: ""
+    self
+      assert: (talk reviews collect: [:r | r author])
+      equals: #("ann")
+
+  testARefusedQueryIsAnError =>
+    {result, _} := self
+      with: #{"POST /graphql" => #{"errors" => #(#{"type" => "FORBIDDEN", "message" => "no"})}}
+      ask: [:hub | hub talkAt: self class url token: self class token]
+    self assert: (self failureOf: result) kind equals: #argument_error
+
+  testAThreadIsResolvedAndThenAnswered =>
+    {result, seen} := self
+      with: #{"POST /graphql" => #{"data" => #{}}}
+      ask: [:hub |
+        hub resolve: (PullThread new: #{#id => "t1"}) saying: "Done." token: self class token
+      ]
+    self assertOk: result
+    bodies := seen collect: [:each |
+      {_, _, body} := each
+      body
+    ]
+    self assert: bodies size equals: 2
+    self assert: (bodies first includesSubstring: "resolveReviewThread")
+    self assert: (bodies last includesSubstring: "Done.")
+
+  testWhoCanWrite =>
+    at := [:login | "GET /repos/acme/app/collaborators/{login}/permission"]
+    pages := #{
+      (at value: "ann") => #{"permission" => "write"},
+      (at value: "own") => #{"permission" => "admin"},
+      (at value: "eve") => #{"permission" => "read"}
+    }
+    can := [:login |
+      {result, _} := self
+        with: pages
+        ask: [:hub | hub canWrite: login in: "acme/app" token: self class token]
+      self assertOk: result
+    ]
+    self assert: (can value: "ann")
+    self assert: (can value: "own")
+    self deny: (can value: "eve")
+    self deny: (can value: "nobody")
+    self deny: (can value: "../../x")
+    self deny: (can value: "")
+
+  // --- Jobs ---
+  check => PullCheck new: #{#name => "ci", #state => #failed, #job => "11"}
+
+  /// GitHub names another address for a log, and that one must not see the token.
+  testTheEndOfALog =>
+    log := "2026-12-26T21:55:52.1234567Z make\n2026-12-26T21:55:53.1Z ##[error]It broke\n2026-12-26T21:55:54.1Z tidying up"
+    seen := Ets new: #factoryGitHubLogSeen type: #orderedSet
+    server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        seen at: request path put: request headers
+        request path =:= "/log"
+          ifTrue: [HTTPResponse new: #{#status => 200, #body => log}]
+          ifFalse: [
+            #(_, host) := request headers
+              detect: [:h |
+                #(name, _) := h
+                name lowercase =:= "host"
+              ]
+              ifNone: [#("host", "")]
+            HTTPResponse new: #{#status => 302, #headers => #(#("location", "http://{host}/log"))}
+          ]
+      ]
+    [
+      hub := GitHub site: "" api: "http://127.0.0.1:{server port}"
+      result := hub logOf: self check in: "acme/app" token: self class token
+      self assert: (self assertOk: result) equals: "make\n##[error]It broke"
+      self assert: ((seen at: "/repos/acme/app/actions/jobs/11/logs") printString
+        includesSubstring: self class token
+      )
+      self deny: ((seen at: "/log") printString includesSubstring: self class token)
+    ]
+      ensure: [
+        server stop
+        seen delete
+      ]
+
+  testALongLogIsCut =>
+    text := GitHubReader endOfLog: (("x" repeat: 9000) ++ "end")
+    self assert: (text endsWith: "end")
+    self assert: text size < 6100
+
+  /// Whether a job with these steps is run again.
+  reruns: steps attempt: attempt =>
+    path := "/repos/acme/app/actions/jobs/11"
+    {result, seen} := self
+      with: #{
+        "GET {path}" => #{"run_attempt" => attempt, "steps" => steps},
+        "POST {path}/rerun" => {201, #(), ""}
+      }
+      ask: [:hub | hub rerun: self check in: "acme/app" token: self class token]
+    again := self assertOk: result
+    self assert: seen size equals: (again ifTrue: [2] ifFalse: [1])
+    again
+
+  step: name result: conclusion => #{"name" => name, "conclusion" => conclusion}
+
+  testOnlyAJobThatNeverBeganIsRunAgainAndOnlyOnce =>
+    setUp := self step: "Set up job" result: "failure"
+    skipped := self step: "Test" result: "skipped"
+    tested := self step: "Test" result: "failure"
+    self assert: (self reruns: #(setUp, skipped) attempt: 1)
+    self assert: (self reruns: #() attempt: 1)
+    self deny: (self reruns: #(setUp, skipped) attempt: 2)
+    self deny: (self reruns: #(self step: "Set up job" result: "success", tested) attempt: 1)
