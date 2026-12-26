@@ -17,6 +17,10 @@
 ///   CLI, no other task with that harness gets a slot (`SignInPauses`). A person
 ///   retries any of the held tasks; as soon as its agent hears from the model,
 ///   the queue and the other tasks held for this go on too.
+/// - **After other tasks.** A task can wait for others (`Dependency`). This actor
+///   finds out how it stands with those, for all that wait, from the journal and by
+///   a `MergeJob` from the code host, and tells them. `AwaitedTasks` bounds how often
+///   the host is asked; it isn't if nobody waits.
 /// - **Cancelling.** A task that is being cancelled stays so when its actor
 ///   crashes: the next one is told too. If none can be started, the caller gets
 ///   an error and the task is held.
@@ -54,6 +58,13 @@ typed Server subclass: Dispatcher
   state: starts :: List(WantedStart) = #()
   /// What was asked for in the open tasks, as far as `startNew:` needed it.
   state: prompts :: Dictionary(String, String) = #{}
+
+  state: awaited :: AwaitedTasks = AwaitedTasks new
+  /// What a `MergeJob` is asked now, and for which awaited task.
+  state: mergeCall :: PendingCall | Nil = nil
+  state: mergeFor :: String = ""
+  /// A `#lookAtAwaited` is on its way.
+  state: isLookingAgain :: Boolean = false
 
   /// How often in a row the journal could not say which tasks are open.
   state: recoverFailures :: Integer = 0
@@ -124,6 +135,8 @@ typed Server subclass: Dispatcher
       ^nil
     ]
     self watch: task as: known
+    others :: List(String) := [task awaited] on: Error do: [:_ | #()]
+    others isEmpty ifFalse: [self task: known waitsFor: others]
     slot := [task slot] on: Error do: [:_ | #none]
     slot =:= #held ifTrue: [self.running := self.running add: known]
     slot =:= #wanted ifTrue: [self.queue := (self.queue add: known) sort]
@@ -156,13 +169,20 @@ typed Server subclass: Dispatcher
   /// answers its id. Raises `#argument_error` for a request that can't work, and
   /// `#resource_error` if it can't be done now, also when the definition is
   /// refused.
-  start: prompt :: String -> String =>
-    self want: (self wish: prompt described: false)
+  start: prompt :: String -> String => self start: prompt after: #()
+
+  /// As `start:`, for a task that waits until the tasks `after` have ended well and
+  /// their pull requests are merged. Each is named by its number, its id, or a part of
+  /// that. One that isn't there is an `#argument_error`.
+  start: prompt :: String after: after :: List(String) -> String =>
+    self want: ((self wish: prompt described: false) withAfter: (self tasksNamed: after))
     ""
 
   /// As `start:`, but also says which definition the task has.
-  begin: prompt :: String -> StartedTask =>
-    self want: (self wish: prompt described: true)
+  begin: prompt :: String -> StartedTask => self begin: prompt after: #()
+
+  begin: prompt :: String after: after :: List(String) -> StartedTask =>
+    self want: ((self wish: prompt described: true) withAfter: (self tasksNamed: after))
     StartedTask taskId: "" definition: ""
 
   /// As `start:`, unless an open task has the same text. Answers `{#started, id}`,
@@ -175,8 +195,43 @@ typed Server subclass: Dispatcher
   /// As `startNew:`, but also says which definition the task has. That of an open
   /// one is left empty.
   beginNew: prompt :: String -> Tuple(Symbol, StartedTask) =>
-    self want: ((self wish: prompt described: true) withUnlessOpen: true)
+    self beginNew: prompt after: #()
+
+  beginNew: prompt :: String after: after :: List(String) -> Tuple(Symbol, StartedTask) =>
+    wish := self wish: prompt described: true
+    self want: (wish withUnlessOpen: true |> withAfter: (self tasksNamed: after))
     {#started, StartedTask taskId: "" definition: ""}
+
+  /// The tasks, open or over, that `names` mean, each once.
+  tasksNamed: names :: List(String) -> List(Dependency) =>
+    names isEmpty ifTrue: [^#()]
+    all := [self.journal tasks]
+      on: Error
+      do: [:_ |
+        (self unavailable: "the journal does not answer; try again in a moment" selector: #start:
+        ) signal
+      ]
+    known := all collect: [:state :: TaskState |
+      Dependency new: #{#taskId => state taskId, #number => state number}
+    ]
+    (names collect: [:name | self only: name trim among: known selector: #start:]) unique
+
+  only: name :: String
+      among: known :: List(Dependency)
+      selector: selector :: Symbol -> Dependency =>
+    whole := known select: [:d :: Dependency | d taskId =:= name]
+    found := whole isEmpty
+      ifTrue: [known select: [:d :: Dependency | d isMeantBy: name]]
+      ifFalse: [whole]
+    found match: [
+      #(one) -> one;
+      #() ->
+        self refuse: selector because: "there is no task '{name take: 100}' that it could wait for";
+      _ ->
+        self
+          refuse: selector
+          because: "'{name take: 100}' can mean {found size} tasks; name the one by its whole id"
+    ]
 
   /// The caller gets its answer later: first the store looks at the definition.
   wish: prompt :: String described: described :: Boolean -> WantedStart =>
@@ -222,13 +277,13 @@ typed Server subclass: Dispatcher
       answer := wanted look answerIn: msg
       answer isNil ifFalse: [
         self.starts := self.starts reject: [:w | w =:= wanted]
-        [self start: wanted after: answer] on: Error do: [:e | wanted starter replyError: e]
+        [self start: wanted looked: answer] on: Error do: [:e | wanted starter replyError: e]
         ^true
       ]
     ]
     false
 
-  start: wanted :: WantedStart after: look :: Result(Object, Exception) -> Nil =>
+  start: wanted :: WantedStart looked: look :: Result(Object, Exception) -> Nil =>
     look match: [
       Result ok: problems -> problems isEmpty ifFalse: [(self refused: problems) signal];
       Result error: e -> (self unavailable: (self whyNoLook: e) selector: #start:) signal
@@ -261,7 +316,7 @@ typed Server subclass: Dispatcher
     started := self
       launch: id
       with: #{
-        #creating => (created numbered: self nextNumber),
+        #creating => ((created numbered: self nextNumber) after: wanted after),
         #starter => wanted starter,
         #startAnswer => answer
       }
@@ -395,6 +450,22 @@ typed Server subclass: Dispatcher
     task retryFor: waiter!
     true
 
+  /// Lets a task go on without some that it waits for, whether or not it is held for
+  /// them. `others` name them as for `start:after:`. True once that is recorded.
+  retry: id :: String without: others :: List(String) -> Boolean =>
+    others isEmpty ifTrue: [^self retry: id]
+    self checkOpen: id selector: #retry:
+    state := self.journal task: id
+    known := state isNil ifTrue: [#()] ifFalse: [state after]
+    named := (others collect: [:name | self only: name trim among: known selector: #retry:]) unique
+    task := self.tasks at: id ifAbsent: [nil]
+    task isNil ifTrue: [
+      self refuse: #retry: because: "task {id} is not running at the moment; look at its status"
+    ]
+    waiter := self deferReply
+    task goOnWithout: (named collect: [:d :: Dependency | d taskId]) for: waiter!
+    true
+
   /// Gives the gate at which task `id` waits a person's answer. `event` is the
   /// id of the `GateOpened` that they saw, or nil for whichever is open. True once
   /// the answer is recorded; raises if there is no such gate.
@@ -464,6 +535,7 @@ typed Server subclass: Dispatcher
       gate: nil
       refused: state refused lines
       number: state number
+      after: state after
     (self.broken includes: id) ifTrue: [
       ^(blank withPhase: #held)
         |> withReason: "its actor kept crashing or could not be started"
@@ -487,7 +559,7 @@ typed Server subclass: Dispatcher
     nil
 
   /// For what can't work however often it is tried.
-  refuse: selector :: Symbol because: why :: String -> Nil =>
+  refuse: selector :: Symbol because: why :: String -> Never =>
     Error signalKind: #argument_error class: #Dispatcher selector: selector hint: why
 
   /// For what can't be done now, but may be later.
@@ -572,6 +644,127 @@ typed Server subclass: Dispatcher
     task isNil ifFalse: [task slotGranted!]
     nil
 
+  // --- Tasks that wait for others ---
+
+  /// Asked by a task before it starts, and again whenever that changes.
+  task: id :: String waitsFor: others :: List(String) -> Nil =>
+    self.awaited := (self.awaited withIntervalMs: self.settings mergeCheckMs)
+      task: id
+      waitsFor: others
+    // What is known already, for a task that is not the first to ask.
+    others do: [:other |
+      news := self.awaited news at: other ifAbsent: [nil]
+      news isNil ifFalse: [self tell: id of: news]
+    ]
+    self lookAtAwaited
+
+  tell: id :: String of: found :: DependencyFinding -> Nil =>
+    task := self.tasks at: id ifAbsent: [nil]
+    task isNil ifFalse: [task dependency: found!]
+    nil
+
+  /// Looks at the journal for each awaited task that isn't known to be over, and
+  /// asks the code host about one of the others if it is time. Comes back while
+  /// anybody waits.
+  lookAtAwaited -> Nil =>
+    (self hasField: #journal) ifFalse: [^nil]
+    self.awaited all do: [:id | (self.awaited pulls includesKey: id) ifFalse: [self lookAt: id]]
+    self askAboutMerge
+    (self.awaited isEmpty or: [self.isLookingAgain]) ifTrue: [^nil]
+    self.isLookingAgain := true
+    Timer send: #lookAtAwaited to: self after: self.awaited gapMs
+    nil
+
+  lookAt: id :: String -> Nil =>
+    // Without an answer it is looked at again soon.
+    state :: TaskState | Nil := [self.journal task: id] on: Error do: [:_ | ^nil]
+    state isNil ifTrue: [
+      ^self found: (DependencyFinding new: #{
+        #taskId => id,
+        #isSure => false,
+        #how => "the journal has no task {id} any more"
+      }
+      )
+    ]
+    state isClosed ifTrue: [^self readClosed: state]
+    self found: (DependencyFinding new: #{
+      #taskId => id,
+      #how => "{self nameOf: state} is not over yet"
+    }
+    )
+
+  nameOf: state :: TaskState -> String =>
+    (Dependency new: #{#taskId => state taskId, #number => state number}) name
+
+  readClosed: state :: TaskState -> Nil =>
+    id := state taskId
+    events := [self.journal events: id]
+      on: Error
+      do: [:e |
+        ^self found: (DependencyFinding new: #{
+          #taskId => id,
+          #isSure => false,
+          #how => "the journal of {self nameOf: state} can't be read ({e hint ifNil: [e message]})"
+        }
+        )
+      ]
+    name := self nameOf: state
+    (DependencyFinding of: state name: name events: events forge: self.settings forge) match: [
+      urls :: List ->
+        self.awaited := self.awaited withPulls: (self.awaited pulls at: id put: urls)
+          |> withNames: (self.awaited names at: id put: name);
+      found :: DependencyFinding -> self found: found
+    ]
+    nil
+
+  /// Tells those who wait, unless they know already. Nobody waits any more for one
+  /// that is settled: they would ask again.
+  found: found :: DependencyFinding -> Nil =>
+    id := found taskId
+    (self.awaited news at: id ifAbsent: [nil]) =:= found ifTrue: [^nil]
+    waiters := self.awaited waitersFor: id
+    self.awaited := found state =:= #waiting
+      ifTrue: [self.awaited withNews: (self.awaited news at: id put: found)]
+      ifFalse: [self.awaited settled: id]
+    waiters do: [:waiter | self tell: waiter of: found]
+    nil
+
+  /// One question to the code host at a time.
+  askAboutMerge -> Nil =>
+    self.mergeCall isNil ifFalse: [^nil]
+    id := self.awaited dueAt: self now
+    id isNil ifTrue: [^nil]
+    self.awaited := self.awaited withNextAsk: self now + self.awaited gapMs
+    self.mergeFor := id
+    self.mergeCall := PendingCall
+      send: #look:forge:permissions:
+      to: MergeJob spawn
+      withArguments: #(self.awaited pulls at: id, self.settings forge, self.settings permissions)
+    nil
+
+  /// Whether `msg` is what the code host said.
+  takeMerge: msg :: Object -> Boolean =>
+    call := self.mergeCall
+    answer := call isNil ifTrue: [nil] ifFalse: [call answerIn: msg]
+    answer isNil ifTrue: [^false]
+    self.mergeCall := nil
+    id := self.mergeFor
+    urls := self.awaited pulls at: id ifAbsent: [nil]
+    // Nobody waits for it any more.
+    urls isNil ifTrue: [^true]
+    answers := answer match: [
+      Result ok: list -> list;
+      Result error: e ->
+        urls collect: [:url |
+          PullAnswer new: #{#url => url, #state => #unknown, #why => (e hint ifNil: [e message])}
+        ]
+    ]
+    name := self.awaited names at: id ifAbsent: ["task {id}"]
+    found := DependencyFinding task: id name: name answers: answers
+    self.awaited := self.awaited asked: id at: self now isSure: found isSure
+    self found: found
+    true
+
   // --- The actors ---
 
   /// This actor by its registered name if it has one, which outlives it.
@@ -609,11 +802,16 @@ typed Server subclass: Dispatcher
   handleInfo: msg :: Object -> Nil =>
     // First, as the death of the store is a #DOWN too.
     (self takeLook: msg) ifTrue: [^nil]
+    (self takeMerge: msg) ifTrue: [^nil]
     msg match: [
       {#DOWN, ref, #process, _, reason} -> self down: ref reason: reason;
       {#relaunch, id} -> self relaunch: id;
       {#cancelOverdue, id, waiter} -> self cancelOverdue: id for: waiter;
       #recover -> self recover;
+      #lookAtAwaited -> [
+        self.isLookingAgain := false
+        self lookAtAwaited
+      ] value;
       _ -> nil
     ]
     nil
@@ -626,7 +824,10 @@ typed Server subclass: Dispatcher
     self releaseSlot: id
     self.harnesses := self.harnesses removeKey: id
     self pausesNow: (self.pauses gone: id)
+    self.awaited := self.awaited task: id waitsFor: #()
     self dispense
+    // Others may wait for this one, and it may be over.
+    self lookAtAwaited
     reason =:= #normal ifTrue: [
       self.crashes := self.crashes removeKey: id
       self.startedAt := self.startedAt removeKey: id

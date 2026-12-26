@@ -1,0 +1,423 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Tasks that wait for others, with a stand-in for the code host.
+///
+/// The tasks that are waited for are mostly records in the journal: this is about
+/// what follows from those. `PushTaskTest` has one that really pushes.
+TestCase subclass: AfterTest
+  field: base = nil
+  field: holder = nil
+  field: book = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self.book := ForgeBook spawn
+    System setEnv: "FACTORY_TEST_MERGE_TOKEN" value: "ghp-planted-4410"
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.book stop
+    File deleteAll: self.base
+    self
+
+  // --- The parts ---
+
+  /// The host is asked about each pull request every 60 ms.
+  tweak: s =>
+    push := PushPermission token: "FACTORY_TEST_MERGE_TOKEN" ask: true workflows: false
+    s withForge: (StubForge book: self.book)
+      |> withPermissions: (s permissions withPushes: #{"acme/app" => push})
+      |> withMergeCheckMs: 60
+
+  agents => #(#{#turns => #(#ok), #repeats => true})
+
+  service => self service: [:s | s]
+
+  service: block =>
+    director := RunStubDirector spawnWith: #{#sessions => self agents}
+    settings := block value: (self tweak: (TaskFixture settingsIn: self.base director: director))
+    self keep: (TaskFixture on: self.base settings: settings director: director writer: nil)
+
+  keep: fx =>
+    self.holder keep: fx
+    fx loaded
+
+  /// The service after a `kill -9`. `block` runs while it is down.
+  killed: fx meanwhile: block =>
+    fx die
+    block value
+    self keep: (fx revivedWith: self agents tweak: [:s | self tweak: s])
+
+  killed: fx => self killed: fx meanwhile: [nil]
+
+  // --- The tasks that are waited for ---
+  url: n => "https://github.com/acme/app/pull/{n}"
+
+  /// Task `d-<n>` with the number `n`, which is in its work.
+  open: n in: fx =>
+    created := JournalEvent taskCreated: "manual" prompt: "d{n}" target: "foreman"
+    self
+      record: #(created numbered: n, JournalEvent stageEntered: "foreman" attempt: 1)
+      as: n
+      in: fx
+
+  record: events as: n in: fx =>
+    events do: [:e | fx journal append: e task: "d-{n}"]
+
+  /// It ends, with its pull request `n` open.
+  opensPull: n in: fx =>
+    outputs := #{"text" => "Pushed.", "commit" => "c{n}", "pullRequest" => (self url: n)}
+    self
+      record: #(
+        JournalEvent stageEntered: "publish" attempt: 1 mode: #service,
+        JournalEvent stageCompleted: "publish" outputs: outputs,
+        JournalEvent taskCompleted: "completed"
+      )
+      as: n
+      in: fx
+
+  done: n in: fx =>
+    self open: n in: fx
+    self opensPull: n in: fx
+
+  // --- What came of it ---
+  reasonOf: id in: fx => ((fx statusOf: id) ifNil: [^""]) reason ifNil: [""]
+
+  await: id says: text in: fx =>
+    fx until: [(self reasonOf: id in: fx) includesSubstring: text]
+
+  states: id in: fx =>
+    (fx journal task: id) after collect: [:d :: Dependency | d state]
+
+  found: id in: fx =>
+    events := (fx journal events: id) select: [:e | e kind =:= #DependencyFound]
+    events collect: [:e | e data]
+
+  assertNotStarted: id in: fx =>
+    self assert: ((fx kinds: id) includes: #StageEntered) not
+    self deny: (File isDirectory: "{fx settings workspacesDir}/{id}")
+
+  assertRanOnce: id in: fx =>
+    fx awaitClosed: id
+    self assert: ((fx kinds: id) count: [:k | k =:= #RunTurnCompleted]) equals: 1
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+
+  hintOf: block =>
+    [
+      block value
+      "no error"
+    ] on: Error do: [:e | e hint]
+
+  // --- Waiting ---
+  testItStartsOnceThePullRequestIsMerged =>
+    fx := self service: [:s | s withMaxRuns: 1]
+    self open: 12 in: fx
+    id := fx dispatcher start: "p" after: #("12")
+    self await: id says: "task 12 is not over yet" in: fx
+    self assert: (fx phaseOf: id) equals: #waiting
+    self assert: self.book asks equals: #()
+    // It holds no slot.
+    free := fx start: "other"
+    self assertRanOnce: free in: fx
+    self opensPull: 12 in: fx
+    self await: id says: "{self url: 12}, is not merged yet" in: fx
+    self assertNotStarted: id in: fx
+    self.book pull: (self url: 12) is: #merged
+    self assertRanOnce: id in: fx
+    #(data) := self found: id in: fx
+    self
+      assert: (data at: "state")
+      equals: "met"
+    self
+      assert: (data at: "pullRequests")
+      equals: #(#{"url" => (self url: 12), "state" => "merged", "commit" => "m1"})
+    self
+      assert: ((fx kinds: id) at: 2)
+      equals: #DependencyFound
+
+  testAChain =>
+    fx := self service
+    self open: 1 in: fx
+    b := fx dispatcher start: "b" after: #("1")
+    c := fx dispatcher start: "c" after: #(b)
+    self await: c says: "task 2 is not over yet" in: fx
+    self opensPull: 1 in: fx
+    self.book pull: (self url: 1) is: #merged
+    self assertRanOnce: b in: fx
+    self assertRanOnce: c in: fx
+    // `b` never had a pull request, so its end is enough.
+    #(data) := self found: c in: fx
+    self assert: (data at: "how") equals: "task 2 is completed, without a pull request"
+    self assert: fx director prompts equals: #("b", "c")
+
+  testTwoDependencies =>
+    fx := self service
+    self done: 1 in: fx
+    self done: 2 in: fx
+    id := fx dispatcher start: "p" after: #("1", "2", "d-1")
+    self.book pull: (self url: 2) is: #merged
+    fx until: [(self states: id in: fx) =:= #(#waiting, #met)]
+    self assertNotStarted: id in: fx
+    self.book pull: (self url: 1) is: #merged
+    self assertRanOnce: id in: fx
+    self assert: (self states: id in: fx) equals: #(#met, #met)
+
+  testOneThatIsMetAtTheStart =>
+    fx := self service
+    self done: 1 in: fx
+    self.book pull: (self url: 1) is: #merged
+    self assertRanOnce: (fx dispatcher start: "p" after: #("1")) in: fx
+    self assert: self.book asks size equals: 1
+
+  /// All that wait share one question, and nobody asks when nobody waits.
+  testTheHostIsNotAskedForNothing =>
+    fx := self service: [:s | s withMergeCheckMs: 1200]
+    self done: 1 in: fx
+    self done: 2 in: fx
+    ids := (1 to: 3) collect: [:n | fx dispatcher start: "p{n}" after: #("1")]
+    ids do: [:id | self await: id says: "is not merged yet" in: fx]
+    self assert: self.book asks equals: #(self url: 1)
+    ids do: [:id | fx dispatcher cancel: id]
+    Timer sleep: 1500
+    self assert: self.book asks equals: #(self url: 1)
+
+  testUnknownTasksAreRefused =>
+    fx := self service
+    self open: 1 in: fx
+    #("9", "zzz", "") do: [:name |
+      hint := self hintOf: [fx dispatcher start: "p" after: #("1", name)]
+      self assert: (hint includesSubstring: "there is no task '{name}'")
+    ]
+    self assert: fx dispatcher status size equals: 1
+
+  // --- Failing ---
+  testOneThatWasClosedHoldsAndCanBeReopened =>
+    fx := self service
+    self done: 1 in: fx
+    self.book pull: (self url: 1) is: #closed
+    id := fx dispatcher start: "p" after: #("1")
+    fx until: [(fx phaseOf: id) =:= #held]
+    status := fx statusOf: id
+    self assert: (status reason includesSubstring: "{self url: 1}, was closed without being merged")
+    self assert: (status action includesSubstring: "--without 1")
+    asked := self.book asks size
+    Timer sleep: 150
+    self assert: self.book asks size equals: asked
+    // Still closed: held again.
+    self assert: (fx dispatcher retry: id)
+    fx until: [(self found: id in: fx) size =:= 2 and: [(fx phaseOf: id) =:= #held]]
+    self.book pull: (self url: 1) is: #open
+    self assert: (fx dispatcher retry: id)
+    fx until: [(self states: id in: fx) =:= #(#waiting)]
+    // That is recorded, so a restart doesn't hold it again.
+    fx := self killed: fx
+    self await: id says: "is not merged yet" in: fx
+    self.book pull: (self url: 1) is: #merged
+    self assertRanOnce: id in: fx
+
+  testOneThatWasCancelledHolds =>
+    fx := self service
+    self open: 1 in: fx
+    self open: 2 in: fx
+    id := fx dispatcher start: "p" after: #("1", "2")
+    self record: #(JournalEvent taskCancelled: "cancelled by a person") as: 1 in: fx
+    fx until: [(fx phaseOf: id) =:= #held]
+    self assert: ((fx statusOf: id) reason includesSubstring: "task 1 was cancelled")
+    // Nothing can change that.
+    self assert: ((self hintOf: [fx dispatcher retry: id]) includesSubstring: "still held")
+    self assert: ((self hintOf: [fx dispatcher retry: id without: #("7")])
+      includesSubstring: "no task '7'"
+    )
+    self assert: (fx dispatcher retry: id without: #("1"))
+    self await: id says: "task 2 is not over yet" in: fx
+    self assert: (self states: id in: fx) equals: #(#dropped, #waiting)
+    // And the other one while it only waits.
+    self assert: (fx dispatcher retry: id without: #("2"))
+    self assertRanOnce: id in: fx
+    self assert: self.book asks equals: #()
+
+  testOneThatFailedHoldsAndTheOneAfterThatWaits =>
+    fx := self service
+    self open: 1 in: fx
+    b := fx dispatcher start: "b" after: #("1")
+    c := fx dispatcher start: "c" after: #(b)
+    self record: #(JournalEvent taskFailed: "out of luck") as: 1 in: fx
+    fx until: [(fx phaseOf: b) =:= #held]
+    self assert: ((fx statusOf: b) reason includesSubstring: "task 1 failed: out of luck")
+    self await: c says: "is not over yet" in: fx
+    self assert: (fx phaseOf: c) equals: #waiting
+    fx dispatcher cancel: b
+    fx until: [(fx phaseOf: c) =:= #held]
+    fx dispatcher cancel: c
+    self assert: (fx kinds: c) last equals: #TaskCancelled
+
+  /// A person said no to the push, so its work is not in the default branch.
+  testOneThatDidNotPushAfterAllHolds =>
+    fx := self service
+    self open: 1 in: fx
+    self
+      record: #(
+        JournalEvent stageEntered: "publish" attempt: 1 mode: #service,
+        JournalEvent stageCompleted: "publish" outputs: #{"text" => "It was not pushed."},
+        JournalEvent taskCompleted: "completed"
+      )
+      as: 1
+      in: fx
+    id := fx dispatcher start: "p" after: #("1")
+    fx until: [(fx phaseOf: id) =:= #held]
+    self assert: ((fx statusOf: id) reason includesSubstring: "ended without a pull request")
+
+  // --- Not knowing ---
+  testAHostThatCanNotBeReachedIsNoFailure =>
+    fx := self service
+    self done: 1 in: fx
+    self.book pull: (self url: 1) is: #down
+    id := fx dispatcher start: "p" after: #("1")
+    self await: id says: "is not known: GitHub could not be reached: down" in: fx
+    fx until: [self.book asks size >= 3]
+    self assert: (fx phaseOf: id) equals: #waiting
+    self assert: (self found: id in: fx) equals: #()
+    self.book pull: (self url: 1) is: #merged
+    self assertRanOnce: id in: fx
+
+  testAMissingTokenOrEntryIsNoFailure =>
+    fx := self service: [:s |
+      push := PushPermission token: "FACTORY_TEST_NO_SUCH_TOKEN" ask: true workflows: false
+      s withPermissions: (s permissions withPushes: #{"acme/other" => push})
+    ]
+    self done: 1 in: fx
+    outputs := #{"pullRequest" => "https://github.com/acme/other/pull/2"}
+    self open: 2 in: fx
+    self
+      record: #(
+        JournalEvent stageCompleted: "publish" outputs: outputs,
+        JournalEvent taskCompleted: "completed"
+      )
+      as: 2
+      in: fx
+    id := fx dispatcher start: "p" after: #("1", "2")
+    self await: id says: "no entry 'acme/app' under 'push'" in: fx
+    self await: id says: "missing secret: FACTORY_TEST_NO_SUCH_TOKEN" in: fx
+    self assert: (fx phaseOf: id) equals: #waiting
+    self assert: self.book asks equals: #()
+
+  // --- Restarts ---
+  testMergedWhileTheServiceWasDown =>
+    fx := self service
+    self done: 1 in: fx
+    id := fx dispatcher start: "p" after: #("1")
+    self await: id says: "is not merged yet" in: fx
+    fx := self killed: fx meanwhile: [self.book pull: (self url: 1) is: #merged]
+    self assertRanOnce: id in: fx
+
+  testAKillAtEachStep =>
+    fx := self service
+    self open: 1 in: fx
+    id := fx dispatcher start: "p" after: #("1")
+    self await: id says: "is not over yet" in: fx
+    // So that no actor is started for this one.
+    self opensPull: 1 in: fx
+    fx := self killed: fx
+    self await: id says: "is not merged yet" in: fx
+    self.book pull: (self url: 1) is: #down
+    fx := self killed: fx
+    self await: id says: "is not known" in: fx
+    self.book pull: (self url: 1) is: #closed
+    fx until: [(fx phaseOf: id) =:= #held]
+    asked := self.book asks size
+    // It is on record, so nobody asks again, even if it would be merged now.
+    fx := self killed: fx meanwhile: [self.book pull: (self url: 1) is: #merged]
+    fx until: [(fx phaseOf: id) =:= #held]
+    self assert: self.book asks size equals: asked
+    self assert: (fx dispatcher retry: id)
+    fx until: [(self states: id in: fx) =:= #(#met)]
+    asked := self.book asks size
+    // What is met stays so.
+    fx := self killed: fx meanwhile: [self.book pull: (self url: 1) is: #closed]
+    self assertRanOnce: id in: fx
+    self assert: self.book asks size equals: asked
+
+  testWhatAPersonSaidOutlivesAKill =>
+    fx := self service
+    self open: 1 in: fx
+    self open: 2 in: fx
+    id := fx dispatcher start: "p" after: #("1", "2")
+    fx dispatcher retry: id without: #("1")
+    self record: #(JournalEvent taskFailed: "x") as: 1 in: fx
+    self record: #(JournalEvent taskCompleted: "completed") as: 2 in: fx
+    fx := self killed: fx
+    self assertRanOnce: id in: fx
+    self assert: (self states: id in: fx) equals: #(#dropped, #met)
+
+  testANewDispatcherAndANewActorGoOn =>
+    fx := self service
+    self done: 1 in: fx
+    id := fx dispatcher start: "p" after: #("1")
+    self await: id says: "is not merged yet" in: fx
+    actor := (fx taskFor: id) pid
+    Erlang erlang exit: actor with: #kill
+    fx until: [
+      now := fx taskFor: id
+      now notNil and: [now pid =/= actor]
+    ]
+    self await: id says: "is not merged yet" in: fx
+    self.book pull: (self url: 1) is: #merged
+    self assertRanOnce: id in: fx
+
+  testADispatcherThatTakesOverAsksForThem =>
+    base := TaskFixture newBase
+    director := RunStubDirector spawnWith: #{#sessions => self agents}
+    settings := self tweak: (TaskFixture settingsIn: base director: director)
+    fx := self keep: (TaskFixture on: base settings: settings director: director writer: nil)
+    name := #factory_test_after_dispatcher
+    fx dispatcher stop
+    first := fx newDispatcher: name
+    fx := self keep: (fx withDispatcher: first)
+    self done: 1 in: fx
+    id := first start: "p" after: #("1")
+    self await: id says: "is not merged yet" in: fx
+    first kill
+    fx := self keep: (fx withDispatcher: (fx newDispatcher: name))
+    self.book pull: (self url: 1) is: #merged
+    self assertRanOnce: id in: fx
+
+  // --- Other builds ---
+
+  /// An older build would start the task at once, so it must refuse the file.
+  testOnlyFilesOfWaitingTasksHaveTheNewFormat =>
+    fx := self service
+    plain := fx start: "a"
+    id := fx dispatcher start: "p" after: #(plain)
+    self assertRanOnce: id in: fx
+    versions := [:task | ((fx journal events: task) collect: [:e | e version]) unique]
+    self assert: (versions value: plain) equals: #(1)
+    self assert: (versions value: id) equals: #(3)
+
+  /// As an older build wrote it: neither a number nor a list of tasks.
+  testAnOldJournalIsReadAndCanBeWaitedFor =>
+    dir := self.base ++ "/data/journal"
+    (File mkdirAll: dir) unwrap
+    line := "\{""v"":1,""id"":1,""task"":""old-1"",""at"":1,""kind"":""TaskCreated"",""data"":\{""source"":""manual"",""prompt"":""o"",""target"":""foreman""}}\n"
+    (File writeAll: dir ++ "/old-1.jsonl" contents: line) unwrap
+    fx := self service
+    id := fx dispatcher start: "p" after: #("old-1")
+    self assertRanOnce: "old-1" in: fx
+    self assertRanOnce: id in: fx
+    self assert: (fx journal task: "old-1") after equals: #()
+
+  /// What a running service of the build before holds when this one is loaded.
+  testStateOfAnOlderBuildIsUnderstood =>
+    fx := self service
+    self open: 1 in: fx
+    id := fx dispatcher start: "p" after: #("1")
+    self await: id says: "is not over yet" in: fx
+    OlderShape in: fx journal without: #{#TaskState => #(#after)}
+    OlderShape in: fx dispatcher without: #{#FactorySettings => #(#mergeCheckMs)}
+    self assert: (fx journal task: "d-1") after equals: #()
+    self record: #(JournalEvent taskCompleted: "completed") as: 1 in: fx
+    self assertRanOnce: id in: fx

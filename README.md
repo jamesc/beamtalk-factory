@@ -235,15 +235,17 @@ is still starting waits for it, up to 10 seconds:
 
 ```bash
 beamtalk run --connect Main main: -- start "Fix the login page"   # prints the task's id and definition
+beamtalk run --connect Main main: -- start "Use it in the CLI" --after 12,13
 beamtalk run --connect Main main: -- status
 beamtalk run --connect Main main: -- cancel <task>
 beamtalk run --connect Main main: -- retry <task>
+beamtalk run --connect Main main: -- retry <task> --without 12
 beamtalk run --connect Main main: -- answer <task> <gate>@<number> <text>
 ```
 
 or, from a program or `beamtalk repl`, `FactoryService start:`, `begin:` (which also
-says which definition the task uses), `status`,
-`cancel:`, `retry:` and `answer:gate:text:who:through:opened:`. `beamtalk workspace stop` stops the service.
+says which definition the task uses), `start:after:`, `begin:after:`, `status`,
+`cancel:`, `retry:`, `retry:without:` and `answer:gate:text:who:through:opened:`. `beamtalk workspace stop` stops the service.
 
 - **Status** lists what is wrong with the settings or the definition, and every
   open task. A `#held` task waits for a person; its `reason` and `action` say
@@ -327,8 +329,10 @@ says which definition the task uses), `status`,
   retry.
 - **Going back to an older build.** Files of tasks with a blueprint have format 2.
   A build from before blueprints doesn't start with one in the journal
-  directory: finish or cancel those tasks, and move their files away first. All
-  other files keep format 1.
+  directory: finish or cancel those tasks, and move their files away first. Files of
+  tasks that wait or have waited for others have format 3, and the same goes for those
+  and a build from before `--after`, which would otherwise start them at once. All other
+  files keep format 1.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
@@ -384,6 +388,7 @@ A short command for the same things, from any folder. It needs Erlang on the `PA
 ```bash
 just install-cli                    # builds it and copies it to ~/.local/bin/factory
 factory start "Fix the login page"
+factory start "Use it in the CLI" --after 12,13   # once those two are merged
 factory status                      # problems, and every open task, in 80 columns
 factory status --all                # also the tasks that are over, 25 at a time
 factory watch                       # a line for each new thing; with a task until that is over
@@ -393,6 +398,7 @@ factory revise 1 "keep the old greeting too"
 factory answer 1 "yes, but only the first one"
 factory cancel 1
 factory retry 1
+factory retry 14 --without 12       # don't wait for task 12 any longer
 factory open 1                      # its page of the dashboard in the browser
 ```
 
@@ -403,6 +409,8 @@ factory open 1                      # its page of the dashboard in the browser
   there the longer form above still works.
 - **A text that an open task has already** starts nothing until you say yes.
 - **`cancel`** can't be undone, so at a terminal it shows the task and asks first.
+- **`--after` and `--without`** are explained [below](#a-task-that-waits-for-others). A
+  service of an older build doesn't know them: then nothing is started or changed.
 - **In a script** nothing is asked. `start` then refuses such a text unless there is
   `--again`, and an answer needs the number of its question, as in
   `factory approve 1 --question 8`, so that it can't answer a later one.
@@ -637,6 +645,45 @@ No level is a sure protection: it wasn't tested whether the sandbox of Codex at 
 and let it end after some days. A container for the service protects the rest of your
 machine, but not the token, which is in there too.
 
+### A task that waits for others
+
+`factory start "text" --after 12,13` starts a task that has no agent, takes no place
+among the runs and has no workspace until tasks 12 and 13 have ended well. Its clone is
+made then, so their work is in it. The tasks are named by number, id or a part of the id
+that only one has, and have to exist already. The list is fixed: it can only get shorter.
+`status`, the dashboard and the JSON API show what a task waits for and how that stands.
+
+| The other task | The one that waits |
+|---|---|
+| is open, held or at a gate | waits |
+| completed, and its pull request is merged | goes on |
+| completed, and its pull request is open | waits for the merge |
+| completed, and its blueprint doesn't push | goes on |
+| completed without a pull request, though its blueprint would push, as after a "no" | is held |
+| completed, and its pull request was closed without a merge | is held |
+| failed or was cancelled | is held |
+
+With pull requests in several repositories, all have to be merged.
+
+- **A held one** asks you: `factory retry 14 --without 12` lets it go on without task 12,
+  and `factory cancel 14` ends it. If you reopen the pull request, `factory retry 14`
+  looks again: it then waits for the merge, or goes on if it is merged already. Without
+  the retry nobody asks. A failed or cancelled task stays so, and then `retry` alone
+  doesn't help.
+- **`--without`** also works while a task only waits, for example for a repository that is
+  gone.
+- **Asking GitHub.** The service reads the state of the pull request with the token that
+  the [permissions file](#pushing-finished-work) names for its repository. It asks only
+  while some task waits for a merge: about each pull request at most once a minute, however
+  many tasks wait for it, and about the pull requests of one task every five seconds at
+  most. So a merge is seen after about a minute, or later if very many are waited for.
+- **If it can't know**, because GitHub can't be reached, the token is missing or refused,
+  or the permissions file has no entry for the repository, the task goes on waiting and its
+  reason says why. After each such answer it waits longer, up to 15 minutes.
+- **After a restart** it goes on waiting, and sees what was merged in between. What was
+  found is in the task's journal, with the commit of the merge. What is met once stays met,
+  also if the merge is reverted.
+
 ### An example that opens a pull request
 
 `examples/pull-request` works on a real repository: one worker changes the code,
@@ -738,17 +785,17 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, and its problems |
+| `GET /api/service` | which service this is, and its problems; `"after": true` says that tasks can wait for others, which older builds would ignore |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=3` | the same, but if no open task has it also one that is over |
 | `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
-| `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise) |
+| `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
-| `POST /api/tasks/<task>/retry` | lets a held one go on |
+| `POST /api/tasks/<task>/retry` | lets a held one go on; with `{"without": [12]}` it no longer waits for that task |
 
 `<task>` is the whole id. A POST needs `Content-Type: application/json` and a body,
 if only `{}`:
