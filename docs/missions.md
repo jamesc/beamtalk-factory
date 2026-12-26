@@ -1,6 +1,7 @@
 # Missions: a goal carried out by many tasks
 
-**Status:** proposal of 2026-12-26 for BT-6864. Nothing here is built. The owner decides.
+**Status:** agreed on 2026-12-26 (BT-6864). [Steps](#steps) 1 to 3 are being built. Steps 4 to
+8 stay open until a real epic has run on it.
 
 ## Summary
 
@@ -8,7 +9,7 @@ Some work is too large for one task: an epic, a large refactor, a security campa
 **mission** is a goal, a plan of tasks, and limits. The service starts the tasks in the
 right order, asks when something goes wrong, and stops at its limits.
 
-**Recommendation:**
+**The design:**
 
 - **Build it small, on the factory's own journal and dispatcher.** Exdura could run the
   loop, but it saves almost no code here, and a loop that runs for weeks would be
@@ -25,7 +26,7 @@ right order, asks when something goes wrong, and stops at its limits.
 
 **The largest gap is not in the plan.** A task ends when its pull request is open. Nobody
 then mends failing CI or a merge conflict. Ten tasks at once make that your work, so the
-limit of tasks at once starts at 3 ([question 4](#questions-for-the-owner)).
+limit of tasks at once starts at 3 ([decision 4](#decided)).
 
 ## 1. What a mission is
 
@@ -335,7 +336,7 @@ What the loop does: look at the tasks, start the next, wait for merges and answe
 check, ask. Compared from the code of factory `7d5793a` and Exdura `218734e`. Nothing was
 built or measured for this, so **the line counts of new code are estimates**.
 
-### A. The factory's own journal (recommended)
+### A. The factory's own journal (chosen)
 
 A `Mission` actor per open mission, and a value that computes the next step from the recorded
 events, as `BlueprintWalk` does for a task. `Journal` gets a second directory for missions, so
@@ -569,7 +570,7 @@ The planner gets what was dropped and why, so it doesn't propose it again. "Look
 **In a public repository**, a pull request shows the hole before the mended version is out. A
 campaign is for private repositories, or for findings that are public already.
 
-## What I would leave out
+## Left out
 
 - **A lead agent** that steers the mission. The plan and the service do that.
 - **Messages between tasks.** What a later task needs is in the merged code.
@@ -618,23 +619,22 @@ first.
    write the file.
 8. **`replan: true`**, as in the campaign above.
 
-**I would stop after step 3 and use it for a real epic** before deciding on the rest.
+**After step 3 it is used for a real epic** before the rest is decided.
 
-## Questions for the owner
+## Decided
 
-1. **The factory's own journal for missions, not Exdura?** My suggestion: yes. Look again if
-   missions get many timers and retries.
-2. **Epics first, then the rest after one real epic?** My suggestion: yes, steps 1 to 3.
-3. **No question before each wave?** My suggestion: right, since you merge everything. `ask:
-   true` on a wave is there for exceptions.
-4. **Should an agent look after its open pull request (failing CI, conflicts, review
-   comments)?** My suggestion: yes, as an issue of its own after step 3. It helps single tasks
-   too, and missions with more than 3 tasks at once need it.
-5. **Keep the question before each push in missions?** You would answer twice for each task,
-   there and on GitHub. My suggestion: set `ask: false` for repositories with a protected
-   default branch, in your permissions file. A mission never changes that itself. In a public
-   repository keep it: a push is a publication.
-6. **Are 3 tasks at once and no default for tokens right?** My suggestion: yes. `show` always
-   says what was used, and one real epic tells which number makes sense.
-7. **Is "done" always your decision?** My suggestion: yes, also if all checks pass. It is one
-   answer per mission.
+By the owner on 2026-12-26.
+
+1. **Missions use the factory's own journal, not Exdura.** To be looked at again if missions
+   get many timers and retries.
+2. **Epics come first**, steps 1 to 3. The rest is decided after one real epic.
+3. **No question before each wave**, since the owner merges everything.
+4. **An agent should look after its open pull request** (failing CI, conflicts, review
+   comments). That is an issue of its own after step 3. It helps single tasks too, and
+   missions with more than 3 tasks at once need it.
+5. **The question before each push** can be switched off with `ask: false` in the permissions
+   file, for repositories with a protected default branch. A mission never changes that
+   itself. Public repositories keep the question: a push is a publication.
+6. **3 tasks at once, and no default for tokens.** `show` always says what was used, and one
+   real epic tells which number makes sense.
+7. **"Done" is always the owner's decision**, also if all checks pass.
