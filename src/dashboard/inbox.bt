@@ -1,0 +1,224 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Inbox — all that waits for a person, over all tasks and missions, the one that waits
+/// longest first.
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// (Inbox of: context) items size
+/// ```
+typed Value subclass: Inbox
+  field: items :: List(InboxItem) = #()
+  /// Why something may be missing here, or nil.
+  field: problem :: String | Nil = nil
+
+  /// How much of a question or a reason is shown as its headline.
+  class askSize -> Integer => 160
+
+  class of: context :: DashboardContext -> Inbox =>
+    live := DashboardData statuses: context
+    tasks := live isNil ifTrue: [#()] ifFalse: [self tasksIn: context live: live]
+    found := (MissionData isThere: context)
+      ifTrue: [MissionData open: context]
+      ifFalse: [Result ok: #()]
+    {missions, trouble} := found match: [
+      Result ok: views -> {self missionsIn: views, nil};
+      Result error: _ -> {#(), "the service does not say which missions there are"}
+    ]
+    all :: List(InboxItem) := tasks ++ missions
+    Inbox new: #{
+      #items => (all sort: [:a :: InboxItem :b :: InboxItem | a since <= b since]),
+      #problem => (live isNil
+        ifTrue: [
+          trouble isNil
+            ifTrue: ["the service does not say which tasks are open"]
+            ifFalse: ["the service does not say which tasks and missions are open"]
+        ]
+        ifFalse: [trouble]
+      )
+    }
+
+  // --- Tasks ---
+  class tasksIn: context :: DashboardContext
+      live: live :: Dictionary(String, TaskStatus) -> List(InboxItem) =>
+    waiting := live values select: [:s :: TaskStatus | #(#gate, #held) includes: s phase]
+    waiting flatMap: [:s :: TaskStatus |
+      view := DashboardData view: context task: s taskId live: live
+      item := view isNil ifTrue: [nil] ifFalse: [self itemOf: view]
+      item isNil ifTrue: [#()] ifFalse: [#(item)]
+    ]
+
+  /// What the task waits for a person with, or nil.
+  class itemOf: view :: TaskView -> InboxItem | Nil =>
+    gate := view gate
+    gate isNil ifFalse: [^self asked: gate by: view]
+    view status =:= "held" ifTrue: [self held: view] ifFalse: [nil]
+
+  class base: view :: TaskView -> InboxItem =>
+    story := view digest story
+    InboxItem new: #{
+      #kind => #held,
+      #id => view id,
+      #event => view digest eventCount,
+      #name => view name,
+      #title => story title,
+      #since => view digest updatedAt,
+      #ask => "",
+      #stages => (story progress: false)
+    }
+
+  class asked: gate :: OpenedGate by: view :: TaskView -> InboxItem =>
+    story := view digest story
+    // The journal may be a moment behind what the service says, or ahead of it.
+    isSame := story asked =:= gate event
+    item := self base: view
+      |> withEvent: gate event
+      |> withGate: gate name
+      |> withSince: (isSame ifTrue: [story askedAt] ifFalse: [view digest updatedAt])
+      |> withQuestion: gate prompt
+      |> withWhy: gate reason
+    push := isSame ifTrue: [story push] ifFalse: [#{}]
+    (gate name =:= PushQuestion gate and: [push isNotEmpty]) ifTrue: [^self push: push on: item]
+    said := (isSame and: [story spoke =:= gate stage and: [story output isNotEmpty]])
+      ifTrue: [#({"From {gate stage}", story output})]
+      ifFalse: [#()]
+    item withKind: #gate
+      |> withAsk: (Excerpt of: gate prompt to: Inbox askSize)
+      |> withFacts: said ++ #({"An answer gives", gate outputs})
+
+  class push: push :: Dictionary on: item :: InboxItem -> InboxItem =>
+    get := [:key :: String | "{push at: key ifAbsent: [""]}"]
+    named := #(
+      {"Repository", "repository"},
+      {"Branch", "branch"},
+      {"Into", "base"},
+      {"Adds to", "pull"},
+      {"Title", "title"},
+      {"Commit", "commit"},
+      {"Changed files", "files"}
+    )
+    facts := named flatMap: [:pair |
+      {name, key} := pair
+      value := get value: key
+      value isEmpty ifTrue: [#()] ifFalse: [#({name, value})]
+    ]
+    item withKind: #push
+      |> withAsk: (self askOf: push else: item question)
+      |> withFacts: facts
+      |> withAnswers: #({"Push it", #{"answer" => "yes"}}, {"Don't push", #{"answer" => "no"}})
+
+  /// An older record has no numbers.
+  class askOf: push :: Dictionary else: prompt :: String -> String =>
+    push match: [
+      #{"pull" => "", "commits" => count :: String} ->
+        "Push {self commits: count} and open a pull request?";
+      #{"pull" => _ :: String, "newCommits" => "0"} -> "Push the commits to the open pull request?";
+      #{"pull" => _ :: String, "newCommits" => count :: String} ->
+        "Push {self commits: count} to the open pull request?";
+      _ -> Excerpt of: prompt to: Inbox askSize
+    ]
+
+  class commits: count :: String -> String =>
+    count =:= "1" ifTrue: ["1 commit"] ifFalse: ["{count} commits"]
+
+  class held: view :: TaskView -> InboxItem =>
+    reason := view reason ifNil: ["it is held"]
+    action := view action
+    refused := view refused
+    todo := action isNil ifTrue: [#()] ifFalse: [#({"What to do", action})]
+    calls := refused isEmpty ifTrue: [#()] ifFalse: [#({"Not allowed", refused join: "\n"})]
+    failed := view after select: [:d :: Dependency | d state =:= #failed]
+    without := failed isEmpty
+      ifTrue: [#()]
+      ifFalse: [
+        names := (failed collect: [:d :: Dependency | d shortName]) join: ", "
+        ids := failed collect: [:d :: Dependency | d taskId]
+        #({"Go on without {names}", #{"command" => "retry", "without" => ids}})
+      ]
+    answers :: List(Tuple(String, Dictionary)) := #({"Try again", #{"command" => "retry"}})
+    self base: view
+      |> withAsk: (Excerpt of: reason to: Inbox askSize)
+      |> withQuestion: reason
+      |> withFacts: todo ++ calls
+      |> withAnswers: answers ++ without ++ #({"Cancel the task", #{"command" => "cancel"}})
+
+  // --- Missions ---
+  class missionsIn: views :: List(MissionView) -> List(InboxItem) =>
+    views flatMap: [:view :: MissionView | self itemsOf: view]
+
+  /// All that a mission waits for a person with.
+  class itemsOf: view :: MissionView -> List(InboxItem) =>
+    s := view state
+    asked := s questions collect: [:n :: Integer | self question: n of: view]
+    at := s limitAt
+    (at isNil or: [s isOpen not or: [s isCancelling]]) ifTrue: [^asked]
+    asked add: (self limit: view since: at)
+
+  class limit: view :: MissionView since: at :: Integer -> InboxItem =>
+    why := view state pausedFor ifNil: [""]
+    self base: view event: view state lastEventId
+      |> withKind: #limit
+      |> withSince: at
+      |> withAsk: "Raise the limit, or end the mission?"
+      |> withQuestion: why
+      |> withWhy: why
+      |> withAnswers: #(
+        {"Go on", #{"command" => "resume"}},
+        {"Cancel the mission", #{"command" => "cancel"}}
+      )
+
+  class base: view :: MissionView event: number :: Integer -> InboxItem =>
+    s := view state
+    InboxItem new: #{
+      #kind => #mission,
+      #id => s missionId,
+      #event => number,
+      #name => s missionId,
+      #title => s plan name,
+      #since => (s askedAt at: number ifAbsent: [s updatedAt]),
+      #ask => "",
+      #facts => #(
+        {"Goal", s plan goal},
+        {"Done so far", "{view doneCount} of {s tasks size} tasks"}
+      )
+    }
+
+  class question: number :: Integer of: view :: MissionView -> InboxItem =>
+    s := view state
+    item := self base: view event: number
+      |> withQuestion: (view promptOf: number)
+      |> withAnswers: (s choicesFor: number
+        |> collect: [:word :: String |
+          {self nameOf: word goal: number =:= s goalQuestion, #{"answer" => word}}
+        ]
+      )
+    number =:= s goalQuestion ifTrue: [^item withAsk: "Is the goal reached?"]
+    step := s asked at: number ifAbsent: [nil]
+    step isNil ifTrue: [^self failure: number of: s on: item]
+    task := step task
+    task isNil ifFalse: [
+      ^item withAsk: "May the task ""{task name}"" start?"
+        |> withFacts: (item facts add: {"Its text", task text})
+    ]
+    names := step wave tasks collect: [:t :: PlannedTask | t name]
+    item withAsk: "May the wave ""{step wave name}"" start?"
+      |> withFacts: (item facts add: {"Would start", names join: ", "})
+
+  class failure: number :: Integer of: s :: MissionState on: item :: InboxItem -> InboxItem =>
+    t := s tasks detect: [:each :: MissionTask | each question =:= number] ifNone: [nil]
+    t isNil ifTrue: [^item withAsk: (Excerpt of: item question to: Inbox askSize)]
+    item withAsk: """{t name}"" did not work out. Try it again?" |> withWhy: t how
+
+  class nameOf: word :: String goal: isGoal :: Boolean -> String =>
+    word match: [
+      "approved" -> isGoal ifTrue: ["Yes, it is"] ifFalse: ["Start it"];
+      "no" -> isGoal ifTrue: ["Not yet"] ifFalse: ["No"];
+      "again" -> "Try it again";
+      "without" -> "Go on without it";
+      other -> other
+    ]
+
+  asJson -> Dictionary =>
+    #{"count" => self.items size, "items" => (self.items collect: [:i :: InboxItem | i asJson])}

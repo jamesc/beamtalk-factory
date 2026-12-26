@@ -1,0 +1,228 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What waits for a person, from journals and what a stub dispatcher says. For missions
+/// see `MissionApiTest`.
+TestCase subclass: InboxTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  inbox => self.fx json: (self.fx get: "/api/inbox")
+
+  /// The only item.
+  item =>
+    #(item) := self inbox at: "items"
+    item
+
+  gate: name asks: prompt event: event =>
+    OpenedGate new: #{
+      #stage => "verify",
+      #name => name,
+      #prompt => prompt,
+      #outputs => "yes or no",
+      #reason => "It is large.",
+      #event => event
+    }
+
+  waits: id with: gate =>
+    TaskStatus new: #{#taskId => id, #phase => #gate, #gate => gate, #number => 12}
+
+  held: id more: more =>
+    TaskStatus new: (#{#taskId => id, #phase => #held, #reason => "No luck. Twice."} merge: more)
+
+  fact: name of: item =>
+    found := (item at: "facts") detect: [:f | (f at: "name") =:= name] ifNone: [#{}]
+    found at: "value" ifAbsent: [nil]
+
+  testNothingWaits =>
+    self.fx write: "t-1" events: (self.fx running: "p" turns: 1)
+    self.fx dispatcher report: #(TaskStatus new: #{#taskId => "t-1", #phase => #running})
+    self assert: self inbox equals: #{"count" => 0, "items" => #()}
+
+  testAGateOfABlueprint =>
+    asked := JournalEvent
+      gateOpened: "verify"
+      gate: "signoff"
+      prompt: "Is it right? Look at it."
+      reason: "It is large."
+    events := (self.fx
+      built: "# Mend the login\nIt fails."
+      through: #({"build", "**Done.** It works."}, {"verify", "All is well."})
+    ) add: asked
+    self.fx write: "t-1" events: events
+    gate := self gate: "signoff" asks: "Is it right? Look at it." event: events size
+    self.fx dispatcher report: #(self waits: "t-1" with: gate)
+    before := Time nowMs
+    item := self item
+    #(
+      {"kind", "gate"},
+      {"task", "t-1"},
+      {"mission", nil},
+      {"gate", "signoff"},
+      {"event", 8},
+      {"key", "t-1:8:gate"},
+      {"title", "Mend the login"},
+      {"ask", "Is it right? Look at it."},
+      {"why", "It is large."},
+      {"answers", #()}
+    )
+      do: [:pair |
+        {key, value} := pair
+        self assert: (item at: key) equals: value
+      ]
+    self assert: ((item at: "since") between: before - 60000 and: before)
+    self
+      assert: (self fact: "From verify" of: item)
+      equals: "All is well."
+    self
+      assert: (self fact: "An answer gives" of: item)
+      equals: "yes or no"
+    self
+      assert: ((item at: "stages")
+        collect: [:s | {s at: "label", s at: "state", s at: "visits", s at: "note"}]
+      )
+      equals: #(
+        {"Build it", "done", 1, "Done. It works."},
+        {"verify", "current", 1, "All is well."},
+        {"push", "ahead", 0, ""}
+      )
+
+  /// The later stages are ahead again after a way back.
+  testAStageThatIsEnteredAgain =>
+    steps := #({"build", "one"}, {"verify", "It is wrong."}, {"build", nil})
+    // A new try is the same visit.
+    events := (self.fx built: "p" through: steps)
+      add: (JournalEvent stageEntered: "build" attempt: 2)
+    self.fx write: "t-1" events: events
+    self.fx dispatcher report: #(self held: "t-1" more: #{})
+    self
+      assert: ((self item at: "stages")
+        collect: [:s | {s at: "name", s at: "state", s at: "visits"}]
+      )
+      equals: #({"build", "current", 2}, {"verify", "ahead", 1}, {"push", "ahead", 0})
+
+  offer =>
+    PushOffer new: #{
+      #repository => "acme/app",
+      #branch => "factory/task",
+      #base => "main",
+      #commit => "c1",
+      #commits => 3,
+      #messages => #("Add b", "Add c", "Add d"),
+      #files => #(PushedFile new: #{#how => "A", #path => "b"}),
+      #passing => #()
+    }
+
+  /// The task `t-1`, which waits for an answer about `offer`.
+  asksToPush: offer facts: facts =>
+    question := PushQuestion new: #{
+      #commit => "c1",
+      #repository => "acme/app",
+      #branch => "factory/task",
+      #prompt => offer question,
+      #facts => facts
+    }
+    events := (self.fx built: "p" through: #({"build", "a"}, {"verify", "b"}, {"push", nil}))
+      add: (question eventIn: "push")
+    self.fx write: "t-1" events: events
+    gate := (question withEvent: events size) openedIn: "push"
+    self.fx dispatcher report: #(self waits: "t-1" with: gate)
+    self item
+
+  testTheQuestionBeforeAPush =>
+    item := self asksToPush: self offer facts: self offer facts
+    self
+      assert: (item at: "kind")
+      equals: "push"
+    self
+      assert: (item at: "ask")
+      equals: "Push 3 commits and open a pull request?"
+    // All that a person has to know is still there.
+    self
+      assert: (item at: "question")
+      equals: self offer question
+    self
+      assert: (self fact: "Repository" of: item)
+      equals: "acme/app"
+    self
+      assert: (self fact: "Changed files" of: item)
+      equals: "1"
+    self
+      assert: (self fact: "Adds to" of: item)
+      equals: nil
+    self
+      assert: (item at: "answers")
+      equals: #(
+        #{"label" => "Push it", "answer" => "yes"},
+        #{"label" => "Don't push", "answer" => "no"}
+      )
+
+  testAPushToAnOpenPullRequest =>
+    url := "https://github.com/acme/app/pull/7"
+    more := self offer withPull: url |> withNewCommits: 1
+    item := self asksToPush: more facts: more facts
+    self assert: (item at: "ask") equals: "Push 1 commit to the open pull request?"
+    self assert: (self fact: "Adds to" of: item) equals: url
+
+  /// As an earlier build has recorded it.
+  testAPushWithoutNumbers =>
+    item := self asksToPush: self offer facts: #{}
+    self assert: (item at: "kind") equals: "push"
+    self assert: ((item at: "ask") startsWith: "Shall the service push commit c1")
+    self assert: (item at: "question") equals: self offer question
+
+  testAHeldTask =>
+    self.fx write: "t-1" events: (self.fx running: "p" turns: 1)
+    failed := Dependency new: #{#taskId => "t-0", #number => 7, #state => #failed}
+    met := Dependency new: #{#taskId => "t-00", #number => 6, #state => #met}
+    self.fx dispatcher report: #(
+      self
+        held: "t-1"
+        more: #{
+          #action => "Mend it",
+          #after => #(met, failed),
+          #refused => #("Bash: rm", "Bash: mv")
+        }
+    )
+    item := self item
+    self
+      assert: {item at: "kind", item at: "event"}
+      equals: {"held", 4}
+    self
+      assert: (item at: "question")
+      equals: "No luck. Twice."
+    self
+      assert: (self fact: "What to do" of: item)
+      equals: "Mend it"
+    self
+      assert: (self fact: "Not allowed" of: item)
+      equals: "Bash: rm\nBash: mv"
+    self
+      assert: (item at: "answers")
+      equals: #(
+        #{"label" => "Try again", "command" => "retry"},
+        #{"label" => "Go on without 7", "command" => "retry", "without" => #("t-0")},
+        #{"label" => "Cancel the task", "command" => "cancel"}
+      )
+
+  testTheLongestWaitComesFirst =>
+    #("t-2", "t-1") do: [:id |
+      self.fx write: id events: (self.fx running: id turns: 0)
+      Timer sleep: 5
+    ]
+    self.fx dispatcher report: #(self held: "t-1" more: #{}, self held: "t-2" more: #{})
+    self assert: ((self inbox at: "items") collect: [:i | i at: "task"]) equals: #("t-2", "t-1")
+
+  /// An empty list would say that nothing waits.
+  testAServiceThatDoesNotAnswerHasNoList =>
+    self.fx dispatcher stop
+    response := self.fx get: "/api/inbox"
+    self assert: response status equals: 503
+    self assert: (((self.fx json: response) at: "error") at: "code") equals: "unavailable"
