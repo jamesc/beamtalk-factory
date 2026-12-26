@@ -340,7 +340,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   directory: finish or cancel those tasks, and move their files away first. Files of
   tasks that wait or have waited for others have format 3, and the same goes for those
   and a build from before `--after`, which would otherwise start them at once. Files of
-  tasks with exit checks have format 4, as an older build would leave the checks out. All
+  tasks with exit checks have format 4, as an older build would leave the checks out, and
+  those of tasks that wait for their pull request format 5. All
   other files keep format 1.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
@@ -716,6 +717,75 @@ Code.
 - **`TMPDIR`** is `.factory-tmp` in the workspace, since the sandbox doesn't let
   agents write in `/tmp`. With `read` they can't write there either.
 - **Checked** with Codex 0.180.0 on Linux, by `just check-permissions`.
+
+### Waiting until the pull request is green
+
+A stage after the push can wait for the pull request:
+
+```yaml
+    verify:
+      worker: reviewer
+      prompt: Look for mistakes in the commits.
+      to:
+        - stage: build
+          when: Something has to be mended.
+        - stage: end
+          when: It is good.
+      x-beamtalk:
+        exitChecks:
+          - pullRequest: green   # the last entry, after commands if there are any
+            otherwise: build     # where to go if it isn't; one of the stages in `to`
+            timeout: 24h         # the default
+```
+
+When the stage's agent is done, the task waits. No agent runs meanwhile, it takes no place of
+`FACTORY_MAX_RUNS`, and other tasks go on. `status` says what it waits for.
+
+**Green** means, for the last commit of the pull request: every required check has passed, or if
+the repository requires none, every check there is; no review thread is open; no review asks for changes;
+and there is no conflict with the target branch. A required check that hasn't started isn't green. If no
+check has begun after 10 minutes, the repository is taken to have none. Comments that are neither in a
+thread nor a review don't count.
+
+**If it isn't green** once all checks have ended, or at once if there is a conflict, the work goes to the stage
+in `otherwise`. No gate and no agent is asked. Without `otherwise` the stage's `to` is decided as always. The
+agent gets the failed checks with the end of their logs, the open threads with file and line, and the
+reviews. What it commits is pushed to the same pull request, with your question before the push if you have
+that, and then the task waits again.
+
+- **After three times in a row** without green the task is held, and also if nothing came of it within `timeout`.
+  `factory retry` looks again first.
+- **If you merge it**, the stage is over. If you close it, the task is held. The service never merges.
+- **Whose comments count.** Those of people who may write to the repository, and of the bots that you list. Others
+  reach no agent and don't hold anything up; `status` says how many were left out. A comment is quoted to
+  the agent as data. It can't change what the agent may do or where is pushed.
+- **A thread goes to an agent once.** After that you resolve it, or write something more in it, which sends
+  it back once more. The agent can't answer there; what it says is in the stage's output. A review that asks for
+  changes has to be dismissed or replaced by its author.
+- **If you commit to the branch yourself**, the agent merges that. Nothing is ever overwritten. If you rewrite the
+  branch so that the task's commit is gone, the task is held.
+- **How soon it notices.** It asks after a minute, and less often the longer nothing changes, at most 15 minutes
+  apart. No webhook is needed.
+
+In your permissions file the entry of the repository can say more:
+
+```yaml
+push:
+  jamesc/beamtalk-yaml:
+    token: GH_TOKEN
+    bots: ["github-actions[bot]"]  # whose review comments an agent gets; none by default
+    resolve: false                 # true: resolve a thread once a newer commit is pushed
+    rerun: false                   # true: run a job again, once, if none of its own steps began
+```
+
+Without the last two the service only reads. **A fine-grained token** needs, besides what the push needs, read
+access to `Actions` and `Commit statuses`, and write access to `Actions` for `rerun`. GitHub has no
+permission for such a token to read the checks of other apps than its own Actions in a private repository. If one of
+those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
+GitHub refuses a question, `status` says so. None of this has been tried with a real token yet.
+
+An agent needs `git fetch *` and `git merge *` among its `commands` to take in commits of others and to solve
+conflicts. The service puts those commits next to the clone, so neither needs the network.
 
 ### Pushing finished work
 

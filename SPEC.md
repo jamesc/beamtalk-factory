@@ -276,6 +276,9 @@ CheckStarted      stage, command, directory of the clone
 CheckEnded        stage, command, directory, result (passed, failed or notRun), exit
                   status or why it didn't run, time, commit, whether the clone was clean
                   before, end of the output
+PullRequestAwaited  stage, the pull requests; its time is when the time limit begins
+PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
+                  an agent gets: failed checks, threads, reviews, and which of them it now had
 StageCompleted    stage, outputs
 TransitionChosen  from, to, reason
 GateOpened        stage, gate, prompt; the agent's reason if it had a choice; before a
@@ -295,7 +298,7 @@ cancel a task, the record names the first, or nobody if that was the service its
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
 at once. Those of tasks whose blueprint has exit checks have format 4, since an older build would
-leave them out. Other tasks with a blueprint have format 2, all others format 1. Records that
+leave them out, and of those that wait for a pull request format 5. Other tasks with a blueprint have format 2, all others format 1. Records that
 can't be read are moved aside. If whole records were lost that way, the task is
 held.
 
@@ -667,6 +670,43 @@ reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked
   tells this and doesn't refuse the push: commits of a later stage are not covered by the checks of this one, and
   whether that matters is up to the blueprint and to whoever answers the question.
 
+**Waiting for the pull request.** The last exit check of a stage can be `pullRequest: green`. It comes
+after the commands, for the pull requests that earlier stages of the task pushed to. If none did, the stage
+says so and goes on.
+
+- *Who waits.* The walk's decision `AwaitPull` gives up the run slot, and a `PullWatch`, one actor for each
+  waiting task, asks the host. It asks at once, and then after a quarter of the time in which nothing has changed,
+  between 1 and 15 minutes, or later if the host says so. It keeps the host's `ETag`s, so an unchanged answer costs
+  nothing of GitHub's limit. It dies with its task and holds nothing that it couldn't find out again. The journal has
+  only the beginning of the wait and what came of it. Why not Exdura is in `docs/waiting-for-pull-requests.md`.
+- *What is green.* `PullVisit` looks at the last commit there is. A conflict with the target branch is red at
+  once. Else it waits until every check has a result; a required check that nothing has begun has none. Which
+  are required comes from the host. If none is, all count, and if there is none at all for 10 minutes, that is taken for
+  a repository without checks. Then no failed check, no open review thread and no review that
+  asks for changes may be left. Plain comments on the pull request don't count.
+- *How it goes back.* The stage is completed with a text that says that the pull request is not green. If the check has
+  `otherwise`, the walk goes to that stage, past the gates and without asking the scope's worker. If not, the
+  scope's worker chooses among the stage's edges, with what was found before it. Until the next push every
+  prompt of a stage's work has all of it. `ofs` sees to it that `otherwise` is one of the stage's own edges.
+- *When it stops.* Each third time in a row without green holds the task; a retry looks again and allows two more.
+  So does the time limit, `timeout` or 24 hours, counted from the event in the journal; a retry gives it anew.
+  Merged by a person is as good as green. Closed holds the task.
+- *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
+  author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
+  reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions
+  and where is pushed come from the blueprint and the operator's file.
+- *A thread is handed over once.* It is new again if somebody who counts adds to it. If it is still open after
+  that, the service waits for a person, or resolves it itself, with one fixed sentence, if the operator allows that and a newer
+  commit is there. The agent has no way to answer in a thread.
+- *What it writes.* Nothing, unless the push entry says `resolve` or `rerun`. The second runs a job again of which none
+  of the repository's own steps began, once.
+- *Commits of others.* The branch is never forced. If it has commits that the task doesn't, or is in
+  conflict, `PushClone` packs what the agent's clone lacks into a bundle next to it, as an agent has no
+  access to the host. The prompt has the two git commands. A push that is refused for that reason gives the same. If the
+  task's commit is no longer in the branch, somebody has rewritten it, and the task is held.
+- *With what right.* The step of the stage that pushed is looked up anew in the current definition and permissions, and
+  its token is used. At load, the check is refused on a stage of the service's own and in a blueprint that never pushes.
+
 After every 50 stages entered (`FACTORY_MAX_STAGES`), the task is held as a
 possible loop. A retry allows as many again. What agents and people wrote is quoted
 as data in later prompts. An agent can still be talked into a wrong choice, so
@@ -733,7 +773,7 @@ carry more operational detail.
 ## Decided
 
 By the owner, on the questions this document first left open (1 to 5 on 2026-12-21, 6 and 7
-on 2026-12-23, 9 to 11 and 13 on 2026-12-26):
+on 2026-12-23, 9 to 11, 13 and 14 on 2026-12-26):
 
 1. **Where gates surface.** On the dashboard first, and with phase 4 also as a
    comment on the Linear issue, with the reply read back as the answer. Both give the
@@ -767,6 +807,7 @@ on 2026-12-23, 9 to 11 and 13 on 2026-12-26):
     2026-12-26). The other kinds of components stay in phase 6.
 13. **Exit checks.** The service runs them, not an agent, and only what the operator's
     permissions file allows.
+14. **Waiting for a green pull request.** With the factory's own journal, not with Exdura. It never merges.
 
 Also a consideration of the owner's, with no work planned: the factory may one day use
 the GitLab Duo CLI as an agent backend and GitLab flows to run a blueprint. So
