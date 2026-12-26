@@ -1,0 +1,241 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PlanReader — reads the plan of a mission, a YAML file, and says everything that
+/// is wrong with it at once.
+///
+/// ```yaml
+/// mission: New config format
+/// goal: The command line reads the new format.
+/// waves:
+///   - name: build
+///     tasks:
+///       parser:
+///         issue: ENG-101
+///         text: Build the parser for the new format.
+///       cli:
+///         after: [parser]
+///         text: Use the new parser in the command line.
+/// ```
+///
+/// ## Examples
+/// ```beamtalk
+/// (PlanReader read: "mission: x") isError    // => true
+/// ```
+typed Object subclass: PlanReader
+
+  /// More is most likely a mistake, and each task is an agent.
+  class maxTasks -> Integer => 200
+
+  class read: text :: String -> Result(MissionPlan, List(String)) =>
+    options := #{#uniqueKeys => true, #orderedMappings => true, #maxHeapWords => 16000000}
+    (Yaml parseAll: text options: options) match: [
+      Result ok: docs -> self only: docs;
+      Result error: e -> Result error: #(self notYaml: e)
+    ]
+
+  class only: docs :: List(Object) -> Result(MissionPlan, List(String)) =>
+    docs match: [
+      #(map :: YamlMapping) -> self plan: map;
+      #() -> Result error: #("the file is empty");
+      #(_) -> Result error: #("the file must begin with `mission: <name>`");
+      _ -> Result error: #("the file must be one YAML document")
+    ]
+
+  class notYaml: e :: Error -> String =>
+    details :: Dictionary := e details
+    what := e kind match: [
+      #duplicate_key -> "the key '{details at: #key ifAbsent: ["?"]}' is there twice";
+      #timeout -> "it is too large";
+      #memory_limit -> "it is too large";
+      _ -> "it is not valid YAML ({details at: #message ifAbsent: [e message]})"
+    ]
+    line := details at: #line ifAbsent: [nil]
+    line isNil ifTrue: [what] ifFalse: ["line {line}: {what}"]
+
+  class plan: map :: YamlMapping -> Result(MissionPlan, List(String)) =>
+    known := #("mission", "goal", "waves")
+    problems := self strangeIn: map known: known later: #("limits", "done") at: "the plan"
+    problems := problems ++ (self textsIn: map required: #("mission", "goal") at: "the plan")
+    waves := self waves: (map at: "waves" ifAbsent: [nil])
+    waves isError ifTrue: [^Result error: problems ++ waves error]
+    plan := self new: map waves: waves unwrap
+    problems := problems ++ (self wrongIn: plan)
+    problems isEmpty ifTrue: [Result ok: plan] ifFalse: [Result error: problems]
+
+  class new: map :: YamlMapping waves: waves :: List(PlanWave) -> MissionPlan =>
+    MissionPlan new: #{
+      #name => (self textOf: map at: "mission"),
+      #goal => (self textOf: map at: "goal"),
+      #waves => waves
+    }
+
+  // --- Waves and tasks ---
+  class waves: given :: Object -> Result(List(PlanWave), List(String)) =>
+    list :: List(Object) := given match: [
+      l :: List -> l;
+      _ -> #()
+    ]
+    list isEmpty
+      ifTrue: [^Result error: #("the plan needs 'waves', a list with a name and tasks in each")]
+    found := (1 to: list size) collect: [:n :: Integer |
+      each := list at: n
+      each match: [
+        map :: YamlMapping -> self wave: map at: "wave {n}";
+        _ -> Result error: #("wave {n} must have a 'name' and 'tasks'")
+      ]
+    ]
+    self all: found
+
+  class wave: map :: YamlMapping at: place :: String -> Result(PlanWave, List(String)) =>
+    problems := self
+      strangeIn: map
+      known: #("name", "tasks")
+      later: #("check", "ask", "replan")
+      at: place
+    problems := problems ++ (self textsIn: map required: #("name") at: place)
+    tasks := self tasks: (map at: "tasks" ifAbsent: [nil]) at: place
+    tasks isError ifTrue: [^Result error: problems ++ tasks error]
+    problems isEmpty ifFalse: [^Result error: problems]
+    Result ok: (PlanWave new: #{#name => (self textOf: map at: "name"), #tasks => tasks unwrap})
+
+  class tasks: given :: Object at: place :: String -> Result(List(PlannedTask), List(String)) =>
+    map := given match: [
+      m :: YamlMapping -> m;
+      _ -> YamlMapping new
+    ]
+    map isEmpty
+      ifTrue: [^Result error: #("{place} needs 'tasks', with a short name and a text for each")]
+    self all: (map keys collect: [:name :: Object | self task: name with: (map at: name)])
+
+  class task: name :: Object with: given :: Object -> Result(PlannedTask, List(String)) =>
+    (self isName: name) ifFalse: [
+      shown := name match: [
+        s :: String -> PlainText cut: s to: 40;
+        _ -> name printString
+      ]
+      ^Result error: #(
+        "'{shown}' can't be the name of a task: use letters, digits, - and _, at most 40, and not only digits"
+      )
+    ]
+    place := "task '{name}'"
+    map := given match: [
+      m :: YamlMapping -> m;
+      _ -> ^Result error: #("{place} needs a 'text'")
+    ]
+    problems := self
+      strangeIn: map
+      known: #("text", "after", "issue")
+      later: #("repository")
+      at: place
+    problems := problems ++ (self textsIn: map required: #("text") at: place)
+    issue := map at: "issue" ifAbsent: [nil]
+    (issue isNil or: [issue isKindOf: String])
+      ifFalse: [problems := problems add: "'issue' of {place} must be a text"]
+    after := self namesIn: (map at: "after" ifAbsent: [#()])
+    after isNil
+      ifTrue: [problems := problems add: "'after' of {place} must be a list of names, as in [a, b]"]
+    problems isEmpty ifFalse: [^Result error: problems]
+    Result ok: (PlannedTask new: #{
+      #name => name,
+      #text => (self textOf: map at: "text"),
+      #after => after unique,
+      #issue => issue
+    }
+    )
+
+  /// A number would be taken for that of a task.
+  class isName: name :: Object -> Boolean =>
+    name match: [
+      s :: String ->
+        (s matchesRegex: "^[A-Za-z0-9][A-Za-z0-9_-]\{0,39}\\z")
+          and: [(s matchesRegex: "^[0-9]+\\z") not];
+      _ -> false
+    ]
+
+  class namesIn: given :: Object -> List(String) | Nil =>
+    given match: [
+      l :: List ->
+        (l allSatisfy: [:each :: Object | each isKindOf: String]) ifTrue: [l] ifFalse: [nil];
+      _ -> nil
+    ]
+
+  // --- The plan as a whole ---
+  class wrongIn: plan :: MissionPlan -> List(String) =>
+    tasks := plan tasks
+    names := tasks collect: [:t :: PlannedTask | t name]
+    twice := (self repeatedIn: names)
+      collect: [:name :: String | "task '{name}' is in two waves; each name can be there once"]
+    texts := self repeatedIn: (tasks collect: [:t :: PlannedTask | t text])
+    same := texts collect: [:text :: String |
+      those := tasks select: [:t :: PlannedTask | t text =:= text]
+      "tasks {(those collect: [:t :: PlannedTask | t name]) join: ", "} have the same text"
+    ]
+    many := tasks size > self maxTasks
+      ifTrue: [#("the plan has {tasks size} tasks; at most {self maxTasks} are allowed")]
+      ifFalse: [#()]
+    twice ++ same ++ many ++ (plan waves flatMap: [:w :: PlanWave | self wrongIn: w names: names])
+
+  class wrongIn: wave :: PlanWave names: all :: List(String) -> List(String) =>
+    own := wave tasks collect: [:t :: PlannedTask | t name]
+    unknown := wave tasks flatMap: [:t :: PlannedTask |
+      (t after reject: [:name :: String | own includes: name]) collect: [:name :: String |
+        why := (all includes: name)
+          ifTrue: ["is in another wave; a wave waits for the one before by itself"]
+          ifFalse: ["is not in the plan"]
+        "task '{t name}' waits for '{name}', which {why}"
+      ]
+    ]
+    unknown isEmpty ifFalse: [^unknown]
+    ordered := wave inOrder
+    stuck := wave tasks reject: [:t :: PlannedTask | ordered includes: t]
+    stuck isEmpty ifTrue: [^#()]
+    names := (stuck collect: [:t :: PlannedTask | t name]) join: ", "
+    #("in wave '{wave name}' these wait for each other in a circle: {names}")
+
+  class repeatedIn: list :: List(String) -> List(String) =>
+    list unique
+      select: [:each :: String | (list select: [:other :: String | other =:= each]) size > 1]
+
+  // --- Fields ---
+
+  /// The fields of `map` that aren't `known`. Those in `later` are in the design of
+  /// missions but not built yet: ignoring them would promise what isn't done.
+  class strangeIn: map :: YamlMapping
+      known: known :: List(String)
+      later: later :: List(String)
+      at: place :: String -> List(String) =>
+    (map keys reject: [:key :: Object | known includes: key]) collect: [:key :: Object |
+      (later includes: key)
+        ifTrue: ["'{key}' of {place} is not supported yet; remove it"]
+        ifFalse: [
+          shown := key match: [
+            s :: String -> PlainText cut: s to: 40;
+            _ -> key printString
+          ]
+          "{place} has an unknown field '{shown}'; it can have {known join: ", "}"
+        ]
+    ]
+
+  class textsIn: map :: YamlMapping
+      required: names :: List(String)
+      at: place :: String -> List(String) =>
+    names flatMap: [:name :: String |
+      (self textOf: map at: name) isEmpty
+        ifTrue: [#("{place} needs a text as '{name}'")]
+        ifFalse: [#()]
+    ]
+
+  /// Empty if there is none.
+  class textOf: map :: YamlMapping at: name :: String -> String =>
+    (map at: name ifAbsent: [nil]) match: [
+      s :: String -> s trim;
+      _ -> ""
+    ]
+
+  /// The values of all, or the problems of all.
+  class all: found :: List(Result) -> Result(List, List(String)) =>
+    problems := (found select: [:r :: Result | r isError]) flatMap: [:r :: Result | r error]
+    problems isEmpty
+      ifTrue: [Result ok: (found collect: [:r :: Result | r unwrap])]
+      ifFalse: [Result error: problems]

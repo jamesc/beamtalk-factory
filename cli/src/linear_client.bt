@@ -1,0 +1,114 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LinearClient — reads an epic from Linear: an issue and those below it, with what
+/// blocks them. It never writes there.
+///
+/// The key is that of the person who runs the command. It goes to Linear only, and
+/// into no text.
+///
+/// ## Examples
+/// <!-- btskip: asks Linear -->
+/// ```beamtalk
+/// (LinearClient key: "lin_api_x") epic: "ENG-100"
+/// ```
+typed Value subclass: LinearClient
+  field: key :: String
+  field: url :: String = "https://api.linear.app/graphql"
+
+  class key: key :: String -> LinearClient => self new: #{#key => key}
+
+  class timeoutMs -> Integer => 30000
+
+  /// More pages than this are no epic for a factory.
+  class maxPages -> Integer => 10
+
+  /// Linear counts at most 10000 points for a query, which this comes close to: a
+  /// list counts with its `first`, whatever it has.
+  class query -> String =>
+    "query Epic($id: String!, $after: String) \{ issue(id: $id) \{ identifier title description\n      children(first: 40, after: $after) \{ pageInfo \{ hasNextPage endCursor } nodes \{\n        identifier title description state \{ type }\n        children(first: 1, filter: \{ state: \{ type: \{ nin: [""completed"", ""canceled"", ""duplicate""] } } }) \{\n          nodes \{ identifier } }\n        inverseRelations(first: 50) \{ pageInfo \{ hasNextPage } nodes \{\n          type issue \{ identifier state \{ type } } } }\n      } } } }"
+
+  printString -> String => "a LinearClient"
+
+  epic: id :: String -> Result(LinearEpic, CommandFailure) =>
+    self epic: id after: nil found: #() pages: 1
+
+  epic: id :: String
+      after: cursor :: String | Nil
+      found: before :: List(Dictionary)
+      pages: pages :: Integer -> Result(LinearEpic, CommandFailure) =>
+    asked := self ask: #{"id" => id, "after" => cursor}
+    asked isError ifTrue: [^Result error: asked error]
+    issue :: Dictionary := (asked unwrap at: "issue" ifAbsent: [nil]) match: [
+      d :: Dictionary -> d;
+      _ -> ^self refuse: "Linear has no issue {id} that this key can read"
+    ]
+    children :: Dictionary := issue at: "children"
+    found :: List(Dictionary) := before ++ (children at: "nodes")
+    page :: Dictionary := children at: "pageInfo"
+    (page at: "hasNextPage") =:= true ifTrue: [
+      ^pages >= LinearClient maxPages
+        ifTrue: [self refuse: "{id} has too many issues below it"]
+        ifFalse: [self epic: id after: (page at: "endCursor") found: found pages: pages + 1]
+    ]
+    Result
+      ok: (LinearEpic new: #{
+        #name => (issue at: "identifier"),
+        #title => (issue at: "title"),
+        #description => ((issue at: "description" ifAbsent: [nil]) ifNil: [""]),
+        // Linear answers the newest first
+        #children => found reversed
+      }
+      )
+
+  refuse: why :: String -> Result(Never, CommandFailure) =>
+    Result error: (CommandFailure refused: why)
+
+  /// The `data` of the answer. What is wrong is said without the request, which has
+  /// the key.
+  ask: variables :: Dictionary -> Result(Dictionary, CommandFailure) =>
+    options := #{
+      #headers => #(#("content-type", "application/json"), #("authorization", self.key)),
+      #body => (Json generate: #{"query" => LinearClient query, "variables" => variables}),
+      #timeout => LinearClient timeoutMs
+    }
+    (HTTPClient request: #post url: self.url options: options) match: [
+      Result ok: response -> self read: response;
+      Result error: _ -> self refuse: "Linear does not answer; try again in a moment"
+    ]
+
+  read: response :: HTTPResponse -> Result(Dictionary, CommandFailure) =>
+    body :: Dynamic := (Json parse: response body) match: [
+      Result ok: d :: Dictionary -> d;
+      _ -> #{}
+    ]
+    codes := self codesIn: body
+    (codes includes: "AUTHENTICATION_ERROR") ifTrue: [^self badKey]
+    (response status =:= 401 or: [response status =:= 403]) ifTrue: [^self badKey]
+    (response status =:= 429 or: [codes includes: "RATELIMITED"])
+      ifTrue: [^self refuse: "Linear takes no more requests for now; try again in an hour"]
+    messages := self messagesIn: body
+    messages isEmpty
+      ifFalse: [^self refuse: "Linear refused: {PlainText cut: (messages join: "; ") to: 300}"]
+    body match: [
+      #{"data" => data :: Dictionary} -> Result ok: data;
+      _ -> self refuse: "Linear answered with status {response status} and no data"
+    ]
+
+  badKey -> Result(Never, CommandFailure) =>
+    self refuse: "Linear did not accept the key in LINEAR_API_KEY"
+
+  codesIn: body :: Dictionary -> List(Object) =>
+    (LinearEpic listIn: body at: #("errors"))
+      collect: [:e :: Object | LinearEpic in: e at: #("extensions", "code")]
+
+  /// Linear's sentence for people if there is one.
+  messagesIn: body :: Dictionary -> List(String) =>
+    (LinearEpic listIn: body at: #("errors")) collect: [:e :: Object |
+      said := (LinearEpic in: e at: #("extensions", "userPresentableMessage"))
+        ifNil: [LinearEpic in: e at: #("message")]
+      said match: [
+        text :: String -> text;
+        _ -> "no reason given"
+      ]
+    ]
