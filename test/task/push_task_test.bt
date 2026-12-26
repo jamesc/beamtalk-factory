@@ -56,10 +56,12 @@ TestCase subclass: PushTaskTest
       pull := "\{""state"":""closed"",""merged_at"":""2026-01-01T00:00:00Z"",""html_url"":""https://github.com/acme/app/pull/7"",""head"":{head}}"
       ^HTTPResponse new: #{#status => 200, #body => "[{pull}]"}
     ]
+    (posted not and: [(seen includesKey: #deafAfterPost) and: [seen includesKey: #branch]])
+      ifTrue: [^HTTPResponse new: #{#status => 503, #body => "\{""message"":""down""}"}]
     posted ifFalse: [
       found := (seen includesKey: #open)
         ifTrue: [
-          "[\{""state"":""open"",""html_url"":""https://github.com/acme/app/pull/7"",""head"":\{""ref"":""{seen at: #branch}"",""repo"":\{""full_name"":""acme/app""}}}]"
+          "[\{""state"":""open"",""html_url"":""https://github.com/acme/app/pull/7"",""head"":\{""sha"":""{seen at: #sha ifAbsent: [""]}"",""ref"":""{seen at: #branch}"",""repo"":\{""full_name"":""acme/app""}}}]"
         ]
         ifFalse: ["[]"]
       ^HTTPResponse new: #{#status => 200, #body => found}
@@ -114,7 +116,8 @@ TestCase subclass: PushTaskTest
       ^{#says, (done succeeded ifTrue: ["committed"] ifFalse: [done output])}
     ]
     (has value: "The stage `publish` is done.") ifTrue: [
-      back := (has value: "change it") or: [has value: "clone was not pushed"]
+      back := (has value: "change it")
+        or: [(has value: "clone was not pushed") or: [self.seen includesKey: #again]]
       ^{#says, WalkPlayer choose: (back ifTrue: ["stage:implement"] ifFalse: ["end"])}
     ]
     {#says, "unexpected: {prompt}"}
@@ -556,6 +559,8 @@ TestCase subclass: PushTaskTest
     self assert: self posts size equals: 3
     reason := (self.fx statusOf: id) reason
     self assert: (reason includesSubstring: "status 502): no ***")
+    self assert: (reason includesSubstring: "commit {self headOf: id} is pushed to the branch factory/{id} of acme/app, but its pull request could not be opened or found: "
+    )
     self assertNoToken
     // It was pushed all the same, and that is no reason not to go on.
     self.seen at: #status put: 201
@@ -569,7 +574,68 @@ TestCase subclass: PushTaskTest
     self.fx := self with: self permission
     id := self.fx start: "Add a file"
     self.fx until: [(self.fx phaseOf: id) =:= #held]
-    self assert: ((self.fx statusOf: id) reason includesSubstring: "FACTORY_TEST_PUSH_TOKEN")
+    reason := (self.fx statusOf: id) reason
+    self assert: (reason includesSubstring: "FACTORY_TEST_PUSH_TOKEN")
+    self assert: (reason includesSubstring: "nothing was pushed this time: ")
+
+  /// The remote takes no push at all.
+  testAPushThatIsRefusedSaysSo =>
+    self.fx := self with: self permission
+    id := self asking
+    self
+      sh: "printf '#!/bin/sh\\necho not today >&2\\nexit 1\\n' > hooks/pre-receive && chmod +x hooks/pre-receive"
+      in: self.site ++ "/acme/app.git"
+    self answer: id text: "yes"
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    self assert: (self pushed: id) equals: ""
+    self assert: ((self.fx statusOf: id) reason
+      includesSubstring: "commit {self headOf: id} was not pushed: the branch was not taken"
+    )
+
+  /// GitHub is asked for the pull request before anything else, and that fails on the
+  /// second try. The first one has pushed.
+  testALaterTryKnowsWhatAnEarlierOnePushed =>
+    self.fx := self with: self permission
+    self.seen at: #status put: 502
+    self.seen at: #deafAfterPost put: true
+    id := self asking
+    self answer: id text: "yes"
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    self assert: self posts size equals: 1
+    reason := (self.fx statusOf: id) reason
+    self assert: (reason includesSubstring: "status 503")
+    self assert: (reason includesSubstring: "commit {self headOf: id} is pushed to the branch")
+
+  // --- A pull request that is open ---
+
+  /// It gets the new commits, and nothing else of it changes. So the question shows no
+  /// title and no text, which nobody would ever see.
+  testALaterPushShowsOnlyWhatItAdds =>
+    self.fx := self with: self permission
+    self.seen at: #again put: true
+    id := self asking
+    first := self headOf: id
+    self assert: ((self gateOf: id) prompt includesSubstring: "The pull request's title")
+    self.seen at: #sha put: first
+    self answer: id text: "yes"
+    self.fx until: [(self events: #GateOpened of: id) size =:= 2]
+    self awaitGate: id
+    self assert: (self pushed: id) equals: first
+    prompt := (self gateOf: id) prompt
+    self assert: (prompt includesSubstring: "That adds 1 commit to the open pull request https://github.com/acme/app/pull/7, whose title and text stay as they are."
+    )
+    self assert: (prompt
+      includesSubstring: "Files that the new commits change (1):\n  - change-2.txt\n"
+    )
+    self assert: (prompt includesSubstring: "which are published too:\n  Change 2\n")
+    self assert: (prompt includesSubstring: "It is 2 commits ahead of main.")
+    self deny: (prompt includesSubstring: "The pull request's title")
+    self deny: (prompt includesSubstring: "Change 1")
+    self.seen removeKey: #again
+    self answer: id text: "yes"
+    self.fx awaitClosed: id
+    self assert: (self pushed: id) equals: (self headOf: id)
+    self assert: self posts size equals: 1
 
   // --- Restarts ---
   testTheQuestionOutlivesARestart =>

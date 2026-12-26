@@ -480,12 +480,15 @@ workers:
     commands:
       - just test
       - git add *
+  reviewer:
+    level: read
 ```
 
 A list of `tools` can stand next to `level`; see **MCP tools** below.
 
 | Level | What the agent may do |
 |---|---|
+| `read` | Read and search files in the task's workspace, run commands that only read, such as `ls`, `grep` and `find`, and the commands you list, if any. It has no tools that write files, and a command that would write one is refused. See [Only reading](#only-reading). |
 | `edit` | Read and change files in the task's workspace, and what Claude Code allows with that: commands that only read, and simple ones such as `mkdir`, `rm`, `mv` and `sed` on files there. This is what a worker has if nobody says otherwise. |
 | `commands` | The same, and the commands you list. If one of them runs files of the workspace, as tests and builds do, the agent can write those first, and so run anything as your user. |
 | `all` | Everything, without a question: any command, any file, the network. |
@@ -493,8 +496,8 @@ A list of `tools` can stand next to `level`; see **MCP tools** below.
 This is about Claude Code; with Codex the levels mean something else, see
 [Codex](#codex).
 
-**`commands` prevents accidents and actions that nobody asked for. It is no sandbox
-against a hostile agent or repository.** With `just test` listed, an agent can change
+**The levels prevent accidents and actions that nobody asked for. They are no
+sandbox against a hostile agent or repository.** With `just test` listed, an agent can change
 the `Justfile` or a test and then run it. That code has all the rights of the
 service's user: the network, and files outside the workspace too. The same goes for
 the tests of a repository that you don't trust, even if the agent changes nothing.
@@ -513,7 +516,7 @@ only what the agents need.
   in the workspace. Entries are plain words:
   no quotes, commas, brackets or shell operators. `cd` goes in a call of its own
   before a git command. `just check-permissions` tries all this against the CLI that
-  you have. Run it before you first rely on `commands`, and after every update of the
+  you have. Run it before you first rely on a level, and after every update of the
   CLI, which can also update itself.
 - **The file is yours, not the factory's.** The service doesn't start if the file is
   inside `FACTORY_ROOT` or `FACTORY_DATA`, if others can write to it
@@ -530,7 +533,7 @@ only what the agents need.
   trust: a definition can't raise what its agents may do, but it can run programs
   itself.
 - **MCP tools.** Below `all`, an agent can only use the tools of its worker's own
-  `mcpServers` that you list under `tools`, with the level `edit` or `commands`:
+  `mcpServers` that you list under `tools`, with the level `read`, `edit` or `commands`:
 
   ```yaml
   workers:
@@ -564,12 +567,52 @@ only what the agents need.
   its command or path, and in `status` and on the dashboard. Secrets that the
   definition declares are masked there.
 
+#### Only reading
+
+`level: read` is for an agent that is to look and report, such as one that plans or reviews.
+All agents of a task share its workspace, so with `edit` such an agent can change a
+`Justfile` or a test by accident, and a later agent that may run them runs the change.
+
+```yaml
+workers:
+  reviewer:
+    level: read
+    commands:          # may be left out
+      - git log *
+      - git diff *
+    tools:             # may be left out
+      - mcp__linear__get_issue
+```
+
+With Claude Code, the agent and its subagents have no tools that write files, a redirection to
+a file is refused, and so is each command that Claude Code doesn't know to only read. With Codex
+all its commands run in a sandbox that can't write anywhere, also not in a temporary directory,
+and has no network. What that doesn't cover:
+
+- **A command you list can do whatever that program does**, writing files too. That is your
+  decision: `just test` runs the repository's code, and even `git log *` and `git diff *` write a
+  file with `--output=<file>`, or run a program that the repository's `.git/config` names. With
+  Codex a listed command runs outside the sandbox, so list no `git` there: it needs none for
+  reading, as `git log` runs in the sandbox.
+- **Git with Claude Code.** It takes a checkout in the workspace for a repository it doesn't know,
+  and refuses even `git log` there. So list the ones that the agent needs. It has to enter the
+  repository with a `cd` in a call of its own first.
+- **An MCP tool you list can write** what its server can: files, or the issues of a tracker. The
+  server runs outside the levels. List single tools, or use a server or a key that only reads.
+- **What reads can still read everything** that the service's user can read, and with Claude Code
+  the web pages that it allows by itself.
+- **Which commands only read** is decided by Claude Code, and can change with an update.
+- **Setup commands** of the worker's runner run as before. They write the workspace.
+- **Claude Code writes files of its own** below your home directory and in `/tmp`, such as the
+  session and the output of a command in the background.
+
 #### Codex
 
 For a worker with the harness `codex` the levels are these:
 
 | Level | What the agent may do |
 |---|---|
+| `read` | Run any command, but in Codex's sandbox without the right to write anywhere, and without network; and run the commands you list **outside the sandbox**. It can read all that the service's user can. |
 | `edit` | Run any command, but in Codex's sandbox: it can only write in the task's workspace, and has no network. It can read all that the service's user can. |
 | `commands` | The same, and run the commands you list **outside the sandbox**, with all rights of the service's user. |
 | `all` | Everything, without a sandbox. |
@@ -597,8 +640,8 @@ Code.
   another API provider, goes into a `config.toml` there. Nothing in it can widen
   the level.
 - **`TMPDIR`** is `.factory-tmp` in the workspace, since the sandbox doesn't let
-  agents write in `/tmp`.
-- **Checked** with Codex 0.179.0 on Linux, by `just check-permissions`.
+  agents write in `/tmp`. With `read` they can't write there either.
+- **Checked** with Codex 0.180.0 on Linux, by `just check-permissions`.
 
 ### Pushing finished work
 
@@ -636,6 +679,12 @@ allow itself anything. The file is read once, when the service starts.
   `factory approve` sends) pushes. After something like `ok` or `yes please` it asks
   for a clear answer. With any other answer that commit is not pushed, and the
   blueprint goes on from that stage with what you said.
+- **A later push of the same task** only adds commits to the pull request that is open.
+  Its title and text stay as they are, since you may have edited them on GitHub. The
+  question says so and names that pull request. It shows the messages of the new commits
+  and the files that they change, and then all files that differ from the default branch.
+  If the branch on GitHub has a commit that the clone doesn't have, the question can't say
+  which commits are new, and shows all of them.
 - **`factory diff` shows that commit** while the question is open, compared to the
   default branch, and says so in its first line. It comes from the service's own copy,
   so it doesn't matter what has changed in the agent's clone since. If there are several
@@ -666,7 +715,10 @@ allow itself anything. The file is read once, when the service starts.
   the task is held.
 - **If it fails**, a fault of the network or of GitHub is tried again, up to
   `FACTORY_MAX_ATTEMPTS` times. Then, and at once for what only you can mend, the task
-  is held, and `status` says why. Mend it, then `factory retry <task>`. For another
+  is held, and `status` says why, and whether the commit is on GitHub: "nothing was pushed
+  this time", "commit … was not pushed", or "commit … is pushed to the branch …, but its
+  pull request could not be opened or found". If GitHub doesn't answer that either, it says
+  that it isn't known. Mend it, then `factory retry <task>`. For another
   token, stop the service and start it with the new one; the task goes on.
 - **One repository per such worker**, on github.com. If the factory has several, name it
   in the worker's `requiredRepos`. The worker can't lead a blueprint, have stages below

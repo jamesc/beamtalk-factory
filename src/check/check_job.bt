@@ -1,0 +1,130 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// CheckJob — runs one `CheckStep` in a process of its own, so that its task never waits
+/// for the command. It ends after its one answer.
+///
+/// First it takes the workspace, as a run does: no other attempt holds it, no process works
+/// in it, and what an earlier check of the task left is ended. So a check that was
+/// interrupted, by whatever, can simply be run again.
+///
+/// If this job is killed, its command and everything that the command started goes too;
+/// see `CheckGuard`.
+typed Actor subclass: CheckJob
+
+  /// Runs it for the task `owner`. Answers
+  ///
+  /// - `{#done, result}` with a `CheckResult`;
+  /// - `{#busy, why}`: something else is in the workspace.
+  ///
+  /// An `#argument_error` or `#not_found` is something that a person has to mend.
+  run: step :: CheckStep owner: owner :: Actor -> Tuple =>
+    waiter := self deferReply
+    (self do: step owner: owner) match: [
+      Result ok: outcome -> waiter reply: outcome;
+      Result error: e -> [
+        problem :: Error := e
+        waiter replyError: problem
+      ] value
+    ]
+    self stop
+    {#none}
+
+  do: step :: CheckStep owner: owner :: Actor -> Result(Tuple, Exception) =>
+    [
+      lease := WorkspaceLease of: step spec tag: Erlang erlang make_ref
+      busy := self take: lease for: step
+      busy isNil ifFalse: [^Result ok: {#busy, busy}]
+      guard := CheckGuard spawnWith: #{
+        #job => self,
+        #owner => owner,
+        #lease => lease,
+        #mark => step mark
+      }
+      guard isReady
+      Result ok: {#done, self check: step}
+    ] on: Error do: [:e | Result error: e]
+
+  /// Why the workspace can't be had, or nil once it is this job's.
+  take: lease :: WorkspaceLease for: step :: CheckStep -> String | Nil =>
+    giveUpAt := (Time monotonic: #millisecond) + step spec leaseTimeoutMs
+    [lease take] whileFalse: [
+      (Time monotonic: #millisecond) >= giveUpAt
+        ifTrue: [^"the workspace is still in use by another run"]
+      Erlang timer sleep: 50
+    ]
+    CheckProcesses end: step mark
+    found := (WorkspaceScan processesIn: lease path) ifNil: [#()]
+    [found isEmpty] whileFalse: [
+      (Time monotonic: #millisecond) >= giveUpAt
+        ifTrue: [^"the workspace is still in use by {(found take: 5) join: ", "}"]
+      Erlang timer sleep: 200
+      found := (WorkspaceScan processesIn: lease path) ifNil: [#()]
+    ]
+    nil
+
+  check: step :: CheckStep -> CheckResult =>
+    // Not one that leads elsewhere: an agent could have put a link there.
+    ((File isDirectory: step path)
+      and: [(RealPath of: step path) =:= "{RealPath of: step workspace}/{step directory}"]
+    )
+      ifFalse: [
+        ^CheckResult notRun: "there is no directory '{step directory}' in the task's workspace {step workspace}"
+      ]
+    values := step spec secretValues unwrap
+    runner := step runnerWith: values hiding: step spec otherSecretValues unwrap
+    (self isThere: step program in: step path) ifFalse: [
+      place := (step program includesSubstring: "/")
+        ifTrue: ["in {step directory}"]
+        ifFalse: ["on the PATH of the service"]
+      ^CheckResult notRun: "command not found: there is no program '{step program}' {place}"
+    ]
+    before := self stateOf: step
+    start := Time monotonic: #millisecond
+    outcome := runner run: step program args: step arguments in: step path
+    ms := (Time monotonic: #millisecond) - start
+    // What the runner can't see: a process that left the group.
+    CheckProcesses end: step mark
+    after := self stateOf: step
+    result :: #passed | #failed | #notRun := outcome abortedFor isNil
+      ifTrue: [outcome succeeded ifTrue: [#passed] ifFalse: [#failed]]
+      ifFalse: [#notRun]
+    {commit, clean, _} := before
+    {later, _, kept} := after
+    CheckResult new: #{
+      #result => result,
+      #exitStatus => (result =:= #notRun ifTrue: [nil] ifFalse: [outcome exitCode]),
+      #why => (self reasonFor: outcome of: step),
+      #output => (CheckResult endOf: outcome output),
+      #ms => ms,
+      #commit => commit,
+      #clean => (commit notNil and: [clean and: [kept and: [commit =:= later]]])
+    }
+
+  reasonFor: outcome :: ProcessOutcome of: step :: CheckStep -> String | Nil =>
+    why := outcome abortedFor
+    why isNil ifTrue: [^nil]
+    (why startsWith: "timed out")
+      ifTrue: ["it took longer than {CheckStep timeText: step timeoutMs} and was stopped"]
+      ifFalse: ["it was stopped: {why}"]
+
+  /// The shell that starts the command finds it in the same way.
+  isThere: program :: String in: dir :: String -> Boolean =>
+    (program includesSubstring: "/") ifTrue: [
+      path := (program startsWith: "/") ifTrue: [program] ifFalse: ["{dir}/{program}"]
+      ^(Erlang os find_executable: path) =/= false
+    ]
+    (Erlang os find_executable: program) =/= false
+
+  /// `{commit, clean, kept}` of the clone: what is checked out, whether there is nothing
+  /// else, and whether at least the files of the commit are as they were. git runs with no
+  /// secret, as the agent can have changed the settings of the clone.
+  stateOf: step :: CheckStep -> Tuple =>
+    git := (step runnerWith: #{} hiding: #{}) withTimeoutMs: 60000
+    head := git run: "git" args: #("rev-parse", "--verify", "--quiet", "HEAD") in: step path
+    commit := head output trim
+    (head succeeded and: [AgentClone isCommit: commit]) ifFalse: [^{nil, false, false}]
+    changes := git run: "git" args: #("--no-optional-locks", "status", "--porcelain") in: step path
+    changes succeeded ifFalse: [^{commit, false, false}]
+    lines := changes output lines reject: [:line | line trim isEmpty]
+    {commit, lines isEmpty, lines allSatisfy: [:line | line startsWith: "??"]}

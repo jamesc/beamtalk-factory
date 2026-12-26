@@ -317,14 +317,15 @@ definition and the data directory. A definition can't raise what its agents may 
 
 | Level | Meaning |
 |---|---|
+| `read` | Read and search. No tool that writes files, and no command that does, except those that are listed. |
 | `edit` | Read and change files in the workspace, and the simple commands that Claude Code allows with that. The default. |
 | `commands` | The same, and the listed commands |
 | `all` | Everything |
 
-With `edit` and `commands`, single tools of the worker's own MCP servers can be
+Below `all`, single tools of the worker's own MCP servers can be
 listed too.
 
-**`commands` is no sandbox.** It prevents accidents and actions nobody asked for.
+**The levels are no sandbox.** They prevent accidents and actions nobody asked for.
 An agent that may run the tests can write what the tests do, and that runs with all
 the rights of the service's user, including answering at a gate. Against a hostile
 agent or repository only a container or a user of its own helps. Setup commands and
@@ -334,6 +335,28 @@ For Codex, `edit` is its own sandbox: an agent runs any command, but writes only
 the workspace and has no network. A listed command runs outside the sandbox. If that
 is `git`, it also runs hooks and programs that the agent has put into the clone, so
 `git` shouldn't be listed for Codex.
+
+**`read`** is for agents that look and report, since all agents of a task share a workspace and
+a later one may run what an earlier one changed. How it is kept, checked against the real CLIs by
+`scripts/check_permissions.py` (2.1.358 and 0.180.0):
+
+| | Claude Code | Codex |
+|---|---|---|
+| Files | no `Write`, `Edit` and `NotebookEdit`, also for subagents | `apply_patch` is refused |
+| Shell | permission mode `default`: it asks about each command that it doesn't know to only read and about each redirection to a file, and what it asks is refused | any command, in the sandbox `read-only`: no writes anywhere, no network |
+| Listed commands | run, but nothing that writes next to them | run outside the sandbox |
+| MCP tools | only listed ones | only listed ones |
+
+Not covered: what a listed command or a listed MCP tool does itself, which is the operator's
+decision; the setup commands; what can be read, which is all that the service's user can; and the files
+that Claude Code keeps for itself outside the workspace. Which commands only read is up to Claude
+Code. It doesn't take `git log` in a checkout for one, so that has to be listed.
+
+**No plan mode.** Below `all`, Claude Code doesn't have the tool `EnterPlanMode`. With it an agent can
+get into a mode in which a model decides whether a command may run, and not the operator's file.
+
+A permissions file from before `read` means the same as then. An older build refuses one with `read`,
+as it does any level it doesn't know.
 
 A worker with any other harness is refused below `all`.
 
@@ -358,7 +381,11 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    blueprint can send the work back; after two returns in a row, and for anything else,
    the task is held.
 3. **Ask**, unless the entry says `ask: false`. The question is a gate of the stage's own,
-   with the commit, its files, its messages and the pull request's text. The job writes the
+   with the commit, its files, its messages and the pull request's text. If a pull request
+   of the branch is open, the push only adds to it and changes neither its title nor its
+   text, which a person may have edited. The question then shows no title and text, but
+   which commits are new and what they change. A yes to opening a new pull request also
+   counts if one is open by then, but not the other way round. The job writes the
    changes of that commit down, from the service's own repository, and `factory diff` shows
    those while the question is open (`OfferedChanges`), and each commit's if there are
    several. The question names files with other contents in an earlier commit. No agent reads the answer to
@@ -370,6 +397,9 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
 Before all that it asks the host for a pull request with this commit, open or merged. If
 there is one, an earlier try got that far, and nothing more is to be done. If a person
 closed it, the task is held.
+
+Each failure says first whether the commit is pushed. If the push failed or didn't begin,
+the job asks the remote for the branch, since an earlier try may have got further.
 
 A `PushJob` does this in a process of its own. After a crash all of it is done again, which
 changes nothing that was already done. A host is behind the protocol `CodeForge`; GitHub is
