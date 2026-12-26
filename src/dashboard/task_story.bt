@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// TaskStory — what a person wants to know about a task from its journal: its title, the
-/// stages of its blueprint and what came of each, and the question that was asked last.
+/// stages of its blueprint and what came of each, what has happened, and the question that
+/// was asked last.
 ///
 /// It is a fold of the journal's records, which `TaskDigest` keeps. Nothing here costs a
 /// turn of an agent.
@@ -28,11 +29,24 @@ typed Value subclass: TaskStory
   field: askedAt :: Integer = 0
   field: push :: Dictionary = #{}
 
+  /// How each exit check ended last, and the commit that it was about.
+  field: checks :: Dictionary(String, Tuple(String, String)) = #{}
+
   /// The question that was answered last, and the start of the answer.
   field: answered :: Integer = 0
   field: answer :: String = ""
 
+  /// What has happened, the oldest first, and how many lines were left out before that.
+  field: lines :: List(StoryLine) = #()
+  field: hidden :: Integer = 0
+  /// The address of the pull request that was pushed last, and the branch it is from.
+  field: pullRequest :: String | Nil = nil
+  field: branch :: String | Nil = nil
+
   class titleSize -> Integer => 100
+
+  /// How many lines are kept.
+  class most -> Integer => 80
 
   /// How much of a stage's output is kept: as a note, and whole for the next question.
   class noteSize -> Integer => 300
@@ -40,11 +54,23 @@ typed Value subclass: TaskStory
   class outputSize -> Integer => 4000
 
   applying: event :: JournalEvent -> TaskStory =>
+    again := self retriedIn: event data
+    base := self after: event
+    next := again isNil
+      ifTrue: [base]
+      ifFalse: [base telling: (StoryLine who: "Task" what: again at: event timestamp)]
+    (self tellOf: event data kind: event kind) match: [
+      {who, what} -> next telling: (StoryLine who: who what: what at: event timestamp);
+      _ -> next
+    ]
+
+  after: event :: JournalEvent -> TaskStory =>
     d := event data
     event kind match: [
       #TaskCreated -> self created: d;
       #StageEntered -> self entered: (d at: "stage");
-      #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
+      #StageCompleted ->
+        self completed: (d at: "stage") outputs: (d at: "outputs") |> pushed: (d at: "outputs");
       #TransitionChosen -> self withMoved: true;
       #GateOpened -> self withAsked: event eventId
         |> withAskedAt: event timestamp
@@ -53,11 +79,151 @@ typed Value subclass: TaskStory
           _ -> #{}
         ]
         );
+      #CheckEnded ->
+        self withChecks: (self.checks
+          at: (self checkIn: d)
+          put: {self resultIn: d, "{(d at: "commit" ifAbsent: [nil]) ifNil: [""]}"}
+        );
       #GateAnswered ->
         self withAnswered: self.asked |> withAnswer: (self start: "{d at: "answer"}");
       _ -> self
     ]
 
+  // --- What has happened ---
+  telling: line :: StoryLine -> TaskStory =>
+    // A stage that is tried again and again is told of once.
+    same := self.lines isNotEmpty
+      and: [self.lines last who =:= line who and: [self.lines last what =:= line what]]
+    kept := same ifTrue: [self.lines take: self.lines size - 1] ifFalse: [self.lines]
+    full := kept size >= TaskStory most
+    self withLines: ((full ifTrue: [kept rest] ifFalse: [kept]) add: line)
+      |> withHidden: self.hidden + (full ifTrue: [1] ifFalse: [0])
+
+  /// Who and what, or nil if it says nothing to a person. This story is from before it.
+  tellOf: d :: Dictionary kind: kind :: Symbol -> Tuple(String, String) | Nil =>
+    get := [:key :: String | "{(d at: key ifAbsent: [nil]) ifNil: [""]}"]
+    start := [:key :: String | Excerpt of: (get value: key) to: StoryLine size]
+    kind match: [
+      #TaskCreated -> {"Task", "Started ({start value: "source"}){self askerIn: d}"};
+      #StageEntered -> self tellEntered: (get value: "stage");
+      #StageCompleted ->
+        self tellCompleted: (get value: "stage") outputs: (d at: "outputs" ifAbsent: [nil]);
+      #TransitionChosen ->
+        (self isBack: (get value: "to") from: (get value: "from")) not
+          ifTrue: [nil]
+          ifFalse: [
+            {
+              self labelOf: (get value: "from"),
+              "Back to {self labelOf: (get value: "to")}: {start value: "reason"}"
+            }
+          ];
+      #GateOpened -> [
+        push := (d at: "push" ifAbsent: [nil]) match: [
+          facts :: Dictionary -> facts;
+          _ -> #{}
+        ]
+        {"Question", Inbox askOf: push else: (get value: "prompt")}
+      ] value;
+      #GateAnswered -> {"Answer", "{start value: "answer"} (from {get value: "who"})"};
+      #DependencyFound -> {"Waited for", start value: "how"};
+      #CheckEnded -> {"Exit check", "{self checkIn: d} {self resultIn: d}"};
+      #TaskCompleted -> {"Task", "Completed"};
+      #TaskFailed -> {"Task", "Failed: {start value: "reason"}"};
+      #TaskCancelled -> {"Task", "Cancelled{self askerIn: d}: {start value: "reason"}"};
+      _ -> nil
+    ]
+
+  /// The command of an exit check, and where it ran.
+  checkIn: d :: Dictionary -> String =>
+    directory := "{d at: "directory"}"
+    place := directory isEmpty ifTrue: [""] ifFalse: [" in {directory}"]
+    "{Excerpt of: "{d at: "run"}" to: StoryLine size}{place}"
+
+  resultIn: d :: Dictionary -> String =>
+    "{d at: "result"}" match: [
+      "passed" -> "passed";
+      "failed" -> "failed with exit status {d at: "exitStatus" ifAbsent: ["?"]}";
+      _ -> [
+        why := "{(d at: "why" ifAbsent: [nil]) ifNil: [""]}"
+        "could not run: {Excerpt of: why to: StoryLine size}"
+      ] value
+    ]
+
+  /// How each exit check ended last, a line for each, for the question whether to push
+  /// `commit`. One that ran before the last change says less, so that is named.
+  checksAt: commit :: String -> String =>
+    lines := self.checks keys sort collect: [:check :: String |
+      {result, at} := self.checks at: check
+      isSame := commit isNotEmpty and: [at =:= commit]
+      "{check} {result}{isSame ifTrue: [""] ifFalse: [", but not at this commit"]}"
+    ]
+    lines join: "\n"
+
+  /// Who asked for it, if that was recorded.
+  askerIn: d :: Dictionary -> String =>
+    d match: [
+      #{"who" => who :: String} -> " by {who}";
+      _ -> ""
+    ]
+
+  /// Those who had the task go on since the event before.
+  retriedIn: d :: Dictionary -> String | Nil =>
+    given :: List(Object) := (d at: "retried" ifAbsent: [nil]) match: [
+      l :: List -> l;
+      _ -> #()
+    ]
+    names := (given collect: [:a |
+      a match: [
+        #{"who" => who :: String} -> who;
+        _ -> nil
+      ]
+    ]
+    ) reject: [:who | who isNil]
+    names isEmpty ifTrue: [nil] ifFalse: ["Told to go on by {names join: ", "}"]
+
+  /// Only a new try in the same visit. The line of a stage comes once it has ended.
+  tellEntered: name :: String -> Tuple(String, String) | Nil =>
+    (self.moved or: [(self visitsOf: name) =:= 0])
+      ifTrue: [nil]
+      ifFalse: [{self labelOf: name, "Tried again"}]
+
+  tellCompleted: name :: String outputs: outputs :: Object -> Tuple(String, String) | Nil =>
+    visits := self visitsOf: name
+    visits =:= 0 ifTrue: [^nil]
+    text := outputs match: [
+      #{"text" => said :: String} -> Excerpt of: said to: StoryLine size;
+      _ -> ""
+    ]
+    said := text isEmpty ifTrue: ["Done"] ifFalse: [text]
+    {self labelOf: name, visits > 1 ifTrue: ["{StageStrip nth: visits}. {said}"] ifFalse: [said]}
+
+  /// Whether `to` is the same stage as `from` or comes before it.
+  isBack: to :: String from: from :: String -> Boolean =>
+    names := self.stages collect: [:s :: StageNote | s name]
+    ((names includes: to) and: [names includes: from])
+      and: [((names takeWhile: [:n | n =/= from]) includes: to) or: [to =:= from]]
+
+  visitsOf: name :: String -> Integer =>
+    s := self.stages detect: [:each :: StageNote | each name =:= name] ifNone: [nil]
+    s isNil ifTrue: [0] ifFalse: [s visits]
+
+  labelOf: name :: String -> String =>
+    s := self.stages detect: [:each :: StageNote | each name =:= name] ifNone: [nil]
+    s isNil ifTrue: [name] ifFalse: [s label]
+
+  /// What the service itself has recorded of a push.
+  pushed: outputs :: Object -> TaskStory =>
+    outputs match: [
+      #{"pullRequest" => url :: String} -> self withPullRequest: url
+        |> withBranch: ((self.push at: "branch" ifAbsent: [nil]) match: [
+          name :: String -> name;
+          _ -> self.branch
+        ]
+        );
+      _ -> self
+    ]
+
+  // --- The stages ---
   created: d :: Dictionary -> TaskStory =>
     prompt := (d at: "prompt") match: [
       s :: String -> s;

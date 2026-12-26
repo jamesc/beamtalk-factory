@@ -254,9 +254,10 @@ often `repair` is the right answer.
 pauses. You send another plan, have the planner propose one, or end it with
 `factory mission cancel M1`. Merged work stays.
 
-**A pull request with failing CI or a conflict.** The factory doesn't notice either. You mend
-it on the branch, or close it and answer `again`: the new task begins from the default branch
-of that moment.
+**A pull request with failing CI or a conflict.** If a stage of the blueprint has the check
+`pullRequest: green`, the task mends both itself ([README](../README.md)). If not, the factory notices
+neither. You mend it on the branch, or close it and answer `again`: the new task begins from the
+default branch of that moment.
 
 ## 6. "Done"
 
@@ -666,8 +667,8 @@ By the owner on 2026-12-26.
 3. **No question before each wave**, since the owner merges everything. Each wave and each
    task can have one, with `ask: true`.
 4. **An agent should look after its open pull request** (failing CI, conflicts, review
-   comments). That is an issue of its own after step 3. It helps single tasks too, and
-   missions with more than 3 tasks at once need it.
+   comments). Built since, as the exit check `pullRequest: green` (BT-7227). It helps single
+   tasks too, and missions with more than 3 tasks at once need it.
 5. **The question before each push** can be switched off with `ask: false` in the permissions
    file, for repositories with a protected default branch. A mission never changes that
    itself. Public repositories keep the question: a push is a publication.

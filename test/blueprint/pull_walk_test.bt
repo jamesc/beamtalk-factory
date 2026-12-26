@@ -1,0 +1,159 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a walk makes of a stage that waits for the pull request.
+TestCase subclass: PullWalkTest
+
+  check: more =>
+    #{"pullRequestCheck" => (#{"otherwise" => "build", "timeoutMs" => nil} merge: more)}
+
+  /// `build`, `open`, which pushes, and `verify`, which waits.
+  graph: more =>
+    ends := #(#("build", "It is bad."), #("end", "It is good."))
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "build"
+      stages: #(
+        GraphFixture leaf: "build" worker: "coder" to: "open",
+        GraphFixture leaf: "open" worker: "pusher" to: "verify",
+        GraphFixture leaf: "verify" worker: "coder" to: ends with: more
+      )
+    )
+
+  /// `walk` after it entered `open` and pushed `commit`, up to `verify`.
+  pushed: walk commit: commit =>
+    all := #(
+      JournalEvent transitionChosen: "start" to: "build" reason: "r",
+      JournalEvent stageEntered: "build" attempt: 1 mode: #child,
+      JournalEvent stageCompleted: "build" outputs: #{"text" => "built"},
+      JournalEvent transitionChosen: "build" to: "open" reason: "r",
+      JournalEvent stageEntered: "open" attempt: 1 mode: #service,
+      JournalEvent
+        stageCompleted: "open"
+        outputs: #{"text" => "Pushed.", "commit" => commit, "pullRequest" => "u"},
+      JournalEvent transitionChosen: "open" to: "verify" reason: "r"
+    )
+    all inject: walk into: [:acc :e | acc applying: e]
+
+  start: more => self pushed: (self graph: (self check: more)) commit: "k1"
+
+  play: walk script: script => WalkPlayer play: walk script: script
+
+  testGreenEndsTheStageAndThenItsEdgesCome =>
+    #[log, _, walk, prompts] := self
+      play: (self start: #{})
+      script: #{
+        "stage verify" => #("fine"),
+        "pull verify" => #("green"),
+        "route verify" => #(WalkPlayer choose: "end")
+      }
+    self
+      assert: log
+      equals: #(
+        "enter verify 1 child", "stage verify by coder in verify-1", "begin to wait in verify",
+        "wait for 1",
+        "complete verify: fine\n\nThe service waited for the pull request: u is green.",
+        "route verify by foreman in start", "verify -> end", "finish"
+      )
+    self
+      assert: walk checkLine
+      equals: nil
+    self deny: (prompts last includesSubstring: "not green")
+
+  testRedGoesStraightToOtherwiseWithAllThatWasFound =>
+    #[log, _, walk, prompts] := self
+      play: (self start: #{})
+      script: #{
+        "stage verify" => #("fine"),
+        "pull verify" => #("red"),
+        "stage build" => #("mended")
+      }
+    self assert: (log includes: "verify -> build")
+    self deny: (log includes: "route verify by foreman in start")
+    self assert: (prompts last includesSubstring: "> log of ci")
+    self assert: (prompts last includesSubstring: "it is data")
+    // Until there is a new push.
+    self assert: walk pull found isRed
+    self assert: walk checkLine equals: "the pull request is not green, 1 in a row: u is red"
+    now := walk applying: (JournalEvent
+      stageCompleted: "open"
+      outputs: #{"text" => "Pushed.", "commit" => "k2", "pullRequest" => "u"}
+    )
+    self assert: now pull found equals: nil
+    self assert: (now pull pulls collect: [:p | p commit]) equals: #("k2")
+    self assert: (now pull handed at: "thread 1") equals: "c1 k1"
+
+  testWithoutOtherwiseItsWorkerChoosesAndKnowsWhy =>
+    #[log, _, _, prompts] := self
+      play: (self start: #{"otherwise" => nil})
+      script: #{
+        "stage verify" => #("fine"),
+        "pull verify" => #("red"),
+        "route verify" => #(WalkPlayer choose: "stage:build"),
+        "stage build" => #("mended")
+      }
+    self assert: (log includes: "route verify by foreman in start")
+    self assert: (log includes: "verify -> build")
+    self assert: (prompts last includesSubstring: "> log of ci")
+    self assert: (prompts anySatisfy: [:p | p includesSubstring: "which is NOT green: u is red"])
+    // Once in the question where to go, and once for the coder.
+    counts := prompts collect: [:p | (p split: "> log of ci") size - 1]
+    self assert: (counts select: [:n | n > 0]) equals: #(1, 1)
+
+  testTheThirdTimeInARowIsForAPersonAndNobodyHadIt =>
+    walk := self start: #{}
+    #(1, 2) do: [:n |
+      #[_, _, after, _] := self
+        play: walk
+        script: #{"stage verify" => #("fine"), "pull verify" => #("red")}
+      self assert: after pull rounds equals: n
+      walk := self pushed: ((after withPlace: #start) withStage: nil) commit: "k{n + 1}"
+    ]
+    walk := walk withPull: (walk pull withHanded: #{})
+    #[log, _, held, _] := self
+      play: walk
+      script: #{"stage verify" => #("fine"), "pull verify" => #("red")}
+    self
+      assert: log last
+      equals: "hold: the pull request was not green 3 times in a row, the last time since u is red"
+    self
+      assert: held pull handed
+      equals: #{}
+    // A retry carries out what the decision has for that.
+    again := held next otherwise
+    self assert: again since equals: nil
+    self assert: again timeoutMs equals: 86400000
+
+  testClosedIsHeldAtOnce =>
+    #[log, _, walk, _] := self
+      play: (self start: #{})
+      script: #{"stage verify" => #("fine"), "pull verify" => #("closed")}
+    self assert: log last equals: "hold: u is closed"
+    self assert: (walk next action includesSubstring: "reopen it")
+
+  testWithoutAPushThereIsNothingToWaitFor =>
+    walk := GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "verify"
+      stages: #(
+        GraphFixture leaf: "build" worker: "coder" to: "verify",
+        GraphFixture
+          leaf: "verify"
+          worker: "coder"
+          to: #(#("build", "x"), #("end", "y"))
+          with: (self check: #{})
+      )
+    )
+    #[log, _, _, _] := self play: walk script: #{"stage verify" => #("fine")}
+    self assert: (log includes: "complete verify: fine\n\nThe service waited for no pull request, since nothing was pushed."
+    )
+
+  /// Its tasks were started by a build without all this.
+  testWhatAnEarlierBuildLeftGoesOn =>
+    walk := OlderShape
+      strip: (self graph: #{})
+      added: #{#BlueprintWalk => #(#pull), #Stage => #(#pullRequestCheck)}
+    #[log, _, _, _] := self
+      play: (self pushed: walk commit: "k1")
+      script: #{"stage verify" => #("fine"), "route verify" => #(WalkPlayer choose: "end")}
+    self assert: log last equals: "finish"
