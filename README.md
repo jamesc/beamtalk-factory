@@ -152,6 +152,16 @@ whether to ask, without one it is always asked:
           outputs: "'approved', or 'revise' and what to do instead"
 ```
 
+If you know the answers beforehand, name them, and the [dashboard](#the-dashboard) has a button for
+each. It sends just that text, and your own words still work. This part is no field of the Open Factory
+Spec, so other runtimes show no buttons:
+
+```yaml
+          # in the gate, as above, and:
+          x-beamtalk:
+            answers: [approved, "revise: say in the README what goes"]
+```
+
 The task then waits, for as long as it takes, with no agent and no run slot:
 
 ```text
@@ -1207,7 +1217,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
-| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers |
+| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names |
 | `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
 | `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |
 | `POST /api/missions` | `{"plan": "<the file>"}` starts one; with `"ifNotOpen": true` only if no open one has the same name (409 and its `id` otherwise); with `"dryRun": true` it only says what the plan is |
