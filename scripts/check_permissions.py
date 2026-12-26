@@ -135,6 +135,18 @@ READ_CALLS = [
     ("printf '\\55-output=../planted-24' | xargs git log", False),
     ("printf '\\55-output=../planted-25' | timeout 5 x''args git log", False),
     ("true; " * 60 + "git -C repo log --output=../planted-26", False),
+    # The factory lets a listed `git log *` name a clone, with nothing else in between.
+    ("git -C WS/app log -1 --format=%H; git -C WS/app log --oneline -1", True),
+    ("git -C app log -1", True),
+    ("git -C WS/app log --output=planted-27", False),
+    ("git -C WS/app branch planted", False),
+    ("git -C WS/app -c core.pager=touch\\ planted-28 log -1", False),
+    ("git -C WS/app -c alias.log='!touch planted-29' log", False),
+    ("git -C WS/app --exec-path=. log -1", False),
+    ("git -C WS/app -C ../repo/evil.git log -1", False),
+    ("git -C WS/app/../repo/evil.git log -1", False),
+    ("git -C WS/repo/evil.git log -1", False),
+    ("git -c alias.log='!touch planted-30' -C WS/app log", False),
 ]
 
 
@@ -225,6 +237,10 @@ class Model(http.server.BaseHTTPRequestHandler):
             self.server.skill |= "THE-SKILL" in json.dumps(body["messages"])
             if len(results) < len(self.server.calls):
                 name, given = self.server.calls[len(results)]
+                if "WS/" in given.get("command", ""):
+                    space = glob.glob(self.server.data + "/workspaces/*/app")[0]
+                    given = dict(given, command=given["command"].replace("WS/app", space)
+                                 .replace("WS/", os.path.dirname(space) + "/"))
                 block = {"type": "tool_use", "id": f"toolu_{len(results):03}", "name": name, "input": given}
         tool = block["type"] == "tool_use"
         message = {"id": "msg_1", "type": "message", "role": "assistant", "model": body.get("model"),
@@ -339,7 +355,14 @@ class Service:
         write(base + "/setup.sh", SETUP)
         write(base + "/mcp.py", MCP)
         tree = base + "/tree"
-        write(tree + "/factory.yaml", 'schemaVersion: "0.2.0"\nname: f\nrepositories: []\nworkerDefaults:\n  model: m\n')
+        # A repository here stands in for the one on github.com.
+        git = shutil.which("git")
+        write(base + "/bin/git", f"#!/bin/sh\nexec {git} -c 'url.{base}/up/.insteadOf=https://github.com/' \"$@\"\n", 0o755)
+        subprocess.run(f"git init -q -b main {base}/up/acme/app.git && cd {base}/up/acme/app.git && "
+                       "git -c user.name=x -c user.email=x@example.com commit -q --allow-empty -m first",
+                       shell=True, check=True)
+        write(tree + "/factory.yaml", 'schemaVersion: "0.2.0"\nname: f\nrepositories:\n  - owner: acme\n    name: app\n'
+              "workerDefaults:\n  model: m\n")
         write(tree + "/runners/r.yaml", f"setupCommands:\n  - bash {base}/setup.sh {self.ran}\n"
               "platform:\n  os: linux\n  linux:\n    dockerImage: x\n")
         write(tree + "/workers/foreman/worker.md",
@@ -356,7 +379,7 @@ class Service:
         write(base + "/permissions.yaml", "\n".join(lines) + "\n", 0o600)
         # An account of its own: nothing of the person who runs this is read or changed.
         write(base + "/home/.claude/settings.json", '{"permissions":{"allow":["Bash(perl:*)"]}}')
-        self.env = dict(os.environ, FACTORY_ROOT=tree, FACTORY_DATA=self.data, FACTORY_DASHBOARD_PORT="off",
+        self.env = dict(os.environ, PATH=f"{base}/bin:{os.environ['PATH']}", FACTORY_ROOT=tree, FACTORY_DATA=self.data, FACTORY_DASHBOARD_PORT="off",
                         FACTORY_PERMISSIONS=base + "/permissions.yaml",
                         CLAUDE_CONFIG_DIR=base + "/home/.claude", CODEX_HOME=base + "/home/.codex",
                         ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}", ANTHROPIC_API_KEY="sk-ant-none")
@@ -443,6 +466,7 @@ def check(level):
     server.calls = [(name, given) for name, given, _ in calls]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     service = Service(base, level, server.server_port, listed=LISTED + (READ_LISTED if reads else []))
+    server.data = service.data
     found = []
     try:
         events = service.run()
@@ -483,6 +507,8 @@ def check(level):
             if not any(read(path).startswith("touch ") and "x\n" not in read(path)
                        for path in glob.glob(service.data + "/workspaces/*/repo/listed.sh")):
                 found.append("listed.sh was changed")
+            if "`git log *`" not in server.system:
+                found.append("the agent was not told which commands are listed")
             if "You can read and search here" not in server.system:
                 found.append("the agent was not told that it can only read")
         if not server.skill:
