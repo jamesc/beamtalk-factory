@@ -1,0 +1,190 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PlanStart — starts the tasks of a plan in a factory, each waiting for others as
+/// the plan says. A task of the first wave can begin at once; one of a later wave
+/// waits for all of the wave before.
+///
+/// If it is cut short it can be done again: a task whose text is there already is
+/// taken as it is. One that failed or was cancelled doesn't count.
+///
+/// ## Examples
+/// <!-- btskip: needs a service -->
+/// ```beamtalk
+/// (PlanStart plan: plan client: client) look
+/// ```
+typed Value subclass: PlanStart
+  field: plan :: MissionPlan
+  field: client :: ServiceClient
+  /// The tasks in the factory, as its JSON has them, by their names in the plan.
+  field: there :: Dictionary(String, Dictionary) = #{}
+  /// The names of those that this has started.
+  field: started :: List(String) = #()
+
+  class plan: plan :: MissionPlan client: client :: ServiceClient -> PlanStart =>
+    self new: #{#plan => plan, #client => client}
+
+  /// Pages of tasks that are over which are searched, the newest first.
+  class maxPages -> Integer => 20
+
+  // --- What is there already ---
+  look -> Result(PlanStart, CommandFailure) =>
+    asked := self.client get: "/api/tasks?open=true"
+    asked isError ifTrue: [^Result error: asked error]
+    (self with: (asked unwrap at: "tasks")) match: [
+      Result ok: found -> found lookBack: 1;
+      Result error: failure -> Result error: failure
+    ]
+
+  /// Those that were completed since an earlier try.
+  lookBack: page :: Integer -> Result(PlanStart, CommandFailure) =>
+    (self missing isEmpty or: [page > PlanStart maxPages]) ifTrue: [^self checked]
+    asked := self.client get: "/api/tasks?over=true&page={page}"
+    asked isError ifTrue: [^Result error: asked error]
+    over :: List(Dictionary) := asked unwrap at: "tasks"
+    pages :: Integer := asked unwrap at: "pages"
+    (self with: (over select: [:task | (TaskText stateOf: task) =:= "completed"])) match: [
+      Result ok: found -> page >= pages ifTrue: [found checked] ifFalse: [found lookBack: page + 1];
+      Result error: failure -> Result error: failure
+    ]
+
+  /// With those of `tasks` that have the text of one that wasn't found yet.
+  with: tasks :: List(Dictionary) -> Result(PlanStart, CommandFailure) =>
+    goal := self.plan goal
+    found := self.there
+    self missing do: [:wanted :: PlannedTask |
+      text := wanted promptFor: goal
+      tasks do: [:task :: Dictionary |
+        (found includesKey: wanted name) ifFalse: [
+          (self is: task about: text) match: [
+            Result ok: same -> same ifTrue: [found := found at: wanted name put: task];
+            Result error: failure -> ^Result error: failure
+          ]
+        ]
+      ]
+    ]
+    Result ok: (self withThere: found)
+
+  /// A list of tasks has the beginning of each text only.
+  is: task :: Dictionary about: text :: String -> Result(Boolean, CommandFailure) =>
+    shown :: String := task at: "prompt" ifAbsent: [""]
+    shown =:= text ifTrue: [^Result ok: true]
+    (shown isEmpty or: [(text startsWith: shown) not]) ifTrue: [^Result ok: false]
+    (self.client get: "/api/tasks/{task at: "id"}?after=0") match: [
+      Result ok: answer -> [
+        records := JsonPath listIn: answer at: #("journal", "records")
+        first := records isEmpty ifTrue: [nil] ifFalse: [records first]
+        Result ok: (JsonPath in: first at: #("data", "prompt")) =:= text
+      ] value;
+      Result error: failure -> Result error: failure
+    ]
+
+  missing -> List(PlannedTask) =>
+    self.plan tasks reject: [:t :: PlannedTask | self.there includesKey: t name]
+
+  /// A task that is there keeps the list of those it waits for, so none of them can
+  /// be started anew.
+  checked -> Result(PlanStart, CommandFailure) =>
+    wrong := self.plan tasks flatMap: [:t :: PlannedTask |
+      gone := (self before: t) reject: [:name :: String | self.there includesKey: name]
+      (gone isEmpty or: [(self.there includesKey: t name) not])
+        ifTrue: [#()]
+        ifFalse: [
+          #(
+            "task {self numberOf: t name} ({t name}) is there already, but not {gone join: ", "}, for which it has to wait"
+          )
+        ]
+    ]
+    wrong isEmpty ifTrue: [^Result ok: self]
+    advice := "cancel what is left of the earlier try, or use --again to start all tasks anew"
+    Result error: (CommandFailure refused: ((wrong add: advice) join: "\n"))
+
+  /// The names of the tasks that `task` waits for.
+  before: task :: PlannedTask -> List(String) =>
+    task after isEmpty ifFalse: [^task after]
+    names :: List(String) := #()
+    self.plan waves do: [:wave :: PlanWave |
+      (wave tasks includes: task) ifTrue: [^names]
+      names := wave tasks collect: [:t :: PlannedTask | t name]
+    ]
+    names
+
+  // --- Starting ---
+
+  /// `again` also starts those whose text is open.
+  start: again :: Boolean -> Result(PlanStart, CommandFailure) =>
+    ordered := self.plan waves flatMap: [:wave :: PlanWave | wave inOrder]
+    done := self
+    ordered do: [:task :: PlannedTask |
+      (done there includesKey: task name) ifFalse: [
+        (done begin: task again: again) match: [
+          Result ok: next -> done := next;
+          Result error: failure -> ^Result error: (done cutShort: failure at: task)
+        ]
+      ]
+    ]
+    Result ok: done
+
+  begin: task :: PlannedTask again: again :: Boolean -> Result(PlanStart, CommandFailure) =>
+    text := task promptFor: self.plan goal
+    after := (self before: task) collect: [:name :: String | (self.there at: name) at: "id"]
+    body := after isEmpty
+      ifTrue: [#{"prompt" => text, "ifNotOpen" => again not}]
+      ifFalse: [#{"prompt" => text, "ifNotOpen" => again not, "after" => after}]
+    (self.client post: "/api/tasks" body: body) match: [
+      Result ok: answer ->
+        Result ok: ((self withThere: (self.there at: task name put: answer))
+          withStarted: (self.started add: task name)
+        );
+      Result error: failure -> Result error: failure
+    ]
+
+  /// What is known by then goes with it.
+  cutShort: failure :: CommandFailure at: task :: PlannedTask -> CommandFailure =>
+    failure withText: "{failure text}\n{task name} was not started; {self.started size} of the others were. Give the same command again to go on"
+
+  // --- For people and scripts ---
+  numberOf: name :: String -> String => TaskText nameOf: (self.there at: name)
+
+  /// The plan, and what is there of it.
+  lines -> List(String) =>
+    tasks := self.plan tasks
+    width := tasks inject: 0 into: [:most :t :: PlannedTask | most max: t name size]
+    waves := self.plan waves size
+    head := "{self.plan name}: {self count: tasks size of: "task"} in {self count: waves of: "wave"}"
+    rows := self.plan waves flatMap: [:wave :: PlanWave |
+      #(" {wave name}")
+        ++ (wave tasks
+          collect: [:t :: PlannedTask | "    {t name padRight: width}  {self stateOf: t}"]
+        )
+    ]
+    #(head) ++ rows collect: [:line :: String | PlainText cutEnd: line]
+
+  stateOf: task :: PlannedTask -> String =>
+    after := task after isEmpty ifTrue: [""] ifFalse: ["after {task after join: ", "}"]
+    (self.there includesKey: task name)
+      ifFalse: [^after isEmpty ifTrue: ["new"] ifFalse: ["new, {after}"]]
+    how := (self.started includes: task name)
+      ifTrue: ["started"]
+      ifFalse: ["is there, {TaskText stateOf: (self.there at: task name)}"]
+    says := "task {self numberOf: task name}, {how}"
+    after isEmpty ifTrue: [says] ifFalse: ["{says}, {after}"]
+
+  count: n :: Integer of: what :: String -> String =>
+    n =:= 1 ifTrue: ["1 {what}"] ifFalse: ["{n} {what}s"]
+
+  asJson -> Dictionary =>
+    #{
+      "mission" => self.plan name,
+      "tasks" => (self.plan tasks collect: [:t :: PlannedTask |
+        found := self.there at: t name
+        #{
+          "name" => t name,
+          "id" => (found at: "id"),
+          "number" => (found at: "number" ifAbsent: [nil]),
+          "started" => (self.started includes: t name),
+          "after" => (self before: t)
+        }
+      ]
+      )
+    }
