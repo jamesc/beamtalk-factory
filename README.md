@@ -152,6 +152,16 @@ whether to ask, without one it is always asked:
           outputs: "'approved', or 'revise' and what to do instead"
 ```
 
+If you know the answers beforehand, name them, and the [dashboard](#the-dashboard) has a button for
+each. It sends just that text, and your own words still work. This part is no field of the Open Factory
+Spec, so other runtimes show no buttons:
+
+```yaml
+          # in the gate, as above, and:
+          x-beamtalk:
+            answers: [approved, "revise: say in the README what goes"]
+```
+
 The task then waits, for as long as it takes, with no agent and no run slot:
 
 ```text
@@ -202,6 +212,10 @@ just kill-rounds    # kills a real service with kill -9 at random moments; about
 just check-permissions    # tries to get past the permissions, with the real CLIs
 ```
 
+CI runs the first three on Linux for each pull request. On macOS it runs them once a week, and
+by hand with `gh workflow run macos.yml`. A red weekly run opens the issue "The weekly macOS
+run failed", or comments on it.
+
 ## Running
 
 ```bash
@@ -213,15 +227,19 @@ workspace's directory under `~/.beamtalk/workspaces`.
 
 With settings that can't work, or a data directory that another service is
 using, the command exits with status 1 and names a `startup.log`, which holds
-the reason. A definition that doesn't load doesn't stop the service: `status`
+the reason. One of them is a `FACTORY_ROOT` without a `factory.yaml` directly in it, such as
+the repository that has the definition in `factory/`. A definition that doesn't load doesn't stop the service: `status`
 says what is wrong, and it goes on once that is mended. After an edit that is
 refused, open tasks go on with the last good definition, but no new task starts.
+Give the definition a directory of its own, or at least one without build output or other clones:
+all files below it are listed when it is loaded. If that takes more than 2 seconds, `status`,
+`start` and the log say so.
 A `retry` right after an edit can still use the workers' settings from before it,
 for a few seconds.
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `FACTORY_ROOT` | the factory definition, the directory with `factory.yaml` | none: required |
+| `FACTORY_ROOT` | the factory definition: the directory that has `factory.yaml` directly in it | none: required |
 | `FACTORY_DATA` | journal, workspaces and what the definition [imports](#skills-from-other-repositories) | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
@@ -1200,7 +1218,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
-| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers |
+| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names |
 | `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
 | `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |
 | `POST /api/missions` | `{"plan": "<the file>"}` starts one; with `"ifNotOpen": true` only if no open one has the same name (409 and its `id` otherwise); with `"dryRun": true` it only says what the plan is |
