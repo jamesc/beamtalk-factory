@@ -623,6 +623,113 @@ TestCase subclass: FactoryCommandTest
         "123456  has a pull request: https://github.com/acme/app/pull/7", "123456  is completed"
       )
 
+  step: text from: start to: end =>
+    #{"tool" => "Bash", "what" => "x", "text" => text, "startedAt" => start, "endedAt" => end}
+
+  agent: steps said: said at: at =>
+    #{"activity" => #{"kind" => "agent", "steps" => steps, "said" => said, "saidAt" => at}}
+
+  check: output from: start =>
+    #{
+      "activity" => #{
+        "kind" => "check",
+        "command" => "just ci",
+        "directory" => "app",
+        "startedAt" => start,
+        "timeoutMs" => 3600000,
+        "output" => output,
+        "outputAt" => start
+      }
+    }
+
+  /// What `watch` says of one task that goes through `states`, and then is over.
+  watched: states =>
+    over := self task merge: #{"status" => "cancelled"}
+    looks := (states collect: [:s | {200, self task merge: s}]) add: {200, over}
+    self.stub on: "GET /api/tasks/aaaa-123456" reply: looks
+    screen := self screen
+    self watch: self task rounds: 20 on: screen
+    screen said rest
+
+  /// A line without the time of the day in it.
+  withoutTimes: lines =>
+    lines collect: [:l | l replaceAllRegex: "[0-9]+:[0-9]+:[0-9]+" with: "T"]
+
+  testWatchTellsWhatTheAgentDoes =>
+    now := Time nowMs
+    one := self step: "reads `a`" from: now - 5000 to: now - 4000
+    two := self step: "runs `just test`" from: now - 3000 to: nil
+    three := self step: "edits `b`" from: now + 1 to: nil
+    said := self watched: #(
+      (self agent: #(one) said: nil at: nil),
+      (self agent: #(one, two) said: "Now.\nThen." at: now),
+      (self agent: #(one, two) said: "Now.\nThen." at: now),
+      (self agent: #(two, three) said: "Now.\nThen." at: now)
+    )
+    self
+      assert: (self withoutTimes: said)
+      equals: #(
+        "123456  reads `a`, done 4 s ago", "123456  T runs `just test`",
+        "123456  T says: Now. Then.", "123456  T edits `b`"
+      )
+
+  testWatchTellsWhatACheckPrints =>
+    now := Time nowMs
+    said := self watched: #(
+      (self check: "" from: now),
+      (self check: "a\nb" from: now),
+      (self check: "a\nb" from: now),
+      (self check: "b\nc\nd" from: now),
+      (self check: "1\n2\n3\n4\n5\n6\n7" from: now)
+    )
+    self
+      assert: said
+      equals: #(
+        "123456  runs the exit check for 0 s of at most 60 min", "123456  | a", "123456  | b",
+        "123456  | c", "123456  | d", "123456  | 3", "123456  | 4", "123456  | 5", "123456  | 6",
+        "123456  | 7"
+      )
+
+  testWhatTakesLongIsToldAgain =>
+    told := [:from :to |
+      (ActivityText
+        news: (self check: "" from: 0)
+        since: (self check: "" from: 0)
+        from: from
+        to: to
+        withOutput: true
+      ) size
+    ]
+    self assert: (told value: 0 value: 59000) equals: 0
+    self assert: (told value: 59000 value: 61000) equals: 1
+    self assert: (told value: 61000 value: 299000) equals: 0
+    self assert: (told value: 299000 value: 301000) equals: 1
+    self assert: (told value: 301000 value: 599000) equals: 0
+    self assert: (told value: 599000 value: 601000) equals: 1
+
+  testStatusSaysWhatGoesOn =>
+    now := Time nowMs
+    self
+      on: "GET /api/tasks?open=true"
+      reply: 200
+      json: #{
+        "tasks" => #(
+          (self task merge: (self
+            agent: #((self step: "runs `x`" from: now - 125000 to: nil))
+            said: "Hello."
+            at: now
+          )
+          ),
+          (self task merge: (self check: "a\nlast one" from: now - 125000))
+        )
+      }
+    {_, said, _} := self run: #("status")
+    #(
+      "now: runs `x`, for 2 min", "said last: Hello.",
+      "now: runs the exit check for 2 min of at most 60 min", "printed last: last one"
+    )
+      do: [:part | self assert: (said includesSubstring: part)]
+
   testWatchOfATaskThatFails =>
     failed := self task merge: #{"status" => "failed", "events" => 4}
     self.stub on: "GET /api/tasks/aaaa-123456" reply: #({200, self task}, {200, failed})

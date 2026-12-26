@@ -524,13 +524,39 @@ factory open 1                      # its page of the dashboard in the browser
   `--again`, and an answer needs the number of its question, as in
   `factory approve 1 --question 8`, so that it can't answer a later one.
 - **`--json`** gives JSON instead of text, one object, or with `watch` one on each
-  line: first the tasks as they are, then each new record of the journal.
+  line: first the tasks as they are, then each new record of the journal. What goes on right
+  now isn't in it; ask `status --json` for that.
 - **Exit codes:** 0 done, 1 refused or failed (`watch` with a task: it ended, but
   not as completed), 2 wrong usage, 3 no factory is running, 4 it is not known
   whether it was done, so look before you try again.
 - `watch` waits up to a minute for a service that starts again.
 - Control characters in what agents wrote are replaced before they reach your
   terminal.
+
+**What goes on right now.** `watch` also has a line for each step of an agent and for what it
+says, and `status` has the step under way, for how long, and what was said last. While an exit
+check runs, `status` shows for how long, its time limit and the last line of its output, and `watch`
+with a task adds its output:
+
+```text
+12  14:05:09 edits `src/login.bt`
+12  14:05:31 runs `just test`
+12  14:07:02 says: All tests pass. I'll commit it.
+12  runs the exit check `just ci` of stage build
+12  | Compiling 42 files
+```
+
+- **Shown of a step:** the tool and the one thing it is about, such as the file, the first line of
+  the command, or the address without its query. Never shown: what a tool answered, the text of an edit, and
+  what a tool that the factory doesn't know was given.
+- **Secrets** that the definition declares are masked before anything leaves the run or the
+  check. A line of output shows once it is complete, since half a secret can't be recognized. What
+  looks like a password in a command, such as `TOKEN=...`, is left out as well. A secret that nobody
+  declared may still be seen in what an agent says or a check prints.
+- **It isn't kept:** not in the journal and not on the disk. There are at most the last 8 steps and
+  the last 20 lines of output, each cut to a fixed length. After a restart of the service it begins anew.
+- **It is a look and no record.** An agent or check that says a lot isn't slowed down;
+  you then see only some of it.
 
 ### Checks that a stage has to pass
 
@@ -1223,6 +1249,11 @@ question in a line and `question` all of it. `since` says when it was asked, in 
 `why`, `facts` and `stages` help to decide, and `answers` has what the factory knows can be
 said. `task` or `mission` with `event`, and for a task the `gate`, are what an answer has to
 name. If the service can't say all that waits, there is no list, but the status 503.
+
+Each open task has `activity`: what goes on right now, or null. It is what [`factory watch`](#the-command-factory) shows, with the
+same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
+`endedAt` or null), `said` and `saidAt`; or `check`, with `command`, `directory`, `startedAt`,
+`timeoutMs`, `output` and `outputAt`. Times are in milliseconds.
 
 `<task>` is the whole id. A POST needs `Content-Type: application/json` and a body,
 if only `{}`:

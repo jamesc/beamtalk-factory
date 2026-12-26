@@ -1,0 +1,228 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What an owner is told of the agent's work while it goes on, against a scripted backend.
+TestCase subclass: RunActivityTest
+  field: tmpDir = nil
+  field: owner = nil
+
+  class secret => "hunter2-hunter2"
+
+  setUp =>
+    self.tmpDir := (File absolutePath: "target/bt-test-tmp/act-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.tmpDir
+    File writeAll: self.tmpDir ++ "/.env" contents: "ACT_TOKEN={RunActivityTest secret}\n"
+    self.owner := RunStubOwner spawn
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  // --- Helpers ---
+  director: turns =>
+    RunStubDirector spawnWith: #{#sessions => #(#{#turns => turns})}
+
+  start: director =>
+    spec := RunSpec new: #{
+      #runId => "r-1",
+      #worker => "foreman",
+      #harnessType => "stub",
+      #root => self.tmpDir ++ "/ws",
+      #workspaceKey => "t-1",
+      #backendConfig => #{"director" => director},
+      #secretNames => #("ACT_TOKEN"),
+      #dotEnvPath => self.tmpDir ++ "/.env",
+      #retry => (RetryPolicy new: #{#initialInterval => 10, #maximumAttempts => 2}),
+      #leaseGraceMs => 0
+    }
+    Run
+      start: spec
+      owner: self.owner
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+
+  end: run =>
+    run cancel
+    self.owner perform: #awaitOutcome withArguments: #() timeout: 25000
+
+  until: block =>
+    deadline := (Time monotonic: #millisecond) + 10000
+    [block value] whileFalse: [
+      (Time monotonic: #millisecond) > deadline ifTrue: [self fail: "condition not reached in 10 s"]
+      Timer sleep: 5
+    ]
+
+  says: text =>
+    #{"type" => "assistant", "message" => #{"content" => #(#{"type" => "text", "text" => text})}}
+
+  use: tool id: id input: input =>
+    block := #{"type" => "tool_use", "id" => id, "name" => tool, "input" => input}
+    #{"type" => "assistant", "message" => #{"content" => #(block)}}
+
+  runs: command => self use: "Bash" id: "b" input: #{"command" => command}
+
+  done: id =>
+    block := #{"type" => "tool_result", "tool_use_id" => id, "content" => "PLANTED"}
+    #{"type" => "user", "message" => #{"content" => #(block)}}
+
+  /// The first activity after these events in which `ready` holds.
+  shown: raws when: ready =>
+    run := self start: (self director: #({#emits, raws, #quiet}))
+    run turn: "one" title: "T"
+    self until: [ready value: self.owner activity]
+    found := self.owner activity
+    self end: run
+    self deny: (self.owner activities printString includesSubstring: RunActivityTest secret)
+    self deny: ((Json generate: found asJson) includesSubstring: "PLANTED")
+    found
+
+  lineOf: raw =>
+    (self shown: #(raw) when: [:a | a steps isEmpty not]) steps first line
+
+  // --- What is shown ---
+  testTheStepsWithTheirTimeAndWhatWasSaid =>
+    before := Time nowMs
+    raws := #(
+      self says: "First the file.",
+      self use: "Read" id: "r" input: #{"file_path" => self.tmpDir ++ "/ws/t-1/app/a.bt"},
+      self done: "r",
+      self says: "Now the tests.",
+      self runs: "just test"
+    )
+    found := self shown: raws when: [:a | a steps size =:= 2]
+    #[read, test] := found steps asArray
+    self assert: read line equals: "reads `app/a.bt`"
+    self assert: read isOver
+    self assert: test line equals: "runs `just test`"
+    self deny: test isOver
+    self assert: read startedAt >= before
+    self assert: test startedAt > read startedAt
+    self assert: found said equals: "Now the tests."
+
+  testOnlyTheLastStepsAreKept =>
+    raws := (1 to: 30) asList collect: [:n | self runs: "step {n}"]
+    found := self
+      shown: raws
+      when: [:a | a steps isEmpty not and: [a steps last what =:= "step 30"]]
+    self assert: found steps size equals: AgentActivity limit
+    self assert: found steps first what equals: "step 23"
+
+  testTheEndOfATurnEndsItsSteps =>
+    run := self start: (self director: #({#emits, #((self runs: "just test")), #ok}))
+    run turn: "one" title: "T"
+    self.owner perform: #awaitTurn: withArguments: #(1) timeout: 25000
+    self until: [self.owner activity steps size =:= 1 and: [self.owner activity steps first isOver]]
+    self end: run
+
+  /// What the first one did says nothing of the next.
+  testANewAttemptBeginsAnew =>
+    raws := #((self runs: "just test"))
+    d := RunStubDirector spawnWith: #{
+      #sessions => #(#{#turns => #({#emits, raws, #held})}, #{#turns => #(#quiet)})
+    }
+    run := self start: d
+    run turn: "one" title: "T"
+    self until: [self.owner activity steps size =:= 1]
+    [Erlang maps get: #attempt map: (Erlang sys get_state: run pid)] value kill
+    self until: [self.owner activities last isNil]
+    self end: run
+
+  // --- Secrets ---
+  testASecretInACommandLine =>
+    secret := RunActivityTest secret
+    self
+      assert: (self lineOf: (self runs: "curl -H 'X: {secret}' https://h.example/a"))
+      equals: "runs `curl -H 'X: ***' https://h.example/a`"
+
+  /// Taking out the colour in the middle would put it together again.
+  testASecretWithAColourInIt =>
+    esc := String fromCodePoint: 27
+    line := self lineOf: (self runs: "echo hunter2-{esc}[1mhunter2")
+    self assert: line equals: "runs `echo ***`"
+
+  testASecretInWhatTheAgentSays =>
+    found := self
+      shown: #((self says: "It is {RunActivityTest secret}."))
+      when: [:a | a said notNil]
+    self assert: found said equals: "It is ***."
+
+  testASecretSplitOverTwoMessages =>
+    raws := #((self says: "It begins with hunter2-"), (self says: "hunter2 is the rest"))
+    found := self shown: raws when: [:a | a said notNil]
+    self assert: found said equals: "(withheld: it has a part of a secret in it)"
+
+  testASecretCutByTheLimitIsMaskedBefore =>
+    text := ("" padRight: AgentActivity shownSize - 5 with: "x") ++ RunActivityTest secret
+    found := self shown: #((self says: text)) when: [:a | a said notNil]
+    self deny: (found said includesSubstring: "hunt")
+
+  /// The factory doesn't know these, but they look like it.
+  testWhatLooksLikeASecretIsLeftOut =>
+    #(
+      #("curl https://me:pw123456@h.example/a?sig=abc#x", "curl https://***@h.example/a?…"),
+      #("GH_TOKEN=abc123 just push", "GH_TOKEN=*** just push"),
+      #("curl -H 'Authorization: Bearer abc.def' h", "curl -H 'Authorization: Bearer ***' h"),
+      #("tool --password 'a b' --api-key=xyz", "tool --password 'a b' --api-key=***")
+    )
+      do: [:pair |
+        #[command, shown] := pair asArray
+        self.owner := RunStubOwner spawn
+        self assert: (self lineOf: (self runs: command)) equals: "runs `{shown}`"
+      ]
+
+  testTheFileThatACommandWritesIsLeftOut =>
+    self
+      assert: (self lineOf: (self runs: "cat > notes <<EOF\nPLANTED\nEOF"))
+      equals: "runs `cat > notes <<EOF …`"
+
+  // --- A lot of it ---
+
+  /// Many steps at once, each as large as one may be. The turn ends all the same, and its
+  /// owner hears little of it.
+  testAnAgentThatDoesALotSlowsNothingDown =>
+    long := "" padRight: 30000 with: "ab "
+    raws := (1 to: 5000) asList collect: [:n | self runs: "{n} {long}"]
+    run := self start: (self director: #({#emits, raws, #ok}))
+    start := Time monotonic: #millisecond
+    run turn: "one" title: "T"
+    self.owner perform: #awaitTurn: withArguments: #(1) timeout: 25000
+    ms := (Time monotonic: #millisecond) - start
+    self assert: ms < 5000
+    self assert: self.owner activities size <= ((ms div: RunAttempt tellEveryMs) + 2)
+    self.owner activity steps do: [:s | self assert: s what size <= AgentStep shownSize]
+    self end: run
+
+  /// The sink runs in the backend, so it must neither wait nor pile up messages.
+  testAnAttemptThatDoesNotKeepUpIsSpared =>
+    slow := Holder spawn
+    Erlang sys suspend: slow pid
+    sink := RunEventSink run: self.owner pid attempt: slow pid tag: Reference new
+    1000 timesRepeat: [sink value: #{"method" => "x", "raw" => (self runs: "ls"), "usage" => nil}]
+    {_, waiting} := Erlang erlang process_info: slow pid item: #message_queue_len
+    self assert: waiting <= (RunEventSink maxWaiting + 1)
+    slow kill
+
+  // --- Old and new code ---
+
+  /// The sink is new, as the backend calls whatever is loaded, and its attempt is not: an
+  /// attempt of an earlier build knows neither the message nor what is in the table.
+  testAnAttemptIgnoresWhatItDoesNotKnow =>
+    d := self director: #(#held, {#emits, #((self runs: "just test")), #ok})
+    run := self start: d
+    run turn: "one" title: "T"
+    d perform: #awaitHeld withArguments: #() timeout: 5000
+    attempt := Erlang maps get: #attempt map: (Erlang sys get_state: run pid)
+    attempt pid send: {#newsOfALaterBuild, #("x")}
+    run pid send: {
+      #attempt,
+      (Erlang maps get: #tag map: (Erlang sys get_state: run pid)),
+      {#later, 1}
+    }
+    self.owner pid send: {#activityOfALaterBuild, 1}
+    d releaseStep
+    run turn: "two" title: "T"
+    run finish
+    out := self.owner perform: #awaitOutcome withArguments: #() timeout: 25000
+    self assert: out status equals: #completed
+    self assert: out attempts equals: 1
+    self assert: out completedTurns equals: 2
