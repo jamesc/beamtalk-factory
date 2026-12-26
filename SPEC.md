@@ -230,8 +230,10 @@ variables of the service (`FactorySettings`):
 **Task.** A task is one piece of work entering the factory. Its actor holds
 the blueprint position and is the only writer of that task's journal. With no
 blueprint, a task is a single foreman run: one stage, named after the foreman,
-with the task's text as its only turn. A task that can't go on without a person is
-*held*: `status` says why and what to do, and `retry` lets it go on.
+with the task's text as its only turn. One that
+[waits for others](#tasks-that-wait-for-others) does nothing before those are done. A
+task that can't go on without a person is *held*: `status` says why and what to do, and
+`retry` lets it go on.
 
 **Definition.** A start has the store look at the tree first, so an edit made a
 moment ago counts. While the tree on disk is refused, no new task starts. Open
@@ -256,7 +258,10 @@ Events, with their required fields:
 
 ```text
 TaskCreated       source, prompt, target (the foreman); if it has one, number; with a
-                  blueprint also blueprint
+                  blueprint also blueprint; if it waits for others, after: their ids and
+                  numbers
+DependencyFound   task, state (met, failed, dropped, or waiting again), how; if the host
+                  was asked, each pull request with its state and the commit of its merge
 StageEntered      stage, attempt; in a blueprint also mode (child, inline, scope, service)
 RunEntered        run id, worker, scope: a new session for a scope's worker is about to start
 RunStarted        run id, worker, backend, backend session id, workspace
@@ -273,13 +278,14 @@ TaskCancelled     reason
 ```
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
-Files of tasks with a blueprint have format 2, all others format 1. Records that
+Files of tasks that wait for others have format 3, since an older build would start those
+at once; other tasks with a blueprint have format 2, all others format 1. Records that
 can't be read are moved aside. If whole records were lost that way, the task is
 held.
 
 **Recovery.** At start, the `Dispatcher` reads the journal and starts a `Task`
 actor for every task without a terminal event, at its recorded position. A
-task waiting at a gate simply waits again. A run that was interrupted resumes
+task waiting at a gate simply waits again, and so does one that waits for others. A run that was interrupted resumes
 its agent session by id in the same workspace if the journal has the id and the
 worker still has the same harness. Otherwise, a stage with a session of its own is
 entered again with the attempt number raised, and a scope's worker goes on in a new
@@ -371,6 +377,34 @@ the only one so far, GitLab is meant to follow.
 What stays: a pushed branch can run code in the repository's CI, and what runs outside a
 sandbox, such as setup commands, MCP servers and an agent's tests, can answer the question, and read the token in the environment of the
 service, or of git while that talks to GitHub.
+
+### Tasks that wait for others
+
+`factory start --after 12,13` starts a task that waits for tasks of the same factory. It
+has an actor and a journal, but no run, no slot and no workspace, so that its clone has
+their merged work. The list is in `TaskCreated` and names tasks that existed then, so there
+are no cycles.
+
+A dependency is **met** when the task is completed and its pull requests, the last of each
+repository, are merged. If its blueprint never came to a stage that pushes, its end is
+enough. It has **failed** when the task failed or was cancelled, a pull request was closed
+without a merge, or the task came to such a stage and ended without a pull request: its work
+isn't in the default branch, so a person has to say whether that matters. Then the waiting
+task is held. A person retries it, which looks again and so finds a pull request that was
+reopened; lets it go on without that dependency (**dropped**); or cancels it.
+
+The waiting task is the only writer of what was found (`DependencyFound`), and nothing
+follows from a finding before it is on disk. A dependency that is met or dropped is never
+looked at again. The other task's journal isn't touched, since it is closed.
+
+The `Dispatcher` finds out, as it knows who waits for what (`AwaitedTasks`, in memory only:
+the tasks say it again after a restart or a crash). It reads the other task's journal, and
+asks the host in a process of its own (`MergeJob`), one at a time, through `CodeForge` and
+with the token of the operator's permissions file. It asks about each task's pull requests at
+most once a minute for all that wait, about those of one task every 5 seconds at most, and
+about none if nobody waits. No answer, a missing token or a missing entry is neither met nor failed: it is
+the reason of the waiting task, and the next question comes later each time, up to 15
+minutes.
 
 ### Dashboard, JSON API and the command `factory`
 
@@ -490,7 +524,7 @@ carry more operational detail.
 ## Decided
 
 By the owner, on the questions this document first left open (1 to 5 on 2026-12-21, 6 and 7
-on 2026-12-23):
+on 2026-12-23, 9 to 11 on 2026-12-26):
 
 1. **Where gates surface.** On the dashboard first, and with phase 4 also as a
    comment on the Linear issue, with the reply read back as the answer. Both give the
@@ -512,6 +546,12 @@ on 2026-12-23):
    one the next, per data directory, and writes it into `TaskCreated`; there is no
    counter besides the journal. A start that fails can leave a gap. Numbers end at 99999,
    since more digits would look like a part of an id.
+9. **When a dependency is met.** When its pull request is merged, not when it is opened. So
+   the service goes on asking the host after that task has ended, but only while a task
+   waits for it.
+10. **When a dependency fails.** The tasks that wait for it are held and the owner is asked.
+    They are not cancelled.
+11. **What a task can wait for.** Only other tasks of the same factory for now.
 
 Also a consideration of the owner's, with no work planned: the factory may one day use
 the GitLab Duo CLI as an agent backend and GitLab flows to run a blueprint. So

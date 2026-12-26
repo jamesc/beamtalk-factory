@@ -40,6 +40,17 @@ TestCase subclass: PushTaskTest
 
   answer: request from: seen =>
     posted := request method asString uppercase =:= "POST"
+    (request path =:= "/repos/acme/app/pulls/7") ifTrue: [
+      state := (seen includesKey: #merged)
+        ifTrue: [
+          "\{""state"":""closed"",""merged_at"":""2026-01-01T00:00:00Z"",""merge_commit_sha"":""{seen at: #merged}"","
+        ]
+        ifFalse: ["\{""state"":""open"",""merged_at"":null,"]
+      ^HTTPResponse new: #{
+        #status => 200,
+        #body => state ++ """html_url"":""https://github.com/acme/app/pull/7""}"
+      }
+    ]
     (posted not and: [seen includesKey: #merged]) ifTrue: [
       head := "\{""sha"":""{seen at: #merged}"",""ref"":""{seen at: #branch}"",""repo"":\{""full_name"":""acme/app""}}"
       pull := "\{""state"":""closed"",""merged_at"":""2026-01-01T00:00:00Z"",""html_url"":""https://github.com/acme/app/pull/7"",""head"":{head}}"
@@ -97,7 +108,8 @@ TestCase subclass: PushTaskTest
       undo := ((self.seen includesKey: #mends) and: [has value: "x.yml"])
         ifTrue: ["git reset --quiet --hard HEAD~1 && "]
         ifFalse: [""]
-      script := "cd */app && {undo}n=$(git rev-list --count HEAD) && echo $n > change-$n.txt && git add -A && {self git} commit --quiet -m ""Change $n"""
+      // The newest clone is that of the task whose turn it is.
+      script := "cd $(ls -dt */app | head -1) && {undo}n=$(git rev-list --count HEAD) && echo $n > change-$n.txt && git add -A && {self git} commit --quiet -m ""Change $n"""
       done := TestGit sh: script in: dir root: self.site ++ "/tool"
       ^{#says, (done succeeded ifTrue: ["committed"] ifFalse: [done output])}
     ]
@@ -131,7 +143,10 @@ TestCase subclass: PushTaskTest
       |> withPermissions: (s permissions withPushes: #{"acme/app" => permission})
       |> withRunOptions: (s runOptions at: #repositories put: #(clone))
 
-  with: permission =>
+  with: permission => self with: permission merges: 60000
+
+  /// The host is asked about each awaited pull request every `ms`.
+  with: permission merges: ms =>
     base := TaskFixture newBase
     director := RunStubDirector spawnWith: #{
       #sessions => #(self agentsOn: base ++ "/data/workspaces")
@@ -141,7 +156,7 @@ TestCase subclass: PushTaskTest
     TaskFixture write: "stub" of: "helper" in: settings root
     made := TaskFixture
       on: base
-      settings: (self tweak: settings permission: permission)
+      settings: ((self tweak: settings permission: permission) withMergeCheckMs: ms)
       director: director
       writer: nil
     self.holder keep: made
@@ -643,6 +658,27 @@ TestCase subclass: PushTaskTest
     self assert: (self.fx kinds: id) last equals: #TaskCancelled
     self deny: job isAlive
     self.seen removeKey: #blocked
+
+  /// The task that waits has no clone before the merge, and then one with the work.
+  testATaskThatWaitsStartsFromTheMergedWork =>
+    self.fx := self with: self permission merges: 50
+    id := self asking
+    next := self.fx dispatcher start: "Use the file" after: #(id)
+    self answer: id text: "yes"
+    self.fx awaitClosed: id
+    self.fx
+      until: [((self.fx statusOf: next) reason ifNil: [""]) includesSubstring: "is not merged"]
+    self assert: (self.fx phaseOf: next) equals: #waiting
+    self deny: (File isDirectory: "{self.fx settings workspacesDir}/{next}")
+    head := self pushed: id
+    self sh: "git update-ref refs/heads/main {head}" in: self.site ++ "/acme/app.git"
+    self.seen at: #merged put: head
+    self awaitGate: next
+    self assert: (self sh: "git log --format=%H -1 HEAD~1" in: (self clone: next)) equals: head
+    #(found) := self events: #DependencyFound of: next
+    #(pull) := found data at: "pullRequests"
+    self assert: (pull at: "commit") equals: head
+    self assertNoToken
 
   /// The service was killed after its push, and the pull request was merged since. Then
   /// the default branch has the commit, and there would be nothing to push.

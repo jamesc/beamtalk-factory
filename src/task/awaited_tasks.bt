@@ -1,0 +1,90 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// AwaitedTasks — which tasks wait for which others, and when the code host may be
+/// asked about the pull requests of those.
+///
+/// However many tasks wait for the same one, the host is asked once for all. It is
+/// asked about each at most every `intervalMs`, and about any at most every
+/// `gapMs`. If it doesn't say, the interval doubles each time, up to
+/// `maxIntervals` of them.
+///
+/// Plain data: each change answers a new value. `now` is in milliseconds.
+typed Value subclass: AwaitedTasks
+  field: intervalMs :: Integer = 60000
+  /// By the task that waits.
+  field: wanted :: Dictionary(String, List(String)) = #{}
+  /// The addresses of the pull requests, by awaited task that is over.
+  field: pulls :: Dictionary(String, List(String)) = #{}
+  /// What people call those.
+  field: names :: Dictionary(String, String) = #{}
+  /// The last that was found out about each awaited task.
+  field: news :: Dictionary(String, DependencyFinding) = #{}
+  /// When the host may be asked about each again; at once if it isn't here.
+  field: due :: Dictionary(String, Integer) = #{}
+  /// How often in a row the host didn't say.
+  field: failures :: Dictionary(String, Integer) = #{}
+  /// When it may be asked about any, or nil before the first time.
+  field: nextAsk :: Integer | Nil = nil
+
+  class maxIntervals -> Integer => 15
+
+  gapMs -> Integer => (self.intervalMs div: 12) max: 1
+
+  isEmpty -> Boolean => self.wanted isEmpty
+
+  /// The tasks that some other waits for, each once.
+  all -> List(String) =>
+    (self.wanted values asList flatMap: [:ids :: List(String) | ids]) unique sort
+
+  waitersFor: id :: String -> List(String) =>
+    (self.wanted keys asList select: [:waiter | (self.wanted at: waiter) includes: id]) sort
+
+  /// `waiter` waits for exactly `ids` from now on. Nothing is kept of a task that
+  /// nobody waits for.
+  task: waiter :: String waitsFor: ids :: List(String) -> AwaitedTasks =>
+    next := ids isEmpty
+      ifTrue: [self.wanted removeKey: waiter]
+      ifFalse: [self.wanted at: waiter put: ids]
+    (self withWanted: next) pruned
+
+  /// It is known how it stands with `id`, so nobody waits for it now.
+  settled: id :: String -> AwaitedTasks =>
+    left := self.wanted collect: [:ids | ids reject: [:each | each =:= id]]
+    (self withWanted: (left reject: [:ids | ids isEmpty])) pruned
+
+  pruned -> AwaitedTasks =>
+    gone := (self.pulls keys asList ++ self.news keys asList ++ self.due keys asList
+      ++ self.failures keys asList
+    ) unique
+      reject: [:id | self all includes: id]
+    gone
+      inject: self
+      into: [:next :: AwaitedTasks :id |
+        next withPulls: (next pulls removeKey: id)
+          |> withNames: (next names removeKey: id)
+          |> withNews: (next news removeKey: id)
+          |> withDue: (next due removeKey: id)
+          |> withFailures: (next failures removeKey: id)
+      ]
+
+  /// The task to ask the host about now, the one that is due the longest; or nil.
+  dueAt: now :: Integer -> String | Nil =>
+    next := self.nextAsk
+    (next notNil and: [now < next]) ifTrue: [^nil]
+    since := [:id :: String | self.due at: id ifAbsent: [0]]
+    self.pulls keys asList sort
+      inject: nil
+      into: [:first :: (String | Nil) :id |
+        later := first notNil and: [(since value: first) <= (since value: id)]
+        ((self.due at: id ifAbsent: [now]) > now or: [later]) ifTrue: [first] ifFalse: [id]
+      ]
+
+  /// The host has said something about `id`, or if not `isSure`, it hasn't.
+  asked: id :: String at: now :: Integer isSure: isSure :: Boolean -> AwaitedTasks =>
+    count := isSure ifTrue: [0] ifFalse: [(self.failures at: id ifAbsent: [0]) + 1]
+    times := count < 2
+      ifTrue: [1]
+      ifFalse: [(1 bitShift: ((count - 1) min: 10)) min: AwaitedTasks maxIntervals]
+    self withFailures: (self.failures at: id put: count)
+      |> withDue: (self.due at: id put: now + (self.intervalMs * times))

@@ -49,6 +49,11 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// otherwise, the task first asks a person, as at a gate. If the job, this actor or
 /// the node dies, it is all done again; what was pushed already stays as it is.
 ///
+/// **After other tasks.** One that waits for others (`Dependency`) has no slot, no
+/// run and no workspace before the first stage. The dispatcher finds out how it
+/// stands with them (`dependency:`); each result goes into the journal before
+/// anything follows from it. If one of them has failed, the task is held.
+///
 /// **Limit.** After `maxAttempts` attempts or resumes in a row without a
 /// completed turn (counted from the journal, so restarts don't reset it) the
 /// task is held.
@@ -128,6 +133,14 @@ typed Server subclass: Task
 
   /// What the agents were refused since the last turn that ended.
   state: refused :: RefusedCalls = RefusedCalls new
+
+  // The tasks it waits for.
+  /// Those that the dispatcher was told of.
+  state: awaited :: List(String) = #()
+  /// What it last said about each that it still waits for.
+  state: news :: Dictionary(String, String) = #{}
+  /// Those that failed and that a person's retry has looked at again.
+  state: asksAgain :: List(String) = #()
 
   // Not getting on.
   /// Runs in a row that found the workspace in use.
@@ -223,6 +236,15 @@ typed Server subclass: Task
       gate: self openedGate
       refused: self allRefused lines
       number: self number
+      after: self after
+
+  /// With the news about those that it still waits for.
+  after -> List(Dependency) =>
+    self.position after
+      collect: [:d :: Dependency | d state =:= #waiting ifTrue: [self informed: d] ifFalse: [d]]
+
+  informed: d :: Dependency -> Dependency =>
+    d withHow: (self.news at: d taskId ifAbsent: [d how])
 
   /// Also what is on its way to the journal.
   allRefused -> RefusedCalls =>
@@ -267,6 +289,8 @@ typed Server subclass: Task
     self.goAhead := true
     self.retried := true
     self.pushFailures := 0
+    changeable := self.position after select: [:d :: Dependency | d mayChange]
+    self.asksAgain := changeable collect: [:d :: Dependency | d taskId]
     // What the last run came to may be long out of date.
     self.outcome := nil
     self load
@@ -538,6 +562,9 @@ typed Server subclass: Task
     self apply: event
     self.outbox := self.outbox rest
     event kind =:= #GateAnswered ifTrue: [self answered: nil]
+    // Also what a person said about them.
+    (event kind =:= #DependencyFound and: [self hasFindingsToWrite not])
+      ifTrue: [self answered: nil]
     (#(#RunTurnCompleted, #StageEntered) includes: event kind) ifTrue: [self.goAhead := false]
     starter := self.starter
     starter isNil ifFalse: [
@@ -646,6 +673,7 @@ typed Server subclass: Task
     walk := self.walk
     // An earlier build left the task here.
     (walk isNil or: [self.position isOld]) ifTrue: [^self load]
+    self isFreeToStart ifFalse: [^nil]
     // Before the walk is asked: it may want to hold the task for a question that
     // this run was about to ask again.
     self settleOutcome ifFalse: [^nil]
@@ -655,6 +683,116 @@ typed Server subclass: Task
       other -> self carryOut: other
     ]
     nil
+
+  // --- Waiting for other tasks ---
+
+  /// For a dispatcher that takes this task over.
+  awaited -> List(String) => self.awaited
+
+  /// Whether it waits for no other task, or no longer. If it does, sees to it that
+  /// it comes back here. Dependencies are settled before the first stage, so later
+  /// on this is always true.
+  isFreeToStart -> Boolean =>
+    open := self.position after reject: [:d :: Dependency | d isSettled]
+    open isEmpty ifTrue: [
+      self.awaited isEmpty ifFalse: [self.waitingFor := nil]
+      self await: #()
+      ^true
+    ]
+    failed := open select: [:d :: Dependency |
+      d state =:= #failed and: [(self.asksAgain includes: d taskId) not]
+    ]
+    failed isEmpty ifFalse: [
+      self holdForFailed: failed
+      ^false
+    ]
+    self await: (open collect: [:d :: Dependency | d taskId])
+    self.waitingFor := self whyNotFree
+    false
+
+  /// Tells the dispatcher which tasks this one waits for now.
+  await: ids :: List(String) -> Nil =>
+    ids =:= self.awaited ifTrue: [^nil]
+    self.awaited := ids
+    self.dispatcher task: self.taskId waitsFor: ids!
+    nil
+
+  whyNotFree -> String =>
+    open := self.position after select: [:d :: Dependency | self.awaited includes: d taskId]
+    (open collect: [:d :: Dependency | (self currentOf: d) why]) join: "; "
+
+  /// Without what was recorded of one that is being looked at again.
+  currentOf: d :: Dependency -> Dependency =>
+    self informed: (d state =:= #failed ifTrue: [d withHow: ""] ifFalse: [d])
+
+  holdForFailed: failed :: List(Dependency) -> Nil =>
+    names := (failed collect: [:d :: Dependency | d shortName]) join: ","
+    again := (failed allSatisfy: [:d :: Dependency | d mayChange])
+      ifTrue: ["reopen that pull request and retry this task, which then waits for the merge; or "]
+      ifFalse: [""]
+    self
+      holdFor: "it waits for other tasks, and {(failed collect: [:d :: Dependency | d how]) join: "; "}"
+      action: "{again}retry this task with --without {names} to go on without that, or cancel it"
+
+  /// What the dispatcher found out about a task that this one waits for. A result is
+  /// recorded; that nothing is decided yet only shows in the status.
+  dependency: found :: DependencyFinding -> Nil =>
+    id := found taskId
+    ((self.awaited includes: id) and: [self isHeld not and: [self.cancelling not]]) ifFalse: [^nil]
+    // It may be out of date already. A result is always taken, as it comes only once.
+    (found state =:= #waiting and: [self isWritingAbout: id]) ifTrue: [^nil]
+    known := self.position after detect: [:d :: Dependency | d taskId =:= id] ifNone: [nil]
+    known isNil ifTrue: [^nil]
+    reopened := known state =:= #failed and: [found isSure]
+    (found state =/= #waiting or: [reopened]) ifTrue: [
+      self.news := self.news removeKey: id
+      self.asksAgain := self.asksAgain reject: [:each | each =:= id]
+      ^self write: found event
+    ]
+    self.news := self.news at: id put: found how
+    self.waitingFor := self whyNotFree
+    nil
+
+  isWritingAbout: id :: String -> Boolean =>
+    self.outbox anySatisfy: [:e :: JournalEvent |
+      e kind =:= #DependencyFound and: [(e data at: "task") =:= id]
+    ]
+
+  hasFindingsToWrite -> Boolean =>
+    self.outbox anySatisfy: [:e :: JournalEvent | e kind =:= #DependencyFound]
+
+  /// A person lets it go on without `ids`. `waiter` hears true once that is on disk.
+  goOnWithout: ids :: List(String) for: waiter :: ReplyTo -> Nil =>
+    open := self.position after reject: [:d :: Dependency | d isSettled]
+    named := open select: [:d :: Dependency | ids includes: d taskId]
+    why := self.cancelling
+      ifTrue: ["task {self.taskId} is being cancelled"]
+      ifFalse: [
+        (named isEmpty or: [named size < ids size])
+          ifTrue: ["task {self.taskId} doesn't wait for that any more; look at its status"]
+          ifFalse: [nil]
+      ]
+    why isNil ifFalse: [
+      refusal :: Error := FactoryError
+        kind: #argument_error
+        class: #Task
+        selector: #goOnWithout:
+        hint: why
+      waiter replyError: refusal
+      ^nil
+    ]
+    self.answerers := self.answerers add: waiter
+    events := named collect: [:d :: Dependency |
+      JournalEvent
+        dependencyFound: d taskId
+        state: #dropped
+        how: "a person let it go on without {d name}"
+        pullRequests: #()
+    ]
+    self.outbox := self.outbox ++ events
+    self isHeld ifFalse: [^self pump]
+    self unhold
+    self load
 
   hold: decision :: HoldTask -> Nil =>
     next := decision otherwise
@@ -941,6 +1079,8 @@ typed Server subclass: Task
     self.heldFor := why
     self.heldAction := action
     self.waitingFor := nil
+    // It hears nothing while it is held, so it asks again after that.
+    self await: #()
     Logger error: "task {self.taskId} is held: {why}; {action}"
     self retryRefused: "task {self.taskId} is still held: {why}; {action}"
     self answerNotRecorded: "the answer is not recorded, since task {self.taskId} is held now: {why}; {action}. Look at the task's status after that"

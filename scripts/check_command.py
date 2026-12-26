@@ -136,6 +136,20 @@ def check_all(factory, service, base):
     long = [line for line in out.split("\n") if len(line) > 80]
     check("status shows the tasks in 80 columns", code == 0 and "gate ok asks" in out and not long,
           (code, out, err))
+    code, answer = factory.json("start", "look at it", "--after", "g-111111")
+    waiting = answer.get("id", "none")
+    task = factory.await_status(waiting, "waiting")
+    code2, out, err = factory("status")
+    check("start --after waits for the other task",
+          code == 0 and task.get("status") == "waiting" and "after: g-111111 (waiting)" in out,
+          (code, answer, task, out, err))
+    code, out, err = factory("retry", waiting, "--without", "g-111111")
+    code2, out2, err2 = factory("watch", waiting)
+    check("retry --without lets it go on", code == 0 and "no longer waits" in out and "completed" in out2,
+          (code, out, err, code2, out2, err2))
+    code, out, err = factory("start", "p2", "--after", "nope")
+    check("start --after refuses an unknown task", code == 1 and "there is no task 'nope'" in err, (code, out, err))
+
     code, out, err = factory("status", cwd=base)
     check("the only service is found from any folder", code == 0, (code, out, err))
 
