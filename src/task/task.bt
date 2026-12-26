@@ -54,6 +54,11 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// the machine like a run. What came of it is on disk before anything follows from it. If
 /// the job, this actor or the node dies meanwhile, the check is run again.
 ///
+/// **The pull request.** A task that waits until that is green has no agent and no slot. A
+/// `PullWatch` asks the code host, and `status` says what it waits for. That the wait began, and
+/// what came of it, is in the journal. If the watch, this actor or the node dies, it is asked
+/// again.
+///
 /// **After other tasks.** One that waits for others (`Dependency`) has no slot, no
 /// run and no workspace before the first stage. The dispatcher finds out how it
 /// stands with them (`dependency:`); each result goes into the journal before
@@ -139,6 +144,11 @@ typed Server subclass: Task
   // The exit check.
   state: checkJob :: CheckJob | Nil = nil
   state: checkCall :: PendingCall | Nil = nil
+  /// The `PullWatch` that waits for the pull request.
+  state: pullWatch :: PullWatch | Nil = nil
+  state: pullCall :: PendingCall | Nil = nil
+  /// Whether the time for it was over, so that a retry gives it anew.
+  state: pullExpired :: Boolean = false
   /// That it starts is on disk, and nothing came of it yet.
   state: checkEntered :: Boolean = false
   /// Failures in a row to run one at all, that may go away.
@@ -489,6 +499,13 @@ typed Server subclass: Task
       self.checkJob := nil
       ^self checkEnded: checked
     ]
+    pull := self.pullCall
+    pulled := pull isNil ifTrue: [nil] ifFalse: [pull answerIn: msg]
+    pulled isNil ifFalse: [
+      self.pullCall := nil
+      self.pullWatch := nil
+      ^self pullEnded: pulled
+    ]
     call := self.call
     answer := call isNil ifTrue: [nil] ifFalse: [call answerIn: msg]
     answer isNil ifFalse: [
@@ -718,7 +735,7 @@ typed Server subclass: Task
       ^self write: ((JournalEvent taskCancelled: "cancelled by a person") by: self.canceller)
     ]
     (self.run notNil and: [self.asked notNil or: [self.ending]]) ifTrue: [^nil]
-    (self.pushCall isNil and: [self.checkCall isNil]) ifFalse: [^nil]
+    (self.pushCall isNil and: [self.checkCall isNil and: [self.pullCall isNil]]) ifFalse: [^nil]
     walk := self.walk
     // An earlier build left the task here.
     (walk isNil or: [self.position isOld]) ifTrue: [^self load]
@@ -868,6 +885,7 @@ typed Server subclass: Task
       _ :: FinishTask ->
         self endRun ifTrue: [self write: (JournalEvent taskCompleted: "completed")];
       x :: RunCheck -> self runCheck: x;
+      x :: AwaitPull -> self awaitPull: x;
       x :: HoldTask -> self hold: x
     ]
     nil
@@ -1059,6 +1077,61 @@ typed Server subclass: Task
           waitFor: why
           thenAfter: (self.settings backoff intervalForAttempt: self.checkFailures - 1)
       ]
+
+  // --- The pull request ---
+
+  /// Waits without an agent and without a slot, for as long as it takes.
+  awaitPull: x :: AwaitPull -> Nil =>
+    self endRun ifFalse: [^nil]
+    self releaseSlot
+    since := x since
+    (since isNil or: [self.pullExpired]) ifTrue: [
+      self.pullExpired := false
+      urls := x pulls collect: [:p :: PushedPull | p url]
+      ^self write: (JournalEvent pullRequestAwaited: x stage urls: urls)
+    ]
+    made := PullStep
+      of: x
+      since: (since ifNil: [0])
+      settings: self.settings
+      stepOf: [:worker :: String | self pushStepOf: worker]
+    made isError ifTrue: [^self waitFor: made error]
+    step := made unwrap
+    self.waitingFor := "it looks at {step urls}"
+    watch := PullWatch spawn
+    self.pullWatch := watch
+    self.pullCall := PendingCall send: #run:owner: to: watch withArguments: #(step, self)
+    nil
+
+  /// What the watch waits for; nobody needs to do anything about it.
+  pullSaid: why :: String -> Nil =>
+    self.pullCall isNil ifFalse: [self.waitingFor := why]
+    nil
+
+  pullEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.waitingFor := nil
+    answer match: [
+      Result ok: {#expired, why} -> [
+        self.pullExpired := true
+        self
+          holdFor: "the pull request was not green in time: {why}"
+          action: "look at the pull request, then retry the task, which gives it as much time again, or cancel it"
+      ] value;
+      Result ok: verdict :: PullVerdict -> self write: (verdict eventIn: (self stage ifNil: [""]));
+      Result error: e ->
+        self waitFor: ("the pull request can't be watched: {e hint ifNil: [e message]}" take: 1000);
+      _ -> nil
+    ]
+    nil
+
+  stopPull -> Nil =>
+    watch := self.pullWatch
+    call := self.pullCall
+    self.pullWatch := nil
+    self.pullCall := nil
+    call isNil ifFalse: [call cancel]
+    watch isNil ifFalse: [[watch kill] on: Error do: [:_ | nil]]
+    nil
 
   /// Its processes go with the job; see `CheckGuard`.
   stopCheck -> Nil =>
@@ -1335,6 +1408,7 @@ typed Server subclass: Task
   stopRun -> Nil =>
     self stopPush
     self stopCheck
+    self stopPull
     run := self.run
     run isNil ifTrue: [^nil]
     self.leaving := self.runRef
