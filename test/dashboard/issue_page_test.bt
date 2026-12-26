@@ -224,6 +224,114 @@ TestCase subclass: IssuePageTest
       assert: self.fx dispatcher askers
       equals: #(Asker who: "a user of the dashboard" through: "the dashboard")
 
+  // --- Telling it something ---
+  running: phase =>
+    self.fx dispatcher report: #(TaskStatus new: #{#taskId => "t-1", #phase => phase})
+
+  testATaskIsToldSomethingOnAPageOfItsOwn =>
+    self.fx write: "t-1" events: self wentBack
+    self running: #running
+    html := self page: "/tasks/t-1"
+    self has: html all: #("href=""/tasks/t-1/tell"">Tell it something …</a>")
+    self deny: (html includesSubstring: "What it was told")
+    asked := self page: "/tasks/t-1/tell"
+    self has: asked all: #("action=""/tasks/t-1/tell""", "<textarea name=""text""")
+    self deny: (asked includesSubstring: "http-equiv")
+    self deny: (asked includesSubstring: "no answer to the question")
+    done := self
+      form: "/tasks/t-1/tell"
+      fields: "token=secret-token&text=Keep+it+%3Csmall%3E.%0D%0ATwice."
+    self assert: done status equals: 303
+    self assert: (done headers includes: #("location", "/tasks/t-1"))
+    self
+      assert: self.fx dispatcher told
+      equals: #(
+        #(
+          "t-1",
+          Instruction
+            text: "Keep it <small>.\nTwice."
+            who: "a user of the dashboard"
+            through: "the dashboard"
+            event: 0
+            passed: #()
+        )
+      )
+
+  /// What was typed comes back, and is recorded only once a person sends it again.
+  testWhatIsRefusedIsNotLost =>
+    self.fx write: "t-1" events: self wentBack
+    self running: #running
+    evil := #(#("origin", "http://evil.example"))
+    foreign := self form: "/tasks/t-1/tell" fields: "token=secret-token&text=a" headers: evil
+    self assert: foreign status equals: 403
+    old := self form: "/tasks/t-1/tell" fields: "token=old&text=%0AKeep+%3C%2Ftextarea%3E"
+    self assert: old status equals: 403
+    self
+      has: old body
+      all: #("out of date, so nothing was recorded", ">\n\nKeep &lt;/textarea&gt;</textarea>")
+    self assert: self.fx dispatcher told equals: #()
+    self.fx dispatcher failWith: #argument_error
+    refused := self form: "/tasks/t-1/tell" fields: "token=secret-token&text=Keep"
+    self assert: refused status equals: 400
+    self has: refused body all: #("no luck", ">\nKeep</textarea>", "value=""secret-token""")
+    self assert: self.fx dispatcher told equals: #()
+    self assert: (self form: "/tasks/t-9/tell" fields: "token=old&text=a") status equals: 404
+    self assert: (self.fx get: "/tasks/t-9/tell") status equals: 404
+
+  testWhetherAnInstructionWaitsIsShown =>
+    ann := Instruction text: "Keep it." who: "ann" through: "the CLI" event: 0 passed: #()
+    bob := Instruction text: "No <b>." who: "bob" through: "the dashboard" event: 0 passed: #()
+    events := self wentBack add: ann asEvent
+    first := events size
+    more := #(
+      (JournalEvent instructionPassedOn: #(first) stage: "build" runId: "w-1"),
+      (JournalEvent instructionPassedOn: #(first) stage: "verify" runId: "w-1"),
+      (JournalEvent instructionPassedOn: #(first) stage: "build" runId: "w-1"),
+      bob asEvent
+    )
+    self.fx write: "t-1" events: events ++ more
+    #(
+      {#running, "Waits until the present turn is over"},
+      {#held, "Waits until you let the task go on"},
+      {#gate, "Waits for the next stage, which starts once the question is answered"},
+      {#queued, "Waits for the next turn"}
+    )
+      do: [:pair |
+        {phase, state} := pair
+        self running: phase
+        #("/tasks/t-1", "/tasks/t-1/tell") do: [:path |
+          self
+            has: (self page: path)
+            all: #(
+              "<div class=""text"">No &lt;b&gt;.</div><small class=""muted"">bob through the dashboard. {state}</small>",
+              "ann through the CLI. Passed on to: Build it, verify</small>"
+            )
+        ]
+      ]
+    self has: (self page: "/tasks/t-1/tell") all: #("Tell the task something")
+    json := (Json parse: (self.fx get: "/api/tasks/t-1") body) unwrap
+    told := json at: "instructions"
+    self assert: (told collect: [:i | i at: "waits"]) equals: #(false, true)
+    self assert: (told first at: "passedOn") first equals: #{"stage" => "build", "runId" => "w-1"}
+
+  testAtAGateThePageSaysThatItIsNoAnswer =>
+    self.fx write: "t-1" events: self wentBack
+    self running: #gate
+    self
+      has: (self page: "/tasks/t-1/tell")
+      all: #("This is no answer to the question that is open.")
+
+  testATaskThatIsOverIsToldNothing =>
+    bob := Instruction text: "Late." who: "bob" through: "x" event: 0 passed: #()
+    ends := #(bob asEvent, JournalEvent taskFailed: "no luck")
+    self.fx write: "t-1" events: self wentBack ++ ends
+    html := self page: "/tasks/t-1"
+    self deny: (html includesSubstring: "/tell")
+    self has: html all: #("No agent got it before the task was over")
+    late := self page: "/tasks/t-1/tell"
+    self has: late all: #("The task is over (failed)")
+    self deny: (late includesSubstring: "<form")
+
   testATaskThatIsOverIsNotCancelled =>
     self.fx write: "t-1" events: self wentBack ++ #(JournalEvent taskFailed: "no luck")
     self deny: ((self page: "/tasks/t-1") includesSubstring: "/cancel")
