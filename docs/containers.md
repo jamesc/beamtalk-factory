@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Nothing of it is built yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Step 1 is built; nobody can turn containers on yet. See the [steps](#steps).
 
 ## The owner's decisions
 
@@ -114,8 +114,10 @@ Small, so that Kubernetes could stand behind it, though that isn't planned:
 | `leftovers` | The labels of all that still runs |
 | `ended:` | Why it ended: exit code, memory, processes, time or a stop |
 | `missing` | What this machine lacks, for `factory check` |
+| `wordsForAgentIn:environment:` | The words to put before an agent's command, see below |
 
-Two classes have it: one that starts programs as today, and one for Podman.
+Two classes have it: one that starts programs as today (`LocalPrograms`), and one for Podman, which isn't built yet. The mounts, hosts,
+names of keys and limits come to `start:` with that one.
 
 **What stays in `LocalRunner`:** the names of workspaces, the clone, the order of the setup commands, deadlines, the log and
 the masking. Only the place where it opens a `Subprocess`, and how it kills one, move behind the interface.

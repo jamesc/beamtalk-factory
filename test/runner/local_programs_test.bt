@@ -1,0 +1,174 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `LocalPrograms`, and the process groups in which it starts programs.
+LocalRunnerCase subclass: LocalProgramsTest
+  field: tmpDir = "target/bt-test-tmp/programs"
+
+  programs => LocalPrograms new
+
+  log => (File absolutePath: self.tmpDir) unwrap ++ "/log"
+
+  start: script => self start: script label: nil
+
+  start: script label: label =>
+    File writeAll: self log contents: ""
+    self assertOk: (self programs start: (ProgramStart new: #{
+      #program => "/bin/sh",
+      #arguments => #("-c", script, "zero", "two words"),
+      #directory => self.tmpDir,
+      #environment => (SecretEnv from: #{"PATH" => "/usr/bin:/bin", "GIVEN" => "yes"}),
+      #log => self log,
+      #timeoutMs => 20000,
+      #label => label
+    }
+    )
+    )
+
+  shell: script => (Subprocess open: "/bin/sh" args: #("-c", script)) unwrap
+
+  isLinux => File exists: "/proc/self/environ"
+
+  // --- start:, ended: ---
+  testAProgramGetsWhatItWasGivenAndNoMore =>
+    program := self
+      start: "pwd; echo $1; echo ""$GIVEN-$HOME-$FACTORY_CHECK""; echo bad >&2; cat; exit 7"
+    self waitFor: [program wait: 100]
+    end := self programs ended: program
+    self assert: end why equals: #exited
+    self assert: end exitCode equals: 7
+    self assert: program end
+    self assert: self printed rest equals: #("two words", "yes--", "bad")
+    self assert: (self printed first endsWith: "/bt-test-tmp/programs")
+
+  printed =>
+    (File readAll: self log) unwrap lines reject: [:line | line isEmpty]
+
+  testAProgramThatRunsHasNotEnded =>
+    program := self start: "exec sleep 600"
+    self assert: (self programs ended: program) isNil
+    self deny: (program wait: 50)
+    self assert: program group isAlive
+    self assert: program end
+    self deny: program group isAlive
+
+  testKillEndsTheWholeGroupAtOnce =>
+    program := self start: "trap '' TERM; sleep 600 & wait; sleep 600"
+    self assert: program kill
+    self waitFor: [program group isAlive not]
+    self assert: program end
+
+  testADirectoryThatIsNotThereIsAnError =>
+    started := self programs start: (ProgramStart new: #{
+      #program => "true",
+      #directory => self.tmpDir ++ "/none",
+      #environment => (SecretEnv from: #{}),
+      #log => self log,
+      #timeoutMs => 1000
+    }
+    )
+    self assert: (started isError or: [(self codeOf: started unwrap) =/= 0])
+
+  codeOf: program =>
+    self waitFor: [program wait: 100]
+    (self programs ended: program) exitCode
+
+  // --- stop:, leftovers ---
+  testStopFindsWhatLeftTheGroupByItsLabel =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    label := (Uuid v4) asString
+    other := (Uuid v4) asString
+    program := self start: "setsid sleep 600 & setsid sleep 600 & sleep 0.2" label: label
+    kept := self start: "exec sleep 600" label: other
+    program end
+    self assert: (self leftWith: label) size equals: 2
+    self assert: (self programs stop: label)
+    self assert: (self leftWith: label) equals: #()
+    self assert: (self leftWith: other) equals: #(kept group id printString)
+    kept end
+    self assert: (self programs stop: other)
+
+  leftWith: label =>
+    (self programs leftovers select: [:each | each label =:= label]) collect: [:each | each id]
+
+  /// `RunGuard` waits for what an earlier run left, and says so; nothing here ends it.
+  testAProgramWithoutALabelIsNoLeftover =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    program := self start: "exec sleep 600"
+    pid := program group id printString
+    self deny: (self programs leftovers anySatisfy: [:each | each id =:= pid])
+    program end
+
+  testLabelsAreReadFromTheEnvironment =>
+    zero := Binary fromIolist: #(0)
+    env := Binary fromIolist: #(
+      "A=1", zero, "FACTORY_CHECK=abc", zero, "FACTORY_CHECK=", zero, "XFACTORY_CHECK=d", zero,
+      "B=FACTORY_CHECK=e", zero
+    )
+    self assert: (CheckProcesses marksIn: env) equals: #("abc")
+    self assert: (CheckProcesses marksIn: Binary empty) equals: #()
+
+  testNothingElseIsNeededHere =>
+    self assert: self programs missing equals: #()
+    self assert: (self programs wordsForAgentIn: "/w" environment: #("PATH")) equals: #()
+
+  // --- Process groups ---
+  testAwaitGoneWaitsUsingProc => self assertGroupWaitedFor: "/proc"
+
+  testAwaitGoneWaitsWithoutProc =>
+    self assertGroupWaitedFor: self.tmpDir ++ "/no-proc"
+
+  assertGroupWaitedFor: procRoot :: String =>
+    proc := self shell: "echo $$; exec sleep 1"
+    group := (self programs groupOf: proc within: 20000) withProcRoot: procRoot
+    self assert: group isAliveByPs
+    self assert: group awaitGone
+    self deny: group isAliveByPs
+    proc close
+
+  /// So a command takes no longer than that if a broken `ps` calls its group alive.
+  testAwaitGoneGivesUpAfterFourSeconds =>
+    proc := self shell: "echo $$; exec sleep 600"
+    group := (self programs groupOf: proc within: 20000) withProcRoot: self.tmpDir ++ "/no-proc"
+    started := Time monotonic: #millisecond
+    self deny: group awaitGone
+    waited := (Time monotonic: #millisecond) - started
+    self assert: group isAliveByPs
+    group kill
+    proc close
+    self assert: (waited between: 4000 and: 9000)
+
+  /// Without it the group can be neither waited for nor killed.
+  testAProcessIdThatArrivesLateIsStillRead =>
+    proc := self shell: "sleep 3; echo 4242"
+    group := self programs groupOf: proc within: 20000
+    proc close
+    self assert: group id equals: 4242
+
+  testAProcessIdThatComesWithTheExitIsStillRead =>
+    @expect type
+    group := self programs groupOf: LateLineProcess spawn within: 20000
+    self assert: group id equals: 4242
+
+  testAProcessIdThatNeverComesIsNone =>
+    proc := self shell: "exec sleep 600"
+    group := self programs groupOf: proc within: 300
+    proc close
+    self assert: group isNil
+
+  /// `kill -- -1` would end every process of the user.
+  testNoGroupIsKilledThatCannotBeOne =>
+    #(1, 0, -5) do: [:id | self deny: (ProcessGroup new: #{#id => id}) kill]
+
+  // --- Who goes through it ---
+
+  /// Git is the service's own, and stays outside.
+  testOnlyTheSetupCommandsOfARunnerRunWhereTheWorkerDoes =>
+    noted := NotedPrograms file: (File absolutePath: self.tmpDir) unwrap ++ "/noted"
+    r := (self runner: #("echo one", "echo two > out.txt")) withPrograms: noted
+    ws := self
+      assertOk: (r prepare: "t-1" repositories: #(#{"url" => self makeRepo, "name" => "origin"}))
+    self assert: (File exists: (ws at: "path") ++ "/out.txt")
+    self
+      assert: noted lines
+      equals: #("start: /bin/sh -c echo one", "start: /bin/sh -c echo two > out.txt")
