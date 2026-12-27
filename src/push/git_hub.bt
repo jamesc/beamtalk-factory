@@ -7,7 +7,7 @@
 /// `workflows` if the operator allows changes to those. To follow the pull request it also has to
 /// read checks, commit statuses and actions, and to write actions if it may run a job again.
 ///
-/// `GitHubApi` does the requests, `GitHubReader` and `GitHubTalk` read what is said about a
+/// `ForgeApi` does the requests, `GitHubReader` and `GitHubTalk` read what is said about a
 /// pull request.
 typed Value subclass: GitHub
   /// Tests give a directory and a server of their own.
@@ -24,7 +24,9 @@ typed Value subclass: GitHub
   /// Not the `permissions` that the API has for a repository: with a fine-grained token these
   /// are those of its owner, whatever the token itself may do.
   whyNoPushTo: repository :: String token: token :: String -> Result(String | Nil, Exception) =>
-    (GitHubApi url: self.site) whyNoPushTo: repository token: token
+    (ForgeApi gitHub: self.site) whyNoPushTo: repository token: token
+
+  terms -> ForgeTerms => ForgeTerms gitHub
 
   pullRequestWith: commit :: String
       from: branch :: String
@@ -37,18 +39,17 @@ typed Value subclass: GitHub
       token: token :: String -> Result(FoundPull | Nil, Exception) =>
     (self pullsFrom: branch in: repository token: token) match: [
       Result error: e -> Result error: e;
-      Result ok: pulls -> [
-        open := pulls select: [:pull :: FoundPull | pull state =:= #open]
-        Result ok: (open isEmpty ifTrue: [nil] ifFalse: [open first])
-      ] value
+      Result ok: pulls -> Result ok: (FoundPulls all: pulls terms: self terms) open
     ]
 
   pullRequestFor: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
-    before := self knownFor: offer token: token
-    before match: [
-      Result ok: "" -> nil;
-      _ -> ^before
-    ]
+    FoundPulls
+      known: [
+        self find: offer commit from: offer branch in: offer repository orOpen: true token: token
+      ]
+      orOpen: [self open: offer token: token]
+
+  open: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
     fields := #{
       "title" => offer title,
       "body" => offer fullBody,
@@ -58,22 +59,9 @@ typed Value subclass: GitHub
     path := "/repos/{offer repository}/pulls"
     (self ask: #post path: path body: (Json generate: fields) token: token) match: [
       Result ok: made -> self addressIn: made;
-      Result error: e -> [
-        // GitHub refuses a second open one for a branch. Another job of this task, whose
-        // end nobody heard of, may have opened it just now.
-        after := self knownFor: offer token: token
-        after match: [
-          Result ok: url when: [url =/= ""] -> after;
-          _ -> Result error: e
-        ]
-      ] value
+      Result error: e -> Result error: e
     ]
 
-  knownFor: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
-    self find: offer commit from: offer branch in: offer repository orOpen: true token: token
-
-  /// "" if there is none. An open one comes before others. One that a person closed is an
-  /// error: they don't want it.
   find: commit :: String
       from: branch :: String
       in: repository :: String
@@ -81,12 +69,7 @@ typed Value subclass: GitHub
       token: token :: String -> Result(String, Exception) =>
     (self pullsFrom: branch in: repository token: token) match: [
       Result error: e -> Result error: e;
-      Result ok: ours -> [
-        fits := ours select: [:pull :: FoundPull |
-          pull commit =:= commit or: [anyOpen and: [pull state =:= #open]]
-        ]
-        self choose: fits
-      ] value
+      Result ok: pulls -> (FoundPulls all: pulls terms: self terms) with: commit orOpen: anyOpen
     ]
 
   /// All from `branch`, whatever their state.
@@ -110,15 +93,6 @@ typed Value subclass: GitHub
         );
       _ -> self failed: #resource_error because: "GitHub's answer could not be read"
     ]
-
-  choose: pulls :: List(FoundPull) -> Result(String, Exception) =>
-    #(#open, #merged) do: [:state |
-      pulls do: [:pull :: FoundPull | pull state =:= state ifTrue: [^Result ok: pull url]]
-    ]
-    pulls isEmpty ifTrue: [^Result ok: ""]
-    self
-      failed: #argument_error
-      because: "somebody closed the pull request of this commit, {pulls first url}; reopen it, or cancel the task"
 
   addressIn: pull :: JsonValue -> Result(String, Exception) =>
     pull match: [
@@ -156,7 +130,7 @@ typed Value subclass: GitHub
     repository isNil
       ifTrue: [^self failed: #argument_error because: "{url} is no pull request on GitHub"]
     base := "/repos/{repository}"
-    asker := GitHubReader api: (GitHubApi url: self.api) token: token
+    asker := GitHubReader api: (ForgeApi gitHub: self.api) token: token
     Result tryDo: [
       {pull, now} := (asker read: "{base}/pulls/{(url split: "/") last}" seen: seen) unwrap
       found := FoundPull from: pull
@@ -166,8 +140,8 @@ typed Value subclass: GitHub
         #url => url,
         #state => found state,
         #commit => found commit,
-        #base => (GitHubReader text: "ref" in: (GitHubReader at: #("base") in: pull)),
-        #conflict => ((GitHubReader at: #("mergeable") in: pull) match: [
+        #base => (ForgeJson text: "ref" in: (ForgeJson at: #("base") in: pull)),
+        #conflict => ((ForgeJson at: #("mergeable") in: pull) match: [
           _ :: True -> #no;
           _ :: False -> #yes;
           _ -> #unknown
@@ -183,7 +157,7 @@ typed Value subclass: GitHub
     repository := self repositoryOf: url
     repository isNil
       ifTrue: [^self failed: #argument_error because: "{url} is no pull request on GitHub"]
-    talk := GitHubTalk api: (GitHubApi url: self.api) token: token
+    talk := GitHubTalk api: (ForgeApi gitHub: self.api) token: token
     talk of: repository number: (url split: "/") last asInteger
 
   canWrite: login :: String
@@ -206,7 +180,7 @@ typed Value subclass: GitHub
       token: token :: String -> Result(String, Exception) =>
     check job isEmpty ifTrue: [^Result ok: ""]
     path := "/repos/{repository}/actions/jobs/{check job}/logs"
-    ((GitHubApi url: self.api) textAt: path token: token) match: [
+    ((ForgeApi gitHub: self.api) textAt: path token: token) match: [
       Result ok: text -> Result ok: (GitHubReader endOfLog: text);
       Result error: e -> Result error: e
     ]
@@ -229,13 +203,13 @@ typed Value subclass: GitHub
   resolve: thread :: PullThread
       saying: text :: String
       token: token :: String -> Result(Boolean, Exception) =>
-    (GitHubTalk api: (GitHubApi url: self.api) token: token) resolve: thread saying: text
+    (GitHubTalk api: (ForgeApi gitHub: self.api) token: token) resolve: thread saying: text
 
   ask: method :: Symbol
       path: path :: String
       body: body :: String
       token: token :: String -> Result(JsonValue, Exception) =>
-    (GitHubApi url: self.api) ask: method path: path body: body token: token
+    (ForgeApi gitHub: self.api) ask: method path: path body: body token: token
 
   failed: kind :: ExceptionKind because: why :: String -> Result(Never, Exception) =>
-    (GitHubApi url: self.api) failed: kind because: why
+    (ForgeApi gitHub: self.api) failed: kind because: why
