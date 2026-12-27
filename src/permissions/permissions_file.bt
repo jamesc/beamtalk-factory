@@ -26,6 +26,12 @@
 ///     bots: [some-reviewer[bot]]
 ///     resolve: false
 ///     rerun: false
+///   gitlab.com:group/subgroup/project:
+///     token: GITLAB_TOKEN
+/// codeForges:
+///   gitlab.example.com:
+///     type: gitlab
+///     url: http://127.0.0.1:8080/gitlab
 /// issues:
 ///   linear:
 ///     token: LINEAR_WRITE_KEY
@@ -33,9 +39,11 @@
 /// ```
 ///
 /// `push` is not about agents: it lets the service itself push to a repository, see
-/// `PushPermission`. Neither is `issues`, by which it writes to those of one team, see
-/// `TrackerPermission`. Every key may be left out. Whatever is not understood is a problem, and
-/// none is passed over: a key that is ignored could be one that was meant to narrow something.
+/// `PushPermission`. An entry without a host is on GitHub. `codeForges` says where other servers
+/// are, see `CodeForgesSection`. Neither is `issues` about agents, by which it writes to those of
+/// one team, see `TrackerPermission`. Every key may be left out. Whatever is not understood is a
+/// problem, and none is passed over: a key that is ignored could be one that was meant to narrow
+/// something.
 ///
 /// The file must lie outside the factory definition and the data directory. The
 /// first may come from a repository that others can change, and agents work in
@@ -132,7 +140,8 @@ typed Object subclass: PermissionsFile
   class lineFor: e :: LoadError -> String =>
     what := e kind match: [
       #duplicate_key -> "a key occurs twice";
-      #not_a_mapping -> "it must have the keys 'default', 'workers', 'push' or 'issues'";
+      #not_a_mapping ->
+        "it must have the keys 'default', 'workers', 'push', 'codeForges' or 'issues'";
       #multiple_documents -> "it must be one YAML document";
       _ -> "it is not valid YAML"
     ]
@@ -144,7 +153,7 @@ typed Object subclass: PermissionsFile
     map := whole removeKey: "containers"
     problems := self
       strangeKeysIn: map
-      known: #("default", "workers", "push", "issues")
+      known: #("default", "workers", "push", "codeForges", "issues")
       at: "the file"
     (hasContainers and: [unfinished not]) ifTrue: [problems := problems add: self notYet]
     hosts :: Dictionary(String, Object) := #{}
@@ -183,6 +192,13 @@ typed Object subclass: PermissionsFile
             ]
           ]
       ]
+    forges :: Dictionary(String, String) := #{}
+    (map includesKey: "codeForges") ifTrue: [
+      (CodeForgesSection from: (map at: "codeForges")) match: [
+        Result ok: found -> forges := found;
+        Result error: found -> problems := problems ++ found
+      ]
+    ]
     pushes := (self pushesIn: map) match: [
       Result ok: found -> found;
       Result error: found -> [
@@ -207,6 +223,7 @@ typed Object subclass: PermissionsFile
       #default => default,
       #workers => workers,
       #pushes => pushes,
+      #codeForges => forges,
       #tracker => tracker,
       #containers => containers
     }
@@ -226,23 +243,27 @@ typed Object subclass: PermissionsFile
     (map includesKey: "push") ifFalse: [^Result ok: #{}]
     given := (map at: "push") match: [
       d :: Dictionary -> d;
-      _ -> ^Result error: #("'push' must be a map from a repository, <owner>/<name>")
+      _ ->
+        ^Result error: #("'push' must be a map from a repository, <owner>/<name> or <host>:<path>")
     ]
     pushes :: Dictionary(String, PushPermission) := #{}
     problems :: List(String) := #()
     names := given keys asList
+    // Without those of entries that aren't right, whose problems are said anyway.
+    hosts := CodeForgesSection known ++ (self hostsIn: map)
     1
       to: names size
       do: [:n |
-        name := names at: n
-        (self isRepository: name)
-          ifFalse: [
-            problems := problems add: "key {n} of 'push' is not a repository, <owner>/<name>"
-          ]
+        written := names at: n
+        name := self repositoryIn: written among: hosts
+        name isEmpty
           ifTrue: [
+            problems := problems add: "key {n} of 'push' is not a repository, <owner>/<name> on GitHub or <host>:<path> with one of the hosts {hosts join: ", "}; another server with GitLab needs an entry in 'codeForges'"
+          ]
+          ifFalse: [
             (pushes keys anySatisfy: [:other :: String | other lowercase =:= name lowercase])
               ifTrue: [problems := problems add: "'push' has the repository '{name}' twice"]
-            (self push: (given at: name) at: "push '{name}'") match: [
+            (self push: (given at: written) at: "push '{name}'") match: [
               Result ok: p -> pushes := pushes at: name put: p;
               Result error: found -> problems := problems ++ found
             ]
@@ -291,11 +312,36 @@ typed Object subclass: PermissionsFile
       ifTrue: [#("the 'token' of {place} is a variable that other programs use")]
       ifFalse: [#()]
 
+  /// On GitHub.
   class isRepository: name :: Object -> Boolean =>
     name match: [
       s :: String -> s matchesRegex: "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+\\z";
       _ -> false
     ]
+
+  class hostsIn: map :: Dictionary -> List(String) =>
+    (map at: "codeForges" ifAbsent: [nil]) match: [
+      d :: Dictionary ->
+        d keys asList flatMap: [:key :: Object |
+          (CodeForgesSection problemWith: key) isNil ifTrue: [#("{key}")] ifFalse: [#()]
+        ];
+      _ -> #()
+    ]
+
+  /// The repository that `written` names, as `RepositoryName` has it, or "".
+  class repositoryIn: written :: Object among: hosts :: List(String) -> String =>
+    text := written match: [
+      s :: String -> s;
+      _ -> ^""
+    ]
+    host := (text includesSubstring: ":")
+      ifTrue: [(text split: ":") first lowercase]
+      ifFalse: ["github.com"]
+    path := (text includesSubstring: ":") ifTrue: [text drop: host size + 1] ifFalse: [text]
+    good := host =:= "github.com"
+      ifTrue: [self isRepository: path]
+      ifFalse: [(hosts includes: host) and: [RepositoryName isProject: path]]
+    good ifTrue: [RepositoryName on: host path: path] ifFalse: [""]
 
   class push: given :: Object at: place :: String -> Result(PushPermission, List(String)) =>
     map := given match: [
