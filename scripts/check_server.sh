@@ -202,6 +202,7 @@ first() {
   check "an agent doesn't see its files" as_agent "! ls /srv/neighbour && ! ls /neighbour"
   check "nor its programs" as_agent "! ps -eo user | grep -q neighbour"
   check "an agent reaches a program of its own" as_agent "python3 -m http.server --bind 127.0.0.1 18099 >/dev/null 2>&1 & sleep 1; curl -sS -o /dev/null http://127.0.0.1:18099/; s=\$?; kill \$!; exit \$s"
+  check "by the server's name too" as_agent "python3 -m http.server --bind 0.0.0.0 18098 >/dev/null 2>&1 & sleep 1; curl -sS -m 5 -o /dev/null http://\$(uname -n):18098/; s=\$?; kill \$!; exit \$s"
   check "a user in the group docker is refused" refuses_docker
   check "a second setup is quick and changes nothing" timeout 90 factory-server --yes setup
   check "agents can't change what runs" not runuser -u factory -- touch /opt/factory/current/x

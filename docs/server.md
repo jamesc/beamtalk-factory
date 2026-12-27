@@ -35,6 +35,8 @@ The script shuts off what it can. All of it counts for the service and for every
 | **Other users' programs** | their command lines | not visible |
 | **Docker** | nothing, if the user isn't in the group `docker` | nothing. The factory doesn't start if the user is in that group, or if the socket of Docker is open to everybody: whoever may use Docker is root on the server |
 
+A program of an agent reaches others of its own at `127.0.0.1` and by the server's name, but not by the server's private address.
+
 What stays: an agent that finds a hole in the kernel can break out of this. It also can't be told apart from the factory itself, whose
 dashboard it reaches. And **another app can reach the factory** in one case: a container with `--network host` can open the
 dashboard's port, and can make up a login on the second port. One in a normal Docker network can reach neither.
