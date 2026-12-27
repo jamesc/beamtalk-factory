@@ -1,0 +1,351 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What follows on the looks at a stage's result, and on the checks of its verdict; see
+/// docs/stage-contract.md, section 2.
+TestCase subclass: ResultCheckWalkTest
+
+  verdict: name to: target with: more =>
+    isGate := target startsWith: "gate:"
+    #{
+      "name" => name,
+      "stage" => (isGate ifTrue: [nil] ifFalse: [target]),
+      "gate" => (isGate ifTrue: [target drop: 5] ifFalse: [nil]),
+      "when" => "It is {name}."
+    } merge: more
+
+  checks: run =>
+    #{"checks" => #(#{"run" => run, "in" => "app", "timeoutMs" => 60000})}
+
+  /// `code`, `push`, `verify` of the foreman's scope, with the gate `big` for a verdict of `code`.
+  walk =>
+    done := self checks: "just test"
+    all := GraphFixture add: "big" as: "after" to: (self checks: "just all")
+    green := #{
+      "pullRequestCheck" => #{"otherwise" => "code", "timeoutMs" => 1000, "whenMerged" => "end"}
+    }
+    data := GraphFixture
+      scope: "foreman"
+      start: "code"
+      stages: #(
+        GraphFixture
+          leaf: "code"
+          worker: "coder"
+          to: #(#("push", "It is done."), #("end", "It isn't wanted."))
+          with: #{
+            "result" => #{
+              "gives" => "commits",
+              "ask" => "Is it small?",
+              "verdicts" => #(
+                self verdict: "done" to: "push" with: done,
+                self verdict: "large" to: "gate:big" with: #{},
+                self verdict: "kept" to: "push" with: all,
+                self verdict: "dropped" to: "end" with: #{"after" => "big"}
+              )
+            },
+            "gates" => #(GraphFixture gate: "big" when: "It is large.")
+          },
+        GraphFixture
+          leaf: "push"
+          worker: "publisher"
+          to: #(#("verify", "It is there."), #("code", "Red."), #("end", "Merged."))
+          with: #{
+            "result" => #{
+              "gives" => nil,
+              "verdicts" => #(self verdict: "pushed" to: "verify" with: #{})
+            }
+          },
+        GraphFixture
+          leaf: "verify"
+          worker: "reviewer"
+          to: #(#("code", "There is a mistake."), #("end", "There is none."))
+          with: #{
+            "result" => #{
+              "gives" => "findings",
+              "verdicts" => #(
+                self verdict: "clean" to: "end" with: green,
+                self verdict: "mend" to: "code" with: #{}
+              )
+            }
+          }
+      )
+    GraphFixture walk: data
+
+  say: text with: object => "{text}\n\n```json\n{Json generate: object}\n```"
+
+  done: text => self say: text with: #{"verdict" => "done"}
+
+  play: script => WalkPlayer play: self walk script: script
+
+  /// `count` times the same text.
+  times: count of: text => (1 to: count) collect: [:_ | text]
+
+  testTheResultIsLookedAtBeforeTheChecksOfItsVerdict =>
+    #[log, events, walk, prompts] := self play: #{
+      "stage code" => #(self done: "Did it.", self done: "Now with a test."),
+      "result code" => #("back: No test.", "accept"),
+      "check just test" => #("passed")
+    }
+    self
+      assert: (log drop: 2)
+      equals: #(
+        "stage code by coder in code-1", "look at done of code by foreman",
+        "stage code by coder in code-1", "look at done of code by foreman",
+        "check `just test` in app of code for coder", "complete code: Now with a test.",
+        "code -> push", "enter push 1 child", "stage push by publisher in push-1"
+      )
+    self assert: (prompts at: 2 |> includesSubstring: "> No test.")
+    self assert: (prompts at: 2 |> includesSubstring: "What the foreman found")
+    self assert: (prompts at: 2 |> includesSubstring: "> Did it.")
+    self assert: (prompts at: 2 |> includesSubstring: "End your message with one JSON object")
+    self assert: walk review last equals: nil
+    looks := events select: [:e | e kind =:= #ResultChecked]
+    self assert: (looks first data at: "verdict") equals: "done"
+    self assert: looks first version equals: 12
+
+  testTheForemanIsToldWhatItNeeds =>
+    #[_, _, walk, _] := self play: #{
+      "stage code" => #(self done: "Did it.", self done: "Only words changed."),
+      "result code" => #("back: No test.", "notRun: git is gone")
+    }
+    told := walk applying: ((JournalEvent
+      instructionGiven: "Keep it small."
+      who: "ann"
+      through: "a test"
+    ) stamped: 5 task: "t" at: 1
+    )
+    look := told next otherwise
+    self assert: look foreman equals: "foreman"
+    self assert: look when equals: "It is done."
+    self assert: look ask equals: "Is it small?"
+    self assert: look objections equals: #("No test.")
+    self deny: look isBack
+    self assert: ((look facts join: "\n") includesSubstring: "Keep it small.")
+
+  /// It is no agent's word, so it can't become a dispute: a person looks at the third.
+  testWrongFactsHoldTheTaskAfterThree =>
+    script := #{
+      "stage code" => (self times: 4 of: (self done: "Did it.")),
+      "result code" => #("wrong: no commit", "wrong: no commit", "wrong: still none")
+    }
+    #[log, _, walk, prompts] := self play: script
+    self
+      assert: log last
+      equals: "hold: the result of stage 'code' was wrong 3 times in a row, by what the service itself can see: still none"
+    self assert: (prompts last includesSubstring: "What the service found")
+    self assert: (walk next otherwise prompt includesSubstring: "> still none")
+
+  testALookThatCouldNotBeMadeHoldsTheTask =>
+    #[log, _, walk, _] := self play: #{
+      "stage code" => #(self done: "Did it."),
+      "result code" => #("notRun: git is gone")
+    }
+    self
+      assert: log last
+      equals: "hold: the result of stage 'code' could not be checked: git is gone"
+    self assert: (walk next otherwise isKindOf: CheckClaim)
+
+  testAnAnswerOfTheForemanThatIsNoUseIsNeverAYes =>
+    #[log, _, walk, _] := self play: #{
+      "stage code" => #(self done: "Did it."),
+      "result code" => (self times: 3 of: "unusable: no points")
+    }
+    self assert: log size equals: 7
+    self assert: (log last includesSubstring: "the foreman gave 3 answers in a row")
+    self assert: (log last includesSubstring: "no points")
+    self assert: (walk next otherwise isKindOf: CheckClaim)
+
+  /// After two in a row the third objection is a question, with both views.
+  testTheThirdObjectionIsAQuestionToTheOwner =>
+    script := #{
+      "stage code" => (self times: 4 of: (self done: "Did it.")),
+      "result code" => #("back: One.", "back: Two.", "back: Three."),
+      "check just test" => #("passed")
+    }
+    #[log, events, walk, _] := self play: script
+    self assert: (log drop: log size - 2) equals: #("open result", "wait at result")
+    opened := (events select: [:e | e kind =:= #GateOpened]) last
+    self assert: opened isAboutResult
+    prompt := opened data at: "prompt"
+    self assert: (prompt includesSubstring: "The worker says `done`:\nDid it.")
+    self assert: (prompt includesSubstring: "The foreman says:\nThree.")
+    self assert: walk openedGate answers equals: #("As the worker says", "As the foreman says")
+    self assert: (walk unclear: "yes") notNil
+    self assert: (walk unclear: "the foreman") notNil
+    self assert: (walk unclear: "As the foreman says") equals: nil
+    self assert: (walk unclear: "No: add the test that it asks for") equals: nil
+    // A question is for the agent that answers questions, and decides nothing.
+    hint := walk questionHint: "Why does the foreman say so?"
+    self assert: (hint includesSubstring: "say 'As the worker says' or 'As the foreman says'")
+    yes := WalkPlayer
+      play: walk
+      script: #{"gate result" => #("as the worker says"), "check just test" => #("passed")}
+    self
+      assert: (yes first take: 3)
+      equals: #(
+        "wait at result", "check `just test` in app of code for coder", "complete code: Did it."
+      )
+    // The foreman's reason goes to the worker, and it has two more tries.
+    no := WalkPlayer
+      play: walk
+      script: #{
+        "gate result" => #("As the foreman says", "As the worker says"),
+        "stage code" => (self times: 3 of: (self done: "Again.")),
+        "result code" => #("back: Four.", "back: Five.", "owner: Six.")
+      }
+    self assert: (no last first includesSubstring: "> Three.")
+    self deny: (no last first includesSubstring: "What a person says")
+    self assert: ((no first select: [:l | l =:= "open result"]) size) equals: 1
+    own := WalkPlayer
+      play: walk
+      script: #{"gate result" => #("Add only the first test."), "stage code" => #(self done: "So.")}
+    self assert: (own last first includesSubstring: "> Add only the first test.")
+    self assert: (own last first includesSubstring: "What a person says to that")
+
+  /// The reviewer's word stands until a person says so.
+  testAReviewersFindingsAreNeverSentBack =>
+    f := [:what | #{"must" => true, "where" => "a.py:3", "what" => what}]
+    said := self
+      say: ""
+      with: #{"verdict" => "mend", "findings" => #(f value: "It is slow.", f value: "It is empty.")}
+    doubt := CheckedResult new: #{
+      #by => #foreman,
+      #decision => #back,
+      #reason => "Neither holds.",
+      #doubted => #(1, 2)
+    }
+    #[log, _, walk, _] := WalkPlayer
+      play: self pushed
+      script: #{"stage verify" => #(said), "result verify" => #(doubt)}
+    self assert: (log drop: log size - 2) equals: #("open result", "wait at result")
+    open := walk openedGate
+    self assert: open answers equals: #("As the reviewer says", "As the foreman says")
+    self assert: (open prompt includesSubstring: "2. a.py:3: It is empty.")
+    self assert: (open prompt includesSubstring: "drops 1, 2. The verdict is `clean` then.")
+    reviewer := WalkPlayer
+      play: walk
+      script: #{"gate result" => #("As the reviewer says"), "stage code" => #()}
+    self assert: (reviewer first includes: "verify -> code")
+    foreman := WalkPlayer play: walk script: #{"gate result" => #("As the foreman says")}
+    // The verdict is another now, and so are its checks.
+    self assert: (foreman first drop: 1) equals: #("begin to wait in verify", "wait for 1")
+    #[log, _, _, _] := WalkPlayer play: (foreman at: 3) script: #{"pull verify" => #("green")}
+    self assert: (log drop: log size - 2) equals: #("verify -> end", "finish")
+    self deny: (log at: 2 |> includesSubstring: "slow")
+    own := WalkPlayer play: walk script: #{"gate result" => #("Look at b.py as well, please.")}
+    self assert: own first last equals: "stage verify by reviewer in verify-1"
+
+  /// It is no failure, and nobody is asked.
+  testAMergeWhileTheStageWaitsLeadsWhereTheVerdictSays =>
+    clean := self say: "" with: #{"verdict" => "clean", "findings" => #()}
+    go := [:pull |
+      #[log, _, _, _] := WalkPlayer
+        play: self pushed
+        script: #{"stage verify" => #(clean), "pull verify" => #(pull)}
+      log drop: log size - 2
+    ]
+    self assert: (go value: "merged") equals: #("verify -> end", "finish")
+    self assert: (go value: "red") equals: #("enter code 2 child", "stage code by coder in code-2")
+
+  /// The walk after `push` has opened a pull request.
+  pushed =>
+    #[_, _, walk, _] := self play: #{
+      "stage code" => #(self done: "Did it."),
+      "check just test" => #("passed")
+    }
+    walk applying: (JournalEvent
+      stageCompleted: "push"
+      outputs: #{"text" => "It is open.", "commit" => "c1", "pullRequest" => "u"}
+    )
+
+  /// The commands ran on another commit than was looked at, so all of it begins again.
+  testAnotherCommitMeansAnotherLook =>
+    other := CheckedResult new: #{
+      #by => #foreman,
+      #decision => #accept,
+      #reason => "Fine.",
+      #commits => #{"app" => "c0"}
+    }
+    #[log, _, _, _] := self play: #{
+      "stage code" => #(self done: "Did it."),
+      "result code" => #(other, "accept"),
+      "check just test" => #("passed", "passed")
+    }
+    self
+      assert: (log drop: 3 |> take: 5)
+      equals: #(
+        "look at done of code by foreman", "check `just test` in app of code for coder",
+        "look at done of code by foreman", "check `just test` in app of code for coder",
+        "complete code: Did it."
+      )
+
+  /// The question is asked anyway, so the foreman's doubt is shown there.
+  testWhereAGateOpensAnywayTheDoubtIsShownThere =>
+    script := #{
+      "stage code" => #(
+        self
+          say: "It is big."
+          with: #{
+            "verdict" => "large",
+            "questions" => #(#{"question" => "All of it?", "suggest" => "Yes."})
+          }
+      ),
+      "result code" => #("owner: It has two parts."),
+      "gate big" => #("Keep it."),
+      "route code" => #(WalkPlayer choose: "verdict:kept"),
+      "check just all" => #("passed")
+    }
+    #[log, events, _, _] := self play: script
+    self
+      assert: (log drop: 3)
+      equals: #(
+        "look at large of code by foreman",
+        "complete code: It is big.\n\nQuestions for the owner:\n- All of it?\n  Suggested: Yes.",
+        "open big", "wait at big", "route code by foreman in start",
+        "check `just all` in app of code for coder",
+        "complete code: It is big.\n\nQuestions for the owner:\n- All of it?\n  Suggested: Yes.",
+        "code -> push", "enter push 1 child", "stage push by publisher in push-1"
+      )
+    prompt := (events select: [:e | e kind =:= #GateOpened]) first data at: "prompt"
+    self assert: (prompt
+      includesSubstring: "The foreman checked the result and says:\nIt has two parts."
+    )
+
+  testWhatAPersonHasToDoHoldsOnlyOnceItWasLookedAt =>
+    stuck := self say: "" with: #{"verdict" => "stuck", "needs" => "Install jq."}
+    #[log, _, _, _] := self play: #{
+      "stage code" => #(stuck, stuck),
+      "result code" => #("back: jq is there.", "accept")
+    }
+    self
+      assert: (log drop: 3)
+      equals: #(
+        "look at stuck of code by foreman", "stage code by coder in code-1",
+        "look at stuck of code by foreman",
+        "hold: the agent of stage 'code' can't go on without a person: Install jq."
+      )
+
+  /// Values of an earlier build have no such fields until they are read again.
+  testAWalkOfAnEarlierBuildGoesOn =>
+    walk := GraphFixture walk: GraphFixture example
+    older := GraphFixture walk: (GraphFixture walk: walk without: #review) without: #decided
+    self assert: older decided equals: nil
+    self assert: older review equals: ResultReview new
+    self assert: (older next =:= walk next)
+
+  /// For whoever looks at a definition: its permissions, what the machine needs, its page.
+  testTheChecksOfAllVerdictsAreKnown =>
+    code := self walk stageNamed: "code"
+    found := (ResultWays checksOf: code) collect: [:each |
+      {field, checks} := each
+      {field, checks collect: [:c | c run]}
+    ]
+    self
+      assert: found
+      equals: #(
+        {"exitChecks", #()},
+        {"result.verdicts.done.checks", #("just test")},
+        {"result.verdicts.large.checks", #()},
+        {"result.verdicts.kept.checks", #("just all")},
+        {"result.verdicts.dropped.checks", #()}
+      )

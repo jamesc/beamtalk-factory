@@ -1,0 +1,135 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ResultReview — how it stands with the check of a stage's result, folded from the events of one
+/// visit to the stage.
+///
+/// `step` is what comes next:
+///
+/// - `#check`: the result has to be looked at.
+/// - `#mend`: the worker goes on with what was found.
+/// - `#ask`: the owner has to say who is right.
+/// - `#hold`: a person has to look before anything else.
+/// - `#go`: the result counts, and the commands of its verdict come next.
+///
+/// Facts that are wrong send the work back twice, and the third time in a row a person has to look.
+/// The foreman can send it back twice in a row, and the next objection is a question to the owner.
+/// An answer of the foreman that can't be used is asked for again twice.
+typed Value subclass: ResultReview
+  field: step :: #check | #mend | #ask | #hold | #go = #check
+  /// What was found last, about the result that the worker gave last.
+  field: last :: CheckedResult | Nil = nil
+  /// How often in a row the facts were wrong, the foreman sent it back, its answer was no use, and
+  /// the commit changed while the commands ran.
+  field: wrong :: Integer = 0
+  field: backs :: Integer = 0
+  field: unusable :: Integer = 0
+  field: moves :: Integer = 0
+  /// Why it came back before, the oldest first.
+  field: objections :: List(String) = #()
+  /// The owner's own words for the worker, if they were asked.
+  field: words :: GateAnswer | Nil = nil
+  /// Whether the owner has sided with the foreman against a reviewer, so that the findings are as
+  /// the foreman says.
+  field: isSettled :: Boolean = false
+
+  class maxRounds -> Integer => 3
+
+  class maxBacks -> Integer => 2
+
+  /// The name of the gate at which the owner is asked, and the answers with a meaning of their own.
+  class gate -> String => "result"
+
+  class asForeman -> String => "As the foreman says"
+
+  class asWorker: findings :: Boolean -> String =>
+    findings ifTrue: ["As the reviewer says"] ifFalse: ["As the worker says"]
+
+  /// Whether `text` may be meant for one of the two, but isn't.
+  class isUnclear: text :: String findings: findings :: Boolean -> Boolean =>
+    said := text trim lowercase
+    (#((self asWorker: findings) lowercase, self asForeman lowercase) includes: said)
+      ifTrue: [^false]
+    words := (said replaceAllRegex: "[^a-z]+" with: " ") trim
+    (words split: " ") size <= 4 and: [
+      words matchesRegex: "^(yes|yep|yeah|y|no|n|ok|okay|sure|approve|approved|revise|lgtm|go|as|worker|foreman|reviewer|the)( |$)"
+    ]
+
+  /// The worker has said something new, so all of it is looked at again.
+  claimed -> ResultReview =>
+    was := self.last
+    said := {self.words, was} match: [
+      {words :: GateAnswer, _} -> #("{words who} said: {words answer}");
+      {_, found :: CheckedResult} ->
+        found decision =:= #accept ifTrue: [#()] ifFalse: [#(found view)];
+      _ -> #()
+    ]
+    self withStep: #check
+      |> withLast: nil
+      |> withWords: nil
+      |> withIsSettled: false
+      |> withObjections: self.objections ++ said
+
+  /// `isReview` says whether the result has the findings of a reviewer, whom the foreman can't send
+  /// back, and `opensGate` whether a person is asked anyway.
+  checked: found :: CheckedResult
+      isReview: isReview :: Boolean
+      opensGate: opensGate :: Boolean -> ResultReview =>
+    here := self withLast: found
+    found decision matchExhaustive: [
+      #accept -> here withStep: #go |> withWrong: 0 |> withUnusable: 0;
+      #notRun -> here withStep: #hold;
+      #unusable -> [
+        count := self.unusable + 1
+        here withUnusable: count
+          |> withStep: (count % ResultReview maxRounds =:= 0 ifTrue: [#hold] ifFalse: [#check])
+      ] value;
+      #owner -> here withUnusable: 0 |> withStep: (opensGate ifTrue: [#go] ifFalse: [#ask]);
+      #back -> found by =:= #service
+        ifTrue: [
+          count := self.wrong + 1
+          here withWrong: count
+            |> withStep: (count % ResultReview maxRounds =:= 0 ifTrue: [#hold] ifFalse: [#mend])
+        ]
+        ifFalse: [here objected: isReview opensGate: opensGate]
+    ]
+
+  objected: isReview :: Boolean opensGate: opensGate :: Boolean -> ResultReview =>
+    here := self withWrong: 0 |> withUnusable: 0
+    (isReview not and: [self.backs < ResultReview maxBacks])
+      ifTrue: [^here withBacks: self.backs + 1 |> withStep: #mend]
+    here withStep: (opensGate ifTrue: [#go] ifFalse: [#ask])
+
+  /// The owner has answered.
+  answered: answer :: GateAnswer isReview: isReview :: Boolean -> ResultReview =>
+    said := answer answer trim lowercase
+    said =:= (ResultReview asWorker: isReview) lowercase ifTrue: [^self withStep: #go]
+    said =:= ResultReview asForeman lowercase
+      ifFalse: [^self withStep: #mend |> withBacks: 0 |> withWords: answer]
+    isReview
+      ifTrue: [self withStep: #go |> withIsSettled: true]
+      ifFalse: [self withStep: #mend |> withBacks: 0]
+
+  /// Whether the commands can't count, since one of them ran on `commit` of `directory`, and
+  /// something else was looked at.
+  isAbout: commit :: String | Nil in: directory :: String -> Boolean =>
+    found := self.last
+    found isNil ifTrue: [^true]
+    known := found commits at: directory ifAbsent: [nil]
+    known isNil or: [commit isNil or: [known =:= commit]]
+
+  /// What was looked at is no longer what is there.
+  moved -> ResultReview =>
+    count := self.moves + 1
+    here := self withMoves: count |> withIsSettled: false
+    count % ResultReview maxRounds =:= 0 ifFalse: [^here withStep: #check |> withLast: nil]
+    here withStep: #hold
+      |> withLast: (CheckedResult notRun: "the commit has changed {count} times while the checks of the stage ran, so they never were about the same work"
+      )
+
+  /// The view of the foreman for a person who is asked anyway, or nil if it had no doubt.
+  doubt -> String | Nil =>
+    found := self.last
+    (found isNil or: [found by =:= #service or: [found decision =:= #accept]])
+      ifTrue: [nil]
+      ifFalse: [found view]

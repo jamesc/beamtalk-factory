@@ -4,12 +4,12 @@
 /// What a walk says comes next.
 type Decision =
   | EnterStage | SendTurn | CompleteStage | TakeTransition | OpenGate | AwaitGate | FinishTask
-  | HoldTask | RunCheck | AwaitPull
+  | HoldTask | RunCheck | AwaitPull | CheckClaim
 
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
   | #start | #moving | #entering | #working | #asking | #mending | #heeding | #closing | #worked
-  | #done | #gate | #finished | #foreign
+  | #judging | #done | #gate | #finished | #foreign
 
 /// BlueprintWalk — where a task is in its blueprint, and what comes next.
 ///
@@ -58,8 +58,11 @@ type WalkPlace =
 ///
 /// **Results.** A stage of an agent whose definition has `result` ends with an object in the form
 /// of `ResultForm`. If that can't be read, the agent gets one more turn in the same session, as for
-/// the issue. Its verdict decides the way on, so nobody is asked: it opens a gate or leads to a
-/// stage. Behind a gate the scope's worker says which verdict holds now, of those without a gate.
+/// the issue. Then the result is looked at (`CheckClaim`, `ResultReview`), and what is wrong goes
+/// back to the agent too, or to the owner as a question at a gate of its own. After that come the
+/// checks of the verdict, as exit checks; if one ran on another commit than was looked at, all of
+/// it begins again. Its verdict decides the way on, so nobody is asked: it opens a gate or leads to
+/// a stage. Behind a gate the scope's worker says which verdict holds now, of those without a gate.
 /// With the verdict `stuck` the task is held, and a retry sends the agent on in its session. A
 /// stage with stages takes over the verdict of the last one, and a stage without `result`, such as
 /// one that writes to the issue, passes on the one before it. See `ResultWays`.
@@ -86,11 +89,12 @@ typed Value subclass: BlueprintWalk
   /// - `#entering`: `stage` was entered, and its entry checks have not all passed.
   /// - `#working`: `stage` was entered, and its work is not done.
   /// - `#asking`: as `#working`, but waiting for the answer to `push`.
-  /// - `#mending`: as `#working`, but an exit check of `stage` failed.
+  /// - `#mending`: as `#working`, but an exit check of `stage` failed, or its result was refused.
   /// - `#heeding`: as `#working`, but the work was done once, and a person has said
   ///   something since.
   /// - `#closing`: the scope in `stage` reached its end.
   /// - `#worked`: the work of `stage` is done, and `text` is what came of it.
+  /// - `#judging`: as `#worked`, but waiting for a person to say who is right about the result.
   /// - `#done`: `stage` is completed; its gates and edges come next.
   /// - `#gate`: waiting at `gate`.
   /// - `#finished`: the blueprint reached its end.
@@ -138,6 +142,10 @@ typed Value subclass: BlueprintWalk
   field: misread :: Integer = 0
   /// The verdict with which the last stage ended that has any, or nil.
   field: verdict :: String | Nil = nil
+  /// The verdict that holds since a person has answered at a gate, if it has checks of its own.
+  field: decided :: String | Nil = nil
+  /// How it stands with the result of the stage that is under way.
+  field: review :: ResultReview = ResultReview new
   /// The address of the comment that the task has written to its issue, or nil.
   field: comment :: String | Nil = nil
 
@@ -207,6 +215,7 @@ typed Value subclass: BlueprintWalk
       #CheckStarted -> self checkStarted;
       #CheckEnded -> self checkEnded: (CheckResult from: event);
       #EntryChecksSkipped -> self isEntering ifTrue: [self begunWork] ifFalse: [self foreign];
+      #ResultChecked -> self resultChecked: (CheckedResult from: event);
       #PullRequestAwaited -> self pullAwaited: event timestamp;
       #PullRequestChecked -> self pullChecked: (PullVerdict from: event);
       #WentBack -> self wentBack: d;
@@ -245,6 +254,15 @@ typed Value subclass: BlueprintWalk
         ifFalse: [self foreign]
     ]
     d := event data
+    event isAboutResult ifTrue: [
+      ^self.place =:= #worked
+        ifTrue: [
+          self withPlace: #judging
+            |> withGateEvent: event eventId
+            |> withGateReason: (d at: "reason" ifAbsent: [nil])
+        ]
+        ifFalse: [self foreign]
+    ]
     self withPlace: #gate
       |> withGate: (d at: "gate")
       |> withGateEvent: event eventId
@@ -323,6 +341,14 @@ typed Value subclass: BlueprintWalk
   verdict -> String | Nil =>
     (self hasField: #verdict) ifTrue: [self.verdict] ifFalse: [nil]
 
+  /// See `push`.
+  decided -> String | Nil =>
+    (self hasField: #decided) ifTrue: [self.decided] ifFalse: [nil]
+
+  /// See `push`.
+  review -> ResultReview =>
+    (self hasField: #review) ifTrue: [self.review] ifFalse: [ResultReview new]
+
   /// Whether the entry checks of `stage` come before anything else.
   isEntering -> Boolean => self.place =:= #entering
 
@@ -350,6 +376,8 @@ typed Value subclass: BlueprintWalk
       ifFalse: [self failures]
     self withStage: name
       |> withFailures: failures
+      |> withReview: (self.place =:= #moving ifTrue: [ResultReview new] ifFalse: [self review])
+      |> withDecided: nil
       |> withChecksPassed: 0
       |> withMisread: 0
       |> withBlocked: nil
@@ -388,12 +416,14 @@ typed Value subclass: BlueprintWalk
       ^self withPlace: #worked
         |> withMisread: (wrong ifTrue: [self misread + 1] ifFalse: [0])
         |> withGaveUp: gaveUp
+        |> withReview: self review claimed
+        |> withDecided: nil
         |> withText: text
         |> withChecksPassed: 0
         |> withPull: self pull begun
     ]
     (self question read: text) match: [
-      Result ok: choice -> self withChoice: choice;
+      Result ok: choice -> (self withChoice: choice) decidedHere;
       Result error: why -> (self withRefused: self.refused + 1) withRefusal: why
     ]
 
@@ -415,6 +445,8 @@ typed Value subclass: BlueprintWalk
     self hasDoneWork ifFalse: [^self foreign]
     others := self checked reject: [:each :: CheckResult | each isLike: result]
     here := self withChecked: (others add: result)
+    (self formHere notNil and: [(self review isAbout: result commit in: result directory) not])
+      ifTrue: [^here withChecksPassed: 0 |> withReview: self review moved]
     result hasPassed ifTrue: [^here withChecksPassed: self checksPassed + 1]
     again := here withChecksPassed: 0
     result hasFailed ifFalse: [^again withBlocked: result]
@@ -425,6 +457,24 @@ typed Value subclass: BlueprintWalk
     (self stageAt: self stageName) scope isNil
       ifTrue: [failed withPlace: #mending]
       ifFalse: [(failed withPlace: #start) withoutQuestion]
+
+  /// What was found about the result.
+  resultChecked: found :: CheckedResult -> BlueprintWalk =>
+    said := self claimSaid
+    (self.place =:= #worked and: [said notNil]) ifFalse: [^self foreign]
+    next := self review
+      checked: found
+      isReview: self isReview
+      opensGate: (self verdictSaid match: [
+        v :: StageVerdict -> v gate notNil;
+        _ -> false
+      ]
+      )
+    self withReview: next |> placedBy: next
+
+  /// The worker goes on if it has to.
+  placedBy: review :: ResultReview -> BlueprintWalk =>
+    review step =:= #mend ifTrue: [self withPlace: #mending] ifFalse: [self withPlace: #worked]
 
   completed: name :: String outputs: outputs :: Dictionary -> BlueprintWalk =>
     (self stageNamed: name) isNil ifTrue: [^self foreign]
@@ -486,7 +536,7 @@ typed Value subclass: BlueprintWalk
   /// The stages that a person can send the task back to: those that were entered, of the scope
   /// that it is in and of those around it. A question that is open has to be answered first.
   backStages -> List(String) =>
-    (#(#gate, #asking, #foreign) includes: self.place) ifTrue: [^#()]
+    (#(#gate, #asking, #judging, #foreign) includes: self.place) ifTrue: [^#()]
     names := (self scopesAround: self scope)
       flatMap: [:s :: Scope | s stages collect: [:each :: Stage | each name]]
     names select: [:name :: String | self.attempts includesKey: name]
@@ -527,6 +577,12 @@ typed Value subclass: BlueprintWalk
         ifTrue: [here withApproved: (self approved add: asked commit)]
         ifFalse: [here]
     ]
+    self.place =:= #judging ifTrue: [
+      next := self review answered: answer isReview: self isReview
+      return := self withReview: next
+        |> withTold: (self told add: {self stageName, self attempt, answer})
+      ^return placedBy: next
+    ]
     names := self gates collect: [:g :: GateSpec | g name]
     at := (1 to: names size) detect: [:i | (names at: i) =:= answer gate] ifNone: [nil]
     at isNil ifTrue: [^self foreign]
@@ -536,6 +592,21 @@ typed Value subclass: BlueprintWalk
       |> withPassed: at
       |> withAnswers: kept
       |> withTold: (self told add: {self stageName, self attempt, answer})
+      |> decidedHere
+
+  /// If a person's answer has led to a verdict with checks of its own, these are run before it
+  /// counts. The result itself was looked at before the gate.
+  decidedHere -> BlueprintWalk =>
+    (self hasVerdicts and: [self.passed > 0]) ifFalse: [^self]
+    here := self verdictHere
+    (here isNil or: [here checks isEmpty and: [here pullRequestCheck isNil]]) ifTrue: [^self]
+    kept := self.answers
+    self withoutQuestion
+      |> withAnswers: kept
+      |> withPlace: #worked
+      |> withDecided: here name
+      |> withChecksPassed: 0
+      |> withPull: self pull begun
 
   withoutQuestion -> BlueprintWalk =>
     self withChoice: nil
@@ -559,6 +630,7 @@ typed Value subclass: BlueprintWalk
       #moving -> self enterTarget;
       #entering -> self checkOnEntering;
       #working -> self work;
+      #judging -> AwaitGate new: #{#stage => self stageName, #gate => ResultReview gate};
       #asking -> AwaitGate new: #{#stage => self stageName, #gate => PushQuestion gate};
       #mending -> self mend;
       #heeding -> self heed;
@@ -669,9 +741,21 @@ typed Value subclass: BlueprintWalk
 
   /// A stage that an earlier build read has no such field, and neither has the next.
   checksOf: s :: Stage -> List(ExitCheck) =>
+    (BlueprintCodec resultOf: s) isNil ifFalse: [
+      ^self verdictNow match: [
+        v :: StageVerdict -> v checks;
+        _ -> #()
+      ]
+    ]
     (s hasField: #exitChecks) ifTrue: [s exitChecks] ifFalse: [#()]
 
   pullCheckOf: s :: Stage -> PullRequestCheck | Nil =>
+    (BlueprintCodec resultOf: s) isNil ifFalse: [
+      ^self verdictNow match: [
+        v :: StageVerdict -> v pullRequestCheck;
+        _ -> nil
+      ]
+    ]
     (s hasField: #pullRequestCheck) ifTrue: [s pullRequestCheck] ifFalse: [nil]
 
   /// Nothing is left but the pull request, or the end of the stage.
@@ -699,6 +783,12 @@ typed Value subclass: BlueprintWalk
     pull isBlocked
       ifTrue: [HoldTask reason: pull reason action: pull action otherwise: wait]
       ifFalse: [wait]
+
+  /// Where the work goes since the pull request was merged while the stage waited for it, or nil.
+  wayAfterMerge -> String | Nil =>
+    (self.place =:= #done and: [self pull isMerged]) ifFalse: [^nil]
+    check := self pullCheckOf: (self stageAt: self stageName)
+    (check isNil or: [(check hasField: #whenMerged) not]) ifTrue: [nil] ifFalse: [check whenMerged]
 
   /// Where the work goes since the pull request is not green, or nil.
   wayBack -> String | Nil =>
@@ -752,6 +842,7 @@ typed Value subclass: BlueprintWalk
   /// The same session goes on. The prompt has all that a new one needs.
   mend -> Decision =>
     s := self stageAt: self stageName
+    self review step =:= #mend ifTrue: [^self sendBack: s]
     self
       turnOf: s
       prompt: (BlueprintPrompt mend: (self told: s) said: self.text facts: (self factsForWork: s))
@@ -759,8 +850,12 @@ typed Value subclass: BlueprintWalk
   /// Whether the stage's agent has to go on, since a person has said something. What holds the
   /// task comes first: nobody has let it go on.
   isToHeed -> Boolean =>
-    held := self blocked notNil
-      or: [self gaveUp notNil or: [self pull isBlocked or: [self isStuck]]]
+    held := self blocked notNil or: [
+      self gaveUp notNil or: [
+        self pull isBlocked
+          or: [self review step =:= #hold or: [self isStuck and: [self review step =:= #go]]]
+      ]
+    ]
     (held or: [self talk waiting isEmpty]) ifTrue: [^false]
     (self stageAt: self stageName) scope isNil
 
@@ -804,7 +899,7 @@ typed Value subclass: BlueprintWalk
     ]
 
   /// What the agent of the stage said last, or nil if there is no form for it or it can't be read.
-  claim -> StageClaim | Nil =>
+  claimSaid -> StageClaim | Nil =>
     form := self formHere
     form isNil ifTrue: [^nil]
     (form read: self.text) match: [
@@ -812,8 +907,44 @@ typed Value subclass: BlueprintWalk
       Result error: _ -> nil
     ]
 
-  isStuck -> Boolean =>
+  /// The same as it counts, if the owner has sided with the foreman against a reviewer.
+  claim -> StageClaim | Nil =>
+    said := self claimSaid
+    found := self review last
+    (said isNil or: [found isNil or: [self review isSettled not]]) ifTrue: [^said]
+    said without: found doubted adding: found missed
+
+  /// Whether that has the findings of a reviewer.
+  isReview -> Boolean =>
+    said := self claimSaid
+    said notNil and: [
+      said isStuck not and: [
+        self formHere match: [
+          form :: ResultForm -> form gives =:= #findings;
+          _ -> false
+        ]
+      ]
+    ]
+
+  /// What the verdict means that the agent has said, or nil.
+  verdictSaid -> StageVerdict | Nil =>
+    said := self claimSaid
+    said isNil
+      ifTrue: [nil]
+      ifFalse: [ResultWays verdict: said verdict of: (self stageAt: self stageName)]
+
+  /// The verdict whose checks are run, or that has decided the way once the stage is done.
+  verdictNow -> StageVerdict | Nil =>
+    s := self stageAt: self stageName
+    self.place =:= #done ifTrue: [^ResultWays verdict: self verdict of: s]
+    decided := self decided
+    decided isNil ifFalse: [^ResultWays verdict: decided of: s]
     said := self claim
+    // A stage with stages has the verdict of the last one.
+    ResultWays verdict: (said isNil ifTrue: [self verdict] ifFalse: [said verdict]) of: s
+
+  isStuck -> Boolean =>
+    said := self claimSaid
     said notNil and: [said isStuck]
 
   /// `prompt` for a turn of `s`, with the form at its end, as the object is the end of the answer.
@@ -842,8 +973,14 @@ typed Value subclass: BlueprintWalk
     why isNil ifFalse: [^self askAgain: why]
     said := self claim
     said isNil ifTrue: [^self leaveWith: self.text]
-    said isStuck ifFalse: [^self leaveWith: said handover]
     s := self stageAt: self stageName
+    self review step match: [
+      #check -> ^(self checkClaim: s) ifNil: [self leaveWith: self.text];
+      #ask -> ^self askOwner: s;
+      #hold -> ^self holdForReview: s;
+      _ -> nil
+    ]
+    said isStuck ifFalse: [^self leaveWith: said handover]
     HoldTask
       reason: "the agent of stage '{self stageName}' can't go on without a person: {said needs ifNil: [""] |> take: 1000}"
       action: "do that if it is right, then retry the task: the agent goes on where it was, and is told that a person has let it go on. Or cancel it"
@@ -855,6 +992,132 @@ typed Value subclass: BlueprintWalk
           facts: (self factsForWork: s)
         )
       )
+
+  /// The service and then the foreman look at what the agent of `s` has said.
+  checkClaim: s :: Stage -> CheckClaim | Nil =>
+    result := BlueprintCodec resultOf: s
+    form := self formHere
+    said := self claimSaid
+    (form isNil or: [said isNil or: [result isNil]]) ifTrue: [^nil]
+    verdict := self verdictSaid
+    came := self.arrivals at: s name ifAbsent: [nil]
+    again := came notNil and: [self attempt > 1]
+    CheckClaim new: #{
+      #stage => s name,
+      #attempt => self attempt,
+      #worker => s worker,
+      #foreman => self.blueprint worker,
+      #gives => form gives,
+      #claim => said,
+      #when => (verdict isNil ifTrue: [""] ifFalse: [verdict when ifNil: [""]]),
+      #ask => result ask,
+      #facts => (self factsForCheck: s back: again),
+      #isBack => again,
+      #objections => self review objections
+    }
+
+  /// What the foreman gets from the journal: decisions and instructions of people always, the plan
+  /// where it is what the work goes by, and all that a stage was sent back for.
+  factsForCheck: s :: Stage back: isBack :: Boolean -> List(String) =>
+    said := self claimSaid
+    kind := self formHere match: [
+      form :: ResultForm -> form gives;
+      _ -> nil
+    ]
+    isWork := #(#commits, #findings) includes: kind
+    plans := isWork ifTrue: [self outputsThatGive: "plan"] ifFalse: [#()]
+    reviews := (isBack and: [kind =:= #commits])
+      ifTrue: [self outputsThatGive: "findings"]
+      ifFalse: [#()]
+    why := isBack
+      ifTrue: [(self arrivalAt: s name) ++ (self arrivalsInto: self scope) ++ self pullFacts]
+      ifFalse: [#()]
+    failed := (said notNil and: [said isStuck])
+      ifTrue: [self failureFacts: #(s name)]
+      ifFalse: [#()]
+    answers := self told collect: [:each |
+      {stage, attempt, answer} := each
+      again := (self.attempts at: stage ifAbsent: [0]) > attempt
+      BlueprintPrompt earlier: answer at: stage redone: again
+    ]
+    plans ++ reviews ++ why ++ failed ++ answers
+      ++ (BlueprintPrompt instructions: self talk instructions)
+
+  /// The latest output of each completed stage whose result is of `kind`.
+  outputsThatGive: kind :: String -> List(String) =>
+    names := self.completed select: [:name |
+      (BlueprintCodec resultOf: (self stageAt: name)) match: [
+        r :: StageResult -> r gives =:= kind;
+        _ -> false
+      ]
+    ]
+    names collect: [:name | BlueprintPrompt output: (self.outputs at: name) of: name]
+
+  /// The worker goes on with what was found; its prompt has that among the facts.
+  sendBack: s :: Stage -> SendTurn =>
+    self
+      turnOf: s
+      prompt: (BlueprintPrompt refused: (self told: s) said: self.text facts: (self factsForWork: s)
+      )
+
+  holdForReview: s :: Stage -> Decision =>
+    review := self review
+    found := review last ifNil: [CheckedResult new]
+    (found decision =:= #back) ifTrue: [
+      ^HoldTask
+        reason: "the result of stage '{s name}' was wrong {review wrong} times in a row, by what the service itself can see: {found reason take: 1000}"
+        action: "look at its journal and at the task's workspace, and help where the agent can't. Then retry the task, which sends it back to the agent, or cancel it"
+        otherwise: (self sendBack: s)
+    ]
+    why := found decision =:= #unusable
+      ifTrue: [
+        "the foreman gave {review unusable} answers in a row that could not be used when it checked the result of stage '{s name}'; the last: "
+      ]
+      ifFalse: ["the result of stage '{s name}' could not be checked: "]
+    HoldTask
+      reason: why ++ (found reason take: 1000)
+      action: "mend the cause, then retry the task, which checks the result again, or cancel it"
+      otherwise: (self checkClaim: s)
+
+  /// Who is right about the result, for the owner.
+  askOwner: s :: Stage -> Decision =>
+    OpenGate new: #{
+      #stage => s name,
+      #gate => ResultReview gate,
+      #prompt => self disagreement,
+      #reason => nil,
+      #aboutResult => true
+    }
+
+  /// Both views, side by side.
+  disagreement -> String =>
+    said := self claimSaid
+    found := self review last
+    (said isNil or: [found isNil]) ifTrue: [^""]
+    who := self isReview ifTrue: ["reviewer"] ifFalse: ["worker"]
+    musts := said musts
+    // They are looked at by number, as in the foreman's own answer.
+    own := self isReview
+      ifTrue: [((1 to: musts size) collect: [:i | "{i}. {said lineOf: (musts at: i)}"]) join: "\n"]
+      ifFalse: [said handover]
+    BlueprintPrompt paragraphs: #(
+      "The foreman disagrees with the result of the stage `{self stageName}`, or can't settle it.",
+      "The {who} says `{said verdict}`:\n{own take: 4000}",
+      "The foreman says:\n{found view take: 4000}",
+      (self isReview ifTrue: [self changeOf: found] ifFalse: [""])
+    )
+
+  /// What "As the foreman says" would do to the findings.
+  changeOf: found :: CheckedResult -> String =>
+    dropped := found doubted collect: [:n | "{n}"]
+    drops := dropped isEmpty ifTrue: [#()] ifFalse: [#("drops {dropped join: ", "}")]
+    adds := found missed
+      collect: [:f | "adds: {f where isEmpty ifTrue: [""] ifFalse: ["{f where}: "]}{f what}"]
+    after := self claimSaid match: [
+      said :: StageClaim -> (said without: found doubted adding: found missed) verdict;
+      _ -> ""
+    ]
+    "`{ResultReview asForeman}` {(drops ++ adds) join: "; "}. The verdict is `{after}` then."
 
   /// One more turn for the agent of `s`, in the session that it has.
   turnOf: s :: Stage prompt: prompt :: String -> SendTurn =>
@@ -875,9 +1138,11 @@ typed Value subclass: BlueprintWalk
   completeWith: text :: String -> Decision =>
     s := self stageAt: self stageName
     said := self claim
-    verdict := said isNil
-      ifTrue: [(BlueprintCodec resultOf: s) isNil ifTrue: [nil] ifFalse: [self verdict]]
-      ifFalse: [said verdict]
+    verdict := self decided ifNil: [
+      said isNil
+        ifTrue: [(BlueprintCodec resultOf: s) isNil ifTrue: [nil] ifFalse: [self verdict]]
+        ifFalse: [said verdict]
+    ]
     outputs :: Dictionary := #{"text" => text}
     verdict isNil ifFalse: [outputs := outputs at: "verdict" put: verdict]
     CompleteStage stage: s name outputs: outputs
@@ -921,6 +1186,11 @@ typed Value subclass: BlueprintWalk
 
   /// Where the verdict leads, or nil if it has to be asked for.
   followVerdict -> Decision | Nil =>
+    // Nobody has said where it goes then, so the scope's worker does.
+    self pull sendsBack ifTrue: [^self.choice isNil ifTrue: [nil] ifFalse: [self takeVerdict]]
+    self takeVerdict
+
+  takeVerdict -> Decision | Nil =>
     here := self verdictHere
     here isNil ifTrue: [
       known := self verdict
@@ -942,6 +1212,7 @@ typed Value subclass: BlueprintWalk
       gate: opened name
       prompt: (self promptOf: opened)
       reason: (here when ifNil: [reason])
+      aboutResult: false
 
   /// Which verdict holds, for the scope's worker.
   verdictOptions -> List(RoutingOption) =>
@@ -1081,7 +1352,9 @@ typed Value subclass: BlueprintWalk
     p := self duplicateAt: gate name
     said := self claim
     asked := said isNil ifTrue: [""] ifFalse: [said questionText]
-    own := asked isEmpty ifTrue: [gate prompt] ifFalse: ["{gate prompt}\n\n{asked}"]
+    doubt := self review doubt
+    view := doubt isNil ifTrue: [""] ifFalse: ["The foreman checked the result and says:\n{doubt}"]
+    own := BlueprintPrompt paragraphs: #(gate prompt, asked, view)
     (p isNil or: [p issue isNil]) ifTrue: [^own]
     other := p duplicateOf
     line := other isNil
@@ -1103,6 +1376,7 @@ typed Value subclass: BlueprintWalk
   /// Why `answer` can't be taken at the gate that is open, as it is not clear whether an issue
   /// should be marked as a duplicate, or nil.
   unclear: answer :: String -> String | Nil =>
+    self.place =:= #judging ifTrue: [^self unclearAboutResult: answer]
     self.place =:= #gate ifFalse: [^nil]
     p := self duplicateAt: self.gate
     (p isNil or: [p duplicateOf isNil]) ifTrue: [^nil]
@@ -1115,12 +1389,23 @@ typed Value subclass: BlueprintWalk
       ]
       ifFalse: [nil]
 
+  unclearAboutResult: answer :: String -> String | Nil =>
+    (ResultReview isUnclear: answer findings: self isReview)
+      ifTrue: ["nothing is done yet, as it is not clear who is right. Say {self resultAnswers}"]
+      ifFalse: [nil]
+
+  /// What a person can say where the worker and the foreman differ.
+  resultAnswers -> String =>
+    "'{ResultReview asWorker: self isReview}' or '{ResultReview asForeman}', or in your own words what is to be done"
+
   /// What to tell a person whose `answer` is a question, or nil if it counts as an answer. That
   /// is so at each gate that wants words and no decision, and for an answer that the gate lists.
   questionHint: answer :: String -> String | Nil =>
     (GateQuestion isQuestion: answer) ifFalse: [^nil]
     self.place =:= #asking
       ifTrue: [^GateQuestion hintAt: PushQuestion gate words: PushQuestion decides]
+    self.place =:= #judging
+      ifTrue: [^GateQuestion hintAt: ResultReview gate words: "say {self resultAnswers}"]
     self.place =:= #gate ifFalse: [^nil]
     found := self gates detect: [:g :: GateSpec | g name =:= self.gate] ifNone: [^nil]
     listed := BlueprintCodec answersOf: found
@@ -1172,6 +1457,9 @@ typed Value subclass: BlueprintWalk
     merged := self mergedTo
     merged isNil
       ifFalse: [^TakeTransition from: self origin to: merged reason: "the pull request is merged"]
+    after := self wayAfterMerge
+    after isNil
+      ifFalse: [^TakeTransition from: self origin to: after reason: "the pull request is merged"]
     back := self wayBack
     back isNil ifFalse: [
       ^TakeTransition
@@ -1229,12 +1517,23 @@ typed Value subclass: BlueprintWalk
           gate: opened name
           prompt: (self promptOf: opened)
           reason: (chosen isGate ifTrue: [chosen reason] ifFalse: [nil])
+          aboutResult: false
       ]
 
   /// What a person is asked now, or nil.
   openedGate -> OpenedGate | Nil =>
     asked := self push
     (self.place =:= #asking and: [asked notNil]) ifTrue: [^asked openedIn: self stageName]
+    self.place =:= #judging ifTrue: [
+      ^OpenedGate
+        stage: self stageName
+        name: ResultReview gate
+        prompt: self disagreement
+        outputs: "one of the two answers, or in your own words what the {self isReview ifTrue: ["reviewer"] ifFalse: ["worker"]} has to do"
+        reason: self.gateReason
+        event: self.gateEvent
+        answers: #(ResultReview asWorker: self isReview, ResultReview asForeman)
+    ]
     self.place =:= #gate ifFalse: [^nil]
     found := (self stageAt: self stageName) gates
       detect: [:g :: GateSpec | g name =:= self.gate]
@@ -1383,8 +1682,15 @@ typed Value subclass: BlueprintWalk
         before := own isNil ifTrue: [#()] ifFalse: [#(BlueprintPrompt output: own of: s name)]
         #(BlueprintPrompt request: self.request) ++ (self arrivalsInto: scope) ++ before
       ]
-    all ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name)) ++ self pullFacts
-      ++ (BlueprintPrompt instructions: self talk instructions)
+    all ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name)) ++ self reviewFacts
+      ++ self pullFacts ++ (BlueprintPrompt instructions: self talk instructions)
+
+  /// Why the result of the stage was refused, if its agent has not answered to that yet.
+  reviewFacts -> List(String) =>
+    review := self review
+    found := review last
+    (found isNil or: [review step =/= #mend and: [found decision =/= #back]]) ifTrue: [^#()]
+    BlueprintPrompt refusal: found words: review words
 
   // --- The graph ---
   stageName -> String => self.stage ifNil: [""]
