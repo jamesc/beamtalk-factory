@@ -738,7 +738,10 @@ passwords or sessions.
 What waits for a person is one list (`Inbox`, `GET /api/inbox`): gates, pushes, held tasks,
 questions of missions, missions at a limit, tasks that failed, and what is wrong with the service (`ServiceTrouble`). It is computed from the journals and from
 what the service says of open tasks, as are the progress through the stages and what each
-stage said (`TaskStory`), so it costs no turn of an agent. A form names the question that its
+stage said (`TaskStory`), so it costs no turn of an agent. `StageProgress` makes the bar of stages from that: those of the
+blueprint itself, each with the ones in it. While a stage that holds others runs its own checks or waits at its own gate,
+the task is at that stage and at none in it. The page shows two levels and names the innermost stage under way. The JSON
+keeps its flat list of the stages that do work. A form names the question that its
 page showed, by task and event. An answer to another one is refused, with what was typed.
 The pages can also cancel and retry a task, and pause, resume and cancel a mission, by the same calls as
 the JSON API and only by POST with the form token. Cancelling is confirmed on a page of its own. The

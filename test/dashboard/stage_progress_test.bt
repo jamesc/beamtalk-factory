@@ -1,0 +1,253 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The bar of stages for a blueprint whose stages hold others. The events are those that a
+/// `BlueprintWalk` gives.
+TestCase subclass: StageProgressTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  // --- Playing a task ---
+  events: data script: script =>
+    #(_, events, walk, _) := WalkPlayer play: (GraphFixture walk: data) script: script
+    self deny: walk place =:= #foreign
+    created := JournalEvent
+      taskCreated: "manual"
+      prompt: "Mend it"
+      target: "foreman"
+      blueprint: data
+    #(created) ++ events
+
+  story: events =>
+    events
+      inject: TaskStory new
+      into: [:story :e | story applying: (e stamped: 1 task: "t-1" at: 1)]
+
+  /// Until something is missing in `said`, which has the stages whose work is done.
+  after: said => self after: said more: #{}
+
+  after: said more: more =>
+    self events: GraphFixture nestedTwice script: ((self script: said) merge: more)
+
+  script: said =>
+    said
+      inject: #{}
+      into: [:all :name | all at: "stage {name}" put: #("{name} said", "{name} again")]
+
+  parts: events => self parts: events standing: #current
+
+  parts: events standing: standing =>
+    StageProgress of: (self story: events) standing: standing
+
+  /// Such as `triage:current(look:done record:current)`.
+  shown: parts =>
+    parts collect: [:p |
+      inner := p inner isEmpty ifTrue: [""] ifFalse: ["({self shown: p inner})"]
+      "{p label}:{p state}{inner}"
+    ]
+      |> join: " "
+
+  view: events status: status =>
+    digest := (TaskDigest forTask: "t-1") withStory: (self story: events)
+    live := TaskStatus new: #{#taskId => "t-1", #phase => status}
+    TaskView new: #{#digest => digest, #live => live}
+
+  clarified => #{"gate clarify" => #("yes")}
+
+  // --- Where a task is ---
+  testTheStagesOfTheBlueprintComeInOrderEachOnce =>
+    self
+      assert: (self shown: (self parts: (self events: GraphFixture nestedTwice script: #{})))
+      equals: "triage:current(look:current record:ahead) plan:ahead build:ahead(code:ahead open:ahead) verify:ahead ship:ahead"
+
+  testAStageIsDoneOnceTheTaskIsPastTheOnesInIt =>
+    said := #("look", "record")
+    self
+      assert: (self shown: (self parts: (self after: said more: self clarified)))
+      equals: "triage:done(look:done record:done) plan:current build:ahead(code:ahead open:ahead) verify:ahead ship:ahead"
+    self
+      assert: (self shown: (self parts: (self after: #("look") more: self clarified)))
+      equals: "triage:current(look:done record:current) plan:ahead build:ahead(code:ahead open:ahead) verify:ahead ship:ahead"
+
+  testAStageThatIsEnteredAgain =>
+    said := #("look", "record", "plan", "verify")
+    more := self clarified merge: #{
+      "stage code" => #("one"),
+      "stage open" => #("pushed"),
+      "route verify" => #(WalkPlayer choose: "stage:build")
+    }
+    parts := self parts: (self after: said more: more)
+    self
+      assert: (self shown: parts)
+      equals: "triage:done(look:done record:done) plan:done build:current(code:current open:ahead) verify:ahead ship:ahead"
+    self
+      assert: (parts collect: [:p | p visits])
+      equals: #(1, 1, 2, 1, 0)
+    self
+      assert: ((parts at: 3) inner collect: [:p | p visits])
+      equals: #(2, 1)
+    // On its second visit `open` is done once more.
+    again := more at: "stage code" put: #("one", "two")
+    self
+      assert: (self shown: (self parts: (self after: said more: again)))
+      equals: "triage:done(look:done record:done) plan:done build:current(code:done open:current) verify:ahead ship:ahead"
+    html := StageStrip of: parts
+    self has: html all: #("<b>build<i class=""in"">: code</i></b>", "<span>2nd time</span><ol")
+
+  testANewTryIsTheSameVisit =>
+    events := self after: #("look", "record", "plan") more: self clarified
+    more := events
+      ++ #(
+        (JournalEvent stageEntered: "code" attempt: 2),
+        (JournalEvent stageEntered: "code" attempt: 3)
+      )
+    self assert: ((self parts: more) at: 3) visits equals: 1
+
+  testATaskThatIsOver =>
+    said := #("look", "record", "plan", "code", "open", "verify", "ship")
+    more := self clarified at: "route verify" put: #(WalkPlayer choose: "stage:ship")
+    self
+      assert: (self shown: (self parts: (self after: said more: more) standing: #done))
+      equals: "triage:done(look:done record:done) plan:done build:done(code:done open:done) verify:done ship:done"
+
+  // --- Between the stages that one holds ---
+  testAStageWhoseEntryChecksRunIsTheOneNow =>
+    events := self after: #("look", "record", "plan") more: self clarified
+    // The way to `code` is chosen after them.
+    entered := events
+      takeWhile: [:e | (e kind =:= #StageEntered and: [(e data at: "stage") =:= "code"]) not]
+    self
+      assert: (self shown: (self parts: (entered take: entered size - 1)))
+      equals: "triage:done(look:done record:done) plan:done build:current(code:ahead open:ahead) verify:ahead ship:ahead"
+
+  testAGateOfTheStageThatHoldsOthers =>
+    data := GraphFixture nestedTwice: #{"gates" => #(GraphFixture gate: "signoff" when: nil)}
+    events := self events: data script: ((self script: #("look", "record")) merge: self clarified)
+    view := self view: events status: #gate
+    self
+      assert: (self shown: view way)
+      equals: "triage:you(look:done record:done) plan:ahead build:ahead(code:ahead open:ahead) verify:ahead ship:ahead"
+    self
+      assert: (StageStrip small: view way)
+      equals: "{self bars: "you ahead ahead ahead ahead"}triage"
+
+  // --- What it waits for ---
+  testAnInnerStageThatWaitsForThePerson =>
+    view := self view: (self after: #("look")) status: #gate
+    self
+      assert: (self shown: view way)
+      equals: "triage:you(look:you record:ahead) plan:ahead build:ahead(code:ahead open:ahead) verify:ahead ship:ahead"
+    self
+      has: (StageStrip of: view way)
+      all: #(
+        "<li class=""you split n2"" aria-current=""step"">",
+        "<i class=""you""></i><i class=""ahead""></i>",
+        "<small class=""word"">waits for you</small>",
+        "<ol aria-label=""In triage""><li class=""you"" aria-current=""step""><b>look</b>",
+        "<small class=""heard"">to come</small>"
+      )
+
+  testAnInnerStageThatIsHeldOrWhereItFailed =>
+    events := self after: #("look", "record", "plan", "code") more: self clarified
+    held := self view: events status: #held
+    self
+      assert: (self shown: held way)
+      equals: "triage:done(look:done record:done) plan:done build:held(code:done open:held) verify:ahead ship:ahead"
+    self has: (StageStrip of: held way) all: #("<small class=""word"">held</small>")
+    self
+      assert: (StageStrip small: held way)
+      equals: "{self bars: "done done held ahead ahead"}build: open"
+    failed := self parts: events standing: #stopped
+    self assert: (failed at: 3) state equals: #stopped
+    self has: (StageStrip of: failed) all: #("<small class=""word"">stopped here</small>")
+
+  bars: states =>
+    bars := (states split: " ") collect: [:s | "<i class=""{s}""></i>"]
+    "<span class=""mini"" aria-hidden=""true"">{bars join: ""}</span>"
+
+  // --- How deep ---
+  testTwoLevelsAreShownAndTheInnermostIsNamed =>
+    events := self events: GraphFixture nestedDeeper script: (self script: #("first", "one"))
+    parts := self parts: events
+    self
+      assert: (self shown: parts)
+      equals: "outer:current(first:done middle:current(one:done two:current)) last:ahead"
+    html := StageStrip of: parts
+    self has: html all: #("<b>outer<i class=""in"">: two</i></b>", "<b>middle: two</b>")
+    self lacks: html all: #("<b>one</b>", "<b>two</b>", "In middle")
+    self has: (StageStrip small: parts) all: #("outer: two")
+    self lacks: (StageStrip top: parts) all: #("middle", "first")
+    self assert: ((self story: events) pathOf: "two") equals: "outer: two"
+
+  testManyStagesInOneGetARowOfTheirOwn =>
+    inner := (1 to: 5) collect: [:n | StagePart new: #{#label => "s{n}"}] |> asList
+    html := StageStrip of: #(StagePart new: #{#label => "all", #inner => inner})
+    self has: html all: #("<li class=""plain split many"">")
+
+  testATaskWithoutABlueprintHasOneStage =>
+    events := #(self.fx created: "p", JournalEvent stageEntered: "foreman" attempt: 1)
+    self assert: (self shown: (self parts: events)) equals: "foreman:current"
+    self assert: (self story: events) paths equals: #{}
+
+  // --- The pages, and the names for programs ---
+  testThePagesOfATaskInAnInnerStage =>
+    self.fx write: "t-1" events: (self after: #("look"))
+    gate := OpenedGate new: #{
+      #stage => "look",
+      #name => "clarify",
+      #prompt => "Which one?",
+      #outputs => "yes or no",
+      #event => (self after: #("look")) size
+    }
+    status := TaskStatus new: #{#taskId => "t-1", #phase => #gate, #stage => "look", #gate => gate}
+    self.fx dispatcher report: #(status)
+    self has: (self.fx get: "/tasks/t-1") body all: #("<li class=""you split n2""", "In triage")
+    self has: (self.fx get: "/issues") body all: #("</span>triage: look</span>")
+    inbox := (self.fx get: "/") body
+    self
+      has: inbox
+      all: #(
+        "<li class=""you"" aria-current=""step""><b>triage: look</b>", "<dt>From triage: look</dt>"
+      )
+    self lacks: inbox all: #("In triage")
+    // As before for programs.
+    #(item) := (self.fx json: (self.fx get: "/api/inbox")) at: "items"
+    self
+      assert: ((item at: "stages") collect: [:s | {s at: "name", s at: "state"}])
+      equals: #(
+        {"look", "current"},
+        {"record", "ahead"},
+        {"plan", "ahead"},
+        {"code", "ahead"},
+        {"open", "ahead"},
+        {"verify", "ahead"},
+        {"ship", "ahead"}
+      )
+    self
+      assert: ((item at: "facts") first at: "name")
+      equals: "From look"
+    task := self.fx json: (self.fx get: "/api/tasks/t-1")
+    self
+      assert: (task at: "stage")
+      equals: "look"
+    self
+      assert: (task at: "stagePaths")
+      equals: #{
+        "look" => "triage: look",
+        "record" => "triage: record",
+        "code" => "build: code",
+        "open" => "build: open"
+      }
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  lacks: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifTrue: [self fail: "{part} in {html}"]]

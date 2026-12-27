@@ -19,6 +19,12 @@ typed Value subclass: TaskStory
   field: stages :: List(StageNote) = #()
   /// The one that was entered last.
   field: current :: String | Nil = nil
+  /// The stages that hold others, and how often each was entered.
+  field: holders :: List(StageNote) = #()
+  /// Where the task is: as `current`, or a stage that holds others while none of those is under
+  /// way. Then `isLeaving` says whether they are over, or still to begin.
+  field: place :: String | Nil = nil
+  field: isLeaving :: Boolean = false
   /// Whether a transition was chosen since then.
   field: moved :: Boolean = false
   /// The stage that was completed last, and the start of what came of it.
@@ -87,7 +93,7 @@ typed Value subclass: TaskStory
       #StageEntered -> self entered: (d at: "stage");
       #StageCompleted ->
         self completed: (d at: "stage") outputs: (d at: "outputs") |> pushed: (d at: "outputs");
-      #TransitionChosen -> self withMoved: true;
+      #TransitionChosen -> self withMoved: true |> leftFor: (d at: "to");
       #WentBack -> self withMoved: true;
       #GateOpened -> self withAsked: event eventId
         |> withAskedAt: event timestamp
@@ -271,8 +277,21 @@ typed Value subclass: TaskStory
     s isNil ifTrue: [0] ifFalse: [s visits]
 
   labelOf: name :: String -> String =>
-    s := self.stages detect: [:each :: StageNote | each name =:= name] ifNone: [nil]
+    s := self noteOf: name
     s isNil ifTrue: [name] ifFalse: [s label]
+
+  noteOf: name :: String -> StageNote | Nil =>
+    self.stages ++ self.holders detect: [:each :: StageNote | each name =:= name] ifNone: [nil]
+
+  /// `name` with the outermost stage that it is in, such as `triage: look`.
+  pathOf: name :: String -> String =>
+    s := self noteOf: name
+    (s isNil or: [s around isEmpty]) ifTrue: [name] ifFalse: ["{s around first}: {name}"]
+
+  /// `pathOf:` for each stage that is in another one.
+  paths -> Dictionary(String, String) =>
+    inner := self.stages ++ self.holders reject: [:s :: StageNote | s around isEmpty]
+    inner inject: #{} into: [:all :s :: StageNote | all at: s name put: (self pathOf: s name)]
 
   /// What the service itself has recorded of a push.
   pushed: outputs :: Object -> TaskStory =>
@@ -292,15 +311,17 @@ typed Value subclass: TaskStory
       s :: String -> s;
       _ -> ""
     ]
-    found := (d at: "blueprint" ifAbsent: [nil]) match: [
-      nil -> #();
+    {found, holders} := (d at: "blueprint" ifAbsent: [nil]) match: [
+      nil -> {#(), #()};
       // The task itself says it if this can't be read.
       recorded -> (BlueprintCodec decode: recorded) match: [
-        Result ok: scope -> StageNote listOf: scope;
-        Result error: _ -> #()
+        Result ok: scope -> {StageNote listOf: scope, StageNote holdersOf: scope};
+        Result error: _ -> {#(), #()}
       ]
     ]
-    self withTitle: (Excerpt title: prompt to: TaskStory titleSize) |> withStages: found
+    self withTitle: (Excerpt title: prompt to: TaskStory titleSize)
+      |> withStages: found
+      |> withHolders: holders
 
   isKnown: name :: String -> Boolean =>
     self.stages anySatisfy: [:s :: StageNote | s name =:= name]
@@ -311,14 +332,36 @@ typed Value subclass: TaskStory
     base := self.stages isEmpty
       ifTrue: [self withStages: #(StageNote new: #{#name => name})]
       ifFalse: [self]
-    (base isKnown: name) ifFalse: [^base]
+    (base isKnown: name) ifFalse: [^base enteredHolder: name]
     base
       change: name
       by: [:s :: StageNote |
         (self.moved or: [s visits =:= 0]) ifTrue: [s withVisits: s visits + 1] ifFalse: [s]
       ]
       |> withCurrent: name
+      |> withPlace: name
+      |> withIsLeaving: false
       |> withMoved: false
+
+  /// The way to the first one in it is chosen next, so that one counts as entered anew too.
+  enteredHolder: name :: String -> TaskStory =>
+    (self.holders anySatisfy: [:s :: StageNote | s name =:= name]) ifFalse: [^self]
+    counted := self.holders collect: [:s :: StageNote |
+      isNew := s name =:= name and: [self.moved or: [s visits =:= 0]]
+      isNew ifTrue: [s withVisits: s visits + 1] ifFalse: [s]
+    ]
+    self withHolders: counted |> withPlace: name |> withIsLeaving: false |> withMoved: false
+
+  /// At `end` the stages around go on: with the checks of the one that holds them, and its gates.
+  leftFor: to :: String -> TaskStory =>
+    here := self noteOf: (self.place ifNil: [""])
+    (to =/= "end" or: [here isNil]) ifTrue: [^self]
+    isInside := self.isLeaving not
+      and: [self.holders anySatisfy: [:s :: StageNote | s name =:= here name]]
+    isInside ifTrue: [^self withIsLeaving: true]
+    here around isEmpty
+      ifTrue: [self]
+      ifFalse: [self withPlace: here around last |> withIsLeaving: true]
 
   completed: name :: String outputs: outputs :: Object -> TaskStory =>
     text := outputs match: [

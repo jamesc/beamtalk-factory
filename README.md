@@ -135,7 +135,7 @@ of earlier stages it gets if the stage declares `inputs`. A stage with `stages` 
 its own is driven by its worker in the same way.
 
 `status` then also shows the stage, how the task got there, and the tokens of its
-turns so far:
+turns so far. A stage in another one is shown with the outermost: `stage triage: look`:
 
 ```text
 01a29f6c-3bc7-738d-b105-9b018d9f0914  (1)  running  stage write  attempt 1
@@ -1572,7 +1572,11 @@ elsewhere in the definition as a secret, is the value of a secret that is set, o
 **Others can't be recognized**, so keep keys out of texts.
 
 Each **task** has a page with its text and its stages, each with the start of what it said
-last, and a note if it was entered again. Below that is its question, if it has one, with the way
+last, and a note if it was entered again. The bar has the stages of the blueprint itself. One that holds others is
+split into those, with their names below its own. It is done, under way, waiting for you, held or still to come as they are,
+and what is still to come is hollow. Stages deeper than that aren't shown, but the one under way is named, as in
+`middle: two`. In lists, in the inbox and on a phone there are only the stages of the blueprint itself, and the
+one under way is named with them: `triage: look`. Below that is its question, if it has one, with the way
 to the inbox, what goes on [right now](#the-command-factory), and what has happened: a line for each stage, way back, check, question and answer,
 with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
 tokens. Below a check that did not pass are the last lines that it printed, and a link to all that the
@@ -1630,7 +1634,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=3` | the same, but if no open task has it also one that is over |
-| `GET /api/tasks/<task>` | runs, stages, newest records, `instructions`, what it was told and which stages have it, and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
+| `GET /api/tasks/<task>` | runs, stages, `stagePaths` (for each stage in another one its name with the outermost, such as `"look": "triage: look"`; `stage` is always the plain name), newest records, `instructions`, what it was told and which stages have it, and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names |
