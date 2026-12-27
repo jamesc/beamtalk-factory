@@ -144,7 +144,7 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 
 ### How much it may take
 
-- **Disk.** `/srv/factory` is a file of a fixed size, used as a disk: two thirds of what is free, or what you write as `DISK_GB`. It is taken at once. So the factory can't fill the disk of the
+- **Disk.** `/srv/factory` is a file of a fixed size, used as a disk: two thirds of what is free and at most 200 GB, or what you write as `DISK_GB`. It is taken at once. So the factory can't fill the disk of the
   other apps, nor they the factory's. To make it larger, raise `DISK_GB` and enter `setup` again. It can't be made smaller. If you mount a disk of
   its own at `/srv/factory` before `setup`, that one is used as it is.
 - **Memory.** `MEMORY_GB` counts for the service, its agents and their compilers together. If they want more, the kernel ends one of *their* programs. `FACTORY_MAX_RUNS` in `/etc/factory/factory.env`
