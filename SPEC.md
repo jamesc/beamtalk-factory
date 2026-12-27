@@ -613,6 +613,9 @@ the JSON API, on the task's page (`LiveBox`), in `factory status` and `factory w
 - *Where it comes from.* The event sink of an attempt reads the harness's events (`StepReader`) and passes on
   notes: a tool began or ended, or the agent said something. The attempt keeps the last ones, 8 steps and one text.
   For a check, `LocalRunner` reads the end of the output file while it waits, 16 KB at most.
+- *The to-do list* is what the agent reports: Codex's `turn/plan/updated`, and Claude Code's `TaskCreate` and
+  `TaskUpdate`, or `TodoWrite`. Of an answer of a tool only the number of a new entry is read. If a secret could be
+  split over two entries, the list is not shown.
 - *What is left out.* A step has the tool and one field of its input, which `StepReader` names for each
   tool it knows; for any other only the tool. So no result of a tool, no text of an edit and no unknown input is
   ever passed on.

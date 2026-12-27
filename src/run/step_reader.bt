@@ -10,6 +10,9 @@
 /// in pieces (Codex's deltas) is left out too, as a secret could be split over two of
 /// them; the whole message follows.
 ///
+/// Of the agent's to-do list it takes the text and the state of each entry. Claude Code has
+/// tools for that, which count as no steps, and Codex tells its plan.
+///
 /// What it answers is not masked yet.
 typed Object subclass: StepReader
 
@@ -17,12 +20,17 @@ typed Object subclass: StepReader
   /// would take long.
   class maxBytes -> Integer => 32768
 
-  /// Notes such as `{#began, id, tool, what}`, `{#ended, id}` and `{#says, text}`.
+  /// Notes such as `{#began, id, tool, what}`, `{#ended, id}` and `{#says, text}`, or for the
+  /// to-do list `{#todoNew, callId, text}`, `{#todoId, callId, id}`, `{#todoIs, id, state, text}`
+  /// and `{#todos, items}`.
   class in: event :: Dictionary -> List(Tuple) =>
     (event at: "raw" ifAbsent: [nil]) match: [
       #{"type" => "assistant", "message" => message :: Dictionary} ->
         self inMessage: message ofHelper: (self isOfHelper: (event at: "raw"));
-      #{"type" => "user", "message" => message :: Dictionary} -> self endedIn: message;
+      #{"type" => "user", "message" => message :: Dictionary} ->
+        (self endedIn: message) ++ (self todoIdIn: (event at: "raw") message: message);
+      #{"method" => "turn/plan/updated", "params" => params :: Dictionary} ->
+        #({#todos, self todosIn: params at: "plan" text: "step"});
       #{"method" => "item/started", "params" => params :: Dictionary} ->
         self begun: (self itemIn: params);
       #{"method" => "item/completed", "params" => params :: Dictionary} ->
@@ -52,7 +60,9 @@ typed Object subclass: StepReader
     used := blocks flatMap: [:block :: Dictionary |
       block match: [
         #{"type" => "tool_use", "name" => tool :: String} ->
-          #({#began, self textAt: "id" in: block, tool, self what: tool in: block});
+          (self isTodoTool: tool)
+            ifTrue: [self todoBy: tool in: block]
+            ifFalse: [#({#began, self textAt: "id" in: block, tool, self what: tool in: block})];
         _ -> #()
       ]
     ]
@@ -89,6 +99,62 @@ typed Object subclass: StepReader
     (block at: "input" ifAbsent: [nil]) match: [
       input :: Dictionary -> self short: (self textAt: key in: input);
       _ -> ""
+    ]
+
+  // --- The to-do list ---
+  class isTodoTool: tool :: String -> Boolean =>
+    #("TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TodoWrite") includes: tool
+
+  class todoBy: tool :: String in: block :: Dictionary -> List(Tuple) =>
+    input := (block at: "input" ifAbsent: [nil]) match: [
+      d :: Dictionary -> d;
+      _ -> #{}
+    ]
+    tool match: [
+      "TaskCreate" ->
+        #({#todoNew, self textAt: "id" in: block, self short: (self textAt: "subject" in: input)});
+      "TaskUpdate" ->
+        #(
+          {
+            #todoIs,
+            self textAt: "taskId" in: input,
+            self textAt: "status" in: input,
+            self short: (self textAt: "subject" in: input)
+          }
+        );
+      "TodoWrite" -> #({#todos, self todosIn: input at: "todos" text: "content"});
+      _ -> #()
+    ]
+
+  /// The number that a new entry got. It is all that is taken from an answer of a tool.
+  class todoIdIn: raw :: Dictionary message: message :: Dictionary -> List(Tuple) =>
+    result := (raw at: "tool_use_result" ifAbsent: [nil]) match: [
+      #{"task" => task :: Dictionary} -> self textAt: "id" in: task;
+      _ -> ""
+    ]
+    result isEmpty ifTrue: [^#()]
+    (self endedIn: message) collect: [:note :: Tuple |
+      {_, callId} := note
+      {#todoId, callId, result}
+    ]
+
+  class todosIn: d :: Dictionary at: key :: String text: name :: String -> List(TodoItem) =>
+    (d at: key ifAbsent: [nil]) match: [
+      items :: List -> (items flatMap: [:i :: Object |
+        i match: [
+          item :: Dictionary -> [
+            state := TodoItem stateOf: (self textAt: "status" in: item)
+            state isNil
+              ifTrue: [#()]
+              ifFalse: [
+                #(TodoItem id: "" text: (self short: (self textAt: name in: item)) state: state)
+              ]
+          ] value;
+          _ -> #()
+        ]
+      ]
+      );
+      _ -> #()
     ]
 
   // --- Codex ---

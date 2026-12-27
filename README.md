@@ -574,6 +574,9 @@ with a task adds its output:
 - **Shown of a step:** the tool and the one thing it is about, such as the file, the first line of
   the command, or the address without its query. Never shown: what a tool answered, the text of an edit, and
   what a tool that the factory doesn't know was given.
+- **The agent's to-do list** is above its steps if it keeps one: up to 20 entries, with what is done
+  and what is under way. Codex tells its plan by itself. Claude Code has tools for such a list, but by default
+  only with older models.
 - **Secrets** that the definition declares are masked before anything leaves the run or the
   check. A line of output shows once it is complete, since half a secret can't be recognized. What
   looks like a password in a command, such as `TOKEN=...` or `--password ...`, is left out as well. A secret that nobody
@@ -1324,7 +1327,7 @@ name. If the service can't say all that waits, there is no list, but the status 
 
 Each open task has `activity`: what goes on right now, or null. It is what [`factory watch`](#the-command-factory) shows, with the
 same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
-`endedAt` or null), `said` and `saidAt`; or `check`, with `command`, `directory`, `startedAt`,
+`endedAt` or null), `todos` (`text`, and `state`, which is `pending`, `running` or `done`), `said` and `saidAt`; or `check`, with `command`, `directory`, `startedAt`,
 `timeoutMs`, `output` and `outputAt`. Times are in milliseconds.
 
 `<task>` is the whole id. A POST needs `Content-Type: application/json` and a body,
