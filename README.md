@@ -1180,7 +1180,9 @@ A stage after the push can wait for the pull request:
 ```
 
 When the stage's agent is done, the task waits. No agent runs meanwhile, it takes no place of
-`FACTORY_MAX_RUNS`, and other tasks go on. `status` says what it waits for.
+`FACTORY_MAX_RUNS`, and other tasks go on. `status`,
+`watch` and the task's page say what it waits for and since when, how many CI jobs are not over yet, and
+which required check has failed already. The work goes on once all of them have ended.
 
 **Green** means, for the last commit of the pull request: every required check has passed, or if
 the repository requires none, every check there is; no review thread is open; no review asks for changes;
@@ -1822,6 +1824,8 @@ name. If the service can't say all that waits, there is no list, but the status 
 
 A held task has `held`: `turn` (whose turn it is), `what` (what is wrong, in a line), `why` (all of it, or null if
 `what` is that already) and `steps`. Its item in the inbox has the same `turn`. `reason` and `action` have the service's own words, as before.
+
+A task that waits for its pull request has `pullSince`, the time in milliseconds when that began; else it is null.
 
 Each open task has `activity`: what goes on right now, or null. It is what [`factory watch`](#the-command-factory) shows, with the
 same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
