@@ -961,6 +961,17 @@ something else could drive it later.
    worker sums them up in one more turn; else the output of the last stage counts.
    The parent then evaluates the wrapper's gates and `to`.
 
+**Results.** (`docs/stage-contract.md`; `FactoryCheck` still refuses a definition with it, until the checks are there.) If the
+stages have `x-beamtalk: result`, steps 2 to 5 are different. An agent's last message ends with a JSON object in a fenced block, with a
+`verdict` of its stage's list (`ResultForm`). The prompt says so at its very end, and that a block ```` ```issue ```` comes before it. An answer that
+can't be read goes back to the agent in its session with all that is wrong, and after three in a row the task is held. The same goes
+for a message of more than 32 KiB, as its end with the object is cut off in the journal. `StageCompleted` has the text without the object, what
+only the object had in words, and the `verdict`. That opens a gate or leads to a stage, and no agent is asked. Behind a gate the
+scope's worker says which verdict holds now, of those that lead to no gate. A stage with stages takes over the verdict of its last one. One of
+the service without `result` passes on the one before it, and the one that pushes has `pushed`, `declined` or `refused`: a
+person's plain "no" is `declined`, and other words the scope's worker reads. With `stuck` the task is held and shows what a person has to do;
+after a retry the agent goes on in its session.
+
 **Named answers.** A gate can have `x-beamtalk: answers`, a list of short texts. The dashboard
 has a button for each, which sends the text word for word. They limit nothing: a person
 can still answer in other words, and the agent that chooses the way on reads either.
