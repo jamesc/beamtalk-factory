@@ -1216,7 +1216,8 @@ belongs to the question that its page showed. If that doesn't wait any more, not
 and the page gives you back what you wrote.
 
 **Issues** has all tasks and missions in groups: those that wait for you, that are being worked
-on, that wait for another task or a free place, and that are over. Each says how far it is. The form
+on, that wait for another task or a free place, and that are over. Each says how far it is. A task
+from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
 **Configuration** (<http://127.0.0.1:8630/config>) shows what the factory does with a task, who does
