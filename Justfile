@@ -30,6 +30,10 @@ check-cli: build build-cli
     cd cli && beamtalk test
     python3 scripts/check_command.py cli/factory
 
+# Run programs in containers with the real Podman, as an ordinary user, and try to get out
+check-containers: build build-cli
+    scripts/check_containers.sh cli/factory
+
 # Try to get past the permissions of an agent, with the real CLIs
 check-permissions: build
     python3 scripts/check_permissions.py

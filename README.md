@@ -916,6 +916,7 @@ sudo apt install podman uidmap catatonit      # once, on the server
 factory image build beamtalk --from jamesc/beamtalk
 factory image show                            # what there is, and why something is out of date
 factory image build                           # later: build again what is out of date
+factory image build nono                      # only the small one, see below
 ```
 
 - **What makes it:** `scripts/setup-cloud.sh` of that repository, as it is on GitHub on the default branch, with
