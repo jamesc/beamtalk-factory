@@ -6,8 +6,8 @@
 
 1. **nono runs *beside* a worker, in a small container of its own, not *around* it.** The epic had said "nono inside the
    container". I tried both. Beside it, nono still adds the keys and keeps the list of hosts. But no real key is in the
-   worker's container at all, tests that use UDP work, and so does Codex's own sandbox. Around the worker, UDP is
-   refused (I saw it) and Codex's sandbox fails (seen in BT-7244). *Left out for now:* a second nono around the agent, for files
+   worker's container, unless the operator marks one as [`visible`](#5-keys-and-hosts). Tests that use UDP work, and so
+   does Codex's own sandbox. Around the worker, UDP is refused (I saw it) and Codex's sandbox fails (seen in BT-7244). *Left out for now:* a second nono around the agent, for files
    only. It would be one more wall within the container, and can be added later without changing the rest.
 2. **Each program that is started gets a new container**, not each task, as the epic had said. A new one, with nono beside
    it, costs about 1.1 s. For that, nothing is ever left running, an exit check can't meet what the agent left in memory, and
@@ -22,7 +22,7 @@
 - **Each agent, exit check and setup command runs in a rootless Podman container** with
   only this task's files. Rootless means that no part of it has more rights than the service's user.
 - **A worker has no way to any network, except to nono.** nono lets it reach the hosts on a list, and puts the real key
-  in where the worker has a placeholder.
+  in where the worker has a placeholder. The one exception is a key that the operator marks as `visible`.
 - **The operator's permissions file turns it on**, for all workers or none. A definition can only ask
   for less.
 - **Every task has the same tools**, from an image that `scripts/setup-cloud.sh` builds. A task keeps its image to the end.
@@ -141,6 +141,11 @@ agents are in there with the service's keys, and with each other.
   their settings.
 - **The file with a worker's MCP settings** is the only other thing that is mounted, to be read only. It has placeholders in it.
 - **The system is read-only.** Writable are the workspace, the home directory and `/tmp`, which is gone afterwards.
+  One of Beamtalk's tests fails for that reason: `write_new_and_set_mode_permission_denied_test` in `beamtalk_file_tests` changes the
+  mode of `/etc/hosts` and expects "permission denied", but Linux answers that the system is read-only. The test is being
+  changed in the Beamtalk repository to accept both. *Alternative:* a writable system, which is thrown away as well. With it
+  the test passes. A worker isn't root and so can't change the system's files either way. But read-only also holds for a file whose
+  rights are wrong in the image.
 - **For the level `read`** the worker sees the workspace under a layer that is thrown away (tried). So `just test` can write
   its files, and yet nothing changes.
 
@@ -271,7 +276,7 @@ workers:
 - **Who gets a key** is still said in one place only, the `secrets` of a worker in the definition, also for the key that its agent signs
   in with. `keys` doesn't give a key to anybody. It says to which host nono may send it. If a worker has a secret that
   isn't listed under `keys`, its tasks are held, and the reason names the secret.
-- **It never falls back.** If Podman, nono or the image is missing or has another version, no task starts.
+- **It never falls back.** If Podman, `catatonit`, nono or the image is missing or has another version, no task starts.
 - **A definition can only ask for less:** `vcpus` and `memoryGb` of its runner count if they are lower than the limits.
   If they are higher, the definition is refused, with both numbers.
 - **The levels stay as they are.** They still keep an agent from doing what nobody asked for. But the wall is now
@@ -286,6 +291,7 @@ $ factory image build
 beamtalk   from jamesc/beamtalk at b88c880, 8 minutes
 $ factory check
 containers   podman 5.4, rootless                             ok
+             catatonit 0.1.7                                  ok
              nono 0.84.0                                      ok
              image beamtalk, 2 days old                       ok
              limits for memory and processes                  ok
@@ -327,6 +333,12 @@ No task starts. See "A server" in the README.
 | Time | as today | as today |
 | Disk | 40 GB for each task | see below |
 
+- **What Beamtalk needs:** `just ci-changed` on a fresh clone used at most 5.1 GB, while Rust compiled; the tests stayed below
+  1.4 GB. It had at most 56 processes with 335 threads, and the kernel counts threads for this limit. The files of the
+  task grew to 13 GB. (Measured every 5 seconds on 4 cores, so a short peak may be higher. An agent in the same container comes on top.)
+- **So the default for memory is too small on a small server.** With 16 GB and `FACTORY_MAX_RUNS` at its default of 4, each
+  gets 3.5 GB, less than compiling Beamtalk used here. Plan for 7 GB a run: 2 runs on 16 GB, 4 on 32 GB. `factory check` shows
+  the limit that comes out.
 - **How the service knows that memory ran out:** not from Podman, whose `OOMKilled` was `false` although the limit had
   killed the program. A small shell around the command reads the kernel's own count at the end (tried).
 - **Disk is no hard limit.** Rootless Podman can't set one for a mounted directory. The service measures a task's files while it runs and
@@ -342,7 +354,12 @@ No task starts. See "A server" in the README.
 | In a container that already runs | 0.17 s |
 | First start of a new image | 22 s, and the image then takes 7.9 GB instead of 4.4 |
 | Building the image | 8 minutes, much of it for tools that had to be compiled here |
-| `just ci-changed` of Beamtalk, fresh clone, 4 cores | not known yet, it follows; without a container it was 44 minutes in BT-7244 |
+| `just ci-changed` of Beamtalk, fresh clone, 4 cores | 54 minutes, see below; without a container it was 44 minutes in BT-7244 |
+
+The 54 minutes are the sum of two parts, 49 and 4 minutes, as the run stopped at the test that needs a writable system
+([section 3](#3-files)). All else passed. Nothing in the clone was changed, so the steps for changed parts were skipped. It had to
+download all packages first, so it isn't an exact comparison with the 44 minutes. In an earlier run, with a writable system and much already compiled, all passed in
+41 minutes.
 
 An agent's run lasts minutes, so its start doesn't matter. The first start is longer since Podman changes the owner of
 all files in the image once, so `factory image build` does that at its end.
