@@ -182,6 +182,10 @@ def check_all(factory, service, base):
                if e["kind"] == "GateAnswered"]
     check("the answers are in the journal", answers == ["approved", "revise: once more"], answers)
 
+    code, out, err = factory("remove", "h-444444", "--yes")
+    check("remove refuses a held task",
+          code == 1 and "cancel it first" in " ".join(err.split()) and os.path.exists(service.data + "/journal/h-444444.jsonl"),
+          (code, out, err))
     code, out, err = factory("retry", "h-444444")
     check("retry lets a held task go on", code == 0 and "goes on" in out, (code, out, err))
     code, out = factory.typing("n", "cancel", "c-333333")
@@ -198,6 +202,8 @@ def check_all(factory, service, base):
     check("status --all lists the tasks that are over",
           code == 0 and "completed" in over and "333333  cancelled" in over and not long, (code, out, err))
 
+    check_removal(factory, service, started, waiting)
+
     code, out, err = factory("dance")
     check("wrong usage has the exit code 2", code == 2, (code, out, err))
     piped = subprocess.run(f"'{factory.path}' help | head -1", shell=True, capture_output=True, text=True,
@@ -211,6 +217,36 @@ def check_all(factory, service, base):
     except subprocess.TimeoutExpired:
         os.killpg(watch.pid, signal.SIGKILL)
         check("Ctrl-C ends watch", False, "still running after 10 s")
+
+
+def check_removal(factory, service, started, waiting):
+    def there(task):
+        return [os.path.exists(f"{service.data}/{path}")
+                for path in (f"journal/{task}.jsonl", f"workspaces/{task}")]
+
+    def number(task):
+        return service.events(task)[0]["data"].get("number") or 0
+
+    last = max(number(name[:-6]) for name in os.listdir(service.data + "/journal") if name.endswith(".jsonl"))
+    held = [t["id"] for t in factory.json("status")[1].get("tasks", [])]
+    code, out, err = factory("remove", started)
+    check("remove needs --yes or a terminal", code == 2 and "--yes" in err and there(started)[0], (code, out, err))
+    code, out = factory.typing("n", "remove", started)
+    check("remove says what goes and asks", code == 1 and "journal and workspace" in out and all(there(started)),
+          (code, out))
+    code, out = factory.typing("y", "remove", started)
+    check("remove deletes the task", code == 0 and "is removed" in out and there(started) == [False, False],
+          (code, out, there(started)))
+    code, answer = factory.json("remove", "--over", "1d", "--yes")
+    check("remove --over leaves what is younger", code == 0 and answer.get("removed") == [], (code, answer))
+    code, answer = factory.json("remove", "--over", "0", "--yes")
+    check("remove --over deletes what is over",
+          code == 0 and {waiting, "c-333333"} <= set(answer.get("removed", []))
+          and there(waiting) == there("c-333333") == [False, False] and all(there(t)[0] for t in held),
+          (code, answer))
+    code, answer = factory.json("start", "after the removal")
+    new = number(answer["id"]) if code == 0 else None
+    check("a number is not given out again", new == last + 1, (last, new, answer))
 
 
 PLAN = """mission: Greetings

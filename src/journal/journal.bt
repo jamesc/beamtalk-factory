@@ -43,7 +43,8 @@
 ///   currentVersion`; readers refuse a newer version.
 /// - Task ids that differ only in case name one file on a case-insensitive file
 ///   system (macOS); the factory should not mint such ids.
-/// - Closed tasks stay in the index and on disk; nothing archives them yet.
+/// - Closed tasks stay in the index and on disk until a person removes them (`remove:number:`).
+///   Their numbers are not given out again: `last-number` has the greatest that was removed.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -402,9 +403,12 @@ typed Actor subclass: Journal
     ids := self.index keys sort
     ids collect: [:id | self.index at: id]
 
-  /// The greatest number that a task has, or 0.
+  /// The greatest number that a task has, or had before it was removed, or 0. Raises
+  /// `resource_error` if what is noted of the removed ones can't be read.
   lastNumber -> Integer =>
-    self.index inject: 0 into: [:last :state :: TaskState | last max: (state number ifNil: [0])]
+    self.index
+      inject: self removedNumber
+      into: [:last :state :: TaskState | last max: (state number ifNil: [0])]
 
   /// Tasks with no terminal event: the ones to restart, each at its last
   /// recorded position.
@@ -439,6 +443,86 @@ typed Actor subclass: Journal
 
   /// Files that did not read cleanly at the last `reload`.
   faults -> List(JournalFault) => self.faults
+
+  // --- Removing ---
+
+  /// Has the greatest number of the tasks that were removed.
+  numberFile -> String => self.dataDir ++ "/last-number"
+
+  removedNumber -> Integer =>
+    path := self numberFile
+    (File info: path) isError ifTrue: [^0]
+    text := ((File readAll: path) valueOr: "") trim
+    (text matchesRegex: "^[0-9]\{1,9}\\z") ifTrue: [^text asInteger]
+    Error
+      signalKind: #resource_error
+      class: #Journal
+      selector: #lastNumber
+      hint: "{path} can't be read. It has the greatest number that was given out, so that none is used twice: write that into it, or delete the file if this doesn't matter"
+
+  /// Deletes the file of the closed `task` and what belongs to it. `number` is the one that
+  /// no other may get, or 0; it is on disk before anything is deleted.
+  ///
+  /// The task's own file goes last, and only once the others are sure to be gone. So after a
+  /// crash there is either the task, which can be removed again, or nothing.
+  ///
+  /// Raises `not_found` for a task that the journal doesn't know, `argument_error` for one
+  /// that is open, and `resource_error` if a file can't be written or deleted.
+  remove: task :: String number: number :: Integer -> Nil =>
+    known := self.index at: task ifAbsent: [nil]
+    known isNil ifTrue: [
+      Error
+        signalKind: #not_found
+        class: #Journal
+        selector: #remove:number:
+        hint: "no task {task} in the journal"
+    ]
+    known isOpen ifTrue: [
+      Error
+        signalKind: #argument_error
+        class: #Journal
+        selector: #remove:number:
+        hint: "task {task} is open"
+    ]
+    (RealPath linkAt: self.dataDir) isNil ifFalse: [
+      Error
+        signalKind: #resource_error
+        class: #Journal
+        selector: #remove:number:
+        hint: "{self.dataDir} is a link, which is not followed, so nothing in it is deleted"
+    ]
+    number > self removedNumber ifTrue: [
+      self removing: task needs: (JournalWriter replace: self numberFile with: "{number}\n")
+    ]
+    path := Journal pathIn: self.dataDir task: task
+    beside := #(".corrupt.tmp", ".corrupt", ".tmp") collect: [:end | path ++ end]
+      |> select: [:file | (File info: file) isOk]
+    beside do: [:file | self removing: task needs: (self delete: file)]
+    beside isEmpty ifFalse: [self removing: task needs: (JournalWriter syncDirectory: self.dataDir)]
+    self removing: task needs: (self delete: path)
+    self.index := self.index removeKey: task
+    self.faults := self.faults reject: [:fault :: JournalFault | fault file =:= path]
+    self.failed removeKey: task
+    (JournalWriter syncDirectory: self.dataDir) match: [
+      Result ok: _ -> nil;
+      // It is gone. Only a power cut right now could bring it back, whole.
+      Result error: why -> Logger warning: "journal: {why}"
+    ]
+    nil
+
+  /// Of a link only the link.
+  delete: path :: String -> Result(Nil, String) =>
+    (File delete: path) mapError: [:e | "delete {path}: {e message}"]
+
+  removing: task :: String needs: done :: Result(Nil, String) -> Nil =>
+    done isError ifTrue: [
+      Error
+        signalKind: #resource_error
+        class: #Journal
+        selector: #remove:number:
+        hint: "task {task} is not removed: {done error}"
+    ]
+    nil
 
   /// Rebuild the index from the files, repairing any that do not read cleanly
   /// and syncing again those whose last append failed, and allow appends again
