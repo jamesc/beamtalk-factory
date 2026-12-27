@@ -776,8 +776,12 @@ and has no network. What that doesn't cover:
   git commands that read. A file of the repository that is itself named `--output=...` still gets
   through as `git log *`, with the `*` typed by the agent.
 - **Git with Claude Code.** It takes a checkout in the workspace for a repository it doesn't know,
-  and refuses even `git log` there. So list the ones that the agent needs. It has to enter the
-  repository with a `cd` in a call of its own first.
+  and refuses even `git log` there. So list the ones that the agent needs. It can enter the
+  repository with a `cd` in a call of its own first, or name it: a listed `git log *` also lets
+  `git -C <repository> log ...` run, for the repositories of the task and with nothing else in
+  between.
+- **What is listed, the agent is told** at the levels `read` and `commands` with Claude Code, as a
+  refusal doesn't say it.
 - **An MCP tool you list can write** what its server can: files, or the issues of a tracker. The
   server runs outside the levels. List single tools, or use a server or a key that only reads.
 - **What reads can still read everything** that the service's user can read, and with Claude Code
