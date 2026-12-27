@@ -35,6 +35,9 @@ def answer(plain):
             return
         plain.sendall(b"HTTP/1.1 200 ok\r\n\r\n")
         if not host.endswith(":443"):
+            if plain.recv(1, socket.MSG_PEEK) == b"\x16":
+                print(json.dumps({"host": "unopened", "request": host, "headers": []}), flush=True)
+                return
             first, *headers = head(plain)
             print(json.dumps({"host": "unencrypted", "request": first, "headers": headers}), flush=True)
             return
