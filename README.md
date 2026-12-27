@@ -645,7 +645,7 @@ sign-in      claude  worker 'coder'                           signed in
 needs        python3 -m pip show PyYAML  worker 'coder'       failed
                WARNING: Package(s) not found: PyYAML
 
-2 things are missing. Tasks can start, but are held where they need them.
+2 things are missing. Tasks can start, but not get past where they need them.
   1. python3 -m pip install PyYAML
   2. in the terminal of the service: export DEMO_PUSH_TOKEN=…
   3. there: beamtalk workspace stop && beamtalk run .
