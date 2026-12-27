@@ -1,0 +1,293 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What people want of a merge request on GitLab, who may want that, and the answer to it.
+TestCase subclass: GitLabTalkTest
+
+  class token => GitLabServer token
+
+  class project => "/projects/acme%2Fapp"
+
+  mr => "{self class project}/merge_requests/7"
+
+  thread => "6a9c1750b37d"
+
+  user: id named: name => {id, name}
+
+  ann => self user: 1 named: "ann"
+
+  note: id by: user saying: text =>
+    {number, name} := user
+    #{
+      "id" => id,
+      "body" => text,
+      "system" => false,
+      "resolvable" => true,
+      "resolved" => false,
+      "author" => #{"id" => number, "username" => name}
+    }
+
+  discussion: notes =>
+    #{"id" => self thread, "individual_note" => false, "notes" => notes}
+
+  alone: note =>
+    #{"id" => "ff00", "individual_note" => true, "notes" => #(note)}
+
+  /// `talk` of a merge request with these discussions and reviewers. `ann` and `ben` are people.
+  talk: discussions reviewers: reviewers =>
+    self talk: discussions reviewers: reviewers with: #{}
+
+  talk: discussions reviewers: reviewers with: more =>
+    pages := #{
+      "GET {self mr}/discussions" => discussions,
+      "GET {self mr}/reviewers" => reviewers,
+      "GET /users/1" => #{"id" => 1, "username" => "ann", "bot" => false},
+      "GET /users/2" => #{"id" => 2, "username" => "ben", "bot" => false}
+    }
+    {result, _} := GitLabServer
+      with: (pages merge: more)
+      do: [:lab | lab talkAt: "{lab url}/acme/app/-/merge_requests/7" token: self class token]
+    result
+
+  threadsOf: discussions =>
+    (self assertOk: (self talk: discussions reviewers: #())) threads
+
+  // --- Threads ---
+  testAThreadWithItsPlace =>
+    placed := (self note: 11 by: self ann saying: "Why?")
+      at: "position"
+      put: #{"new_path" => "src/a.bt", "old_path" => "src/b.bt", "new_line" => 4}
+    #(found) := self threadsOf: #(
+      self discussion: #(placed, self note: 12 by: (self user: 2 named: "ben") saying: "So.")
+    )
+    self
+      assert: {found path, found line}
+      equals: {"src/a.bt", 4}
+    self
+      assert: (found comments collect: [:c | {c id, c author, c text}])
+      equals: #({"11", "ann", "Why?"}, {"12", "ben", "So."})
+
+  testAThreadAboutALineThatIsGone =>
+    place := #{"new_path" => "", "old_path" => "b.bt", "new_line" => nil, "old_line" => 9}
+    note := (self note: 11 by: self ann saying: "x") at: "position" put: place
+    #(found) := self threadsOf: #(self discussion: #(note))
+    self assert: {found path, found line} equals: {"b.bt", 9}
+
+  testWhatIsNoOpenThread =>
+    note := self note: 11 by: self ann saying: "x"
+    system := note at: "system" put: true
+    #(
+      self alone: note,
+      self discussion: #(note at: "resolved" put: true),
+      self discussion: #(note at: "resolvable" put: false),
+      self discussion: #(system)
+    )
+      do: [:each | self assert: (self threadsOf: #(each)) equals: #()]
+    // One of its notes is enough, and what GitLab adds is left out.
+    #(found) := self threadsOf: #(
+      self discussion: #(
+        note at: "resolved" put: true,
+        system,
+        self note: 12 by: self ann saying: "y"
+      )
+    )
+    self assert: (found comments collect: [:c | c id]) equals: #("11", "12")
+
+  testThreadsOfMoreThanOnePage =>
+    many := (1 to: 130) asList
+      collect: [:n | self discussion: #(self note: n by: self ann saying: "x")]
+    self assert: (self threadsOf: many) size equals: 130
+
+  testABotIsMarked =>
+    by := [:id :user |
+      one := self discussion: #(self note: 11 by: (self user: id named: "said") saying: "x")
+      talk := self assertOk: (self talk: #(one) reviewers: #() with: #{("GET /users/{id}") => user})
+      talk threads first comments first author
+    ]
+    self
+      assert: (by value: 5 value: #{"username" => "reviewer.one", "bot" => true})
+      equals: "reviewer.one[bot]"
+    // Should a server not say so, its name does.
+    self
+      assert: (by value: 5 value: #{"username" => "project_12_bot_0ab"})
+      equals: "project_12_bot_0ab[bot]"
+    self
+      assert: (by value: 5 value: #{"username" => "ann", "bot" => false})
+      equals: "ann"
+    // Whoever is not known is nobody.
+    self
+      assert: (by value: 5 value: {404, #{"message" => "404"}})
+      equals: ""
+
+  testAFaultIsNoTalk =>
+    one := self discussion: #(self note: 11 by: self ann saying: "x")
+    #("GET {self mr}/discussions", "GET {self mr}/reviewers", "GET /users/1") do: [:page |
+      result := self talk: #(one) reviewers: #() with: #{(page) => {500, #{}}}
+      self assert: result isError
+      self assert: result error kind equals: #resource_error
+    ]
+
+  // --- Reviews ---
+  reviewer: state =>
+    #{"user" => #{"id" => 1, "username" => "ann"}, "state" => state}
+
+  testOnlyWhoAsksForChangesIsAReview =>
+    #("unreviewed", "review_started", "reviewed", "approved", "unapproved") do: [:state |
+      talk := self assertOk: (self talk: #() reviewers: #(self reviewer: state))
+      self assert: talk reviews equals: #()
+    ]
+
+  reviewWith: discussions =>
+    talk := self assertOk: (self talk: discussions reviewers: #(self reviewer: "requested_changes"))
+    #(review) := talk reviews
+    review
+
+  testAReviewHasTheLastCommentOfItsAuthor =>
+    first := self alone: (self note: 21 by: self ann saying: "Too long")
+    other := self alone: (self note: 22 by: (self user: 2 named: "ben") saying: "Fine")
+    review := self reviewWith: #(first, other)
+    self assert: {review author, review text} equals: {"ann", "Too long"}
+    again := self reviewWith: #(
+      first,
+      other,
+      self alone: (self note: 23 by: self ann saying: "Still")
+    )
+    self assert: again text equals: "Still"
+    self deny: again id =:= review id
+
+  testAReviewIsNewIfTheyAskAgain =>
+    system := [:id :text |
+      self alone: ((self note: id by: self ann saying: text) at: "system" put: true)
+    ]
+    bare := self reviewWith: #()
+    self assert: (bare text includesSubstring: "without a comment")
+    self assert: (self reviewWith: #(system value: 31 value: "added 1 commit")) id equals: bare id
+    asked := self reviewWith: #(system value: 32 value: "requested changes")
+    self deny: asked id =:= bare id
+    self assert: asked text equals: bare text
+    // An answer in a thread has a way of its own.
+    talk := self discussion: #(self note: 33 by: self ann saying: "x")
+    self assert: (self reviewWith: #(talk)) id equals: bare id
+
+  // --- Who may write ---
+  may: login with: pages =>
+    {result, seen} := GitLabServer
+      with: pages
+      do: [:lab | lab canWrite: login in: "acme/app" token: self class token]
+    {result, seen}
+
+  member: level state: state =>
+    #{
+      "GET /users" => #(#{"id" => 9, "username" => "zoe.x"}, #{"id" => 1, "username" => "Ann"}),
+      "GET {self class project}/members/all/1" => #{
+        "id" => 1,
+        "access_level" => level,
+        "state" => state
+      }
+    }
+
+  testWhoMayWrite =>
+    #(
+      {10, "active", false},
+      {20, "active", false},
+      {25, "active", false},
+      {30, "active", true},
+      {40, "active", true},
+      {50, "active", true},
+      {40, "blocked", false},
+      {40, "awaiting", false},
+      {nil, "active", false}
+    )
+      do: [:row |
+        {level, state, expected} := row
+        {result, _} := self may: "ann" with: (self member: level state: state)
+        self assert: (self assertOk: result) equals: expected
+      ]
+
+  testWhoIsNoMemberOrNotKnownMayNot =>
+    {result, _} := self may: "ann" with: #{"GET /users" => #(#{"id" => 1, "username" => "ann"})}
+    self assert: (self assertOk: result) equals: false
+    {result, _} := self may: "ann" with: #{"GET /users" => #()}
+    self assert: (self assertOk: result) equals: false
+    // The search answered with someone else.
+    {result, _} := self may: "an" with: (self member: 40 state: "active")
+    self assert: (self assertOk: result) equals: false
+
+  testAnOddLoginIsNotAskedAbout =>
+    #("a/b", "ann&admins=true", "some[bot]", "") do: [:login |
+      {result, seen} := self may: login with: (self member: 40 state: "active")
+      self assert: (self assertOk: result) equals: false
+      self assert: seen equals: #()
+    ]
+
+  testAFaultIsNoAnswerAboutAPerson =>
+    #({500, #resource_error}, {429, #resource_error}, {403, #argument_error}) do: [:row |
+      {status, kind} := row
+      #("GET /users", "GET {self class project}/members/all/1") do: [:page |
+        pages := (self member: 40 state: "active") at: page put: {status, #{"message" => "no"}}
+        {result, _} := self may: "ann" with: pages
+        self assert: result isError
+        self assert: result error kind equals: kind
+      ]
+    ]
+
+  // --- Resolving ---
+  place => "{self mr drop: 10}/discussions/{self thread}"
+
+  resolve: id saying: text with: pages =>
+    GitLabServer
+      with: pages
+      do: [:lab | lab resolve: (PullThread new: #{#id => id}) saying: text token: self class token]
+
+  pagesAnswering: note =>
+    #{
+      "PUT /projects/{self place}" => #{"id" => self thread},
+      "POST /projects/{self place}/notes" => {201, note}
+    }
+
+  testAThreadIsResolvedAndThenAnswered =>
+    {result, seen} := self
+      resolve: self place
+      saying: "Done.\n/merge"
+      with: (self pagesAnswering: #{"id" => 1, "resolved" => true})
+    self assertOk: result
+    self
+      assert: (seen collect: [:each |
+        {method, _, _, _, _} := each
+        method
+      ]
+      )
+      equals: #("PUT", "POST")
+    {_, _, query, _, _} := seen first
+    self assert: query equals: #{"resolved" => "true"}
+    {_, _, _, body, _} := seen last
+    // Nothing in it is a command.
+    self assert: (Json parse: body) unwrap equals: #{"body" => "Done.\n\\/merge"}
+
+  testShouldTheAnswerOpenItItIsResolvedAgain =>
+    {result, seen} := self
+      resolve: self place
+      saying: "Done."
+      with: (self pagesAnswering: #{"id" => 1, "resolved" => false})
+    self assertOk: result
+    self assert: seen size equals: 3
+
+  testWhatIsFoundIsWhatIsResolved =>
+    #(found) := self threadsOf: #(self discussion: #(self note: 11 by: self ann saying: "x"))
+    self assert: found id equals: self place
+
+  testWithoutTheRightNobodyAnswers =>
+    refused := (self pagesAnswering: #{})
+      at: "PUT /projects/{self place}"
+      put: {403, #{"message" => "403 Forbidden"}}
+    {result, seen} := self resolve: self place saying: "Done." with: refused
+    self assert: result isError
+    self assert: seen size equals: 1
+
+  testAnOddThreadIsNotAskedFor =>
+    #("", "acme%2Fapp/merge_requests/7/discussions/../../x", "a/b/merge_requests/7/discussions/a1")
+      do: [:id |
+        {result, seen} := self resolve: id saying: "x" with: #{}
+        self assert: result isError
+        self assert: seen equals: #()
+      ]
