@@ -1,0 +1,402 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// How it stands with a merge request and its pipeline, against a server that stands in for GitLab.
+TestCase subclass: GitLabPipelineTest
+
+  class token => GitLabServer token
+
+  class project => "/projects/acme%2Fapp"
+
+  one => "GET {self class project}/merge_requests/7"
+
+  jobs => "GET {self class project}/pipelines/40/jobs"
+
+  head => "c1" repeat: 20
+
+  mr =>
+    #{
+      "iid" => 7,
+      "state" => "opened",
+      "sha" => self head,
+      "target_branch" => "main",
+      "merge_status" => "can_be_merged",
+      "detailed_merge_status" => "mergeable",
+      "has_conflicts" => false,
+      "head_pipeline" => self pipeline: "success"
+    }
+
+  pipeline: status => #{"id" => 40, "sha" => self head, "status" => status}
+
+  job: name is: status => self job: name is: status mayFail: false
+
+  job: name is: status mayFail: mayFail =>
+    #{"id" => 11, "name" => name, "status" => status, "allow_failure" => mayFail}
+
+  /// Of `GET /projects/:id`.
+  settings => #{"only_allow_merge_if_pipeline_succeeds" => false}
+
+  required => #{"only_allow_merge_if_pipeline_succeeds" => true}
+
+  with: pages ask: question => GitLabServer with: pages do: question
+
+  others => "GET {self class project}/merge_requests/7/pipelines"
+
+  lookOnce: pages seen: seen =>
+    base := #{
+      "GET {self class project}" => self settings,
+      self one => self mr,
+      self jobs => #(),
+      self others => #()
+    }
+    {result, _} := self
+      with: (base merge: pages)
+      ask: [:lab |
+        lab lookAt: "{lab url}/acme/app/-/merge_requests/7" token: self class token seen: seen
+      ]
+    result
+
+  /// What the second of two looks in a row says.
+  look: pages =>
+    first := self lookOnce: pages seen: SeenAnswers new
+    first isError ifTrue: [^first]
+    {_, seen} := first unwrap
+    {found, _} := (self lookOnce: pages seen: seen) unwrap
+    Result ok: found
+
+  /// `{name, state}` of the checks, for a pipeline with this state and these jobs.
+  checks: status of: jobs =>
+    mr := self mr at: "head_pipeline" put: (self pipeline: status)
+    self checksIn: #{self one => mr, self jobs => jobs}
+
+  checksIn: pages =>
+    look := self assertOk: (self look: pages)
+    look checks collect: [:c | {c name, c state}]
+
+  failureOf: result =>
+    self assert: result isError
+    result error
+
+  testWhatAJobComesTo =>
+    #(
+      {"success", false, #passed},
+      {"skipped", false, #passed},
+      {"failed", false, #failed},
+      {"failed", true, #passed},
+      {"canceled", false, #failed},
+      {"canceled", true, #passed},
+      {"manual", true, #passed},
+      {"manual", false, #passed},
+      {"created", false, #running},
+      {"pending", false, #running},
+      {"canceling", false, #running},
+      {"waiting_for_resource", false, #running},
+      {"something new", false, #running}
+    )
+      do: [:row |
+        {status, mayFail, state} := row
+        found := self checks: "success" of: #(self job: "test" is: status mayFail: mayFail)
+        self assert: found equals: #({"test", state})
+      ]
+
+  testWhatOnlyThePipelineSays =>
+    done := #(self job: "test" is: "success")
+    self
+      assert: (self checks: "running" of: done)
+      equals: #({"test", #passed}, {"the rest of the pipeline", #running})
+    self
+      assert: (self checks: "running" of: #(self job: "test" is: "running"))
+      equals: #({"test", #running})
+    // One of a pipeline that it started, or a check from elsewhere.
+    self
+      assert: (self checks: "failed" of: done)
+      equals: #({"test", #passed}, {"the pipeline", #failed})
+    self
+      assert: (self checks: "failed" of: #(self job: "test" is: "failed"))
+      equals: #({"test", #failed})
+
+  /// Nobody may ever start it, and the jobs after it then never begin.
+  testAJobThatWaitsForAPersonHoldsNothingUp =>
+    jobs := #(
+      self job: "test" is: "success",
+      self job: "deploy" is: "manual",
+      self job: "after" is: "created"
+    )
+    self
+      assert: (self checks: "manual" of: jobs)
+      equals: #({"test", #passed}, {"deploy", #passed}, {"after", #passed})
+
+  testHowManyJobsAreNotOver =>
+    jobs := #(
+      self job: "test" is: "success",
+      self job: "build" is: "running",
+      self job: "deploy" is: "manual"
+    )
+    look := self assertOk: (self look: #{self jobs => jobs})
+    self assert: {look jobs, look openJobs} equals: {3, 1}
+
+  testAnotherPipelineOfTheCommitIsWaitedFor =>
+    done := #(self job: "test" is: "success")
+    with := [:id :sha :status |
+      self checksIn: #{
+        self jobs => done,
+        self others => #(#{"id" => id, "sha" => sha, "status" => status})
+      }
+    ]
+    self
+      assert: (with value: 41 value: self head value: "running")
+      equals: #({"test", #passed}, {"another pipeline of the commit, 41", #running})
+    fine := #({"test", #passed})
+    #(
+      {41, self head, "success"},
+      {41, self head, "failed"},
+      {41, self head, "manual"},
+      {40, self head, "running"},
+      {41, "e3", "running"}
+    )
+      do: [:row |
+        {id, sha, status} := row
+        self assert: (with value: id value: sha value: status) equals: fine
+      ]
+
+  /// One that starts late, after an earlier one was done, is not missed.
+  testAllHasToBeWellTwice =>
+    first := #{self jobs => #(self job: "test" is: "success")}
+    ask := [:seen :pages |
+      {look, now} := self assertOk: (self lookOnce: pages seen: seen)
+      {look checks collect: [:c | c state], now}
+    ]
+    {states, seen} := ask value: SeenAnswers new value: first
+    self assert: states equals: #(#passed, #running)
+    {states, _} := ask value: seen value: first
+    self assert: states equals: #(#passed)
+    late := #{"id" => 41, "sha" => self head, "status" => "running"}
+    next := #{
+      self one => (self mr at: "head_pipeline" put: late),
+      "GET {self class project}/pipelines/41/jobs" => #(self job: "e2e" is: "running")
+    }
+    {states, seen} := ask value: seen value: next
+    self assert: states equals: #(#running)
+    // After that it begins anew.
+    {states, _} := ask value: seen value: first
+    self assert: states equals: #(#passed, #running)
+
+  // --- What else GitLab wants ---
+  holdOf: status with: more =>
+    mr := self mr at: "detailed_merge_status" put: status
+    (self assertOk: (self look: (#{self one => mr} merge: more))) holds
+
+  testWhatElseIsWantedHasAName =>
+    #("mergeable", "conflict", "")
+      do: [:status | self assert: (self holdOf: status with: #{}) equals: ""]
+    #("approvals_syncing", "ci_still_running", "security_policy_pipeline_check", "merge_time")
+      do: [:status |
+        why := self holdOf: status with: #{}
+        self deny: why isEmpty
+        self deny: (why includesSubstring: "a person")
+      ]
+    #("not_approved", "security_policy_violations", "merge_request_blocked", "draft_status")
+      do: [:status |
+        self assert: ((self holdOf: status with: #{}) includesSubstring: "a person has to")
+      ]
+    self
+      assert: (self holdOf: "something_new" with: #{})
+      equals: "GitLab says `something_new`, which a person has to see to"
+
+  testExternalStatusChecksHaveTheirNames =>
+    page := "GET {self class project}/merge_requests/7/status_checks"
+    why := [:answer | self holdOf: "status_checks_must_pass" with: #{(page) => answer}]
+    old := #{"name" => "Old", "status" => "passed"}
+    self
+      assert: (why value: #(#{"name" => "Scan", "status" => "pending"}, old))
+      equals: "GitLab waits for the external status check `Scan`"
+    self
+      assert: (why value: #(#{"name" => "Scan", "status" => "failed"}, old))
+      equals: "the external status check `Scan` has failed, which a person has to see to"
+    self
+      assert: (why value: {403, #{"message" => "403 Forbidden"}})
+      equals: "GitLab waits for external status checks"
+
+  testAConfigurationThatCanNotBeReadSaysWhy =>
+    broken := (self pipeline: "failed") at: "yaml_errors" put: "jobs:test config is empty"
+    look := self assertOk: (self look: #{self one => (self mr at: "head_pipeline" put: broken)})
+    #(check) := look checks
+    self assert: check hasFailed
+    self assert: (check text includesSubstring: "jobs:test config is empty")
+
+  testAPipelineOfAnotherCommitDoesNotCount =>
+    other := "d2" repeat: 20
+    old := (self pipeline: "success") at: "sha" put: other
+    pages := #{
+      self one => (self mr at: "head_pipeline" put: old),
+      self jobs => #(self job: "test" is: "success")
+    }
+    commit := "GET {self class project}/repository/commits/{other}"
+    self assert: (self checksIn: pages) equals: #()
+    parents := [:list | pages at: commit put: #{"parent_ids" => list}]
+    self assert: (self checksIn: (parents value: #("e3"))) equals: #()
+    // For merged results it runs on a merge of the last commit.
+    self assert: (self checksIn: (parents value: #("e3", self head))) equals: #({"test", #passed})
+
+  testAProjectCanWantAPipeline =>
+    wanted := #{"GET {self class project}" => self required}
+    look := self assertOk: (self look: wanted)
+    self assert: look hasRequired
+
+  testWithoutAPipelineARequiredOneIsMissing =>
+    wants := [:settings :pipeline |
+      look := self assertOk: (self look: #{
+        "GET {self class project}" => settings,
+        self one => (self mr at: "head_pipeline" put: pipeline)
+      }
+      )
+      {look hasRequired, look checks collect: [:c | c state]}
+    ]
+    skipped := self pipeline: "skipped"
+    self assert: (wants value: self required value: nil) equals: {true, #(#missing)}
+    self assert: (wants value: self required value: skipped) equals: {true, #(#missing)}
+    lenient := self required at: "allow_merge_on_skipped_pipeline" put: true
+    self assert: (wants value: lenient value: skipped) equals: {true, #()}
+    self assert: (wants value: self settings value: nil) equals: {false, #()}
+
+  testJobsOfMoreThanOnePage =>
+    many := (1 to: 230) asList collect: [:n | self job: "j{n}" is: "success"]
+    self assert: (self checks: "success" of: many) size equals: 230
+    more := (1 to: 1001) asList collect: [:n | self job: "j{n}" is: "success"]
+    e := self failureOf: (self look: #{self jobs => more})
+    self assert: (e hint includesSubstring: "more entries")
+
+  testWhetherItIsInConflict =>
+    #(
+      {"can_be_merged", "mergeable", false, #no},
+      {"can_be_merged", "ci_must_pass", false, #no},
+      {"cannot_be_merged", "conflict", true, #yes},
+      {"cannot_be_merged", "need_rebase", false, #no},
+      {"unchecked", "unchecked", true, #unknown},
+      {"checking", "checking", false, #unknown},
+      {"cannot_be_merged_recheck", "checking", true, #unknown},
+      {"can_be_merged", "preparing", false, #unknown}
+    )
+      do: [:row |
+        {status, detail, has, conflict} := row
+        mr := self mr merge: #{
+          "merge_status" => status,
+          "detailed_merge_status" => detail,
+          "has_conflicts" => has
+        }
+        look := self assertOk: (self look: #{self one => mr})
+        self assert: look conflict equals: conflict
+      ]
+
+  testOneThatIsOverHasNoChecks =>
+    #({"merged", #merged}, {"closed", #closed}) do: [:row |
+      {written, state} := row
+      {result, seen} := self
+        with: #{self one => (self mr at: "state" put: written)}
+        ask: [:lab |
+          lab
+            lookAt: "{lab url}/acme/app/-/merge_requests/7"
+            token: self class token
+            seen: SeenAnswers new
+        ]
+      {look, _} := self assertOk: result
+      self assert: {look state, look checks} equals: {state, #()}
+      self assert: seen size equals: 1
+    ]
+
+  testAFaultIsNoLook =>
+    #({429, #resource_error}, {500, #resource_error}, {403, #argument_error}) do: [:row |
+      {status, kind} := row
+      #(self one, self jobs, self others, "GET {self class project}") do: [:page |
+        e := self failureOf: (self look: #{(page) => {status, #{"message" => "no"}}})
+        self assert: e kind equals: kind
+      ]
+    ]
+
+  // --- Logs ---
+  check => PullCheck new: #{#name => "test", #state => #failed, #job => "11"}
+
+  trace => "GET {self class project}/jobs/11/trace"
+
+  logFrom: pages =>
+    self with: pages ask: [:lab | lab logOf: self check in: "acme/app" token: self class token]
+
+  raw =>
+    escape := String fromCodePoint: 27
+    return := String fromCodePoint: 13
+    #(
+      "2026-12-27T10:00:00.123456Z 00O section_start:1:step_script[collapsed=true]{return}{escape}[0K{escape}[32;1m$ just test{escape}[0;m",
+      "2026-12-27T10:00:01.123456Z 01E 1 of 2{return}2 of 2",
+      "2026-12-27T10:00:01.123456Z 01O+it broke",
+      "section_end:2:step_script{return}{escape}[0K{escape}[31;1mERROR: Job failed: exit code 1{escape}[0;m",
+      "tidying up"
+    ) join: "\n"
+
+  testALogIsReadAsAPersonSeesIt =>
+    {result, _} := self logFrom: #{self trace => {200, self raw}}
+    self
+      assert: (self assertOk: result)
+      equals: "$ just test\n2 of 2\nit broke\nERROR: Job failed: exit code 1"
+
+  testWithoutALogThereIsNothing =>
+    {result, _} := self logFrom: #{}
+    self assert: (self assertOk: result) equals: ""
+    {result, _} := self logFrom: #{self trace => {500, "no"}}
+    self assert: result isError
+
+  /// GitLab can keep logs elsewhere, and says so. No token goes there.
+  testALogThatIsElsewhereIsReadWithoutTheToken =>
+    seen := Ets new: #factoryGitLabLog type: #set
+    store := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        seen at: #asked put: request headers printString
+        HTTPResponse new: #{#status => 200, #body => "secret place"}
+      ]
+    [
+      {result, _} := self logFrom: #{
+        self trace => {302, "", #(#("location", "http://127.0.0.1:{store port}/log?signature=s"))}
+      }
+      // Only an address with https, or below its own, is asked at all.
+      self assert: result isError
+      self deny: (seen includesKey: #asked)
+      self deny: ((self failureOf: result) hint includesSubstring: "signature")
+    ]
+      ensure: [
+        store stop
+        seen delete
+      ]
+
+  // --- Running a job again ---
+  retry => "POST {self class project}/jobs/11/retry"
+
+  rerun: fields among: names log: log =>
+    job := (self job: "test" is: "failed") merge: #{"pipeline" => #{"id" => 40}} |> merge: fields
+    {result, seen} := self
+      with: #{
+        "GET {self class project}/jobs/11" => job,
+        self jobs => (names collect: [:n | self job: n is: "failed"]),
+        self trace => {200, log},
+        self retry => {201, #{"id" => 12}}
+      }
+      ask: [:lab | lab rerun: self check in: "acme/app" token: self class token]
+    again := self assertOk: result
+    {method, _, _, _, _} := seen last
+    self assert: again equals: method =:= "POST"
+    again
+
+  testAJobThatNeverBeganIsRunAgainOnce =>
+    never := #{"started_at" => nil, "failure_reason" => "stuck_or_timeout_failure"}
+    self assert: (self rerun: never among: #("test", "lint") log: "")
+    // The list has the first try too.
+    self deny: (self rerun: never among: #("test", "test") log: "")
+    self deny: (self rerun: (never at: "status" put: "running") among: #("test") log: "")
+
+  testAJobThatBeganIsNotRunAgain =>
+    script := #{"started_at" => "2026-12-27T10:00:00Z", "failure_reason" => "script_failure"}
+    self deny: (self rerun: script among: #("test") log: "")
+    runner := script at: "failure_reason" put: "runner_system_failure"
+    ready := "section_start:1:prepare_executor\nno image"
+    self assert: (self rerun: runner among: #("test") log: ready)
+    self deny: (self rerun: runner among: #("test") log: ready ++ "\nsection_start:2:step_script")
+    self deny: (self rerun: runner among: #("test") log: "")
