@@ -260,6 +260,7 @@ for a few seconds.
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
 | `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) and [write to issues](#writing-to-the-tasks-issue) | none: `edit` for all, no pushes, nothing written to issues |
+| `FACTORY_SERVER` | the directory of the script that looks after a server: `status` names its warnings, and says what to enter there | none |
 
 Commands go to that service with `--connect`. One that is sent while the service
 is still starting waits for it, up to 10 seconds:
