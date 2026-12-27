@@ -1,0 +1,258 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLab — pushes to gitlab.com or a server of one's own, and opens merge requests through its
+/// API. `repository` is the whole path of a project, with all of its groups.
+///
+/// The token needs the scope `api`, which git takes for a push too, and the role Developer or a
+/// higher one in the project. It goes to `url` and nowhere else: no redirect is followed with it.
+typed Value subclass: GitLab
+  /// As definitions and permissions name it.
+  field: host :: String = "gitlab.com"
+  /// Where it is, with a port or a path if it has one, and without a slash at the end.
+  field: url :: String = "https://gitlab.com"
+
+  terms -> ForgeTerms => ForgeTerms gitLab: self.host
+
+  api -> ForgeApi => ForgeApi gitLab: "{self.url}/api/v4"
+
+  remoteOf: repository :: String token: token :: String -> CloneUrl =>
+    CloneUrl
+      bare: "{self.url}/{repository}.git"
+      username: (ForgeApi gitLab: self.url) login
+      password: token
+
+  /// Asks git's question first, and then for the scopes: a token can be good for a push alone.
+  whyNoPushTo: repository :: String token: token :: String -> Result(String | Nil, Exception) =>
+    ((ForgeApi gitLab: self.url) whyNoPushTo: repository token: token) match: [
+      Result ok: nil -> self whyNoApi: token;
+      other -> other
+    ]
+
+  /// A fine-grained token has `granular_scopes`, of which nothing here says whether they are
+  /// enough.
+  whyNoApi: token :: String -> Result(String | Nil, Exception) =>
+    lacks := "it has not the scope 'api', without which it can't open a merge request"
+    said := self api ask: #get path: "/personal_access_tokens/self" body: "" token: token
+    said match: [
+      Result ok: #{"granular_scopes" => _ :: List} -> Result ok: nil;
+      Result ok: #{"scopes" => scopes :: List} ->
+        Result ok: ((scopes includes: "api") ifTrue: [nil] ifFalse: [lacks]);
+      Result ok: _ -> self api unreadable;
+      Result error: e ->
+        ((e hint ifNil: [""]) includesSubstring: "(status 403)")
+          ifTrue: [Result ok: lacks]
+          ifFalse: [Result error: e]
+    ]
+
+  flowSourceOf: repository :: String token: token :: String -> Result(FlowSource, Exception) =>
+    asked := self api ask: #get path: (self projectAt: repository) body: "" token: token
+    asked match: [
+      Result ok: project -> Result ok: (FlowSource gitLab: project of: repository);
+      Result error: e -> Result error: e
+    ]
+
+  // --- Merge requests ---
+  pullRequestWith: commit :: String
+      from: branch :: String
+      in: repository :: String
+      token: token :: String -> Result(String, Exception) =>
+    self find: commit from: branch in: repository orOpen: false token: token
+
+  openPullFrom: branch :: String
+      in: repository :: String
+      token: token :: String -> Result(FoundPull | Nil, Exception) =>
+    (self pullsFrom: branch in: repository token: token) match: [
+      Result error: e -> Result error: e;
+      Result ok: pulls -> Result ok: (FoundPulls all: pulls terms: self terms) open
+    ]
+
+  pullRequestFor: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
+    FoundPulls
+      known: [
+        self find: offer commit from: offer branch in: offer repository orOpen: true token: token
+      ]
+      orOpen: [self open: offer token: token]
+
+  /// Whether the commits are squashed and the branch is deleted is as the project has it.
+  open: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
+    fields := #{
+      "title" => offer title,
+      "description" => offer fullBody,
+      "source_branch" => offer branch,
+      "target_branch" => offer base
+    }
+    path := (self projectAt: offer repository) ++ "/merge_requests"
+    (self api ask: #post path: path body: (Json generate: fields) token: token) match: [
+      Result ok: made -> (self pullFrom: made in: offer repository) match: [
+        Result ok: pull -> Result ok: pull url;
+        Result error: e -> Result error: e
+      ];
+      Result error: e -> Result error: e
+    ]
+
+  find: commit :: String
+      from: branch :: String
+      in: repository :: String
+      orOpen: anyOpen :: Boolean
+      token: token :: String -> Result(String, Exception) =>
+    (self pullsFrom: branch in: repository token: token) match: [
+      Result error: e -> Result error: e;
+      Result ok: pulls -> (FoundPulls all: pulls terms: self terms) with: commit orOpen: anyOpen
+    ]
+
+  /// All from `branch` of the project itself, whatever their state, the newest first. A fork may
+  /// have a branch of the same name.
+  pullsFrom: branch :: String
+      in: repository :: String
+      token: token :: String -> Result(List(FoundPull), Exception) =>
+    more := "state=all&per_page=100&source_branch={branch urlEncoded}"
+    path := "{self projectAt: repository}/merge_requests?{more}"
+    (self api ask: #get path: path body: "" token: token) match: [
+      Result error: e -> Result error: e;
+      Result ok: all :: List -> Result tryDo: [
+        ours := all select: [:mr :: JsonValue |
+          (ForgeJson text: "source_branch" in: mr) =:= branch and: [
+            (ForgeJson at: #("source_project_id") in: mr) =:= (ForgeJson
+              at: #("target_project_id")
+              in: mr
+            )
+          ]
+        ]
+        ours collect: [:mr :: JsonValue | (self pullFrom: mr in: repository) unwrap]
+      ];
+      Result ok: _ -> self api unreadable
+    ]
+
+  /// Its address is made here, and not taken from the answer: a server can name itself by another
+  /// one than that by which the service reaches it.
+  pullFrom: mr :: JsonValue in: repository :: String -> Result(FoundPull, Exception) =>
+    number := (ForgeJson at: #("iid") in: mr) match: [
+      n :: Integer -> n;
+      _ -> ^self api unreadable
+    ]
+    state := (ForgeJson text: "state" in: mr) match: [
+      "opened" -> #open;
+      // While it is being merged.
+      "locked" -> #open;
+      "merged" -> #merged;
+      "closed" -> #closed;
+      _ -> ^self api unreadable
+    ]
+    commit := ForgeJson text: "sha" in: mr
+    // Without a commit for the merge it was a fast-forward, maybe of one squashed commit.
+    ends := #("merge_commit_sha", "squash_commit_sha", "sha")
+      collect: [:key | ForgeJson text: key in: mr]
+      |> reject: [:sha :: String | sha isEmpty]
+    Result ok: (FoundPull new: #{
+      #url => "{self.url}/{repository}/-/merge_requests/{number}",
+      #state => state,
+      #head => "{repository}:{ForgeJson text: "source_branch" in: mr}",
+      #commit => commit,
+      #mergedAs => ((state =:= #merged and: [ends isNotEmpty]) ifTrue: [ends first] ifFalse: [""])
+    }
+    )
+
+  repositoryOf: url :: String -> String | Nil =>
+    (url startsWith: "{self.url}/") ifFalse: [^nil]
+    rest := url drop: self.url size + 1
+    (rest matchesRegex: "^[^/]+(/[^/]+)+/-/merge_requests/[0-9]\{1,12}\\z") ifFalse: [^nil]
+    #(path, _) := rest split: "/-/merge_requests/"
+    (RepositoryName isProject: path) ifTrue: [path] ifFalse: [nil]
+
+  pullRequestAt: url :: String token: token :: String -> Result(FoundPull, Exception) =>
+    repository := self repositoryOf: url
+    repository isNil ifTrue: [^self noPull: url]
+    (self api ask: #get path: (self pathOf: url in: repository) body: "" token: token) match: [
+      Result error: e -> Result error: e;
+      Result ok: answer -> self pullFrom: answer in: repository
+    ]
+
+  // --- After the push ---
+  lookAt: url :: String
+      token: token :: String
+      seen: seen :: SeenAnswers -> Result(Tuple(PullLook, SeenAnswers), Exception) =>
+    repository := self repositoryOf: url
+    repository isNil ifTrue: [^self noPull: url]
+    pipeline := self pipelineIn: repository token: token
+    Result tryDo: [
+      {mr, now} := (pipeline reader read: (self pathOf: url in: repository) seen: seen) unwrap
+      found := (self pullFrom: mr in: repository) unwrap
+      found commit isEmpty ifTrue: [self api unreadable unwrap]
+      look := PullLook new: #{
+        #url => url,
+        #state => found state,
+        #commit => found commit,
+        #base => (ForgeJson text: "target_branch" in: mr),
+        #conflict => (self conflictIn: mr)
+      }
+      found state =:= #open
+        ifTrue: [
+          hold := GitLabHold reader: pipeline reader path: (self pathOf: url in: repository)
+          pipeline checksOf: (look withHolds: (hold why: mr)) from: mr seen: now
+        ]
+        ifFalse: [{look, now}]
+    ]
+
+  /// While GitLab works it out, `has_conflicts` has what was so before. `merge_status` says that
+  /// more simply than `detailed_merge_status`, which names only one of all that is in the way.
+  conflictIn: mr :: JsonValue -> #yes | #no | #unknown =>
+    detail := ForgeJson text: "detailed_merge_status" in: mr
+    open := #("unchecked", "checking", "preparing", "cannot_be_merged_recheck")
+    ((open includes: (ForgeJson text: "merge_status" in: mr)) or: [open includes: detail])
+      ifTrue: [^#unknown]
+    ((ForgeJson at: #("has_conflicts") in: mr) =:= true or: [detail =:= "conflict"])
+      ifTrue: [#yes]
+      ifFalse: [#no]
+
+  talkAt: _url :: String token: _token :: String -> Result(PullTalk, Exception) => self notYet
+
+  canWrite: _login :: String
+      in: _repository :: String
+      token: _token :: String -> Result(Boolean, Exception) =>
+    self notYet
+
+  logOf: check :: PullCheck
+      in: repository :: String
+      token: token :: String -> Result(String, Exception) =>
+    check job isEmpty ifTrue: [^Result ok: ""]
+    ((self pipelineIn: repository token: token) logOf: check job) match: [
+      Result ok: text -> Result ok: (JobLog gitLab: text);
+      Result error: e -> Result error: e
+    ]
+
+  rerun: check :: PullCheck
+      in: repository :: String
+      token: token :: String -> Result(Boolean, Exception) =>
+    check job isEmpty ifTrue: [^Result ok: false]
+    Result tryDo: [
+      never := (self pipelineIn: repository token: token) neverBegan: check job
+      path := "{self projectAt: repository}/jobs/{check job}/retry"
+      never ifTrue: [(self api ask: #post path: path body: "" token: token) unwrap]
+      never
+    ]
+
+  resolve: _thread :: PullThread
+      saying: _text :: String
+      token: _token :: String -> Result(Boolean, Exception) =>
+    self notYet
+
+  notYet -> Result(Never, Exception) =>
+    self api
+      failed: #argument_error
+      because: "the service can't follow a merge request on GitLab yet; take 'pullRequest' out of the exit checks"
+
+  pipelineIn: repository :: String token: token :: String -> GitLabPipeline =>
+    GitLabPipeline
+      reader: (ForgeReader api: self api token: token)
+      project: (self projectAt: repository)
+
+  // --- Paths ---
+  projectAt: repository :: String -> String =>
+    "/projects/{repository urlEncoded}"
+
+  pathOf: url :: String in: repository :: String -> String =>
+    "{self projectAt: repository}/merge_requests/{(url split: "/") last}"
+
+  noPull: url :: String -> Result(Never, Exception) =>
+    self api failed: #argument_error because: "{url} is no merge request on {self.host}"

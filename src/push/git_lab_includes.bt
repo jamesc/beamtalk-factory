@@ -1,0 +1,141 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabIncludes — which files of a project are its CI configuration: the first one, and what that
+/// and the others include from the same project, for the pipeline itself or for a child of it.
+///
+/// Whatever has the key `include` counts, wherever it is: that is more than GitLab goes by, and
+/// needs no knowledge of `extends`, anchors and the like. If anything about the files isn't plain,
+/// as a name with a variable in it, all YAML files count.
+///
+/// Only commits that are on the target branch already are read here. What the agent's commits
+/// include beyond that needs a change in one of these files, which counts itself.
+typed Object subclass: GitLabIncludes
+
+  /// GitLab takes no more than 150 included files.
+  class maxFiles -> Integer => 150
+
+  /// More characters than that are in no such file.
+  class maxText -> Integer => 1000000
+
+  class filesFrom: entry :: String
+      of: repository :: String
+      among: names :: List(String)
+      reading: read :: Block(String, String | Nil) -> FlowFiles =>
+    patterns := #(self escaped: entry)
+    queue := #(entry)
+    seen := #(entry)
+    [queue isEmpty] whileFalse: [
+      path := queue first
+      queue := queue drop: 1
+      seen size > self maxFiles
+        ifTrue: [^FlowFiles gitLabAll: "its CI configuration has more files than the service reads"]
+      text := (Result tryDo: [read value: path]) match: [
+        Result ok: found -> found;
+        Result error: _ -> ^self unclear: path
+      ]
+      included := text isNil
+        ifTrue: [#()]
+        ifFalse: [(self includedIn: text of: repository) ifNil: [^self unclear: path]]
+      included do: [:written :: String |
+        pattern := self patternOf: written
+        pattern isNil ifTrue: [^self unclear: path]
+        (patterns includes: pattern) ifFalse: [patterns := patterns add: pattern]
+        more := names select: [:name :: String |
+          (seen includes: name) not and: [name matchesRegex: "(?s)\\A(?:{pattern})\\z"]
+        ]
+        seen := seen ++ more
+        queue := queue ++ more
+      ]
+    ]
+    FlowFiles gitLab: patterns
+
+  class unclear: path :: String -> FlowFiles =>
+    FlowFiles gitLabAll: "what {PushOffer plain: path} includes isn't plain"
+
+  /// The names of local files in `text` as they are written there, or nil if that isn't plain.
+  class includedIn: text :: String of: repository :: String -> List(String) | Nil =>
+    text size > self maxText ifTrue: [^nil]
+    // Of a key that is there twice, only one would be seen.
+    // GitLab's own tag, which refers to a part of another job. The list after it stays.
+    plain := text replaceAllRegex: "!reference(?=\\s)" with: ""
+    options := #{#uniqueKeys => true, #maxHeapWords => 16000000, #timeout => 5000}
+    docs := (Yaml parseAll: plain options: options) match: [
+      Result ok: all -> all;
+      Result error: _ -> ^nil
+    ]
+    found :: List(String) := #()
+    (self entriesIn: docs) do: [:each :: Object |
+      own := self localIn: each of: repository
+      own isNil ifTrue: [^nil]
+      found := found ++ own
+    ]
+    found
+
+  /// Whatever is below a key `include`.
+  class entriesIn: value :: Object -> List(Object) =>
+    value match: [
+      l :: List -> l flatMap: [:each :: Object | self entriesIn: each];
+      d :: Dictionary -> d keys asList flatMap: [:key :: Object |
+        below := self entriesIn: (d at: key)
+        key =:= "include" ifTrue: [below add: (d at: key)] ifFalse: [below]
+      ];
+      _ -> #()
+    ]
+
+  class localIn: entry :: Object of: repository :: String -> List(String) | Nil =>
+    entry match: [
+      nil -> #();
+      s :: String -> (s includesSubstring: "://") ifTrue: [#()] ifFalse: [#(s)];
+      l :: List -> self localInAll: l of: repository;
+      #{"local" => file} -> self namesIn: file;
+      #{"project" => project :: String, "file" => file} ->
+        (self is: project another: repository) ifTrue: [#()] ifFalse: [self namesIn: file];
+      // `remote`, `template`, `component` and `artifact` aren't files of the project.
+      d :: Dictionary -> (d includesKey: "project") ifTrue: [nil] ifFalse: [#()];
+      _ -> nil
+    ]
+
+  class localInAll: list :: List of: repository :: String -> List(String) | Nil =>
+    found :: List(String) := #()
+    list do: [:each :: Object |
+      own := self localIn: each of: repository
+      own isNil ifTrue: [^nil]
+      found := found ++ own
+    ]
+    found
+
+  /// With a variable in it, it could be the same one.
+  class is: project :: String another: repository :: String -> Boolean =>
+    name := (project replaceRegex: "^/+" with: "") lowercase
+    name =/= repository lowercase and: [(name includesSubstring: "$") not]
+
+  class namesIn: file :: Object -> List(String) | Nil =>
+    file match: [
+      s :: String -> #(s);
+      l :: List -> [
+        texts := l flatMap: [:each :: Object |
+          each match: [
+            s :: String -> #(s);
+            _ -> #()
+          ]
+        ]
+        texts size =:= l size ifTrue: [texts] ifFalse: [nil]
+      ] value;
+      _ -> nil
+    ]
+
+  /// The regular expression for a name in which `*` is any part of a name, and `**` any part of a
+  /// path. Nil if there is more in it than that.
+  class patternOf: written :: String -> String | Nil =>
+    name := written trim replaceRegex: "^/+" with: ""
+    (name isEmpty or: [name matchesRegex: "[$?\\[\\]\{}\\\\]"]) ifTrue: [^nil]
+    // `ci/./a.yml` could be `ci/a.yml`.
+    (name matchesRegex: "(^|/)\\.\{1,2}(/|\\z)|//") ifTrue: [^nil]
+    parts := (name split: "**") collect: [:part :: String |
+      ((part split: "*") collect: [:p :: String | self escaped: p]) join: "[^/]*"
+    ]
+    parts join: ".*"
+
+  class escaped: text :: String -> String =>
+    text replaceAllRegex: "([^A-Za-z0-9_/-])" with: "\\\\\\1"

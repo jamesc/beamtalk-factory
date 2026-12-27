@@ -355,7 +355,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [What agents may do](#what-agents-may-do). The journal can't tell such an answer
   from yours.
 - **What agents write is in the journal.** For a task with a blueprint, the last
-  message of each turn is kept, up to 32 KiB, since later stages work from it.
+  message of each turn is kept, up to 32 KiB, since later stages work from it. If a stage has to end with a `result`, that is kept whole
+  as well.
   Values of the secrets that the definition declares are masked in it first. That
   can't know other secrets, such as one the agent read from a file, nor one that the agent
   splits up or encodes, nor a value of fewer than 4 characters. A choice from the list is kept even if it looks like a

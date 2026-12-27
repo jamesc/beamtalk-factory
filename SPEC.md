@@ -293,6 +293,10 @@ CheckEnded        stage, command, directory, result (passed, failed or notRun), 
                   Both have "entry" if the check is one before the stage begins
 ImagesChosen        images: the ids of the images that its containers have, by name
 EntryChecksSkipped  stage, why: a worker had changed the code before
+ResultChecked     stage, attempt, verdict, by (service or foreman), decision (accept, back, owner,
+                  unusable or notRun), reason, what was checked out; by the foreman also its
+                  points, the findings it doubts or misses, the evidence with size and checksum,
+                  worker, model and usage
 PullRequestAwaited  stage, the pull requests; its time is when the time limit begins
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
@@ -301,6 +305,7 @@ TransitionChosen  from, to, reason
 GateOpened        stage, gate, prompt; the agent's reason if it had a choice; before a
                   push also the commit, the repository and the branch
                   if it is asked again since the pull request was closed, or opened again: `closed`
+                  if it is about a stage's result, and no gate of the blueprint: `result`
 GateAnswered      gate, answer, who, through (the command line, the dashboard, ...); `merged` if
                   the service wrote it since the pull request is merged
 InstructionGiven  text, who, through: what a person told the foreman
@@ -970,13 +975,31 @@ something else could drive it later.
 **Results.** (`docs/stage-contract.md`; `FactoryCheck` still refuses a definition with it, until the checks are there.) If the
 stages have `x-willow: result`, steps 2 to 5 are different. An agent's last message ends with a JSON object in a fenced block, with a
 `verdict` of its stage's list (`ResultForm`). The prompt says so at its very end, and that a block ```` ```issue ```` comes before it. An answer that
-can't be read goes back to the agent in its session with all that is wrong, and after three in a row the task is held. The same goes
-for a message of more than 32 KiB, as its end with the object is cut off in the journal. `StageCompleted` has the text without the object, what
+can't be read goes back to the agent in its session with all that is wrong, and after three in a row the task is held. The object is
+read from the whole message, before that is cut for the journal: the journal has the object as it is, and of a text before it that is longer than 32 KiB
+the start and the end (`MessageText cutBeforeObject:to:`). A message of more than 256 KiB, or an object of more than 32 KiB, goes back to the
+agent, which is told why. `StageCompleted` has the text without the object, what
 only the object had in words, and the `verdict`. That opens a gate or leads to a stage, and no agent is asked. Behind a gate the
 scope's worker says which verdict holds now, of those that lead to no gate. A stage with stages takes over the verdict of its last one. One of
 the service without `result` passes on the one before it, and the one that pushes has `pushed`, `declined` or `refused`: a
 person's plain "no" is `declined`, and other words the scope's worker reads. With `stuck` the task is held and shows what a person has to do;
 after a retry the agent goes on in its session.
+
+**What a result has to pass** (`ResultReview`). Before a result counts, these come in this order, each only once the one before has passed:
+
+1. *The service's own look, and then the foreman's* (`CheckClaim`). Each leaves a `ResultChecked`. If the service finds something wrong, the agent
+   goes on with that in its session, and the third time in a row the task is held. If the foreman says `back`, the same happens twice in a row;
+   its third objection, or `owner`, is a question to a person: `GateOpened` with the gate `result` and `result: true`, which shows both views. They
+   answer "As the worker says" (it counts as passed), "As the foreman says" (it goes back) or in their own words, which the agent gets; after the last two
+   the foreman has two more tries. Something short that could mean either is refused. If the verdict leads to a gate anyway,
+   nobody is asked twice: the foreman's view is in that question. An answer of the foreman that can't be used is no yes: it is asked
+   again, and after three the task is held.
+2. *A reviewer's findings* (`gives: findings`) the foreman never sends back. Any objection is a question, and "As the foreman says" drops the
+   findings that it doubts and adds those it misses; the verdict follows from what is left.
+3. *The checks of the verdict:* commands as in "Exit checks", then the pull request. If one ran on another commit than was looked at, all
+   begins again. If the pull request is merged meanwhile, `whenMerged` says where that leads.
+
+If a person's answer at a gate has led to a verdict with checks, they run then. `stuck` holds the task only once the look has accepted it.
 
 **Named answers.** A gate can have `x-willow: answers`, a list of short texts. The dashboard
 has a button for each, which sends the text word for word. They limit nothing: a person
