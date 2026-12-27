@@ -1,0 +1,150 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// StepReader — takes from an event of a backend what is worth showing while the agent
+/// works: that a tool is used and on what, that it is done, and what the agent says.
+///
+/// It takes the tool and one field that says what it is about, by the name of the tool.
+/// All else stays out: what a tool answered, the text of an edit, what is searched for,
+/// what the agent thinks, and the input of tools that aren't known here. Text that comes
+/// in pieces (Codex's deltas) is left out too, as a secret could be split over two of
+/// them; the whole message follows.
+///
+/// What it answers is not masked yet.
+typed Object subclass: StepReader
+
+  /// Of a longer text nothing is shown: it can't be cut before it is masked, and masking it
+  /// would take long.
+  class maxBytes -> Integer => 32768
+
+  /// Notes such as `{#began, id, tool, what}`, `{#ended, id}` and `{#says, text}`.
+  class in: event :: Dictionary -> List(Tuple) =>
+    (event at: "raw" ifAbsent: [nil]) match: [
+      #{"type" => "assistant", "message" => message :: Dictionary} ->
+        self inMessage: message ofHelper: (self isOfHelper: (event at: "raw"));
+      #{"type" => "user", "message" => message :: Dictionary} -> self endedIn: message;
+      #{"method" => "item/started", "params" => params :: Dictionary} ->
+        self begun: (self itemIn: params);
+      #{"method" => "item/completed", "params" => params :: Dictionary} ->
+        self done: (self itemIn: params);
+      _ -> #()
+    ]
+
+  /// Whether a subagent sent it. What that says is meant for the agent.
+  class isOfHelper: raw :: Dictionary -> Boolean =>
+    (raw at: "parent_tool_use_id" ifAbsent: [nil]) notNil
+
+  // --- Claude Code ---
+  class blocksOf: message :: Dictionary -> List(Dictionary) =>
+    (message at: "content" ifAbsent: [nil]) match: [
+      blocks :: List -> (blocks flatMap: [:b :: Object |
+        b match: [
+          d :: Dictionary -> #(d);
+          _ -> #()
+        ]
+      ]
+      );
+      _ -> #()
+    ]
+
+  class inMessage: message :: Dictionary ofHelper: ofHelper :: Boolean -> List(Tuple) =>
+    blocks := self blocksOf: message
+    used := blocks flatMap: [:block :: Dictionary |
+      block match: [
+        #{"type" => "tool_use", "name" => tool :: String} ->
+          #({#began, self textAt: "id" in: block, tool, self what: tool in: block});
+        _ -> #()
+      ]
+    ]
+    // Joined as they are, so that a secret on both sides of a border is found.
+    text := (blocks collect: [:block :: Dictionary |
+      (block at: "type" ifAbsent: [nil]) =:= "text"
+        ifTrue: [self textAt: "text" in: block]
+        ifFalse: [""]
+    ]
+    ) join: ""
+    (ofHelper or: [text trim isEmpty]) ifTrue: [used] ifFalse: [#(self says: text) ++ used]
+
+  class endedIn: message :: Dictionary -> List(Tuple) =>
+    (self blocksOf: message) flatMap: [:block :: Dictionary |
+      block match: [
+        #{"type" => "tool_result", "tool_use_id" => id :: String} -> #({#ended, id});
+        _ -> #()
+      ]
+    ]
+
+  class what: tool :: String in: block :: Dictionary -> String =>
+    key := tool match: [
+      "Bash" -> "command";
+      "Read" -> "file_path";
+      "Edit" -> "file_path";
+      "MultiEdit" -> "file_path";
+      "Write" -> "file_path";
+      "NotebookEdit" -> "notebook_path";
+      "Grep" -> "path";
+      "Glob" -> "path";
+      "WebFetch" -> "url";
+      _ -> ""
+    ]
+    (block at: "input" ifAbsent: [nil]) match: [
+      input :: Dictionary -> self short: (self textAt: key in: input);
+      _ -> ""
+    ]
+
+  // --- Codex ---
+  class itemIn: params :: Dictionary -> Dictionary =>
+    (params at: "item" ifAbsent: [nil]) match: [
+      item :: Dictionary -> item;
+      _ -> #{}
+    ]
+
+  class begun: item :: Dictionary -> List(Tuple) =>
+    id := self textAt: "id" in: item
+    type := self textAt: "type" in: item
+    type match: [
+      "commandExecution" -> #({#began, id, type, self short: (self textAt: "command" in: item)});
+      "fileChange" -> #({#began, id, type, self short: (self filesIn: item)});
+      "webSearch" -> #({#began, id, type, ""});
+      "mcpToolCall" ->
+        #(
+          {#began, id, "mcp__{self textAt: "server" in: item}__{self textAt: "tool" in: item}", ""}
+        );
+      _ -> #()
+    ]
+
+  class done: item :: Dictionary -> List(Tuple) =>
+    (self textAt: "type" in: item) =:= "agentMessage"
+      ifFalse: [^#({#ended, self textAt: "id" in: item})]
+    text := self textAt: "text" in: item
+    text trim isEmpty ifTrue: [#()] ifFalse: [#(self says: text)]
+
+  class filesIn: item :: Dictionary -> String =>
+    paths := (item at: "changes" ifAbsent: [nil]) match: [
+      changes :: List -> (changes flatMap: [:c :: Object |
+        c match: [
+          #{"path" => path :: String} -> #(path);
+          _ -> #()
+        ]
+      ]
+      );
+      _ -> #()
+    ]
+    paths size > 3
+      ifTrue: ["{(paths take: 3) join: ", "} and {paths size - 3} more"]
+      ifFalse: [paths join: ", "]
+
+  // --- Both ---
+  class textAt: key :: String in: d :: Dictionary -> String =>
+    (d at: key ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+
+  class isLong: text :: String -> Boolean =>
+    (text bitSize div: 8) > self maxBytes
+
+  class short: text :: String -> String =>
+    (self isLong: text) ifTrue: ["(too long to show)"] ifFalse: [text]
+
+  class says: text :: String -> Tuple =>
+    {#says, (self isLong: text) ifTrue: ["(a message too long to show)"] ifFalse: [text]}
