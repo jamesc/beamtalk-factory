@@ -357,7 +357,10 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   old code goes on, and the error says why.
   The classes are replaced one after the other, so a page that is asked for meanwhile can
   be wrong or fail. Once `:sync` is done, pages are made anew from the journal, and
-  open missions are read from it again a few seconds later.
+  open missions and open tasks are read from it again a few seconds later. A task whose agent
+  or check is at work does that once it has ended, and then goes on from where it was.
+  `:sync` doesn't read the definition again: that happens when you change a file of it, or at a
+  restart.
 - **When a new build needs a restart.** After a `git pull`, `:sync` is enough, except
   in these cases:
   - A dependency changed, and the service was started with a Beamtalk that can't load

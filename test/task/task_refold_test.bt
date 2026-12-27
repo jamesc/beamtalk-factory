@@ -1,0 +1,185 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What an open task and the index of the journal keep of its records, after new code was loaded
+/// that makes more of them than the code that they were read with.
+///
+/// The older code has no `turns` in `TaskState` and no `lastRoute` in `BlueprintWalk`. It is
+/// loaded before a task starts, as code that comes back within seconds is never noticed.
+///
+/// Serial, because it reloads classes the other tests are using.
+CheckTaskCase subclass: TaskRefoldTest
+
+  class serial -> Boolean => true
+
+  setUpOnce =>
+    base := (File absolutePath: "target/bt-test-tmp/code-" ++ (Uuid v4) asString) unwrap
+    #(
+      ReloadFixture older: "bt@factory@journal@task_state" without: #turns in: base ++ "/state",
+      ReloadFixture
+        older: "bt@factory@blueprint@blueprint_walk"
+        without: #lastRoute
+        in: base ++ "/walk"
+    )
+
+  tearDownOnce => self suiteFixture do: [:code | File deleteAll: code dir]
+
+  /// The current code comes back also after a failure.
+  tearDown =>
+    self loadCurrent
+    super tearDown
+
+  loadOlder => self suiteFixture do: [:code | code loadOlder]
+
+  loadCurrent => self suiteFixture do: [:code | code loadCurrent]
+
+  /// Stage `one` leads to `two`, which has a gate if `gated`.
+  walking: turns gated: gated =>
+    yaml := TaskFixture blueprintYaml
+    more := "      prompt: Do two.\n      gates:\n        ok:\n          prompt: Good?\n          outputs: yes or no\n"
+    text := gated ifTrue: [yaml replaceFirst: "      prompt: Do two.\n" with: more] ifFalse: [yaml]
+    made := TaskFixture
+      // One that is held at a stop gets a new session, which goes on with the last turn.
+      sessions: #(#{#turns => turns}, #{#turns => turns drop: 2, #resumes => true})
+      tweak: [:s |
+        FactoryTreeFixture write: s root file: "factory.yaml" text: text
+        s
+      ]
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  toTwo => WalkPlayer choose: "stage:two"
+
+  turnsInIndex: id => (self.fx journal task: id) turns
+
+  /// Asks for the status longer than the task waits for the end of a `:sync`.
+  askOn: id =>
+    until := (Time monotonic: #millisecond) + Task codeSettleMs + 1000
+    self.fx until: [
+      self.fx statusOf: id
+      (Time monotonic: #millisecond) > until
+    ]
+
+  testATaskAtAGate =>
+    self loadOlder
+    self.fx := self walking: #({#says, "1"}, {#says, self toTwo}, {#says, "2"}) gated: true
+    id := self.fx start: "p"
+    self await: #gate of: id
+    actor := (self.fx taskFor: id) pid
+    opened := (self.fx statusOf: id) gate event
+    self assert: (self.fx statusOf: id) turns equals: 0
+    self assert: (self.fx statusOf: id) route equals: nil
+    written := self.fx kinds: id
+    self loadCurrent
+    self.fx until: [(self.fx statusOf: id) turns =:= 3]
+    after := self.fx statusOf: id
+    self assert: after route equals: "one -> two: why stage:two"
+    self assert: after phase equals: #gate
+    self assert: after gate event equals: opened
+    self assert: (self turnsInIndex: id) equals: 3
+    self assert: (self.fx taskFor: id) pid equals: actor
+    self assert: (self.fx kinds: id) equals: written
+    given := GateAnswer gate: "ok" answer: "yes" who: "ann" through: "a test"
+    self assert: (self.fx dispatcher answer: id given: given opened: opened)
+    self.fx awaitClosed: id
+    self assert: ((self.fx kinds: id) take: written size) equals: written
+    self assert: self.fx director prompts size equals: 3
+    self assert: self.fx director spawns equals: 1
+
+  testATaskThatIsHeld =>
+    self loadOlder
+    turns := #({#says, "1"}, {#holds, self toTwo}, {#says, "2"})
+    self.fx := self walking: turns gated: false
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    self.fx dispatcher stop: id by: (Asker who: "ann" through: "a test")
+    self.fx director releaseStep
+    self await: #held of: id
+    before := self.fx statusOf: id
+    written := self.fx kinds: id
+    self loadCurrent
+    self.fx until: [(self.fx statusOf: id) turns =:= 2]
+    after := self.fx statusOf: id
+    self assert: after route equals: "one -> two: why stage:two"
+    self assert: after phase equals: #held
+    self assert: after isAtStop
+    self assert: after reason equals: before reason
+    self assert: after action equals: before action
+    self assert: (self turnsInIndex: id) equals: 2
+    self assert: (self.fx kinds: id) equals: written
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: ((self.fx kinds: id) take: written size) equals: written
+    self assert: self.fx director prompts size equals: 3
+
+  /// The check goes on; what is kept is made anew once it has ended, and before the next step.
+  testATaskInItsExitCheck =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    self hang
+    self wanted: 2
+    self loadOlder
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx until: [(self processesOf: id) size >= 3]
+    left := self processesOf: id
+    written := self.fx kinds: id
+    self loadCurrent
+    self askOn: id
+    self assert: (self processesOf: id) equals: left
+    self assert: (self.fx phaseOf: id) equals: #running
+    self assert: (self.fx statusOf: id) route equals: nil
+    self assert: (self.fx kinds: id) equals: written
+    // It fails, so the agent is asked again, and goes on only when the test says so.
+    (File writeAll: self pause contents: "") unwrap
+    File delete: self.site ++ "/hang"
+    self endSleepOf: left
+    self.fx until: [(self.fx statusOf: id) route =:= "plan -> build: why stage:build"]
+    self assert: (self resultsOf: id) equals: #("failed")
+    self assert: (self events: #RunTurnCompleted of: id) size equals: 3
+    File delete: self pause
+    self.fx awaitClosed: id
+    self assert: self runs equals: 2
+    self assert: (self resultsOf: id) equals: #("failed", "passed")
+    self assert: ((self.fx kinds: id) take: written size) equals: written
+    self assert: self.fx director prompts size equals: 5
+
+  /// While this file is there, the agent doesn't answer.
+  pause => self.site ++ "/pause"
+
+  answerTo: prompt workspaces: dir =>
+    [File exists: self pause] whileTrue: [Timer sleep: 10]
+    (prompt includesSubstring: "Plan it.") ifTrue: [^{#says, "planned"}]
+    (prompt includesSubstring: "It is planned.")
+      ifTrue: [^{#says, WalkPlayer choose: "stage:build"}]
+    super answerTo: prompt workspaces: dir
+
+  /// With a stage before the one with the check, for the choice after it.
+  yaml: more =>
+    plan := FactoryTreeFixture lines: #(
+      "    to: plan", "  stages:", "    plan:", "      worker: foreman", "      prompt: Plan it.",
+      "      to:", "        - stage: build", "          when: It is planned.",
+      "        - stage: plan", "          when: Once more."
+    )
+    (super yaml: more) replaceFirst: "    to: build\n  stages:\n" with: plan
+
+  /// With that a `ci` that hangs gets to its end.
+  endSleepOf: processes =>
+    processes do: [:pid |
+      name := (File readAll: "/proc/{pid}/comm") valueOr: ""
+      name trim =:= "sleep" ifTrue: [Erlang os cmd: "kill {pid}"]
+    ]
+
+  /// The task waits for the end of a `:sync` that then leaves everything as it was.
+  testCodeThatComesBackWhileATaskWaitsForIt =>
+    self.fx := self walking: #({#holds, "1"}, {#says, self toTwo}, {#says, "2"}) gated: false
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    self loadOlder
+    self.fx director releaseStep
+    self.fx until: [(self.fx kinds: id) includes: #RunTurnCompleted]
+    Timer sleep: 300
+    self assert: self.fx director prompts size equals: 1
+    self loadCurrent
+    self.fx awaitClosed: id
+    self assert: self.fx director prompts size equals: 3
