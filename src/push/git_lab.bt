@@ -205,12 +205,46 @@ typed Value subclass: GitLab
       ifTrue: [#yes]
       ifFalse: [#no]
 
-  talkAt: _url :: String token: _token :: String -> Result(PullTalk, Exception) => self notYet
+  talkAt: url :: String token: token :: String -> Result(PullTalk, Exception) =>
+    repository := self repositoryOf: url
+    repository isNil ifTrue: [^self noPull: url]
+    place := (self pathOf: url in: repository) drop: "/projects/" size
+    talk := GitLabTalk reader: (ForgeReader api: self api token: token) place: place
+    Result tryDo: [talk look]
 
-  canWrite: _login :: String
-      in: _repository :: String
-      token: _token :: String -> Result(Boolean, Exception) =>
-    self notYet
+  /// GitLab calls it the role Developer, 30. A higher one may do more. A role can come from a
+  /// group.
+  canWrite: login :: String
+      in: repository :: String
+      token: token :: String -> Result(Boolean, Exception) =>
+    // It becomes part of an address.
+    (login matchesRegex: "^[A-Za-z0-9_.-]+\\z") ifFalse: [^Result ok: false]
+    reader := ForgeReader api: self api token: token
+    Result tryDo: [
+      {users, _} := (reader read: "/users?username={login}" seen: SeenAnswers new) unwrap
+      same := (users match: [
+        l :: List -> l;
+        _ -> self api unreadable unwrap
+      ]
+      ) select: [:u :: JsonValue | (ForgeJson text: "username" in: u) lowercase =:= login lowercase]
+      same isEmpty ifTrue: [false] ifFalse: [self mayWrite: same first in: repository with: reader]
+    ]
+
+  mayWrite: user :: JsonValue in: repository :: String with: reader :: ForgeReader -> Boolean =>
+    id := ForgeJson at: #("id") in: user
+    path := "{self projectAt: repository}/members/all/{id}"
+    (reader read: path seen: SeenAnswers new) match: [
+      Result ok: pair -> [
+        {member, _} := pair
+        level := (ForgeJson at: #("access_level") in: member) match: [
+          n :: Integer -> n;
+          _ -> 0
+        ]
+        level >= 30 and: [(ForgeJson text: "state" in: member) =:= "active"]
+      ] value;
+      Result error: e ->
+        ((e hint ifNil: [""]) includesSubstring: "(status 404)") ifTrue: [false] ifFalse: [e signal]
+    ]
 
   logOf: check :: PullCheck
       in: repository :: String
@@ -232,15 +266,23 @@ typed Value subclass: GitLab
       never
     ]
 
-  resolve: _thread :: PullThread
-      saying: _text :: String
-      token: _token :: String -> Result(Boolean, Exception) =>
-    self notYet
-
-  notYet -> Result(Never, Exception) =>
-    self api
-      failed: #argument_error
-      because: "the service can't follow a merge request on GitLab yet; take 'pullRequest' out of the exit checks"
+  /// Resolved first: if the reply is then lost, nobody writes it twice. Should the reply open it
+  /// again, it is resolved once more.
+  resolve: thread :: PullThread
+      saying: text :: String
+      token: token :: String -> Result(Boolean, Exception) =>
+    // It is from `GitLabTalk`, and becomes a path.
+    (thread id matchesRegex: "^[A-Za-z0-9_.%-]+/merge_requests/[0-9]+/discussions/[0-9a-f]+\\z")
+      ifFalse: [^self api failed: #argument_error because: "there is no such discussion"]
+    path := "/projects/{thread id}"
+    Result tryDo: [
+      close := [(self api ask: #put path: "{path}?resolved=true" body: "" token: token) unwrap]
+      close value
+      body := Json generate: #{"body" => (self terms safe: text)}
+      note := (self api ask: #post path: "{path}/notes" body: body token: token) unwrap
+      (ForgeJson at: #("resolved") in: note) =:= false ifTrue: [close value]
+      true
+    ]
 
   pipelineIn: repository :: String token: token :: String -> GitLabPipeline =>
     GitLabPipeline
