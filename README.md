@@ -364,7 +364,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   those of tasks that wait for their pull request format 5. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6. An older build doesn't start with one of those in the journal directory, and says
-  which task it is.
+  which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
+  the journal directory; the newer build can read it again later. `grep -l InstructionGiven *.jsonl` there lists them.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
@@ -564,6 +565,8 @@ it counts:
   way isn't cut off. When it is over, the same agent gets one more turn for what you said, before the
   stage's checks and what comes after. A stage that holds other stages, or that pushes, has no
   agent for that; there the next stage gets it. If no stage follows, no agent does.
+- **All that waits goes along in one turn**, so ten instructions while an agent works are one more turn and not ten. That turn
+  has the time limit of any other, and takes no place of its own in `FACTORY_MAX_RUNS`.
 - **It is no answer at a gate**, whatever it says. The question stays open, also the one before a push. The agent that
   chooses how the work goes on doesn't get it either, so "skip the review" doesn't change the way.
 - **It gives no permission.** What an agent may do is only in your permissions file.
