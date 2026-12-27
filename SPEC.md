@@ -645,7 +645,10 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
   no private address. If any part of this can't be set up, the program doesn't start.
 - If a check failed, its output names the hosts that were refused.
 - The image is named by its id. Podman never loads one.
-- A start that needs a secret is refused, as is one outside the workspace, or whose workspace or home is a link.
+- Of a secret it has a placeholder (`KeyPlaceholder`). nono gets the key in a file that is deleted once it listens, and adds it to
+  each request to the one host that the operator listed for it (`ContainerKeys`). A key that is `visible` is given as it is. Any other is
+  refused, and so are two keys for one host, and a key in a URL of a setup command. `mask:` names a placeholder.
+- A start outside the workspace is refused, or if the workspace or home is a link.
 - Memory and processes are limited by the kernel. If it doesn't, nothing starts. Disk space is measured.
 - A check that came to such a limit, or whose container didn't start, says nothing about the work. So it counts
   as one that didn't run.
@@ -661,7 +664,8 @@ How a task gets there, once the settings are on:
   `GET /api/service` answers those of all open tasks as `images`, so that `factory image build` deletes none of them.
 - `WorkerBox` says what the containers have: a check gets the hosts of its worker; the setup commands, which run once for all
   workers that share the workspace, get those of all of them, and the image and limits of the worker that comes first.
-- No secret goes into a container yet. A check or setup command of a worker with secrets isn't started, and the task is held.
+- If a check or setup command would get a secret that no container may have, or not in this way, it isn't started, and the task is
+  held. `RunNeeds` says why.
 - What takes the workspace first ends all containers of the task, as they are in no list of processes. `ContainerSweep` does the
   same when a run is over, `CheckGuard` when a check was killed.
 - `ContainerKeeper` ends all of this data directory before any task goes on, and when the service stops. If the service is
@@ -675,7 +679,7 @@ as a whole while it has that part, as agents still run outside. For those who bu
 variable `FACTORY_UNFINISHED_CONTAINERS=yes` lets it in. That protects nobody.
 
 The tests use a stand-in for `podman`. `ContainerPodmanTest` tries the same with the real one, if
-`FACTORY_TEST_IMAGE` has the id of an image. `just check-containers` builds what it needs and runs it, for which it takes
+`FACTORY_TEST_IMAGE` has the id of an image, and `ContainerKeysPodmanTest` where a key goes, with a stand-in for the internet. `just check-containers` builds what it needs and runs it, for which it takes
 some minutes. `containers.yml` does that on GitHub for pull requests that touch this part, and once a week.
 
 ### Tasks that wait for others

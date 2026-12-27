@@ -1,0 +1,84 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ContainerKeys — how the programs in a container may have secrets, as the operator listed them
+/// under `keys`. See `docs/containers.md`, "Keys and hosts".
+///
+/// - With a **host**: the container gets a placeholder. nono sets `Authorization: Bearer` with the
+///   key on each request to that host, whatever the program sent there, and on no other.
+/// - **Visible**: the program gets the key itself.
+///
+/// Any other is refused before something starts, and so is a use of a key that nono can't fill in.
+typed Value subclass: ContainerKeys
+  /// By the name of a key, its host.
+  field: hosts :: Dictionary(String, String) = #{}
+  field: visible :: List(String) = #()
+
+  /// Why programs can't have these secrets, or nil. `commands` are what a shell is to read.
+  problemOf: names :: List(String) in: commands :: List(String) -> String | Nil =>
+    unknown := names reject: [:name | (self isVisible: name) or: [self.hosts includesKey: name]]
+    unknown isEmpty ifFalse: [
+      ^"the operator's permissions don't say how a container may have {unknown join: ", "}. In 'keys' of 'containers' each needs the 'host' that it is for, or 'visible: true' if what runs in there may read it"
+    ]
+    self sharedHostIn: names |> ifNil: [self urlIn: commands with: names]
+
+  isVisible: name :: String -> Boolean => self.visible includes: name
+
+  /// Those of `names` that a container only gets a placeholder for.
+  hiddenIn: names :: List(String) -> List(String) =>
+    names unique sort
+      select: [:name | (self.hosts includesKey: name) and: [(self isVisible: name) not]]
+
+  /// nono refuses all requests to a host for which it has two keys.
+  sharedHostIn: names :: List(String) -> String | Nil =>
+    hidden := self hiddenIn: names
+    hidden do: [:name |
+      host := self.hosts at: name
+      same := hidden select: [:each | (self.hosts at: each) =:= host]
+      same size > 1 ifTrue: [
+        ^"{same join: " and "} are both for {host}, and a program in a container can have only one key for a host. Use one name for both, or give them to two workers whose runners have no setup commands, as those get the keys of both"
+      ]
+    ]
+    nil
+
+  /// nono fills in a header, and no URL.
+  urlIn: commands :: List(String) with: names :: List(String) -> String | Nil =>
+    used := (self hiddenIn: names) select: [:name |
+      commands
+        anySatisfy: [:command | command matchesRegex: "://[^\\s]*\\$\\\{?{name}(?![A-Za-z0-9_])"]
+    ]
+    used isEmpty
+      ifTrue: [nil]
+      ifFalse: [
+        "a setup command has {used join: ", "} in a URL. A container gets no more than a placeholder for it, and the key is only filled in as 'Authorization: Bearer'. Send it as that header, or mark it as 'visible: true' in 'keys' of 'containers'"
+      ]
+
+  /// Why this environment can't be given to a container, or nil. `names` are the secrets in it.
+  /// The text has no value in it.
+  problemWith: values :: Dictionary(String, String) keys: names :: List(String) -> String | Nil =>
+    hidden := (self hiddenIn: names) select: [:name | values includesKey: name]
+    hidden do: [:name |
+      key := values at: name
+      (key matchesRegex: "^[\\x21-\\x7e]([\\x20-\\x7e]*[\\x21-\\x7e])?\\z")
+        ifFalse: [^"the value of {name} is empty or has a sign in it that no header can have"]
+      others := values keys asList sort reject: [:each | hidden includes: each]
+      other := others
+        detect: [:each |
+          value := values at: each
+          value =:= key or: [key size >= 8 and: [value includesSubstring: key]]
+        ]
+        ifNone: [nil]
+      other isNil ifFalse: [^"{other} has the value of {name} in it, which no container may see"]
+    ]
+    nil
+
+  /// `values` as a container may see them.
+  shownOf: values :: Dictionary(String, String)
+      keys: names :: List(String) -> Dictionary(String, String) =>
+    (self hiddenIn: names) select: [:name | values includesKey: name]
+      |> inject: values into: [:all :name | all at: name put: (KeyPlaceholder for: name)]
+
+  /// What only nono gets of `values`.
+  hiddenOf: values :: Dictionary(String, String) keys: names :: List(String) -> SecretEnv =>
+    hidden := (self hiddenIn: names) select: [:name | values includesKey: name]
+    SecretEnv from: (hidden inject: #{} into: [:all :name | all at: name put: (values at: name)])
