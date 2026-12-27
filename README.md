@@ -1450,6 +1450,8 @@ cause, in the last 20 lines of a failed check:
 - nobody is signed in, to the agent, `gh` or `git`;
 - GitHub answers with status 403. This and a missing sign-in are also seen in why a push failed.
 
+*Your turn: this machine*, without "probably", stands there if the factory itself found that [something is missing](#when-something-is-missing).
+
 Without such a sign it says that the check found a fault, and shows the lines. The factory doesn't guess, and asks no agent.
 The Inbox and `factory status` say the same.
 
