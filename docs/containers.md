@@ -546,3 +546,54 @@ S is a small pull request, M a normal one, L several. The issues are those of th
 - **nono comes before the agents**, which can't work without the model. This differs from the epic's order.
 - **To try first on the real server**, before step 7: a real token through nono with one short question. Podman 5 and the limits for a
   service that systemd starts were tried in an emulated machine, see [above](#how-sure-this-is).
+
+### Step 7, how a run looks then
+
+Not built yet. This is the plan, which follows from the sections above.
+
+1. **Start:** the service checks the image and the limits, makes a network and nono for this one start, and then runs `podman run … claude …`,
+   by way of the [words before the command](#2-the-interface). That is about 1.1 s more for each start.
+2. **Claude's sign-in:** you run `claude setup-token` once and give the service the token as a key. The agent only has a placeholder, and nono
+   adds the token on the way to `api.anthropic.com`. There is no login file on the server.
+3. **Codex's sign-in:** an API key in the same way, for `api.openai.com`. A login with ChatGPT doesn't work in a container at first, as the agent could
+   read its file.
+4. **A refused key:** the service tries the key itself first and holds the task if it is refused, as Claude Code can go on trying for 40 s and more.
+5. **Resuming:** each agent of a task has a home directory that stays until the task's files are deleted. The session is in there, so a new container
+   with the same paths goes on with it. Tried by hand with Claude Code, also after a `kill` in the middle of a turn; not yet with Codex.
+6. **What the coder may write:** its workspace, its home directory and `/tmp`. It sees no other task, no file of the service, and not your
+   `~/.claude` or `~/.codex`.
+7. **What it may reach:** the model, the hosts of packages for reading, those of its MCP servers, and what you list. Not GitHub, as the service clones and pushes.
+8. **The level `read`** sees the workspace under a layer that is thrown away. So it can run tests and changes nothing.
+9. **A stop** removes the container by its name, with all that the agent started.
+10. **Without `containers` in the permissions file nothing changes**, on a Mac or elsewhere: the same programs, logins and settings. The
+    tests of today have to pass as they are.
+11. **At its end `containers` is accepted** in the permissions file. Whoever turns it on has all workers in containers, never just some.
+12. **Before it is built**, a real token has to come through nono on the real server, as follows.
+
+### A real token through nono, once
+
+This asks Claude one short question from a container and needs no factory. It counts for your subscription like any other question.
+
+On your own computer, where there is a browser:
+
+```bash
+claude setup-token
+```
+
+On the server, as the user of the service, in a clone of this repository:
+
+```bash
+sudo apt install podman uidmap catatonit                 # if they aren't there
+factory image build tools --from ghcr.io/jamesc/beamtalk-dev@sha256:<64 digits>    # makes that of nono too
+bash scripts/try_claude_sign_in.sh tools                 # then paste the token
+```
+
+Until there is a published image, `--from jamesc/beamtalk` makes one, in about 9 minutes. At the end it says `It works`, or what Claude Code said. If the
+token is refused, make a new one. If it says that nono refused a host, please note which.
+
+- **Where the token is:** the script asks for it and doesn't show it, so it isn't in the shell's history, and it is on no command line. nono reads it from a file
+  in memory, which is deleted before Claude Code starts. The script also looks whether the token is in what was printed.
+- **What is left:** the images, and the network `factory-outside`. The factory will need both. To remove them as well:
+  `podman network rm factory-outside` and `podman image rm localhost/factory-tools localhost/factory-nono`.
+- **Tried** with a made-up token and a stand-in for Anthropic, with Podman 5.4: the token arrived there, a wrong one was refused after 3 s, and nothing else was left.
+  Never with a real one.
