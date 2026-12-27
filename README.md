@@ -364,7 +364,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   those of tasks that wait for their pull request format 5. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, and that you wanted one to
-  [stop](#stopping-after-a-stage) in records of format 8. An older build doesn't start with one of those in the journal directory, and says
+  [stop](#stopping-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
+  records of format 9. An older build doesn't start with one of those in the journal directory, and says
   which task it is.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
@@ -522,6 +523,7 @@ factory retry 1
 factory tell 1 "keep the old column"      # its agents get this from their next turn on
 factory ask 1 "what is left to do?"       # an agent of its own answers from the task's journal
 factory stop 1                      # hold it once its present stage is over
+factory back 1 build "the dates are wrong"  # a held task: do this stage again
 factory retry 14 --without 12       # don't wait for task 12 any longer
 factory open 1                      # its page of the dashboard in the browser
 factory remove 1                    # delete it for good once it is over
@@ -617,6 +619,22 @@ goes on. *Stop after this stage* on its [page](#the-dashboard) and the JSON API 
 - **It counts once.** After that the task runs to its end, unless you say it again. `factory stop 18 --withdraw` takes it back.
 - **A stage with stages in it** has several places to stop: the next one counts.
 - The journal has who wanted it and who let it go on, and it holds after a restart too.
+
+### Going back to a stage
+
+`factory back 18 build "The dates are wrong"` sends a held task back to a stage, which then starts again and gets your
+reason, word for word. *Send it back* on its [page](#the-dashboard) and the JSON API do the same.
+
+- **Only while it is held**, whatever for, so that nothing is at work. To hold one that works, have it
+  [stop after its stage](#stopping-after-a-stage). A question that is open has to be answered first.
+- **To a stage that it has been in**, also the present one. Of a stage with stages in it that is over only the whole can be done
+  again. A task without a blueprint has one stage, named after its worker.
+- **What is there stays**: the workspace, what was pushed, and an open pull request, which gets further commits.
+- **From there it goes its usual way**, past all checks and gates again. Going back answers none of them, and a new commit is
+  pushed only after you were asked, as ever. A commit that you have approved already stays approved.
+- **To leave out a stage** that comes later isn't possible.
+
+A reason can have 8 KiB.
 
 ### Removing what is over
 
@@ -1310,6 +1328,8 @@ The field is on a page of its own, so that the task's page can go on loading its
 
 **Stop.** *Stop after this stage* on the same page [holds the task](#stopping-after-a-stage) before the next one.
 
+**Send back.** *Send it back* on the page of a held task [starts an earlier stage again](#going-back-to-a-stage), with your reason.
+
 **Ask.** *Ask about it* on the same page [puts a question to an agent that only reads](#asking-about-a-task). Questions
 and answers are on the task's page.
 
@@ -1319,14 +1339,14 @@ of a mission has pause, go on and cancel. Cancelling can't be undone, so a page 
 says what is lost and asks once more. If a task is no longer held, or is held for another reason than the page
 showed, nothing is done, and the page says so. The journal has who did it.
 
-Apart from this, from answering, telling and starting a task, the pages only read. They show what the journal
+Apart from all this, from answering and from starting a task, the pages only read. They show what the journal
 holds, where secrets are masked already, and what `status` says of open tasks.
 
 The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"missions": true` that it knows missions, and `"removal": true` that it can remove what is over |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, and `"removal": true` that it can remove what is over |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
@@ -1338,6 +1358,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [holds it once its stage is over](#stopping-after-a-stage); `stops` in the answer says after what. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it is held for that, or null |
+| `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a held task back](#going-back-to-a-stage) to one of the stages in its `backTo` |
 | `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
 | `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
 | `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |

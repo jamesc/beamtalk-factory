@@ -229,6 +229,10 @@ typed Server subclass: Task
   state: atStop :: Boolean = false
   /// Who waits to hear that the wish to stop is on disk, or that it is gone.
   state: stoppers :: List(ReplyTo) = #()
+  /// Who waits to hear that it has gone back to a stage.
+  state: returner :: ReplyTo | Nil = nil
+
+  class maxReasonBytes -> Integer => 8192
 
   initialize -> Nil =>
     self.position := TaskState forTask: self.taskId
@@ -299,6 +303,7 @@ typed Server subclass: Task
       mission: self mission
       check: self checkLine
       isAtStop: (self isHeld and: [self.atStop])
+      backTo: self backStages
 
   /// What there is to say of the exit checks, or nil.
   checkLine -> String | Nil =>
@@ -362,6 +367,10 @@ typed Server subclass: Task
     self.atStop ifTrue: [^self goOnFromStop: waiter by: asker]
     asker isNil ifFalse: [self.retries := self.retries add: asker]
     self.retriers := self.retriers add: waiter
+    self letGoOn
+
+  /// What a person has looked at no longer holds it.
+  letGoOn -> Nil =>
     self.retriesSignIn := self.signedOut
     self.modelSeen := false
     self unhold
@@ -415,6 +424,57 @@ typed Server subclass: Task
     self.stoppers := self.stoppers add: waiter
     onTheWay ifTrue: [^nil]
     self write: (JournalEvent stopEnded: "withdrawn" by: asker)
+
+  // --- Going back to a stage ---
+
+  /// Only while it is held: nothing is at work then, and no question is open.
+  backStages -> List(String) =>
+    walk := self.walk
+    (self isHeld and: [walk notNil and: [self.walkProblem isNil]])
+      ifTrue: [walk backStages]
+      ifFalse: [#()]
+
+  /// Records that first, so that a crash doesn't lose it, and then goes on there. `waiter` hears
+  /// true once it is on disk, or why it can't be done.
+  goBackTo: to :: String
+      because: reason :: String
+      by: asker :: Asker
+      for: waiter :: ReplyTo -> Nil =>
+    why := self objectionToGoBack: to because: reason
+    why isNil ifFalse: [^self refuse: waiter selector: #goBack: because: why]
+    self.returner := waiter
+    self write: (JournalEvent wentBack: (self stage ifNil: [""]) to: to reason: reason by: asker)
+
+  objectionToGoBack: to :: String because: reason :: String -> String | Nil =>
+    reason trim isEmpty ifTrue: [^"say why, since the stage gets that"]
+    bytes := reason bitSize div: 8
+    bytes > Task maxReasonBytes
+      ifTrue: [^"the reason has {bytes} bytes, but at most {Task maxReasonBytes} are allowed"]
+    why := self objectionToRecord
+    why isNil ifFalse: [^why]
+    self isHeld ifFalse: [
+      ^"task {self.taskId} is not held, and only a held one can go back; have it stop after its stage first"
+    ]
+    (self isWriting: #WentBack) ifTrue: [^self busy]
+    names := self backStages
+    names isEmpty ifTrue: [^"task {self.taskId} has no stage that it could go back to now"]
+    (names includes: to)
+      ifFalse: [^"task {self.taskId} can go back to {names join: ", "}, not to '{to take: 100}'"]
+    nil
+
+  /// That is on disk.
+  wentBack -> Nil =>
+    waiter := self.returner
+    self.returner := nil
+    waiter isNil ifFalse: [waiter reply: true]
+    self letGoOn
+
+  notReturned: why :: String -> Nil =>
+    waiter := self.returner
+    self.returner := nil
+    err :: Error := FactoryError kind: #resource_error class: #Task selector: #goBack: hint: why
+    waiter isNil ifFalse: [waiter replyError: err]
+    nil
 
   isWriting: kind :: Symbol -> Boolean =>
     self.outbox anySatisfy: [:e :: JournalEvent | e kind =:= kind]
@@ -936,11 +996,14 @@ typed Server subclass: Task
     self journalAgain
 
   /// Writes the next event, or when all are on disk goes on. A held task only writes what
-  /// people tell it and ask about it.
+  /// people tell it and ask about it, and that they send it back.
   pump -> Nil =>
     self.awaiting =:= #none ifFalse: [^nil]
-    told := self.outbox isNotEmpty and: [JournalEvent talkKinds includes: self.outbox first kind]
-    (self isHeld and: [told not]) ifTrue: [^nil]
+    said := self.outbox isNotEmpty and: [
+      kind := self.outbox first kind
+      kind =:= #WentBack or: [JournalEvent talkKinds includes: kind]
+    ]
+    (self isHeld and: [said not]) ifTrue: [^nil]
     self.outbox isEmpty ifTrue: [^self advance]
     self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
 
@@ -1023,6 +1086,7 @@ typed Server subclass: Task
     event kind =:= #QuestionAsked ifTrue: [self asked: event]
     (#(#StopAsked, #StopEnded) includes: event kind) ifTrue: [self stopRecorded: event]
     event kind =:= #QuestionPassedOn ifTrue: [self sendQuestion]
+    event kind =:= #WentBack ifTrue: [self wentBack]
     self tendQuestion
     // Also what a person said about them.
     (event kind =:= #DependencyFound and: [self hasFindingsToWrite not])
@@ -1057,6 +1121,7 @@ typed Server subclass: Task
     self notTold: "the instruction is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that: look at the task before you give it again"
     self notAsked: "the question is not recorded yet ({why}); look at the task before you ask again"
     self stopNotRecorded: "it is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that; look at the task before you try again"
+    self notReturned: "it is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that; look at the task before you try again"
     self retryRefused: "the journal can't be read or written ({why}); the task goes on once it can"
     self.awaiting := #backoff
     Timer
@@ -1093,6 +1158,7 @@ typed Server subclass: Task
     self
       notAsked: "the question is not recorded, since task {self.taskId} is held now: {self.heldFor}"
     self stopNotRecorded: "it is not recorded, since task {self.taskId} is held now: {self.heldFor}"
+    self notReturned: "it is not recorded, since the journal of task {self.taskId} has to be looked at: {self.heldFor}"
     // So the same answer can be given again.
     self.taken := nil
     self.position := found isNil ifTrue: [TaskState forTask: self.taskId] ifFalse: [found]
@@ -1851,6 +1917,7 @@ typed Server subclass: Task
     self notTold: "the instruction is not recorded, since task {self.taskId} is over"
     self notAsked: "the question is not recorded, since task {self.taskId} is over"
     self stopNotRecorded: "task {self.taskId} is over"
+    self notReturned: "task {self.taskId} is over"
     self stopQuestion
     // Left there by a job that was stopped.
     File deleteAll: "{self.settings pushDir}/{self.taskId}"
