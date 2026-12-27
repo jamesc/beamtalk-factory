@@ -73,6 +73,7 @@ typed Value subclass: CloneView
   class statusScript -> String =>
     #(
       self commonScript,
+      self plainScript,
       self environment,
       self viewScript,
       self changesScript,
@@ -82,18 +83,34 @@ typed Value subclass: CloneView
 
   class commonScript -> String => "set -e\nabove=$1; below=$2; out=$3"
 
-  /// Writes what the user has set to the file `user`. These files are the user's own.
+  /// Writes what the user has set to the file `user`. These files are the user's own. Git takes
+  /// the last value of a setting, so those of the machine come first.
   class userScript -> String =>
     #(
       self commonScript,
+      self plainScript,
       "cd ""$out""",
-      "mine() \{ git config --global --includes ""$@"" 2>/dev/null || git config --system --includes ""$@"" 2>/dev/null; }",
-      ": > user",
-      "for n in {self plainSettings join: " "}; do if v=$(mine --get ""$n""); then git config --file user ""$n"" ""$v""; fi; done",
+      "plain --system > user",
+      "plain --global >> user",
       "for pair in excludesFile:ignore attributesFile:attributes; do",
-      "  v=$(mine --type=path --get ""core.$\{pair%:*}"") || v=""$HOME/.config/git/$\{pair#*:}""",
-      "  git config --file user ""core.$\{pair%:*}"" ""$v""",
+      "  n=core.$\{pair%:*}",
+      "  v=$(git config --global --includes --type=path --get ""$n"" 2>/dev/null) ||",
+      "  v=$(git config --system --includes --type=path --get ""$n"" 2>/dev/null) ||",
+      "  v=""$HOME/.config/git/$\{pair#*:}""",
+      "  git config --file user ""$n"" ""$v""",
       "done"
+    ) join: "\n"
+
+  /// `plain` prints the `plainSettings` in what its arguments name, in the form of git's files.
+  /// It reads them at once, as a process for each would take most of the time. A setting without
+  /// a value is a yes.
+  class plainScript -> String =>
+    names := (self plainSettings join: "|") replaceAll: "." with: "[.]"
+    #(
+      "plain() \{",
+      "  git config ""$@"" --includes --get-regexp '^({names lowercase})$' 2>/dev/null |",
+      "  awk '\{ v = NF > 1 ? $2 : ""true""; split($1, n, "".""); if (NF < 3 && v ~ /^[A-Za-z0-9-]+$/) print ""["" n[1] ""]\\n\\t"" n[2] "" = "" v }'",
+      "}"
     ) join: "\n"
 
   /// `enter` goes into the clone once and stays there. `view from to` makes the directory `to` for
@@ -127,14 +144,24 @@ typed Value subclass: CloneView
       "  copy info/sparse-checkout info/sparse-checkout",
       "  copy config theirs/config",
       "  test -z ""$(find ""$new"" ! -type f ! -type d)"" || fail 'its .git has links or other special files in it'",
-      "  for n in {self plainSettings join: " "}; do",
-      "    if v=$(git config --file ""$new/theirs/config"" --get ""$n"") || v=$(git config --file user --get ""$n""); then git config --file ""$new/config"" ""$n"" ""$v""; fi",
-      "  done",
-      "  for n in core.excludesFile core.attributesFile; do git config --file ""$new/config"" ""$n"" ""$(git config --file user --get ""$n"")""; done",
-      "  for s in core.bare=false core.fsmonitor=false core.untrackedCache=false core.commitGraph=false core.hooksPath=/dev/null filter.lfs.required=true; do git config --file ""$new/config"" ""$\{s%%=*}"" ""$\{s#*=}""; done",
+      "  test ! -e ""$new/theirs/config"" || plain --file ""$new/theirs/config"" > ""$new/plain""",
+      "  test -e ""$new/plain"" || : > ""$new/plain""",
+      // Those of the user, then the clone's, then what has to be so.
+      "  cat user ""$new/plain"" - >> ""$new/config"" <<'END'",
+      "[core]",
+      "\tbare = false",
+      "\tfsmonitor = false",
+      "\tuntrackedCache = false",
+      "\tcommitGraph = false",
+      "\thooksPath = /dev/null",
+      "[filter ""lfs""]",
+      "\trequired = true",
       // Git puts `%f` in single quotes itself.
-      "  git config --file ""$new/config"" filter.lfs.clean 'sh ""$WORK/pointer"" %f'",
-      "  cat > ""$new/pointer"" <<'END'",
+      "\tclean = sh \\""$WORK/pointer\\"" %f",
+      "END",
+      // Apart, as it leaves a file `head` there, which is `HEAD` where case doesn't count.
+      "  mkdir ""$new/lfs""",
+      "  cat > ""$new/lfs/pointer"" <<'END'",
       WorkspaceDiff pointerScript,
       "END",
       "  mv ""$new"" ""$to""",
@@ -146,7 +173,7 @@ typed Value subclass: CloneView
   class changesScript -> String =>
     #(
       "look() (",
-      "  export GIT_DIR=""$1"" GIT_WORK_TREE=. WORK=""$1"" COMMIT=HEAD",
+      "  export GIT_DIR=""$1"" GIT_WORK_TREE=. WORK=""$1/lfs"" COMMIT=HEAD",
       "  here=$(pwd -P)",
       "  git rev-parse --verify --quiet HEAD > /dev/null || fail 'it has no commit'",
       "  git ls-files -s | sed -n 's/^160000 \\([0-9a-f]*\\) [0-9]\t/\\1 /p' > ""$1/links""",
