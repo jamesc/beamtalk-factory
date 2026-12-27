@@ -524,6 +524,80 @@ What stays: a pushed branch can run code in the repository's CI, and what runs o
 sandbox, such as setup commands, MCP servers and an agent's tests, can answer the question, and read the token in the environment of the
 service, or of git while that talks to GitHub.
 
+### Writing to the task's issue
+
+The service writes to the issue tracker, not an agent, for the same reason as with the push. A worker with `harness.type:
+factory-tracker` stands for the service. What a stage of it writes, `x-beamtalk: issue` says: `proposal: <stage>` with
+`duplicate: <gate>`, or `plan: <stage>`. The walk makes an `IssueOrder` from that, a `TrackerJob` carries it out in a process
+of its own, and the tracker is behind the protocol `IssueTracker`. `Linear` is the only one.
+
+**The form of a proposal.** The last message of the stage has exactly one block, and the service adds the form to the prompt:
+
+````
+```issue
+{"issue": "ENG-7", "seenStatus": "Backlog", "status": "In Progress",
+ "seenLabels": ["old"], "addLabels": ["bug"], "removeLabels": [], "duplicateOf": null}
+```
+````
+
+`IssueProposal` reads it. Any other key is refused, and so is an issue that the text of
+the task doesn't name. That text is a person's, so nothing that an agent reads can turn the service to an issue that no person has
+named. Which of the named ones the task is about, only the agent can tell: "Follow-up to ENG-5" names one and is about
+none, and then the proposal is `{"issue": null}` and nothing is written. The plan's comment goes to the issue of the proposal too; a task
+without a proposal gets none. A
+wrong proposal goes back to the same session with the reason, before the checks and gates. That is another turn of the
+stage and needs no event of its own; the third wrong one in a row holds the task. Whether Linear has the status and the labels is only
+known later, and then it is said and hinders nothing else.
+
+**What can be written:** status, labels, a relation "duplicate", and one comment for each task. **What never:** title, description, assignee, a new
+issue or label, or any other issue, apart from the relation, which Linear also shows at the original. The protocol has no
+operation for them. The service sets only a status of an open kind, and changes nothing at all on a closed issue. A
+duplicate needs a clear yes at the gate, in the same visit of the stage; the question names both issues as the service has read them, not as an agent tells it.
+
+**What a person changes meanwhile** stays. The proposal says which status and labels the agent has seen. The job reads the issue
+right before it writes. If the status is neither the one seen nor the one wanted, it is left; if the labels aren't those seen, and
+not as wanted already, all labels are left. The outputs say so. What an agent says it has seen can be wrong; then too little is written
+and never too much. Linear has no change under a condition, so a person's change in the moment between reading and writing is overwritten.
+
+**The key.** `issues: linear: {token, team}` in the operator's permissions file names the variable and the one team. The
+rules are those of the token for pushing: only the service gets it, a definition that names it as a secret is
+refused, no agent's secret may have its value, and it is masked everywhere. If definition and permissions don't go together, the refusal
+says which one is older and what to change. `factory check` asks Linear for the team and its statuses with the key. That only reads, so
+whether the key may write shows with the first task.
+
+**After a restart.** A job first reads the issue and then writes only what differs, so doing it again changes nothing. A comment
+is no such thing by itself: written and not noted, it would be there twice. So the service computes its id, a UUID, from the id
+of the task, and Linear takes the id of a new comment from the client. The job looks for that id first. If the
+comment is there, it is compared and changed. If it is not there, though the journal has its address, a person deleted it, and it
+stays away. If a person deletes it between the writing and the note, Linear refuses the second one with that id, or takes it.
+
+**If Linear refuses or can't be reached.** A `#resource_error` (network, 5xx, too many requests, an answer that can't be read) is tried
+again after 5, 30 and 120 seconds, a refusal isn't. Then the stage is completed all the same, with what is not written in its outputs:
+`text` for the agents, `issue` for pages and command line. The task is never held for it, and nothing is tried later. A job that is killed is started again,
+at most `FACTORY_MAX_ATTEMPTS` times.
+
+**Untrusted text.** The plan is an agent's, perhaps after reading what strangers wrote. `PlanComment` puts a character
+without width into mentions, addresses of profiles, Linear's own tags, HTML comments and pictures, masks the secrets that the
+service knows, and cuts at 30,000 characters. Names of issues stay links, and Linear may show a mention of this issue at those. The address of the
+comment gets into the text of a new pull request only if it is plainly one of `https`.
+
+**Older tasks and journals.** The blueprint of a new task has `issueWrite` at its stages, which an older build ignores, so the
+format of the journal stays. A task whose blueprint lacks it and whose worker is one of the service now completes the stage without writing, and says so.
+
+**GitLab** is not built. The protocol was compared with what its issues have:
+
+- *Status*: open and closed only, in the free edition. `TrackedIssue open` would have the one status "open", so something like "In
+  Progress" has to be a label, which the operator would have to name.
+- *Labels*: by name, not by id; `scoped::labels` push each other out. An unknown name creates a label, so `labels:for:token:` has to look
+  first, as it does.
+- *Duplicate*: the quick action `/duplicate #5` in a note links and closes; the API for links has only `relates_to`, `blocks` and
+  `is_blocked_by`. Lines of an agent that begin with `/` would be quick actions too, so `harmless:` needs a rule for them.
+- *Comment*: the server chooses the id of a note. The mark would be a hidden HTML comment in the text, and finding it means reading
+  the notes of the token's own user. Two tries at once could then still write two.
+- *Names*: `group/project#5` instead of `ENG-7`. `IssueProposal namesIn:` and `team` in the permissions would depend on the tracker.
+
+What stays: nobody checks whether a proposal is sensible, only that it is allowed. And nothing was tried with a real key yet.
+
 ### What the service trusts in a workspace
 
 Nothing, as an agent can write anything there. Today an agent has the rights of the service's
@@ -571,7 +645,10 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
   no private address. If any part of this can't be set up, the program doesn't start.
 - If a check failed, its output names the hosts that were refused.
 - The image is named by its id. Podman never loads one.
-- A start that needs a secret is refused, as is one outside the workspace, or whose workspace or home is a link.
+- Of a secret it has a placeholder (`KeyPlaceholder`). nono gets the key in a file that is deleted once it listens, and adds it to
+  each request to the one host that the operator listed for it (`ContainerKeys`). A key that is `visible` is given as it is. Any other is
+  refused, and so are two keys for one host, and a key in a URL of a setup command. `mask:` names a placeholder.
+- A start outside the workspace is refused, or if the workspace or home is a link.
 - Memory and processes are limited by the kernel. If it doesn't, nothing starts. Disk space is measured.
 - A check that came to such a limit, or whose container didn't start, says nothing about the work. So it counts
   as one that didn't run.
@@ -587,7 +664,8 @@ How a task gets there, once the settings are on:
   `GET /api/service` answers those of all open tasks as `images`, so that `factory image build` deletes none of them.
 - `WorkerBox` says what the containers have: a check gets the hosts of its worker; the setup commands, which run once for all
   workers that share the workspace, get those of all of them, and the image and limits of the worker that comes first.
-- No secret goes into a container yet. A check or setup command of a worker with secrets isn't started, and the task is held.
+- If a check or setup command would get a secret that no container may have, or not in this way, it isn't started, and the task is
+  held. `RunNeeds` says why.
 - What takes the workspace first ends all containers of the task, as they are in no list of processes. `ContainerSweep` does the
   same when a run is over, `CheckGuard` when a check was killed.
 - `ContainerKeeper` ends all of this data directory before any task goes on, and when the service stops. If the service is
@@ -601,7 +679,7 @@ as a whole while it has that part, as agents still run outside. For those who bu
 variable `FACTORY_UNFINISHED_CONTAINERS=yes` lets it in. That protects nobody.
 
 The tests use a stand-in for `podman`. `ContainerPodmanTest` tries the same with the real one, if
-`FACTORY_TEST_IMAGE` has the id of an image. `just check-containers` builds what it needs and runs it, for which it takes
+`FACTORY_TEST_IMAGE` has the id of an image, and `ContainerKeysPodmanTest` where a key goes, with a stand-in for the internet. `just check-containers` builds what it needs and runs it, for which it takes
 some minutes. `containers.yml` does that on GitHub for pull requests that touch this part, and once a week.
 
 ### Tasks that wait for others

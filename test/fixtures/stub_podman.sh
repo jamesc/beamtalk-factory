@@ -16,6 +16,7 @@
 #   no-<command>   if there, that command fails: no-network, no-create, no-start, no-rules
 #   no-ca          if there, nono makes no certificate
 #   log            what nono logged
+#   keys           the files with keys that nono was made with, <name>:<key>
 #   ended          if there, nono doesn't run any more
 #   info           what Podman says about itself
 #   image.<name>   what it says of an image of that name or id, with _ for / and :
@@ -76,10 +77,12 @@ case $command in
         --name=*) name=${word#*=} ;;
         --label=*) label=${word##*=} ;;
         --volume=*:/factory/out:*) out=${word#*=}; out=${out%%:*} ;;
+        --volume=*:/factory/keys:*) keys=${word#*=}; keys=${keys%%:*} ;;
       esac
     done
     echo "$label" >"$state/$name.label"
     echo "$out" >"$state/$name.out"
+    grep -r '' "$keys" | sed 's|.*/||' >"$state/keys"
     ;;
   start)
     fails start

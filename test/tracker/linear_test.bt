@@ -1,0 +1,245 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Against a server that stands in for Linear's API. What it answers follows Linear's schema; a
+/// real key was never used.
+TestCase subclass: LinearTest
+
+  class token => "lin_api_planted5512"
+
+  /// Answers `{result, seen}`; `answers` are `{status, body}` or a body, in turn. `seen` holds
+  /// `{authorization, variables, query}` of each request.
+  ask: answers about: block =>
+    seen := Ets new: #factoryLinearSeen type: #orderedSet
+    server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        login := request headers
+          detect: [:pair | (pair at: 1) lowercase == "authorization"]
+          ifNone: [#("", "")]
+        body :: Dictionary := (Json parse: request body) unwrap
+        n := seen size + 1
+        seen at: n put: {login at: 2, body at: "variables", body at: "query"}
+        (answers at: n) match: [
+          {status, text} -> HTTPResponse new: #{#status => status, #body => text};
+          data -> HTTPResponse new: #{#status => 200, #body => (Json generate: #{"data" => data})}
+        ]
+      ]
+    [
+      result := block value: (Linear api: "http://127.0.0.1:{server port}" timeoutMs: 5000)
+      {result, seen keys collect: [:key | seen at: key]}
+    ]
+      ensure: [
+        server stop
+        seen delete
+      ]
+
+  data =>
+    #{
+      "issue" => #{
+        "id" => "i7",
+        "identifier" => "ENG-7",
+        "url" => "https://linear.app/a/issue/ENG-7",
+        "state" => #{"id" => "s1", "name" => "Todo", "type" => "unstarted"},
+        "team" => #{
+          "states" => #{
+            "nodes" => #(
+              #{"id" => "s0", "name" => "Triage", "type" => "triage"},
+              #{"id" => "s1", "name" => "Todo", "type" => "unstarted"},
+              #{"id" => "s2", "name" => "In Progress", "type" => "started"},
+              #{"id" => "s3", "name" => "Done", "type" => "completed"}
+            )
+          }
+        },
+        "labels" => #{"nodes" => #(#{"id" => "l1", "name" => "bug"})},
+        "relations" => #{
+          "nodes" => #(
+            #{"type" => "blocks", "relatedIssue" => #{"identifier" => "ENG-1"}},
+            #{"type" => "duplicate", "relatedIssue" => #{"identifier" => "ENG-2"}}
+          )
+        },
+        "comments" => #{"nodes" => #(#{"id" => "m", "url" => "u", "body" => "text"})}
+      }
+    }
+
+  read: answers =>
+    self ask: answers about: [:l | l issue: "ENG-7" mark: "m" token: self class token]
+
+  testAnIssueIsRead =>
+    {result, seen} := self read: #(self data)
+    issue := result unwrap
+    self assert: issue key equals: "ENG-7"
+    self assert: issue status name equals: "Todo"
+    self deny: issue isClosed
+    self assert: (issue open collect: [:s | s name]) equals: #("Todo", "In Progress")
+    self assert: (issue has: "Bug")
+    self assert: issue duplicateOf equals: #("ENG-2")
+    self assert: issue comment text equals: "text"
+    {login, variables, _} := seen first
+    self assert: login equals: self class token
+    self assert: variables equals: #{"id" => "ENG-7", "mark" => "m"}
+
+  testTheStatusesOfATeam =>
+    ask := [:nodes |
+      self
+        ask: #(#{"teams" => #{"nodes" => nodes}})
+        about: [:l | l statusesOf: "ENG" token: self class token]
+    ]
+    team := (self data at: "issue") at: "team"
+    {result, seen} := ask value: #(team)
+    self assert: (result unwrap collect: [:s | s name]) equals: #("Todo", "In Progress")
+    {_, variables, query} := seen first
+    self assert: variables equals: #{"key" => "ENG"}
+    self assert: (query startsWith: "query ")
+    {none, _} := ask value: #()
+    self assert: none error kind equals: #argument_error
+    self assert: (none error hint includesSubstring: "no team ENG")
+    {odd, _} := ask value: #(#{"key" => "ENG"})
+    self assert: odd error kind equals: #resource_error
+
+  testAnOAuthTokenIsABearer =>
+    {_, seen} := self
+      ask: #(self data)
+      about: [:l | l issue: "ENG-7" mark: "m" token: "lin_oauth_x"]
+    {login, _, _} := seen first
+    self assert: login equals: "Bearer lin_oauth_x"
+
+  testErrorsAreSaidWithoutTheToken =>
+    error := [:code :text |
+      Json generate: #{"errors" => #(#{"message" => text, "extensions" => #{"code" => code}})}
+    ]
+    #(
+      #({400, error value: "RATELIMITED" value: "x"}, #resource_error, "no more requests"),
+      #({429, "<html>"}, #resource_error, "no more requests"),
+      #({502, "<html>"}, #resource_error, "fault of its own"),
+      #({401, "\{}"}, #argument_error, "doesn't accept the token"),
+      #(
+        {200, error value: "AUTHENTICATION_ERROR" value: "x"},
+        #argument_error,
+        "doesn't accept the token"
+      ),
+      #(
+        {200, error value: "INVALID_INPUT" value: "No such {self class token}"},
+        #argument_error,
+        "Linear refused that: No such ***"
+      ),
+      #({200, "nonsense"}, #resource_error, "could not be read"),
+      #(#{"issue" => nil}, #argument_error, "no issue ENG-7"),
+      #(#{"issue" => #{"id" => "i"}}, #resource_error, "could not be read")
+    )
+      do: [:row |
+        #[answer, kind, why] := Array withAll: row
+        {result, _} := self read: #(answer)
+        self assert: result isError
+        self assert: {why, result error kind} equals: {why, kind}
+        (result error hint includesSubstring: why)
+          ifFalse: [self fail: "{why}: {result error hint}"]
+        self deny: (result error hint includesSubstring: self class token)
+      ]
+
+  testAServerThatIsAwayMayComeBack =>
+    result := (Linear api: "http://127.0.0.1:1" timeoutMs: 1000)
+      issue: "ENG-7"
+      mark: "m"
+      token: self class token
+    self assert: result error kind equals: #resource_error
+
+  testATokenThatIsNoneIsNotSent =>
+    {result, seen} := self ask: #() about: [:l | l issue: "ENG-7" mark: "m" token: "a\nb"]
+    self assert: result error kind equals: #argument_error
+    self assert: seen isEmpty
+
+  issue => FakeTracker issue
+
+  label: id name: name team: team =>
+    #{"id" => id, "name" => name, "team" => (team isNil ifTrue: [nil] ifFalse: [#{"key" => team}])}
+
+  labels: names found: found =>
+    self
+      ask: #(#{"issue" => #{"team" => #{"key" => "ENG"}}, "issueLabels" => #{"nodes" => found}})
+      about: [:l | l labels: names for: self issue token: self class token]
+
+  testALabelOfTheTeamWins =>
+    {result, _} := self
+      labels: #("bug", "Docs", "none")
+      found: #(
+        self label: "1" name: "Bug" team: nil,
+        self label: "2" name: "bug" team: "ENG",
+        self label: "3" name: "docs" team: nil,
+        self label: "4" name: "docs" team: "OPS"
+      )
+    self assert: (result unwrap collect: [:l | l id]) equals: #("2", "3")
+
+  testALabelThatIsThereTwiceIsNoneOfOurs =>
+    {result, _} := self
+      labels: #("bug")
+      found: #(self label: "1" name: "bug" team: "ENG", self label: "2" name: "Bug" team: "ENG")
+    self assert: result error kind equals: #argument_error
+
+  /// Nothing but these fields is ever sent.
+  testWhatAChangeSends =>
+    {result, seen} := self
+      ask: #(#{"issueUpdate" => #{"success" => true}})
+      about: [:l |
+        l
+          change: self issue
+          status: (FakeTracker status: "In Progress")
+          add: #(FakeTracker label: "bug")
+          remove: #()
+          token: self class token
+      ]
+    self assert: result isOk
+    {_, variables, query} := seen first
+    self
+      assert: variables
+      equals: #{
+        "id" => "i7",
+        "input" => #{"stateId" => "id of In Progress", "addedLabelIds" => #("id of bug")}
+      }
+    self assert: (query includesSubstring: "issueUpdate")
+
+  testWhatADuplicateSends =>
+    answer := #{
+      "issueRelationCreate" => #{
+        "success" => true,
+        "issueRelation" => #{"issue" => #{"state" => #{"name" => "Duplicate"}}}
+      }
+    }
+    {result, seen} := self
+      ask: #(answer)
+      about: [:l | l mark: self issue duplicateOf: "ENG-3" token: self class token]
+    self assert: result unwrap equals: "Duplicate"
+    {_, variables, _} := seen first
+    self
+      assert: variables
+      equals: #{"input" => #{"issueId" => "i7", "relatedIssueId" => "ENG-3", "type" => "duplicate"}}
+
+  testWhatACommentSends =>
+    {result, seen} := self
+      ask: #(#{"commentCreate" => #{"success" => true, "comment" => #{"url" => "u1"}}})
+      about: [:l | l comment: "The plan" on: self issue mark: "m" token: self class token]
+    self assert: result unwrap equals: "u1"
+    {_, variables, _} := seen first
+    self
+      assert: variables
+      equals: #{
+        "input" => #{
+          "id" => "m",
+          "issueId" => "i7",
+          "body" => "The plan",
+          "doNotSubscribeToIssue" => true
+        }
+      }
+    comment := TrackedComment id: "m" url: "u1" text: "old"
+    {again, seen2} := self
+      ask: #(#{"commentUpdate" => #{"success" => true, "comment" => #{"url" => "u1"}}})
+      about: [:l | l comment: comment text: "New" token: self class token]
+    self assert: again unwrap equals: "u1"
+    {_, sent, _} := seen2 first
+    self assert: sent equals: #{"id" => "m", "input" => #{"body" => "New"}}
+
+  testAnAnswerWithoutSuccessIsNone =>
+    {result, _} := self
+      ask: #(#{"commentCreate" => #{"success" => false, "comment" => #{"url" => "u1"}}})
+      about: [:l | l comment: "x" on: self issue mark: "m" token: self class token]
+    self assert: result error kind equals: #resource_error

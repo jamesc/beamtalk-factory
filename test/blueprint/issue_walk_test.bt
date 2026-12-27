@@ -1,0 +1,183 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a walk makes of a proposal for the issue, and of the stages that write there.
+TestCase subclass: IssueWalkTest
+
+  request => "Fix ENG-7, see ENG-9"
+
+  /// `look` proposes, `record` writes that, `plan` plans and `note` writes that.
+  walk => self walk: self request
+
+  walk: request =>
+    made := GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "look"
+      stages: #(
+        GraphFixture
+          leaf: "look"
+          worker: "triager"
+          to: "record"
+          with: #{
+            "gates" => #(
+              (GraphFixture gate: "duplicate" when: nil) merge: #{
+                "answers" => #("Yes, it is a duplicate.")
+              }
+            )
+          },
+        GraphFixture
+          leaf: "record"
+          worker: "clerk"
+          to: "plan"
+          with: #{
+            "issueWrite" => #{"proposal" => "look", "duplicate" => "duplicate", "plan" => nil}
+          },
+        GraphFixture
+          leaf: "plan"
+          worker: "planner"
+          to: "note"
+          with: #{"gates" => #(GraphFixture gate: "decide" when: nil)},
+        GraphFixture
+          leaf: "note"
+          worker: "clerk"
+          to: "end"
+          with: #{"issueWrite" => #{"proposal" => nil, "duplicate" => nil, "plan" => "plan"}}
+      )
+    )
+    made withRequest: request
+
+  block: json => "Found it.\n\n```issue\n{json}\n```"
+
+  duplicate => self block: "\{""issue"": ""ENG-7"", ""duplicateOf"": ""ENG-9""}"
+
+  play: walk script: script => WalkPlayer play: walk script: script
+
+  /// The order that the walk gives once `look` has said `text` and the gate got `answer`.
+  orderAfter: text answer: answer =>
+    #[_, _, walk, _] := self
+      play: self walk
+      script: #{"stage look" => #(text), "gate duplicate" => #(answer)}
+    walk next issue
+
+  testTheFormIsInThePromptOfThatStageOnly =>
+    #[_, _, _, prompts] := self
+      play: self walk
+      script: #{
+        "stage look" => #(self duplicate),
+        "gate duplicate" => #("no"),
+        "stage record" => #("written"),
+        "stage plan" => #("The plan")
+      }
+    self assert: (prompts first includesSubstring: "```issue")
+    self deny: (prompts last includesSubstring: "`addLabels`")
+
+  testAWrongProposalGoesBackToTheSameSession =>
+    #[log, _, walk, prompts] := self
+      play: self walk
+      script: #{
+        "stage look" => #("Nothing here.", self block: "\{""issue"": ""XYZ-1""}", self duplicate)
+      }
+    self
+      assert: log
+      equals: #(
+        "start -> look",
+        "enter look 1 child",
+        "stage look by triager in look-1",
+        "stage look by triager in look-1",
+        "stage look by triager in look-1",
+        "complete look: {self duplicate}",
+        "open duplicate",
+        "wait at duplicate"
+      )
+    self assert: ((prompts at: 2) includesSubstring: "there is no block")
+    self assert: ((prompts at: 3) includesSubstring: "doesn't name XYZ-1")
+    self assert: ((prompts at: 3) includesSubstring: "Do look.")
+    self assert: walk misread equals: 0
+
+  testAfterThreeWrongOnesAPersonHasToLook =>
+    #[_, _, walk, _] := self play: self walk script: #{"stage look" => #("a", "b", "c", "d")}
+    held := walk next
+    self assert: (held isKindOf: HoldTask)
+    self assert: (held reason includesSubstring: "3 proposals")
+    self assert: (held otherwise isKindOf: SendTurn)
+
+  testOnlyAClearYesMakesADuplicate =>
+    #("yes", " Approved ", "Yes, it is a duplicate.") do: [:answer |
+      order := self orderAfter: self duplicate answer: answer
+      self assert: order issue equals: "ENG-7"
+      self assert: order proposal duplicateOf equals: "ENG-9"
+      self assert: order isDuplicate
+    ]
+    #("no", "yes, but keep it open", "it is a duplicate")
+      do: [:answer | self deny: (self orderAfter: self duplicate answer: answer) isDuplicate]
+
+  testAnAnswerThatSoundsLikeAYesIsAskedAbout =>
+    #[_, _, walk, _] := self play: self walk script: #{"stage look" => #(self duplicate)}
+    #("yes, but keep it open", "ok", "Yep") do: [:answer |
+      why := walk unclear: answer
+      self assert: why notNil
+      self assert: (why includesSubstring: "ENG-9")
+    ]
+    #("yes", "no", "Yes, it is a duplicate.", "look again")
+      do: [:answer | self assert: (walk unclear: answer) equals: nil]
+    // Without a duplicate every answer is fine.
+    #[_, _, plain, _] := self
+      play: self walk
+      script: #{"stage look" => #(self block: "\{""issue"": ""ENG-7""}")}
+    self assert: (plain unclear: "ok") equals: nil
+
+  testTheQuestionSaysWhatAYesDoes =>
+    #[_, events, walk, _] := self play: self walk script: #{"stage look" => #(self duplicate)}
+    asked := (events last data) at: "prompt"
+    self assert: (asked startsWith: "May duplicate pass?")
+    self assert: (asked includesSubstring: "marks ENG-7 as a duplicate of ENG-9")
+    self assert: walk openedGate prompt equals: asked
+
+  /// Up to `note`, whose stage of the service `record` has written `comment`.
+  planned: request with: proposal comment: comment =>
+    #[_, _, before, _] := self
+      play: (self walk: request)
+      script: #{"stage look" => #(proposal), "gate duplicate" => #("no")}
+    outputs := comment isNil
+      ifTrue: [#{"text" => "t"}]
+      ifFalse: [#{"text" => "t", "comment" => comment}]
+    now := before applying: (JournalEvent stageCompleted: "record" outputs: outputs)
+    #[_, _, walk, _] := self
+      play: now
+      script: #{"stage plan" => #("The plan"), "gate decide" => #("Take B")}
+    walk
+
+  testThePlanGoesWithWhatWasDecided =>
+    walk := self
+      planned: self request
+      with: (self block: "\{""issue"": ""ENG-7""}")
+      comment: "https://l/c"
+    order := walk next issue
+    self assert: order plan equals: "The plan"
+    self assert: (order decisions collect: [:a | a answer]) equals: #("Take B")
+    self assert: order issue equals: "ENG-7"
+    self assert: order comment equals: "https://l/c"
+
+  /// The text names issues, but nobody has said that the task is about one of them.
+  testAPlanNeedsAProposalThatNamesTheIssue =>
+    walk := self planned: self request with: (self block: "\{""issue"": null}") comment: nil
+    self assert: walk next issue nothing equals: "the task has no issue"
+    alone := self walk blueprint
+    stages := alone stages
+      collect: [:s | s name =:= "record" ifTrue: [s withIssueWrite: nil] ifFalse: [s]]
+    order := (walk withBlueprint: (alone withStages: stages)) next issue
+    self assert: (order nothing includesSubstring: "no stage has said")
+
+  testATaskWithoutAnIssueWritesNothing =>
+    walk := self planned: "Fix the login" with: (self block: "\{""issue"": null}") comment: nil
+    self assert: walk next issue nothing equals: "the task has no issue"
+
+  /// A build before this one has none of the fields.
+  testABlueprintSurvivesTheJournal =>
+    scope := self walk blueprint
+    again := (BlueprintCodec decode: (BlueprintCodec encode: scope)) unwrap
+    self assert: again equals: scope
+    self assert: (again stage: "record") issueWrite proposal equals: "look"
+    self deny: ((BlueprintCodec encode: (BlueprintCodec decode: GraphFixture example) unwrap
+    ) printString includesSubstring: "issueWrite"
+    )

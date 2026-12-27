@@ -1,0 +1,173 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks whose stages `record` and `note` are for the service, with a `FakeTracker`.
+TestCase subclass: TrackerTaskTest
+  field: holder = nil
+  field: book = nil
+  field: isAllowed = true
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_TRACKER_KEY" value: "planted-5512"
+    self.holder := Holder spawn
+    self.book := TrackerBook spawn
+    self.book set: FakeTracker issue
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.book stop
+    self
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start:", "    to: look", "  stages:", "    look:",
+        "      worker: helper", "      prompt: Look at it.", "      gates:", "        duplicate:",
+        "          prompt: Is it one?", "          outputs: yes or no", "      to: record",
+        "    record:", "      worker: clerk", "      prompt: Writes it down.", "      x-beamtalk:",
+        "        issue:", "          proposal: look", "          duplicate: duplicate",
+        "      to: plan", "    plan:", "      worker: helper", "      prompt: Plan it.",
+        "      to: note", "    note:", "      worker: clerk", "      prompt: Writes the plan.",
+        "      x-beamtalk:", "        issue:", "          plan: plan", "      to: end"
+      )
+      )
+
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "larger task: `look`") ifTrue: [
+      json := "\{""issue"": ""ENG-7"", ""seenStatus"": ""Backlog"", ""status"": ""In Progress"", ""seenLabels"": [""old""], ""addLabels"": [""bug""]}"
+      ^{#says, "Seen.\n```issue\n{json}\n```"}
+    ]
+    (has value: "larger task: `plan`") ifTrue: [^{#says, "Do it with planted-5512, @ann."}]
+    {#says, "unexpected: {prompt}"}
+
+  sessions =>
+    #(#{#answers => [:prompt | self answerTo: prompt], #resumes => true, #repeats => true})
+
+  tweak: s =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    TaskFixture write: "stub" of: "helper" in: s root
+    TaskFixture write: "factory-tracker" of: "clerk" in: s root
+    entry := self.isAllowed
+      ifTrue: [TrackerPermission token: "FACTORY_TEST_TRACKER_KEY" team: "ENG"]
+      ifFalse: [nil]
+    s withTracker: (FakeTracker book: self.book)
+      |> withTrackerWaits: #(1)
+      |> withPermissions: (s permissions withTracker: entry)
+
+  start =>
+    made := TaskFixture sessions: self sessions tweak: [:s | self tweak: s] writer: nil
+    self.holder keep: made
+    made loaded
+
+  answer: text to: id in: fx =>
+    given := GateAnswer gate: "duplicate" answer: text who: "ann" through: "a test"
+    fx dispatcher answer: id given: given opened: nil
+
+  answered: fx =>
+    id := fx start: "Fix ENG-7"
+    fx until: [(fx phaseOf: id) =:= #gate]
+    self answer: "no" to: id in: fx
+    id
+
+  outputs: fx of: id =>
+    (fx journal events: id) select: [:e | e kind =:= #StageCompleted]
+      |> inject: #{} into: [:acc :e | acc at: (e data at: "stage") put: (e data at: "outputs")]
+
+  testTheServiceWritesAndNoAgentIsAsked =>
+    fx := self start
+    id := self answered: fx
+    fx awaitClosed: id
+    self assert: self.book writes equals: #("change", "comment")
+    all := self outputs: fx of: id
+    self assert: (((all at: "record") at: "issue") includesKey: "written")
+    self
+      assert: ((all at: "note") at: "comment")
+      equals: "https://linear.app/acme/issue/ENG-7#comment-1"
+    text := self.book comments values asList first text
+    self deny: (text includesSubstring: "planted-5512")
+    self deny: (text includesSubstring: "@ann")
+    self
+      assert: fx director prompts size
+      equals: 2
+    self
+      assert: ((fx journal events: id)
+        select: [:e | e kind =:= #StageEntered and: [(e data at: "mode") =:= "service"]]
+      ) size
+      equals: 2
+
+  testATrackerThatIsAwayHoldsNothing =>
+    self.book faults: #(#down, #down, #down, #down)
+    fx := self start
+    id := self answered: fx
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+    self assert: self.book writes equals: #()
+    note := (self outputs: fx of: id) at: "note"
+    self assert: ((note at: "text") includesSubstring: "NOT WRITTEN")
+
+  /// The service dies after the comment was written and before the journal has it.
+  testAfterARestartThereIsStillOneComment =>
+    self.book faults: #(nil, nil, nil, #hangs)
+    fx := self start
+    id := self answered: fx
+    fx until: [self.book writes includes: "comment"]
+    fx die
+    again := fx revivedWith: self sessions tweak: [:s | self tweak: s]
+    self.holder keep: again
+    again loaded awaitClosed: id
+    self assert: self.book writes equals: #("change", "comment")
+    note := (self outputs: again of: id) at: "note"
+    self assert: (note includesKey: "comment")
+
+  testAWriterThatIsKilledIsStartedAgain =>
+    self.book faults: #(nil, nil, nil, #hangs)
+    fx := self start
+    id := self answered: fx
+    fx until: [self.book writes includes: "comment"]
+    job := Erlang maps get: #trackerJob with: (Erlang sys get_state: (fx taskFor: id) pid)
+    Erlang erlang exit: job pid with: #kill
+    fx awaitClosed: id
+    self assert: self.book writes equals: #("change", "comment")
+    self assert: (((self outputs: fx of: id) at: "note") includesKey: "comment")
+
+  /// The task of an earlier build that was asked to write before the fields were there.
+  testATaskOfAnEarlierBuildGoesOn =>
+    fx := self start
+    id := fx start: "Fix ENG-7"
+    fx until: [(fx phaseOf: id) =:= #gate]
+    OlderShape
+      in: (fx taskFor: id)
+      without: #{
+        #Task => #(#trackerJob, #trackerCall, #trackerFailures),
+        #BlueprintWalk => #(#misread, #comment)
+      }
+    self assert: (fx phaseOf: id) equals: #gate
+    self answer: "no" to: id in: fx
+    fx awaitClosed: id
+    self assert: self.book writes equals: #("change", "comment")
+
+  /// A task whose own blueprint is from before doesn't say what the worker writes, who was an
+  /// agent then. So nothing is written, and the task goes on.
+  testABlueprintFromBeforeWritesNothingAndSaysSo =>
+    fx := self start
+    scope := fx store current blueprint
+    old := scope withStages: (scope stages collect: [:s | s withIssueWrite: nil])
+    event := JournalEvent
+      taskCreated: "manual"
+      prompt: "Fix ENG-7"
+      target: "foreman"
+      blueprint: (BlueprintCodec encode: old)
+    fx journal append: event task: "fix-old"
+    fx die
+    again := fx revivedWith: self sessions tweak: [:s | self tweak: s]
+    self.holder keep: again
+    again loaded until: [(again phaseOf: "fix-old") =:= #gate]
+    self answer: "yes" to: "fix-old" in: again
+    again awaitClosed: "fix-old"
+    self assert: self.book writes equals: #()
+    record := (self outputs: again of: "fix-old") at: "record"
+    self assert: ((record at: "text") includesSubstring: "doesn't say what")

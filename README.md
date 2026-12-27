@@ -259,7 +259,8 @@ for a few seconds.
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
-| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) | none: `edit` for all, no pushes |
+| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) and [write to issues](#writing-to-the-tasks-issue) | none: `edit` for all, no pushes, nothing written to issues |
+| `FACTORY_SERVER` | the directory of the script that looks after a server: `status` names its warnings, and says what to enter there | none |
 
 Commands go to that service with `--connect`. One that is sent while the service
 is still starting waits for it, up to 10 seconds:
@@ -413,7 +414,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   `CODEX_HOME`, `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` (also in
   lower case), `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Anything
   else that an agent or an MCP server needs goes under the worker's `secrets`,
-  even if it is no secret, such as the settings for another API provider.
+  even if it is no secret, such as the settings for another API provider. The one exception: Claude
+  Code also gets `CLAUDE_CODE_OAUTH_TOKEN`, the key that `claude setup-token` makes for a machine
+  without a browser, unless the definition declares it for another worker. It is masked like a secret.
 - **MCP servers.** `${NAME}` in one of a worker's `mcpServers` stands for the value of a variable
   in the agent's environment. If a server isn't there when the agent starts, because it
   can't be reached or refuses the key, the task is held at its first turn, and `status`
@@ -1345,6 +1348,96 @@ No level is a sure protection: it wasn't tested whether the sandbox of Codex at 
 `edit` hides the environment of other programs. Give the token the one repository only,
 and let it end after some days. A container for the service protects the rest of your
 machine, but not the token, which is in there too.
+
+### Writing to the task's issue
+
+If the text of a task names an issue in Linear, such as `ENG-7` or its address, the service itself can keep that issue up to
+date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
+can write there. Again it takes two things.
+
+**In the factory definition**, a worker with the harness `factory-tracker`, and a stage for each time it writes. No agent
+is started for that worker.
+
+```yaml
+# workers/clerk/worker.md has, between its --- lines:
+harness:
+  type: factory-tracker
+```
+
+```yaml
+# factory.yaml, in the blueprint
+    look:
+      worker: triager
+      prompt: Find out what the issue needs.
+      gates:
+        duplicate:
+          when: The issue is a duplicate of another one.
+          prompt: Is it a duplicate?
+          outputs: yes, or what is different
+          x-beamtalk:
+            answers: ["Yes, it is a duplicate."]
+      to: record
+    record:
+      worker: clerk
+      prompt: The service writes down what was found.
+      x-beamtalk:
+        issue:
+          proposal: look          # the stage that proposes status, labels and duplicate
+          duplicate: duplicate    # its gate at which you say yes to that
+      to: plan
+    # … then a stage `plan`, whose output is the plan
+    note:
+      worker: clerk
+      prompt: The service writes the plan to the issue.
+      x-beamtalk:
+        issue:
+          plan: plan              # the stage whose output is the plan
+      to: build
+```
+
+**In your permissions file**, where the key is and which team it is for:
+
+```yaml
+issues:
+  linear:
+    token: LINEAR_WRITE_KEY     # the variable that holds the key
+    team: ENG                   # only issues of this team
+```
+
+Create the key in Linear's settings, under *Security & access*, for this one team, with the permissions to read
+and to write. It needs no more, above all not *Admin*. Without the entry a definition with such a worker is refused. The file is read once, when the service starts. `factory check` then says
+whether the key can read the team, and which statuses there are. It writes nothing, so whether the key may write
+shows only with the first task.
+
+- **The agent proposes, the service writes.** The service adds to the prompt of `look` how a proposal has to look: one block
+  ` ```issue ` with JSON in its last message. If it is missing or wrong, the agent is told why and tries again; after three
+  wrong ones in a row the task is held.
+- **Only the issue that the task is about**, and only if the text of the task names it. If the text just mentions one, as in "Follow-up
+  to ENG-5", the agent says that there is none, and nothing is written, not even the plan. Without a stage
+  that proposes, there is no comment with the plan either.
+- **What you change stays.** The agent says which status and labels it has seen. If they are others when the service comes to write,
+  yours stay and the task says so. On a closed issue nothing is changed at all.
+- **Status and labels** by their names in Linear. The service only sets a status of the kinds backlog, unstarted and
+  started: it finishes and cancels nothing that way. It creates no labels. Title, description, assignee
+  and everything else it can't change at all.
+- **A duplicate** is marked, and so closed, only after your yes at the gate: `yes`, `approved` or an answer that the gate
+  lists and that begins with yes. The question says which issue is meant. After `ok` or `yes, but …` it asks for a clear answer.
+- **One comment for each task** has the plan word for word, and what people answered at the gates after it. If the task is planned again,
+  the same comment changes. A new pull request of the task has its address at the end of the text. If you delete the
+  comment, the task doesn't write it again.
+- **An agent's text is not trusted.** In the comment it can't mention anybody or load a picture, secrets that the service knows are
+  masked, and the comment has at most 30,000 characters and says if something was cut.
+- **Nothing here holds up a task.** If Linear can't be reached, the service tries again for about three minutes. Then, or at once if
+  Linear refuses, the work goes on. What was written and what was not is in the output of the stage, on the
+  page of the task, and in `factory status` and `factory watch`. The service doesn't try later.
+- **A task without an issue** has nothing written, and says so.
+- **The key** goes to Linear only. A definition that names it as a secret of an agent is refused. What
+  [pushing doesn't protect from](#pushing-finished-work) goes for this key too.
+- **A task that is under way** keeps the blueprint that it was started with. If you make an agent's worker into one of the service, such a
+  task writes nothing at its stages and says so. A definition whose agent writes to the tracker itself, with a key and an MCP server of its own,
+  works as before, but not with the same key in this entry.
+
+This was built with Linear's published schema and tested with a stand-in, not with a real key.
 
 ### A task that waits for others
 
