@@ -300,7 +300,9 @@ StageCompleted    stage, outputs
 TransitionChosen  from, to, reason
 GateOpened        stage, gate, prompt; the agent's reason if it had a choice; before a
                   push also the commit, the repository and the branch
-GateAnswered      gate, answer, who, through (the command line, the dashboard, ...)
+                  if it is asked again since the pull request was closed, or opened again: `closed`
+GateAnswered      gate, answer, who, through (the command line, the dashboard, ...); `merged` if
+                  the service wrote it since the pull request is merged
 InstructionGiven  text, who, through: what a person told the foreman
 InstructionPassedOn  stage, run id, the instructions that its next turn has; before each time it is sent
 QuestionAsked     text, who, through: what a person asked about the task
@@ -961,6 +963,22 @@ says so and goes on.
   task's.
 - *With what right.* The step of the stage that pushed is looked up anew in the current definition and permissions, and
   its token is used. At load, the check is refused on a stage of the service's own and in a blueprint that never pushes.
+
+**A gate that a merge opens.** A gate can have `x-beamtalk: whenMerged`, one of its stage's own edges.
+
+- *Who looks.* The question is open as at any gate. If the task has pushed, the decision `AwaitGate` has its pull requests, and a
+  `MergeWatch`, one actor for each such task, asks the host every `mergeCheckMs`, a minute. It asks as a task with `after`
+  does (`PullAnswer`), so with the token of the `push` entry and only while there is one. It dies with its task.
+- *Merged.* When all are, the task writes `GateAnswered` with `merged`, by "the service". The walk then takes the
+  transition to `whenMerged`, past the gates that are left and without a routing turn. A wish to stop still holds it before
+  the next stage or the end.
+- *Closed.* `GateOpened` is written once more for the same gate, with `closed` and a reason, so an answer to the question
+  before is refused: who gave it didn't know. As that is in the journal, a restart doesn't ask again. The watch goes on, and
+  says it in the same way if the pull request is opened again.
+- *Who is first.* Only the task writes its journal. A person's answer that is on its way there wins over what the
+  watch found, and once an answer is there the watch is stopped.
+- *Older builds* ignore the field and both marks: for them it is a gate with an answer. So the format of the
+  journal is the same.
 
 After every 50 stages entered (`FACTORY_MAX_STAGES`), the task is held as a
 possible loop. A retry allows as many again. What agents and people wrote is quoted
