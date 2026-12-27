@@ -1,0 +1,267 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task that a person wants held once its stage is over.
+TestCase subclass: StopTest
+  field: base = nil
+  field: holder = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    File deleteAll: self.base
+    self.holder stop
+    self
+
+  ann => Asker who: "ann" through: "a test"
+
+  refusalOf: block =>
+    [
+      block value
+      "it was accepted"
+    ] on: Error do: [:e | e hint]
+
+  start: sessions yaml: yaml => self start: sessions yaml: yaml writer: nil
+
+  start: sessions yaml: yaml writer: writer =>
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    settings := TaskFixture settingsIn: self.base director: director
+    yaml isNil ifFalse: [FactoryTreeFixture write: settings root file: "factory.yaml" text: yaml]
+    made := TaskFixture on: self.base settings: settings director: director writer: writer
+    self.holder keep: made
+    made loaded
+
+  restart: fx with: sessions yaml: yaml =>
+    fx die
+    self start: sessions yaml: yaml
+
+  awaitHeldTurn: fx =>
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+
+  awaitHold: id in: fx => fx until: [(fx phaseOf: id) =:= #held]
+
+  count: kind of: id in: fx => (fx kinds: id) count: [:k | k =:= kind]
+
+  /// Two stages, one after the other. With `gate`, a person is asked between them.
+  yaml: gate =>
+    asks := gate
+      ifTrue: [
+        #("      gates:", "        ok:", "          prompt: Good?", "          outputs: yes or no")
+      ]
+      ifFalse: [#()]
+    one := #(
+      "blueprint:", "  worker: foreman", "  start:", "    to: one", "  stages:", "    one:",
+      "      worker: foreman", "      prompt: Do one.", "      to: two"
+    )
+    two := #("    two:", "      worker: foreman", "      prompt: Do two.", "      to: end")
+    TaskFixture factoryYaml ++ (FactoryTreeFixture lines: one ++ asks ++ two)
+
+  // --- A plain task ---
+  testAPlainTaskIsHeldBeforeItsEndAndRetryEndsIt =>
+    fx := self start: #(#{#turns => #(#held)}) yaml: nil
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    fx until: [(fx kinds: id) last =:= #RunStarted]
+    self assert: (fx dispatcher stop: id by: self ann) equals: "after stage 'foreman'"
+    // A second click changes nothing.
+    self assert: (fx dispatcher stop: id by: self ann) equals: "after stage 'foreman'"
+    self assert: (fx phaseOf: id) equals: #running
+    fx director releaseStep
+    self awaitHold: id in: fx
+    status := fx statusOf: id
+    self assert: status isAtStop
+    self assert: status reason equals: "it stopped after stage 'foreman', as ann wanted"
+    self assert: (fx kinds: id) last equals: #StageCompleted
+    fx dispatcher retry: id by: self ann
+    fx awaitClosed: id
+    self
+      assert: ((fx kinds: id) drop: 3)
+      equals: #(#StopAsked, #RunTurnCompleted, #StageCompleted, #StopEnded, #TaskCompleted)
+    ended := (fx journal events: id) detect: [:e | e kind =:= #StopEnded]
+    self assert: ended data equals: #{"how" => "went on", "who" => "ann", "through" => "a test"}
+    self
+      assert: ((self refusalOf: [fx dispatcher stop: id by: self ann]) includesSubstring: "is over")
+
+  testItCanBeTakenBack =>
+    fx := self start: #(#{#turns => #(#held)}) yaml: nil
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    self deny: (fx dispatcher withdrawStop: id by: self ann)
+    fx dispatcher stop: id by: self ann
+    self assert: (fx dispatcher withdrawStop: id by: self ann)
+    self deny: (fx dispatcher withdrawStop: id by: self ann)
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+
+  /// Taken back once it is held for it, that lets it go on.
+  testTakenBackAtTheStop =>
+    fx := self start: #(#{#turns => #(#held)}) yaml: nil
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    fx dispatcher stop: id by: self ann
+    fx director releaseStep
+    self awaitHold: id in: fx
+    self assert: (fx dispatcher withdrawStop: id by: self ann)
+    fx awaitClosed: id
+    self assert: (self count: #StopEnded of: id in: fx) equals: 1
+
+  testATaskThatIsCancelledAtTheStop =>
+    fx := self start: #(#{#turns => #(#held)}) yaml: nil
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    fx dispatcher stop: id by: self ann
+    fx director releaseStep
+    self awaitHold: id in: fx
+    self assert: (fx dispatcher cancel: id) equals: #TaskCancelled
+
+  // --- A blueprint ---
+
+  /// Its way is still chosen and its gate asked; what an answer allows is only that.
+  testABlueprintStopsAfterTheGateAndBeforeTheNextStage =>
+    fx := self
+      start: #(#{#turns => #(#held)}, #{#turns => #(#ok), #resumes => true})
+      yaml: (self yaml: true)
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    self assert: (fx dispatcher stop: id by: self ann) equals: "after stage 'one'"
+    fx director releaseStep
+    fx until: [(fx phaseOf: id) =:= #gate]
+    self
+      assert: (fx dispatcher stop: id by: self ann)
+      equals: "after stage 'one', once its gate is answered"
+    fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "ok" answer: "yes" who: "ann" through: "a test")
+      opened: nil
+    self awaitHold: id in: fx
+    self assert: (fx statusOf: id) reason equals: "it stopped after stage 'one', as ann wanted"
+    self assert: (self count: #StageEntered of: id in: fx) equals: 1
+    fx dispatcher retry: id
+    fx awaitClosed: id
+    self assert: (self count: #StageEntered of: id in: fx) equals: 2
+
+  /// What was told meanwhile is for the stage that follows.
+  testToldWhileItIsStopped =>
+    fx := self
+      start: #(#{#turns => #(#held)}, #{#turns => #(#ok), #resumes => true})
+      yaml: (self yaml: false)
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    fx dispatcher stop: id by: self ann
+    fx director releaseStep
+    self awaitHold: id in: fx
+    said := Instruction text: "Small." who: "ann" through: "a test" event: 0 passed: #()
+    fx dispatcher tell: id given: said
+    self assert: (fx phaseOf: id) equals: #held
+    self assert: (fx statusOf: id) isAtStop
+    fx dispatcher retry: id
+    fx awaitClosed: id
+    self assert: (fx director prompts last includesSubstring: "> Small.")
+
+  // --- Restarts ---
+
+  /// Killed after each of its events, it stops once, and goes on once a person says so.
+  testKilledAnywhere =>
+    fx := self
+      start: #(#{#turns => #(#held)}, #{#turns => #(#ok), #resumes => true})
+      yaml: (self yaml: false)
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    fx until: [(fx kinds: id) last =:= #RunStarted]
+    fx dispatcher stop: id by: self ann
+    fx director releaseStep
+    self awaitHold: id in: fx
+    fx dispatcher retry: id
+    fx awaitClosed: id
+    whole := fx journal events: id
+    fx close
+    self.holder keep: nil
+    kinds := whole collect: [:e | e kind]
+    asked := (1 to: kinds size) detect: [:i | (kinds at: i) =:= #StopAsked]
+    ended := (1 to: kinds size) detect: [:i | (kinds at: i) =:= #StopEnded]
+    asked
+      to: kinds size - 1
+      do: [:n |
+        File deleteAll: self.base ++ "/data/journal"
+        journal := Journal spawnWith: #{#dataDir => self.base ++ "/data/journal"}
+        (whole take: n) do: [:e | journal append: e task: id]
+        journal stop
+        again := self
+          start: #(#{#turns => #(#ok, #ok), #resumes => true, #repeats => true})
+          yaml: (self yaml: false)
+        n < ended ifTrue: [
+          self awaitHold: id in: again
+          self assert: (again statusOf: id) isAtStop
+          self checkEntered: id in: again
+          again dispatcher retry: id
+        ]
+        again awaitClosed: id
+        self assert: (again kinds: id) last equals: #TaskCompleted
+        self assert: (self count: #StopEnded of: id in: again) equals: 1
+        self assert: again journal faults equals: #()
+        again close
+        self.holder keep: nil
+      ]
+
+  /// Only of the first stage, though perhaps in several attempts.
+  checkEntered: id in: fx =>
+    (fx journal events: id)
+      do: [:e | e kind =:= #StageEntered ifTrue: [self assert: (e data at: "stage") equals: "one"]]
+
+  // --- Other holds ---
+
+  /// A retry of another hold doesn't use up the wish to stop.
+  testARetryOfAnotherHoldKeepsIt =>
+    journal := Journal spawnWith: #{#dataDir => self.base ++ "/data/journal"}
+    journal append: (JournalEvent taskCreated: "manual" prompt: "p" target: "foreman") task: "t-1"
+    1 to: 3 do: [:n | journal append: (JournalEvent stageEntered: "foreman" attempt: n) task: "t-1"]
+    journal stop
+    fx := self start: #(#{#turns => #(#ok)}) yaml: nil
+    self awaitHold: "t-1" in: fx
+    self deny: (fx statusOf: "t-1") isAtStop
+    fx dispatcher stop: "t-1" by: self ann
+    fx dispatcher retry: "t-1"
+    fx until: [(fx statusOf: "t-1") isAtStop]
+    self assert: (self count: #StageCompleted of: "t-1" in: fx) equals: 1
+    self assert: (self count: #StopEnded of: "t-1" in: fx) equals: 0
+    fx dispatcher retry: "t-1"
+    fx awaitClosed: "t-1"
+
+  // --- A journal that fails ---
+  testAFailedWriteIsRepairedAndRecordsItOnce =>
+    #(#none, #half, #whole) do: [:mode |
+      writer := SwitchWriter spawn
+      fx := self start: #(#{#turns => #(#held)}) yaml: nil writer: (SwitchWriter blockFor: writer)
+      id := fx start: "p"
+      self awaitHeldTurn: fx
+      fx until: [(fx kinds: id) last =:= #RunStarted]
+      writer fail: mode
+      self assert: (fx dispatcher stop: id by: self ann) equals: "after stage 'foreman'"
+      fx director releaseStep
+      self awaitHold: id in: fx
+      writer fail: mode
+      self assert: (fx dispatcher retry: id)
+      fx awaitClosed: id
+      self assert: (self count: #StopAsked of: id in: fx) equals: 1
+      self assert: (self count: #StopEnded of: id in: fx) equals: 1
+      fx close
+      self.holder keep: nil
+      writer stop
+    ]
+
+  // --- An older build ---
+  testStateOfAnOlderBuildIsUnderstood =>
+    fx := self start: #(#{#turns => #(#held)}) yaml: nil
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    fx until: [(fx kinds: id) last =:= #RunStarted]
+    said := Instruction text: "x" who: "ann" through: "a test" event: 0 passed: #()
+    fx dispatcher tell: id given: said
+    OlderShape in: (fx taskFor: id) without: #{#TaskTalk => #(#questions, #stop)}
+    self assert: (fx dispatcher stop: id by: self ann) equals: "after stage 'foreman'"
