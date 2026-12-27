@@ -413,7 +413,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   `CODEX_HOME`, `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` (also in
   lower case), `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Anything
   else that an agent or an MCP server needs goes under the worker's `secrets`,
-  even if it is no secret, such as the settings for another API provider.
+  even if it is no secret, such as the settings for another API provider. The one exception: Claude
+  Code also gets `CLAUDE_CODE_OAUTH_TOKEN`, the key that `claude setup-token` makes for a machine
+  without a browser, unless the definition declares it for another worker. It is masked like a secret.
 - **MCP servers.** `${NAME}` in one of a worker's `mcpServers` stands for the value of a variable
   in the agent's environment. If a server isn't there when the agent starts, because it
   can't be reached or refuses the key, the task is held at its first turn, and `status`
