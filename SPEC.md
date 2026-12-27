@@ -512,6 +512,30 @@ What stays: a pushed branch can run code in the repository's CI, and what runs o
 sandbox, such as setup commands, MCP servers and an agent's tests, can answer the question, and read the token in the environment of the
 service, or of git while that talks to GitHub.
 
+### What the service trusts in a workspace
+
+Nothing, as an agent can write anything there. Today an agent has the rights of the service's
+user anyway, so this matters in full only once workers run in
+[containers](docs/containers.md#3-files).
+
+| What the service does | How |
+|---|---|
+| Shows the changes (`WorkspaceDiff`) | With git settings, an index and a filter for Git LFS of its own. It goes into the clone once, asks the system where it is, and stays there. A clone, a `.git` or a store of objects that is a link is refused |
+| Copies commits for a push (`PushClone`) | Only ordinary files, up to a size, and git reads only the copy |
+| Leaves commits of others for the agent | It moves the finished file into the workspace, which replaces a link and doesn't follow it |
+| Writes skills and plugins (`WorkspaceSkills`) | While it holds the `WorkspaceLease` and nothing works in the workspace. Its own folders are deleted first; a link above them is refused |
+| Makes the directory for Codex's temporary files | Then too. A link or file in its place is deleted, since Codex may write there from its sandbox |
+| Deletes a workspace (`TreeRemoval`) | With `rm`, which goes into each directory and stays there. So a directory that becomes a link meanwhile leads nowhere |
+
+What stays open:
+
+- **Programs that left the workspace.** "Nothing works there" means that no process has its directory
+  there. One that went elsewhere isn't seen, and could change files while the service writes. Only a container ends them all.
+- **The changes while an agent works.** Git looks at each file and then opens it. If a directory
+  becomes a link in between, a file from outside can show up in the changes, for the person who
+  asked for them. No agent gets them.
+- **Deleting on macOS.** Its `rm` was not examined for such a swap; there, it rests on nothing running.
+
 ### Tasks that wait for others
 
 `factory start --after 12,13` starts a task that waits for tasks of the same factory. It
