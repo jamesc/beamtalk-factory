@@ -173,6 +173,9 @@ def check_all(factory, service, base):
           code == 0 and "once its gate is answered" in out and code2 == 0 and "goes on as before" in out2,
           (code, out, err, code2, out2, err2))
 
+    code, out, err = factory("back", "g-111111", "one", "Again")
+    check("a task that isn't held can't go back", code == 1 and "is not held" in err, (code, out, err))
+
     code, out, err = factory("approve", "g-111111")
     check("approve needs the question or a terminal", code == 2 and "--question" in err, (code, out, err))
     code, out, err = factory("answer", "g-111111", "yes", "--question", "1")

@@ -303,6 +303,7 @@ QuestionPassedOn  question, run id; before each time that it is sent to an agent
 QuestionAnswered  question, result (answered or failed), text, usage, backend
 StopAsked         stage, who, through: a person wants the task held once that stage is over
 StopEnded         how (withdrawn or went on), who, through
+WentBack          from, to, reason, who, through: a person sent the held task back to a stage
 TaskCompleted     outcome
 TaskFailed        reason
 TaskCancelled     reason
@@ -315,7 +316,7 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6, those of questions format 7, and those of a stop format 8, in a file of any format, so that an
+Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, and those of going back format 9, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
@@ -371,6 +372,15 @@ turn, and never waits for that.
 stage or end the task, and nowhere else, so gates and routing come first and nothing is cut off. A retry of that hold
 writes `StopEnded` and allows nothing else; a retry of any other hold leaves the wish as it is. Both survive a crash,
 since the hold follows from the events.
+
+**Going back** (`WentBack`) is a transition that a person chose. It is possible only while the task is held and no question
+is open, to a stage that was entered, in the scope that the task is in or one around it (`backStages`). The stage is
+entered with its attempt raised, and has the reason in its prompt as the reason of a person. The gates and checks from there on come
+again, and it ends a wish to stop. The event is on disk before the hold is lifted.
+
+**Missions** have none of this yet. A later step can pass an instruction to all open tasks of a mission and to those that it
+starts, and answer a question from the journal of the mission and the states of its tasks. Stopping after a wave is what a wave that
+wants approval does already.
 
 **MCP servers.** An agent without a server of its worker can't do its work, so the run ends in its first turn
 and the task is held; other tasks go on. Claude Code lists its servers once it has waited for them, and

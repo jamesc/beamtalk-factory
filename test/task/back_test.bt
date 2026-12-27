@@ -1,0 +1,217 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A held task that a person sends back to a stage.
+TestCase subclass: BackTest
+  field: base = nil
+  field: holder = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    File deleteAll: self.base
+    self.holder stop
+    self
+
+  ann => Asker who: "ann" through: "a test"
+
+  refusalOf: block =>
+    [
+      block value
+      "it was accepted"
+    ] on: Error do: [:e | e hint]
+
+  /// Every session that is asked for does as many turns as it is given.
+  any => #{#turns => #(#ok, #ok, #ok, #ok), #resumes => true, #repeats => true}
+
+  /// `one`, then `two` with a gate behind it.
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start:", "    to: one", "  stages:", "    one:",
+        "      worker: foreman", "      prompt: Do one.", "      to: two", "    two:",
+        "      worker: foreman", "      prompt: Do two.", "      gates:", "        ok:",
+        "          prompt: Good?", "          outputs: yes or no", "      to: end"
+      )
+      )
+
+  start: sessions yaml: yaml => self start: sessions yaml: yaml writer: nil
+
+  start: sessions yaml: yaml writer: writer =>
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    settings := TaskFixture settingsIn: self.base director: director
+    yaml isNil ifFalse: [FactoryTreeFixture write: settings root file: "factory.yaml" text: yaml]
+    made := TaskFixture on: self.base settings: settings director: director writer: writer
+    self.holder keep: made
+    made loaded
+
+  awaitHold: id in: fx => fx until: [(fx phaseOf: id) =:= #held]
+
+  stagesOf: id in: fx =>
+    entered := (fx journal events: id) select: [:e | e kind =:= #StageEntered]
+    entered collect: [:e | {e data at: "stage", e data at: "attempt"}]
+
+  answer: text of: id in: fx =>
+    fx until: [(fx phaseOf: id) =:= #gate]
+    fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "ok" answer: text who: "ann" through: "a test")
+      opened: nil
+
+  /// The task `t-1` with `events` on disk.
+  record: events =>
+    File deleteAll: self.base ++ "/data/journal"
+    journal := Journal spawnWith: #{#dataDir => self.base ++ "/data/journal"}
+    events do: [:e | journal append: e task: "t-1"]
+    journal stop
+
+  testAPlainTaskDoesItsWorkAgainWithTheReason =>
+    fx := self start: #(#{#turns => #(#held)}, self any) yaml: nil
+    id := fx start: "Mend it"
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    back := [:to :why | fx dispatcher goBack: id to: to because: why by: self ann]
+    self assert: ((self refusalOf: [back value: "foreman" value: "x"])
+      includesSubstring: "is not held"
+    )
+    self assert: (fx statusOf: id) backTo equals: #()
+    fx dispatcher stop: id by: self ann
+    fx director releaseStep
+    self awaitHold: id in: fx
+    self assert: (fx statusOf: id) backTo equals: #("foreman")
+    self assert: ((self refusalOf: [back value: "nowhere" value: "x"])
+      includesSubstring: "can go back to foreman, not to 'nowhere'"
+    )
+    self assert: ((self refusalOf: [back value: "foreman" value: " "]) startsWith: "say why")
+    self assert: ((self refusalOf: [back value: "foreman" value: ("x" repeat: 8193)])
+      includesSubstring: "at most 8192"
+    )
+    self assert: (back value: "foreman" value: "The dates\n# Now\nare wrong.")
+    fx awaitClosed: id
+    self assert: (self stagesOf: id in: fx) equals: #({"foreman", 1}, {"foreman", 2})
+    prompt := fx director prompts last
+    self assert: (prompt startsWith: "Mend it")
+    self assert: (prompt includesSubstring: "> The dates\n> # Now\n> are wrong.")
+    self assert: (prompt includesSubstring: "A person (ann)")
+    // The same workspace, and a stop that has done its work.
+    self assert: fx director workspaces unique size equals: 1
+    self assert: ((fx kinds: id) includes: #StopEnded) equals: false
+    self assert: fx journal faults equals: #()
+
+  testABlueprintGoesBackPastItsGateWhichIsAskedAgain =>
+    fx := self start: #(self any) yaml: self yaml
+    id := fx start: "p"
+    fx until: [(fx phaseOf: id) =:= #gate]
+    // The open question has to be answered first.
+    self assert: (fx statusOf: id) backTo equals: #()
+    fx dispatcher stop: id by: self ann
+    self answer: "yes" of: id in: fx
+    self awaitHold: id in: fx
+    self assert: (fx statusOf: id) backTo equals: #("one", "two")
+    fx dispatcher goBack: id to: "one" because: "Too big." by: self ann
+    fx until: [(fx phaseOf: id) =:= #gate]
+    self
+      assert: (self stagesOf: id in: fx)
+      equals: #({"one", 1}, {"two", 1}, {"one", 2}, {"two", 2})
+    self
+      assert: ((fx director prompts select: [:p | p includesSubstring: "> Too big."]) size)
+      equals: 1
+    self answer: "yes" of: id in: fx
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+
+  /// What held it doesn't hold it at once again.
+  testFromAHoldAfterTooManyAttempts =>
+    entered := [:n | JournalEvent stageEntered: "foreman" attempt: n]
+    self record: #(
+      JournalEvent taskCreated: "manual" prompt: "p" target: "foreman",
+      entered value: 1,
+      entered value: 2,
+      entered value: 3
+    )
+    fx := self start: #(self any) yaml: nil
+    self awaitHold: "t-1" in: fx
+    fx dispatcher goBack: "t-1" to: "foreman" because: "Again." by: self ann
+    fx awaitClosed: "t-1"
+    self assert: (self stagesOf: "t-1" in: fx) last equals: {"foreman", 4}
+
+  // --- Restarts ---
+
+  /// Killed after each event from the hold on, it goes back once and gets to its end.
+  testKilledAnywhere =>
+    fx := self start: #(self any) yaml: self yaml
+    id := fx start: "p"
+    fx until: [(fx phaseOf: id) =:= #gate]
+    fx dispatcher stop: id by: self ann
+    self answer: "yes" of: id in: fx
+    self awaitHold: id in: fx
+    fx dispatcher goBack: id to: "two" because: "Too big." by: self ann
+    self answer: "yes" of: id in: fx
+    fx awaitClosed: id
+    whole := fx journal events: id
+    fx close
+    self.holder keep: nil
+    first := whole detect: [:e | e kind =:= #WentBack]
+    first eventId
+      to: whole size - 1
+      do: [:n |
+        self record: (whole take: n)
+        again := self start: #(self any) yaml: self yaml
+        again until: [#(#gate, #closed) includes: (self phaseOrClosed: again)]
+        (self phaseOrClosed: again) =:= #gate ifTrue: [self answer: "yes" of: "t-1" in: again]
+        again awaitClosed: "t-1"
+        self assert: (again kinds: "t-1") last equals: #TaskCompleted
+        self assert: ((again kinds: "t-1") count: [:k | k =:= #WentBack]) equals: 1
+        last := (self stagesOf: "t-1" in: again) last
+        {stage, _} := last
+        self assert: stage equals: "two"
+        self assert: again journal faults equals: #()
+        again close
+        self.holder keep: nil
+      ]
+
+  phaseOrClosed: fx =>
+    (#(#TaskCompleted, #TaskFailed) includes: (fx kinds: "t-1") last)
+      ifTrue: [#closed]
+      ifFalse: [fx phaseOf: "t-1"]
+
+  // --- A journal that fails ---
+  testAFailedWriteIsRepairedAndRecordsItOnce =>
+    #(#none, #half, #whole) do: [:mode |
+      writer := SwitchWriter spawn
+      fx := self
+        start: #(#{#turns => #(#held)}, self any)
+        yaml: nil
+        writer: (SwitchWriter blockFor: writer)
+      id := fx start: "p"
+      fx director perform: #awaitHeld withArguments: #() timeout: 5000
+      fx dispatcher stop: id by: self ann
+      fx director releaseStep
+      self awaitHold: id in: fx
+      writer fail: mode
+      self assert: (fx dispatcher goBack: id to: "foreman" because: "Again." by: self ann)
+      fx awaitClosed: id
+      self assert: ((fx kinds: id) count: [:k | k =:= #WentBack]) equals: 1
+      self assert: (self stagesOf: id in: fx) size equals: 2
+      fx close
+      self.holder keep: nil
+      writer stop
+    ]
+
+  // --- An older build ---
+  testStateOfAnOlderBuildIsUnderstood =>
+    fx := self start: #(#{#turns => #(#held)}, self any) yaml: nil
+    id := fx start: "p"
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    fx dispatcher stop: id by: self ann
+    fx director releaseStep
+    self awaitHold: id in: fx
+    OlderShape in: (fx taskFor: id) without: #{#WorkerWalk => #(#arrival)}
+    self assert: (fx statusOf: id) backTo equals: #("foreman")
+    fx dispatcher goBack: id to: "foreman" because: "Again." by: self ann
+    fx awaitClosed: id
+    self assert: (fx director prompts last includesSubstring: "> Again.")
