@@ -66,7 +66,7 @@ soon() { # command...; true once it is, within a minute
 not() { ! "$@"; }
 last() { tail -n 1 "$JOURNAL/$1.jsonl" | jq -r "$2"; }
 is() { [ "$(last "$1" .kind)" = "$2" ]; }
-answer() { factory answer "$1" "ok@$(last "$1" .id)" go on; }
+answer() { factory answer "$1" "go on" --question "$(last "$1" .id)"; }
 at() { basename "$(readlink /opt/factory/"$1")"; }
 main_pid() { systemctl show -p MainPID --value factory; }
 answers() { curl -fsS http://127.0.0.1:8630/api/service; }
