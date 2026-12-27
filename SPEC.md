@@ -497,6 +497,12 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    several. The question names files with other contents in an earlier commit. No agent reads the answer to
    decide on the push: `yes` or `approved` pushes, something like `ok` is asked for again,
    anything else doesn't push and becomes the stage's output.
+   *Title and text* (`PullText`) are those of the oldest commit that has only one parent, then the
+   other such commits, then the lines like `Co-Authored-By`. The README says what a cut leaves
+   out first. `PushClone` makes them once, with the offer, and the question and the pull request
+   both take them from there. If a new build makes others for a question that is open, the
+   question is another too, so a yes to the old one is not enough and it asks again. The limit
+   of 4000 characters is the service's own and keeps the question short; GitHub takes 65,536.
 4. **Push** that commit, if a new look finds the same as was shown; else ask again. The
    branch is `factory/<task>`, never forced. Then the pull request is opened.
 
