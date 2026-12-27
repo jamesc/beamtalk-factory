@@ -1186,7 +1186,8 @@ Each **task** has a page with its text and its stages, each with the start of wh
 last, and a note if it was entered again. Below that is its question, if it has one, with the way
 to the inbox, and what has happened: a line for each stage, way back, exit check, question and answer,
 with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
-tokens. All of it comes from the journal and costs no turn of an agent. *Runs, tokens and
+tokens. Below an exit check that did not pass are the last lines that it printed, and a link to all that the
+journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage.
 
