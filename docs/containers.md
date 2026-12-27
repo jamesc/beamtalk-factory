@@ -265,8 +265,26 @@ system (`/etc/mise/config.toml`), and the image sets `LANG=C.UTF-8`, which Ubunt
 ready-made. The build of the image ends with a trial: each tool is started as a worker, in an empty
 directory.
 
-*Alternative:* load a finished image from a registry, built in CI. This is better with several servers. With one, it
-is one more place with a login that could be tampered with.
+### A published image instead
+
+The owner decided on 2026-12-27 that there will also be a finished image with Beamtalk's tools, `ghcr.io/jamesc/beamtalk-dev` (BT-7273). It is
+the same for everyone and tried before it is published. Building from `setup-cloud.sh` stays, for repositories without one.
+
+- **The operator pins it by its digest**, as `from: ghcr.io/jamesc/beamtalk-dev@sha256:…` under [`images`](#6-settings). A tag alone is
+  refused: whoever can publish could put another image behind it at any time, and it would run without your doing. With the digest, a
+  stolen login of the registry changes nothing on your server.
+- **Claude Code and Codex aren't in it**, as Claude Code isn't open source. `factory image build` puts them on top on the server, at the pinned versions, in a small
+  layer. For that the image needs `npm`. The trial at the end is the same.
+- **A newer one is your step.** `factory check` says that there is one. A command shows it and takes it over. The service never does.
+- **A definition only picks a name** from your list, with `dockerImage`, as above.
+
+**The state:** the settings can say it. The rest follows, and there is no published image yet.
+
+**The copy for the other owner can't be saved this way.** The worker has another number as its user than the service has inside of Podman, so Podman stores
+all files of an image again with other owners. I put a layer of 20 MB on the image of Beamtalk, and it copied everything again, 4.7 GB. While
+a new image is built, the old one and the new one are there, each twice. The only way I found around that is `fuse-overlayfs`, which changes the owners while it reads. There the first
+start copied nothing. But reading the toolchain of Rust took 10.5 s instead of 3.3, also with all in memory, and `erl` took about
+0.05 s longer to start. A build starts thousands of programs, so the disk is the lower price.
 
 ## 5. Keys and hosts
 
@@ -350,6 +368,8 @@ containers:
   images:
     beamtalk:
       setup: jamesc/beamtalk          # its scripts/setup-cloud.sh
+    tools:                            # or a published one, always with its digest
+      from: ghcr.io/acme/tools@sha256:<64 digits>
   limits: {memory: 10g, processes: 4000, disk: 40g}
   keys:                               # where each may be sent
     CLAUDE_CODE_OAUTH_TOKEN: {host: api.anthropic.com}
