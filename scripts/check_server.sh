@@ -98,7 +98,7 @@ repositories() {
   git clone -q $CHECKOUT $TEST/factory
   git -C $TEST/factory checkout -q -B trial
   # Only the definition is made up. What installs the tools is the real one.
-  git clone -q --depth 1 https://github.com/jamesc/beamtalk $TEST/definition
+  git clone -q --depth 1 https://github.com/jamesc/beamtalk.git $TEST/definition
   git -C $TEST/definition checkout -q -B trial
   local tree=$TEST/definition/factory worker
   rm -rf "${TEST:?}/definition/factory"
