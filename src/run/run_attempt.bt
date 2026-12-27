@@ -18,6 +18,10 @@
 /// too, this process then kills the backend and stops. During `prepare:` it
 /// only notices afterwards, so a setup command can still run on until its end.
 ///
+/// What the agent does goes to the run as an `AgentActivity`, for looking on. However much
+/// that is, it is masked and sent at most every `tellEveryMs`, and only the last of it.
+/// Until then it is with the secrets, since it may hold one.
+///
 /// Nothing here raises: an uncaught error would be logged by OTP unmasked.
 /// Secret values are kept in a private table, never in a state slot, so they
 /// are absent from state dumps and need no block to hide them.
@@ -53,6 +57,8 @@ typed Server subclass: RunAttempt
   state: awaiting :: Symbol = #none
   /// The question of `askUnread`, and for which turn. It goes beside `call`.
   state: unread :: Tuple(Integer, PendingCall) | Nil = nil
+
+  class tellEveryMs -> Integer => 500
 
   // --- Reporting ---
   tell: payload :: Object -> Nil => self.run send: {#attempt, self.tag, payload}
@@ -153,7 +159,7 @@ typed Server subclass: RunAttempt
     self.secrets at: #values put: values unwrap
     others := self.spec otherSecretValues
     others isError ifTrue: [^self failForSecrets: others error]
-    known := (CodexServers headerValuesIn: self.spec mcpServers) merge: others unwrap
+    known := (CodexServers valuesIn: self.spec mcpServers) merge: others unwrap
     self.secrets at: #masked put: (known merge: values unwrap)
     built := self.spec runnerWith: values unwrap
     built isError ifTrue: [^self failWith: built error doing: "setting up the runner"]
@@ -207,6 +213,7 @@ typed Server subclass: RunAttempt
     path := ws at: "path"
     // A rebuilt workspace has none of the old session's work in it.
     (ws at: "created_now") ifTrue: [self.resumeId := nil]
+    self.secrets at: #workspace put: path
     self tell: {#workspace, path}
     config := self.spec permittedConfig
     self.resumeId isNil ifFalse: [config := config at: "resumeSessionId" put: self.resumeId]
@@ -277,6 +284,8 @@ typed Server subclass: RunAttempt
     msg match: [
       {#said, text} -> [^self note: text] value;
       {#refused, calls} -> [^self noteRefused: calls] value;
+      {#notes, notes} -> [^self noteSteps: notes] value;
+      #tellActivity -> [^self tellActivity] value;
       {#servers, report} -> [^self noteServers: report] value;
       _ -> nil
     ]
@@ -312,6 +321,79 @@ typed Server subclass: RunAttempt
       ]
     ]
     nil
+
+  // --- Looking on ---
+  //
+  // What this needs is in the table, not in slots: an attempt that an earlier build started
+  // has no slot that is new.
+
+  /// What the agent does, not masked yet.
+  activity -> AgentActivity =>
+    self.secrets at: #activity ifAbsent: [AgentActivity new]
+
+  noteSteps: notes :: List(Tuple) -> Nil =>
+    [
+      now := Time nowMs
+      self keepActivity: (notes
+        inject: self activity
+        into: [:acc :: AgentActivity :note :: Tuple | acc withNote: note at: now]
+      )
+    ] on: Error do: [:_ | nil]
+    nil
+
+  keepActivity: activity :: AgentActivity -> Nil =>
+    self.secrets at: #activity put: activity
+    (self.secrets at: #tellsSoon ifAbsent: [false]) ifTrue: [^nil]
+    self.secrets at: #tellsSoon put: true
+    Timer send: #tellActivity to: self after: RunAttempt tellEveryMs
+    nil
+
+  tellActivity -> Nil =>
+    (self hasField: #secrets) ifTrue: [
+      [
+        self.secrets at: #tellsSoon put: false
+        self tell: {#activity, self shown: self activity}
+      ] on: Error do: [:_ | nil]
+    ]
+    nil
+
+  shown: activity :: AgentActivity -> AgentActivity =>
+    said := activity said
+    AgentActivity new: #{
+      #steps => (activity steps collect: [:s :: AgentStep | self shownStep: s]),
+      #said => (said isNil ifTrue: [nil] ifFalse: [self shownText: said after: activity saidBefore]
+      ),
+      #saidAt => activity saidAt
+    }
+
+  shownStep: step :: AgentStep -> AgentStep =>
+    AgentStep
+      id: ""
+      tool: (LiveText start: (LiveText firstLine: (self live: step tool)) to: 80)
+      what: (LiveText start: (self shownWhat: step what) to: AgentStep shownSize)
+      startedAt: step startedAt
+      endedAt: step endedAt
+
+  /// The first line only, as the lines after it can be the text of a file that a command
+  /// writes.
+  shownWhat: what :: String -> String =>
+    line := LiveText firstLine: (self live: what)
+    // An attempt of an earlier build has not kept the path it got.
+    inside := self.secrets at: #workspace ifAbsent: ["{self.spec root}/{self.spec workspaceKey}"]
+    self mask: (LiveText withoutKeys: (line replaceAll: inside ++ "/" with: ""))
+
+  /// If a secret is split over this and what was said `before`, this is not shown.
+  shownText: text :: String after: before :: String -> String =>
+    masked := self mask: text
+    (self mask: before ++ text) =:= ((self mask: before) ++ masked)
+      ifFalse: [^"(withheld: it has a part of a secret in it)"]
+    LiveText start: (self live: text) trim to: AgentActivity shownSize
+
+  /// `text` masked, and fit to be shown.
+  live: text :: String -> String =>
+    bare := LiveText clean: (self mask: text)
+    // For what is shaped like an API key.
+    self mask: (ErrorText redact: bare secrets: #())
 
   /// An agent without one of its servers can't do what it is there for, so the first turn
   /// is not left to go on. Which key is wrong only a person can find out.
@@ -543,6 +625,7 @@ typed Server subclass: RunAttempt
   /// The run hears it before the report is asked for: whatever goes wrong from
   /// here on, this turn must not be sent again.
   turnOver -> Nil =>
+    self noteSteps: #({#endedAll})
     self.hadTurn := true
     self tell: {#said, self.said}
     self tell: {#turnOver, self.turnNumber}
