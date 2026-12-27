@@ -25,9 +25,11 @@
 /// - Commands start with a clean environment: a short allow-list (PATH, HOME,
 ///   LANG, LC_ALL, TERM, TMPDIR, TZ, USER, SSH_AUTH_SOCK) plus the runner's
 ///   `env`. Nothing else from the BEAM's environment is visible to them.
-/// - That environment is handed over by `Subprocess`, never as process
-///   arguments, which any user of the machine can list. Every name in `env` must
-///   be one a shell can set: letters, digits and `_`, not starting with a digit.
+/// - That environment is never in process arguments, which any user of the
+///   machine can list. Every name in `env` must be one a shell can set: letters,
+///   digits and `_`, not starting with a digit.
+/// - The setup commands run where the programs of the worker do (`programs`).
+///   Git, which is the service's own, always runs as `LocalPrograms` does it.
 /// - Every command has a deadline (`timeoutMs`) enforced here, reads stdin
 ///   from /dev/null and cannot prompt for git credentials. On expiry (or when
 ///   a command's output file passes `outputLimitBytes`, 8 MB by default,
@@ -71,6 +73,10 @@ Value subclass: LocalRunner
   field: outputLimitBytes :: Integer = 8000000
   /// Hears what a command prints while it runs, if somebody is to look on.
   field: watcher :: CheckWatcher | Nil = nil
+  /// Where the commands of a worker run: the setup commands, and those of `runForWorker:`.
+  field: programs :: Programs = LocalPrograms new
+  /// That of all commands here, see `Programs`. It is masked like a secret.
+  field: label :: String | Nil = nil
 
   /// Builds a runner for the spec's `os`, rejecting anything but Linux.
   class root: root :: String
@@ -135,6 +141,14 @@ Value subclass: LocalRunner
   /// The names in `gitEnvIn:key:`.
   class gitEnvNames -> List(String) =>
     #("GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_TEMPLATE_DIR")
+
+  /// A runner that an earlier build made has no such field.
+  programs -> Programs =>
+    (self hasField: #programs) ifTrue: [self.programs] ifFalse: [LocalPrograms new]
+
+  /// See `programs`.
+  label -> String | Nil =>
+    (self hasField: #label) ifTrue: [self.label] ifFalse: [nil]
 
   /// Names only: env values are secrets.
   printString -> String =>
@@ -248,7 +262,9 @@ Value subclass: LocalRunner
     candidates := #()
     // A runner that an earlier build made has no such field.
     hidden := (self hasField: #hidden) ifTrue: [self.hidden values values] ifFalse: [#()]
-    self.secrets values values ++ hidden do: [:value |
+    label := self label
+    marks := label isNil ifTrue: [#()] ifFalse: [#(label)]
+    (self.secrets values values ++ hidden) ++ marks do: [:value |
       value size >= 4 ifTrue: [candidates := candidates ++ #(value)]
       (value split: nl) do: [:line | line size >= 8 ifTrue: [candidates := candidates ++ #(line)]]
     ]
@@ -404,7 +420,7 @@ Value subclass: LocalRunner
     index := 0
     self.setupCommands do: [:command |
       index := index + 1
-      outcome := self run: "/bin/sh" args: #("-c", command) in: wsPath
+      outcome := self runForWorker: "/bin/sh" args: #("-c", command) in: wsPath
       outcome succeeded ifFalse: [
         // The shell's 127: it, or the command itself, didn't find a program.
         ^self
@@ -626,28 +642,43 @@ Value subclass: LocalRunner
     own keys asList do: [:name | merged := merged at: name put: (own at: name)]
     merged at: "GIT_TERMINAL_PROMPT" put: "0"
 
-  /// The shell that runs a command: prints its process id, sends output to the
-  /// log (`$0`), detaches stdin and `exec`s the command (`$@`).
-  wrapperScript -> String => "echo $$; exec >>""$0"" 2>&1 </dev/null; exec ""$@"""
-
-  /// Runs a command to completion in `dir` with stderr merged into stdout,
-  /// stdin from /dev/null, a clean environment, no git credential prompts,
-  /// and a deadline of `timeoutMs`. Output goes to a private file under
-  /// `root/.out` (named by the workspace key, mode 0600 in a 0700 directory),
-  /// not through a pipe, so a chatty command cannot flood this process; the
-  /// runner watches its size and stops the command above `outputLimitBytes`,
-  /// and reads back only the end. The wrapper prints its own process id first:
-  /// it is the process group's id, as the shell `exec`s the command.
+  /// Runs a command of the service itself, such as git, to completion in `dir` with stderr merged
+  /// into stdout, stdin from /dev/null, a clean environment, no git credential prompts, and a
+  /// deadline of `timeoutMs`. Output goes to a private file under `root/.out` (named by the
+  /// workspace key, mode 0600 in a 0700 directory), not through a pipe, so a chatty command cannot
+  /// flood this process; the runner watches its size and stops the command above
+  /// `outputLimitBytes`, and reads back only the end.
   run: command :: String args: args :: List(String) in: dir :: String -> ProcessOutcome =>
+    self run: command args: args in: dir by: LocalPrograms new
+
+  /// The same for a setup command or an exit or entry check, which runs where the worker's
+  /// programs do.
+  runForWorker: command :: String args: args :: List(String) in: dir :: String -> ProcessOutcome =>
+    self run: command args: args in: dir by: self programs
+
+  run: command :: String
+      args: args :: List(String)
+      in: dir :: String
+      by: programs :: Programs -> ProcessOutcome =>
     key := self logKeyFor: dir
     prepared := self prepareLog: key
     prepared isError
       ifTrue: [^ProcessOutcome exitCode: -1 output: "" abortedFor: prepared error hint]
     outFile := prepared unwrap
-    wrapped := #("-c", self wrapperScript, outFile, command) ++ args
-    outcome := (Subprocess open: "/bin/sh" args: wrapped cleanEnv: (self cleanEnvFor: key) dir: dir
+    // It includes the time until the program runs.
+    deadline := self now + self.timeoutMs
+    outcome := (programs start: (ProgramStart new: #{
+      #program => command,
+      #arguments => args,
+      #directory => dir,
+      #environment => (SecretEnv from: (self cleanEnvFor: key)),
+      #log => outFile,
+      #timeoutMs => self.timeoutMs,
+      #label => self label
+    }
+    )
     ) match: [
-      Result ok: proc -> self await: proc output: outFile;
+      Result ok: started -> self await: started of: programs until: deadline output: outFile;
       Result error: e ->
         ProcessOutcome
           exitCode: -1
@@ -699,13 +730,13 @@ Value subclass: LocalRunner
   /// How much of the end of the output file is read back.
   windowBytes -> Integer => 262144
 
-  /// Waits for the process to exit, the deadline to pass, or the output file
-  /// to pass the limit (checked every 200 ms), then closes the subprocess,
-  /// waits for its process group to be gone and reads back the end of its
-  /// output. Never raises.
-  await: proc :: Subprocess output: outFile :: String -> ProcessOutcome =>
-    deadline := self now + self.timeoutMs
-    groupId := self readGroupId: proc
+  /// Waits for the program to exit, the deadline to pass, or the output file
+  /// to pass the limit (checked every 200 ms), then ends what is left of it
+  /// and reads back the end of its output. Never raises.
+  await: started :: StartedProgram
+      of: programs :: Programs
+      until: deadline :: Integer
+      output: outFile :: String -> ProcessOutcome =>
     abortedFor := nil
     overLimit := false
     finished := false
@@ -719,29 +750,27 @@ Value subclass: LocalRunner
         ]
         ifFalse: [
           slice := remaining > 200 ifTrue: [200] ifFalse: [remaining]
-          line := [proc readLine: slice]
+          ended := [started wait: slice]
             on: Error
-            do: [:e |
+            do: [:_ |
               abortedFor := "the subprocess could not be read"
-              finished := true
-              nil
+              true
             ]
+          ended ifTrue: [finished := true]
           (Erlang filelib file_size: outFile) > self.outputLimitBytes ifTrue: [
-            // closing is not immediate, and the writer would go on filling the disk
-            self killGroup: groupId
+            // ending it is not immediate, and the writer would go on filling the disk
+            started kill
             overLimit := true
             abortedFor := "output limit of {self.outputLimitBytes} bytes exceeded"
             finished := true
           ]
           told := self tell: outFile since: told
-          (line isNil and: [finished not]) ifTrue: [
-            proc exitCode isNil ifTrue: [Erlang timer sleep: 10] ifFalse: [finished := true]
-          ]
+          finished ifFalse: [Erlang timer sleep: 10]
         ]
     ]
-    code := abortedFor isNil ifTrue: [proc exitCode ifNil: [-1]] ifFalse: [-1]
-    self stop: proc
-    self awaitGroupGone: groupId
+    last := abortedFor isNil ifTrue: [programs ended: started] ifFalse: [nil]
+    code := last isNil ifTrue: [-1] ifFalse: [last exitCode]
+    started end
     output := self readTail: outFile cutOff: abortedFor notNil
     overLimit ifTrue: [File writeAll: outFile contents: ""]
     ProcessOutcome exitCode: code output: output abortedFor: abortedFor
@@ -937,80 +966,3 @@ Value subclass: LocalRunner
       ifFalse: [lines]
     body := (kept collect: [:line | self lineEnd: line]) join: nl
     dropped ifTrue: ["[... earlier lines omitted]" ++ nl ++ body] ifFalse: [body]
-
-  /// The first line the wrapper prints: its process (and group) id. Waits for
-  /// it as long as the command may run, as a busy machine can be slow to start
-  /// the shell; nil if the subprocess ends or the deadline passes first.
-  readGroupId: proc :: Subprocess -> Integer | Nil =>
-    deadline := self now + self.timeoutMs
-    [
-      first := proc readLine: 200
-      [first isNil and: [proc exitCode isNil and: [self now < deadline]]]
-        whileTrue: [first := proc readLine: 200]
-      // The line can have come with the exit, after the last look for it.
-      first isNil ifTrue: [first := proc readLine: 200]
-      first isNil ifTrue: [nil] ifFalse: [first asInteger]
-    ] on: Error do: [:e | nil]
-
-  /// Kills every process of the group `groupId`.
-  killGroup: groupId :: Integer | Nil -> Boolean =>
-    (groupId notNil and: [groupId > 1]) ifTrue: [OS run: "kill -s KILL -- -{groupId} 2>/dev/null"]
-    true
-
-  /// Closes the subprocess; if that fails, kills its actor.
-  stop: proc :: Subprocess -> Boolean =>
-    [proc close] on: Error do: [:e | [proc kill] on: Error do: [:e2 | nil]]
-    true
-
-  /// Waits (up to 4 s) until no process of the group `groupId` is left.
-  awaitGroupGone: groupId :: Integer | Nil -> Boolean =>
-    self awaitGroupGone: groupId procRoot: "/proc"
-
-  /// As `awaitGroupGone:`, with `/proc` found at `procRoot`. Where it has no
-  /// readable `stat` files (macOS has no `/proc`), `ps` is asked instead.
-  awaitGroupGone: groupId :: Integer | Nil procRoot: procRoot :: String -> Boolean =>
-    groupId isNil ifTrue: [^true]
-    hasProc := (File readBinary: procRoot ++ "/self/stat") isOk
-    deadline := self now + 4000
-    [
-      alive := hasProc
-        ifTrue: [self groupAlive: groupId procRoot: procRoot]
-        ifFalse: [self psGroupAlive: groupId]
-      alive and: [self now < deadline]
-    ] whileTrue: [Erlang timer sleep: 50]
-    true
-
-  /// True while a live (not zombie) process belongs to group `groupId`. A dead
-  /// group leader stays a zombie for a while, so `kill -0 -pgid` would answer
-  /// true long after the work has stopped. Reading `/proc` depends on no tool
-  /// being installed; if it cannot be listed, `ps` is asked.
-  groupAlive: groupId :: Integer procRoot: procRoot :: String -> Boolean =>
-    (File listDirectory: procRoot) match: [
-      Result ok: names ->
-        names anySatisfy: [:name | self isLiveMember: name of: groupId procRoot: procRoot];
-      Result error: _ -> self psGroupAlive: groupId
-    ]
-
-  /// The same, from `ps`. If `ps` cannot answer, the group is assumed alive.
-  psGroupAlive: groupId :: Integer -> Boolean =>
-    answer :: String := Erlang os cmd: "ps -A -o pgid= -o stat= 2>/dev/null; echo rc=$?"
-    (answer endsWith: "rc=0\n") ifFalse: [^true]
-    answer lines anySatisfy: [:line | self isLivePsLine: line of: groupId]
-
-  isLivePsLine: line :: String of: groupId :: Integer -> Boolean =>
-    tokens := (line trim split: " ") select: [:t | t isEmpty not]
-    tokens size >= 2
-      and: [tokens first == groupId printString and: [(tokens last startsWith: "Z") not]]
-
-  /// `/proc/<name>/stat` is `pid (command) state parent group ...`; the command
-  /// may hold spaces and parentheses, so the fields are those after the last `)`.
-  isLiveMember: name :: String of: groupId :: Integer procRoot: procRoot :: String -> Boolean =>
-    (name matchesRegex: "^[0-9]+$") ifFalse: [^false]
-    (File readBinary: "{procRoot}/{name}/stat") match: [
-      Result ok: stat -> self isLiveStat: stat asStringUnchecked of: groupId;
-      Result error: _ -> false
-    ]
-
-  isLiveStat: stat :: String of: groupId :: Integer -> Boolean =>
-    fields := (stat split: ")") last trim split: " "
-    fields size >= 3 and: [(fields at: 3) == groupId printString and: [(fields first == "Z") not]]

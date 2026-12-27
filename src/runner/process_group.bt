@@ -1,0 +1,61 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ProcessGroup — a program and the processes that it started, but for those that left the
+/// group (`setsid`).
+typed Value subclass: ProcessGroup
+  field: id :: Integer
+  /// Where `/proc` is. Where it has no readable `stat` files (macOS has no `/proc`), `ps` is
+  /// asked instead.
+  field: procRoot :: String = "/proc"
+
+  /// Kills every process of the group. False if it can't be one that a program was started in.
+  kill -> Boolean =>
+    self.id > 1 ifFalse: [^false]
+    OS run: "kill -s KILL -- -{self.id} 2>/dev/null"
+    true
+
+  /// Waits (up to 4 s) until no process of the group is left. Answers whether that is so.
+  awaitGone -> Boolean =>
+    hasProc := (File readBinary: self.procRoot ++ "/self/stat") isOk
+    deadline := (Time monotonic: #millisecond) + 4000
+    alive := true
+    [
+      alive := hasProc ifTrue: [self isAlive] ifFalse: [self isAliveByPs]
+      alive and: [(Time monotonic: #millisecond) < deadline]
+    ] whileTrue: [Erlang timer sleep: 50]
+    alive not
+
+  /// True while a live (not zombie) process belongs to the group. A dead
+  /// group leader stays a zombie for a while, so `kill -0 -pgid` would answer
+  /// true long after the work has stopped. Reading `/proc` depends on no tool
+  /// being installed; if it cannot be listed, `ps` is asked.
+  isAlive -> Boolean =>
+    (File listDirectory: self.procRoot) match: [
+      Result ok: names -> names anySatisfy: [:name | self isLiveMember: name];
+      Result error: _ -> self isAliveByPs
+    ]
+
+  /// The same, from `ps`. If `ps` cannot answer, the group is assumed alive.
+  isAliveByPs -> Boolean =>
+    answer :: String := Erlang os cmd: "ps -A -o pgid= -o stat= 2>/dev/null; echo rc=$?"
+    (answer endsWith: "rc=0\n") ifFalse: [^true]
+    answer lines anySatisfy: [:line | self isLivePsLine: line]
+
+  isLivePsLine: line :: String -> Boolean =>
+    tokens := (line trim split: " ") select: [:t | t isEmpty not]
+    tokens size >= 2
+      and: [tokens first == self.id printString and: [(tokens last startsWith: "Z") not]]
+
+  /// `/proc/<name>/stat` is `pid (command) state parent group ...`; the command
+  /// may hold spaces and parentheses, so the fields are those after the last `)`.
+  isLiveMember: name :: String -> Boolean =>
+    (name matchesRegex: "^[0-9]+$") ifFalse: [^false]
+    (File readBinary: "{self.procRoot}/{name}/stat") match: [
+      Result ok: stat -> self isLiveStat: stat asStringUnchecked;
+      Result error: _ -> false
+    ]
+
+  isLiveStat: stat :: String -> Boolean =>
+    fields := (stat split: ")") last trim split: " "
+    fields size >= 3 and: [(fields at: 3) == self.id printString and: [(fields first == "Z") not]]
