@@ -618,6 +618,9 @@ After 3 failures in a row the task is held, and `status` says so:
     to do: see in the journal on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, mend that first, as the agent can't. If the work is, mend it in the task's workspace or leave it to the agent, which gets 2 more tries. Then retry the task, which runs the checks again first, or cancel it
 ```
 
+- **If the agent can't mend it**, such as a tool that this machine lacks, it can say so in a line that
+  begins with `CANNOT MEND:`. The task is then held at once, and the reason has what the agent says
+  a person has to do. A retry runs the checks again first.
 - **Who allows it.** Never the definition. Each `run` needs an entry for the stage's worker
   in your permissions file, as if its agent ran the command: `just ci` or `just *` under
   `commands`, with the level `commands` or `read`; or the level `all`. Without one the
