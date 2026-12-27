@@ -1,0 +1,150 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a walk makes of an instruction of a person, by when it comes.
+TestCase subclass: InstructionWalkTest
+
+  given: n =>
+    (JournalEvent instructionGiven: "Say {n}." who: "ann" through: "a test")
+      stamped: n
+      task: "t"
+      at: 0
+
+  passed: ids =>
+    JournalEvent instructionPassedOn: ids stage: "build" runId: "build-1"
+
+  play: walk script: script => WalkPlayer play: walk script: script
+
+  /// `build` by another worker, with an exit check.
+  leaf =>
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "build"
+      stages: #(GraphFixture leaf: "build" worker: "coder" to: "end" with: self checks)
+    )
+
+  checks =>
+    #{"exitChecks" => #(#{"run" => "ci", "in" => nil, "timeoutMs" => nil})}
+
+  nested =>
+    inner := GraphFixture
+      scope: "coder"
+      start: "code"
+      stages: #(GraphFixture leaf: "code" worker: "coder" to: "end")
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "build"
+      stages: #(
+        GraphFixture nested: "build" scope: inner to: "note" with: #{"outputs" => "All."},
+        GraphFixture leaf: "note" worker: "foreman" to: "end"
+      )
+    )
+
+  testBeforeTheTurnItIsInThePrompt =>
+    walk := (self play: self leaf script: #{}) at: 3
+    turn := (walk applying: (self given: 7)) next
+    self assert: turn instructions equals: #(7)
+    self assert: (turn prompt includesSubstring: "> Say 7.")
+    self assert: (turn prompt includesSubstring: "You are doing one stage")
+    // passing it on changes nothing until the turn ends
+    again := ((walk applying: (self given: 7)) applying: (self passed: #(7))) next
+    self assert: again equals: turn
+
+  testAfterTheTurnTheSameSessionGoesOnBeforeTheChecks =>
+    walk := (self play: self leaf script: #{"stage build" => #("built")}) at: 3
+    self assert: (walk next isKindOf: RunCheck)
+    told := walk applying: (self given: 7)
+    turn := told next
+    self assert: {turn session, turn purpose, turn child} equals: {"build-1", #stage, true}
+    self assert: (turn prompt includesSubstring: "> built")
+    // the same turn, whether or not that is recorded
+    sent := told applying: (self passed: #(7))
+    self assert: sent next equals: turn
+    #[log, _, _, _] := self
+      play: sent
+      script: #{"stage build" => #("smaller"), "check ci" => #("passed")}
+    self
+      assert: log
+      equals: #(
+        "stage build by coder in build-1", "check `ci` of build for coder",
+        "complete build: smaller", "build -> end", "finish"
+      )
+
+  testManyThatWaitAreOneTurn =>
+    walk := (self play: self leaf script: #{"stage build" => #("built")}) at: 3
+    ids := 7 to: 16 |> collect: [:n | n]
+    told := ids inject: walk into: [:w :n | w applying: (self given: n)]
+    turn := told next
+    self assert: turn instructions equals: ids
+    self assert: (turn prompt includesSubstring: "> Say 16.")
+    sent := told applying: (self passed: ids)
+    after := sent applying: (WalkPlayer eventFor: turn text: "smaller")
+    self assert: (after next isKindOf: RunCheck)
+
+  testASecondOneWhileTheFirstIsHeededGetsATurnToo =>
+    walk := (self play: self leaf script: #{"stage build" => #("built")}) at: 3
+    walk := #(self given: 7, self passed: #(7), self given: 8)
+      inject: walk
+      into: [:w :e | w applying: e]
+    after := walk applying: (WalkPlayer eventFor: walk next text: "smaller")
+    self assert: after place equals: #worked
+    self assert: after next instructions equals: #(7, 8)
+    self
+      assert: ((after applying: (self passed: #(7, 8))) next prompt includesSubstring: "> Say 8.")
+
+  testWhatHoldsTheTaskComesFirst =>
+    walk := (self play: self leaf script: #{"stage build" => #("built"), "check ci" => #("notRun")})
+      at: 3
+    told := walk applying: (self given: 7)
+    self assert: (told next isKindOf: HoldTask)
+    self assert: (told next otherwise isKindOf: RunCheck)
+
+  /// Also if it is the agent who says that a person has to do something first.
+  testAnAgentThatCantMendTheCheckHoldsTheTaskFirst =>
+    failed := (self
+      play: self leaf
+      script: #{"stage build" => #("built"), "check ci" => #("failed")}
+    ) at: 3
+    walk := failed applying: (WalkPlayer eventFor: failed next text: "CANNOT MEND: install just")
+    told := walk applying: (self given: 7)
+    self assert: (told next isKindOf: HoldTask)
+    self assert: (told next reason includesSubstring: "install just")
+    // Retried, the checks run first, and then the agent gets the instruction.
+    self assert: (told next otherwise isKindOf: RunCheck)
+    retried := told applying: (JournalEvent checkStarted: "build" run: "ci" directory: ".")
+    self assert: (retried next isKindOf: SendTurn)
+    self assert: retried next instructions equals: #(7)
+
+  testAFailedCheckAndAnInstructionAreOneTurn =>
+    walk := (self play: self leaf script: #{"stage build" => #("built"), "check ci" => #("failed")})
+      at: 3
+    turn := (walk applying: (self given: 7)) next
+    self assert: (turn prompt includesSubstring: "> said by ci")
+    self assert: (turn prompt includesSubstring: "> Say 7.")
+
+  /// It has no agent of its own, and the one that sums it up doesn't get it.
+  testAStageThatHoldsOthersLeavesItToTheNext =>
+    walk := (self play: self nested script: #{"stage code" => #("coded")}) at: 3
+    self assert: walk next purpose equals: #outputs
+    told := walk applying: (self given: 7)
+    self assert: told next equals: walk next
+    #[log, _, _, prompts] := self
+      play: told
+      script: #{"outputs build" => #("all"), "stage note" => #("noted")}
+    self
+      assert: log
+      equals: #(
+        "outputs build by coder in build/1", "complete build: all", "build -> note",
+        "enter note 1 inline", "stage note by foreman in start", "complete note: noted",
+        "note -> end", "finish"
+      )
+    self
+      assert: (prompts first includesSubstring: "> Say 7.")
+      equals: false
+    self assert: (prompts last includesSubstring: "> Say 7.")
+
+  testAWalkOfAnEarlierBuildHasNone =>
+    walk := self leaf
+    old := OlderShape strip: walk added: #{#BlueprintWalk => #(#talk)}
+    self assert: old talk instructions equals: #()
+    self assert: (old applying: (self given: 7)) talk ids equals: #(7)

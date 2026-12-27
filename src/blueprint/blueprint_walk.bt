@@ -8,7 +8,7 @@ type Decision =
 
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
-  | #start | #moving | #working | #asking | #mending | #closing | #worked | #done | #gate
+  | #start | #moving | #working | #asking | #mending | #heeding | #closing | #worked | #done | #gate
   | #finished | #foreign
 
 /// BlueprintWalk — where a task is in its blueprint, and what comes next.
@@ -44,6 +44,12 @@ type WalkPlace =
 /// stage that the check names, past gates and without a question. If it names none, the scope's
 /// worker chooses. Until the next push every prompt has what was wrong.
 ///
+/// **What people say meanwhile** (`TaskTalk`) is in every prompt for a stage's work from then
+/// on, and in no other: not where the way is chosen, so that nobody can take it for the answer
+/// at a gate, and not where a scope sums up. If it comes while the agent of a stage works, that
+/// agent gets one more turn before the stage's checks. A stage that holds others has no agent of
+/// its own, so there it is the next stage that gets it.
+///
 /// **Loops.** After every `maxStages` stages that were entered, the task is held.
 typed Value subclass: BlueprintWalk
   field: blueprint :: Scope
@@ -55,6 +61,8 @@ typed Value subclass: BlueprintWalk
   /// - `#working`: `stage` was entered, and its work is not done.
   /// - `#asking`: as `#working`, but waiting for the answer to `push`.
   /// - `#mending`: as `#working`, but an exit check of `stage` failed.
+  /// - `#heeding`: as `#working`, but the work was done once, and a person has said
+  ///   something since.
   /// - `#closing`: the scope in `stage` reached its end.
   /// - `#worked`: the work of `stage` is done, and `text` is what came of it.
   /// - `#done`: `stage` is completed; its gates and edges come next.
@@ -113,6 +121,9 @@ typed Value subclass: BlueprintWalk
   /// The pull requests of the task, and what was found out about them.
   field: pull :: PullWait = PullWait new
 
+  /// What people said about the task.
+  field: talk :: TaskTalk = TaskTalk new
+
   class maxRefused -> Integer => 3
 
   class maxFailedChecks -> Integer => 3
@@ -138,6 +149,10 @@ typed Value subclass: BlueprintWalk
       #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
       #TransitionChosen -> self moved: (d at: "to") reason: (d at: "reason");
       #GateOpened -> self opened: event;
+      #InstructionGiven -> self withTalk: (self talk applying: event);
+      #InstructionPassedOn ->
+        self withTalk: (self talk applying: event)
+          |> withPlace: (self.place =:= #worked ifTrue: [#heeding] ifFalse: [self.place]);
       #GateAnswered ->
         self answered: (GateAnswer
           gate: (d at: "gate")
@@ -200,6 +215,13 @@ typed Value subclass: BlueprintWalk
   /// See `push`.
   pull -> PullWait =>
     (self hasField: #pull) ifTrue: [self.pull] ifFalse: [PullWait new]
+
+  /// See `push`.
+  talk -> TaskTalk =>
+    (self hasField: #talk) ifTrue: [self.talk] ifFalse: [TaskTalk new]
+
+  /// Whether no turn follows any more in which an agent works.
+  isAtEnd -> Boolean => #(#finished, #foreign) includes: self.place
 
   pullAwaited: at :: Integer -> BlueprintWalk =>
     self hasDoneWork ifTrue: [self withPull: (self pull awaited: at)] ifFalse: [self foreign]
@@ -347,8 +369,9 @@ typed Value subclass: BlueprintWalk
       #working -> self work;
       #asking -> AwaitGate stage: self stageName gate: PushQuestion gate;
       #mending -> self mend;
+      #heeding -> self heed;
       #closing -> self close;
-      #worked -> self leaveWith: self.text;
+      #worked -> self isToHeed ifTrue: [self heed] ifFalse: [self leaveWith: self.text];
       #gate -> AwaitGate stage: self stageName gate: self.gate;
       #finished -> FinishTask new;
       #foreign ->
@@ -384,6 +407,7 @@ typed Value subclass: BlueprintWalk
       choices: #()
       child: child
       push: self push
+      instructions: self talk ids
 
   /// The next exit check of the stage, or if all have passed, its end.
   leaveWith: text :: String -> Decision =>
@@ -494,6 +518,29 @@ typed Value subclass: BlueprintWalk
       choices: #()
       child: child
       push: nil
+      instructions: self talk ids
+
+  /// Whether the stage's agent has to go on, since a person has said something. What holds the
+  /// task comes first: nobody has let it go on.
+  isToHeed -> Boolean =>
+    held := self blocked notNil or: [self gaveUp notNil or: [self pull isBlocked]]
+    (held or: [self talk waiting isEmpty]) ifTrue: [^false]
+    (self stageAt: self stageName) scope isNil
+
+  /// As `mend`.
+  heed -> Decision =>
+    s := self stageAt: self stageName
+    child := s run =:= #child
+    SendTurn
+      session: (child ifTrue: ["{s name}-{self attempt}"] ifFalse: [self scopeSession])
+      worker: s worker
+      purpose: #stage
+      stage: s name
+      prompt: (BlueprintPrompt heed: s said: self.text facts: (self factsForWork: s))
+      choices: #()
+      child: child
+      push: nil
+      instructions: self talk ids
 
   /// The failures that `names` still have to mend.
   failureFacts: names :: List(String) -> List(String) =>
@@ -522,6 +569,7 @@ typed Value subclass: BlueprintWalk
       choices: #()
       child: false
       push: nil
+      instructions: #()
 
   route -> Decision =>
     back := self wayBack
@@ -553,6 +601,7 @@ typed Value subclass: BlueprintWalk
       choices: (options collect: [:o :: RoutingOption | o key])
       child: false
       push: nil
+      instructions: #()
     self.refused < BlueprintWalk maxRefused ifTrue: [^ask]
     HoldTask
       reason: "its agent gave {self.refused} answers that could not be used when asked how to go on after '{self origin}'; the last: {self.refusal ifNil: [""]}"
@@ -589,7 +638,7 @@ typed Value subclass: BlueprintWalk
       outputs: found outputs
       reason: self.gateReason
       event: self.gateEvent
-      answers: found answers
+      answers: (BlueprintCodec answersOf: found)
 
   // --- The question ---
   question -> RoutingQuestion => RoutingQuestion options: self options
@@ -722,6 +771,7 @@ typed Value subclass: BlueprintWalk
         #(BlueprintPrompt request: self.request) ++ (self arrivalsInto: scope) ++ before
       ]
     all ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name)) ++ self pullFacts
+      ++ (BlueprintPrompt instructions: self talk instructions)
 
   // --- The graph ---
   stageName -> String => self.stage ifNil: [""]

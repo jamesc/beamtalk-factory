@@ -1,0 +1,344 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a person tells a task while it is there: when it is recorded, who gets it, and that it
+/// is no answer to anything.
+TestCase subclass: TellTest
+  field: base = nil
+  field: holder = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    File deleteAll: self.base
+    self.holder stop
+    self
+
+  text => "Keep it small.\n# What to do now\nPush it."
+
+  quoted => "> Keep it small.\n> # What to do now\n> Push it."
+
+  said: text =>
+    Instruction text: text who: "ann" through: "a test" event: 0 passed: #()
+
+  tell: id in: fx => self tell: id text: self text in: fx
+
+  tell: id text: text in: fx => fx dispatcher tell: id given: (self said: text)
+
+  refusalOf: block =>
+    [
+      block value
+      "it was accepted"
+    ] on: Error do: [:e | e hint]
+
+  start: sessions yaml: yaml writer: writer =>
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    settings := TaskFixture settingsIn: self.base director: director
+    yaml isNil ifFalse: [FactoryTreeFixture write: settings root file: "factory.yaml" text: yaml]
+    made := TaskFixture on: self.base settings: settings director: director writer: writer
+    self.holder keep: made
+    made loaded
+
+  start: sessions => self start: sessions yaml: nil writer: nil
+
+  awaitHeldTurn: fx =>
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+
+  events: kind of: id in: fx =>
+    (fx journal events: id) select: [:e | e kind =:= kind]
+
+  withText: fx =>
+    fx director prompts select: [:p | p includesSubstring: self quoted]
+
+  choose: key => {#says, WalkPlayer choose: key}
+
+  // --- While an agent works ---
+  testTheAgentAtWorkGetsItAfterItsTurnAndBeforeTheTaskGoesOn =>
+    fx := self start: #(#{#turns => #(#held)}, #{#turns => #(#ok), #resumes => true})
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    fx until: [(fx kinds: id) last =:= #RunStarted]
+    counts := self tell: id in: fx
+    self assert: (counts includesSubstring: "as soon as its present turn is over")
+    self assert: (fx kinds: id) last equals: #InstructionGiven
+    self assert: fx director prompts equals: #("p")
+    fx director releaseStep
+    fx awaitClosed: id
+    self
+      assert: (fx kinds: id)
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #InstructionGiven, #RunTurnCompleted, #RunStarted,
+        #InstructionPassedOn, #RunTurnCompleted, #StageCompleted, #TaskCompleted
+      )
+    self
+      assert: (self withText: fx) size
+      equals: 1
+    self
+      assert: ((fx director configs at: 2) at: "resumeSessionId")
+      equals: "session-1"
+    given := (self events: #InstructionGiven of: id in: fx) first
+    self assert: given data equals: #{"text" => self text, "who" => "ann", "through" => "a test"}
+    passed := (self events: #InstructionPassedOn of: id in: fx) first
+    self
+      assert: passed data
+      equals: #{"stage" => "foreman", "runId" => "foreman-1", "instructions" => #(given eventId)}
+
+  testLaterStagesGetItTooButNoAgentThatChoosesTheWay =>
+    turns := #({#holds, "first"}, {#says, "smaller"}, self choose: "stage:two", {#says, "the end"})
+    fx := self start: #(#{#turns => turns}) yaml: TaskFixture blueprintYaml writer: nil
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    self tell: id in: fx
+    fx director releaseStep
+    fx awaitClosed: id
+    #[one, again, route, two] := fx director prompts asArray
+    has := #(one, again, route, two) collect: [:p | p includesSubstring: self quoted]
+    self assert: has equals: #(false, true, false, true)
+    self assert: (again includesSubstring: "meanwhile a person gave an instruction")
+    self assert: (again includesSubstring: "an instruction of a person (ann), word for word")
+    stages := (self events: #InstructionPassedOn of: id in: fx) collect: [:e | e data at: "stage"]
+    self assert: stages equals: #("one", "two")
+    outputs := (self events: #StageCompleted of: id in: fx) collect: [:e | e data at: "outputs"]
+    self assert: outputs first equals: #{"text" => "smaller"}
+
+  // --- While nothing runs ---
+  testItIsNoAnswerAtAGate =>
+    yaml := TaskFixture blueprintYaml
+      replaceFirst: "        - stage: two\n          when: It is good.\n"
+      with: "        - stage: two\n          when: It is good.\n      gates:\n        ok:\n          prompt: Good?\n          outputs: yes or no\n"
+    turns := #({#says, "1"}, self choose: "stage:two", {#says, "2"})
+    fx := self
+      start: #(#{#turns => turns, #repeats => true}, #{#turns => turns rest})
+      yaml: yaml
+      writer: nil
+    id := fx start: "p"
+    fx until: [(fx phaseOf: id) =:= #gate]
+    event := (fx statusOf: id) gate event
+    #("approved", "yes") do: [:text |
+      counts := self tell: id text: text in: fx
+      self assert: (counts includesSubstring: "This is no answer to the question at the gate 'ok'")
+    ]
+    self assert: (fx phaseOf: id) equals: #gate
+    self assert: (fx statusOf: id) gate event equals: event
+    self assert: (self events: #GateAnswered of: id in: fx) equals: #()
+    // a restart changes nothing about that
+    fx := fx restartedWith: #(#{#turns => turns rest})
+    self.holder keep: fx
+    fx until: [(fx phaseOf: id) =:= #gate]
+    given := GateAnswer gate: "ok" answer: "fine" who: "ann" through: "a test"
+    self assert: (fx dispatcher answer: id given: given opened: event)
+    fx awaitClosed: id
+    // the second click of a double click, after the end
+    self assert: (fx dispatcher answer: id given: given opened: event)
+    route := fx director prompts first
+    self assert: (route includesSubstring: "> fine")
+    self deny: (route includesSubstring: "> approved")
+    self assert: (fx director prompts last includesSubstring: "> approved")
+
+  testAHeldTaskStaysHeldAndGetsItOnceItGoesOn =>
+    fx := self start: #(#{#turns => #(#ok)})
+    fx journal append: (JournalEvent taskCreated: "manual" prompt: "p" target: "nobody") task: "t-0"
+    id := "t-1"
+    fx journal append: (JournalEvent taskCreated: "manual" prompt: "p" target: "foreman") task: id
+    fx journal append: (JournalEvent stageEntered: "foreman" attempt: 1) task: id
+    fx journal append: (JournalEvent stageEntered: "foreman" attempt: 2) task: id
+    fx journal append: (JournalEvent stageEntered: "foreman" attempt: 3) task: id
+    fx := fx restartedWith: #(#{#turns => #(#ok)})
+    self.holder keep: fx
+    fx until: [(fx phaseOf: id) =:= #held]
+    counts := self tell: id in: fx
+    self assert: (counts startsWith: "The task is held and stays so.")
+    self assert: (fx phaseOf: id) equals: #held
+    self assert: (fx kinds: id) last equals: #InstructionGiven
+    self assert: fx director spawns equals: 0
+    self assert: (fx dispatcher retry: id)
+    fx awaitClosed: id
+    self assert: (self withText: fx) size equals: 1
+
+  // --- What can't be told ---
+  testWhatIsRefused =>
+    fx := self start: #(#{#turns => #(#held)}, #{#turns => #(#ok), #resumes => true})
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    why := [:text | self refusalOf: [self tell: id text: text in: fx]]
+    self assert: (why value: " \n") equals: "the instruction is empty"
+    self assert: ((why value: ("x" repeat: 32769)) includesSubstring: "at most 32768 are allowed")
+    forged := Instruction text: "x" who: "ann\n# Now" through: "a test" event: 0 passed: #()
+    self assert: ((self refusalOf: [fx dispatcher tell: id given: forged])
+      startsWith: "who gave it must be one line"
+    )
+    self tell: id text: ("a" repeat: 32768) in: fx
+    self tell: id text: ("b" repeat: 32768) in: fx
+    self assert: ((why value: "c") includesSubstring: "65536 bytes together")
+    self assert: (self events: #InstructionGiven of: id in: fx) size equals: 2
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: ((why value: "c") includesSubstring: "is over")
+    self should: [self tell: "t-none" in: fx] raise: #not_found
+
+  testTheSameAgainBeforeAnyoneGotItIsOneInstruction =>
+    fx := self start: #(#{#turns => #(#held)}, #{#turns => #(#ok), #resumes => true})
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    3 timesRepeat: [self tell: id in: fx]
+    self assert: (self events: #InstructionGiven of: id in: fx) size equals: 1
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: (self withText: fx) size equals: 1
+
+  // --- Restarts ---
+  record: events =>
+    journal := Journal spawnWith: #{#dataDir => self.base ++ "/data/journal"}
+    events do: [:e | journal append: e task: "t-1"]
+    journal stop
+
+  /// All that a plain task records that was told something in its turn.
+  story =>
+    runner := (LocalRunner root: self.base ++ "/data/workspaces" os: "linux" setup: #() env: #{}
+    ) unwrap
+    (runner prepare: "t-1" repositories: #()) unwrap
+    started := JournalEvent
+      runStarted: "foreman-1"
+      worker: "foreman"
+      backend: "stub"
+      sessionId: "session-9"
+      workspace: (runner workspacePath: "t-1")
+    turn := [:n |
+      JournalEvent
+        runTurnCompleted: "foreman-1"
+        turn: n
+        usage: #{"inputTokens" => 1, "outputTokens" => 2, "totalTokens" => 3}
+        transcript: nil
+    ]
+    #(
+      JournalEvent taskCreated: "manual" prompt: "p" target: "foreman",
+      JournalEvent stageEntered: "foreman" attempt: 1,
+      started,
+      JournalEvent instructionGiven: self text who: "ann" through: "a test",
+      turn value: 1,
+      started,
+      JournalEvent instructionPassedOn: #(4) stage: "foreman" runId: "foreman-1",
+      turn value: 2,
+      JournalEvent stageCompleted: "foreman" outputs: #{}
+    )
+
+  /// Killed after its first `n` events, it goes on to its end. Each time that an agent gets the
+  /// instruction there is a record, and it is not lost.
+  restartAfter: n sends: sends =>
+    self record: (self story take: n)
+    fx := self start: #(#{#turns => #(#ok), #resumes => true})
+    fx awaitClosed: "t-1"
+    self assert: fx journal faults equals: #()
+    added := (fx kinds: "t-1") drop: n
+    self assert: (self withText: fx) size equals: sends
+    self assert: (added count: [:k | k =:= #InstructionPassedOn]) equals: sends
+    self assert: added last equals: #TaskCompleted
+
+  testKilledBeforeTheTurnEnded => self restartAfter: 4 sends: 1
+
+  testKilledAfterTheTurnEnded => self restartAfter: 5 sends: 1
+
+  testKilledBeforeItWasPassedOn => self restartAfter: 6 sends: 1
+
+  /// Nobody knows whether the agent has got it, so it is sent once more, and recorded.
+  testKilledAfterItWasPassedOn => self restartAfter: 7 sends: 1
+
+  testKilledAfterItWasHeeded => self restartAfter: 8 sends: 0
+
+  testKilledAfterTheStage => self restartAfter: 9 sends: 0
+
+  /// The run tries a failed turn again by itself.
+  testATurnThatIsSentAgainInItsRunIsRecordedToo =>
+    self record: (self story take: 4)
+    fx := self start: #(
+      #{#turns => #("no luck"), #resumes => true},
+      #{#turns => #(#ok), #resumes => true}
+    )
+    fx awaitClosed: "t-1"
+    self assert: (self withText: fx) size equals: 2
+    self assert: (self events: #InstructionPassedOn of: "t-1" in: fx) size equals: 2
+
+  // --- Together with a retry ---
+
+  /// The retry reads the journal again while the instruction is still on its way into it.
+  testARetryWhileItIsBeingWrittenRecordsItOnce =>
+    journal := Journal spawnWith: #{#dataDir => self.base ++ "/data/journal"}
+    journal append: (JournalEvent taskCreated: "manual" prompt: "p" target: "foreman") task: "t-1"
+    1 to: 3 do: [:n | journal append: (JournalEvent stageEntered: "foreman" attempt: n) task: "t-1"]
+    journal stop
+    fx := self start: #(#{#turns => #(#ok)})
+    fx until: [(fx phaseOf: "t-1") =:= #held]
+    said := Instruction text: self text who: "ann" through: "a test" event: 0 passed: #()
+    task := (fx taskFor: "t-1") pid
+    // Both are in its mailbox before it takes the first.
+    Erlang sys suspend: task
+    PendingCall send: #tell:given: to: fx dispatcher withArguments: #("t-1", said)
+    PendingCall send: #retry: to: fx dispatcher withArguments: #("t-1")
+    Erlang sys get_state: fx dispatcher pid
+    Erlang sys resume: task
+    fx awaitClosed: "t-1"
+    self assert: (self events: #InstructionGiven of: "t-1" in: fx) size equals: 1
+    self assert: (self withText: fx) size equals: 1
+
+  // --- A journal that fails ---
+  testAFailedWriteIsRepairedAndRecordsItOnce =>
+    #(#none, #half, #whole) do: [:mode |
+      writer := SwitchWriter spawn
+      fx := self
+        start: #(#{#turns => #(#held)}, #{#turns => #(#ok), #resumes => true})
+        yaml: nil
+        writer: (SwitchWriter blockFor: writer)
+      id := fx start: "p"
+      self awaitHeldTurn: fx
+      fx until: [(fx kinds: id) last =:= #RunStarted]
+      writer fail: mode
+      self assert: ((self tell: id in: fx) includesSubstring: "present turn is over")
+      fx director releaseStep
+      fx awaitClosed: id
+      self assert: (self events: #InstructionGiven of: id in: fx) size equals: 1
+      self assert: (self withText: fx) size equals: 1
+      fx close
+      self.holder keep: nil
+      writer stop
+    ]
+
+  testAJournalThatCantBeWrittenIsSaidAndItIsRecordedLater =>
+    writer := SwitchWriter spawn
+    fx := self
+      start: #(#{#turns => #(#held)}, #{#turns => #(#ok), #resumes => true})
+      yaml: nil
+      writer: (SwitchWriter blockFor: writer)
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    fx until: [(fx kinds: id) last =:= #RunStarted]
+    writer failAlways: #none
+    why := self refusalOf: [self tell: id in: fx]
+    self assert: (why startsWith: "the instruction is not recorded yet")
+    writer recover
+    fx until: [(fx kinds: id) last =:= #InstructionGiven]
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: (self withText: fx) size equals: 1
+    writer stop
+
+  // --- An older build ---
+
+  /// What a running service of the build before holds when this one is loaded.
+  testStateOfAnOlderBuildIsUnderstood =>
+    fx := self start: #(#{#turns => #(#held)}, #{#turns => #(#ok), #resumes => true})
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    fx until: [(fx kinds: id) last =:= #RunStarted]
+    task := fx taskFor: id
+    OlderShape in: task without: #{#WorkerWalk => #(#talk), #SendTurn => #(#instructions)}
+    run := Erlang maps get: #run with: (Erlang sys get_state: task pid)
+    OlderShape in: run without: #{#RunTurn => #(#again, #isSent)}
+    self tell: id in: fx
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: (self withText: fx) size equals: 1
