@@ -1,0 +1,1241 @@
+#!/bin/bash
+# Copyright 2026 factory authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Makes an Ubuntu server run the factory, also one that has other apps, and looks after it. The guide
+# is docs/server.md. Every command can be run again: it does what is missing.
+#
+# What it makes:
+#   /opt/factory/versions/<commit>      the factory, built, with its own Erlang; `current` links to one
+#   /opt/factory/definitions/<commit>   the definition; `definition` links to one
+#   /opt/factory/local                  the agents' tools; only they see them, as /usr/local
+#   /etc/factory                        settings, permissions, and the keys, which only root can read
+#   /srv/factory                        all that grows, a disk of a fixed size: data, home, build, tmp
+#   /var/lib/factory-server             that disk, what this script remembers, and its warnings
+#   /var/backups/factory                backups of the history
+# The users `factory`, for the service and its agents, and `factory-build`, which builds the
+# versions. Neither can change what lies in /opt and /etc, and neither may use sudo.
+#
+# What others use stays as it is: no package is removed, none upgraded that a new one doesn't need, no
+# package source added, no service restarted, and /usr/local gets three commands. `uninstall` takes all of it away.
+#
+# Whatever is deleted is named with ${NAME:?}, so that an empty name ends the script.
+set -euo pipefail
+umask 022
+
+# The Beamtalk that the factory is built with: the one that CI tests with.
+BEAMTALK=0.10.0
+
+OPT=/opt/factory
+ETC=/etc/factory
+SRV=/srv/factory
+DATA=$SRV/data
+HOMES=$SRV/home
+BUILDS=$SRV/build
+STATE=/var/lib/factory-server
+BACKUPS=/var/backups/factory
+LOCAL=$OPT/local
+MISE=/usr/local/share/mise # as the agents see it: $LOCAL/share/mise
+UNITS="factory.service factory-prepare.service factory-nightly.service factory-nightly.timer factory-watch.service
+  factory-watch.timer factory-failed@.service"
+SYSTEMD=/etc/systemd/system
+TABLE="inet factory_server"
+# What Beamtalk's checks and this script need of Ubuntu.
+PACKAGES="sudo ca-certificates curl wget git gh jq gettext-base htop strace socat netcat-openbsd lsof
+  unzip shellcheck procps psmisc iproute2 nftables e2fsprogs python3 python3-yaml build-essential pkg-config libssl-dev
+  libncurses-dev xz-utils openssl tar"
+
+usage() {
+  cat <<'T'
+usage: sudo factory-server [--yes] <command>
+
+  look              say what setup would do here, and what is in its way; changes nothing
+  setup             make the users, install the tools and the factory, start it
+  keys [NAME]...    ask for the keys and store them; without names for all that are usual
+  remote            show the dashboard on your own devices, through Tailscale
+  remote off        take only that away again
+  check             what is running, and what is wrong
+
+  update            back up, take the newest factory, then the newest tools and definition
+  back              go back to what ran before the last update
+  backup            write a backup of the history now
+  backup-to DIR     copy each backup to a directory on another machine's disk too, or `off`
+  restore FILE      put the history of a backup in place of the present one
+
+  run COMMAND...    run a command as the agents would, such as `codex login --device-auth`
+  uninstall         take everything of the factory away, but for the backups
+
+  --yes answers the questions with yes, for scripts.
+T
+}
+
+say() { printf '%s\n' "$*"; }
+step() { printf '\n== %s\n' "$*"; }
+die() { printf 'factory-server: %s\n' "$*" >&2; exit 1; }
+
+YES=
+ask() { # question; goes on only after a yes
+  [ -z "$YES" ] || return 0
+  [ -t 0 ] || die "$1 Run it in a terminal to answer, or with --yes."
+  local answer
+  read -r -p "$1 [y/N] " answer
+  case "$answer" in y | Y | yes) ;; *) die "stopped; nothing more was changed" ;; esac
+}
+
+# --- Settings ---
+
+# Where the parts come from. A line NAME=value in /etc/factory/server.conf changes one.
+FACTORY_REPO=https://github.com/jamesc/beamtalk-factory.git
+FACTORY_REF=main
+DEFINITION_REPO=https://github.com/jamesc/beamtalk.git
+DEFINITION_REF=main
+DEFINITION_DIR=factory
+PERMISSIONS_EXAMPLE=docs/development/factory-permissions.example.yaml
+TOOLS_SCRIPT=scripts/setup-cloud.sh
+KEYS="GH_TOKEN LINEAR_API_KEY LINEAR_WRITE_KEY CLAUDE_CODE_OAUTH_TOKEN"
+KEEP_DAYS=
+KEEP_BACKUPS=14
+KEEP_VERSIONS=3
+DISK_PERCENT=85
+DISK_FREE_GB=20
+# Empty: worked out from what is free at the first setup, and then written to server.conf.
+DISK_GB=
+MEMORY_GB=
+CPU_PERCENT=
+# What the agents may reach all the same: ports of other apps on this machine, and private addresses.
+ALLOW_PORTS=
+ALLOW_NET=
+BACKUP_COPY=
+# shellcheck disable=SC1091
+[ ! -r $ETC/server.conf ] || . $ETC/server.conf
+
+setting() { # name, default: from factory.env
+  local found
+  found=$(sed -n "s/^$1=//p" $ETC/factory.env 2>/dev/null | tail -1)
+  printf '%s' "${found:-$2}"
+}
+
+# --- Small helpers ---
+
+# A command with the disk, the network and the limits that the service has, and with its PATH. The
+# agents can change what is in the user's home, so nothing of the user runs outside of that.
+VIEW_CHANGE=(-e '')
+inside() { # user, command...
+  local user=$1 home=/root line props=()
+  shift
+  [ "$user" = root ] || home=$(getent passwd "$user" | cut -d: -f6)
+  while read -r line; do props+=(-p "$line"); done < <(sed "${VIEW_CHANGE[@]}" "$HERE/view.conf" | grep '^[A-Z][A-Za-z]*=')
+  [ ! -t 0 ] || [ ! -t 1 ] || [ -z "${TERMINAL:-}" ] || props+=(--pty)
+  [[ " ${props[*]} " == *" --pty "* ]] || props+=(--pipe)
+  # Not the lock, or a program that stays behind would hold it.
+  systemd-run --quiet --wait --collect --service-type=exec "${props[@]}" -p "User=$user" -p "WorkingDirectory=$home" -- \
+    /usr/bin/env -i HOME="$home" USER="$user" LOGNAME="$user" SHELL=/bin/bash LANG=C.UTF-8 TERM="${TERM:-dumb}" \
+    PATH="$home/.cargo/bin:$MISE/shims:/usr/local/bin:/usr/bin:/bin" \
+    ${HTTPS_PROXY:+HTTPS_PROXY="$HTTPS_PROXY"} ${https_proxy:+https_proxy="$https_proxy"} \
+    ${NO_PROXY:+NO_PROXY="$NO_PROXY"} ${no_proxy:+no_proxy="$no_proxy"} "$@" 9>&-
+}
+
+# As one step, so that nobody ever finds the link missing.
+point() { # link, target
+  ln -sfn "$2" "$1.new"
+  mv -T "$1.new" "$1"
+}
+
+pointed() { basename "$(readlink "$1" 2>/dev/null || true)"; }
+
+warn_owner() { # name, text; no text takes the warning back
+  mkdir -p $STATE/notices
+  if [ -n "${2:-}" ]; then
+    printf '%s\n' "$2" >"$STATE/notices/.$1"
+    mv "$STATE/notices/.$1" "$STATE/notices/$1.txt"
+    printf '<4>%s\n' "$2" >&2
+  else
+    rm -f "${STATE:?}/notices/${1:?}.txt"
+  fi
+}
+
+# Only one that changes something at a time: the timers, and a person.
+only_one() { # seconds to wait
+  mkdir -p $STATE
+  exec 9>$STATE/lock
+  flock -w "${1:-0}" 9 || die "another factory-server command is running"
+}
+
+# --- What comes from git ---
+
+fetch() { # name, address, branch, tag or commit; prints the commit
+  local dir=$OPT/src/$1 commit
+  mkdir -p $OPT/src
+  [ -d "$dir" ] || git init -q --bare "$dir"
+  git -C "$dir" fetch -q --force --depth 1 "$2" "$3" || die "can't fetch $3 from $2"
+  commit=$(git -C "$dir" rev-parse 'FETCH_HEAD^{commit}')
+  # Without a name, git would delete it one day, and a second `setup` needs it.
+  git -C "$dir" update-ref "refs/kept/$commit" "$commit"
+  printf '%s\n' "$commit"
+}
+
+export_tree() { # name, commit, directory, paths...; only those that the commit has
+  local name=$1 commit=$2 dir=$3 path have=()
+  shift 3
+  for path in "$@"; do
+    if git -C "$OPT/src/$name" cat-file -e "$commit:$path" 2>/dev/null; then have+=("$path"); fi
+  done
+  mkdir -p "$dir"
+  if [ $# -gt 0 ] && [ ${#have[@]} -eq 0 ]; then return 0; fi
+  git -C "$OPT/src/$name" archive "$commit" "${have[@]}" | tar -x -C "$dir"
+}
+
+# --- Setting up ---
+
+need_ubuntu() {
+  local ID='' VERSION_ID=''
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  [ "$ID" = ubuntu ] || die "this is for Ubuntu, and here is $ID"
+  case "$(uname -m)" in
+    x86_64) ;;
+    aarch64) die "ARM isn't supported yet, as Beamtalk has no release for Linux on ARM" ;;
+    *) die "this is for x86_64, not for $(uname -m)" ;;
+  esac
+  [ "$VERSION_ID" = 24.04 ] || ask "This was tried on Ubuntu 24.04 and not on $VERSION_ID. Go on?"
+}
+
+missing_packages() {
+  local name
+  for name in $PACKAGES; do
+    dpkg-query -W -f='${Status}' "$name" 2>/dev/null | grep -q 'ok installed' || echo "$name"
+  done
+}
+
+free_gb() { df -BG --output=avail "$1" | tail -1 | tr -dc 0-9; }
+
+taken() { ss -Hltn "sport = :$1" | grep -q .; } # port
+
+free_port() { # from
+  local port=$1
+  while taken "$port"; do port=$((port + 1)); done
+  echo "$port"
+}
+
+# Chosen once: at the first setup, and at the first `remote`, as the factory takes it that other devices
+# are to come in as soon as one of its settings for that is there.
+dashboard_port() {
+  local port
+  port=$(setting FACTORY_DASHBOARD_PORT '')
+  echo "${port:-$(free_port 8630)}"
+}
+remote_port() {
+  local port
+  port=$(setting FACTORY_REMOTE_PORT '')
+  echo "${port:-$(free_port 8631)}"
+}
+
+# What is there already, but not by this script, is somebody else's.
+in_the_way() {
+  local thing
+  [ ! -e $STATE/ours ] || return 0
+  for thing in factory factory-build; do ! id $thing >/dev/null 2>&1 || echo "the user $thing"; done
+  for thing in $OPT $STATE /usr/local/bin/factory /usr/local/sbin/factory-server $SYSTEMD/factory.service \
+    $SYSTEMD/factory.slice $SYSTEMD/srv-factory.mount; do
+    [ ! -e $thing ] || echo "$thing"
+  done
+  # A disk that the owner put there is empty but for this.
+  if find $SRV -mindepth 1 -maxdepth 1 ! -name lost+found 2>/dev/null | grep -q .; then echo "$SRV, which isn't empty"; fi
+}
+
+# Whoever may talk to Docker is root on this machine.
+too_mighty() {
+  local group socket
+  id factory >/dev/null 2>&1 || return 0
+  for group in $(id -nG factory); do
+    case "$group" in docker | podman | lxd | incus | libvirt | kvm | disk | sudo | adm | root)
+      echo "the user factory is in the group $group, which can be as good as root: sudo gpasswd -d factory $group" ;;
+    esac
+  done
+  for socket in /run/docker.sock /run/podman/podman.sock /run/containerd/containerd.sock; do
+    if [ -S $socket ] && runuser -u factory -- test -w $socket; then echo "every user may write to $socket, and so is as good as root"; fi
+  done
+  if curl -fsS -m 2 http://127.0.0.1:2375/version >/dev/null 2>&1; then
+    echo "Docker answers on port 2375 without a password, which is as good as root for every program here"
+  fi
+}
+
+# How much the factory may take. Only what isn't in server.conf is worked out.
+sizes() {
+  local memory
+  memory=$(awk '/^MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo)
+  [ -n "$MEMORY_GB" ] || MEMORY_GB=$((memory >= 20 ? 16 : 9))
+  RUNS=$((MEMORY_GB >= 16 ? 2 : 1))
+  MEMORY_NOTE='' DISK_NOTE=''
+  [ "$memory" -ge "$MEMORY_GB" ] || [ -e $STATE/ours ] ||
+    MEMORY_NOTE="Only $memory GB of memory are free now, and one task of Beamtalk takes up to 7."
+  if [ -z "$DISK_GB" ]; then
+    if mountpoint -q $SRV; then DISK_GB=0; else DISK_GB=$(($(free_gb /var/lib) * 2 / 3)); fi
+    [ "$DISK_GB" -le 200 ] || DISK_GB=200
+    [ "$DISK_GB" = 0 ] || [ "$DISK_GB" -ge 40 ] ||
+      DISK_NOTE="$DISK_GB GB is too little: a task of Beamtalk takes up to 19. Free some, or put DISK_GB=<number> into $ETC/server.conf"
+  fi
+  # A task of Beamtalk leaves up to 19 GB behind until it is removed.
+  local room=$DISK_GB
+  [ "$room" != 0 ] || room=$(free_gb "$( [ -d $SRV ] && echo $SRV || echo /srv)")
+  [ -n "$KEEP_DAYS" ] || KEEP_DAYS=$((room < 100 ? 1 : room < 160 ? 3 : 7))
+}
+
+look() {
+  local found packages upgrades
+  sizes
+  found=$(in_the_way)
+  [ -z "$found" ] || die "this is there already, and not by this script, so nothing was changed:
+$found"
+  packages=$(missing_packages | xargs)
+  say "What setup does on this server:"
+  say "  users        factory, for the service and its agents, and factory-build. Neither may use sudo or Docker"
+  if [ "$DISK_GB" = 0 ]; then
+    say "  disk         $SRV as it is, without a limit of its own"
+  else
+    say "  disk         $DISK_GB GB of the $(free_gb /var/lib) that are free, taken at once, as $SRV; it can't grow by itself"
+  fi
+  say "               about 2 GB more in /opt/factory, for the factory and the agents' tools"
+  say "  limits       $MEMORY_GB GB of memory for $RUNS at a time, and other apps go first if the processors are busy"
+  say "  packages     ${packages:-none, all are there}"
+  if [ -n "$packages" ]; then
+    # shellcheck disable=SC2086
+    if found=$(apt-get -s install --no-upgrade --no-remove --no-install-recommends $packages 2>/dev/null); then
+      upgrades=$(sed -n 's/^Inst \([^ ]*\) \[.*/\1/p' <<<"$found" | xargs)
+      [ -z "$upgrades" ] || say "               and Ubuntu's newer version of these, which they need: $upgrades" \
+        "(to choose the time for that yourself, update the server first)"
+    else
+      say "               What else they need shows only after sudo apt-get update"
+    fi
+  fi
+  say "  commands     factory in /usr/local/bin, factory-server in /usr/local/sbin, a line at the login"
+  say "  port         $(dashboard_port), on this machine only, and one more after \`remote\`"
+  say "  firewall     a table of its own, $TABLE, which counts for these two users only"
+  say "  left alone   Docker, Tailscale, the rules of the firewall, automatic updates, and the system's Node, Python and Erlang"
+  [ -z "$MEMORY_NOTE" ] || say "  careful      $MEMORY_NOTE"
+  [ -z "$DISK_NOTE" ] || die "$DISK_NOTE"
+}
+
+cmd_look() {
+  need_ubuntu
+  look
+}
+
+# Only what is missing. needrestart, which Ubuntu Server has, would restart services of other apps.
+packages() {
+  local missing before
+  missing=$(missing_packages | xargs)
+  [ -n "$missing" ] || return 0
+  step "Packages of Ubuntu"
+  export NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive
+  apt-get update -q || say "not every package source could be read; going on"
+  before=$(dpkg-query -W -f='${db:Status-Abbrev}${binary:Package}\n' | grep '^ii' | sort)
+  # shellcheck disable=SC2086
+  apt-get install -y -q --no-upgrade --no-remove --no-install-recommends $missing
+  comm -13 <(echo "$before") <(dpkg-query -W -f='${db:Status-Abbrev}${binary:Package}\n' | grep '^ii' | sort) |
+    sed 's/^ii *//' >>$STATE/packages
+}
+
+# A file as a disk: so the factory can't fill the disk of the others, nor they the factory's.
+disk() {
+  local image=$STATE/disk.img now
+  if [ "$DISK_GB" != 0 ] && ! grep -q "^What=$image" $SYSTEMD/srv-factory.mount 2>/dev/null; then
+    step "A disk of $DISK_GB GB for the factory"
+    fallocate -l "${DISK_GB}G" $image
+    chmod 600 $image
+    mkfs.ext4 -q -m 0 -L factory $image
+    cat >$SYSTEMD/srv-factory.mount <<T
+# Made by factory-server.
+[Unit]
+Description=The factory's disk
+
+[Mount]
+What=$image
+Where=$SRV
+Type=ext4
+Options=loop,noatime,nodev
+T
+    systemctl daemon-reload
+  fi
+  [ -f $image ] || return 0
+  mountpoint -q $SRV || systemctl start srv-factory.mount
+  now=$(($(stat -c %s $image) / 1073741824))
+  if [ "$DISK_GB" -gt "$now" ]; then
+    step "The factory's disk grows from $now to $DISK_GB GB"
+    fallocate -l "${DISK_GB}G" $image
+    now=$(findmnt -no SOURCE $SRV)
+    losetup -c "$now"
+    resize2fs "$now"
+  fi
+}
+
+users() {
+  local trouble
+  step "Users"
+  install -d -m 755 $OPT $OPT/versions $OPT/definitions $LOCAL $LOCAL/bin $ETC $STATE/notices $SRV
+  install -d -m 700 $BACKUPS
+  id factory >/dev/null 2>&1 || useradd --no-create-home --home-dir $HOMES --shell /bin/bash factory
+  id factory-build >/dev/null 2>&1 ||
+    useradd --system --no-create-home --home-dir $BUILDS --shell /usr/sbin/nologin factory-build
+  install -d -m 700 -o factory -g factory $DATA $HOMES
+  install -d -m 700 -o factory-build -g factory-build $BUILDS
+  install -d -m 1777 $SRV/tmp
+  trouble=$(too_mighty)
+  [ -z "$trouble" ] || die "$trouble"
+  say "factory runs the service and its agents, factory-build builds it"
+}
+
+# What `just ci-changed` needs, by the script of the repository that the factory works on. The
+# part for all runs as root, and Rust, which adds to itself, as the user. That script is made for a
+# container: it adds package sources, changes everybody's PATH and removes another Erlang. So it sees
+# the disk as the agents do, where only /usr/local, which is ours, can be written to. All packages that
+# it wants are there before, and Node, for which it would add a source.
+tools() { # commit of the definition's repository
+  local commit=$1 wanted src=$OPT/tools claude codex user file
+  claude=$(pinned claude)
+  codex=$(pinned codex)
+  wanted="claude $claude codex $codex"
+  for file in "$TOOLS_SCRIPT" .tool-versions rust-toolchain.toml; do
+    wanted="$wanted $(git -C $OPT/src/definition rev-parse -q --verify "$commit:$file" 2>/dev/null || echo none)"
+  done
+  [ "$(cat $STATE/tools 2>/dev/null)" != "$wanted" ] || return 0
+  step "Tools, for the agents and the checks"
+  rm -rf "${OPT:?}/tools"
+  export_tree definition "$commit" $src "$TOOLS_SCRIPT" .tool-versions rust-toolchain.toml
+  local root_view=(-e 's|^\(BindReadOnlyPaths=.*\) /opt/factory/local:/usr/local|\1|'
+    -e "\$a BindPaths=$LOCAL:/usr/local" -e '$a TemporaryFileSystem=/etc/profile.d /root')
+  node_js "$(awk '$1 == "nodejs" { print $2 }' $src/.tool-versions 2>/dev/null)"
+  if [ -f "$src/$TOOLS_SCRIPT" ]; then
+    VIEW_CHANGE=("${root_view[@]}")
+    inside root env SKIP_RUST=1 SKIP_RUST_TOOLS=1 SKIP_SKILLS=1 CLAUDE_PROJECT_DIR=$src MISE_DATA_DIR=$MISE \
+      bash "$src/$TOOLS_SCRIPT" </dev/null || die "$TOOLS_SCRIPT failed, see above"
+    VIEW_CHANGE=(-e '')
+    if [ -f $src/.tool-versions ]; then
+      for user in factory factory-build; do link_mise $user; done
+    fi
+    user_tools factory
+  fi
+  VIEW_CHANGE=("${root_view[@]}")
+  inside root npm install -g --prefix /usr/local --no-fund --no-audit --allow-scripts=@anthropic-ai/claude-code \
+    "@anthropic-ai/claude-code@$claude" "@openai/codex@$codex" </dev/null
+  VIEW_CHANGE=(-e '')
+  inside factory claude --version
+  inside factory codex --version
+  echo "$wanted" >$STATE/tools
+}
+
+node_js() { # version
+  local version=${1:-22.22.2} name tmp from=https://nodejs.org/dist
+  [ "$($LOCAL/bin/node --version 2>/dev/null)" != "v$version" ] || return 0
+  name=node-v$version-linux-x64.tar.xz
+  tmp=$(mktemp -d)
+  curl -fsSL --proto '=https' --retry 3 -o "$tmp/$name" "$from/v$version/$name"
+  curl -fsSL --proto '=https' --retry 3 -o "$tmp/sums" "$from/v$version/SHASUMS256.txt"
+  (cd "$tmp" && grep " $name\$" sums | sha256sum -c --quiet) || die "the download of Node.js $version is damaged"
+  tar -xJf "$tmp/$name" --no-same-owner --strip-components=1 -C $LOCAL
+  rm -rf "${tmp:?}"
+}
+
+user_tools() { # user
+  inside "$1" env SKIP_ERLANG=1 SKIP_ELIXIR=1 SKIP_NODE=1 SKIP_SKILLS=1 CLAUDE_PROJECT_DIR=$OPT/tools \
+    MISE_DATA_DIR=$MISE bash "$OPT/tools/$TOOLS_SCRIPT" </dev/null ||
+    die "$TOOLS_SCRIPT failed for the user $1, see above"
+  [ ! -f $OPT/tools/rust-toolchain.toml ] ||
+    inside "$1" sh -c "cd $OPT/tools && rustup show" >/dev/null || die "rustup failed for the user $1"
+}
+
+# Programs that agents start have no variable that says where mise keeps its tools, and no version
+# outside of a checkout. So each home has a link and the versions. mise reads no settings of a directory
+# that nobody trusts, and then finds no Erlang either.
+link_mise() { # user
+  {
+    printf '[settings]\ntrusted_config_paths = ["%s", "%s"]\n[tools]\n' $DATA/workspaces $BUILDS
+    awk '$1 ~ /^(erlang|elixir|rebar)$/ { print $1 " = \"" $2 "\"" }' $OPT/tools/.tool-versions
+  } | inside "$1" sh -c "mkdir -p .local/share .config/mise && cat >.config/mise/config.toml &&
+    { [ -e .local/share/mise ] || ln -s $MISE .local/share/mise; }"
+}
+
+# The version of an agent's program that this factory was checked with.
+pinned() { # claude or codex
+  local found
+  found=$(sed -n "s/^ *class $1 -> String => \"\(.*\)\".*/\1/p" "$HERE/../cli/src/image_recipe.bt")
+  [ -n "$found" ] || die "image_recipe.bt names no version of $1"
+  printf '%s' "$found"
+}
+
+# --- The versions of the factory ---
+
+beamtalk() { # installs it if it is missing; it is only for building
+  local dir=$OPT/beamtalk/$BEAMTALK tmp
+  [ ! -x "$dir/bin/beamtalk" ] || return 0
+  step "Beamtalk $BEAMTALK, to build the factory with"
+  mkdir -p $OPT/beamtalk
+  tmp=$(mktemp)
+  curl -fsSL --proto '=https' --retry 3 -o "$tmp" \
+    "https://github.com/jamesc/beamtalk/releases/download/v$BEAMTALK/install.sh"
+  sh "$tmp" --version "v$BEAMTALK" --prefix "$dir" </dev/null
+  rm -f "${tmp:?}"
+  "$dir/bin/beamtalk" --version
+}
+
+copy_built() { # from factory-build's directory, to a new one that belongs to root
+  rm -rf "${2:?}.new"
+  mkdir -p "$2.new"
+  inside factory-build tar -c -C "$1" . | tar -x --no-same-owner --no-same-permissions -C "$2.new"
+  chmod -R go-w "$2.new"
+  rm -rf "${2:?}"
+  mv "$2.new" "$2"
+}
+
+build() { # commit of the factory
+  local commit=$1 dir=$OPT/versions/$1 src=$BUILDS/factory
+  [ ! -d "$dir" ] || return 0
+  beamtalk
+  step "The factory, version ${commit:0:12}"
+  rm -rf "${BUILDS:?}/factory"
+  export_tree factory "$commit" "$src"
+  chown -R factory-build: "$src"
+  inside factory-build env BT=$OPT/beamtalk/$BEAMTALK/bin sh -ec '
+    PATH=$BT:$PATH; cd "$1"
+    beamtalk release --output built
+    cd cli
+    beamtalk build --escript --entry "FactoryCommand main:" -o ../built/bin/factory-cli' - "$src"
+  # Two things that a release lacks: the helper with which Beamtalk starts programs, and the file with
+  # which an escript, such as our command, starts.
+  inside factory-build sh -ec 'cp "$2/beamtalk-exec" "$1/bin/"
+    cp "$1"/erts-*/bin/start_clean.boot "$1/bin/no_dot_erlang.boot"' - "$src/built" $OPT/beamtalk/$BEAMTALK/bin
+  export_tree factory "$commit" "$BUILDS/parts" server cli/src/image_recipe.bt
+  inside factory-build cp -r "$BUILDS/parts/." "$src/built/"
+  copy_built "$src/built" "$dir"
+  rm -rf "${BUILDS:?}/factory" "${BUILDS:?}/parts"
+}
+
+# The definition is a copy without git, and belongs to root, so that no agent can change it.
+place_definition() { # commit
+  local dir=$OPT/definitions/$1
+  [ ! -d "$dir" ] || return 0
+  rm -rf "${dir:?}.new"
+  export_tree definition "$1" "$dir.new" "$DEFINITION_DIR"
+  [ -f "$dir.new/$DEFINITION_DIR/factory.yaml" ] || die "$DEFINITION_REPO has no $DEFINITION_DIR/factory.yaml"
+  if git -C $OPT/src/definition cat-file -e "$1:$PERMISSIONS_EXAMPLE" 2>/dev/null; then
+    git -C $OPT/src/definition show "$1:$PERMISSIONS_EXAMPLE" >"$dir.new/permissions.example.yaml"
+  fi
+  mv "$dir.new" "$dir"
+}
+
+# Units and commands are those of the version that runs.
+install_units() {
+  local unit here=$OPT/current/server
+  for unit in $UNITS; do install -m 644 "$here/$unit" "$SYSTEMD/$unit"; done
+  install -D -m 644 $here/view.conf $SYSTEMD/factory.service.d/view.conf
+  slice_unit >$SYSTEMD/factory.slice
+  install -m 755 $here/factory-as-user /usr/local/bin/factory
+  install -d /etc/update-motd.d
+  install -m 755 $here/login-notice /etc/update-motd.d/60-factory
+  ln -sfn $here/factory-server /usr/local/sbin/factory-server
+  systemctl daemon-reload
+}
+
+# The private networks: the server's own, Docker's, the tailnet with your other devices, and the
+# address where a provider hands out secrets.
+PRIVATE4="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10"
+PRIVATE6="fc00::/7 fe80::/10"
+
+# Those that aren't on this machine. Most Ubuntu servers have none.
+resolvers() { awk '$1 == "nameserver" && $2 !~ /^127\.|^::1$/ { sub(/%.*/, "", $2); print $2 }' /etc/resolv.conf; }
+
+slice_unit() {
+  [ -n "$MEMORY_GB" ] || sizes
+  cat <<T
+# Made by factory-server from server.conf: how much the factory may take, with all that it starts.
+[Unit]
+Description=The factory and its agents
+
+[Slice]
+MemoryMax=${MEMORY_GB}G
+MemorySwapMax=1G
+TasksMax=16384
+# The normal weight is 100: if all want the processor or the disk, the other apps get most of it.
+CPUWeight=20
+IOWeight=20
+${CPU_PERCENT:+CPUQuota=$CPU_PERCENT%}
+IPAddressDeny=$PRIVATE4 $PRIVATE6
+IPAddressAllow=$(resolvers | xargs) $ALLOW_NET
+T
+}
+
+# systemd can't tell the ports of this machine apart, so nftables does, in a table that is ours alone
+# and counts for our users alone. Other apps' ports come and go, so this runs each minute.
+fence() {
+  local theirs rules resolver family
+  # A listener of another user, but no name server, and not epmd, which all Erlang programs share.
+  theirs=$(ss -Hlntue | awk -v a="uid:$(id -u factory)" -v b="uid:$(id -u factory-build)" -v ours=" $ALLOW_PORTS " '
+    { for (i = 7; i <= NF; i++) if ($i == a || $i == b) next
+      port = $5; sub(/.*:/, "", port)
+      if (port != 53 && port != 4369 && !index(ours, " " port " ")) print $1 " . " port }' | sort -u | paste -sd,)
+  rules="table $TABLE
+delete table $TABLE
+table $TABLE {
+  set theirs { type inet_proto . inet_service; ${theirs:+elements = { $theirs \}} }
+  chain out {
+    type filter hook output priority 0; policy accept;
+    meta skuid != { factory, factory-build } accept
+    oifname != \"lo\" ct direction reply counter drop comment \"nobody outside reaches a program of an agent\"
+    oifname \"lo\" ct state new meta l4proto . th dport @theirs counter reject comment \"other apps on this machine\""
+  for resolver in $(resolvers); do
+    family=ip
+    [[ $resolver != *:* ]] || family=ip6
+    rules="$rules
+    $family daddr $resolver th dport 53 accept"
+  done
+  for resolver in $ALLOW_NET; do
+    family=ip
+    [[ $resolver != *:* ]] || family=ip6
+    rules="$rules
+    $family daddr $resolver accept"
+  done
+  # systemd says the same for the service. This is also for what the user starts elsewhere. Without a
+  # word on "lo": Docker sends what goes to a port on this machine's own address on to its network, and
+  # the kernel calls that "lo" still.
+  rules="$rules
+    ip daddr { ${PRIVATE4// /, } } counter reject comment \"private networks\"
+    ip6 daddr { ${PRIVATE6// /, } } counter reject"
+  rules="$rules
+  }
+}"
+  if [ "$rules" != "$(cat /run/factory-fence 2>/dev/null)" ] || ! nft list table $TABLE >/dev/null 2>&1; then
+    nft -f - <<<"$rules"
+    printf '%s\n' "$rules" >/run/factory-fence
+  fi
+}
+
+# For the unit, before each start. What fails here keeps the service from starting.
+cmd_prepare() {
+  local trouble
+  [ ! -f $STATE/disk.img ] || mountpoint -q $SRV || die "the disk $SRV isn't mounted"
+  trouble=$(too_mighty)
+  [ -z "$trouble" ] || die "$trouble"
+  fence
+  # The temporary files of agents that are gone.
+  find ${SRV:?}/tmp -mindepth 1 -delete || true
+}
+
+settings_files() {
+  local name
+  step "Settings in $ETC"
+  [ -f $ETC/factory.env ] || cat >$ETC/factory.env <<T
+# Settings of the factory; its README lists them all, under "Running". No keys in here: those are
+# in keys.env, by \`sudo factory-server keys\`. After a change: sudo systemctl restart factory
+FACTORY_ROOT=$OPT/definition/$DEFINITION_DIR
+FACTORY_DATA=$DATA
+FACTORY_PERMISSIONS=$ETC/permissions.yaml
+FACTORY_SERVER=$STATE
+# Agents at the same time. Each needs 7 GB of memory if it works on Beamtalk.
+FACTORY_MAX_RUNS=$RUNS
+FACTORY_DASHBOARD_PORT=$(dashboard_port)
+# Its own list of Erlang programs, or stopping the factory could take another app's away.
+ERL_EPMD_PORT=$(free_port 8640)
+T
+  [ -f $ETC/server.conf ] ||
+    echo "# The settings of factory-server, as NAME=value. docs/server.md lists them." >$ETC/server.conf
+  for name in DISK_GB MEMORY_GB KEEP_DAYS; do
+    grep -q "^$name=" $ETC/server.conf || echo "$name=${!name}" >>$ETC/server.conf
+  done
+  if [ ! -f $ETC/permissions.yaml ]; then
+    if [ -f $OPT/definition/permissions.example.yaml ]; then
+      cp $OPT/definition/permissions.example.yaml $ETC/permissions.yaml
+      say "$ETC/permissions.yaml is the example of the definition: read it, it says what agents may do"
+    else
+      echo 'default: {level: edit}' >$ETC/permissions.yaml
+    fi
+    chown root:factory $ETC/permissions.yaml
+    chmod 640 $ETC/permissions.yaml
+  fi
+  [ -f $ETC/keys.env ] || install -m 600 /dev/null $ETC/keys.env
+  chown root:root $ETC/keys.env
+  chmod 600 $ETC/keys.env
+}
+
+cmd_setup() {
+  need_ubuntu
+  look
+  say ""
+  say "Without containers, an agent can read all that the service can, its keys too. The guide says" \
+    "what else it can reach on this server."
+  ask "Go on?"
+  mkdir -p $STATE
+  only_one
+  touch $STATE/ours
+  packages
+  disk
+  users
+  local factory definition
+  factory=$(fetch factory "$FACTORY_REPO" "$FACTORY_REF")
+  definition=$(fetch definition "$DEFINITION_REPO" "$DEFINITION_REF")
+  # A second run mends what is there. Newer versions are for `update`.
+  [ ! -e $OPT/current ] || factory=$(pointed $OPT/current)
+  [ ! -e $OPT/definition ] || definition=$(pointed $OPT/definition)
+  slice_unit >$SYSTEMD/factory.slice
+  systemctl daemon-reload
+  fence
+  tools "$definition"
+  build "$factory"
+  place_definition "$definition"
+  point $OPT/definition "definitions/$definition"
+  point $OPT/current "versions/$factory"
+  settings_files
+  install_units
+  remember
+  # After a change of server.conf.
+  systemctl daemon-reload
+  step "Start"
+  systemctl enable -q --now factory-nightly.timer factory-watch.timer
+  systemctl enable -q factory.service
+  start_again || { why_down; die "the factory didn't start"; }
+  say "The factory runs, and starts again after a reboot." \
+    "Next: sudo factory-server keys, then sudo factory-server check"
+}
+
+# --- Keys ---
+
+cmd_keys() {
+  [ -f $ETC/keys.env ] || die "run setup first"
+  local name value next names=("$@")
+  # shellcheck disable=SC2206
+  [ ${#names[@]} -gt 0 ] || names=($KEYS)
+  for name in "${names[@]}"; do [[ $name =~ ^[A-Z][A-Z0-9_]*$ ]] || die "a key has a name like GH_TOKEN"; done
+  only_one
+  # For the whole time, as a terminal shows at once what is pasted between two questions.
+  if [ -t 0 ]; then
+    trap 'stty echo' EXIT
+    stty -echo
+  fi
+  say "Paste each key and press Enter. Nothing shows. Only Enter leaves a key as it is," \
+    "and a - takes it away."
+  for name in "${names[@]}"; do
+    if grep -q "^$name=" $ETC/keys.env; then printf '%s (is set): ' "$name"; else printf '%s (not set): ' "$name"; fi
+    IFS= read -rs value || true
+    echo
+    [ -n "$value" ] || continue
+    # What systemd would read in another way than it was typed is refused.
+    [[ $value =~ ^[A-Za-z0-9._~+/=:@-]+$ ]] || die "$name has a character that no key has; it is left as it was"
+    next=$(mktemp $ETC/.keys.XXXXXX) # with mode 600
+    grep -v "^$name=" $ETC/keys.env >"$next" || true
+    [ "$value" = - ] || printf '%s=%s\n' "$name" "$value" >>"$next"
+    mv "$next" $ETC/keys.env
+  done
+  say "They count from the next start: sudo systemctl restart factory"
+}
+
+# --- Health ---
+
+port() { setting FACTORY_DASHBOARD_PORT 8630; }
+
+# What the running service says of itself, if it is this one.
+service_says() {
+  curl -fsS -m 20 "http://127.0.0.1:$(port)/api/service" 2>/dev/null |
+    jq -e --arg data "$(setting FACTORY_DATA $DATA)" 'select(.data == $data)' 2>/dev/null
+}
+
+# For the unit: a start counts once the service answers. systemd gives the process.
+cmd_ready() {
+  local tries
+  if [ "$(port)" = off ]; then sleep 5; return 0; fi
+  for tries in $(seq 170); do
+    [ -z "${MAINPID:-}" ] || kill -0 "$MAINPID" 2>/dev/null || exit 1
+    if service_says >/dev/null; then return 0; fi
+    sleep 1
+  done
+  die "no answer on port $(port) after $tries tries"
+}
+
+# Whatever failed before doesn't count, or systemd would refuse after too many starts.
+start_again() {
+  systemctl reset-failed factory 2>/dev/null || true
+  systemctl restart factory
+}
+
+why_down() { # the lines of the last start that tell the reason, without what follows from it
+  local all said
+  all=$(journalctl -u factory -u factory-prepare --no-pager -o cat -n 400)
+  said=$(grep -a 'factory: \|factory-server: \|already\|format' <<<"$all" | tail -8) || said=$(tail -8 <<<"$all")
+  printf '%s\n' "$said" "All of it: sudo journalctl -u factory" >&2
+}
+
+definition_trouble() { service_says | jq -r '.problems[]' | grep '^definition' || true; }
+
+cmd_check() {
+  local bad=0 found name
+  if systemctl is-active -q factory; then
+    say "service      runs since $(systemctl show -p ActiveEnterTimestamp --value factory)," \
+      "$(systemctl show -p NRestarts --value factory) restarts by itself"
+  else
+    say "service      doesn't run"
+    why_down
+    bad=1
+  fi
+  say "factory      $(pointed $OPT/current)"
+  say "definition   $(pointed $OPT/definition) of $DEFINITION_REPO"
+  for name in $KEYS; do
+    if grep -q "^$name=" $ETC/keys.env; then found="set"; else found="not set"; fi
+    say "key          $name is $found"
+  done
+  found=$(find $BACKUPS -name 'factory-*.tar.gz' -printf '%f\n' | sort | tail -1)
+  say "last backup  ${found:-none yet}"
+  # A server with other apps listens to the outside. The agents' programs are ours to look at.
+  found=$(ss -Hltnpe | grep -E "uid:($(id -u factory)|$(id -u factory-build))( |\$)" |
+    awk '$4 !~ /^(127\.|\[::1\]|\[::ffff:127\.)/ { print "  " $4, $6 }')
+  if [ -n "$found" ]; then
+    say "network      an agent's program listens to all; the firewall lets nobody in:"
+    say "$found"
+  fi
+  if nft list table $TABLE >/dev/null 2>&1; then
+    say "network      the agents can't reach other apps' ports, nor private networks"
+  else
+    say "network      the table $TABLE is gone, so agents reach other apps' ports"
+    bad=1
+  fi
+  found=$(too_mighty)
+  [ -z "$found" ] || { say "warning      $found"; bad=1; }
+  say "disk         $(df -BG --output=used,size,pcent $DATA | tail -1 | xargs | awk '{ print $1 " of " $2 " used, " $3 }')"
+  # Without what the kernel only keeps of files as long as nobody needs the memory.
+  found=$(awk '/^anon / { print int($2 / 1048576) }' /sys/fs/cgroup/factory.slice/memory.stat 2>/dev/null) || true
+  [ -z "$found" ] || say "memory       $found MB of $MEMORY_GB GB used"
+  for name in "$STATE"/notices/*.txt; do
+    [ -e "$name" ] || continue
+    say "warning      $(cat "$name")"
+    bad=1
+  done
+  if systemctl is-active -q factory; then
+    say ""
+    say "What tasks need (factory check):"
+    /usr/local/bin/factory check || bad=1
+  fi
+  return $bad
+}
+
+# --- Updating and going back ---
+
+now_runs() { echo "$(pointed $OPT/current) $(pointed $OPT/definition)"; }
+
+# A line for each state that ran: factory, definition. The last is the present one.
+remember() {
+  [ "$(tail -n 1 $STATE/history 2>/dev/null)" = "$(now_runs)" ] || now_runs >>$STATE/history
+}
+
+prune() {
+  local kind dir name keep
+  keep="$(tail -n "$KEEP_VERSIONS" $STATE/history) $(now_runs)"
+  for kind in versions definitions; do
+    for dir in "$OPT/$kind"/*/; do
+      name=$(basename "$dir")
+      grep -qw -- "$name" <<<"$keep" || rm -rf "${OPT:?}/${kind:?}/${name:?}"
+    done
+  done
+}
+
+# Restarts with another version. If that doesn't start, the one before runs again.
+switch_factory() { # commit
+  local before
+  before=$(pointed $OPT/current)
+  [ "$before" != "$1" ] || return 0
+  systemctl stop factory
+  point $OPT/current "versions/$1"
+  install_units
+  if start_again; then return 0; fi
+  why_down
+  systemctl stop factory
+  point $OPT/current "versions/$before"
+  install_units
+  start_again || die "neither ${1:0:12} nor ${before:0:12} starts"
+  say "${1:0:12} doesn't start, so ${before:0:12} runs again."
+  return 1
+}
+
+# The service sees the files change, so this needs no restart. A definition that it refuses
+# is taken back.
+switch_definition() { # commit
+  local before trouble tries
+  before=$(pointed $OPT/definition)
+  [ "$before" != "$1" ] || return 0
+  point $OPT/definition "definitions/$1"
+  for tries in $(seq 6); do
+    sleep 2
+    trouble=$(definition_trouble)
+    [ -z "$trouble" ] || break
+  done
+  [ -n "$trouble" ] || return 0
+  point $OPT/definition "definitions/$before"
+  say "The definition ${1:0:12} is refused, so ${before:0:12} counts again:"
+  say "$trouble"
+  return 1
+}
+
+cmd_update() {
+  [ -e $OPT/current ] || die "run setup first"
+  only_one 600
+  local factory
+  factory=$(fetch factory "$FACTORY_REPO" "$FACTORY_REF")
+  # What follows is the newer script's business, as it knows how to build the newer factory.
+  rm -rf "${STATE:?}/next"
+  export_tree factory "$factory" $STATE/next server cli/src/image_recipe.bt
+  [ -x $STATE/next/server/factory-server ] || die "${factory:0:12} has no server/factory-server"
+  exec $STATE/next/server/factory-server ${YES:+--yes} _update "$factory"
+}
+
+cmd__update() { # commit of the factory
+  local definition old
+  old=$(pointed $OPT/definition)
+  definition=$(fetch definition "$DEFINITION_REPO" "$DEFINITION_REF")
+  if [ "$(now_runs)" = "$1 $definition" ]; then
+    tools "$definition"
+    say "factory and definition are the newest already"
+    return 0
+  fi
+  # What takes long and changes nothing that runs comes before the restart.
+  build "$1"
+  place_definition "$definition"
+  say "factory      $(pointed $OPT/current) -> $1"
+  say "definition   $old -> $definition"
+  ask "Restart the service with it? Open tasks go on; a turn that an agent is in begins again."
+  write_backup
+  # A new definition can need a newer factory, never the other way round.
+  switch_factory "$1" || die "nothing was updated"
+  tools "$definition"
+  if ! switch_definition "$definition"; then
+    remember
+    die "the factory was updated, the definition was not"
+  fi
+  # One line for both, so that `back` undoes the whole update.
+  remember
+  prune
+  say "updated; \`sudo factory-server back\` goes back"
+  if ! cmp -s "$OPT/definitions/$old/permissions.example.yaml" $OPT/definition/permissions.example.yaml; then
+    say ""
+    say "The definition's example for the permissions has changed. Yours are not touched. What differs:"
+    say "  sudo diff $ETC/permissions.yaml $OPT/definition/permissions.example.yaml"
+  fi
+}
+
+cmd_back() {
+  only_one 600
+  local factory definition now
+  now=$(now_runs)
+  read -r factory definition < <(grep -vx "$now" $STATE/history | tail -n 1) || die "there is nothing to go back to"
+  if [ ! -d "$OPT/versions/$factory" ] || [ ! -d "$OPT/definitions/$definition" ]; then
+    die "what ran before was deleted: ${factory:0:12} with ${definition:0:12}"
+  fi
+  say "factory      ${now% *} -> $factory"
+  say "definition   ${now#* } -> $definition"
+  ask "Go back to that? The history stays, and open tasks go on."
+  write_backup
+  # The other way round than an update: the older factory may not know what is new in the definition.
+  switch_definition "$definition" || die "nothing was changed"
+  if ! switch_factory "$factory"; then
+    point $OPT/definition "definitions/${now#* }"
+    die "nothing was changed. If a task has records that the older factory doesn't know: end that" \
+      "task, or see \"Going back to an older build\" in the README."
+  fi
+  remember
+  say "went back; \`sudo factory-server back\` once more undoes this, and update takes the newest"
+}
+
+# --- Backup ---
+
+write_backup() {
+  local name tmp part
+  name=factory-$(date -u +%Y%m%dT%H%M%SZ).tar.gz
+  tmp=$(mktemp -d $BACKUPS/.new.XXXXXX)
+  mkdir "$tmp/history" "$tmp/settings"
+  # As the user, so that a link in there leads to nothing that only root can read. Journals only grow:
+  # one that is being written to ends in half a line at worst, which the service sets aside.
+  for part in journal missions; do
+    [ ! -d "$DATA/$part" ] ||
+      inside factory tar -c --warning=no-file-changed -C $DATA $part | tar -x --no-same-owner -C "$tmp/history"
+  done
+  cp $ETC/factory.env $ETC/server.conf $ETC/permissions.yaml "$tmp/settings/"
+  now_runs >"$tmp/versions"
+  tar -czf "$tmp.tar.gz" -C "$tmp" history settings versions
+  mv "$tmp.tar.gz" "$BACKUPS/$name"
+  rm -rf "${tmp:?}"
+  find $BACKUPS -name 'factory-*.tar.gz' -printf '%f\n' | sort -r | tail -n +$((KEEP_BACKUPS + 1)) |
+    while read -r part; do rm -f "${BACKUPS:?}/${part:?}"; done
+  say "backup       $BACKUPS/$name"
+  copy_backups
+}
+
+MARK=.factory-backups
+
+# To another machine's disk. If that isn't mounted, its directory is an empty one on this disk, and
+# lacks the mark: then nothing is written.
+copy_backups() {
+  local name
+  [ -n "$BACKUP_COPY" ] || { warn_owner backup-copy; return 0; }
+  # A share whose machine is off can make a program wait forever.
+  if ! timeout -k 5 20 test -f "$BACKUP_COPY/$MARK"; then
+    warn_owner backup-copy "the backups aren't copied: $BACKUP_COPY isn't mounted, or lacks the file $MARK"
+    return 0
+  fi
+  for name in $(find $BACKUPS -name 'factory-*.tar.gz' -printf '%f\n' | sort); do
+    # shellcheck disable=SC2016
+    timeout -k 5 900 sh -ec '[ ! -f "$2/$3" ] || exit 0
+      umask 077; cp "$1/$3" "$2/.$3.new"; cmp "$1/$3" "$2/.$3.new"; mv "$2/.$3.new" "$2/$3"' - $BACKUPS "$BACKUP_COPY" "$name" || {
+      warn_owner backup-copy "the backup $name couldn't be copied to $BACKUP_COPY"
+      return 0
+    }
+  done
+  # Only files that have the name of a backup.
+  timeout -k 5 60 find "$BACKUP_COPY" -maxdepth 1 -name 'factory-????????T??????Z.tar.gz' -printf '%f\n' | sort -r |
+    tail -n +$((KEEP_BACKUPS + 1)) | while read -r name; do rm -f "${BACKUP_COPY:?}/${name:?}"; done
+  warn_owner backup-copy
+  say "copied to    $BACKUP_COPY"
+}
+
+cmd_backup-to() {
+  [ -e $OPT/current ] || die "run setup first"
+  only_one 600
+  local dir=${1:-}
+  if [ "$dir" = off ]; then
+    put_setting BACKUP_COPY '' $ETC/server.conf
+    warn_owner backup-copy
+    say "backups stay on this machine only; what was copied is still there"
+    return 0
+  fi
+  [[ $dir =~ ^/[A-Za-z0-9._/-]+$ ]] || die "which directory? Its whole path, without spaces"
+  timeout -k 5 20 test -d "$dir" || die "$dir isn't there"
+  [ "$(timeout -k 5 20 stat -c %d "$dir")" != "$(stat -c %d $BACKUPS)" ] ||
+    die "$dir is on the same disk as $BACKUPS; is the share mounted?"
+  say "Whoever can read $dir on the other machine can then read the history: the tasks' texts, what the" \
+    "agents wrote and changed, and who answered. The keys aren't in it."
+  ask "Copy each backup to $dir?"
+  touch "$dir/$MARK" || die "root of this machine can't write to $dir"
+  put_setting BACKUP_COPY "$dir" $ETC/server.conf
+  BACKUP_COPY=$dir
+  write_backup
+}
+
+cmd_backup() {
+  only_one 600
+  write_backup
+}
+
+cmd_restore() {
+  [ -f "${1:-}" ] || die "which file? They are in $BACKUPS"
+  [ -e $OPT/current ] || die "run setup first"
+  only_one 600
+  local aside count part
+  tmp=$(mktemp -d $STATE/restore.XXXXXX) # not local, so that it is known at the end
+  trap 'rm -rf "${tmp:?}"' EXIT
+  tar -xzf "$1" --no-same-owner -C "$tmp" || die "$1 can't be read"
+  [ -d "$tmp/history/journal" ] || die "$1 is no backup of the factory"
+  count=$(find "$tmp/history/journal" -name '*.jsonl' | wc -l)
+  aside=$DATA/before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+  say "The backup has $count journals, and was made with the factory $(cut -d' ' -f1 "$tmp/versions")."
+  say "The present history isn't deleted, but moved to $aside."
+  say "Workspaces aren't in a backup: see \"Backup, and restoring\" in the guide for tasks that were open."
+  ask "Put this history in place?"
+  systemctl stop factory
+  inside factory mkdir -m 700 "$aside"
+  for part in journal missions; do
+    [ ! -d "$DATA/$part" ] || inside factory mv "$DATA/$part" "$aside/"
+    [ ! -d "$tmp/history/$part" ] || tar -c -C "$tmp/history" $part | inside factory tar -x -C $DATA
+  done
+  install -d -m 700 $ETC/restored
+  cp "$tmp"/settings/* $ETC/restored/
+  start_again || { why_down; die "the factory doesn't start with this history; the one before is in $aside"; }
+  say "restored; the settings of the backup are in $ETC/restored, to compare"
+}
+
+# --- What the timers do ---
+
+cmd_nightly() {
+  only_one 3600
+  [ -n "$KEEP_DAYS" ] || sizes
+  # First the backup: what is removed after it is still in there.
+  write_backup
+  if systemctl is-active -q factory; then
+    /usr/local/bin/factory remove --over "${KEEP_DAYS}d" --yes || say "not all could be removed, see above"
+  fi
+  warn_owner nightly
+}
+
+# Its unit starts this if the nightly run fails.
+cmd_failed() { warn_owner "$1" "factory-server $1 failed: sudo journalctl -u factory-$1"; }
+
+cmd_watch() {
+  local dir percent free text='' data
+  fence
+  data=$(df --output=target $DATA | tail -1)
+  while read -r percent free dir; do
+    percent=${percent%\%} free=${free%G}
+    if [ "$dir" = "$data" ]; then
+      [ "$percent" -lt "$DISK_PERCENT" ] && [ "$free" -ge "$DISK_FREE_GB" ] && continue
+      text="$text${text:+; }the factory's disk is $percent% full, with $free GB free"
+    elif [ "$free" -lt 5 ]; then
+      text="$text${text:+; }the server's disk at $dir has only $free GB free"
+    fi
+  done < <(df -BG --output=pcent,avail,target $DATA /opt /var/lib /var/backups | tail -n +2 | sort -u)
+  [ -z "$text" ] || text="$text. \`factory remove --over 0\` deletes the tasks that are over."
+  warn_owner disk "$text"
+}
+
+# --- Tailscale ---
+
+# The ports that `tailscale serve` has, each with where it leads.
+served() {
+  tailscale serve status --json | jq -r '[.TCP // {} | keys[]] as $tcp | (.Web // {}) as $web | $tcp[] as $port |
+    $port + " " + ([$web | to_entries[] | select(.key | endswith(":" + $port)) | .value.Handlers[]?.Proxy // "other"] | join(","))'
+}
+
+cmd_remote() {
+  [ -f $ETC/factory.env ] || die "run setup first"
+  only_one
+  local status url host logins release port own all to from=https://pkgs.tailscale.com/stable/ubuntu
+  own=$(remote_port)
+  to=http://127.0.0.1:$own
+  if [ "${1:-}" = off ]; then
+    remote_off "$to"
+    put_setting FACTORY_REMOTE_URL ''
+    put_setting FACTORY_REMOTE_LOGINS ''
+    put_setting FACTORY_REMOTE_PORT ''
+    start_again
+    return 0
+  fi
+  if ! command -v tailscale >/dev/null; then
+    ask "Install Tailscale from its own package source, pkgs.tailscale.com?"
+    # shellcheck disable=SC1091
+    release=$(. /etc/os-release && echo "$VERSION_CODENAME")
+    curl -fsSL --proto '=https' --retry 3 -o /usr/share/keyrings/tailscale-archive-keyring.gpg "$from/$release.noarmor.gpg"
+    curl -fsSL --proto '=https' --retry 3 -o /etc/apt/sources.list.d/tailscale.list "$from/$release.tailscale-keyring.list"
+    export NEEDRESTART_SUSPEND=1
+    apt-get update -q
+    apt-get install -y -q --no-upgrade --no-remove tailscale
+    say "Open the address that comes now on any device, and sign in:"
+    tailscale up
+  fi
+  # With settings of its own, it is for its owner to start it.
+  tailscale status >/dev/null 2>&1 || die "Tailscale is installed but not connected: sudo tailscale up, then this again"
+  status=$(tailscale status --json)
+  host=$(jq -r '.Self.DNSName | rtrimstr(".")' <<<"$status")
+  logins=$(jq -r '(.Self.UserID | tostring) as $me | .User[$me].LoginName // empty' <<<"$status")
+  [[ $host =~ ^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$ ]] ||
+    die "Tailscale gives this machine no name; turn on MagicDNS for your tailnet"
+  if [[ $logins != *@* ]]; then
+    logins=$(setting FACTORY_REMOTE_LOGINS '')
+    if [ -z "$logins" ]; then
+      [ -t 0 ] || die "this machine has no login of its own: put FACTORY_REMOTE_LOGINS into $ETC/factory.env"
+      read -r -p "Which Tailscale login may use the dashboard, such as ann@example.com? " logins
+    fi
+  fi
+  # An entry of another app is never replaced. Nor is a port taken on which something listens: from
+  # the tailnet, Tailscale would answer there instead.
+  all=$(served) || die "tailscale serve status can't be read"
+  port=$(awk -v to="$to" '$2 == to { print $1; exit }' <<<"$all")
+  if [ -z "$port" ]; then
+    for port in 443 8443 10443 $(seq 8444 8460) ''; do
+      [ -n "$port" ] || die "no port is free for tailscale serve"
+      grep -q "^$port " <<<"$all" || taken "$port" || break
+    done
+  fi
+  url=https://$host
+  [ "$port" = 443 ] || url=$url:$port
+  [ -z "$all" ] || { say "tailscale serve has these ports already, and they stay:"; say "$all"; }
+  say "address      $url"
+  say "for          $logins"
+  ask "Let every device that is signed in to Tailscale as $logins use the dashboard?"
+  put_setting FACTORY_REMOTE_URL "$url"
+  put_setting FACTORY_REMOTE_LOGINS "$logins"
+  put_setting FACTORY_REMOTE_PORT "$own"
+  tailscale serve --bg --https="$port" "$to"
+  start_again
+  say "Open $url on your phone. To turn only this off: sudo factory-server remote off"
+}
+
+remote_off() { # where the factory's entry leads
+  local port
+  command -v tailscale >/dev/null || return 0
+  for port in $(served | awk -v to="$1" '$2 == to { print $1 }'); do
+    tailscale serve --https="$port" off
+    say "tailscale serve no longer has the port $port"
+  done
+}
+
+put_setting() { # name, value, file
+  local next file=${3:-$ETC/factory.env}
+  next=$(mktemp $ETC/.env.XXXXXX)
+  grep -v "^$1=" "$file" >"$next" || true
+  [ -z "$2" ] || printf '%s=%s\n' "$1" "$2" >>"$next"
+  chmod 644 "$next"
+  mv "$next" "$file"
+}
+
+# --- By hand, and at the end ---
+
+cmd_run() {
+  [ -e $OPT/current ] || die "run setup first"
+  [ $# -gt 0 ] || die "which command?"
+  fence
+  TERMINAL=yes inside factory "$@"
+}
+
+cmd_uninstall() {
+  [ -e $STATE/ours ] || die "nothing of this script is here"
+  local list extra unit
+  say "This stops the factory and deletes it: all tasks with their workspaces, the settings, the keys, the tools," \
+    "the users factory and factory-build, and $SRV."
+  say "It writes a last backup of the history first. The backups in $BACKUPS stay."
+  ask "Delete the factory from this server?"
+  only_one 600
+  [ ! -d $DATA/journal ] || [ ! -e $OPT/current ] || write_backup
+  remote_off "http://127.0.0.1:$(remote_port)" || say "look at \`tailscale serve status\` yourself"
+  systemctl disable -q --now factory-nightly.timer factory-watch.timer factory.service 2>/dev/null || true
+  systemctl stop factory.slice 2>/dev/null || true
+  nft delete table $TABLE 2>/dev/null || true
+  if [ -f $SYSTEMD/srv-factory.mount ]; then
+    systemctl stop srv-factory.mount
+    ! mountpoint -q $SRV || die "$SRV is still in use; see: sudo fuser -vm $SRV"
+  fi
+  for unit in $UNITS factory.slice srv-factory.mount; do rm -f "${SYSTEMD:?}/${unit:?}"; done
+  rm -rf ${SYSTEMD:?}/factory.service.d
+  systemctl daemon-reload
+  for unit in factory factory-build; do ! id $unit >/dev/null 2>&1 || userdel $unit; done
+  # A disk that the owner put there stays, empty.
+  find ${SRV:?} -mindepth 1 -delete 2>/dev/null || true
+  rmdir ${SRV:?} 2>/dev/null || true
+  # nftables stays: a stop of its service empties the rules of all, Docker's too.
+  list=$(sort -u $STATE/packages 2>/dev/null | grep -v '^nftables$' | xargs)
+  rm -rf ${OPT:?} ${ETC:?} /run/factory-fence /usr/local/bin/factory /usr/local/sbin/factory-server /etc/update-motd.d/60-factory
+  rm -rf ${STATE:?}
+  say "The factory is gone. Its backups are in $BACKUPS."
+  [ -n "$list" ] || return 0
+  # shellcheck disable=SC2086
+  extra=$(apt-get -s remove $list 2>/dev/null | awk '$1 == "Remv" { print $2 }' | grep -vxF -f <(tr ' ' '\n' <<<"$list" | sed 's/:.*//') | xargs) || true
+  say "Setup had installed these packages of Ubuntu: $list"
+  if [ -n "$extra" ]; then
+    say "They stay, as these need them by now: $extra"
+    return 0
+  fi
+  ask "Remove them too? Whatever you have started to use of them goes as well."
+  export NEEDRESTART_SUSPEND=1
+  # shellcheck disable=SC2086
+  apt-get remove --purge -y -q $list
+}
+
+# --- Main ---
+
+HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+if [ "${1:-}" = --yes ]; then
+  YES=yes
+  shift
+fi
+command=${1:-help}
+[ $# -eq 0 ] || shift
+case "$command" in
+  help | --help | -h) usage; exit 0 ;;
+  look | setup | keys | remote | check | update | back | backup | backup-to | restore | run | uninstall) ;;
+  prepare | ready | nightly | watch | failed | _update) ;; # for the units, and for update
+  *) usage >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || [ "$command" = ready ] || die "this needs root: sudo factory-server $command"
+"cmd_$command" "$@"
+exit $?
