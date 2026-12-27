@@ -401,8 +401,11 @@ harness start until a person has signed in and retried one of the held tasks.
 
 **Hot code loading.** Any class can be reloaded while tasks run, without losing a
 task or running a finished turn again. So state from an older build must stay
-usable: new fields have defaults, and messages keep their form. The one exception
-is a turn that ends while a build is loading, which may be sent again. `:sync` loads
+usable: new fields have defaults, and messages keep their form. That isn't enough for what
+is computed from the journal and kept in memory, since new code may make something else of the
+same records. So the dashboard and the missions compute theirs again once any class was
+replaced (`LoadedCode`); nobody has to raise a number for it. A task keeps what it has. The one
+exception to all this is a turn that ends while a build is loading, which may be sent again. `:sync` loads
 changed dependencies too: Beamtalk packages with Beamtalk from commit `f969464` on,
 Erlang packages from `1a6e639` on. It doesn't start a new child of a supervisor, so a
 build that adds one needs a restart. The README lists all cases that do.
@@ -497,7 +500,8 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    counts if one is open by then, but not the other way round. The job writes the
    changes of that commit down, from the service's own repository, and `factory diff` shows
    those while the question is open (`OfferedChanges`), and each commit's if there are
-   several. The question names files with other contents in an earlier commit. No agent reads the answer to
+   several. The question names files with other contents in an earlier commit.
+   It also names files and messages with the placeholder of a key (`KeyPlaceholder`), which is no secret. No agent reads the answer to
    decide on the push: `yes` or `approved` pushes, something like `ok` is asked for again,
    anything else doesn't push and becomes the stage's output.
    *Title and text* (`PullText`) are those of the oldest commit that has only one parent, then the
