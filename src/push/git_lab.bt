@@ -169,10 +169,41 @@ typed Value subclass: GitLab
     ]
 
   // --- After the push ---
-  lookAt: _url :: String
-      token: _token :: String
-      seen: _seen :: SeenAnswers -> Result(Tuple(PullLook, SeenAnswers), Exception) =>
-    self notYet
+  lookAt: url :: String
+      token: token :: String
+      seen: seen :: SeenAnswers -> Result(Tuple(PullLook, SeenAnswers), Exception) =>
+    repository := self repositoryOf: url
+    repository isNil ifTrue: [^self noPull: url]
+    pipeline := self pipelineIn: repository token: token
+    Result tryDo: [
+      {mr, now} := (pipeline reader read: (self pathOf: url in: repository) seen: seen) unwrap
+      found := (self pullFrom: mr in: repository) unwrap
+      found commit isEmpty ifTrue: [self api unreadable unwrap]
+      look := PullLook new: #{
+        #url => url,
+        #state => found state,
+        #commit => found commit,
+        #base => (ForgeJson text: "target_branch" in: mr),
+        #conflict => (self conflictIn: mr)
+      }
+      found state =:= #open
+        ifTrue: [
+          hold := GitLabHold reader: pipeline reader path: (self pathOf: url in: repository)
+          pipeline checksOf: (look withHolds: (hold why: mr)) from: mr seen: now
+        ]
+        ifFalse: [{look, now}]
+    ]
+
+  /// While GitLab works it out, `has_conflicts` has what was so before. `merge_status` says that
+  /// more simply than `detailed_merge_status`, which names only one of all that is in the way.
+  conflictIn: mr :: JsonValue -> #yes | #no | #unknown =>
+    detail := ForgeJson text: "detailed_merge_status" in: mr
+    open := #("unchecked", "checking", "preparing", "cannot_be_merged_recheck")
+    ((open includes: (ForgeJson text: "merge_status" in: mr)) or: [open includes: detail])
+      ifTrue: [^#unknown]
+    ((ForgeJson at: #("has_conflicts") in: mr) =:= true or: [detail =:= "conflict"])
+      ifTrue: [#yes]
+      ifFalse: [#no]
 
   talkAt: _url :: String token: _token :: String -> Result(PullTalk, Exception) => self notYet
 
@@ -181,15 +212,25 @@ typed Value subclass: GitLab
       token: _token :: String -> Result(Boolean, Exception) =>
     self notYet
 
-  logOf: _check :: PullCheck
-      in: _repository :: String
-      token: _token :: String -> Result(String, Exception) =>
-    self notYet
+  logOf: check :: PullCheck
+      in: repository :: String
+      token: token :: String -> Result(String, Exception) =>
+    check job isEmpty ifTrue: [^Result ok: ""]
+    ((self pipelineIn: repository token: token) logOf: check job) match: [
+      Result ok: text -> Result ok: (JobLog gitLab: text);
+      Result error: e -> Result error: e
+    ]
 
-  rerun: _check :: PullCheck
-      in: _repository :: String
-      token: _token :: String -> Result(Boolean, Exception) =>
-    self notYet
+  rerun: check :: PullCheck
+      in: repository :: String
+      token: token :: String -> Result(Boolean, Exception) =>
+    check job isEmpty ifTrue: [^Result ok: false]
+    Result tryDo: [
+      never := (self pipelineIn: repository token: token) neverBegan: check job
+      path := "{self projectAt: repository}/jobs/{check job}/retry"
+      never ifTrue: [(self api ask: #post path: path body: "" token: token) unwrap]
+      never
+    ]
 
   resolve: _thread :: PullThread
       saying: _text :: String
@@ -200,6 +241,11 @@ typed Value subclass: GitLab
     self api
       failed: #argument_error
       because: "the service can't follow a merge request on GitLab yet; take 'pullRequest' out of the exit checks"
+
+  pipelineIn: repository :: String token: token :: String -> GitLabPipeline =>
+    GitLabPipeline
+      reader: (ForgeReader api: self api token: token)
+      project: (self projectAt: repository)
 
   // --- Paths ---
   projectAt: repository :: String -> String =>
