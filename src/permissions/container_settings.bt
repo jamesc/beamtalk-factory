@@ -1,0 +1,145 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ContainerSettings — what the operator wants of containers: the part `containers` of the
+/// permissions file and the `hosts` of its workers, see `ContainersSection`.
+///
+/// A definition can only ask for less, by the shape in one of its runners, and choose among the
+/// images that the operator listed.
+typed Value subclass: ContainerSettings
+  /// The name of the image for a runner that names none.
+  field: image :: String
+  /// By name, the repository on GitHub whose setup script makes each image.
+  field: images :: Dictionary(String, String)
+  /// For each container. Nil if the file doesn't say it, until `withDefaultsFor:memory:`.
+  field: memoryBytes :: Integer | Nil = nil
+  field: processes :: Integer = 4000
+  field: diskBytes :: Integer = 42949672960
+  /// By the name of a secret, the host that nono may send it to.
+  field: keyHosts :: Dictionary(String, String) = #{}
+  /// The secrets that an agent may read.
+  field: visibleKeys :: List(String) = #()
+  /// By worker, the hosts that it may reach besides the packages.
+  field: hosts :: Dictionary(String, List(String)) = #{}
+
+  /// The least with which a container is of any use.
+  class leastMemory -> Integer => 536870912
+
+  /// What a runner writes that wants the operator's image.
+  class ownImage -> String => "none"
+
+  // --- This machine ---
+
+  /// Bytes, or nil where Linux doesn't say it.
+  class memoryHere -> Integer | Nil =>
+    text := (File readAll: "/proc/meminfo") valueOr: ""
+    line := text lines detect: [:each | each startsWith: "MemTotal:"] ifNone: [""]
+    digits := line select: [:ch | ch matchesRegex: "[0-9]"]
+    digits isEmpty ifTrue: [nil] ifFalse: [digits asInteger * 1024]
+
+  class processorsHere -> Integer =>
+    found := #(#logical_processors_available, #schedulers_online) collect: [:key |
+      (Erlang erlang system_info: key) match: [
+        n :: Integer -> n;
+        // The system doesn't tell; the second always does.
+        _ -> 0
+      ]
+    ]
+    found inject: 1 into: [:most :each | most max: each]
+
+  /// As in a definition, `x86_64` or `aarch64`.
+  class archHere -> String =>
+    system := "{Erlang erlang system_info: #system_architecture}"
+    (system split: "-") first
+
+  /// With the default for memory: that of the machine, less 2 GB for the service and the system,
+  /// divided by the runs. Or why there is none.
+  withDefaultsFor: runs :: Integer
+      memory: bytes :: Integer | Nil -> Result(ContainerSettings, String) =>
+    self.memoryBytes isNil ifFalse: [^Result ok: self]
+    bytes isNil ifTrue: [
+      ^Result error: "this machine doesn't say how much memory it has; write 'memory' under 'limits' of 'containers'"
+    ]
+    each := (bytes - 2147483648) div: runs
+    each < ContainerSettings leastMemory
+      ifTrue: [
+        Result error: "the memory of this machine, less 2 GB, isn't enough for {runs} runs; set a lower FACTORY_MAX_RUNS"
+      ]
+      ifFalse: [Result ok: (self withMemoryBytes: each)]
+
+  // --- For a worker ---
+
+  /// The name of the image for this `dockerImage` of a runner, or nil if the operator has none of
+  /// that name. Nil stands for a worker without a runner.
+  imageFor: written :: String | Nil -> String | Nil =>
+    (written isNil or: [written =:= ContainerSettings ownImage]) ifTrue: [^self.image]
+    (self.images includesKey: written) ifTrue: [written] ifFalse: [nil]
+
+  /// The hosts of all these workers.
+  hostsFor: workers :: List(String) -> List(String) =>
+    (workers flatMap: [:name | self.hosts at: name ifAbsent: [#()]]) unique
+
+  /// What the operator allows, or less if `runner` asks for less.
+  limitsFor: runner :: RunnerSpec | Nil -> ContainerLimits =>
+    most := self.memoryBytes ifNil: [ContainerSettings leastMemory]
+    limits := ContainerLimits new: #{
+      #memoryBytes => most,
+      #processes => self.processes,
+      #diskBytes => self.diskBytes
+    }
+    runner isNil ifTrue: [^limits]
+    asked := (runner memoryGb ifNil: [0]) * 1073741824
+    less := (asked > 0 and: [asked < most])
+      ifTrue: [limits withMemoryBytes: asked]
+      ifFalse: [limits]
+    less withCpus: runner vcpus
+
+  // --- What a definition may ask for ---
+
+  /// `{path, field, why}` for each thing that a runner of a worker asks for and can't have.
+  problemsIn: factory :: Factory -> List(Tuple(String, String, String)) =>
+    names := factory workers flatMap: [:w :: Worker |
+      name := w settings runner
+      name isNil ifTrue: [#()] ifFalse: [#(name)]
+    ]
+    names unique flatMap: [:name |
+      runner := factory runner: name
+      runner isNil ifTrue: [#()] ifFalse: [self problemsOf: runner]
+    ]
+
+  problemsOf: runner :: RunnerSpec -> List(Tuple(String, String, String)) =>
+    found :: List(Tuple(String, String, String)) := #()
+    (self imageFor: runner dockerImage) isNil ifTrue: [
+      known := (#(ContainerSettings ownImage) ++ self.images keys asList sort) join: ", "
+      found := found add: {
+        runner path,
+        "platform.linux.dockerImage",
+        "the operator's permissions have no image of this name, and none is loaded from elsewhere (there are: {known})"
+      }
+    ]
+    here := ContainerSettings archHere
+    (runner arch isNil or: [runner arch =:= here]) ifFalse: [
+      found := found add: {
+        runner path,
+        "platform.arch",
+        "this server has {here}, not {runner arch}"
+      }
+    ]
+    most := self.memoryBytes ifNil: [0]
+    memory := runner memoryGb ifNil: [0]
+    memory * 1073741824 > most ifTrue: [
+      found := found add: {
+        runner path,
+        "instanceShape.memoryGb",
+        "it asks for {memory} GB, but the operator's limit for a container is {ContainerLimits textOf: most}"
+      }
+    ]
+    cpus := runner vcpus ifNil: [0]
+    cpus > ContainerSettings processorsHere ifTrue: [
+      found := found add: {
+        runner path,
+        "instanceShape.vcpus",
+        "it asks for {cpus}, but this server has {ContainerSettings processorsHere}"
+      }
+    ]
+    found

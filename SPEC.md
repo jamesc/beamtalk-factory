@@ -574,6 +574,12 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
 - Each container has the task's label. `stop:` removes them until Podman lists none, also after a crash. Before a
   task's files are deleted, both ways are asked whether something still runs.
 
+The settings are the part `containers` of the permissions file and `hosts` of its workers; `ContainersSection` reads
+them into `ContainerSettings`. With that part, a definition whose runner names an image that the operator doesn't list,
+another `arch`, or more memory or processors than there are, is refused; less counts. The file is refused
+as a whole while it has that part, as agents still run outside. For those who build this, the
+variable `FACTORY_UNFINISHED_CONTAINERS=yes` lets it in. That protects nobody.
+
 The tests use a stand-in for `podman`. `ContainerPodmanTest` tries the same with the real one, if
 `FACTORY_TEST_IMAGE` has the id of an image; CI doesn't do that yet.
 

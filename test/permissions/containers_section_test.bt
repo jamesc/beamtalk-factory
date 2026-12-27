@@ -1,0 +1,183 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+TestCase subclass: ContainersSectionTest
+
+  whole =>
+    #(
+      "containers:", "  image: app", "  images:", "    app: \{setup: acme/app}",
+      "    old.one: \{setup: acme/old}", "  limits: \{memory: 10g, processes: 300, disk: 900m}",
+      "  keys:", "    LINEAR_KEY: \{host: mcp.linear.app}", "    TOOL_KEY: \{visible: true}",
+      "workers:", "  coder:", "    level: edit", "    hosts: [docs.rs, docs.rs, example.com]",
+      "  reviewer:", "    level: read"
+    )
+
+  parse: lines => PermissionsFile parse: (lines join: "\n") unfinished: true
+
+  /// What is wrong if `line` stands in place of the one that begins like it.
+  problemsWith: line for: start =>
+    lines := self whole
+      collect: [:each | (each trim startsWith: start) ifTrue: [line] ifFalse: [each]]
+    (self parse: lines) match: [
+      Result ok: _ -> #();
+      Result error: found -> found
+    ]
+
+  testAllThatCanBeSet =>
+    p := (self parse: self whole) unwrap
+    c := p containers
+    self assert: c image equals: "app"
+    self assert: c images equals: #{"app" => "acme/app", "old.one" => "acme/old"}
+    self assert: c memoryBytes equals: 10 * 1073741824
+    self assert: c processes equals: 300
+    self assert: c diskBytes equals: 900 * 1048576
+    self assert: c keyHosts equals: #{"LINEAR_KEY" => "mcp.linear.app"}
+    self assert: c visibleKeys equals: #("TOOL_KEY")
+    self assert: c hosts equals: #{"coder" => #("docs.rs", "example.com")}
+    self assert: (p for: "coder") level equals: #edit
+
+  testOnlyTheImageIsNeeded =>
+    c := (self parse: (self whole take: 4)) unwrap containers
+    self assert: c memoryBytes isNil
+    self assert: c processes equals: 4000
+    self assert: c diskBytes equals: 40 * 1073741824
+    self assert: c hosts isEmpty
+
+  /// Until agents run in them too.
+  testNobodyCanUseItYet =>
+    problems := (PermissionsFile parse: (self whole join: "\n")) error
+    self assert: (problems includes: PermissionsFile notYet)
+    // And without it `hosts` means nothing.
+    others := (PermissionsFile parse: "workers:\n  coder:\n    level: edit\n    hosts: [docs.rs]"
+    ) error
+    self assert: (others first includesSubstring: "has 'hosts'")
+    given := #{"FACTORY_ROOT" => "/f", "FACTORY_DATA" => "/d"}
+    self deny: (FactorySettings variables includes: FactorySettings unfinished)
+    self assert: (FactorySettings from: given) unwrap permissions containers isNil
+
+  /// The way in for those who build it.
+  testAVariableForDevelopmentLetsItIn =>
+    dir := "target/bt-test-tmp/containers-section"
+    File deleteAll: dir
+    self assertOk: (File mkdirAll: dir)
+    path := "{dir}/permissions.yaml"
+    self assertOk: (File writeAll: path contents: (self whole join: "\n"))
+    self assertOk: (File setMode: path mode: 8r600)
+    given := #{"FACTORY_ROOT" => "/f", "FACTORY_DATA" => "/d", "FACTORY_PERMISSIONS" => path}
+    refused := (FactorySettings from: given) error
+    self assert: (refused includes: "FACTORY_PERMISSIONS: {PermissionsFile notYet}")
+    #("no", "true") do: [:word |
+      self assert: (FactorySettings from: (given at: FactorySettings unfinished put: word)) isError
+    ]
+    settings := (FactorySettings from: (given at: FactorySettings unfinished put: "yes")) unwrap
+    self assert: settings permissions containers image equals: "app"
+    File deleteAll: dir
+
+  testWhatIsNotUnderstoodIsRefused =>
+    #(
+      {"image:", "  image: other"},
+      {"app:", "    nono: \{setup: acme/app}"},
+      {"app:", "    app: \{setup: https://example.com/app}"},
+      {"app:", "    app: \{setup: acme/app, image: x}"},
+      {"app:", "    -app: \{setup: acme/app}"},
+      {"limits:", "  limits: \{memory: 10}"},
+      {"limits:", "  limits: \{memory: 100m}"},
+      {"limits:", "  limits: \{disk: 1T}"},
+      {"limits:", "  limits: \{processes: many}"},
+      {"limits:", "  limits: \{cpus: 2}"},
+      {"LINEAR_KEY:", "    LINEAR_KEY: \{host: 'https://mcp.linear.app'}"},
+      {"LINEAR_KEY:", "    LINEAR_KEY: \{host: mcp.linear.app, visible: true}"},
+      {"LINEAR_KEY:", "    PATH: \{host: mcp.linear.app}"},
+      {"TOOL_KEY:", "    TOOL_KEY: \{visible: false}"},
+      {"hosts:", "    hosts: ['*.example.com']"},
+      {"hosts:", "    hosts: [127.0.0.1]"},
+      {"hosts:", "    hosts: ['docs.rs:8443']"},
+      {"hosts:", "    hosts: docs.rs"},
+      {"hosts:", "    hosts: []"}
+    )
+      do: [:each |
+        {start, line} := each
+        found := self problemsWith: line for: start
+        self assert: {line, found size} equals: {line, 1}
+      ]
+
+  /// A secret can stand in the wrong place, so none of it shows.
+  testNoProblemQuotesTheFile =>
+    #(
+      {"LINEAR_KEY:", "    planted-value: \{host: a.example}"},
+      {"LINEAR_KEY:", "    LINEAR_KEY: planted-value"},
+      {"hosts:", "    hosts: [planted-value]"},
+      {"image:", "  image: planted-value"},
+      {"limits:", "  limits: \{memory: planted-value}"}
+    )
+      do: [:each |
+        {start, line} := each
+        found := (self problemsWith: line for: start) join: ";"
+        self deny: found isEmpty
+        self deny: (found includesSubstring: "planted")
+      ]
+
+  // --- What follows from it ---
+  settings => (self parse: self whole) unwrap containers
+
+  testTheDefaultForMemoryIsAnEqualPart =>
+    none := (self parse: (self whole take: 4)) unwrap containers
+    giga := 1073741824
+    self assert: (none withDefaultsFor: 4 memory: 18 * giga) unwrap memoryBytes equals: 4 * giga
+    self assert: (self settings withDefaultsFor: 4 memory: nil) unwrap memoryBytes equals: 10 * giga
+    self assert: ((none withDefaultsFor: 4 memory: nil) error includesSubstring: "'memory'")
+    self assert: ((none withDefaultsFor: 4 memory: 3 * giga) error
+      includesSubstring: "FACTORY_MAX_RUNS"
+    )
+
+  testARunnerCanOnlyAskForLess =>
+    c := self settings
+    less := c limitsFor: (RunnerSpec new: #{#memoryGb => 4, #vcpus => 1})
+    self assert: less memoryBytes equals: 4 * 1073741824
+    self assert: less cpus equals: 1
+    self assert: less processes equals: 300
+    more := c limitsFor: (RunnerSpec new: #{#memoryGb => 64})
+    self assert: more memoryBytes equals: c memoryBytes
+    self assert: more cpus isNil
+    self assert: (c limitsFor: nil) memoryBytes equals: c memoryBytes
+
+  testOnlyImagesOfTheOperator =>
+    c := self settings
+    self assert: (c imageFor: nil) equals: "app"
+    self assert: (c imageFor: "none") equals: "app"
+    self assert: (c imageFor: "old.one") equals: "old.one"
+    self assert: (c imageFor: "docker.io/library/ubuntu") isNil
+
+  testWhatADefinitionCanNotHave =>
+    here := ContainerSettings archHere
+    self assert: (#("x86_64", "aarch64") includes: here)
+    fine := RunnerSpec new: #{
+      #path => "runners/r.yaml",
+      #dockerImage => "none",
+      #arch => here,
+      #vcpus => 1,
+      #memoryGb => 10
+    }
+    self assert: (self settings problemsOf: fine) equals: #()
+    other := here =:= "x86_64" ifTrue: ["aarch64"] ifFalse: ["x86_64"]
+    bad := RunnerSpec new: #{
+      #path => "runners/r.yaml",
+      #dockerImage => "ubuntu",
+      #arch => other,
+      #vcpus => 100000,
+      #memoryGb => 11
+    }
+    found := self settings problemsOf: bad
+    fields := found collect: [:each |
+      {_, field, _} := each
+      field
+    ]
+    self
+      assert: fields
+      equals: #(
+        "platform.linux.dockerImage", "platform.arch", "instanceShape.memoryGb",
+        "instanceShape.vcpus"
+      )
+    {_, _, why} := found at: 3
+    self assert: (why includesSubstring: "11 GB")
+    self assert: (why includesSubstring: "10 GB")
