@@ -1,0 +1,170 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The page of the configuration and `GET /api/config`, with a real store.
+TestCase subclass: ConfigPageTest
+  field: fx = nil
+  field: config = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.config := ConfigFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self.config close
+    self
+
+  get: path =>
+    self.fx dispatcher useSettings: self.config settings
+    context := self.fx context withStore: self.config store
+    request := HTTPRequest new: #{
+      #method => "GET",
+      #path => path,
+      #headers => #(#("host", "127.0.0.1:8630")),
+      #body => "",
+      #queryParams => #{}
+    }
+    response := DashboardHandler handle: request context: context
+    self assert: response status equals: 200
+    response body
+
+  page => self get: "/config"
+
+  json => (Json parse: (self get: "/api/config")) unwrap
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  lacks: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifTrue: [self fail: "{part} in {html}"]]
+
+  testTheStagesAreShownWithWhatHoldsThemUp =>
+    self
+      has: self page
+      all: #(
+        "aria-current=""page"">Configuration",
+        "<ol class=""strip"" aria-label=""Stages""><li class=""plain""><b>code</b><span>coder</span></li><li class=""plain""><b>open</b>",
+        "A task begins with <b>Build it</b>.", "Led by <a href=""#worker-coder"">",
+        "It begins with <b>code</b>.", "Write &lt;b&gt;code&lt;/b&gt;.", "The plan.", "A commit.",
+        "<code>make ci</code> in app, at most 20m", "to acme/app, and asks you before each push",
+        "<b>Build it</b> is over",
+        "its pull request to be green, for at most 24h. Otherwise it goes to Build it.",
+        "<b>signoff</b>, when: It costs money.", "May it be bought?", "You answer: yes or no",
+        "Buttons: <b>approved</b>, <b>no: &lt;too dear&gt;</b>",
+        "back to <b>Build it</b>: It has a mistake.", "<b>the task</b> is over: It is good."
+      )
+
+  testTheWorkersAreShownWithWhatTheyMayDo =>
+    self
+      has: self page
+      all: #(
+        "id=""worker-coder""", "claude-code, big",
+        "<b>commands</b>: changes files in its workspace, and runs the commands listed",
+        "<code>just test *</code> <code>make ci</code>, each for at most 20 minutes",
+        "at <code>https://tracker.example.com/mcp</code>, given Authorization, from <span><code>CONFIG_TEST_KEY</code>",
+        "Of its tools it may use <code>mcp__tracker__get_issue</code>.",
+        "box, 1 setup command in <code>runners/box.yaml</code>", "Write good code.",
+        "claude-code (the default), m",
+        "<b>edit</b>: changes files in its workspace, and runs no commands <span class=""muted"">(the default",
+        "this is the service itself, which pushes"
+      )
+
+  testTheRestIsShown =>
+    data := self json
+    #{"name" => name, "format" => format, "state" => state} := data at: "definition"
+    self assert: {name, format, state} equals: {"shop", "0.2.0", "current"}
+    runs := (data at: "settings") detect: [:s | (s at: "name") =:= "FACTORY_MAX_RUNS"]
+    self assert: {runs at: "value", runs at: "isDefault"} equals: {"7", false}
+    tries := (data at: "settings") detect: [:s | (s at: "name") =:= "FACTORY_MAX_ATTEMPTS"]
+    self assert: {tries at: "value", tries at: "isDefault"} equals: {"3", true}
+    #(push) := data at: "pushes"
+    self assert: {push at: "repository", push at: "asks"} equals: {"acme/app", true}
+    self
+      has: self page
+      all: #("Mends the &lt;shop&gt;.", "Nothing from other repositories.", "<h3>acme/app</h3>")
+    self deny: (self page includesSubstring: "<form")
+    self deny: (self page includesSubstring: "http-equiv")
+
+  testASecretThatIsNotSetIsAProblem =>
+    System setEnv: "CONFIG_TEST_PUSH" value: "value-of-the-token"
+    html := [self page] ensure: [System setEnv: "CONFIG_TEST_PUSH" value: ""]
+    self
+      has: html
+      all: #(
+        "CONFIG_TEST_KEY is not set", "The agent of coder can&#39;t start without it.",
+        "<code>CONFIG_TEST_PUSH</code> (set)"
+      )
+    self lacks: html all: #("CONFIG_TEST_PUSH is not set", "value-of-the-token")
+
+  testASecretOfAWorkerAndTheServiceIsOneSecret =>
+    shared := ConfigFixture permissions replaceAll: "CONFIG_TEST_PUSH" with: "CONFIG_TEST_KEY"
+    data := ConfigFixture with: ConfigFixture plain permissions: shared do: [:made | made data]
+    #(secret) := data at: "secrets"
+    #{"workers" => workers, "pushes" => pushes} := secret
+    self assert: {workers, pushes} equals: {#("coder"), #("acme/app")}
+    problems := (data at: "problems") select: [:p | (p at: "kind") =:= "secret"]
+    self assert: problems size equals: 1
+    self
+      has: (ConfigPage body: data)
+      all: #(
+        "The agent of coder can&#39;t start without it. The service can&#39;t push to acme/app without it."
+      )
+
+  testAPushWithoutARepositorySaysSo =>
+    push := #{"repositories" => #(), "allowed" => true, "asks" => false}
+    self has: (ConfigStage push: push) all: #("nowhere, as its worker has no repository")
+
+  // The page must be right for as long as the service runs, without a restart.
+  testAChangeShowsWithoutARestart =>
+    before := (self json at: "definition") at: "loadedAt"
+    self.config
+      write: "workers/coder/worker.md"
+      text: "---\ndescription: Another one.\nharness:\n  type: claude-code\n---\nNew words."
+    self.config until: [(self.config store current worker: "coder") description =:= "Another one."]
+    self has: self page all: #("Another one.", "New words.")
+    self assert: ((self json at: "definition") at: "loadedAt") >= before
+
+  testFilesThatAreRefusedAreAProblemBesideTheVersionInUse =>
+    self.config write: "workers/coder/worker.md" text: "---\nharness: [\n---\nx"
+    self.config until: [self.config store problems isNotEmpty]
+    self
+      has: self page
+      all: #(
+        "Open tasks go on with that. No new task starts", "The YAML is broken",
+        "<code>workers/coder/worker.md</code>, line", "Write good code."
+      )
+    self assert: ((self json at: "definition") at: "state") equals: "changed"
+
+  /// The files are gone, and the store doesn't look again for a while.
+  testThePageReadsNoFile =>
+    store := FactoryStore spawnWith: #{
+      #root => self.config settings root,
+      #permissions => self.config settings permissions,
+      #pollMs => 60000
+    }
+    self.config until: [store current notNil]
+    before := (ConfigData new: #{#report => store report, #settings => self.config settings}) asJson
+    File deleteAll: self.config base
+    after := (ConfigData new: #{#report => store report, #settings => self.config settings}) asJson
+    store stop
+    self assert: (after removeKey: "service") equals: (before removeKey: "service")
+    self assert: ((after at: "definition") at: "state") equals: "current"
+
+  testWithoutTheServiceItSaysSo =>
+    html := (self.fx get: "/config") body
+    self has: html all: #("The service doesn&#39;t say which definition it has", "is not complete")
+
+  testATaskSaysThatTheStagesAreOthersNow =>
+    self.fx write: "t-1" events: (self.fx built: "Mend it" through: #({"build", nil}))
+    self
+      has: (self get: "/tasks/t-1")
+      all: #("by the stages that it was started with. Those of the <a href=""/config"">")
+    same := JournalEvent
+      taskCreated: "manual"
+      prompt: "Mend it"
+      target: "lead"
+      blueprint: (BlueprintCodec encode: self.config store current blueprint)
+    self.fx write: "t-2" events: #(same)
+    self lacks: (self get: "/tasks/t-2") all: #("that it was started with")

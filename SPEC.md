@@ -607,6 +607,15 @@ The pages are made in the service and have no scripts. One with a field to type 
 doesn't load itself again. What an agent or a person wrote is shown as text, never as
 markup, and is a link only if all of it is an address with http or https.
 
+**The configuration** (`/config`, `GET /api/config`) is read only: it shows the definition, what the
+operator allows, and the settings. It is made of what the `FactoryStore` (`DefinitionReport`) and the
+`FactorySettings` hold already, so opening it reads no files of the definition, fetches nothing and starts no program. The
+store keeps the last good version and also the one that was refused, which is shown if there is
+no good one. Everything passes `Redaction` before it becomes a page or JSON, and what it hides leaves a
+fixed mark that doesn't tell its length. A part of an address, a command or an argument is hidden unless it is known to be
+harmless. In free text that can't be done: values that the definition gives as secrets
+and those of the environment are hidden there, and what has the form of a key.
+
 **What goes on right now** (`AgentActivity`, `CheckActivity`) is in the status of an open task, and so in
 the JSON API, on the task's page (`LiveBox`), in `factory status` and `factory watch`. It is neither in the journal nor on the disk.
 
