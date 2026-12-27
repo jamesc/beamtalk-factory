@@ -565,7 +565,7 @@ factory remove --over 7d            # and all that have been over for 7 days
 **What goes on right now.** `watch` also has a line for each step of an agent and for what it
 says, and `status` has the step under way, for how long, and what was said last. While an exit
 check runs, `status` shows for how long, its time limit and the last line of its output, and `watch`
-with a task adds its output:
+with a task adds its output. After a check that did not pass, `watch` repeats the last 5 lines that it printed:
 
 ```text
 12  14:05:09 edits `src/login.bt`
@@ -573,11 +573,16 @@ with a task adds its output:
 12  14:07:02 says: All tests pass. I'll commit it.
 12  runs the exit check `just ci` of stage build
 12  | Compiling 42 files
+12  exit check `just ci` failed with exit status 1
+12  | error: src/login.bt:12 is broken
 ```
 
 - **Shown of a step:** the tool and the one thing it is about, such as the file, the first line of
   the command, or the address without its query. Never shown: what a tool answered, the text of an edit, and
   what a tool that the factory doesn't know was given.
+- **The agent's to-do list** is above its steps if it keeps one: up to 20 entries, with what is done
+  and what is under way. Codex tells its plan by itself. Claude Code has tools for such a list, but by default
+  only with older models.
 - **Secrets** that the definition declares are masked before anything leaves the run or the
   check. A line of output shows once it is complete, since half a secret can't be recognized. What
   looks like a password in a command, such as `TOKEN=...` or `--password ...`, is left out as well. A secret that nobody
@@ -1327,7 +1332,7 @@ last, and a note if it was entered again. Below that is its question, if it has 
 to the inbox, what goes on [right now](#the-command-factory), and what has happened: a line for each stage, way back, exit check, question and answer,
 with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
 tokens. Below an exit check that did not pass are the last lines that it printed, and a link to all that the
-journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
+journal has of it, the last 10,000 characters. If the task is held for such a check, the last 6 lines are also in the box at the top. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage.
 
@@ -1385,7 +1390,7 @@ name. If the service can't say all that waits, there is no list, but the status 
 
 Each open task has `activity`: what goes on right now, or null. It is what [`factory watch`](#the-command-factory) shows, with the
 same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
-`endedAt` or null), `said` and `saidAt`; or `check`, with `command`, `directory`, `startedAt`,
+`endedAt` or null), `todos` (`text`, and `state`, which is `pending`, `running` or `done`), `said` and `saidAt`; or `check`, with `command`, `directory`, `startedAt`,
 `timeoutMs`, `output` and `outputAt`. Times are in milliseconds.
 
 `<task>` is the whole id. A POST needs `Content-Type: application/json` and a body,
