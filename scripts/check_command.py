@@ -228,7 +228,8 @@ def check_removal(factory, service, started, waiting):
         return service.events(task)[0]["data"].get("number") or 0
 
     last = max(number(name[:-6]) for name in os.listdir(service.data + "/journal") if name.endswith(".jsonl"))
-    held = [t["id"] for t in factory.json("status")[1].get("tasks", [])]
+    # Not one that is running: it can end before the removal, which then takes it as well.
+    held = [t["id"] for t in factory.json("status")[1].get("tasks", []) if t["status"] in ("gate", "held")]
     code, out, err = factory("remove", started)
     check("remove needs --yes or a terminal", code == 2 and "--yes" in err and there(started)[0], (code, out, err))
     code, out = factory.typing("n", "remove", started)
