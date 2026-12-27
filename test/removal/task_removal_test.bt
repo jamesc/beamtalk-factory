@@ -1,0 +1,320 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Removing tasks from a service that goes on: what is in the way, what comes in between,
+/// and what is there after a crash.
+TestCase subclass: TaskRemovalTest
+  field: base = nil
+  field: holder = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    File deleteAll: self.base
+    self
+
+  // --- The parts ---
+  sessions: turns => #(#{#turns => turns, #repeats => true})
+
+  service => self service: #(#ok)
+
+  service: turns =>
+    director := RunStubDirector spawnWith: #{#sessions => (self sessions: turns)}
+    settings := TaskFixture settingsIn: self.base director: director
+    self keep: (TaskFixture on: self.base settings: settings director: director writer: nil)
+
+  keep: fx =>
+    self.holder keep: fx
+    fx loaded
+
+  /// The service after a `kill -9`.
+  killed: fx =>
+    fx die
+    self keep: (fx revivedWith: (self sessions: #(#ok)) tweak: [:s | s])
+
+  /// A task that is over, and whose actor has ended.
+  finished: prompt in: fx =>
+    id := fx start: prompt
+    fx awaitClosed: id
+    self settled: id in: fx
+    id
+
+  settled: id in: fx =>
+    fx until: [((self whyNot: id in: fx) ifNil: [""]) includesSubstring: "just ending" |> not]
+
+  whyNot: id in: fx =>
+    {why, _} := fx dispatcher removalOf: id
+    why
+
+  remove: id in: fx => fx dispatcher remove: id by: nil
+
+  /// The run of a task that was stopped has the workspace a little longer.
+  removeSoon: id in: fx =>
+    fx until: [[self remove: id in: fx] on: Error do: [:_ | false]]
+
+  hintOf: block =>
+    [
+      block value
+      "no error"
+    ] on: Error do: [:e | e hint]
+
+  record: events as: id in: fx =>
+    events do: [:e | fx journal append: e task: id]
+
+  created: prompt =>
+    JournalEvent taskCreated: "manual" prompt: prompt target: "foreman"
+
+  numberOf: id in: fx => (fx journal task: id) number
+
+  workspaceOf: id in: fx => "{fx settings workspacesDir}/{id}"
+
+  assertGone: id in: fx =>
+    self assert: (fx journal task: id) equals: nil
+    self assert: (TaskFiles task: id settings: fx settings) present equals: #()
+    self deny: (File exists: "{fx settings journalDir}/{id}.jsonl")
+
+  // --- What is in the way ---
+  testAFinishedTaskGoes =>
+    fx := self service
+    id := self finished: "one" in: fx
+    other := self finished: "two" in: fx
+    self assert: (File isDirectory: (self workspaceOf: id in: fx))
+    self assert: (self whyNot: id in: fx) equals: nil
+    self assert: (self remove: id in: fx)
+    self assertGone: id in: fx
+    self assert: (File isDirectory: (self workspaceOf: other in: fx))
+    self assert: (fx journal isClosed: other)
+    self assert: (self hintOf: [self remove: id in: fx]) equals: "there is no task {id}"
+    self should: [fx dispatcher removalOf: "../x"] raise: #not_found
+
+  testAnOpenOrHeldTaskIsRefused =>
+    fx := self service: #(#held)
+    id := fx start: "one"
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    self
+      assert: (self hintOf: [self remove: id in: fx])
+      equals: "task 1 is not over yet; cancel it first"
+    self assert: (fx journal task: id) isOpen
+    fx dispatcher cancel: id
+    self settled: id in: fx
+    self removeSoon: id in: fx
+    self assertGone: id in: fx
+
+  testATaskThatAnotherWaitsForStays =>
+    fx := self service
+    self
+      record: #((self created: "one") numbered: 12, JournalEvent taskFailed: "no")
+      as: "d-12"
+      in: fx
+    id := fx dispatcher start: "two" after: #("12")
+    fx until: [(fx phaseOf: id) =:= #held]
+    self assert: (self hintOf: [self remove: "d-12" in: fx]) equals: "task 13 waits for task 12"
+    self assert: (fx journal isClosed: "d-12")
+    // Without it nothing is in the way.
+    fx dispatcher retry: id without: #("12")
+    fx awaitClosed: id
+    self assert: (self remove: "d-12" in: fx)
+
+  testATaskOfAnOpenMissionStays =>
+    fx := self service
+    missions := Journal spawnWith: #{#dataDir => fx settings missionsDir}
+    dispatcher := Dispatcher spawnWith: (fx parts at: #missionJournal put: missions)
+    fx dispatcher stop
+    fx := self keep: (fx withDispatcher: dispatcher)
+    created := (self created: "one") for: (MissionKey mission: "M1" name: "a" attempt: 1)
+    self record: #(created numbered: 1, JournalEvent taskCompleted: "completed") as: "t-1" in: fx
+    plan := (PlanReader
+      read: "mission: m\ngoal: g\nwaves:\n  - name: one\n    tasks:\n      a: \{text: do a}\n"
+    ) unwrap
+    missions
+      append: (JournalEvent
+        kind: #MissionCreated
+        data: #{"plan" => plan asRecord, "who" => "ann", "through" => "a test"}
+      )
+      task: "M1"
+    self
+      assert: (self hintOf: [self remove: "t-1" in: fx])
+      equals: "task 1 belongs to the mission M1, which is not over yet"
+    missions
+      append: (JournalEvent kind: #MissionCompleted data: #{"outcome" => "approved"})
+      task: "M1"
+    self assert: (self remove: "t-1" in: fx)
+    missions stop
+
+  /// Nobody can say whether the mission is over.
+  testATaskOfAMissionStaysIfThatIsNotKnown =>
+    fx := self service
+    created := (self created: "one") for: (MissionKey mission: "M1" name: "a" attempt: 1)
+    self record: #(created, JournalEvent taskCompleted: "completed") as: "t-1" in: fx
+    self should: [self remove: "t-1" in: fx] raise: #resource_error
+    self assert: (fx journal isClosed: "t-1")
+
+  testAWorkspaceInUseKeepsTheTask =>
+    fx := self service
+    id := self finished: "one" in: fx
+    other := (Subprocess
+      open: "/bin/sleep"
+      args: #("60")
+      env: #{}
+      dir: (self workspaceOf: id in: fx)
+    ) unwrap
+    [
+      fx until: [(TaskFiles task: id settings: fx settings) inUse notNil]
+      self assert: ((self hintOf: [self remove: id in: fx])
+        includesSubstring: "is still in use by sleep"
+      )
+      self assert: (fx journal isClosed: id)
+      self assert: (File isDirectory: (self workspaceOf: id in: fx))
+    ] ensure: [other close]
+    fx until: [(TaskFiles task: id settings: fx settings) inUse isNil]
+    self assert: (self remove: id in: fx)
+
+  // --- Numbers ---
+  testANumberIsNotGivenOutAgain =>
+    fx := self service
+    self finished: "one" in: fx
+    id := self finished: "two" in: fx
+    self assert: (self numberOf: id in: fx) equals: 2
+    self remove: id in: fx
+    self assert: (self numberOf: (self finished: "three" in: fx) in: fx) equals: 3
+    self remove: (fx journal tasks last) taskId in: fx
+    fx := self killed: fx
+    self assert: (self numberOf: (self finished: "four" in: fx) in: fx) equals: 4
+
+  // --- What comes in between ---
+
+  /// Has the dispatcher take the `blocks` in this order, each asked by a process of its own,
+  /// and nothing in between. Answers what came of each.
+  inOrder: blocks in: fx =>
+    said := Holder spawn
+    said keep: #()
+    dispatcher := fx dispatcher pid
+    Erlang sys suspend: dispatcher
+    waiting := [
+      {_, count} := Erlang erlang process_info: dispatcher with: #message_queue_len
+      count
+    ]
+    count := 0
+    blocks do: [:block |
+      count := count + 1
+      place := count
+      Erlang erlang spawn: [
+        outcome := [{#ok, block value}] on: Error do: [:e | {e kind, e hint}]
+        said add: {place, outcome}
+      ]
+      fx until: [waiting value =:= place]
+    ]
+    Erlang sys resume: dispatcher
+    fx until: [said held size =:= blocks size]
+    found := said held
+      sort: [:a :b | (Erlang erlang element: 1 with: a) < (Erlang erlang element: 1 with: b)]
+    said stop
+    found collect: [:each |
+      {_, what} := each
+      what
+    ]
+
+  testAStartThatWaitsForItComesRightAfter =>
+    fx := self service
+    id := self finished: "one" in: fx
+    #(removed, started) := self
+      inOrder: #([self remove: id in: fx], [fx dispatcher start: "two" after: #("1")])
+      in: fx
+    self assert: removed equals: {#ok, true}
+    self assert: started equals: {#argument_error, "task 1 is just being removed"}
+    self assertGone: id in: fx
+    self assert: fx journal openTasks equals: #()
+
+  testAStartThatWaitsForItComesRightBefore =>
+    fx := self service
+    id := self finished: "one" in: fx
+    #(started, removed) := self
+      inOrder: #([fx dispatcher start: "two" after: #("1")], [self remove: id in: fx])
+      in: fx
+    {#ok, second} := started
+    self
+      assert: removed
+      equals: {
+        #resource_error,
+        "a task is just being started that waits for task 1; try again in a moment"
+      }
+    fx awaitClosed: second
+    self assert: (fx kinds: second) last equals: #TaskCompleted
+    self assert: (fx journal isClosed: id)
+
+  testACancelComesRightBefore =>
+    fx := self service: #(#held)
+    id := fx start: "one"
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    #(cancelled, removed) := self
+      inOrder: #([fx dispatcher cancel: id], [self remove: id in: fx])
+      in: fx
+    self assert: cancelled equals: {#ok, #TaskCancelled}
+    {kind, _} := removed
+    // Whether its actor has recorded the end by then is open.
+    self assert: (#(#argument_error, #resource_error) includes: kind)
+    self assert: (fx kinds: id) last equals: #TaskCancelled
+    self settled: id in: fx
+    self removeSoon: id in: fx
+    self assertGone: id in: fx
+
+  testACancelAndARetryComeRightAfter =>
+    fx := self service
+    id := self finished: "one" in: fx
+    answers := self
+      inOrder: #(
+        [self remove: id in: fx],
+        [fx dispatcher cancel: id],
+        [fx dispatcher retry: id],
+        [self remove: id in: fx]
+      )
+      in: fx
+    self
+      assert: answers
+      equals: #(
+        {#ok, true},
+        {#argument_error, "task {id} is over (TaskCompleted)"},
+        {#argument_error, "task {id} is over (TaskCompleted)"},
+        {#ok, true}
+      )
+    self assertGone: id in: fx
+
+  // --- Crashes ---
+
+  /// The service ends after the files were deleted, and before the journal forgot the task.
+  testAfterACrashInBetweenASecondTryFinishes =>
+    fx := self service
+    id := self finished: "one" in: fx
+    self assert: (RemovalJob spawn remove: (TaskFiles task: id settings: fx settings)) equals: nil
+    fx := self killed: fx
+    self assert: (fx journal isClosed: id)
+    self assert: fx journal unreadableTasks equals: #()
+    self assert: (self remove: id in: fx)
+    self assertGone: id in: fx
+
+  /// Killed at any moment there is the whole record of the task, or none.
+  testAKillAtAnyMoment =>
+    fx := self service
+    #(0, 1, 2, 4, 8, 16) do: [:ms |
+      id := self finished: "task {ms}" in: fx
+      ((File writeAll: "{fx settings journalDir}/{id}.jsonl.corrupt" contents: "a\nb\n")) unwrap
+      dispatcher := fx dispatcher
+      Erlang erlang spawn: [[dispatcher remove: id by: nil] on: Error do: [:_ | nil]]
+      Timer sleep: ms
+      fx := self killed: fx
+      state := fx journal task: id
+      self assert: fx journal unreadableTasks equals: #()
+      state isNil ifFalse: [
+        self assert: state isClosed
+        // The job of the old service may be at its end only now.
+        self removeSoon: id in: fx
+      ]
+      self assertGone: id in: fx
+    ]
+    self assert: (self numberOf: (self finished: "last" in: fx) in: fx) equals: 7
