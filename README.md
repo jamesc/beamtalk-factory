@@ -916,12 +916,14 @@ sudo apt install podman uidmap catatonit      # once, on the server
 factory image build beamtalk --from jamesc/beamtalk
 factory image show                            # what there is, and why something is out of date
 factory image build                           # later: build again what is out of date
+factory image build nono                      # only the small one, see below
 ```
 
 - **What makes it:** `scripts/setup-cloud.sh` of that repository, as it is on GitHub on the default branch, with
   `.tool-versions` and `rust-toolchain.toml` if there are any. The script sees no other file of the repository. It runs as root
   within the build, on Ubuntu 24.04, and has to install Node with `npm`. Claude Code and Codex come on top. A second,
   small image has nono, whose download is checked against a checksum. The versions of these three belong to the command.
+  `factory image build nono` makes only that one.
 - **Run it as the user of the service**, on its machine. Podman has images for each user, so root is refused. No
   factory has to be running for it.
 - **It takes many minutes and much disk.** For beamtalk it was 9 minutes and 9.4 GB: 4.7 GB of files, which Podman stores

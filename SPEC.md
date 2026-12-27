@@ -599,7 +599,8 @@ as a whole while it has that part, as agents still run outside. For those who bu
 variable `FACTORY_UNFINISHED_CONTAINERS=yes` lets it in. That protects nobody.
 
 The tests use a stand-in for `podman`. `ContainerPodmanTest` tries the same with the real one, if
-`FACTORY_TEST_IMAGE` has the id of an image; CI doesn't do that yet.
+`FACTORY_TEST_IMAGE` has the id of an image. `just check-containers` builds what it needs and runs it, for which it takes
+some minutes. `containers.yml` does that on GitHub for pull requests that touch this part, and once a week.
 
 ### Tasks that wait for others
 
