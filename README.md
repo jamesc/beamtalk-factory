@@ -748,6 +748,9 @@ After 3 failures in a row the task is held, and `status` says so:
     to do: see in the journal on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, mend that first, as the agent can't. If the work is, mend it in the task's workspace or leave it to the agent, which gets 2 more tries. Then retry the task, which runs the checks again first, or cancel it
 ```
 
+The page of the task and the command `factory status` [say more](#the-dashboard): what the check printed, and whether that
+shows that this machine is the cause.
+
 - **If the agent can't mend it**, such as a tool that this machine lacks, it can say so in a line that
   begins with `CANNOT MEND:`. The task is then held at once, and the reason has what the agent says
   a person has to do. A retry runs the checks again first.
@@ -1404,9 +1407,21 @@ last, and a note if it was entered again. Below that is its question, if it has 
 to the inbox, what goes on [right now](#the-command-factory), and what has happened: a line for each stage, way back, exit check, question and answer,
 with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
 tokens. Below an exit check that did not pass are the last lines that it printed, and a link to all that the
-journal has of it, the last 10,000 characters. If the task is held for such a check, the last 6 lines are also in the box at the top. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
+journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage.
+
+**The box of a held task** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the exit check
+if it is held for one. *Your turn: probably this machine* stands there only if a program said something that hardly has another
+cause, in the last 20 lines of a failed check:
+
+- the exit status is 126 or 127, or a shell says `command not found`;
+- Python says `No module named …`;
+- nobody is signed in, to the agent, `gh` or `git`;
+- GitHub answers with status 403. This and a missing sign-in are also seen in why a push failed.
+
+Without such a sign it says that the check found a fault, and shows the lines. The factory doesn't guess, and asks no agent.
+The Inbox and `factory status` say the same.
 
 A **mission** has the same page, with its waves in place of the stages, and its tasks.
 
@@ -1472,6 +1487,9 @@ question in a line and `question` all of it. `since` says when it was asked, in 
 `why`, `facts` and `stages` help to decide, and `answers` has what the factory knows can be
 said. `task` or `mission` with `event`, and for a task the `gate`, are what an answer has to
 name. If the service can't say all that waits, there is no list, but the status 503.
+
+A held task has `held`: `turn` (whose turn it is), `what` (what is wrong, in a line), `why` (all of it, or null if
+`what` is that already) and `steps`. Its item in the inbox has the same `turn`. `reason` and `action` have the service's own words, as before.
 
 Each open task has `activity`: what goes on right now, or null. It is what [`factory watch`](#the-command-factory) shows, with the
 same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
