@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, and the settings. Nobody can turn containers on yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, the settings, and the way of a task's checks and setup commands into containers. Nobody can use them yet. See the [steps](#steps).
 
 ## The owner's decisions
 

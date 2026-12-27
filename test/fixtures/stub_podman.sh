@@ -16,6 +16,8 @@
 #   no-<command>   if there, that command fails: no-network, no-create, no-start, no-rules
 #   no-ca          if there, nono makes no certificate
 #   log            what nono logged
+#   info           what Podman says about itself
+#   image.<name>   what it says of an image of that name or id, with _ for / and :
 state=$(dirname "$0")/state
 mkdir -p "$state"
 { printf '%s ' "$@" | tr '\n' ' '; echo; } >>"$state/calls"
@@ -172,4 +174,11 @@ case $command in
     ;;
   unshare) "$@" ;;
   info) cat "$state/info" ;;
+  image)
+    for word in "$@"; do :; done
+    cat "$state/image.$(echo "$word" | tr '/:' '__')" 2>/dev/null || {
+      echo "no such image" >&2
+      exit 125
+    }
+    ;;
 esac

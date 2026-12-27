@@ -1,0 +1,73 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ContainerLook — finds out whether containers can start on this machine now, and with which
+/// images. It asks Podman, which takes a moment, so it is an actor of its own: a task must never
+/// wait for that. It ends after its one answer.
+///
+/// The operator's images have the names that `factory image build` gives them. A task keeps the
+/// image it began with, so for that its id is asked for, and not the name again. nono is a tool of
+/// the service, so it is always the image of now, and has to have the version that was tried.
+typed Actor subclass: ContainerLook
+
+  /// The version of nono whose words and output `NonoLine` and `NonoHosts` know. The recipe of its
+  /// image has the same.
+  class nonoVersion -> String => "0.84.0"
+
+  /// As `ImageRecipe` in `cli` has it.
+  class nameOf: image :: String -> String => "localhost/factory-{image}:latest"
+
+  class ask: settings :: ContainerSettings
+      image: name :: String
+      known: known :: String | Nil -> Result(Dictionary(String, String), String) =>
+    lacking := self lackingFor: settings
+    lacking isEmpty ifFalse: [^Result error: (lacking join: "; ")]
+    (self idOf: (known ifNil: [self nameOf: name]) by: settings podman) match: [
+      Result error: why ->
+        Result error: (known isNil
+          ifTrue: ["there is no image '{name}' ({why}); make it with `factory image build`"]
+          ifFalse: ["the image '{name}' with which the task began is gone ({why})"]
+        );
+      Result ok: id ->
+        (self nonoBy: settings podman)
+          map: [:nono :: String | (#{} at: name put: id) at: "nono" put: nono]
+    ]
+
+  /// What Podman or this user lacks, whatever the image.
+  class lackingFor: settings :: ContainerSettings -> List(String) =>
+    (ContainerPrograms new: #{#data => "", #podman => settings podman}) missing
+
+  class idOf: image :: String by: podman :: Podman -> Result(String, String) =>
+    (podman run: #("image", "inspect", "--format=\{\{.Id}}", image)) andThen: [:id :: String |
+      (ContainerBox isId: id) ifTrue: [Result ok: id] ifFalse: [Result error: "it has no usable id"]
+    ]
+
+  class nonoBy: podman :: Podman -> Result(String, String) =>
+    name := self nameOf: "nono"
+    label := "\{\{index .Config.Labels ""factory.nono""}}"
+    (podman run: #("image", "inspect", "--format=\{\{.Id}} {label}", name)) match: [
+      Result error: why ->
+        Result error: "there is no image of nono ({why}); make it with `factory image build`";
+      Result ok: said -> [
+        words := said split: " "
+        version := words size =:= 2 ifTrue: [words last] ifFalse: [""]
+        version =:= self nonoVersion
+          ifTrue: [Result ok: words first]
+          ifFalse: [
+            Result error: "the image of nono has version '{version}' instead of {self nonoVersion}; make it with `factory image build`"
+          ]
+      ] value
+    ]
+
+  /// Answers `Result ok:` with the ids of the images `name` and `nono`, or why nothing can start.
+  /// `known` is the id with which the task began, if it has one.
+  ask: settings :: ContainerSettings
+      image: name :: String
+      known: known :: String | Nil -> Result(Dictionary(String, String), String) =>
+    waiter := self deferReply
+    answer := [ContainerLook ask: settings image: name known: known]
+      on: Error
+      do: [:e | Result error: "it can't be told what Podman has: {e hint ifNil: [e message]}"]
+    waiter reply: answer
+    self stop
+    Result error: ""

@@ -161,6 +161,14 @@ typed Server subclass: Task
   // The exit or entry check.
   state: checkJob :: CheckJob | Nil = nil
   state: checkCall :: PendingCall | Nil = nil
+  /// Asks whether containers can start; nil without them.
+  state: containerLook :: PendingCall | Nil = nil
+  /// The image that it asks for, by name.
+  state: imageWanted :: String = ""
+  /// What it found for the next start: the ids of that image and of nono, by name.
+  state: imagesReady :: Dictionary(String, String) = #{}
+  /// Whether it is held as no container can start.
+  state: lacksContainers :: Boolean = false
   /// The `PullWatch` that waits for the pull request.
   state: pullWatch :: PullWatch | Nil = nil
   state: pullCall :: PendingCall | Nil = nil
@@ -902,6 +910,7 @@ typed Server subclass: Task
     self.atStop := false
     self.signedOut := false
     self.lacksNeeds := false
+    self.lacksContainers := false
     nil
 
   // --- RunOwner ---
@@ -961,6 +970,12 @@ typed Server subclass: Task
       self.checkJob := nil
       self.activity := nil
       ^self checkEnded: checked
+    ]
+    look := self containerLook
+    looked := look isNil ifTrue: [nil] ifFalse: [look answerIn: msg]
+    looked isNil ifFalse: [
+      self.containerLook := nil
+      ^self containersLooked: looked
     ]
     pull := self.pullCall
     pulled := pull isNil ifTrue: [nil] ifFalse: [pull answerIn: msg]
@@ -1253,6 +1268,7 @@ typed Server subclass: Task
     ]
     (self.run notNil and: [self.asked notNil or: [self.ending]]) ifTrue: [^nil]
     (self.pushCall isNil and: [self.checkCall isNil and: [self.pullCall isNil]]) ifFalse: [^nil]
+    self containerLook isNil ifFalse: [^nil]
     walk := self.walk
     // An earlier build left the task here.
     (walk isNil or: [self.position isOld]) ifTrue: [^self load]
@@ -1295,6 +1311,8 @@ typed Server subclass: Task
   lookForNeeds -> Nil =>
     self.looksForNeeds := false
     (self isHeld and: [self.lacksNeeds]) ifFalse: [^nil]
+    ((self hasField: #lacksContainers) and: [self.lacksContainers])
+      ifTrue: [^self lookAtContainersFor: self.imageWanted]
     why := self stillLacks
     why isNil ifFalse: [
       // One of two things may be there now, or the definition asks for another.
@@ -1329,6 +1347,83 @@ typed Server subclass: Task
       Result ok: spec -> RunNeeds missingFor: spec in: self.settings registry;
       Result error: _ -> nil
     ]
+
+  // --- Containers ---
+
+  /// Whether the containers of `worker` can start, if there are any. It takes a moment to find
+  /// out, so if that isn't known, the task comes back here. What was found counts for one start.
+  hasContainersFor: worker :: String -> Boolean =>
+    containers := self.settings permissions containers
+    containers isNil ifTrue: [^true]
+    current := [self.store current] on: Error do: [:_ | nil]
+    image := WorkerBox imageOf: worker in: current by: containers
+    image isNil ifTrue: [
+      self waitFor: "the operator's permissions have no image like that of worker '{worker}'"
+      ^false
+    ]
+    (self imagesReady includesKey: image) ifTrue: [^true]
+    self lookAtContainersFor: image
+    false
+
+  /// An earlier build had no such field, as with the next.
+  imagesReady -> Dictionary(String, String) =>
+    (self hasField: #imagesReady) ifTrue: [self.imagesReady] ifFalse: [#{}]
+
+  containerLook -> PendingCall | Nil =>
+    (self hasField: #containerLook) ifTrue: [self.containerLook] ifFalse: [nil]
+
+  lookAtContainersFor: image :: String -> Nil =>
+    self.imageWanted := image
+    self.containerLook := PendingCall
+      send: #ask:image:known:
+      to: ContainerLook spawn
+      withArguments: #(
+        self.settings permissions containers,
+        image,
+        self.position images at: image ifAbsent: [nil]
+      )
+    nil
+
+  /// The task keeps the image that it began with, so its id is recorded before the first start.
+  containersLooked: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.cancelling ifTrue: [^self pump]
+    found :: Result(Dictionary(String, String), String) := answer match: [
+      Result ok: said -> said;
+      Result error: e -> Result error: (e hint ifNil: [e message])
+    ]
+    found isError ifTrue: [^self lacksContainers: "no container can start: {found error}"]
+    self isHeld ifTrue: [
+      self.lacksContainers ifFalse: [^nil]
+      self unhold
+      ^self load
+    ]
+    ids := found unwrap
+    self.imagesReady := ids
+    image := self.imageWanted
+    (self.position images includesKey: image) ifTrue: [^self pump]
+    chosen :: Dictionary(String, String) := #{}
+    self write: (JournalEvent imagesChosen: (chosen at: image put: (ids at: image)))
+
+  /// Without them nothing starts, and never something outside of them in their place.
+  lacksContainers: why :: String -> Nil =>
+    self isHeld ifFalse: [
+      self holdForNeeds: why
+      self.lacksContainers := true
+      ^nil
+    ]
+    self.lacksContainers ifFalse: [^nil]
+    self.heldFor := why
+    self lookForNeedsLater
+
+  /// With its programs in containers, if the operator wants that. `reaching` are the workers whose
+  /// hosts it may reach.
+  boxed: spec :: RunSpec reaching: workers :: List(String) -> RunSpec =>
+    WorkerBox
+      put: spec
+      in: ([self.store current] on: Error do: [:_ | nil])
+      images: self imagesReady
+      reaching: workers
+      settings: self.settings
 
   // --- Waiting for other tasks ---
 
@@ -1618,6 +1713,7 @@ typed Server subclass: Task
     made isError ifTrue: [^self waitFor: made error]
     step := made unwrap
     (self holdForNeeds: (RunNeeds missingForCheck: step)) ifTrue: [^nil]
+    (self hasContainersFor: x worker) ifFalse: [^nil]
     self.waitingFor := nil
     (self hasSlotFor: CheckStep slotName) ifFalse: [^nil]
     isToLook := x entry and: [x known not]
@@ -1627,6 +1723,7 @@ typed Server subclass: Task
       ^self write: (x entry ifTrue: [started onEntry] ifFalse: [started])
     ]
     job := CheckJob spawn
+    self.imagesReady := #{}
     self.checkJob := job
     self.checkCall := isToLook
       ifTrue: [PendingCall send: #look:stage:owner: to: job withArguments: #(step, x stage, self)]
@@ -1636,12 +1733,20 @@ typed Server subclass: Task
   checkStepFor: x :: RunCheck -> Result(CheckStep, String) =>
     current := [self.store current] on: Error do: [:_ | nil]
     walk := self.walk
-    CheckStep
+    sharers := walk isNil ifTrue: [#()] ifFalse: [walk workers]
+    made := CheckStep
       of: x
-      sharedWith: (walk isNil ifTrue: [#()] ifFalse: [walk workers])
+      sharedWith: sharers
       in: current
       task: self.taskId
       settings: self.settings
+    made map: [:step :: CheckStep |
+      own := step withSpec: (self boxed: step spec reaching: #(x worker))
+      setup := step setup
+      setup isNil
+        ifTrue: [own]
+        ifFalse: [own withSetup: (self boxed: setup reaching: (sharers add: x worker) unique)]
+    ]
 
   checkEnded: answer :: Result(Dynamic, Exception) -> Nil =>
     answer match: [
@@ -1901,6 +2006,7 @@ typed Server subclass: Task
     ]
     (self holdForNeeds: (RunNeeds missingFor: spec unwrap in: self.settings registry))
       ifTrue: [^false]
+    (self hasContainersFor: worker) ifFalse: [^false]
     self.waitingFor := nil
     self hasSlotFor: spec unwrap harnessType
 
@@ -1976,13 +2082,16 @@ typed Server subclass: Task
   specFor: worker :: String run: runId :: String -> Result(RunSpec, String) =>
     current := [self.store current] on: Error do: [:_ | nil]
     walk := self.walk
-    WorkerRun
+    sharers := walk isNil ifTrue: [#()] ifFalse: [walk workers]
+    made := WorkerRun
       of: worker
-      sharedWith: (walk isNil ifTrue: [#()] ifFalse: [walk workers])
+      sharedWith: sharers
       in: current
       task: self.taskId
       runId: runId
       settings: self.settings
+    // One setup for all who share the workspace, so with what each of them may reach.
+    made map: [:spec :: RunSpec | self boxed: spec reaching: (sharers add: worker) unique]
 
   launch: x :: SendTurn -> Nil =>
     made := self specFor: x worker run: (self runIdFor: x)
@@ -2003,6 +2112,7 @@ typed Server subclass: Task
       owner: self
       registry: self.settings registry
       limitsPerTurn: self isBlueprint
+    self.imagesReady := #{}
     self.run := started
     self.runRef := started monitor
     self.runId := spec runId
