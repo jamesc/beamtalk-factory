@@ -1,0 +1,95 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// SetupSource — the files of a repository that make the image of its workers, as they are on
+/// its default branch: `scripts/setup-cloud.sh` and the versions that this reads.
+///
+/// They come from GitHub anew each time and never from a workspace, so no task can change them
+/// before somebody has merged that. The script sees no other file of the repository. So these
+/// say all there is to say about whether an image is out of date.
+typed Value subclass: SetupSource
+  field: repository :: String
+  field: commit :: String
+  /// The id that git has for what is in each file. One that isn't there is left out.
+  field: ids :: Dictionary(String, String) = #{}
+  /// The clone.
+  field: folder :: String
+
+  class script -> String => "scripts/setup-cloud.sh"
+
+  class files -> List(String) =>
+    #(self script, ".tool-versions", "rust-toolchain.toml")
+
+  class isRepository: name :: String -> Boolean =>
+    name matchesRegex: "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9._-]*\\z"
+
+  /// Clones no more than it needs into the new directory `folder`.
+  class of: repository :: String
+      in: folder :: String
+      with: host :: HostPrograms -> Result(SetupSource, CommandFailure) =>
+    (host has: "git") ifFalse: [
+      ^Result error: (CommandFailure refused: "git isn't on the PATH; it fetches the setup script")
+    ]
+    cloned := host run: #(
+      "git",
+      "-c",
+      "credential.interactive=false",
+      "-c",
+      "core.askPass=true",
+      "clone",
+      "--quiet",
+      "--depth",
+      "1",
+      "--filter=blob:none",
+      "--no-checkout",
+      "https://github.com/{repository}",
+      folder
+    )
+    cloned isError ifTrue: [
+      ^Result error: (CommandFailure refused: "{repository} can't be cloned: {cloned error}")
+    ]
+    (host run: #("git", "-C", folder, "rev-parse", "HEAD")) andThen: [:head |
+      (host run: #("git", "-C", folder, "ls-tree", "HEAD", "--") ++ self files)
+        map: [:tree | #{#commit => head, #tree => tree}]
+    ]
+      |> match: [
+        Result ok: found ->
+          self of: repository commit: (found at: #commit) tree: (found at: #tree) in: folder;
+        Result error: why ->
+          Result error: (CommandFailure refused: "{repository} can't be read: {why}")
+      ]
+
+  /// `tree` has a line `<mode> blob <id>\t<path>` for each file.
+  class of: repository :: String
+      commit: commit :: String
+      tree: tree :: String
+      in: folder :: String -> Result(SetupSource, CommandFailure) =>
+    ids := #{}
+    (tree lines reject: [:line | line trim isEmpty]) do: [:line |
+      #[entry, path] := (line split: "\t") asArray
+      // Not a link or a folder.
+      (entry matchesRegex: "^100[0-7]\{3} blob [0-9a-f]+\\z") ifFalse: [
+        ^Result error: (CommandFailure refused: "{path} of {repository} is no ordinary file")
+      ]
+      ids := ids at: path put: (entry split: " ") last
+    ]
+    (ids includesKey: self script) ifFalse: [
+      ^Result error: (CommandFailure refused: "{repository} has no {self script} on its default branch, from which the image is made"
+      )
+    ]
+    Result ok: (self new: #{
+      #repository => repository,
+      #commit => commit,
+      #ids => ids,
+      #folder => folder
+    }
+    )
+
+  has: file :: String -> Boolean => self.ids includesKey: file
+
+  /// Puts the files into the clone's directory, and answers that.
+  write: host :: HostPrograms -> Result(String, CommandFailure) =>
+    ((host run: #("git", "-C", self.folder, "checkout", "--quiet", "HEAD", "--") ++ self.ids keys)
+      map: [:_ | self.folder]
+    )
+      mapError: [:why | CommandFailure refused: "{self.repository} can't be read: {why}"]

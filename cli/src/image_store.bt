@@ -1,0 +1,83 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ImageStore — the images of this user's Podman. Without root each user has their own, so the
+/// service only finds what its own user has built.
+typed Value subclass: ImageStore
+  field: host :: HostPrograms
+
+  /// Why no image can be built here, or nil.
+  refusal -> CommandFailure | Nil =>
+    (self.host has: "podman") ifFalse: [
+      ^CommandFailure refused: "podman isn't on the PATH, so there is nothing to build an image with, and nothing was changed. On a Linux server install Podman, uidmap and catatonit. A factory without containers, as on a Mac, needs no image"
+    ]
+    (self.host run: #("id", "-u")) match: [
+      Result ok: "0" ->
+        CommandFailure refused: "run this as the user of the service, not as root: each user has images of their own, and the service would not find this one";
+      Result ok: _ -> nil;
+      Result error: why -> CommandFailure refused: "it can't be told who runs this: {why}"
+    ]
+
+  failure: what :: String why: why :: String -> CommandFailure =>
+    CommandFailure refused: (why isEmpty ifTrue: [what] ifFalse: ["{what}: {why}"])
+
+  /// All that this command has built, old ones too.
+  images -> Result(List(BuiltImage), CommandFailure) =>
+    asked := self.host run: #(
+      "podman", "image", "ls", "--all", "--no-trunc", "--filter", "label=factory.image", "--format",
+      "json"
+    )
+    asked match: [
+      Result error: why -> Result error: (self failure: "podman can't list its images" why: why);
+      Result ok: text -> [
+        found := BuiltImage allIn: (text isEmpty ifTrue: ["[]"] ifFalse: [text])
+        found isNil
+          ifTrue: [Result error: (self failure: "podman's list of images can't be read" why: "")]
+          ifFalse: [Result ok: found]
+      ] value
+    ]
+
+  /// Lets only one build run at a time: at its end one deletes the images without a name, and
+  /// that of another would be among them. `path` has the process that builds. The lock of one
+  /// that is gone doesn't count.
+  lock: path :: String -> Result(String, CommandFailure) =>
+    take := "echo ""$1"" >""$0.$1""; ln ""$0.$1"" ""$0"" 2>/dev/null || \{ kill -0 ""$(cat ""$0"")"" 2>/dev/null || \{ rm -f ""$0""; ln ""$0.$1"" ""$0""; }; }; got=$?; rm ""$0.$1""; [ ""$(cat ""$0"")"" = ""$1"" ] && [ $got = 0 ]"
+    (self.host run: #("sh", "-c", take, path, (Erlang os getpid) asString)) mapError: [:_ |
+      CommandFailure refused: "another `factory image build` is running; if not, delete {path}"
+    ]
+
+  /// Builds without a name and answers the id. All that is printed goes to `log`.
+  build: recipe :: String
+      in: folder :: String
+      labels: labels :: Dictionary(String, String)
+      values: values :: Dictionary(String, String)
+      log: log :: String -> Result(String, String) =>
+    (File writeAll: "{folder}/Containerfile" contents: recipe ++ "\n") unwrap
+    given := (labels keys sort flatMap: [:key | #("--label", "{key}={labels at: key}")])
+      ++ (values keys sort flatMap: [:key | #("--build-arg", "{key}={values at: key}")])
+    // No layers are kept: the next build is to fetch everything anew, and they take much space.
+    words := #(
+      "podman",
+      "build",
+      "--pull=newer",
+      "--no-cache",
+      "--layers=false",
+      "--iidfile",
+      "{folder}/id",
+      "--file",
+      "{folder}/Containerfile"
+    )
+    (self.host run: ((words ++ given) add: folder) log: log timeout: 7200000) andThen: [:_ |
+      ((File readAll: "{folder}/id") map: [:id | (id trim split: ":") last])
+        mapError: [:e | e message]
+    ]
+
+  /// Runs `script` in a container of the image `id`, limited as that of a worker.
+  try: id :: String script: script :: String -> Result(String, String) =>
+    self.host run: (#("podman", "run") ++ ImageRecipe trialFlags) ++ #(id, "sh", "-c", script)
+
+  name: id :: String as: image :: String -> Result(String, String) =>
+    self.host run: #("podman", "tag", id, ImageRecipe nameOf: image)
+
+  delete: id :: String -> Result(String, String) =>
+    self.host run: #("podman", "image", "rm", id)
