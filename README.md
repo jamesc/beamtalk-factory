@@ -1201,6 +1201,43 @@ GitHub refuses a question, `status` says so. None of this has been tried with a 
 An agent needs `git fetch *` and `git merge *` among its `commands` to take in commits of others and to solve
 conflicts. The service puts those commits next to the clone, so neither needs the network.
 
+#### Ending with the merge
+
+If all that is left for you is to merge the pull request, the task can notice that itself. Say at the gate
+where the work goes then:
+
+```yaml
+    ship:
+      worker: foreman
+      prompt: Sum up what was done.
+      gates:
+        merged:
+          prompt: Merge the pull request, or say what is still wrong.
+          outputs: merged, or what is wrong
+          x-beamtalk:
+            whenMerged: end        # one of the stages in `to`
+            answers: [merged]
+      to:
+        - stage: build
+          when: Something is wrong.
+        - stage: end
+          when: It is merged.
+```
+
+The question stays open, and you can answer it as always; whoever is first counts. Meanwhile the service looks once
+a minute how the pull request stands, without an agent or a run slot. `check` in `status` says so.
+
+- **Once it is merged**, the service writes the answer itself, and the work goes on at that stage. No agent is
+  asked, and further gates of the stage are left out. If the task pushed several pull requests, all have to be merged.
+- **If you close it without merging**, the question is asked once more with that as the reason, and waits for you. If you
+  open it again, that is said too, and a merge still counts.
+- **If GitHub can't be asked**, `status` says why, the question stays open, and it is tried again, at most 15 minutes later.
+- **If nothing was pushed**, it is a gate like any other.
+
+The entry under `push` in your permissions has the token for this; a merge needs no other rights than the push.
+The definition is refused if no stage of the blueprint pushes. A task keeps the blueprint that it was started with, so
+those under way when you add this wait for your answer as before.
+
 ### Pushing finished work
 
 The service itself can push the work of a task and open a pull request. No agent needs a

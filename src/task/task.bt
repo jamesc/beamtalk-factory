@@ -44,6 +44,10 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// no slot, and after a restart it waits again. The answer goes into the journal
 /// before anything follows from it.
 ///
+/// If the gate has `whenMerged` and the task has pushed, a `MergeWatch` asks the code host
+/// meanwhile. Once the pull request is merged, the service writes the answer itself, and once it is
+/// closed without that, the question again with this as its reason. Who answers first counts.
+///
 /// **A stage of the service's own.** A stage whose worker is a `PushStep` has no
 /// agent and no slot. A `PushJob` looks at the work and, unless the operator said
 /// otherwise, the task first asks a person, as at a gate. If the job, this actor or
@@ -169,9 +173,11 @@ typed Server subclass: Task
   state: imagesReady :: Dictionary(String, String) = #{}
   /// Whether it is held as no container can start.
   state: lacksContainers :: Boolean = false
-  /// The `PullWatch` that waits for the pull request.
-  state: pullWatch :: PullWatch | Nil = nil
+  /// What waits for the pull request, or at a gate for its merge.
+  state: pullWatch :: PullWatch | MergeWatch | Nil = nil
   state: pullCall :: PendingCall | Nil = nil
+  /// What the `MergeWatch` said last.
+  state: mergeNote :: String | Nil = nil
   /// Whether the time for it was over, so that a retry gives it anew.
   /// It needs no event: after a restart the task looks and finds that out again, before it is held
   /// and can be retried.
@@ -343,7 +349,10 @@ typed Server subclass: Task
   /// What there is to say of the exit checks, or nil.
   checkLine -> String | Nil =>
     self.walk match: [
-      walk :: BlueprintWalk -> walk checkLine;
+      walk :: BlueprintWalk ->
+        (self isAtGate and: [self mergeNote notNil])
+          ifTrue: [self mergeNote]
+          ifFalse: [walk checkLine];
       _ -> nil
     ]
 
@@ -982,7 +991,7 @@ typed Server subclass: Task
     pulled isNil ifFalse: [
       self.pullCall := nil
       self.pullWatch := nil
-      ^self pullEnded: pulled
+      ^self isAtGate ifTrue: [self mergeEnded: pulled] ifFalse: [self pullEnded: pulled]
     ]
     question := self.questionCall
     replied := question isNil ifTrue: [nil] ifFalse: [question answerIn: msg]
@@ -1004,6 +1013,7 @@ typed Server subclass: Task
       #journalAgain -> self journalAgain;
       #lookAgain -> self lookAgain;
       #lookAtQuestion -> self tendQuestion;
+      #lookForMerge -> self isAtGate ifTrue: [self pump];
       #lookForNeeds -> self lookForNeeds;
       {#activity, runId, activity} -> self run: runId does: activity;
       {#checkActivity, job, activity} -> self check: job does: activity;
@@ -1139,7 +1149,10 @@ typed Server subclass: Task
     self journalWorks
     self apply: event
     self.outbox := self.outbox rest
-    event kind =:= #GateAnswered ifTrue: [self answered: nil]
+    event kind =:= #GateAnswered ifTrue: [
+      self answered: nil
+      self stopPull
+    ]
     event kind =:= #InstructionGiven ifTrue: [
       self told: event
       self leavePull
@@ -1559,7 +1572,7 @@ typed Server subclass: Task
       x :: OpenGate ->
         self
           write: (JournalEvent gateOpened: x stage gate: x gate prompt: x prompt reason: x reason);
-      _ :: AwaitGate -> self endRun ifTrue: [self releaseSlot];
+      x :: AwaitGate -> self awaitGate: x;
       _ :: FinishTask ->
         self endRun ifTrue: [self write: (JournalEvent taskCompleted: "completed")];
       x :: RunCheck -> self runCheck: x;
@@ -1815,6 +1828,61 @@ typed Server subclass: Task
     self.pullCall := PendingCall send: #run:owner: to: watch withArguments: #(step, self)
     nil
 
+  /// Waits for an answer without an agent and without a slot, and looks for the merge if the gate
+  /// asks for that.
+  awaitGate: x :: AwaitGate -> Nil =>
+    self endRun ifFalse: [^nil]
+    self releaseSlot
+    x pulls isEmpty ifTrue: [^nil]
+    urls := x pulls collect: [:p :: PushedPull | p url]
+    watch := MergeWatch spawn
+    self.pullWatch := watch
+    self.pullCall := PendingCall
+      send: #run:knowsClosed:settings:owner:
+      to: watch
+      withArguments: #(urls, x saysClosed, self.settings, self)
+    nil
+
+  isAtGate -> Boolean =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk place =:= #gate;
+      _ -> false
+    ]
+
+  mergeNote -> String | Nil =>
+    (self hasField: #mergeNote) ifTrue: [self.mergeNote] ifFalse: [nil]
+
+  mergeSaid: text :: String -> Nil =>
+    self.pullCall isNil ifFalse: [self.mergeNote := text]
+    nil
+
+  /// An answer of a person that is on its way to the journal comes first.
+  mergeEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.mergeNote := nil
+    open := self openedGate
+    isAnswered := self.outbox anySatisfy: [:e :: JournalEvent | e kind =:= #GateAnswered]
+    (open isNil or: [isAnswered]) ifTrue: [^nil]
+    answer match: [
+      Result ok: {#merged, urls} ->
+        self
+          write: (JournalEvent gateMerged: open name urls: urls through: self.settings forge host);
+      Result ok: {what, urls} ->
+        self write: (JournalEvent
+          gateOpened: open stage
+          gate: open name
+          prompt: open prompt
+          closed: what =:= #closed
+          urls: urls
+        );
+      Result error: e -> [
+        self.mergeNote := "whether the pull request is merged can't be watched: {e hint ifNil: [e message]}"
+          take: 1000
+        Timer send: #lookForMerge to: self after: self.settings mergeCheckMs
+      ] value;
+      _ -> nil
+    ]
+    nil
+
   /// What the watch waits for; nobody needs to do anything about it.
   pullSaid: why :: String -> Nil =>
     self.pullCall isNil ifFalse: [self.waitingFor := why]
@@ -1850,6 +1918,7 @@ typed Server subclass: Task
     call := self.pullCall
     self.pullWatch := nil
     self.pullCall := nil
+    self.mergeNote := nil
     call isNil ifFalse: [call cancel]
     watch isNil ifFalse: [[watch kill] on: Error do: [:_ | nil]]
     nil

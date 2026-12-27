@@ -47,6 +47,10 @@ type WalkPlace =
 /// `maxFailedChecks` failures in a row, the last holds the task, and so does a check that
 /// could not run. If a person lets it go on, the checks are run again first.
 ///
+/// **A gate that a merge opens.** If a gate has `whenMerged` and the task has pushed, the answer
+/// can also be that all its pull requests are merged. Then the work goes on there, past the gates
+/// after it and without a question.
+///
 /// **The pull request.** If the stage waits for that, it comes after the commands; see
 /// `PullWait`. If it is not green, the stage is completed all the same, and the work goes on at the
 /// stage that the check names, past gates and without a question. If it names none, the scope's
@@ -86,6 +90,10 @@ typed Value subclass: BlueprintWalk
   /// The event that opened it, and why the agent chose it.
   field: gateEvent :: Integer = 0
   field: gateReason :: String | Nil = nil
+  /// Whether the question says that a pull request was closed without being merged.
+  field: gateSaysClosed :: Boolean = false
+  /// Where the work goes since the pull requests were merged while a gate was open.
+  field: mergedTo :: String | Nil = nil
 
   /// How often each stage was entered, and how many were in all, not counting
   /// new attempts at the same visit.
@@ -194,13 +202,18 @@ typed Value subclass: BlueprintWalk
       #InstructionPassedOn ->
         self withTalk: (self talk applying: event)
           |> withPlace: (self.place =:= #worked ifTrue: [#heeding] ifFalse: [self.place]);
-      #GateAnswered ->
-        self answered: (GateAnswer
+      #GateAnswered -> [
+        way := self wayWhenMerged
+        after := self answered: (GateAnswer
           gate: (d at: "gate")
           answer: (d at: "answer")
           who: (d at: "who")
           through: (d at: "through")
-        );
+        )
+        (d at: "merged" ifAbsent: [false]) =:= true
+          ifTrue: [after withMergedTo: way]
+          ifFalse: [after]
+      ] value;
       _ -> self
     ]
 
@@ -216,6 +229,7 @@ typed Value subclass: BlueprintWalk
       |> withGate: (d at: "gate")
       |> withGateEvent: event eventId
       |> withGateReason: (d at: "reason" ifAbsent: [nil])
+      |> withGateSaysClosed: (d at: "closed" ifAbsent: [false]) =:= true
 
   /// A walk that an earlier build made has no such field.
   push -> PushQuestion | Nil =>
@@ -268,6 +282,14 @@ typed Value subclass: BlueprintWalk
   /// See `push`.
   untouched -> Boolean =>
     (self hasField: #untouched) ifTrue: [self.untouched] ifFalse: [false]
+
+  /// See `push`.
+  gateSaysClosed -> Boolean =>
+    (self hasField: #gateSaysClosed) ifTrue: [self.gateSaysClosed] ifFalse: [false]
+
+  /// See `push`.
+  mergedTo -> String | Nil =>
+    (self hasField: #mergedTo) ifTrue: [self.mergedTo] ifFalse: [nil]
 
   /// Whether the entry checks of `stage` come before anything else.
   isEntering -> Boolean => self.place =:= #entering
@@ -471,7 +493,12 @@ typed Value subclass: BlueprintWalk
       |> withTold: (self told add: {self stageName, self attempt, answer})
 
   withoutQuestion -> BlueprintWalk =>
-    self withChoice: nil |> withRefused: 0 |> withRefusal: nil |> withPassed: 0 |> withAnswers: #()
+    self withChoice: nil
+      |> withRefused: 0
+      |> withRefusal: nil
+      |> withPassed: 0
+      |> withAnswers: #()
+      |> withMergedTo: nil
 
   // --- What comes next ---
 
@@ -487,12 +514,12 @@ typed Value subclass: BlueprintWalk
       #moving -> self enterTarget;
       #entering -> self checkOnEntering;
       #working -> self work;
-      #asking -> AwaitGate stage: self stageName gate: PushQuestion gate;
+      #asking -> AwaitGate new: #{#stage => self stageName, #gate => PushQuestion gate};
       #mending -> self mend;
       #heeding -> self heed;
       #closing -> self close;
       #worked -> self isToHeed ifTrue: [self heed] ifFalse: [self leaveWith: self.text];
-      #gate -> AwaitGate stage: self stageName gate: self.gate;
+      #gate -> self awaitGate;
       #finished -> FinishTask new;
       #foreign ->
         HoldTask
@@ -500,6 +527,20 @@ typed Value subclass: BlueprintWalk
           action: "look at its journal, then cancel the task"
           otherwise: nil
     ]
+
+  awaitGate -> Decision =>
+    AwaitGate new: #{
+      #stage => self stageName,
+      #gate => self.gate,
+      #pulls => (self wayWhenMerged isNil ifTrue: [#()] ifFalse: [self pull pulls]),
+      #saysClosed => self gateSaysClosed
+    }
+
+  /// Where the open gate leads once the pull requests are merged, or nil.
+  wayWhenMerged -> String | Nil =>
+    self.place =:= #gate ifFalse: [^nil]
+    found := self gates detect: [:g :: GateSpec | g name =:= self.gate] ifNone: [nil]
+    found isNil ifTrue: [nil] ifFalse: [BlueprintCodec whenMergedOf: found]
 
   enterTarget -> Decision =>
     found := self stageAt: self.target
@@ -726,6 +767,9 @@ typed Value subclass: BlueprintWalk
       instructions: #()
 
   route -> Decision =>
+    merged := self mergedTo
+    merged isNil
+      ifFalse: [^TakeTransition from: self origin to: merged reason: "the pull request is merged"]
     back := self wayBack
     back isNil ifFalse: [
       ^TakeTransition

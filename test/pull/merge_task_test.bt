@@ -1,0 +1,148 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task that waits at a gate with `whenMerged`, with what becomes of its pull request meanwhile.
+PullTaskCase subclass: MergeTaskTest
+
+  setUp =>
+    ready := super setUp
+    ready withGateLines: (ready gateWith: "            whenMerged: end")
+
+  /// The id of a task at its gate, with its pull request open.
+  atGate =>
+    id := self.fx start: "Do it"
+    self await: #gate of: id
+    id
+
+  opened: id => self events: #GateOpened of: id
+
+  answers: id =>
+    (self events: #GateAnswered of: id) collect: [:e | "{e data at: "who"}: {e data at: "answer"}"]
+
+  /// Whether an agent was asked how to go on after `verify`.
+  hasAskedForTheWay =>
+    self.fx director prompts anySatisfy: [:p | p includesSubstring: "The stage `verify` is done."]
+
+  awaitCheck: text of: id =>
+    self.fx until: [
+      status := self.fx statusOf: id
+      status phase =:= #gate and: [status check notNil and: [status check includesSubstring: text]]
+    ]
+
+  answer: text at: event of: id =>
+    self.fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "done" answer: text who: "ann" through: "a test")
+      opened: event
+
+  testTheMergeEndsTheTaskWithoutAnAnswerAndWithoutAnAgent =>
+    self.fx := self start
+    id := self atGate
+    self awaitCheck: "it looks whether https://github.com/acme/app/pull/7 is merged" of: id
+    self assert: (self.fx statusOf: id) gate name equals: "done"
+    self.book set: #state to: #merged
+    self.fx awaitClosed: id
+    self
+      assert: (self.fx kinds: id) last
+      equals: #TaskCompleted
+    self
+      assert: (self answers: id)
+      equals: #("the service: Merged: https://github.com/acme/app/pull/7")
+    last := (self events: #TransitionChosen of: id) last data
+    self assert: (last at: "to") equals: "end"
+    self assert: (last at: "reason") equals: "the pull request is merged"
+    self deny: self hasAskedForTheWay
+
+  testClosedWithoutAMergeIsAskedOnceMoreAndOnlyOnce =>
+    self.fx := self start
+    id := self atGate
+    first := (self opened: id) last eventId
+    self.book set: #state to: #closed
+    self.fx until: [(self opened: id) size =:= 2]
+    self await: #gate of: id
+    gate := (self.fx statusOf: id) gate
+    self assert: (gate reason includesSubstring: "was closed without being merged")
+    self assert: gate prompt equals: "Merge it."
+    // Who has only seen the first question doesn't know that.
+    self should: [self answer: "merged" at: first of: id] raise: #argument_error
+    asks := self.book asks
+    self.fx until: [self.book asks > (asks + 3)]
+    self assert: (self opened: id) size equals: 2
+    self.fx die
+    self.fx := self revived
+    asks := self.book asks
+    self.fx until: [self.book asks > (asks + 3)]
+    self assert: (self opened: id) size equals: 2
+    self assert: (self.fx phaseOf: id) equals: #gate
+    // Somebody opens it again.
+    self.book set: #state to: #open
+    self.fx until: [(self opened: id) size =:= 3]
+    self assert: ((self.fx statusOf: id) gate reason includesSubstring: "is open again")
+    self.book set: #state to: #merged
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  testAPersonCanStillAnswerFirst =>
+    self.fx := self start
+    id := self atGate
+    self.fx until: [self.book asks > 1]
+    self assert: (self answer: "all good" at: (self opened: id) last eventId of: id)
+    self.fx awaitClosed: id
+    self assert: (self answers: id) equals: #("ann: all good")
+    self assert: self hasAskedForTheWay
+    // Nobody looks any more.
+    asks := self.book asks
+    Timer sleep: 100
+    self assert: self.book asks equals: asks
+
+  testAHostThatCantBeAskedShowsAndTheQuestionStaysOpen =>
+    self.fx := self start
+    id := self atGate
+    self.book set: #down to: "GitHub says no"
+    self awaitCheck: "can't be found out: GitHub says no" of: id
+    self.book set: #state to: #merged
+    self.book set: #down to: nil
+    self.fx awaitClosed: id
+    self assert: (self opened: id) size equals: 1
+
+  testAMergeWhileTheServiceWasDownCounts =>
+    self.fx := self start
+    id := self atGate
+    self.fx die
+    self.book set: #state to: #merged
+    self.fx := self revived
+    self.fx awaitClosed: id
+    self assert: (self answers: id) size equals: 1
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  testAWatchThatDiesIsStartedAgain =>
+    self.fx := self start
+    id := self atGate
+    self.fx until: [self.book asks > 0]
+    state := Erlang sys get_state: (self.fx taskFor: id) pid
+    watch := Erlang maps get: #pullWatch with: state
+    watch kill
+    self.book set: #state to: #merged
+    self.fx awaitClosed: id
+    self assert: (self answers: id) size equals: 1
+
+  testWhoWantsItToStopIsHeardAfterTheMergeToo =>
+    self.fx := self start
+    id := self atGate
+    self.fx dispatcher stop: id by: (Asker who: "ann" through: "a test")
+    self.book set: #state to: #merged
+    self await: #held of: id
+    self assert: (self answers: id) size equals: 1
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+
+  /// As before.
+  testAGateThatDoesNotSayItAsksNobody =>
+    self.gateLines := self gateWith: "            # no whenMerged"
+    self.book set: #state to: #merged
+    self.fx := self start
+    id := self atGate
+    Timer sleep: 100
+    self assert: self.book asks equals: 0
+    self assert: (self.fx statusOf: id) check equals: nil
+    self assert: (self.fx phaseOf: id) equals: #gate

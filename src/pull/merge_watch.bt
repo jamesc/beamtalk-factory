@@ -1,0 +1,87 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// MergeWatch — waits until the pull requests of a task are merged or closed, while the task waits
+/// at a gate that asks for that. Neither the task nor who answers it ever waits for the network.
+///
+/// It asks at once and then steadily, since a merge can come at any time. If it can't ask, it
+/// does so ever more rarely, and at least as late as the code host wants. It ends with its one
+/// answer or with its task. All that it knows it can find out again.
+///
+/// The token never gets into this actor's state or a message; see `PullAnswer`.
+typed Server subclass: MergeWatch
+  state: waiter :: ReplyTo | Nil = nil
+  state: task :: Task | Nil = nil
+  state: taskRef :: Reference | Nil = nil
+  state: urls :: List(String) = #()
+  /// Whether the task knows already that one is closed.
+  state: knowsClosed :: Boolean = false
+  state: forge :: CodeForge | Nil = nil
+  state: permissions :: AgentPermissions = AgentPermissions new
+  state: pauseMs :: Integer = 60000
+  /// How many looks in a row failed.
+  state: failures :: Integer = 0
+
+  /// Answers `{what, urls}`: `#merged` once all are, `#closed` once one was closed without that, or
+  /// if the task knew of one, `#open` once none is any more. Until then `owner` hears with
+  /// `mergeSaid:` what there is to say.
+  run: urls :: List(String)
+      knowsClosed: known :: Boolean
+      settings: settings :: FactorySettings
+      owner: owner :: Task -> Object =>
+    self.waiter := self deferReply
+    self.urls := urls
+    self.knowsClosed := known
+    self.forge := settings forge
+    self.permissions := settings permissions
+    self.pauseMs := settings mergeCheckMs
+    self.task := owner
+    self.taskRef := owner monitor
+    Timer send: #look to: self after: 0
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      #look -> self look;
+      {#DOWN, ref, #process, _, _} -> ref =:= self.taskRef ifTrue: [self stop];
+      _ -> nil
+    ]
+    nil
+
+  look -> Nil =>
+    forge := self.forge
+    forge isNil ifTrue: [^nil]
+    found := self.urls
+      collect: [:url | PullAnswer of: url forge: forge permissions: self.permissions]
+    unknown := found detect: [:a :: PullAnswer | a state =:= #unknown] ifNone: [nil]
+    unknown isNil ifFalse: [^self failed: unknown]
+    self.failures := 0
+    (found allSatisfy: [:a :: PullAnswer | a state =:= #merged])
+      ifTrue: [^self end: #merged with: found]
+    closed := found select: [:a :: PullAnswer | a state =:= #closed]
+    (closed isEmpty not and: [self.knowsClosed not]) ifTrue: [^self end: #closed with: closed]
+    (closed isEmpty and: [self.knowsClosed]) ifTrue: [^self end: #open with: found]
+    self
+      say: "it looks whether {self.urls join: ", "} is merged, and then goes on without an answer"
+    Timer send: #look to: self after: self.pauseMs
+    nil
+
+  /// Whatever it is may go away: a person sees it in the status.
+  failed: a :: PullAnswer -> Nil =>
+    self.failures := self.failures + 1
+    more := (self.pauseMs bitShift: (self.failures - 1 min: 10)) min: self.pauseMs * 15
+    self say: "whether {a url} is merged can't be found out: {a why}"
+    Timer send: #look to: self after: (more max: ((HostPause inText: a why) ifNil: [0]))
+    nil
+
+  say: text :: String -> Nil =>
+    task := self.task
+    task isNil ifFalse: [task mergeSaid: text!]
+    nil
+
+  end: what :: Symbol with: found :: List(PullAnswer) -> Nil =>
+    urls := (found collect: [:a :: PullAnswer | a url]) join: ", "
+    waiter := self.waiter
+    waiter isNil ifFalse: [waiter reply: {what, urls}]
+    self stop
+    nil
