@@ -99,7 +99,169 @@ TestCase subclass: StageProgressTest
       assert: (self shown: (self parts: (self after: said more: again)))
       equals: "triage:done(look:done record:done) plan:done build:current(code:done open:current) verify:ahead ship:ahead"
     html := StageStrip of: parts
-    self has: html all: #("<b>build<i class=""in"">: code</i></b>", "<span>2nd time</span><ol")
+    self
+      has: html
+      all: #(
+        "<b>build<i class=""in"">: code</i></b><small class=""times own""><span class=""full"">2nd time</span><span class=""short"" title=""2nd time"" aria-hidden=""true"">×2</span></small><small class=""times in""><span class=""full"">2nd time</span><span class=""short"" title=""2nd time"" aria-hidden=""true"">×2</span></small></div>"
+      )
+
+  // --- What is said below each ---
+
+  /// Label, note, and whether that is from an earlier visit, of those that do work.
+  notes: events => self notes: events standing: #current
+
+  notes: events standing: standing =>
+    (self parts: events standing: standing) flatMap: [:p |
+      leaves := p inner isEmpty ifTrue: [#(p)] ifFalse: [p inner]
+      leaves collect: [:leaf | {leaf label, leaf note, leaf isEarlier}]
+    ]
+      |> drop: 3
+
+  fullHash => "eafa95b56c7080b68ba4fdd38e9aa6ae2d23c293"
+
+  /// Up to `verify`, whose agent found nothing; then `ending`, and the way back to `build`.
+  sentBackAfter: ending because: reason =>
+    first := (self
+      after: #("look", "record", "plan")
+      more: (self clarified merge: #{
+        "stage code" => #("Mended it."),
+        "stage open" => #("Pushed commit {self fullHash} to the branch.")
+      }
+      )
+    )
+    first ++ ending
+      ++ #(
+        (JournalEvent stageCompleted: "verify" outputs: #{"text" => "I found nothing."}),
+        (JournalEvent transitionChosen: "verify" to: "build" reason: reason),
+        (JournalEvent stageEntered: "build" attempt: 2),
+        (JournalEvent transitionChosen: "start" to: "code" reason: "there is no other way"),
+        (JournalEvent stageEntered: "code" attempt: 2)
+      )
+
+  red: more =>
+    (PullVerdict new: (more merge: #{#result => #red, #why => "https://x.example/1 has faults"}))
+      eventIn: "verify"
+
+  testAWayBackSaysWhatIsWrongWithThePullRequest =>
+    red := self red: #{
+      #failed => #(#{"name" => "ci", "text" => "log"}),
+      #threads => #(#{"place" => "a", "comments" => #()}),
+      #reviews => #(#{"author" => "r", "text" => "t"})
+    }
+    events := self
+      sentBackAfter: #(red)
+      because: "the pull request is not green: https://x.example/1 has faults"
+    why := "a review asks for changes, 1 check failed, 1 open review thread"
+    self
+      assert: (self notes: events)
+      equals: #(
+        {"code", "Sent back here: {why}", false},
+        {"open", "Last time: Pushed commit eafa95b56 to the branch.", true},
+        {"verify", "Sent back: {why}", false},
+        {"ship", "", false}
+      )
+    html := StageStrip task: (self parts: events)
+    self
+      has: html
+      all: #(
+        "<b>build: open</b><span class=""earlier"">Last time: Pushed commit eafa95b56 to the branch.</span>",
+        "<b>verify</b><span>Sent back: {why}</span>",
+        // That of the stage under way, and the others once they are opened.
+        "<div class=""now""><p><b>build: code</b><span>Sent back here: {why}</span></p><details><summary>What the other stages said</summary><p><b>triage: look</b>"
+      )
+    self lacks: html all: #("I found nothing", self fullHash, "Mended it", "class=""note""")
+
+  testTheCountsOfWhatIsWrong =>
+    two := #(#{"name" => "a", "text" => ""}, #{"name" => "b", "text" => ""})
+    of := [:more | ((self notes: (self sentBackAfter: #(self red: more) because: "r")) at: 3) at: 2]
+    self
+      assert: (of value: #{#failed => two})
+      equals: "Sent back: 2 checks failed"
+    self
+      assert: (of value: #{#reviews => two})
+      equals: "Sent back: 2 reviews ask for changes"
+    self
+      assert: (of value: #{#notes => #("Merge it.")})
+      equals: "Sent back: the pull request has faults"
+
+  testAWayBackThatAnAgentChose =>
+    events := self sentBackAfter: #() because: "The **date** is wrong."
+    self
+      assert: ((self notes: events) collect: [:n | n at: 2])
+      equals: #(
+        "Sent back here: The date is wrong.", "Last time: Pushed commit eafa95b56 to the branch.",
+        "Sent back: The date is wrong.", ""
+      )
+
+  testAWayBackThatAPersonChose =>
+    back := [:who |
+      self notes: (self sentBackAfter: #() because: "r")
+        ++ #(
+          (JournalEvent
+            wentBack: "code"
+            to: "plan"
+            reason: "Plan less."
+            by: (Asker who: who through: "the dashboard")
+          ),
+          JournalEvent stageEntered: "plan" attempt: 2
+        )
+    ]
+    named := back value: "ann"
+    self
+      assert: ((named at: 1) at: 2)
+      equals: "Sent back by ann: Plan less."
+    self
+      assert: (((back value: "a user of the dashboard") at: 1) at: 2)
+      equals: "Sent back by you: Plan less."
+
+  /// The check of a stage that holds others comes after all of them.
+  testTheCheckOfAStageThatHoldsOthersSendsTheWorkBack =>
+    first := self after: #("look", "record", "plan", "code") more: self clarified
+    failed := CheckResult new: #{#run => "just ci", #directory => "app", #result => #failed}
+    events := first
+      ++ #(
+        (JournalEvent stageCompleted: "open" outputs: #{"text" => "Opened."}),
+        (JournalEvent transitionChosen: "open" to: "end" reason: "there is no other way"),
+        failed eventIn: "build",
+        (JournalEvent transitionChosen: "start" to: "code" reason: "there is no other way"),
+        (JournalEvent stageEntered: "code" attempt: 2)
+      )
+    self
+      assert: (self notes: events) asList
+      equals: #(
+        {"code", "Sent back here: just ci failed", false},
+        {"open", "Sent back: just ci failed", false},
+        {"verify", "", false},
+        {"ship", "", false}
+      )
+
+  testWhatAStageSaysOnThisVisitIsShownAgain =>
+    events := self sentBackAfter: #() because: "It is wrong."
+    said := events ++ #(JournalEvent stageCompleted: "code" outputs: #{"text" => "Now right."})
+    self assert: ((self notes: said) first at: 2) equals: "Now right."
+    self assert: ((self notes: said standing: #you) first at: 2) equals: "Now right."
+    on := said
+      ++ #(
+        (JournalEvent transitionChosen: "code" to: "open" reason: "there is no other way"),
+        (JournalEvent stageEntered: "open" attempt: 2)
+      )
+    self
+      assert: (self notes: on)
+      equals: #(
+        {"code", "Now right.", false},
+        {"open", "", false},
+        {"verify", "Sent back: It is wrong.", false},
+        {"ship", "", false}
+      )
+
+  testTheJsonHasTheSameNotes =>
+    story := self story: (self sentBackAfter: #() because: "It is wrong.")
+    self
+      assert: ((story progress: false)
+        collect: [:s | {s at: "label", s at: "note", s at: "earlier"}]
+        |> drop: 3
+      )
+      equals: (self notes: (self sentBackAfter: #() because: "It is wrong."))
 
   testANewTryIsTheSameVisit =>
     events := self after: #("look", "record", "plan") more: self clarified
@@ -149,8 +311,9 @@ TestCase subclass: StageProgressTest
       all: #(
         "<li class=""you split n2"" aria-current=""step"">",
         "<i class=""you""></i><i class=""ahead""></i>",
-        "<small class=""word"">waits for you</small>",
-        "<ol aria-label=""In triage""><li class=""you"" aria-current=""step""><b>look</b>",
+        // Seen only on a phone, where those in it are not there.
+        "<small class=""word over"">waits for you</small>",
+        "<ol aria-label=""In triage""><li class=""you"" aria-current=""step""><div class=""name""><div><b>look</b></div></div><small class=""word"">waits for you</small>",
         "<small class=""heard"">to come</small>"
       )
 
@@ -186,10 +349,16 @@ TestCase subclass: StageProgressTest
     self lacks: (StageStrip top: parts) all: #("middle", "first")
     self assert: ((self story: events) pathOf: "two") equals: "outer: two"
 
-  testManyStagesInOneGetARowOfTheirOwn =>
-    inner := (1 to: 5) collect: [:n | StagePart new: #{#label => "s{n}"}] |> asList
-    html := StageStrip of: #(StagePart new: #{#label => "all", #inner => inner})
-    self has: html all: #("<li class=""plain split many"">")
+  testMoreStagesThanFitSideBySideWrap =>
+    inner := (1 to: 9) collect: [:n | StagePart new: #{#label => "s{n}"}] |> asList
+    all := StagePart new: #{#label => "all", #inner => inner}
+    self
+      has: (StageStrip of: #(all))
+      all: #("<ol class=""strip"" aria-label=""Stages""><li class=""plain split n9"">")
+    more := StageStrip of: #(all, StagePart new: #{#label => "one"})
+    self has: more all: #("<ol class=""strip long"" ")
+    // Without a task nothing was said, so a phone has nothing to show for it.
+    self lacks: more all: #("class=""now""")
 
   testATaskWithoutABlueprintHasOneStage =>
     events := #(self.fx created: "p", JournalEvent stageEntered: "foreman" attempt: 1)
@@ -214,7 +383,8 @@ TestCase subclass: StageProgressTest
     self
       has: inbox
       all: #(
-        "<li class=""you"" aria-current=""step""><b>triage: look</b>", "<dt>From triage: look</dt>"
+        "<li class=""you"" aria-current=""step""><div class=""name""><div><b>triage: look</b>",
+        "<dt>From triage: look</dt>"
       )
     self lacks: inbox all: #("In triage")
     // As before for programs.

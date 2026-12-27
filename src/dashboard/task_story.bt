@@ -27,6 +27,11 @@ typed Value subclass: TaskStory
   field: isLeaving :: Boolean = false
   /// Whether a transition was chosen since then.
   field: moved :: Boolean = false
+  /// Why the work goes back, until it has come to a stage, as `StageNote back`; or nil.
+  field: back :: String | Nil = nil
+  /// What a check or the pull request found wrong with the work since a stage was entered, if
+  /// nothing has mended it, or nil.
+  field: fault :: String | Nil = nil
   /// The stage that was completed last, and the start of what came of it.
   field: spoke :: String = ""
   field: output :: String = ""
@@ -98,8 +103,10 @@ typed Value subclass: TaskStory
         self completed: (d at: "stage") outputs: (d at: "outputs")
           |> pushed: (d at: "outputs")
           |> wrote: (d at: "outputs") by: (d at: "stage");
-      #TransitionChosen -> self withMoved: true |> leftFor: (d at: "to");
-      #WentBack -> self withMoved: true;
+      #TransitionChosen -> self movedBy: d |> leftFor: (d at: "to");
+      #WentBack -> self withMoved: true |> sentBack: (self sentBy: d);
+      #PullRequestChecked ->
+        self withFault: ((d at: "result") =:= "red" ifTrue: [self faultIn: d] ifFalse: [nil]);
       #GateOpened -> self withAsked: event eventId
         |> withAskedAt: event timestamp
         |> withPush: ((d at: "push" ifAbsent: [nil]) match: [
@@ -117,6 +124,10 @@ typed Value subclass: TaskStory
               at: (self checkIn: d)
               put: {self resultIn: d, "{(d at: "commit" ifAbsent: [nil]) ifNil: [""]}"}
             )
+              |> withFault: ((d at: "result") =:= "failed"
+                ifTrue: ["{d at: "run"} failed"]
+                ifFalse: [nil]
+              )
           ]
       ] value;
       #GateAnswered ->
@@ -268,17 +279,15 @@ typed Value subclass: TaskStory
     visits := self visitsOf: name
     visits =:= 0 ifTrue: [^nil]
     text := outputs match: [
-      #{"text" => said :: String} -> Excerpt of: said to: StoryLine size;
+      #{"text" => said :: String} -> Excerpt of: (self shortHashes: said) to: StoryLine size;
       _ -> ""
     ]
     said := text isEmpty ifTrue: ["Done"] ifFalse: [text]
     {self labelOf: name, visits > 1 ifTrue: ["{StageStrip nth: visits}. {said}"] ifFalse: [said]}
 
-  /// Whether `to` is the same stage as `from` or comes before it.
+  /// `goesBack:from:`, but not for the way into a stage that holds others: its check says it.
   isBack: to :: String from: from :: String -> Boolean =>
-    names := self.stages collect: [:s :: StageNote | s name]
-    ((names includes: to) and: [names includes: from])
-      and: [((names takeWhile: [:n | n =/= from]) includes: to) or: [to =:= from]]
+    (self indexOf: from) > 0 and: [self goesBack: to from: from]
 
   visitsOf: name :: String -> Integer =>
     s := self.stages detect: [:each :: StageNote | each name =:= name] ifNone: [nil]
@@ -373,9 +382,11 @@ typed Value subclass: TaskStory
     base
       change: name
       by: [:s :: StageNote |
-        (self.moved or: [s visits =:= 0]) ifTrue: [s withVisits: s visits + 1] ifFalse: [s]
+        (self.moved or: [s visits =:= 0]) ifTrue: [s enteredFor: self.back] ifFalse: [s]
       ]
       |> withCurrent: name
+      |> withBack: nil
+      |> withFault: nil
       |> withPlace: name
       |> withIsLeaving: false
       |> withMoved: false
@@ -405,9 +416,95 @@ typed Value subclass: TaskStory
       #{"text" => said :: String} -> said;
       _ -> ""
     ]
-    self change: name by: [:s :: StageNote | s withNote: (Excerpt of: text to: TaskStory noteSize)]
+    note := Excerpt of: (self shortHashes: text) to: TaskStory noteSize
+    self change: name by: [:s :: StageNote | s said: note]
       |> withSpoke: name
       |> withOutput: (self start: text)
+
+  /// `text` with each full hash of a commit cut to what people read of one.
+  shortHashes: text :: String -> String =>
+    text replaceAllRegex: "\\b([0-9a-f]\{9})[0-9a-f]\{31}\\b" with: "\\1"
+
+  // --- Ways back ---
+  movedBy: d :: Dictionary -> TaskStory =>
+    from := "{d at: "from"}"
+    next := self withMoved: true
+    (self goesBack: "{d at: "to"}" from: from) ifFalse: [^next]
+    reason := "{d at: "reason"}"
+    said := self.fault ifNil: [reason =:= "there is no other way" ifTrue: [""] ifFalse: [reason]]
+    next sentBack: (self because: said)
+
+  /// The stage that was entered last is where the work was, also if one that holds it was left.
+  sentBack: why :: String -> TaskStory =>
+    self change: (self.current ifNil: [""]) by: [:s :: StageNote | s withLeft: why]
+      |> withBack: why
+      |> withFault: nil
+
+  /// Whether a stage that does work comes again: `to` is `from`, before it, or holds others that
+  /// are to be done anew.
+  goesBack: to :: String from: from :: String -> Boolean =>
+    left := self indexOf: from
+    next := self indexOf: to
+    next =:= 0 ifTrue: [^false]
+    // From `start`, so into a stage that holds others. That is a way back only if its own check
+    // sends the work through it again.
+    left =:= 0 ifTrue: [^self.fault notNil]
+    next <= left
+
+  /// The place of the stage `name` among `stages`, or of the first one in it; or 0.
+  indexOf: name :: String -> Integer =>
+    (1 to: self.stages size)
+      detect: [:n :: Integer |
+        s := self.stages at: n
+        s name =:= name or: [s around includes: name]
+      ]
+      ifNone: [0]
+
+  because: why :: String -> String =>
+    text := Excerpt of: (self shortHashes: why) to: TaskStory noteSize
+    text isEmpty ifTrue: [""] ifFalse: [": {text}"]
+
+  /// Without a login nobody knows who it was, so it is the one person who can use the service.
+  sentBy: d :: Dictionary -> String =>
+    who := "{(d at: "who" ifAbsent: [nil]) ifNil: [""]}"
+    isNamed := who isNotEmpty and: [(who startsWith: "a user of ") not]
+    " by {isNamed ifTrue: [who] ifFalse: ["you"]}{self because: "{d at: "reason"}"}"
+
+  /// What is wrong with a pull request that is not green, in a few words.
+  faultIn: d :: Dictionary -> String =>
+    sizeOf := [:key :: String |
+      (d at: key ifAbsent: [nil]) match: [
+        l :: List -> l size;
+        _ -> 0
+      ]
+    ]
+    {failed, threads, reviews} := {
+      sizeOf value: "failed",
+      sizeOf value: "threads",
+      sizeOf value: "reviews"
+    }
+    parts := #(
+      reviews =:= 0
+        ifTrue: [""]
+        ifFalse: [
+          reviews =:= 1
+            ifTrue: ["a review asks for changes"]
+            ifFalse: ["{reviews} reviews ask for changes"]
+        ],
+      failed =:= 0
+        ifTrue: [""]
+        ifFalse: ["{failed} check{failed =:= 1 ifTrue: [""] ifFalse: ["s"]} failed"],
+      threads =:= 0
+        ifTrue: [""]
+        ifFalse: ["{threads} open review thread{threads =:= 1 ifTrue: [""] ifFalse: ["s"]}"]
+    )
+      reject: [:p :: String | p isEmpty]
+    parts isEmpty
+      ifTrue: ["the pull request {self withoutAddress: "{d at: "why"}"}"]
+      ifFalse: [parts join: ", "]
+
+  withoutAddress: why :: String -> String =>
+    why replaceRegex: "^https?://\\S+\\s+" with: ""
 
   start: text :: String -> String =>
     limit := TaskStory outputSize
@@ -437,12 +534,19 @@ typed Value subclass: TaskStory
     states := self states: isDone
     (1 to: self.stages size) collect: [:n :: Integer |
       s := self.stages at: n
+      state := (states at: n) match: [
+        "current" -> #current;
+        "done" -> #done;
+        _ -> #ahead
+      ]
+      {text, isEarlier} := s textIn: state
       #{
         "name" => s name,
         "label" => s label,
         "state" => (states at: n),
         "visits" => s visits,
-        "note" => s note
+        "note" => text,
+        "earlier" => isEarlier
       }
     ]
       |> asList
