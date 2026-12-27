@@ -1,0 +1,119 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// MissingNeeds — what a definition needs from the machine and doesn't find there: variables
+/// that aren't set, and programs that aren't on the service's `PATH`. All are named at once,
+/// so that nobody learns of each only when a task has come to it.
+///
+/// It looks only at the workers that a task can come to. What a program needs in turn, such
+/// as a library or a sign-in, it can't know.
+///
+/// ## Examples
+/// ```beamtalk
+/// settings := FactorySettings new: #{#root => "/f", #data => "/d"}
+/// MissingNeeds in: Factory new settings: settings // => #()
+/// ```
+typed Object subclass: MissingNeeds
+
+  /// One line for the variables and one for the programs, if any is missing. A line holds
+  /// names only, never a value.
+  class in: factory :: Factory settings: settings :: FactorySettings -> List(String) =>
+    workers := self workersOf: factory
+    pushers := workers select: [:w :: Worker | PushStep isHarness: w settings harness]
+    agents := workers reject: [:w :: Worker | PushStep isHarness: w settings harness]
+    variables := (self secretsOf: agents by: settings)
+      ++ (self tokensOf: pushers in: factory by: settings permissions)
+    unset := self
+      grouped: (variables select: [:need |
+        {name, _} := need
+        (SecretResolver resolve: name) isError
+      ]
+      )
+    programs := (self programsOf: agents by: settings) ++ (self checksOf: factory)
+    absent := self
+      grouped: (programs select: [:need |
+        {name, _} := need
+        (Erlang os find_executable: name) =:= false
+      ]
+      )
+    (unset isEmpty
+      ifTrue: [#()]
+      ifFalse: [
+        #(
+          "not set in the environment of the service: {unset join: ", "}. A task fails or is held once it needs one. Set them all in one terminal, and there stop the service with `beamtalk workspace stop` and start it again"
+        )
+      ]
+    )
+      ++ (absent isEmpty
+        ifTrue: [#()]
+        ifFalse: [
+          #(
+            "not found on the PATH of the service: {absent join: ", "}. A task fails or is held once it needs one. Install what is missing; if it is there in your terminal, start the service again from that one"
+          )
+        ]
+      )
+
+  /// Without a blueprint only the foreman works.
+  class workersOf: factory :: Factory -> List(Worker) =>
+    blueprint := factory blueprint
+    stages := blueprint isNil
+      ifTrue: [#()]
+      ifFalse: [blueprint allStages collect: [:s :: Stage | s worker]]
+    names := ((PushStep leadersIn: factory) ++ stages) unique
+    factory workers select: [:w :: Worker | names includes: w name]
+
+  /// `{name, what for}` for each.
+  class secretsOf: agents :: List(Worker)
+      by: settings :: FactorySettings -> List(Tuple(String, String)) =>
+    agents flatMap: [:w :: Worker |
+      harness := WorkerRun harnessOf: w settings settings: settings
+      names := WorkerRun secretsOf: w settings harness: harness
+      names collect: [:name | {name, "worker '{w name}'"}]
+    ]
+
+  class tokensOf: pushers :: List(Worker)
+      in: factory :: Factory
+      by: permissions :: AgentPermissions -> List(Tuple(String, String)) =>
+    pushers flatMap: [:w :: Worker |
+      (WorkerRun specsOf: w in: factory) flatMap: [:r :: RepositorySpec |
+        name := "{r owner}/{r name}"
+        entry := permissions pushTo: name
+        entry isNil ifTrue: [#()] ifFalse: [#({entry token, "to push to {name}"})]
+      ]
+    ]
+
+  class programsOf: agents :: List(Worker)
+      by: settings :: FactorySettings -> List(Tuple(String, String)) =>
+    agents flatMap: [:w :: Worker |
+      harness := WorkerRun harnessOf: w settings settings: settings
+      harness type match: [
+        "claude-code" -> #({"claude", "worker '{w name}'"});
+        "codex" -> #({"codex", "worker '{w name}'"});
+        _ -> #()
+      ]
+    ]
+
+  /// A program with a `/` in it is one of the repository, which has no clone yet.
+  class checksOf: factory :: Factory -> List(Tuple(String, String)) =>
+    blueprint := factory blueprint
+    blueprint isNil ifTrue: [^#()]
+    blueprint allStages flatMap: [:s :: Stage |
+      programs := s exitChecks collect: [:c :: ExitCheck | (c run split: " ") first]
+      programs reject: [:p :: String | p includesSubstring: "/"]
+        |> collect: [:p :: String | {p, "exit check of stage '{s name}'"}]
+    ]
+
+  /// Each name once, with all that it is for, such as `GH_TOKEN (to push to acme/app)`.
+  class grouped: needs :: List(Tuple(String, String)) -> List(String) =>
+    names := (needs collect: [:need |
+      {name, _} := need
+      name
+    ]
+    ) unique
+    names collect: [:name |
+      uses := needs flatMap: [:need |
+        {each, use} := need
+        each =:= name ifTrue: [#(use)] ifFalse: [#()]
+      ]
+      "{name} ({uses unique join: ", "})"
+    ]
