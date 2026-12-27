@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, the settings, and the way of a task's checks and setup commands into containers. Of step 6 there are placeholders for keys that are sent in a header. Nobody can use them yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 5 are built. Of step 6 there are placeholders for keys that are sent in a header. Nobody can use them yet. See the [steps](#steps).
 
 ## The owner's decisions
 
@@ -52,6 +52,7 @@ documentation. There were two places:
 | Codex 0.180.0's own sandbox | Tried here: works in the worker's container. Its helper `bwrap` also worked on the emulated server |
 | Limits for memory, processes and CPU | Tried on the emulated server: work |
 | The same with Podman 5.4 on Debian 13, by hand and as a service of systemd | Tried before step 5: works, see below |
+| `just ci-changed` of Beamtalk as an exit check, through nono, with only the package hosts | Tried after step 5: works, [times](#9-what-it-costs) |
 | ARM, a real Claude or Codex account, a whole task of the factory | **Not tried** |
 
 **What Podman 5 showed** (5.4.2 with `crun`, `netavark` and `pasta`, on Debian 13 here and in an emulated machine). Every attempt of
@@ -249,8 +250,8 @@ inside nono. That is one task planting code for the next.
   is never loaded from the internet because a definition says so.
 - **Setup commands** can't install into the system any more: they aren't root, and the system is read-only. What they put
   into the workspace or home directory stays. The rest belongs in the image.
-- **ARM:** the image is built on the server, so it fits that server. nono has a release for ARM. Whether
-  the script runs on ARM is untested. A definition with another `arch` than the server's is refused.
+- **ARM:** the image is built on the server, so it fits that server. nono has a release for ARM. But there is
+  no release of Beamtalk for Linux on ARM yet, so its image can't be built there. A definition with another `arch` than the server's is refused.
 
 **Tried:** building it without root from the present script of Beamtalk (commit `b88c880`). It works, and gives an
 image of 4.4 GB. One thing was special to this container: the script couldn't fetch Node through its proxy, so I added Node by hand.
@@ -450,7 +451,7 @@ No task starts. See "A server" in the README.
 
 - **What Beamtalk needs:** `just ci-changed` on a fresh clone used at most 5.1 GB, while Rust compiled; the tests stayed below
   1.4 GB. It had at most 56 processes with 335 threads, and the kernel counts threads for this limit. The files of the
-  task grew to 13 GB. (Measured every 5 seconds on 4 cores, so a short peak may be higher. An agent in the same container comes on top.)
+  task grew to 13 GB, and to 20 GB with a change in Rust. (Measured every 5 seconds on 4 cores, so a short peak may be higher. An agent in the same container comes on top.)
 - **So the default for memory is too small on a small server.** With 16 GB and `FACTORY_MAX_RUNS` at its default of 4, each
   gets 3.5 GB, less than compiling Beamtalk used here. Plan for 7 GB a run: 2 runs on 16 GB, 4 on 32 GB. `factory check` shows
   the limit that comes out.
@@ -469,12 +470,26 @@ No task starts. See "A server" in the README.
 | In a container that already runs | 0.17 s |
 | First start of a new image | 22 s, and the image then takes 7.9 GB instead of 4.4 |
 | Building the image | 8 minutes, much of it for tools that had to be compiled here |
-| `just ci-changed` of Beamtalk, fresh clone, 4 cores | 54 minutes, see below; without a container it was 44 minutes in BT-7244 |
+| `just ci-changed` of Beamtalk, fresh clone, 4 cores | 90 minutes, without a container 80, see below |
 
-The 54 minutes are the sum of two parts, 49 and 4 minutes, as the run stopped at the test that needs a writable system
-([section 3](#3-files)). All else passed. Nothing in the clone was changed, so the steps for changed parts were skipped. It had to
-download all packages first, so it isn't an exact comparison with the 44 minutes. In an earlier run, with a writable system and much already compiled, all passed in
-41 minutes.
+**`just ci-changed` with and without a container.** Both had the same clone (Beamtalk `d0411ea`), a small change in Rust and one in the
+runtime, the tools from the same image, empty caches, and nothing heavy beside them:
+
+| | In a container | Without |
+|---|---|---|
+| Up to the end of the slow tests | 56 min 42 s | 51 min 57 s |
+| All of it | about 90 min | 79 min 48 s |
+| The 16,152 tests in Rust | 15 min 31 s | 13 min 50 s |
+| Memory of all processes, measured once a minute | 5.1 GB | 3.3 GB |
+| Files of the task and its home directory | 19.7 GB | 19.9 GB |
+
+- **So it takes about a tenth longer.** Each ran once, so the last digits mean little. The difference in memory may only be the moment of measuring,
+  while Rust compiled.
+- **One test failed in the container:** it fetched a package from github.com, which isn't on the list. Beamtalk has mended that since
+  (jamesc/beamtalk#7396). `just` stops at a failure, so the steps after it ran one by one, most of them in the run before. They all passed,
+  and "about 90" is the sum.
+- **The hosts on the list were enough** from empty caches: `repo.hex.pm`, crates.io and `registry.npmjs.org`. `npm audit` is refused, as it
+  sends something, and nothing fails for it. `mise` would ask GitHub for versions, so the image tells it to stay offline.
 
 An agent's run lasts minutes, so its start doesn't matter. The first start is longer since Podman changes the owner of
 all files in the image once, so `factory image build` does that at its end.
