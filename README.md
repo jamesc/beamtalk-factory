@@ -230,7 +230,11 @@ With settings that can't work, or a data directory that another service is
 using, the command exits with status 1 and names a `startup.log`, which holds
 the reason. One of them is a `FACTORY_ROOT` without a `factory.yaml` directly in it, such as
 the repository that has the definition in `factory/`. A definition that doesn't load doesn't stop the service: `status`
-says what is wrong, and it goes on once that is mended. After an edit that is
+says what is wrong, and it goes on once that is mended. `status` also names, all at once and
+before the first task, each variable that isn't set and each program that isn't on the service's
+`PATH`: the secrets of the workers that a stage names, the token for a push, the agents' own
+programs, and those of the exit checks. It can't see what such a program needs in turn, such as
+a Python module, or whether you are signed in. After an edit that is
 refused, open tasks go on with the last good definition, but no new task starts.
 Give the definition a directory of its own, or at least one without build output or other clones:
 all files below it are listed when it is loaded. If that takes more than 2 seconds, `status`,
@@ -644,6 +648,9 @@ After 3 failures in a row the task is held, and `status` says so:
     to do: see in the journal on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, mend that first, as the agent can't. If the work is, mend it in the task's workspace or leave it to the agent, which gets 2 more tries. Then retry the task, which runs the checks again first, or cancel it
 ```
 
+- **If the agent can't mend it**, such as a tool that this machine lacks, it can say so in a line that
+  begins with `CANNOT MEND:`. The task is then held at once, and the reason has what the agent says
+  a person has to do. A retry runs the checks again first.
 - **Who allows it.** Never the definition. Each `run` needs an entry for the stage's worker
   in your permissions file, as if its agent ran the command: `just ci` or `just *` under
   `commands`, with the level `commands` or `read`; or the level `all`. Without one the
@@ -1263,7 +1270,8 @@ Each **task** has a page with its text and its stages, each with the start of wh
 last, and a note if it was entered again. Below that is its question, if it has one, with the way
 to the inbox, and what has happened: a line for each stage, way back, exit check, question and answer,
 with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
-tokens. All of it comes from the journal and costs no turn of an agent. *Runs, tokens and
+tokens. Below an exit check that did not pass are the last lines that it printed, and a link to all that the
+journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage.
 
