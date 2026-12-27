@@ -162,6 +162,12 @@ typed Server subclass: Task
   /// Failures in a row that may go away.
   state: pushFailures :: Integer = 0
 
+  // What is written to the issue.
+  state: trackerJob :: TrackerJob | Nil = nil
+  state: trackerCall :: PendingCall | Nil = nil
+  /// How often in a row its job died.
+  state: trackerFailures :: Integer = 0
+
   // The exit or entry check.
   state: checkJob :: CheckJob | Nil = nil
   state: checkCall :: PendingCall | Nil = nil
@@ -378,6 +384,7 @@ typed Server subclass: Task
     self.journalProblem notNil ifTrue: [^#recording]
     self.cancelling ifTrue: [^#cancelling]
     (self.run notNil or: [self.pushCall notNil or: [self.checkCall notNil]]) ifTrue: [^#running]
+    self trackerCall isNil ifFalse: [^#running]
     self.waitingFor notNil ifTrue: [^#waiting]
     self openedGate notNil ifTrue: [^#gate]
     self.slot =:= #wanted ifTrue: [#queued] ifFalse: [#starting]
@@ -618,6 +625,11 @@ typed Server subclass: Task
     ]
     (event isNil or: [event =:= open event])
       ifFalse: [^"the gate '{open name}' was opened again since; look at the new question first"]
+    unclear := self.walk match: [
+      walk :: BlueprintWalk -> walk unclear: given answer;
+      _ -> nil
+    ]
+    unclear isNil ifFalse: [^unclear]
     (self isAskedToPush and: [PushQuestion isUnclear: given answer]) ifTrue: [
       ^"nothing is done yet, as '{given answer trim take: 40}' is not clear: only 'yes' or 'approved' pushes the commit. If it must not be pushed, say 'no', or what is to be done instead"
     ]
@@ -972,6 +984,13 @@ typed Server subclass: Task
       self.pushJob := nil
       ^self pushEnded: pushed
     ]
+    write := self trackerCall
+    told := write isNil ifTrue: [nil] ifFalse: [write answerIn: msg]
+    told isNil ifFalse: [
+      self.trackerCall := nil
+      self.trackerJob := nil
+      ^self trackerEnded: told
+    ]
     check := self.checkCall
     checked := check isNil ifTrue: [nil] ifFalse: [check answerIn: msg]
     checked isNil ifFalse: [
@@ -1281,6 +1300,7 @@ typed Server subclass: Task
     ]
     (self.run notNil and: [self.asked notNil or: [self.ending]]) ifTrue: [^nil]
     (self.pushCall isNil and: [self.checkCall isNil and: [self.pullCall isNil]]) ifFalse: [^nil]
+    self trackerCall isNil ifFalse: [^nil]
     self containerLook isNil ifFalse: [^nil]
     walk := self.walk
     // An earlier build left the task here.
@@ -1587,6 +1607,11 @@ typed Server subclass: Task
     x mode =:= #child
       ifFalse: [^self write: (JournalEvent stageEntered: x stage attempt: x attempt mode: x mode)]
     self endRun ifFalse: [^nil]
+    (self isTracker: x worker) ifTrue: [
+      self.waitingFor := nil
+      self releaseSlot
+      ^self write: (JournalEvent stageEntered: x stage attempt: x attempt mode: #service)
+    ]
     (self pushStepOf: x worker) match: [
       nil -> nil;
       Result ok: _ -> [
@@ -1615,12 +1640,90 @@ typed Server subclass: Task
       (self hasPassedOn: x) ifTrue: [self send: x]
       ^nil
     ]
+    (x child and: [self isTracker: x worker]) ifTrue: [^self writeIssue: x]
     // Any other turn needs an agent, and `mayLaunch:` then says that this is none.
     step := x child ifTrue: [self pushStepOf: x worker] ifFalse: [nil]
     step isNil ifFalse: [^self push: x by: step]
     (self mayLaunch: x worker) ifFalse: [^nil]
     self.entered ifFalse: [^self enter: x]
     (self hasPassedOn: x) ifTrue: [self launch: x]
+    nil
+
+  // --- Writing to an issue ---
+
+  /// Whether `worker` is the service itself, which writes to issues.
+  isTracker: worker :: String -> Boolean =>
+    current := [self.store current] on: Error do: [:_ | nil]
+    found := current isNil ifTrue: [nil] ifFalse: [current worker: worker]
+    found notNil and: [TrackerStep isHarness: found settings harness]
+
+  /// Nothing here holds the task or makes it wait for a person: what can't be written is said in
+  /// the outputs of the stage, and the work goes on.
+  writeIssue: x :: SendTurn -> Nil =>
+    self.leaving isNil ifFalse: [^nil]
+    current := [self.store current] on: Error do: [:_ | nil]
+    made := TrackerStep of: x worker in: current task: self.taskId settings: self.settings
+    order := (x hasField: #issue) ifTrue: [x issue] ifFalse: [nil]
+    order isNil ifTrue: [
+      ^self issueTold: (TrackerReport nothing: "the blueprint that this task was started with doesn't say what the stage '{x stage}' writes"
+      )
+    ]
+    made match: [
+      Result ok: step -> [
+        self.waitingFor := nil
+        self releaseSlot
+        job := TrackerJob spawn
+        self.trackerJob := job
+        self.trackerCall := PendingCall send: #run:order: to: job withArguments: #(step, order)
+      ] value;
+      Result error: why -> self issueTold: (TrackerReport failed: why);
+      _ -> nil
+    ]
+    nil
+
+  issueTold: outputs :: Dictionary -> Nil =>
+    self.trackerFailures := 0
+    self write: (JournalEvent stageCompleted: (self stage ifNil: [""]) outputs: outputs)
+
+  /// A `TrackerJob` always answers. So an error is that it was killed, or a fault of ours.
+  trackerEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    answer match: [
+      Result ok: {#told, outputs} -> self issueTold: outputs;
+      Result error: e -> [
+        self.trackerFailures := self trackerFailures + 1
+        why := "it is not known whether the issue was changed, since that was cut off ({e kind})"
+        self trackerFailures >= self.settings maxAttempts
+          ifTrue: [self issueTold: (TrackerReport failed: why)]
+          ifFalse: [
+            self
+              waitFor: why
+              thenAfter: (self.settings backoff intervalForAttempt: self trackerFailures - 1)
+          ]
+      ] value;
+      _ -> nil
+    ]
+    nil
+
+  /// A task that began before this build has none of these.
+  trackerJob -> TrackerJob | Nil =>
+    (self hasField: #trackerJob) ifTrue: [self.trackerJob] ifFalse: [nil]
+
+  /// See `trackerJob`.
+  trackerCall -> PendingCall | Nil =>
+    (self hasField: #trackerCall) ifTrue: [self.trackerCall] ifFalse: [nil]
+
+  /// See `trackerJob`.
+  trackerFailures -> Integer =>
+    (self hasField: #trackerFailures) ifTrue: [self.trackerFailures] ifFalse: [0]
+
+  /// A request that is on its way may still be carried out.
+  stopTracker -> Nil =>
+    job := self trackerJob
+    call := self trackerCall
+    self.trackerJob := nil
+    self.trackerCall := nil
+    call isNil ifFalse: [call cancel]
+    job isNil ifFalse: [[job kill] on: Error do: [:_ | nil]]
     nil
 
   // --- Pushing ---
@@ -1633,7 +1736,11 @@ typed Server subclass: Task
   push: x :: SendTurn by: found :: Result(PushStep, String) -> Nil =>
     self.leaving isNil ifFalse: [^nil]
     found isError ifTrue: [^self waitFor: found error]
-    step := found unwrap withChecks: self checked
+    plan := self.walk match: [
+      walk :: BlueprintWalk -> walk comment;
+      _ -> nil
+    ]
+    step := found unwrap withChecks: self checked |> withPlan: plan
     asked := x push
     given := asked isNil ifTrue: [nil] ifFalse: [asked answer]
     (given notNil and: [asked isApproved not]) ifTrue: [
@@ -2242,6 +2349,7 @@ typed Server subclass: Task
   /// What it still reports is ignored.
   stopRun -> Nil =>
     self stopPush
+    self stopTracker
     self stopCheck
     self stopPull
     run := self.run

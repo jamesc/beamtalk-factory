@@ -51,6 +51,11 @@ type WalkPlace =
 /// can also be that all its pull requests are merged. Then the work goes on there, past the gates
 /// after it and without a question.
 ///
+/// **What is written to an issue.** A stage whose output proposes that has to end with the block of
+/// `IssueProposal`. If there is none that can be used, the agent gets one more turn in the same
+/// session with what is wrong, before the checks and the gates; after `maxRefused` in a row the
+/// task is held. A stage of the service that writes there gets an `IssueOrder` with its turn.
+///
 /// **The pull request.** If the stage waits for that, it comes after the commands; see
 /// `PullWait`. If it is not green, the stage is completed all the same, and the work goes on at the
 /// stage that the check names, past gates and without a question. If it names none, the scope's
@@ -121,6 +126,11 @@ typed Value subclass: BlueprintWalk
 
   /// The commits that a person has allowed to be pushed.
   field: approved :: List(String) = #()
+  /// How often in a row the proposal for the issue could not be used.
+  field: misread :: Integer = 0
+  /// The address of the comment that the task has written to its issue, or nil.
+  field: comment :: String | Nil = nil
+
   /// How often in a row a push went back to be mended.
   field: returned :: Integer = 0
 
@@ -291,6 +301,14 @@ typed Value subclass: BlueprintWalk
   mergedTo -> String | Nil =>
     (self hasField: #mergedTo) ifTrue: [self.mergedTo] ifFalse: [nil]
 
+  /// See `push`.
+  misread -> Integer =>
+    (self hasField: #misread) ifTrue: [self.misread] ifFalse: [0]
+
+  /// See `push`.
+  comment -> String | Nil =>
+    (self hasField: #comment) ifTrue: [self.comment] ifFalse: [nil]
+
   /// Whether the entry checks of `stage` come before anything else.
   isEntering -> Boolean => self.place =:= #entering
 
@@ -319,6 +337,7 @@ typed Value subclass: BlueprintWalk
     self withStage: name
       |> withFailures: failures
       |> withChecksPassed: 0
+      |> withMisread: 0
       |> withBlocked: nil
       |> withGaveUp: nil
       |> withUntouched: false
@@ -349,7 +368,9 @@ typed Value subclass: BlueprintWalk
     purpose =:= "route" ifFalse: [
       hadFailed := self failures includesKey: self stageName
       gaveUp := hadFailed ifTrue: [BlueprintPrompt cannotMendIn: text] ifFalse: [nil]
+      wrong := (self proposalProblemIn: text) notNil
       ^self withPlace: #worked
+        |> withMisread: (wrong ifTrue: [self misread + 1] ifFalse: [0])
         |> withGaveUp: gaveUp
         |> withText: text
         |> withChecksPassed: 0
@@ -409,8 +430,13 @@ typed Value subclass: BlueprintWalk
           of: (self stageAt: name) worker;
       _ -> self pull
     ]
+    written := (outputs at: "comment" ifAbsent: [nil]) match: [
+      url :: String -> url;
+      _ -> self comment
+    ]
     self withStage: name
       |> withPull: pull
+      |> withComment: written
       |> withReturned: returned
       |> withFailures: (self failures removeKey: name)
       |> withChecksPassed: 0
@@ -518,7 +544,7 @@ typed Value subclass: BlueprintWalk
       #mending -> self mend;
       #heeding -> self heed;
       #closing -> self close;
-      #worked -> self isToHeed ifTrue: [self heed] ifFalse: [self leaveWith: self.text];
+      #worked -> self isToHeed ifTrue: [self heed] ifFalse: [self readProposal];
       #gate -> self awaitGate;
       #finished -> FinishTask new;
       #foreign ->
@@ -583,10 +609,11 @@ typed Value subclass: BlueprintWalk
       worker: s worker
       purpose: #stage
       stage: s name
-      prompt: (BlueprintPrompt stage: s facts: (self factsForWork: s))
+      prompt: (BlueprintPrompt stage: (self told: s) facts: (self factsForWork: s))
       choices: #()
       child: child
       push: self push
+      issue: (self orderFor: s)
       instructions: self talk ids
 
   /// The next exit check of the stage, or if all have passed, its end.
@@ -709,10 +736,11 @@ typed Value subclass: BlueprintWalk
       worker: s worker
       purpose: #stage
       stage: s name
-      prompt: (BlueprintPrompt mend: s said: self.text facts: (self factsForWork: s))
+      prompt: (BlueprintPrompt mend: (self told: s) said: self.text facts: (self factsForWork: s))
       choices: #()
       child: child
       push: nil
+      issue: nil
       instructions: self talk ids
 
   /// Whether the stage's agent has to go on, since a person has said something. What holds the
@@ -731,11 +759,192 @@ typed Value subclass: BlueprintWalk
       worker: s worker
       purpose: #stage
       stage: s name
-      prompt: (BlueprintPrompt heed: s said: self.text facts: (self factsForWork: s))
+      prompt: (BlueprintPrompt heed: (self told: s) said: self.text facts: (self factsForWork: s))
       choices: #()
       child: child
       push: nil
+      issue: nil
       instructions: self talk ids
+
+  // --- What is written to an issue ---
+
+  /// The stage that writes what `name` proposes, or nil.
+  writerFor: name :: String -> IssueWrite | Nil =>
+    writes := self.blueprint allStages flatMap: [:s :: Stage |
+      write := BlueprintCodec issueWriteOf: s
+      (write notNil and: [write proposal =:= name]) ifTrue: [#(write)] ifFalse: [#()]
+    ]
+    writes isEmpty ifTrue: [nil] ifFalse: [writes first]
+
+  /// `s` with the form of a proposal in its prompt, if it has to make one.
+  told: s :: Stage -> Stage =>
+    (self writerFor: s name) isNil ifTrue: [^s]
+    s withPrompt: "{s prompt ifNil: [""]}\n\n{IssueProposal form}"
+
+  /// Why what the agent of the stage said last has no proposal that can be used, or nil.
+  proposalProblemIn: text :: String -> String | Nil =>
+    (self writerFor: self stageName) isNil ifTrue: [^nil]
+    (IssueProposal in: text request: self.request) match: [
+      Result ok: _ -> nil;
+      Result error: why -> why
+    ]
+
+  /// The checks come after a proposal that can be used.
+  readProposal -> Decision =>
+    why := self misread > 0 ifTrue: [self proposalProblemIn: self.text] ifFalse: [nil]
+    why isNil ifTrue: [^self leaveWith: self.text]
+    s := self stageAt: self stageName
+    child := s run =:= #child
+    again := SendTurn
+      session: (child ifTrue: ["{s name}-{self attempt}"] ifFalse: [self scopeSession])
+      worker: s worker
+      purpose: #stage
+      stage: s name
+      prompt: (BlueprintPrompt
+        propose: (self told: s)
+        said: self.text
+        why: why
+        facts: (self factsForWork: s)
+      )
+      choices: #()
+      child: child
+      push: nil
+      issue: nil
+      instructions: self talk ids
+    self misread < BlueprintWalk maxRefused ifTrue: [^again]
+    HoldTask
+      reason: "the agent of stage '{self stageName}' gave {self misread} proposals for the issue that could not be used; the last: {why}"
+      action: "look at its journal, then retry it to ask once more, or cancel it"
+      otherwise: again
+
+  /// The proposal that `write` names, as far as there is one now.
+  proposalOf: write :: IssueWrite -> Result(IssueProposal, String) =>
+    name := write proposal ifNil: [""]
+    text := self.outputs at: name ifAbsent: [nil]
+    text isNil
+      ifTrue: [Result error: "the stage '{name}' has not run"]
+      ifFalse: [IssueProposal in: text request: self.request]
+
+  /// Whether a person has said yes at the gate of `write`, after the last time that the stage with
+  /// the proposal was done.
+  isDuplicateBy: write :: IssueWrite -> Boolean =>
+    name := write proposal ifNil: [""]
+    now := self.attempts at: name ifAbsent: [0]
+    given := self told select: [:each |
+      {stage, attempt, answer} := each
+      stage =:= name and: [attempt =:= now and: [answer gate =:= write duplicate]]
+    ]
+    given isEmpty ifTrue: [^false]
+    {_, _, last} := given last
+    gate := (self stageAt: name) gates
+      detect: [:g :: GateSpec | g name =:= write duplicate]
+      ifNone: [^false]
+    self isYes: last answer at: gate
+
+  /// Only these two words, or an answer that the gate itself names and that begins with a yes.
+  isYes: answer :: String at: gate :: GateSpec -> Boolean =>
+    text := answer trim lowercase
+    named := (BlueprintCodec answersOf: gate) collect: [:a :: String | a trim lowercase]
+    (#("yes", "approved") includes: text)
+      or: [(named includes: text) and: [text matchesRegex: "^yes\\b"]]
+
+  /// The one that `s`, a stage of the service, has to carry out.
+  orderFor: s :: Stage -> IssueOrder | Nil =>
+    write := BlueprintCodec issueWriteOf: s
+    write isNil ifTrue: [^nil]
+    source := write plan
+    source isNil ifTrue: [
+      ^(self proposalOf: write) match: [
+        Result error: why -> IssueOrder nothing: why;
+        Result ok: p ->
+          p issue isNil
+            ifTrue: [IssueOrder nothing: "the task has no issue"]
+            ifFalse: [
+              IssueOrder new: #{
+                #issue => p issue,
+                #proposal => p,
+                #isDuplicate => (self isDuplicateBy: write)
+              }
+            ]
+      ]
+    ]
+    plan := self.outputs at: source ifAbsent: [nil]
+    plan isNil ifTrue: [^IssueOrder nothing: "the stage '{source}' has not run"]
+    settled := self settledIssue
+    settled =:= "" ifTrue: [^IssueOrder nothing: "the task has no issue"]
+    now := self.attempts at: source ifAbsent: [0]
+    given := self told select: [:each |
+      {stage, attempt, _} := each
+      stage =:= source and: [attempt =:= now]
+    ]
+    IssueOrder new: #{
+      #issue => settled,
+      #named => (IssueProposal namesIn: self.request),
+      #plan => plan,
+      #decisions => (given collect: [:each |
+        {_, _, answer} := each
+        answer
+      ]
+      ),
+      #comment => self comment
+    }
+
+  /// The issue that a proposal of this task names, "" if one says that there is none, and nil if
+  /// there is no proposal.
+  settledIssue -> String | Nil =>
+    self.blueprint allStages do: [:s :: Stage |
+      write := BlueprintCodec issueWriteOf: s
+      (write notNil and: [write proposal notNil]) ifTrue: [
+        (self proposalOf: write) match: [
+          Result ok: p -> ^p issue ifNil: [""];
+          Result error: _ -> nil
+        ]
+      ]
+    ]
+    nil
+
+  /// The proposal whose duplicate `gate` of the stage is about, or nil.
+  duplicateAt: gate :: String -> IssueProposal | Nil =>
+    write := self writerFor: self stageName
+    (write isNil or: [write duplicate =/= gate]) ifTrue: [^nil]
+    (self proposalOf: write) match: [
+      Result ok: p -> p;
+      Result error: _ -> nil
+    ]
+
+  /// What `gate` asks, with what the service does after a yes: an agent may have said it otherwise.
+  promptOf: gate :: GateSpec -> String =>
+    p := self duplicateAt: gate name
+    (p isNil or: [p issue isNil]) ifTrue: [^gate prompt]
+    other := p duplicateOf
+    line := other isNil
+      ifTrue: [
+        "The proposal names no issue that {p issue} is a duplicate of. So a yes changes nothing about that in the issue tracker."
+      ]
+      ifFalse: [
+        "If you say yes, the service marks {p issue} as a duplicate of {other} in the issue tracker, which closes it. {self yesTo: gate}"
+      ]
+    "{gate prompt}\n\n{line}"
+
+  yesTo: gate :: GateSpec -> String =>
+    named := (BlueprintCodec answersOf: gate) select: [:a :: String | self isYes: a at: gate]
+    words := (#("yes", "approved") ++ named) collect: [:a :: String | "'{a}'"]
+    "Only {words join: ", "} counts as one."
+
+  /// Why `answer` can't be taken at the gate that is open, as it is not clear whether an issue
+  /// should be marked as a duplicate, or nil.
+  unclear: answer :: String -> String | Nil =>
+    self.place =:= #gate ifFalse: [^nil]
+    p := self duplicateAt: self.gate
+    (p isNil or: [p duplicateOf isNil]) ifTrue: [^nil]
+    found := self gates detect: [:g :: GateSpec | g name =:= self.gate] ifNone: [^nil]
+    words := (answer lowercase replaceAllRegex: "[^a-z]+" with: " ") trim
+    sounds := words matchesRegex: "^(yes|yep|yeah|y|ok|okay|sure|approve|approved|lgtm)( |$)"
+    (sounds and: [(self isYes: answer at: found) not])
+      ifTrue: [
+        "nothing is done yet, as it is not clear whether {p issue} should be closed as a duplicate of {p duplicateOf}. {self yesTo: found} If it is none, say 'no' and what is different"
+      ]
+      ifFalse: [nil]
 
   /// The failures that `names` still have to mend.
   failureFacts: names :: List(String) -> List(String) =>
@@ -764,6 +973,7 @@ typed Value subclass: BlueprintWalk
       choices: #()
       child: false
       push: nil
+      issue: nil
       instructions: #()
 
   route -> Decision =>
@@ -799,6 +1009,7 @@ typed Value subclass: BlueprintWalk
       choices: (options collect: [:o :: RoutingOption | o key])
       child: false
       push: nil
+      issue: nil
       instructions: #()
     self.refused < BlueprintWalk maxRefused ifTrue: [^ask]
     HoldTask
@@ -816,7 +1027,7 @@ typed Value subclass: BlueprintWalk
         OpenGate
           stage: self stageName
           gate: opened name
-          prompt: opened prompt
+          prompt: (self promptOf: opened)
           reason: (chosen isGate ifTrue: [chosen reason] ifFalse: [nil])
       ]
 
@@ -832,7 +1043,7 @@ typed Value subclass: BlueprintWalk
     OpenedGate
       stage: self stageName
       name: self.gate
-      prompt: found prompt
+      prompt: (self promptOf: found)
       outputs: found outputs
       reason: self.gateReason
       event: self.gateEvent

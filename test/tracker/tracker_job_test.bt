@@ -1,0 +1,145 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a `TrackerJob` writes, and what it says of it.
+TestCase subclass: TrackerJobTest
+  field: book = nil
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_TRACKER_KEY" value: "planted-5512"
+    self.book := TrackerBook spawn
+    self.book set: FakeTracker issue
+    self
+
+  tearDown =>
+    self.book stop
+    self
+
+  step => self step: "FACTORY_TEST_TRACKER_KEY"
+
+  step: token =>
+    TrackerStep new: #{
+      #worker => "clerk",
+      #permission => (TrackerPermission token: token team: "ENG"),
+      #tracker => (FakeTracker book: self.book),
+      #task => "fix-1",
+      #root => "/tmp",
+      #waits => #(1, 1)
+    }
+
+  run: order => self run: order by: self step
+
+  run: order by: step =>
+    job := TrackerJob spawn
+    {#told, outputs} := job run: step order: order
+    outputs
+
+  proposal: more =>
+    IssueOrder new: #{
+      #issue => "ENG-7",
+      #proposal => (IssueProposal new: (#{#issue => "ENG-7"} merge: more))
+    }
+
+  plan: text => IssueOrder new: #{#issue => "ENG-7", #plan => text}
+
+  failed: outputs => (outputs at: "issue") at: "failed"
+
+  written: outputs => (outputs at: "issue") at: "written"
+
+  testStatusAndLabels =>
+    order := self proposal: #{
+      #status => "in progress",
+      #addLabels => #("bug"),
+      #removeLabels => #("OLD", "x")
+    }
+    outputs := self run: order
+    self
+      assert: (self written: outputs)
+      equals: #(
+        "the status: Backlog -> In Progress", "the label 'bug' added", "the label 'old' removed"
+      )
+    self
+      assert: (self failed: outputs)
+      equals: #()
+    // Again there is nothing to do.
+    again := self run: order
+    self assert: (self written: again) equals: #()
+    self assert: self.book writes equals: #("change")
+
+  testWhatTheTrackerLacksHindersNothingElse =>
+    outputs := self run: (self proposal: #{#status => "Done", #addLabels => #("unknown", "bug")})
+    self assert: (self written: outputs) equals: #("the label 'bug' added")
+    self assert: (self failed: outputs) size equals: 2
+    self assert: ((outputs at: "text") includesSubstring: "there are Backlog, In Progress")
+
+  testAClosedIssueStaysClosed =>
+    self.book set: (FakeTracker issue withIsClosed: true)
+    outputs := self run: (self proposal: #{#status => "In Progress"})
+    self assert: self.book writes equals: #()
+    self assert: ((self failed: outputs) first includesSubstring: "only a person opens it again")
+
+  testADuplicateNeedsAYes =>
+    order := self proposal: #{#duplicateOf => "ENG-3", #status => "In Progress"}
+    outputs := self run: order
+    self assert: self.book writes equals: #()
+    self assert: ((outputs at: "text") includesSubstring: "nobody has said yes")
+    self run: (order withIsDuplicate: true)
+    self run: (order withIsDuplicate: true)
+    self assert: self.book writes equals: #("duplicate of ENG-3")
+
+  testThereIsOneCommentAndItChangesWithThePlan =>
+    first := self run: (self plan: "Plan A")
+    url := first at: "comment"
+    self assert: url equals: "https://linear.app/acme/issue/ENG-7#comment-1"
+    self assert: ((self run: (self plan: "Plan A")) at: "comment") equals: url
+    self assert: self.book writes equals: #("comment")
+    self run: ((self plan: "Plan B") withComment: url)
+    self assert: self.book comments size equals: 1
+    self assert: (self.book comments values asList first text includesSubstring: "Plan B")
+
+  /// Someone wanted it gone.
+  testADeletedCommentIsNotWrittenAgain =>
+    outputs := self run: ((self plan: "Plan A") withComment: "u")
+    self assert: self.book writes equals: #()
+    self assert: ((self failed: outputs) first includesSubstring: "was deleted")
+
+  testAnAnswerThatGotLostWritesNothingTwice =>
+    self.book faults: #(nil, #lost)
+    outputs := self run: (self plan: "Plan A")
+    self assert: self.book writes equals: #("comment")
+    self assert: (outputs includesKey: "comment")
+
+  testAnOutageIsTriedAgainAndThenSaid =>
+    self.book faults: #(#down, #down)
+    self assert: (self written: (self run: (self plan: "Plan A"))) size equals: 1
+    self.book faults: #(#down, #down, #down)
+    outputs := self run: (self plan: "Plan B")
+    self assert: (self failed: outputs) equals: #("Linear could not be reached")
+    self assert: ((outputs at: "text") includesSubstring: "NOT WRITTEN")
+
+  testARefusalIsNotTriedAgain =>
+    self.book faults: #(#refused)
+    outputs := self run: (self plan: "Plan A")
+    self assert: (self failed: outputs) equals: #("Linear refused that")
+    self assert: self.book reads equals: 0
+
+  testOnlyTheTeamOfTheOperator =>
+    outputs := self run: (IssueOrder new: #{#issue => "OPS-1", #plan => "p"})
+    self assert: ((outputs at: "text") includesSubstring: "OPS-1 is no issue of the team ENG")
+    outputs := self run: (IssueOrder new: #{#named => #("OPS-1", "ENG-7"), #plan => "p"})
+    self assert: (self written: outputs) size equals: 1
+    // Moved since the task began.
+    self.book set: (FakeTracker issue withKey: "OPS-4")
+    outputs := self run: (self proposal: #{#status => "In Progress"})
+    self assert: ((self failed: outputs) first includesSubstring: "it is OPS-4 now")
+
+  testWithoutAKeyItSaysSo =>
+    outputs := self run: (self plan: "p") by: (self step: "FACTORY_TEST_UNSET_TRACKER_KEY")
+    self assert: ((self failed: outputs) first includesSubstring: "is not set")
+    self assert: self.book reads equals: 0
+
+  testAnOrderForNothing =>
+    outputs := self run: (IssueOrder nothing: "the task has no issue")
+    self
+      assert: outputs
+      equals: #{"text" => "Nothing was written to the issue tracker: the task has no issue."}

@@ -1,0 +1,157 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// IssueProposal — what an agent proposes to change on the issue of its task, in a fixed form that
+/// the service can carry out without another agent:
+///
+/// ```issue
+/// {"issue": "ENG-7", "status": "In Progress", "addLabels": ["bug"], "removeLabels": [], "duplicateOf": null}
+/// ```
+///
+/// Only `issue` has to be there; nil says that the task has none, and then nothing else may be
+/// there. It has to be the first issue of its team that the text of the task names. So an agent, or
+/// an issue that it has read, can't turn the service to another one.
+///
+/// What isn't in this form is refused with a reason that the agent can mend it by; see
+/// `BlueprintWalk`. Whether the tracker has such a status is only known once it is asked.
+typed Value subclass: IssueProposal
+  field: issue :: String | Nil = nil
+  field: status :: String | Nil = nil
+  field: addLabels :: List(String) = #()
+  field: removeLabels :: List(String) = #()
+  /// The issue that this one duplicates. It is marked as that only if a person says yes.
+  field: duplicateOf :: String | Nil = nil
+
+  class keys -> List(String) =>
+    #("issue", "status", "addLabels", "removeLabels", "duplicateOf")
+
+  /// More labels than this are a mistake.
+  class maxLabels -> Integer => 20
+
+  /// What an agent is told, after the prompt of its stage.
+  class form -> String =>
+    #(
+      "The service itself writes to the task's issue afterwards, and no agent does. It reads what to change from one block in your last message, which has to be there exactly once and look like this:",
+      "```issue\n\{""issue"": ""ENG-7"", ""status"": ""In Progress"", ""addLabels"": [""bug""], ""removeLabels"": [], ""duplicateOf"": null}\n```",
+      "- `issue`: the issue that the task is about, which is the first one that its text names. If the task has none, the block is `\{""issue"": null}` and nothing else.\n- `status`: the name of the status that it should have while the work goes on, or null to leave it. The service closes no issue and opens none again.\n- `addLabels` and `removeLabels`: names of labels. Leave out those that stay as they are. If only one label of a group is allowed, name the old one in `removeLabels`.\n- `duplicateOf`: the issue that this one is a duplicate of, or null. It is marked as that only if a person says yes; then its status is left alone.",
+      "Nothing else can be changed there."
+    ) join: "\n\n"
+
+  /// The names of issues in `text`, in their order: letters, a hyphen and a number.
+  class namesIn: text :: String -> List(String) =>
+    (text allMatches: "(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9]\{0,9}-[1-9][0-9]\{0,6}(?![A-Za-z0-9_])"
+    )
+      collect: [:name :: String | name uppercase]
+
+  /// `ENG` of `ENG-7`.
+  class teamOf: name :: String -> String => (name split: "-") first
+
+  /// The first in `names` of the same team as `name`, or nil.
+  class firstLike: name :: String in: names :: List(String) -> String | Nil =>
+    names detect: [:n :: String | (self teamOf: n) =:= (self teamOf: name)] ifNone: [nil]
+
+  /// The one in `text`, the last message of an agent whose task was given as `request`; or what
+  /// is wrong with it.
+  class in: text :: String request: request :: String -> Result(IssueProposal, String) =>
+    blocks := self blocksIn: text
+    blocks isEmpty ifTrue: [
+      ^Result error: "there is no block that begins with a line ```issue and ends with a line ```"
+    ]
+    blocks size > 1
+      ifTrue: [^Result error: "there are {blocks size} blocks ```issue, and there has to be one"]
+    (Json parse: blocks first) match: [
+      Result ok: d :: Dictionary -> self from: d names: (self namesIn: request);
+      _ -> Result error: "what is in the block ```issue is not a JSON object"
+    ]
+
+  class blocksIn: text :: String -> List(String) =>
+    blocks :: List(String) := #()
+    open :: List(String) | Nil := nil
+    text lines do: [:line :: String |
+      bare := line trim
+      lines := open
+      lines isNil
+        ifTrue: [(bare matchesRegex: "^```+ *issue\\z") ifTrue: [open := #()]]
+        ifFalse: [
+          (bare matchesRegex: "^```+\\z")
+            ifTrue: [
+              blocks := blocks add: (lines join: "\n")
+              open := nil
+            ]
+            ifFalse: [open := lines add: line]
+        ]
+    ]
+    blocks
+
+  class from: d :: Dictionary(String, Dynamic)
+      names: names :: List(String) -> Result(IssueProposal, String) =>
+    strange := d keys asList reject: [:key | self keys includes: key]
+    strange isEmpty ifFalse: [
+      ^Result error: "`{(PushOffer plain: "{strange first}") take: 40}` can't be changed; there are only {self keys join: ", "}"
+    ]
+    (d includesKey: "issue") ifFalse: [^Result error: "`issue` is missing"]
+    given := d at: "issue"
+    given isNil ifTrue: [
+      others := (d removeKey: "issue") reject: [:v :: Object | v isNil or: [v =:= #()]]
+      ^others isEmpty
+        ifTrue: [Result ok: self new]
+        ifFalse: [Result error: "with `issue` null nothing else can be changed"]
+    ]
+    issue := self nameIn: given
+    issue isNil
+      ifTrue: [^Result error: "`issue` has to be the name of an issue, such as ENG-7, or null"]
+    first := self firstLike: issue in: names
+    first isNil
+      ifTrue: [^Result error: "the text of the task doesn't name {issue}, so it can't be changed"]
+    first =:= issue ifFalse: [
+      ^Result error: "the text of the task names {first} first, so only that one can be changed, and not {issue}"
+    ]
+    status := d at: "status" ifAbsent: [nil]
+    (status isNil or: [self isLine: status])
+      ifFalse: [^Result error: "`status` has to be the name of a status, or null"]
+    add := d at: "addLabels" ifAbsent: [#()]
+    remove := d at: "removeLabels" ifAbsent: [#()]
+    ((self areLabels: add) and: [self areLabels: remove]) ifFalse: [
+      ^Result
+        error: "`addLabels` and `removeLabels` have to be lists of at most {self maxLabels} names"
+    ]
+    lower := [:l :: List(String) | l collect: [:each :: String | each lowercase]]
+    adding := lower value: add
+    both := (lower value: remove) select: [:each | adding includes: each]
+    both isEmpty ifFalse: [^Result error: "a label is both in `addLabels` and in `removeLabels`"]
+    other := d at: "duplicateOf" ifAbsent: [nil]
+    original := other isNil ifTrue: [nil] ifFalse: [self nameIn: other]
+    (other notNil and: [original isNil or: [original =:= issue]])
+      ifTrue: [^Result error: "`duplicateOf` has to be the name of another issue, or null"]
+    Result ok: (self new: #{
+      #issue => issue,
+      #status => status,
+      #addLabels => add,
+      #removeLabels => remove,
+      #duplicateOf => original
+    }
+    )
+
+  class nameIn: given :: Object -> String | Nil =>
+    given match: [
+      s :: String ->
+        (s trim matchesRegex: "^[A-Za-z][A-Za-z0-9]\{0,9}-[1-9][0-9]\{0,6}\\z")
+          ifTrue: [s trim uppercase]
+          ifFalse: [nil];
+      _ -> nil
+    ]
+
+  class isLine: given :: Object -> Boolean =>
+    given match: [
+      s :: String ->
+        s trim isNotEmpty
+          and: [s size <= 100 and: [(s matchesRegex: "[\\p\{C}\\p\{Zl}\\p\{Zp}]") not]];
+      _ -> false
+    ]
+
+  class areLabels: given :: Object -> Boolean =>
+    given match: [
+      l :: List ->
+        l size <= self maxLabels and: [l allSatisfy: [:each :: Object | self isLine: each]];
+      _ -> false
+    ]

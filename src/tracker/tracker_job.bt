@@ -1,0 +1,182 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TrackerJob — does one `IssueOrder` in a process of its own, so that its task never waits for
+/// the tracker. It ends after its one answer.
+///
+/// The answer always has the outputs of the stage, also if the tracker refuses or can't be reached:
+/// the work goes on without it, and the outputs say what is not written.
+///
+/// It first reads how the issue stands and then writes only what differs. So after a crash, or an
+/// answer that got lost, doing it all again does nothing twice.
+///
+/// The token never gets into this actor's state or a message.
+typed Actor subclass: TrackerJob
+
+  /// Answers `{#told, outputs}`.
+  run: step :: TrackerStep order: order :: IssueOrder -> Tuple =>
+    waiter := self deferReply
+    waiter reply: {#told, self outputsOf: step order: order}
+    self stop
+    {#none}
+
+  outputsOf: step :: TrackerStep order: order :: IssueOrder -> Dictionary =>
+    why := order nothing
+    why isNil ifFalse: [^TrackerReport nothing: why]
+    team := step permission team
+    issue := order issueIn: team
+    issue isNil ifTrue: [
+      named := order issue
+      ^TrackerReport nothing: (named isNil
+        ifTrue: ["the text of the task names no issue of the team {team}"]
+        ifFalse: ["{named} is no issue of the team {team}, the only one that the operator allows"]
+      )
+    ]
+    report := TrackerReport tracker: step tracker title issue: issue
+    token := (SecretResolver resolve: step permission token) match: [
+      Result ok: value -> value;
+      Result error: _ ->
+        ^(report without: "{step permission token} is not set in the environment of the service"
+        ) outputs
+    ]
+    mask := step maskWith: token
+    waits := step waits
+    [true] whileTrue: [
+      done := self try: order for: issue by: step token: token mask: mask report: report
+      done match: [
+        Result ok: r :: TrackerReport -> ^(r maskedBy: mask) outputs;
+        Result error: e :: Exception -> [
+          said := e hint ifNil: [e message]
+          (e kind =:= #resource_error and: [waits isNotEmpty])
+            ifFalse: [^((report without: said) maskedBy: mask) outputs]
+          Timer sleep: waits first
+          waits := waits rest
+        ] value
+      ]
+    ]
+
+  /// An error is about all of it.
+  try: order :: IssueOrder
+      for: issue :: String
+      by: step :: TrackerStep
+      token: token :: String
+      mask: mask :: LocalRunner
+      report: report :: TrackerReport -> Result(TrackerReport, Exception) =>
+    [
+      mark := PlanComment markOf: step task
+      found := (step tracker issue: issue mark: mark token: token) unwrap
+      // An issue that was moved to another team has another name now.
+      (IssueProposal teamOf: found key) =:= step permission team ifFalse: [
+        ^Result ok: (report without: "it is {found key} now, and the operator only allows the team {step permission team}"
+        )
+      ]
+      here := report withUrl: found url
+      plan := order plan
+      Result
+        ok: (plan isNil
+          ifTrue: [self change: found as: order by: step token: token report: here]
+          ifFalse: [
+            comment := PlanComment task: step task plan: plan decisions: order decisions
+            self
+              write: (comment textBy: mask)
+              to: found
+              as: order
+              by: step
+              token: token
+              report: here
+          ]
+        )
+    ] on: Error do: [:e | Result error: e]
+
+  // --- Status, labels, duplicate ---
+  change: issue :: TrackedIssue
+      as: order :: IssueOrder
+      by: step :: TrackerStep
+      token: token :: String
+      report: report :: TrackerReport -> TrackerReport =>
+    p := order proposal ifNil: [^report]
+    now := self labelsOf: issue as: p by: step token: token report: report
+    other := p duplicateOf
+    (other notNil and: [order isDuplicate])
+      ifTrue: [self mark: issue duplicateOf: other by: step token: token report: now]
+      ifFalse: [
+        other isNil
+          ifTrue: [now]
+          ifFalse: [
+            now leaving: "it is not marked as a duplicate of {other}, since nobody has said yes to that"
+          ]
+      ]
+
+  /// The status and the labels in one go. A name that the tracker doesn't have hinders no other.
+  labelsOf: issue :: TrackedIssue
+      as: p :: IssueProposal
+      by: step :: TrackerStep
+      token: token :: String
+      report: report :: TrackerReport -> TrackerReport =>
+    here := report
+    wanted := p status
+    status :: TrackedStatus | Nil := nil
+    // A duplicate gets its status with that.
+    (wanted isNil or: [p duplicateOf notNil]) ifFalse: [
+      status := issue statusNamed: wanted
+      issue isClosed ifTrue: [
+        here := here without: "the status is not set to {wanted}: the issue is closed ({issue status name}), and only a person opens it again"
+        status := nil
+      ]
+      (status isNil and: [issue isClosed not]) ifTrue: [
+        names := (issue open collect: [:s :: TrackedStatus | s name]) join: ", "
+        here := here
+          without: "there is no status '{wanted}' that the service could set; there are {names}"
+      ]
+    ]
+    isSame := status notNil and: [status id =:= issue status id]
+    isSame ifTrue: [
+      here := here leaving: "the status is {issue status name} already"
+      status := nil
+    ]
+    missing := p addLabels reject: [:name | issue has: name]
+    known := (step tracker labels: missing for: issue token: token) unwrap
+    missing do: [:name |
+      (known anySatisfy: [:l :: TrackedLabel | l isNamed: name])
+        ifFalse: [here := here without: "there is no label '{name}'"]
+    ]
+    gone := issue labels
+      select: [:l :: TrackedLabel | p removeLabels anySatisfy: [:name | l isNamed: name]]
+    (status isNil and: [known isEmpty and: [gone isEmpty]]) ifTrue: [^here]
+    (step tracker change: issue status: status add: known remove: gone token: token) unwrap
+    status isNil ifFalse: [here := here with: "the status: {issue status name} -> {status name}"]
+    known do: [:l :: TrackedLabel | here := here with: "the label '{l name}' added"]
+    gone do: [:l :: TrackedLabel | here := here with: "the label '{l name}' removed"]
+    here
+
+  mark: issue :: TrackedIssue
+      duplicateOf: other :: String
+      by: step :: TrackerStep
+      token: token :: String
+      report: report :: TrackerReport -> TrackerReport =>
+    (issue duplicateOf includes: other)
+      ifTrue: [^report leaving: "it is marked as a duplicate of {other} already"]
+    status := (step tracker mark: issue duplicateOf: other token: token) unwrap
+    report with: "marked as a duplicate of {other}; the status: {issue status name} -> {status}"
+
+  // --- The comment ---
+  write: text :: String
+      to: issue :: TrackedIssue
+      as: order :: IssueOrder
+      by: step :: TrackerStep
+      token: token :: String
+      report: report :: TrackerReport -> TrackerReport =>
+    before := issue comment
+    before isNil ifFalse: [
+      before text trim =:= text trim
+        ifTrue: [^(report leaving: "the comment has this plan already") withComment: before url]
+      url := (step tracker comment: before text: text token: token) unwrap
+      ^(report with: "the comment with the plan, which has the new one now") withComment: url
+    ]
+    // Somebody wanted it gone.
+    order comment isNil ifFalse: [
+      ^report without: "the comment with the plan was deleted, so it is not written again"
+    ]
+    url := (step tracker comment: text on: issue mark: (PlanComment markOf: step task) token: token
+    ) unwrap
+    (report with: "a comment with the plan") withComment: url
