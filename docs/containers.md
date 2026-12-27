@@ -1,26 +1,21 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** a proposal of 2026-12-27 (BT-7261), waiting for the owner's approval. Nothing of it is built.
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Nothing of it is built yet. See the [steps](#steps).
 
-## For the owner to decide
+## The owner's decisions
 
-1. **Should nono run *beside* a worker instead of *around* it?** The epic says "nono inside the
-   container". I tried both. Beside it, in a small container of its own, nono still adds the keys and
-   keeps the list of hosts. But then no real key is in the worker's container at all, tests that use UDP work, and so
-   does Codex's own sandbox. Around the worker, UDP is refused (I saw it) and Codex's sandbox fails (seen in BT-7244).
-   **I recommend: beside.**
-2. **A new container for each program that is started, instead of one for each task?** The epic says one per
-   task. A new one, with nono beside it, costs about 1.1 s. For that, nothing is ever left running, an exit check can't
-   meet what the agent left in memory, and each start gets just its own keys and hosts. Files stay, as they do
-   today. **I recommend: one for each start.**
-3. **Which login should Claude use on the server?** Either your subscription, with a token that `claude setup-token`
-   makes on a machine with a browser and that lasts a year, or an API key that is paid by use.
+1. **nono runs *beside* a worker, in a small container of its own, not *around* it.** The epic had said "nono inside the
+   container". I tried both. Beside it, nono still adds the keys and keeps the list of hosts. But no real key is in the
+   worker's container at all, tests that use UDP work, and so does Codex's own sandbox. Around the worker, UDP is
+   refused (I saw it) and Codex's sandbox fails (seen in BT-7244). *Left out for now:* a second nono around the agent, for files
+   only. It would be one more wall within the container, and can be added later without changing the rest.
+2. **Each program that is started gets a new container**, not each task, as the epic had said. A new one, with nono beside
+   it, costs about 1.1 s. For that, nothing is ever left running, an exit check can't meet what the agent left in memory, and
+   each start gets just its own keys and hosts. Files stay, as they do today.
+3. **Claude signs in with the subscription's token at first.** `claude setup-token` makes it on a machine with a browser, and it
+   lasts a year. An API key, paid by use, can follow if the limits are reached or to be sure of the terms:
    Anthropic's documentation names the token for "CI pipelines and scripts", but also says that the limits of a
-   subscription assume "ordinary, individual usage". Whether a factory that runs all day is that, I can't say.
-   **I recommend: the token to begin with, and an API key if you reach the limits or want to be sure of the terms.** For
-   the factory it is the same setting.
-
-All else below is decided by this design unless you object.
+   subscription assume "ordinary, individual usage". For the factory it is the same setting.
 
 ## Summary
 
@@ -88,9 +83,13 @@ which today can outlive its run. Two things follow from what I saw:
   removes its own when it starts, before any task goes on. This replaces the search for processes
   in a workspace, which wouldn't recognise them.
 
+**Each container needs an init process** (`podman run --init`, which needs the package `catatonit`). Without one, the agent
+itself is the first process, and nobody clears away what its programs leave behind: they are dead, but still look alive.
+Four of Beamtalk's tests failed for that reason with Node as the first process. With `--init` all four passed (tried).
+
 *Alternatives:*
 
-- *nono around the agent*, as agreed in the epic. The best argument for it: it was tried at length in BT-7244, and it also
+- *nono around the agent*, as the epic had it. The best argument for it: it was tried at length in BT-7244, and it also
   limits files within the container. But the key is then in the agent's container, and whether the agent can see it depends on
   each line of a profile. It took the trial several rounds to get one right, and the variable with the key was at first
   passed on to the agent. I saw the same again here. UDP is refused, so 4 of Beamtalk's test modules fail for the coder. Codex needs
@@ -155,6 +154,7 @@ it little. With containers, such a trick would be the way out. Hence these rules
 wants to write in a workspace or start a container that can takes it first, exit checks and setup commands too. The holder first
 stops all leftovers of the task, then writes, then starts the container. It gives the lock back only when `stop:` has
 answered that nothing is left. A crash frees the lock while the container goes on, hence the leftovers at the beginning.
+All this needs one service for each data directory, as today: a second one refuses to start.
 
 The step that builds the runner goes through every place that touches a workspace, with a test for each.
 
@@ -187,7 +187,8 @@ image of 4.4 GB. One thing was special to this container: the script couldn't fe
 
 A pitfall for the step that builds the image: `mise` chose the version of Erlang by a setting in root's home directory, which a worker doesn't
 have. So `erl` worked in the clone but not outside it, and Beamtalk's standard library didn't build. The version has to be set for the whole
-system (`/etc/mise/config.toml`), and so does a UTF-8 locale. The build of the image ends with a trial: each tool is started as a worker, in an empty
+system (`/etc/mise/config.toml`), and the image sets `LANG=C.UTF-8`, which Ubuntu brings
+ready-made. The build of the image ends with a trial: each tool is started as a worker, in an empty
 directory.
 
 *Alternative:* load a finished image from a registry, built in CI. This is better with several servers. With one, it
@@ -248,6 +249,7 @@ containers:
   keys:                               # where each may be sent
     CLAUDE_CODE_OAUTH_TOKEN: {host: api.anthropic.com}
     LINEAR_KEY: {host: mcp.linear.app}
+    TOOL_KEY: {visible: true}         # no host: the agent can read this one
 workers:
   coder:
     level: commands
@@ -258,8 +260,8 @@ workers:
 - **With `containers`, every worker runs in one.** There is no exception per worker, as one open door is
   enough. Without it, all is as today.
 - **Who gets a key** is still said in one place only, the `secrets` of a worker in the definition, also for the key that its agent signs
-  in with. `keys` doesn't give a key to anybody. It says to which host nono may send it. A worker's secret that isn't
-  under `keys` holds its tasks, and the message names it.
+  in with. `keys` doesn't give a key to anybody. It says to which host nono may send it. If a worker has a secret that
+  isn't listed under `keys`, its tasks are held, and the reason names the secret.
 - **It never falls back.** If Podman, nono or the image is missing or has another version, no task starts.
 - **A definition can only ask for less:** `vcpus` and `memoryGb` of its runner count if they are lower than the limits.
   If they are higher, the definition is refused, with both numbers.
@@ -331,7 +333,7 @@ No task starts. See "A server" in the README.
 | In a container that already runs | 0.17 s |
 | First start of a new image | 22 s, and the image then takes 7.9 GB instead of 4.4 |
 | Building the image | 8 minutes, much of it for tools that had to be compiled here |
-| `just ci-changed` of Beamtalk, fresh clone, 4 cores | being measured; without a container it was 44 minutes in BT-7244 |
+| `just ci-changed` of Beamtalk, fresh clone, 4 cores | not known yet, it follows; without a container it was 44 minutes in BT-7244 |
 
 An agent's run lasts minutes, so its start doesn't matter. The first start is longer since Podman changes the owner of
 all files in the image once, so `factory image build` does that at its end.
