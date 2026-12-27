@@ -1,0 +1,276 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `ContainerPrograms` with a stand-in for `podman`: what Podman is asked, and what is made of its
+/// answers. That the container then keeps to it only `ContainerPodmanTest` can show.
+ContainerProgramsCase subclass: ContainerProgramsTest
+  field: tmpDir = "target/bt-test-tmp/containers-stub"
+
+  setUp =>
+    ready := super setUp
+    script := self assertOk: (File readAll: "test/fixtures/stub_podman.sh")
+    self assertOk: (File writeAll: self.tmpDir ++ "/podman" contents: script)
+    self assertOk: (File setMode: self.tmpDir ++ "/podman" mode: 8r755)
+    self assertOk: (File mkdirAll: self.tmpDir ++ "/state")
+    ready
+
+  podman -> Podman => Podman program: self base ++ "/podman"
+
+  /// Tells the stand-in something.
+  tell: name :: String text: text :: String =>
+    self assertOk: (File writeAll: "{self.tmpDir}/state/{name}" contents: text)
+
+  calls: verb :: String -> List(String) =>
+    all := (File readAll: self.tmpDir ++ "/state/calls") valueOr: ""
+    all lines select: [:line | line startsWith: verb ++ " "]
+
+  // --- Starting ---
+  testAProgramRunsInItsContainer =>
+    program := self start: "pwd; echo $1; echo ""$GIVEN-$HOME-$PATH""; echo bad >&2; cat; exit 7"
+    end := self endOf: program
+    self
+      assert: end why
+      equals: #exited
+    self
+      assert: end exitCode
+      equals: 7
+    self
+      assert: end note
+      equals: nil
+    self
+      assert: self printed
+      equals: #(self box workspace, "two words", "yes $HOME-{self box home}-/usr/bin:/bin", "bad")
+    self
+      assert: (self runningIn: self programs)
+      equals: 0
+
+  testWhatPodmanIsTold =>
+    self endOf: (self start: "true")
+    self assert: (self calls: "run") size equals: 1
+    said := (self calls: "run") first
+    ws := self box workspace
+    #(
+      "--rm",
+      "--init",
+      "--pull=never",
+      "--label=factory.task={self.mark}",
+      "--network=none",
+      "--http-proxy=false",
+      "--env-host=false",
+      "--privileged=false",
+      "--userns=keep-id:uid=1000,gid=1000",
+      "--user=1000:1000",
+      "--cap-drop=all",
+      "--security-opt=no-new-privileges",
+      "--pid=private",
+      "--ipc=private",
+      "--read-only",
+      "--read-only-tmpfs=false",
+      "--memory=4294967296",
+      "--memory-swap=4294967296",
+      "--pids-limit=4000",
+      "--entrypoint=",
+      "--timeout=80",
+      "--workdir={ws}",
+      "--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size=2147483648",
+      "--volume={ws}:{ws}:rw,nosuid,nodev",
+      "--volume={self box home}:{self box home}:rw,nosuid,nodev"
+    )
+      do: [:word | self assert: (said includesSubstring: " {word} ")]
+    // No other directory of the machine, and no variable.
+    self assert: (said split: "--volume=") size equals: 4
+    self deny: (said includesSubstring: "--env ")
+    self deny: (said includesSubstring: "GIVEN")
+
+  testNobodyElseCanReadTheFilesOfAStart =>
+    program := self start: "exec sleep 600"
+    #(self base ++ "/containers", program folder, self box home)
+      do: [:path | self assert: ((File info: path) unwrap mode bitAnd: 8r077) equals: 0]
+    self assert: program end
+
+  testNoSecretIsGiven =>
+    asked := (self startOf: "true") withKeys: #("API_KEY")
+    why := (self errorOf: (self programs start: asked)) hint
+    self assert: (why includesSubstring: "API_KEY")
+    self assert: (self calls: "run") equals: #()
+    self assert: (self isThere: self base ++ "/containers") equals: false
+
+  testWhatPodmanWouldReadOtherwiseIsRefused =>
+    box := self box
+    refused := #(
+      box withImage: "localhost/factory-main:latest",
+      box withImage: "",
+      box withImage: "--privileged",
+      box withMark: "x --privileged",
+      box withKey: "../t-1",
+      box withKey: "-v",
+      box withKey: "t-1:/etc",
+      box withKey: "none",
+      box withRoot: self base ++ "/w:s",
+      box withRoot: "ws"
+    )
+    refused do: [:each | self errorOf: ((self programsWith: each) start: (self startOf: "true"))]
+    self assert: (self calls: "run") equals: #()
+
+  testAWorkspaceThatIsALinkIsRefused =>
+    self assertOk: (File mkdirAll: self.tmpDir ++ "/secret")
+    self assert: (OS run: "ln -s ../secret {self.tmpDir}/ws/t-2; echo $?") trim equals: "0"
+    self errorOf: ((self programsWith: (self box withKey: "t-2")) start: (self startOf: "true"))
+
+  testAHomeDirectoryThatIsALinkIsRefused =>
+    self assertOk: (File mkdirAll: self.tmpDir ++ "/secret/t-1")
+    self assert: (OS run: "ln -s ../secret {self.tmpDir}/ws/.homes; echo $?") trim equals: "0"
+    why := (self errorOf: (self programs start: (self startOf: "true"))) hint
+    self assert: (why includesSubstring: "is a link")
+    self assert: (self calls: "run") equals: #()
+
+  testAProgramOnlyStartsInTheWorkspace =>
+    ws := self box workspace
+    #(self base, ws ++ "/../t-2", ws ++ "2", "/")
+      do: [:dir | self errorOf: (self programs start: ((self startOf: "true") withDirectory: dir))]
+    self assert: (self calls: "run") equals: #()
+
+  testAVariableCannotAddAnother =>
+    #(#{"A" => "1\nB=2"}, #{"A\nB" => "1"}, #{"A*" => "1"}) do: [:env |
+      asked := (self startOf: "true") withEnvironment: (SecretEnv from: env)
+      self errorOf: (self programs start: asked)
+    ]
+    self assert: (self calls: "run") equals: #()
+
+  testWithoutABoxNothingStarts =>
+    self errorOf: ((ContainerPrograms new: #{#data => self base}) start: (self startOf: "true"))
+
+  // --- How it ends ---
+  testAProgramThatRunsHasNotEnded =>
+    program := self start: "exec sleep 600"
+    self assert: (self programs ended: program) equals: nil
+    self deny: (program wait: 50)
+    self until: [(self runningIn: self programs) =:= 1]
+    self assert: program end
+    self assert: (self runningIn: self programs) equals: 0
+    self deny: (self isThere: program folder)
+
+  testKillEndsTheContainerAndNotOnlyPodman =>
+    program := self start: "trap '' TERM; sleep 600 & wait; sleep 600"
+    self until: [(self runningIn: self programs) =:= 1]
+    self assert: program kill
+    self until: [program wait: 100]
+    self assert: program end
+
+  testPodmanThatCannotRunItIsNoFailureOfTheProgram =>
+    self tell: "broken" text: "Error: no such image\n"
+    end := self endOf: (self start: "true")
+    self assert: end why equals: #failed
+    self assert: (end text includesSubstring: "Error: no such image")
+
+  testNothingRunsWithoutLimits =>
+    self tell: "no-limits" text: ""
+    end := self endOf: (self start: "echo ran")
+    self assert: end why equals: #failed
+    self assert: (end text includesSubstring: "does not limit")
+    self deny: (self printed includes: "ran")
+
+  testTheLimitOfMemory =>
+    self tell: "kills" text: "1"
+    end := self endOf: (self start: "exit 137")
+    self assert: end why equals: #memory
+    self assert: (end text includesSubstring: "4 GB")
+
+  testAWholeContainerThatIsKilled =>
+    program := self start: "kill -9 $PPID; exec sleep 600"
+    self assert: (self endOf: program) why equals: #memory
+
+  testAPartThatMetALimitIsNoted =>
+    self tell: "kills" text: "2"
+    self tell: "refused" text: "3"
+    failed := self endOf: (self start: "exit 1")
+    self assert: failed why equals: #exited
+    self assert: (failed note includesSubstring: "2 times")
+    self assert: (failed note includesSubstring: "4000 processes")
+    self assert: (self endOf: (self start: "exit 0")) note equals: nil
+
+  testTheLimitOfDiskSpace =>
+    limits := ContainerLimits new withDiskBytes: 3145728
+    programs := self programsWith: (self box withLimits: limits)
+    program := self
+      start: (self startOf: "dd if=/dev/zero of=big bs=1048576 count=8; sleep 600")
+      by: programs
+    end := self endOf: program
+    self assert: end why equals: #disk
+    self assert: (end text includesSubstring: "3 MB")
+
+  /// What runs in the container can write there too.
+  testAReportThatIsNoneIsNotBelieved =>
+    script := "ln -s /etc/hostname {self base}/containers/*/report/end; kill -9 $PPID"
+    self assert: (self endOf: (self start: script)) why equals: #memory
+
+  // --- stop:, leftovers ---
+  testStopFindsWhatACrashLeft =>
+    program := self start: "exec sleep 600"
+    other := self
+      start: (self startOf: "exec sleep 600")
+      by: (self programsWith: (self box withMark: ("f" repeat: 32)))
+    self until: [self programs leftovers size =:= 2]
+    // The service ends, and `podman run` with it.
+    program group kill
+    self assert: (self runningIn: self programs) equals: 1
+    self tell: "stubborn" text: ""
+    again := ContainerPrograms new: #{#data => self base, #podman => self podman}
+    self assert: (again stop: self.mark)
+    self assert: (again leftovers collect: [:each | each label]) equals: #("f" repeat: 32)
+    self deny: (self isThere: program folder)
+    self assert: (self isThere: other folder)
+    self assert: other end
+
+  testNothingIsKnownIfPodmanCannotSay =>
+    program := self start: "exec sleep 600"
+    self tell: "no-ps" text: ""
+    self should: [self programs leftovers] raise: #resource_error
+    File delete: self.tmpDir ++ "/state/no-ps"
+    self assert: program end
+
+  testPodmanIsNotAskedIfNothingWasEverStarted =>
+    self assert: self programs leftovers equals: #()
+    self assert: (self programs stop: self.mark)
+    self assert: (self isThere: self.tmpDir ++ "/state/calls") equals: false
+
+  testOnlyAnOrdinaryLabelIsStopped =>
+    self endOf: (self start: "true")
+    #("", "a,b", "ab ", self.mark ++ "\n") do: [:label | self deny: (self programs stop: label)]
+
+  // --- What it needs ---
+  testWhatIsMissing =>
+    self
+      tell: "info"
+      text: "\{""host"":\{""security"":\{""rootless"":true},""cgroupControllers"":[""cpu"",""memory"",""pids""]}}"
+    self assert: self programs missing equals: #()
+    self
+      tell: "info"
+      text: "\{""host"":\{""security"":\{""rootless"":false},""cgroupControllers"":[""pids""]}}"
+    self assert: self programs missing size equals: 2
+    self tell: "info" text: "[]"
+    self assert: self programs missing size equals: 1
+
+  testAPodmanThatIsNotThereIsMissing =>
+    none := ContainerPrograms new: #{
+      #data => self base,
+      #podman => (Podman program: "/none/podman")
+    }
+    self assert: none missing size equals: 1
+
+  // --- Who goes through it ---
+  runnerWith: programs :: ContainerPrograms -> LocalRunner =>
+    r := self assertOk: (LocalRunner root: self base ++ "/ws" os: "linux" setup: #() env: #{})
+    r withPrograms: programs
+
+  testACheckInAContainerThatCannotStartDidNotRun =>
+    self tell: "broken" text: "Error: no such image\n"
+    done := (self runnerWith: self programs) runForWorker: "true" args: #() in: self box workspace
+    self assert: (done abortedFor includesSubstring: "Error: no such image")
+
+  testTheNoteIsInTheOutput =>
+    self tell: "kills" text: "1"
+    done := (self runnerWith: self programs) runForWorker: "false" args: #() in: self box workspace
+    self assert: done exitCode equals: 1
+    self assert: done abortedFor equals: nil
+    self assert: (done output includesSubstring: "of memory")

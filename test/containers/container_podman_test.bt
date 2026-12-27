@@ -1,0 +1,150 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `ContainerPrograms` with the real Podman: what a program in a container can reach. It needs
+/// Podman without root, and in `FACTORY_TEST_IMAGE` the id of an image with a shell and the
+/// ordinary commands, such as `debian:trixie-slim`.
+ContainerProgramsCase subclass: ContainerPodmanTest
+  field: tmpDir = "target/bt-test-tmp/containers-podman"
+  field: mark = "00000000000000000000000000000abc"
+
+  image -> String => System getEnv: "FACTORY_TEST_IMAGE" default: ""
+
+  /// A container takes a few seconds on a slow machine.
+  patienceMs -> Integer => 30000
+
+  /// Whether it can run here.
+  isReady => self image isEmpty not
+
+  why => "needs Podman, and FACTORY_TEST_IMAGE"
+
+  /// What the program prints, one entry for each line.
+  outputOf: script :: String -> List(String) =>
+    end := self endOf: (self start: script)
+    self assert: end why equals: #exited
+    self printed
+
+  testNoContainerCanDoWithoutWhatIsAskedFor =>
+    self isReady ifFalse: [^self skip: self why]
+    self assert: self programs missing equals: #()
+
+  testAProgramRunsAsNobodySpecial =>
+    self isReady ifFalse: [^self skip: self why]
+    said := self outputOf: "id -u; id -G; grep -E '^(Cap(Eff|Prm|Bnd|Amb)|NoNewPrivs|Seccomp):' /proc/self/status | tr -d '\\t'; echo ""$HOME $GIVEN $1""; exit 3"
+    self
+      assert: said
+      equals: #(
+        "1000",
+        "1000",
+        "CapPrm:0000000000000000",
+        "CapEff:0000000000000000",
+        "CapBnd:0000000000000000",
+        "CapAmb:0000000000000000",
+        "NoNewPrivs:1",
+        "Seccomp:2",
+        "{self box home} yes $HOME two words"
+      )
+
+  /// Its own files stay, and are the service's.
+  testOnlyTheWorkspaceAndTheHomeDirectoryAreThere =>
+    self isReady ifFalse: [^self skip: self why]
+    self assertOk: (File mkdirAll: self base ++ "/ws/t-2")
+    self assertOk: (File writeAll: self base ++ "/secret" contents: "s")
+    lines := #(
+      "echo a >out.txt; echo b >~/kept",
+      "ls -A {self base} {self base}/ws {self base}/ws/.homes | tr '\\n' ' '; echo",
+      "ls -A /run/factory | wc -l; ls /home /root 2>/dev/null | wc -l",
+      "for d in / /etc /usr/bin {self base} {self base}/ws /run /dev; do touch $d/x 2>/dev/null && echo ""can write $d""; done",
+      "echo c >/tmp/x && echo tmp",
+      "[ -e /run/podman ] || [ -S /run/user/1000/bus ] || echo no socket"
+    )
+    said := self outputOf: (lines join: "\n")
+    self assert: (said first includesSubstring: "t-2") equals: false
+    self assert: (said first includesSubstring: "secret") equals: false
+    self assert: (said includes: "no socket")
+    self assert: (said includes: "tmp")
+    self assert: (said select: [:line | line startsWith: "can write"]) equals: #()
+    self assert: ((File readAll: self box workspace ++ "/out.txt") valueOr: "") equals: "a\n"
+    self assert: (self outputOf: "cat ~/kept") equals: #("b")
+
+  testALinkInTheWorkspaceLeadsNowhere =>
+    self isReady ifFalse: [^self skip: self why]
+    self assertOk: (File writeAll: self base ++ "/secret" contents: "s")
+    said := self outputOf: "ln -s {self base}/secret l; cat l 2>/dev/null || echo nothing"
+    self assert: said equals: #("nothing")
+
+  testThereIsNoNetwork =>
+    self isReady ifFalse: [^self skip: self why]
+    self
+      assert: (self outputOf: "ls /sys/class/net; cat /proc/net/route | wc -l")
+      equals: #("lo", "1")
+
+  testNothingOutlivesTheProgram =>
+    self isReady ifFalse: [^self skip: self why]
+    program := self
+      start: "(setsid sh -c 'while :; do date +%s%N >beat; sleep 0.1; done' &) ; sleep 1"
+    self assert: (self endOf: program) exitCode equals: 0
+    beat := (File readAll: self box workspace ++ "/beat") unwrap
+    Timer sleep: 500
+    self assert: (File readAll: self box workspace ++ "/beat") unwrap equals: beat
+
+  testTheLimitOfMemory =>
+    self isReady ifFalse: [^self skip: self why]
+    limits := ContainerLimits new withMemoryBytes: 67108864
+    program := self
+      start: (self startOf: "exec tail /dev/zero")
+      by: (self programsWith: (self box withLimits: limits))
+    end := self endOf: program
+    self assert: end why equals: #memory
+    self assert: (end text includesSubstring: "64 MB")
+
+  testAFullTmpIsAnErrorAndNoKill =>
+    self isReady ifFalse: [^self skip: self why]
+    limits := ContainerLimits new withMemoryBytes: 67108864
+    program := self
+      start: (self startOf: "dd if=/dev/zero of=/tmp/big bs=1M count=100 2>/dev/null || echo full")
+      by: (self programsWith: (self box withLimits: limits))
+    self assert: (self endOf: program) exitCode equals: 0
+    self assert: self printed equals: #("full")
+
+  testTheLimitOfProcesses =>
+    self isReady ifFalse: [^self skip: self why]
+    limits := ContainerLimits new withProcesses: 20
+    script := "i=0; while [ $i -lt 40 ]; do sleep 5 & i=$((i+1)); done; exit 1"
+    program := self
+      start: (self startOf: script)
+      by: (self programsWith: (self box withLimits: limits))
+    self assert: ((self endOf: program) note includesSubstring: "20 processes")
+
+  testTheLimitOfDiskSpaceAlsoInAClosedDirectory =>
+    self isReady ifFalse: [^self skip: self why]
+    limits := ContainerLimits new withDiskBytes: 3145728
+    script := "mkdir d; dd if=/dev/zero of=d/big bs=1M count=8 2>/dev/null; chmod 000 d; sleep 60"
+    program := self
+      start: (self startOf: script)
+      by: (self programsWith: (self box withLimits: limits))
+    self assert: (self endOf: program) why equals: #disk
+
+  testAnImageThatIsNotThere =>
+    self isReady ifFalse: [^self skip: self why]
+    end := self endOf: (self
+      start: (self startOf: "true")
+      by: (self programsWith: (self box withImage: ("ab" repeat: 32)))
+    )
+    self assert: end why equals: #failed
+
+  /// As when systemd ends the whole service: also what watches the container is gone.
+  testStopFindsWhatACrashLeft =>
+    self isReady ifFalse: [^self skip: self why]
+    program := self start: "while :; do date +%s%N >beat; sleep 0.1; done"
+    self until: [self isThere: self box workspace ++ "/beat"]
+    program group kill
+    OS run: "pkill -KILL -f '[c]onmon.*{program name}'"
+    self assert: (self runningIn: self programs) equals: 1
+    again := ContainerPrograms new: #{#data => self base}
+    self assert: (again stop: self.mark)
+    self assert: (self runningIn: again) equals: 0
+    self deny: (self isThere: program folder)
+    beat := (File readAll: self box workspace ++ "/beat") unwrap
+    Timer sleep: 500
+    self assert: (File readAll: self box workspace ++ "/beat") unwrap equals: beat
