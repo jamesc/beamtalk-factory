@@ -167,6 +167,12 @@ def check_all(factory, service, base):
           and asked == ["QuestionAsked", "QuestionPassedOn", "QuestionAnswered"]
           and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out, err, asked))
 
+    code, out, err = factory("stop", "g-111111")
+    code2, out2, err2 = factory("stop", "g-111111", "--withdraw")
+    check("a stop after the stage is recorded, and can be taken back",
+          code == 0 and "once its gate is answered" in out and code2 == 0 and "goes on as before" in out2,
+          (code, out, err, code2, out2, err2))
+
     code, out, err = factory("approve", "g-111111")
     check("approve needs the question or a terminal", code == 2 and "--question" in err, (code, out, err))
     code, out, err = factory("answer", "g-111111", "yes", "--question", "1")

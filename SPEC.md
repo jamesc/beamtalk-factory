@@ -301,6 +301,8 @@ InstructionPassedOn  stage, run id, the instructions that its next turn has; bef
 QuestionAsked     text, who, through: what a person asked about the task
 QuestionPassedOn  question, run id; before each time that it is sent to an agent
 QuestionAnswered  question, result (answered or failed), text, usage, backend
+StopAsked         stage, who, through: a person wants the task held once that stage is over
+StopEnded         how (withdrawn or went on), who, through
 TaskCompleted     outcome
 TaskFailed        reason
 TaskCancelled     reason
@@ -313,7 +315,7 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6, and those of questions format 7, in a file of any format, so that an
+Records of what a person told a task have format 6, those of questions format 7, and those of a stop format 8, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
@@ -364,6 +366,11 @@ turn, and never waits for that.
 - `QuestionPassedOn` is on disk before the question is sent. After a crash it is sent a second time with a further record, and
   after that it counts as failed. A task that ends or is cancelled stops the job.
 - The answer goes to the person only. No stage, routing turn or gate reads it.
+
+**A stop after a stage** (`StopAsked`) is part of the fold. As long as it stands, the walk answers a hold where it would enter a
+stage or end the task, and nowhere else, so gates and routing come first and nothing is cut off. A retry of that hold
+writes `StopEnded` and allows nothing else; a retry of any other hold leaves the wish as it is. Both survive a crash,
+since the hold follows from the events.
 
 **MCP servers.** An agent without a server of its worker can't do its work, so the run ends in its first turn
 and the task is held; other tasks go on. Claude Code lists its servers once it has waited for them, and

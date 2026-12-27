@@ -368,7 +368,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   tasks with exit checks have format 4, as an older build would leave the checks out, and
   those of tasks that wait for their pull request format 5. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
-  records of format 6, and what you [asked about one](#asking-about-a-task) in records of format 7. An older build doesn't start with one of those in the journal directory, and says
+  records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, and that you wanted one to
+  [stop](#stopping-after-a-stage) in records of format 8. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
   the journal directory; the newer build can read it again later. `grep -lE '"v":[6-9]' *.jsonl` there lists them.
 - **Damaged journals.** Lines that can't be read are moved to
@@ -533,6 +534,7 @@ factory cancel 1
 factory retry 1
 factory tell 1 "keep the old column"      # its agents get this from their next turn on
 factory ask 1 "what is left to do?"       # an agent of its own answers from the task's journal
+factory stop 1                      # hold it once its present stage is over
 factory retry 14 --without 12       # don't wait for task 12 any longer
 factory open 1                      # its page of the dashboard in the browser
 factory remove 1                    # delete it for good once it is over
@@ -647,6 +649,20 @@ waits for the answer, and ends with exit code 1 if there is none. The answer als
   question has no answer, and you can ask again. If the task ends first, the question stays without an answer.
 
 A question can have 8 KiB. The journal keeps it and the answer, so don't put a secret in it.
+
+### Stopping after a stage
+
+`factory stop 18` holds a task once its present stage is over, so that you can look at what is there before it
+goes on. *Stop after this stage* on its [page](#the-dashboard) and the JSON API do the same.
+
+- **Nothing is cut off.** The stage ends as it always does: with its checks, its push and its gate, if it has them. The
+  way on is chosen too. Then the task is held before it enters the next stage, or if there is none, before it ends. If it hasn't
+  entered its first stage yet, it is held before that.
+- **It then waits in your inbox**, and has no agent and no run slot. `factory retry 18` or *Go on* lets it go
+  on, and `factory cancel 18` ends it.
+- **It counts once.** After that the task runs to its end, unless you say it again. `factory stop 18 --withdraw` takes it back.
+- **A stage with stages in it** has several places to stop: the next one counts.
+- The journal has who wanted it and who let it go on, and it holds after a restart too.
 
 ### Removing what is over
 
@@ -1372,6 +1388,8 @@ field to type in. All of it works on a phone's width and with the keyboard alone
 **Tell.** *Tell it something* on the page of an open task [gives its agents an instruction](#telling-a-task-something).
 The field is on a page of its own, so that the task's page can go on loading itself.
 
+**Stop.** *Stop after this stage* on the same page [holds the task](#stopping-after-a-stage) before the next one.
+
 **Ask.** *Ask about it* on the same page [puts a question to an agent that only reads](#asking-about-a-task). Questions
 and answers are on the task's page.
 
@@ -1388,7 +1406,7 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"missions": true` that it knows missions, and `"removal": true` that it can remove what is over |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"missions": true` that it knows missions, and `"removal": true` that it can remove what is over |
 | `GET /api/config` | what the page *Configuration* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
@@ -1400,6 +1418,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
+| `POST /api/tasks/<task>/stop` | `{}` [holds it once its stage is over](#stopping-after-a-stage); `stops` in the answer says after what. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it is held for that, or null |
 | `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
 | `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
 | `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |
