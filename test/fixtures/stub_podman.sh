@@ -16,11 +16,15 @@
 #   no-<command>   if there, that command fails: no-network, no-create, no-start, no-rules
 #   no-ca          if there, nono makes no certificate
 #   log            what nono logged
+#   info           what Podman says about itself
+#   image.<name>   what it says of an image of that name or id, with _ for / and :
 state=$(dirname "$0")/state
 mkdir -p "$state"
 { printf '%s ' "$@" | tr '\n' ' '; echo; } >>"$state/calls"
 command=$1
 shift
+# Bash, which is `sh` on a Mac, would take `${*##...}` from each word.
+all="$*"
 
 end() {
   pid=$(cat "$state/$1.pid" 2>/dev/null) && kill -9 -"$pid" 2>/dev/null
@@ -134,7 +138,7 @@ case $command in
     fi
     case "$*" in
       *name=*)
-        name=${*##*name=^}
+        name=${all##*name=^}
         name=${name%%(*}
         for each in "$name" "$name-nono"; do
           [ -f "$state/$each.label" ] && echo "$each"
@@ -143,7 +147,7 @@ case $command in
         ;;
     esac
     wanted=
-    case "$*" in *factory.task=*) wanted=${*##*factory.task=}; wanted=${wanted%% *} ;; esac
+    case "$*" in *factory.task=*) wanted=${all##*factory.task=}; wanted=${wanted%% *} ;; esac
     out=
     for file in "$state"/*.label; do
       [ -f "$file" ] || continue
@@ -172,4 +176,11 @@ case $command in
     ;;
   unshare) "$@" ;;
   info) cat "$state/info" ;;
+  image)
+    for word in "$@"; do :; done
+    cat "$state/image.$(echo "$word" | tr '/:' '__')" 2>/dev/null || {
+      echo "no such image" >&2
+      exit 125
+    }
+    ;;
 esac

@@ -291,6 +291,7 @@ CheckEnded        stage, command, directory, result (passed, failed or notRun), 
                   status or why it didn't run, time, commit, whether the clone was clean
                   before, end of the output
                   Both have "entry" if the check is one before the stage begins
+ImagesChosen        images: the ids of the images that its containers have, by name
 EntryChecksSkipped  stage, why: a worker had changed the code before
 PullRequestAwaited  stage, the pull requests; its time is when the time limit begins
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
@@ -320,7 +321,7 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, and those of going back format 9, in a file of any format, so that an
+Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, and those of images format 11, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
@@ -554,7 +555,7 @@ What stays open:
 
 ### Checks and setup commands in containers
 
-Not usable yet: nothing turns it on, and the permissions file refuses it. See
+Not for use yet: agents still run outside, so the permissions file refuses it. See
 [containers](docs/containers.md) for the design and its steps.
 
 What a worker starts goes through `Programs`. `LocalPrograms` starts it as the service's user;
@@ -573,6 +574,22 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
   as one that didn't run.
 - Each container has the task's label. `stop:` removes them until Podman lists none, also after a crash. Before a
   task's files are deleted, both ways are asked whether something still runs.
+
+How a task gets there, once the settings are on:
+
+- Before each start of a run or a check, `ContainerLook` asks Podman whether it works for this user, can limit, and has the
+  worker's image and nono's, in the version that `NonoLine` knows. It is an actor of its own, so the task doesn't wait. If
+  something lacks, the task is held, looks again by itself, and nothing runs outside of a container instead.
+- The id of the image is recorded as `ImagesChosen` before the first start, and the task keeps it to its end.
+  `GET /api/service` answers those of all open tasks as `images`, so that `factory image build` deletes none of them.
+- `WorkerBox` says what the containers have: a check gets the hosts of its worker; the setup commands, which run once for all
+  workers that share the workspace, get those of all of them, and the image and limits of the worker that comes first.
+- No secret goes into a container yet. A check or setup command of a worker with secrets isn't started, and the task is held.
+- What takes the workspace first ends all containers of the task, as they are in no list of processes. `ContainerSweep` does the
+  same when a run is over, `CheckGuard` when a check was killed.
+- `ContainerKeeper` ends all of this data directory before any task goes on, and when the service stops. If the service is
+  killed, they go on until the next start, or until their own time is over.
+- The commands under `needs` aren't run, as they would look at the machine and not at the image.
 
 The settings are the part `containers` of the permissions file and `hosts` of its workers; `ContainersSection` reads
 them into `ContainerSettings`. With that part, a definition whose runner names an image that the operator doesn't list,

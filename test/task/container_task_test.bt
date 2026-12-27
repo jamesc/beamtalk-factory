@@ -1,0 +1,216 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose exit check runs in a container, with the stand-in for `podman`. The agent is a
+/// stub, and works outside, as agents still do.
+CheckTaskCase subclass: ContainerTaskTest
+
+  id => "ab" repeat: 32
+
+  nono => "cd" repeat: 32
+
+  setUp =>
+    ready := super setUp
+    File mkdirAll: ready site ++ "/state" |> unwrap
+    script := (File readAll: "test/fixtures/stub_podman.sh") unwrap
+    (File writeAll: ready site ++ "/podman" contents: script) unwrap
+    (File setMode: ready site ++ "/podman" mode: 8r755) unwrap
+    said := #{
+      "info" => "\{""host"":\{""security"":\{""rootless"":true},""cgroupControllers"":[""cpu"",""memory"",""pids""]}}",
+      "image.localhost_factory-app_latest" => self id,
+      "image.{self id}" => self id,
+      "image.localhost_factory-nono_latest" => "{self nono} 0.84.0"
+    }
+    said keysAndValuesDo: [:name :text | ready tell: name text: text]
+    ready
+
+  site => self.site
+
+  tell: name text: text =>
+    (File writeAll: "{self.site}/state/{name}" contents: text) unwrap
+
+  calls: start =>
+    all := (File readAll: self.site ++ "/state/calls") valueOr: ""
+    all lines select: [:line | line startsWith: start]
+
+  /// Those that started the worker's programs.
+  starts =>
+    (self calls: "run ") select: [:line | line includesSubstring: "/bin/sh -c"]
+
+  containers =>
+    ContainerSettings new: #{
+      #image => "app",
+      #images => #{"app" => "acme/app"},
+      #memoryBytes => 2147483648,
+      #hosts => #{"helper" => #("docs.rs")},
+      #podman => (Podman program: (RealPath of: self.site) ++ "/podman")
+    }
+
+  tweak: s more: more runs: count =>
+    made := super tweak: s more: more runs: count
+    made withPermissions: (made permissions withContainers: self containers)
+
+  imagesOf: id =>
+    (self events: #ImagesChosen of: id) collect: [:e | e data at: "images"]
+
+  testACheckRunsInAContainerOfItsOwn =>
+    self wanted: 2
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self resultsOf: id) equals: #("failed", "passed")
+    self assert: self starts size equals: 2
+    self starts do: [:line |
+      #(self id, " ./ci ", "--label=factory.task={self mark: id} ")
+        do: [:word | self assert: (line includesSubstring: word)]
+    ]
+    // Once, and before the first agent started.
+    self assert: (self imagesOf: id) equals: #(#{"app" => self id})
+    kinds := self.fx kinds: id
+    self assert: (kinds indexOf: #ImagesChosen) < (kinds indexOf: #RunStarted)
+    self assert: self.fx journal openTasks size equals: 0
+    // Nothing is left.
+    left := (File listDirectory: self.site ++ "/state") unwrap
+      select: [:name | (name endsWith: ".label") or: [name endsWith: ".pid"]]
+    self assert: left equals: #()
+
+  /// `settings` with a runner for the helper, whose lines these are.
+  withRunner: lines more: more in: settings =>
+    FactoryTreeFixture
+      write: settings root
+      file: "runners/box.yaml"
+      text: (FactoryTreeFixture lines: lines
+        ++ #("platform:", "  os: linux", "  linux:", "    dockerImage: none")
+      )
+    path := "workers/helper/worker.md"
+    text := (File readAll: "{settings root}/{path}") unwrap
+    FactoryTreeFixture
+      write: settings root
+      file: path
+      text: (text replaceFirst: "harness:\n" with: "runner: box\n{more}harness:\n")
+    settings
+
+  startWith: lines more: more =>
+    base := TaskFixture newBase
+    director := RunStubDirector spawnWith: #{#sessions => (self sessionsOn: base)}
+    plain := self tweak: (TaskFixture settingsIn: base director: director) more: "" runs: 4
+    made := TaskFixture
+      on: base
+      settings: (self withRunner: lines more: more in: plain)
+      director: director
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  /// Its home directory is that of the checks, so they find what it installed.
+  testSetupCommandsRunInOneToo =>
+    self wanted: 1
+    self.fx := self
+      startWith: #(
+        "setupCommands:", "  - pwd > ""$HOME/setup-ran""", "instanceShape:", "  memoryGb: 1",
+        "  vcpus: 1"
+      )
+      more: ""
+    id := self.fx start: "Build it"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: self starts size equals: 2
+    self assert: (self starts first includesSubstring: "setup-ran")
+    // A definition can ask for less than the operator allows.
+    self assert: (self starts allSatisfy: [:line |
+      (line includesSubstring: "--memory=1073741824 ") and: [line includesSubstring: "--cpus=1 "]
+    ]
+    )
+    root := RealPath of: self.fx settings workspacesDir
+    homes := (File listDirectory: root ++ "/.homes") unwrap
+    self assert: homes size equals: 1
+    self assertOk: (File readAll: "{root}/.homes/{homes first}/setup-ran")
+
+  /// nono is to keep them, and doesn't yet.
+  testNoSecretComesIntoAContainer =>
+    name := "FACTORY_TEST_KEY_{System uniqueId}"
+    System setEnv: name value: "a-planted-value"
+    self wanted: 1
+    self.fx := self startWith: #("setupCommands:", "  - env") more: "secrets: [{name}]\n"
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    why := (self.fx statusOf: id) reason
+    System unsetEnv: name
+    self assert: (why includesSubstring: name)
+    self assert: (why includesSubstring: "no container can be given a secret yet")
+    self assert: self starts equals: #()
+    self assert: self.fx director spawns equals: 0
+
+  testATaskKeepsItsImage =>
+    self wanted: 100
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    // A new one was built meanwhile.
+    self tell: "image.localhost_factory-app_latest" text: ("ef" repeat: 32)
+    self wanted: 1
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: (self imagesOf: id) size equals: 1
+    self assert: (self starts allSatisfy: [:line | line includesSubstring: self id])
+
+  /// Never outside of them in their place.
+  testWithoutPodmanNothingStarts =>
+    self wanted: 1
+    File delete: self.site ++ "/state/image.localhost_factory-nono_latest"
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    status := self.fx statusOf: id
+    self assert: (status reason includesSubstring: "there is no image of nono")
+    self assert: (status reason includesSubstring: "factory image build")
+    self assert: self.fx director spawns equals: 0
+    self tell: "image.localhost_factory-nono_latest" text: "{self nono} 0.1.0"
+    self.fx until: [(self.fx statusOf: id) reason includesSubstring: "version '0.1.0'"]
+    self assert: (self.fx phaseOf: id) equals: #held
+    self assert: self starts equals: #()
+    // By itself, once all is there.
+    self tell: "image.localhost_factory-nono_latest" text: "{self nono} 0.84.0"
+    self.fx awaitClosed: id
+    self assert: (self resultsOf: id) equals: #("passed")
+
+  testACancelEndsTheContainer =>
+    self stall
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx until: [self runs =:= 1]
+    pid := (File readAll: "{self.site}/state/{self container}.pid") unwrap trim
+    self.fx dispatcher cancel: id
+    self.fx awaitClosed: id
+    self.fx until: [(self calls: "rm ") isNotEmpty]
+    self.fx
+      until: [(TestGit sh: "kill -0 -{pid}" in: self.site root: self.site ++ "/tool") succeeded not]
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+
+  /// The check waits for ever. Unlike with `hang`, nothing leaves its group, which would be gone
+  /// with a real container only.
+  stall =>
+    File delete: self.site ++ "/wanted"
+    self assert: (TestGit sh: "mkfifo wanted" in: self.site root: self.site ++ "/tool") succeeded
+
+  container =>
+    names := (File listDirectory: self.site ++ "/state") unwrap
+    file := names
+      detect: [:name | (name endsWith: ".pid") and: [(name includesSubstring: "nono") not]]
+    file replaceAll: ".pid" with: ""
+
+  testAServiceThatStartsEndsWhatAnEarlierOneLeft =>
+    self stall
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx until: [self runs =:= 1]
+    first := self container
+    self.fx die
+    File delete: self.site ++ "/wanted"
+    self wanted: 1
+    self.fx := self revived
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self resultsOf: id) equals: #("passed")
+    self assert: ((self calls: "rm ") anySatisfy: [:line | line includesSubstring: first])
