@@ -93,7 +93,7 @@ the server
 send data out in the names. I saw that happen; with both, it was refused.
 
 **nono has a second network**, `factory-outside`, by which it reaches the internet. The kernel lets it reach only port 443 there and
-the name server, and no private address. A third container sets these rules, in about 0.1 s and before the worker starts. It is the only
+the name server, and no private address. A third container sets these rules, in about 0.1 s, as soon as nono runs and long before the worker starts. It is the only
 one with a right (`NET_ADMIN`, for the network that it shares with nono), and it runs nothing but `nft` from nono's image.
 
 **The clean stop** is `podman rm --force` by name. It ends everything, also what an agent started with `setsid`,
