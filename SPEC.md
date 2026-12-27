@@ -230,7 +230,8 @@ variables of the service (`FactorySettings`):
 | Its port, for `tailscale serve` (`FACTORY_REMOTE_PORT`) | 8631 |
 | File that says what agents may do (`FACTORY_PERMISSIONS`) | none: `edit` for all |
 
-`FACTORY_ROOT` names the definition and `FACTORY_DATA` the data directory.
+`FACTORY_ROOT` names the definition and `FACTORY_DATA` the data directory. The service doesn't start
+if there is no `factory.yaml` directly in the first.
 
 **Task.** A task is one piece of work entering the factory. Its actor holds
 the blueprint position and is the only writer of that task's journal. With no
@@ -241,7 +242,9 @@ task that can't go on without a person is *held*: `status` says why and what to 
 `retry` lets it go on.
 
 **Definition.** A start has the store look at the tree first, so an edit made a
-moment ago counts. While the tree on disk is refused, no new task starts. Open
+moment ago counts. To see a change, the store reads what `ofs` takes components from, and the files
+whose names are in `factory.yaml`, as prompts can lie anywhere; it neither lists nor reads the rest.
+Loading does list all below the root. While the tree on disk is refused, no new task starts. Open
 tasks go on with the last good version. A task's blueprint is the one it started
 with; the settings of its workers are looked up each time a run starts.
 
@@ -652,6 +655,10 @@ something else could drive it later.
    Reaching `end` returns to the parent. If the stage declares `outputs`, that
    worker sums them up in one more turn; else the output of the last stage counts.
    The parent then evaluates the wrapper's gates and `to`.
+
+**Named answers.** A gate can have `x-beamtalk: answers`, a list of short texts. The dashboard
+has a button for each, which sends the text word for word. They limit nothing: a person
+can still answer in other words, and the agent that chooses the way on reads either.
 
 **Exit checks.** A stage can have `x-beamtalk: exitChecks`, a list of commands. They run
 after step 2, before the stage's gates and edges, and for a nested scope when it has
