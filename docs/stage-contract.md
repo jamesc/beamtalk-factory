@@ -1,7 +1,7 @@
 # A contract for each stage, and a foreman that checks every result
 
-**Status:** proposal of 2026-12-27 (BT-7270), for the owner to decide. Nothing of it is built.
-[Questions for you](#questions-for-you) are at the end.
+**Status:** approved by the owner on 2026-12-27 (BT-7270), with [all five suggestions](#what-the-owner-decided). [Steps](#steps) 1 to 3 are being built;
+steps 4 and 5 wait until that has run on real tasks.
 
 ## The decision
 
@@ -94,7 +94,7 @@ seconds, while `just ci-changed` may take two hours and the pull request days. I
 
 **What that loses:** the foreman doesn't know yet whether the commands pass. If the coder writes "all tests pass", only the command can say so, and it
 does, right after. The foreman is told that they haven't run. I tried it that way too: it found the same mistakes. And if a command fails and the
-coder mends it, the foreman looks once more. *The other order* is right if your commands are short. [You decide](#questions-for-you).
+coder mends it, the foreman looks once more. *The other order* is right if your commands are short.
 
 ### What becomes of today's checks
 
@@ -477,7 +477,7 @@ and real issues are harder than mine. The count then says whether Haiku is enoug
 
 ## 9. How it fits BT-7269
 
-BT-7269 is being built. On the day of writing two of its keys were pushed, and both fit as they are:
+BT-7269 is being built. On the day of writing two of its keys were there (`issue` only in `ofs`), and both fit as they are:
 
 - **`whenMerged` at a gate:** `ship` ends by itself once the pull request is merged, without asking an agent.
 - **`issue` at a stage that the service does:** `{proposal: look, duplicate: duplicate}` writes what `look` proposed, `{plan: plan}` writes the plan as a comment. So
@@ -506,11 +506,13 @@ Step 3 is what you want most. It needs step 2, or the foreman would check the pl
 split: first the form and the facts, then the checks under the verdicts. After each step Beamtalk's definition gets its own pull request. **After
 step 3 it runs on real tasks** before the rest is built.
 
-## Questions for you
+## What the owner decided
 
-1. **No check where the service itself did the stage** (`open`, writing to Linear)? *I suggest yes:* there is no agent's word to check.
-2. **`ship` written by the service instead of the foreman?** *I suggest yes.* Otherwise the foreman's own text is the only one that nobody checks.
-3. **The foreman before the commands and the wait for the pull request,** not as the last check? *I suggest yes:* a `back` then costs minutes,
-   not another two hours. It doesn't know yet whether the commands pass.
-4. **Two times `back`, then you are asked?** *I suggest two.*
-5. **Sonnet for the foreman,** until about 20 real tasks show whether Haiku is enough? *I suggest yes.*
+On 2026-12-27, each as suggested:
+
+1. **No check where the service itself did the stage** (`open`, writing to Linear), as there is no agent's word to check.
+2. **`ship` is written by the service** instead of the foreman. Otherwise the foreman's own text would be the only one that nobody checks.
+3. **The foreman comes before the commands and the wait for the pull request,** not as the last check. A `back` then costs minutes, not another two
+   hours. It doesn't know yet whether the commands pass.
+4. **Two times `back`, then the owner is asked.**
+5. **Sonnet for the foreman,** until about 20 real tasks show whether Haiku is enough.
