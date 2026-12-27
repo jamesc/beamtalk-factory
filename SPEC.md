@@ -645,7 +645,7 @@ passwords or sessions.
   so could any device if `tailscale serve` forwarded plain TCP. The README says so.
 
 What waits for a person is one list (`Inbox`, `GET /api/inbox`): gates, pushes, held tasks,
-questions of missions, and missions at a limit. It is computed from the journals and from
+questions of missions, missions at a limit, tasks that failed, and what is wrong with the service (`ServiceTrouble`). It is computed from the journals and from
 what the service says of open tasks, as are the progress through the stages and what each
 stage said (`TaskStory`), so it costs no turn of an agent. A form names the question that its
 page showed, by task and event. An answer to another one is refused, with what was typed.
@@ -653,6 +653,12 @@ The pages can also cancel and retry a task, and pause, resume and cancel a missi
 the JSON API and only by POST with the form token. Cancelling is confirmed on a page of its own. The
 journal has no record of a hold, so a retry also names what the task was held for, and
 the resume of a mission why it was paused.
+
+A task that failed is closed, and a closed journal takes no records. So that nobody has seen it yet is an
+empty file next to its journal, `<id>.jsonl.unseen`. `Journal` writes it just before the record
+that ends the task, so a crash between the two leaves a mark without a failure, which is ignored. A failure that
+can't be marked is recorded all the same, with a warning. "Seen" and "Start it again" delete it, as does removing the task. Tasks of a mission get none, as the
+mission asks. What is wrong with the service is computed on each look and stored nowhere.
 The pages are made in the service and have no scripts. One with a field to type in
 doesn't load itself again. What an agent or a person wrote is shown as text, never as
 markup, and is a link only if all of it is an address with http or https.
