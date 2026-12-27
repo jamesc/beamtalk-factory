@@ -9,7 +9,7 @@
 /// - `factory.yaml`, and the directories that `ofs` takes components from, such as
 ///   `workers`. Hidden files in there (editor swap files) are left out unless `ofs`
 ///   loads them.
-/// - Other files whose name is in `factory.yaml`, as a blueprint can take a prompt
+/// - The files that `factory.yaml` names as `file`, as a blueprint can take a prompt
 ///   from any file.
 ///
 /// Nothing else is listed or read, since this is done every few seconds and the
@@ -26,51 +26,57 @@ typed Object subclass: TreeStamp
       Result error: _ -> ^"missing"
     ]
     (DefinitionRoot hasDefinition: root) ifFalse: [^"no definition"]
-    text := self textIn: root
     link := (File isSymlink: root) ifTrue: [#("symlinks:.")] ifFalse: [#()]
-    lines := names flatMap: [:name | self linesFor: name in: root named: text]
+    lines := names flatMap: [:name | self linesFor: name in: root]
+    prompts := (self promptsIn: root) collect: [:path | self lineFor: path in: root]
     nl := String fromCodePoint: 10
-    (Digest sha256: ((link ++ lines) join: nl)) asHex
+    (Digest sha256: ((link ++ lines ++ prompts) join: nl)) asHex
 
-  /// All that `factory.yaml` says, with its escapes resolved. One that isn't valid YAML
-  /// names nothing: it doesn't load, whatever the other files hold.
-  class textIn: root :: String -> String =>
+  /// The files that `factory.yaml` names, as paths below the root. One that isn't valid
+  /// YAML names nothing: it doesn't load, whatever the other files hold.
+  class promptsIn: root :: String -> List(String) =>
     read := (File readAll: "{root}/factory.yaml") match: [
       Result ok: text -> text;
-      Result error: _ -> ^""
+      Result error: _ -> ^#()
     ]
     parsed := YamlFile parse: read path: "factory.yaml" lineOffset: 0 allowEmpty: true
     parsed match: [
-      Result ok: map -> (self stringsIn: map) join: (String fromCodePoint: 10);
-      Result error: _ -> ""
+      Result ok: map -> (self filesIn: map) flatMap: [:written | self pathOf: written];
+      Result error: _ -> #()
     ]
 
-  class stringsIn: value :: Object -> List(String) =>
-    value match: [
-      s :: String -> #(s);
-      l :: List -> l flatMap: [:each :: Object | self stringsIn: each];
-      d :: Dictionary -> (self stringsIn: d keys asList) ++ (self stringsIn: d values asList);
-      m :: YamlMapping -> self stringsIn: m asDictionary;
+  /// None for one that is outside of the definition, which doesn't load.
+  class pathOf: written :: String -> List(String) =>
+    (PromptFiles normalize: written) match: [
+      path :: String when: [path =/= ""] -> #(path);
       _ -> #()
     ]
 
-  /// What counts of the entry `name` of the root; `text` is `factory.yaml`.
-  class linesFor: name :: String in: root :: String named: text :: String -> List(String) =>
-    isPart := FactoryLoader matters: name
-    (isPart or: [self isNamed: name in: text]) ifFalse: [^#()]
-    path := "{root}/{name}"
-    (File entryType: path) match: [
-      Result ok: #directory -> self linesBelow: name in: root all: isPart named: text;
+  class filesIn: value :: Object -> List(String) =>
+    value match: [
+      l :: List -> l flatMap: [:each :: Object | self filesIn: each];
+      d :: Dictionary -> [
+        own := (d at: "file" ifAbsent: [nil]) match: [
+          written :: String -> #(written);
+          _ -> #()
+        ]
+        own ++ (self filesIn: d values asList)
+      ] value;
+      m :: YamlMapping -> self filesIn: m asDictionary;
+      _ -> #()
+    ]
+
+  /// What counts of the entry `name` of the root.
+  class linesFor: name :: String in: root :: String -> List(String) =>
+    (FactoryLoader matters: name) ifFalse: [^#()]
+    (File entryType: "{root}/{name}") match: [
+      Result ok: #directory -> self linesBelow: name in: root;
       Result ok: #file -> #(self lineFor: name in: root);
       Result ok: kind -> #("{kind}:{name}");
       Result error: _ -> #("unreadable:{name}")
     ]
 
-  /// `all`, or only the files that `text` names.
-  class linesBelow: name :: String
-      in: root :: String
-      all: all :: Boolean
-      named: text :: String -> List(String) =>
+  class linesBelow: name :: String in: root :: String -> List(String) =>
     scan := [Ofs scanTree: "{root}/{name}"]
       on: Error
       do: [:e |
@@ -78,10 +84,6 @@ typed Object subclass: TreeStamp
         e signal
       ]
     found := self pathsOf: #files in: scan below: name
-    all ifFalse: [
-      ^(found select: [:p | self isNamed: (p split: "/") last in: text])
-        collect: [:p | self lineFor: p in: root]
-    ]
     files := (found select: [:p | self counts: p]) collect: [:p | self lineFor: p in: root]
     others := #(#symlinks, #special, #unreadable) flatMap: [:kind |
       ((self pathsOf: kind in: scan below: name) select: [:p | self counts: p])
@@ -100,9 +102,6 @@ typed Object subclass: TreeStamp
       Result ok: bytes -> "{path}:{(Digest sha256: bytes) asHex}";
       Result error: _ -> "{path}:unreadable"
     ]
-
-  class isNamed: name :: String in: text :: String -> Boolean =>
-    (name startsWith: ".") not and: [text includesSubstring: name]
 
   class counts: path :: String -> Boolean =>
     (FactoryLoader classify: path) notNil
