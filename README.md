@@ -533,7 +533,7 @@ A short command for the same things, from any folder. It needs Erlang on the `PA
 just install-cli                    # builds it and copies it to ~/.local/bin/factory
 factory start "Fix the login page"
 factory start "Use it in the CLI" --after 12,13   # once those two are merged
-factory status                      # how many questions wait for you, problems, and every open task
+factory status                      # how many things wait for you, problems, and every open task
 factory status --all                # also the tasks that are over, 25 at a time
 factory watch                       # a line for each new thing; with a task until that is over
 factory diff 1                      # what was changed in its workspace, also once it is over
@@ -542,6 +542,7 @@ factory revise 1 "keep the old greeting too"
 factory answer 1 "yes, but only the first one"
 factory cancel 1
 factory retry 1
+factory seen 1                      # a task that failed: take it off the inbox
 factory tell 1 "keep the old column"      # its agents get this from their next turn on
 factory ask 1 "what is left to do?"       # an agent of its own answers from the task's journal
 factory stop 1                      # hold it once its present stage is over
@@ -709,7 +710,7 @@ left as they are:
 Delete 2 tasks and 1 mission for good? [y/N]
 ```
 
-- **What goes:** the journal of the task with what was set aside of it (`.corrupt`), its
+- **What goes:** the journal of the task with what was set aside of it (`.corrupt`) and its mark `.unseen`, its
   workspace, and the clone that the service pushed from. What was pushed stays on the host.
   Of a mission only its own record goes. Its tasks stay, and are removed as tasks.
 - **What is refused:** a task that is not over, or is held: cancel it first. One that an open
@@ -1359,7 +1360,7 @@ M1  running  2 of 4 done  New config format
 While the service runs, <http://127.0.0.1:8630/> opens on the **Inbox**: one list of
 all that waits for you, the longest wait first. That is a push, a question at a gate of
 the blueprint, a held task, a question of a [mission](#missions-a-plan-of-many-tasks) or one that
-is at its limit. The first of them is beside the list, or below it on a phone, with
+is at its limit, a task that failed, or something that is wrong with the service. The first of them is beside the list, or below it on a phone, with
 how far the task is, the question, why it is asked, and what helps to decide, such as
 the commit, the changed files, how the exit checks ended, and the diff.
 
@@ -1368,6 +1369,15 @@ otherwise a field for your own words, which go to the agent as you typed them. T
 question shows, with a line that says what was sent for which task. An answer
 belongs to the question that its page showed. If that doesn't wait any more, nothing is sent,
 and the page gives you back what you wrote.
+
+- **A task that failed** stays there until you say *Seen* or *Start it again*. The second starts a new
+  task with the same text, from the first stage. The one that failed stays as it is, with its
+  journal and its workspace. A task of a mission isn't listed: there the mission asks you. Tasks that failed
+  before the factory had this aren't listed either. For that the factory puts an empty file, `<id>.jsonl.unseen`, next to the
+  journal of the task. An older build ignores it.
+- **What is wrong with the service** is at most three items: the definition is refused, variables or
+  programs are missing on this machine, and all else that `status` calls a problem. Each says what to
+  do, where the factory knows it. There is nothing to answer: an item goes by itself once that is mended.
 
 **Issues** has all tasks and missions in groups: those that wait for you, that are being worked
 on, that wait for another task or a free place, and that are over. Each says how far it is. A task
@@ -1435,7 +1445,7 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, and `"removal": true` that it can remove what is over |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can remove what is over, and `"seen": true` that a failed one can be marked as seen |
 | `GET /api/config` | what the page *Configuration* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
@@ -1457,13 +1467,16 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/missions/M1/pause` | also `cancel`, and `resume`, which takes new limits: `{"tasks": 20, "tokens": 30000000}` |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
 | `POST /api/tasks/<task>/retry` | lets a held one go on; with `{"without": [12]}` it no longer waits for that task |
+| `POST /api/tasks/<task>/seen` | `{}` takes one that failed off the inbox; `wasNew` in the answer says whether it was there |
 | `GET /api/finished?olderThan=604800` | the tasks and missions that have been over for so many seconds |
 | `GET /api/tasks/<task>/removal` | what removing it would delete: `bytes`, `unpushed`, and `blocked` with why it can't be removed now, or null; also for `missions/M1` |
 | `POST /api/tasks/<task>/remove` | `{}` [deletes it](#removing-what-is-over) for good; also for `missions/M1` |
 
 An item of the inbox has a `kind`: `push` (may the service push this commit?), `gate` (any
 other gate of the blueprint), `held` (a task that needs you to go on), `mission` (a question
-of a mission) or `limit` (a mission that has used up its tasks or tokens). Its `ask` is the
+of a mission), `limit` (a mission that has used up its tasks or tokens), `failed` (a task that failed and
+that nobody has seen yet) or `service` (something is wrong with the service itself, so it has neither `task`
+nor `mission`, and no answers). Its `ask` is the
 question in a line and `question` all of it. `since` says when it was asked, in milliseconds,
 `why`, `facts` and `stages` help to decide, and `answers` has what the factory knows can be
 said. `task` or `mission` with `event`, and for a task the `gate`, are what an answer has to

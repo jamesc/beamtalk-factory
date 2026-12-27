@@ -1,0 +1,179 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ServiceTrouble — what is wrong with the service that a person has to mend, as items of the
+/// inbox: a definition that is refused, variables and programs that are missing, and the rest
+/// of what `status` calls a problem. Each kind is one item, which goes once that is mended.
+///
+/// What goes on by itself is none: a definition that is still being loaded, an import that is
+/// being fetched, a look that is tried again.
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// ServiceTrouble in: context
+/// ```
+typed Value subclass: ServiceTrouble
+  field: config :: ConfigData
+
+  /// How many mistakes of a definition are listed. The page of the configuration has all.
+  class most -> Integer => 10
+
+  class in: context :: DashboardContext -> List(InboxItem) =>
+    report := [(ConfigData storeOf: context) unwrap report] on: Error do: [:_ | nil]
+    settings := [(DashboardData dispatcherOf: context) settings] on: Error do: [:_ | nil]
+    others := [FactoryService isRunning ifTrue: [FactoryService partsBesides] ifFalse: [#()]]
+      on: Error
+      do: [:_ | #()]
+    config := ConfigData new: #{#report => report, #settings => settings, #problems => others}
+    (self new: #{#config => config}) items
+
+  /// Without secrets, as the page of the configuration.
+  items -> List(InboxItem) =>
+    found := self definition ++ self needs ++ self others
+    found isEmpty ifTrue: [^found]
+    redaction := self.config redaction
+    found collect: [:i :: InboxItem |
+      i withAsk: (redaction text: i ask)
+        |> withQuestion: (redaction text: i question)
+        |> withFacts: (i facts collect: [:pair |
+          {name, value} := pair
+          {redaction text: name, redaction text: value}
+        ]
+        )
+    ]
+
+  item: id :: String
+      name: name :: String
+      since: since :: Integer | Nil
+      ask: ask :: String
+      question: question :: String
+      facts: facts :: List(Tuple(String, String)) -> InboxItem =>
+    InboxItem new: #{
+      #kind => #service,
+      #id => id,
+      #event => 1,
+      #name => name,
+      #since => (since ifNil: [Time nowMs]),
+      #ask => ask,
+      #question => question,
+      #facts => facts
+    }
+
+  // --- The definition ---
+  definition -> List(InboxItem) =>
+    report := self.config report
+    report isNil ifTrue: [^#()]
+    errors := report problems
+      reject: [:e | e rule =:= #load_failed or: [ImportAnswers isWaiting: e]]
+    errors isEmpty ifTrue: [^#()]
+    {ask, question} := report factory isNil
+      ifTrue: [
+        {"The factory's definition can't be used", "No task can be started until it is corrected."}
+      ]
+      ifFalse: [
+        {
+          "The change of the definition is refused",
+          "No new task can be started until it is corrected. Open tasks go on with the stages that they have."
+        }
+      ]
+    left := errors size - ServiceTrouble most
+    more := left > 0
+      ifTrue: [#({"And {left} more", "The page of the configuration has them all."})]
+      ifFalse: [#()]
+    facts := (errors take: ServiceTrouble most) collect: [:e | self factOf: e]
+    #(
+      self
+        item: "definition"
+        name: "Definition"
+        since: report refusedAt
+        ask: ask
+        question: question
+        facts: facts ++ more
+    )
+
+  /// Where the mistake is, what it is, and what to do.
+  factOf: error :: LoadError | ValidationError -> Tuple(String, String) =>
+    said := DefinitionProblem of: error
+    line := said at: "line"
+    field := said at: "field"
+    at := line isNil ifTrue: [""] ifFalse: [", line {line}"]
+    where := field isNil ifTrue: [""] ifFalse: ["{field}: "]
+    todo := said at: "todo"
+    advice := todo isNil ifTrue: [""] ifFalse: ["\n{todo}"]
+    {"{said at: "file"}{at}", "{said at: "title"}. {where}{said at: "text"}{advice}"}
+
+  // --- What is missing on this machine ---
+  needs -> List(InboxItem) =>
+    report := self.config report
+    settings := self.config settings
+    (report isNil or: [settings isNil]) ifTrue: [^#()]
+    factory := report factory
+    factory isNil ifTrue: [^#()]
+    unset := MissingNeeds unsetIn: factory settings: settings
+    absent := MissingNeeds absentIn: factory settings: settings
+    count := unset size + absent size
+    count =:= 0 ifTrue: [^#()]
+    facts := (unset collect: [:need | self fact: need what: "A variable that isn't set"])
+      ++ (absent
+        collect: [:need | self fact: need what: "A program that isn't on the PATH of the service"]
+      )
+    {first, _} := (unset ++ absent) first
+    #(
+      self
+        item: "machine"
+        name: "This machine"
+        since: report loadedAt
+        ask: (count =:= 1
+          ifTrue: ["{first} is missing, which the tasks need"]
+          ifFalse: ["{count} things are missing that the tasks need"]
+        )
+        question: (count =:= 1
+          ifTrue: ["A task can't go on where it needs it."]
+          ifFalse: ["A task can't go on where it needs one of them."]
+        )
+        facts: (facts add: {"What to do", self steps: unset programs: absent isNotEmpty})
+    )
+
+  fact: need :: Tuple(String, List(String)) what: what :: String -> Tuple(String, String) =>
+    {name, uses} := need
+    {name, "{what}. It is for: {uses join: ", "}."}
+
+  /// A name that is none is left out, as it may be the value itself.
+  steps: unset :: List(Tuple(String, List(String))) programs: isProgram :: Boolean -> String =>
+    names := (unset collect: [:need |
+      {name, _} := need
+      name
+    ]
+    ) select: [:name | Redaction isName: name]
+    install := isProgram
+      ifTrue: [
+        #(
+          "Install the programs that are missing. If you have them, start the service from a terminal that finds them."
+        )
+      ]
+      ifFalse: [#()]
+    export := names isEmpty
+      ifTrue: [#()]
+      ifFalse: [#("export {(names collect: [:name | "{name}=…"]) join: " "}")]
+    lines := install ++ #("In the terminal of the service:", "beamtalk workspace stop") ++ export
+      ++ #("beamtalk run .")
+    lines join: "\n"
+
+  // --- The rest ---
+  others -> List(InboxItem) =>
+    problems := self.config problems
+    problems isEmpty ifTrue: [^#()]
+    {up, _} := Erlang erlang statistics: #wall_clock
+    #(
+      self
+        item: "service"
+        name: "Service"
+        since: Time nowMs - up
+        ask: (problems size =:= 1
+          ifTrue: ["Something is wrong with the service"]
+          ifFalse: ["{problems size} things are wrong with the service"]
+        )
+        question: "Here is what it says itself."
+        facts: (problems collect: [:text :: String | {"Problem", text}])
+    )
