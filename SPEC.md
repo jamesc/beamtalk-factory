@@ -315,6 +315,8 @@ the mission was cancelled, it names nobody, and `reason` says so.
 
 Records of what a person told a task have format 6, those of questions format 7, and those of a stop format 8, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
+A task that was held because an agent had not all its MCP servers has the reason in its next event in
+the same way, as `serversMissing`.
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
@@ -367,6 +369,12 @@ turn, and never waits for that.
 stage or end the task, and nowhere else, so gates and routing come first and nothing is cut off. A retry of that hold
 writes `StopEnded` and allows nothing else; a retry of any other hold leaves the wish as it is. Both survive a crash,
 since the hold follows from the events.
+
+**MCP servers.** An agent without a server of its worker can't do its work, so the run ends in its first turn
+and the task is held; other tasks go on. Claude Code lists its servers once it has waited for them, and
+Codex tells of each. One that is still connecting counts as there, and so does one that is lost in a later
+turn. What the CLI says about the error isn't shown, as it can quote an address or a key. Codex
+doesn't put values in for `${NAME}`, so the factory does it for that one.
 
 **Signing in.** If nobody is signed in to an agent's CLI, no more agents of that
 harness start until a person has signed in and retried one of the held tasks.
