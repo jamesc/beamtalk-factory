@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Step 1 is built; nobody can turn containers on yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1, 2 and 4 are built; nobody can turn containers on yet. See the [steps](#steps).
 
 ## The owner's decisions
 
@@ -175,6 +175,9 @@ inside nono. That is one task planting code for the next.
   branch, so from code that was reviewed, never from a task's branch. No key is there during the build.
 - **When again:** if the script, `.tool-versions`, `rust-toolchain.toml` or a pinned version changed. `factory check` says so. A
   timer can do it at night (BT-7264).
+- **Until step 7** the setting `containers` is refused, so `image build` gets the name and the repository from the command line:
+  `factory image build beamtalk --from jamesc/beamtalk`. The image keeps both as labels, along with what it was made from. So later
+  `factory image build` is enough, and the service can compare the labels without building anything.
 - **A task keeps the image it began with.** Its ID is in the journal. An old image is deleted once no open task has it.
 - **`dockerImage` in a definition** is ignored today, and examples say `none`. From now on, `none` means the
   operator's image. Any other value has to be a name that the operator listed under `images`, or the definition is refused. It
@@ -186,6 +189,10 @@ inside nono. That is one task planting code for the next.
 
 **Tried:** building it without root from the present script of Beamtalk (commit `b88c880`). It works, and gives an
 image of 4.4 GB. One thing was special to this container: the script couldn't fetch Node through its proxy, so I added Node by hand.
+`factory image build` was then tried in full in the same way, with Node installed by the script's own step: 9 minutes, and 4.7 GB of
+files. With the copy for the other owner the image takes 9.4 GB. Three more traps: newer versions of npm run the script by which
+Claude Code installs itself only with `--allow-scripts`, cargo's sources have to be deleted, and Podman puts the proxy's variables
+into containers unless it gets `--http-proxy=false`.
 
 A pitfall for the step that builds the image: `mise` chose the version of Erlang by a setting in root's home directory, which a worker doesn't
 have. So `erl` worked in the clone but not outside it, and Beamtalk's standard library didn't build. The version has to be set for the whole

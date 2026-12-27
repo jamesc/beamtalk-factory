@@ -89,7 +89,22 @@ class Command:
         return seen.get(task, {})
 
 
+def check_images(factory, base):
+    """The installed command starts programs: here stand-ins, so that nothing is built."""
+    bin_dir = os.path.join(base, "image-bin")
+    os.makedirs(bin_dir)
+    for name, script in {"podman": "echo '[]'", "id": "echo 1500"}.items():
+        write(os.path.join(bin_dir, name), f"#!/bin/sh\n{script}\n")
+        os.chmod(os.path.join(bin_dir, name), 0o755)
+    env = {**os.environ, "PATH": bin_dir + os.pathsep + os.environ["PATH"]}
+    done = subprocess.run([factory.path, "image", "show"], env=env, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL, timeout=90)
+    check("image show asks podman", done.returncode == 1 and "there is no image yet" in done.stderr,
+          (done.returncode, done.stdout, done.stderr))
+
+
 def check_all(factory, service, base):
+    check_images(factory, base)
     code, out, err = factory("status")
     check("without a service the exit code is 3", code == 3 and "beamtalk run ." in err, (code, out, err))
 

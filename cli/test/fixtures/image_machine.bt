@@ -1,0 +1,101 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ImageMachine — a folder with stand-ins for `podman` and `id`, and with the real `git`, for
+/// which GitHub is a folder in here. So nothing is built, and nothing comes from the network.
+///
+/// `podman` notes how it was called in `calls`, and its variables in `env`. It lists the images
+/// in `images.json`, and after `podman tag` those in `after.json`. The files `build.fails` and
+/// `run.fails` have what it says when it fails.
+typed Value subclass: ImageMachine
+  field: dir :: String
+
+  class at: dir :: String -> ImageMachine =>
+    it := self dir: dir
+    #("bin", "home", "github/acme/app/scripts") do: [:each | (File mkdirAll: "{dir}/{each}") unwrap]
+    it script: "podman" text: it podman;
+      script: "id" text: "echo 1500";
+      script: "git" text: "PATH=/usr/local/bin:/usr/bin:/bin; exec git -c ""url.file://{dir}/github/.insteadOf=https://github.com/"" ""$@""";
+      write: "images.json" text: "[]"
+    it
+
+  podman -> String =>
+    #(
+      "cd '{self.dir}'",
+      "printf '%s ' ""$@"" | tr '\\n' ' ' >>calls; echo >>calls",
+      "env >env",
+      "case ""$1 $2"" in",
+      "'image ls') if [ -f tagged ] && [ -f after.json ]; then cat after.json; else cat images.json; fi;;",
+      "build*) n=$(cat count 2>/dev/null || echo 0); n=$((n + 1)); echo $n >count",
+      "  while [ $# -gt 1 ]; do [ ""$1"" = --iidfile ] && id=$2; shift; done",
+      "  rm -rf context$n; cp -r ""$1"" context$n; echo 'STEP 1: FROM ubuntu'",
+      "  [ -f build.fails ] && \{ cat build.fails; exit 1; }",
+      "  echo sha256:new$n >""$id"";;",
+      "run*) [ -f run.fails ] && \{ cat run.fails; exit 1; };;",
+      "tag*) touch tagged;;",
+      "esac",
+      "exit 0"
+    ) join: "\n"
+
+  script: name :: String text: text :: String -> Boolean =>
+    path := "{self.dir}/bin/{name}"
+    (File writeAll: path contents: "#!/bin/sh\n{text}\n") unwrap
+    (File setMode: path mode: 8r755) unwrap
+    true
+
+  write: file :: String text: text :: String -> Boolean =>
+    (File writeAll: "{self.dir}/{file}" contents: text) unwrap
+    true
+
+  read: file :: String -> String =>
+    (File readAll: "{self.dir}/{file}") valueOr: ""
+
+  has: file :: String -> Boolean => File exists: "{self.dir}/{file}"
+
+  calls -> List(String) =>
+    ((self read: "calls") lines collect: [:line | line trim]) reject: [:line | line isEmpty]
+
+  callsOf: start :: String -> List(String) =>
+    self calls select: [:line | line startsWith: start]
+
+  host -> HostPrograms => HostPrograms path: "{self.dir}/bin:/usr/bin:/bin"
+
+  /// One without podman.
+  poorHost -> HostPrograms =>
+    (File mkdirAll: "{self.dir}/poor") unwrap
+    #("sh", "env", "sed") do: [:name |
+      real := #("/bin/{name}", "/usr/bin/{name}") detect: [:each | File exists: each]
+      File makeSymlink: "{self.dir}/poor/{name}" to: real
+    ]
+    HostPrograms path: "{self.dir}/poor"
+
+  // --- The repository ---
+
+  /// Commits `text` as `file` of acme/app.
+  commit: file :: String text: text :: String -> Boolean =>
+    self write: "github/acme/app/{file}" text: text
+    self git: "add -A && $git commit --quiet -m c"
+
+  git: line :: String -> Boolean =>
+    git := "git -c user.name=t -c user.email=t@example.com"
+    OS run: "cd '{self.dir}/github/acme/app' && git='{git}' && \{ [ -d .git ] || git init --quiet -b main; } && $git {line}"
+    true
+
+  /// The ids that git has for the files, as an image has them.
+  labels: name :: String -> Dictionary =>
+    source := (SetupSource of: "acme/app" in: "{self.dir}/labels-{Uuid v4 asString}" with: self host
+    ) unwrap
+    (ImageRecipe labelsFor: name from: source) at: "factory.commit" put: source commit
+
+  /// As `podman image ls --format json` has an image.
+  image: id :: String names: names :: List(String) labels: labels :: Dictionary -> Dictionary =>
+    #{
+      "Id" => id,
+      "Names" => names,
+      "Created" => DateTime now asTimestamp - 7300,
+      "Size" => 4400000000,
+      "Labels" => labels
+    }
+
+  listed: images :: List(Dictionary) in: file :: String -> Boolean =>
+    self write: file text: (Json generate: images)

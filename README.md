@@ -578,6 +578,7 @@ factory retry 14 --without 12       # don't wait for task 12 any longer
 factory open 1                      # its page of the dashboard in the browser
 factory remove 1                    # delete it for good once it is over
 factory remove --over 7d            # and all that have been over for 7 days
+factory image build                 # the image for workers in containers, see below
 ```
 
 - **Which factory it uses.** The one whose data directory `--data` or
@@ -904,6 +905,37 @@ live output and the slot are the same too. Different is what follows from them:
 - A task that was started before the definition had them goes on without them.
 
 **An older factory refuses `entryChecks`,** and the definition with it, so take the new version first.
+
+### The image for workers in containers
+
+Later, workers can run in containers, see [docs/containers.md](docs/containers.md). **No worker does yet**, and the
+permissions file refuses a setting `containers`. But the image that they will need can be built already:
+
+```bash
+sudo apt install podman uidmap catatonit      # once, on the server
+factory image build beamtalk --from jamesc/beamtalk
+factory image show                            # what there is, and why something is out of date
+factory image build                           # later: build again what is out of date
+```
+
+- **What makes it:** `scripts/setup-cloud.sh` of that repository, as it is on GitHub on the default branch, with
+  `.tool-versions` and `rust-toolchain.toml` if there are any. The script sees no other file of the repository. It runs as root
+  within the build, on Ubuntu 24.04, and has to install Node with `npm`. Claude Code and Codex come on top. A second,
+  small image has nono, whose download is checked against a checksum. The versions of these three belong to the command.
+- **Run it as the user of the service**, on its machine. Podman has images for each user, so root is refused. No
+  factory has to be running for it.
+- **It takes many minutes and much disk.** For beamtalk it was 9 minutes and 9.4 GB: 4.7 GB of files, which Podman stores
+  twice, as those of a worker need another owner. At the end each tool is started in a container that is limited as that of a
+  worker. Only then does the new image get the name. If anything fails, the one before stays, and the whole output is in
+  `~/.factory/images/<name>.log`.
+- **It is out of date** if one of those files or a pinned version has changed, and `build` and `show` say which. `build` does
+  nothing if all is as it should be, so it can run each night. `--again` builds in any case, for newer packages of Ubuntu.
+  `show` has the exit code 1 if something is out of date.
+- **No key gets into it.** Podman and git get only the variables that they need, such as `PATH`, `HOME` and those of
+  a proxy.
+- **Old images** are deleted after a build, but not one that an open task began with. The running factories of this user are
+  asked for that. If one can't be asked, all are kept, and the command says so.
+- **Without Podman**, as on most Macs, it says so and changes nothing.
 
 ### What agents may do
 
