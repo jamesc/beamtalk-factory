@@ -535,24 +535,35 @@ of its own, and the tracker is behind the protocol `IssueTracker`. `Linear` is t
 
 ````
 ```issue
-{"issue": "ENG-7", "status": "In Progress", "addLabels": ["bug"], "removeLabels": [], "duplicateOf": null}
+{"issue": "ENG-7", "seenStatus": "Backlog", "status": "In Progress",
+ "seenLabels": ["old"], "addLabels": ["bug"], "removeLabels": [], "duplicateOf": null}
 ```
 ````
 
-`IssueProposal` reads it. Any other key is refused, and so is an issue that isn't the first of its team in the text of
-the task. That text is a person's, so nothing that an agent reads can turn the service to another issue. A
+`IssueProposal` reads it. Any other key is refused, and so is an issue that the text of
+the task doesn't name. That text is a person's, so nothing that an agent reads can turn the service to an issue that no person has
+named. Which of the named ones the task is about, only the agent can tell: "Follow-up to ENG-5" names one and is about
+none, and then the proposal is `{"issue": null}` and nothing is written. The plan's comment goes to the issue of the proposal too; a task
+without a proposal gets none. A
 wrong proposal goes back to the same session with the reason, before the checks and gates. That is another turn of the
 stage and needs no event of its own; the third wrong one in a row holds the task. Whether Linear has the status and the labels is only
 known later, and then it is said and hinders nothing else.
 
 **What can be written:** status, labels, a relation "duplicate", and one comment for each task. **What never:** title, description, assignee, a new
 issue or label, or any other issue, apart from the relation, which Linear also shows at the original. The protocol has no
-operation for them. The service sets only a status of an open kind and leaves the status of a closed issue alone. A
+operation for them. The service sets only a status of an open kind, and changes nothing at all on a closed issue. A
 duplicate needs a clear yes at the gate, in the same visit of the stage; the question names both issues as the service has read them, not as an agent tells it.
+
+**What a person changes meanwhile** stays. The proposal says which status and labels the agent has seen. The job reads the issue
+right before it writes. If the status is neither the one seen nor the one wanted, it is left; if the labels aren't those seen, and
+not as wanted already, all labels are left. The outputs say so. What an agent says it has seen can be wrong; then too little is written
+and never too much. Linear has no change under a condition, so a person's change in the moment between reading and writing is overwritten.
 
 **The key.** `issues: linear: {token, team}` in the operator's permissions file names the variable and the one team. The
 rules are those of the token for pushing: only the service gets it, a definition that names it as a secret is
-refused, no agent's secret may have its value, and it is masked everywhere.
+refused, no agent's secret may have its value, and it is masked everywhere. If definition and permissions don't go together, the refusal
+says which one is older and what to change. `factory check` asks Linear for the team and its statuses with the key. That only reads, so
+whether the key may write shows with the first task.
 
 **After a restart.** A job first reads the issue and then writes only what differs, so doing it again changes nothing. A comment
 is no such thing by itself: written and not noted, it would be there twice. So the service computes its id, a UUID, from the id

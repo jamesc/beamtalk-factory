@@ -8,7 +8,8 @@
 /// the work goes on without it, and the outputs say what is not written.
 ///
 /// It first reads how the issue stands and then writes only what differs. So after a crash, or an
-/// answer that got lost, doing it all again does nothing twice.
+/// answer that got lost, doing it all again does nothing twice. What a person has changed since an
+/// agent looked stays as it is, and so does a closed issue.
 ///
 /// The token never gets into this actor's state or a message.
 typed Actor subclass: TrackerJob
@@ -24,13 +25,10 @@ typed Actor subclass: TrackerJob
     why := order nothing
     why isNil ifFalse: [^TrackerReport nothing: why]
     team := step permission team
-    issue := order issueIn: team
-    issue isNil ifTrue: [
-      named := order issue
-      ^TrackerReport nothing: (named isNil
-        ifTrue: ["the text of the task names no issue of the team {team}"]
-        ifFalse: ["{named} is no issue of the team {team}, the only one that the operator allows"]
-      )
+    issue := order issue ifNil: [^TrackerReport nothing: "the task has no issue"]
+    (IssueProposal teamOf: issue) =:= team ifFalse: [
+      ^TrackerReport
+        nothing: "{issue} is no issue of the team {team}, the only one that the operator allows"
     ]
     report := TrackerReport tracker: step tracker title issue: issue
     token := (SecretResolver resolve: step permission token) match: [
@@ -71,6 +69,7 @@ typed Actor subclass: TrackerJob
         )
       ]
       here := report withUrl: found url
+      found isClosed ifTrue: [^Result ok: (self leave: found as: order report: here)]
       plan := order plan
       Result
         ok: (plan isNil
@@ -87,6 +86,18 @@ typed Actor subclass: TrackerJob
           ]
         )
     ] on: Error do: [:e | Result error: e]
+
+  /// Nothing on a closed issue is changed. The service may have closed it itself, just before.
+  leave: issue :: TrackedIssue
+      as: order :: IssueOrder
+      report: report :: TrackerReport -> TrackerReport =>
+    written := issue comment
+    here := written isNil ifTrue: [report] ifFalse: [report withComment: written url]
+    p := order proposal
+    other := p isNil ifTrue: [nil] ifFalse: [p duplicateOf]
+    (other notNil and: [order isDuplicate and: [issue duplicateOf includes: other]])
+      ifTrue: [^here leaving: "it is marked as a duplicate of {other} already"]
+    here without: "the issue is closed ({issue status name}), so nothing is changed there"
 
   // --- Status, labels, duplicate ---
   change: issue :: TrackedIssue
@@ -114,40 +125,55 @@ typed Actor subclass: TrackerJob
       token: token :: String
       report: report :: TrackerReport -> TrackerReport =>
     here := report
-    wanted := p status
-    status :: TrackedStatus | Nil := nil
     // A duplicate gets its status with that.
-    (wanted isNil or: [p duplicateOf notNil]) ifFalse: [
-      status := issue statusNamed: wanted
-      issue isClosed ifTrue: [
-        here := here without: "the status is not set to {wanted}: the issue is closed ({issue status name}), and only a person opens it again"
-        status := nil
-      ]
-      (status isNil and: [issue isClosed not]) ifTrue: [
-        names := (issue open collect: [:s :: TrackedStatus | s name]) join: ", "
-        here := here
-          without: "there is no status '{wanted}' that the service could set; there are {names}"
-      ]
-    ]
-    isSame := status notNil and: [status id =:= issue status id]
-    isSame ifTrue: [
-      here := here leaving: "the status is {issue status name} already"
-      status := nil
-    ]
+    status := p duplicateOf isNil ifTrue: [issue statusNamed: (p status ifNil: [""])] ifFalse: [nil]
+    why := p duplicateOf isNil ifTrue: [self whyNoStatus: issue as: p] ifFalse: [nil]
+    why isNil ifFalse: [here := here without: why]
+    (status notNil and: [status id =:= issue status id])
+      ifTrue: [here := here leaving: "the status is {issue status name} already"]
+    next := (why isNil and: [status notNil and: [status id =/= issue status id]])
+      ifTrue: [status]
+      ifFalse: [nil]
     missing := p addLabels reject: [:name | issue has: name]
+    gone := issue labels
+      select: [:l :: TrackedLabel | p removeLabels anySatisfy: [:name | l isNamed: name]]
+    ((missing isNotEmpty or: [gone isNotEmpty]) and: [self hasOtherLabels: issue than: p]) ifTrue: [
+      has := self listOf: (issue labels collect: [:l :: TrackedLabel | l name])
+      here := here without: "the labels are {has} now and were {self listOf: p seenLabels} when an agent looked. Someone has changed them, so they stay"
+      missing := #()
+      gone := #()
+    ]
     known := (step tracker labels: missing for: issue token: token) unwrap
     missing do: [:name |
       (known anySatisfy: [:l :: TrackedLabel | l isNamed: name])
         ifFalse: [here := here without: "there is no label '{name}'"]
     ]
-    gone := issue labels
-      select: [:l :: TrackedLabel | p removeLabels anySatisfy: [:name | l isNamed: name]]
-    (status isNil and: [known isEmpty and: [gone isEmpty]]) ifTrue: [^here]
-    (step tracker change: issue status: status add: known remove: gone token: token) unwrap
-    status isNil ifFalse: [here := here with: "the status: {issue status name} -> {status name}"]
+    (next isNil and: [known isEmpty and: [gone isEmpty]]) ifTrue: [^here]
+    (step tracker change: issue status: next add: known remove: gone token: token) unwrap
+    next isNil ifFalse: [here := here with: "the status: {issue status name} -> {next name}"]
     known do: [:l :: TrackedLabel | here := here with: "the label '{l name}' added"]
     gone do: [:l :: TrackedLabel | here := here with: "the label '{l name}' removed"]
     here
+
+  /// Why the status that `p` wants can't be set, or nil.
+  whyNoStatus: issue :: TrackedIssue as: p :: IssueProposal -> String | Nil =>
+    wanted := p status ifNil: [^nil]
+    (issue statusNamed: wanted) isNil ifTrue: [
+      names := (issue open collect: [:s :: TrackedStatus | s name]) join: ", "
+      ^"there is no status '{wanted}' that the service could set; there are {names}"
+    ]
+    now := issue status name
+    seen := p seenStatus ifNil: [now]
+    (#(seen lowercase, wanted lowercase) includes: now lowercase) ifTrue: [^nil]
+    "the status is {now} now and was {seen} when an agent looked. Someone has changed it, so it stays"
+
+  /// Whether the issue has other labels than the agent of `p` saw.
+  hasOtherLabels: issue :: TrackedIssue than: p :: IssueProposal -> Boolean =>
+    now := (issue labels collect: [:l :: TrackedLabel | l name lowercase]) asSet
+    now =/= (p seenLabels collect: [:name :: String | name lowercase]) asSet
+
+  listOf: names :: List(String) -> String =>
+    names isEmpty ifTrue: ["none"] ifFalse: [names join: ", "]
 
   mark: issue :: TrackedIssue
       duplicateOf: other :: String

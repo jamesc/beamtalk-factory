@@ -1402,14 +1402,20 @@ issues:
 ```
 
 Create the key in Linear's settings, under *Security & access*, for this one team, with the permissions to read
-and to write. It needs no more, above all not *Admin*. Without the entry a definition with such a worker is refused. The file is read once, when the service starts.
+and to write. It needs no more, above all not *Admin*. Without the entry a definition with such a worker is refused. The file is read once, when the service starts. `factory check` then says
+whether the key can read the team, and which statuses there are. It writes nothing, so whether the key may write
+shows only with the first task.
 
 - **The agent proposes, the service writes.** The service adds to the prompt of `look` how a proposal has to look: one block
   ` ```issue ` with JSON in its last message. If it is missing or wrong, the agent is told why and tries again; after three
   wrong ones in a row the task is held.
-- **Only that issue**: the first of the team that the text of the task names. An agent can't choose another one.
+- **Only the issue that the task is about**, and only if the text of the task names it. If the text just mentions one, as in "Follow-up
+  to ENG-5", the agent says that there is none, and nothing is written, not even the plan. Without a stage
+  that proposes, there is no comment with the plan either.
+- **What you change stays.** The agent says which status and labels it has seen. If they are others when the service comes to write,
+  yours stay and the task says so. On a closed issue nothing is changed at all.
 - **Status and labels** by their names in Linear. The service only sets a status of the kinds backlog, unstarted and
-  started: it finishes, cancels and reopens nothing. It creates no labels. Title, description, assignee
+  started: it finishes and cancels nothing that way. It creates no labels. Title, description, assignee
   and everything else it can't change at all.
 - **A duplicate** is marked, and so closed, only after your yes at the gate: `yes`, `approved` or an answer that the gate
   lists and that begins with yes. The question says which issue is meant. After `ok` or `yes, but …` it asks for a clear answer.
