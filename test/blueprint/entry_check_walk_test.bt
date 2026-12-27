@@ -1,0 +1,218 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a walk makes of the entry checks of a stage.
+TestCase subclass: EntryCheckWalkTest
+
+  checks: commands =>
+    commands collect: [:c | #{"run" => c, "in" => nil, "timeoutMs" => nil}]
+
+  /// `build` by a coder, whose review can send it back, with entry checks and an exit check.
+  leafs: commands =>
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "build"
+      stages: #(
+        GraphFixture
+          leaf: "build"
+          worker: "coder"
+          to: "review"
+          with: #{"entryChecks" => (self checks: commands), "exitChecks" => (self checks: #("ci"))},
+        GraphFixture leaf: "review" worker: "critic" to: #(#("build", "bad"), #("end", "good"))
+      )
+    )
+
+  nested =>
+    inner := GraphFixture
+      scope: "coder"
+      start: "code"
+      stages: #(GraphFixture leaf: "code" worker: "tidier" to: "end")
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "build"
+      stages: #(
+        GraphFixture
+          nested: "build"
+          scope: inner
+          to: "end"
+          with: #{"entryChecks" => (self checks: #("a"))}
+      )
+    )
+
+  play: walk script: script => WalkPlayer play: walk script: script
+
+  /// One that has passed `count` of its checks, `a` and `b`, and stands before the next.
+  walkAfter: count =>
+    texts := count =:= 0 ifTrue: [#{}] ifFalse: [#{"check a" => #("passed")}]
+    #[_, _, walk, _] := self
+      play: (self leafs: #("a", "b"))
+      script: (texts merge: #{"look build" => #("untouched")})
+    walk
+
+  // --- The way of it ---
+  testTheyRunBeforeTheFirstTurnAndNotWhenTheTaskComesBack =>
+    #[log, _, walk, _] := self
+      play: (self leafs: #("a", "b"))
+      script: #{
+        "look build" => #("untouched"),
+        "check a" => #("passed"),
+        "check b" => #("passed"),
+        "stage build" => #("built", "mended"),
+        "check ci" => #("passed", "passed"),
+        "stage review" => #("bad", "good"),
+        "route review" => #(WalkPlayer choose: "stage:build", WalkPlayer choose: "end")
+      }
+    self
+      assert: (log take: 8)
+      equals: #(
+        "start -> build", "enter build 1 child", "look for build",
+        "entry check `a` (1 of 2) of build for coder",
+        "entry check `b` (2 of 2) of build for coder", "stage build by coder in build-1",
+        "check `ci` of build for coder", "complete build: built"
+      )
+    again := log drop: 8
+    self assert: (again includes: "enter build 2 child")
+    self deny: (again anySatisfy: [:l | (l startsWith: "entry") or: [l startsWith: "look"]])
+    self assert: walk place equals: #finished
+
+  testOnAStageWithStagesTheyComeBeforeTheFirstOfThose =>
+    #[log, _, _, _] := self
+      play: self nested
+      script: #{"look build" => #("untouched"), "check a" => #("passed"), "stage code" => #("x")}
+    self
+      assert: (log take: 6)
+      equals: #(
+        "start -> build", "enter build 1 scope", "look for build",
+        "entry check `a` of build for coder", "start -> code", "enter code 1 child"
+      )
+
+  testCodeThatAWorkerHasChangedHasNone =>
+    #[log, events, walk, _] := self
+      play: (self leafs: #("a", "b"))
+      script: #{"look build" => #("app has commits that were made in this task")}
+    self assert: (log drop: 2) equals: #("look for build", "stage build by coder in build-1")
+    self assert: events last kind equals: #EntryChecksSkipped
+    self assert: walk checkedIn equals: #("build")
+
+  // --- One that fails ---
+  testAFailureHoldsTheTaskAtOnceAndNoAgentIsAsked =>
+    #[log, events, walk, prompts] := self
+      play: (self leafs: #("a", "b"))
+      script: #{"look build" => #("untouched"), "check a" => #("passed"), "check b" => #("failed")}
+    self assert: prompts isEmpty
+    hold := log last
+    #(
+      "hold: the entry check `b` in app of stage 'build' failed with exit status 2",
+      "before any agent began there", "No worker has changed the code yet",
+      "this machine or the branch that the task started from"
+    )
+      do: [:part | self assert: (hold includesSubstring: part)]
+    self
+      assert: walk checkLine
+      equals: "`b` in app failed with exit status 2, before the stage began"
+    self
+      assert: walk failures
+      equals: #{}
+    reason := walk next reason
+    self assert: (BlueprintWalk isHeldOnEntering: reason)
+    self assert: (BlueprintWalk isHeldByFailedCheck: reason)
+    self deny: (BlueprintWalk isHeldByAgent: reason)
+    // The retry begins with the first one, without another look: nobody was at work since.
+    again := walk next otherwise
+    self assert: again check run equals: "a"
+    self assert: again entry
+    self assert: again known
+    begun := walk applying: (JournalEvent checkStarted: "build" run: "a" directory: "app") onEntry
+    self assert: begun next equals: again
+    self assert: (events collect: [:e | e kind]) last equals: #CheckEnded
+
+  testOneThatCouldNotRunSaysWhy =>
+    #[log, _, walk, _] := self
+      play: (self leafs: #("a"))
+      script: #{"look build" => #("untouched"), "check a" => #("notRun")}
+    self
+      assert: log last
+      equals: "hold: the entry check `a` in app of stage 'build' could not run: it was too slow"
+    self
+      assert: walk checkLine
+      equals: nil
+    self deny: (BlueprintWalk isHeldByFailedCheck: walk next reason)
+
+  // --- What can come in between ---
+
+  /// After a restart in the middle the ones that passed are not run again.
+  testTheJournalSaysWhichHavePassed =>
+    self assert: (self walkAfter: 0) next check run equals: "a"
+    next := (self walkAfter: 1) next
+    self assert: next check run equals: "b"
+    self assert: next known
+
+  /// Such as after a restart, when they had passed but no agent had begun.
+  testANewAttemptAtTheVisitHasNone =>
+    #[_, _, walk, _] := self
+      play: (self leafs: #("a"))
+      script: #{"look build" => #("untouched"), "check a" => #("passed")}
+    again := walk applying: (JournalEvent stageEntered: "build" attempt: 2 mode: #child)
+    self assert: again place equals: #working
+    self assert: again next class equals: SendTurn
+
+  /// Between two visits anybody can have been at work.
+  testSentBackBeforeTheyPassedItLooksAgain =>
+    walk := (self walkAfter: 1) applying: (JournalEvent
+      wentBack: "build"
+      to: "build"
+      reason: "again"
+      by: (Asker who: "ann" through: "a test")
+    )
+    again := walk applying: (JournalEvent stageEntered: "build" attempt: 2 mode: #child)
+    self assert: again next check run equals: "a"
+    self deny: again next known
+
+  testARecordOfThemElsewhereDoesNotFit =>
+    walk := (self leafs: #("a")) applying: (JournalEvent entryChecksSkipped: "build" why: "x")
+    self assert: walk place equals: #foreign
+
+  /// What a person says meanwhile is for the agent, once it starts.
+  testAnInstructionWaitsForTheAgent =>
+    told := (self walkAfter: 0)
+      applying: (JournalEvent instructionGiven: "Look out" who: "ann" through: "a test")
+    self assert: told next check run equals: "a"
+
+  // --- Older builds ---
+  testAWalkAndAStageOfAnOlderBuildHaveNone =>
+    walk := self leafs: #("a")
+    stages := walk blueprint stages collect: [:s | Erlang maps without: #(#entryChecks) with: s]
+    old := Erlang maps
+      without: #(#checkedIn, #untouched)
+      with: (walk withBlueprint: (walk blueprint withStages: stages))
+    #[log, _, _, _] := self play: old script: #{"stage build" => #("built")}
+    self
+      assert: (log take: 3)
+      equals: #("start -> build", "enter build 1 child", "stage build by coder in build-1")
+
+  // --- The records ---
+  testABlueprintWithThemNeedsThisBuild =>
+    data := BlueprintCodec encode: (self leafs: #("a")) blueprint
+    self
+      assert: (JournalEvent taskCreated: "manual" prompt: "p" target: "foreman" blueprint: data
+      ) version
+      equals: 10
+    self
+      assert: (BlueprintCodec decode: data) unwrap
+      equals: (self leafs: #("a")) blueprint
+    without := BlueprintCodec encode: (self leafs: #()) blueprint
+    self
+      assert: (JournalEvent taskCreated: "manual" prompt: "p" target: "foreman" blueprint: without
+      ) version
+      equals: 4
+    self deny: ((Json generate: without) includesSubstring: "entryChecks")
+
+  /// The records of exit checks are as they were.
+  testOnlyARecordOfAnEntryCheckSaysSo =>
+    plain := JournalEvent checkStarted: "build" run: "a" directory: "app"
+    self deny: plain isOnEntry
+    self deny: (plain data includesKey: "entry")
+    self assert: plain onEntry isOnEntry
+    result := CheckResult from: ((CheckResult notRun: "x") withEntry: true |> eventIn: "build")
+    self assert: result isOnEntry
+    self deny: (((CheckResult notRun: "x") eventIn: "build") data includesKey: "entry")

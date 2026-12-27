@@ -1,0 +1,268 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose stage `build` has the entry checks `./ready` and `./ready two` besides its exit
+/// check, with the real git, and a service that dies.
+CheckTaskCase subclass: EntryCheckTaskTest
+  /// Whether the foreman has a stage `plan` before `build`, and what its agent does in the clone.
+  field: plan = nil
+
+  setUp =>
+    base := super setUp
+    // It fails as long as there is a file `broken`, and waits as long as there is `stuck`.
+    script := #(
+      "#!/bin/sh",
+      "echo ""ready$1"" >> {base site}/ran-ready",
+      "[ -e {base site}/stuck$1 ] && \{ setsid sleep 60 & sleep 60; }",
+      "echo tools are $(cat {base site}/broken 2>/dev/null || echo there)",
+      "[ ! -e {base site}/broken ]"
+    ) join: "\n"
+    File writeAll: base site ++ "/app/ready" contents: script ++ "\n"
+    base
+      sh: "chmod 755 ready && git add -A && {base git} commit --quiet -m ready"
+      in: base site ++ "/app"
+    base
+
+  yaml: _ =>
+    before := self.plan isNil
+      ifTrue: [#("    to: build", "  stages:")]
+      ifFalse: [
+        #(
+          "    to: plan", "  stages:", "    plan:", "      worker: foreman",
+          "      prompt: Plan the work.", "      to: build"
+        )
+      ]
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #("blueprint:", "  worker: foreman", "  start:") ++ before
+        ++ #(
+          "    build:", "      worker: helper", "      prompt: Do it.", "      to: end",
+          "      x-beamtalk:", "        entryChecks:", "          - \{run: ./ready}",
+          "          - \{run: ./ready two}", "        exitChecks:", "          - \{run: ./ci}"
+        )
+      )
+
+  answerTo: prompt workspaces: dir =>
+    (prompt includesSubstring: "larger task: `plan`")
+      ifFalse: [^super answerTo: prompt workspaces: dir]
+    TestGit sh: "cd $(ls -dt */app | head -1) && {self.plan}" in: dir root: self.site ++ "/tool"
+    {#says, "planned"}
+
+  put: name => (File writeAll: self.site ++ "/" ++ name contents: "gone") unwrap
+
+  take: name => (File delete: self.site ++ "/" ++ name) unwrap
+
+  /// The entry checks that were started.
+  entered =>
+    (File readAll: self.site ++ "/ran-ready") match: [
+      Result ok: text -> text trim lines asList;
+      Result error: _ -> #()
+    ]
+
+  /// The records from the first of `stage` on, without those of runs.
+  storyOf: id =>
+    kinds := (self.fx journal events: id) flatMap: [:e |
+      what := e kind match: [
+        #StageEntered -> e data at: "stage";
+        #CheckEnded -> "{e isOnEntry ifTrue: ["entry"] ifFalse: ["exit"]} {e data at: "result"}";
+        #EntryChecksSkipped -> "skipped";
+        #RunTurnCompleted -> "turn";
+        _ -> nil
+      ]
+      what isNil ifTrue: [#()] ifFalse: [#(what)]
+    ]
+    kinds
+
+  // --- The way of it ---
+
+  /// There is no workspace before the first of them.
+  testTheyRunBeforeAnAgentStarts =>
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx awaitClosed: id
+    self
+      assert: (self storyOf: id)
+      equals: #("build", "entry passed", "entry passed", "turn", "exit passed")
+    self
+      assert: self entered
+      equals: #("ready", "readytwo")
+    self
+      assert: self.fx director prompts size
+      equals: 1
+    self
+      assert: (self.fx journal events: id) first version
+      equals: 10
+    ended := (self events: #CheckEnded of: id) first data
+    self assert: (ended at: "run") equals: "./ready"
+    self assert: (ended at: "output") equals: "tools are there"
+    self assert: (ended at: "clean")
+
+  testOneThatFailsHoldsTheTaskAndNoAgentIsStarted =>
+    self put: "broken"
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    status := self.fx statusOf: id
+    #(
+      "the entry check `./ready` in app of stage 'build' failed with exit status 1",
+      "No worker has changed the code yet", "this machine or the branch"
+    )
+      do: [:part | self assert: (status reason includesSubstring: part)]
+    self assert: (status action includesSubstring: "retry the task")
+    self
+      assert: status stage
+      equals: "build"
+    self
+      assert: status check
+      equals: "`./ready` in app failed with exit status 1, before the stage began"
+    self
+      assert: self.fx director prompts
+      equals: #()
+    self
+      assert: (self events: #RunStarted of: id)
+      equals: #()
+    // Still broken: held again, with a record of it.
+    self.fx dispatcher retry: id
+    self.fx until: [(self resultsOf: id) size =:= 2]
+    self await: #held of: id
+    self assert: self.fx director prompts equals: #()
+    self take: "broken"
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self
+      assert: (self storyOf: id)
+      equals: #(
+        "build", "entry failed", "entry failed", "entry passed", "entry passed", "turn",
+        "exit passed"
+      )
+    self
+      assert: (self.fx kinds: id) last
+      equals: #TaskCompleted
+
+  /// A person who mends the branch in the workspace may commit there. Still no worker was at it.
+  testARetryRunsThemThoughAPersonHasChangedTheCode =>
+    self put: "broken"
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    clone := "{self.fx settings workspacesDir}/{id}/app"
+    self sh: "echo x > mended && git add -A && {self git} commit --quiet -m mended" in: clone
+    self take: "broken"
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: (self events: #EntryChecksSkipped of: id) equals: #()
+    self assert: self entered equals: #("ready", "ready", "readytwo")
+
+  // --- The service dies ---
+  testAServiceThatDiesDuringOneRunsOnlyThatAgain =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    self put: "stucktwo"
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx until: [(self processesOf: id) size >= 3]
+    self
+      assert: (self.fx statusOf: id) check
+      equals: "`./ready two` (2 of 2), before the stage begins"
+    self.fx until: [(self.fx statusOf: id) activity class =:= CheckActivity]
+    self assert: (self.fx statusOf: id) activity what equals: "entry check"
+    self.fx die
+    self take: "stucktwo"
+    self.fx := self revived
+    self.fx awaitClosed: id
+    self
+      assert: self entered
+      equals: #("ready", "readytwo", "readytwo")
+    self
+      assert: ((self storyOf: id) take: 5)
+      equals: #("build", "entry passed", "entry passed", "build", "turn")
+
+  testAHeldOneIsStillHeldAfterARestart =>
+    self put: "broken"
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    why := (self.fx statusOf: id) reason
+    self.fx die
+    self.fx := self revived
+    self await: #held of: id
+    self assert: (self.fx statusOf: id) reason equals: why
+    self assert: self entered equals: #("ready")
+    self take: "broken"
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  // --- After another stage ---
+  testAStageThatLeftTheCodeAloneIsNoReasonToLeaveThemOut =>
+    self.plan := "cat ci"
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx awaitClosed: id
+    self
+      assert: (self storyOf: id)
+      equals: #("plan", "turn", "build", "entry passed", "entry passed", "turn", "exit passed")
+
+  testAStageThatChangedTheCodeIs =>
+    self put: "broken"
+    self.plan := "echo x > plan.md"
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx awaitClosed: id
+    self
+      assert: (self storyOf: id)
+      equals: #("plan", "turn", "build", "skipped", "turn", "exit passed")
+    self
+      assert: self entered
+      equals: #()
+    why := (self events: #EntryChecksSkipped of: id) first data at: "why"
+    self assert: why equals: "app has changed files that are in no commit"
+
+  /// The run of `build` was entered and never started. The one of `plan` goes on in its session.
+  testAHeldOneThatIsSentBackLooksAtTheCodeAgain =>
+    self put: "broken"
+    self.plan := "[ ! -e {self.site}/again ] || echo x > plan.md"
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    self put: "again"
+    self.fx dispatcher
+      goBack: id
+      to: "plan"
+      because: "Plan more."
+      by: (Asker who: "ann" through: "a test")
+    self.fx awaitClosed: id
+    self
+      assert: (self storyOf: id)
+      equals: #(
+        "plan", "turn", "build", "entry failed", "plan", "turn", "build", "skipped", "turn",
+        "exit passed"
+      )
+    #[first, second, _] := (self events: #RunStarted of: id) collect: [:e | e data at: "sessionId"]
+      |> asArray
+    self assert: second equals: first
+
+  // --- What can come in between ---
+  testACancelEndsTheCheckAndAllOfIt =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    self put: "stuck"
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx until: [(self processesOf: id) size >= 3]
+    self.fx dispatcher cancel: id
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+    self.fx until: [(self processesOf: id) isEmpty]
+    self assert: self.fx director prompts equals: #()
+
+  /// As with an agent: what the setup lacks is said, and the task goes on after a retry.
+  testAWorkspaceThatCannotBePrepared =>
+    away := self.site ++ "/away"
+    (File rename: self.site ++ "/app" to: away) unwrap
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    reason := (self.fx statusOf: id) reason
+    self assert: (reason startsWith: "the entry check could not be run: preparing the workspace: ")
+    self assert: (self events: #CheckStarted of: id) equals: #()
+    (File rename: away to: self.site ++ "/app") unwrap
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
