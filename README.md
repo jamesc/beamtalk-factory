@@ -217,6 +217,10 @@ just check-permissions    # tries to get past the permissions, with the real CLI
 just check-mcp-servers    # sees that the real CLIs get a worker's MCP servers
 ```
 
+An IDE can also run a project's tests inside the running system. Those that could harm a real service there, by
+its names, its environment or its code, refuse to run beside one and say so; `beamtalk test` has a node of its own. A
+new test of that kind is a subclass of `NodeTestCase`.
+
 CI runs the first three on Linux for each pull request. On macOS it runs them once a week, and
 by hand with `gh workflow run macos.yml`. A red weekly run opens the issue "The weekly macOS
 run failed", or comments on it.
