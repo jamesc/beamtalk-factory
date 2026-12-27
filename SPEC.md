@@ -497,7 +497,8 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    counts if one is open by then, but not the other way round. The job writes the
    changes of that commit down, from the service's own repository, and `factory diff` shows
    those while the question is open (`OfferedChanges`), and each commit's if there are
-   several. The question names files with other contents in an earlier commit. No agent reads the answer to
+   several. The question names files with other contents in an earlier commit.
+   It also names files and messages with the placeholder of a key (`KeyPlaceholder`), which is no secret. No agent reads the answer to
    decide on the push: `yes` or `approved` pushes, something like `ok` is asked for again,
    anything else doesn't push and becomes the stage's output.
    *Title and text* (`PullText`) are those of the oldest commit that has only one parent, then the
