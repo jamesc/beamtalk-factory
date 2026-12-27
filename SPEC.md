@@ -332,7 +332,8 @@ A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
 at once. Those of tasks whose blueprint has exit checks have format 4, since an older build would
 leave them out, and of those that wait for a pull request format 5. Those of tasks whose blueprint has entry checks have format 10, for
-the same reason. Other tasks with a blueprint have format 2, all others format 1. Records that
+the same reason. Those of tasks whose blueprint says in which form a stage is done (`x-beamtalk: result`) have
+format 12; the service refuses such a definition until it can check the results. Other tasks with a blueprint have format 2, all others format 1. Records that
 can't be read are moved aside. If whole records were lost that way, the task is
 held.
 
