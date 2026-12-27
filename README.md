@@ -55,8 +55,12 @@ EOF
 ```bash
 cd beamtalk-factory
 export FACTORY_ROOT="$PWD/../my-factory"
+export FACTORY_DATA="$PWD/../my-factory-data"
 beamtalk run .
 ```
+
+`FACTORY_DATA` is where journals and the tasks' workspaces go. Keep it
+[outside of any project](#on-your-own-machine), and so of this one too.
 
 Then give it a task. Each time you run this, it starts another one:
 
@@ -80,8 +84,8 @@ beamtalk run --connect Main main: -- status
 journal that ends with `TaskCompleted`, or `TaskFailed` and the reason:
 
 ```bash
-cat .factory/workspaces/*/hello.txt
-tail -n 1 .factory/journal/*.jsonl
+cat ../my-factory-data/workspaces/*/hello.txt
+tail -n 1 ../my-factory-data/journal/*.jsonl
 ```
 
 To stop a task, use `beamtalk run --connect Main main: -- cancel <task>`. To stop
@@ -220,7 +224,7 @@ run failed", or comments on it.
 ## Running
 
 ```bash
-FACTORY_ROOT=/srv/my-factory beamtalk run .
+FACTORY_ROOT=/srv/my-factory FACTORY_DATA=/srv/my-factory-data beamtalk run .
 ```
 
 starts the service in the background. Its log is `workspace.log` in the
@@ -853,7 +857,7 @@ only what the agents need.
 - **The file is yours, not the factory's.** The service doesn't start if the file is
   inside `FACTORY_ROOT` or `FACTORY_DATA`, if others can write to it
   or to a directory on the way to it (`chmod go-w`), or if anything in it isn't
-  understood. It is read once, at the start. A worker in it that the definition doesn't have is a problem in `status`.
+  understood. The message has all that is wrong at once, and names a key that doesn't belong where it is, unless that could be a secret. It is read once, at the start. A worker in it that the definition doesn't have is a problem in `status`.
 - **A repository can't allow anything.** Claude Code is told to read no settings: not
   the `.claude/settings.json`, `.mcp.json`, hooks, skills or plugins of a repository,
   and not yours. It then doesn't load a `CLAUDE.md` by itself either, so each agent
@@ -1247,6 +1251,7 @@ haven't yet, do [Try it](#try-it) first, up to a finished task.
    ```bash
    export FACTORY_PERMISSIONS=~/.config/factory/permissions.yaml
    export FACTORY_ROOT="$PWD/../pull-request-factory"
+   export FACTORY_DATA="$PWD/../pull-request-factory-data"
    beamtalk run .
    factory status
    ```
@@ -1635,14 +1640,15 @@ lets in the logins that you name, on a second port, and nobody else.
   in `~/.claude/settings.json`. If you sign in with one of those two, give the
   workers the key as a secret. A normal sign-in with `claude` is stored elsewhere.
   Codex does read your settings, and offers the agent your personal skills too.
-- **Data inside a repository.** `FACTORY_DATA` is `.factory` in the directory
-  the service starts in. If that is in a git repository, `git status` there shows
-  one untracked directory, `.factory/`, with the journals, the workspaces and the
-  skills in it. `git add .` would add it. Put `.factory/` into the repository's
-  `.gitignore` or `.git/info/exclude`, or set `FACTORY_DATA` to a directory
-  outside. (This repository ignores it.) A Codex agent may then also find that
-  repository's own skills, as it looks in the parent directories up to the root of
-  a repository.
+- **Data inside a project.** Set `FACTORY_DATA` to a directory outside of any project. Without it the data
+  is in `.factory` in the directory the service starts in, and so most often inside a git repository. Tools
+  that look for their settings in the directories above then find those of the project around the workspaces, and take
+  them for the task's: its `beamtalk.toml`, `package.json` or `.cargo/config.toml`, for example. A build or a check
+  can fail for that with errors that nobody can explain. Agents may find its `CLAUDE.md`, and Codex its skills. `status` has a
+  note if the data is in such a place. Journals and workspaces don't move with the variable, so change it once no
+  task is open. The tasks that are over are then no longer listed, but their files stay where they are.
+  If the data has to stay there, put `.factory/` into that repository's `.gitignore` or
+  `.git/info/exclude`, as `git add .` would add it.
 
 ## License
 
