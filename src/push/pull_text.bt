@@ -1,0 +1,222 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PullText — the title and text of a new pull request, made from the messages of its
+/// commits, the oldest first and without those of merges.
+///
+/// The first message is the one that tells what the work is, so title and text are that
+/// one. The other commits follow in a part of their own, and then the lines like
+/// `Co-Authored-By: …` of all of them.
+///
+/// **If it is too long**, the texts of other commits go first, then their first lines, the
+/// latest first, then the `Co-Authored-By` lines. Only then the end of the first text is
+/// cut, but not its lines like `Fixes #7` and its part `Changelog`, if there is room for them.
+typed Object subclass: PullText
+
+  class heading -> String => "## Further commits"
+
+  /// How many characters of the first message are looked at.
+  class readSize -> Integer => 100000
+
+  class titleOf: messages :: List(String) to: limit :: Integer -> String =>
+    self cut: (PushOffer plain: messages first lines first) trimRight to: limit
+
+  class textOf: messages :: List(String) to: limit :: Integer -> String =>
+    messages isEmpty ifTrue: [^""]
+    // An agent can write megabytes. Of another commit no more than the limit is ever shown.
+    parts := #(self partsOf: (messages first take: self readSize))
+      ++ ((messages drop: 1) collect: [:m :: String | self partsOf: (m take: limit * 2)])
+    {_, text, _} := parts first
+    text size > limit ifTrue: [^self shorten: text to: limit]
+    trailers :: List(String) := #()
+    parts do: [:part :: Tuple(String, String, List(String)) |
+      {_, _, own} := part
+      trailers := trailers ++ (own reject: [:line | trailers includes: line])
+    ]
+    end := (self first: trailers in: limit - text size - 2 with: 1) join: "\n"
+    room := end isEmpty ifTrue: [limit] ifFalse: [limit - end size - 2]
+    others := parts drop: 1
+    all := others isEmpty
+      ifTrue: [text]
+      ifFalse: [self add: others to: (self closed: text) upTo: room otherwise: text]
+    (#(all, end) reject: [:part :: String | part isEmpty]) join: "\n\n"
+
+  class cut: text :: String to: limit :: Integer -> String =>
+    text size <= limit ifTrue: [text] ifFalse: [(text take: limit - 1) ++ "…"]
+
+  // --- One message ---
+
+  /// Its first line, its text, and its lines like `Co-Authored-By: …`, wherever they were.
+  class partsOf: message :: String -> Tuple(String, String, List(String)) =>
+    all := PushOffer plainLines: message
+    text :: List(String) := #()
+    trailers :: List(String) := #()
+    fence := ""
+    (all drop: 1) do: [:line :: String |
+      (fence isEmpty and: [self isTrailer: line])
+        ifTrue: [trailers := trailers addFirst: line]
+        ifFalse: [
+          fence := self fenceAfter: line in: fence
+          text := text addFirst: line
+        ]
+    ]
+    {all first, (text reversed join: "\n") trim, trailers reversed}
+
+  class isTrailer: line :: String -> Boolean =>
+    line matchesRegex: "(?i)^([a-z]+(-[a-z]+)*-by|change-id|claude-session): "
+
+  /// The first of `lines`, as many as fit, if each takes `more` characters besides its own.
+  class first: lines :: List(String) in: limit :: Integer with: more :: Integer -> List(String) =>
+    room := limit
+    count := 0
+    lines do: [:line :: String |
+      room := room - line size - more
+      room >= 0 ifFalse: [^lines take: count]
+      count := count + 1
+    ]
+    lines
+
+  // --- The other commits ---
+
+  /// `text` with a part about `others`: the first line of each, and the texts of as many
+  /// as fit. `text` alone is `otherwise`, if there is no room for even one first line.
+  class add: others :: List(Tuple(String, String, List(String)))
+      to: text :: String
+      upTo: limit :: Integer
+      otherwise: alone :: String -> String =>
+    head := text isEmpty ifTrue: [self heading] ifFalse: ["{text}\n\n{self heading}"]
+    titles := others collect: [:part :: Tuple(String, String, List(String)) |
+      {title, _, _} := part
+      "- " ++ (self cut: title to: PushOffer titleLimit)
+    ]
+    // Two line ends before each, and room for the line that counts the rest.
+    room := limit - head size
+    needed := titles inject: 0 into: [:sum :: Integer :t :: String | sum + t size + 2]
+    needed <= room ifFalse: [
+      fit := self first: titles in: room - 30 with: 2
+      fit isEmpty ifTrue: [^alone]
+      more := "- and {titles size - fit size} more"
+      ^"{head}\n\n{(fit add: more) join: "\n"}"
+    ]
+    room := room - needed
+    hasText := false
+    items :: List(String) := #()
+    (titles zip: others) do: [:pair |
+      #(item, part) := pair
+      {_, own, _} := part
+      indented := self indented: own
+      fits := own isNotEmpty and: [indented size + 2 <= room]
+      fits ifTrue: [
+        room := room - indented size - 2
+        hasText := true
+      ]
+      items := items addFirst: (fits ifTrue: ["{item}\n\n{indented}"] ifFalse: [item])
+    ]
+    between := hasText ifTrue: ["\n\n"] ifFalse: ["\n"]
+    "{head}\n\n{items reversed join: between}"
+
+  /// So it stays below its first line, whatever headings or code it has.
+  class indented: text :: String -> String =>
+    (text lines collect: [:line :: String | line isEmpty ifTrue: [""] ifFalse: ["  " ++ line]])
+      join: "\n"
+
+  // --- Code between fences ---
+
+  /// What opened the code that a line is in, such as three backticks, after `line`, if it was
+  /// `open` before; "" outside of code.
+  class fenceAfter: line :: String in: open :: String -> String =>
+    (line matchesRegex: "^ \{0,3}(```|~~~)") ifFalse: [^open]
+    bare := line trim
+    mark := bare take: 1
+    fence := bare take: bare size - (bare replaceAllRegex: "^{mark}+" with: "") size
+    rest := bare drop: fence size
+    open isEmpty
+      ifTrue: [^(mark =:= "`" and: [rest includesSubstring: mark]) ifTrue: [""] ifFalse: [fence]]
+    ((fence startsWith: open) and: [rest isEmpty]) ifTrue: [""] ifFalse: [open]
+
+  /// `text`, with an end to code that has none, so that nothing after it is taken for code.
+  class closed: text :: String -> String =>
+    fence := text lines
+      inject: ""
+      into: [:open :: String :line :: String | self fenceAfter: line in: open]
+    fence isEmpty ifTrue: [text] ifFalse: ["{text}\n{fence}"]
+
+  // --- Cutting the first text ---
+  class shorten: text :: String to: limit :: Integer -> String =>
+    lines := self kindsOf: text lines
+    #(#(#fixes, #changelog), #(#fixes), #()) do: [:kept :: List(Symbol) |
+      short := self shorten: lines keeping: kept to: limit
+      short isEmpty ifFalse: [^short]
+    ]
+    self cut: text to: limit
+
+  /// Each line with what it is: `#fixes`, `#changelog` or `#other`.
+  class kindsOf: lines :: List(String) -> List(Tuple(String, Symbol)) =>
+    fence := ""
+    // The depth of the heading `Changelog` that the line is below, or 0.
+    changelog := 0
+    found :: List(Tuple(String, Symbol)) := #()
+    lines do: [:line :: String |
+      wasCode := fence isNotEmpty
+      fence := self fenceAfter: line in: fence
+      isCode := wasCode or: [fence isNotEmpty]
+      depth := isCode ifTrue: [0] ifFalse: [self depthOf: line]
+      (depth > 0 and: [changelog =:= 0 or: [depth <= changelog]]) ifTrue: [
+        changelog := (line matchesRegex: "(?i)^ *#+ +changelog\\b") ifTrue: [depth] ifFalse: [0]
+      ]
+      kind := (isCode not and: [self isFixes: line])
+        ifTrue: [#fixes]
+        ifFalse: [changelog > 0 ifTrue: [#changelog] ifFalse: [#other]]
+      found := found addFirst: {line, kind}
+    ]
+    found reversed
+
+  /// Of a heading; 0 for other lines.
+  class depthOf: line :: String -> Integer =>
+    (line matchesRegex: "^ \{0,3}#\{1,6} ") ifFalse: [^0]
+    line trim size - (line trim replaceAllRegex: "^#+" with: "") size
+
+  /// A line that closes an issue: `Fixes BT-12`, `Closes: #7`, `- resolves acme/app#7`.
+  class isFixes: line :: String -> Boolean =>
+    line matchesRegex: "(?i)^[ *-]*(fix(e[sd])?|close[sd]?|resolve[sd]?):? +([a-z0-9_./-]*#[0-9]|[a-z][a-z0-9]*-[0-9]|https?://)"
+
+  /// The beginning of `lines`, and of what follows those of `kept`. "" if these alone
+  /// are too much.
+  class shorten: lines :: List(Tuple(String, Symbol))
+      keeping: kept :: List(Symbol)
+      to: limit :: Integer -> String =>
+    // For each that is kept its line end and an empty line before it; and for the cut "…",
+    // the end of the code that it is in, and their line ends.
+    room := limit - 20
+    lines do: [:pair :: Tuple(String, Symbol) |
+      {line, kind} := pair
+      (kept includes: kind) ifTrue: [room := room - line size - 2]
+    ]
+    room < 0 ifTrue: [^""]
+    out :: List(String) := #()
+    fence := ""
+    isCut := false
+    follows := false
+    lines do: [:pair :: Tuple(String, Symbol) |
+      {line, kind} := pair
+      keeps := kept includes: kind
+      (keeps and: [isCut and: [follows not]]) ifTrue: [out := out addFirst: ""]
+      (keeps or: [isCut not and: [line size < room]])
+        ifTrue: [
+          out := out addFirst: line
+          keeps ifFalse: [room := room - line size - 1]
+          isCut ifFalse: [fence := self fenceAfter: line in: fence]
+        ]
+        ifFalse: [
+          isCut ifFalse: [
+            isCut := true
+            // A part of a line that begins or ends code could begin some itself.
+            isMark := line matchesRegex: "^ *(```|~~~)"
+            out := out addFirst: (isMark ifTrue: [""] ifFalse: [line take: room]) ++ "…"
+            fence isEmpty ifFalse: [out := out addFirst: fence]
+          ]
+        ]
+      follows := keeps
+    ]
+    short := (out reversed join: "\n") trim
+    short size <= limit ifTrue: [short] ifFalse: [""]

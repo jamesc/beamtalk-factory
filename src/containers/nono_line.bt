@@ -1,0 +1,250 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// NonoLine — the only way of one worker's container to a network: a network of its own that leads
+/// nowhere, and nono in it, which also has a way out.
+///
+/// ```text
+/// worker ── factory-<id> ── nono ── factory-outside ──► the internet, port 443
+/// ```
+///
+/// Before the worker starts, the kernel has the rules of `NonoHosts`, and `start` has seen nono's
+/// certificate, as nono silently doesn't look into connections if it can make none. A third
+/// container sets the rules: it lives for a moment, and is the only one with a right, that to
+/// change the network which it shares with nono. If any of this fails, there is no line, and the
+/// worker doesn't start.
+///
+/// All of it has the label of the task, so that `ContainerPrograms stop:` finds it.
+typed Value subclass: NonoLine
+  field: podman :: Podman
+  /// The name of the worker's container and of its network.
+  field: name :: String
+  /// The directory of this start.
+  field: folder :: String
+  field: box :: ContainerBox
+  /// The id of nono's image.
+  field: image :: String
+  /// Seconds after which Podman ends nono, if nobody did.
+  field: seconds :: Integer = 3600
+  /// How long nono may take until it listens.
+  field: patienceMs :: Integer = 20000
+  /// Worthless anywhere else, and new for each start.
+  field: password :: String = (((Uuid v4) asString ++ (Uuid v4) asString) replaceAll: "-" with: "")
+
+  /// The network by which each nono reaches the internet. One container can't reach another there.
+  class outside -> String => "factory-outside"
+
+  /// Where a worker finds nono's certificate.
+  class certificate -> String => "/run/factory-ca.pem"
+
+  nono -> String => "{self.name}-nono"
+
+  files -> String => "{self.folder}/nono"
+
+  // --- Starting ---
+
+  /// The words with which `podman run` puts the worker on this line, or why there is none.
+  start -> Result(List(String), String) =>
+    self write andThen: [:_ | self run: self outsideWords]
+      |> andThen: [:_ | self run: self networkWords]
+      |> andThen: [:_ | self run: self nonoWords]
+      |> andThen: [:_ | self run: #("network", "connect", self.name, self nono)]
+      |> andThen: [:_ | self run: #("start", self nono)]
+      // At once: until then nono could reach more than it should, though nobody asks it yet.
+      |> andThen: [:_ | self setRules]
+      |> andThen: [:inside :: String | self awaitCertificate map: [:_ | inside]]
+      |> map: [:inside :: String |
+        #(
+          "--network={self.name}",
+          "--add-host=nono:{inside}",
+          // Nobody answers there. Else it would get the server's name servers.
+          "--dns=127.0.0.1",
+          "--volume={self.folder}/ca.pem:{NonoLine certificate}:ro,nosuid,nodev,noexec"
+        )
+      ]
+
+  run: words :: List(String) -> Result(String, String) =>
+    (self.podman run: words)
+      mapError: [:why | "`podman {(words take: 2) join: " "}` failed: {why take: 500}"]
+
+  write -> Result(Object, String) =>
+    profile := NonoHosts profileFor: self.box hosts upstream: self.box upstream
+    done := (File mkdirAll: "{self files}/out") andThen: [:_ | File setMode: self files mode: 8r700]
+      |> andThen: [:_ | File writeAll: "{self files}/profile.json" contents: profile]
+      |> andThen: [:_ |
+        File writeAll: "{self files}/env" contents: "NONO_PROXY_PASS={self.password}\n"
+      ]
+    done mapError: [:e :: Exception | "its files can't be written: {e message}"]
+
+  outsideWords -> List(String) =>
+    #("network", "create", "--ignore", "--opt=isolate=true", NonoLine outside)
+
+  networkWords -> List(String) =>
+    #("network", "create", "--internal", "--disable-dns", self label, self.name)
+
+  label -> String => "--label={ContainerPrograms label}={self.box mark}"
+
+  /// What each of the two containers here has.
+  common: name :: String -> List(String) =>
+    #(
+      "--name={name}",
+      self label,
+      "--init",
+      "--pull=never",
+      "--http-proxy=false",
+      "--env-host=false",
+      "--privileged=false",
+      "--cap-drop=all",
+      "--security-opt=no-new-privileges",
+      "--pid=private",
+      "--ipc=private",
+      "--uts=private",
+      "--cgroupns=private",
+      "--read-only",
+      "--read-only-tmpfs=false",
+      "--entrypoint=",
+      "--memory=536870912",
+      "--memory-swap=536870912",
+      "--pids-limit=256",
+      "--ulimit=core=0:0",
+      "--timeout={self.seconds}"
+    )
+
+  nonoWords -> List(String) =>
+    #("create") ++ (self common: self nono) ++ #(
+        "--network={NonoLine outside}",
+        "--userns=keep-id:uid=1000,gid=1000",
+        "--user=1000:1000",
+        // It keeps its certificates in its home directory.
+        "--tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=67108864",
+        "--env-file={self files}/env",
+        "--env=HOME=/tmp",
+        "--env=NO_COLOR=1",
+        "--env=NONO_NO_UPDATE_CHECK=1",
+        "--log-driver=k8s-file",
+        "--log-opt=max-size=1mb",
+        "--volume={self files}/profile.json:/factory/profile.json:ro,nosuid,nodev,noexec",
+        "--volume={self files}/out:/factory/out:rw,nosuid,nodev,noexec",
+        self.image,
+        "nono",
+        "proxy",
+        "-v",
+        "--listen=0.0.0.0",
+        "--port={NonoHosts port}",
+        "--profile=/factory/profile.json",
+        "--connection-info=/factory/out/info"
+      )
+
+  /// nono writes it once it listens.
+  awaitCertificate -> Result(String, String) =>
+    deadline := (Time monotonic: #millisecond) + self.patienceMs
+    found := self certificate
+    [found isNil and: [(Time monotonic: #millisecond) < deadline]] whileTrue: [
+      Timer sleep: 50
+      found := self certificate
+    ]
+    found isNil ifTrue: [^Result error: "nono gave no certificate: {self lastWords}"]
+    (File writeAll: "{self.folder}/ca.pem" contents: found) map: [:_ | found]
+      |> mapError: [:e :: Exception | "nono's certificate can't be written: {e message}"]
+
+  certificate -> String | Nil =>
+    path := "{self files}/out/info"
+    small := (File info: path) match: [
+      Result ok: info -> info type =:= #file and: [info size < 100000];
+      _ -> false
+    ]
+    small ifFalse: [^nil]
+    (Json parse: ((File readAll: path) valueOr: "")) match: [
+      Result ok: #{"ca_pem" => pem :: String} ->
+        (pem startsWith: "-----BEGIN CERTIFICATE-----") ifTrue: [pem] ifFalse: [nil];
+      _ -> nil
+    ]
+
+  lastWords -> String =>
+    said := (self.podman logOf: self nono lines: 1) match: [
+      Result ok: text -> text;
+      Result error: why -> why
+    ]
+    (said replaceAll: self.password with: "***") take: 300
+
+  /// Answers nono's address in the worker's network.
+  setRules -> Result(String, String) =>
+    asked := self run: #("inspect", "--type=container", "--format=json", self nono)
+    asked andThen: [:text |
+      inside := self addressIn: text of: self.name at: "IPAddress"
+      gateway := self addressIn: text of: NonoLine outside at: "Gateway"
+      (inside isNil or: [gateway isNil])
+        ifTrue: [Result error: "Podman doesn't say which address nono has: {self lastWords}"]
+        ifFalse: [
+          rules := NonoHosts rulesFor: inside gateway: gateway upstream: self.box upstream
+          (File writeAll: "{self files}/rules" contents: rules)
+            mapError: [:e :: Exception | "its files can't be written: {e message}"]
+            |> andThen: [:_ | self run: self ruleWords]
+            |> map: [:_ | inside]
+        ]
+    ]
+
+  addressIn: text :: String of: network :: String at: key :: String -> String | Nil =>
+    listed :: List := (Json parse: text) match: [
+      Result ok: all :: List -> all;
+      _ -> #()
+    ]
+    address := listed isEmpty
+      ifTrue: [nil]
+      ifFalse: [
+        listed first match: [
+          #{"NetworkSettings" => settings :: Dictionary} ->
+            self addressOf: settings of: network at: key;
+          _ -> nil
+        ]
+      ]
+    address isNil ifTrue: [^nil]
+    (address matchesRegex: "^[0-9]\{1,3}(\\.[0-9]\{1,3})\{3}\\z") ifTrue: [address] ifFalse: [nil]
+
+  addressOf: settings :: Dictionary of: network :: String at: key :: String -> String | Nil =>
+    networks :: Dictionary := settings at: "Networks" ifAbsent: [#{}]
+    mine :: Dictionary := networks at: network ifAbsent: [#{}]
+    mine at: key ifAbsent: [nil]
+
+  /// Without `--userns` it is in the same user namespace as the network, as its right needs. It is
+  /// root there, and so the service's user outside.
+  ruleWords -> List(String) =>
+    #("run", "--rm") ++ (self common: "{self.name}-rules")
+      ++ #(
+        "--network=container:{self nono}",
+        "--user=0:0",
+        "--cap-add=NET_ADMIN",
+        "--log-driver=none",
+        "--volume={self files}/rules:/factory/rules:ro,nosuid,nodev,noexec",
+        self.image,
+        "nft",
+        "--file",
+        "/factory/rules"
+      )
+
+  // --- For the worker ---
+
+  /// By which the programs in the worker's container find nono and trust it.
+  environment -> Dictionary(String, String) =>
+    way := "http://nono:{self.password}@nono:{NonoHosts port}"
+    here := "localhost,127.0.0.1,::1"
+    env := #{
+      "HTTPS_PROXY" => way,
+      "https_proxy" => way,
+      "HTTP_PROXY" => way,
+      "http_proxy" => way,
+      "NO_PROXY" => here,
+      "no_proxy" => here,
+      "NODE_USE_ENV_PROXY" => "1"
+    }
+    #(
+      "SSL_CERT_FILE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
+      "REQUESTS_CA_BUNDLE", "CARGO_HTTP_CAINFO", "HEX_CACERTS_PATH"
+    ) inject: env into: [:all :each | all at: each put: NonoLine certificate]
+
+  /// The hosts that nono refused, or nil.
+  refused -> String | Nil =>
+    (self.podman logOf: self nono lines: 3000) match: [
+      Result ok: text -> NonoHosts refusedIn: text;
+      Result error: _ -> nil
+    ]

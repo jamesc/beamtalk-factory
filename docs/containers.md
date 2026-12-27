@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, still without a network. Nobody can turn containers on yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, and the settings. Nobody can turn containers on yet. See the [steps](#steps).
 
 ## The owner's decisions
 
@@ -65,6 +65,8 @@ documentation. There were two places:
   the ordinary error "no space left".
 - nono needs a home directory in which it can write. Without one it silently doesn't look into connections, so `POST` isn't refused.
   The service has to see nono's certificate before it starts the worker.
+- nono looks into connections to port 443 only. On any other port it gives a host on the list an open line, and has no setting against
+  that. See [section 5](#5-keys-and-hosts) for the rules that close it.
 - nono asks `update.nono.sh` for a newer version when it starts. `NONO_NO_UPDATE_CHECK=1` stops that.
 - The service's user needs `loginctl enable-linger`, and the service `XDG_RUNTIME_DIR`. Podman doesn't start without them.
 
@@ -89,6 +91,10 @@ the server
 **The two containers share a network that leads nowhere else.** The worker's Podman network is made with `--internal` and
 `--disable-dns`. Without the second one the worker could still look up any name on the internet, and so
 send data out in the names. I saw that happen; with both, it was refused.
+
+**nono has a second network**, `factory-outside`, by which it reaches the internet. The kernel lets it reach only port 443 there and
+the name server, and no private address. A third container sets these rules, in about 0.1 s, as soon as nono runs and long before the worker starts. It is the only
+one with a right (`NET_ADMIN`, for the network that it shares with nono), and it runs nothing but `nft` from nono's image.
 
 **The clean stop** is `podman rm --force` by name. It ends everything, also what an agent started with `setsid`,
 which today can outlive its run. Two things follow from what I saw:
@@ -245,6 +251,12 @@ container has. The worker gets a placeholder, a new one for each start, which is
 | Exit check, setup command | packages |
 | Any of them | what the operator adds for the worker |
 
+- **Only port 443.** The addresses of some hosts belong to a provider that has other customers' sites on them. `registry.npmjs.org`,
+  for example, is at Cloudflare, which also takes connections on ports such as 8443. On port 443 nono sees which site is asked for. On another
+  it would only pass on what the worker sends, perhaps to a site of the worker's choice. So the kernel closes all
+  others (tried). This also shuts out plain `http`, and a host whose name leads to a private address, such as a mirror in the
+  company's own network.
+- **Names only.** The operator lists hosts by name. An address, a port or a pattern such as `*.example.com` is refused.
 - **GitHub isn't on the list.** The service clones and pushes. A dependency from GitHub needs an entry by the operator.
 - **MCP servers with a `url`:** their key gets a placeholder in the same way, but only if the operator listed the host.
   The way is the same as for the model, but not tried with an MCP server.
@@ -299,7 +311,8 @@ workers:
   isn't listed under `keys`, its tasks are held, and the reason names the secret.
 - **It never falls back.** If Podman, `catatonit`, nono or the image is missing or has another version, no task starts.
 - **A definition can only ask for less:** `vcpus` and `memoryGb` of its runner count if they are lower than the limits.
-  If they are higher, the definition is refused, with both numbers.
+  If they are higher, the definition is refused, with both numbers. The limit for `vcpus` is what the server has.
+- **`image` and `images` are needed, the rest isn't.** Sizes are written like `10g` or `900m`. `hosts` counts only with `containers`.
 - **The levels stay as they are.** They still keep an agent from doing what nobody asked for. But the wall is now
   the container, so `all` no longer means all of the server.
 
@@ -397,6 +410,7 @@ all files in the image once, so `factory image build` does that at its end.
 | Read the real key | it isn't there |
 | Reach a port of the server, on `127.0.0.1` or its own address | refused, also on the emulated server |
 | Reach a host that isn't on the list, directly or through nono | refused, also on the emulated server |
+| Reach another port of a host on the list, as nono itself | refused, on the emulated server with Podman 5 |
 | Look up a name on the internet | refused, once DNS was off; also on the emulated server |
 | Leave a process behind | it ends with the container |
 

@@ -497,6 +497,12 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    several. The question names files with other contents in an earlier commit. No agent reads the answer to
    decide on the push: `yes` or `approved` pushes, something like `ok` is asked for again,
    anything else doesn't push and becomes the stage's output.
+   *Title and text* (`PullText`) are those of the oldest commit that has only one parent, then the
+   other such commits, then the lines like `Co-Authored-By`. The README says what a cut leaves
+   out first. `PushClone` makes them once, with the offer, and the question and the pull request
+   both take them from there. If a new build makes others for a question that is open, the
+   question is another too, so a yes to the old one is not enough and it asks again. The limit
+   of 4000 characters is the service's own and keeps the question short; GitHub takes 65,536.
 4. **Push** that commit, if a new look finds the same as was shown; else ask again. The
    branch is `factory/<task>`, never forced. Then the pull request is opened.
 
@@ -555,7 +561,11 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
 `ContainerPrograms` starts each program in a new container, with Podman and without root:
 
 - It sees the task's workspace and home directory at the paths that they have outside, and nothing else of
-  the machine. The system is the image's, and read-only. It has no rights and no network.
+  the machine. The system is the image's, and read-only. It has no rights.
+- Its only way to a network is nono, in a container beside it (`NonoLine`). `NonoHosts` has the list: the places of
+  packages for reading, and what the operator adds. nono sees each request, and the kernel lets nono reach no other port than 443 and
+  no private address. If any part of this can't be set up, the program doesn't start.
+- If a check failed, its output names the hosts that were refused.
 - The image is named by its id. Podman never loads one.
 - A start that needs a secret is refused, as is one outside the workspace, or whose workspace or home is a link.
 - Memory and processes are limited by the kernel. If it doesn't, nothing starts. Disk space is measured.
@@ -563,6 +573,12 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
   as one that didn't run.
 - Each container has the task's label. `stop:` removes them until Podman lists none, also after a crash. Before a
   task's files are deleted, both ways are asked whether something still runs.
+
+The settings are the part `containers` of the permissions file and `hosts` of its workers; `ContainersSection` reads
+them into `ContainerSettings`. With that part, a definition whose runner names an image that the operator doesn't list,
+another `arch`, or more memory or processors than there are, is refused; less counts. The file is refused
+as a whole while it has that part, as agents still run outside. For those who build this, the
+variable `FACTORY_UNFINISHED_CONTAINERS=yes` lets it in. That protects nobody.
 
 The tests use a stand-in for `podman`. `ContainerPodmanTest` tries the same with the real one, if
 `FACTORY_TEST_IMAGE` has the id of an image; CI doesn't do that yet.

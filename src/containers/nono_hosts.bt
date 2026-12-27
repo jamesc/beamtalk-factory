@@ -1,0 +1,104 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// NonoHosts — the hosts that nono lets a worker's container reach, and how nono and the kernel are
+/// told. See `docs/containers.md`, "Keys and hosts".
+///
+/// nono looks into connections to port 443 only, and gives an allowed host an open line on any
+/// other port. Others than the host's owner can have sites at the same address there. So the kernel
+/// lets nono reach no other port, and no private address, whatever a name on the list leads to.
+///
+/// ## Examples
+/// ```beamtalk
+/// NonoHosts problemOf: "docs.rs"    // => nil
+/// ```
+typed Object subclass: NonoHosts
+
+  /// Where packages come from. Only for reading.
+  class packages -> List(String) =>
+    #("index.crates.io", "static.crates.io", "registry.npmjs.org", "repo.hex.pm", "builds.hex.pm")
+
+  /// The port of nono in a worker's network.
+  class port -> Integer => 8080
+
+  /// Why this can't be on the list, or nil. An address can't, nor a pattern.
+  class problemOf: host :: String -> String | Nil =>
+    named := host
+      matchesRegex: "^([a-z0-9]([a-z0-9-]\{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]\{0,61}[a-z0-9])?\\z"
+    (named and: [host size < 254])
+      ifTrue: [nil]
+      ifFalse: ["'{host}' is no name of a host, such as docs.rs, in small letters"]
+
+  /// nono's profile: `hosts` for everything, and the packages for reading. Each host has a rule,
+  /// as without one nono wouldn't look into its connections.
+  class profileFor: hosts :: List(String) upstream: proxy :: String | Nil -> String =>
+    reading := self packages reject: [:each | hosts includes: each]
+    allowed := (reading collect: [:each | self allow: each method: "GET"])
+      ++ (hosts collect: [:each | self allow: each method: "*"])
+    network :: Dictionary(String, Object) := #{"allow_domain" => allowed}
+    Json generate: #{
+      "extends" => "default",
+      "meta" => #{"name" => "factory"},
+      "network" => (proxy isNil ifTrue: [network] ifFalse: [network at: "upstream_proxy" put: proxy]
+      )
+    }
+
+  class allow: host :: String method: method :: String -> Dictionary(String, Object) =>
+    #{"domain" => host, "endpoints" => #(#{"method" => method, "path" => "/**"})}
+
+  /// The rules for the packets of nono's container, for `nft`. It is at `inside` in the worker's
+  /// network and finds its name server at `gateway`. `proxy` is an address and a port, or nil.
+  class rulesFor: inside :: String
+      gateway: gateway :: String
+      upstream: proxy :: String | Nil -> String =>
+    known := "ct state established,related accept"
+    private := "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3"
+    way := proxy isNil
+      ifTrue: [#()]
+      ifFalse: [
+        #[address, port] := (proxy split: ":") asArray
+        #("ip daddr {address} tcp dport {port} accept")
+      ]
+    (#(
+      "table inet factory \{",
+      "chain in \{ type filter hook input priority 0; policy drop;",
+      "iif lo accept",
+      known,
+      "ip daddr {inside} tcp dport {self port} accept",
+      "}",
+      "chain out \{ type filter hook output priority 0; policy drop;",
+      "oif lo accept",
+      known,
+      "ip daddr {gateway} udp dport 53 accept",
+      "ip daddr {gateway} tcp dport 53 accept"
+    ) ++ way
+      ++ #(
+        "ip daddr \{ {private} } drop",
+        "ip6 daddr != 2000::/3 drop",
+        "tcp dport 443 accept",
+        "}",
+        "}",
+        ""
+      )
+    ) join: "\n"
+
+  /// What nono's log says it refused, for a person: at most 5 hosts. The names come from the
+  /// worker.
+  class refusedIn: log :: String -> String | Nil =>
+    lines := log lines select: [:line | line includesSubstring: " proxy request denied "]
+    found :: List(String) := #()
+    lines do: [:line |
+      host := self hostIn: line
+      reading := line includesSubstring: "denial_category=endpoint_policy"
+      text := host isNil
+        ifTrue: [nil]
+        ifFalse: [reading ifTrue: ["{host} (allowed for reading only)"] ifFalse: [host]]
+      (text isNil or: [found includes: text]) ifFalse: [found := found add: text]
+    ]
+    more := found size > 5 ifTrue: [" and {found size - 5} more"] ifFalse: [""]
+    found isEmpty ifTrue: [nil] ifFalse: ["{(found take: 5) join: ", "}{more}"]
+
+  class hostIn: line :: String -> String | Nil =>
+    parts := line split: " host="
+    host := parts size < 2 ifTrue: [""] ifFalse: [((parts at: 2) split: " ") first]
+    (host matchesRegex: "^[A-Za-z0-9.:_-]\{1,100}\\z") ifTrue: [host] ifFalse: [nil]

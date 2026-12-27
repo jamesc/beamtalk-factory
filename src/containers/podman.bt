@@ -36,18 +36,71 @@ typed Value subclass: Podman
     self run: words timeout: 60000
 
   run: words :: List(String) timeout: ms :: Integer -> Result(String, String) =>
+    self run: words timeout: ms withErrors: false
+
+  /// The last lines that a container printed, errors too.
+  logOf: name :: String lines: count :: Integer -> Result(String, String) =>
+    self run: #("logs", "--tail={count}", name) timeout: 60000 withErrors: true
+
+  run: words :: List(String)
+      timeout: ms :: Integer
+      withErrors: isBoth :: Boolean -> Result(String, String) =>
     // The shell fills in the values, so they are in no command line.
     given := Podman environment keys sort collect: [:name | "{name}=""${name}"""]
     command := (#("env", "-i") ++ given
       ++ (#(self.program) ++ words collect: [:word | TreeRemoval quoted: word])
     ) join: " "
-    // What it prints goes straight on, its errors only if it fails.
-    script := "\{ err=$( \{ {command} </dev/null >&4; } 2>&1 ); code=$?; } 4>&1; [ $code = 0 ] || printf '\\n%s' ""$err""; printf '\\nexit %s' ""$code"""
+    withoutErrors := isBoth ifTrue: ["false"] ifFalse: ["[ $code = 0 ]"]
+    // Its words go to files. What `podman start` leaves running would keep a pipe open, and the
+    // shell would wait for that.
+    script := #(
+      "d=$(mktemp -d) || exit",
+      "{command} </dev/null >""$d/out"" 2>""$d/err""; code=$?",
+      "cat ""$d/out""; {withoutErrors} || \{ echo; cat ""$d/err""; }",
+      "rm -r -- ""$\{d:?}""; printf '\\nexit %s' ""$code"""
+    ) join: "\n"
     said := [OS run: script timeout: ms] on: Error do: [:e | ^Result error: e message]
     lines := said lines
     lines isEmpty ifTrue: [^Result error: "it said nothing"]
     output := ((lines take: lines size - 1) join: "\n") trim
     lines last =:= "exit 0" ifTrue: [Result ok: output] ifFalse: [Result error: output]
+
+  /// Removes what one start made: its containers, and their network if there is one. Answers
+  /// whether nothing of it is left within 30 seconds.
+  remove: name :: String network: hasNetwork :: Boolean -> Boolean =>
+    deadline := (Time monotonic: #millisecond) + 30000
+    gone := self isGone: name network: hasNetwork
+    [gone or: [(Time monotonic: #millisecond) >= deadline]] whileFalse: [
+      Timer sleep: 100
+      gone := self isGone: name network: hasNetwork
+    ]
+    gone
+
+  /// Asks for what is left, and has that removed. Only a full answer counts: `podman container
+  /// exists` fails for other reasons too.
+  isGone: name :: String network: hasNetwork :: Boolean -> Boolean =>
+    all := #("ps", "--all", "--quiet", "--no-trunc", "--filter")
+    (self run: all ++ #("name=^{name}(-nono|-rules)?$")) match: [
+      Result ok: "" ->
+        hasNetwork not
+          or: [self isGoneAfter: #("network", "ls", "--quiet", "--filter", "name=^{name}$")];
+      Result ok: ids -> [
+        self run: #("rm", "--force", "--time=0") ++ ids lines
+        false
+      ] value;
+      Result error: _ -> false
+    ]
+
+  /// The same for the networks that these words list.
+  isGoneAfter: listing :: List(String) -> Boolean =>
+    (self run: listing) match: [
+      Result ok: "" -> true;
+      Result ok: ids -> [
+        self run: #("network", "rm") ++ ids lines
+        false
+      ] value;
+      Result error: _ -> false
+    ]
 
   /// The containers with the label `name` and, unless that is nil, this value: `{id, value}` of
   /// each, also of those that don't run.

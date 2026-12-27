@@ -9,7 +9,7 @@
 /// - Of the machine it sees the task's workspace and home directory, and nothing else. The rest of
 ///   the system is that of the image, and read-only but for `/tmp`.
 /// - It isn't root, has no rights, and can't get any (`no-new-privileges`).
-/// - It has no network.
+/// - It has no network, but for a line to nono if its box has an image for that (`NonoLine`).
 /// - The image is named by its id, and never fetched. So a definition can't name one.
 /// - It gets no variable of the service. Those that it does get are in a file for Podman, and not
 ///   in Podman's own environment, where a name such as `CONTAINER_HOST` would mean something.
@@ -42,16 +42,23 @@ typed Value subclass: ContainerPrograms
     why isNil ifFalse: [^self refuse: why]
     id := (Uuid v4) asString replaceAll: "-" with: ""
     folder := "{self folder}/{id}"
-    values := self environmentOf: program in: box
+    name := "factory-{id}"
+    line := self lineFor: box name: name folder: folder timeoutMs: program timeoutMs
+    ways := line isNil ifTrue: [#{}] ifFalse: [line environment]
+    values := (self environmentOf: program in: box) merge: ways
     made := self make: folder for: box environment: values
     made isError ifTrue: [
       self clear: folder
       ^self refuse: "its files can't be written: {made error hint ifNil: [made error message]}"
     ]
-    name := "factory-{id}"
+    network := line isNil ifTrue: [Result ok: #("--network=none")] ifFalse: [line start]
+    network isError ifTrue: [
+      (self.podman remove: name network: line notNil) ifTrue: [self clear: folder]
+      ^self refuse: network error
+    ]
     given := #("-c", self launcher, program log, "{box limits diskBytes div: 1024}", folder, name)
       ++ #("{self.diskEvery}", box workspace, box home, self.podman program)
-    words := (self wordsFor: box name: name folder: folder in: program directory)
+    words := (self wordsFor: box name: name folder: folder in: program directory) ++ network unwrap
       ++ (self limitsFor: box timeoutMs: program timeoutMs)
       ++ #(box image, "/bin/sh", "-c", self reporter, "factory", program program)
       ++ program arguments
@@ -60,7 +67,8 @@ typed Value subclass: ContainerPrograms
       args: given ++ words
       cleanEnv: Podman environment
       dir: folder
-    opened isError ifTrue: [self clear: folder]
+    opened isError
+      ifTrue: [(self.podman remove: name network: line notNil) ifTrue: [self clear: folder]]
     opened map: [:process |
       ContainerProgram new: #{
         #process => process,
@@ -69,9 +77,26 @@ typed Value subclass: ContainerPrograms
         #folder => folder,
         #log => program log,
         #limits => box limits,
-        #podman => self.podman
+        #podman => self.podman,
+        #line => line
       }
     ]
+
+  lineFor: box :: ContainerBox
+      name: name :: String
+      folder: folder :: String
+      timeoutMs: ms :: Integer -> NonoLine | Nil =>
+    image := box nono
+    image isNil ifTrue: [^nil]
+    NonoLine new: #{
+      #podman => self.podman,
+      #name => name,
+      #folder => folder,
+      #box => box,
+      #image => image,
+      // Longer than the worker's container.
+      #seconds => (ms div: 1000) + 120
+    }
 
   refuse: why :: String -> Result(ContainerProgram, Exception) =>
     Result error: (self failure: "no container can be started: {why}")
@@ -138,7 +163,6 @@ typed Value subclass: ContainerPrograms
       "--pull=never",
       "--name={name}",
       "--label={ContainerPrograms label}={box mark}",
-      "--network=none",
       "--http-proxy=false",
       "--env-host=false",
       "--env-file={folder}/env",
@@ -167,14 +191,15 @@ typed Value subclass: ContainerPrograms
   /// which comes first.
   limitsFor: box :: ContainerBox timeoutMs: ms :: Integer -> List(String) =>
     memory := box limits memoryBytes
-    #(
-      // The same for both means that nothing is swapped.
-      "--memory={memory}",
-      "--memory-swap={memory}",
-      "--pids-limit={box limits processes}",
-      "--ulimit=core=0:0",
-      "--timeout={(ms div: 1000) + 60}"
-    )
+    cpus := box limits cpus isNil ifTrue: [#()] ifFalse: [#("--cpus={box limits cpus}")]
+    cpus ++ #(
+        // The same for both means that nothing is swapped.
+        "--memory={memory}",
+        "--memory-swap={memory}",
+        "--pids-limit={box limits processes}",
+        "--ulimit=core=0:0",
+        "--timeout={(ms div: 1000) + 60}"
+      )
 
   /// The shell outside, which starts Podman: as in `LocalPrograms` it first prints its process id,
   /// and sends the output to the log. While the container runs, it measures the task's files, with
@@ -240,7 +265,15 @@ typed Value subclass: ContainerPrograms
           ]
           self.podman run: #("rm", "--force", "--time=0") ++ ids
         ]
-        left isEmpty
+        left isEmpty and: [
+          self.podman isGoneAfter: #(
+            "network",
+            "ls",
+            "--quiet",
+            "--filter",
+            "label={ContainerPrograms label}={label}"
+          )
+        ]
       ] value
     ]
 
@@ -294,7 +327,10 @@ typed Value subclass: ContainerPrograms
     found :: List(String) := #()
     rootless
       ifFalse: [found := found add: "Podman runs as root here; the service needs a user of its own"]
-    absent := #("memory", "pids") reject: [:each | limits includes: each]
+    box := self.box
+    isShared := box isNil or: [box limits cpus isNil]
+    wanted := isShared ifTrue: [#("memory", "pids")] ifFalse: [#("memory", "pids", "cpu")]
+    absent := wanted reject: [:each | limits includes: each]
     absent isEmpty
       ifFalse: [found := found add: "Podman can't limit {absent join: " and "} for this user"]
     found

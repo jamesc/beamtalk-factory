@@ -46,6 +46,12 @@ typed Object subclass: PermissionsFile
   /// directories it must not be in, each with what it is.
   class read: path :: String
       outside: forbidden :: Dictionary(String, String) -> Result(AgentPermissions, List(String)) =>
+    self read: path outside: forbidden unfinished: false
+
+  /// With `unfinished` the part `containers` is read too, see `ContainersSection`.
+  class read: path :: String
+      outside: forbidden :: Dictionary(String, String)
+      unfinished: unfinished :: Boolean -> Result(AgentPermissions, List(String)) =>
     inside := forbidden keys sort select: [:what | RealPath is: path in: (forbidden at: what)]
     inside isEmpty ifFalse: [
       ^Result error: (inside collect: [:what |
@@ -61,7 +67,7 @@ typed Object subclass: PermissionsFile
       )
     ]
     (File readAll: path) match: [
-      Result ok: text -> self parse: text;
+      Result ok: text -> self parse: text unfinished: unfinished;
       Result error: e -> Result error: #(self whyUnreadable: (RealPath of: path) kind: e kind)
     ]
 
@@ -108,9 +114,13 @@ typed Object subclass: PermissionsFile
     ]
 
   class parse: text :: String -> Result(AgentPermissions, List(String)) =>
+    self parse: text unfinished: false
+
+  class parse: text :: String
+      unfinished: unfinished :: Boolean -> Result(AgentPermissions, List(String)) =>
     // An empty file is most likely one that was not finished.
     (YamlFile parse: text path: "permissions" lineOffset: 0 allowEmpty: false) match: [
-      Result ok: map -> self from: map;
+      Result ok: map -> self from: map unfinished: unfinished;
       Result error: errors -> Result error: (errors collect: [:e :: LoadError | self lineFor: e])
     ]
 
@@ -124,8 +134,13 @@ typed Object subclass: PermissionsFile
     ]
     e line isNil ifTrue: [what] ifFalse: ["line {e line}: {what}"]
 
-  class from: map :: Dictionary -> Result(AgentPermissions, List(String)) =>
+  class from: whole :: Dictionary
+      unfinished: unfinished :: Boolean -> Result(AgentPermissions, List(String)) =>
+    hasContainers := whole includesKey: "containers"
+    map := whole removeKey: "containers"
     problems := self strangeKeysIn: map known: #("default", "workers", "push") at: "the file"
+    (hasContainers and: [unfinished not]) ifTrue: [problems := problems add: self notYet]
+    hosts :: Dictionary(String, Object) := #{}
     default := AgentPermission edit
     (map includesKey: "default") ifTrue: [
       (self permission: (map at: "default") at: "'default'") match: [
@@ -149,7 +164,13 @@ typed Object subclass: PermissionsFile
         (self isName: name)
           ifFalse: [problems := problems add: "key {n} of 'workers' is not the name of a worker"]
           ifTrue: [
-            (self permission: (given at: name) at: "worker '{name}'") match: [
+            entry := given at: name
+            // Without containers there is no such key.
+            (hasContainers and: [self hasHosts: entry]) ifTrue: [
+              hosts := hosts at: name put: (entry at: "hosts")
+              entry := entry removeKey: "hosts"
+            ]
+            (self permission: entry at: "worker '{name}'") match: [
               Result ok: p -> workers := workers at: name put: p;
               Result error: found -> problems := problems ++ found
             ]
@@ -162,12 +183,31 @@ typed Object subclass: PermissionsFile
         #{}
       ] value
     ]
-    problems isEmpty
-      ifTrue: [
-        Result
-          ok: (AgentPermissions new: #{#default => default, #workers => workers, #pushes => pushes})
+    containers :: ContainerSettings | Nil := nil
+    (hasContainers and: [unfinished]) ifTrue: [
+      (ContainersSection from: (whole at: "containers") hosts: hosts) match: [
+        Result ok: found -> containers := found;
+        Result error: found -> problems := problems ++ found
       ]
-      ifFalse: [Result error: problems]
+    ]
+    problems isEmpty ifFalse: [^Result error: problems]
+    Result ok: (AgentPermissions new: #{
+      #default => default,
+      #workers => workers,
+      #pushes => pushes,
+      #containers => containers
+    }
+    )
+
+  /// Half a wall would be taken for a whole one.
+  class notYet -> String =>
+    "'containers' can't be used yet, as agents would still run outside of them; take it out of the file"
+
+  class hasHosts: entry :: Object -> Boolean =>
+    entry match: [
+      d :: Dictionary -> d includesKey: "hosts";
+      _ -> false
+    ]
 
   class pushesIn: map :: Dictionary -> Result(Dictionary(String, PushPermission), List(String)) =>
     (map includesKey: "push") ifFalse: [^Result ok: #{}]
