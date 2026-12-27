@@ -1,0 +1,137 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ContainerProgram — a program that `ContainerPrograms` has started in a container.
+///
+/// What is outside is only the command `podman run`. If that is killed, the container goes on, so
+/// it is always ended by its name.
+typed Value subclass: ContainerProgram
+  /// The shell with `podman run`.
+  field: process :: Subprocess
+  field: group :: ProcessGroup | Nil = nil
+  /// That of the container.
+  field: name :: String
+  /// The directory of this start.
+  field: folder :: String
+  field: log :: String
+  field: limits :: ContainerLimits
+  field: podman :: Podman
+
+  /// It prints nothing here, so a line only comes with its end.
+  wait: ms :: Integer -> Boolean =>
+    self.process readLine: ms
+    self.process exitCode notNil
+
+  kill -> Boolean =>
+    (self.podman run: #("kill", "--signal=KILL", self.name)) isOk
+
+  /// Ends the container too, whatever it does with a signal; no `kill` is needed before. First the
+  /// command goes: while it runs, it could still make the container.
+  end -> Boolean =>
+    [self.process close] on: Error do: [:_ | [self.process kill] on: Error do: [:e | nil]]
+    group := self.group
+    // Within 4 seconds, or it is killed.
+    (group isNil or: [group awaitGone]) ifFalse: [
+      group kill
+      group awaitGone
+    ]
+    deadline := (Time monotonic: #millisecond) + 30000
+    gone := self isGone
+    [gone or: [(Time monotonic: #millisecond) >= deadline]] whileFalse: [
+      Erlang timer sleep: 100
+      gone := self isGone
+    ]
+    // Else its files stay, so that `stop:` finds them.
+    gone and: [(TreeRemoval delete: self.folder) isOk]
+
+  /// Removes the container if Podman still has it.
+  isGone -> Boolean =>
+    // Only a full answer counts: `podman container exists` fails for other reasons too.
+    asked := self.podman run: #(
+      "ps",
+      "--all",
+      "--quiet",
+      "--no-trunc",
+      "--filter",
+      "name=^{self.name}$"
+    )
+    asked match: [
+      Result ok: "" -> true;
+      Result ok: _ -> [
+        self.podman run: #("rm", "--force", "--time=0", self.name)
+        false
+      ] value;
+      Result error: _ -> false
+    ]
+
+  // --- Its end ---
+
+  /// Nil while it runs.
+  ending -> ProgramEnd | Nil =>
+    code := self.process exitCode
+    code isNil ifTrue: [^nil]
+    ((File readAll: "{self.folder}/why") valueOr: "") trim =:= "disk" ifTrue: [
+      size := ContainerLimits textOf: self.limits diskBytes
+      ^self
+        ended: #disk
+        code: code
+        text: "the files of the task passed the limit of {size} of disk space"
+    ]
+    memory := ContainerLimits textOf: self.limits memoryBytes
+    self report match: [
+      #[_, kills, refused] -> [
+        (code =:= 137 and: [kills > 0]) ifTrue: [
+          ^self ended: #memory code: code text: "it needed more memory than the limit of {memory}"
+        ]
+        notes :: List(String) := #()
+        kills > 0 ifTrue: [
+          notes := notes add: "it came to the limit of {memory} of memory, and the largest program was ended {kills} times"
+        ]
+        refused > 0 ifTrue: [
+          notes := notes add: "it came to the limit of {self.limits processes} processes and threads, and {refused} could not start"
+        ]
+        (code =:= 0 or: [notes isEmpty])
+          ifTrue: [ProgramEnd new: #{#exitCode => code}]
+          ifFalse: [
+            ProgramEnd new: #{
+              #exitCode => code,
+              #note => "[the container of this command: {notes join: "; "}]"
+            }
+          ]
+      ] value;
+      _ ->
+        code =:= 137
+          ifTrue: [
+            self
+              ended: #memory
+              code: code
+              text: "its whole container was killed, most likely as it needed more memory than the limit of {memory}"
+          ]
+          ifFalse: [
+            self
+              ended: #failed
+              code: code
+              text: "Podman could not run its container: {self lastLine}"
+          ]
+    ]
+
+  ended: why :: ProgramEndReason code: code :: Integer text: text :: String -> ProgramEnd =>
+    ProgramEnd new: #{#why => why, #exitCode => code, #text => text}
+
+  /// `#[code, kills, refused]` as the shell in the container wrote it, or nil. The container has
+  /// ended, so nobody changes the file any more, but it can be anything.
+  report -> Array(Integer) | Nil =>
+    path := "{self.folder}/report/end"
+    small := (File info: path) match: [
+      Result ok: info -> info type =:= #file and: [info size < 60];
+      _ -> false
+    ]
+    text := small ifTrue: [((File readAll: path) valueOr: "") trim] ifFalse: [""]
+    (text matchesRegex: "^[0-9]\{1,9} [0-9]\{1,9} [0-9]\{1,9}\\z") ifFalse: [^nil]
+    ((text split: " ") collect: [:each | each asInteger]) asArray
+
+  /// Podman's own words come last.
+  lastLine -> String =>
+    lines := (OS run: "tail -c 2000 {TreeRemoval quoted: self.log}" timeout: 10000) lines
+      reject: [:line | line trim isEmpty]
+    lines isEmpty ifTrue: ["it didn't say why"] ifFalse: [lines last take: 500]

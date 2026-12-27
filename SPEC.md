@@ -546,6 +546,27 @@ What stays open:
 - **Deleting on macOS.** A test with such a swap passes there too, but how its `rm` goes through directories was not
   examined. So there it rests on nothing running.
 
+### Checks and setup commands in containers
+
+Not usable yet: nothing turns it on, and the permissions file refuses it. See
+[containers](docs/containers.md) for the design and its steps.
+
+What a worker starts goes through `Programs`. `LocalPrograms` starts it as the service's user;
+`ContainerPrograms` starts each program in a new container, with Podman and without root:
+
+- It sees the task's workspace and home directory at the paths that they have outside, and nothing else of
+  the machine. The system is the image's, and read-only. It has no rights and no network.
+- The image is named by its id. Podman never loads one.
+- A start that needs a secret is refused, as is one outside the workspace, or whose workspace or home is a link.
+- Memory and processes are limited by the kernel. If it doesn't, nothing starts. Disk space is measured.
+- A check that came to such a limit, or whose container didn't start, says nothing about the work. So it counts
+  as one that didn't run.
+- Each container has the task's label. `stop:` removes them until Podman lists none, also after a crash. Before a
+  task's files are deleted, both ways are asked whether something still runs.
+
+The tests use a stand-in for `podman`. `ContainerPodmanTest` tries the same with the real one, if
+`FACTORY_TEST_IMAGE` has the id of an image; CI doesn't do that yet.
+
 ### Tasks that wait for others
 
 `factory start --after 12,13` starts a task that waits for tasks of the same factory. It

@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1, 2 and 4 are built; nobody can turn containers on yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, still without a network. Nobody can turn containers on yet. See the [steps](#steps).
 
 ## The owner's decisions
 
@@ -51,7 +51,22 @@ documentation. There were two places:
 | Resuming a Claude session in a new container | Tried here: works, also after `kill` in the middle of a turn. Without the old home directory: "No conversation found" |
 | Codex 0.180.0's own sandbox | Tried here: works in the worker's container. Its helper `bwrap` also worked on the emulated server |
 | Limits for memory, processes and CPU | Tried on the emulated server: work |
-| Podman 5, ARM, a real Claude or Codex account, a whole task of the factory | **Not tried** |
+| The same with Podman 5.4 on Debian 13, by hand and as a service of systemd | Tried before step 5: works, see below |
+| ARM, a real Claude or Codex account, a whole task of the factory | **Not tried** |
+
+**What Podman 5 showed** (5.4.2 with `crun`, `netavark` and `pasta`, on Debian 13 here and in an emulated machine). Every attempt of
+[section 10](#10-how-safe-it-is) was refused there too. These have to be built around:
+
+- If systemd ends the whole service, the first `podman rm --force` ends the container's programs but fails, and only the second removes
+  it. So `stop:` asks until Podman lists nothing.
+- If the user may set no limits, Podman without root starts the container without them and goes on. So the shell in the container
+  looks first whether the kernel limits it, and starts nothing if not.
+- What is in `/tmp` counts as memory, and a full memory kills the whole container. So `/tmp` gets half of the limit, and a program gets
+  the ordinary error "no space left".
+- nono needs a home directory in which it can write. Without one it silently doesn't look into connections, so `POST` isn't refused.
+  The service has to see nono's certificate before it starts the worker.
+- nono asks `update.nono.sh` for a newer version when it starts. `NONO_NO_UPDATE_CHECK=1` stops that.
+- The service's user needs `loginctl enable-linger`, and the service `XDG_RUNTIME_DIR`. Podman doesn't start without them.
 
 ## 1. What runs where
 
@@ -109,15 +124,17 @@ Small, so that Kubernetes could stand behind it, though that isn't planned:
 
 | Message | What it does |
 |---|---|
-| `start:` | Starts one program and answers a handle with its input, output and exit code. It is given: the program and its arguments, the directory, the environment, the mounts and whether each is writable, the hosts, the names of the keys, the limits, and a label |
+| `start:` | Starts one program and answers a handle with its exit code. It is given: the program and its arguments, the directory, the environment, the names of the keys, and a label |
 | `stop:` | Ends all with this label, and answers once nothing is left |
 | `leftovers` | The labels of all that still runs |
 | `ended:` | Why it ended: exit code, memory, processes, time or a stop |
+| `runsHere` | Whether they are programs of this machine, so that one can look for them before |
 | `missing` | What this machine lacks, for `factory check` |
 | `wordsForAgentIn:environment:` | The words to put before an agent's command, see below |
 
-Two classes have it: one that starts programs as today (`LocalPrograms`), and one for Podman, which isn't built yet. The mounts, hosts,
-names of keys and limits come to `start:` with that one.
+Two classes have it: one that starts programs as today (`LocalPrograms`), and one for Podman (`ContainerPrograms`). What is the same for all
+containers of a task isn't given to `start:` but to the second class when it is made: the files, the image and the limits
+(`ContainerBox`). So a start can't ask for a mount.
 
 **What stays in `LocalRunner`:** the names of workspaces, the clone, the order of the setup commands, deadlines, the log and
 the masking. Only the place where it opens a `Subprocess`, and how it kills one, move behind the interface.
@@ -125,7 +142,9 @@ the masking. Only the place where it opens a `Subprocess`, and how it kills one,
 **Agents** are started by the package `beamtalk-agents`, which opens the program itself. It gets one new option, words to put before the
 command. With these it starts `podman run ... claude ...`, and talks to it as before.
 
-**No key or variable is on a command line.** `podman run --env NAME`, without a value, takes it from the environment (tried).
+**No key or variable is on a command line.** Podman gets the variables in a file that only the service's user can read. `--env NAME`,
+without a value, would take it from Podman's own environment. But there a name such as `CONTAINER_HOST` means something to
+Podman, and the names come from a definition.
 
 *Alternative:* the whole service in a container, with today's code. That is little work and protects the server. But then the
 agents are in there with the service's keys, and with each other.
@@ -136,7 +155,9 @@ agents are in there with the service's keys, and with each other.
   MCP settings and in Claude's sessions stay right.
 - **Owner:** all files belong to the service's user, seen from both sides (`--userns=keep-id`, tried). Without that setting
   a worker could make files that the service can't delete; I did. The worker isn't root in its container either.
-- **A home directory for each worker of a task**, under `<FACTORY_DATA>/homes`. Sessions are in there, so resuming needs it. It is
+- **One home directory for the setup commands and checks of a task**, beside its workspace. What a setup command puts there
+  has to be found by the checks of every worker, and it runs only once for a task.
+- **A home directory for each agent of a task** (step 7). Sessions are in there, so resuming needs it. It is
   deleted with the workspace. The operator's own `~/.claude` and `~/.codex` are no longer used, nor
   their settings.
 - **The file with a worker's MCP settings** is the only other thing that is mounted, to be read only. It has placeholders in it.
@@ -341,8 +362,8 @@ No task starts. See "A server" in the README.
   the limit that comes out.
 - **How the service knows that memory ran out:** not from Podman, whose `OOMKilled` was `false` although the limit had
   killed the program. A small shell around the command reads the kernel's own count at the end (tried).
-- **Disk is no hard limit.** Rootless Podman can't set one for a mounted directory. The service measures a task's files while it runs and
-  stops it above the limit. A fast writer can pass it before that. So put `FACTORY_DATA` on a partition of its own, and
+- **Disk is no hard limit.** Rootless Podman can't set one for a mounted directory. The service measures a task's files every 20 seconds and
+  stops it above the limit. A fast writer can pass it before that, and a file that is deleted but still open isn't seen. So put `FACTORY_DATA` on a partition of its own, and
   then a full disk can't stop the server.
 
 ## 9. What it costs
@@ -425,5 +446,5 @@ S is a small pull request, M a normal one, L several. The issues are those of th
 - **Steps 1 to 3 change nothing that a user sees**, and are useful without the rest.
 - **Until step 7 is done, `containers` in the permissions file is refused.** So nobody relies on half a wall.
 - **nono comes before the agents**, which can't work without the model. This differs from the epic's order.
-- **To try first on the real server**, before step 5: Podman 5, whose network differs, the limits for a service
-  that systemd starts (its user needs `loginctl enable-linger`; read), and a real token through nono with one short question.
+- **To try first on the real server**, before step 7: a real token through nono with one short question. Podman 5 and the limits for a
+  service that systemd starts were tried in an emulated machine, see [above](#how-sure-this-is).

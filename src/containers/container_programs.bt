@@ -1,0 +1,304 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ContainerPrograms — runs each program in a new container of its own, with Podman and without
+/// root. It is the second way of `Programs`; see `docs/containers.md`.
+///
+/// Nobody can turn it on yet. An agent will have written what runs in there, so:
+///
+/// - Of the machine it sees the task's workspace and home directory, and nothing else. The rest of
+///   the system is that of the image, and read-only but for `/tmp`.
+/// - It isn't root, has no rights, and can't get any (`no-new-privileges`).
+/// - It has no network.
+/// - The image is named by its id, and never fetched. So a definition can't name one.
+/// - It gets no variable of the service. Those that it does get are in a file for Podman, and not
+///   in Podman's own environment, where a name such as `CONTAINER_HOST` would mean something.
+///
+/// Each start has a directory in `<data>/containers`: that file, and what the container leaves
+/// about its end. Without `containers` in the data directory, no container was ever started there,
+/// and Podman isn't asked for anything.
+typed Value subclass: ContainerPrograms
+  /// The data directory, without links.
+  field: data :: String
+  /// What the containers get. Nil only to `stop:` them and to list `leftovers`.
+  field: box :: ContainerBox | Nil = nil
+  field: podman :: Podman = Podman new
+  /// Seconds between two looks at the disk.
+  field: diskEvery :: Integer = 20
+
+  /// The label with the task.
+  class label -> String => "factory.task"
+
+  /// Where a container finds the directory for its report.
+  class reportDir -> String => "/run/factory"
+
+  runsHere -> Boolean => false
+
+  // --- Starting ---
+  start: program :: ProgramStart -> Result(ContainerProgram, Exception) =>
+    box := self.box
+    box isNil ifTrue: [^self refuse: "it isn't known what the container is to have"]
+    why := box problem ifNil: [self problemOf: program in: box]
+    why isNil ifFalse: [^self refuse: why]
+    id := (Uuid v4) asString replaceAll: "-" with: ""
+    folder := "{self folder}/{id}"
+    values := self environmentOf: program in: box
+    made := self make: folder for: box environment: values
+    made isError ifTrue: [
+      self clear: folder
+      ^self refuse: "its files can't be written: {made error hint ifNil: [made error message]}"
+    ]
+    name := "factory-{id}"
+    given := #("-c", self launcher, program log, "{box limits diskBytes div: 1024}", folder, name)
+      ++ #("{self.diskEvery}", box workspace, box home, self.podman program)
+    words := (self wordsFor: box name: name folder: folder in: program directory)
+      ++ (self limitsFor: box timeoutMs: program timeoutMs)
+      ++ #(box image, "/bin/sh", "-c", self reporter, "factory", program program)
+      ++ program arguments
+    opened := Subprocess
+      open: "/bin/sh"
+      args: given ++ words
+      cleanEnv: Podman environment
+      dir: folder
+    opened isError ifTrue: [self clear: folder]
+    opened map: [:process |
+      ContainerProgram new: #{
+        #process => process,
+        #group => (LocalPrograms new groupOf: process within: program timeoutMs),
+        #name => name,
+        #folder => folder,
+        #log => program log,
+        #limits => box limits,
+        #podman => self.podman
+      }
+    ]
+
+  refuse: why :: String -> Result(ContainerProgram, Exception) =>
+    Result error: (self failure: "no container can be started: {why}")
+
+  failure: hint :: String -> Exception =>
+    FactoryError kind: #resource_error class: #ContainerPrograms selector: #start: hint: hint
+
+  problemOf: program :: ProgramStart in: box :: ContainerBox -> String | Nil =>
+    program keys isEmpty ifFalse: [
+      ^"it would need {program keys join: ", "}, and no secret can be given to a container yet"
+    ]
+    dir := program directory
+    inside := "{dir}/" startsWith: "{box workspace}/"
+    (inside and: [("{dir}/" includesSubstring: "/../") not])
+      ifFalse: [^"{dir} isn't in the workspace of the task"]
+    names := (self environmentOf: program in: box)
+    bad := names keys asList reject: [:name |
+      (LocalRunner isShellName: name) and: [((names at: name) matchesRegex: "[\\n\\r\\x00]") not]
+    ]
+    bad isEmpty ifTrue: [nil] ifFalse: ["a variable has a name or value that Podman can't be given"]
+
+  /// Those of the machine mean nothing in there, and the image has its own.
+  environmentOf: program :: ProgramStart in: box :: ContainerBox -> Dictionary(String, String) =>
+    left := LocalRunner passedEnvNames add: "GIT_TEMPLATE_DIR"
+    values := program environment values
+    kept := values keys asList reject: [:name | left includes: name]
+    kept inject: #{"HOME" => box home} into: [:all :name | all at: name put: (values at: name)]
+
+  /// Only the service's user can look into any of it.
+  make: folder :: String
+      for: box :: ContainerBox
+      environment: values :: Dictionary(String, String) -> Result(Object, Exception) =>
+    lines := values keys sort collect: [:name | "{name}={values at: name}\n"]
+    (self privateDir: self folder) andThen: [:_ | self privateDir: folder]
+      |> andThen: [:_ | self privateDir: "{folder}/report"]
+      // Before, so that nothing is made or changed behind a link; after, as only then it is there.
+      |> andThen: [:_ | self plain: box home]
+      |> andThen: [:_ | self privateDir: box home]
+      |> andThen: [:_ | self plain: box home]
+      |> andThen: [:_ | File writeAll: "{folder}/task" contents: box mark]
+      |> andThen: [:_ | File writeAll: "{folder}/env" contents: (lines join: "")]
+
+  privateDir: path :: String -> Result(Object, Exception) =>
+    (File mkdirAll: path) andThen: [:_ | File setMode: path mode: 8r700]
+
+  /// Podman would follow a link, and the container would get what it leads to.
+  plain: path :: String -> Result(Object, Exception) =>
+    (RealPath of: path) =:= path
+      ifTrue: [Result ok: path]
+      ifFalse: [Result error: (self failure: "{path} is a link or lies behind one")]
+
+  /// What each container has, whatever it is for. Much of it is Podman's default, but the settings
+  /// of a machine can change that.
+  wordsFor: box :: ContainerBox
+      name: name :: String
+      folder: folder :: String
+      in: directory :: String -> List(String) =>
+    #(
+      "run",
+      "--rm",
+      // Podman itself is to end at a signal, not what runs in the container.
+      "--sig-proxy=false",
+      "--init",
+      "--pull=never",
+      "--name={name}",
+      "--label={ContainerPrograms label}={box mark}",
+      "--network=none",
+      "--http-proxy=false",
+      "--env-host=false",
+      "--env-file={folder}/env",
+      "--privileged=false",
+      "--userns=keep-id:uid=1000,gid=1000",
+      "--user=1000:1000",
+      "--cap-drop=all",
+      "--security-opt=no-new-privileges",
+      "--pid=private",
+      "--ipc=private",
+      "--uts=private",
+      "--cgroupns=private",
+      "--read-only",
+      "--read-only-tmpfs=false",
+      "--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size={box limits tmpBytes}",
+      // Else Podman keeps all that is printed a second time.
+      "--log-driver=none",
+      "--entrypoint=",
+      "--volume={box workspace}:{box workspace}:rw,nosuid,nodev",
+      "--volume={box home}:{box home}:rw,nosuid,nodev",
+      "--volume={folder}/report:{ContainerPrograms reportDir}:rw,nosuid,nodev,noexec",
+      "--workdir={directory}"
+    )
+
+  /// The time is only for a container whose service is gone: the runner has its own deadline,
+  /// which comes first.
+  limitsFor: box :: ContainerBox timeoutMs: ms :: Integer -> List(String) =>
+    memory := box limits memoryBytes
+    #(
+      // The same for both means that nothing is swapped.
+      "--memory={memory}",
+      "--memory-swap={memory}",
+      "--pids-limit={box limits processes}",
+      "--ulimit=core=0:0",
+      "--timeout={(ms div: 1000) + 60}"
+    )
+
+  /// The shell outside, which starts Podman: as in `LocalPrograms` it first prints its process id,
+  /// and sends the output to the log. While the container runs, it measures the task's files, with
+  /// `podman unshare` as that can also look into a directory that the container closed.
+  launcher -> String =>
+    #(
+      "echo $$; log=$0 most=$1 folder=$2 name=$3 every=$4 work=$5 home=$6; shift 6",
+      "exec >>""$log"" 2>&1 </dev/null",
+      "watch() \{ trap 'kill $s; exit' TERM; while :; do sleep $every & s=$!; wait $s",
+      "used=$(""$1"" unshare du -skxc -- ""$work"" ""$home"" ""$folder/report"" | tail -n 1 | cut -f 1)",
+      "if [ ""$\{used:-0}"" -gt $most ]; then echo disk >""$folder/why""; ""$1"" kill --signal=KILL ""$name""; fi",
+      "done; }", "watch ""$1"" >/dev/null 2>&1 & w=$!",
+      """$@""; code=$?; kill $w; wait $w 2>/dev/null; exit $code"
+    ) join: "\n"
+
+  /// The shell inside, which starts the program. Before that it looks whether the kernel limits the
+  /// container: Podman without root starts one without limits if the user may set none. At the end
+  /// it asks the kernel how often a limit was met, which Podman doesn't know. What runs in there
+  /// could write that report itself, so it is only for what a person reads.
+  reporter -> String =>
+    limits := "/sys/fs/cgroup"
+    #(
+      // In a shell of its own, so that no variable of the program changes.
+      "(read -r m <{limits}/memory.max; read -r p <{limits}/pids.max",
+      "case ""$\{m:-x}$\{p:-x}"" in *[!0-9]*) echo 'the kernel does not limit memory and processes for this user' >&2; exit 1 ;; esac) || exit 125",
+      """$@""; code=$?; kills=0; no=0",
+      "while read -r n v; do [ ""$n"" = oom_kill ] && kills=$v; done 2>/dev/null <{limits}/memory.events",
+      "while read -r n v; do [ ""$n"" = max ] && no=$v; done 2>/dev/null <{limits}/pids.events",
+      "echo ""$code $kills $no"" 2>/dev/null >{ContainerPrograms reportDir}/end; exit $code"
+    ) join: "\n"
+
+  ended: program :: ContainerProgram -> ProgramEnd | Nil => program ending
+
+  // --- Stopping ---
+  folder -> String => "{self.data}/containers"
+
+  wasUsed -> Boolean => File isDirectory: self folder
+
+  /// One `podman rm` isn't always enough: if the service was killed with all of its processes, the
+  /// first ends the container, but fails, and only the second removes it.
+  stop: label :: String -> Boolean =>
+    self wasUsed ifFalse: [^true]
+    (label matchesRegex: "^[0-9a-f]\{32}\\z") ifFalse: [^false]
+    deadline := (Time monotonic: #millisecond) + 30000
+    [(self isGone: label) or: [(Time monotonic: #millisecond) >= deadline]]
+      whileFalse: [Erlang timer sleep: 100]
+    (self isGone: label) ifFalse: [^false]
+    (self foldersOf: label) do: [:path | self clear: path]
+    true
+
+  /// Asks Podman what is left, and has that removed.
+  isGone: label :: String -> Boolean =>
+    (self.podman containersWith: ContainerPrograms label value: label) match: [
+      Result error: why -> [
+        Logger error: "factory: podman can't say which containers are left: {why}"
+        false
+      ] value;
+      Result ok: left -> [
+        left isEmpty ifFalse: [
+          ids := left collect: [:each :: Tuple(String, String) |
+            {id, _} := each
+            id
+          ]
+          self.podman run: #("rm", "--force", "--time=0") ++ ids
+        ]
+        left isEmpty
+      ] value
+    ]
+
+  foldersOf: label :: String -> List(String) =>
+    names := (File listDirectory: self folder) valueOr: #()
+    paths := names collect: [:name | "{self folder}/{name}"]
+    paths select: [:path | ((File readAll: "{path}/task") valueOr: "") =:= label]
+
+  /// A container could write in a part of it.
+  clear: path :: String -> Boolean =>
+    (TreeRemoval delete: path) match: [
+      Result ok: _ -> true;
+      Result error: e -> [
+        Logger warning: "factory: {e hint ifNil: [e message]}"
+        false
+      ] value
+    ]
+
+  /// Raises if Podman can't say it: an empty list would mean that nothing runs.
+  leftovers -> List(LeftProgram) =>
+    self wasUsed ifFalse: [^#()]
+    (self.podman containersWith: ContainerPrograms label value: nil) match: [
+      Result ok: left -> left collect: [:each :: Tuple(String, String) |
+        {id, label} := each
+        LeftProgram label: label id: (id take: 12)
+      ];
+      Result error: why -> [
+        problem := FactoryError
+          kind: #resource_error
+          class: #ContainerPrograms
+          selector: #leftovers
+          hint: "podman can't say which containers are left: {why}"
+        problem signal
+      ] value
+    ]
+
+  // --- What it needs ---
+  missing -> List(String) =>
+    (self.podman run: #("info", "--format", "json")) match: [
+      Result error: why -> #("Podman doesn't work for the user of the service: {why}");
+      Result ok: text -> (Json parse: text) match: [
+        Result ok: #{"host" => host :: Dictionary} -> self missingIn: host;
+        _ -> #("what Podman says about itself can't be read")
+      ]
+    ]
+
+  missingIn: host :: Dictionary -> List(String) =>
+    security :: Dictionary := host at: "security" ifAbsent: [#{}]
+    rootless :: Boolean := security at: "rootless" ifAbsent: [false]
+    limits :: List := host at: "cgroupControllers" ifAbsent: [#()]
+    found :: List(String) := #()
+    rootless
+      ifFalse: [found := found add: "Podman runs as root here; the service needs a user of its own"]
+    absent := #("memory", "pids") reject: [:each | limits includes: each]
+    absent isEmpty
+      ifFalse: [found := found add: "Podman can't limit {absent join: " and "} for this user"]
+    found
+
+  /// Agents aren't started in containers yet.
+  wordsForAgentIn: _ :: String environment: _ :: List(String) -> List(String) =>
+    #()
