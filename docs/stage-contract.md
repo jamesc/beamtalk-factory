@@ -47,6 +47,8 @@ the accepted results of earlier stages, quoted.
 | `findings`, each with `must`, `where`, `what` | `gives: findings` | the verdict is `clean` or `mend`; `mend` has a finding with `must: true`, `clean` has none. A file in `where` exists |
 
 The line in `where` isn't checked, as models are often off by one or two. `where` may be empty if something is missing altogether.
+The object is read from the whole message, before the journal cuts that, so no agent has to repeat itself for a limit of ours. The journal keeps the
+object as it is, and of a longer text before it 32 KiB: the start and the end. Only a message of more than 256 KiB, or an object of more than 32 KiB, goes back.
 If the form is wrong, the agent is told what is wrong, in the same session. After three times the task is held, as today.
 
 **`stuck`** is a verdict that every stage has without listing it. It takes the place of the line `CANNOT MEND:`, and is possible at any

@@ -961,8 +961,10 @@ something else could drive it later.
 **Results.** (`docs/stage-contract.md`; `FactoryCheck` still refuses a definition with it, until the checks are there.) If the
 stages have `x-beamtalk: result`, steps 2 to 5 are different. An agent's last message ends with a JSON object in a fenced block, with a
 `verdict` of its stage's list (`ResultForm`). The prompt says so at its very end, and that a block ```` ```issue ```` comes before it. An answer that
-can't be read goes back to the agent in its session with all that is wrong, and after three in a row the task is held. The same goes
-for a message of more than 32 KiB, as its end with the object is cut off in the journal. `StageCompleted` has the text without the object, what
+can't be read goes back to the agent in its session with all that is wrong, and after three in a row the task is held. The object is
+read from the whole message, before that is cut for the journal: the journal has the object as it is, and of a text before it that is longer than 32 KiB
+the start and the end (`MessageText cutBeforeObject:to:`). A message of more than 256 KiB, or an object of more than 32 KiB, goes back to the
+agent, which is told why. `StageCompleted` has the text without the object, what
 only the object had in words, and the `verdict`. That opens a gate or leads to a stage, and no agent is asked. Behind a gate the
 scope's worker says which verdict holds now, of those that lead to no gate. A stage with stages takes over the verdict of its last one. One of
 the service without `result` passes on the one before it, and the one that pushes has `pushed`, `declined` or `refused`: a
