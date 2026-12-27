@@ -234,7 +234,7 @@ says what is wrong, and it goes on once that is mended. `status` also names, all
 before the first task, each variable that isn't set and each program that isn't on the service's
 `PATH`: the secrets of the workers that a stage names, the token for a push, the agents' own
 programs, and those of the exit checks. It can't see what such a program needs in turn, such as
-a Python module, or whether you are signed in. You can start tasks all the same: one that comes to
+a Python module, or whether you are signed in; [`factory check`](#all-that-is-missing-at-once) can. You can start tasks all the same: one that comes to
 a stage for which something is missing is [held there](#when-something-is-missing). After an edit that is
 refused, open tasks go on with the last good definition, but no new task starts.
 Give the definition a directory of its own, or at least one without build output or other clones:
@@ -556,6 +556,7 @@ factory start "Fix the login page"
 factory start "Use it in the CLI" --after 12,13   # once those two are merged
 factory status                      # how many things wait for you, problems, and every open task
 factory status --all                # also the tasks that are over, 25 at a time
+factory check                       # what tasks need of this machine, and what is missing
 factory watch                       # a line for each new thing; with a task until that is over
 factory diff 1                      # what was changed in its workspace, also once it is over
 factory approve 1                   # shows the question, asks, then answers "approved"
@@ -627,6 +628,55 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
   the last 20 lines of output, each cut to a fixed length. After a restart of the service it begins anew.
 - **It is a look and no record.** An agent or check that says a lot isn't slowed down;
   you then see only some of it.
+
+### All that is missing, at once
+
+`factory check` lists, before the first task, all that tasks need from this machine and from the
+service, each with whether it is there, and then what to enter for the rest:
+
+```text
+definition   demo, 4 stages, 4 workers                        ok
+permissions  /srv/permissions.yaml                            ok
+keys         DEMO_PUSH_TOKEN  to push to acme/app             not set
+             LINEAR_KEY  worker 'coder'                       ok
+programs     claude  worker 'coder'                           ok
+             just  exit checks                                ok
+sign-in      claude  worker 'coder'                           signed in
+needs        python3 -m pip show PyYAML  worker 'coder'       failed
+               WARNING: Package(s) not found: PyYAML
+
+2 things are missing. Tasks can start, but are held where they need them.
+  1. python3 -m pip install PyYAML
+  2. in the terminal of the service: export DEMO_PUSH_TOKEN=…
+  3. there: beamtalk workspace stop && beamtalk run .
+```
+
+The service does the looking, since its environment is the one that counts. So it has to run; it does so with
+keys missing too. Only names of keys are shown, never a value. The exit code is 0 if all is there, else 1.
+
+- **Signed in** is what the agent's own program says (`claude auth status`, `codex login status`), with
+  the keys of the worker. It doesn't try whether that login still works.
+- **Push** asks GitHub the first question of a `git push`, with the token, for each repository that a
+  worker with `factory-push` can push to. Nothing is pushed. Whether the token may also open pull requests can't be asked that way.
+- **Needs** are commands of your own that succeed if the machine has what a worker needs. The head
+  of the worker's file names them:
+
+  ```yaml
+  # workers/<name>/worker.md
+  x-beamtalk:
+    needs:
+      - run: python3 -m pip show PyYAML
+        fix: python3 -m pip install PyYAML   # may be left out; it is only shown, never run
+      - run: just check-tools
+  ```
+
+  Each `run` needs an entry for that worker in your [permissions file](#what-agents-may-do), as an exit check
+  does. Without one it isn't run, and the list says which entry to add; the definition is not refused
+  for it. It is words with one space between them and no quotes, as no shell reads it: put what needs
+  more into a script or a recipe. It runs in the directory of the definition, without any secret, for
+  30 seconds at most. **An older factory refuses `needs`,** and the definition with it, so take the new version first.
+- **What it doesn't do:** it installs nothing, changes nothing, and doesn't run the exit checks themselves.
+  It looks only when you ask. No task waits for a command under `needs`.
 
 ### Telling a task something
 
@@ -1466,8 +1516,9 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can remove what is over, and `"seen": true` that a failed one can be marked as seen |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can remove what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen |
 | `GET /api/config` | what the page *Configuration* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
+| `POST /api/check` | `{}` [looks for all that tasks need](#all-that-is-missing-at-once), which starts programs and can take 45 seconds; `ok`, `items` (each with `group`, `name`, `use`, `says`, `detail` and a `state`, which is `ok`, `missing` or `unknown`) and `steps`, what to do about it |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
