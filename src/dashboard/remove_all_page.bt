@@ -1,0 +1,173 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// RemoveAllPage — deletes all tasks and missions that are over, a part at a time.
+///
+/// Looking at a workspace and deleting it can take seconds, so a page has at most `most`,
+/// and fewer if that took long. After those comes the page with the next ones. Only what a
+/// person has seen on the page is deleted.
+///
+/// ## Examples
+/// ```beamtalk
+/// RemoveAllPage most    // => 25
+/// ```
+typed Object subclass: RemoveAllPage
+
+  class path -> String => "/issues/remove"
+
+  class most -> Integer => 25
+
+  /// How long a page may go on with the next one.
+  class limitMs -> Integer => 6000
+
+  /// As the form and the addresses name them.
+  class kinds -> List(String) => #("missions", "tasks")
+
+  class show: context :: DashboardContext -> HTTPResponse =>
+    (RemovalData finished: context before: Time nowMs + 1) match: [
+      Result ok: found -> self show: found in: context;
+      Result error: refusal -> [
+        {code, why} := refusal
+        self refused: why code: code in: context
+      ] value
+    ]
+
+  class show: finished :: Dictionary in: context :: DashboardContext -> HTTPResponse =>
+    end := (Time monotonic: #millisecond) + self limitMs
+    possible :: List(Dictionary) := #()
+    blocked :: List(String) := #()
+    more := false
+    (self listed: finished) do: [:each :: Dictionary |
+      isFull := possible size >= self most
+        or: [possible isNotEmpty and: [(Time monotonic: #millisecond) > end]]
+      isFull
+        ifTrue: [more := true]
+        ifFalse: [
+          (self look: each in: context) match: [
+            Result ok: view -> view blocked match: [
+              why :: String -> blocked := blocked add: "{self linkOf: each}: {Html text: why}";
+              _ -> possible := possible add: (each at: "view" put: view)
+            ];
+            Result error: refusal -> [
+              {code, why} := refusal
+              // Somebody else may have removed it by now.
+              code =:= 404
+                ifFalse: [blocked := blocked add: "{self linkOf: each}: {Html text: why}"]
+            ] value
+          ]
+        ]
+    ]
+    possible isEmpty
+      ifTrue: [self nothing: blocked in: context]
+      ifFalse: [self ask: possible blocked: blocked more: more in: context]
+
+  class listed: finished :: Dictionary -> List(Dictionary) =>
+    self kinds flatMap: [:kind |
+      found :: List(Dictionary) := finished at: kind
+      found collect: [:each :: Dictionary | each at: "kind" put: kind]
+    ]
+
+  class look: each :: Dictionary
+      in: context :: DashboardContext -> Result(RemovalView, Tuple(Integer, String)) =>
+    id :: String := each at: "id"
+    (each at: "kind") =:= "missions"
+      ifTrue: [RemovalData mission: context id: id]
+      ifFalse: [RemovalData task: context id: id]
+
+  class linkOf: each :: Dictionary -> String =>
+    id :: String := each at: "id"
+    label := (each at: "number" ifAbsent: [nil])
+      ifNil: [(each at: "short" ifAbsent: [nil]) ifNil: [id]]
+    Html link: "/{each at: "kind"}/{id}" label: label
+
+  class ask: possible :: List(Dictionary)
+      blocked: blocked :: List(String)
+      more: more :: Boolean
+      in: context :: DashboardContext -> HTTPResponse =>
+    views :: List(RemovalView) := possible collect: [:each :: Dictionary | each at: "view"]
+    sizes :: List(Dynamic) := views collect: [:v :: RemovalView | v bytes]
+    bytes := (sizes includes: nil)
+      ifTrue: [nil]
+      ifFalse: [sizes inject: 0 into: [:sum :each | sum + each]]
+    names := (possible collect: [:each :: Dictionary | self linkOf: each]) join: ", "
+    rows := #(
+      "This deletes {names}: {RemovalView sizeText: bytes}. That can't be undone.",
+      "Of a task that is its journal and its workspace. What was pushed stays, with its pull request."
+    )
+    lost := possible flatMap: [:each :: Dictionary |
+      view :: RemovalView := each at: "view"
+      view unpushed collect: [:line | "<li>{self linkOf: each}: {Html text: line}</li>"]
+    ]
+    lost isEmpty ifFalse: [
+      rows := rows add: "<b>These changes were not pushed by the factory, and will be lost:</b><ul>{lost join: ""}</ul>"
+    ]
+    more ifTrue: [rows := rows add: "There are more. They come on the next page, after these."]
+    blocked isEmpty ifFalse: [rows := rows add: (self left: blocked)]
+    fields := #{"more" => (more ifTrue: ["1"] ifFalse: ["0"])}
+    self kinds do: [:kind |
+      own := possible select: [:each :: Dictionary | (each at: "kind") =:= kind]
+      fields := fields at: kind put: ((own collect: [:each | each at: "id"]) join: ",")
+    ]
+    question := more
+      ifTrue: ["Remove the first {possible size} that are over?"]
+      ifFalse: ["Remove all that are over?"]
+    CancelPage
+      ask: question
+      title: "Issues"
+      back: "/issues"
+      lost: rows
+      to: self path
+      yes: "Yes, delete {possible size} for good"
+      fields: fields
+      in: context
+
+  /// `blocked` is HTML already.
+  class left: blocked :: List(String) -> String =>
+    shown := (blocked take: self most) collect: [:row | "<li>{row}</li>"]
+    rest := blocked size - shown size
+    more := rest > 0 ifTrue: ["<li>and {rest} more</li>"] ifFalse: [""]
+    "These stay as they are:<ul>{shown join: ""}{more}</ul>"
+
+  class nothing: blocked :: List(String) in: context :: DashboardContext -> HTTPResponse =>
+    left := blocked isEmpty ifTrue: [""] ifFalse: ["<div class=""lost"">{self left: blocked}</div>"]
+    body := "<h1>There is nothing to remove</h1>{left}"
+      ++ "<p class=""answers"">{CancelPage back: "/issues" label: "Back to the issues"}</p>"
+    CancelPage show: body title: "Nothing to remove" code: 200 in: context
+
+  /// Deletes what the form names. What there is no time for comes on the next page.
+  class remove: fields :: Dictionary(String, String)
+      in: context :: DashboardContext -> HTTPResponse =>
+    end := (Time monotonic: #millisecond) + self limitMs
+    failed :: List(String) := #()
+    more := (fields at: "more" ifAbsent: ["0"]) =:= "1"
+    self kinds do: [:kind |
+      ids := (fields at: kind ifAbsent: [""]) split: "," |> reject: [:id | id isEmpty]
+      ids do: [:id |
+        (Time monotonic: #millisecond) > end
+          ifTrue: [more := true]
+          ifFalse: [
+            (self remove: id kind: kind in: context) match: [
+              Result ok: _ -> nil;
+              Result error: refusal -> [
+                {code, why} := refusal
+                code =:= 404 ifFalse: [failed := failed add: "{id}: {why}"]
+              ] value
+            ]
+          ]
+      ]
+    ]
+    failed isEmpty
+      ifFalse: [^self refused: "Not all were removed. {failed join: "; "}" code: 409 in: context]
+    DashboardReply redirect: (more ifTrue: [self path] ifFalse: ["/issues"])
+
+  class remove: id :: String
+      kind: kind :: String
+      in: context :: DashboardContext -> Result(Dynamic, Tuple(Integer, String)) =>
+    kind =:= "missions"
+      ifTrue: [RemovalData removeMission: context id: id by: context pageUser]
+      ifFalse: [RemovalData removeTask: context id: id by: context pageUser]
+
+  class refused: why :: String
+      code: code :: Integer
+      in: context :: DashboardContext -> HTTPResponse =>
+    CancelPage refused: why code: code title: "Remove what is over" path: "/issues" in: context
