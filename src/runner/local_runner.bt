@@ -69,6 +69,8 @@ Value subclass: LocalRunner
   field: hidden :: SecretEnv = (SecretEnv from: #{})
   field: timeoutMs :: Integer = 600000
   field: outputLimitBytes :: Integer = 8000000
+  /// Hears what a command prints while it runs, if somebody is to look on.
+  field: watcher :: CheckWatcher | Nil = nil
 
   /// Builds a runner for the spec's `os`, rejecting anything but Linux.
   class root: root :: String
@@ -668,6 +670,7 @@ Value subclass: LocalRunner
     abortedFor := nil
     overLimit := false
     finished := false
+    told := {self now, 0}
     [finished] whileFalse: [
       remaining := deadline - self now
       remaining <= 0
@@ -691,6 +694,7 @@ Value subclass: LocalRunner
             abortedFor := "output limit of {self.outputLimitBytes} bytes exceeded"
             finished := true
           ]
+          told := self tell: outFile since: told
           (line isNil and: [finished not]) ifTrue: [
             proc exitCode isNil ifTrue: [Erlang timer sleep: 10] ifFalse: [finished := true]
           ]
@@ -702,6 +706,63 @@ Value subclass: LocalRunner
     output := self readTail: outFile cutOff: abortedFor notNil
     overLimit ifTrue: [File writeAll: outFile contents: ""]
     ProcessOutcome exitCode: code output: output abortedFor: abortedFor
+
+  // --- For the watcher ---
+
+  /// How often it hears of new output, and how much of its end is read for that. However
+  /// much a command prints, it costs no more than this.
+  tellEveryMs -> Integer => 1000
+
+  liveBytes -> Integer => 16384
+
+  liveLines -> Integer => 20
+
+  liveLineChars -> Integer => 200
+
+  /// `told` is when the watcher heard last, and the size of the output then. Answers the
+  /// new ones. What goes wrong here is no matter of the command.
+  tell: outFile :: String since: told :: Tuple(Integer, Integer) -> Tuple(Integer, Integer) =>
+    watcher := (self hasField: #watcher) ifTrue: [self.watcher] ifFalse: [nil]
+    watcher isNil ifTrue: [^told]
+    {at, size} := told
+    now := self now
+    now - at < self tellEveryMs ifTrue: [^told]
+    grown := Erlang filelib file_size: outFile
+    grown =:= size ifTrue: [^told]
+    [watcher output: (self liveTail: outFile)] on: Error do: [:_ | nil]
+    {now, grown}
+
+  /// The last lines of a command's output so far, masked. An unfinished line is held back,
+  /// since a secret in it may be unfinished too, and so is the first part of a secret with
+  /// several lines. Likewise nothing is shown of a line whose start was not read.
+  liveTail: path :: String -> String =>
+    size := Erlang filelib file_size: path
+    start := size > self liveBytes ifTrue: [size - self liveBytes] ifFalse: [0]
+    raw := self readBytes: path from: start size: size - start
+    // Decoding takes a step for each byte that is no text, and this comes again and again.
+    (self isBinary: raw allowed: 200) ifTrue: [^"(output that is no text)"]
+    secrets := self secretStrings collect: [:value | Binary fromIolist: value]
+    start > 0 ifTrue: [raw := self dropSecretRemainder: raw secrets: secrets]
+    text := self lossyText: (self wholeLinesOf: raw secrets: secrets)
+    start > 0 ifTrue: [text := self dropFirstLine: text]
+    shown := self mask: (LiveText clean: (self mask: text))
+    nl := String fromCodePoint: 10
+    lines := (shown endsWith: nl)
+      ifTrue: [(shown take: shown size - 1) lines]
+      ifFalse: [shown lines]
+    ((lines drop: (lines size - self liveLines max: 0))
+      collect: [:line | LiveText start: line to: self liveLineChars]
+    ) join: "\n"
+
+  /// `bytes` up to the last line end, without the start of a secret that goes on after it.
+  wholeLinesOf: bytes :: Binary secrets: secrets :: List(Binary) -> Binary =>
+    ends := Erlang binary matches: bytes pattern: (Binary fromIolist: #(10))
+    ends isEmpty ifTrue: [^Binary empty]
+    {last, _} := ends last
+    whole := bytes part: 0 size: last + 1
+    [self endsInSecret: whole secrets: secrets]
+      whileTrue: [whole := whole part: 0 size: whole size - 1]
+    whole
 
   /// With more invalid bytes than this, the output is binary: decoding it takes
   /// a step per such byte, so only the last `binaryWindowBytes` are read back.

@@ -657,6 +657,22 @@ The pages are made in the service and have no scripts. One with a field to type 
 doesn't load itself again. What an agent or a person wrote is shown as text, never as
 markup, and is a link only if all of it is an address with http or https.
 
+**What goes on right now** (`AgentActivity`, `CheckActivity`) is in the status of an open task, and so in
+the JSON API, `factory status` and `factory watch`. It is neither in the journal nor on the disk.
+
+- *Where it comes from.* The event sink of an attempt reads the harness's events (`StepReader`) and passes on
+  notes: a tool began or ended, or the agent said something. The attempt keeps the last ones, 8 steps and one text.
+  For a check, `LocalRunner` reads the end of the output file while it waits, 16 KB at most.
+- *What is left out.* A step has the tool and one field of its input, which `StepReader` names for each
+  tool it knows; for any other only the tool. So no result of a tool, no text of an edit and no unknown input is
+  ever passed on.
+- *Masking* happens in the attempt and in the runner, before anything is told, and before anything is cut. Output counts
+  only up to its last complete line, less a line that a declared secret of several lines may go on after. If a secret
+  could be split over two texts of an agent, the second is withheld.
+- *What it costs.* An attempt tells its task at most twice a second and a check once, each time all there is, so nothing
+  piles up. An attempt whose mailbox is long gets no notes at all. They are plain messages, which an
+  actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader.
+
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id
 that `GET /api/service` answers too.
