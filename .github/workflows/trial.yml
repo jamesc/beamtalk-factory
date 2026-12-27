@@ -1,0 +1,78 @@
+name: trial
+on: {push: {branches: [throwaway/bt-7264-server]}}
+permissions: {contents: read}
+concurrency: {group: trial, cancel-in-progress: true}
+jobs:
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: time scripts/check_server.sh
+  machine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: another app in Docker
+        run: |
+          docker run -d --name web -p 0.0.0.0:7070:80 -p 127.0.0.1:7071:80 nginx:alpine
+          docker network create apps; sleep 2; curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:7070/
+          docker inspect -f '{{.State.StartedAt}} {{.State.Pid}}' web | tee /tmp/web.before
+      - name: rounds
+        run: |
+          sed -i "s|^CHECKOUT=/checkout|CHECKOUT=$PWD|" scripts/check_server.sh
+          sudo cp -r "$PWD" /checkout
+          sudo git config --system --add safe.directory '*'
+          sudo /checkout/scripts/check_server.sh inside first
+      - name: Docker beside it
+        if: always()
+        run: |
+          set +e
+          docker inspect -f '{{.State.StartedAt}} {{.State.Pid}}' web | diff /tmp/web.before - && echo "ok docker app not restarted"
+          ip=$(docker inspect -f '{{.NetworkSettings.IPAddress}}' web); [ -n "$ip" ] || ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' web)
+          host=$(hostname -I | awk '{print $1}'); echo "web $ip host $host"
+          for a in 127.0.0.1:7070 127.0.0.1:7071 $host:7070 172.17.0.1:7070 $ip:80 169.254.169.254 ; do
+            sudo factory-server run curl -sS -m 5 -o /dev/null http://$a/ 2>&1 | tail -1; curl -sS -m 5 -o /dev/null -w "as root/runner $a %{http_code}\n" http://$a/; done
+          echo "== containers to the factory's ports"
+          gw=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+          for p in 8631 8632; do
+            docker run --rm nginx:alpine wget -T 5 -qO- http://$gw:$p/ 2>&1 | tail -1
+            docker run --rm --add-host h:host-gateway nginx:alpine wget -T 5 -qO- http://h:$p/ 2>&1 | tail -1
+            docker run --rm --network host nginx:alpine wget -T 5 -qO- http://127.0.0.1:$p/api/service 2>&1 | head -c 150; echo; done
+          echo "== an agent's listener from outside"
+          sudo factory-server run timeout 25 python3 -m http.server --bind 0.0.0.0 18077 & sleep 4
+          docker run --rm nginx:alpine wget -T 5 -qO- http://$host:18077/ 2>&1 | tail -1; sudo factory-server check | grep -A3 network
+          sudo nft list table inet factory_server; systemctl cat factory.slice | tail -15; systemd-analyze security factory --no-pager | tail -1
+          wait
+      - name: Codex sandbox and what the view breaks
+        if: always()
+        run: |
+          set +e
+          sudo factory-server run codex sandbox -- true; echo "codex sandbox $?"
+          sudo apt-get install -y -q apparmor-profiles bubblewrap >/dev/null 2>&1; sudo install -m 644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/; sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          sudo factory-server run codex sandbox -- true; echo "codex sandbox with the profile $?"
+          sudo factory-server run codex sandbox -- touch /srv/factory/home/x; echo "outside $?"
+      - name: rootless Podman beside Docker
+        if: always()
+        run: |
+          set +e
+          cat /etc/subuid; dpkg -l podman docker-ce uidmap passt | grep ^ii
+          sudo loginctl enable-linger factory; sleep 3; U=$(id -u factory)
+          P() { sudo runuser -u factory -- env -i HOME=/srv/factory/home XDG_RUNTIME_DIR=/run/user/$U PATH=/usr/bin:/bin "$@"; }
+          cd /; sudo iptables-save > /tmp/ipt.before; sudo nft list ruleset | grep -v counter > /tmp/nft.before
+          P podman run --rm docker.io/library/alpine:3.20 id; P podman run --rm --memory 500m --cpus 1 docker.io/library/alpine:3.20 sh -c 'cat /sys/fs/cgroup/memory.max; wget -qO- -T 5 https://example.com | head -c 60'
+          P podman info | grep -i 'cgroupVersion\|cgroupManager\|networkBackend\|graphRoot:\|rootless:\|graphDriverName'
+          sudo iptables-save | diff /tmp/ipt.before - && echo "ok iptables the same"
+          docker run --rm nginx:alpine wget -T 5 -qO- https://example.com | head -c 60; curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:7070/
+          P podman run --rm docker.io/library/alpine:3.20 wget -T 5 -qO- http://host.containers.internal:7070/ 2>&1 | head -c 100; echo; P podman run --rm --network host docker.io/library/alpine:3.20 wget -T 5 -qO- http://127.0.0.1:7070/ 2>&1 | head -c 100; echo; sudo nft list table inet factory_server | grep counter
+      - name: last
+        if: always()
+        run: |
+          sudo loginctl disable-linger factory; sudo rm -f /etc/apparmor.d/bwrap-userns-restrict; sudo apt-get purge -y -q apparmor-profiles bubblewrap >/dev/null 2>&1; sudo /checkout/scripts/check_server.sh inside last
+          docker inspect -f '{{.State.StartedAt}} {{.State.Pid}}' web | diff /tmp/web.before - && echo "ok docker app not restarted"
+      - name: logs
+        if: always()
+        run: sudo tail -60 /tmp/setup.log; sudo journalctl -u factory -o cat --no-pager | tail -40
