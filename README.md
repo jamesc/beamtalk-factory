@@ -363,7 +363,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   tasks with exit checks have format 4, as an older build would leave the checks out, and
   those of tasks that wait for their pull request format 5. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
-  records of format 6. An older build doesn't start with one of those in the journal directory, and says
+  records of format 6, and what you [asked about one](#asking-about-a-task) in records of format 7. An older build doesn't start with one of those in the journal directory, and says
   which task it is.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
@@ -520,6 +520,7 @@ factory answer 1 "yes, but only the first one"
 factory cancel 1
 factory retry 1
 factory tell 1 "keep the old column"      # its agents get this from their next turn on
+factory ask 1 "what is left to do?"       # an agent of its own answers from the task's journal
 factory retry 14 --without 12       # don't wait for task 12 any longer
 factory open 1                      # its page of the dashboard in the browser
 ```
@@ -570,6 +571,33 @@ the task's page whether it still waits or which stages' agents have it:
 
 One instruction can have 32 KiB, and all of a task 64 KiB. The journal keeps them unmasked, so don't put a
 secret in one. As with answers at a gate, a program that runs under your account can send one too.
+
+### Asking about a task
+
+You can ask something about a task at any time before its end, also while it waits at a gate or is held.
+Use *Ask about it* on its [page](#the-dashboard), the JSON API, or
+
+```bash
+factory ask 18 "Why did it go back to the build?"
+```
+
+An agent that is started only for this reads the task's journal and answers, usually within a minute. The command
+waits for the answer, and ends with exit code 1 if there is none. The answer also shows on the task's page.
+
+- **Nothing about the task changes.** The agents at work don't hear of it and aren't held up, an open gate stays
+  open, and a held task stays held. To change something, [tell the task](#telling-a-task-something).
+- **It knows what the journal has**: the request, the stages, what each agent said at the end of a turn, checks,
+  answers at gates, and how the task stands now. It doesn't see what the agent at work does at that moment, or the files. Of a
+  very long journal it gets the newest part. Much of it is what agents said of their own work, so an answer can be wrong too.
+- **It can only read.** It has the harness, the model and the sign-in of the task's worker, but the level `read`, whatever your
+  permissions file says, and an empty directory instead of the task's workspace. So the worker's harness has to be
+  `claude-code` or `codex`; the others can't be held to reading.
+- **Its tokens count for the task**, in a line `(questions)` of their own. It doesn't count for `FACTORY_MAX_RUNS`, but there is
+  only one question at a time for each task, and it ends after five minutes.
+- **After a crash** it is sent once more, and the journal has a record of each time. If that is cut off too, the
+  question has no answer, and you can ask again. If the task ends first, the question stays without an answer.
+
+A question can have 8 KiB. The journal keeps it and the answer, so don't put a secret in it.
 
 ### Checks that a stage has to pass
 
@@ -1227,6 +1255,9 @@ field to type in. All of it works on a phone's width and with the keyboard alone
 **Tell.** *Tell it something* on the page of an open task [gives its agents an instruction](#telling-a-task-something).
 The field is on a page of its own, so that the task's page can go on loading itself.
 
+**Ask.** *Ask about it* on the same page [puts a question to an agent that only reads](#asking-about-a-task). Questions
+and answers are on the task's page.
+
 **Cancel, retry, pause.** The page of an open task has a way to cancel it, and that of a held one
 also buttons to try again or to go on without a task that failed, as `factory retry` does. The page
 of a mission has pause, go on and cancel. Cancelling can't be undone, so a page of its own
@@ -1246,10 +1277,11 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=3` | the same, but if no open task has it also one that is over |
-| `GET /api/tasks/<task>` | runs, stages, newest records and `instructions`, what it was told and which stages have it; with `?after=12` the first records after number 12, and `more` if there are others |
+| `GET /api/tasks/<task>` | runs, stages, newest records, `instructions`, what it was told and which stages have it, and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names |
+| `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
 | `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
 | `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |

@@ -1,0 +1,310 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a person asks about a task: an agent of its own answers from the journal, and nothing
+/// about the task changes.
+TestCase subclass: AskTest
+  field: base = nil
+  field: holder = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    File deleteAll: self.base
+    self.holder stop
+    self
+
+  said: text =>
+    Question new: #{#text => text, #who => "ann", #through => "a test"}
+
+  ask: text of: id in: fx => fx dispatcher ask: id given: (self said: text)
+
+  refusalOf: block =>
+    [
+      block value
+      "it was accepted"
+    ] on: Error do: [:e | e hint]
+
+  /// The stub under the name of a harness that can be held to reading.
+  settingsWith: director =>
+    made := TaskFixture settingsIn: self.base director: director
+    registry := made registry register: "claude-code" class: RunStubBackend
+    TaskFixture write: "claude-code" in: made root
+    made withRegistry: registry
+
+  start: sessions => self start: sessions writer: nil
+
+  start: sessions writer: writer =>
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    settings := self settingsWith: director
+    made := TaskFixture on: self.base settings: settings director: director writer: writer
+    self.holder keep: made
+    made loaded
+
+  restart: fx with: sessions =>
+    fx die
+    self start: sessions
+
+  awaitHeldTurn: fx =>
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+
+  events: kind of: id in: fx =>
+    (fx journal events: id) select: [:e | e kind =:= kind]
+
+  awaitAnswer: id in: fx =>
+    fx until: [(self events: #QuestionAnswered of: id in: fx) isEmpty not]
+    (self events: #QuestionAnswered of: id in: fx) last data
+
+  // --- While an agent works ---
+  testTheAgentAtWorkHearsNothingAndTheAnswerIsRecorded =>
+    fx := self start: #(#{#turns => #({#holds, "done"})}, #{#turns => #({#says, "It builds."})})
+    id := fx start: "Mend the login"
+    self awaitHeldTurn: fx
+    fx until: [(fx kinds: id) last =:= #RunStarted]
+    event := self ask: "Where does it stand?" of: id in: fx
+    answer := self awaitAnswer: id in: fx
+    self assert: (answer at: "question") equals: event
+    self assert: (answer at: "result") equals: "answered"
+    self assert: (answer at: "text") equals: "It builds."
+    self assert: ((answer at: "usage") at: "totalTokens") equals: 7
+    self assert: (fx phaseOf: id) equals: #running
+    prompt := fx director prompts last
+    #(
+      "> Mend the login", "stage foreman began, attempt 1", "> status: running",
+      "# The question\n\nWhere does it stand?"
+    )
+      do: [:part | self assert: (prompt includesSubstring: part)]
+    // What it may do, whatever the worker may.
+    config := fx director configs last
+    self assert: (config at: "permissionMode") equals: "default"
+    self assert: ((config at: "disallowedTools") includes: "Write")
+    self assert: (config at: "allowedTools") equals: #()
+    #[work, apart] := fx director workspaces asArray
+    self deny: work =:= apart
+    self assert: (apart includesSubstring: "/data/questions/")
+    fx until: [(File isDirectory: apart) not]
+    fx director releaseStep
+    fx awaitClosed: id
+    self
+      assert: (fx director prompts size)
+      equals: 2
+    self
+      assert: (fx kinds: id)
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #QuestionAsked, #QuestionPassedOn,
+        #QuestionAnswered, #RunTurnCompleted, #StageCompleted, #TaskCompleted
+      )
+    digest := JournalReader digest: fx settings journalDir task: id from: nil
+    self assert: digest usage total equals: 14
+    names := digest stageUsage collect: [:pair |
+      {name, tokens} := pair
+      {name, tokens total}
+    ]
+    self assert: names equals: #({"(questions)", 7}, {"foreman", 7})
+
+  testOneAtATimeAndNoneAfterTheEnd =>
+    fx := self start: #(#{#turns => #(#ok)}, #{#turns => #({#holds, "yes"})})
+    id := "t-1"
+    fx journal append: (JournalEvent taskCreated: "manual" prompt: "p" target: "foreman") task: id
+    1 to: 3 do: [:n | fx journal append: (JournalEvent stageEntered: "foreman" attempt: n) task: id]
+    fx := self restart: fx with: #(#{#turns => #({#holds, "yes"})}, #{#turns => #(#ok)})
+    // A held task answers too, and stays held.
+    fx until: [(fx phaseOf: id) =:= #held]
+    event := self ask: "Why?" of: id in: fx
+    self awaitHeldTurn: fx
+    self assert: (self ask: "Why?" of: id in: fx) equals: event
+    self assert: ((self refusalOf: [self ask: "And now?" of: id in: fx])
+      startsWith: "another question about task t-1 is being answered"
+    )
+    self assert: (self refusalOf: [self ask: " " of: id in: fx]) equals: "the question is empty"
+    self assert: ((self refusalOf: [self ask: ("x" repeat: 8193) of: id in: fx])
+      includesSubstring: "at most 8192 are allowed"
+    )
+    fx director releaseStep
+    self awaitAnswer: id in: fx
+    self assert: (fx phaseOf: id) equals: #held
+    self assert: (self events: #QuestionAsked of: id in: fx) size equals: 1
+    self assert: (fx director prompts first includesSubstring: "> why: 3 attempts in a row")
+    fx dispatcher retry: id
+    fx awaitClosed: id
+    self deny: (fx director prompts last includesSubstring: "Why?")
+    self assert: ((self refusalOf: [self ask: "Well?" of: id in: fx]) includesSubstring: "is over")
+
+  /// What is asked at a gate is no answer to it.
+  testAtAGate =>
+    yaml := TaskFixture blueprintYaml
+      replaceFirst: "        - stage: two\n          when: It is good.\n"
+      with: "        - stage: two\n          when: It is good.\n      gates:\n        ok:\n          prompt: Good?\n          outputs: yes or no\n"
+    director := RunStubDirector spawnWith: #{
+      #sessions => #(#{#turns => #({#says, "1"})}, #{#turns => #({#says, "Nothing yet."})})
+    }
+    settings := self settingsWith: director
+    FactoryTreeFixture write: settings root file: "factory.yaml" text: yaml
+    fx := TaskFixture on: self.base settings: settings director: director writer: nil
+    self.holder keep: fx
+    fx loaded
+    id := fx start: "p"
+    fx until: [(fx phaseOf: id) =:= #gate]
+    event := (fx statusOf: id) gate event
+    self ask: "yes" of: id in: fx
+    self awaitAnswer: id in: fx
+    self assert: (fx phaseOf: id) equals: #gate
+    self assert: (fx statusOf: id) gate event equals: event
+    self assert: (self events: #GateAnswered of: id in: fx) equals: #()
+    self assert: (fx director prompts last
+      includesSubstring: "> question that waits for a person: ok: Good?"
+    )
+
+  // --- No answer ---
+  testAHarnessWithoutALevelForReadingAnswersNothing =>
+    fx := self start: #(#{#turns => #(#held)})
+    TaskFixture write: "stub" in: fx settings root
+    fx until: [(fx store current worker: "foreman") settings harness type =:= "stub"]
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    self ask: "Well?" of: id in: fx
+    answer := self awaitAnswer: id in: fx
+    self assert: (answer at: "result") equals: "failed"
+    self assert: ((answer at: "text") includesSubstring: "harness 'stub' has no such level")
+    self assert: (self events: #QuestionPassedOn of: id in: fx) equals: #()
+    self assert: fx director spawns equals: 1
+
+  testAnAgentThatFailsOrSaysNothingIsNotAskedAgain =>
+    fx := self start: #(
+      #{#turns => #(#held)},
+      #{#turns => #("no luck")},
+      #{#turns => #({#says, " "})}
+    )
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    self ask: "Well?" of: id in: fx
+    first := self awaitAnswer: id in: fx
+    self assert: (first at: "result") equals: "failed"
+    self assert: ((first at: "text") includesSubstring: "no luck")
+    self ask: "Well?" of: id in: fx
+    fx until: [(self events: #QuestionAnswered of: id in: fx) size =:= 2]
+    self
+      assert: ((self awaitAnswer: id in: fx) at: "text")
+      equals: "the agent ended without an answer"
+    self
+      assert: (self events: #QuestionPassedOn of: id in: fx) size
+      equals: 2
+    self
+      assert: (fx phaseOf: id)
+      equals: #running
+
+  testCancellingStopsItsAgentToo =>
+    fx := self start: #(#{#turns => #(#ok), #hangsOnStart => true}, #{#turns => #(#held)})
+    id := fx start: "p"
+    fx director perform: #awaitSpawned: withArguments: #(1) timeout: 5000
+    self ask: "Well?" of: id in: fx
+    self awaitHeldTurn: fx
+    fx dispatcher cancel: id
+    fx director perform: #awaitGone: withArguments: #(2) timeout: 10000
+    self assert: (fx kinds: id) last equals: #TaskCancelled
+
+  /// The end of a task doesn't wait for an answer.
+  testATaskThatEndsFirstStopsIt =>
+    fx := self start: #(#{#turns => #({#holds, "done"})}, #{#turns => #(), #hangsOnStart => true})
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    self ask: "Well?" of: id in: fx
+    fx director perform: #awaitSpawned: withArguments: #(2) timeout: 5000
+    fx director releaseStep
+    fx awaitClosed: id
+    fx director perform: #awaitGone: withArguments: #(2) timeout: 10000
+    self assert: (self events: #QuestionAnswered of: id in: fx) equals: #()
+
+  // --- Restarts ---
+
+  /// A task at a hold, so that nothing but the question goes on, after the first `n` events of it.
+  restartAfter: n runs: runs =>
+    story := #(
+      JournalEvent questionAsked: "Well?" who: "ann" through: "a test",
+      JournalEvent questionPassedOn: 5 runId: "question-5",
+      JournalEvent questionPassedOn: 5 runId: "question-5",
+      JournalEvent questionAnswered: 5 result: "answered" text: "Old." usage: nil backend: "x"
+    )
+    journal := Journal spawnWith: #{#dataDir => self.base ++ "/data/journal"}
+    journal append: (JournalEvent taskCreated: "manual" prompt: "p" target: "foreman") task: "t-1"
+    1 to: 3 do: [:k | journal append: (JournalEvent stageEntered: "foreman" attempt: k) task: "t-1"]
+    (story take: n) do: [:e | journal append: e task: "t-1"]
+    journal stop
+    fx := self start: #(#{#turns => #({#says, "New."}), #repeats => true})
+    answer := self awaitAnswer: "t-1" in: fx
+    self assert: fx journal faults equals: #()
+    self assert: fx director spawns equals: runs
+    self assert: (self events: #QuestionAnswered of: "t-1" in: fx) size equals: 1
+    self assert: (fx phaseOf: "t-1") equals: #held
+    answer
+
+  testKilledBeforeItWasPassedOn =>
+    self assert: ((self restartAfter: 1 runs: 1) at: "text") equals: "New."
+
+  /// Nobody knows whether an agent has it, so it is sent once more, with a record.
+  testKilledWhileItWasAnswered =>
+    self assert: ((self restartAfter: 2 runs: 1) at: "text") equals: "New."
+    fx := self.holder held
+    self assert: (self events: #QuestionPassedOn of: "t-1" in: fx) size equals: 2
+
+  testKilledTwiceWhileItWasAnswered =>
+    answer := self restartAfter: 3 runs: 0
+    self assert: (answer at: "result") equals: "failed"
+    self assert: ((answer at: "text") startsWith: "it was sent 2 times")
+
+  testKilledAfterTheAnswer =>
+    self assert: ((self restartAfter: 4 runs: 0) at: "text") equals: "Old."
+
+  testAJobThatIsKilledIsMadeGood =>
+    fx := self start: #(
+      #{#turns => #(), #hangsOnStart => true},
+      #{#turns => #(), #hangsOnStart => true},
+      #{#turns => #({#says, "Fine."})}
+    )
+    id := fx start: "p"
+    fx director perform: #awaitSpawned: withArguments: #(1) timeout: 5000
+    self ask: "Well?" of: id in: fx
+    fx director perform: #awaitSpawned: withArguments: #(2) timeout: 5000
+    job := Erlang maps get: #questionJob with: (Erlang sys get_state: (fx taskFor: id) pid)
+    job kill
+    answer := self awaitAnswer: id in: fx
+    self assert: (answer at: "text") equals: "Fine."
+    self assert: (self events: #QuestionPassedOn of: id in: fx) size equals: 2
+
+  // --- A journal that fails ---
+  testAFailedWriteIsRepairedAndRecordsItOnce =>
+    #(#none, #half, #whole) do: [:mode |
+      writer := SwitchWriter spawn
+      fx := self
+        start: #(#{#turns => #(#held)}, #{#turns => #({#says, "Fine."})})
+        writer: (SwitchWriter blockFor: writer)
+      id := fx start: "p"
+      self awaitHeldTurn: fx
+      fx until: [(fx kinds: id) last =:= #RunStarted]
+      writer fail: mode
+      self ask: "Well?" of: id in: fx
+      self assert: ((self awaitAnswer: id in: fx) at: "text") equals: "Fine."
+      self assert: (self events: #QuestionAsked of: id in: fx) size equals: 1
+      self assert: fx director prompts size equals: 2
+      fx close
+      self.holder keep: nil
+      writer stop
+    ]
+
+  // --- An older build ---
+  testStateOfAnOlderBuildIsUnderstood =>
+    fx := self start: #(#{#turns => #(#held)}, #{#turns => #({#says, "Fine."})})
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    fx until: [(fx kinds: id) last =:= #RunStarted]
+    fx dispatcher
+      tell: id
+      given: (Instruction text: "x" who: "ann" through: "a test" event: 0 passed: #())
+    OlderShape in: (fx taskFor: id) without: #{#TaskTalk => #(#questions)}
+    self ask: "Well?" of: id in: fx
+    self assert: ((self awaitAnswer: id in: fx) at: "text") equals: "Fine."

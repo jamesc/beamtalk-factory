@@ -289,6 +289,9 @@ GateOpened        stage, gate, prompt; the agent's reason if it had a choice; be
 GateAnswered      gate, answer, who, through (the command line, the dashboard, ...)
 InstructionGiven  text, who, through: what a person told the foreman
 InstructionPassedOn  stage, run id, the instructions that its next turn has; before each time it is sent
+QuestionAsked     text, who, through: what a person asked about the task
+QuestionPassedOn  question, run id; before each time that it is sent to an agent
+QuestionAnswered  question, result (answered or failed), text, usage, backend
 TaskCompleted     outcome
 TaskFailed        reason
 TaskCancelled     reason
@@ -301,8 +304,8 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6 in a file of any format, so that an older build
-refuses the file instead of cutting it there.
+Records of what a person told a task have format 6, and those of questions format 7, in a file of any format, so that an
+older build refuses the file instead of cutting it there.
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
@@ -337,6 +340,19 @@ at a gate. It is only recorded; what follows is up to the walk, which computes i
 - `InstructionPassedOn` is on disk before the turn is sent, and again before each time it is sent again, also by a `Run`
   that tries a failed turn once more. There the record may come just after.
 - Nothing that an agent writes is ever read as an instruction, and none changes a permission.
+
+**What a person asks about a task** (`QuestionAsked`) is no part of its work. The walk only keeps it (`TaskTalk`), its
+place stays, and no prompt of the task has it. `Task` starts a `QuestionJob` for it, a process of its own that owns a `Run` of one
+turn, and never waits for that.
+
+- The prompt (`QuestionPrompt`) has the task's request, the records of the journal before the question and the present status, quoted
+  as data, since agents wrote much of it. It holds about 60,000 characters of records; the oldest are left out first.
+- The run (`QuestionRun`) has the level `read`, whatever the worker has, no repository, skill, plugin or MCP server, only the
+  secret that its harness signs in with, and an empty directory below `<FACTORY_DATA>/questions` that is deleted afterwards.
+- There is one open question per task, outside `FACTORY_MAX_RUNS`, so that an answer comes also when all runs are taken.
+- `QuestionPassedOn` is on disk before the question is sent. After a crash it is sent a second time with a further record, and
+  after that it counts as failed. A task that ends or is cancelled stops the job.
+- The answer goes to the person only. No stage, routing turn or gate reads it.
 
 **Signing in.** If nobody is signed in to an agent's CLI, no more agents of that
 harness start until a person has signed in and retried one of the held tasks.

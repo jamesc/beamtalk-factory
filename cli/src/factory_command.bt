@@ -39,6 +39,7 @@ typed Value subclass: FactoryCommand
       "  answer <task> <text>     answer in other words",
       "  cancel <task>            stop a task and close it",
       "  retry <task>             let a held task go on",
+      "  ask <task> <question>    ask about a task; an agent answers from its journal",
       "  tell <task> <text>       tell its agents something, from the next turn on",
       "  open [<task>]            open the dashboard in the browser",
       "  mission start <file>     carry out a plan of many tasks, in its order",
@@ -127,6 +128,8 @@ typed Value subclass: FactoryCommand
       "answer" when: [count > 1] -> self answer: text to: rest first;
       "cancel" when: [count =:= 1] -> self onOpen: rest first do: [:c :t | self cancel: t with: c];
       "retry" when: [count =:= 1] -> self onOpen: rest first do: [:c :t | self retry: t with: c];
+      "ask" when: [count > 1] ->
+        self onOpen: rest first do: [:c :t | self ask: t text: text with: c];
       "tell" when: [count > 1] ->
         self onOpen: rest first do: [:c :t | self tell: t text: text with: c];
       "mission" when: [count =:= 2] -> self mission: rest first with: rest last;
@@ -400,6 +403,47 @@ typed Value subclass: FactoryCommand
       ] value;
       Result error: failure -> self refuse: failure
     ]
+
+  /// Asks, then looks until there is an answer. The exit code is 1 if there is none.
+  ask: task :: Dictionary
+      text: text :: String
+      with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    refusal := self refusalOf: client without: "ask" why: "nothing can be asked about a task"
+    refusal isNil ifFalse: [^self refuse: refusal]
+    (client post: "/api/tasks/{task at: "id"}/ask" body: #{"text" => text}) match: [
+      Result ok: answer -> self await: (answer at: "question") of: task with: client;
+      Result error: failure -> self refuse: failure
+    ]
+
+  /// How often to look for the answer, and for how long: more than two tries of the service.
+  askEveryMs -> Integer => 1000
+
+  askForMs -> Integer => 900000
+
+  await: event :: Integer
+      of: task :: Dictionary
+      with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    name := TaskText nameOf: task
+    later := "question {event} is recorded, and its answer will be on the page of task {name}"
+    giveUpAt := (Time monotonic: #millisecond) + self askForMs
+    [(Time monotonic: #millisecond) < giveUpAt] whileTrue: [
+      // The newest page has them all.
+      seen := client get: "/api/tasks/{task at: "id"}"
+      seen isError ifTrue: [^self refuse: (seen error withText: "{later}; now {seen error text}")]
+      asked :: List(Dictionary) := seen unwrap at: "questions" ifAbsent: [#()]
+      found := asked detect: [:q | (q at: "event") =:= event] ifNone: [#{}]
+      (found at: "state" ifAbsent: ["waiting"]) match: [
+        "answered" -> ^self done: found text: (PlainText clean: "{found at: "answer"}");
+        "failed" ->
+          ^self refuse: (CommandFailure refused: "there is no answer: {found at: "answer"}");
+        _ -> nil
+      ]
+      (#("completed", "failed", "cancelled") includes: (seen unwrap at: "status")) ifTrue: [
+        ^self refuse: (CommandFailure refused: "task {name} was over before there was an answer")
+      ]
+      Timer sleep: self askEveryMs
+    ]
+    self refuse: (CommandFailure unclear: later)
 
   /// It is recorded, not answered; the service says from when it counts.
   tell: task :: Dictionary
