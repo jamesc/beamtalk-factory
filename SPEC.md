@@ -524,6 +524,7 @@ user anyway, so this matters in full only once workers run in
 | What the service does | How |
 |---|---|
 | Shows the changes (`WorkspaceDiff`) | With git settings, an index and a filter for Git LFS of its own. It goes into the clone once, asks the system where it is, and stays there. A clone, a `.git` or a store of objects that is a link is refused |
+| Asks what is checked out and changed, for checks (`CloneView`) | With a git directory of its own, and copies of the clone's `HEAD`, refs and index. Of its settings only those count that are words or numbers, such as `core.fileMode`. Submodules are looked at in the same way, one by one |
 | Copies commits for a push (`PushClone`) | Only ordinary files, up to a size, and git reads only the copy |
 | Leaves commits of others for the agent | It moves the finished file into the workspace, which replaces a link and doesn't follow it |
 | Writes skills and plugins (`WorkspaceSkills`) | While it holds the `WorkspaceLease` and nothing works in the workspace. Its own folders are deleted first; a link above them is refused |
@@ -537,6 +538,11 @@ What stays open:
 - **The changes while an agent works.** Git looks at each file and then opens it. If a directory
   becomes a link in between, a file from outside can show up in the changes, for the person who
   asked for them. No agent gets them.
+- **What the index says.** For a check, git believes the clone's index, as `git status` does. An agent
+  can mark a changed file there as one not to look at, and then it isn't named.
+- **Other filters than Git LFS.** The program of such a filter, like `git-crypt`, comes from the
+  clone's settings, so it isn't started. A file with one counts as changed once it is written again, even
+  with the same contents. A clone in git's newer format `reftable` can't be read, so for a check its commit is unknown.
 - **Deleting on macOS.** Its `rm` was not examined for such a swap; there, it rests on nothing running.
 
 ### Tasks that wait for others

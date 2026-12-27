@@ -1,0 +1,228 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Uses the real `git`: for honest clones the answer has to be that of `git status`.
+TestCase subclass: CloneViewTest
+  field: base = nil
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/view-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.base ++ "/ws/t-1/app") unwrap
+    self in: "git init --quiet -b main && echo one > a.txt && echo two > b.txt && mkdir d && echo x > d/c && echo '*.log' > .gitignore && ln -s a.txt link && {self commit}"
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    self
+
+  clone => self.base ++ "/ws/t-1/app"
+
+  commit => "git add -A && {self commitOnly}"
+
+  commitOnly => "git -c user.name=t -c user.email=t@example.com commit --quiet --allow-empty -m c"
+
+  sh: script in: dir =>
+    done := TestGit sh: script in: dir root: self.base ++ "/tool"
+    self assert: done output equals: (done succeeded ifTrue: [done output] ifFalse: ["succeeds"])
+    done output
+
+  in: script => self sh: script in: self clone
+
+  look: block => CloneView of: self clone timeoutMs: 60000 do: block
+
+  changes => self look: [:view | view changes]
+
+  /// What git itself says, with the clone's own settings.
+  assertAsGit =>
+    said := (self in: "git --no-optional-locks status --porcelain") lines
+      reject: [:l | l trim isEmpty]
+    self assert: self changes sort equals: said sort
+    said
+
+  assertAsGit: lines => self assert: self assertAsGit sort equals: lines sort
+
+  planted => "touch '{self.base}/ran'"
+
+  /// A program that says it ran, and then does what `cat` does.
+  plant =>
+    (File writeAll: self.base ++ "/program" contents: "#!/bin/sh\n{self planted}\nexec cat\n"
+    ) unwrap
+    (File setMode: self.base ++ "/program" mode: 8r755) unwrap
+    self.base ++ "/program"
+
+  assertNothingRan => self deny: (File exists: self.base ++ "/ran")
+
+  /// Adds the submodule `sub`, whose own directory is in `.git/modules`.
+  addSubmodule =>
+    self
+      sh: "git init --quiet -b main lib && cd lib && echo s > s.txt && {self commit}"
+      in: self.base
+    self in: "git -c protocol.file.allow=always submodule --quiet add '{self.base}/lib' sub && {self commit}"
+
+  // --- As git says ---
+  testChangedNewDeletedAndStagedFiles =>
+    self assertAsGit: #()
+    self in: "echo more >> a.txt && rm d/c && echo n > new.txt && echo n > x.log && echo s > staged && git add staged"
+    self assertAsGit: #(" M a.txt", " D d/c", "?? new.txt", "A  staged")
+    self assert: (self look: [:view | view commit]) equals: (self in: "git rev-parse HEAD") trim
+
+  testAFileThatWasOnlyTouched =>
+    self in: "touch -t 203001010000 a.txt"
+    self assertAsGit: #()
+
+  testLinksModesAndUnusualNames =>
+    self in: "ln -sf b.txt link && chmod +x a.txt && echo x > 'ü $(x) ''q''' && echo x > '-n' && mkdir 'a b' && echo x > 'a b/c'"
+    self assert: self assertAsGit size equals: 5
+
+  testPackedRefsADetachedHeadAndAnOddBranch =>
+    self in: "git checkout --quiet -b 'fix/#1-ü' && git pack-refs --all"
+    self assertAsGit: #()
+    self in: "git checkout --quiet --detach && echo x >> a.txt"
+    self assertAsGit: #(" M a.txt")
+
+  testAConflict =>
+    self in: "git checkout --quiet -b x && echo x > a.txt && {self commit} && git checkout --quiet main && echo y > a.txt && {self commit} && (git -c user.name=t -c user.email=t@example.com merge x > /dev/null || true)"
+    self assertAsGit: #("UU a.txt")
+
+  /// Files that only this clone ignores, settings without programs, and forms of the index.
+  testTheClonesPlainSettings =>
+    self in: "echo mine.txt > .git/info/exclude && echo x > mine.txt"
+    self assertAsGit: #()
+    self in: "git config core.fileMode false && chmod +x a.txt"
+    self assertAsGit: #()
+    self in: "git config status.showUntrackedFiles no && echo x > unseen"
+    self assertAsGit: #()
+
+  testASplitIndex =>
+    self in: "git update-index --split-index && echo x >> a.txt"
+    self assertAsGit: #(" M a.txt")
+
+  testASparseCheckout =>
+    self in: "git sparse-checkout set --cone d > /dev/null 2>&1 && test ! -e b.txt || git sparse-checkout set --no-cone d/"
+    self assertAsGit: #()
+
+  /// The commit has the pointer, and the clone the contents.
+  testAFileInGitLfs =>
+    self in: "printf 'version https://git-lfs.github.com/spec/v1\\noid sha256:%s\\nsize 5\\n' 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 > big && {self commit}"
+    self in: "echo 'big filter=lfs -text' > .gitattributes && {self commit}"
+    // As git-lfs checks it out.
+    self in: "rm big && git -c filter.lfs.smudge='printf hello' checkout --quiet big && test $(cat big) = hello"
+    self assert: self changes equals: #()
+    self in: "touch -t 203001010000 big"
+    self assert: self changes equals: #()
+    self in: "printf other > big"
+    self assert: self changes equals: #(" M big")
+
+  /// Such as `git-crypt`: only a file that was written again needs its program.
+  testAnotherFilterDoesNotRunAndUntouchedFilesAreUnchanged =>
+    self in: "echo '*.enc filter=enc' > .gitattributes && git config filter.enc.clean 'tr a-z b-za' && git config filter.enc.smudge 'tr b-za a-z' && echo abc > k.enc && touch -t 202001010000 k.enc && {self commit}"
+    self in: "git show HEAD:k.enc | grep -q bcd"
+    self assertAsGit: #()
+
+  testTheUsersOwnIgnoredFilesCount =>
+    home := self.base ++ "/home"
+    (File mkdirAll: home ++ "/.config/git") unwrap
+    (File writeAll: home ++ "/.config/git/ignore" contents: ".DS_Store\n") unwrap
+    self in: "touch .DS_Store"
+    self assert: self changes equals: #("?? .DS_Store")
+    before := System getEnv: "HOME"
+    System setEnv: "HOME" value: home
+    [
+      self assert: self changes equals: #()
+      (File writeAll: home ++ "/.gitconfig" contents: "[core]\n\texcludesFile = ~/mine\n") unwrap
+      (File writeAll: home ++ "/mine" contents: ".DS*\n") unwrap
+      self assert: self changes equals: #()
+    ]
+      ensure: [
+        before isNil
+          ifTrue: [System unsetEnv: "HOME"]
+          ifFalse: [System setEnv: "HOME" value: before]
+      ]
+
+  testSubmodules =>
+    self addSubmodule
+    self assertAsGit: #()
+    self in: "echo x > sub/untracked"
+    self assertAsGit: #(" M sub")
+    self in: "rm sub/untracked && echo x >> sub/s.txt"
+    self assertAsGit: #(" M sub")
+    self in: "git config -f .gitmodules submodule.sub.ignore dirty"
+    self assertAsGit: #(" M .gitmodules")
+    self in: "git checkout --quiet . && cd sub && git checkout --quiet . && {self commitOnly}"
+    self assertAsGit: #(" M sub")
+    self in: "git add sub"
+    self assertAsGit: #("M  sub")
+    self in: "git reset --quiet --hard && git submodule --quiet deinit --all --force"
+    self assertAsGit: #()
+
+  testTheCloneStaysAsItIsAndNothingIsLeft =>
+    self in: "echo x >> a.txt"
+    before := self in: "ls -lR .git | cksum"
+    self changes
+    self assert: (self in: "ls -lR .git | cksum") equals: before
+    self assert: (File listDirectory: self.base ++ "/ws/.diffs") unwrap equals: #()
+
+  // --- What an agent could plant ---
+
+  /// `git status` in the clone would start each of these, as the last lines show.
+  testProgramsNamedInTheCloneAreNotRun =>
+    program := self plant
+    self in: "echo '* filter=x' > .gitattributes && {self commit}"
+    self in: "git config core.fsmonitor '{program}' && git config filter.x.clean '{program}' && git config include.path '{self.base}/more' && mkdir -p .git/hooks && cp '{program}' .git/hooks/post-index-change"
+    self in: "touch -t 203001010000 a.txt && echo x >> b.txt"
+    (File delete: self.base ++ "/ran") ifError: [:_ | nil]
+    self assert: self changes equals: #(" M b.txt")
+    self assertNothingRan
+    self in: "git status --porcelain"
+    self assert: (File exists: self.base ++ "/ran")
+
+  testProgramsNamedInASubmoduleAreNotRun =>
+    program := self plant
+    self addSubmodule
+    self in: "cd sub && git config core.fsmonitor '{program}'"
+    (File delete: self.base ++ "/ran") ifError: [:_ | nil]
+    self assert: self changes equals: #()
+    self assertNothingRan
+    self in: "git status --porcelain"
+    self assert: (File exists: self.base ++ "/ran")
+
+  /// Its settings would count, and its files be read.
+  testASubmoduleThatLeadsElsewhereCountsAsChanged =>
+    self addSubmodule
+    self in: "rm -r sub/s.txt && echo 'gitdir: {self.base}/lib/.git' > sub/.git && cp '{self.base}/lib/s.txt' sub/"
+    self assert: self changes equals: #(" M sub")
+    self in: "rm -r sub && ln -s '{self.base}/lib' sub"
+    self assert: self changes equals: #(" M sub")
+    self in: "rm sub && mkdir sub && mkfifo sub/.git"
+    self assert: self changes equals: #(" M sub")
+
+  /// Then nothing is said, and quickly: nobody waits for a pipe.
+  testLinksAndPipesInTheGitDirectory =>
+    #(
+      "mv .git ../moved && ln -s ../moved .git",
+      "mv .git/objects ../moved && ln -s ../../moved .git/objects",
+      "mv .git/refs ../moved && ln -s ../../moved .git/refs",
+      "mv .git/index ../moved && ln -s ../../moved .git/index",
+      "mv .git/HEAD ../moved && mkfifo .git/HEAD",
+      "mv .git/info ../moved && ln -s ../../moved .git/info",
+      "mv .git/config ../moved && ln -s ../../moved .git/config"
+    )
+      do: [:script |
+        // the name of what is moved is between the first two spaces
+        name := (script split: " ") at: 2
+        self in: script
+        self assert: {script, self changes} equals: {script, nil}
+        self in: "rm {name} && mv ../moved {name}"
+        self assert: self changes equals: #()
+      ]
+
+  testACloneThatIsALink =>
+    self sh: "mv app other && ln -s other app" in: self.base ++ "/ws/t-1"
+    self assert: self changes equals: nil
+    self assert: (self look: [:view | view commit]) equals: nil
+
+  testNoCloneAndNoCommit =>
+    self in: "rm -r .git && git init --quiet"
+    self assert: self changes equals: nil
+    self in: "rm -r .git"
+    self assert: self changes equals: nil
