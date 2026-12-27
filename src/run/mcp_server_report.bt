@@ -1,0 +1,78 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// McpServerReport — which of its MCP servers an agent's CLI says it has, taken from the
+/// events of its backend.
+///
+/// Claude Code waits for its servers and then lists them all, just as it asks the model
+/// for the first time. One whose entry it can't read isn't in that list. Codex
+/// tells of each server when its state changes.
+///
+/// It keeps the CLI's word for the state, but not what the CLI says about an error: that
+/// can quote the address or a header, and with them a key.
+///
+/// ## Examples
+/// ```beamtalk
+/// report := McpServerReport states: #{"linear" => "failed"} isWhole: true
+/// report missing: #{"linear" => #{"url" => "https://mcp.example.com"}} // => #("linear can't be reached, or it refused the key")
+/// ```
+typed Value subclass: McpServerReport
+  /// The state of each server by its name.
+  field: states :: Dictionary = #{}
+  /// Whether a server that isn't in `states` isn't there.
+  field: isWhole :: Boolean = false
+
+  /// What an event as `AgentBackend` reports it says of the servers, or nil.
+  class in: event :: Dictionary -> McpServerReport | Nil =>
+    (event at: "raw" ifAbsent: [nil]) match: [
+      #{"type" => "system", "subtype" => "init", "mcp_servers" => list :: List} ->
+        self
+          states: (list
+            inject: #{}
+            into: [:all :: Dictionary :each :: Object | self add: each to: all]
+          )
+          isWhole: true;
+      #{"method" => "mcpServer/startupStatus/updated", "params" => server :: Dictionary} ->
+        self states: (self add: server to: #{}) isWhole: false;
+      _ -> nil
+    ]
+
+  /// Codex says of a login only in words that it was refused.
+  class add: server :: Object to: all :: Dictionary -> Dictionary =>
+    server match: [
+      #{"name" => name :: String, "status" => "failed", "error" => why :: String} -> [
+        refused := why includesSubstring: "not logged in"
+        all at: name put: (refused ifTrue: ["needs-auth"] ifFalse: ["failed"])
+      ] value;
+      #{"name" => name :: String, "status" => status :: String} -> all at: name put: status;
+      _ -> all
+    ]
+
+  /// What is wrong with each of `servers` that the agent doesn't have. `servers` are those of
+  /// its `RunSpec`. One that is still connecting may come later.
+  missing: servers :: Dictionary -> List(String) =>
+    names :: List(String) := servers keys asList sort: [:a :b | a < b]
+    names flatMap: [:name :: String |
+      why := self problemWith: name in: servers
+      why isNil ifTrue: [#()] ifFalse: [#("{name} {why}")]
+    ]
+
+  problemWith: name :: String in: servers :: Dictionary -> String | Nil =>
+    state := self.states at: name ifAbsent: [self.isWhole ifTrue: ["unknown"] ifFalse: ["pending"]]
+    state match: [
+      "unknown" -> "is not among the servers that the agent's CLI has";
+      "needs-auth" -> "refused the login, so its key may be wrong or missing";
+      "failed" ->
+        (self isRemote: (servers at: name))
+          ifTrue: ["can't be reached, or it refused the key"]
+          ifFalse: ["could not be started, or ended at once"];
+      "disabled" -> "is turned off in the settings of the agent's CLI";
+      "cancelled" -> "was not started";
+      _ -> nil
+    ]
+
+  isRemote: server :: Object -> Boolean =>
+    server match: [
+      #{"url" => _} -> true;
+      _ -> false
+    ]
