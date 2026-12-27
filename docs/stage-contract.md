@@ -1,7 +1,7 @@
 # A contract for each stage, and a foreman that checks every result
 
-**Status:** proposal of 2026-12-27 (BT-7270), for the owner to decide. Nothing of it is built.
-[Questions for you](#questions-for-you) are at the end.
+**Status:** approved by the owner on 2026-12-27 (BT-7270), with [all five suggestions](#what-the-owner-decided). [Steps](#steps) 1 to 3 are being built;
+steps 4 and 5 wait until that has run on real tasks.
 
 ## The decision
 
@@ -94,7 +94,7 @@ seconds, while `just ci-changed` may take two hours and the pull request days. I
 
 **What that loses:** the foreman doesn't know yet whether the commands pass. If the coder writes "all tests pass", only the command can say so, and it
 does, right after. The foreman is told that they haven't run. I tried it that way too: it found the same mistakes. And if a command fails and the
-coder mends it, the foreman looks once more. *The other order* is right if your commands are short. [You decide](#questions-for-you).
+coder mends it, the foreman looks once more. *The other order* is right if your commands are short.
 
 ### What becomes of today's checks
 
@@ -169,7 +169,7 @@ triage:
       to:
         - {stage: end, when: "Main or a pull request has it already, or the owner drops it."}
         - {stage: record, when: Anything else.}
-      x-beamtalk:
+      x-willow:
         result:
           gives: task
           verdicts:
@@ -182,12 +182,12 @@ triage:
     record:                       # the service writes to Linear (BT-7269)
       worker: clerk
       to: end
-      x-beamtalk:
+      x-willow:
         issue: {proposal: look, duplicate: duplicate}
   to:
     - {stage: end, when: There is nothing to do.}
     - {stage: plan, when: Anything else.}
-  x-beamtalk:
+  x-willow:
     result:
       verdicts: {clear: stage:plan, has: end, closed: end, dropped: end}
 ```
@@ -209,7 +209,7 @@ plan:
   to:
     - {stage: end, when: The owner doesn't want it.}
     - {stage: build, when: The plan can be carried out as it is.}
-  x-beamtalk:
+  x-willow:
     result:
       gives: plan
       verdicts:
@@ -222,7 +222,7 @@ build:
   stages:
     code:
       to: open
-      x-beamtalk:
+      x-willow:
         result:
           gives: commits
           verdicts:
@@ -235,13 +235,13 @@ build:
       to:
         - {stage: code, when: It was not pushed and something has to change.}
         - {stage: end, when: "It was pushed, or the person wants no pull request."}
-      x-beamtalk:
+      x-willow:
         result:
           verdicts: {pushed: end, declined: end, refused: stage:code}
   to:
     - {stage: end, when: The person wants no pull request.}
     - {stage: verify, when: The pull request is open.}
-  x-beamtalk:
+  x-willow:
     result:
       verdicts: {pushed: stage:verify, declined: end}
 verify:
@@ -249,7 +249,7 @@ verify:
     - {stage: build, when: There is a mistake that has to be mended.}
     - {stage: ship, when: There is none.}
     - {stage: end, when: The pull request is merged.}
-  x-beamtalk:
+  x-willow:
     result:
       gives: findings
       verdicts:
@@ -274,7 +274,7 @@ verify:
   this can't be said without a field of ours.
 - **`ofs` refuses** a verdict that leads nowhere, a way or gate to which no verdict and no `whenMerged` leads, and an unknown key.
 - **Other tools** ignore `x-` fields. They still have `outputs`, `when` and `to`, so the blueprint runs there, without the check. An older
-  `ofs` refuses the field, so update the factory before the definition, as always.
+  `ofs` refuses the field, or ignores all of `x-willow` if it doesn't know that key, so update the factory before the definition, as always.
 
 *Alternatives:* the name of the way instead of a verdict. That is less to write, but `clear` and `closed` both lead to `record` and mean
 opposite things after it. Or a JSON schema for each stage in the definition: free, but then the service knows no plan and no findings, so it could
@@ -477,7 +477,7 @@ and real issues are harder than mine. The count then says whether Haiku is enoug
 
 ## 9. How it fits BT-7269
 
-BT-7269 is being built. On the day of writing two of its keys were pushed, and both fit as they are:
+BT-7269 is being built. On the day of writing two of its keys were there (`issue` only in `ofs`), and both fit as they are:
 
 - **`whenMerged` at a gate:** `ship` ends by itself once the pull request is merged, without asking an agent.
 - **`issue` at a stage that the service does:** `{proposal: look, duplicate: duplicate}` writes what `look` proposed, `{plan: plan}` writes the plan as a comment. So
@@ -506,11 +506,13 @@ Step 3 is what you want most. It needs step 2, or the foreman would check the pl
 split: first the form and the facts, then the checks under the verdicts. After each step Beamtalk's definition gets its own pull request. **After
 step 3 it runs on real tasks** before the rest is built.
 
-## Questions for you
+## What the owner decided
 
-1. **No check where the service itself did the stage** (`open`, writing to Linear)? *I suggest yes:* there is no agent's word to check.
-2. **`ship` written by the service instead of the foreman?** *I suggest yes.* Otherwise the foreman's own text is the only one that nobody checks.
-3. **The foreman before the commands and the wait for the pull request,** not as the last check? *I suggest yes:* a `back` then costs minutes,
-   not another two hours. It doesn't know yet whether the commands pass.
-4. **Two times `back`, then you are asked?** *I suggest two.*
-5. **Sonnet for the foreman,** until about 20 real tasks show whether Haiku is enough? *I suggest yes.*
+On 2026-12-27, each as suggested:
+
+1. **No check where the service itself did the stage** (`open`, writing to Linear), as there is no agent's word to check.
+2. **`ship` is written by the service** instead of the foreman. Otherwise the foreman's own text would be the only one that nobody checks.
+3. **The foreman comes before the commands and the wait for the pull request,** not as the last check. A `back` then costs minutes, not another two
+   hours. It doesn't know yet whether the commands pass.
+4. **Two times `back`, then the owner is asked.**
+5. **Sonnet for the foreman,** until about 20 real tasks show whether Haiku is enough.

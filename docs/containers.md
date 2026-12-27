@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, the settings, and the way of a task's checks and setup commands into containers. Nobody can use them yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, the settings, and the way of a task's checks and setup commands into containers. Of step 6 there are placeholders for keys that are sent in a header. Nobody can use them yet. See the [steps](#steps).
 
 ## The owner's decisions
 
@@ -21,8 +21,8 @@
 
 - **Each agent, exit check and setup command runs in a rootless Podman container** with
   only this task's files. Rootless means that no part of it has more rights than the service's user.
-- **A worker has no way to any network, except to nono.** nono lets it reach the hosts on a list, and puts the real key
-  in where the worker has a placeholder. The one exception is a key that the operator marks as `visible`.
+- **A worker has no way to any network, except to nono.** nono lets it reach the hosts on a list, and adds the real key
+  to each request to the host that the key is for. The worker has only a placeholder. The one exception is a key that the operator marks as `visible`.
 - **The operator's permissions file turns it on**, for all workers or none. A definition can only ask
   for less.
 - **Every task has the same tools**, from an image that `scripts/setup-cloud.sh` builds. A task keeps its image to the end.
@@ -93,6 +93,10 @@ the server
 | Setup command | yes | writable | as today, as placeholders |
 | First `git clone` | no, the service | it makes it | the login for the clone |
 | Diff, push, pull requests | no, the service | reads it, see [3](#3-files) | the push token |
+
+**What a placeholder is good for:** a program that wants a key finds one, and nothing of worth can leak. It is no lock. Whatever runs in
+the container can use the key's rights at that host as long as the container runs, with or without the placeholder. It can't take the
+key away. See [section 5](#5-keys-and-hosts).
 
 **The two containers share a network that leads nowhere else.** The worker's Podman network is made with `--internal` and
 `--disable-dns`. Without the second one the worker could still look up any name on the internet, and so
@@ -267,7 +271,30 @@ is one more place with a login that could be tampered with.
 ## 5. Keys and hosts
 
 **A key** is a secret of a worker. Its value is where the service keeps its keys today. nono gets it in a file that only its own
-container has. The worker gets a placeholder, a new one for each start, which is worthless anywhere else.
+container has, and which is deleted as soon as nono listens. The worker gets a placeholder, a new one for each start, which is worthless
+anywhere else. It looks like `factory-placeholder-LINEAR_KEY-<32 digits>`. Where the service masks secrets, it shows
+"(placeholder for LINEAR_KEY)" instead, so nobody takes it for a key. If an agent commits one, the question before the push says in which
+file or that it is in a message. It is no reason to refuse the push. Files of 1 MB and more aren't searched for one.
+
+**nono doesn't look for the placeholder.** I had written that it puts the key in the place of one. Only `nono run` does, which starts the
+program itself. `nono proxy`, which we use, sets one
+header on *each* request to the key's host, whatever the program sent, and on no other request (tried).
+From that follows:
+
+- **The operator says which header**, with `send` beside `host`. Without it, that is `Authorization: Bearer {key}`. `send` has the header's name and a
+  value with one `{key}`, such as `"x-api-key: {key}"` or `"Authorization: Basic user:{key}"`, which the service encodes. What the
+  program itself sent in that header is dropped (tried). Headers that say more than who is asking are refused, such as `Host`, `Cookie` and `Content-Length`.
+- **A key in a URL or in the body doesn't work**, nor in another header than that. It arrives as the placeholder, and the host refuses it.
+  A setup command that has such a key in a URL is refused before the task starts. Other forms can't be seen beforehand.
+- **One key for each host and start.** With two, nono refuses all. So a program that would get two is refused before it starts. Setup
+  commands get the secrets of all workers in the workspace, so this counts for all of those together. `factory check` refuses such a
+  definition too. The way out is one name for both, or two workers whose runners have no setup commands.
+- **The key's host can be reached**, also if it isn't under `hosts`, with all methods but `TRACE`, whose answer repeats the request. A host
+  of packages stays for reading.
+- **A secret that isn't under `keys` holds the task**, with a sentence that says what to write there. So does one that a variable
+  under another name has the value of.
+- **After a crash** between the writing of that file and nono's start it is left, for the service's user only, until the service
+  starts again. It deletes them first of all, also if Podman doesn't answer.
 
 **Who may reach what.** Below, "packages" are `index.crates.io`, `static.crates.io`, `registry.npmjs.org`, `repo.hex.pm` and
 `builds.hex.pm`, only for reading (`GET`). nono looks into the connection for that. I saw it let `GET` through and refuse
@@ -297,7 +324,7 @@ container has. The worker gets a placeholder, a new one for each start, which is
   is a file that Codex renews itself, so the agent could read it. That comes later, if it is wanted.
 
 **Claude's sign-in without a browser.** You run `claude setup-token` once on your own computer and give the result to the service
-on the server like any key. Claude Code sends the placeholder, and nono puts the token in its place (tried with a made-up
+on the server like any key. Claude Code sends the placeholder, and nono sends the token instead (tried with a made-up
 token; the lifetime of a year is read). There is no login file on the server, and nothing to renew before that year is over.
 
 One thing to build around: with a key that is refused, Claude Code tried 7 times within about 40 seconds, with ever longer
@@ -310,6 +337,8 @@ pauses, and was still at it when I stopped it. So the service tries a key itself
 - *A better-known proxy* such as Squid or mitmproxy. Both are older and better tested than nono, whose makers call its guarantees
   "not yet stable". But Squid only knows hosts, and placeholders for keys would be our own code in mitmproxy. If nono
   disappoints, only this one container changes.
+- *Waiting until `nono proxy` replaces placeholders itself.* I found no plan for that. The nearest is an
+  [issue about `nono run`](https://github.com/nolabs-ai/nono/issues/2224), read only as a summary.
 
 ## 6. Settings
 
@@ -325,6 +354,7 @@ containers:
   keys:                               # where each may be sent
     CLAUDE_CODE_OAUTH_TOKEN: {host: api.anthropic.com}
     LINEAR_KEY: {host: mcp.linear.app}
+    API_KEY: {host: api.example.com, send: "x-api-key: {key}"}
     TOOL_KEY: {visible: true}         # no host: the agent can read this one
 workers:
   coder:
@@ -338,6 +368,8 @@ workers:
 - **Who gets a key** is still said in one place only, the `secrets` of a worker in the definition, also for the key that its agent signs
   in with. `keys` doesn't give a key to anybody. It says to which host nono may send it. If a worker has a secret that
   isn't listed under `keys`, its tasks are held, and the reason names the secret.
+- **List a host for a key only if you trust it with the key** and it has no page that shows the headers of a request. nono passes on
+  its answers as they are.
 - **It never falls back.** If Podman, `catatonit`, nono or the image is missing or has another version, no task starts.
 - **A definition can only ask for less:** `vcpus` and `memoryGb` of its runner count if they are lower than the limits.
   If they are higher, the definition is refused, with both numbers. The limit for `vcpus` is what the server has.
@@ -436,7 +468,12 @@ all files in the image once, so `factory image build` does that at its end.
 | Read another task's files or the service's | they aren't there |
 | Write to the system or to its programs | refused |
 | See the server's processes | they aren't there |
-| Read the real key | it isn't there |
+| Read the real key: variables, files, processes, nono's log, its settings and what Podman says of both containers | it isn't there |
+| Get the key sent to another host: by a redirect, another `Host`, another name in the encryption, a full address in the request | that host gets the placeholder or nothing |
+| Get the key sent without encryption | it isn't added, and the kernel refuses the port |
+| Get another worker's key added, for a host that the operator listed for that one | refused, its nono doesn't have it |
+| Have it repeated with `TRACE` | refused |
+| Ask the key's host for a page that repeats the request | **it works: the worker then has the key** |
 | Reach a port of the server, on `127.0.0.1` or its own address | refused, also on the emulated server |
 | Reach a host that isn't on the list, directly or through nono | refused, also on the emulated server |
 | Reach another port of a host on the list, as nono itself | refused, on the emulated server with Podman 5 |
@@ -453,7 +490,10 @@ the server. Each attempt first has to succeed where it is allowed, so that a bro
 
 - **A hole in the kernel, Podman or nono.** nono had no audit that I know of. If it fails, the key and the network are open, but
   not the server's files.
-- **Use of the key.** An agent can't read it, but it can ask the model anything while it runs, at your cost.
+- **A host that repeats what it is sent.** nono doesn't look into answers. If a page of the key's host shows the headers of the
+  request, the worker reads the key there. APIs hardly do that, but the operator should list no host that does.
+- **Use of the key.** An agent can't read it, but it can ask the model anything while it runs, at your cost. It doesn't even need the placeholder,
+  as nono adds the key to all that goes to its host.
 - **Data going out through a host on the list.** Even a `GET` can carry something in its address. The model's provider sees
   what the agent sends it. A shorter list helps, no list closes it.
 - **Bad code in the pull request.** After the push it runs in the repository's CI. You review it, as today.

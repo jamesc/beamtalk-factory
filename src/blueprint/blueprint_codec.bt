@@ -26,6 +26,9 @@ typed Object subclass: BlueprintCodec
   class hasPullRequestCheck: data :: Object -> Boolean =>
     self has: "pullRequestCheck" in: data
 
+  /// The same for the form in which a stage says that it is done.
+  class hasResult: data :: Object -> Boolean => self has: "result" in: data
+
   class has: key :: String in: data :: Object -> Boolean =>
     data match: [
       d :: Dictionary ->
@@ -53,15 +56,45 @@ typed Object subclass: BlueprintCodec
     }
     // Only where there are any, so that other tasks keep a format that older builds read.
     pull := s pullRequestCheck
-    pull isNil ifFalse: [
+    pull isNil ifFalse: [base := base at: "pullRequestCheck" put: (self encodePullCheck: pull)]
+    result := self resultOf: s
+    result isNil ifFalse: [base := base at: "result" put: (self encodeResult: result)]
+    write := self issueWriteOf: s
+    write isNil ifFalse: [
       base := base
-        at: "pullRequestCheck"
-        put: #{"otherwise" => pull otherwise, "timeoutMs" => pull timeoutMs}
+        at: "issueWrite"
+        put: #{"proposal" => write proposal, "duplicate" => write duplicate, "plan" => write plan}
     ]
     entry := self entryChecksOf: s
     entry isEmpty ifFalse: [base := base at: "entryChecks" put: (self encodeChecks: entry)]
     s exitChecks isEmpty ifTrue: [^base]
     base at: "exitChecks" put: (self encodeChecks: s exitChecks)
+
+  class encodeResult: r :: StageResult -> Dictionary =>
+    #{
+      "gives" => r gives,
+      "ask" => r ask,
+      "verdicts" => (r verdicts collect: [:v :: StageVerdict | self encodeVerdict: v])
+    }
+
+  class encodeVerdict: v :: StageVerdict -> Dictionary =>
+    pull := v pullRequestCheck
+    #{
+      "name" => v name,
+      "stage" => v stage,
+      "gate" => v gate,
+      "when" => v when,
+      "after" => v after,
+      "checks" => (self encodeChecks: v checks),
+      "pullRequestCheck" => (pull isNil ifTrue: [nil] ifFalse: [self encodePullCheck: pull])
+    }
+
+  /// The field for the merge came with the verdicts, so a check that an earlier build made hasn't
+  /// it.
+  class encodePullCheck: pull :: PullRequestCheck -> Dictionary =>
+    base :: Dictionary := #{"otherwise" => pull otherwise, "timeoutMs" => pull timeoutMs}
+    way := (pull hasField: #whenMerged) ifTrue: [pull whenMerged] ifFalse: [nil]
+    way isNil ifTrue: [base] ifFalse: [base at: "whenMerged" put: way]
 
   class encodeChecks: checks :: List(ExitCheck) -> List(Dictionary) =>
     checks collect: [:c :: ExitCheck | #{"run" => c run, "in" => c in, "timeoutMs" => c timeoutMs}]
@@ -70,6 +103,16 @@ typed Object subclass: BlueprintCodec
   /// open tasks until they are loaded again.
   class entryChecksOf: s :: Stage -> List(ExitCheck) =>
     (s hasField: #entryChecks) ifTrue: [s entryChecks] ifFalse: [#()]
+
+  /// The form in which `s` says that it is done, or nil if its way on is chosen from its text. As
+  /// `entryChecksOf:`.
+  class resultOf: s :: Stage -> StageResult | Nil =>
+    (s hasField: #result) ifTrue: [s result] ifFalse: [nil]
+
+  /// What `s` writes to the issue of its task, or nil. As `entryChecksOf:`; an older build ignores
+  /// it, and has no worker that could write.
+  class issueWriteOf: s :: Stage -> IssueWrite | Nil =>
+    (s hasField: #issueWrite) ifTrue: [s issueWrite] ifFalse: [nil]
 
   /// An older build ignores the answers, and shows no buttons for them.
   class encodeGate: g :: GateSpec -> Dictionary =>
@@ -121,6 +164,8 @@ typed Object subclass: BlueprintCodec
     inner := d at: "scope" ifAbsent: [nil]
     prompt := self optional: "prompt" in: d
     (inner isNil and: [prompt isNil]) ifTrue: [self fail: "a stage has no prompt"]
+    gates := (self list: "gates" in: d) collect: [:g :: Object | self gateFrom: g]
+    ways := self edgesFrom: "to" in: d
     Stage new: #{
       #name => (self text: "name" in: d),
       #displayName => (self optional: "displayName" in: d),
@@ -131,19 +176,77 @@ typed Object subclass: BlueprintCodec
       #outputs => (self optional: "outputs" in: d),
       #prompt => prompt,
       #scope => (inner isNil ifTrue: [nil] ifFalse: [self scopeFrom: inner]),
-      #gates => ((self list: "gates" in: d) collect: [:g :: Object | self gateFrom: g]),
-      #to => (self edgesFrom: "to" in: d),
+      #gates => gates,
+      #to => ways,
       #entryChecks => (self checksFrom: "entryChecks" in: d),
       #exitChecks => (self checksFrom: "exitChecks" in: d),
       #pullRequestCheck => ((d includesKey: "pullRequestCheck")
         ifTrue: [self pullCheckFrom: (d at: "pullRequestCheck")]
         ifFalse: [nil]
+      ),
+      #issueWrite => ((d includesKey: "issueWrite")
+        ifTrue: [self issueWriteFrom: (d at: "issueWrite")]
+        ifFalse: [nil]
+      ),
+      #result => ((d includesKey: "result")
+        ifTrue: [
+          self
+            resultFrom: (d at: "result")
+            ways: ((ways collect: [:e :: EdgeSpec | e stage]) add: "end")
+            gates: (gates collect: [:g :: GateSpec | g name])
+        ]
+        ifFalse: [nil]
       )
+    }
+
+  /// Each verdict leads to one of `ways` or opens one of `gates`.
+  class resultFrom: data :: Object
+      ways: ways :: List(String)
+      gates: gates :: List(String) -> StageResult =>
+    d := self map: data
+    verdicts := (self list: "verdicts" in: d) collect: [:v :: Object | self verdictFrom: v]
+    verdicts isEmpty ifTrue: [self fail: "a result has no verdict"]
+    verdicts do: [:v :: StageVerdict |
+      leads := {v stage, v gate} match: [
+        {way :: String, nil} -> ways includes: way;
+        {nil, gate :: String} -> gates includes: gate;
+        _ -> false
+      ]
+      after := v after
+      (leads and: [after isNil or: [gates includes: after]])
+        ifFalse: [self fail: "a verdict leads nowhere"]
+    ]
+    StageResult
+      gives: (self optional: "gives" in: d)
+      verdicts: verdicts
+      ask: (self optional: "ask" in: d)
+
+  class verdictFrom: data :: Object -> StageVerdict =>
+    d := self map: data
+    pull := d at: "pullRequestCheck" ifAbsent: [nil]
+    StageVerdict new: #{
+      #name => (self text: "name" in: d),
+      #stage => (self optional: "stage" in: d),
+      #gate => (self optional: "gate" in: d),
+      #when => (self optional: "when" in: d),
+      #after => (self optional: "after" in: d),
+      #checks => (self checksFrom: "checks" in: d),
+      #pullRequestCheck => (pull isNil ifTrue: [nil] ifFalse: [self pullCheckFrom: pull])
     }
 
   class pullCheckFrom: data :: Object -> PullRequestCheck =>
     d := self map: data
-    PullRequestCheck otherwise: (self optional: "otherwise" in: d) timeoutMs: (self limitIn: d)
+    PullRequestCheck
+      otherwise: (self optional: "otherwise" in: d)
+      timeoutMs: (self limitIn: d)
+      whenMerged: (self optional: "whenMerged" in: d)
+
+  class issueWriteFrom: data :: Object -> IssueWrite =>
+    d := self map: data
+    IssueWrite
+      proposal: (self optional: "proposal" in: d)
+      duplicate: (self optional: "duplicate" in: d)
+      plan: (self optional: "plan" in: d)
 
   class checksFrom: key :: String in: d :: Dictionary -> List(ExitCheck) =>
     (d includesKey: key) ifFalse: [^#()]

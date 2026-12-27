@@ -1,8 +1,7 @@
-# factory
+# Willow
 
-A Factory for Software.
-
-A Beamtalk application.
+A Factory for Software, written in Beamtalk. The name is short for Willow Run, the plant that built aircraft on an
+assembly line. "Factory" is the word for a definition and for a running one.
 
 ## Status
 
@@ -162,9 +161,11 @@ Spec, so other runtimes show no buttons:
 
 ```yaml
           # in the gate, as above, and:
-          x-beamtalk:
+          x-willow:
             answers: [approved, "revise: say in the README what goes"]
 ```
+
+`x-willow` is the key for all that Willow adds to the spec. [Its old name `x-beamtalk`](#from-x-beamtalk-to-x-willow) still works.
 
 The task then waits, for as long as it takes, with no agent and no run slot:
 
@@ -196,6 +197,18 @@ task waits at `signoff`, `answer signoff@7 "approved"` is enough.
 `signoff@7` is the question that `status` showed. A loop can come to the same gate
 again with other work and a new number, so an answer has to name both, and one to an
 older question is refused.
+
+**A question is no answer where a gate asks for a decision.** That is the question before a
+[push](#pushing-finished-work), one whether an issue is a duplicate, and each gate that lists
+`answers`. The rule there:
+
+- **A text that ends with a question mark is a question**, also after `yes`. Spaces and exclamation marks
+  behind it don't matter. It decides nothing: the gate stays open, and an agent answers as with
+  [`factory ask`](#asking-about-a-task). You are told so, and what does decide.
+- **To send such a text to the agents**, begin it with `no,`, `no:`, `no.` or `revise:`, as in
+  `no, because where are the tests?`. `factory revise` does that by itself. An answer that the gate lists
+  counts as well, whatever it ends with.
+- **Any other gate** wants your words, and takes each text as the answer. So list `answers` for a gate that is to approve something.
 
 ## Building
 
@@ -259,7 +272,8 @@ for a few seconds.
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
-| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) | none: `edit` for all, no pushes |
+| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) and [write to issues](#writing-to-the-tasks-issue) | none: `edit` for all, no pushes, nothing written to issues |
+| `FACTORY_SERVER` | the directory of the script that looks after a server: `status` names its warnings, and says what to enter there | none |
 
 Commands go to that service with `--connect`. One that is sent while the service
 is still starting waits for it, up to 10 seconds:
@@ -329,7 +343,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   the service runs under, if its environment names it. The agents get the answer in the same words, but it is an
   agent that reads it and picks the way on. The next stage gets it, and so do later ones that declare
   `inputs` or are done by the worker of their scope. A stage without `inputs` further on doesn't
-  see it. At the question before a push, any answer but a yes becomes the output of that stage. `status` shows its choice and its reason
+  see it. At the question before a push, any answer but a yes (and a question is none) becomes the output of that stage. `status` shows its choice and its reason
   after that, and `cancel` stops a task that took the wrong one.
 - **A gate doesn't hold back an agent with a shell.** Whoever can run commands
   under your account can also run `answer`. An agent with the level `edit` can't.
@@ -354,6 +368,16 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   `:sync` also fetches, builds and loads dependencies that changed in
   `beamtalk.toml`, and names them. If one can't be built, nothing is loaded, the
   old code goes on, and the error says why.
+  The classes are replaced one after the other, so a page that is asked for meanwhile can
+  be wrong or fail. Once `:sync` is done, pages are made anew from the journal, and
+  open missions are read from it again a few seconds later.
+- <a id="from-x-beamtalk-to-x-willow"></a>**From `x-beamtalk` to `x-willow`.** Both keys mean the same, but at one place
+  only one of them can stand. **Update a running factory before its definition changes over.** One from before `x-willow` doesn't refuse
+  the new key: it ignores it without a word, and with it all exit and entry checks, the wait for the
+  pull request and what is written to the issue. So load the new build first, then enter `factory check`. It has to have a line such as
+  `x-beamtalk, 1 entry check, 3 exit checks` below that of the definition; without such a line the factory is still the old one. Then
+  change the key, and look again: now it says `x-willow`, with the same numbers. The log has the same line at the start and
+  after each change of the definition. Go back to an older build only after the definition has the old key again.
 - **When a new build needs a restart.** After a `git pull`, `:sync` is enough, except
   in these cases:
   - A dependency changed, and the service was started with a Beamtalk that can't load
@@ -380,13 +404,14 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   and a build from before `--after`, which would otherwise start them at once. Files of
   tasks with exit checks have format 4, as an older build would leave the checks out, and
   those of tasks that wait for their pull request format 5. Files of tasks with
-  [entry checks](#checks-before-a-stage-begins) have format 10. All
+  [entry checks](#checks-before-a-stage-begins) have format 10, and those of tasks whose stages have a
+  `result` format 12. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#stopping-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|10)' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|1[0-2])' *.jsonl` there lists them.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
@@ -413,7 +438,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   `CODEX_HOME`, `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` (also in
   lower case), `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Anything
   else that an agent or an MCP server needs goes under the worker's `secrets`,
-  even if it is no secret, such as the settings for another API provider.
+  even if it is no secret, such as the settings for another API provider. The one exception: Claude
+  Code also gets `CLAUDE_CODE_OAUTH_TOKEN`, the key that `claude setup-token` makes for a machine
+  without a browser, unless the definition declares it for another worker. It is masked like a secret.
 - **MCP servers.** `${NAME}` in one of a worker's `mcpServers` stands for the value of a variable
   in the agent's environment. If a server isn't there when the agent starts, because it
   can't be reached or refuses the key, the task is held at its first turn, and `status`
@@ -484,12 +511,12 @@ rules for the file.
 ### Plugins for Claude Code
 
 A worker with Claude Code can have plugins from other Git repositories. The Open Factory Spec
-has no plugins, so they go under `x-beamtalk`. `factory.yaml` says which there are, and each
+has no plugins, so they go under `x-willow`. `factory.yaml` says which there are, and each
 worker which it has:
 
 ```yaml
 # factory.yaml
-x-beamtalk:
+x-willow:
   plugins:
     dev-workflow: acme/plugins@4b825dc642cb6eb9a060e54bf8d69288fbee4904
     review:
@@ -500,7 +527,7 @@ x-beamtalk:
 
 ```yaml
 # workers/<name>/worker.md
-x-beamtalk:
+x-willow:
   plugins: [dev-workflow]
 ```
 
@@ -537,7 +564,7 @@ while it works. It is off by default:
 
 ```yaml
 # workers/<name>/worker.md
-x-beamtalk:
+x-willow:
   toDoList: true
 ```
 
@@ -546,8 +573,8 @@ x-beamtalk:
   that a small task needs no list.
 - It costs some tokens: each change of the list is a call of a tool.
 - It has no effect on Codex, which tells its plan without it, and starts with the next run of an agent.
-- **An older factory refuses the field,** and with it the definition: open tasks go on with the last good one, and
-  no new task starts. So take the new version first, and take the field out before you go back. `:sync` is enough for the new
+- **An older factory refuses the field or ignores it,** the latter if it doesn't know [`x-willow`](#from-x-beamtalk-to-x-willow). If it refuses the
+  definition, open tasks go on with the last good one, and no new task starts. So take the new version first, and take the field out before you go back. `:sync` is enough for the new
   version, if the service was started with a Beamtalk that can load a changed package (see [Running](#running)).
   Other runtimes ignore it.
 
@@ -642,6 +669,7 @@ service, each with whether it is there, and then what to enter for the rest:
 
 ```text
 definition   demo, 4 stages, 4 workers                        ok
+             x-willow, 0 entry checks, 1 exit check           ok
 permissions  /srv/permissions.yaml                            ok
 keys         DEMO_PUSH_TOKEN  to push to acme/app             not set
              LINEAR_KEY  worker 'coder'                       ok
@@ -660,6 +688,8 @@ needs        python3 -m pip show PyYAML  worker 'coder'       failed
 The service does the looking, since its environment is the one that counts. So it has to run; it does so with
 keys missing too. Only names of keys are shown, never a value. The exit code is 0 if all is there, else 1.
 
+- **The second line** says which key the definition uses for [what Willow adds to the spec](#from-x-beamtalk-to-x-willow), and how many checks were
+  found under it, those that wait for a pull request included.
 - **Signed in** is what the agent's own program says (`claude auth status`, `codex login status`), with
   the keys of the worker. It doesn't try whether that login still works.
 - **Push** asks GitHub the first question of a `git push`, with the token, for each repository that a
@@ -669,7 +699,7 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
 
   ```yaml
   # workers/<name>/worker.md
-  x-beamtalk:
+  x-willow:
     needs:
       - run: python3 -m pip show PyYAML
         fix: python3 -m pip install PyYAML   # may be left out; it is only shown, never run
@@ -680,7 +710,7 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
   does. Without one it isn't run, and the list says which entry to add; the definition is not refused
   for it. It is words with one space between them and no quotes, as no shell reads it: put what needs
   more into a script or a recipe. It runs in the directory of the definition, without any secret, for
-  30 seconds at most. **An older factory refuses `needs`,** and the definition with it, so take the new version first.
+  30 seconds at most. **An older factory refuses `needs`,** and the definition with it, or [ignores all of `x-willow`](#from-x-beamtalk-to-x-willow), so take the new version first.
 - **What it doesn't do:** it installs nothing, changes nothing, and doesn't run the exit and entry checks themselves.
   It looks only when you ask. No task waits for a command under `needs`.
 
@@ -726,6 +756,9 @@ waits for the answer, and ends with exit code 1 if there is none. The answer als
 
 - **Nothing about the task changes.** The agents at work don't hear of it and aren't held up, an open gate stays
   open, and a held task stays held. To change something, [tell the task](#telling-a-task-something).
+- **At a gate that asks for a decision** a question may also come as the answer, on each way that an answer
+  can: it is then asked like this, and the gate stays open. `factory answer` shows the hint and what the agent says, and ends
+  with exit code 1, since nothing was decided. You can type one where `factory approve` asks `[y/N]` too.
 - **It knows what the journal has**: the request, the stages, what each agent said at the end of a turn, checks,
   answers at gates, and how the task stands now. It doesn't see what the agent at work does at that moment, or the files. Of a
   very long journal it gets the newest part. Much of it is what agents said of their own work, so an answer can be wrong too.
@@ -814,7 +847,7 @@ service runs itself once the stage's agent is done:
       worker: coder
       prompt: Build it and commit it.
       to: end
-      x-beamtalk:
+      x-willow:
         exitChecks:
           - run: just ci
             in: my-app      # the repository; may be left out if the task has only one
@@ -863,7 +896,7 @@ shows that this machine is the cause.
 - **Before a push** the question, and after it the stage's output, say for each check whether it passed on
   just the commit that is pushed. "NOT passed on this commit as it is" means that there were changes
   or new files in the clone that are not in the commit.
-- **Other runtimes** of the Open Factory Spec ignore `x-beamtalk`, and so run no checks.
+- **Other runtimes** of the Open Factory Spec ignore `x-willow`, and so run no checks.
 
 ### Checks before a stage begins
 
@@ -871,7 +904,7 @@ An agent that finds a broken build looks for the cause in its own work. `entryCh
 run before the first turn of the stage's agent, on code that no worker has changed:
 
 ```yaml
-      x-beamtalk:
+      x-willow:
         entryChecks:
           - run: just check-tools
           - run: just build
@@ -1147,7 +1180,7 @@ A stage after the push can wait for the pull request:
           when: Something has to be mended.
         - stage: end
           when: It is good.
-      x-beamtalk:
+      x-willow:
         exitChecks:
           - pullRequest: green   # the last entry, after commands if there are any
             otherwise: build     # where to go if it isn't; one of the stages in `to`
@@ -1216,7 +1249,7 @@ where the work goes then:
         merged:
           prompt: Merge the pull request, or say what is still wrong.
           outputs: merged, or what is wrong
-          x-beamtalk:
+          x-willow:
             whenMerged: end        # one of the stages in `to`
             answers: [merged]
       to:
@@ -1274,7 +1307,8 @@ allow itself anything. The file is read once, when the service starts.
   only an earlier one has, or that have other contents in one: GitHub gets every commit,
   so a password that a later commit took out again is still published. Only `yes` or `approved` (which is what
   `factory approve` sends) pushes. After something like `ok` or `yes please` it asks
-  for a clear answer. With any other answer that commit is not pushed, and the
+  for a clear answer. A question, such as `Did everything complete?`, is answered and decides nothing; see
+  [the rule](#with-a-blueprint). With any other answer, such as `no, because …`, that commit is not pushed, and the
   blueprint goes on from that stage with what you said.
 - **A later push of the same task** only adds commits to the pull request that is open.
   Its title and text stay as they are, since you may have edited them on GitHub. The
@@ -1345,6 +1379,96 @@ No level is a sure protection: it wasn't tested whether the sandbox of Codex at 
 `edit` hides the environment of other programs. Give the token the one repository only,
 and let it end after some days. A container for the service protects the rest of your
 machine, but not the token, which is in there too.
+
+### Writing to the task's issue
+
+If the text of a task names an issue in Linear, such as `ENG-7` or its address, the service itself can keep that issue up to
+date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
+can write there. Again it takes two things.
+
+**In the factory definition**, a worker with the harness `factory-tracker`, and a stage for each time it writes. No agent
+is started for that worker.
+
+```yaml
+# workers/clerk/worker.md has, between its --- lines:
+harness:
+  type: factory-tracker
+```
+
+```yaml
+# factory.yaml, in the blueprint
+    look:
+      worker: triager
+      prompt: Find out what the issue needs.
+      gates:
+        duplicate:
+          when: The issue is a duplicate of another one.
+          prompt: Is it a duplicate?
+          outputs: yes, or what is different
+          x-willow:
+            answers: ["Yes, it is a duplicate."]
+      to: record
+    record:
+      worker: clerk
+      prompt: The service writes down what was found.
+      x-willow:
+        issue:
+          proposal: look          # the stage that proposes status, labels and duplicate
+          duplicate: duplicate    # its gate at which you say yes to that
+      to: plan
+    # … then a stage `plan`, whose output is the plan
+    note:
+      worker: clerk
+      prompt: The service writes the plan to the issue.
+      x-willow:
+        issue:
+          plan: plan              # the stage whose output is the plan
+      to: build
+```
+
+**In your permissions file**, where the key is and which team it is for:
+
+```yaml
+issues:
+  linear:
+    token: LINEAR_WRITE_KEY     # the variable that holds the key
+    team: ENG                   # only issues of this team
+```
+
+Create the key in Linear's settings, under *Security & access*, for this one team, with the permissions to read
+and to write. It needs no more, above all not *Admin*. Without the entry a definition with such a worker is refused. The file is read once, when the service starts. `factory check` then says
+whether the key can read the team, and which statuses there are. It writes nothing, so whether the key may write
+shows only with the first task.
+
+- **The agent proposes, the service writes.** The service adds to the prompt of `look` how a proposal has to look: one block
+  ` ```issue ` with JSON in its last message. If it is missing or wrong, the agent is told why and tries again; after three
+  wrong ones in a row the task is held.
+- **Only the issue that the task is about**, and only if the text of the task names it. If the text just mentions one, as in "Follow-up
+  to ENG-5", the agent says that there is none, and nothing is written, not even the plan. Without a stage
+  that proposes, there is no comment with the plan either.
+- **What you change stays.** The agent says which status and labels it has seen. If they are others when the service comes to write,
+  yours stay and the task says so. On a closed issue nothing is changed at all.
+- **Status and labels** by their names in Linear. The service only sets a status of the kinds backlog, unstarted and
+  started: it finishes and cancels nothing that way. It creates no labels. Title, description, assignee
+  and everything else it can't change at all.
+- **A duplicate** is marked, and so closed, only after your yes at the gate: `yes`, `approved` or an answer that the gate
+  lists and that begins with yes. The question says which issue is meant. After `ok` or `yes, but …` it asks for a clear answer.
+- **One comment for each task** has the plan word for word, and what people answered at the gates after it. If the task is planned again,
+  the same comment changes. A new pull request of the task has its address at the end of the text. If you delete the
+  comment, the task doesn't write it again.
+- **An agent's text is not trusted.** In the comment it can't mention anybody or load a picture, secrets that the service knows are
+  masked, and the comment has at most 30,000 characters and says if something was cut.
+- **Nothing here holds up a task.** If Linear can't be reached, the service tries again for about three minutes. Then, or at once if
+  Linear refuses, the work goes on. What was written and what was not is in the output of the stage, on the
+  page of the task, and in `factory status` and `factory watch`. The service doesn't try later.
+- **A task without an issue** has nothing written, and says so.
+- **The key** goes to Linear only. A definition that names it as a secret of an agent is refused. What
+  [pushing doesn't protect from](#pushing-finished-work) goes for this key too.
+- **A task that is under way** keeps the blueprint that it was started with. If you make an agent's worker into one of the service, such a
+  task writes nothing at its stages and says so. A definition whose agent writes to the tracker itself, with a key and an MCP server of its own,
+  works as before, but not with the same key in this entry.
+
+This was built with Linear's published schema and tested with a stand-in, not with a real key.
 
 ### A task that waits for others
 
@@ -1567,7 +1691,8 @@ how far the task is, the question, why it is asked, and what helps to decide, su
 the commit, the changed files, how the exit checks ended, and the diff.
 
 You answer right there. Where the factory knows the answers there are buttons, and
-otherwise a field for your own words, which go to the agent as you typed them. Then the next
+otherwise a field for your own words, which go to the agent as you typed them. If you write a question where
+a decision is asked for, the page of the task shows what an agent answers, and the gate stays open. Else the next
 question shows, with a line that says what was sent for which task. An answer
 belongs to the question that its page showed. If that doesn't wait any more, nothing is sent,
 and the page gives you back what you wrote.
@@ -1676,7 +1801,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>` | runs, stages, `stagePaths` (for each stage in another one its name with the outermost, such as `"look": "triage: look"`; `stage` is always the plain name), newest records, `instructions`, what it was told and which stages have it, and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
-| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names |
+| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [holds it once its stage is over](#stopping-after-a-stage); `stops` in the answer says after what. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it is held for that, or null |
 | `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a held task back](#going-back-to-a-stage) to one of the stages in its `backTo` |

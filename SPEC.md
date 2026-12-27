@@ -27,7 +27,7 @@ Three decisions follow from the investigation below:
    itself does not.
 
 Names used below: `ofs` is the library, in the `beamtalk-ofs` repository, and
-`factory` is the runtime, in `beamtalk-factory`.
+`factory` is the runtime, in `beamtalk-factory`. The product is called Willow, short for Willow Run, the aircraft plant.
 
 ## What the spec requires
 
@@ -332,7 +332,8 @@ A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
 at once. Those of tasks whose blueprint has exit checks have format 4, since an older build would
 leave them out, and of those that wait for a pull request format 5. Those of tasks whose blueprint has entry checks have format 10, for
-the same reason. Other tasks with a blueprint have format 2, all others format 1. Records that
+the same reason. Those of tasks whose blueprint says in which form a stage is done (`x-willow: result`) have
+format 12; the service refuses such a definition until it can check the results. Other tasks with a blueprint have format 2, all others format 1. Records that
 can't be read are moved aside. If whole records were lost that way, the task is
 held.
 
@@ -401,8 +402,11 @@ harness start until a person has signed in and retried one of the held tasks.
 
 **Hot code loading.** Any class can be reloaded while tasks run, without losing a
 task or running a finished turn again. So state from an older build must stay
-usable: new fields have defaults, and messages keep their form. The one exception
-is a turn that ends while a build is loading, which may be sent again. `:sync` loads
+usable: new fields have defaults, and messages keep their form. That isn't enough for what
+is computed from the journal and kept in memory, since new code may make something else of the
+same records. So the dashboard and the missions compute theirs again once any class was
+replaced (`LoadedCode`); nobody has to raise a number for it. A task keeps what it has. The one
+exception to all this is a turn that ends while a build is loading, which may be sent again. `:sync` loads
 changed dependencies too: Beamtalk packages with Beamtalk from commit `f969464` on,
 Erlang packages from `1a6e639` on. It doesn't start a new child of a supervisor, so a
 build that adds one needs a restart. The README lists all cases that do.
@@ -497,7 +501,8 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    counts if one is open by then, but not the other way round. The job writes the
    changes of that commit down, from the service's own repository, and `factory diff` shows
    those while the question is open (`OfferedChanges`), and each commit's if there are
-   several. The question names files with other contents in an earlier commit. No agent reads the answer to
+   several. The question names files with other contents in an earlier commit.
+   It also names files and messages with the placeholder of a key (`KeyPlaceholder`), which is no secret. No agent reads the answer to
    decide on the push: `yes` or `approved` pushes, something like `ok` is asked for again,
    anything else doesn't push and becomes the stage's output.
    *Title and text* (`PullText`) are those of the oldest commit that has only one parent, then the
@@ -523,6 +528,82 @@ the only one so far, GitLab is meant to follow.
 What stays: a pushed branch can run code in the repository's CI, and what runs outside a
 sandbox, such as setup commands, MCP servers and an agent's tests, can answer the question, and read the token in the environment of the
 service, or of git while that talks to GitHub.
+
+### Writing to the task's issue
+
+The service writes to the issue tracker, not an agent, for the same reason as with the push. A worker with `harness.type:
+factory-tracker` stands for the service. What a stage of it writes, `x-willow: issue` says: `proposal: <stage>` with
+`duplicate: <gate>`, or `plan: <stage>`. The walk makes an `IssueOrder` from that, a `TrackerJob` carries it out in a process
+of its own, and the tracker is behind the protocol `IssueTracker`. `Linear` is the only one. `textOf:without:token:` reads the
+title, the description and the comments (`IssueText`), without the comment that the service wrote itself.
+
+**The form of a proposal.** The last message of the stage has exactly one block, and the service adds the form to the prompt:
+
+````
+```issue
+{"issue": "ENG-7", "seenStatus": "Backlog", "status": "In Progress",
+ "seenLabels": ["old"], "addLabels": ["bug"], "removeLabels": [], "duplicateOf": null}
+```
+````
+
+`IssueProposal` reads it. Any other key is refused, and so is an issue that the text of
+the task doesn't name. That text is a person's, so nothing that an agent reads can turn the service to an issue that no person has
+named. Which of the named ones the task is about, only the agent can tell: "Follow-up to ENG-5" names one and is about
+none, and then the proposal is `{"issue": null}` and nothing is written. The plan's comment goes to the issue of the proposal too; a task
+without a proposal gets none. A
+wrong proposal goes back to the same session with the reason, before the checks and gates. That is another turn of the
+stage and needs no event of its own; the third wrong one in a row holds the task. Whether Linear has the status and the labels is only
+known later, and then it is said and hinders nothing else.
+
+**What can be written:** status, labels, a relation "duplicate", and one comment for each task. **What never:** title, description, assignee, a new
+issue or label, or any other issue, apart from the relation, which Linear also shows at the original. The protocol has no
+operation for them. The service sets only a status of an open kind, and changes nothing at all on a closed issue. A
+duplicate needs a clear yes at the gate, in the same visit of the stage; the question names both issues as the service has read them, not as an agent tells it.
+
+**What a person changes meanwhile** stays. The proposal says which status and labels the agent has seen. The job reads the issue
+right before it writes. If the status is neither the one seen nor the one wanted, it is left; if the labels aren't those seen, and
+not as wanted already, all labels are left. Linear's tools for agents show a label of a group as `Issue Type › Feature` and its API
+as `Feature`, so only the last part of a label counts. The outputs say so. What an agent says it has seen can be wrong; then too little is written
+and never too much. Linear has no change under a condition, so a person's change in the moment between reading and writing is overwritten.
+
+**The key.** `issues: linear: {token, team}` in the operator's permissions file names the variable and the one team. The
+rules are those of the token for pushing: only the service gets it, a definition that names it as a secret is
+refused, no agent's secret may have its value, and it is masked everywhere. If definition and permissions don't go together, the refusal
+says which one is older and what to change. `factory check` asks Linear for the team and its statuses with the key. That only reads, so
+whether the key may write shows with the first task.
+
+**After a restart.** A job first reads the issue and then writes only what differs, so doing it again changes nothing. A comment
+is no such thing by itself: written and not noted, it would be there twice. So the service computes its id, a UUID, from the id
+of the task, and Linear takes the id of a new comment from the client. The job looks for that id first. If the
+comment is there, it is compared and changed. If it is not there, though the journal has its address, a person deleted it, and it
+stays away. If a person deletes it between the writing and the note, Linear refuses the second one with that id, or takes it.
+
+**If Linear refuses or can't be reached.** A `#resource_error` (network, 5xx, too many requests, an answer that can't be read) is tried
+again after 5, 30 and 120 seconds, a refusal isn't. Then the stage is completed all the same, with what is not written in its outputs:
+`text` for the agents, `issue` for pages and command line. The task is never held for it, and nothing is tried later. A job that is killed is started again,
+at most `FACTORY_MAX_ATTEMPTS` times.
+
+**Untrusted text.** The plan is an agent's, perhaps after reading what strangers wrote. `PlanComment` puts a character
+without width into mentions, addresses of profiles, Linear's own tags, HTML comments and pictures, masks the secrets that the
+service knows, and cuts at 30,000 characters. Names of issues stay links, and Linear may show a mention of this issue at those. The address of the
+comment gets into the text of a new pull request only if it is plainly one of `https`.
+
+**Older tasks and journals.** The blueprint of a new task has `issueWrite` at its stages, which an older build ignores, so the
+format of the journal stays. A task whose blueprint lacks it and whose worker is one of the service now completes the stage without writing, and says so.
+
+**GitLab** is not built. The protocol was compared with what its issues have:
+
+- *Status*: open and closed only, in the free edition. `TrackedIssue open` would have the one status "open", so something like "In
+  Progress" has to be a label, which the operator would have to name.
+- *Labels*: by name, not by id; `scoped::labels` push each other out. An unknown name creates a label, so `labels:for:token:` has to look
+  first, as it does.
+- *Duplicate*: the quick action `/duplicate #5` in a note links and closes; the API for links has only `relates_to`, `blocks` and
+  `is_blocked_by`. Lines of an agent that begin with `/` would be quick actions too, so `harmless:` needs a rule for them.
+- *Comment*: the server chooses the id of a note. The mark would be a hidden HTML comment in the text, and finding it means reading
+  the notes of the token's own user. Two tries at once could then still write two.
+- *Names*: `group/project#5` instead of `ENG-7`. `IssueProposal namesIn:` and `team` in the permissions would depend on the tracker.
+
+What stays: nobody checks whether a proposal is sensible, only that it is allowed. And nothing was tried with a real key yet.
 
 ### What the service trusts in a workspace
 
@@ -571,7 +652,10 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
   no private address. If any part of this can't be set up, the program doesn't start.
 - If a check failed, its output names the hosts that were refused.
 - The image is named by its id. Podman never loads one.
-- A start that needs a secret is refused, as is one outside the workspace, or whose workspace or home is a link.
+- Of a secret it has a placeholder (`KeyPlaceholder`). nono gets the key in a file that is deleted once it listens, and adds it to
+  each request to the one host that the operator listed for it (`ContainerKeys`). A key that is `visible` is given as it is. Any other is
+  refused, and so are two keys for one host, and a key in a URL of a setup command. `mask:` names a placeholder.
+- A start outside the workspace is refused, or if the workspace or home is a link.
 - Memory and processes are limited by the kernel. If it doesn't, nothing starts. Disk space is measured.
 - A check that came to such a limit, or whose container didn't start, says nothing about the work. So it counts
   as one that didn't run.
@@ -587,7 +671,8 @@ How a task gets there, once the settings are on:
   `GET /api/service` answers those of all open tasks as `images`, so that `factory image build` deletes none of them.
 - `WorkerBox` says what the containers have: a check gets the hosts of its worker; the setup commands, which run once for all
   workers that share the workspace, get those of all of them, and the image and limits of the worker that comes first.
-- No secret goes into a container yet. A check or setup command of a worker with secrets isn't started, and the task is held.
+- If a check or setup command would get a secret that no container may have, or not in this way, it isn't started, and the task is
+  held. `RunNeeds` says why.
 - What takes the workspace first ends all containers of the task, as they are in no list of processes. `ContainerSweep` does the
   same when a run is over, `CheckGuard` when a check was killed.
 - `ContainerKeeper` ends all of this data directory before any task goes on, and when the service stops. If the service is
@@ -601,7 +686,7 @@ as a whole while it has that part, as agents still run outside. For those who bu
 variable `FACTORY_UNFINISHED_CONTAINERS=yes` lets it in. That protects nobody.
 
 The tests use a stand-in for `podman`. `ContainerPodmanTest` tries the same with the real one, if
-`FACTORY_TEST_IMAGE` has the id of an image. `just check-containers` builds what it needs and runs it, for which it takes
+`FACTORY_TEST_IMAGE` has the id of an image, and `ContainerKeysPodmanTest` where a key goes, with a stand-in for the internet. `just check-containers` builds what it needs and runs it, for which it takes
 some minutes. `containers.yml` does that on GitHub for pull requests that touch this part, and once a week.
 
 ### Tasks that wait for others
@@ -682,7 +767,7 @@ them, so it needs no network.
 ### Agent plugins
 
 A worker can get plugins for Claude Code, from a repository at a full commit. The Open
-Factory Spec has none, so they are declared under its extension key, `x-beamtalk`; other
+Factory Spec has none, so they are declared under Willow's extension key, `x-willow`; other
 runtimes ignore that. `ofs` checks the declaration. A worker with another harness than Claude
 Code is refused.
 
@@ -777,9 +862,12 @@ and those of the environment are hidden there, and what has the form of a key.
 **What the machine lacks** (`MachineCheck`, `POST /api/check`, `factory check`) is found out only when
 somebody asks, since programs have to run for it. It takes the variables and programs of `MissingNeeds`,
 and asks the agents' programs whether somebody is signed in (`SignInQuestion`), the code host whether a token may
-push (`CodeForge whyNoPushTo:token:`), and the commands under `x-beamtalk: needs` of the workers (`MachineNeeds`).
+push (`CodeForge whyNoPushTo:token:`), and the commands under `x-willow: needs` of the workers (`MachineNeeds`).
 Each of these is asked in a process of its own (`MachineLook`) with a time limit, so one that hangs costs no more than itself.
 
+- A build that doesn't know the key `x-willow` ignores it and all checks under it. So the list has the key that the definition
+  uses, and how many entry and exit checks were found (`ExtensionUse`); the `FactoryStore` logs the same when it takes a
+  definition. After a `:sync` to a build that has this, it reads the files again, as an earlier one may have ignored something.
 - A command runs only if the operator's permissions let the worker run it, as for an exit check. A missing
   entry is a line of the list and doesn't refuse the definition: a look at the machine must not stop work.
 - GitHub is asked as `git push` begins, and not by the `permissions` of its API: for a fine-grained token those
@@ -797,7 +885,7 @@ the JSON API, on the task's page (`LiveBox`), in `factory status` and `factory w
 - *The to-do list* is what the agent reports: Codex's `turn/plan/updated`, and Claude Code's `TaskCreate` and
   `TaskUpdate`, or `TodoWrite`. Of an answer of a tool only the number of a new entry is read. If a secret could be
   split over two entries, the list is not shown. Newer models of Claude Code have these tools only if a variable is set.
-  With `x-beamtalk: toDoList: true` in the worker, its agents get that, and the prompt of a stage's work asks for the list
+  With `x-willow: toDoList: true` in the worker, its agents get that, and the prompt of a stage's work asks for the list
   (`ToDoList`). The turns that choose the way on don't ask.
 - *What is left out.* A step has the tool and one field of its input, which `StepReader` names for each
   tool it knows; for any other only the tool. So no result of a tool, no text of an edit and no unknown input is
@@ -873,11 +961,22 @@ something else could drive it later.
    worker sums them up in one more turn; else the output of the last stage counts.
    The parent then evaluates the wrapper's gates and `to`.
 
-**Named answers.** A gate can have `x-beamtalk: answers`, a list of short texts. The dashboard
+**Results.** (`docs/stage-contract.md`; `FactoryCheck` still refuses a definition with it, until the checks are there.) If the
+stages have `x-willow: result`, steps 2 to 5 are different. An agent's last message ends with a JSON object in a fenced block, with a
+`verdict` of its stage's list (`ResultForm`). The prompt says so at its very end, and that a block ```` ```issue ```` comes before it. An answer that
+can't be read goes back to the agent in its session with all that is wrong, and after three in a row the task is held. The same goes
+for a message of more than 32 KiB, as its end with the object is cut off in the journal. `StageCompleted` has the text without the object, what
+only the object had in words, and the `verdict`. That opens a gate or leads to a stage, and no agent is asked. Behind a gate the
+scope's worker says which verdict holds now, of those that lead to no gate. A stage with stages takes over the verdict of its last one. One of
+the service without `result` passes on the one before it, and the one that pushes has `pushed`, `declined` or `refused`: a
+person's plain "no" is `declined`, and other words the scope's worker reads. With `stuck` the task is held and shows what a person has to do;
+after a retry the agent goes on in its session.
+
+**Named answers.** A gate can have `x-willow: answers`, a list of short texts. The dashboard
 has a button for each, which sends the text word for word. They limit nothing: a person
 can still answer in other words, and the agent that chooses the way on reads either.
 
-**Exit checks.** A stage can have `x-beamtalk: exitChecks`, a list of commands. They run
+**Exit checks.** A stage can have `x-willow: exitChecks`, a list of commands. They run
 after step 2, before the stage's gates and edges, and for a nested scope when it has
 reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked.
 
@@ -907,7 +1006,7 @@ reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked
   tells this and doesn't refuse the push: commits of a later stage are not covered by the checks of this one, and
   whether that matters is up to the blueprint and to whoever answers the question.
 
-**Entry checks.** `x-beamtalk: entryChecks` is a list of the same form, run by the same `CheckJob` with the same
+**Entry checks.** `x-willow: entryChecks` is a list of the same form, run by the same `CheckJob` with the same
 permissions once the stage was entered, before its first turn, or before the first of its own stages. The walk is at
 `#entering` until they have all passed.
 
@@ -964,7 +1063,7 @@ says so and goes on.
 - *With what right.* The step of the stage that pushed is looked up anew in the current definition and permissions, and
   its token is used. At load, the check is refused on a stage of the service's own and in a blueprint that never pushes.
 
-**A gate that a merge opens.** A gate can have `x-beamtalk: whenMerged`, one of its stage's own edges.
+**A gate that a merge opens.** A gate can have `x-willow: whenMerged`, one of its stage's own edges.
 
 - *Who looks.* The question is open as at any gate. If the task has pushed, the decision `AwaitGate` has its pull requests, and a
   `MergeWatch`, one actor for each such task, asks the host every `mergeCheckMs`, a minute. It asks as a task with `after`

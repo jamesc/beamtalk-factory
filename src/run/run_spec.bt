@@ -91,6 +91,11 @@ typed Value subclass: RunSpec
         "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR"
       )
 
+  /// The key that `claude setup-token` makes, for a machine without a browser. If the service has
+  /// it, agents of Claude Code sign in with it though no worker declares it. No other program gets
+  /// it, and it is masked like a secret.
+  class claudeToken -> String => "CLAUDE_CODE_OAUTH_TOKEN"
+
   /// Two spellings of one directory must give one workspace.
   absoluteRoot -> String => RealPath of: self.root
 
@@ -132,31 +137,55 @@ typed Value subclass: RunSpec
   /// The values of `secretNames` and `setupSecretNames`, or one error naming those missing
   /// or one with a token for pushes in it.
   secretValues -> Result(Dictionary, Exception) =>
-    path := self.dotEnvPath
-    file := path isNil ifTrue: [Result ok: #{}] ifFalse: [DotEnv read: path]
-    file isError ifTrue: [^file]
+    self dotEnv match: [
+      Result ok: file -> self secretValuesWith: file;
+      Result error: e -> Result error: e
+    ]
+
+  secretValuesWith: file :: Dictionary -> Result(Dictionary, Exception) =>
     names := (self.secretNames ++ self setupSecretNames) unique
-    found := SecretResolver resolveAll: names overlay: file unwrap
+    found := SecretResolver resolveAll: names overlay: file
     found isError ifTrue: [^found]
-    self pushTokenNames do: [:token |
-      // "" if it is set nowhere.
-      value := ((SecretResolver resolve: token overlay: file unwrap) valueOr: "") trim
-      same := value isEmpty
-        ifTrue: [#()]
-        ifFalse: [names select: [:name | (found unwrap at: name) includesSubstring: value]]
-      same isEmpty ifFalse: [
-        ^Result error: (FactoryError
+    (self tokenAmong: found unwrap with: file) match: [
+      nil -> found;
+      {name, token} ->
+        Result error: (FactoryError
           kind: #argument_error
           class: #RunSpec
           selector: #secretValues
-          hint: "{same first} has the value of {token} in it, with which the service pushes; no agent may have it, so give {same first} another one"
+          hint: "{name} has the value of {token} in it, which is for the service alone; no agent may have it, so give {name} another one"
         )
+    ]
+
+  /// The secret for the agent that has a token for pushes in it, or nil.
+  secretWithToken -> String | Nil =>
+    file := self dotEnv valueOr: #{}
+    names := (self.secretNames ++ self setupSecretNames) unique
+    found := SecretResolver resolveAll: names overlay: file
+    found isError ifTrue: [^nil]
+    (self tokenAmong: found unwrap with: file) match: [
+      nil -> nil;
+      {name, _} -> name
+    ]
+
+  /// `{secret, token}` for the first that has the value of a token in it.
+  tokenAmong: values :: Dictionary with: file :: Dictionary -> Tuple(String, String) | Nil =>
+    self pushTokenNames do: [:token |
+      // "" if it is set nowhere.
+      value := ((SecretResolver resolve: token overlay: file) valueOr: "") trim
+      value isEmpty ifFalse: [
+        same := values keys sort select: [:name | (values at: name) includesSubstring: value]
+        same isEmpty ifFalse: [^{same first, token}]
       ]
     ]
-    found
+    nil
 
-  /// The values of `otherSecretNames` that are set. This run doesn't need them,
-  /// so one that isn't is no error, but not to know them is: they are masked.
+  dotEnv -> Result(Dictionary, Exception) =>
+    path := self dotEnvPath
+    path isNil ifTrue: [Result ok: #{}] ifFalse: [DotEnv read: path]
+
+  /// The values of `otherSecretNames` and of `claudeToken` that are set. This run doesn't need
+  /// them, so one that isn't is no error, but not to know them is: they are masked.
   otherSecretValues -> Result(Dictionary, Exception) =>
     known := self.secretNames ++ self setupSecretNames
     path := self.dotEnvPath
@@ -164,7 +193,7 @@ typed Value subclass: RunSpec
     file isError ifTrue: [^file]
     fromFile := file unwrap
     values := #{}
-    self otherSecretNames do: [:name |
+    (self otherSecretNames add: RunSpec claudeToken) do: [:name |
       (known includes: name) ifFalse: [
         (SecretResolver resolve: name overlay: fromFile) match: [
           Result ok: value -> values := values at: name put: value;
@@ -176,14 +205,15 @@ typed Value subclass: RunSpec
 
   /// The whole environment of an agent: `gitEnvIn:key:` of the runner, those of `agentEnvNames`
   /// that are set, unless the definition declares one as a secret of somebody else, the worker's
-  /// own secrets; and changed as `permission` asks for. With `toDoList` also what turns the
-  /// tools for that on.
+  /// own secrets; and changed as `permission` asks for. Claude Code also gets `claudeToken` on the
+  /// same condition. With `toDoList` also what turns the tools for that on.
   agentEnv: values :: Dictionary(String, String) -> Dictionary(String, String) =>
     foreign := self setupSecretNames ++ self otherSecretNames
     root := self absoluteRoot
     key := (LocalRunner new: #{#root => root}) workspaceKey: self.workspaceKey
     env := LocalRunner gitEnvIn: root key: key
-    RunSpec agentEnvNames do: [:name |
+    signIn := self.harnessType =:= "claude-code" ifTrue: [#(RunSpec claudeToken)] ifFalse: [#()]
+    RunSpec agentEnvNames ++ signIn do: [:name |
       value := System getEnv: name
       (value isNil or: [foreign includes: name]) ifFalse: [env := env at: name put: value]
     ]

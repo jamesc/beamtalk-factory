@@ -29,13 +29,44 @@ typed Object subclass: NonoHosts
       ifTrue: [nil]
       ifFalse: ["'{host}' is no name of a host, such as docs.rs, in small letters"]
 
+  /// Where nono finds the keys, each in a file with its name.
+  class keysDir -> String => "/factory/keys"
+
+  /// The methods for a host with a key. `TRACE` isn't among them: its answer repeats the request,
+  /// and so the key.
+  class methodsWithKey -> List(String) =>
+    #("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+
   /// nono's profile: `hosts` for everything, and the packages for reading. Each host has a rule,
-  /// as without one nono wouldn't look into its connections.
-  class profileFor: hosts :: List(String) upstream: proxy :: String | Nil -> String =>
-    reading := self packages reject: [:each | hosts includes: each]
-    allowed := (reading collect: [:each | self allow: each method: "GET"])
-      ++ (hosts collect: [:each | self allow: each method: "*"])
-    network :: Dictionary(String, Object) := #{"allow_domain" => allowed}
+  /// as without one nono wouldn't look into its connections. `keys` are the names of those that
+  /// it fills in, with the host of each. Such a host can be reached too, but one of the packages
+  /// stays for reading. It has its rule twice: with the one of its key alone, nono would let all
+  /// other requests through, only without the key. `headers` are as in `ContainerKeys`.
+  class profileFor: hosts :: List(String)
+      keys: keys :: Dictionary(String, String)
+      headers: headers :: Dictionary(String, KeyHeader)
+      upstream: proxy :: String | Nil -> String =>
+    methodsOf := [:host :: String |
+      isForReading := (self packages includes: host) and: [(hosts includes: host) not]
+      isForReading
+        ifTrue: [#("GET")]
+        ifFalse: [(keys values includes: host) ifTrue: [self methodsWithKey] ifFalse: [#("*")]]
+    ]
+    all := ((self packages ++ hosts) ++ keys values) unique
+    allowed := all collect: [:host | self allow: host methods: (methodsOf value: host)]
+    routes :: Dictionary(String, Object) := #{}
+    keys keysAndValuesDo: [:name :host |
+      header := headers at: name ifAbsent: [KeyHeader new]
+      routes := routes
+        at: name
+        put: (self fill: name for: host methods: (methodsOf value: host) as: header)
+    ]
+    plain :: Dictionary(String, Object) := #{"allow_domain" => allowed}
+    network := routes isEmpty
+      ifTrue: [plain]
+      ifFalse: [
+        plain at: "custom_credentials" put: routes |> at: "credentials" put: routes keys asList sort
+      ]
     Json generate: #{
       "extends" => "default",
       "meta" => #{"name" => "factory"},
@@ -43,8 +74,25 @@ typed Object subclass: NonoHosts
       )
     }
 
-  class allow: host :: String method: method :: String -> Dictionary(String, Object) =>
-    #{"domain" => host, "endpoints" => #(#{"method" => method, "path" => "/**"})}
+  class allow: host :: String methods: methods :: List(String) -> Dictionary(String, Object) =>
+    #{"domain" => host, "endpoints" => (self rulesOf: methods)}
+
+  class rulesOf: methods :: List(String) -> List(Dictionary(String, String)) =>
+    methods collect: [:each | #{"method" => each, "path" => "/**"}]
+
+  /// nono wants a name for a variable, though none is set here.
+  class fill: name :: String
+      for: host :: String
+      methods: methods :: List(String)
+      as: header :: KeyHeader -> Dictionary(String, Object) =>
+    #{
+      "upstream" => "https://{host}",
+      "credential_key" => "file://{self keysDir}/{name}",
+      "env_var" => name,
+      "inject_header" => header name,
+      "credential_format" => header format,
+      "endpoint_rules" => (self rulesOf: methods)
+    }
 
   /// The rules for the packets of nono's container, for `nft`. It is at `inside` in the network of
   /// `worker`, and finds its name server at `gateway`. `proxy` is an address and a port, or nil.

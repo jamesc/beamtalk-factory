@@ -44,6 +44,9 @@ typed Value subclass: PushClone
   /// Knows the secrets that must not be published.
   field: secrets :: LocalRunner
   field: limits :: PushLimits
+  /// Of the code host, and what it runs by itself. An earlier build knew only GitHub.
+  field: terms :: ForgeTerms = ForgeTerms gitHub
+  field: flows :: FlowFiles = FlowFiles gitHub
 
   /// `remote` may have a login in it.
   class root: root :: String
@@ -56,22 +59,29 @@ typed Value subclass: PushClone
       limits: limits :: PushLimits -> PushClone =>
     path := (File absolutePath: root) unwrap
     bare := LocalRunner new: #{#root => path}
-    self
-      runner: (bare withTimeoutMs: limits timeoutMs)
-      network: (bare withLoginOf: remote)
-      dir: (bare workspacePath: task)
-      source: source
-      remote: remote bare
-      repository: repository
-      branch: branch
-      secrets: secrets
-      limits: limits
+    self new: #{
+      #runner => (bare withTimeoutMs: limits timeoutMs),
+      #network => (bare withLoginOf: remote),
+      #dir => (bare workspacePath: task),
+      #source => source,
+      #remote => remote bare,
+      #repository => repository,
+      #branch => branch,
+      #secrets => secrets,
+      #limits => limits
+    }
 
   /// The least characters of a value, or of a line of one, that counts as a secret here.
   class secretSize -> Integer => 12
 
   class newsNameFor: directory :: String -> String =>
     "{directory}-pull-request.bundle"
+
+  terms -> ForgeTerms =>
+    (self hasField: #terms) ifTrue: [self.terms] ifFalse: [ForgeTerms gitHub]
+
+  flows -> FlowFiles =>
+    (self hasField: #flows) ifTrue: [self.flows] ifFalse: [FlowFiles gitHub]
 
   /// Copies what the clone has now, and answers the commit that is checked out. This
   /// begins everything anew.
@@ -469,7 +479,12 @@ typed Value subclass: PushClone
     people := self partsOf: #("log", "--format=%an%x00%ae%x00%cn%x00%ce%x00", range)
     self checkSecretsIn: notes keys ++ messages ++ people
     named := [:path :: String |
-      PushedFile new: #{#how => "-", #path => path, #notes => (notes at: path)}
+      PushedFile new: #{
+        #how => "-",
+        #path => path,
+        #notes => (notes at: path),
+        #isFlow => (self flows has: path)
+      }
     ]
     offer := PushOffer new: #{
       #repository => self.repository,
@@ -478,6 +493,7 @@ typed Value subclass: PushClone
       #commit => commit,
       #commits => count,
       #messages => messages,
+      #terms => self terms,
       #files => (final collect: [:f :: PushedFile | f withNotes: (notes at: f path)]),
       #passing => (gone collect: named),
       #earlier => ((self earlierOf: touched than: final) collect: named)
@@ -564,7 +580,8 @@ typed Value subclass: PushClone
       header isEmpty
         ifTrue: [header := part]
         ifFalse: [
-          found := found addFirst: (PushedFile header: header path: part)
+          file := PushedFile header: header path: part
+          found := found addFirst: (file withIsFlow: (self flows has: part))
           header := ""
         ]
     ]
@@ -576,16 +593,44 @@ typed Value subclass: PushClone
     files do: [:f :: PushedFile |
       size := sizes at: f blob ifAbsent: [0]
       size > self.limits blobBytes ifTrue: [
-        self mend: "'{PushOffer plain: f path}' has {size div: 1000000} MB, which is more than GitHub takes"
+        self mend: "'{PushOffer plain: f path}' has {size div: 1000000} MB, which is more than {self terms title} takes"
       ]
     ]
+    keys := self placeholdersIn: sizes
     notes :: Dictionary(String, List(String)) := #{}
     files do: [:f :: PushedFile |
-      more := f notesWith: (sizes at: f blob ifAbsent: [0])
+      more := (f notesWith: (sizes at: f blob ifAbsent: [0]) flow: self terms flow)
+        ++ (PushedFile notesFor: (keys at: f blob ifAbsent: [#()]))
       known := notes at: f path ifAbsent: [#()]
       notes := notes at: f path put: known ++ (more reject: [:note | known includes: note])
     ]
     notes
+
+  /// The names of the keys for which there is a placeholder, by the id of what has it. Large files
+  /// aren't searched. It opens nothing, so if git can't do it, nobody has to be kept from pushing.
+  placeholdersIn: sizes :: Dictionary(String, Integer) -> Dictionary(String, List(String)) =>
+    small := sizes keys asList select: [:blob | (sizes at: blob) < PushedFile largeBytes]
+    small isEmpty ifTrue: [^#{}]
+    File writeAll: self.dir ++ "/in" contents: (small join: "\n") ++ "\n"
+    // `git grep` ends with 1 if it finds nothing. What a command prints would come masked.
+    script := "max=$1; shift; xargs sh -c '""$@""; test $? -le 1' sh ""$@"" <in >all && sort -u all | head -c ""$max"" >found; code=$?; rm -f all; exit $code"
+    args := #("--git-dir", self clone, "grep", "-a", "-o", "-E", "-e", KeyPlaceholder form)
+    done := self
+      sh: script
+      with: #(self.limits outputBytes asString, "env") ++ (self settings: "none") ++ args
+    text := (File readAll: self.dir ++ "/found") valueOr: ""
+    File delete: self.dir ++ "/found"
+    done succeeded ifFalse: [
+      Logger warning: "push: git can't look for placeholders of keys: {self said: done}"
+      ^#{}
+    ]
+    found :: Dictionary(String, List(String)) := #{}
+    (text lines select: [:line :: String | line includesSubstring: ":"]) do: [:line :: String |
+      #(blob, match) := (line split: ":") take: 2
+      names := (found at: blob ifAbsent: [#()]) ++ (KeyPlaceholder namesIn: match)
+      found := found at: blob put: names unique
+    ]
+    found
 
   /// The sizes of what `files` have, by id.
   sizesOf: files :: List(PushedFile) -> Dictionary(String, Integer) =>

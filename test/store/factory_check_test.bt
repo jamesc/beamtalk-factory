@@ -57,6 +57,33 @@ TestCase subclass: FactoryCheckTest
       )
     self assert: (found error last message includesSubstring: "64 GB")
 
+  /// Not only once a task is there.
+  testTwoKeysForOneHostAreRefused =>
+    self
+      write: "workers/helper/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "secrets: [KEY_A, KEY_B]", "harness:", "  type: claude-code", "---", "Help."
+      )
+      )
+    check := [:hosts |
+      containers := ContainerSettings new: #{
+        #image => "app",
+        #images => #{"app" => "acme/app"},
+        #memoryBytes => 4294967296,
+        #keyHosts => hosts
+      }
+      FactoryCheck
+        load: self.root
+        registry: BackendRegistry standard
+        providers: TriggerProviders standard
+        permissions: (AgentPermissions new withContainers: containers)
+    ]
+    apart := check value: #{"KEY_A" => "a.example.com", "KEY_B" => "b.example.com"}
+    self assert: apart isOk
+    found := check value: #{"KEY_A" => "a.example.com", "KEY_B" => "a.example.com"}
+    self assert: (self places: found) equals: #("workers/helper/worker.md:secrets: unsupported")
+    self assert: (found error first message includesSubstring: "both for a.example.com")
+
   /// Its button would send the same as no button at all.
   testAnEmptyAnswerOfAGateIsRefusedWithItsPlace =>
     #("""""", """ """) do: [:answer |
@@ -76,7 +103,7 @@ TestCase subclass: FactoryCheckTest
             "        ok:",
             "          prompt: Good?",
             "          outputs: yes or no",
-            "          x-beamtalk:",
+            "          x-willow:",
             "            answers: [Yes, {answer}]",
             "      to: end"
           )
@@ -85,7 +112,7 @@ TestCase subclass: FactoryCheckTest
       self assert: result isError
       places := self places: result
       self assert: (places allSatisfy: [:p |
-        p startsWith: "factory.yaml:blueprint.stages.one.gates.ok.x-beamtalk.answers"
+        p startsWith: "factory.yaml:blueprint.stages.one.gates.ok.x-willow.answers"
       ]
       )
     ]
@@ -104,15 +131,108 @@ TestCase subclass: FactoryCheckTest
           "      worker: helper", "      start:", "        to: two", "      stages:",
           "        two:", "          worker: helper", "          prompt: Go.", "          gates:",
           "            ok:", "              prompt: Good?", "              outputs: yes or no",
-          "              x-beamtalk:", "                whenMerged: end", "          to: end",
+          "              x-willow:", "                whenMerged: end", "          to: end",
           "      to: end"
         )
         )
     self
       assert: (self places: self load)
       equals: #(
-        "factory.yaml:blueprint.stages.one.stages.two.gates.ok.x-beamtalk.whenMerged: unsupported"
+        "factory.yaml:blueprint.stages.one.stages.two.gates.ok.x-willow.whenMerged: unsupported"
       )
+
+  /// `one` has the worker `clerk` with `harness`, and `more` at its end.
+  writing: harness with: more =>
+    TaskFixture write: harness of: "clerk" in: self.root
+    self
+      write: "factory.yaml"
+      text: TaskFixture factoryYaml
+        ++ (FactoryTreeFixture lines: #(
+          "blueprint:", "  worker: foreman", "  start:", "    to: plan", "  stages:", "    plan:",
+          "      worker: foreman", "      prompt: Plan.", "      to: one", "    one:",
+          "      worker: clerk", "      prompt: Write.", "      to: end"
+        ) ++ more
+        )
+
+  loadPermitting: tracker =>
+    FactoryCheck
+      load: self.root
+      registry: BackendRegistry standard
+      providers: TriggerProviders standard
+      permissions: (AgentPermissions new withTracker: tracker)
+
+  testTheServiceWritesOnlyWhatAStageSaysAndTheOperatorAllows =>
+    allowed := TrackerPermission token: "KEY" team: "ENG"
+    issue := #("      x-willow:", "        issue: \{plan: plan}")
+    self writing: TrackerStep harness with: issue
+    found := self loadPermitting: allowed
+    self assert: found isOk
+    found := self loadPermitting: nil
+    self assert: (self places: found) equals: #("workers/clerk/worker.md:harness.type: unsupported")
+    self assert: (found error first message includesSubstring: "'linear' under 'issues'")
+    self assert: (found error first message
+      includesSubstring: "permissions are older than this definition"
+    )
+    self writing: TrackerStep harness with: #()
+    self
+      assert: (self places: (self loadPermitting: allowed))
+      equals: #("factory.yaml:blueprint.stages.one: unsupported")
+    self writing: "claude-code" with: issue
+    self
+      assert: (self places: (self loadPermitting: allowed))
+      equals: #("factory.yaml:blueprint.stages.one.x-willow.issue: unsupported")
+
+  /// A problem names the key that the file has at that place, the old one too.
+  testAProblemNamesTheKeyOfTheFile =>
+    #("x-willow", "x-beamtalk") do: [:key |
+      self writing: "claude-code" with: #("      {key}:", "        issue: \{plan: plan}")
+      self
+        assert: (self places: (self loadPermitting: nil))
+        equals: #("factory.yaml:blueprint.stages.one.{key}.issue: unsupported")
+      check := #("        exitChecks:", "          - \{run: make ci}")
+      self writing: "claude-code" with: #("      {key}:") ++ check
+      found := FactoryCheck
+        load: self.root
+        registry: BackendRegistry standard
+        providers: TriggerProviders standard
+        permissions: (AgentPermissions new: #{#default => AgentPermission new})
+      self
+        assert: (self places: found)
+        equals: #("factory.yaml:blueprint.stages.one.{key}.exitChecks[0].run: unsupported")
+    ]
+
+  /// Until the service can check it, no such definition is taken.
+  testTheResultOfAStageIsRefusedForNow =>
+    self
+      writing: "claude-code"
+      with: #("      x-willow:", "        result:", "          verdicts: \{done: end}")
+    found := self loadPermitting: nil
+    self
+      assert: (self places: found)
+      equals: #("factory.yaml:blueprint.stages.one.x-willow.result: unsupported")
+
+  /// An agent that writes there itself, as before. It can't have the key of the service.
+  testAClerkThatIsAnAgentStillLoads =>
+    self writing: "claude-code" with: #()
+    self assert: (self loadPermitting: nil) isOk
+    self assert: (self loadPermitting: (TrackerPermission token: "KEY" team: "ENG")) isOk
+    // With that key it can't be read, and it says which file is most likely old.
+    path := "workers/clerk/worker.md"
+    text := (File readAll: "{self.root}/{path}") unwrap
+    self write: path text: (text replaceFirst: "---\n" with: "---\nsecrets: [KEY]\n")
+    found := self loadPermitting: (TrackerPermission token: "KEY" team: "ENG")
+    self assert: (self places: found) equals: #("{path}:secrets: unsupported")
+    self assert: (found error first message
+      includesSubstring: "definition is older than the permissions"
+    )
+    self
+      write: "workers/clerk/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "harness:", "  type: claude-code", "secrets: [KEY]", "---", "Go."
+      )
+      )
+    self assert: (self loadPermitting: nil) isOk
+    self assert: (self loadPermitting: (TrackerPermission token: "KEY" team: "ENG")) isError
 
   testUnsupportedHarnessNamesTheWorkerFile =>
     self write: "workers/foreman/worker.md" text: (FactoryTreeFixture worker: "duo")

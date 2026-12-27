@@ -1,0 +1,280 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+type ResultKind = #task | #plan | #commits | #findings
+
+/// ResultForm — the form in which a stage has to end: what its agent is told about it, and how
+/// its last message is read. See docs/stage-contract.md, section 1.
+///
+/// The message ends with one JSON object, as for `RoutingQuestion`. What is wrong with it is
+/// said all at once, so that the agent can mend it in one turn. A key that isn't known is
+/// ignored. Nothing of it is ever run or used as a name.
+///
+/// ## Examples
+/// ```beamtalk
+/// form := ResultForm gives: #commits verdicts: #(ResultVerdict new: #{#name => "done", #when => "It is committed."})
+/// (form read: "\{""verdict"": ""done""}") unwrap verdict // => "done"
+/// (form read: "\{""verdict"": ""merged""}") isError // => true
+/// ```
+typed Value subclass: ResultForm
+  field: gives :: ResultKind
+  /// Those that the agent can say. One that only an answer at a gate leads to isn't among them,
+  /// nor is `stuck`, which is always possible.
+  field: verdicts :: List(ResultVerdict)
+
+  class stuck -> String => "stuck"
+
+  /// More entries in one list than this are a mistake.
+  class maxEntries -> Integer => 200
+
+  /// Of one text in the object, in characters.
+  class maxText -> Integer => 20000
+
+  // --- What the agent is told ---
+  text -> String =>
+    lines := self.verdicts collect: [:v | "- `{v name}`: {v when}{self withIt: v}"]
+    stuck := "- `{self class stuck}`: You can't go on without a person, and the cause isn't in your work. Add `""needs"": ""<what the person has to do>""`; nothing else is needed then."
+    #(
+      "End your message with one JSON object in a fenced block, and with nothing after it:",
+      self shape,
+      "`verdict` is one of\n{(lines add: stuck) join: "\n"}",
+      self rules,
+      "The whole message has at most {MessageText maxBytes div: 1024} KiB. A longer one is cut, and then the object is lost.",
+      "Your result is checked against what the service itself can see. If you leave something out, say so and why."
+    )
+      reject: [:part :: String | part isEmpty]
+      |> join: "\n\n"
+
+  withIt: v :: ResultVerdict -> String =>
+    asked := v asks ifTrue: [" Add the `questions`."] ifFalse: [""]
+    done := (v ends and: [self.gives =:= #task and: [v asks not]])
+      ifTrue: [" Add `doneBy`."]
+      ifFalse: [""]
+    asked ++ done
+
+  shape -> String =>
+    own := self.gives matchExhaustive: [
+      #task -> ", ""task"": ""..."", ""doneBy"": null, ""duplicateOf"": null";
+      #plan -> ", ""files"": \{""change"": [""...""], ""new"": [""...""]}";
+      #commits -> "";
+      #findings ->
+        ", ""findings"": [\{""must"": true, ""where"": ""<file:line>"", ""what"": ""...""}]"
+    ]
+    "```json\n\{""verdict"": ""...""{own}, ""questions"": [\{""question"": ""..."", ""suggest"": ""...""}]}\n```"
+
+  rules -> String =>
+    self.gives matchExhaustive: [
+      #task ->
+        "`task` is what is asked for, in your own words, and how to tell that it is done. `doneBy` is the commit or the pull request that has it already, `duplicateOf` the issue that asks for the same.";
+      #plan ->
+        "The plan itself is the text before the object. `files` are those that it changes and those that it adds, as paths in the repository.";
+      #commits ->
+        "The service reads the commits and the results of the checks itself, so don't list them.";
+      #findings ->
+        "`must` says whether it has to be mended before the work goes on. `where` is the file and the line, or """" if something is missing altogether."
+    ]
+
+  // --- What the agent said ---
+
+  /// The claim in `message`, or all that is wrong with it.
+  read: message :: String -> Result(StageClaim, String) =>
+    message trim isEmpty ifTrue: [^Result error: "the answer had no text"]
+    (MessageText isCut: message) ifTrue: [
+      ^Result error: "the message was longer than {MessageText maxBytes div: 1024} KiB, so its end with the object was cut off; say the same in less"
+    ]
+    found := AnswerObject in: message
+    found isNil ifTrue: [
+      ^Result error: "the message doesn't end with a single JSON object, or something came after it"
+    ]
+    self check: found text: (AnswerObject before: message)
+
+  check: d :: Dictionary(String, Dynamic) text: before :: String -> Result(StageClaim, String) =>
+    said := d at: "verdict" ifAbsent: [nil]
+    said =:= self class stuck ifTrue: [^self checkStuck: d text: before]
+    verdict := self.verdicts detect: [:v | v name =:= said] ifNone: [nil]
+    verdict isNil ifTrue: [
+      names := self.verdicts collect: [:v | "`{v name}`"]
+      ^Result error: "`verdict` has to be one of {(names add: "`{self class stuck}`") join: ", "}"
+    ]
+    problems := (self questionProblemsIn: d for: verdict)
+      ++ (self ownProblemsIn: d for: verdict text: before)
+    problems isEmpty ifFalse: [^Result error: (problems join: "; ")]
+    files := d at: "files" ifAbsent: [#{}]
+    isTask := self.gives =:= #task
+    isPlan := self.gives =:= #plan
+    Result ok: (StageClaim new: #{
+      #verdict => verdict name,
+      #text => before,
+      #questions => (self listIn: d at: "questions") collect: [:q :: Dictionary |
+        ClaimQuestion question: (q at: "question") suggest: (q at: "suggest")
+      ],
+      #task => isTask ifTrue: [d at: "task"] ifFalse: [nil],
+      #doneBy => isTask ifTrue: [d at: "doneBy" ifAbsent: [nil]] ifFalse: [nil],
+      #duplicateOf => isTask ifTrue: [d at: "duplicateOf" ifAbsent: [nil]] ifFalse: [nil],
+      #change => isPlan ifTrue: [self listIn: files at: "change"] ifFalse: [#()],
+      #added => isPlan ifTrue: [self listIn: files at: "new"] ifFalse: [#()],
+      #findings => self.gives =:= #findings ifTrue: [self findingsIn: d] ifFalse: [#()]
+    }
+    )
+
+  /// An agent that can't go on may have nothing of what the stage gives.
+  checkStuck: d :: Dictionary(String, Dynamic)
+      text: before :: String -> Result(StageClaim, String) =>
+    needs := d at: "needs" ifAbsent: [nil]
+    (self isText: needs)
+      ifTrue: [
+        Result
+          ok: (StageClaim new: #{#verdict => self class stuck, #text => before, #needs => needs})
+      ]
+      ifFalse: [
+        Result error: "with `{self class stuck}`, `needs` has to say what a person has to do"
+      ]
+
+  questionProblemsIn: d :: Dictionary(String, Dynamic)
+      for: verdict :: ResultVerdict -> List(String) =>
+    asked := d at: "questions" ifAbsent: [nil]
+    good := asked isNil or: [
+      self
+        is: asked
+        listOf: [:q |
+          (self isText: (self in: q at: "question")) and: [self isText: (self in: q at: "suggest")]
+        ]
+    ]
+    good ifFalse: [
+      ^#("`questions` has to be a list, each entry with the texts `question` and `suggest`")
+    ]
+    none := (self listIn: d at: "questions") isEmpty
+    (verdict asks and: [none])
+      ifTrue: [^#("`{verdict name}` asks the owner, so `questions` needs at least one")]
+    (verdict asks not and: [none not])
+      ifTrue: [^#("there are `questions`, but `{verdict name}` asks nobody")]
+    #()
+
+  /// What is wrong with that which only this kind of stage gives.
+  ownProblemsIn: d :: Dictionary(String, Dynamic)
+      for: verdict :: ResultVerdict
+      text: before :: String -> List(String) =>
+    self.gives matchExhaustive: [
+      #task -> self taskProblemsIn: d for: verdict;
+      #plan -> self planProblemsIn: d text: before;
+      #commits -> #();
+      #findings -> self findingProblemsIn: d for: verdict
+    ]
+
+  taskProblemsIn: d :: Dictionary(String, Dynamic) for: verdict :: ResultVerdict -> List(String) =>
+    done := d at: "doneBy" ifAbsent: [nil]
+    other := d at: "duplicateOf" ifAbsent: [nil]
+    needed := verdict ends and: [verdict asks not]
+    #(
+      (self isText: (d at: "task" ifAbsent: [nil]))
+        ifTrue: [""]
+        ifFalse: ["`task` has to say what is asked for"],
+      (done isNil or: [self isName: done])
+        ifTrue: [""]
+        ifFalse: ["`doneBy` has to be one commit or pull request, or null"],
+      (needed and: [done isNil])
+        ifTrue: ["with `{verdict name}` the task ends, so `doneBy` has to name what has it already"]
+        ifFalse: [""],
+      (other isNil or: [self isName: other])
+        ifTrue: [""]
+        ifFalse: ["`duplicateOf` has to be the name of one issue, or null"]
+    )
+      reject: [:p :: String | p isEmpty]
+
+  planProblemsIn: d :: Dictionary(String, Dynamic) text: before :: String -> List(String) =>
+    files := d at: "files" ifAbsent: [nil]
+    paths := #("change", "new") allSatisfy: [:key :: String |
+      given := self in: files at: key
+      given isNil or: [self is: given listOf: [:p | self isPath: p]]
+    ]
+    #(
+      before trim isEmpty ifTrue: ["the plan has to stand before the object"] ifFalse: [""],
+      ((files isKindOf: Dictionary) and: [paths])
+        ifTrue: [""]
+        ifFalse: ["`files` has to have the lists `change` and `new`, of paths inside the repository"]
+    )
+      reject: [:p :: String | p isEmpty]
+
+  /// `clean` and `mend` are the two that such a stage has.
+  findingProblemsIn: d :: Dictionary(String, Dynamic)
+      for: verdict :: ResultVerdict -> List(String) =>
+    good := self
+      is: (d at: "findings" ifAbsent: [nil])
+      listOf: [:f |
+        ((self in: f at: "must") isKindOf: Boolean) and: [
+          (self isText: (self in: f at: "what")) and: [self isPlace: (self in: f at: "where")]
+        ]
+      ]
+    good ifFalse: [
+      ^#(
+        "`findings` has to be a list, each entry with `must` as true or false, "
+          ++ "and the texts `where` and `what`"
+      )
+    ]
+    musts := (self findingsIn: d) select: [:f | f must]
+    (verdict name =:= "clean" and: [musts isNotEmpty])
+      ifTrue: [^#("`clean` can't have a finding that must be mended")]
+    (verdict name =:= "mend" and: [musts isEmpty])
+      ifTrue: [^#("`mend` needs a finding with `must` as true")]
+    #()
+
+  findingsIn: d :: Dictionary(String, Dynamic) -> List(ClaimFinding) =>
+    (self listIn: d at: "findings") collect: [:f :: Dictionary |
+      place := (f at: "where" ifAbsent: [nil]) ifNil: [""]
+      ClaimFinding must: (f at: "must") where: place what: (f at: "what")
+    ]
+
+  // --- Values from outside ---
+
+  /// The list under `key`, empty if there is none.
+  listIn: d :: Dictionary(String, Dynamic) at: key :: String -> List =>
+    (d at: key ifAbsent: [nil]) match: [
+      l :: List -> l;
+      _ -> #()
+    ]
+
+  /// What an object has at `key`, or nil, also if it isn't an object at all.
+  in: given :: Object at: key :: String -> Object =>
+    given match: [
+      d :: Dictionary -> d at: key ifAbsent: [nil];
+      _ -> nil
+    ]
+
+  is: given :: Object listOf: test :: Block(Object, Boolean) -> Boolean =>
+    given match: [
+      l :: List -> l size <= self class maxEntries and: [l allSatisfy: test];
+      _ -> false
+    ]
+
+  isText: given :: Object -> Boolean =>
+    given match: [
+      s :: String -> s trim isNotEmpty and: [s size <= self class maxText];
+      _ -> false
+    ]
+
+  /// A commit, an issue, or the address or number of a pull request.
+  isName: given :: Object -> Boolean =>
+    given match: [
+      s :: String -> s matchesRegex: "^[A-Za-z0-9#][A-Za-z0-9#:/._-]\{0,199}\\z";
+      _ -> false
+    ]
+
+  /// One line, or nothing.
+  isPlace: given :: Object -> Boolean =>
+    given match: [
+      nil -> true;
+      s :: String ->
+        s size <= 500 and: [(s matchesRegex: "[\\p\{Cc}\\p\{Cf}\\p\{Zl}\\p\{Zp}]") not];
+      _ -> false
+    ]
+
+  /// A path that stays inside the repository.
+  isPath: given :: Object -> Boolean =>
+    given match: [
+      s :: String ->
+        s trim isNotEmpty and: [
+          (self isPlace: s)
+            and: [(s startsWith: "/") not and: [((s split: "/") includes: "..") not]]
+        ];
+      _ -> false
+    ]

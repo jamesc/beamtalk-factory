@@ -4,9 +4,10 @@
 /// MachineCheck — all that tasks need from this machine and this service, each with whether it
 /// is there, and what to enter for the rest: the answer to `factory check`.
 ///
-/// Besides what `MissingNeeds` knows, it asks: each agent's program whether it is signed in,
-/// the code host whether a token may push, and the commands under `needs` of the workers; see
-/// `MachineNeeds`. It installs nothing, changes nothing, and doesn't run the exit checks.
+/// Besides what `MissingNeeds` knows, it asks: each agent's program whether it is signed in, the
+/// code host whether a token may push, the issue tracker whether its token can read the team, and
+/// the commands under `needs` of the workers; see `MachineNeeds`. It installs nothing, changes
+/// nothing, and doesn't run the exit checks.
 ///
 /// Names only, never a value. What a program printed goes through the runner's mask, and all
 /// through that of the configuration.
@@ -48,13 +49,26 @@ typed Value subclass: MachineCheck
     ]
     names := open flatMap: [:i :: MachineItem |
       name := i variable
-      (name isNil or: [(Redaction isName: name) not]) ifTrue: [#()] ifFalse: [#("{name}=…")]
+      (name isNil or: [(Redaction isName: name) not]) ifTrue: [#()] ifFalse: [#(name)]
     ]
     export := names isEmpty
       ifTrue: [#()]
-      ifFalse: [#("in the terminal of the service: export {names join: " "}")]
+      ifFalse: [
+        given := (names collect: [:name :: String | "{name}=…"]) join: " "
+        #(
+          ServerAdvice
+            terminal: "in the terminal of the service: export {given}"
+            server: "{ServerAdvice setKeys} {names join: " "}"
+        )
+      ]
     restart := (open anySatisfy: [:i :: MachineItem | i restarts])
-      ifTrue: [#("there: beamtalk workspace stop && beamtalk run .")]
+      ifTrue: [
+        #(
+          ServerAdvice
+            terminal: "there: beamtalk workspace stop && beamtalk run ."
+            server: ServerAdvice restart
+        )
+      ]
       ifFalse: [#()]
     todos unique ++ export ++ restart
 
@@ -62,13 +76,14 @@ typed Value subclass: MachineCheck
   look: strange :: List(String) | Nil -> List(MachineItem) =>
     settings := self.config settings
     factory := self.config factory
-    first := self definition ++ (self permissions: strange)
+    first := self definition ++ self extension ++ (self permissions: strange)
     (settings isNil or: [factory isNil]) ifTrue: [^first]
     agents := self agentsOf: factory with: settings
     known := first ++ (self keysOf: factory with: settings)
       ++ (self programsOf: factory with: settings)
     asked := (self signInsOf: agents with: settings) ++ (self pushesOf: factory with: settings)
-      ++ (self needsOf: factory with: settings) ++ (self containersOf: settings)
+      ++ (self trackerOf: factory with: settings) ++ (self needsOf: factory with: settings)
+      ++ (self containersOf: settings)
     known ++ (self refusedAmong: agents) ++ (MachineLook all: asked)
 
   definition -> List(MachineItem) =>
@@ -100,6 +115,20 @@ typed Value subclass: MachineCheck
         )
       ] value
     ]
+
+  /// Which key the definition uses and how many checks were found under it. A build that doesn't
+  /// know the key ignores it with all that is under it, so this shows that they were read.
+  extension -> List(MachineItem) =>
+    report := self.config report
+    (report isNil or: [report shown isNil]) ifTrue: [^#()]
+    use := report extension
+    use isNil ifFalse: [^#(MachineItem in: "definition" name: use text use: "")]
+    item := MachineItem in: "definition" name: "its entry and exit checks" use: ""
+    #(
+      item
+        unknown: "not known"
+        because: "an earlier build read the definition; it is read again within seconds"
+    )
 
   nameOf: factory :: Factory -> String =>
     blueprint := factory blueprint
@@ -157,7 +186,7 @@ typed Value subclass: MachineCheck
   agentsOf: factory :: Factory
       with: settings :: FactorySettings -> List(Tuple(String, Result(RunSpec, String))) =>
     workers := (MissingNeeds workersOf: factory)
-      reject: [:w :: Worker | PushStep isHarness: w settings harness]
+      reject: [:w :: Worker | ServiceWorker isHarness: w settings harness]
     workers collect: [:w :: Worker |
       {w name, WorkerRun of: w name in: factory task: "check" runId: "check" settings: settings}
     ]
@@ -173,8 +202,24 @@ typed Value subclass: MachineCheck
       item := MachineItem in: "workers" name: name use: ""
       why isNil
         ifTrue: [#()]
-        ifFalse: [#(item missing: "can't start" |> withDetail: why |> withRestarts: true)]
+        ifFalse: [
+          key := made match: [
+            Result ok: spec -> spec secretWithToken;
+            Result error: _ -> nil
+          ]
+          #(
+            item missing: "can't start"
+              |> withDetail: why
+              |> withTodo: (key isNil ifTrue: [nil] ifFalse: [self stepForAnother: key])
+              |> withVariable: key
+              |> withRestarts: true
+          )
+        ]
     ]
+
+  /// `key` is an agent's, and has the value of one that is for the service alone.
+  stepForAnother: key :: String -> String =>
+    "make a second key for {key}, one that may only read, as the agents get it; the one that may write is for the service alone"
 
   /// A secret that isn't set has a line of its own.
   objectionTo: spec :: RunSpec -> String | Nil =>
@@ -216,25 +261,41 @@ typed Value subclass: MachineCheck
       with: settings :: FactorySettings -> List(Tuple(MachineItem, Block(MachineItem))) =>
     pushers := (MissingNeeds workersOf: factory)
       select: [:w :: Worker | PushStep isHarness: w settings harness]
-    names := pushers flatMap: [:w :: Worker |
-      (WorkerRun specsOf: w in: factory) collect: [:r :: RepositorySpec | "{r owner}/{r name}"]
-    ]
-    names unique flatMap: [:name |
+    specs := pushers flatMap: [:w :: Worker | WorkerRun specsOf: w in: factory]
+    names :: List(String) := #()
+    specs flatMap: [:r :: RepositorySpec |
+      name := RepositoryName of: r
+      forge := settings forges at: (RepositoryName hostOf: r)
+      isKnown := names includes: name
+      names := names add: name
       entry := settings permissions pushTo: name
       token := entry isNil ifTrue: [""] ifFalse: [(SecretResolver resolve: entry token) valueOr: ""]
-      (entry isNil or: [token isEmpty])
+      (isKnown or: [forge isNil or: [entry isNil or: [token isEmpty]]])
         ifTrue: [#()]
         ifFalse: [
           item := MachineItem in: "push" name: name use: "with {entry token}"
-          #({item, [self push: item variable: entry token token: token forge: settings forge]})
+          #(
+            {
+              item,
+              [
+                self
+                  push: item
+                  at: (RepositoryName pathOf: r)
+                  variable: entry token
+                  token: token
+                  forge: forge
+              ]
+            }
+          )
         ]
     ]
 
   push: item :: MachineItem
+      at: path :: String
       variable: variable :: String
       token: token :: String
       forge: forge :: CodeForge -> MachineItem =>
-    (forge whyNoPushTo: item name token: token) match: [
+    (forge whyNoPushTo: path token: token) match: [
       Result ok: nil -> item withSays: "may push";
       Result ok: why ->
         item missing: "may not push"
@@ -243,6 +304,47 @@ typed Value subclass: MachineCheck
           |> withVariable: variable
           |> withRestarts: true;
       Result error: e -> item unknown: "not known" because: (e hint ifNil: [nil])
+    ]
+
+  // --- The issue tracker ---
+  trackerOf: factory :: Factory
+      with: settings :: FactorySettings -> List(Tuple(MachineItem, Block(MachineItem))) =>
+    entry := settings permissions tracker
+    writes := (MissingNeeds workersOf: factory)
+      anySatisfy: [:w :: Worker | TrackerStep isHarness: w settings harness]
+    (entry isNil or: [writes not]) ifTrue: [^#()]
+    token := (SecretResolver resolve: entry token) valueOr: ""
+    token isEmpty ifTrue: [^#()]
+    tracker := settings tracker
+    item := MachineItem
+      in: "issues"
+      name: "{tracker title}, team {entry team}"
+      use: "with {entry token}"
+    #({item, [self tracker: tracker item: item entry: entry token: token]})
+
+  /// It only reads. Whether the token may write as well, nothing can tell but a write.
+  tracker: tracker :: IssueTracker
+      item: item :: MachineItem
+      entry: entry :: TrackerPermission
+      token: token :: String -> MachineItem =>
+    (tracker statusesOf: entry team token: token) match: [
+      Result ok: found -> [
+        names := (found collect: [:s :: TrackedStatus | s name]) join: ", "
+        item withSays: "can be read"
+          |> withDetail: "the service can set the status to {names}; whether the key may write shows only when a task does"
+      ] value;
+      Result error: e -> [
+        why := e hint ifNil: [e message]
+        e kind =:= #resource_error
+          ifTrue: [item unknown: "not known" because: why]
+          ifFalse: [
+            item missing: "can't be read"
+              |> withDetail: why
+              |> withTodo: "make a key for the team {entry team} in {tracker title} that may read and write, or correct 'issues' in {AgentPermissions file}"
+              |> withVariable: entry token
+              |> withRestarts: true
+          ]
+      ] value
     ]
 
   // --- The containers ---
