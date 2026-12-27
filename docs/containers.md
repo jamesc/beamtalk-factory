@@ -185,6 +185,11 @@ inside nono. That is one task planting code for the next.
 **Tried:** building it without root from the present script of Beamtalk (commit `b88c880`). It works, and gives an
 image of 4.4 GB. One thing was special to this container: the script couldn't fetch Node through its proxy, so I added Node by hand.
 
+A pitfall for the step that builds the image: `mise` chose the version of Erlang by a setting in root's home directory, which a worker doesn't
+have. So `erl` worked in the clone but not outside it, and Beamtalk's standard library didn't build. The version has to be set for the whole
+system (`/etc/mise/config.toml`), and so does a UTF-8 locale. The build of the image ends with a trial: each tool is started as a worker, in an empty
+directory.
+
 *Alternative:* load a finished image from a registry, built in CI. This is better with several servers. With one, it
 is one more place with a login that could be tampered with.
 
