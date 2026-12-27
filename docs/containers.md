@@ -149,7 +149,12 @@ it little. With containers, such a trick would be the way out. Hence these rules
 1. The service runs no program in a workspace once a worker was in it. No `git` with the clone's own
    settings, as those can name programs. `WorkspaceDiff` and `PushClone` already work like that.
 2. It follows no link in there, and reads only ordinary files, up to a size.
-3. It writes there (skills, for example) only while no container of the task runs, and never through a link.
+3. It writes there (skills, for example) only while no container that can write there runs, and never through a link.
+
+**How rule 3 holds without a gap:** by the lock that a run already takes on its workspace, the `WorkspaceLease`. Whoever
+wants to write in a workspace or start a container that can takes it first, exit checks and setup commands too. The holder first
+stops all leftovers of the task, then writes, then starts the container. It gives the lock back only when `stop:` has
+answered that nothing is left. A crash frees the lock while the container goes on, hence the leftovers at the beginning.
 
 The step that builds the runner goes through every place that touches a workspace, with a test for each.
 
@@ -185,7 +190,7 @@ is one more place with a login that could be tampered with.
 
 ## 5. Keys and hosts
 
-**A key** is named in the settings, and its value is where the service keeps its keys today. nono gets it in a file that only its own
+**A key** is a secret of a worker. Its value is where the service keeps its keys today. nono gets it in a file that only its own
 container has. The worker gets a placeholder, a new one for each start, which is worthless anywhere else.
 
 **Who may reach what.** Below, "packages" are `index.crates.io`, `static.crates.io`, `registry.npmjs.org`, `repo.hex.pm` and
@@ -203,7 +208,7 @@ container has. The worker gets a placeholder, a new one for each start, which is
 - **MCP servers with a `url`:** their key gets a placeholder in the same way, but only if the operator listed the host.
   The way is the same as for the model, but not tried with an MCP server.
 - **MCP servers that are programs** run in the worker's container. If one needs its key in a form that nono can't put into a
-  request, the operator has to write `visible: true` for it. The agent can then read that key.
+  request, the operator has to write `visible: true` for it under `keys`, in place of the host. The agent can then read that key.
 - **UDP and local ports** work, since the container has a network of its own (tried). They lead nowhere. So neither exit checks
   nor the coder's own tests need an open network, as the trial had feared.
 - **Codex** keeps its own sandbox, within the container. It signs in with an API key at first. Its sign-in with a ChatGPT account
@@ -235,8 +240,9 @@ containers:
     beamtalk:
       setup: jamesc/beamtalk          # its scripts/setup-cloud.sh
   limits: {memory: 10g, processes: 4000, disk: 40g}
-  keys:
-    claude: CLAUDE_CODE_OAUTH_TOKEN   # or ANTHROPIC_API_KEY
+  keys:                               # where each may be sent
+    CLAUDE_CODE_OAUTH_TOKEN: {host: api.anthropic.com}
+    LINEAR_KEY: {host: mcp.linear.app}
 workers:
   coder:
     level: commands
@@ -246,6 +252,9 @@ workers:
 
 - **With `containers`, every worker runs in one.** There is no exception per worker, as one open door is
   enough. Without it, all is as today.
+- **Who gets a key** is still said in one place only, the `secrets` of a worker in the definition, also for the key that its agent signs
+  in with. `keys` doesn't give a key to anybody. It says to which host nono may send it. A worker's secret that isn't
+  under `keys` holds its tasks, and the message names it.
 - **It never falls back.** If Podman, nono or the image is missing or has another version, no task starts.
 - **A definition can only ask for less:** `vcpus` and `memoryGb` of its runner count if they are lower than the limits.
   If they are higher, the definition is refused, with both numbers.
