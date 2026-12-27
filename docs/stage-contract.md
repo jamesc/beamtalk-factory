@@ -169,7 +169,7 @@ triage:
       to:
         - {stage: end, when: "Main or a pull request has it already, or the owner drops it."}
         - {stage: record, when: Anything else.}
-      x-beamtalk:
+      x-willow:
         result:
           gives: task
           verdicts:
@@ -182,12 +182,12 @@ triage:
     record:                       # the service writes to Linear (BT-7269)
       worker: clerk
       to: end
-      x-beamtalk:
+      x-willow:
         issue: {proposal: look, duplicate: duplicate}
   to:
     - {stage: end, when: There is nothing to do.}
     - {stage: plan, when: Anything else.}
-  x-beamtalk:
+  x-willow:
     result:
       verdicts: {clear: stage:plan, has: end, closed: end, dropped: end}
 ```
@@ -209,7 +209,7 @@ plan:
   to:
     - {stage: end, when: The owner doesn't want it.}
     - {stage: build, when: The plan can be carried out as it is.}
-  x-beamtalk:
+  x-willow:
     result:
       gives: plan
       verdicts:
@@ -222,7 +222,7 @@ build:
   stages:
     code:
       to: open
-      x-beamtalk:
+      x-willow:
         result:
           gives: commits
           verdicts:
@@ -235,13 +235,13 @@ build:
       to:
         - {stage: code, when: It was not pushed and something has to change.}
         - {stage: end, when: "It was pushed, or the person wants no pull request."}
-      x-beamtalk:
+      x-willow:
         result:
           verdicts: {pushed: end, declined: end, refused: stage:code}
   to:
     - {stage: end, when: The person wants no pull request.}
     - {stage: verify, when: The pull request is open.}
-  x-beamtalk:
+  x-willow:
     result:
       verdicts: {pushed: stage:verify, declined: end}
 verify:
@@ -249,7 +249,7 @@ verify:
     - {stage: build, when: There is a mistake that has to be mended.}
     - {stage: ship, when: There is none.}
     - {stage: end, when: The pull request is merged.}
-  x-beamtalk:
+  x-willow:
     result:
       gives: findings
       verdicts:
@@ -274,7 +274,7 @@ verify:
   this can't be said without a field of ours.
 - **`ofs` refuses** a verdict that leads nowhere, a way or gate to which no verdict and no `whenMerged` leads, and an unknown key.
 - **Other tools** ignore `x-` fields. They still have `outputs`, `when` and `to`, so the blueprint runs there, without the check. An older
-  `ofs` refuses the field, so update the factory before the definition, as always.
+  `ofs` refuses the field, or ignores all of `x-willow` if it doesn't know that key, so update the factory before the definition, as always.
 
 *Alternatives:* the name of the way instead of a verdict. That is less to write, but `clear` and `closed` both lead to `record` and mean
 opposite things after it. Or a JSON schema for each stage in the definition: free, but then the service knows no plan and no findings, so it could
