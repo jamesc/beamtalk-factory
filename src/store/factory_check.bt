@@ -130,7 +130,8 @@ typed Object subclass: FactoryCheck
         asOne: (self pushesOf: factory permissions: permissions)
           ++ (self checksOf: factory permissions: permissions)
         permissions: permissions
-      ) ++ (self pullChecksOf: factory) ++ (self runnersOf: factory permissions: permissions)
+      ) ++ (self pullChecksOf: factory) ++ (self writesOf: factory)
+      ++ (self runnersOf: factory permissions: permissions)
     errors isEmpty ifTrue: [Result ok: factory] ifFalse: [Result error: errors]
 
   // --- Harnesses ---
@@ -138,15 +139,15 @@ typed Object subclass: FactoryCheck
       tree: tree :: FactoryTree
       registry: registry :: BackendRegistry -> List(ValidationError) =>
     workers := factory workers flatMap: [:w |
-      (PushStep isHarness: w settings harness)
+      (ServiceWorker isHarness: w settings harness)
         ifTrue: [#()]
         ifFalse: [self harness: w settings harness in: #(w path) tree: tree registry: registry]
     ]
     automations := factory automations flatMap: [:a |
       owner := factory worker: a worker
       files := owner isNil ifTrue: [#(a path)] ifFalse: [#(a path, owner path)]
-      // If its worker pushes, `pushesOf:permissions:` says that it can't.
-      (owner notNil and: [PushStep isHarness: owner settings harness])
+      // `pushesOf:permissions:` says that a worker which is no agent can't.
+      (owner notNil and: [ServiceWorker isHarness: owner settings harness])
         ifTrue: [#()]
         ifFalse: [self harness: a settings harness in: files tree: tree registry: registry]
     ]
@@ -180,7 +181,8 @@ typed Object subclass: FactoryCheck
   /// The message holds names from the definition and from no other file.
   class pushesOf: factory :: Factory
       permissions: permissions :: AgentPermissions -> List(ValidationError) =>
-    found := PushStep problemsIn: factory permissions: permissions host: GitHub new host
+    found := (PushStep problemsIn: factory permissions: permissions host: GitHub new host)
+      ++ (TrackerStep problemsIn: factory permissions: permissions)
     found collect: [:pair |
       {worker, why} := pair
       ValidationError path: worker path field: "harness.type" rule: #unsupported message: why
@@ -198,7 +200,7 @@ typed Object subclass: FactoryCheck
       path: "factory.yaml"
       field: ""
       rule: #unsupported
-      message: "FACTORY_PERMISSIONS is not set, so nothing may be pushed and the service may run no commands, which this definition needs ({places}). Set it to a file with these permissions and start the service again; {PermissionsFile help}"
+      message: "FACTORY_PERMISSIONS is not set, so nothing may be pushed or written to issues, and the service may run no commands, which this definition needs ({places}). Set it to a file with these permissions and start the service again; {PermissionsFile help}"
     )
 
   /// Where the service would wait for a pull request that nothing in the blueprint can have opened,
@@ -211,6 +213,55 @@ typed Object subclass: FactoryCheck
     pushes := blueprint allStages anySatisfy: [:s :: Stage | pushers includes: s worker]
     (self pullChecksIn: blueprint at: "blueprint" pushers: pushers pushes: pushes)
       ++ (pushes ifTrue: [#()] ifFalse: [self mergesIn: blueprint at: "blueprint"])
+
+  /// A stage that says what it writes to the issue needs the worker that does it, and the other
+  /// way round.
+  class writesOf: factory :: Factory -> List(ValidationError) =>
+    blueprint := factory blueprint
+    blueprint isNil ifTrue: [^#()]
+    writers := (factory workers select: [:w :: Worker | TrackerStep isHarness: w settings harness])
+      collect: [:w :: Worker | w name]
+    self writesIn: blueprint at: "blueprint" writers: writers
+
+  class writesIn: scope :: Scope
+      at: field :: String
+      writers: writers :: List(String) -> List(ValidationError) =>
+    scope stages flatMap: [:s :: Stage |
+      here := "{field}.stages.{s name}"
+      isWriter := writers includes: s worker
+      own := s issueWrite isNil =:= isWriter
+        ifTrue: [
+          #(
+            ValidationError
+              path: "factory.yaml"
+              field: (isWriter ifTrue: [here] ifFalse: ["{here}.x-beamtalk.issue"])
+              rule: #unsupported
+              message: (isWriter
+                ifTrue: [
+                  "its worker '{s worker}' writes to issues, so the stage has to say what: `x-beamtalk: issue`"
+                ]
+                ifFalse: [
+                  "only a worker with the harness {TrackerStep harness} can write to an issue, and '{s worker}' is none"
+                ]
+              )
+          )
+        ]
+        ifFalse: [#()]
+      waits := (isWriter and: [s pullRequestCheck notNil])
+        ifTrue: [
+          #(
+            ValidationError
+              path: "factory.yaml"
+              field: "{here}.x-beamtalk.exitChecks"
+              rule: #unsupported
+              message: "its worker '{s worker}' is no agent; put the check on a stage of one"
+          )
+        ]
+        ifFalse: [#()]
+      inner := s scope
+      own ++ waits
+        ++ (inner isNil ifTrue: [#()] ifFalse: [self writesIn: inner at: here writers: writers])
+    ]
 
   /// The gates that a merge would open, in a blueprint that never pushes.
   class mergesIn: scope :: Scope at: field :: String -> List(ValidationError) =>
@@ -337,7 +388,7 @@ typed Object subclass: FactoryCheck
     ]
 
   class tokenRefusal: name :: Object -> String =>
-    "the operator's permissions name {name} as the token that the service pushes with; no agent may have it, so the definition can't name it as a secret"
+    "the operator's permissions name {name} as a token for the service alone; no agent may have it, so the definition can't name it as a secret. Most likely the definition is older than the permissions: update it to one in which the service does this work, with a worker of the harness {TrackerStep harness} or {PushStep harness}. To go on with this one, take {name} out of 'issues' or 'push' in the permissions and start the service again"
 
   // --- Triggers ---
   class triggersOf: factory :: Factory

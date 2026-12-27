@@ -26,12 +26,16 @@
 ///     bots: [some-reviewer[bot]]
 ///     resolve: false
 ///     rerun: false
+/// issues:
+///   linear:
+///     token: LINEAR_WRITE_KEY
+///     team: ENG
 /// ```
 ///
 /// `push` is not about agents: it lets the service itself push to a repository, see
-/// `PushPermission`. Every key may be left out. Whatever is not understood is a problem, and none
-/// is passed over: a key that is ignored could be one that was meant to narrow
-/// something.
+/// `PushPermission`. Neither is `issues`, by which it writes to those of one team, see
+/// `TrackerPermission`. Every key may be left out. Whatever is not understood is a problem, and
+/// none is passed over: a key that is ignored could be one that was meant to narrow something.
 ///
 /// The file must lie outside the factory definition and the data directory. The
 /// first may come from a repository that others can change, and agents work in
@@ -128,7 +132,7 @@ typed Object subclass: PermissionsFile
   class lineFor: e :: LoadError -> String =>
     what := e kind match: [
       #duplicate_key -> "a key occurs twice";
-      #not_a_mapping -> "it must have the keys 'default', 'workers' or 'push'";
+      #not_a_mapping -> "it must have the keys 'default', 'workers', 'push' or 'issues'";
       #multiple_documents -> "it must be one YAML document";
       _ -> "it is not valid YAML"
     ]
@@ -138,7 +142,10 @@ typed Object subclass: PermissionsFile
       unfinished: unfinished :: Boolean -> Result(AgentPermissions, List(String)) =>
     hasContainers := whole includesKey: "containers"
     map := whole removeKey: "containers"
-    problems := self strangeKeysIn: map known: #("default", "workers", "push") at: "the file"
+    problems := self
+      strangeKeysIn: map
+      known: #("default", "workers", "push", "issues")
+      at: "the file"
     (hasContainers and: [unfinished not]) ifTrue: [problems := problems add: self notYet]
     hosts :: Dictionary(String, Object) := #{}
     default := AgentPermission edit
@@ -183,6 +190,11 @@ typed Object subclass: PermissionsFile
         #{}
       ] value
     ]
+    tracker :: TrackerPermission | Nil := nil
+    (self trackerIn: map) match: [
+      Result ok: found -> tracker := found;
+      Result error: found -> problems := problems ++ found
+    ]
     containers :: ContainerSettings | Nil := nil
     (hasContainers and: [unfinished]) ifTrue: [
       (ContainersSection from: (whole at: "containers") hosts: hosts) match: [
@@ -195,6 +207,7 @@ typed Object subclass: PermissionsFile
       #default => default,
       #workers => workers,
       #pushes => pushes,
+      #tracker => tracker,
       #containers => containers
     }
     )
@@ -237,6 +250,47 @@ typed Object subclass: PermissionsFile
       ]
     problems isEmpty ifTrue: [Result ok: pushes] ifFalse: [Result error: problems]
 
+  class trackerIn: map :: Dictionary -> Result(TrackerPermission | Nil, List(String)) =>
+    (map includesKey: "issues") ifFalse: [^Result ok: nil]
+    given := (map at: "issues") match: [
+      d :: Dictionary -> d;
+      _ -> ^Result error: #("'issues' must be a map with the key 'linear'")
+    ]
+    problems := self strangeKeysIn: given known: #("linear") at: "'issues'"
+    problems isEmpty ifFalse: [^Result error: problems]
+    entry := (given at: "linear" ifAbsent: [nil]) match: [
+      d :: Dictionary -> d;
+      _ -> ^Result error: #("'linear' of 'issues' must be a map with the keys 'token' and 'team'")
+    ]
+    place := "issues 'linear'"
+    problems := self strangeKeysIn: entry known: #("token", "team") at: place
+    token := (entry at: "token" ifAbsent: [nil]) match: [
+      s :: String -> (SecretResolver isName: s) ifTrue: [s] ifFalse: [""];
+      _ -> ""
+    ]
+    problems := problems ++ (self problemsOfToken: token at: place)
+    team := (entry at: "team" ifAbsent: [nil]) match: [
+      s :: String -> (s matchesRegex: "^[A-Za-z][A-Za-z0-9]\{0,9}\\z") ifTrue: [s] ifFalse: [""];
+      _ -> ""
+    ]
+    team isEmpty ifTrue: [
+      problems := problems
+        add: "the 'team' of {place} must be the key of a team, such as ENG for the issue ENG-7"
+    ]
+    problems isEmpty
+      ifTrue: [Result ok: (TrackerPermission token: token team: team uppercase)]
+      ifFalse: [Result error: problems]
+
+  /// `token` is "" if what is there is no name. That is most likely the token itself, so it isn't
+  /// quoted.
+  class problemsOfToken: token :: String at: place :: String -> List(String) =>
+    token isEmpty ifTrue: [
+      ^#("the 'token' of {place} must be the name of the environment variable that holds it")
+    ]
+    (FactoryCheck reservedNames includes: token)
+      ifTrue: [#("the 'token' of {place} is a variable that other programs use")]
+      ifFalse: [#()]
+
   class isRepository: name :: Object -> Boolean =>
     name match: [
       s :: String -> s matchesRegex: "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+\\z";
@@ -256,14 +310,7 @@ typed Object subclass: PermissionsFile
       s :: String -> (SecretResolver isName: s) ifTrue: [s] ifFalse: [""];
       _ -> ""
     ]
-    // Most likely the token itself, so it isn't quoted.
-    token isEmpty ifTrue: [
-      problems := problems
-        add: "the 'token' of {place} must be the name of the environment variable that holds it"
-    ]
-    (FactoryCheck reservedNames includes: token) ifTrue: [
-      problems := problems add: "the 'token' of {place} is a variable that other programs use"
-    ]
+    problems := problems ++ (self problemsOfToken: token at: place)
     #("ask", "workflows", "resolve", "rerun") do: [:key |
       (#(true, false) includes: (map at: key ifAbsent: [true]))
         ifFalse: [problems := problems add: "'{key}' of {place} must be true or false"]

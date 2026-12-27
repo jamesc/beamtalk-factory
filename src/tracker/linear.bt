@@ -1,0 +1,317 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Linear — the issues of a team in Linear, through its GraphQL API.
+///
+/// The token is an API key or one of OAuth. It goes to Linear only, and into no text.
+typed Value subclass: Linear
+  field: api :: String = "https://api.linear.app/graphql"
+  field: timeoutMs :: Integer = 30000
+
+  /// The kinds of status that an issue can get here. The others close it, or are an inbox.
+  class openKinds -> List(String) => #("backlog", "unstarted", "started")
+
+  class closedKinds -> List(String) => #("completed", "canceled", "duplicate")
+
+  // --- Reading ---
+  class issueQuery -> String =>
+    "query Issue($id: String!, $mark: ID!) \{ issue(id: $id) \{ id identifier url state \{ id name type }\n      team \{ states(first: 100) \{ nodes \{ id name type } } }\n      labels(first: 100) \{ nodes \{ id name } }\n      relations(first: 100) \{ nodes \{ type relatedIssue \{ identifier } } }\n      comments(first: 1, filter: \{ id: \{ eq: $mark } }) \{ nodes \{ id url body } } } }"
+
+  /// Those of the issue's team and of the whole workspace. A label that holds others can't be
+  /// given.
+  class labelsQuery -> String =>
+    "query Labels($id: String!, $filter: IssueLabelFilter!) \{ issue(id: $id) \{ team \{ key } }\n      issueLabels(first: 250, filter: $filter) \{ nodes \{ id name team \{ key } } } }"
+
+  class teamQuery -> String =>
+    "query Team($key: String!) \{ teams(first: 1, filter: \{ key: \{ eq: $key } }) \{ nodes \{\n      key states(first: 100) \{ nodes \{ id name type } } } } }"
+
+  title -> String => "Linear"
+
+  statusesOf: team :: String token: token :: String -> Result(List(TrackedStatus), Exception) =>
+    answer := self ask: Linear teamQuery with: #{"key" => team} token: token
+    answer match: [
+      Result error: e -> Result error: e;
+      Result ok: data -> [
+        (self in: data at: #("teams", "nodes")) match: [
+          found :: List ->
+            found isEmpty
+              ifTrue: [
+                self
+                  failed: #argument_error
+                  because: "Linear has no team {team} that this token can read"
+              ]
+              ifFalse: [Result ok: (self openIn: (self nodes: "states" in: found first))];
+          _ -> self unreadable
+        ]
+      ] on: Error do: [:_ | self unreadable]
+    ]
+
+  openIn: states :: List(Dictionary) -> List(TrackedStatus) =>
+    states select: [:s :: Dictionary | Linear openKinds includes: (s at: "type")]
+      |> collect: [:s :: Dictionary | self statusFrom: s]
+
+  issue: key :: String
+      mark: mark :: String
+      token: token :: String -> Result(TrackedIssue, Exception) =>
+    (self ask: Linear issueQuery with: #{"id" => key, "mark" => mark} token: token) match: [
+      Result ok: #{"issue" => issue :: Dictionary} -> self read: issue;
+      Result error: e -> Result error: e;
+      _ ->
+        self failed: #argument_error because: "Linear has no issue {key} that this token can read"
+    ]
+
+  read: d :: Dictionary(String, Dynamic) -> Result(TrackedIssue, Exception) =>
+    [
+      state := d at: "state"
+      states := self nodes: "states" in: (d at: "team")
+      relations := (self nodes: "relations" in: d)
+        select: [:r :: Dictionary | (r at: "type") =:= "duplicate"]
+      comments := self nodes: "comments" in: d
+      Result
+        ok: (TrackedIssue new: #{
+          #key => (d at: "identifier"),
+          #id => (d at: "id"),
+          #url => (d at: "url"),
+          #status => (self statusFrom: state),
+          #isClosed => (Linear closedKinds includes: (state at: "type")),
+          #open => (self openIn: states),
+          #labels => ((self nodes: "labels" in: d) collect: [:l :: Dictionary | self labelFrom: l]),
+          #duplicateOf => (relations
+            collect: [:r :: Dictionary | (r at: "relatedIssue") at: "identifier"]
+          ),
+          #comment => (comments isEmpty
+            ifTrue: [nil]
+            ifFalse: [
+              c := comments first
+              TrackedComment id: (c at: "id") url: (c at: "url") text: (c at: "body")
+            ]
+          )
+        }
+        )
+    ] on: Error do: [:_ | self unreadable]
+
+  statusFrom: d :: Dictionary -> TrackedStatus =>
+    TrackedStatus id: (d at: "id") name: (d at: "name")
+
+  labelFrom: d :: Dictionary -> TrackedLabel =>
+    TrackedLabel id: (d at: "id") name: (d at: "name")
+
+  nodes: key :: String in: d :: Dictionary(String, Dynamic) -> List(Dictionary) =>
+    (d at: key) at: "nodes"
+
+  labels: names :: List(String)
+      for: issue :: TrackedIssue
+      token: token :: String -> Result(List(TrackedLabel), Exception) =>
+    names isEmpty ifTrue: [^Result ok: #()]
+    filter := #{
+      "isGroup" => #{"eq" => false},
+      "or" => (names collect: [:name | #{"name" => #{"eqIgnoreCase" => name}}])
+    }
+    answer := self
+      ask: Linear labelsQuery
+      with: #{"id" => issue id, "filter" => filter}
+      token: token
+    answer match: [
+      Result ok: data -> {
+        (self in: data at: #("issue", "team", "key")),
+        (self in: data at: #("issueLabels", "nodes"))
+      } match: [
+        {team :: String, found :: List} -> self choose: names among: found team: team;
+        _ -> self unreadable
+      ];
+      Result error: e -> Result error: e
+    ]
+
+  /// A label of the team wins over one of the workspace.
+  choose: names :: List(String)
+      among: found :: List
+      team: team :: String -> Result(List(TrackedLabel), Exception) =>
+    of := [:l :: Dictionary | self in: l at: #("team", "key")]
+    chosen :: List(TrackedLabel) := #()
+    names do: [:name :: String |
+      same := found select: [:l :: Dictionary |
+        "{l at: "name"}" lowercase =:= name lowercase and: [#(team, nil) includes: (of value: l)]
+      ]
+      own := same select: [:l :: Dictionary | (of value: l) =:= team]
+      best := own isEmpty ifTrue: [same] ifFalse: [own]
+      best size > 1
+        ifTrue: [^self failed: #argument_error because: "Linear has more than one label '{name}'"]
+      best isEmpty ifFalse: [chosen := chosen add: (self labelFrom: best first)]
+    ]
+    Result ok: chosen
+
+  // --- Writing ---
+  change: issue :: TrackedIssue
+      status: status :: TrackedStatus | Nil
+      add: add :: List(TrackedLabel)
+      remove: remove :: List(TrackedLabel)
+      token: token :: String -> Result(Boolean, Exception) =>
+    input :: Dictionary := #{}
+    status isNil ifFalse: [input := input at: "stateId" put: status id]
+    add isEmpty
+      ifFalse: [input := input at: "addedLabelIds" put: (add collect: [:l :: TrackedLabel | l id])]
+    remove isEmpty ifFalse: [
+      input := input at: "removedLabelIds" put: (remove collect: [:l :: TrackedLabel | l id])
+    ]
+    answer := self
+      ask: "mutation Change($id: String!, $input: IssueUpdateInput!) \{ issueUpdate(id: $id, input: $input) \{ success } }"
+      with: #{"id" => issue id, "input" => input}
+      token: token
+    answer match: [
+      Result error: e -> Result error: e;
+      Result ok: data ->
+        (self in: data at: #("issueUpdate", "success")) =:= true
+          ifTrue: [Result ok: true]
+          ifFalse: [self unreadable]
+    ]
+
+  /// Linear itself then gives the issue its status for duplicates.
+  mark: issue :: TrackedIssue
+      duplicateOf: other :: String
+      token: token :: String -> Result(String, Exception) =>
+    answer := self
+      ask: "mutation Duplicate($input: IssueRelationCreateInput!) \{ issueRelationCreate(input: $input) \{\n      success issueRelation \{ issue \{ state \{ name } } } } }"
+      with: #{"input" => #{"issueId" => issue id, "relatedIssueId" => other, "type" => "duplicate"}}
+      token: token
+    self text: #("issueRelation", "issue", "state", "name") of: "issueRelationCreate" in: answer
+
+  /// Linear lets a client choose the id of a new comment, so that is where the mark is. The user
+  /// of the token isn't subscribed to the issue for this.
+  comment: text :: String
+      on: issue :: TrackedIssue
+      mark: mark :: String
+      token: token :: String -> Result(String, Exception) =>
+    answer := self
+      ask: "mutation Comment($input: CommentCreateInput!) \{ commentCreate(input: $input) \{ success comment \{ url } } }"
+      with: #{
+        "input" => #{
+          "id" => mark,
+          "issueId" => issue id,
+          "body" => text,
+          "doNotSubscribeToIssue" => true
+        }
+      }
+      token: token
+    self text: #("comment", "url") of: "commentCreate" in: answer
+
+  comment: comment :: TrackedComment
+      text: text :: String
+      token: token :: String -> Result(String, Exception) =>
+    answer := self
+      ask: "mutation Recomment($id: String!, $input: CommentUpdateInput!) \{ commentUpdate(id: $id, input: $input) \{ success comment \{ url } } }"
+      with: #{"id" => comment id, "input" => #{"body" => text}}
+      token: token
+    self text: #("comment", "url") of: "commentUpdate" in: answer
+
+  /// The text at `path` in what `mutation` answers, if that says that it was done.
+  text: path :: List(String)
+      of: mutation :: String
+      in: answer :: Result(Dictionary, Exception) -> Result(String, Exception) =>
+    answer match: [
+      Result error: e -> Result error: e;
+      Result ok: data -> {
+        (self in: data at: #(mutation, "success")),
+        (self in: data at: #(mutation) ++ path)
+      } match: [
+        {_ :: True, text :: String} -> Result ok: text;
+        _ -> self unreadable
+      ]
+    ]
+
+  /// What is at `path`, or nil.
+  in: data :: Object at: path :: List(String) -> Dynamic =>
+    path
+      inject: data
+      into: [:here :: Object :key :: String |
+        here match: [
+          d :: Dictionary -> d at: key ifAbsent: [nil];
+          _ -> nil
+        ]
+      ]
+
+  // --- One request ---
+
+  /// The `data` of the answer.
+  ask: query :: String
+      with: variables :: Dictionary
+      token: token :: String -> Result(Dictionary, Exception) =>
+    // Not quoted back: an error about a header could hold it.
+    (token matchesRegex: "^[!-~]+\\z")
+      ifFalse: [^self failed: #argument_error because: "the token has characters that no token has"]
+    login := (token startsWith: "lin_api_") ifTrue: [token] ifFalse: ["Bearer {token}"]
+    answer := HTTPClient
+      request: #post
+      url: self.api
+      options: #{
+        #headers => #(#("Authorization", login), #("Content-Type", "application/json")),
+        #body => (Json generate: #{"query" => query, "variables" => variables}),
+        #timeout => self.timeoutMs
+      }
+    answer match: [
+      Result ok: response -> self read: response token: token;
+      // Its text could quote the request, and with that the token.
+      Result error: _ -> self failed: #resource_error because: "Linear could not be reached"
+    ]
+
+  /// GraphQL has its errors in the text of the answer, whatever the status is.
+  read: response :: HTTPResponse token: token :: String -> Result(Dictionary, Exception) =>
+    status := response status
+    found := response bodyAsJson match: [
+      Result ok: json -> json;
+      Result error: _ -> nil
+    ]
+    errors := (self in: found at: #("errors")) match: [
+      list :: List -> list;
+      _ -> #()
+    ]
+    (response ok and: [errors isEmpty]) ifFalse: [^self errors: errors status: status token: token]
+    (self in: found at: #("data")) match: [
+      data :: Dictionary -> Result ok: data;
+      _ -> self unreadable
+    ]
+
+  /// The error for what Linear said, which may be nothing but a status.
+  errors: errors :: List
+      status: status :: Integer
+      token: token :: String -> Result(Never, Exception) =>
+    codes := errors flatMap: [:each :: Object |
+      each match: [
+        #{"extensions" => more :: Dictionary} ->
+          #("code", "type")
+            collect: [:key | ("{more at: key ifAbsent: [""]}" lowercase replaceAll: "_" with: " ")];
+        _ -> #()
+      ]
+    ]
+    (status =:= 429 or: [codes includes: "ratelimited"])
+      ifTrue: [^self failed: #resource_error because: "Linear takes no more requests for now"]
+    ((codes includes: "authentication error") or: [status =:= 401]) ifTrue: [
+      ^self
+        failed: #argument_error
+        because: "Linear doesn't accept the token: it is wrong, has expired or was taken back"
+    ]
+    (status >= 500 or: [codes includes: "internal server error"]) ifTrue: [
+      ^self failed: #resource_error because: "Linear has a fault of its own (status {status})"
+    ]
+    said := errors isEmpty ifTrue: [""] ifFalse: [self saidIn: errors first]
+    // It is shown to agents too.
+    shown := (PushOffer plain: (said replaceAll: token with: "***")) take: 300
+    self
+      failed: #argument_error
+      because: "Linear refused that{shown isEmpty ifTrue: [" (status {status})"] ifFalse: [": {shown}"]}"
+
+  /// Linear's sentence for people if there is one.
+  saidIn: one :: Object -> String =>
+    #(#("extensions", "userPresentableMessage"), #("message")) do: [:path :: List(String) |
+      (self in: one at: path) match: [
+        text :: String -> ^text;
+        _ -> nil
+      ]
+    ]
+    ""
+
+  /// What was asked for may be done all the same.
+  unreadable -> Result(Never, Exception) =>
+    self failed: #resource_error because: "Linear's answer could not be read"
+
+  failed: kind :: ExceptionKind because: why :: String -> Result(Never, Exception) =>
+    Result error: (FactoryError kind: kind class: #Linear selector: #ask hint: why)

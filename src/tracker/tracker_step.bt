@@ -1,0 +1,84 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TrackerStep — a worker of the definition with the harness `factory-tracker`: not an agent, but
+/// the service itself, which writes to the issue of a task.
+///
+/// The definition says where in the blueprint that happens and which stages it takes the proposal
+/// or the plan from (`IssueWrite`). Whether it may happen at all, for which team and with which
+/// token, only the operator's `PermissionsFile` says.
+///
+/// `problemsIn:permissions:` is what `FactoryCheck` refuses a definition for.
+typed Value subclass: TrackerStep
+  field: worker :: String
+  field: permission :: TrackerPermission
+  field: tracker :: IssueTracker
+  field: task :: String
+  /// Where a program would run; only for its masking.
+  field: root :: String
+  /// Everything that has to be masked in what an agent wrote.
+  field: secretNames :: List(String) = #()
+  /// How long to wait before each new try, if the tracker can't be asked.
+  field: waits :: List(Integer) = #()
+
+  class harness -> String => "factory-tracker"
+
+  class isHarness: harness :: Harness | Nil -> Boolean =>
+    harness notNil and: [harness type =:= self harness]
+
+  /// The step of `worker` in `task`; nil if that worker is no such one.
+  class of: worker :: String
+      in: factory :: Factory | Nil
+      task: task :: String
+      settings: settings :: FactorySettings -> Result(TrackerStep, String) | Nil =>
+    found := factory isNil ifTrue: [nil] ifFalse: [factory worker: worker]
+    (factory isNil or: [found isNil]) ifTrue: [^nil]
+    (self isHarness: found settings harness) ifFalse: [^nil]
+    problem := self problemWith: found in: factory permissions: settings permissions
+    problem isNil ifFalse: [^Result error: "worker '{worker}': {problem}"]
+    given := (WorkerRun secretsDeclaredIn: factory)
+      select: [:name | settings permissions tokenNames includes: name]
+    given isEmpty ifFalse: [^Result error: (FactoryCheck tokenRefusal: given first)]
+    Result ok: (TrackerStep new: #{
+      #worker => worker,
+      #permission => settings permissions tracker,
+      #tracker => settings tracker,
+      #task => task,
+      #root => settings pushDir,
+      #secretNames => (WorkerRun secretsToMaskIn: factory settings: settings),
+      #waits => settings trackerWaits
+    }
+    )
+
+  /// `{worker, why}` for each worker that can't write there.
+  class problemsIn: factory :: Factory
+      permissions: permissions :: AgentPermissions -> List(Tuple(Worker, String)) =>
+    writers := factory workers select: [:w :: Worker | self isHarness: w settings harness]
+    writers flatMap: [:w :: Worker |
+      why := self problemWith: w in: factory permissions: permissions
+      why isNil ifTrue: [#()] ifFalse: [#({w, why})]
+    ]
+
+  class problemWith: worker :: Worker
+      in: factory :: Factory
+      permissions: permissions :: AgentPermissions -> String | Nil =>
+    ((PushStep leadersIn: factory) includes: worker name) ifTrue: [
+      ^"{self harness} is no agent, so its worker can't lead a blueprint or a stage with stages, or do a task by itself"
+    ]
+    (factory automations anySatisfy: [:a :: Automation | a worker =:= worker name])
+      ifTrue: [^"{self harness} is no agent, so an automation can't start its worker"]
+    permissions tracker isNil ifTrue: [
+      ^"the operator's permissions are older than this definition, in which the service itself writes to the issue tracker. In {AgentPermissions file} add an entry 'linear' under 'issues', with the 'token' and the 'team', take out what an agent was allowed in the place of this worker, and start the service again"
+    ]
+    nil
+
+  /// Masks the secrets that this service knows, in what an agent or others wrote.
+  maskWith: token :: String -> LocalRunner =>
+    values := #{self.permission token => token}
+    self.secretNames do: [:name |
+      (SecretResolver resolve: name) match: [
+        Result ok: value -> values := values at: name put: value;
+        Result error: _ -> nil
+      ]
+    ]
+    LocalRunner new: #{#root => self.root, #secrets => (SecretEnv from: values)}
