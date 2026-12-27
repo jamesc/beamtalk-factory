@@ -34,6 +34,10 @@ check-cli: build build-cli
 check-permissions: build
     python3 scripts/check_permissions.py
 
+# See that the real CLIs get the MCP servers of a worker, and what happens without one
+check-mcp-servers: build
+    python3 scripts/check_mcp_servers.py
+
 # Check formatting
 fmt:
     beamtalk fmt-check
