@@ -182,6 +182,8 @@ triage:
     record:                       # the service writes to Linear (BT-7269)
       worker: clerk
       to: end
+      x-beamtalk:
+        issue: {proposal: look, duplicate: duplicate}
   to:
     - {stage: end, when: There is nothing to do.}
     - {stage: plan, when: Anything else.}
@@ -353,7 +355,7 @@ no      An existing file isn't replaced unless `--force` is given  nothing would
 ```
 
 **The planner gets,** in its session: "The foreman checked your result and sent it back", the reason as a quote, and the same form to
-answer in. The new plan has both, the foreman accepts, and `ready` leads to `build`. With BT-7269 the service now puts the plan into the
+answer in. The new plan has both, the foreman accepts, and `ready` leads to `build`. With BT-7269 the service first puts the plan into the
 issue as a comment.
 
 **The coder gets** the facts, the issue and the accepted plan, and is asked for `{"verdict": "done", "questions": []}`: for no commit and no
@@ -475,12 +477,18 @@ and real issues are harder than mine. The count then says whether Haiku is enoug
 
 ## 9. How it fits BT-7269
 
-BT-7269 is being built. On the day of writing only `whenMerged` was pushed, by which `ship` ends once the pull request is merged. It fits as it is.
+BT-7269 is being built. On the day of writing two of its keys were pushed, and both fit as they are:
 
-- **Its proposal for the issue** (status, labels, duplicate) is part of the result of `look`, with `gives: task`. Whatever form it gets, this design
-  takes it over, and the service has one way to read it and to send it back.
-- **Its tracker interface** has to be able to read an issue with its comments, as data. The service then gives the same text to each worker and to the foreman.
-- **Its comment** has the plan that this design settles.
+- **`whenMerged` at a gate:** `ship` ends by itself once the pull request is merged, without asking an agent.
+- **`issue` at a stage that the service does:** `{proposal: look, duplicate: duplicate}` writes what `look` proposed, `{plan: plan}` writes the plan as a comment. So
+  there is a small stage between `plan` and `build`. It passes on the verdict `ready`, like any stage of the service, and as it comes after the
+  checks, only an accepted plan is written.
+
+Two things are still open there:
+
+- **The form of the proposal.** With this design it is part of the result of `look` (`gives: task`), so that the service has one way to read it and
+  to send it back. `duplicateOf` and the verdict `closed` then say what `duplicate: duplicate` reads from the gate.
+- **Reading an issue** with its comments, as data. The service then gives the same text to each worker and to the foreman. That is step 2.
 
 ## Steps
 
