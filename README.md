@@ -210,6 +210,7 @@ just test
 just check-cli      # the command in cli/, with its tests and against a real service
 just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
 just check-permissions    # tries to get past the permissions, with the real CLIs
+just check-mcp-servers    # sees that the real CLIs get a worker's MCP servers
 ```
 
 CI runs the first three on Linux for each pull request. On macOS it runs them once a week, and
@@ -363,10 +364,11 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   tasks with exit checks have format 4, as an older build would leave the checks out, and
   those of tasks that wait for their pull request format 5. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
-  records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, and that you wanted one to
+  records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#stopping-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. An older build doesn't start with one of those in the journal directory, and says
-  which task it is.
+  which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
+  the journal directory; the newer build can read it again later. `grep -lE '"v":[6-9]' *.jsonl` there lists them.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
@@ -394,6 +396,13 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   lower case), `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Anything
   else that an agent or an MCP server needs goes under the worker's `secrets`,
   even if it is no secret, such as the settings for another API provider.
+- **MCP servers.** `${NAME}` in one of a worker's `mcpServers` stands for the value of a variable
+  in the agent's environment. If a server isn't there when the agent starts, because it
+  can't be reached or refuses the key, the task is held at its first turn, and `status`
+  says which server it is. By then at most one request went to the model. Mend it and
+  retry the task. If the key in the service's environment was wrong, start the service again with the
+  right one: the task then goes on by itself. Checked with Claude Code 2.1.358 and Codex
+  0.180.0, by `just check-mcp-servers`.
   `SSH_AUTH_SOCK` is only there with the level `all`. Below it, Codex gets a
   `CODEX_HOME` and a `TMPDIR` of its own; see [Codex](#codex).
 - **An agent can read files.** It runs as the service's user with that user's
@@ -569,6 +578,8 @@ the task's page whether it still waits or which stages' agents have it:
   way isn't cut off. When it is over, the same agent gets one more turn for what you said, before the
   stage's checks and what comes after. A stage that holds other stages, or that pushes, has no
   agent for that; there the next stage gets it. If no stage follows, no agent does.
+- **All that waits goes along in one turn**, so ten instructions while an agent works are one more turn and not ten. That turn
+  has the time limit of any other, and takes no place of its own in `FACTORY_MAX_RUNS`.
 - **It is no answer at a gate**, whatever it says. The question stays open, also the one before a push. The agent that
   chooses how the work goes on doesn't get it either, so "skip the review" doesn't change the way.
 - **It gives no permission.** What an agent may do is only in your permissions file.
@@ -801,7 +812,7 @@ only what the agents need.
     triage:
       level: edit
       tools:
-        - mcp__linear__get_issue
+        - mcp__linear__RetrieveEntities
   ```
 
   A name is `mcp__<server>__<tool>`, as `status` shows it when a call was refused, or
@@ -848,7 +859,7 @@ workers:
       - git log *
       - git diff *
     tools:             # may be left out
-      - mcp__linear__get_issue
+      - mcp__linear__RetrieveEntities
 ```
 
 With Claude Code, the agent and its subagents have no tools that write files, a redirection to
