@@ -230,6 +230,10 @@ just check-permissions    # tries to get past the permissions, with the real CLI
 just check-mcp-servers    # sees that the real CLIs get a worker's MCP servers
 ```
 
+An IDE can also run a project's tests inside the running system. Those that could harm a real service there, by
+its names, its environment or its code, refuse to run beside one and say so; `beamtalk test` has a node of its own. A
+new test of that kind is a subclass of `NodeTestCase`.
+
 CI runs the first three on Linux for each pull request. On macOS it runs them once a week, and
 by hand with `gh workflow run macos.yml`. A red weekly run opens the issue "The weekly macOS
 run failed", or comments on it.
@@ -1188,7 +1192,9 @@ A stage after the push can wait for the pull request:
 ```
 
 When the stage's agent is done, the task waits. No agent runs meanwhile, it takes no place of
-`FACTORY_MAX_RUNS`, and other tasks go on. `status` says what it waits for.
+`FACTORY_MAX_RUNS`, and other tasks go on. `status`,
+`watch` and the task's page say what it waits for and since when, how many CI jobs are not over yet, and
+which required check has failed already. The work goes on once all of them have ended.
 
 **Green** means, for the last commit of the pull request: every required check has passed, or if
 the repository requires none, every check there is; no review thread is open; no review asks for changes;
@@ -1214,7 +1220,7 @@ that, and then the task waits again.
 - **If you commit to the branch yourself**, the agent merges that. Nothing is ever overwritten. If you rewrite the
   branch so that the task's commit is gone, the task is held.
 - **How soon it notices.** It asks after a minute, and less often the longer nothing changes, at most 15 minutes
-  apart. No webhook is needed.
+  apart, or 3 while checks are known to run. `status` and the page say when it looks again. No webhook is needed.
 
 In your permissions file the entry of the repository can say more:
 
@@ -1830,6 +1836,8 @@ name. If the service can't say all that waits, there is no list, but the status 
 
 A held task has `held`: `turn` (whose turn it is), `what` (what is wrong, in a line), `why` (all of it, or null if
 `what` is that already) and `steps`. Its item in the inbox has the same `turn`. `reason` and `action` have the service's own words, as before.
+
+A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
 
 Each open task has `activity`: what goes on right now, or null. It is what [`factory watch`](#the-command-factory) shows, with the
 same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
