@@ -54,37 +54,46 @@ typed Value subclass: WorkspaceDiff
     self
       runner: (LocalRunner new: #{#root => spec root, #secrets => (SecretEnv from: values unwrap)})
 
-  /// `$1` is the clone, `$2` the commit and `$3` a directory for the results.
+  /// `$1` is the directory with all workspaces, `$2` the clone's path below it, `$3` the commit
+  /// and `$4` a directory for the results.
+  /// The agent can replace the clone by a link after it was looked at. So the shell goes into it
+  /// once, asks the system where it is, and stays there; git gets it as `.`. A `.git` or a store
+  /// of objects that is a link leads to another repository.
   /// In `HOME` git would find files to ignore and attributes, whatever its configuration.
   /// Of a submodule git would read the configuration, so it is told to skip those.
   class script -> String =>
     #(
       "set -e",
-      "export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 HOME=""$3""",
-      "git init --quiet --bare --template= ""$3/git""",
-      "mkdir -p ""$3/git/objects/info""",
-      "printf '%s\\n' ""$1/.git/objects"" > ""$3/git/objects/info/alternates""",
-      "export GIT_DIR=""$3/git"" GIT_WORK_TREE=""$1""",
+      "export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 HOME=""$4""",
+      // From outside the clone, as git looks for a repository where it is started.
+      "git init --quiet --bare --template= ""$4/git""",
+      "cd ""$1/$2""",
+      "clone=$(pwd -P)",
+      "if test ""$clone"" != ""$(cd ""$1"" && pwd -P)/$2""; then echo ""a link is in its place""; exit 1; fi",
+      "if test -L .git || test -L .git/objects; then echo ""its .git is a link, or has one for its objects""; exit 1; fi",
+      "shift 2",
+      "mkdir -p ""$2/git/objects/info""",
+      "printf '%s\\n' ""$clone/.git/objects"" > ""$2/git/objects/info/alternates""",
+      "export GIT_DIR=""$2/git"" GIT_WORK_TREE=.",
       "git config core.bare false",
       "git config core.quotePath false",
       "git config core.bigFileThreshold 5m",
       "git config advice.addEmbeddedRepo false",
-      "export WORK=""$3"" COMMIT=""$2""",
-      "cat > ""$3/pointer"" <<'END'",
+      "export WORK=""$2"" COMMIT=""$1""",
+      "cat > ""$2/pointer"" <<'END'",
       self pointerScript,
       "END",
       // Git puts `%f` in single quotes itself, whatever is in the name. More quotes around
       // it would undo that.
       "git config filter.lfs.clean 'sh ""$WORK/pointer"" %f'",
       "git config filter.lfs.required true",
-      "cd ""$1""",
-      "git read-tree ""$2""",
+      "git read-tree ""$1""",
       "git ls-files -s | grep '^160000' | cut -f2- | git update-index --skip-worktree --stdin",
-      "git add -A --ignore-errors . 2> ""$3/unread"" || true",
-      "git ls-files -s | grep '^160000' | cut -f2- > ""$3/nested""",
+      "git add -A --ignore-errors . 2> ""$2/unread"" || true",
+      "git ls-files -s | grep '^160000' | cut -f2- > ""$2/nested""",
       "changes() \{ git diff --cached --no-ext-diff --no-textconv --no-color ""$@""; }",
-      "changes --stat=76 --stat-count=200 --output=""$3/stat"" ""$2""",
-      "changes --output=""$3/patch"" ""$2"""
+      "changes --stat=76 --stat-count=200 --output=""$2/stat"" ""$1""",
+      "changes --output=""$2/patch"" ""$1"""
     ) join: "\n"
 
   /// Stands in for `git-lfs` as the filter of files with `filter=lfs`: writes the pointer
@@ -194,7 +203,8 @@ typed Value subclass: WorkspaceDiff
       in: workspace :: String
       with: own :: LocalRunner
       limit: limit :: Integer -> RepositoryChanges =>
-    clone := "{(File absolutePath: workspace) unwrap}/{base name}"
+    root := (File absolutePath: workspace) unwrap
+    clone := "{root}/{base name}"
     // A link could lead to any other files of this user.
     ((self.runner isSymlink: clone) or: [(File isDirectory: clone) not])
       ifTrue: [^base withProblem: "its directory {clone} is gone"]
@@ -204,7 +214,15 @@ typed Value subclass: WorkspaceDiff
     ready isError ifTrue: [^base withProblem: "{work} can't be made: {ready error message}"]
     done := own
       run: "/bin/sh"
-      args: #("-c", WorkspaceDiff script, "sh", clone, base commit, work)
+      args: #(
+        "-c",
+        WorkspaceDiff script,
+        "sh",
+        File parentDirectory: root,
+        "{File fileName: root}/{base name}",
+        base commit,
+        work
+      )
       in: work
     done succeeded ifFalse: [
       why := done abortedFor ifNil: [done output]

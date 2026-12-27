@@ -1,0 +1,70 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Everything is in a directory of the test's own, also what the links lead to.
+TestCase subclass: TreeRemovalTest
+  field: base = nil
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/tree-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.base ++ "/outside") unwrap
+    (File mkdirAll: self.base ++ "/tree/a") unwrap
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    self
+
+  tree => self.base ++ "/tree"
+
+  sh: script => OS run: "cd '{self.base}' && {script}" timeout: 60000
+
+  gone => (File info: self tree) isError
+
+  testLinksAndSpecialFiles =>
+    self sh: "echo x > outside/f; ln -s ../outside tree/dir; ln -s ../../outside/f tree/a/file; ln -s gone tree/dead; mkfifo tree/pipe"
+    self assert: (TreeRemoval delete: self tree) isOk
+    self assert: self gone
+    self assert: (File exists: self.base ++ "/outside/f")
+
+  testAPathThatIsALinkGoesAlone =>
+    self sh: "echo x > outside/f; rm -r tree; ln -s outside tree"
+    self assert: (TreeRemoval delete: self tree) isOk
+    self assert: self gone
+    self assert: (File exists: self.base ++ "/outside/f")
+
+  /// While `tree/a` is being emptied, a link takes its place. The files behind that have the same
+  /// names, so whoever deletes by the whole path deletes them.
+  testADirectoryThatBecomesALinkMeanwhile =>
+    names := "i=0; while test $i -lt 20000; do echo $i; i=$((i+1)); done"
+    self sh: "(cd tree/a && {names} | xargs touch); (cd outside && {names} | xargs touch)"
+    // It waits until some are gone, and at most 20 s.
+    swap := "n=0; while test $(ls tree/a | wc -l) -eq 20000 && test $n -lt 2000; do n=$((n+1)); sleep 0.01; done; mv tree/a moved && ln -s ../outside tree/a"
+    swapper := (Subprocess open: "/bin/sh" args: #("-c", swap) env: #{} dir: self.base) unwrap
+    TreeRemoval delete: self tree
+    TaskFixture new until: [swapper exitCode notNil]
+    self assert: (self sh: "ls outside | wc -l") trim equals: "20000"
+
+  testUnusualNames =>
+    dir := self.base ++ "/it's a $(tree) -x"
+    (File mkdirAll: dir ++ "/-rf") unwrap
+    (File writeAll: dir ++ "/-rf/ü ""q"" \n" contents: "") unwrap
+    self assert: (TreeRemoval delete: dir) isOk
+    self assert: (File info: dir) isError
+    self assert: (File isDirectory: self tree)
+
+  /// As Go leaves its modules, but several of them deep and not even readable. A user who is root
+  /// doesn't notice the difference.
+  testDirectoriesThatNobodyMayOpen =>
+    self sh: "mkdir -p tree/a/b/c && chmod 0 tree/a/b/c && chmod 0 tree/a/b && chmod 555 tree/a"
+    self assert: (TreeRemoval delete: self tree) isOk
+    self assert: self gone
+
+  testNothingThere =>
+    self assert: (TreeRemoval delete: self.base ++ "/no/such") isOk
+    self assert: (TreeRemoval delete: self.base ++ "/no") isOk
+
+  testWhatIsNoEntryIsRefused =>
+    #("/", self.base ++ "/tree/..", self.base ++ "/tree/.")
+      do: [:path | self assert: (TreeRemoval delete: path) isError]
+    self assert: (File isDirectory: self tree)
