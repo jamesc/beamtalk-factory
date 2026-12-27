@@ -70,6 +70,11 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// stands with them (`dependency:`); each result goes into the journal before
 /// anything follows from it. If one of them has failed, the task is held.
 ///
+/// **What the machine lacks.** Before a run or a check starts, the task looks whether its secrets
+/// are set and its program is there (`RunNeeds`). If not, it is held where it is: nothing was
+/// tried, so nothing is recorded or counted. It looks again now and then, and goes on by itself
+/// once all is there; after a restart of the service it looks at once.
+///
 /// **Limit.** After `maxAttempts` attempts or resumes in a row without a
 /// completed turn (counted from the journal, so restarts don't reset it) the
 /// task is held.
@@ -206,6 +211,10 @@ typed Server subclass: Task
   state: signedOut :: Boolean = false
   /// It was held for that, and a person's retry of it is under way.
   state: retriesSignIn :: Boolean = false
+  /// It is held for something that this machine lacks, and goes on once that is there.
+  state: lacksNeeds :: Boolean = false
+  /// It will look for that again.
+  state: looksForNeeds :: Boolean = false
   /// Why the task was held for an MCP server, for the next event.
   state: missingServers :: String | Nil = nil
   /// The agent of this run is to keep a to-do list; see `ToDoList`.
@@ -886,6 +895,7 @@ typed Server subclass: Task
     self.heldAction := nil
     self.atStop := false
     self.signedOut := false
+    self.lacksNeeds := false
     nil
 
   // --- RunOwner ---
@@ -973,6 +983,7 @@ typed Server subclass: Task
       #journalAgain -> self journalAgain;
       #lookAgain -> self lookAgain;
       #lookAtQuestion -> self tendQuestion;
+      #lookForNeeds -> self lookForNeeds;
       {#activity, runId, activity} -> self run: runId does: activity;
       {#checkActivity, job, activity} -> self check: job does: activity;
       _ -> nil
@@ -1249,6 +1260,63 @@ typed Server subclass: Task
       other -> self carryOut: other
     ]
     nil
+
+  // --- What the machine lacks ---
+
+  /// Holds it if `why` isn't nil. Answers whether it did.
+  holdForNeeds: why :: String | Nil -> Boolean =>
+    why isNil ifTrue: [^false]
+    self holdFor: why action: RunNeeds advice
+    self.lacksNeeds := true
+    self lookForNeedsLater
+    true
+
+  lookForNeedsLater -> Nil =>
+    self looksForNeeds ifTrue: [^nil]
+    self.looksForNeeds := true
+    backoff := self.settings backoff
+    Timer
+      send: #lookForNeeds
+      to: self
+      after: (backoff maximumInterval ifNil: [backoff initialInterval])
+    nil
+
+  /// An earlier build had no such field.
+  looksForNeeds -> Boolean =>
+    (self hasField: #looksForNeeds) ifTrue: [self.looksForNeeds] ifFalse: [false]
+
+  /// Goes on if all is there now. Nothing else is allowed with that, unlike a person's retry.
+  lookForNeeds -> Nil =>
+    self.looksForNeeds := false
+    (self isHeld and: [self.lacksNeeds]) ifFalse: [^nil]
+    self stillLacksNeeds ifTrue: [^self lookForNeedsLater]
+    Logger info: "task {self.taskId} goes on, as what this machine lacked is there now"
+    self unhold
+    self load
+
+  /// Also while the definition can't be used: then nothing could start either.
+  stillLacksNeeds -> Boolean =>
+    walk := self.walk
+    walk isNil ifTrue: [^false]
+    decision := walk next match: [
+      hold :: HoldTask -> hold otherwise;
+      other -> other
+    ]
+    decision match: [
+      x :: EnterStage -> self lacksNeedsOf: x worker;
+      x :: SendTurn -> self lacksNeedsOf: x worker;
+      x :: RunCheck -> (self checkStepFor: x) match: [
+        Result ok: step -> (RunNeeds missingForCheck: step) notNil;
+        Result error: _ -> true
+      ];
+      _ -> false
+    ]
+
+  lacksNeedsOf: worker :: String -> Boolean =>
+    (self specFor: worker run: "") match: [
+      Result ok: spec -> (RunNeeds missingFor: spec in: self.settings registry) notNil;
+      Result error: _ -> true
+    ]
 
   // --- Waiting for other tasks ---
 
@@ -1534,16 +1602,10 @@ typed Server subclass: Task
   /// permissions or the definition changed since the task began, it waits.
   runCheck: x :: RunCheck -> Nil =>
     self endRun ifFalse: [^nil]
-    current := [self.store current] on: Error do: [:_ | nil]
-    walk := self.walk
-    made := CheckStep
-      of: x
-      sharedWith: (walk isNil ifTrue: [#()] ifFalse: [walk workers])
-      in: current
-      task: self.taskId
-      settings: self.settings
+    made := self checkStepFor: x
     made isError ifTrue: [^self waitFor: made error]
     step := made unwrap
+    (self holdForNeeds: (RunNeeds missingForCheck: step)) ifTrue: [^nil]
     self.waitingFor := nil
     (self hasSlotFor: CheckStep slotName) ifFalse: [^nil]
     self.checkEntered ifFalse: [
@@ -1554,6 +1616,16 @@ typed Server subclass: Task
     self.checkJob := job
     self.checkCall := PendingCall send: #run:owner: to: job withArguments: #(step, self)
     nil
+
+  checkStepFor: x :: RunCheck -> Result(CheckStep, String) =>
+    current := [self.store current] on: Error do: [:_ | nil]
+    walk := self.walk
+    CheckStep
+      of: x
+      sharedWith: (walk isNil ifTrue: [#()] ifFalse: [walk workers])
+      in: current
+      task: self.taskId
+      settings: self.settings
 
   checkEnded: answer :: Result(Dynamic, Exception) -> Nil =>
     answer match: [
@@ -1697,6 +1769,12 @@ typed Server subclass: Task
         self holdForServers: outcome
         false
       ] value;
+      #needsMissing -> [
+        self
+          holdFor: (self reasonFrom: outcome error)
+          action: "see to what is missing, then retry or cancel the task; a variable or the PATH of the service changes only with a restart, after which the task goes on by itself"
+        false
+      ] value;
       #cannotResume -> [
         self.sessionLost := true
         true
@@ -1797,6 +1875,8 @@ typed Server subclass: Task
       self waitFor: spec error
       ^false
     ]
+    (self holdForNeeds: (RunNeeds missingFor: spec unwrap in: self.settings registry))
+      ifTrue: [^false]
     self.waitingFor := nil
     self hasSlotFor: spec unwrap harnessType
 
