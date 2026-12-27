@@ -160,11 +160,12 @@ def check_all(factory, service, base):
           code == 0 and "is told" in out and told == ["approved"]
           and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out, err, told))
 
-    # The stub's harness has no level for reading, so no agent starts and the reason comes back.
     code, out, err = factory("ask", "g-111111", "approved?")
-    check("a question without an answer says why, and is no answer at a gate",
-          code == 1 and "there is no answer" in err
-          and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out, err))
+    asked = [e["kind"] for e in service.events("g-111111") if e["kind"].startswith("Question")]
+    check("a question is answered by an agent, and is no answer at a gate",
+          code == 0 and out.startswith("turn ")
+          and asked == ["QuestionAsked", "QuestionPassedOn", "QuestionAnswered"]
+          and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out, err, asked))
 
     code, out, err = factory("approve", "g-111111")
     check("approve needs the question or a terminal", code == 2 and "--question" in err, (code, out, err))
