@@ -534,7 +534,8 @@ service, or of git while that talks to GitHub.
 The service writes to the issue tracker, not an agent, for the same reason as with the push. A worker with `harness.type:
 factory-tracker` stands for the service. What a stage of it writes, `x-willow: issue` says: `proposal: <stage>` with
 `duplicate: <gate>`, or `plan: <stage>`. The walk makes an `IssueOrder` from that, a `TrackerJob` carries it out in a process
-of its own, and the tracker is behind the protocol `IssueTracker`. `Linear` is the only one.
+of its own, and the tracker is behind the protocol `IssueTracker`. `Linear` is the only one. `textOf:without:token:` reads the
+title, the description and the comments (`IssueText`), without the comment that the service wrote itself.
 
 **The form of a proposal.** The last message of the stage has exactly one block, and the service adds the form to the prompt:
 
