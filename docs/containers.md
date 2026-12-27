@@ -337,7 +337,8 @@ From that follows:
   for example, is at Cloudflare, which also takes connections on ports such as 8443. On port 443 nono sees which site is asked for. On another
   it would only pass on what the worker sends, perhaps to a site of the worker's choice. So the kernel closes all
   others (tried). This also shuts out plain `http`, and a host whose name leads to a private address, such as a mirror in the
-  company's own network.
+  company's own network. So a registry on another port, such as `git.example.com:8443`, can't be used, also if you list its host. For that
+  nono would have to look into connections to other ports too.
 - **Names only.** The operator lists hosts by name. An address, a port or a pattern such as `*.example.com` is refused.
 - **GitHub isn't on the list.** The service clones and pushes. A dependency from GitHub needs an entry by the operator.
 - **MCP servers with a `url`:** their key gets a placeholder in the same way, but only if the operator listed the host.
