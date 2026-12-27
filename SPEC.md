@@ -296,6 +296,8 @@ TransitionChosen  from, to, reason
 GateOpened        stage, gate, prompt; the agent's reason if it had a choice; before a
                   push also the commit, the repository and the branch
 GateAnswered      gate, answer, who, through (the command line, the dashboard, ...)
+InstructionGiven  text, who, through: what a person told the foreman
+InstructionPassedOn  stage, run id, the instructions that its next turn has; before each time it is sent
 TaskCompleted     outcome
 TaskFailed        reason
 TaskCancelled     reason
@@ -308,6 +310,8 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
+Records of what a person told a task have format 6 in a file of any format, so that an older build
+refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
 
@@ -331,6 +335,19 @@ sent. If the run, its task or the service dies during a turn, the prompt is sent
 again. A turn whose end is in the journal is never sent again. The prompt can't be
 recorded as sent in the same step as sending it, so one of the two has to be
 possible: a turn done twice, or one that is lost.
+
+**What a person tells a task** (`InstructionGiven`) can come at any time before its end, also while it is held or
+at a gate. It is only recorded; what follows is up to the walk, which computes it from the events.
+
+- Every prompt of a stage's work has all instructions so far, quoted, with who gave them. Prompts that choose the
+  way or sum up a scope don't, and an open question stays open. So no text can stand in for an answer or open the way past
+  a gate.
+- If one comes while the agent of a stage works, that agent gets one more turn in its session (`#heeding`), before the exit checks.
+  Not so in a stage that holds others or that the service does itself: there the next stage gets it. A task that waits
+  for its pull request stops waiting for that turn, and waits anew after it.
+- `InstructionPassedOn` is on disk before the turn is sent, and again before each time it is sent again, also by a `Run`
+  that tries a failed turn once more. There the record may come just after.
+- Nothing that an agent writes is ever read as an instruction, and none changes a permission.
 
 **MCP servers.** An agent without a server of its worker can't do its work, so the run ends in its first turn
 and the task is held; other tasks go on. Claude Code lists its servers once it has waited for them, and

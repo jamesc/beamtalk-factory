@@ -59,6 +59,12 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// what came of it, is in the journal. If the watch, this actor or the node dies, it is asked
 /// again.
 ///
+/// **Instructions.** A person can tell a task something at any time before its end, also while
+/// it is held (`tell:for:`). That is recorded at once and changes nothing else: it is no
+/// answer at a gate and lets no held task go on. The walk says which turns get it. Before such a
+/// turn is sent, that is recorded too, so an instruction is never passed on twice without the
+/// journal saying it.
+///
 /// **After other tasks.** One that waits for others (`Dependency`) has no slot, no
 /// run and no workspace before the first stage. The dispatcher finds out how it
 /// stands with them (`dependency:`); each result goes into the journal before
@@ -107,6 +113,8 @@ typed Server subclass: Task
   /// What `call` is for: `#load`, `#append`, `#reload`, `#compare` or
   /// `#lostRecords`; or `#backoff` until the next try, or `#none`.
   state: awaiting :: Symbol = #load
+  /// The journal is to be read anew once the event that is being written is there.
+  state: loadNext :: Boolean = false
   /// Failures in a row.
   state: failures :: Integer = 0
   state: journalProblem :: String | Nil = nil
@@ -209,6 +217,12 @@ typed Server subclass: Task
   /// The last answer that was taken, and the event of the question it is for.
   state: taken :: GateAnswer | Nil = nil
   state: takenFor :: Integer = 0
+  /// Who waits to hear that their instruction is on disk.
+  state: tellers :: List(Tuple(Instruction, ReplyTo)) = #()
+  /// The run and the instructions of the last `InstructionPassedOn`, until that turn is sent.
+  state: passing :: Tuple(String, List(Integer)) | Nil = nil
+  /// The same of the turn that was sent last.
+  state: passed :: Tuple(String, List(Integer)) | Nil = nil
 
   initialize -> Nil =>
     self.position := TaskState forTask: self.taskId
@@ -449,6 +463,115 @@ typed Server subclass: Task
     err :: Error := FactoryError kind: #resource_error class: #Task selector: #answer: hint: why
     self answered: err
 
+  // --- What a person tells it ---
+
+  /// Records `given`. `waiter` hears from when it counts, once it is on disk, or why it can't be
+  /// recorded. The same again, while no agent has got it, is taken for the first.
+  tell: given :: Instruction for: waiter :: ReplyTo -> Nil =>
+    why := self objectionTo: given
+    why isNil ifFalse: [
+      refusal :: Error := FactoryError kind: #argument_error class: #Task selector: #tell: hint: why
+      waiter replyError: refusal
+      ^nil
+    ]
+    (self talk waiting anySatisfy: [:i :: Instruction | i isLike: given]) ifTrue: [
+      waiter reply: self whenItCounts
+      ^nil
+    ]
+    self.tellers := self.tellers add: {given, waiter}
+    (self instructionsOnTheWay anySatisfy: [:i :: Instruction | i isLike: given]) ifTrue: [^nil]
+    self write: given asEvent
+
+  talk -> TaskTalk =>
+    walk := self.walk
+    walk isNil ifTrue: [TaskTalk new] ifFalse: [walk talk]
+
+  instructionsOnTheWay -> List(Instruction) =>
+    told := self.outbox select: [:e :: JournalEvent | e kind =:= #InstructionGiven]
+    told collect: [:e :: JournalEvent | Instruction from: e]
+
+  objectionTo: given :: Instruction -> String | Nil =>
+    problem := given problem
+    problem isNil ifFalse: [^problem]
+    self.cancelling ifTrue: [^"task {self.taskId} is being cancelled"]
+    walk := self.walk
+    ends := self.position isClosed or: [self.outbox anySatisfy: [:e :: JournalEvent | e isTerminal]]
+    (ends or: [walk notNil and: [walk isAtEnd]]) ifTrue: [
+      ^"task {self.taskId} is at its end, and no agent would get it; start a new task for what is still to be done"
+    ]
+    // It is held since its journal has to be looked at.
+    others := self.outbox reject: [:e :: JournalEvent | e kind =:= #InstructionGiven]
+    (self isHeld and: [others isEmpty not])
+      ifTrue: [^"task {self.taskId} is held: {self.heldFor}; {self.heldAction}"]
+    before := self instructionsOnTheWay
+      inject: self talk bytes
+      into: [:sum :i :: Instruction | sum + i bytes]
+    before + given bytes > Instruction maxAllBytes ifTrue: [
+      ^"the instructions of a task can have {Instruction maxAllBytes} bytes together, and there are {before} already"
+    ]
+    nil
+
+  /// From when what a person told counts, for that person.
+  whenItCounts -> String =>
+    self.heldFor isNil ifFalse: [
+      ^"The task is held and stays so. Its next turn of work gets this once you let the task go on."
+    ]
+    asked := self.asked
+    self openedGate match: [
+      open :: OpenedGate ->
+        "This is no answer to the question at the gate '{open name}', which still waits for one. The next stage's agent gets it.";
+      _ ->
+        (asked notNil and: [asked purpose =:= #stage])
+          ifTrue: [
+            "The agent that works on stage '{asked stage}' gets this as soon as its present turn is over."
+          ]
+          ifFalse: ["The next turn that does a stage's work gets this. If none follows, no agent does."]
+    ]
+
+  /// Tells those whose instruction is on disk as `event`.
+  told: event :: JournalEvent -> Nil =>
+    given := Instruction from: event
+    counts := self whenItCounts
+    ready := self.tellers select: [:each |
+      {mine, _} := each
+      mine isLike: given
+    ]
+    self.tellers := self.tellers reject: [:each | ready includes: each]
+    ready do: [:each |
+      {_, waiter} := each
+      waiter reply: counts
+    ]
+    nil
+
+  notTold: why :: String -> Nil =>
+    err :: Error := FactoryError kind: #resource_error class: #Task selector: #tell: hint: why
+    waiting := self.tellers
+    self.tellers := #()
+    waiting do: [:each |
+      {_, waiter} := each
+      waiter replyError: err
+    ]
+    nil
+
+  /// Whether that `x`'s run gets its instructions is on disk. If not, that is recorded first.
+  hasPassedOn: x :: SendTurn -> Boolean =>
+    ids := self instructionsIn: x
+    due := {self runIdFor: x, ids}
+    (ids isEmpty or: [self.passing =:= due]) ifTrue: [^true]
+    self.passing := due
+    self write: (self passedOn: x)
+    false
+
+  passedOn: x :: SendTurn -> JournalEvent =>
+    JournalEvent
+      instructionPassedOn: (self instructionsIn: x)
+      stage: x stage
+      runId: (self runIdFor: x)
+
+  /// One that an earlier build made has no such field.
+  instructionsIn: x :: SendTurn -> List(Integer) =>
+    (x hasField: #instructions) ifTrue: [x instructions] ifFalse: [#()]
+
   isHeld -> Boolean => self.heldFor notNil and: [self.cancelling not]
 
   unhold -> Nil =>
@@ -576,12 +699,21 @@ typed Server subclass: Task
     self.call := PendingCall send: selector to: self.journal withArguments: args
     nil
 
-  load -> Nil => self ask: #events: with: #(self.taskId) then: #load
+  /// Reads the journal anew. An event that is on its way there comes first: otherwise nobody
+  /// would know whether it is there, and it would be written a second time.
+  load -> Nil =>
+    isWriting := self.outbox isNotEmpty
+      and: [#(#append, #reload, #compare, #backoff) includes: self.awaiting]
+    self.loadNext := isWriting
+    isWriting ifFalse: [^self ask: #events: with: #(self.taskId) then: #load]
+    self journalAgain
 
-  /// Writes the next event, or when all are on disk goes on.
+  /// Writes the next event, or when all are on disk goes on. A held task only writes what
+  /// people tell it.
   pump -> Nil =>
     self.awaiting =:= #none ifFalse: [^nil]
-    self isHeld ifTrue: [^nil]
+    told := self.outbox isNotEmpty and: [self.outbox first kind =:= #InstructionGiven]
+    (self isHeld and: [told not]) ifTrue: [^nil]
     self.outbox isEmpty ifTrue: [^self advance]
     self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
 
@@ -657,6 +789,10 @@ typed Server subclass: Task
     self apply: event
     self.outbox := self.outbox rest
     event kind =:= #GateAnswered ifTrue: [self answered: nil]
+    event kind =:= #InstructionGiven ifTrue: [
+      self told: event
+      self leavePull
+    ]
     // Also what a person said about them.
     (event kind =:= #DependencyFound and: [self hasFindingsToWrite not])
       ifTrue: [self answered: nil]
@@ -667,7 +803,7 @@ typed Server subclass: Task
       starter reply: (self.startAnswer ifNil: [self.taskId])
       self.starter := nil
     ]
-    self pump
+    self.loadNext ifTrue: [self load] ifFalse: [self pump]
 
   journalWorks -> Nil =>
     self.failures := 0
@@ -687,6 +823,7 @@ typed Server subclass: Task
       ^self notCreated: "whether task {self.taskId} was recorded isn't known ({why}); if it was, it starts with the next restart of the service"
     ]
     self answerNotRecorded: "the answer is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that: look at the status of the task before you answer again"
+    self notTold: "the instruction is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that: look at the task before you give it again"
     self retryRefused: "the journal can't be read or written ({why}); the task goes on once it can"
     self.awaiting := #backoff
     Timer
@@ -719,6 +856,7 @@ typed Server subclass: Task
       holdFor: "the journal file ends at event {last}, but event {self.position lastEventId} had been written"
       action: "compare the file with its .corrupt copy, then retry or cancel the task"
     self.outbox := #()
+    self notTold: "the instruction is not recorded, since task {self.taskId} is held now: {self.heldFor}"
     // So the same answer can be given again.
     self.taken := nil
     self.position := found isNil ifTrue: [TaskState forTask: self.taskId] ifFalse: [found]
@@ -947,14 +1085,20 @@ typed Server subclass: Task
   /// Sends a turn to the run of its session, or first gets that run going.
   askFor: x :: SendTurn -> Nil =>
     self.run isNil ifFalse: [
-      self.runSession =:= x session ifTrue: [self send: x] ifFalse: [self endRun]
+      self.runSession =:= x session ifFalse: [
+        self endRun
+        ^nil
+      ]
+      (self hasPassedOn: x) ifTrue: [self send: x]
       ^nil
     ]
     // Any other turn needs an agent, and `mayLaunch:` then says that this is none.
     step := x child ifTrue: [self pushStepOf: x worker] ifFalse: [nil]
     step isNil ifFalse: [^self push: x by: step]
     (self mayLaunch: x worker) ifFalse: [^nil]
-    self.entered ifTrue: [self launch: x] ifFalse: [self enter: x]
+    self.entered ifFalse: [^self enter: x]
+    (self hasPassedOn: x) ifTrue: [self launch: x]
+    nil
 
   // --- Pushing ---
 
@@ -1154,6 +1298,15 @@ typed Server subclass: Task
     ]
     nil
 
+  /// The agent of the stage has to go on first, since a person has said something. After that
+  /// the wait begins anew.
+  leavePull -> Nil =>
+    walk := self.walk
+    (self.pullCall isNil or: [walk isNil]) ifTrue: [^nil]
+    (walk next isKindOf: SendTurn) ifFalse: [^nil]
+    self.waitingFor := nil
+    self stopPull
+
   stopPull -> Nil =>
     watch := self.pullWatch
     call := self.pullCall
@@ -1243,6 +1396,8 @@ typed Server subclass: Task
   /// it does count, or a crashing agent could go on for ever.
   comeBack: outcome :: RunOutcome -> Nil =>
     self.entered := outcome attempts <= 1
+    // Nor did what people said get to it.
+    self.entered ifTrue: [self.passing := self.passed]
     self.busyRuns := self.busyRuns + 1
     self
       waitFor: (self reasonFrom: outcome error)
@@ -1420,10 +1575,16 @@ typed Server subclass: Task
     run := self.run
     run isNil ifTrue: [^nil]
     self.asked := x
+    // A check whose start was recorded just before this turn starts anew after it.
+    self.checkEntered := false
     self.ending := x child
+    self.passed := self.passing
+    self.passing := nil
+    told := self instructionsIn: x
+    again := told isEmpty ifTrue: [nil] ifFalse: [self passedOn: x]
     // If the run has died, its monitor says so.
     [
-      run turn: x prompt title: self.taskId choices: x choices
+      run turn: x prompt title: self.taskId choices: x choices again: again
       x child ifTrue: [run finish]
     ] on: Error do: [:_ | nil]
     nil
@@ -1468,6 +1629,7 @@ typed Server subclass: Task
   // --- The end ---
   over -> Nil =>
     self retryRefused: "task {self.taskId} is over"
+    self notTold: "the instruction is not recorded, since task {self.taskId} is over"
     // Left there by a job that was stopped.
     File deleteAll: "{self.settings pushDir}/{self.taskId}"
     self stop
