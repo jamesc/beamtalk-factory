@@ -1,0 +1,252 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ContainersSection — reads the part `containers` of the operator's permissions file:
+///
+/// ```yaml
+/// containers:
+///   image: beamtalk
+///   images:
+///     beamtalk: {setup: jamesc/beamtalk}
+///   limits: {memory: 10g, processes: 4000, disk: 40g}
+///   keys:
+///     LINEAR_KEY: {host: mcp.linear.app}
+///     TOOL_KEY: {visible: true}
+/// workers:
+///   coder:
+///     hosts: [docs.rs]
+/// ```
+///
+/// Only `image` and `images` are needed. As in the rest of the file, nothing is passed over, and a
+/// problem names the place and not what is written there.
+///
+/// It can't be used yet: `PermissionsFile` refuses it.
+typed Object subclass: ContainersSection
+
+  /// `hosts` is what the workers have under `hosts`, by their names.
+  class from: given :: Object
+      hosts: hosts :: Dictionary(String, Object) -> Result(ContainerSettings, List(String)) =>
+    map := given match: [
+      d :: Dictionary -> d;
+      _ -> ^Result error: #("'containers' must be a map with the keys 'image' and 'images'")
+    ]
+    problems := PermissionsFile
+      strangeKeysIn: map
+      known: #("image", "images", "limits", "keys")
+      at: "'containers'"
+    images := (self imagesIn: map) match: [
+      Result ok: found -> found;
+      Result error: found -> [
+        problems := problems ++ found
+        #{}
+      ] value
+    ]
+    image := (map at: "image" ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+    (images isEmpty or: [images includesKey: image])
+      ifFalse: [problems := problems add: "'image' of 'containers' must be a name from 'images'"]
+    limits := (self limitsIn: map) match: [
+      Result ok: found -> found;
+      Result error: found -> [
+        problems := problems ++ found
+        #{}
+      ] value
+    ]
+    keys := (self keysIn: map) match: [
+      Result ok: found -> found;
+      Result error: found -> [
+        problems := problems ++ found
+        #{}
+      ] value
+    ]
+    reachable := (self hostsIn: hosts) match: [
+      Result ok: found -> found;
+      Result error: found -> [
+        problems := problems ++ found
+        #{}
+      ] value
+    ]
+    problems isEmpty ifFalse: [^Result error: problems]
+    fields :: Dictionary(Symbol, Object) := #{
+      #image => image,
+      #images => images,
+      #hosts => reachable
+    }
+    Result ok: (ContainerSettings new: ((fields merge: limits) merge: keys))
+
+  // --- Images ---
+
+  /// As `factory image build` takes it.
+  class isImage: name :: Object -> Boolean =>
+    name match: [
+      s :: String when: [s =:= "nono"] -> false;
+      s :: String when: [s =:= "none"] -> false;
+      s :: String -> s matchesRegex: "^[a-z0-9]+([._-][a-z0-9]+)*\\z";
+      _ -> false
+    ]
+
+  class imagesIn: map :: Dictionary -> Result(Dictionary(String, String), List(String)) =>
+    given := (map at: "images" ifAbsent: [nil]) match: [
+      d :: Dictionary -> d;
+      _ -> #{}
+    ]
+    given isEmpty
+      ifTrue: [^Result error: #("'images' of 'containers' must be a map from the name of an image")]
+    images :: Dictionary(String, String) := #{}
+    problems :: List(String) := #()
+    names := given keys asList
+    1
+      to: names size
+      do: [:n |
+        name := names at: n
+        place := "image {n} of 'containers'"
+        (self isImage: name) ifFalse: [
+          problems := problems add: "the name of {place} takes small letters, digits and single . _ - between them, and can't be 'none' or 'nono'"
+        ]
+        (self setupOf: (given at: name) at: place) match: [
+          Result ok: setup -> images := images at: "{name}" put: setup;
+          Result error: found -> problems := problems ++ found
+        ]
+      ]
+    problems isEmpty ifTrue: [Result ok: images] ifFalse: [Result error: problems]
+
+  class setupOf: given :: Object at: place :: String -> Result(String, List(String)) =>
+    map := given match: [
+      d :: Dictionary -> d;
+      _ -> ^Result error: #("{place} must be a map with the key 'setup'")
+    ]
+    problems := PermissionsFile strangeKeysIn: map known: #("setup") at: place
+    setup := map at: "setup" ifAbsent: [nil]
+    (PermissionsFile isRepository: setup) ifFalse: [
+      problems := problems
+        add: "the 'setup' of {place} must be a repository on GitHub, <owner>/<name>"
+    ]
+    problems isEmpty ifTrue: [Result ok: "{setup}"] ifFalse: [Result error: problems]
+
+  // --- Limits ---
+
+  /// The fields of `ContainerSettings` for those that are given.
+  class limitsIn: map :: Dictionary -> Result(Dictionary(Symbol, Integer), List(String)) =>
+    given := (map at: "limits" ifAbsent: [#{}]) match: [
+      d :: Dictionary -> d;
+      _ -> ^Result error: #("'limits' of 'containers' must be a map")
+    ]
+    problems := PermissionsFile
+      strangeKeysIn: given
+      known: #("memory", "processes", "disk")
+      at: "'limits' of 'containers'"
+    limits :: Dictionary(Symbol, Integer) := #{}
+    #({"memory", #memoryBytes, "10g"}, {"disk", #diskBytes, "40g"}) do: [:each |
+      {key, field, example} := each
+      (given includesKey: key) ifTrue: [
+        bytes := self bytesOf: (given at: key)
+        bytes < ContainerSettings leastMemory
+          ifTrue: [
+            problems := problems add: "'{key}' under 'limits' of 'containers' must be a size such as {example} or 900m, and at least 512m"
+          ]
+          ifFalse: [limits := limits at: field put: bytes]
+      ]
+    ]
+    (given includesKey: "processes") ifTrue: [
+      count := (given at: "processes") match: [
+        n :: Integer -> n;
+        _ -> 0
+      ]
+      (count between: 100 and: 1000000)
+        ifTrue: [limits := limits at: #processes put: count]
+        ifFalse: [
+          problems := problems add: "'processes' under 'limits' of 'containers' must be a whole number from 100 to 1000000"
+        ]
+    ]
+    problems isEmpty ifTrue: [Result ok: limits] ifFalse: [Result error: problems]
+
+  /// 0 if that is no size.
+  class bytesOf: written :: Object -> Integer =>
+    text := written match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+    (text matchesRegex: "^[1-9][0-9]\{0,5}[mg]\\z") ifFalse: [^0]
+    count := (text take: text size - 1) asInteger
+    (text endsWith: "g") ifTrue: [count * 1073741824] ifFalse: [count * 1048576]
+
+  // --- Keys ---
+
+  /// The fields `keyHosts` and `visibleKeys`.
+  class keysIn: map :: Dictionary -> Result(Dictionary(Symbol, Object), List(String)) =>
+    given := (map at: "keys" ifAbsent: [#{}]) match: [
+      d :: Dictionary -> d;
+      _ -> ^Result error: #("'keys' of 'containers' must be a map from the name of a secret")
+    ]
+    hosts :: Dictionary(String, String) := #{}
+    visible :: List(String) := #()
+    problems :: List(String) := #()
+    names := given keys asList
+    1
+      to: names size
+      do: [:n |
+        name := names at: n
+        place := "key {n} under 'keys' of 'containers'"
+        // Most likely the secret itself, so it isn't quoted.
+        (self isSecret: name)
+          ifFalse: [
+            problems := problems
+              add: "{place} must be the name of an environment variable that no other program uses"
+          ]
+          ifTrue: [
+            (self keyIn: (given at: name)) match: [
+              Result ok: "" -> visible := visible add: "{name}";
+              Result ok: host -> hosts := hosts at: "{name}" put: host;
+              Result error: why -> problems := problems add: "{place} {why}"
+            ]
+          ]
+      ]
+    problems isEmpty
+      ifTrue: [Result ok: #{#keyHosts => hosts, #visibleKeys => visible}]
+      ifFalse: [Result error: problems]
+
+  class isSecret: name :: Object -> Boolean =>
+    name match: [
+      s :: String -> (SecretResolver isName: s) and: [(FactoryCheck reservedNames includes: s) not];
+      _ -> false
+    ]
+
+  /// The host of a key, or "" for one that the agent may read.
+  class keyIn: given :: Object -> Result(String, String) =>
+    given =:= #{"visible" => true} ifTrue: [^Result ok: ""]
+    host := given match: [
+      #{"host" => found :: String} -> found;
+      _ -> ""
+    ]
+    (given =:= #{"host" => host} and: [self isHost: host])
+      ifTrue: [Result ok: host]
+      ifFalse: [Result error: self keyForm]
+
+  class keyForm -> String =>
+    "must have either 'host' with the name of a host such as api.example.com, or 'visible: true'"
+
+  // --- Hosts ---
+  class isHost: given :: Object -> Boolean =>
+    given match: [
+      s :: String -> (NonoHosts problemOf: s) isNil;
+      _ -> false
+    ]
+
+  class hostsIn: given :: Dictionary(String, Object)
+      -> Result(Dictionary(String, List(String)), List(String)) =>
+    hosts :: Dictionary(String, List(String)) := #{}
+    problems :: List(String) := #()
+    given keys sort do: [:worker |
+      list := (given at: worker) match: [
+        l :: List -> l;
+        _ -> #()
+      ]
+      (list isNotEmpty and: [list allSatisfy: [:each :: Object | self isHost: each]])
+        ifTrue: [hosts := hosts at: worker put: (list collect: [:each :: Object | "{each}"]) unique]
+        ifFalse: [
+          problems := problems add: "the 'hosts' of worker '{worker}' must be a list of names of hosts such as docs.rs, in small letters; no addresses, ports or patterns"
+        ]
+    ]
+    problems isEmpty ifTrue: [Result ok: hosts] ifFalse: [Result error: problems]

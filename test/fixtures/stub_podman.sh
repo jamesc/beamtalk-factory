@@ -41,11 +41,11 @@ name=
 label=
 case $command in
   network)
-    fails network
     verb=$1
     shift
     case $verb in
       create)
+        fails network
         for word in "$@"; do
           case $word in --label=*) label=${word##*=} ;; esac
         done

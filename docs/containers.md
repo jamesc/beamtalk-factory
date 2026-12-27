@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, and nono with the list of hosts. Nobody can turn containers on yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, and the settings. Nobody can turn containers on yet. See the [steps](#steps).
 
 ## The owner's decisions
 
@@ -311,7 +311,8 @@ workers:
   isn't listed under `keys`, its tasks are held, and the reason names the secret.
 - **It never falls back.** If Podman, `catatonit`, nono or the image is missing or has another version, no task starts.
 - **A definition can only ask for less:** `vcpus` and `memoryGb` of its runner count if they are lower than the limits.
-  If they are higher, the definition is refused, with both numbers.
+  If they are higher, the definition is refused, with both numbers. The limit for `vcpus` is what the server has.
+- **`image` and `images` are needed, the rest isn't.** Sizes are written like `10g` or `900m`. `hosts` counts only with `containers`.
 - **The levels stay as they are.** They still keep an agent from doing what nobody asked for. But the wall is now
   the container, so `all` no longer means all of the server.
 
