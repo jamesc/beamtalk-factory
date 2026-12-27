@@ -673,7 +673,9 @@ reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked
   own worker may have only the right to route, so it isn't asked to mend anything. After
   each new try all checks run again from the first.
 - *When it stops.* Each third failure in a row, of whichever check of the stage, holds the task. A
-  retry runs the checks first, since a person may have mended the cause, and allows as many again. A
+  retry runs the checks first, since a person may have mended the cause, and allows as many again. The
+  worker that gets a failure can also say in a line `CANNOT MEND: ...` that the cause is out of its
+  reach, which holds the task before the checks run again. A
   check that didn't run (not found, too slow, no such clone) holds it at once and doesn't count. A
   command that starts and then exits 127, such as a script that lacks a tool, did run and failed. One that was
   under way when the service died is run again.
