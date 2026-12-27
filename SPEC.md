@@ -621,7 +621,9 @@ the JSON API, on the task's page (`LiveBox`), in `factory status` and `factory w
   ever passed on.
 - *Masking* happens in the attempt and in the runner, before anything is told, and before anything is cut. Output counts
   only up to its last complete line, less a line that a declared secret of several lines may go on after. If a secret
-  could be split over two texts of an agent, the second is withheld.
+  could be split over two texts of an agent, the second is withheld. What an agent says and an entry of its list are
+  withheld as well if they begin or end with 4 or more characters of a secret's end or start, or are a part of one,
+  since the rest may come later.
 - *What it costs.* An attempt tells its task at most twice a second and a check once, each time all there is, so nothing
   piles up. An attempt whose mailbox is long gets no notes at all. They are plain messages, which an
   actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader.
