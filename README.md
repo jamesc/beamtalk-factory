@@ -923,6 +923,7 @@ factory image build nono                      # only the small one, see below
   `.tool-versions` and `rust-toolchain.toml` if there are any. The script sees no other file of the repository. It runs as root
   within the build, on Ubuntu 24.04, and has to install Node with `npm`. Claude Code and Codex come on top. A second,
   small image has nono, whose download is checked against a checksum. The versions of these three belong to the command.
+  `factory image build nono` makes only that one.
 - **Run it as the user of the service**, on its machine. Podman has images for each user, so root is refused. No
   factory has to be running for it.
 - **It takes many minutes and much disk.** For beamtalk it was 9 minutes and 9.4 GB: 4.7 GB of files, which Podman stores
