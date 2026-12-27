@@ -1,0 +1,142 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TaskFiles — all that a task has on disk besides its journal: its workspace, what the
+/// service noted about that, and what is left of its clone for a push.
+///
+/// An agent can write anywhere in the data directory, so nothing here trusts what lies there:
+///
+/// - Each path is made from the id of the task alone, and is below the data directory.
+/// - **No link is followed.** If a directory above a path is a link, nothing is deleted.
+///   One in the place of the path itself, or somewhere in the workspace, is deleted, and
+///   what it points at stays. The data directory itself may be a link, as the operator
+///   names it.
+/// - Nothing is deleted while a run has the workspace, or while a process works in it.
+///
+/// ## Examples
+/// <!-- btskip: needs a data directory -->
+/// ```beamtalk
+/// (TaskFiles task: "t-1" settings: settings) bytes
+/// ```
+typed Value subclass: TaskFiles
+  field: data :: String
+  /// The directories in there with the workspaces and the clones for pushes.
+  field: workspaces :: String = "workspaces"
+  field: pushes :: String = "push"
+  field: task :: String
+
+  /// Raises `#argument_error` for a text that can't be the id of a task.
+  class task: id :: String settings: settings :: FactorySettings -> TaskFiles =>
+    Journal checkTaskId: id
+    self new: #{#data => settings data, #task => id}
+
+  /// The data directory without links.
+  root -> String => RealPath of: self.data
+
+  key -> String =>
+    (LocalRunner new: #{#root => self workspacesDir}) workspaceKey: self.task
+
+  workspacesDir -> String => "{self root}/{self.workspaces}"
+
+  workspace -> String => "{self workspacesDir}/{self key}"
+
+  /// What there can be. The mark that the workspace is complete is the first: without it
+  /// no run would use what is left of one.
+  paths -> List(String) =>
+    dir := self workspacesDir
+    key := self key
+    #(
+      "{dir}/.ready/{key}",
+      "{dir}/.ready/{key}~bases",
+      "{dir}/.git-templates/{key}",
+      "{dir}/.skills/{key}",
+      "{dir}/.diffs/{key}",
+      "{dir}/.out/{key}.log",
+      "{dir}/{key}",
+      "{self root}/{self.pushes}/{self.task}"
+    )
+
+  /// Those that are there, whatever they are.
+  present -> List(String) => self paths select: [:path | self isThere: path]
+
+  /// A link counts, also one that leads nowhere.
+  isThere: path :: String -> Boolean => (File info: path) isOk
+
+  /// How much space they take, or nil if that can't be told.
+  bytes -> Integer | Nil =>
+    found := self present
+    found isEmpty ifTrue: [^0]
+    names := (found collect: [:path | self quoted: path]) join: " "
+    [
+      output := OS run: "du -sk {names} 2>/dev/null" timeout: 30000
+      sizes := output lines collect: [:line |
+        first := (line split: "\t") first trim
+        (first matchesRegex: "^[0-9]+\\z") ifTrue: [first asInteger] ifFalse: [0]
+      ]
+      sizes size =:= found size
+        ifTrue: [(sizes inject: 0 into: [:sum :each | sum + each]) * 1024]
+        ifFalse: [nil]
+    ] on: Error do: [:_ | nil]
+
+  /// As one word for a shell.
+  quoted: path :: String -> String =>
+    "'" ++ (path replaceAll: "'" with: "'\\''") ++ "'"
+
+  /// Why the workspace can't be deleted now, or nil. Asks the operating system.
+  inUse -> String | Nil =>
+    working := (File isDirectory: self workspace)
+      ifTrue: [WorkspaceScan processesIn: self workspace]
+      ifFalse: [#()]
+    working isNil ifTrue: [^"it can't be told whether a process still works in {self workspace}"]
+    // Those of an exit check can work anywhere.
+    checking := CheckProcesses with: (CheckStep markOf: self.task in: self workspacesDir)
+    all := working ++ (checking collect: [:pid | "an exit check ({pid})"])
+    all isEmpty ifTrue: [^nil]
+    more := all size > 5 ifTrue: [" and {all size - 5} more"] ifFalse: [""]
+    "{self workspace} is still in use by {(all take: 5) join: ", "}{more}; end that first"
+
+  /// Deletes them all. Answers why that didn't work, or nil. What is deleted by then stays
+  /// so, and a second try goes on from there.
+  ///
+  /// The calling process keeps the workspace from any run until it ends.
+  remove -> String | Nil =>
+    lease := WorkspaceLease root: self workspacesDir key: self.task tag: Reference new
+    lease take ifFalse: [^"{self workspace} is still in use by a run; try again in a moment"]
+    used := self inUse
+    used isNil ifFalse: [^used]
+    // All are looked at first, so that nothing is deleted if one is not as it should be.
+    self present do: [:path |
+      why := self strayAbove: path
+      why isNil ifFalse: [^why]
+    ]
+    self present do: [:path |
+      why := self delete: path
+      why isNil ifFalse: [^why]
+    ]
+    nil
+
+  /// Why `path` is not where its name says, or nil.
+  strayAbove: path :: String -> String | Nil =>
+    above := File parentDirectory: path
+    (RealPath of: above) =:= above
+      ifTrue: [nil]
+      ifFalse: [
+        "{above} is a link or lies behind one, which is not followed, so nothing in it is deleted"
+      ]
+
+  delete: path :: String -> String | Nil =>
+    // Right before, since the time in between can be long.
+    stray := self strayAbove: path
+    stray isNil ifFalse: [^stray]
+    (File deleteAll: path) isOk ifTrue: [^nil]
+    // Some programs take away their own right to write in a directory, such as Go for its
+    // modules. `find` follows no links.
+    [
+      OS
+        run: "find {self quoted: path} -type d ! -perm -700 -exec chmod u+rwx \{} + 2>/dev/null"
+        timeout: 60000
+    ] on: Error do: [:_ | nil]
+    (File deleteAll: path) match: [
+      Result ok: _ -> nil;
+      Result error: e -> "{path} can't be deleted: {e message}"
+    ]
