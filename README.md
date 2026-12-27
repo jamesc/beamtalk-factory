@@ -516,6 +516,27 @@ copy that the service makes of what is known to be harmless:
 - A worker with Codex and plugins is refused.
 - **Read what you add**, as with imported skills: its texts tell your agents what to do.
 
+### A to-do list from Claude Code
+
+With this in the head of a worker's file, its agent is asked to keep a list of its steps, which you see
+while it works. It is off by default:
+
+```yaml
+# workers/<name>/worker.md
+x-beamtalk:
+  toDoList: true
+```
+
+- The factory then sets `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` for the agent, and adds one sentence to the prompt of
+  each stage's work. Turns that only choose the way on don't get it. The agent may still decide
+  that a small task needs no list.
+- It costs some tokens: each change of the list is a call of a tool.
+- It has no effect on Codex, which tells its plan without it, and starts with the next run of an agent.
+- **An older factory refuses the field,** and with it the definition: open tasks go on with the last good one, and
+  no new task starts. So take the new version first, and take the field out before you go back. `:sync` is enough for the new
+  version, if the service was started with a Beamtalk that can load a changed package (see [Running](#running)).
+  Other runtimes ignore it.
+
 ### The command `factory`
 
 A short command for the same things, from any folder. It needs Erlang on the `PATH`:
@@ -587,7 +608,7 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
   what a tool that the factory doesn't know was given.
 - **The agent's to-do list** is above its steps if it keeps one: up to 20 entries, with what is done
   and what is under way. Codex tells its plan by itself. Claude Code has tools for such a list, but by default
-  only with older models.
+  only with older models. A worker can [ask for one](#a-to-do-list-from-claude-code).
 - **Secrets** that the definition declares are masked before anything leaves the run or the
   check. A line of output shows once it is complete, since half a secret can't be recognized. What
   looks like a password in a command, such as `TOKEN=...` or `--password ...`, is left out as well. A secret that nobody
