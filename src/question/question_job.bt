@@ -1,0 +1,128 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// QuestionJob — has an agent answer one question about a task, in a process of its own, so
+/// that the task never waits for it. It ends after its one answer.
+///
+/// It owns the run (`RunOwner`), and writes nothing: the task is the only writer of its
+/// journal. If the task dies the job stops the run and ends.
+///
+/// See `QuestionRun` for what its agent can do.
+typed Server subclass: QuestionJob
+  state: waiter :: ReplyTo | Nil = nil
+  state: owner :: Actor | Nil = nil
+  state: ownerRef :: Reference | Nil = nil
+  state: run :: Run | Nil = nil
+  state: runRef :: Reference | Nil = nil
+  state: backend :: String = ""
+  state: asked :: Question | Nil = nil
+  /// The answer and what it cost, once the turn is over.
+  state: said :: String = ""
+  state: usage :: Dictionary | Nil = nil
+
+  /// `again` is what the task has to record each time that the question is sent once
+  /// more; it gets that as `questionAgain:`. Answers the `QuestionAnswered`.
+  ask: question :: Question
+      of: status :: TaskStatus
+      with: spec :: RunSpec
+      in: settings :: FactorySettings
+      from: journal :: Journal
+      again: again :: JournalEvent
+      for: owner :: Actor -> JournalEvent =>
+    self.waiter := self deferReply
+    self.owner := owner
+    self.ownerRef := owner monitor
+    self.backend := spec harnessType
+    events :: List(JournalEvent) := [journal events: status taskId]
+      on: Error
+      do: [:e |
+        self end: "the journal can't be read: {e hint ifNil: [e message]}" of: question
+        ^again
+      ]
+    prompt := QuestionPrompt
+      of: question
+      events: (events select: [:e :: JournalEvent | e eventId < question event])
+      status: status
+    run := Run start: spec owner: self registry: settings registry
+    self.run := run
+    self.runRef := run monitor
+    self.asked := question
+    run turn: prompt title: "a question about {status taskId}" choices: #() again: again
+    run finish
+    again
+
+  /// Nobody waits for the answer any more.
+  giveUp -> Nil =>
+    run := self.run
+    run isNil ifFalse: [run cancel!]
+    self.waiter := nil
+    self stop
+    nil
+
+  // --- RunOwner ---
+  run: _ :: String journal: event :: JournalEvent -> Nil =>
+    event kind match: [
+      #RunTurnCompleted -> [
+        self.said := "{(event data at: "text" ifAbsent: [nil]) ifNil: [""]}"
+        self.usage := (event data at: "usage") match: [
+          d :: Dictionary -> d;
+          _ -> nil
+        ]
+      ] value;
+      #QuestionPassedOn -> [
+        owner := self.owner
+        owner isNil ifFalse: [owner questionAgain: event!]
+      ] value;
+      _ -> nil
+    ]
+    nil
+
+  run: _ :: String event: _ :: RunEvent -> Nil => nil
+
+  run: _ :: String refused: _ :: RefusedCall -> Nil => nil
+
+  run: _ :: String finished: outcome :: RunOutcome -> Nil =>
+    why := outcome status match: [
+      #completed ->
+        self.said trim isEmpty ifTrue: ["the agent ended without an answer"] ifFalse: [nil];
+      #signedOut ->
+        "nobody is signed in to the agent; {AgentSignIn stepFor: self.backend}, then ask again";
+      _ -> [
+        err := outcome error
+        err isNil ifTrue: ["the agent was stopped"] ifFalse: ["{err hint ifNil: [err message]}"]
+      ] value
+    ]
+    // It is empty, or has only what the agent's CLI left there.
+    path := outcome workspace
+    path isNil ifFalse: [File deleteAll: path]
+    self end: why of: self.asked
+
+  // --- The end ---
+
+  /// `why` there is no answer, or nil if there is one.
+  end: why :: String | Nil of: question :: Question | Nil -> Nil =>
+    waiter := self.waiter
+    self.waiter := nil
+    (waiter isNil or: [question isNil]) ifFalse: [
+      waiter reply: (JournalEvent
+        questionAnswered: question event
+        result: (why isNil ifTrue: ["answered"] ifFalse: ["failed"])
+        text: (why isNil ifTrue: [self.said] ifFalse: [why take: 1000])
+        usage: self.usage
+        backend: self.backend
+      )
+    ]
+    self stop
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      {#DOWN, ref, #process, _, _} -> self down: ref;
+      _ -> nil
+    ]
+    nil
+
+  down: ref :: Reference -> Nil =>
+    ref =:= self.ownerRef ifTrue: [^self giveUp]
+    ref =:= self.runRef ifTrue: [^self end: "its run ended unexpectedly" of: self.asked]
+    nil

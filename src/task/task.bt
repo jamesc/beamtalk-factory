@@ -224,6 +224,12 @@ typed Server subclass: Task
   /// The same of the turn that was sent last.
   state: passed :: Tuple(String, List(Integer)) | Nil = nil
 
+  // What people ask about it. None of this holds the task up, or is held up by it.
+  /// Who waits to hear that their question is on disk.
+  state: askers :: List(Tuple(Question, ReplyTo)) = #()
+  state: questionJob :: QuestionJob | Nil = nil
+  state: questionCall :: PendingCall | Nil = nil
+
   initialize -> Nil =>
     self.position := TaskState forTask: self.taskId
     self continueWith: #begin
@@ -345,6 +351,7 @@ typed Server subclass: Task
     self.cancelling := true
     self unhold
     self stopRun
+    self stopQuestion
     self pump
 
   /// Lets a held task go on, for one more attempt if it was at the limit.
@@ -500,7 +507,7 @@ typed Server subclass: Task
       ^"task {self.taskId} is at its end, and no agent would get it; start a new task for what is still to be done"
     ]
     // It is held since its journal has to be looked at.
-    others := self.outbox reject: [:e :: JournalEvent | e kind =:= #InstructionGiven]
+    others := self.outbox reject: [:e :: JournalEvent | JournalEvent talkKinds includes: e kind]
     (self isHeld and: [others isEmpty not])
       ifTrue: [^"task {self.taskId} is held: {self.heldFor}; {self.heldAction}"]
     before := self instructionsOnTheWay
@@ -571,6 +578,153 @@ typed Server subclass: Task
   /// One that an earlier build made has no such field.
   instructionsIn: x :: SendTurn -> List(Integer) =>
     (x hasField: #instructions) ifTrue: [x instructions] ifFalse: [#()]
+
+  // --- What a person asks about it ---
+
+  /// Records `given`. `waiter` hears its event once it is on disk, or why it can't be recorded.
+  /// The same again, while there is no answer, is taken for the first.
+  ask: given :: Question for: waiter :: ReplyTo -> Nil =>
+    open := self talk openQuestion
+    (open notNil and: [open isLike: given]) ifTrue: [
+      waiter reply: open event
+      ^nil
+    ]
+    twice := self.askers anySatisfy: [:each |
+      {asked, _} := each
+      asked isLike: given
+    ]
+    twice ifTrue: [
+      self.askers := self.askers add: {given, waiter}
+      ^nil
+    ]
+    why := self objectionToQuestion: given
+    why isNil ifFalse: [
+      refusal :: Error := FactoryError kind: #argument_error class: #Task selector: #ask: hint: why
+      waiter replyError: refusal
+      ^nil
+    ]
+    self.askers := self.askers add: {given, waiter}
+    self write: given asEvent
+
+  objectionToQuestion: given :: Question -> String | Nil =>
+    problem := given problem
+    problem isNil ifFalse: [^problem]
+    self.cancelling ifTrue: [^"task {self.taskId} is being cancelled"]
+    ends := self.position isClosed or: [self.outbox anySatisfy: [:e :: JournalEvent | e isTerminal]]
+    ends ifTrue: [^"task {self.taskId} is over"]
+    onTheWay := self.outbox anySatisfy: [:e :: JournalEvent | e kind =:= #QuestionAsked]
+    (onTheWay or: [self talk openQuestion notNil]) ifTrue: [
+      ^"another question about task {self.taskId} is being answered; ask again once that is done"
+    ]
+    others := self.outbox reject: [:e :: JournalEvent | JournalEvent talkKinds includes: e kind]
+    (self isHeld and: [others isEmpty not])
+      ifTrue: [^"task {self.taskId} is held: {self.heldFor}; {self.heldAction}"]
+    nil
+
+  /// The question is on disk as `event`.
+  asked: event :: JournalEvent -> Nil =>
+    waiting := self.askers
+    self.askers := #()
+    waiting do: [:each |
+      {_, waiter} := each
+      waiter reply: event eventId
+    ]
+    nil
+
+  notAsked: why :: String -> Nil =>
+    err :: Error := FactoryError kind: #resource_error class: #Task selector: #ask: hint: why
+    waiting := self.askers
+    self.askers := #()
+    waiting do: [:each |
+      {_, waiter} := each
+      waiter replyError: err
+    ]
+    nil
+
+  /// Sees to it that the open question goes to an agent. That it does is recorded first, so
+  /// after a crash it is sent again only with a further record, and not for ever.
+  tendQuestion -> Nil =>
+    open := self talk openQuestion
+    (open isNil or: [self.questionCall notNil]) ifTrue: [^nil]
+    (self.cancelling or: [self.position isClosed]) ifTrue: [^nil]
+    onTheWay := self.outbox anySatisfy: [:e :: JournalEvent |
+      e kind =:= #QuestionPassedOn or: [e kind =:= #QuestionAnswered]
+    ]
+    onTheWay ifTrue: [^nil]
+    open tries >= Question maxTries ifTrue: [
+      ^self
+        noAnswerTo: open
+        because: "it was sent {open tries} times, and each time the service or the agent was stopped before the answer"
+    ]
+    (self questionSpec: open) match: [
+      nil -> [
+        Timer send: #lookAtQuestion to: self after: self.settings backoff initialInterval
+        nil
+      ] value;
+      Result ok: spec -> self write: (JournalEvent questionPassedOn: open event runId: spec runId);
+      Result error: why -> self noAnswerTo: open because: why
+    ]
+
+  noAnswerTo: open :: Question because: why :: String -> Nil =>
+    self write: (JournalEvent
+      questionAnswered: open event
+      result: "failed"
+      text: why
+      usage: nil
+      backend: ""
+    )
+
+  /// Nil if no definition has loaded yet.
+  questionSpec: open :: Question -> Result(RunSpec, String) | Nil =>
+    current := [self.store current] on: Error do: [:_ | nil]
+    current isNil ifTrue: [^nil]
+    QuestionRun
+      of: (self.position target ifNil: [""])
+      in: current
+      task: self.taskId
+      runId: "question-{open event}"
+      settings: self.settings
+
+  /// The record that it goes to an agent is on disk.
+  sendQuestion -> Nil =>
+    open := self talk openQuestion
+    // A further attempt of the run that has it already is recorded too.
+    (open isNil or: [self.questionCall notNil or: [self.cancelling]]) ifTrue: [^nil]
+    (self questionSpec: open) match: [
+      Result ok: spec -> [
+        job := QuestionJob spawn
+        self.questionJob := job
+        again := JournalEvent questionPassedOn: open event runId: spec runId
+        self.questionCall := PendingCall
+          send: #ask:of:with:in:from:again:for:
+          to: job
+          withArguments: #(open, self status, spec, self.settings, self.journal, again, self)
+      ] value;
+      _ -> nil
+    ]
+    nil
+
+  /// The job sends it once more.
+  questionAgain: event :: JournalEvent -> Nil =>
+    self.questionCall isNil ifFalse: [self write: event]
+    nil
+
+  questionEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    answer match: [
+      Result ok: event :: JournalEvent -> self write: event;
+      // The job was killed.
+      _ -> self tendQuestion
+    ]
+    nil
+
+  stopQuestion -> Nil =>
+    job := self.questionJob
+    call := self.questionCall
+    self.questionJob := nil
+    self.questionCall := nil
+    call isNil ifFalse: [call cancel]
+    job isNil ifFalse: [job giveUp!]
+    nil
 
   isHeld -> Boolean => self.heldFor notNil and: [self.cancelling not]
 
@@ -645,6 +799,13 @@ typed Server subclass: Task
       self.pullWatch := nil
       ^self pullEnded: pulled
     ]
+    question := self.questionCall
+    replied := question isNil ifTrue: [nil] ifFalse: [question answerIn: msg]
+    replied isNil ifFalse: [
+      self.questionCall := nil
+      self.questionJob := nil
+      ^self questionEnded: replied
+    ]
     call := self.call
     answer := call isNil ifTrue: [nil] ifFalse: [call answerIn: msg]
     answer isNil ifFalse: [
@@ -657,6 +818,7 @@ typed Server subclass: Task
       {#DOWN, ref, #process, _, _} -> self down: ref;
       #journalAgain -> self journalAgain;
       #lookAgain -> self lookAgain;
+      #lookAtQuestion -> self tendQuestion;
       {#activity, runId, activity} -> self run: runId does: activity;
       {#checkActivity, job, activity} -> self check: job does: activity;
       _ -> nil
@@ -709,10 +871,10 @@ typed Server subclass: Task
     self journalAgain
 
   /// Writes the next event, or when all are on disk goes on. A held task only writes what
-  /// people tell it.
+  /// people tell it and ask about it.
   pump -> Nil =>
     self.awaiting =:= #none ifFalse: [^nil]
-    told := self.outbox isNotEmpty and: [self.outbox first kind =:= #InstructionGiven]
+    told := self.outbox isNotEmpty and: [JournalEvent talkKinds includes: self.outbox first kind]
     (self isHeld and: [told not]) ifTrue: [^nil]
     self.outbox isEmpty ifTrue: [^self advance]
     self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
@@ -793,6 +955,9 @@ typed Server subclass: Task
       self told: event
       self leavePull
     ]
+    event kind =:= #QuestionAsked ifTrue: [self asked: event]
+    event kind =:= #QuestionPassedOn ifTrue: [self sendQuestion]
+    self tendQuestion
     // Also what a person said about them.
     (event kind =:= #DependencyFound and: [self hasFindingsToWrite not])
       ifTrue: [self answered: nil]
@@ -824,6 +989,7 @@ typed Server subclass: Task
     ]
     self answerNotRecorded: "the answer is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that: look at the status of the task before you answer again"
     self notTold: "the instruction is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that: look at the task before you give it again"
+    self notAsked: "the question is not recorded yet ({why}); look at the task before you ask again"
     self retryRefused: "the journal can't be read or written ({why}); the task goes on once it can"
     self.awaiting := #backoff
     Timer
@@ -857,6 +1023,8 @@ typed Server subclass: Task
       action: "compare the file with its .corrupt copy, then retry or cancel the task"
     self.outbox := #()
     self notTold: "the instruction is not recorded, since task {self.taskId} is held now: {self.heldFor}"
+    self
+      notAsked: "the question is not recorded, since task {self.taskId} is held now: {self.heldFor}"
     // So the same answer can be given again.
     self.taken := nil
     self.position := found isNil ifTrue: [TaskState forTask: self.taskId] ifFalse: [found]
@@ -879,6 +1047,7 @@ typed Server subclass: Task
         holdFor: "records of its journal could not be read, and may have said that work was done"
         action: "look at {path}.corrupt; then delete it and retry the task, or cancel the task"
     ]
+    self tendQuestion
     self pump
     self isHeld ifFalse: [self retryWorked]
     nil
@@ -1630,6 +1799,8 @@ typed Server subclass: Task
   over -> Nil =>
     self retryRefused: "task {self.taskId} is over"
     self notTold: "the instruction is not recorded, since task {self.taskId} is over"
+    self notAsked: "the question is not recorded, since task {self.taskId} is over"
+    self stopQuestion
     // Left there by a job that was stopped.
     File deleteAll: "{self.settings pushDir}/{self.taskId}"
     self stop
