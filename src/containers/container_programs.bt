@@ -13,6 +13,8 @@
 /// - The image is named by its id, and never fetched. So a definition can't name one.
 /// - It gets no variable of the service. Those that it does get are in a file for Podman, and not
 ///   in Podman's own environment, where a name such as `CONTAINER_HOST` would mean something.
+/// - Of a secret it gets a placeholder, and only nono gets the key (`ContainerKeys`). One that the
+///   operator marked as visible is in that file as it is.
 ///
 /// Each start has a directory in `<data>/containers`: that file, and what the container leaves
 /// about its end. Without `containers` in the data directory, no container was ever started there,
@@ -34,6 +36,10 @@ typed Value subclass: ContainerPrograms
 
   runsHere -> Boolean => false
 
+  keys -> ContainerKeys | Nil =>
+    box := self.box
+    box isNil ifTrue: [ContainerKeys new] ifFalse: [box keys]
+
   // --- Starting ---
   start: program :: ProgramStart -> Result(ContainerProgram, Exception) =>
     box := self.box
@@ -45,18 +51,21 @@ typed Value subclass: ContainerPrograms
     name := "factory-{id}"
     line := self lineFor: box name: name folder: folder timeoutMs: program timeoutMs
     ways := line isNil ifTrue: [#{}] ifFalse: [line environment]
-    values := (self environmentOf: program in: box) merge: ways
+    given := self environmentOf: program in: box
+    values := (box keys shownOf: given keys: program keys) merge: ways
     made := self make: folder for: box environment: values
     made isError ifTrue: [
       self clear: folder
       ^self refuse: "its files can't be written: {made error hint ifNil: [made error message]}"
     ]
-    network := line isNil ifTrue: [Result ok: #("--network=none")] ifFalse: [line start]
+    network := line isNil
+      ifTrue: [Result ok: #("--network=none")]
+      ifFalse: [line start: (box keys hiddenOf: given keys: program keys)]
     network isError ifTrue: [
       (self.podman remove: name network: line notNil) ifTrue: [self clear: folder]
       ^self refuse: network error
     ]
-    given := #("-c", self launcher, program log, "{box limits diskBytes div: 1024}", folder, name)
+    told := #("-c", self launcher, program log, "{box limits diskBytes div: 1024}", folder, name)
       ++ #("{self.diskEvery}", box workspace, box home, self.podman program)
     words := (self wordsFor: box name: name folder: folder in: program directory) ++ network unwrap
       ++ (self limitsFor: box timeoutMs: program timeoutMs)
@@ -64,7 +73,7 @@ typed Value subclass: ContainerPrograms
       ++ program arguments
     opened := Subprocess
       open: "/bin/sh"
-      args: given ++ words
+      args: told ++ words
       cleanEnv: Podman environment
       dir: folder
     opened isError
@@ -105,9 +114,11 @@ typed Value subclass: ContainerPrograms
     FactoryError kind: #resource_error class: #ContainerPrograms selector: #start: hint: hint
 
   problemOf: program :: ProgramStart in: box :: ContainerBox -> String | Nil =>
-    program keys isEmpty ifFalse: [
-      ^"it would need {program keys join: ", "}, and no secret can be given to a container yet"
-    ]
+    why := box keys problemOf: program keys in: #()
+    why isNil ifFalse: [^why]
+    hidden := box keys hiddenIn: program keys
+    (box nono isNil and: [hidden isNotEmpty])
+      ifTrue: [^"it has no nono, which would fill in {hidden join: ", "}"]
     dir := program directory
     inside := "{dir}/" startsWith: "{box workspace}/"
     (inside and: [("{dir}/" includesSubstring: "/../") not])
@@ -116,7 +127,8 @@ typed Value subclass: ContainerPrograms
     bad := names keys asList reject: [:name |
       (LocalRunner isShellName: name) and: [((names at: name) matchesRegex: "[\\n\\r\\x00]") not]
     ]
-    bad isEmpty ifTrue: [nil] ifFalse: ["a variable has a name or value that Podman can't be given"]
+    bad isEmpty ifFalse: [^"a variable has a name or value that Podman can't be given"]
+    box keys problemWith: names keys: program keys
 
   /// Those of the machine mean nothing in there, and the image has its own.
   environmentOf: program :: ProgramStart in: box :: ContainerBox -> Dictionary(String, String) =>
@@ -255,6 +267,8 @@ typed Value subclass: ContainerPrograms
   sweep -> Boolean =>
     self wasUsed ifFalse: [^true]
     names := (File listDirectory: self folder) valueOr: #()
+    // At once, also if Podman then can't say what is left.
+    names do: [:name | NonoLine forgetKeysIn: "{self folder}/{name}"]
     marks := names collect: [:name | (File readAll: "{self folder}/{name}/task") valueOr: ""]
     all := marks unique reject: [:mark | mark isEmpty]
     known := all select: [:mark | self isLabel: mark]

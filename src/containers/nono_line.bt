@@ -16,6 +16,10 @@
 /// change the network which it shares with nono. If any of this fails, there is no line, and the
 /// worker doesn't start.
 ///
+/// nono finds the keys in files that no other container has. They are deleted once it listens, as
+/// it has read them by then, and also if it doesn't come to that. After a crash in between they are
+/// left until the service starts again.
+///
 /// All of it has the label of the task, so that `ContainerPrograms stop:` finds it.
 typed Value subclass: NonoLine
   field: podman :: Podman
@@ -45,6 +49,11 @@ typed Value subclass: NonoLine
     last := (parts at: 4) asInteger + 1
     ((parts take: 3) add: last asString) join: "."
 
+  /// The files with keys that the start in `folder` left. Answers whether they are gone.
+  class forgetKeysIn: folder :: String -> Boolean =>
+    path := "{folder}/nono/keys"
+    (File info: path) isError or: [(TreeRemoval delete: path) isOk]
+
   nono -> String => "{self.name}-nono"
 
   files -> String => "{self.folder}/nono"
@@ -52,8 +61,15 @@ typed Value subclass: NonoLine
   // --- Starting ---
 
   /// The words with which `podman run` puts the worker on this line, or why there is none.
-  start -> Result(List(String), String) =>
-    self write andThen: [:_ | self run: self outsideWords]
+  /// `keys` are those that nono is to fill in.
+  start: keys :: SecretEnv -> Result(List(String), String) =>
+    started := self connect: keys
+    (NonoLine forgetKeysIn: self.folder)
+      ifTrue: [started]
+      ifFalse: [Result error: "the files with keys for nono can't be deleted"]
+
+  connect: keys :: SecretEnv -> Result(List(String), String) =>
+    (self write: keys) andThen: [:_ | self run: self outsideWords]
       |> andThen: [:_ | self run: self networkWords]
       |> andThen: [:_ | self run: self nonoWords]
       |> andThen: [:_ | self run: #("network", "connect", self.name, self nono)]
@@ -77,9 +93,17 @@ typed Value subclass: NonoLine
     (self.podman run: words)
       mapError: [:why | "`podman {(words take: 2) join: " "}` failed: {why take: 500}"]
 
-  write -> Result(Object, String) =>
-    profile := NonoHosts profileFor: self.box hosts upstream: self.box upstream
+  write: keys :: SecretEnv -> Result(Object, String) =>
+    profile := NonoHosts
+      profileFor: self.box hosts
+      keys: (keys names
+        inject: #{}
+        into: [:all :key | all at: key put: (self.box keys hosts at: key)]
+      )
+      upstream: self.box upstream
     done := (File mkdirAll: "{self files}/out") andThen: [:_ | File setMode: self files mode: 8r700]
+      |> andThen: [:_ | File mkdirAll: "{self files}/keys"]
+      |> andThen: [:_ | self writeKeys: keys values]
       |> andThen: [:_ | File writeAll: "{self files}/profile.json" contents: profile]
       |> andThen: [:_ |
         // It trusts only certificates of its own otherwise, whatever the environment says.
@@ -87,6 +111,14 @@ typed Value subclass: NonoLine
         File writeAll: "{self.folder}/rebar.config" contents: line
       ]
     done mapError: [:e :: Exception | "its files can't be written: {e message}"]
+
+  /// Nobody else can come to them, as the directory above is closed.
+  writeKeys: values :: Dictionary(String, String) -> Result(Object, Error) =>
+    done :: Result(Object, Error) := Result ok: nil
+    values keysAndValuesDo: [:key :value |
+      done := done andThen: [:_ | File writeAll: "{self files}/keys/{key}" contents: value]
+    ]
+    done
 
   outsideWords -> List(String) =>
     #("network", "create", "--ignore", "--opt=isolate=true", NonoLine outside)
@@ -137,6 +169,7 @@ typed Value subclass: NonoLine
         "--log-driver=k8s-file",
         "--log-opt=max-size=1mb",
         "--volume={self files}/profile.json:/factory/profile.json:ro,nosuid,nodev,noexec",
+        "--volume={self files}/keys:{NonoHosts keysDir}:ro,nosuid,nodev,noexec",
         "--volume={self files}/out:/factory/out:rw,nosuid,nodev,noexec",
         self.image,
         "nono",

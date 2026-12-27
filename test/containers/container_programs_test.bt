@@ -88,10 +88,15 @@ ContainerProgramsCase subclass: ContainerProgramsTest
       do: [:path | self assert: ((File info: path) unwrap mode bitAnd: 8r077) equals: 0]
     self assert: program end
 
-  testNoSecretIsGiven =>
+  testNoSecretIsGivenThatTheOperatorDidNotList =>
     asked := (self startOf: "true") withKeys: #("API_KEY")
     why := (self errorOf: (self programs start: asked)) hint
-    self assert: (why includesSubstring: "API_KEY")
+    self assert: (why includesSubstring: "permissions don't say how a container may have API_KEY")
+    // Without nono nobody would fill it in.
+    listed := self box
+      withKeys: (ContainerKeys hosts: #{"API_KEY" => "api.example.com"} visible: #())
+    alone := (self errorOf: ((self programsWith: listed) start: asked)) hint
+    self assert: (alone includesSubstring: "it has no nono, which would fill in API_KEY")
     self assert: (self calls: "run") equals: #()
     self assert: (self isThere: self base ++ "/containers") equals: false
 
@@ -211,6 +216,59 @@ ContainerProgramsCase subclass: ContainerProgramsTest
     self assert: (File listDirectory: self base ++ "/containers") unwrap equals: #()
     self assert: self networks equals: #("factory-outside.net")
 
+  withKeys -> ContainerPrograms =>
+    keys := ContainerKeys
+      hosts: #{"A_KEY" => "api.example.com", "B" => "b.example.com"}
+      visible: #("SEEN")
+    self programsWith: ((self box withNono: self nonoImage) withKeys: keys)
+
+  startWithKeys: script :: String -> ProgramStart =>
+    values := #{"A_KEY" => "a-made-up-key", "SEEN" => "a-visible-one"}
+    self startOf: script
+      |> withEnvironment: (SecretEnv from: values)
+      |> withKeys: values keys asList
+
+  /// Everything that was written for the starts, and what Podman was asked.
+  written -> String =>
+    OS run: "cd {self base} && grep -rs '' containers state/calls"
+
+  testOnlyNonoGetsAKey =>
+    asked := self startWithKeys: "echo $A_KEY; echo $SEEN; exec sleep 600"
+    program := self start: asked by: self withKeys
+    self until: [self printed size =:= 2]
+    #[given, seen] := self printed asArray
+    self assert: (KeyPlaceholder namedIn: given) equals: "(placeholder for A_KEY)"
+    self assert: seen equals: "a-visible-one"
+    self assert: (File readAll: self.tmpDir ++ "/state/keys") unwrap equals: "A_KEY:a-made-up-key\n"
+    // It is gone, though all of this still runs.
+    self deny: (self written includesSubstring: "a-made-up-key")
+    self assert: (self written includesSubstring: given)
+    self assert: program end
+    // The next has another.
+    self endOf: (self start: (self startWithKeys: "echo $A_KEY") by: self withKeys)
+    self deny: self printed first =:= given
+
+  testNoKeyIsLeftIfNonoDoesNotStart =>
+    #("no-create", "no-start", "no-rules") do: [:problem |
+      self tell: problem text: ""
+      why := (self errorOf: (self withKeys start: (self startWithKeys: "echo ran"))) hint
+      self deny: (why includesSubstring: "a-made-up-key")
+      File delete: "{self.tmpDir}/state/{problem}"
+      self deny: (self written includesSubstring: "a-made-up-key")
+    ]
+
+  /// As if the service was killed before nono listened, and its folder can't be cleared, as
+  /// nobody knows what it was for.
+  testTheNextStartOfTheServiceDeletesTheKeysThatACrashLeft =>
+    folder := "{self base}/containers/x"
+    self assertOk: (File mkdirAll: folder ++ "/nono/keys")
+    self assertOk: (File writeAll: folder ++ "/task" contents: "0123")
+    self assertOk: (File writeAll: folder ++ "/nono/keys/A_KEY" contents: "a-made-up-key")
+    again := ContainerPrograms new: #{#data => self base, #podman => self podman}
+    self deny: again sweep
+    self assert: (self isThere: folder)
+    self deny: (self isThere: folder ++ "/nono/keys")
+
   networks -> List(String) =>
     (File listDirectory: self.tmpDir ++ "/state") unwrap select: [:each | each endsWith: ".net"]
 
@@ -228,7 +286,7 @@ ContainerProgramsCase subclass: ContainerProgramsTest
       #image => self nonoImage,
       #patienceMs => 200
     }
-    why := line start error
+    why := (line start: (SecretEnv from: #{})) error
     self assert: (why includesSubstring: "nono gave no certificate: nono: cannot write its files")
     // The kernel had its rules before anybody waited.
     #[rules] := (self calls: "run") asArray

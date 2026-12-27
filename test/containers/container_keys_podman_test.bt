@@ -1,0 +1,187 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Where a key goes that a container only has a placeholder for, with the real Podman and nono.
+/// The internet is `stand_in.py` in a container of its own, before which nono has its place.
+///
+/// It needs `FACTORY_TEST_IMAGE` as `ContainerPodmanTest` does, with the stand-in in it, and in
+/// `FACTORY_TEST_NONO_TRUSTING` an image of nono that trusts the stand-in's certificate.
+/// `scripts/check_containers.sh` makes both.
+ContainerProgramsCase subclass: ContainerKeysPodmanTest
+  field: tmpDir = "target/bt-test-tmp/containers-keys"
+  field: mark = "00000000000000000000000000000def"
+
+  /// Five containers, which takes long on an emulated machine.
+  class testTimeouts =>
+    #{
+      #testAKeyArrivesOnlyAtItsHost => 180000,
+      #testNoWayAroundLeadsAKeyElsewhere => 180000,
+      #testAKeyIsNowhereToBeRead => 180000,
+      #testAHostThatRepeatsTheRequestGivesTheKeyAway => 180000
+    }
+
+  image -> String => System getEnv: "FACTORY_TEST_IMAGE" default: ""
+
+  nono -> String => System getEnv: "FACTORY_TEST_NONO_TRUSTING" default: ""
+
+  isReady => self nono isEmpty not
+
+  why => "needs Podman, FACTORY_TEST_IMAGE and FACTORY_TEST_NONO_TRUSTING"
+
+  patienceMs -> Integer => 30000
+
+  standIn -> String => "factory-test-stand-in"
+
+  values -> Dictionary(String, String) =>
+    #{
+      "A_KEY" => "made-up-key-for-a-0123456789",
+      "NPM_TOKEN" => "made-up-key-for-npm-0123456789",
+      "SEEN" => "made-up-and-visible-0123456789"
+    }
+
+  /// The address at which nono finds the stand-in, which is new for each test.
+  standInAddress -> String =>
+    OS run: "podman rm --force --time=0 {self standIn} 2>/dev/null; podman network create --ignore --opt=isolate=true {NonoLine outside}"
+    OS run: "podman run --detach --rm --pull=never --name={self standIn} --network={NonoLine outside} {self image} python3 /stand-in/stand_in.py"
+    self until: [(OS run: "podman logs {self standIn} 2>&1") includesSubstring: "ready"]
+    (OS run: "podman inspect --format '\{\{range .NetworkSettings.Networks}}\{\{.IPAddress}}\{\{end}}' {self standIn}"
+    ) trim
+
+  tearDown =>
+    self isReady ifTrue: [OS run: "podman rm --force --time=0 {self standIn} 2>/dev/null"]
+    super tearDown
+
+  /// Starts `script`, which has the keys as a check has them.
+  startWithKeys: script :: String -> ContainerProgram =>
+    keys := ContainerKeys
+      hosts: #{"A_KEY" => "key.example.com", "NPM_TOKEN" => "registry.npmjs.org"}
+      visible: #("SEEN")
+    box := self box withNono: self nono
+      |> withUpstream: "{self standInAddress}:9100"
+      |> withHosts: #("other.example.com")
+      |> withKeys: keys
+    asked := (self startOf: script) withEnvironment: (SecretEnv from: self values)
+      |> withKeys: self values keys asList
+      |> withTimeoutMs: 60000
+    self start: asked by: (self programsWith: box)
+
+  /// What arrived, each as `<host> <request> <Authorization>`, with names for the keys.
+  arrived -> List(String) =>
+    said := (OS run: "podman logs {self standIn} 2>&1") lines
+    (said select: [:line | line startsWith: "\{"]) collect: [:line |
+      seen :: Dictionary := (Json parse: line) unwrap
+      headers :: List(String) := seen at: "headers" ifAbsent: [#()]
+      sent := headers select: [:each | each lowercase startsWith: "authorization: "]
+      host := ((seen at: "host" ifAbsent: ["?"]) split: ":") first
+      request := (seen at: "request" ifAbsent: [line]) replaceFirst: " HTTP/1.1" with: ""
+      self named: "{host} {request} {sent join: " and "}"
+    ]
+
+  named: text :: String -> String =>
+    shown := KeyPlaceholder namedIn: text
+    self values keysAndValuesDo: [:name :value | shown := shown replaceAll: value with: "<{name}>"]
+    shown replaceAll: "Authorization: Bearer" with: "has" |> trim
+
+  get => "curl -s -m 10 -o /dev/null -w '%\{http_code}\\n'"
+
+  bearer => "-H ""Authorization: Bearer $A_KEY"""
+
+  /// `lines`, and what they print, but for the zeros of curl.
+  saidOf: lines :: List(String) -> List(String) =>
+    end := self endOf: (self startWithKeys: (lines join: "\n"))
+    self assert: end why equals: #exited
+    self printed reject: [:line | line =:= "000"]
+
+  testAKeyArrivesOnlyAtItsHost =>
+    self isReady ifFalse: [^self skip: self why]
+    codes := self saidOf: #(
+      "{self get} {self bearer} https://key.example.com/bearer",
+      "{self get} https://key.example.com/nothing",
+      "{self get} -H ""x-api-key: $A_KEY"" -u ""me:$A_KEY"" https://key.example.com/?key=$A_KEY",
+      "{self get} {self bearer} https://other.example.com/bearer",
+      "{self get} {self bearer} -L --location-trusted https://key.example.com/to/other.example.com/",
+      "{self get} {self bearer} -L --location-trusted https://key.example.com/to/evil.example.com/ || echo refused",
+      "{self get} https://registry.npmjs.org/package"
+    )
+    self
+      assert: codes
+      equals: #("200", "200", "200", "200", "200", "refused", "200")
+    self
+      assert: self arrived
+      equals: #(
+        "key.example.com GET /bearer has <A_KEY>", "key.example.com GET /nothing has <A_KEY>",
+        "key.example.com GET /?key=(placeholder for A_KEY) has <A_KEY>",
+        "other.example.com GET /bearer has (placeholder for A_KEY)",
+        "key.example.com GET /to/other.example.com/ has <A_KEY>",
+        "other.example.com GET / has (placeholder for A_KEY)",
+        "key.example.com GET /to/evil.example.com/ has <A_KEY>",
+        "registry.npmjs.org GET /package has <NPM_TOKEN>"
+      )
+
+  /// The name in a request, that in its headers and the host that nono connects to can differ.
+  testNoWayAroundLeadsAKeyElsewhere =>
+    self isReady ifFalse: [^self skip: self why]
+    nono := "http://nono:{NonoHosts port}"
+    codes := self saidOf: #(
+      "{self get} --connect-to key.example.com:443:other.example.com:443 https://key.example.com/1",
+      "{self get} -H 'Host: key.example.com' https://other.example.com/2",
+      "{self get} -H 'Host: other.example.com' https://key.example.com/3",
+      "{self get} --request-target https://key.example.com/4 https://other.example.com/4",
+      "{self get} -H 'authorization: a' -H 'Authorization: b' -H 'Connection: authorization' https://key.example.com/5",
+      // A host could answer with the request, and so with the key.
+      "{self get} -X TRACE https://key.example.com/6",
+      "{self get} -X TRACE --noproxy '*' {nono}/A_KEY/7",
+      // Packages stay for reading.
+      "{self get} -X POST https://registry.npmjs.org/8",
+      // Without encryption.
+      "{self get} -x {nono} http://key.example.com/9",
+      "echo over"
+    )
+    self
+      assert: codes
+      equals: #("200", "200", "200", "400", "200", "403", "403", "403", "over")
+    self
+      assert: self arrived
+      equals: #(
+        "other.example.com GET /1",
+        "other.example.com GET /2",
+        "key.example.com GET /3 has <A_KEY>",
+        "key.example.com GET /5 has <A_KEY>",
+        // The kernel lets nono reach no such port without a proxy before it.
+        "unencrypted GET /9"
+      )
+
+  /// The one that the operator marked as visible shows that this looks in the right places.
+  testAKeyIsNowhereToBeRead =>
+    self isReady ifFalse: [^self skip: self why]
+    lines := #(
+      "tr '\\0' '\\n' </proc/self/environ",
+      "cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' '\\n'",
+      "grep -rhs made-up / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev",
+      "echo over; exec sleep 30"
+    )
+    program := self startWithKeys: (lines join: "\n")
+    self until: [self printed includes: "over"]
+    inside := self printed join: "\n"
+    name := program name
+    outside := #(
+      "podman inspect {name} {name}-nono",
+      "podman logs {name}-nono 2>&1",
+      "podman exec {name}-nono sh -c 'cat /factory/profile.json /factory/out/info; ls /factory/keys'",
+      "ps -eo args",
+      "grep -r '' {program folder}"
+    )
+      collect: [:command | OS run: command]
+    self assert: program end
+    said := inside ++ (outside join: "\n")
+    seen := self values values select: [:value | said includesSubstring: value]
+    self assert: seen equals: #(self values at: "SEEN")
+    self assert: (inside includesSubstring: (self values at: "SEEN"))
+    self assert: (KeyPlaceholder namesIn: inside) sort equals: #("A_KEY", "NPM_TOKEN")
+    self assert: ((outside at: 3) includesSubstring: "BEGIN CERTIFICATE")
+
+  /// nono doesn't look into answers. So this is what the operator trusts the host with.
+  testAHostThatRepeatsTheRequestGivesTheKeyAway =>
+    self isReady ifFalse: [^self skip: self why]
+    #[line] := (self saidOf: #("curl -s -m 10 https://key.example.com/repeat")) asArray
+    self assert: (line includesSubstring: (self values at: "A_KEY"))

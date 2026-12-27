@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, the settings, and the way of a task's checks and setup commands into containers. Nobody can use them yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, the settings, and the way of a task's checks and setup commands into containers. Of step 6 there are placeholders for keys that are sent as `Authorization: Bearer`. Nobody can use them yet. See the [steps](#steps).
 
 ## The owner's decisions
 
@@ -265,7 +265,24 @@ is one more place with a login that could be tampered with.
 ## 5. Keys and hosts
 
 **A key** is a secret of a worker. Its value is where the service keeps its keys today. nono gets it in a file that only its own
-container has. The worker gets a placeholder, a new one for each start, which is worthless anywhere else.
+container has, and which is deleted as soon as nono listens. The worker gets a placeholder, a new one for each start, which is worthless
+anywhere else. It looks like `factory-placeholder-LINEAR_KEY-<32 digits>`. Where the service masks secrets, it shows
+"(placeholder for LINEAR_KEY)" instead, so nobody takes it for a key.
+
+**nono doesn't look for the placeholder.** I had written that it puts the key in the place of one. In the way we run it, it sets one
+header, `Authorization: Bearer <key>`, on *each* request to the key's host, whatever the program sent, and on no other request (tried).
+From that follows:
+
+- **Only this form works.** A key in another header, as `Basic`, in a URL or in the body arrives as the placeholder, and the host refuses it.
+  A setup command that has such a key in a URL is refused before the task starts. Other forms can't be seen beforehand.
+- **One key for each host and start.** With two, nono refuses all. So a program that would get two is refused before it starts. Setup
+  commands get the secrets of all workers in the workspace, so this counts for all of those together.
+- **The key's host can be reached**, also if it isn't under `hosts`, with all methods but `TRACE`, whose answer repeats the request. A host
+  of packages stays for reading.
+- **A secret that isn't under `keys` holds the task**, with a sentence that says what to write there. So does one that a variable
+  under another name has the value of.
+- **After a crash** between the writing of that file and nono's start it is left, for the service's user only, until the service
+  starts again. It deletes them first of all, also if Podman doesn't answer.
 
 **Who may reach what.** Below, "packages" are `index.crates.io`, `static.crates.io`, `registry.npmjs.org`, `repo.hex.pm` and
 `builds.hex.pm`, only for reading (`GET`). nono looks into the connection for that. I saw it let `GET` through and refuse
@@ -434,7 +451,11 @@ all files in the image once, so `factory image build` does that at its end.
 | Read another task's files or the service's | they aren't there |
 | Write to the system or to its programs | refused |
 | See the server's processes | they aren't there |
-| Read the real key | it isn't there |
+| Read the real key: variables, files, processes, nono's log, its settings and what Podman says of both containers | it isn't there |
+| Get the key sent to another host: by a redirect, another `Host`, another name in the encryption, a full address in the request | that host gets the placeholder or nothing |
+| Get the key sent without encryption | it isn't added, and the kernel refuses the port |
+| Have it repeated with `TRACE` | refused |
+| Ask the key's host for a page that repeats the request | **it works: the worker then has the key** |
 | Reach a port of the server, on `127.0.0.1` or its own address | refused, also on the emulated server |
 | Reach a host that isn't on the list, directly or through nono | refused, also on the emulated server |
 | Reach another port of a host on the list, as nono itself | refused, on the emulated server with Podman 5 |
@@ -451,7 +472,10 @@ the server. Each attempt first has to succeed where it is allowed, so that a bro
 
 - **A hole in the kernel, Podman or nono.** nono had no audit that I know of. If it fails, the key and the network are open, but
   not the server's files.
-- **Use of the key.** An agent can't read it, but it can ask the model anything while it runs, at your cost.
+- **A host that repeats what it is sent.** nono doesn't look into answers. If a page of the key's host shows the headers of the
+  request, the worker reads the key there. APIs hardly do that, but the operator should list no host that does.
+- **Use of the key.** An agent can't read it, but it can ask the model anything while it runs, at your cost. It doesn't even need the placeholder,
+  as nono adds the key to all that goes to its host.
 - **Data going out through a host on the list.** Even a `GET` can carry something in its address. The model's provider sees
   what the agent sends it. A shorter list helps, no list closes it.
 - **Bad code in the pull request.** After the push it runs in the repository's CI. You review it, as today.
