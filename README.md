@@ -564,7 +564,7 @@ factory remove --over 7d            # and all that have been over for 7 days
 **What goes on right now.** `watch` also has a line for each step of an agent and for what it
 says, and `status` has the step under way, for how long, and what was said last. While an exit
 check runs, `status` shows for how long, its time limit and the last line of its output, and `watch`
-with a task adds its output:
+with a task adds its output. After a check that did not pass, `watch` repeats the last 5 lines that it printed:
 
 ```text
 12  14:05:09 edits `src/login.bt`
@@ -572,6 +572,8 @@ with a task adds its output:
 12  14:07:02 says: All tests pass. I'll commit it.
 12  runs the exit check `just ci` of stage build
 12  | Compiling 42 files
+12  exit check `just ci` failed with exit status 1
+12  | error: src/login.bt:12 is broken
 ```
 
 - **Shown of a step:** the tool and the one thing it is about, such as the file, the first line of
@@ -1330,7 +1332,7 @@ last, and a note if it was entered again. Below that is its question, if it has 
 to the inbox, what goes on [right now](#the-command-factory), and what has happened: a line for each stage, way back, exit check, question and answer,
 with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
 tokens. Below an exit check that did not pass are the last lines that it printed, and a link to all that the
-journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
+journal has of it, the last 10,000 characters. If the task is held for such a check, the last 6 lines are also in the box at the top. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage.
 
