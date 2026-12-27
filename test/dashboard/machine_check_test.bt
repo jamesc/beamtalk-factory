@@ -1,0 +1,147 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What `factory check` lists, with a real store and a code host that only says no or yes.
+TestCase subclass: MachineCheckTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  /// `lines` are the `needs` of the worker 'coder'. The names are of this test alone.
+  files: lines =>
+    files := ConfigFixture plain collect: [:text | self own: text]
+    path := "workers/coder/worker.md"
+    needs := "x-beamtalk:\n  needs:\n" ++ (ConfigFixture lines: lines)
+    coder := (files at: path) replaceFirst: "runner: box\n" with: "runner: box\n{needs}"
+    files at: path put: coder
+
+  own: text =>
+    text replaceAll: "CONFIG_TEST" with: "CHECK_TEST"
+      |> replaceAll: "make ci" with: "factory-test-no-such-tool"
+
+  permissions: commands =>
+    more := (commands collect: [:c | "      - {c}\n"]) join: ""
+    (self own: ConfigFixture permissions)
+      replaceFirst: "    commands:\n"
+      with: "    commands:\n{more}"
+
+  /// The answer of `POST /api/check`.
+  check: lines allowing: commands forge: forge =>
+    ConfigFixture
+      with: (self files: lines)
+      permissions: (self permissions: commands)
+      do: [:config |
+        self.fx dispatcher useSettings: (config settings withForge: forge)
+        context := self.fx context withStore: config store
+        request := HTTPRequest new: #{
+          #method => "POST",
+          #path => "/api/check",
+          #headers => #(#("host", "127.0.0.1:8630"), #("content-type", "application/json")),
+          #body => "\{}"
+        }
+        reply := DashboardHandler handle: request context: context
+        self assert: reply status equals: 200
+        (Json parse: reply body) unwrap
+      ]
+
+  item: name in: answer group: group =>
+    items :: List(Dictionary) := answer at: "items"
+    items
+      detect: [:i | (i at: "group") =:= group and: [(i at: "name") =:= name]]
+      ifNone: [self fail: "no {group} {name} in {items printString}"]
+
+  stateOf: name in: answer group: group =>
+    item := self item: name in: answer group: group
+    {item at: "state", item at: "says"}
+
+  has: steps all: parts =>
+    text := steps join: "\n"
+    parts do: [:part | (text includesSubstring: part) ifFalse: [self fail: "no {part} in {text}"]]
+
+  testAllThatIsMissingIsListedAtOnce =>
+    answer := self
+      check: #(
+        "    - run: git --version", "    - run: git factory-test-no-such-command",
+        "      fix: install that command", "    - run: factory-test-not-allowed"
+      )
+      allowing: #("git --version", "git factory-test-no-such-command")
+      forge: GitHub new
+    self
+      assert: (answer at: "ok")
+      equals: false
+    self
+      assert: (self stateOf: "shop, 4 stages, 3 workers" in: answer group: "definition")
+      equals: {"ok", "ok"}
+    self
+      assert: (self stateOf: "CHECK_TEST_KEY" in: answer group: "keys")
+      equals: {"missing", "not set"}
+    self
+      assert: (self stateOf: "CHECK_TEST_PUSH" in: answer group: "keys")
+      equals: {"missing", "not set"}
+    self
+      assert: (self stateOf: "factory-test-no-such-tool" in: answer group: "programs")
+      equals: {"missing", "not found"}
+    self
+      assert: (self stateOf: "git --version" in: answer group: "needs")
+      equals: {"ok", "ok"}
+    failed := self item: "git factory-test-no-such-command" in: answer group: "needs"
+    self assert: (failed at: "says") equals: "failed"
+    self assert: ((failed at: "detail") includesSubstring: "factory-test-no-such-command")
+    self
+      assert: (self stateOf: "factory-test-not-allowed" in: answer group: "needs")
+      equals: {"missing", "not allowed"}
+    self
+      has: (answer at: "steps")
+      all: #(
+        "install factory-test-no-such-tool", "install that command",
+        "add `factory-test-not-allowed` to the 'commands' of worker 'coder'", "CHECK_TEST_KEY=…",
+        "CHECK_TEST_PUSH=…", "beamtalk workspace stop && beamtalk run ."
+      )
+
+  /// The value of a key shows nowhere, also not if a command prints it.
+  testNoValueIsShown =>
+    System setEnv: "CHECK_TEST_KEY" value: "planted-key-9912"
+    System setEnv: "CHECK_TEST_PUSH" value: "planted-token-4417"
+    [
+      answer := self
+        check: #("    - run: git planted-key-9912")
+        allowing: #("git *")
+        forge: (GitHub site: "http://127.0.0.1:9" api: "")
+      self
+        assert: (self stateOf: "CHECK_TEST_KEY" in: answer group: "keys")
+        equals: {"ok", "ok"}
+      // Nobody listens there, so whether it may push isn't known, which isn't "missing".
+      self
+        assert: (self stateOf: "acme/app" in: answer group: "push")
+        equals: {"unknown", "not known"}
+      text := Json generate: answer
+      self deny: (text includesSubstring: "planted-key-9912")
+      self deny: (text includesSubstring: "planted-token-4417")
+    ]
+      ensure: [
+        System unsetEnv: "CHECK_TEST_KEY"
+        System unsetEnv: "CHECK_TEST_PUSH"
+      ]
+
+  testATokenThatMayPush =>
+    System setEnv: "CHECK_TEST_PUSH" value: "planted-token-4417"
+    [
+      answer := self
+        check: #("    - run: git --version")
+        allowing: #("git --version")
+        forge: (FakeForge book: HostBook spawn path: "/nowhere")
+      self assert: (self stateOf: "acme/app" in: answer group: "push") equals: {"ok", "may push"}
+    ] ensure: [System unsetEnv: "CHECK_TEST_PUSH"]
+
+  /// Without an answer about the permissions, they aren't "ok".
+  testPermissionsThatAreNotKnown =>
+    config := ConfigData new: #{#settings => (FactorySettings new: #{#root => "/r", #data => "/d"})}
+    items := (MachineCheck config: config strange: nil) items
+    found := items detect: [:i | i group =:= "permissions"] ifNone: [nil]
+    self assert: {found state, found says} equals: {#unknown, "not known"}

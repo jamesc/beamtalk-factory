@@ -100,6 +100,11 @@ def check_all(factory, service, base):
     while factory("status")[0] != 0 and time.time() < end:
         time.sleep(0.5)
 
+    code, answer = factory.json("check")
+    groups = {item["group"] for item in answer.get("items", [])}
+    check("check lists what tasks need", code in (0, 1) and answer.get("ok") == (code == 0)
+          and {"definition", "permissions"} <= groups, (code, answer))
+
     told = open(base + "/told", "w+")
     watch = subprocess.Popen([factory.path, "watch"], cwd=service.copy, stdin=subprocess.DEVNULL,
                              stdout=told, stderr=subprocess.STDOUT, start_new_session=True)

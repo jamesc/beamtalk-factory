@@ -1,0 +1,276 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// MachineCheck — all that tasks need from this machine and this service, each with whether it
+/// is there, and what to enter for the rest: the answer to `factory check`.
+///
+/// Besides what `MissingNeeds` knows, it asks: each agent's program whether it is signed in,
+/// the code host whether a token may push, and the commands under `needs` of the workers; see
+/// `MachineNeeds`. It installs nothing, changes nothing, and doesn't run the exit checks.
+///
+/// Names only, never a value. What a program printed goes through the runner's mask, and all
+/// through that of the configuration.
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// (MachineCheck of: context) asJson at: "items"
+/// ```
+typed Value subclass: MachineCheck
+  field: config :: ConfigData
+  field: items :: List(MachineItem) = #()
+
+  class of: context :: DashboardContext -> MachineCheck =>
+    config := ConfigData of: context
+    strange := [(DashboardData dispatcherOf: context) permissionProblems] on: Error do: [:_ | nil]
+    self config: config strange: strange
+
+  /// `strange` is what is odd in the operator's permissions, or nil if that isn't known.
+  class config: config :: ConfigData strange: strange :: List(String) | Nil -> MachineCheck =>
+    made := self new: #{#config => config}
+    made withItems: (made look: strange)
+
+  isOk -> Boolean => self.items allSatisfy: [:i :: MachineItem | i isOk]
+
+  asJson -> Dictionary =>
+    self.config redaction maskAll: #{
+      "ok" => self isOk,
+      "items" => (self.items collect: [:i :: MachineItem | i asJson]),
+      "steps" => self steps
+    }
+
+  /// What a person can enter for what is missing, in the order in which it is best done.
+  steps -> List(String) =>
+    open := self.items select: [:i :: MachineItem | i state =:= #missing]
+    todos := open flatMap: [:i :: MachineItem |
+      todo := i todo
+      todo isNil ifTrue: [#()] ifFalse: [#(todo)]
+    ]
+    names := open flatMap: [:i :: MachineItem |
+      name := i variable
+      (name isNil or: [(Redaction isName: name) not]) ifTrue: [#()] ifFalse: [#("{name}=…")]
+    ]
+    export := names isEmpty
+      ifTrue: [#()]
+      ifFalse: [#("in the terminal of the service: export {names join: " "}")]
+    restart := (open anySatisfy: [:i :: MachineItem | i restarts])
+      ifTrue: [#("there: beamtalk workspace stop && beamtalk run .")]
+      ifFalse: [#()]
+    todos unique ++ export ++ restart
+
+  // --- The list ---
+  look: strange :: List(String) | Nil -> List(MachineItem) =>
+    settings := self.config settings
+    factory := self.config factory
+    first := self definition ++ (self permissions: strange)
+    (settings isNil or: [factory isNil]) ifTrue: [^first]
+    agents := self agentsOf: factory with: settings
+    known := first ++ (self keysOf: factory with: settings)
+      ++ (self programsOf: factory with: settings)
+    asked := (self signInsOf: agents with: settings) ++ (self pushesOf: factory with: settings)
+      ++ (self needsOf: factory with: settings)
+    known ++ (self refusedAmong: agents) ++ (MachineLook all: asked)
+
+  definition -> List(MachineItem) =>
+    report := self.config report
+    settings := self.config settings
+    (report isNil or: [settings isNil]) ifTrue: [
+      item := MachineItem in: "definition" name: "the service" use: ""
+      ^#(
+        item
+          unknown: "no answer"
+          because: "a part of the service doesn't answer: it is starting, stopping or busy; try again in a moment"
+      )
+    ]
+    factory := report shown
+    item := MachineItem
+      in: "definition"
+      name: (factory isNil ifTrue: [report root] ifFalse: [self nameOf: factory])
+      use: ""
+    self.config state match: [
+      "current" -> #(item);
+      "loading" -> #(item unknown: "still loading" because: report slow);
+      state -> [
+        says := state =:= "changed" ifTrue: ["change refused"] ifFalse: ["refused"]
+        why := (report problems collect: [:p | FactoryStore textFor: p]) join: "\n"
+        #(
+          item missing: says
+            |> withDetail: why
+            |> withTodo: "correct the definition in {report root}"
+        )
+      ] value
+    ]
+
+  nameOf: factory :: Factory -> String =>
+    blueprint := factory blueprint
+    stages := blueprint isNil ifTrue: [0] ifFalse: [blueprint allStages size]
+    #(factory name, self count: stages of: "stage", self count: factory workers size of: "worker")
+      join: ", "
+
+  count: n :: Integer of: what :: String -> String =>
+    n =:= 1 ifTrue: ["1 {what}"] ifFalse: ["{n} {what}s"]
+
+  permissions: strange :: List(String) | Nil -> List(MachineItem) =>
+    settings := self.config settings
+    settings isNil ifTrue: [^#()]
+    path := settings permissionsPath
+    item := MachineItem
+      in: "permissions"
+      name: (path ifNil: ["no file: agents may only edit files"])
+      use: ""
+    strange isNil ifTrue: [
+      why := "the part of the service that knows doesn't answer; try again in a moment"
+      ^#(item unknown: "not known" because: why)
+    ]
+    strange isEmpty ifTrue: [^#(item)]
+    #(
+      item missing: "to correct"
+        |> withDetail: (strange join: "\n")
+        |> withTodo: "correct {path ifNil: ["the permissions"]}"
+        |> withRestarts: true
+    )
+
+  keysOf: factory :: Factory with: settings :: FactorySettings -> List(MachineItem) =>
+    (MissingNeeds allVariablesIn: factory settings: settings) collect: [:need |
+      {name, uses} := need
+      item := MachineItem in: "keys" name: name use: (uses join: ", ")
+      (MissingNeeds isSet: name)
+        ifTrue: [item]
+        ifFalse: [item missing: "not set" |> withVariable: name |> withRestarts: true]
+    ]
+
+  programsOf: factory :: Factory with: settings :: FactorySettings -> List(MachineItem) =>
+    (MissingNeeds allProgramsIn: factory settings: settings) collect: [:need |
+      {name, uses} := need
+      item := MachineItem in: "programs" name: name use: (uses join: ", ")
+      (MissingNeeds isThere: name)
+        ifTrue: [item]
+        ifFalse: [
+          item missing: "not found"
+            |> withTodo: "install {name}, or start the service from a terminal that finds it"
+        ]
+    ]
+
+  // --- The agents ---
+
+  /// `{worker, spec}` for each worker with an agent, or why it can't run in the place of the spec.
+  agentsOf: factory :: Factory
+      with: settings :: FactorySettings -> List(Tuple(String, Result(RunSpec, String))) =>
+    workers := (MissingNeeds workersOf: factory)
+      reject: [:w :: Worker | PushStep isHarness: w settings harness]
+    workers collect: [:w :: Worker |
+      {w name, WorkerRun of: w name in: factory task: "check" runId: "check" settings: settings}
+    ]
+
+  /// Those that could not start, though all is there.
+  refusedAmong: agents :: List(Tuple(String, Result(RunSpec, String))) -> List(MachineItem) =>
+    agents flatMap: [:pair :: Tuple(String, Result(RunSpec, String)) |
+      {name, made} := pair
+      why := made match: [
+        Result error: e -> e;
+        Result ok: spec -> self objectionTo: spec
+      ]
+      item := MachineItem in: "workers" name: name use: ""
+      why isNil
+        ifTrue: [#()]
+        ifFalse: [#(item missing: "can't start" |> withDetail: why |> withRestarts: true)]
+    ]
+
+  /// A secret that isn't set has a line of its own.
+  objectionTo: spec :: RunSpec -> String | Nil =>
+    spec secretValues match: [
+      Result ok: _ -> nil;
+      Result error: e -> e kind =:= #not_found ifTrue: [nil] ifFalse: [e hint ifNil: [e message]]
+    ]
+
+  signInsOf: agents :: List(Tuple(String, Result(RunSpec, String)))
+      with: settings :: FactorySettings -> List(Tuple(MachineItem, Block(MachineItem))) =>
+    specs := agents flatMap: [:pair :: Tuple(String, Result(RunSpec, String)) |
+      {_, made} := pair
+      made match: [
+        Result ok: spec -> #(spec);
+        Result error: _ -> #()
+      ]
+    ]
+    (SignInQuestion among: specs in: settings registry) collect: [:q :: SignInQuestion |
+      item := MachineItem in: "sign-in" name: q name use: (self workersIn: q workers)
+      {item, [self signIn: item by: q]}
+    ]
+
+  workersIn: names :: List(String) -> String =>
+    what := names size =:= 1 ifTrue: ["worker"] ifFalse: ["workers"]
+    "{what} {(names collect: [:name :: String | "'{name}'"]) join: ", "}"
+
+  signIn: item :: MachineItem by: q :: SignInQuestion -> MachineItem =>
+    q answer matchExhaustive: [
+      #yes -> item withSays: "signed in";
+      #no -> item missing: "not signed in" |> withTodo: (AgentSignIn stepFor: q spec harnessType);
+      #unknown ->
+        item
+          unknown: "not known"
+          because: "`{q name} {q words join: " "}` gave no answer that the factory understands"
+    ]
+
+  // --- The code host ---
+  pushesOf: factory :: Factory
+      with: settings :: FactorySettings -> List(Tuple(MachineItem, Block(MachineItem))) =>
+    pushers := (MissingNeeds workersOf: factory)
+      select: [:w :: Worker | PushStep isHarness: w settings harness]
+    names := pushers flatMap: [:w :: Worker |
+      (WorkerRun specsOf: w in: factory) collect: [:r :: RepositorySpec | "{r owner}/{r name}"]
+    ]
+    names unique flatMap: [:name |
+      entry := settings permissions pushTo: name
+      token := entry isNil ifTrue: [""] ifFalse: [(SecretResolver resolve: entry token) valueOr: ""]
+      (entry isNil or: [token isEmpty])
+        ifTrue: [#()]
+        ifFalse: [
+          item := MachineItem in: "push" name: name use: "with {entry token}"
+          #({item, [self push: item variable: entry token token: token forge: settings forge]})
+        ]
+    ]
+
+  push: item :: MachineItem
+      variable: variable :: String
+      token: token :: String
+      forge: forge :: CodeForge -> MachineItem =>
+    (forge whyNoPushTo: item name token: token) match: [
+      Result ok: nil -> item withSays: "may push";
+      Result ok: why ->
+        item missing: "may not push"
+          |> withDetail: why
+          |> withTodo: "make a token for {item name} that may write contents and pull requests"
+          |> withVariable: variable
+          |> withRestarts: true;
+      Result error: e -> item unknown: "not known" because: (e hint ifNil: [nil])
+    ]
+
+  // --- The commands under `needs` ---
+  needsOf: factory :: Factory
+      with: settings :: FactorySettings -> List(Tuple(MachineItem, Block(MachineItem))) =>
+    hidden := SecretResolver setAmong: (WorkerRun secretsToMaskIn: factory settings: settings)
+    (MachineNeeds in: factory) collect: [:need :: MachineNeeds |
+      item := MachineItem in: "needs" name: need command use: (self workersIn: need workers)
+      {item, [self need: need item: item with: settings hiding: hidden]}
+    ]
+
+  need: need :: MachineNeeds
+      item: item :: MachineItem
+      with: settings :: FactorySettings
+      hiding: hidden :: Dictionary(String, String) -> MachineItem =>
+    (need isAllowedBy: settings permissions) ifFalse: [
+      ^item missing: "not allowed"
+        |> withDetail: "the service may not run it, so it isn't known whether all is there"
+        |> withTodo: "add `{need command}` to the 'commands' of worker '{need workers first}' (level 'commands' or 'read') in {settings permissionsPath ifNil: [AgentPermissions file]}"
+        |> withRestarts: true
+    ]
+    done := need runWith: settings hiding: hidden
+    done succeeded ifTrue: [^item]
+    stopped := done abortedFor
+    said := (done output lines reject: [:line :: String | line trim isEmpty])
+    last := said isEmpty
+      ifTrue: ["exit status {done exitCode}, and it printed nothing"]
+      ifFalse: [said last trim take: 300]
+    item missing: "failed"
+      |> withDetail: (stopped ifNil: [last])
+      |> withTodo: (need fix ifNil: ["see to what `{need command}` says"])

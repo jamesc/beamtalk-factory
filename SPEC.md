@@ -679,6 +679,20 @@ fixed mark that doesn't tell its length. A part of an address, a command or an a
 harmless. In free text that can't be done: values that the definition gives as secrets
 and those of the environment are hidden there, and what has the form of a key.
 
+**What the machine lacks** (`MachineCheck`, `POST /api/check`, `factory check`) is found out only when
+somebody asks, since programs have to run for it. It takes the variables and programs of `MissingNeeds`,
+and asks the agents' programs whether somebody is signed in (`SignInQuestion`), the code host whether a token may
+push (`CodeForge whyNoPushTo:token:`), and the commands under `x-beamtalk: needs` of the workers (`MachineNeeds`).
+Each of these is asked in a process of its own (`MachineLook`) with a time limit, so one that hangs costs no more than itself.
+
+- A command runs only if the operator's permissions let the worker run it, as for an exit check. A missing
+  entry is a line of the list and doesn't refuse the definition: a look at the machine must not stop work.
+- GitHub is asked as `git push` begins, and not by the `permissions` of its API: for a fine-grained token those
+  are the ones of its owner.
+- What an agent's program answers can name a person, so only yes, no or unknown leaves `SignInQuestion`. What a command
+  prints is masked by its runner, and the whole answer passes `Redaction`.
+- No task waits for a command under `needs`. Only variables and programs hold one (`RunNeeds`).
+
 **What goes on right now** (`AgentActivity`, `CheckActivity`) is in the status of an open task, and so in
 the JSON API, on the task's page (`LiveBox`), in `factory status` and `factory watch`. It is neither in the journal nor on the disk.
 
