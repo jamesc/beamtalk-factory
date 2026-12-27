@@ -401,7 +401,9 @@ could be given the option unseen. An operator lists nothing for it.
 Not covered: what a listed command or a listed MCP tool does itself, which is the operator's
 decision; the setup commands; what can be read, which is all that the service's user can; and the files
 that Claude Code keeps for itself outside the workspace. Which commands only read is up to Claude
-Code. It doesn't take `git log` in a checkout for one, so that has to be listed.
+Code. It doesn't take `git log` in a checkout for one, so that has to be listed. For each listed
+`git <command>` the service adds rules for `git -C <clone> <command>`, with the directories of the
+task's clones written out.
 
 **No plan mode.** Below `all`, Claude Code doesn't have the tool `EnterPlanMode`. With it an agent can
 get into a mode in which a model decides whether a command may run, and not the operator's file.
