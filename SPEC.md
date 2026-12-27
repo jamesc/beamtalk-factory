@@ -211,7 +211,9 @@ watches them and starts a crashed one again after a backoff. After more than
 its value from the service's environment. An attempt calls them just before it
 uses the values, so a task and its journal hold names only. `MissingNeeds` looks beforehand which
 of them aren't set, and which programs aren't on the `PATH`; `status` names them all, but a task
-can be started all the same. An agent gets the
+can be started all the same. Just before a run or an exit check, the task asks the same for that one alone (`RunNeeds`).
+If something is missing it is held there, with nothing in the journal, as nothing was tried. It looks again
+each minute and goes on once all is there; after a restart it looks at once, since a hold is never journaled. An agent gets the
 secrets of its own worker and a short list of variables, and nothing else of the
 service's environment. Values that the definition declares as secrets are masked in
 the journal and the log, except those of fewer than 4 characters. What a person
