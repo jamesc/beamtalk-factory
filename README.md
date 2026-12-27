@@ -635,7 +635,7 @@ After 3 failures in a row the task is held, and `status` says so:
     came by: start -> build: there is no other way
     exit check: `just ci` in my-app failed with exit status 2, 3 in a row
     reason: the exit check `just ci` in my-app of stage 'build' failed 3 times in a row, the last time with exit status 2
-    to do: look at its output in the task's journal, mend the cause in the task's workspace if the agent can't, then retry the task. The checks are run again first, and the agent gets 2 more tries. Or cancel it
+    to do: see in the journal on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, mend that first, as the agent can't. If the work is, mend it in the task's workspace or leave it to the agent, which gets 2 more tries. Then retry the task, which runs the checks again first, or cancel it
 ```
 
 - **Who allows it.** Never the definition. Each `run` needs an entry for the stage's worker
@@ -805,8 +805,12 @@ and has no network. What that doesn't cover:
   git commands that read. A file of the repository that is itself named `--output=...` still gets
   through as `git log *`, with the `*` typed by the agent.
 - **Git with Claude Code.** It takes a checkout in the workspace for a repository it doesn't know,
-  and refuses even `git log` there. So list the ones that the agent needs. It has to enter the
-  repository with a `cd` in a call of its own first.
+  and refuses even `git log` there. So list the ones that the agent needs. It can enter the
+  repository with a `cd` in a call of its own first, or name it: a listed `git log *` also lets
+  `git -C <repository> log ...` run, for the repositories of the task and with nothing else in
+  between.
+- **What is listed, the agent is told** at the levels `read` and `commands` with Claude Code, as a
+  refusal doesn't say it.
 - **An MCP tool you list can write** what its server can: files, or the issues of a tracker. The
   server runs outside the levels. List single tools, or use a server or a key that only reads.
 - **What reads can still read everything** that the service's user can read, and with Claude Code
@@ -1245,7 +1249,8 @@ belongs to the question that its page showed. If that doesn't wait any more, not
 and the page gives you back what you wrote.
 
 **Issues** has all tasks and missions in groups: those that wait for you, that are being worked
-on, that wait for another task or a free place, and that are over. Each says how far it is. The form
+on, that wait for another task or a free place, and that are over. Each says how far it is. A task
+from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
 Each **task** has a page with its text and its stages, each with the start of what it said
