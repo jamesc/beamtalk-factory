@@ -313,6 +313,8 @@ the mission was cancelled, it names nobody, and `reason` says so.
 
 Records of what a person told a task have format 6, and those of questions format 7, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
+A task that was held because an agent had not all its MCP servers has the reason in its next event in
+the same way, as `serversMissing`.
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
@@ -360,6 +362,12 @@ turn, and never waits for that.
 - `QuestionPassedOn` is on disk before the question is sent. After a crash it is sent a second time with a further record, and
   after that it counts as failed. A task that ends or is cancelled stops the job.
 - The answer goes to the person only. No stage, routing turn or gate reads it.
+
+**MCP servers.** An agent without a server of its worker can't do its work, so the run ends in its first turn
+and the task is held; other tasks go on. Claude Code lists its servers once it has waited for them, and
+Codex tells of each. One that is still connecting counts as there, and so does one that is lost in a later
+turn. What the CLI says about the error isn't shown, as it can quote an address or a key. Codex
+doesn't put values in for `${NAME}`, so the factory does it for that one.
 
 **Signing in.** If nobody is signed in to an agent's CLI, no more agents of that
 harness start until a person has signed in and retried one of the held tasks.
