@@ -27,7 +27,7 @@ Three decisions follow from the investigation below:
    itself does not.
 
 Names used below: `ofs` is the library, in the `beamtalk-ofs` repository, and
-`factory` is the runtime, in `beamtalk-factory`.
+`factory` is the runtime, in `beamtalk-factory`. The product is called Willow, short for Willow Run, the aircraft plant.
 
 ## What the spec requires
 
@@ -332,7 +332,7 @@ A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
 at once. Those of tasks whose blueprint has exit checks have format 4, since an older build would
 leave them out, and of those that wait for a pull request format 5. Those of tasks whose blueprint has entry checks have format 10, for
-the same reason. Those of tasks whose blueprint says in which form a stage is done (`x-beamtalk: result`) have
+the same reason. Those of tasks whose blueprint says in which form a stage is done (`x-willow: result`) have
 format 12; the service refuses such a definition until it can check the results. Other tasks with a blueprint have format 2, all others format 1. Records that
 can't be read are moved aside. If whole records were lost that way, the task is
 held.
@@ -536,7 +536,7 @@ service, or of git while that talks to GitHub.
 ### Writing to the task's issue
 
 The service writes to the issue tracker, not an agent, for the same reason as with the push. A worker with `harness.type:
-factory-tracker` stands for the service. What a stage of it writes, `x-beamtalk: issue` says: `proposal: <stage>` with
+factory-tracker` stands for the service. What a stage of it writes, `x-willow: issue` says: `proposal: <stage>` with
 `duplicate: <gate>`, or `plan: <stage>`. The walk makes an `IssueOrder` from that, a `TrackerJob` carries it out in a process
 of its own, and the tracker is behind the protocol `IssueTracker`. `Linear` is the only one. `textOf:without:token:` reads the
 title, the description and the comments (`IssueText`), without the comment that the service wrote itself.
@@ -771,7 +771,7 @@ them, so it needs no network.
 ### Agent plugins
 
 A worker can get plugins for Claude Code, from a repository at a full commit. The Open
-Factory Spec has none, so they are declared under its extension key, `x-beamtalk`; other
+Factory Spec has none, so they are declared under Willow's extension key, `x-willow`; other
 runtimes ignore that. `ofs` checks the declaration. A worker with another harness than Claude
 Code is refused.
 
@@ -866,9 +866,12 @@ and those of the environment are hidden there, and what has the form of a key.
 **What the machine lacks** (`MachineCheck`, `POST /api/check`, `factory check`) is found out only when
 somebody asks, since programs have to run for it. It takes the variables and programs of `MissingNeeds`,
 and asks the agents' programs whether somebody is signed in (`SignInQuestion`), the code host whether a token may
-push (`CodeForge whyNoPushTo:token:`), and the commands under `x-beamtalk: needs` of the workers (`MachineNeeds`).
+push (`CodeForge whyNoPushTo:token:`), and the commands under `x-willow: needs` of the workers (`MachineNeeds`).
 Each of these is asked in a process of its own (`MachineLook`) with a time limit, so one that hangs costs no more than itself.
 
+- A build that doesn't know the key `x-willow` ignores it and all checks under it. So the list has the key that the definition
+  uses, and how many entry and exit checks were found (`ExtensionUse`); the `FactoryStore` logs the same when it takes a
+  definition. After a `:sync` to a build that has this, it reads the files again, as an earlier one may have ignored something.
 - A command runs only if the operator's permissions let the worker run it, as for an exit check. A missing
   entry is a line of the list and doesn't refuse the definition: a look at the machine must not stop work.
 - GitHub is asked as `git push` begins, and not by the `permissions` of its API: for a fine-grained token those
@@ -886,7 +889,7 @@ the JSON API, on the task's page (`LiveBox`), in `factory status` and `factory w
 - *The to-do list* is what the agent reports: Codex's `turn/plan/updated`, and Claude Code's `TaskCreate` and
   `TaskUpdate`, or `TodoWrite`. Of an answer of a tool only the number of a new entry is read. If a secret could be
   split over two entries, the list is not shown. Newer models of Claude Code have these tools only if a variable is set.
-  With `x-beamtalk: toDoList: true` in the worker, its agents get that, and the prompt of a stage's work asks for the list
+  With `x-willow: toDoList: true` in the worker, its agents get that, and the prompt of a stage's work asks for the list
   (`ToDoList`). The turns that choose the way on don't ask.
 - *What is left out.* A step has the tool and one field of its input, which `StepReader` names for each
   tool it knows; for any other only the tool. So no result of a tool, no text of an edit and no unknown input is
@@ -963,7 +966,7 @@ something else could drive it later.
    The parent then evaluates the wrapper's gates and `to`.
 
 **Results.** (`docs/stage-contract.md`; `FactoryCheck` still refuses a definition with it, until the checks are there.) If the
-stages have `x-beamtalk: result`, steps 2 to 5 are different. An agent's last message ends with a JSON object in a fenced block, with a
+stages have `x-willow: result`, steps 2 to 5 are different. An agent's last message ends with a JSON object in a fenced block, with a
 `verdict` of its stage's list (`ResultForm`). The prompt says so at its very end, and that a block ```` ```issue ```` comes before it. An answer that
 can't be read goes back to the agent in its session with all that is wrong, and after three in a row the task is held. The same goes
 for a message of more than 32 KiB, as its end with the object is cut off in the journal. `StageCompleted` has the text without the object, what
@@ -973,11 +976,11 @@ the service without `result` passes on the one before it, and the one that pushe
 person's plain "no" is `declined`, and other words the scope's worker reads. With `stuck` the task is held and shows what a person has to do;
 after a retry the agent goes on in its session.
 
-**Named answers.** A gate can have `x-beamtalk: answers`, a list of short texts. The dashboard
+**Named answers.** A gate can have `x-willow: answers`, a list of short texts. The dashboard
 has a button for each, which sends the text word for word. They limit nothing: a person
 can still answer in other words, and the agent that chooses the way on reads either.
 
-**Exit checks.** A stage can have `x-beamtalk: exitChecks`, a list of commands. They run
+**Exit checks.** A stage can have `x-willow: exitChecks`, a list of commands. They run
 after step 2, before the stage's gates and edges, and for a nested scope when it has
 reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked.
 
@@ -1007,7 +1010,7 @@ reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked
   tells this and doesn't refuse the push: commits of a later stage are not covered by the checks of this one, and
   whether that matters is up to the blueprint and to whoever answers the question.
 
-**Entry checks.** `x-beamtalk: entryChecks` is a list of the same form, run by the same `CheckJob` with the same
+**Entry checks.** `x-willow: entryChecks` is a list of the same form, run by the same `CheckJob` with the same
 permissions once the stage was entered, before its first turn, or before the first of its own stages. The walk is at
 `#entering` until they have all passed.
 
@@ -1064,7 +1067,7 @@ says so and goes on.
 - *With what right.* The step of the stage that pushed is looked up anew in the current definition and permissions, and
   its token is used. At load, the check is refused on a stage of the service's own and in a blueprint that never pushes.
 
-**A gate that a merge opens.** A gate can have `x-beamtalk: whenMerged`, one of its stage's own edges.
+**A gate that a merge opens.** A gate can have `x-willow: whenMerged`, one of its stage's own edges.
 
 - *Who looks.* The question is open as at any gate. If the task has pushed, the decision `AwaitGate` has its pull requests, and a
   `MergeWatch`, one actor for each such task, asks the host every `mergeCheckMs`, a minute. It asks as a task with `after`
