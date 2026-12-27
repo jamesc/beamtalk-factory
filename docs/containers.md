@@ -142,8 +142,8 @@ agents are in there with the service's keys, and with each other.
 - **The file with a worker's MCP settings** is the only other thing that is mounted, to be read only. It has placeholders in it.
 - **The system is read-only.** Writable are the workspace, the home directory and `/tmp`, which is gone afterwards.
   One of Beamtalk's tests fails for that reason: `write_new_and_set_mode_permission_denied_test` in `beamtalk_file_tests` changes the
-  mode of `/etc/hosts` and expects "permission denied", but Linux answers that the system is read-only. The test has to
-  accept both before agents work on Beamtalk in containers. *Alternative:* a writable system, which is thrown away as well. With it
+  mode of `/etc/hosts` and expects "permission denied", but Linux answers that the system is read-only. The test is being
+  changed in the Beamtalk repository to accept both. *Alternative:* a writable system, which is thrown away as well. With it
   the test passes. A worker isn't root and so can't change the system's files either way. But read-only also holds for a file whose
   rights are wrong in the image.
 - **For the level `read`** the worker sees the workspace under a layer that is thrown away (tried). So `just test` can write
