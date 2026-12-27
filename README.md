@@ -230,6 +230,10 @@ just check-permissions    # tries to get past the permissions, with the real CLI
 just check-mcp-servers    # sees that the real CLIs get a worker's MCP servers
 ```
 
+An IDE can also run a project's tests inside the running system. Those that could harm a real service there, by
+its names, its environment or its code, refuse to run beside one and say so; `beamtalk test` has a node of its own. A
+new test of that kind is a subclass of `NodeTestCase`.
+
 CI runs the first three on Linux for each pull request. On macOS it runs them once a week, and
 by hand with `gh workflow run macos.yml`. A red weekly run opens the issue "The weekly macOS
 run failed", or comments on it.
@@ -1191,7 +1195,9 @@ A stage after the push can wait for the pull request:
 ```
 
 When the stage's agent is done, the task waits. No agent runs meanwhile, it takes no place of
-`FACTORY_MAX_RUNS`, and other tasks go on. `status` says what it waits for.
+`FACTORY_MAX_RUNS`, and other tasks go on. `status`,
+`watch` and the task's page say what it waits for and since when, how many CI jobs are not over yet, and
+which required check has failed already. The work goes on once all of them have ended.
 
 **Green** means, for the last commit of the pull request: every required check has passed, or if
 the repository requires none, every check there is; no review thread is open; no review asks for changes;
@@ -1217,7 +1223,7 @@ that, and then the task waits again.
 - **If you commit to the branch yourself**, the agent merges that. Nothing is ever overwritten. If you rewrite the
   branch so that the task's commit is gone, the task is held.
 - **How soon it notices.** It asks after a minute, and less often the longer nothing changes, at most 15 minutes
-  apart. No webhook is needed.
+  apart, or 3 while checks are known to run. `status` and the page say when it looks again. No webhook is needed.
 
 In your permissions file the entry of the repository can say more:
 
@@ -1738,9 +1744,12 @@ a login and parts of the path that may be a key. Of a command, what may be one i
 elsewhere in the definition as a secret, is the value of a secret that is set, or looks like a key.
 **Others can't be recognized**, so keep keys out of texts.
 
-Each **task** has a page with its text and its stages, each with the start of what it said
-last, and a note if it was entered again. The bar has the stages of the blueprint itself. One that holds others is
-split into those, with their names below its own. It is done, under way, waiting for you, held or still to come as they are,
+Each **task** has a page with its text and its stages, each with how often it was entered beside its name
+(`×3` where there is little room). Below them is the start of what the stage under way said last, and that of the others
+once you open *What the other stages said*. If the work went back from a stage, that says why instead (`Sent back: 2 checks failed`),
+and so does the stage that it went back to, until that has said something new. What a stage that is to come again said before is
+marked with `Last time:` and drawn weaker. The bar has the stages of the blueprint itself. One that holds others is
+split into those: its name is above its part of the bar, and theirs are below it, tied together by a line. It is done, under way, waiting for you, held or still to come as they are,
 and what is still to come is hollow. Stages deeper than that aren't shown, but the one under way is named, as in
 `middle: two`. In lists, in the inbox and on a phone there are only the stages of the blueprint itself, and the
 one under way is named with them: `triage: look`. Below that is its question, if it has one, with the way
@@ -1828,11 +1837,14 @@ that nobody has seen yet) or `service` (something is wrong with the service itse
 nor `mission`, and no answers). Its `ask` is the
 question in a line and `question` all of it. `since` says when it was asked, in milliseconds,
 `why`, `facts` and `stages` help to decide, and `answers` has what the factory knows can be
-said. `task` or `mission` with `event`, and for a task the `gate`, are what an answer has to
+said. Each of `stages` has a `note`, as on the page of the task, and `earlier` says whether
+that is from an earlier visit. `task` or `mission` with `event`, and for a task the `gate`, are what an answer has to
 name. If the service can't say all that waits, there is no list, but the status 503.
 
 A held task has `held`: `turn` (whose turn it is), `what` (what is wrong, in a line), `why` (all of it, or null if
 `what` is that already) and `steps`. Its item in the inbox has the same `turn`. `reason` and `action` have the service's own words, as before.
+
+A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
 
 Each open task has `activity`: what goes on right now, or null. It is what [`factory watch`](#the-command-factory) shows, with the
 same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
