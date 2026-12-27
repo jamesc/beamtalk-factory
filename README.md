@@ -1,8 +1,7 @@
-# factory
+# Willow
 
-A Factory for Software.
-
-A Beamtalk application.
+A Factory for Software, written in Beamtalk. The name is short for Willow Run, the plant that built aircraft on an
+assembly line. "Factory" is the word for a definition and for a running one.
 
 ## Status
 
@@ -162,9 +161,11 @@ Spec, so other runtimes show no buttons:
 
 ```yaml
           # in the gate, as above, and:
-          x-beamtalk:
+          x-willow:
             answers: [approved, "revise: say in the README what goes"]
 ```
+
+`x-willow` is the key for all that Willow adds to the spec. [Its old name `x-beamtalk`](#from-x-beamtalk-to-x-willow) still works.
 
 The task then waits, for as long as it takes, with no agent and no run slot:
 
@@ -370,6 +371,13 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   The classes are replaced one after the other, so a page that is asked for meanwhile can
   be wrong or fail. Once `:sync` is done, pages are made anew from the journal, and
   open missions are read from it again a few seconds later.
+- <a id="from-x-beamtalk-to-x-willow"></a>**From `x-beamtalk` to `x-willow`.** Both keys mean the same, but at one place
+  only one of them can stand. **Update a running factory before its definition changes over.** One from before `x-willow` doesn't refuse
+  the new key: it ignores it without a word, and with it all exit and entry checks, the wait for the
+  pull request and what is written to the issue. So load the new build first, then enter `factory check`. It has to have a line such as
+  `x-beamtalk, 1 entry check, 3 exit checks` below that of the definition; without such a line the factory is still the old one. Then
+  change the key, and look again: now it says `x-willow`, with the same numbers. The log has the same line at the start and
+  after each change of the definition. Go back to an older build only after the definition has the old key again.
 - **When a new build needs a restart.** After a `git pull`, `:sync` is enough, except
   in these cases:
   - A dependency changed, and the service was started with a Beamtalk that can't load
@@ -503,12 +511,12 @@ rules for the file.
 ### Plugins for Claude Code
 
 A worker with Claude Code can have plugins from other Git repositories. The Open Factory Spec
-has no plugins, so they go under `x-beamtalk`. `factory.yaml` says which there are, and each
+has no plugins, so they go under `x-willow`. `factory.yaml` says which there are, and each
 worker which it has:
 
 ```yaml
 # factory.yaml
-x-beamtalk:
+x-willow:
   plugins:
     dev-workflow: acme/plugins@4b825dc642cb6eb9a060e54bf8d69288fbee4904
     review:
@@ -519,7 +527,7 @@ x-beamtalk:
 
 ```yaml
 # workers/<name>/worker.md
-x-beamtalk:
+x-willow:
   plugins: [dev-workflow]
 ```
 
@@ -556,7 +564,7 @@ while it works. It is off by default:
 
 ```yaml
 # workers/<name>/worker.md
-x-beamtalk:
+x-willow:
   toDoList: true
 ```
 
@@ -565,8 +573,8 @@ x-beamtalk:
   that a small task needs no list.
 - It costs some tokens: each change of the list is a call of a tool.
 - It has no effect on Codex, which tells its plan without it, and starts with the next run of an agent.
-- **An older factory refuses the field,** and with it the definition: open tasks go on with the last good one, and
-  no new task starts. So take the new version first, and take the field out before you go back. `:sync` is enough for the new
+- **An older factory refuses the field or ignores it,** the latter if it doesn't know [`x-willow`](#from-x-beamtalk-to-x-willow). If it refuses the
+  definition, open tasks go on with the last good one, and no new task starts. So take the new version first, and take the field out before you go back. `:sync` is enough for the new
   version, if the service was started with a Beamtalk that can load a changed package (see [Running](#running)).
   Other runtimes ignore it.
 
@@ -661,6 +669,7 @@ service, each with whether it is there, and then what to enter for the rest:
 
 ```text
 definition   demo, 4 stages, 4 workers                        ok
+             x-willow, 0 entry checks, 1 exit check           ok
 permissions  /srv/permissions.yaml                            ok
 keys         DEMO_PUSH_TOKEN  to push to acme/app             not set
              LINEAR_KEY  worker 'coder'                       ok
@@ -679,6 +688,8 @@ needs        python3 -m pip show PyYAML  worker 'coder'       failed
 The service does the looking, since its environment is the one that counts. So it has to run; it does so with
 keys missing too. Only names of keys are shown, never a value. The exit code is 0 if all is there, else 1.
 
+- **The second line** says which key the definition uses for [what Willow adds to the spec](#from-x-beamtalk-to-x-willow), and how many checks were
+  found under it, those that wait for a pull request included.
 - **Signed in** is what the agent's own program says (`claude auth status`, `codex login status`), with
   the keys of the worker. It doesn't try whether that login still works.
 - **Push** asks GitHub the first question of a `git push`, with the token, for each repository that a
@@ -688,7 +699,7 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
 
   ```yaml
   # workers/<name>/worker.md
-  x-beamtalk:
+  x-willow:
     needs:
       - run: python3 -m pip show PyYAML
         fix: python3 -m pip install PyYAML   # may be left out; it is only shown, never run
@@ -699,7 +710,7 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
   does. Without one it isn't run, and the list says which entry to add; the definition is not refused
   for it. It is words with one space between them and no quotes, as no shell reads it: put what needs
   more into a script or a recipe. It runs in the directory of the definition, without any secret, for
-  30 seconds at most. **An older factory refuses `needs`,** and the definition with it, so take the new version first.
+  30 seconds at most. **An older factory refuses `needs`,** and the definition with it, or [ignores all of `x-willow`](#from-x-beamtalk-to-x-willow), so take the new version first.
 - **What it doesn't do:** it installs nothing, changes nothing, and doesn't run the exit and entry checks themselves.
   It looks only when you ask. No task waits for a command under `needs`.
 
@@ -836,7 +847,7 @@ service runs itself once the stage's agent is done:
       worker: coder
       prompt: Build it and commit it.
       to: end
-      x-beamtalk:
+      x-willow:
         exitChecks:
           - run: just ci
             in: my-app      # the repository; may be left out if the task has only one
@@ -885,7 +896,7 @@ shows that this machine is the cause.
 - **Before a push** the question, and after it the stage's output, say for each check whether it passed on
   just the commit that is pushed. "NOT passed on this commit as it is" means that there were changes
   or new files in the clone that are not in the commit.
-- **Other runtimes** of the Open Factory Spec ignore `x-beamtalk`, and so run no checks.
+- **Other runtimes** of the Open Factory Spec ignore `x-willow`, and so run no checks.
 
 ### Checks before a stage begins
 
@@ -893,7 +904,7 @@ An agent that finds a broken build looks for the cause in its own work. `entryCh
 run before the first turn of the stage's agent, on code that no worker has changed:
 
 ```yaml
-      x-beamtalk:
+      x-willow:
         entryChecks:
           - run: just check-tools
           - run: just build
@@ -1169,7 +1180,7 @@ A stage after the push can wait for the pull request:
           when: Something has to be mended.
         - stage: end
           when: It is good.
-      x-beamtalk:
+      x-willow:
         exitChecks:
           - pullRequest: green   # the last entry, after commands if there are any
             otherwise: build     # where to go if it isn't; one of the stages in `to`
@@ -1238,7 +1249,7 @@ where the work goes then:
         merged:
           prompt: Merge the pull request, or say what is still wrong.
           outputs: merged, or what is wrong
-          x-beamtalk:
+          x-willow:
             whenMerged: end        # one of the stages in `to`
             answers: [merged]
       to:
@@ -1394,13 +1405,13 @@ harness:
           when: The issue is a duplicate of another one.
           prompt: Is it a duplicate?
           outputs: yes, or what is different
-          x-beamtalk:
+          x-willow:
             answers: ["Yes, it is a duplicate."]
       to: record
     record:
       worker: clerk
       prompt: The service writes down what was found.
-      x-beamtalk:
+      x-willow:
         issue:
           proposal: look          # the stage that proposes status, labels and duplicate
           duplicate: duplicate    # its gate at which you say yes to that
@@ -1409,7 +1420,7 @@ harness:
     note:
       worker: clerk
       prompt: The service writes the plan to the issue.
-      x-beamtalk:
+      x-willow:
         issue:
           plan: plan              # the stage whose output is the plan
       to: build

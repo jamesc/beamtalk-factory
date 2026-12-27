@@ -415,8 +415,8 @@ class Service:
         if harness == "claude-code":
             commit = subprocess.run(["sh", "-c", PLUGIN, "sh", self.ran, base + "/host"], check=True,
                                     capture_output=True, text=True).stdout.strip()
-            plugins = f"x-beamtalk:\n  plugins:\n    dev: acme/plugins@{commit}\n"
-            given = "x-beamtalk:\n  plugins: [dev]\n"
+            plugins = f"x-willow:\n  plugins:\n    dev: acme/plugins@{commit}\n"
+            given = "x-willow:\n  plugins: [dev]\n"
             # A git that finds the repository here instead of on GitHub.
             write(base + "/bin/git", f'#!/bin/sh\nexec "{shutil.which("git")}" '
                   f'-c "url.{base}/host/.insteadOf=https://github.com/" "$@"\n', 0o755)
