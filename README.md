@@ -210,6 +210,7 @@ just test
 just check-cli      # the command in cli/, with its tests and against a real service
 just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
 just check-permissions    # tries to get past the permissions, with the real CLIs
+just check-mcp-servers    # sees that the real CLIs get a worker's MCP servers
 ```
 
 CI runs the first three on Linux for each pull request. On macOS it runs them once a week, and
@@ -390,6 +391,13 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   lower case), `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Anything
   else that an agent or an MCP server needs goes under the worker's `secrets`,
   even if it is no secret, such as the settings for another API provider.
+- **MCP servers.** `${NAME}` in one of a worker's `mcpServers` stands for the value of a variable
+  in the agent's environment. If a server isn't there when the agent starts, because it
+  can't be reached or refuses the key, the task is held at its first turn, and `status`
+  says which server it is. By then at most one request went to the model. Mend it and
+  retry the task. If the key in the service's environment was wrong, start the service again with the
+  right one: the task then goes on by itself. Checked with Claude Code 2.1.358 and Codex
+  0.180.0, by `just check-mcp-servers`.
   `SSH_AUTH_SOCK` is only there with the level `all`. Below it, Codex gets a
   `CODEX_HOME` and a `TMPDIR` of its own; see [Codex](#codex).
 - **An agent can read files.** It runs as the service's user with that user's
@@ -710,7 +718,7 @@ only what the agents need.
     triage:
       level: edit
       tools:
-        - mcp__linear__get_issue
+        - mcp__linear__RetrieveEntities
   ```
 
   A name is `mcp__<server>__<tool>`, as `status` shows it when a call was refused, or
@@ -757,7 +765,7 @@ workers:
       - git log *
       - git diff *
     tools:             # may be left out
-      - mcp__linear__get_issue
+      - mcp__linear__RetrieveEntities
 ```
 
 With Claude Code, the agent and its subagents have no tools that write files, a redirection to

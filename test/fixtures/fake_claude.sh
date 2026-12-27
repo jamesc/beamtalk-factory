@@ -5,6 +5,7 @@
 # Speaks enough of the claude CLI's stream-JSON for the run tests: an answer
 # to `initialize`, then for each user message an init, a reply holding the token,
 # and a result. With <tmp>/silent it doesn't answer `initialize`.
+# <tmp>/servers has the MCP servers that it lists.
 # With <tmp>/rejectedkey its turn fails with that file's text as the result.
 # A prompt with HANG gets no answer, one with GARBLED two lines that are no JSON,
 # and one with SURROGATE a result with half a surrogate pair in it. Runs in <tmp>/ws/<key>; its process (and
@@ -83,7 +84,7 @@ while read -r line; do
     touch ../../forgotten
     exit 1 ;;
   esac
-  echo '{"type":"system","subtype":"init","session_id":"'"$sid"'"}'
+  echo '{"type":"system","subtype":"init","session_id":"'"$sid"'","mcp_servers":['"$(cat ../../servers 2>/dev/null)"']}'
   echo '{"type":"assistant","text":"'"$RUN_TEST_TOKEN"'"}'
   echo '{"type":"result","subtype":"success","usage":{"input_tokens":5,"output_tokens":6},"modelUsage":{"m":{"inputTokens":7,"outputTokens":8,"cacheReadInputTokens":90,"cacheCreationInputTokens":10}}}'
 done

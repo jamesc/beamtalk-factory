@@ -306,6 +306,9 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
+A task that was held because an agent had not all its MCP servers has the reason in its next event in
+the same way, as `serversMissing`.
+
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
 at once. Those of tasks whose blueprint has exit checks have format 4, since an older build would
@@ -326,6 +329,12 @@ sent. If the run, its task or the service dies during a turn, the prompt is sent
 again. A turn whose end is in the journal is never sent again. The prompt can't be
 recorded as sent in the same step as sending it, so one of the two has to be
 possible: a turn done twice, or one that is lost.
+
+**MCP servers.** An agent without a server of its worker can't do its work, so the run ends in its first turn
+and the task is held; other tasks go on. Claude Code lists its servers once it has waited for them, and
+Codex tells of each. One that is still connecting counts as there, and so does one that is lost in a later
+turn. What the CLI says about the error isn't shown, as it can quote an address or a key. Codex
+doesn't put values in for `${NAME}`, so the factory does it for that one.
 
 **Signing in.** If nobody is signed in to an agent's CLI, no more agents of that
 harness start until a person has signed in and retried one of the held tasks.
