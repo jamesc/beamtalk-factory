@@ -246,9 +246,17 @@ def check_removal(factory, service, started, waiting):
           (code, out, there(started)))
     code, answer = factory.json("remove", "--over", "1d", "--yes")
     check("remove --over leaves what is younger", code == 0 and answer.get("removed") == [], (code, answer))
-    code, answer = factory.json("remove", "--over", "0", "--yes")
+    # A task that has just ended may still have its run for a moment. Then the answer is to try again.
+    removed = set()
+    for _ in range(20):
+        code, answer = factory.json("remove", "--over", "0", "--yes")
+        removed |= set(answer.get("removed", []))
+        left = answer.get("left", [])
+        if not left or not all("try again in a moment" in each["why"] for each in left):
+            break
+        time.sleep(0.5)
     check("remove --over deletes what is over",
-          code == 0 and {waiting, "c-333333"} <= set(answer.get("removed", []))
+          code == 0 and {waiting, "c-333333"} <= removed
           and there(waiting) == there("c-333333") == [False, False] and all(there(t)[0] for t in held),
           (code, answer))
     code, answer = factory.json("start", "after the removal")

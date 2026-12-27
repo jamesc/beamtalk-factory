@@ -1342,9 +1342,33 @@ on, that wait for another task or a free place, and that are over. Each says how
 from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
+**Configuration** (<http://127.0.0.1:8630/config>) shows what the factory does with a task, who does
+it, and what they may do. Nothing can be changed there: the definition stays in its repository. It shows
+
+- **what is wrong**, at the top: where, and what to do. That is a definition that can't be used, a
+  secret that isn't set, and all else that `status` says;
+- **the definition**: whether the files as they are now are in use, and since when. If a change of
+  them is refused, the page says so and shows the version that open tasks go on with. If there is
+  none, it shows as much of the files as can be read;
+- **the way of a task** through the stages: who does each, what they are told, when you are asked,
+  the exit checks, and where it can go next;
+- **the workers**: harness, model, MCP servers, skills, plugins, instructions, and what each may do
+  by the permissions file; and where the service may push;
+- **what is imported**, at which commit, and whether it is fetched;
+- **the settings of the service**, each with whether it is the default, and the versions.
+
+A change of the definition shows when you load the page again. A task keeps the stages it was started
+with, and its page says so if they are others now.
+
+**No secret is shown there**, only the name of its variable, who gets it, and whether it is set. Of a header
+or a variable that an MCP server gets you see the name. Of an address the part after `?` is hidden, and so are
+a login and parts of the path that may be a key. Of a command, what may be one is hidden. If a key stands in the text of a prompt or in instructions, it is hidden if it is written
+elsewhere in the definition as a secret, is the value of a secret that is set, or looks like a key.
+**Others can't be recognized**, so keep keys out of texts.
+
 Each **task** has a page with its text and its stages, each with the start of what it said
 last, and a note if it was entered again. Below that is its question, if it has one, with the way
-to the inbox, and what has happened: a line for each stage, way back, exit check, question and answer,
+to the inbox, what goes on [right now](#the-command-factory), and what has happened: a line for each stage, way back, exit check, question and answer,
 with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
 tokens. Below an exit check that did not pass are the last lines that it printed, and a link to all that the
 journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
@@ -1378,6 +1402,7 @@ The same data is JSON, and programs can do there what the command line can:
 | Request | What it does |
 |---|---|
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"missions": true` that it knows missions, and `"removal": true` that it can remove what is over |
+| `GET /api/config` | what the page *Configuration* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |

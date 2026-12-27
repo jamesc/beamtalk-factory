@@ -1,0 +1,232 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Redaction — what the page of the configuration may show of a definition, of the
+/// operator's permissions and of the environment.
+///
+/// A secret can stand in any text of a definition, though it shouldn't. So there are two steps:
+///
+/// - Where one belongs, or is often put, only what is known to be harmless is shown: `name:`
+///   for the name of a secret, `address:` for that of an MCP server, `program:args:` for its
+///   command and `command:` for a command that agents or the service may run.
+/// - `mask:` goes over everything at the end. It takes out what `known` holds, such as the
+///   values that the secrets have now, and whatever has the shape of a token.
+///
+/// The mark for what is left out says nothing of how long it was. A secret that stands in a text
+/// for people, isn't in the environment and looks like any other word can't be told from one.
+///
+/// ## Examples
+/// ```beamtalk
+/// Redaction address: "https://u:p@mcp.example.com/mcp?key=k" // => "https://mcp.example.com/mcp?[hidden]"
+/// Redaction command: "gh api --token=abc"                    // => "gh api --token=[hidden]"
+/// Redaction new mask: "Bearer ghp_0123456789"                // => "Bearer [hidden]"
+/// ```
+typed Value subclass: Redaction
+  /// Texts that must not show wherever they stand.
+  field: known :: List(String) = #()
+  /// Whole commands and addresses, each with what is shown for it.
+  field: shown :: Dictionary(String, String) = #{}
+
+  class secretFields -> List(Symbol) => #(#known, #shown)
+
+  class mark -> String => "[hidden]"
+
+  /// A shorter value is also part of other words; `LocalRunner` leaves those in too.
+  class shortest -> Integer => 4
+
+  /// `texts` must not show, and `shown` has what to show for others.
+  class hiding: texts :: List(String) showing: shown :: Dictionary(String, String) -> Redaction =>
+    wanted := (texts reject: [:t :: String | t trim size < self shortest]) unique
+    // One value can be a part of another.
+    self new: #{
+      #known => (wanted sort: [:a :: String :b :: String | a size > b size]),
+      #shown => (shown reject: [:each :: String | each isEmpty])
+    }
+
+  // --- One text ---
+
+  /// What has the shape of a token, each with what is left of it.
+  class shapes -> List(Tuple(String, String)) =>
+    #(
+      {
+        "(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\\z)",
+        self mark
+      },
+      {"(?<=://)[^/\\s@""'<>]+@", "{self mark}@"},
+      {
+        "(?<![A-Za-z0-9])(gh[a-z]_|github_pat_|glpat-|sk-|sk_|rk_|pk_|xox[a-z]-|xapp-|lin_|npm_|pypi-|hf_|dop_|AKIA|ASIA|AIza)(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]\{8,}",
+        self mark
+      },
+      {"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]\{6,}(\\.[A-Za-z0-9_-]*)*", self mark},
+      {"(?i)(?<=bearer |basic )(?=[^\\s]*[0-9])[A-Za-z0-9._~+/=-]\{8,}", self mark},
+      {
+        "(?i)((?:token|secret|password|passwd|api[_-]?key|credentials?)[""']?=[""']?)(?![$\\[])[^\\s""'<>,;&]\{4,}",
+        "\\1{self mark}"
+      },
+      {
+        "(?i)((?:token|secret|password|passwd|api[_-]?key|credentials?)[""']?:[ ]*[""']?)(?![$\\[])(?=[^\\s""'<>,;&]*[0-9])[^\\s""'<>,;&]\{6,}",
+        "\\1{self mark}"
+      },
+      // Letters of both cases and digits, too long for a name; and the usual keys in hex.
+      {
+        "(?<![A-Za-z0-9_/.-])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]\{28,}",
+        self mark
+      },
+      {"(?<![A-Za-z0-9])[0-9a-f]\{32}(?![A-Za-z0-9])", self mark}
+    )
+
+  /// Whether a text has the shape of a token.
+  class isToken: text :: String -> Boolean => (self new text: text) =/= text
+
+  // --- Where a secret has its place ---
+
+  /// Whether `text`, which stands where the name of a secret belongs, can be shown. Somebody may
+  /// have written the value there.
+  class isName: text :: String -> Boolean =>
+    (SecretResolver isName: text) ifFalse: [^false]
+    (self isToken: text) ifTrue: [^false]
+    (System getEnv: text) isNil ifFalse: [^true]
+    (text matchesRegex: "^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$")
+      or: [text size <= 40 and: [text matchesRegex: "^[A-Za-z_]+$"]]
+
+  /// The variables that `text` takes values from, written as `$\{NAME}`.
+  class referencesIn: text :: String -> List(String) =>
+    parts := (text split: "$\{") drop: 1
+    parts flatMap: [:part :: String |
+      name := (part split: "}") first
+      ((part includesSubstring: "}") and: [self isName: name]) ifTrue: [#(name)] ifFalse: [#()]
+    ]
+
+  class isReference: text :: String -> Boolean =>
+    (self referencesIn: text) match: [
+      #(name) -> text =:= "$\{{name}}";
+      _ -> false
+    ]
+
+  /// What a path can hold that is no secret.
+  class plainSegments -> List(String) =>
+    #(
+      "", "api", "http", "mcp", "messages", "read-only", "readonly", "rpc", "server", "sse",
+      "stream", "v1", "v2", "v3"
+    )
+
+  /// The address of a server: where it is and no more. Many have the key in the path.
+  class address: text :: String -> String =>
+    (text matchesRegex: "^(?i:https?)://[^\\s]+\\z") ifFalse: [^self mark]
+    {bare, rest} := self cut: text at: "[?#]"
+    #(scheme, place) := (bare split: "://") take: 2
+    {authority, path} := self cut: place at: "/"
+    host := (authority split: "@") last
+    plainHost := (host matchesRegex: "^[A-Za-z0-9.-]+(:[0-9]\{1,5})?\\z")
+      and: [(host split: ".") allSatisfy: [:label :: String | (self isOdd: label) not]]
+    segments := (path split: "/") collect: [:s :: String |
+      ((self plainSegments includes: s) or: [self isReference: s]) ifTrue: [s] ifFalse: [self mark]
+    ]
+    query := rest isEmpty ifTrue: [""] ifFalse: ["{rest take: 1}{self mark}"]
+    "{scheme}://{plainHost ifTrue: [host] ifFalse: [self mark]}{segments join: "/"}{query}"
+
+  /// `text` before the first match of `regex`, and the rest with it.
+  class cut: text :: String at: regex :: String -> Tuple(String, String) =>
+    head := text replaceRegex: "(?s){regex}.*" with: ""
+    {head, text drop: head size}
+
+  /// Whether a word looks made up by a machine.
+  class isOdd: word :: String -> Boolean =>
+    (self isToken: word) or: [
+      word size >= 16
+        and: [(word matchesRegex: "[0-9]") and: [word matchesRegex: "^[A-Za-z0-9_+=-]+$"]]
+    ]
+
+  /// The program that an MCP server is and what it is started with, as far as that is a package
+  /// or a reference to a variable; and how many arguments aren't shown.
+  class program: command :: String
+      args: args :: List(String) -> Tuple(String, List(String), Integer) =>
+    words := (command split: " ") reject: [:w :: String | w isEmpty]
+    first := words isEmpty ifTrue: [""] ifFalse: [(words first split: "/") last]
+    isPlain := (first matchesRegex: "^[A-Za-z0-9][A-Za-z0-9._-]*\\z") and: [(self isOdd: first) not]
+    given := (words drop: 1) ++ args
+    shown := given select: [:a :: String |
+      (self isReference: a) or: [
+        (a matchesRegex: "^@[a-z0-9-]+/[a-z0-9._-]+(@[0-9.]+)?\\z") and: [(self isToken: a) not]
+      ]
+    ]
+    {isPlain ifTrue: [first] ifFalse: [self mark], shown, given size - shown size}
+
+  /// Whether `word` is an option whose value may be a secret.
+  class asksForSecret: word :: String -> Boolean =>
+    word matchesRegex: "(?i)^(-u|-H|--user|--header|-+[a-z0-9_-]*(token|secret|passw|pass|key|auth|credential)[a-z0-9_-]*|token|password|secret|bearer)\\z"
+
+  /// A command word by word, without what is given to an option with `=`, what follows one that
+  /// asks for a secret, and what looks like one.
+  class command: text :: String -> String =>
+    before := ""
+    words := (text split: " ") collect: [:word :: String |
+      shown := (self asksForSecret: before) ifTrue: [self mark] ifFalse: [self word: word]
+      before := word
+      shown
+    ]
+    words join: " "
+
+  class word: word :: String -> String =>
+    (word matchesRegex: "^(?i:https?)://") ifTrue: [^self address: word]
+    {name, value} := self cut: word at: "="
+    (value size > 1 and: [name isEmpty not]) ifTrue: [^"{self word: name}={self mark}"]
+    ((word split: "/") anySatisfy: [:part :: String | self isOdd: part]) ifTrue: [^self mark]
+    ((self isToken: word) or: [word matchesRegex: "^[^/:@]+:[^/:@]+@"])
+      ifTrue: [self mark]
+      ifFalse: [word]
+
+  /// Whether the name of a header or a variable can be shown.
+  class isKey: text :: String -> Boolean =>
+    (text matchesRegex: "^[A-Za-z][A-Za-z0-9_-]\{0,39}\\z") and: [(self isOdd: text) not]
+
+  // --- An MCP server ---
+
+  /// The variables that it takes values from.
+  class referencesOf: s :: McpServerSpec -> List(String) =>
+    texts := s args ++ s env values asList ++ s headers values asList
+    (texts add: (s url ifNil: [""])) flatMap: [:t :: String | self referencesIn: t] |> unique
+
+  /// What is written into it and may be a secret, to be found elsewhere too. A word that
+  /// people use would be missing in every text, so a plain one counts only where a secret
+  /// belongs.
+  class literalsOf: s :: McpServerSpec -> List(String) =>
+    given := s env merge: s headers
+    named := given keys asList flatMap: [:key :: String |
+      words := (given at: key) split: " "
+      (self asksForSecret: "--{key}")
+        ifTrue: [words select: [:w :: String | w size >= 8 or: [words size =:= 1]]]
+        ifFalse: [words select: [:w :: String | self isOdd: w]]
+    ]
+    args := s args flatMap: [:a :: String | a split: "="]
+    parts := (s url ifNil: [""]) splitRegex: "[/?&=#:@]"
+    odd := args ++ parts select: [:w :: String | self isOdd: w]
+    named ++ odd reject: [:w :: String | w includesSubstring: "$\{"]
+
+  /// `value` with each text in it masked, at any depth. The keys of a dictionary stay, so
+  /// they must be names that the caller chose.
+  maskAll: data :: Dictionary(String, Object) -> Dictionary(String, Object) =>
+    data collect: [:each :: Object | self mask: each]
+
+  mask: value :: Object -> Object =>
+    value match: [
+      s :: String -> self text: s;
+      l :: List -> l collect: [:each :: Object | self mask: each];
+      d :: Dictionary -> d collect: [:each :: Object | self mask: each];
+      other -> other
+    ]
+
+  text: text :: String -> String =>
+    raw := self.shown keys asList sort: [:a :: String :b :: String | a size > b size]
+    named := raw
+      inject: text
+      into: [:acc :: String :each :: String | acc replaceAll: each with: (self.shown at: each)]
+    plain := self.known
+      inject: named
+      into: [:acc :: String :k :: String | acc replaceAll: k with: Redaction mark]
+    Redaction shapes
+      inject: plain
+      into: [:acc :: String :shape |
+        {regex, left} := shape
+        acc replaceAllRegex: regex with: left
+      ]
