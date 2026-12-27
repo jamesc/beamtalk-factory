@@ -416,9 +416,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   submodules and other repositories that they make. For that `GIT_TEMPLATE_DIR` names a
   template of the factory, so `git init --template` still works, but
   `init.templateDir` has no effect.
-- **Workspaces are never deleted.** Each task has its own under
-  `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
-  outcome. Remove those you no longer need by hand.
+- **Nothing is deleted by itself.** The journal and the workspace of a task stay after it
+  is over, whatever the outcome, until you [remove the task](#removing-what-is-over).
 
 ### Skills from other repositories
 
@@ -527,6 +526,8 @@ factory cancel 1
 factory retry 1
 factory retry 14 --without 12       # don't wait for task 12 any longer
 factory open 1                      # its page of the dashboard in the browser
+factory remove 1                    # delete it for good once it is over
+factory remove --over 7d            # and all that have been over for 7 days
 ```
 
 - **Which factory it uses.** The one whose data directory `--data` or
@@ -536,6 +537,8 @@ factory open 1                      # its page of the dashboard in the browser
   there the longer form above still works.
 - **A text that an open task has already** starts nothing until you say yes.
 - **`cancel`** can't be undone, so at a terminal it shows the task and asks first.
+- **`remove`** can't be undone either. It always asks, so in a script it needs `--yes`; see
+  [below](#removing-what-is-over).
 - **`--after` and `--without`** are explained [below](#a-task-that-waits-for-others). A
   service of an older build doesn't know them: then nothing is started or changed.
 - **In a script** nothing is asked. `start` then refuses such a text unless there is
@@ -549,6 +552,40 @@ factory open 1                      # its page of the dashboard in the browser
 - `watch` waits up to a minute for a service that starts again.
 - Control characters in what agents wrote are replaced before they reach your
   terminal.
+
+### Removing what is over
+
+A task or a mission that is over stays for as long as you like, and the service never
+deletes one by itself. `factory remove 12`, `factory remove M1` and
+`factory remove --over 7d` do. The time is in days or hours; `--over 0` takes all that are
+over.
+
+```text
+$ factory remove --over 7d
+delete M1, task 1, task 2: with journal and workspace, 412 MB
+these changes in the workspaces were not pushed by the factory, and will be lost:
+  task 2, app: 3 files changed, 40 insertions(+), 2 deletions(-)
+left as they are:
+  task 4: task 9 waits for task 4
+Delete 2 tasks and 1 mission for good? [y/N]
+```
+
+- **What goes:** the journal of the task with what was set aside of it (`.corrupt`), its
+  workspace, and the clone that the service pushed from. What was pushed stays on the host.
+  Of a mission only its own record goes. Its tasks stay, and are removed as tasks.
+- **What is refused:** a task that is not over, or is held: cancel it first. One that an open
+  task still waits for. One of a mission that is not over. One in whose workspace a program
+  still runs. With `--over` such a task is left out, and the command says why.
+- **Unpushed changes** are named before the question. The service only knows what it pushed
+  itself, so work that an agent or you pushed from the workspace is named too. It looks at
+  the files as they are now: commits on a branch that isn't checked out, and stashes, are
+  not named.
+- **Only below the data directory.** Links in a workspace are deleted, not followed.
+- **Numbers aren't given out again.** The last one of a removed task is kept in
+  `<FACTORY_DATA>/journal/last-number`. A build from before `remove` doesn't read that file,
+  so after going back to one a number can come twice.
+- **If it is interrupted,** by an error or the end of the service, the task is still listed.
+  Its workspace may be gone in part. Remove it again.
 
 ### Checks that a stage has to pass
 
@@ -1191,7 +1228,8 @@ belongs to the question that its page showed. If that doesn't wait any more, not
 and the page gives you back what you wrote.
 
 **Issues** has all tasks and missions in groups: those that wait for you, that are being worked
-on, that wait for another task or a free place, and that are over. Each says how far it is. The form
+on, that wait for another task or a free place, and that are over. Each says how far it is. A task
+from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
 Each **task** has a page with its text and its stages, each with the start of what it said
@@ -1220,7 +1258,7 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, and `"missions": true` that it knows missions |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"missions": true` that it knows missions, and `"removal": true` that it can remove what is over |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
@@ -1237,6 +1275,9 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/missions/M1/pause` | also `cancel`, and `resume`, which takes new limits: `{"tasks": 20, "tokens": 30000000}` |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
 | `POST /api/tasks/<task>/retry` | lets a held one go on; with `{"without": [12]}` it no longer waits for that task |
+| `GET /api/finished?olderThan=604800` | the tasks and missions that have been over for so many seconds |
+| `GET /api/tasks/<task>/removal` | what removing it would delete: `bytes`, `unpushed`, and `blocked` with why it can't be removed now, or null; also for `missions/M1` |
+| `POST /api/tasks/<task>/remove` | `{}` [deletes it](#removing-what-is-over) for good; also for `missions/M1` |
 
 An item of the inbox has a `kind`: `push` (may the service push this commit?), `gate` (any
 other gate of the blueprint), `held` (a task that needs you to go on), `mission` (a question

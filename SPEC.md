@@ -257,8 +257,15 @@ session is resumed once it is needed again.
 **Workspace.** One directory per task, shared by all its workers, one after the
 other. So a later stage finds the files of the earlier ones. The first run builds
 it, with the repositories and the runners' setup commands of all workers in the
-blueprint. No agent starts while another process works in it. Workspaces are never
-deleted, whatever the outcome; removing them is up to a person.
+blueprint. No agent starts while another process works in it. The service
+deletes no workspace by itself, whatever the outcome.
+
+**Removing.** A person can remove a task that is over, by command or through the JSON API. The
+dispatcher decides whether it may go, so that no start comes in between: not while an open
+task waits for it, its mission is open, or a process runs in its workspace. The files go
+first and the task's journal last, so after a crash the task is still there and can be
+removed again. Only paths made from the task's id, below the data directory, are deleted, and
+no link is followed. A mission's record is removed by itself, once its tasks are over.
 
 **Journal.** One append-only file per task plus an in-memory index, the same
 shape as Exdura's event store. A record is on disk before anything follows from it.
@@ -819,7 +826,8 @@ on 2026-12-23, 9 to 11, 13 and 14 on 2026-12-26):
    reached without `tailscale serve`.
 8. **Task numbers.** People call a task by a short number. The dispatcher gives each new
    one the next, per data directory, and writes it into `TaskCreated`; there is no
-   counter besides the journal. A start that fails can leave a gap. Numbers end at 99999,
+   counter besides the journal, apart from `last-number`: the greatest
+   number of the tasks that were removed, written before their journal is deleted. A start that fails can leave a gap. Numbers end at 99999,
    since more digits would look like a part of an id.
 9. **When a dependency is met.** When its pull request is merged, not when it is opened. So
    the service goes on asking the host after that task has ended, but only while a task
