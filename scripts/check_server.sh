@@ -10,6 +10,7 @@
 # usage: scripts/check_server.sh          needs docker, and removes its container at the end
 #        scripts/check_server.sh inside first|second     what runs in the container, as root
 set -euo pipefail
+umask 022
 
 NAME=factory-server-check
 CHECKOUT=/checkout
