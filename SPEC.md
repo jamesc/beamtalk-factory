@@ -564,7 +564,8 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
 - It sees the task's workspace and home directory at the paths that they have outside, and nothing else of
   the machine. The system is the image's, and read-only. It has no rights.
 - Its only way to a network is nono, in a container beside it (`NonoLine`). `NonoHosts` has the list: the places of
-  packages for reading, and what the operator adds. nono sees each request, and the kernel lets nono reach no other port than 443 and
+  packages for reading, and what the operator adds. There is no password: nono listens for itself only, and the kernel brings it
+  what its one worker sends, by that one's address. nono sees each request, and the kernel lets nono reach no other port than 443 and
   no private address. If any part of this can't be set up, the program doesn't start.
 - If a check failed, its output names the hosts that were refused.
 - The image is named by its id. Podman never loads one.

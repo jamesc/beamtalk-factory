@@ -67,6 +67,10 @@ documentation. There were two places:
   The service has to see nono's certificate before it starts the worker.
 - nono looks into connections to port 443 only. On any other port it gives a host on the list an open line, and has no setting against
   that. See [section 5](#5-keys-and-hosts) for the rules that close it.
+- Without a password nono listens on its own loopback address only, and has no setting against that. But rebar3 3.27, which builds
+  Erlang programs, never sends one when it asks Hex. It gets the answer 407. It also trusts only the certificates that are packed
+  into it, and no variable changes that, only `ssl_cacerts_path` in its own settings (tried). See
+  [below](#a-way-in-without-a-password).
 - nono asks `update.nono.sh` for a newer version when it starts. `NONO_NO_UPDATE_CHECK=1` stops that.
 - The service's user needs `loginctl enable-linger`, and the service `XDG_RUNTIME_DIR`. Podman doesn't start without them.
 
@@ -95,6 +99,29 @@ send data out in the names. I saw that happen; with both, it was refused.
 **nono has a second network**, `factory-outside`, by which it reaches the internet. The kernel lets it reach only port 443 there and
 the name server, and no private address. A third container sets these rules, in about 0.1 s, as soon as nono runs and long before the worker starts. It is the only
 one with a right (`NET_ADMIN`, for the network that it shares with nono), and it runs nothing but `nft` from nono's image.
+
+### A way in without a password
+
+nono listens on its own loopback address and asks for no password. The same rules bring it what comes to its port in the worker's
+network, but only from the address that the service gave this one worker. So **the wall is the network and the kernel's rules, and no
+longer a password as well.** Each worker has a network and a nono of its own. From these I tried to reach a worker's nono with
+Podman 5, and none could: another container of the same task, the nono of that one, Podman's own network, and the server itself. No port is
+published.
+
+For this, nono's loopback has to take packets from outside (`route_localnet`). So I also sent some straight to `127.0.0.1`, with all
+rights in the worker's network, which a worker doesn't have: refused. Without the rules the same came through, so the test would show a hole.
+A worker can't change its address, nor send from another one. Only it and its nono are in its network, which goes with them.
+
+The reason is rebar3, but any program that doesn't send the password of a proxy would have failed. A worker also can't lose or
+print a password that it doesn't have. Nothing of ours passes on the bytes, so nono's own rules hold for all that comes this way.
+If nono ends, nobody answers there, no other way opens, and a check that fails says so.
+
+For its certificates rebar3 gets a file of one line at `~/.config/rebar3/rebar.config`, which can't be written. It hides
+a global configuration for rebar3 that the task itself put there. One in the image is never read, as the home directory is the task's. *Not done:* letting connections to Hex pass without looking into them. Then packages
+could be written too.
+
+What would have to change in rebar3: when it asks a repository of Hex, send `Proxy-Authorization` with what the address of the proxy
+says, and take the file of certificates from a variable too, as Hex does with `HEX_CACERTS_PATH`.
 
 **The clean stop** is `podman rm --force` by name. It ends everything, also what an agent started with `setsid`,
 which today can outlive its run. Two things follow from what I saw:
