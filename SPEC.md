@@ -402,8 +402,11 @@ harness start until a person has signed in and retried one of the held tasks.
 
 **Hot code loading.** Any class can be reloaded while tasks run, without losing a
 task or running a finished turn again. So state from an older build must stay
-usable: new fields have defaults, and messages keep their form. The one exception
-is a turn that ends while a build is loading, which may be sent again. `:sync` loads
+usable: new fields have defaults, and messages keep their form. That isn't enough for what
+is computed from the journal and kept in memory, since new code may make something else of the
+same records. So the dashboard and the missions compute theirs again once any class was
+replaced (`LoadedCode`); nobody has to raise a number for it. A task keeps what it has. The one
+exception to all this is a turn that ends while a build is loading, which may be sent again. `:sync` loads
 changed dependencies too: Beamtalk packages with Beamtalk from commit `f969464` on,
 Erlang packages from `1a6e639` on. It doesn't start a new child of a supervisor, so a
 build that adds one needs a restart. The README lists all cases that do.
@@ -498,7 +501,8 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    counts if one is open by then, but not the other way round. The job writes the
    changes of that commit down, from the service's own repository, and `factory diff` shows
    those while the question is open (`OfferedChanges`), and each commit's if there are
-   several. The question names files with other contents in an earlier commit. No agent reads the answer to
+   several. The question names files with other contents in an earlier commit.
+   It also names files and messages with the placeholder of a key (`KeyPlaceholder`), which is no secret. No agent reads the answer to
    decide on the push: `yes` or `approved` pushes, something like `ok` is asked for again,
    anything else doesn't push and becomes the stage's output.
    *Title and text* (`PullText`) are those of the oldest commit that has only one parent, then the
@@ -557,7 +561,8 @@ duplicate needs a clear yes at the gate, in the same visit of the stage; the que
 
 **What a person changes meanwhile** stays. The proposal says which status and labels the agent has seen. The job reads the issue
 right before it writes. If the status is neither the one seen nor the one wanted, it is left; if the labels aren't those seen, and
-not as wanted already, all labels are left. The outputs say so. What an agent says it has seen can be wrong; then too little is written
+not as wanted already, all labels are left. Linear's tools for agents show a label of a group as `Issue Type › Feature` and its API
+as `Feature`, so only the last part of a label counts. The outputs say so. What an agent says it has seen can be wrong; then too little is written
 and never too much. Linear has no change under a condition, so a person's change in the moment between reading and writing is overwritten.
 
 **The key.** `issues: linear: {token, team}` in the operator's permissions file names the variable and the one team. The
@@ -954,6 +959,17 @@ something else could drive it later.
    Reaching `end` returns to the parent. If the stage declares `outputs`, that
    worker sums them up in one more turn; else the output of the last stage counts.
    The parent then evaluates the wrapper's gates and `to`.
+
+**Results.** (`docs/stage-contract.md`; `FactoryCheck` still refuses a definition with it, until the checks are there.) If the
+stages have `x-willow: result`, steps 2 to 5 are different. An agent's last message ends with a JSON object in a fenced block, with a
+`verdict` of its stage's list (`ResultForm`). The prompt says so at its very end, and that a block ```` ```issue ```` comes before it. An answer that
+can't be read goes back to the agent in its session with all that is wrong, and after three in a row the task is held. The same goes
+for a message of more than 32 KiB, as its end with the object is cut off in the journal. `StageCompleted` has the text without the object, what
+only the object had in words, and the `verdict`. That opens a gate or leads to a stage, and no agent is asked. Behind a gate the
+scope's worker says which verdict holds now, of those that lead to no gate. A stage with stages takes over the verdict of its last one. One of
+the service without `result` passes on the one before it, and the one that pushes has `pushed`, `declined` or `refused`: a
+person's plain "no" is `declined`, and other words the scope's worker reads. With `stuck` the task is held and shows what a person has to do;
+after a retry the agent goes on in its session.
 
 **Named answers.** A gate can have `x-willow: answers`, a list of short texts. The dashboard
 has a button for each, which sends the text word for word. They limit nothing: a person

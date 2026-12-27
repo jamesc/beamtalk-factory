@@ -198,6 +198,10 @@ def check_all(factory, service, base):
 
     code, out, err = factory("approve", "g-111111")
     check("approve needs the question or a terminal", code == 2 and "--question" in err, (code, out, err))
+    code, out = factory.typing("Is it done?", "approve", "g-111111")
+    check("a question typed at the prompt is answered and decides nothing",
+          code == 1 and "Nothing is decided" in out and "turn " in out
+          and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out))
     code, out, err = factory("answer", "g-111111", "yes", "--question", "1")
     check("an answer to another question is refused", code == 1, (code, out, err))
     code, out = factory.typing("n", "approve", "g-111111")

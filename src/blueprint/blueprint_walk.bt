@@ -56,6 +56,14 @@ type WalkPlace =
 /// session with what is wrong, before the checks and the gates; after `maxRefused` in a row the
 /// task is held. A stage of the service that writes there gets an `IssueOrder` with its turn.
 ///
+/// **Results.** A stage of an agent whose definition has `result` ends with an object in the form
+/// of `ResultForm`. If that can't be read, the agent gets one more turn in the same session, as for
+/// the issue. Its verdict decides the way on, so nobody is asked: it opens a gate or leads to a
+/// stage. Behind a gate the scope's worker says which verdict holds now, of those without a gate.
+/// With the verdict `stuck` the task is held, and a retry sends the agent on in its session. A
+/// stage with stages takes over the verdict of the last one, and a stage without `result`, such as
+/// one that writes to the issue, passes on the one before it. See `ResultWays`.
+///
 /// **The pull request.** If the stage waits for that, it comes after the commands; see
 /// `PullWait`. If it is not green, the stage is completed all the same, and the work goes on at the
 /// stage that the check names, past gates and without a question. If it names none, the scope's
@@ -128,6 +136,8 @@ typed Value subclass: BlueprintWalk
   field: approved :: List(String) = #()
   /// How often in a row the proposal for the issue could not be used.
   field: misread :: Integer = 0
+  /// The verdict with which the last stage ended that has any, or nil.
+  field: verdict :: String | Nil = nil
   /// The address of the comment that the task has written to its issue, or nil.
   field: comment :: String | Nil = nil
 
@@ -309,6 +319,10 @@ typed Value subclass: BlueprintWalk
   comment -> String | Nil =>
     (self hasField: #comment) ifTrue: [self.comment] ifFalse: [nil]
 
+  /// See `push`.
+  verdict -> String | Nil =>
+    (self hasField: #verdict) ifTrue: [self.verdict] ifFalse: [nil]
+
   /// Whether the entry checks of `stage` come before anything else.
   isEntering -> Boolean => self.place =:= #entering
 
@@ -367,8 +381,10 @@ typed Value subclass: BlueprintWalk
     ]
     purpose =:= "route" ifFalse: [
       hadFailed := self failures includesKey: self stageName
-      gaveUp := hadFailed ifTrue: [BlueprintPrompt cannotMendIn: text] ifFalse: [nil]
-      wrong := (self proposalProblemIn: text) notNil
+      // With a result, the agent says `stuck` instead.
+      says := hadFailed and: [(self formHere) isNil]
+      gaveUp := says ifTrue: [BlueprintPrompt cannotMendIn: text] ifFalse: [nil]
+      wrong := (self problemIn: text) notNil
       ^self withPlace: #worked
         |> withMisread: (wrong ifTrue: [self misread + 1] ifFalse: [0])
         |> withGaveUp: gaveUp
@@ -435,6 +451,7 @@ typed Value subclass: BlueprintWalk
       _ -> self comment
     ]
     self withStage: name
+      |> withVerdict: (self verdictOf: (self stageAt: name) in: outputs)
       |> withPull: pull
       |> withComment: written
       |> withReturned: returned
@@ -449,7 +466,9 @@ typed Value subclass: BlueprintWalk
 
   moved: to :: String reason: reason :: String -> BlueprintWalk =>
     from := self origin
-    here := (self withLastRoute: "{from} -> {to}: {reason}") withoutQuestion
+    here := (self withLastRoute: "{from} -> {to}: {reason}")
+      |> withVerdict: (self verdictLeadingTo: to)
+      |> withoutQuestion
     to =:= "end" ifTrue: [
       holder := self holderOf: self scope
       here := here withChecksPassed: 0 |> withPull: self pull begun
@@ -544,7 +563,7 @@ typed Value subclass: BlueprintWalk
       #mending -> self mend;
       #heeding -> self heed;
       #closing -> self close;
-      #worked -> self isToHeed ifTrue: [self heed] ifFalse: [self readProposal];
+      #worked -> self isToHeed ifTrue: [self heed] ifFalse: [self readAnswer];
       #gate -> self awaitGate;
       #finished -> FinishTask new;
       #foreign ->
@@ -609,7 +628,10 @@ typed Value subclass: BlueprintWalk
       worker: s worker
       purpose: #stage
       stage: s name
-      prompt: (BlueprintPrompt stage: (self told: s) facts: (self factsForWork: s))
+      prompt: (self
+        withForm: (BlueprintPrompt stage: (self told: s) facts: (self factsForWork: s))
+        of: s
+      )
       choices: #()
       child: child
       push: self push
@@ -655,7 +677,7 @@ typed Value subclass: BlueprintWalk
   /// Nothing is left but the pull request, or the end of the stage.
   awaitPullOr: text :: String -> Decision =>
     check := self pullCheckOf: (self stageAt: self stageName)
-    check isNil ifTrue: [^CompleteStage stage: self stageName outputs: #{"text" => text}]
+    check isNil ifTrue: [^self completeWith: text]
     pull := self pull
     (pull isOver or: [pull pulls isEmpty]) ifTrue: [
       said := pull pulls isEmpty
@@ -665,7 +687,7 @@ typed Value subclass: BlueprintWalk
             ifTrue: ["The service waited for the pull request: {pull ended}."]
             ifFalse: ["The service waited for the pull request, which is NOT green: {pull whyNow}."]
         ]
-      ^CompleteStage stage: self stageName outputs: #{"text" => "{text}\n\n{said}"}
+      ^self completeWith: "{text}\n\n{said}"
     ]
     wait := AwaitPull new: #{
       #stage => self stageName,
@@ -730,41 +752,24 @@ typed Value subclass: BlueprintWalk
   /// The same session goes on. The prompt has all that a new one needs.
   mend -> Decision =>
     s := self stageAt: self stageName
-    child := s run =:= #child
-    SendTurn
-      session: (child ifTrue: ["{s name}-{self attempt}"] ifFalse: [self scopeSession])
-      worker: s worker
-      purpose: #stage
-      stage: s name
+    self
+      turnOf: s
       prompt: (BlueprintPrompt mend: (self told: s) said: self.text facts: (self factsForWork: s))
-      choices: #()
-      child: child
-      push: nil
-      issue: nil
-      instructions: self talk ids
 
   /// Whether the stage's agent has to go on, since a person has said something. What holds the
   /// task comes first: nobody has let it go on.
   isToHeed -> Boolean =>
-    held := self blocked notNil or: [self gaveUp notNil or: [self pull isBlocked]]
+    held := self blocked notNil
+      or: [self gaveUp notNil or: [self pull isBlocked or: [self isStuck]]]
     (held or: [self talk waiting isEmpty]) ifTrue: [^false]
     (self stageAt: self stageName) scope isNil
 
   /// As `mend`.
   heed -> Decision =>
     s := self stageAt: self stageName
-    child := s run =:= #child
-    SendTurn
-      session: (child ifTrue: ["{s name}-{self attempt}"] ifFalse: [self scopeSession])
-      worker: s worker
-      purpose: #stage
-      stage: s name
+    self
+      turnOf: s
       prompt: (BlueprintPrompt heed: (self told: s) said: self.text facts: (self factsForWork: s))
-      choices: #()
-      child: child
-      push: nil
-      issue: nil
-      instructions: self talk ids
 
   // --- What is written to an issue ---
 
@@ -789,31 +794,189 @@ typed Value subclass: BlueprintWalk
       Result error: why -> why
     ]
 
-  /// The checks come after a proposal that can be used.
-  readProposal -> Decision =>
-    why := self misread > 0 ifTrue: [self proposalProblemIn: self.text] ifFalse: [nil]
-    why isNil ifTrue: [^self leaveWith: self.text]
+  // --- The result of a stage ---
+
+  /// The form in which the agent of the stage ends, or nil if it ends with any text.
+  formHere -> ResultForm | Nil =>
+    (self stageNamed: self stageName) match: [
+      s :: Stage -> ResultWays formOf: s;
+      _ -> nil
+    ]
+
+  /// What the agent of the stage said last, or nil if there is no form for it or it can't be read.
+  claim -> StageClaim | Nil =>
+    form := self formHere
+    form isNil ifTrue: [^nil]
+    (form read: self.text) match: [
+      Result ok: claim -> claim;
+      Result error: _ -> nil
+    ]
+
+  isStuck -> Boolean =>
+    said := self claim
+    said notNil and: [said isStuck]
+
+  /// `prompt` for a turn of `s`, with the form at its end, as the object is the end of the answer.
+  withForm: prompt :: String of: s :: Stage -> String =>
+    form := ResultWays formOf: s
+    form isNil ifTrue: [^prompt]
+    both := (self writerFor: s name) isNil
+      ifTrue: [""]
+      ifFalse: ["The block ```issue comes before this object, which is the last thing in the message."]
+    BlueprintPrompt paragraphs: #(prompt, "# The form of your answer", form text, both)
+
+  /// All that is wrong with what the agent of the stage said last, or nil. The proposal is looked
+  /// for in what the stage hands over, as that is what the service takes it from.
+  problemIn: text :: String -> String | Nil =>
+    form := self formHere
+    form isNil ifTrue: [^self proposalProblemIn: text]
+    (form read: text) match: [
+      Result ok: said ->
+        said isStuck ifTrue: [nil] ifFalse: [self proposalProblemIn: said handover];
+      Result error: why -> why
+    ]
+
+  /// What follows on an answer: the checks, if it can be used.
+  readAnswer -> Decision =>
+    why := self misread > 0 ifTrue: [self problemIn: self.text] ifFalse: [nil]
+    why isNil ifFalse: [^self askAgain: why]
+    said := self claim
+    said isNil ifTrue: [^self leaveWith: self.text]
+    said isStuck ifFalse: [^self leaveWith: said handover]
     s := self stageAt: self stageName
+    HoldTask
+      reason: "the agent of stage '{self stageName}' can't go on without a person: {said needs ifNil: [""] |> take: 1000}"
+      action: "do that if it is right, then retry the task: the agent goes on where it was, and is told that a person has let it go on. Or cancel it"
+      otherwise: (self
+        turnOf: s
+        prompt: (BlueprintPrompt
+          unstuck: (self told: s)
+          said: self.text
+          facts: (self factsForWork: s)
+        )
+      )
+
+  /// One more turn for the agent of `s`, in the session that it has.
+  turnOf: s :: Stage prompt: prompt :: String -> SendTurn =>
     child := s run =:= #child
-    again := SendTurn
+    SendTurn
       session: (child ifTrue: ["{s name}-{self attempt}"] ifFalse: [self scopeSession])
       worker: s worker
       purpose: #stage
       stage: s name
-      prompt: (BlueprintPrompt
-        propose: (self told: s)
-        said: self.text
-        why: why
-        facts: (self factsForWork: s)
-      )
+      prompt: (self withForm: prompt of: s)
       choices: #()
       child: child
       push: nil
       issue: nil
       instructions: self talk ids
+
+  /// The end of the stage, with its verdict if it has any.
+  completeWith: text :: String -> Decision =>
+    s := self stageAt: self stageName
+    said := self claim
+    verdict := said isNil
+      ifTrue: [(BlueprintCodec resultOf: s) isNil ifTrue: [nil] ifFalse: [self verdict]]
+      ifFalse: [said verdict]
+    outputs :: Dictionary := #{"text" => text}
+    verdict isNil ifFalse: [outputs := outputs at: "verdict" put: verdict]
+    CompleteStage stage: s name outputs: outputs
+
+  /// The verdict with which `s` ended with these `outputs`. A stage without any passes on the one
+  /// before it.
+  verdictOf: s :: Stage in: outputs :: Dictionary -> String | Nil =>
+    (BlueprintCodec resultOf: s) isNil ifTrue: [^self verdict]
+    (outputs at: "verdict" ifAbsent: [nil]) match: [
+      name :: String -> name;
+      _ -> s scope isNil ifTrue: [ResultWays ofPush: outputs asked: self push] ifFalse: [nil]
+    ]
+
+  /// The gate of the stage at which a person has just answered, or nil.
+  gatePassed -> String | Nil =>
+    self.passed =:= 0 ifTrue: [nil] ifFalse: [(self gates at: self.passed) name]
+
+  /// Whether a verdict leads on from here.
+  hasVerdicts -> Boolean =>
+    self.place =:= #done and: [(BlueprintCodec resultOf: (self stageAt: self stageName)) notNil]
+
+  /// The verdict that holds, or nil if the scope's worker has to say it.
+  verdictHere -> StageVerdict | Nil =>
+    s := self stageAt: self stageName
+    chosen := self.choice
+    chosen isNil ifFalse: [^ResultWays verdict: chosen name of: s]
+    (self.passed =:= 0 and: [self verdict notNil]) ifTrue: [^ResultWays verdict: self verdict of: s]
+    open := ResultWays of: s behind: self gatePassed
+    open size =:= 1 ifTrue: [open first] ifFalse: [nil]
+
+  /// The name of the verdict that holds once the work goes on at `to`. If something else led there,
+  /// such as a merge, it is the first that leads there too.
+  verdictLeadingTo: to :: String -> String | Nil =>
+    self hasVerdicts ifFalse: [^self verdict]
+    here := self verdictHere
+    (here notNil and: [here stage =:= to]) ifTrue: [^here name]
+    same := (ResultWays of: (self stageAt: self stageName) behind: nil)
+      detect: [:v :: StageVerdict | v stage =:= to]
+      ifNone: [nil]
+    same isNil ifTrue: [nil] ifFalse: [same name]
+
+  /// Where the verdict leads, or nil if it has to be asked for.
+  followVerdict -> Decision | Nil =>
+    here := self verdictHere
+    here isNil ifTrue: [
+      known := self verdict
+      (self.passed =:= 0 and: [known notNil]) ifFalse: [^nil]
+      ^HoldTask
+        reason: "the stage '{self stageName}' ended with the verdict '{known}', and its definition doesn't say where that leads"
+        action: "correct the definition for new tasks. This one can be sent back to a stage, or cancelled"
+        otherwise: nil
+    ]
+    chosen := self.choice
+    reason := chosen isNil
+      ifTrue: ["the verdict `{here name}`"]
+      ifFalse: ["the verdict `{here name}`: {chosen reason}"]
+    to := here stage
+    to isNil ifFalse: [^TakeTransition from: self origin to: to reason: reason]
+    opened := (self gateNamed: (here gate ifNil: [""])) ifNil: [^nil]
+    OpenGate
+      stage: self stageName
+      gate: opened name
+      prompt: (self promptOf: opened)
+      reason: (here when ifNil: [reason])
+
+  /// Which verdict holds, for the scope's worker.
+  verdictOptions -> List(RoutingOption) =>
+    open := ResultWays of: (self stageAt: self stageName) behind: self gatePassed
+    open collect: [:v :: StageVerdict |
+      leads := v stage =:= "end"
+        ifTrue: ["This part of the work ends then."]
+        ifFalse: ["The work goes on at `{v stage}` then."]
+      RoutingOption key: "verdict:{v name}" condition: "{v when ifNil: [""]} {leads}" trim
+    ]
+
+  /// The agent says it once more, or a person has to look.
+  askAgain: why :: String -> Decision =>
+    s := self stageAt: self stageName
+    isForm := (ResultWays formOf: s) notNil
+    prompt := isForm
+      ifTrue: [
+        BlueprintPrompt
+          restate: (self told: s)
+          said: self.text
+          why: why
+          facts: (self factsForWork: s)
+      ]
+      ifFalse: [
+        BlueprintPrompt
+          propose: (self told: s)
+          said: self.text
+          why: why
+          facts: (self factsForWork: s)
+      ]
+    again := self turnOf: s prompt: prompt
     self misread < BlueprintWalk maxRefused ifTrue: [^again]
+    what := isForm ifTrue: ["answers"] ifFalse: ["proposals for the issue"]
     HoldTask
-      reason: "the agent of stage '{self stageName}' gave {self misread} proposals for the issue that could not be used; the last: {why}"
+      reason: "the agent of stage '{self stageName}' gave {self misread} {what} that could not be used; the last: {why}"
       action: "look at its journal, then retry it to ask once more, or cancel it"
       otherwise: again
 
@@ -916,7 +1079,10 @@ typed Value subclass: BlueprintWalk
   /// What `gate` asks, with what the service does after a yes: an agent may have said it otherwise.
   promptOf: gate :: GateSpec -> String =>
     p := self duplicateAt: gate name
-    (p isNil or: [p issue isNil]) ifTrue: [^gate prompt]
+    said := self claim
+    asked := said isNil ifTrue: [""] ifFalse: [said questionText]
+    own := asked isEmpty ifTrue: [gate prompt] ifFalse: ["{gate prompt}\n\n{asked}"]
+    (p isNil or: [p issue isNil]) ifTrue: [^own]
     other := p duplicateOf
     line := other isNil
       ifTrue: [
@@ -925,12 +1091,14 @@ typed Value subclass: BlueprintWalk
       ifFalse: [
         "If you say yes, the service marks {p issue} as a duplicate of {other} in the issue tracker, which closes it. {self yesTo: gate}"
       ]
-    "{gate prompt}\n\n{line}"
+    "{own}\n\n{line}"
 
   yesTo: gate :: GateSpec -> String =>
+    "Only {self yesWords: gate} counts as one."
+
+  yesWords: gate :: GateSpec -> String =>
     named := (BlueprintCodec answersOf: gate) select: [:a :: String | self isYes: a at: gate]
-    words := (#("yes", "approved") ++ named) collect: [:a :: String | "'{a}'"]
-    "Only {words join: ", "} counts as one."
+    (#("yes", "approved") ++ named) collect: [:a :: String | "'{a}'"] |> join: ", "
 
   /// Why `answer` can't be taken at the gate that is open, as it is not clear whether an issue
   /// should be marked as a duplicate, or nil.
@@ -946,6 +1114,29 @@ typed Value subclass: BlueprintWalk
         "nothing is done yet, as it is not clear whether {p issue} should be closed as a duplicate of {p duplicateOf}. {self yesTo: found} If it is none, say 'no' and what is different"
       ]
       ifFalse: [nil]
+
+  /// What to tell a person whose `answer` is a question, or nil if it counts as an answer. That
+  /// is so at each gate that wants words and no decision, and for an answer that the gate lists.
+  questionHint: answer :: String -> String | Nil =>
+    (GateQuestion isQuestion: answer) ifFalse: [^nil]
+    self.place =:= #asking
+      ifTrue: [^GateQuestion hintAt: PushQuestion gate words: PushQuestion decides]
+    self.place =:= #gate ifFalse: [^nil]
+    found := self gates detect: [:g :: GateSpec | g name =:= self.gate] ifNone: [^nil]
+    listed := BlueprintCodec answersOf: found
+    (listed anySatisfy: [:a :: String | a trim lowercase =:= answer trim lowercase]) ifTrue: [^nil]
+    words := self decidesAt: found
+    words isNil ifTrue: [nil] ifFalse: [GateQuestion hintAt: found name words: words]
+
+  /// What decides at `gate`, or nil if it wants words: it lists no answers, and is not about a
+  /// duplicate.
+  decidesAt: gate :: GateSpec -> String | Nil =>
+    p := self duplicateAt: gate name
+    (p notNil and: [p duplicateOf notNil])
+      ifTrue: [^"{p issue} is closed as a duplicate only by {self yesWords: gate}"]
+    listed := BlueprintCodec answersOf: gate
+    listed isEmpty ifTrue: [^nil]
+    "it lists the answers {(listed collect: [:a :: String | "'{a}'"]) join: ", "}"
 
   /// The failures that `names` still have to mend.
   failureFacts: names :: List(String) -> List(String) =>
@@ -989,11 +1180,11 @@ typed Value subclass: BlueprintWalk
         reason: "the pull request is not green: {self pull whyNow}"
     ]
     options := self options
-    chosen := self.choice ifNil: [
-      options size =:= 1
-        ifTrue: [RoutingChoice key: options first key reason: "there is no other way"]
-        ifFalse: [nil]
+    self hasVerdicts ifTrue: [
+      way := self followVerdict
+      way isNil ifFalse: [^way]
     ]
+    chosen := self hasVerdicts ifTrue: [nil] ifFalse: [self onlyWayIn: options]
     chosen isNil ifFalse: [^self follow: chosen]
     ask := SendTurn
       session: self scopeSession
@@ -1017,6 +1208,14 @@ typed Value subclass: BlueprintWalk
       reason: "its agent gave {self.refused} answers that could not be used when asked how to go on after '{self origin}'; the last: {self.refusal ifNil: [""]}"
       action: "look at its journal, then retry it to ask once more, or cancel it"
       otherwise: ask
+
+  /// What the scope's worker has chosen, or the way that needs no choice.
+  onlyWayIn: options :: List(RoutingOption) -> RoutingChoice | Nil =>
+    self.choice ifNil: [
+      options size =:= 1
+        ifTrue: [RoutingChoice key: options first key reason: "there is no other way"]
+        ifFalse: [nil]
+    ]
 
   follow: chosen :: RoutingChoice -> Decision =>
     opened := chosen isGate
@@ -1045,7 +1244,10 @@ typed Value subclass: BlueprintWalk
       stage: self stageName
       name: self.gate
       prompt: (self promptOf: found)
-      outputs: found outputs
+      outputs: ((self decidesAt: found) isNil
+        ifTrue: [found outputs]
+        ifFalse: [GateQuestion ruleAfter: found outputs]
+      )
       reason: self.gateReason
       event: self.gateEvent
       answers: (BlueprintCodec answersOf: found)
@@ -1068,6 +1270,7 @@ typed Value subclass: BlueprintWalk
     self gatesLeft detect: [:g :: GateSpec | g when isNil] ifNone: [nil]
 
   options -> List(RoutingOption) =>
+    self hasVerdicts ifTrue: [^self verdictOptions]
     judged := self gatesLeft takeWhile: [:g :: GateSpec | g when notNil]
     gates := judged collect: [:g :: GateSpec |
       RoutingOption key: "gate:{g name}" condition: "a person has to decide first. {g when}"
