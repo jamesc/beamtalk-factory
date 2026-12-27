@@ -543,7 +543,8 @@ What stays open:
 - **Other filters than Git LFS.** The program of such a filter, like `git-crypt`, comes from the
   clone's settings, so it isn't started. A file with one counts as changed once it is written again, even
   with the same contents. A clone in git's newer format `reftable` can't be read, so for a check its commit is unknown.
-- **Deleting on macOS.** Its `rm` was not examined for such a swap; there, it rests on nothing running.
+- **Deleting on macOS.** A test with such a swap passes there too, but how its `rm` goes through directories was not
+  examined. So there it rests on nothing running.
 
 ### Tasks that wait for others
 
