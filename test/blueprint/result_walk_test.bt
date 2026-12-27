@@ -1,0 +1,388 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The way through a blueprint whose stages end with a verdict, for the example of
+/// docs/stage-contract.md, without the checks of its verdicts.
+TestCase subclass: ResultWalkTest
+
+  verdict: name to: target => self verdict: name to: target with: #{}
+
+  /// `target` is `gate:<name>` or a stage.
+  verdict: name to: target with: more =>
+    isGate := target startsWith: "gate:"
+    #{
+      "name" => name,
+      "stage" => (isGate ifTrue: [nil] ifFalse: [target]),
+      "gate" => (isGate ifTrue: [target drop: 5] ifFalse: [nil]),
+      "when" => "It is {name}."
+    } merge: more
+
+  gives: kind verdicts: verdicts =>
+    self gives: kind verdicts: verdicts gates: #()
+
+  gives: kind verdicts: verdicts gates: gates =>
+    #{"result" => #{"gives" => kind, "verdicts" => verdicts}, "gates" => gates}
+
+  triage =>
+    result := self
+      gives: "task"
+      verdicts: #(
+        self verdict: "clear" to: "record",
+        self verdict: "has" to: "end",
+        self verdict: "duplicate" to: "gate:duplicate",
+        self verdict: "unclear" to: "gate:clarify",
+        self verdict: "closed" to: "record" with: #{"after" => "duplicate"},
+        self verdict: "dropped" to: "end" with: #{"after" => "clarify"}
+      )
+      gates: #(
+        GraphFixture gate: "duplicate" when: "Another issue asks for the same.",
+        GraphFixture gate: "clarify" when: "It is unclear."
+      )
+    GraphFixture
+      scope: "triager"
+      start: "look"
+      stages: #(
+        GraphFixture
+          leaf: "look"
+          worker: "triager"
+          to: #(#("end", "It is there."), #("record", "Anything else."))
+          with: result,
+        GraphFixture
+          leaf: "record"
+          worker: "clerk"
+          to: "end"
+          with: #{
+            "issueWrite" => #{"proposal" => "look", "duplicate" => "duplicate", "plan" => nil}
+          }
+      )
+
+  build =>
+    GraphFixture
+      scope: "coder"
+      start: "code"
+      stages: #(
+        GraphFixture
+          leaf: "code"
+          worker: "coder"
+          to: "open"
+          with: (self gives: "commits" verdicts: #(self verdict: "done" to: "open")),
+        GraphFixture
+          leaf: "open"
+          worker: "publisher"
+          to: #(#("code", "Something has to change."), #("end", "It is over."))
+          with: (self
+            gives: nil
+            verdicts: #(
+              self verdict: "pushed" to: "end",
+              self verdict: "declined" to: "end",
+              self verdict: "refused" to: "code"
+            )
+          )
+      )
+
+  walk =>
+    triaged := self
+      gives: nil
+      verdicts: #(
+        self verdict: "clear" to: "plan",
+        self verdict: "has" to: "end",
+        self verdict: "closed" to: "end",
+        self verdict: "dropped" to: "end"
+      )
+    planned := self
+      gives: "plan"
+      verdicts: #(
+        self verdict: "ready" to: "build",
+        self verdict: "undecided" to: "gate:decide",
+        self verdict: "dropped" to: "end" with: #{"after" => "decide"}
+      )
+      gates: #(GraphFixture gate: "decide" when: "It is not decided.")
+    built := self
+      gives: nil
+      verdicts: #(self verdict: "pushed" to: "verify", self verdict: "declined" to: "end")
+    found := self
+      gives: "findings"
+      verdicts: #(self verdict: "clean" to: "end", self verdict: "mend" to: "build")
+    self walkOf: (GraphFixture
+      scope: "foreman"
+      start: "triage"
+      stages: #(
+        GraphFixture
+          nested: "triage"
+          scope: self triage
+          to: #(#("end", "Nothing to do."), #("plan", "Anything else."))
+          with: triaged,
+        GraphFixture
+          leaf: "plan"
+          worker: "planner"
+          to: #(#("end", "It is not wanted."), #("build", "It can be done."))
+          with: planned,
+        GraphFixture
+          nested: "build"
+          scope: self build
+          to: #(#("end", "No pull request."), #("verify", "It is open."))
+          with: built,
+        GraphFixture
+          leaf: "verify"
+          worker: "reviewer"
+          to: #(#("build", "There is a mistake."), #("end", "There is none."))
+          with: found
+      )
+    )
+
+  walkOf: data => (GraphFixture walk: data) withRequest: "Fix ENG-7"
+
+  issue => "```issue\n\{""issue"": ""ENG-7""}\n```"
+
+  /// What an agent says, with `text` before the object.
+  say: text with: object => "{text}\n\n```json\n{Json generate: object}\n```"
+
+  look: verdict => self look: verdict with: #{}
+
+  look: verdict with: more =>
+    self say: self issue with: (#{"verdict" => verdict, "task" => "An export."} merge: more)
+
+  plan: verdict => self plan: verdict with: #{}
+
+  plan: verdict with: more =>
+    self say: "Write it." with: (#{"verdict" => verdict, "files" => #{}} merge: more)
+
+  question =>
+    #{"questions" => #(#{"question" => "As CSV?", "suggest" => "Yes."})}
+
+  log: played => played first
+
+  prompts: played => played last
+
+  play: script => WalkPlayer play: self walk script: script
+
+  ways: played => played first select: [:line | line includesSubstring: " -> "]
+
+  /// The outputs with which `name` ended last.
+  outputs: name in: played =>
+    #[_, events, _, _] := played
+    ended := events select: [:e | e kind =:= #StageCompleted and: [(e data at: "stage") =:= name]]
+    ended last data at: "outputs"
+
+  toThePush =>
+    #{
+      "stage look" => #(self look: "clear"),
+      "stage record" => #("Written."),
+      "stage plan" => #(self plan: "ready"),
+      "stage code" => #(self say: "Did it." with: #{"verdict" => "done"})
+    }
+
+  /// The walk at the stage that pushes, which has ended with `outputs`.
+  pushed: outputs =>
+    #[_, _, walk, _] := self play: self toThePush
+    walk applying: (JournalEvent stageCompleted: "open" outputs: outputs)
+
+  /// Nobody is asked which way to go, and what the service does passes the verdict on.
+  testVerdictsLeadThroughTheWholeBlueprint =>
+    played := self play: self toThePush
+    self
+      assert: played first
+      equals: #(
+        "start -> triage",
+        "enter triage 1 scope",
+        "start -> look",
+        "enter look 1 inline",
+        "stage look by triager in triage/1",
+        "complete look: {self issue}\n\nWhat is asked for: An export.",
+        "look -> record",
+        "enter record 1 child",
+        "stage record by clerk in record-1",
+        "complete record: Written.",
+        "record -> end",
+        "complete triage: Written.",
+        "triage -> plan",
+        "enter plan 1 child",
+        "stage plan by planner in plan-1",
+        "complete plan: Write it.",
+        "plan -> build",
+        "enter build 1 scope",
+        "start -> code",
+        "enter code 1 inline",
+        "stage code by coder in build/1",
+        "complete code: Did it.",
+        "code -> open",
+        "enter open 1 child",
+        "stage open by publisher in open-1"
+      )
+    self
+      assert: ((self outputs: "look" in: played) at: "verdict")
+      equals: "clear"
+    self
+      assert: ((self outputs: "triage" in: played) at: "verdict")
+      equals: "clear"
+    self deny: ((self outputs: "record" in: played) includesKey: "verdict")
+    pushed := self pushed: #{"text" => "It is open.", "commit" => "c1", "pullRequest" => "u"}
+    finding := #{"must" => true, "where" => "a.py:3", "what" => "It is empty."}
+    clean := #{"verdict" => "clean", "findings" => #(finding merge: #{"must" => false})}
+    played := WalkPlayer
+      play: pushed
+      script: #{
+        "stage verify" => #(
+          self say: "" with: #{"verdict" => "mend", "findings" => #(finding)},
+          self say: "" with: clean
+        ),
+        "stage code" => #(self say: "Mended." with: #{"verdict" => "done"})
+      }
+    self
+      assert: (self ways: played)
+      equals: #(
+        "open -> end", "build -> verify", "verify -> build", "start -> code", "code -> open"
+      )
+    self
+      assert: ((self outputs: "verify" in: played) at: "text")
+      equals: "Has to be mended:\n- a.py:3: It is empty."
+
+  /// What the service has done says which of the three holds. Own words only a model can read.
+  testAPushHasAVerdictOfItsOwn =>
+    refused := self pushed: #{"text" => "A secret is in it.", "returned" => true}
+    self assert: refused next to equals: "code"
+    asked := PushQuestion new: #{
+      #commit => "c1",
+      #repository => "acme/app",
+      #branch => "b",
+      #prompt => "Push?"
+    }
+    #[_, _, there, _] := self play: self toThePush
+    waiting := there applying: ((asked eventIn: "open") stamped: 9 task: "t" at: 1)
+    say := [:text |
+      answer := JournalEvent gateAnswered: "push" answer: text who: "ann" through: "a test"
+      (waiting applying: answer)
+        applying: (JournalEvent stageCompleted: "open" outputs: #{"text" => "Ann: {text}"})
+    ]
+    declined := say value: "No"
+    self assert: declined next to equals: "end"
+    #[log, _, _, _] := WalkPlayer play: declined script: #{}
+    self assert: (log take: 3) equals: #("open -> end", "complete build: Ann: No", "build -> end")
+    own := say value: "Not like this, rename it."
+    self assert: own next worker equals: "coder"
+    self assert: own next choices equals: #("verdict:pushed", "verdict:declined", "verdict:refused")
+    #[log, _, _, _] := WalkPlayer
+      play: own
+      script: #{"route open" => #(WalkPlayer choose: "verdict:refused")}
+    self
+      assert: log
+      equals: #(
+        "route open by coder in build/1", "open -> code", "enter code 2 inline",
+        "stage code by coder in build/1"
+      )
+
+  /// The agent opens it, and what it asks the owner is there too. Then the scope's worker says
+  /// which verdict holds, and the stage around it takes that over.
+  testBehindAGateTheScopesWorkerSaysWhichVerdictHolds =>
+    script := #{
+      "stage look" => #(self look: "unclear" with: self question),
+      "gate clarify" => #("Leave it."),
+      "route look" => #(WalkPlayer choose: "end", WalkPlayer choose: "verdict:dropped")
+    }
+    #[log, events, _, prompts] := self play: script
+    self
+      assert: (log drop: 6)
+      equals: #(
+        "open clarify",
+        "wait at clarify",
+        "route look by triager in triage/1",
+        "route look by triager in triage/1",
+        "look -> end",
+        "complete triage: {self issue}\n\nWhat is asked for: An export.\n\nQuestions for the owner:\n- As CSV?\n  Suggested: Yes.",
+        "triage -> end",
+        "finish"
+      )
+    opened := (events select: [:e | e kind =:= #GateOpened]) first data
+    self
+      assert: (opened at: "prompt")
+      equals: "May clarify pass?\n\nQuestions for the owner:\n- As CSV?\n  Suggested: Yes."
+    self
+      assert: (opened at: "reason")
+      equals: "It is unclear."
+    self assert: (prompts last
+      includesSubstring: "- `verdict:has`: It is has. This part of the work ends then."
+    )
+    self assert: (prompts last includesSubstring: "`verdict:clear`")
+    self assert: (prompts last includesSubstring: "> Leave it.")
+    self deny: (prompts last includesSubstring: "verdict:closed")
+    self deny: (prompts last includesSubstring: "verdict:unclear")
+
+  testAnAnswerThatCanNotBeReadIsAskedForAgainThreeTimes =>
+    long := "x" repeat: MessageText maxBytes
+    cut := MessageText cut: (self say: long with: #{"verdict" => "ready"}) to: MessageText maxBytes
+    script := self toThePush at: "stage plan" put: #("Done.", self plan: "undecided", cut)
+    #[log, _, walk, prompts] := self play: script
+    self
+      assert: (log drop: 14)
+      equals: #(
+        "stage plan by planner in plan-1", "stage plan by planner in plan-1",
+        "stage plan by planner in plan-1",
+        "hold: the agent of stage 'plan' gave 3 answers that could not be used; the last: the message was longer than 32 KiB, so its end with the object was cut off; say the same in less"
+      )
+    again := prompts at: prompts size - 1
+    self assert: (again includesSubstring: "can't use your answer: the message doesn't end with")
+    self assert: (prompts last includesSubstring: "`undecided` asks the owner")
+    self assert: (prompts last
+      includesSubstring: "- `undecided`: It is undecided. Add the `questions`."
+    )
+    self deny: (prompts last includesSubstring: "`dropped`")
+    // After a retry it is asked once more, and any good answer goes on.
+    #[log, _, _, _] := WalkPlayer
+      play: (walk applying: (self turn: (self plan: "ready") of: "plan"))
+      script: #{}
+    self assert: (log take: 2) equals: #("complete plan: Write it.", "plan -> build")
+
+  turn: text of: stage =>
+    usage := #{"inputTokens" => 0, "outputTokens" => 0, "totalTokens" => 0}
+    (JournalEvent runTurnCompleted: "r" turn: 1 usage: usage transcript: nil text: text)
+      asked: #stage
+      stage: stage
+
+  /// The block for the issue and the object are both read, and the prompt says which comes last.
+  testTheProposalForTheIssueComesBeforeTheObject =>
+    without := self say: "Found it." with: #{"verdict" => "clear", "task" => "An export."}
+    #[_, _, walk, prompts] := self play: #{
+      "stage look" => #(without, self look: "clear"),
+      "stage record" => #("Written.")
+    }
+    self assert: (prompts first includesSubstring: "The block ```issue comes before this object")
+    self assert: ((prompts at: 2) includesSubstring: "can't use your answer: there is no block")
+    self assert: (walk orderFor: (walk stageNamed: "record")) issue equals: "ENG-7"
+
+  /// It holds the task at any stage, not only after a check. The agent goes on where it was.
+  testAnAgentThatIsStuckHoldsTheTask =>
+    stuck := self say: "I tried." with: #{"verdict" => "stuck", "needs" => "Install jq."}
+    #[log, _, walk, _] := self play: (self toThePush at: "stage look" put: #(stuck))
+    self
+      assert: log last
+      equals: "hold: the agent of stage 'look' can't go on without a person: Install jq."
+    // What a person says meanwhile doesn't let it go on.
+    told := walk applying: ((JournalEvent instructionGiven: "Hurry." who: "ann" through: "a test")
+      stamped: 5
+      task: "t"
+      at: 1
+    )
+    self assert: (told next isKindOf: HoldTask)
+    again := walk next otherwise
+    self assert: again session equals: "triage/1"
+    self assert: (again prompt includesSubstring: "A person has looked at it since")
+    self assert: (again prompt includesSubstring: "End your message with one JSON object")
+    after := walk applying: (self turn: (self look: "clear") of: "look")
+    self assert: (after next isKindOf: CompleteStage)
+
+  /// It can only come from an earlier build or another definition.
+  testAVerdictWithoutAWayHoldsTheTask =>
+    #[_, _, there, _] := self play: self toThePush
+    lost := there applying: (JournalEvent
+      stageCompleted: "open"
+      outputs: #{"text" => "?", "verdict" => "other"}
+    )
+    self assert: (lost next isKindOf: HoldTask)
+    self assert: (lost next reason includesSubstring: "ended with the verdict 'other'")
+
+  /// Values of an earlier build have no such field until they are read again.
+  testAWalkOfAnEarlierBuildGoesOn =>
+    walk := GraphFixture walk: GraphFixture example
+    older := GraphFixture walk: walk without: #verdict
+    self assert: older verdict equals: nil
+    self assert: (older next =:= walk next)
