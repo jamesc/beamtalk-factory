@@ -17,6 +17,7 @@ ContainerProgramsCase subclass: ContainerKeysPodmanTest
       #testAKeyArrivesOnlyAtItsHost => 180000,
       #testNoWayAroundLeadsAKeyElsewhere => 180000,
       #testAKeyIsNotThereForAWorkerWithoutIt => 180000,
+      #testAKeyInAnotherHeader => 180000,
       #testAKeyIsNowhereToBeRead => 180000,
       #testAHostThatRepeatsTheRequestGivesTheKeyAway => 180000
     }
@@ -37,6 +38,8 @@ ContainerProgramsCase subclass: ContainerKeysPodmanTest
     #{
       "A_KEY" => "made-up-key-for-a-0123456789",
       "NPM_TOKEN" => "made-up-key-for-npm-0123456789",
+      "X_KEY" => "made-up-key-for-x-0123456789",
+      "LOGIN" => "made-up-key-for-login-0123456789",
       "SEEN" => "made-up-and-visible-0123456789"
     }
 
@@ -58,8 +61,17 @@ ContainerProgramsCase subclass: ContainerKeysPodmanTest
 
   start: script :: String keys: names :: List(String) -> ContainerProgram =>
     keys := ContainerKeys
-      hosts: #{"A_KEY" => "key.example.com", "NPM_TOKEN" => "registry.npmjs.org"}
+      hosts: #{
+        "A_KEY" => "key.example.com",
+        "NPM_TOKEN" => "registry.npmjs.org",
+        "X_KEY" => "x.example.com",
+        "LOGIN" => "login.example.com"
+      }
       visible: #("SEEN")
+      headers: #{
+        "X_KEY" => (KeyHeader from: "x-api-key: \{key}") unwrap,
+        "LOGIN" => (KeyHeader from: "Authorization: Basic me:\{key}") unwrap
+      }
     box := self box withNono: self nono
       |> withUpstream: "{self standInAddress}:9100"
       |> withHosts: #("other.example.com")
@@ -77,14 +89,17 @@ ContainerProgramsCase subclass: ContainerKeysPodmanTest
     (said select: [:line | line startsWith: "\{"]) collect: [:line |
       seen :: Dictionary := (Json parse: line) unwrap
       headers :: List(String) := seen at: "headers" ifAbsent: [#()]
-      sent := headers select: [:each | each lowercase startsWith: "authorization: "]
+      sent := headers select: [:each | each lowercase matchesRegex: "^(authorization|x-api-key): "]
       host := ((seen at: "host" ifAbsent: ["?"]) split: ":") first
       request := (seen at: "request" ifAbsent: [line]) replaceFirst: " HTTP/1.1" with: ""
       self named: "{host} {request} {sent join: " and "}"
     ]
 
+  /// How the key `LOGIN` is sent.
+  login -> String => "me:{self values at: "LOGIN"}" asBase64
+
   named: text :: String -> String =>
-    shown := KeyPlaceholder namedIn: text
+    shown := (KeyPlaceholder namedIn: text) replaceAll: self login with: "<me and LOGIN>"
     self values keysAndValuesDo: [:name :value | shown := shown replaceAll: value with: "<{name}>"]
     shown replaceAll: "Authorization: Bearer" with: "has" |> trim
 
@@ -116,12 +131,31 @@ ContainerProgramsCase subclass: ContainerKeysPodmanTest
       assert: self arrived
       equals: #(
         "key.example.com GET /bearer has <A_KEY>", "key.example.com GET /nothing has <A_KEY>",
-        "key.example.com GET /?key=(placeholder for A_KEY) has <A_KEY>",
+        "key.example.com GET /?key=(placeholder for A_KEY) has <A_KEY> and x-api-key: (placeholder for A_KEY)",
         "other.example.com GET /bearer has (placeholder for A_KEY)",
         "key.example.com GET /to/other.example.com/ has <A_KEY>",
         "other.example.com GET / has (placeholder for A_KEY)",
         "key.example.com GET /to/evil.example.com/ has <A_KEY>",
         "registry.npmjs.org GET /package has <NPM_TOKEN>"
+      )
+
+  /// What the program itself sent in that header doesn't arrive.
+  testAKeyInAnotherHeader =>
+    self isReady ifFalse: [^self skip: self why]
+    codes := self saidOf: #(
+      "{self get} -H ""X-Api-Key: $X_KEY"" -H 'x-api-key: mine' https://x.example.com/1",
+      "{self get} {self bearer} https://x.example.com/2",
+      "{self get} -u ""you:$LOGIN"" https://login.example.com/3"
+    )
+    self
+      assert: codes
+      equals: #("200", "200", "200")
+    self
+      assert: self arrived
+      equals: #(
+        "x.example.com GET /1 x-api-key: <X_KEY>",
+        "x.example.com GET /2 x-api-key: <X_KEY> and has (placeholder for A_KEY)",
+        "login.example.com GET /3 Authorization: Basic <me and LOGIN>"
       )
 
   /// Its nono has only those of its worker, whatever else the operator listed.
@@ -196,8 +230,11 @@ ContainerProgramsCase subclass: ContainerKeysPodmanTest
     said := inside ++ (outside join: "\n")
     seen := self values values select: [:value | said includesSubstring: value]
     self assert: seen equals: #(self values at: "SEEN")
+    self deny: (said includesSubstring: self login)
     self assert: (inside includesSubstring: (self values at: "SEEN"))
-    self assert: (KeyPlaceholder namesIn: inside) sort equals: #("A_KEY", "NPM_TOKEN")
+    self
+      assert: (KeyPlaceholder namesIn: inside) sort
+      equals: #("A_KEY", "LOGIN", "NPM_TOKEN", "X_KEY")
     self assert: ((outside at: 3) includesSubstring: "BEGIN CERTIFICATE")
 
   /// nono doesn't look into answers. So this is what the operator trusts the host with.

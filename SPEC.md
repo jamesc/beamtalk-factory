@@ -556,7 +556,8 @@ duplicate needs a clear yes at the gate, in the same visit of the stage; the que
 
 **What a person changes meanwhile** stays. The proposal says which status and labels the agent has seen. The job reads the issue
 right before it writes. If the status is neither the one seen nor the one wanted, it is left; if the labels aren't those seen, and
-not as wanted already, all labels are left. The outputs say so. What an agent says it has seen can be wrong; then too little is written
+not as wanted already, all labels are left. Linear's tools for agents show a label of a group as `Issue Type › Feature` and its API
+as `Feature`, so only the last part of a label counts. The outputs say so. What an agent says it has seen can be wrong; then too little is written
 and never too much. Linear has no change under a condition, so a person's change in the moment between reading and writing is overwritten.
 
 **The key.** `issues: linear: {token, team}` in the operator's permissions file names the variable and the one team. The

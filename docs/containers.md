@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, the settings, and the way of a task's checks and setup commands into containers. Of step 6 there are placeholders for keys that are sent as `Authorization: Bearer`. Nobody can use them yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, the settings, and the way of a task's checks and setup commands into containers. Of step 6 there are placeholders for keys that are sent in a header. Nobody can use them yet. See the [steps](#steps).
 
 ## The owner's decisions
 
@@ -277,10 +277,13 @@ anywhere else. It looks like `factory-placeholder-LINEAR_KEY-<32 digits>`. Where
 
 **nono doesn't look for the placeholder.** I had written that it puts the key in the place of one. Only `nono run` does, which starts the
 program itself. `nono proxy`, which we use, sets one
-header, `Authorization: Bearer <key>`, on *each* request to the key's host, whatever the program sent, and on no other request (tried).
+header on *each* request to the key's host, whatever the program sent, and on no other request (tried).
 From that follows:
 
-- **Only this form works.** A key in another header, as `Basic`, in a URL or in the body arrives as the placeholder, and the host refuses it.
+- **The operator says which header**, with `send` beside `host`. Without it, that is `Authorization: Bearer {key}`. `send` has the header's name and a
+  value with one `{key}`, such as `"x-api-key: {key}"` or `"Authorization: Basic user:{key}"`, which the service encodes. What the
+  program itself sent in that header is dropped (tried). Headers that say more than who is asking are refused, such as `Host`, `Cookie` and `Content-Length`.
+- **A key in a URL or in the body doesn't work**, nor in another header than that. It arrives as the placeholder, and the host refuses it.
   A setup command that has such a key in a URL is refused before the task starts. Other forms can't be seen beforehand.
 - **One key for each host and start.** With two, nono refuses all. So a program that would get two is refused before it starts. Setup
   commands get the secrets of all workers in the workspace, so this counts for all of those together. `factory check` refuses such a
@@ -320,7 +323,7 @@ From that follows:
   is a file that Codex renews itself, so the agent could read it. That comes later, if it is wanted.
 
 **Claude's sign-in without a browser.** You run `claude setup-token` once on your own computer and give the result to the service
-on the server like any key. Claude Code sends the placeholder, and nono the token instead (tried with a made-up
+on the server like any key. Claude Code sends the placeholder, and nono sends the token instead (tried with a made-up
 token; the lifetime of a year is read). There is no login file on the server, and nothing to renew before that year is over.
 
 One thing to build around: with a key that is refused, Claude Code tried 7 times within about 40 seconds, with ever longer
@@ -350,6 +353,7 @@ containers:
   keys:                               # where each may be sent
     CLAUDE_CODE_OAUTH_TOKEN: {host: api.anthropic.com}
     LINEAR_KEY: {host: mcp.linear.app}
+    API_KEY: {host: api.example.com, send: "x-api-key: {key}"}
     TOOL_KEY: {visible: true}         # no host: the agent can read this one
 workers:
   coder:
