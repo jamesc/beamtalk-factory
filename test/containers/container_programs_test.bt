@@ -107,7 +107,10 @@ ContainerProgramsCase subclass: ContainerProgramsTest
       box withKey: "t-1:/etc",
       box withKey: "none",
       box withRoot: self base ++ "/w:s",
-      box withRoot: "ws"
+      box withRoot: "ws",
+      box withNono: "localhost/factory-nono",
+      box withHosts: #("*.example.com"),
+      box withUpstream: "proxy:80"
     )
     refused do: [:each | self errorOf: ((self programsWith: each) start: (self startOf: "true"))]
     self assert: (self calls: "run") equals: #()
@@ -140,6 +143,116 @@ ContainerProgramsCase subclass: ContainerProgramsTest
 
   testWithoutABoxNothingStarts =>
     self errorOf: ((ContainerPrograms new: #{#data => self base}) start: (self startOf: "true"))
+
+  // --- With nono ---
+  nonoImage -> String => "cd" repeat: 32
+
+  withNono -> ContainerPrograms =>
+    self programsWith: ((self box withNono: self nonoImage) withHosts: #("docs.rs"))
+
+  testAWorkerWithNonoHasOnlyThatWay =>
+    program := self start: (self startOf: "echo $https_proxy $SSL_CERT_FILE") by: self withNono
+    self assert: (self runningIn: self programs) >= 1
+    end := self endOf: program
+    self assert: end exitCode equals: 0
+    said := (self calls: "run") last
+    net := program name
+    #(
+      "--network={net}",
+      "--add-host=nono:10.89.1.2",
+      "--dns=127.0.0.1",
+      "--volume={program folder}/ca.pem:/run/factory-ca.pem:ro,nosuid,nodev,noexec"
+    )
+      do: [:word | self assert: (said includesSubstring: " {word} ")]
+    self deny: (said includesSubstring: "--network=none")
+    #[way, ca] := (self printed first split: " ") asArray
+    self assert: (way matchesRegex: "^http://nono:[0-9a-f]\{64}@nono:8080\\z")
+    self assert: ca equals: "/run/factory-ca.pem"
+    // The password is on no command line.
+    password := (way drop: 12) take: 64
+    all := (File readAll: self.tmpDir ++ "/state/calls") unwrap
+    self deny: (all includesSubstring: password)
+    // Its network leads nowhere, and is gone with it.
+    self assert: (all includesSubstring: "network create --internal --disable-dns --label=factory.task={self.mark} {net} "
+    )
+    self deny: (self isThere: "{self.tmpDir}/state/{net}.net")
+    self deny: (self isThere: "{self.tmpDir}/state/{net}-nono.label")
+
+  testWhatNonoItselfMayDo =>
+    self endOf: (self start: (self startOf: "true") by: self withNono)
+    said := (self calls: "create") first
+    #(
+      "--cap-drop=all",
+      "--read-only",
+      "--security-opt=no-new-privileges",
+      "--user=1000:1000",
+      "--network=factory-outside",
+      "--memory=536870912",
+      "--env=NONO_NO_UPDATE_CHECK=1",
+      "--label=factory.task={self.mark}",
+      "--pull=never",
+      self nonoImage
+    )
+      do: [:word | self assert: (said includesSubstring: " {word} ")]
+    // Only the container that sets the rules has a right, and it ends before the worker starts.
+    self deny: (said includesSubstring: "--cap-add")
+    #[rules, worker] := (self calls: "run") asArray
+    self assert: (rules includesSubstring: " --cap-add=NET_ADMIN ")
+    self deny: (worker includesSubstring: "--cap-add")
+
+  testNothingStartsWithoutItsLineToNono =>
+    #("no-network", "no-create", "no-start", "no-rules") do: [:problem |
+      self tell: problem text: ""
+      // Its network can only be looked for once Podman works again.
+      File delete: self.tmpDir ++ "/state/no-network"
+      problem =:= "no-network" ifFalse: [
+        why := (self errorOf: (self withNono start: (self startOf: "echo ran"))) hint
+        self assert: (why includesSubstring: "podman")
+        File delete: "{self.tmpDir}/state/{problem}"
+      ]
+    ]
+    self deny: ((self calls: "run") anySatisfy: [:each | each includesSubstring: self image])
+    self assert: (File listDirectory: self base ++ "/containers") unwrap equals: #()
+    self assert: self networks equals: #("factory-outside.net")
+
+  networks -> List(String) =>
+    (File listDirectory: self.tmpDir ++ "/state") unwrap select: [:each | each endsWith: ".net"]
+
+  /// Then it wouldn't look into connections, and say nothing.
+  testNothingStartsIfNonoHasNoCertificate =>
+    self tell: "no-ca" text: ""
+    self tell: "log" text: "nono: cannot write its files"
+    folder := self base ++ "/containers/x"
+    self assertOk: (File mkdirAll: folder)
+    line := NonoLine new: #{
+      #podman => self podman,
+      #name => "factory-x",
+      #folder => folder,
+      #box => self box,
+      #image => self nonoImage,
+      #patienceMs => 200
+    }
+    why := line start error
+    self assert: (why includesSubstring: "nono gave no certificate: nono: cannot write its files")
+    // The kernel had its rules before anybody waited.
+    #[rules] := (self calls: "run") asArray
+    self assert: (rules includesSubstring: "nft --file")
+    self assert: (self podman remove: "factory-x" network: true)
+    self assert: self networks equals: #("factory-outside.net")
+
+  testAHostThatWasRefusedIsNoted =>
+    self
+      tell: "log"
+      text: "x INFO proxy request denied mode=external host=evil.example.com port=443 decision=deny\n"
+    failed := self endOf: (self start: (self startOf: "exit 1") by: self withNono)
+    self assert: (failed note includesSubstring: "evil.example.com")
+
+  testStopRemovesTheNetworksToo =>
+    program := self start: (self startOf: "exec sleep 600") by: self withNono
+    program group kill
+    self assert: (self programs stop: self.mark)
+    self assert: self networks equals: #("factory-outside.net")
+    self assert: (self runningIn: self programs) equals: 0
 
   // --- How it ends ---
   testAProgramThatRunsHasNotEnded =>

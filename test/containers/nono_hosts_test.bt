@@ -1,0 +1,86 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The list of hosts, and what nono and the kernel are told of it.
+TestCase subclass: NonoHostsTest
+
+  testOnlyTheNameOfAHostIsOne =>
+    #("docs.rs", "a-b.example.com", "x.co", "1.example.com")
+      do: [:host | self assert: (NonoHosts problemOf: host) equals: nil]
+    #(
+      "",
+      "localhost",
+      "*.example.com",
+      "1.1.1.1",
+      "docs.rs:8443",
+      "https://docs.rs",
+      "Docs.rs",
+      "docs.rs/",
+      "docs.rs.",
+      ".docs.rs",
+      "-a.com",
+      "a..com",
+      "docs.rs\n",
+      "a b.com",
+      "[::1]",
+      "a_b.com",
+      ("a" repeat: 64) ++ ".com",
+      ("a." repeat: 130) ++ "com"
+    )
+      do: [:host | self assert: (NonoHosts problemOf: host) notNil]
+
+  /// The method that each host in a profile is allowed.
+  allowedIn: profile -> Dictionary =>
+    @expect type
+    network := (Json parse: profile) unwrap at: "network"
+    @expect type
+    (network at: "allow_domain")
+      inject: #{}
+      into: [:all :each |
+        #[rule] := (each at: "endpoints") asArray
+        self assert: (rule at: "path") equals: "/**"
+        all at: (each at: "domain") put: (rule at: "method")
+      ]
+
+  testPackagesAreOnlyForReading =>
+    allowed := self allowedIn: (NonoHosts profileFor: #() upstream: nil)
+    self assert: allowed keys sort equals: NonoHosts packages sort
+    self assert: allowed values unique equals: #("GET")
+
+  /// Each has a rule, so nono looks into all connections.
+  testAHostOfTheOperatorIsForEverything =>
+    allowed := self allowedIn: (NonoHosts profileFor: #("docs.rs", "repo.hex.pm") upstream: nil)
+    self assert: (allowed at: "docs.rs") equals: "*"
+    self assert: (allowed at: "repo.hex.pm") equals: "*"
+    self assert: (allowed at: "index.crates.io") equals: "GET"
+    self assert: allowed size equals: NonoHosts packages size + 1
+
+  testTheKernelLetsNonoReachOnlyOnePort =>
+    rules := NonoHosts rulesFor: "10.89.1.2" gateway: "10.89.0.1" upstream: nil
+    self assert: (rules split: "policy drop") size equals: 3
+    self assert: (rules includesSubstring: "ip daddr 10.89.1.2 tcp dport 8080 accept")
+    self assert: (rules includesSubstring: "ip daddr 10.89.0.1 udp dport 53 accept")
+    // First the private addresses go, then the rest is allowed.
+    private := rules indexOf: "192.168.0.0/16"
+    open := rules indexOf: "tcp dport 443 accept"
+    self assert: (private > 0 and: [private < open])
+    self assert: (rules includesSubstring: "1.2.3.4") equals: false
+    with := NonoHosts rulesFor: "10.89.1.2" gateway: "10.89.0.1" upstream: "1.2.3.4:3128"
+    self assert: (with includesSubstring: "ip daddr 1.2.3.4 tcp dport 3128 accept")
+
+  testWhatNonoRefused =>
+    log := #(
+      "t INFO proxy request allowed mode=connect_intercept host=index.crates.io port=443",
+      "t INFO proxy request denied mode=external host=evil.example.com port=443 decision=deny denial_category=host_denied",
+      "t INFO proxy request denied mode=external host=evil.example.com port=443 decision=deny denial_category=host_denied",
+      "t INFO proxy request denied mode=connect_intercept host=index.crates.io port=443 decision=deny denial_category=endpoint_policy",
+      "t INFO proxy request denied mode=external host=<script> port=1"
+    ) join: "\n"
+    self
+      assert: (NonoHosts refusedIn: log)
+      equals: "evil.example.com, index.crates.io (allowed for reading only)"
+    self
+      assert: (NonoHosts refusedIn: "")
+      equals: nil
+    many := (1 to: 9) collect: [:n | " proxy request denied mode=x host=h{n}.example.com port=443"]
+    self assert: ((NonoHosts refusedIn: (many join: "\n")) endsWith: "h5.example.com and 4 more")
