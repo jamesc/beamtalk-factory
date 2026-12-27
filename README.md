@@ -197,6 +197,18 @@ task waits at `signoff`, `answer signoff@7 "approved"` is enough.
 again with other work and a new number, so an answer has to name both, and one to an
 older question is refused.
 
+**A question is no answer where a gate asks for a decision.** That is the question before a
+[push](#pushing-finished-work), one whether an issue is a duplicate, and each gate that lists
+`answers`. The rule there:
+
+- **A text that ends with a question mark is a question**, also after `yes`. Spaces and exclamation marks
+  behind it don't matter. It decides nothing: the gate stays open, and an agent answers as with
+  [`factory ask`](#asking-about-a-task). You are told so, and what does decide.
+- **To send such a text to the agents**, begin it with `no,`, `no:`, `no.` or `revise:`, as in
+  `no, because where are the tests?`. `factory revise` does that by itself. An answer that the gate lists
+  counts as well, whatever it ends with.
+- **Any other gate** wants your words, and takes each text as the answer. So list `answers` for a gate that is to approve something.
+
 ## Building
 
 Needs Beamtalk 0.10.0 or later; `beamtalk --version` shows yours. A nightly build of
@@ -329,7 +341,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   the service runs under, if its environment names it. The agents get the answer in the same words, but it is an
   agent that reads it and picks the way on. The next stage gets it, and so do later ones that declare
   `inputs` or are done by the worker of their scope. A stage without `inputs` further on doesn't
-  see it. At the question before a push, any answer but a yes becomes the output of that stage. `status` shows its choice and its reason
+  see it. At the question before a push, any answer but a yes (and a question is none) becomes the output of that stage. `status` shows its choice and its reason
   after that, and `cancel` stops a task that took the wrong one.
 - **A gate doesn't hold back an agent with a shell.** Whoever can run commands
   under your account can also run `answer`. An agent with the level `edit` can't.
@@ -726,6 +738,9 @@ waits for the answer, and ends with exit code 1 if there is none. The answer als
 
 - **Nothing about the task changes.** The agents at work don't hear of it and aren't held up, an open gate stays
   open, and a held task stays held. To change something, [tell the task](#telling-a-task-something).
+- **At a gate that asks for a decision** a question may also come as the answer, on each way that an answer
+  can: it is then asked like this, and the gate stays open. `factory answer` shows the hint and what the agent says, and ends
+  with exit code 1, since nothing was decided. You can type one where `factory approve` asks `[y/N]` too.
 - **It knows what the journal has**: the request, the stages, what each agent said at the end of a turn, checks,
   answers at gates, and how the task stands now. It doesn't see what the agent at work does at that moment, or the files. Of a
   very long journal it gets the newest part. Much of it is what agents said of their own work, so an answer can be wrong too.
@@ -1274,7 +1289,8 @@ allow itself anything. The file is read once, when the service starts.
   only an earlier one has, or that have other contents in one: GitHub gets every commit,
   so a password that a later commit took out again is still published. Only `yes` or `approved` (which is what
   `factory approve` sends) pushes. After something like `ok` or `yes please` it asks
-  for a clear answer. With any other answer that commit is not pushed, and the
+  for a clear answer. A question, such as `Did everything complete?`, is answered and decides nothing; see
+  [the rule](#with-a-blueprint). With any other answer, such as `no, because …`, that commit is not pushed, and the
   blueprint goes on from that stage with what you said.
 - **A later push of the same task** only adds commits to the pull request that is open.
   Its title and text stay as they are, since you may have edited them on GitHub. The
@@ -1657,7 +1673,8 @@ how far the task is, the question, why it is asked, and what helps to decide, su
 the commit, the changed files, how the exit checks ended, and the diff.
 
 You answer right there. Where the factory knows the answers there are buttons, and
-otherwise a field for your own words, which go to the agent as you typed them. Then the next
+otherwise a field for your own words, which go to the agent as you typed them. If you write a question where
+a decision is asked for, the page of the task shows what an agent answers, and the gate stays open. Else the next
 question shows, with a line that says what was sent for which task. An answer
 belongs to the question that its page showed. If that doesn't wait any more, nothing is sent,
 and the page gives you back what you wrote.
@@ -1766,7 +1783,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>` | runs, stages, `stagePaths` (for each stage in another one its name with the outermost, such as `"look": "triage: look"`; `stage` is always the plain name), newest records, `instructions`, what it was told and which stages have it, and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
-| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names |
+| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [holds it once its stage is over](#stopping-after-a-stage); `stops` in the answer says after what. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it is held for that, or null |
 | `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a held task back](#going-back-to-a-stage) to one of the stages in its `backTo` |
