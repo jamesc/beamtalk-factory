@@ -16,6 +16,7 @@
 #   no-<command>   if there, that command fails: no-network, no-create, no-start, no-rules
 #   no-ca          if there, nono makes no certificate
 #   log            what nono logged
+#   ended          if there, nono doesn't run any more
 #   info           what Podman says about itself
 #   image.<name>   what it says of an image of that name or id, with _ for / and :
 state=$(dirname "$0")/state
@@ -86,6 +87,7 @@ case $command in
     printf '%s\n' "{\"port\":8080,\"ca_pem\":\"$ca\"}" >"$(cat "$state/$1.out")/info"
     ;;
   inspect)
+    case "$*" in *.State.Running*) if [ -f "$state/ended" ]; then echo false; else echo true; fi; exit 0 ;; esac
     for word in "$@"; do :; done
     net=${word%-nono}
     echo "[{\"NetworkSettings\":{\"Networks\":{\"factory-outside\":{\"IPAddress\":\"10.89.0.2\",\"Gateway\":\"10.89.0.1\"},\"$net\":{\"IPAddress\":\"10.89.1.2\"}}}}]"

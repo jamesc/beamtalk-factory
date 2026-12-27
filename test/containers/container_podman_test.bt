@@ -17,7 +17,12 @@ ContainerProgramsCase subclass: ContainerPodmanTest
     #{
       #testAWorkerReachesOnlyTheHostsOnTheList => 120000,
       #testNonoReachesNoOtherPortAndNoPrivateAddress => 120000,
-      #testARefusedHostIsNoted => 120000
+      #testARefusedHostIsNoted => 120000,
+      #testNobodyElseReachesTheNonoOfAWorker => 180000,
+      #testWithoutNonoThereIsNoWay => 120000,
+      #testAWorkerCannotTakeAnotherAddress => 120000,
+      #testNothingElseComesToTheLoopbackOfNono => 120000,
+      #testAWorkerCannotRedirectTheFileForRebar => 120000
     }
 
   image -> String => System getEnv: "FACTORY_TEST_IMAGE" default: ""
@@ -194,12 +199,12 @@ ContainerProgramsCase subclass: ContainerPodmanTest
         "curl -s -m 20 -H 'Host: example.com' {crate} | grep -c serde_derive | grep -v '^0' >/dev/null && echo same host",
         "{self code} --noproxy '*' {crate} || echo no name",
         "{self code} --noproxy '*' -k -m 5 https://1.1.1.1/ || echo no way",
-        "{self code} -x http://nono:8080 {crate} || echo no password"
+        "{self code} -m 8 https://index.crates.io:8443/ || echo no other port"
       ) join: "\n"
       )
     self
       assert: (said reject: [:line | line =:= "000"])
-      equals: #("200", "403", "refused", "same host", "no name", "no way", "no password")
+      equals: #("200", "403", "refused", "same host", "no name", "no way", "no other port")
 
   /// nono would give an allowed host an open line on another port, and the server has services.
   testNonoReachesNoOtherPortAndNoPrivateAddress =>
@@ -240,6 +245,113 @@ ContainerProgramsCase subclass: ContainerPodmanTest
     Erlang gen_tcp close: socket
     left := OS run: "podman network ls --quiet --filter name={program name}; podman ps -aq --filter name={program name}"
     self assert: left trim equals: ""
+
+  /// Whether `script`, run with bash, gets an answer from each of these addresses at nono's port.
+  ways: addresses from: command -> List(String) =>
+    addresses collect: [:address |
+      (OS run: "{command} timeout 4 bash -c '</dev/tcp/{address}/8080' 2>/dev/null && echo open || echo closed"
+      ) trim
+    ]
+
+  /// nono asks for no password, so nobody else may come to it: not another worker, of whatever
+  /// task, nor its nono, nor this machine.
+  testNobodyElseReachesTheNonoOfAWorker =>
+    self hasNono ifFalse: [^self skip: self whyNot]
+    first := self start: "exec sleep 100" online: true
+    second := self start: "exec sleep 100" online: true
+    nono := "{first name}-nono"
+    said := OS run: "podman inspect --format '\{\{range .NetworkSettings.Networks}}\{\{.IPAddress}} \{\{end}}' {nono}"
+    addresses := said trim split: " "
+    self assert: addresses size equals: 2
+    // Its own worker reaches it, and at the one address only.
+    own := self ways: addresses from: "podman exec {first name}"
+    self assert: own sort equals: #("closed", "open")
+    #(
+      "podman exec {second name}",
+      "podman exec {second name}-nono",
+      "podman unshare --rootless-netns",
+      "env"
+    )
+      do: [:command |
+        self assert: (self ways: addresses from: command) equals: #("closed", "closed")
+      ]
+    self assert: (OS run: "podman port {nono}") trim equals: ""
+    self assert: first end
+    self assert: second end
+
+  /// The rules stand on the worker's address. Only it and its nono are on that network.
+  testAWorkerCannotTakeAnotherAddress =>
+    self hasNono ifFalse: [^self skip: self whyNot]
+    script := #(
+      "use Socket; $a = pack('S n a4 x8', AF_INET, 0, inet_aton('10.1.2.3'));",
+      "socket(S, PF_INET, SOCK_DGRAM, 0) or die;",
+      "print ioctl(S, 0x8916, pack('a16 a16', 'eth0', $a)) ? 'changed' : 'not changed', qq(\n);",
+      "print socket(R, PF_INET, SOCK_RAW, 1) ? 'raw' : 'not raw', qq(\n);",
+      "socket(T, PF_INET, SOCK_STREAM, 0) or die;",
+      // IP_FREEBIND, for which nobody needs a right.
+      "print setsockopt(T, 0, 15, 1) && bind(T, $a) ? 'bound' : 'not bound', qq(\n);",
+      "print connect(T, pack_sockaddr_in(8080, inet_aton('nono'))) ? 'sent' : 'not sent', qq(\n);"
+    ) join: " "
+    self assertOk: (File writeAll: self box workspace ++ "/take.pl" contents: script)
+    program := self start: "perl take.pl 2>&1; exec sleep 50" online: true
+    self until: [self printed size >= 4]
+    self assert: self printed equals: #("not changed", "not raw", "bound", "not sent")
+    there := OS run: "podman ps --quiet --filter network={program name}"
+    self assert: there trim lines size equals: 2
+    self assert: program end
+
+  /// Its loopback takes packets from outside, for the sake of the one port. So this is somebody
+  /// with all rights in the worker's network, who sends them there directly.
+  testNothingElseComesToTheLoopbackOfNono =>
+    self hasNono ifFalse: [^self skip: self whyNot]
+    program := self start: "exec sleep 50" online: true
+    ask := [:name :format | (OS run: "podman inspect --format '\{\{{format}}}' {name}") trim]
+    nono := "{program name}-nono"
+    self until: [self isRunning: program name]
+    pid := ask value: program name value: ".State.Pid"
+    address := ask
+      value: nono
+      value: "(index .NetworkSettings.Networks ""{program name}"").IPAddress"
+    asWorker := "podman unshare nsenter --net=/proc/{pid}/ns/net"
+    way := "timeout 4 bash -c '</dev/tcp/127.0.0.1/8080' 2>/dev/null && echo open || echo closed"
+    self assert: (OS run: "{asWorker} ip route get {address} | grep -c eth0") trim equals: "1"
+    moved := OS run: "{asWorker} sh -c 'ip address del 127.0.0.1/8 dev lo && ip route add 127.0.0.0/8 via {address} && echo 1 >/proc/sys/net/ipv4/conf/all/route_localnet && ip route get 127.0.0.1' | grep -c {address}"
+    self assert: moved trim equals: "1"
+    self assert: (OS run: "{asWorker} {way}") trim equals: "closed"
+    // Without the rules for what comes in, it would be there.
+    nonoPid := ask value: nono value: ".State.Pid"
+    OS run: "podman unshare nsenter --net=/proc/{nonoPid}/ns/net nft flush ruleset"
+    self assert: (OS run: "{asWorker} {way}") trim equals: "open"
+    self assert: program end
+
+  isRunning: name -> Boolean =>
+    (OS run: "podman inspect --format '\{\{.State.Running}}' {name} 2>/dev/null") trim =:= "true"
+
+  testWithoutNonoThereIsNoWay =>
+    self hasNono ifFalse: [^self skip: self whyNot]
+    crate := "https://index.crates.io/se/rd/serde"
+    program := self
+      start: "{self code} {crate}; until [ -e go ]; do sleep 0.2; done; {self code} -m 5 {crate} || \{ echo gone; exit 1; }"
+      online: true
+    self until: [self printed isEmpty not]
+    OS run: "podman kill {program name}-nono; touch {self box workspace}/go"
+    end := self endOf: program
+    self assert: (end note includesSubstring: "as nono had ended")
+    self assert: (self printed reject: [:line | line =:= "000"]) equals: #("200", "gone")
+
+  /// Podman makes the place for that file in the home directory, which a program before this one
+  /// could write.
+  testAWorkerCannotRedirectTheFileForRebar =>
+    self hasNono ifFalse: [^self skip: self whyNot]
+    self assertOk: (File mkdirAll: self base ++ "/secret")
+    self endOf: (self
+      start: "cat ~/.config/rebar3/rebar.config; echo x >~/.config/rebar3/rebar.config; rm -rf ~/.config; mv ~/.config ~/old; ln -s {self base}/secret ~/.config"
+      online: true
+    )
+    self assert: (self printed first includesSubstring: "/run/factory-ca.pem")
+    self assert: (OS run: "readlink {self box home}/.config") trim equals: self base ++ "/secret"
+    self endOf: (self start: "echo ran" online: true)
+    self assert: (File listDirectory: self base ++ "/secret") unwrap equals: #()
 
   testARefusedHostIsNoted =>
     self hasNono ifFalse: [^self skip: self whyNot]

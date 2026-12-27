@@ -9,7 +9,9 @@
 /// ```
 ///
 /// Before the worker starts, the kernel has the rules of `NonoHosts`, and `start` has seen nono's
-/// certificate, as nono silently doesn't look into connections if it can make none. A third
+/// certificate, as nono silently doesn't look into connections if it can make none. nono listens
+/// for itself only, and the kernel brings it what this one worker sends, and nobody else. So there
+/// is no password, which not every program would send: rebar3 doesn't. A third
 /// container sets the rules: it lives for a moment, and is the only one with a right, that to
 /// change the network which it shares with nono. If any of this fails, there is no line, and the
 /// worker doesn't start.
@@ -28,14 +30,19 @@ typed Value subclass: NonoLine
   field: seconds :: Integer = 3600
   /// How long nono may take until it listens.
   field: patienceMs :: Integer = 20000
-  /// Worthless anywhere else, and new for each start.
-  field: password :: String = (((Uuid v4) asString ++ (Uuid v4) asString) replaceAll: "-" with: "")
 
   /// The network by which each nono reaches the internet. One container can't reach another there.
   class outside -> String => "factory-outside"
 
   /// Where a worker finds nono's certificate.
   class certificate -> String => "/run/factory-ca.pem"
+
+  /// The address after `address`, which has four numbers. nono has the first that is free in the
+  /// new network, so the next one is free too.
+  class after: address :: String -> String =>
+    parts := address split: "."
+    last := (parts at: 4) asInteger + 1
+    ((parts take: 3) add: last asString) join: "."
 
   nono -> String => "{self.name}-nono"
 
@@ -55,11 +62,13 @@ typed Value subclass: NonoLine
       |> andThen: [:inside :: String | self awaitCertificate map: [:_ | inside]]
       |> map: [:inside :: String |
         #(
-          "--network={self.name}",
+          // The rules let in nobody but this address.
+          "--network={self.name}:ip={NonoLine after: inside}",
           "--add-host=nono:{inside}",
           // Nobody answers there. Else it would get the server's name servers.
           "--dns=127.0.0.1",
-          "--volume={self.folder}/ca.pem:{NonoLine certificate}:ro,nosuid,nodev,noexec"
+          "--volume={self.folder}/ca.pem:{NonoLine certificate}:ro,nosuid,nodev,noexec",
+          "--volume={self.folder}/rebar.config:{self.box home}/.config/rebar3/rebar.config:ro,nosuid,nodev,noexec"
         )
       ]
 
@@ -72,7 +81,9 @@ typed Value subclass: NonoLine
     done := (File mkdirAll: "{self files}/out") andThen: [:_ | File setMode: self files mode: 8r700]
       |> andThen: [:_ | File writeAll: "{self files}/profile.json" contents: profile]
       |> andThen: [:_ |
-        File writeAll: "{self files}/env" contents: "NONO_PROXY_PASS={self.password}\n"
+        // It trusts only certificates of its own otherwise, whatever the environment says.
+        line := "\{ssl_cacerts_path, ""{NonoLine certificate}""}.\n"
+        File writeAll: "{self.folder}/rebar.config" contents: line
       ]
     done mapError: [:e :: Exception | "its files can't be written: {e message}"]
 
@@ -117,7 +128,8 @@ typed Value subclass: NonoLine
         "--user=1000:1000",
         // It keeps its certificates in its home directory.
         "--tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=67108864",
-        "--env-file={self files}/env",
+        // Else the kernel wouldn't bring anything from outside to an address of its own.
+        "--sysctl=net.ipv4.conf.all.route_localnet=1",
         "--env=HOME=/tmp",
         "--env=NO_COLOR=1",
         "--env=NONO_NO_UPDATE_CHECK=1",
@@ -129,7 +141,8 @@ typed Value subclass: NonoLine
         "nono",
         "proxy",
         "-v",
-        "--listen=0.0.0.0",
+        "--listen=127.0.0.1",
+        "--no-auth",
         "--port={NonoHosts port}",
         "--profile=/factory/profile.json",
         "--connection-info=/factory/out/info"
@@ -165,7 +178,7 @@ typed Value subclass: NonoLine
       Result ok: text -> text;
       Result error: why -> why
     ]
-    (said replaceAll: self.password with: "***") take: 300
+    said take: 300
 
   /// Answers nono's address in the worker's network.
   setRules -> Result(String, String) =>
@@ -176,7 +189,11 @@ typed Value subclass: NonoLine
       (inside isNil or: [gateway isNil])
         ifTrue: [Result error: "Podman doesn't say which address nono has: {self lastWords}"]
         ifFalse: [
-          rules := NonoHosts rulesFor: inside gateway: gateway upstream: self.box upstream
+          rules := NonoHosts
+            rulesFor: inside
+            worker: (NonoLine after: inside)
+            gateway: gateway
+            upstream: self.box upstream
           (File writeAll: "{self files}/rules" contents: rules)
             mapError: [:e :: Exception | "its files can't be written: {e message}"]
             |> andThen: [:_ | self run: self ruleWords]
@@ -226,7 +243,7 @@ typed Value subclass: NonoLine
 
   /// By which the programs in the worker's container find nono and trust it.
   environment -> Dictionary(String, String) =>
-    way := "http://nono:{self.password}@nono:{NonoHosts port}"
+    way := "http://nono:{NonoHosts port}"
     here := "localhost,127.0.0.1,::1"
     env := #{
       "HTTPS_PROXY" => way,
@@ -242,9 +259,21 @@ typed Value subclass: NonoLine
       "REQUESTS_CA_BUNDLE", "CARGO_HTTP_CAINFO", "HEX_CACERTS_PATH"
     ) inject: env into: [:all :each | all at: each put: NonoLine certificate]
 
-  /// The hosts that nono refused, or nil.
-  refused -> String | Nil =>
-    (self.podman logOf: self nono lines: 3000) match: [
+  /// What kept a program from the network, for a person, or nil. Nothing takes nono's place if it
+  /// ended.
+  trouble -> String | Nil =>
+    running := self run: #(
+      "inspect",
+      "--type=container",
+      "--format=\{\{.State.Running}}",
+      self nono
+    )
+    (running valueOr: "") =:= "false"
+      ifTrue: [^"it had no network any more, as nono had ended: {self lastWords}"]
+    hosts := (self.podman logOf: self nono lines: 3000) match: [
       Result ok: text -> NonoHosts refusedIn: text;
       Result error: _ -> nil
     ]
+    hosts isNil
+      ifTrue: [nil]
+      ifFalse: ["it could not reach {hosts}, as only the operator can allow more hosts"]
