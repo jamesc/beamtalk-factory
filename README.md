@@ -1208,7 +1208,7 @@ that, and then the task waits again.
 - **If you commit to the branch yourself**, the agent merges that. Nothing is ever overwritten. If you rewrite the
   branch so that the task's commit is gone, the task is held.
 - **How soon it notices.** It asks after a minute, and less often the longer nothing changes, at most 15 minutes
-  apart. No webhook is needed.
+  apart, or 3 while checks are known to run. `status` and the page say when it looks again. No webhook is needed.
 
 In your permissions file the entry of the repository can say more:
 
@@ -1825,7 +1825,7 @@ name. If the service can't say all that waits, there is no list, but the status 
 A held task has `held`: `turn` (whose turn it is), `what` (what is wrong, in a line), `why` (all of it, or null if
 `what` is that already) and `steps`. Its item in the inbox has the same `turn`. `reason` and `action` have the service's own words, as before.
 
-A task that waits for its pull request has `pullSince`, the time in milliseconds when that began; else it is null.
+A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
 
 Each open task has `activity`: what goes on right now, or null. It is what [`factory watch`](#the-command-factory) shows, with the
 same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
