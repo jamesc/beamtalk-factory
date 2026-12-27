@@ -1,0 +1,356 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Against a server that stands in for GitLab, below a path of its host.
+TestCase subclass: GitLabTest
+
+  class token => GitLabServer token
+
+  class project => "/projects/acme%2Ftools%2Fapp"
+
+  repository => "acme/tools/app"
+
+  offer => self offerOf: #("Add b\n\nWhy.")
+
+  offerOf: messages =>
+    offer := PushOffer new: #{
+      #repository => self repository,
+      #branch => "factory/task",
+      #base => "main",
+      #commit => "c1",
+      #commits => 1,
+      #messages => messages,
+      #files => #(),
+      #passing => #(),
+      #terms => (ForgeTerms gitLab: "gitlab.example.com")
+    }
+    offer withTextFrom: messages
+
+  /// One of the list that GitLab answers.
+  mr: number state: state commit: sha =>
+    #{
+      "iid" => number,
+      "state" => state,
+      "sha" => sha,
+      "source_branch" => "factory/task",
+      "source_project_id" => 5,
+      "target_project_id" => 5,
+      "web_url" => "https://another.example/acme/tools/app/-/merge_requests/{number}"
+    }
+
+  list => "GET {self class project}/merge_requests"
+
+  post => "POST {self class project}/merge_requests"
+
+  one => "GET {self class project}/merge_requests/7"
+
+  /// What comes of the push if GitLab lists `all`: `{result, seen}`.
+  among: all =>
+    GitLabServer
+      with: #{self list => all, self post => {201, self mr: 9 state: "opened" commit: "c1"}}
+      do: [:lab | lab pullRequestFor: self offer token: self class token]
+
+  numberIn: result =>
+    url := self assertOk: result
+    self assert: (url matchesRegex: "^http://127\\.0\\.0\\.1:[0-9]+/gitlab/acme/tools/app/-/merge_requests/[0-9]+\\z"
+    ); assert: (GitLab host: "x.example" url: "https://x.example"
+    ) terms pull equals: "merge request"
+    (url split: "/") last asInteger
+
+  failureOf: result =>
+    self assert: result isError
+    result error
+
+  testAMergeRequestIsOpened =>
+    {result, seen} := self among: #()
+    self assert: (self numberIn: result) equals: 9
+    #(asked, posted) := seen
+    {_, path, query, _, _} := asked
+    self assert: path equals: "/gitlab/api/v4" ++ self class project ++ "/merge_requests"
+    self assert: (query at: "source_branch") equals: "factory/task"
+    self assert: (query at: "state") equals: "all"
+    {_, _, _, body, headers} := posted
+    self
+      assert: (Json parse: body) unwrap
+      equals: #{
+        "title" => "Add b",
+        "description" => "Why.",
+        "source_branch" => "factory/task",
+        "target_branch" => "main"
+      }
+    self
+      assert: (headers at: "private-token")
+      equals: self class token
+    self deny: (headers includesKey: "authorization")
+
+  testWhichOneIsTaken =>
+    #(
+      {#({3, "opened", "c0"}), 3},
+      {#({3, "locked", "c0"}), 3},
+      {#({5, "merged", "c1"}), 5},
+      {#({5, "merged", "c1"}, {6, "opened", "c1"}), 6},
+      {#({5, "merged", "c0"}), 9},
+      {#({5, "closed", "c0"}), 9}
+    )
+      do: [:row |
+        {all, number} := row
+        given := all collect: [:each |
+          {n, state, commit} := each
+          self mr: n state: state commit: commit
+        ]
+        {result, _} := self among: given
+        self assert: (self numberIn: result) equals: number
+      ]
+
+  testOneThatAPersonClosedStaysClosed =>
+    {result, seen} := self among: #(self mr: 5 state: "closed" commit: "c1")
+    e := self failureOf: result
+    self assert: e kind equals: #argument_error
+    self assert: (e hint startsWith: "somebody closed the merge request of this commit, http://")
+    self assert: seen size equals: 1
+
+  /// GitLab's filter goes by the name of the branch alone.
+  testThatOfAForkDoesNotCount =>
+    fork := (self mr: 5 state: "opened" commit: "c1") at: "source_project_id" put: 6
+    other := (self mr: 6 state: "opened" commit: "c1") at: "source_branch" put: "main"
+    {result, _} := self among: #(fork, other)
+    self assert: (self numberIn: result) equals: 9
+
+  testOneThatWasOpenedMeanwhileIsFound =>
+    posts := Ets new: #factoryGitLabPosts type: #set
+    [
+      {result, seen} := GitLabServer
+        with: #{
+          self list => [:_ |
+            (posts includesKey: #posted)
+              ifTrue: [{200, #(self mr: 4 state: "opened" commit: "c1")}]
+              ifFalse: [{200, #()}]
+          ],
+          self post => [:_ |
+            posts at: #posted put: true
+            {
+              409,
+              #{
+                "message" => #(
+                  "Another open merge request already exists for this source branch: !4"
+                )
+              }
+            }
+          ]
+        }
+        do: [:lab | lab pullRequestFor: self offer token: self class token]
+      self assert: (self numberIn: result) equals: 4
+      self assert: seen size equals: 3
+    ] ensure: [posts delete]
+
+  testAnOpenOneIsFoundAndOneByItsCommit =>
+    all := #(self mr: 2 state: "merged" commit: "c1", self mr: 4 state: "opened" commit: "c2")
+    {result, _} := GitLabServer
+      with: #{self list => all}
+      do: [:lab |
+        open := lab openPullFrom: "factory/task" in: self repository token: self class token
+        found := #("c1", "c2", "c3") collect: [:commit |
+          lab
+            pullRequestWith: commit
+            from: "factory/task"
+            in: self repository
+            token: self class token
+        ]
+        {self assertOk: open, found collect: [:each | self assertOk: each]}
+      ]
+    {open, found} := result
+    self assert: open commit equals: "c2"
+    self assert: (found collect: [:url | (url split: "/") last]) equals: #("2", "4", "")
+
+  /// GitLab carries out such lines, and an agent wrote them.
+  testNoLineOfTheTextIsACommand =>
+    text := "Add b\n\n/merge\nSee /usr/bin.\n  /approve\n```\n/close\n```\n// no\n"
+    offer := self offerOf: #(text)
+    self
+      assert: offer fullBody
+      equals: "\\/merge\nSee /usr/bin.\n  \\/approve\n```\n\\/close\n```\n\\// no"
+    // The question shows what is sent.
+    self assert: (offer question includesSubstring: "  \\/merge\n")
+    self deny: (offer fullBody lines anySatisfy: [:line | line trim startsWith: "/"])
+    plain := (offer withTerms: ForgeTerms gitHub) withTextFrom: #(text)
+    self assert: (plain body startsWith: "/merge")
+
+  testTheQuestionHasTheWordsOfGitLab =>
+    flow := PushedFile new: #{#how => "M", #path => ".gitlab-ci.yml", #isFlow => true}
+    text := (self offer withFiles: #(flow)) question
+    #(
+      "of gitlab.example.com:acme/tools/app and open a merge request into main?",
+      "It changes 1 file of GitLab's CI configuration, which GitLab may run with the project's own secrets.",
+      "The merge request's title"
+    )
+      do: [:part | self assert: (text includesSubstring: part)]
+    #("GitHub", "pull request") do: [:word | self deny: (text includesSubstring: word)]
+
+  // --- How it stands with one ---
+  stateOf: answer =>
+    {result, _} := GitLabServer
+      with: #{self one => answer}
+      do: [:lab |
+        lab pullRequestAt: "{lab url}/acme/tools/app/-/merge_requests/7" token: self class token
+      ]
+    result
+
+  testWhatItWasMergedAs =>
+    merged := self mr: 7 state: "merged" commit: "c1"
+    #(
+      {#{"merge_commit_sha" => "m1", "squash_commit_sha" => "s1"}, "m1"},
+      {#{"merge_commit_sha" => nil, "squash_commit_sha" => "s1"}, "s1"},
+      {#{"merge_commit_sha" => nil, "squash_commit_sha" => nil}, "c1"}
+    )
+      do: [:row |
+        {more, commit} := row
+        found := self assertOk: (self stateOf: (merged merge: more))
+        self assert: {found state, found mergedAs} equals: {#merged, commit}
+      ]
+    open := self assertOk: (self
+      stateOf: ((self mr: 7 state: "opened" commit: "c1") at: "merge_commit_sha" put: "x")
+    )
+    self assert: {open state, open mergedAs} equals: {#open, ""}
+
+  testNoAnswerIsNoState =>
+    #(
+      {{404, #{"message" => "404 Not found"}}, #argument_error, "404"},
+      {{401, #{"message" => "401 Unauthorized"}}, #argument_error, "401"},
+      {
+        {403, #{"error" => "insufficient_scope", "error_description" => "needs more"}},
+        #argument_error,
+        "needs more"
+      },
+      {{429, "Retry later"}, #resource_error, "429"},
+      {{502, "<html>"}, #resource_error, "502"},
+      {{200, #{}}, #resource_error, "could not be read"},
+      {{200, "<html>"}, #resource_error, "could not be read"},
+      {{200, (self mr: 7 state: "new" commit: "c1")}, #resource_error, "could not be read"}
+    )
+      do: [:row |
+        {answer, kind, why} := row
+        e := self failureOf: (self stateOf: answer)
+        self assert: e kind equals: kind
+        self assert: (e hint includesSubstring: why)
+      ]
+
+  testHowLongGitLabWantsToBeLeftAlone =>
+    soon := ((Time nowMs div: 1000) + 90) asString
+    #(
+      {#(#("Retry-After", "120")), 120000, 120000},
+      {#(#("RateLimit-Remaining", "0"), #("RateLimit-Reset", soon)), 60000, 95000},
+      {#(), 60000, 60000}
+    )
+      do: [:row |
+        {headers, least, most} := row
+        e := self failureOf: (self stateOf: {429, "Retry later", headers})
+        pause := HostPause inText: e hint
+        self assert: (pause between: least and: most)
+      ]
+
+  /// GitLab sends whoever asks by an old name to the new one, and a proxy could send them anywhere.
+  testTheTokenIsNotSentAfterARedirect =>
+    {result, seen} := GitLabServer
+      with: #{self one => {301, #{}, #(#("location", "http://127.0.0.1:1/elsewhere"))}}
+      do: [:lab |
+        lab pullRequestAt: "{lab url}/acme/tools/app/-/merge_requests/7" token: self class token
+      ]
+    e := self failureOf: result
+    self assert: e kind equals: #argument_error
+    self assert: (e hint includesSubstring: "another address")
+    self assert: seen size equals: 1
+
+  testTheTokenIsInNoError =>
+    said := #{"message" => #{"base" => #("no: {self class token}")}}
+    #(400, 429, 500) do: [:status |
+      e := self failureOf: (self stateOf: {status, said})
+      self deny: (e printString includesSubstring: self class token)
+      self assert: (e hint includesSubstring: "***")
+    ]
+
+  testOnlyItsOwnAddressesAreAskedAbout =>
+    lab := GitLab host: "gitlab.example.com" url: "http://127.0.0.1:1/gitlab"
+    base := "http://127.0.0.1:1/gitlab"
+    self assert: (lab repositoryOf: "{base}/a/b/c/-/merge_requests/7") equals: "a/b/c"
+    #(
+      "{base}/a/-/merge_requests/7",
+      "{base}/a/b/-/issues/7",
+      "{base}/a/b/-/merge_requests/7/diffs",
+      "{base}/a/../b/-/merge_requests/7",
+      "{base}/a/b%2Fc/-/merge_requests/7",
+      "http://127.0.0.1:1/a/b/-/merge_requests/7",
+      "http://127.0.0.1:12/gitlab/a/b/-/merge_requests/7",
+      "https://gitlab.example.com/a/b/-/merge_requests/7",
+      ""
+    )
+      do: [:url |
+        self assert: (lab repositoryOf: url) equals: nil
+        self assert: (lab pullRequestAt: url token: "t") isError
+      ]
+
+  testTheLoginOfGitIsApartFromTheUrl =>
+    lab := GitLab host: "gitlab.example.com" url: "http://127.0.0.1:8080/gitlab"
+    url := lab remoteOf: self repository token: self class token
+    self assert: url bare equals: "http://127.0.0.1:8080/gitlab/acme/tools/app.git"
+    self assert: url password equals: self class token
+    // Git sends it to this host and port only.
+    self assert: url site equals: "http://127.0.0.1:8080"
+
+  // --- What a token may do ---
+  refs => "GET /gitlab/acme/tools/app.git/info/refs"
+
+  mayPush: status with: answer =>
+    pages := #{self refs => {status, "refs", #()}, "GET /personal_access_tokens/self" => answer}
+    GitLabServer with: pages do: [:lab | lab whyNoPushTo: self repository token: self class token]
+
+  testATokenNeedsMoreThanAPush =>
+    {result, seen} := self mayPush: 200 with: #{"scopes" => #("api", "read_user")}
+    self assert: (self assertOk: result) equals: nil
+    {_, _, query, _, headers} := seen first
+    self assert: (query at: "service") equals: "git-receive-pack"
+    login := "oauth2:{self class token}" asBase64
+    self assert: (headers at: "authorization") equals: "Basic {login}"
+    #(#{"scopes" => #("write_repository")}, {403, #{"error" => "insufficient_scope"}})
+      do: [:answer |
+        {result, _} := self mayPush: 200 with: answer
+        self assert: ((self assertOk: result) includesSubstring: "scope 'api'")
+      ]
+    // Whether such a one is enough shows when it is used.
+    {result, _} := self
+      mayPush: 200
+      with: #{"scopes" => #("granular"), "granular_scopes" => #(#{"access" => "x"})}
+    self assert: (self assertOk: result) equals: nil
+
+  testATokenThatMayNotPushIsNotAskedAboutFurther =>
+    #({401, "doesn't accept it"}, {403, "may not write"}, {404, "may not see"}) do: [:row |
+      {status, why} := row
+      {result, seen} := self mayPush: status with: #{"scopes" => #("api")}
+      self assert: ((self assertOk: result) includesSubstring: why)
+      self assert: seen size equals: 1
+    ]
+    #({302, #argument_error}, {503, #resource_error}) do: [:row |
+      {status, kind} := row
+      {result, _} := self mayPush: status with: #{"scopes" => #("api")}
+      self assert: (self failureOf: result) kind equals: kind
+    ]
+
+  // --- Where the CI configuration begins ---
+  testWhereTheConfigurationIs =>
+    #(
+      {#{"ci_config_path" => nil}, ".gitlab-ci.yml"},
+      {#{"ci_config_path" => ""}, ".gitlab-ci.yml"},
+      {#{"ci_config_path" => "/ci/main.yml"}, "ci/main.yml"},
+      {#{"ci_config_path" => "main.yml@Acme/Tools/App:main"}, "main.yml"},
+      {#{"ci_config_path" => "main.yml@acme/other"}, ""},
+      {#{"ci_config_path" => "https://ci.example/a.yml"}, ""},
+      {#{"id" => 5}, ""}
+    )
+      do: [:row |
+        {project, entry} := row
+        {result, _} := GitLabServer
+          with: #{"GET {self class project}" => project}
+          do: [:lab | lab flowSourceOf: self repository token: self class token]
+        found := self assertOk: result
+        self assert: found entry equals: entry
+        self assert: found isGitLab
+      ]
