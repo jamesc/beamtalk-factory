@@ -1251,9 +1251,18 @@ allow itself anything. The file is read once, when the service starts.
 - **Only what was shown is pushed.** If the agent's branch has moved since, or anything
   else of it has changed, it asks again.
 - **Where to:** the branch `factory/<task>`, new or moved forward. Never with force, no
-  tags, and it never merges. The pull request goes to the default branch. Its title and
-  text come from the commits. One that is open already is used again, and so is one that
-  had this very commit and was merged. If somebody closed that one, the task is held.
+  tags, and it never merges. The pull request goes to the default branch. One
+  that is open already is used again, and so is one that had this very commit and was merged.
+  If somebody closed that one, the task is held.
+- **Title and text of the pull request** are the message of the task's first commit: its first line
+  and all the rest. If there are more commits, a part `Further commits` follows, with the
+  first line and the text of each. Merges are left out. Lines like `Co-Authored-By: …` of all
+  commits come at the end. The text has at most 4000 characters. If that is too few, it leaves
+  out first the texts of the further commits, then their first lines, the latest first, and then the
+  `Co-Authored-By` lines. Only after that it cuts the end of the first commit's text, but keeps a line like
+  `Fixes #7` and a part with the heading `Changelog`, if there is room for them. The question shows
+  title and text just as GitHub gets them. So tell your agents to write the message of the first
+  commit for whoever reads the pull request.
 - **Git never runs in the agent's clone.** The service copies the commits from there
   into a repository of its own, below `FACTORY_DATA/push`. So hooks, programs and
   addresses that an agent wrote into its clone do nothing. The address is the one in the
