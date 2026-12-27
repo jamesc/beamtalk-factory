@@ -136,7 +136,7 @@ def check_all(factory, service, base):
     long = [line for line in out.split("\n") if len(line) > 80]
     check("status shows the tasks in 80 columns", code == 0 and "gate ok asks" in out and not long,
           (code, out, err))
-    check("status begins with how many questions wait", out.startswith("3 questions wait for you\n"), out)
+    check("status begins with how much waits", out.startswith("3 things wait for you\n"), out)
     code, answer = factory.json("start", "look at it", "--after", "g-111111")
     waiting = answer.get("id", "none")
     task = factory.await_status(waiting, "waiting")
