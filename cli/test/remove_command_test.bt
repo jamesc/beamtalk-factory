@@ -1,0 +1,223 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `factory remove` against a stand-in for the service.
+TestCase subclass: RemoveCommandTest
+  field: dir = nil
+  field: stub = nil
+
+  setUp =>
+    self.dir := (File absolutePath: "target/bt-test-tmp/command-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.dir) unwrap
+    self.stub := FactoryStub spawn
+    port := self.stub open
+    entry := #{
+      "api" => 1,
+      "id" => "one",
+      "port" => port,
+      "data" => "/p/.factory",
+      "project" => "/p"
+    }
+    (File writeAll: self.dir ++ "/a.json" contents: (Json generate: entry)) unwrap
+    self
+      on: "GET /api/service"
+      reply: 200
+      json: #{"id" => "one", "problems" => #(), "removal" => true}
+    self
+
+  tearDown =>
+    [self.stub close] on: Error do: [:_ | nil]
+    self.stub stop
+    File deleteAll: self.dir
+    self
+
+  on: request reply: status json: json =>
+    self.stub on: request reply: #({status, json})
+
+  error: code message: message -> Dictionary =>
+    #{"error" => #{"code" => code, "message" => message}}
+
+  screen => ScreenStub spawn
+
+  /// The exit code, what was said, and the errors, each as one text.
+  run: args => self run: args on: self screen
+
+  run: args on: screen =>
+    command := FactoryCommand new: #{
+      #line => (CommandLine parse: args) unwrap,
+      #screen => screen,
+      #finder => (ServiceFinder dir: self.dir here: "/p" data: nil)
+    }
+    code := command run
+    {code, screen said join: "\n", screen errors join: "\n"}
+
+  task -> Dictionary =>
+    #{
+      "id" => "aaaa-123456",
+      "short" => "123456",
+      "status" => "running",
+      "stage" => "foreman",
+      "attempt" => 1,
+      "prompt" => "Fix the login page",
+      "events" => 3
+    }
+
+  // --- One ---
+  one =>
+    self one: #{"id" => "aaaa-123456", "blocked" => nil, "bytes" => 2500000, "unpushed" => #()}
+
+  /// Task 3 is over. `removal` is what the service says about it.
+  one: removal =>
+    self
+      on: "GET /api/tasks?task=3"
+      reply: 200
+      json: #{"tasks" => #((self task at: "number" put: 3) at: "status" put: "completed")}
+    self
+      on: "GET /api/tasks/aaaa-123456/removal"
+      reply: 200
+      json: removal
+    self
+      on: "POST /api/tasks/aaaa-123456/remove"
+      reply: 200
+      json: #{"id" => "aaaa-123456", "removed" => true}
+
+  posts => self.stub requests select: [:r | r startsWith: "POST"]
+
+  testOneIsShownFirst =>
+    self one: #{
+      "id" => "aaaa-123456",
+      "blocked" => nil,
+      "bytes" => 2500000,
+      "unpushed" => #("app: 1 file changed, 2 insertions(+)")
+    }
+    screen := ScreenStub typing: #("n", "y")
+    {code, said, why} := self run: #("remove", "3") on: screen
+    self assert: {code, self posts} equals: {1, #()}
+    self assert: (said includesSubstring: "delete task 3: with journal and workspace, 2.5 MB")
+    self assert: (said includesSubstring: "\n  task 3, app: 1 file changed")
+    self assert: (why includesSubstring: "nothing was removed")
+    {code2, said2, _} := self run: #("remove", "3") on: screen
+    self assert: code2 equals: 0
+    self assert: (said2 endsWith: "task 3 is removed")
+    self assert: self posts equals: #("POST /api/tasks/aaaa-123456/remove")
+    self assert: screen questions first equals: "Delete task 3 for good? [y/N] "
+
+  testAScriptHasToSayYes =>
+    self one
+    #(#("remove", "3"), #("remove", "3", "--json")) do: [:args |
+      {code, _, _} := self run: args
+      self assert: {code, self posts} equals: {2, #()}
+    ]
+    {code, said, _} := self run: #("remove", "3", "--yes", "--json")
+    self assert: code equals: 0
+    answer :: Dictionary := (Json parse: said) unwrap
+    self assert: {answer at: "removed", answer at: "bytes"} equals: {true, 2500000}
+
+  testWhatIsInTheWayIsSaid =>
+    why := "task 3 is not over yet; cancel it first"
+    self one: #{"id" => "aaaa-123456", "blocked" => why, "bytes" => nil, "unpushed" => #()}
+    {code, _, said} := self run: #("remove", "3", "--yes")
+    self assert: {code, self posts} equals: {1, #()}
+    self assert: (said includesSubstring: "cancel it first")
+
+  testAMission =>
+    self
+      on: "GET /api/missions/M2/removal"
+      reply: 200
+      json: #{"id" => "M2", "blocked" => nil, "bytes" => 900, "unpushed" => #()}
+    self
+      on: "POST /api/missions/M2/remove"
+      reply: 200
+      json: #{"id" => "M2", "removed" => true}
+    screen := ScreenStub typing: #("y")
+    {code, said, _} := self run: #("remove", "M2") on: screen
+    self assert: code equals: 0
+    self assert: (said includesSubstring: "only the record, the tasks stay, 900 bytes")
+    self assert: (said endsWith: "M2 is removed")
+
+  testAnOlderServiceIsNotAsked =>
+    self one
+    self on: "GET /api/service" reply: 200 json: #{"id" => "one", "problems" => #()}
+    {code, _, why} := self run: #("remove", "3", "--yes")
+    self assert: {code, self posts} equals: {1, #()}
+    self assert: (why includesSubstring: "older build")
+
+  // --- All that are over ---
+
+  /// Task 1 can go, task 2 is needed, and M1 can go.
+  several =>
+    self
+      on: "GET /api/finished?olderThan=604800"
+      reply: 200
+      json: #{
+        "tasks" => #(#{"id" => "t-1", "number" => 1}, #{"id" => "t-2", "number" => 2}),
+        "missions" => #(#{"id" => "M1", "name" => "m"})
+      }
+    #({"tasks/t-1", nil}, {"tasks/t-2", "task 9 waits for task 2"}, {"missions/M1", nil})
+      do: [:each |
+        {path, why} := each
+        self
+          on: "GET /api/{path}/removal"
+          reply: 200
+          json: #{"id" => "x", "blocked" => why, "bytes" => 1000, "unpushed" => #()}
+        self
+          on: "POST /api/{path}/remove"
+          reply: 200
+          json: #{"removed" => true}
+      ]
+
+  testAllOfAnAge =>
+    self several
+    screen := ScreenStub typing: #("y")
+    {code, said, _} := self run: #("remove", "--over", "7d") on: screen
+    self assert: code equals: 0
+    self assert: screen questions equals: #("Delete 1 task and 1 mission for good? [y/N] ")
+    self assert: self posts equals: #("POST /api/missions/M1/remove", "POST /api/tasks/t-1/remove")
+    self assert: (said includesSubstring: "delete M1, task 1: ")
+    self assert: (said includesSubstring: "  task 2: task 9 waits for task 2")
+    self assert: (said includesSubstring: "1 task and 1 mission removed, 2.0 kB freed")
+    self assert: (said lines allSatisfy: [:l | l size <= 80])
+
+  testOneThatFailsDoesNotStopTheOthers =>
+    self several
+    self
+      on: "POST /api/missions/M1/remove"
+      reply: 503
+      json: (self error: "unavailable" message: "try again")
+    {code, said, _} := self run: #("remove", "--over", "7d", "--yes", "--json")
+    self assert: code equals: 1
+    answer :: Dictionary := (Json parse: said) unwrap
+    self
+      assert: (answer at: "removed")
+      equals: #("t-1")
+    self
+      assert: (answer at: "left")
+      equals: #(
+        #{"id" => "t-2", "why" => "task 9 waits for task 2"},
+        #{"id" => "M1", "why" => "try again"}
+      )
+
+  testNothingOfThatAge =>
+    self on: "GET /api/finished?olderThan=0" reply: 200 json: #{"tasks" => #(), "missions" => #()}
+    {code, said, _} := self run: #("remove", "--over", "0")
+    self assert: {code, said} equals: {0, "nothing to remove"}
+
+  testWrongUse =>
+    #(#("remove"), #("remove", "3", "--over", "7d"), #("remove", "3", "4")) do: [:args |
+      {code, _, why} := self run: args
+      self assert: code equals: 2
+      self assert: (why includesSubstring: "factory remove <task>")
+    ]
+
+  testSizes =>
+    #(
+      {0, "0 bytes"},
+      {999, "999 bytes"},
+      {1000, "1.0 kB"},
+      {12345678, "12 MB"},
+      {1500000000, "1.5 GB"}
+    )
+      do: [:each |
+        {bytes, text} := each
+        self assert: (RemoveCommand sizeText: bytes) equals: text
+      ]

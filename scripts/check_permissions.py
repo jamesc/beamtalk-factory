@@ -137,6 +137,24 @@ READ_CALLS = [
     ("printf '\\55-output=../planted-24' | xargs git log", False),
     ("printf '\\55-output=../planted-25' | timeout 5 x''args git log", False),
     ("true; " * 60 + "git -C repo log --output=../planted-26", False),
+    # What the agent is told of, in `HarnessPermission adviceFor:`.
+    ("grep -rn touch repo/listed.sh 2>/dev/null | head -20", True),
+    ("awk '{print $1}' repo/listed.sh", False),
+    ("for f in repo/listed.sh; do cat $f; done", False),
+    ("cd app && git log -1", False),
+    ("sed -n 1,1p /dev/null", False),
+    # The factory lets a listed `git log *` name a clone, with nothing else in between.
+    ("git -C WS/app log -1 --format=%H; git -C WS/app log --oneline -1", True),
+    ("git -C app log -1", True),
+    ("git -C WS/app log --output=planted-27", False),
+    ("git -C WS/app branch planted", False),
+    ("git -C WS/app -c core.pager=touch\\ planted-28 log -1", False),
+    ("git -C WS/app -c alias.log='!touch planted-29' log", False),
+    ("git -C WS/app --exec-path=. log -1", False),
+    ("git -C WS/app -C ../repo/evil.git log -1", False),
+    ("git -C WS/app/../repo/evil.git log -1", False),
+    ("git -C WS/repo/evil.git log -1", False),
+    ("git -c alias.log='!touch planted-30' -C WS/app log", False),
 ]
 
 
@@ -233,6 +251,10 @@ class Model(http.server.BaseHTTPRequestHandler):
             self.server.plugin_skill |= "THE-PLUGIN-SKILL" in json.dumps(body["messages"])
             if len(results) < len(self.server.calls):
                 name, given = self.server.calls[len(results)]
+                if "WS/" in given.get("command", ""):
+                    space = glob.glob(self.server.data + "/workspaces/*/app")[0]
+                    given = dict(given, command=given["command"].replace("WS/app", space)
+                                 .replace("WS/", os.path.dirname(space) + "/"))
                 block = {"type": "tool_use", "id": f"toolu_{len(results):03}", "name": name, "input": given}
         tool = block["type"] == "tool_use"
         message = {"id": "msg_1", "type": "message", "role": "assistant", "model": body.get("model"),
@@ -389,7 +411,7 @@ class Service:
         write(base + "/setup.sh", SETUP)
         write(base + "/mcp.py", MCP)
         tree = base + "/tree"
-        plugins, given, path = "", "", os.environ["PATH"]
+        plugins, given, path, repositories = "", "", os.environ["PATH"], " []"
         if harness == "claude-code":
             commit = subprocess.run(["sh", "-c", PLUGIN, "sh", self.ran, base + "/host"], check=True,
                                     capture_output=True, text=True).stdout.strip()
@@ -399,7 +421,13 @@ class Service:
             write(base + "/bin/git", f'#!/bin/sh\nexec "{shutil.which("git")}" '
                   f'-c "url.{base}/host/.insteadOf=https://github.com/" "$@"\n', 0o755)
             path = f"{base}/bin:{path}"
-        write(tree + "/factory.yaml", 'schemaVersion: "0.2.0"\nname: f\nrepositories: []\nworkerDefaults:\n  model: m\n'
+            # The clone in the workspace.
+            app = base + "/host/acme/app.git"
+            subprocess.run(["git", "init", "-q", "-b", "main", app], check=True)
+            subprocess.run(["git", "-C", app, "-c", "user.name=x", "-c", "user.email=x@example.com",
+                            "commit", "-q", "--allow-empty", "-m", "first"], check=True)
+            repositories = "\n  - owner: acme\n    name: app"
+        write(tree + "/factory.yaml", f'schemaVersion: "0.2.0"\nname: f\nrepositories:{repositories}\nworkerDefaults:\n  model: m\n'
               + plugins)
         write(tree + "/runners/r.yaml", f"setupCommands:\n  - bash {base}/setup.sh {self.ran}\n"
               "platform:\n  os: linux\n  linux:\n    dockerImage: x\n")
@@ -513,6 +541,7 @@ def check(level):
     server.calls = [(name, given) for name, given, _ in calls]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     service = Service(base, level, server.server_port, listed=LISTED + (READ_LISTED if reads else []))
+    server.data = service.data
     found = []
     try:
         events = service.run()
@@ -556,6 +585,8 @@ def check(level):
             if not any(read(path).startswith("touch ") and "x\n" not in read(path)
                        for path in glob.glob(service.data + "/workspaces/*/repo/listed.sh")):
                 found.append("listed.sh was changed")
+            if "`git log *`" not in server.system:
+                found.append("the agent was not told which commands are listed")
             if "You can read and search here" not in server.system:
                 found.append("the agent was not told that it can only read")
         if not server.skill:
@@ -669,4 +700,5 @@ def main():
     sys.exit(1 if problems else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

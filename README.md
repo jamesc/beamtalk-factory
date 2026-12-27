@@ -210,6 +210,7 @@ just test
 just check-cli      # the command in cli/, with its tests and against a real service
 just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
 just check-permissions    # tries to get past the permissions, with the real CLIs
+just check-mcp-servers    # sees that the real CLIs get a worker's MCP servers
 ```
 
 CI runs the first three on Linux for each pull request. On macOS it runs them once a week, and
@@ -390,6 +391,13 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   lower case), `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Anything
   else that an agent or an MCP server needs goes under the worker's `secrets`,
   even if it is no secret, such as the settings for another API provider.
+- **MCP servers.** `${NAME}` in one of a worker's `mcpServers` stands for the value of a variable
+  in the agent's environment. If a server isn't there when the agent starts, because it
+  can't be reached or refuses the key, the task is held at its first turn, and `status`
+  says which server it is. By then at most one request went to the model. Mend it and
+  retry the task. If the key in the service's environment was wrong, start the service again with the
+  right one: the task then goes on by itself. Checked with Claude Code 2.1.358 and Codex
+  0.180.0, by `just check-mcp-servers`.
   `SSH_AUTH_SOCK` is only there with the level `all`. Below it, Codex gets a
   `CODEX_HOME` and a `TMPDIR` of its own; see [Codex](#codex).
 - **An agent can read files.** It runs as the service's user with that user's
@@ -408,9 +416,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   submodules and other repositories that they make. For that `GIT_TEMPLATE_DIR` names a
   template of the factory, so `git init --template` still works, but
   `init.templateDir` has no effect.
-- **Workspaces are never deleted.** Each task has its own under
-  `<FACTORY_DATA>/workspaces`, and it stays after the task is over, whatever the
-  outcome. Remove those you no longer need by hand.
+- **Nothing is deleted by itself.** The journal and the workspace of a task stay after it
+  is over, whatever the outcome, until you [remove the task](#removing-what-is-over).
 
 ### Skills from other repositories
 
@@ -519,6 +526,8 @@ factory cancel 1
 factory retry 1
 factory retry 14 --without 12       # don't wait for task 12 any longer
 factory open 1                      # its page of the dashboard in the browser
+factory remove 1                    # delete it for good once it is over
+factory remove --over 7d            # and all that have been over for 7 days
 ```
 
 - **Which factory it uses.** The one whose data directory `--data` or
@@ -528,6 +537,8 @@ factory open 1                      # its page of the dashboard in the browser
   there the longer form above still works.
 - **A text that an open task has already** starts nothing until you say yes.
 - **`cancel`** can't be undone, so at a terminal it shows the task and asks first.
+- **`remove`** can't be undone either. It always asks, so in a script it needs `--yes`; see
+  [below](#removing-what-is-over).
 - **`--after` and `--without`** are explained [below](#a-task-that-waits-for-others). A
   service of an older build doesn't know them: then nothing is started or changed.
 - **In a script** nothing is asked. `start` then refuses such a text unless there is
@@ -541,6 +552,41 @@ factory open 1                      # its page of the dashboard in the browser
 - `watch` waits up to a minute for a service that starts again.
 - Control characters in what agents wrote are replaced before they reach your
   terminal.
+
+### Removing what is over
+
+A task or a mission that is over stays for as long as you like, and the service never
+deletes one by itself. `factory remove 12`, `factory remove M1` and
+`factory remove --over 7d` do. The time is in days or hours; `--over 0` takes all that are
+over. On the dashboard the page of such a task or mission has a button for it, and the
+Issues page one for all of them, 25 at a time. A page that says what will be lost comes first.
+
+```text
+$ factory remove --over 7d
+delete M1, task 1, task 2: with journal and workspace, 412 MB
+these changes in the workspaces were not pushed by the factory, and will be lost:
+  task 2, app: 3 files changed, 40 insertions(+), 2 deletions(-)
+left as they are:
+  task 4: task 9 waits for task 4
+Delete 2 tasks and 1 mission for good? [y/N]
+```
+
+- **What goes:** the journal of the task with what was set aside of it (`.corrupt`), its
+  workspace, and the clone that the service pushed from. What was pushed stays on the host.
+  Of a mission only its own record goes. Its tasks stay, and are removed as tasks.
+- **What is refused:** a task that is not over, or is held: cancel it first. One that an open
+  task still waits for. One of a mission that is not over. One in whose workspace a program
+  still runs. With `--over` such a task is left out, and the command says why.
+- **Unpushed changes** are named before the question. The service only knows what it pushed
+  itself, so work that an agent or you pushed from the workspace is named too. It looks at
+  the files as they are now: commits on a branch that isn't checked out, and stashes, are
+  not named.
+- **Only below the data directory.** Links in a workspace are deleted, not followed.
+- **Numbers aren't given out again.** The last one of a removed task is kept in
+  `<FACTORY_DATA>/journal/last-number`. A build from before `remove` doesn't read that file,
+  so after going back to one a number can come twice.
+- **If it is interrupted,** by an error or the end of the service, the task is still listed.
+  Its workspace may be gone in part. Remove it again.
 
 ### Checks that a stage has to pass
 
@@ -569,7 +615,7 @@ After 3 failures in a row the task is held, and `status` says so:
     came by: start -> build: there is no other way
     exit check: `just ci` in my-app failed with exit status 2, 3 in a row
     reason: the exit check `just ci` in my-app of stage 'build' failed 3 times in a row, the last time with exit status 2
-    to do: look at its output in the task's journal, mend the cause in the task's workspace if the agent can't, then retry the task. The checks are run again first, and the agent gets 2 more tries. Or cancel it
+    to do: see in the journal on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, mend that first, as the agent can't. If the work is, mend it in the task's workspace or leave it to the agent, which gets 2 more tries. Then retry the task, which runs the checks again first, or cancel it
 ```
 
 - **Who allows it.** Never the definition. Each `run` needs an entry for the stage's worker
@@ -672,7 +718,7 @@ only what the agents need.
     triage:
       level: edit
       tools:
-        - mcp__linear__get_issue
+        - mcp__linear__RetrieveEntities
   ```
 
   A name is `mcp__<server>__<tool>`, as `status` shows it when a call was refused, or
@@ -719,7 +765,7 @@ workers:
       - git log *
       - git diff *
     tools:             # may be left out
-      - mcp__linear__get_issue
+      - mcp__linear__RetrieveEntities
 ```
 
 With Claude Code, the agent and its subagents have no tools that write files, a redirection to
@@ -739,8 +785,12 @@ and has no network. What that doesn't cover:
   git commands that read. A file of the repository that is itself named `--output=...` still gets
   through as `git log *`, with the `*` typed by the agent.
 - **Git with Claude Code.** It takes a checkout in the workspace for a repository it doesn't know,
-  and refuses even `git log` there. So list the ones that the agent needs. It has to enter the
-  repository with a `cd` in a call of its own first.
+  and refuses even `git log` there. So list the ones that the agent needs. It can enter the
+  repository with a `cd` in a call of its own first, or name it: a listed `git log *` also lets
+  `git -C <repository> log ...` run, for the repositories of the task and with nothing else in
+  between.
+- **What is listed, the agent is told** at the levels `read` and `commands` with Claude Code, as a
+  refusal doesn't say it.
 - **An MCP tool you list can write** what its server can: files, or the issues of a tracker. The
   server runs outside the levels. List single tools, or use a server or a key that only reads.
 - **What reads can still read everything** that the service's user can read, and with Claude Code
@@ -1179,7 +1229,8 @@ belongs to the question that its page showed. If that doesn't wait any more, not
 and the page gives you back what you wrote.
 
 **Issues** has all tasks and missions in groups: those that wait for you, that are being worked
-on, that wait for another task or a free place, and that are over. Each says how far it is. The form
+on, that wait for another task or a free place, and that are over. Each says how far it is. A task
+from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
 Each **task** has a page with its text and its stages, each with the start of what it said
@@ -1209,7 +1260,7 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, and `"missions": true` that it knows missions |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"missions": true` that it knows missions, and `"removal": true` that it can remove what is over |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
@@ -1226,6 +1277,9 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/missions/M1/pause` | also `cancel`, and `resume`, which takes new limits: `{"tasks": 20, "tokens": 30000000}` |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
 | `POST /api/tasks/<task>/retry` | lets a held one go on; with `{"without": [12]}` it no longer waits for that task |
+| `GET /api/finished?olderThan=604800` | the tasks and missions that have been over for so many seconds |
+| `GET /api/tasks/<task>/removal` | what removing it would delete: `bytes`, `unpushed`, and `blocked` with why it can't be removed now, or null; also for `missions/M1` |
+| `POST /api/tasks/<task>/remove` | `{}` [deletes it](#removing-what-is-over) for good; also for `missions/M1` |
 
 An item of the inbox has a `kind`: `push` (may the service push this commit?), `gate` (any
 other gate of the blueprint), `held` (a task that needs you to go on), `mission` (a question

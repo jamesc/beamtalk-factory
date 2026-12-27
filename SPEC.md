@@ -257,8 +257,15 @@ session is resumed once it is needed again.
 **Workspace.** One directory per task, shared by all its workers, one after the
 other. So a later stage finds the files of the earlier ones. The first run builds
 it, with the repositories and the runners' setup commands of all workers in the
-blueprint. No agent starts while another process works in it. Workspaces are never
-deleted, whatever the outcome; removing them is up to a person.
+blueprint. No agent starts while another process works in it. The service
+deletes no workspace by itself, whatever the outcome.
+
+**Removing.** A person can remove a task that is over, by command or through the JSON API. The
+dispatcher decides whether it may go, so that no start comes in between: not while an open
+task waits for it, its mission is open, or a process runs in its workspace. The files go
+first and the task's journal last, so after a crash the task is still there and can be
+removed again. Only paths made from the task's id, below the data directory, are deleted, and
+no link is followed. A mission's record is removed by itself, once its tasks are over.
 
 **Journal.** One append-only file per task plus an in-memory index, the same
 shape as Exdura's event store. A record is on disk before anything follows from it.
@@ -299,6 +306,9 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
+A task that was held because an agent had not all its MCP servers has the reason in its next event in
+the same way, as `serversMissing`.
+
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
 at once. Those of tasks whose blueprint has exit checks have format 4, since an older build would
@@ -319,6 +329,12 @@ sent. If the run, its task or the service dies during a turn, the prompt is sent
 again. A turn whose end is in the journal is never sent again. The prompt can't be
 recorded as sent in the same step as sending it, so one of the two has to be
 possible: a turn done twice, or one that is lost.
+
+**MCP servers.** An agent without a server of its worker can't do its work, so the run ends in its first turn
+and the task is held; other tasks go on. Claude Code lists its servers once it has waited for them, and
+Codex tells of each. One that is still connecting counts as there, and so does one that is lost in a later
+turn. What the CLI says about the error isn't shown, as it can quote an address or a key. Codex
+doesn't put values in for `${NAME}`, so the factory does it for that one.
 
 **Signing in.** If nobody is signed in to an agent's CLI, no more agents of that
 harness start until a person has signed in and retried one of the held tasks.
@@ -376,7 +392,9 @@ could be given the option unseen. An operator lists nothing for it.
 Not covered: what a listed command or a listed MCP tool does itself, which is the operator's
 decision; the setup commands; what can be read, which is all that the service's user can; and the files
 that Claude Code keeps for itself outside the workspace. Which commands only read is up to Claude
-Code. It doesn't take `git log` in a checkout for one, so that has to be listed.
+Code. It doesn't take `git log` in a checkout for one, so that has to be listed. For each listed
+`git <command>` the service adds rules for `git -C <clone> <command>`, with the directories of the
+task's clones written out.
 
 **No plan mode.** Below `all`, Claude Code doesn't have the tool `EnterPlanMode`. With it an agent can
 get into a mode in which a model decides whether a command may run, and not the operator's file.
@@ -808,7 +826,8 @@ on 2026-12-23, 9 to 11, 13 and 14 on 2026-12-26):
    reached without `tailscale serve`.
 8. **Task numbers.** People call a task by a short number. The dispatcher gives each new
    one the next, per data directory, and writes it into `TaskCreated`; there is no
-   counter besides the journal. A start that fails can leave a gap. Numbers end at 99999,
+   counter besides the journal, apart from `last-number`: the greatest
+   number of the tasks that were removed, written before their journal is deleted. A start that fails can leave a gap. Numbers end at 99999,
    since more digits would look like a part of an id.
 9. **When a dependency is met.** When its pull request is merged, not when it is opened. So
    the service goes on asking the host after that task has ended, but only while a task

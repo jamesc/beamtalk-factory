@@ -1,0 +1,175 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Deleting what a task has on disk, where an agent may have put anything.
+TestCase subclass: TaskFilesTest
+  field: base = nil
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/files-" ++ (Uuid v4) asString) unwrap
+    self write: "outside/precious.txt"
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    self
+
+  write: name => self write: name text: "text\n"
+
+  write: name text: text =>
+    path := "{self.base}/{name}"
+    (File mkdirAll: (File parentDirectory: path)) unwrap
+    (File writeAll: path contents: text) unwrap
+
+  link: name to: target =>
+    path := "{self.base}/{name}"
+    (File mkdirAll: (File parentDirectory: path)) unwrap
+    (File makeSymlink: path to: "{self.base}/{target}") unwrap
+
+  isThere: name => (File info: "{self.base}/{name}") isOk
+
+  files => self files: "t-1"
+
+  files: id =>
+    TaskFiles
+      task: id
+      settings: (FactorySettings new: #{
+        #root => self.base ++ "/factory",
+        #data => self.base ++ "/data"
+      }
+      )
+
+  /// All that there can be of the task `key`.
+  names: key =>
+    #(
+      ".ready/{key}",
+      ".ready/{key}~bases",
+      ".git-templates/{key}/hooks/x",
+      ".skills/{key}",
+      ".diffs/{key}/git/x",
+      ".out/{key}.log",
+      "{key}/app/a.txt"
+    )
+      collect: [:name | "data/workspaces/{name}"]
+
+  plant: key =>
+    (self names: key) do: [:name | self write: name]
+    self write: "data/push/{key}/shown/patch"
+
+  assertPreciousIsSafe =>
+    self assert: (File readAll: self.base ++ "/outside/precious.txt") unwrap equals: "text\n"
+
+  /// The answer comes from a process that ends, as in the service.
+  remove: files => RemovalJob spawn remove: files
+
+  testAllOfOneTaskAndNothingElse =>
+    self plant: "t-1"
+    self plant: "t-10"
+    self write: "data/workspaces/.codex/foreman/auth.json"
+    self assert: self files bytes > 0
+    self assert: (self remove: self files) equals: nil
+    self assert: self files present equals: #()
+    self assert: self files bytes equals: 0
+    (self names: "t-10") do: [:name | self assert: (self isThere: name)]
+    self assert: (self isThere: "data/push/t-10/shown/patch")
+    self assert: (self isThere: "data/workspaces/.codex/foreman/auth.json")
+    // A second try has nothing to do.
+    self assert: (self remove: self files) equals: nil
+
+  testLinksInTheWorkspaceAreNotFollowed =>
+    self plant: "t-1"
+    self link: "data/workspaces/t-1/all" to: "outside"
+    self link: "data/workspaces/t-1/app/one" to: "outside/precious.txt"
+    self link: "data/workspaces/t-1/nowhere" to: "gone"
+    self assert: (self remove: self files) equals: nil
+    self deny: (self isThere: "data/workspaces/t-1")
+    self assertPreciousIsSafe
+
+  /// An agent can replace its own workspace.
+  testALinkInThePlaceOfTheWorkspaceGoesAlone =>
+    self link: "data/workspaces/t-1" to: "outside"
+    self link: "data/push/t-1" to: "outside"
+    self assert: (self remove: self files) equals: nil
+    self deny: (self isThere: "data/workspaces/t-1")
+    self deny: (self isThere: "data/push/t-1")
+    self assertPreciousIsSafe
+
+  /// It could also replace a directory above. `outside` has what a path would lead to.
+  testNothingIsDeletedBehindALink =>
+    self write: "outside/t-1/x"
+    #("data/workspaces", "data/push", "data/workspaces/.skills") do: [:name |
+      File deleteAll: self.base ++ "/data"
+      self write: "data/workspaces/t-1/a.txt"
+      File deleteAll: "{self.base}/{name}"
+      self link: name to: "outside"
+      why := self remove: self files
+      self assert: (why includesSubstring: "is a link or lies behind one")
+      self assert: (self isThere: "outside/t-1/x")
+      name =:= "data/workspaces" ifFalse: [self assert: (self isThere: "data/workspaces/t-1/a.txt")]
+    ]
+    self assertPreciousIsSafe
+
+  /// It is the operator's to say where that is.
+  testTheDataDirectoryMayBeALink =>
+    self write: "disk/workspaces/t-1/a.txt"
+    self link: "data" to: "disk"
+    self assert: (self remove: self files) equals: nil
+    self deny: (self isThere: "disk/workspaces/t-1")
+
+  testAnIdThatIsNoneIsRefused =>
+    #("../outside", "..", "a/b", "", ".ready", "t-1\n")
+      do: [:id | self should: [self files: id] raise: #argument_error]
+
+  /// As Go leaves its modules. A user who is root doesn't notice the difference.
+  testADirectoryThatNobodyMayWriteIn =>
+    self write: "data/workspaces/t-1/mod/a/b.txt"
+    #("mod/a", "mod")
+      do: [:name | (File setMode: "{self.base}/data/workspaces/t-1/{name}" mode: 8r555) unwrap]
+    self assert: (self remove: self files) equals: nil
+    self deny: (self isThere: "data/workspaces/t-1")
+
+  testAWorkspaceInUseStays =>
+    self plant: "t-1"
+    dir := self files workspace
+    other := (Subprocess open: "/bin/sleep" args: #("60") env: #{} dir: dir) unwrap
+    [
+      TaskFixture new until: [self files inUse notNil]
+      self assert: (self files inUse includesSubstring: "sleep (")
+      self assert: ((self remove: self files) includesSubstring: "is still in use by sleep (")
+      (self names: "t-1") do: [:name | self assert: (self isThere: name)]
+    ] ensure: [other close]
+    TaskFixture new until: [self files inUse isNil]
+    self assert: (self remove: self files) equals: nil
+
+  /// A program of an exit check can work anywhere. It is known by the mark that `CheckStep`
+  /// gives it, which has to be the same here.
+  testAnExitCheckThatStillRunsKeepsIt =>
+    (File isDirectory: "/proc/self") ifFalse: [^self skip: "needs /proc"]
+    self plant: "t-1"
+    spec := RunSpec new: #{
+      #runId => "",
+      #worker => "coder",
+      #harnessType => "x",
+      #root => self files workspacesDir,
+      #workspaceKey => "t-1"
+    }
+    step := CheckStep new: #{#command => "x", #directory => "app", #spec => spec}
+    other := (Subprocess
+      open: "/bin/sleep"
+      args: #("60")
+      env: #{CheckStep markName => step mark}
+      dir: "/"
+    ) unwrap
+    [
+      TaskFixture new until: [self files inUse notNil]
+      self assert: ((self remove: self files) includesSubstring: "an exit check (")
+      self assert: (self isThere: "data/workspaces/t-1/app/a.txt")
+    ] ensure: [other close]
+
+  testAWorkspaceThatARunHasStays =>
+    self plant: "t-1"
+    files := self files
+    lease := WorkspaceLease root: files workspacesDir key: "t-1" tag: Reference new
+    self assert: lease take
+    self assert: ((self remove: files) includesSubstring: "in use by a run")
+    self assert: (self isThere: "data/workspaces/t-1/app/a.txt")
