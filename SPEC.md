@@ -608,7 +608,7 @@ doesn't load itself again. What an agent or a person wrote is shown as text, nev
 markup, and is a link only if all of it is an address with http or https.
 
 **What goes on right now** (`AgentActivity`, `CheckActivity`) is in the status of an open task, and so in
-the JSON API, `factory status` and `factory watch`. It is neither in the journal nor on the disk.
+the JSON API, on the task's page (`LiveBox`), in `factory status` and `factory watch`. It is neither in the journal nor on the disk.
 
 - *Where it comes from.* The event sink of an attempt reads the harness's events (`StepReader`) and passes on
   notes: a tool began or ended, or the agent said something. The attempt keeps the last ones, 8 steps and one text.
