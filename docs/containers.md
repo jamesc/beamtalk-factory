@@ -273,7 +273,8 @@ is one more place with a login that could be tampered with.
 **A key** is a secret of a worker. Its value is where the service keeps its keys today. nono gets it in a file that only its own
 container has, and which is deleted as soon as nono listens. The worker gets a placeholder, a new one for each start, which is worthless
 anywhere else. It looks like `factory-placeholder-LINEAR_KEY-<32 digits>`. Where the service masks secrets, it shows
-"(placeholder for LINEAR_KEY)" instead, so nobody takes it for a key.
+"(placeholder for LINEAR_KEY)" instead, so nobody takes it for a key. If an agent commits one, the question before the push says in which
+file or that it is in a message. It is no reason to refuse the push. Files of 1 MB and more aren't searched for one.
 
 **nono doesn't look for the placeholder.** I had written that it puts the key in the place of one. Only `nono run` does, which starts the
 program itself. `nono proxy`, which we use, sets one
