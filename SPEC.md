@@ -259,8 +259,15 @@ session is resumed once it is needed again.
 **Workspace.** One directory per task, shared by all its workers, one after the
 other. So a later stage finds the files of the earlier ones. The first run builds
 it, with the repositories and the runners' setup commands of all workers in the
-blueprint. No agent starts while another process works in it. Workspaces are never
-deleted, whatever the outcome; removing them is up to a person.
+blueprint. No agent starts while another process works in it. The service
+deletes no workspace by itself, whatever the outcome.
+
+**Removing.** A person can remove a task that is over, by command or through the JSON API. The
+dispatcher decides whether it may go, so that no start comes in between: not while an open
+task waits for it, its mission is open, or a process runs in its workspace. The files go
+first and the task's journal last, so after a crash the task is still there and can be
+removed again. Only paths made from the task's id, below the data directory, are deleted, and
+no link is followed. A mission's record is removed by itself, once its tasks are over.
 
 **Journal.** One append-only file per task plus an in-memory index, the same
 shape as Exdura's event store. A record is on disk before anything follows from it.
@@ -378,7 +385,9 @@ could be given the option unseen. An operator lists nothing for it.
 Not covered: what a listed command or a listed MCP tool does itself, which is the operator's
 decision; the setup commands; what can be read, which is all that the service's user can; and the files
 that Claude Code keeps for itself outside the workspace. Which commands only read is up to Claude
-Code. It doesn't take `git log` in a checkout for one, so that has to be listed.
+Code. It doesn't take `git log` in a checkout for one, so that has to be listed. For each listed
+`git <command>` the service adds rules for `git -C <clone> <command>`, with the directories of the
+task's clones written out.
 
 **No plan mode.** Below `all`, Claude Code doesn't have the tool `EnterPlanMode`. With it an agent can
 get into a mode in which a model decides whether a command may run, and not the operator's file.
@@ -651,6 +660,10 @@ something else could drive it later.
    worker sums them up in one more turn; else the output of the last stage counts.
    The parent then evaluates the wrapper's gates and `to`.
 
+**Named answers.** A gate can have `x-beamtalk: answers`, a list of short texts. The dashboard
+has a button for each, which sends the text word for word. They limit nothing: a person
+can still answer in other words, and the agent that chooses the way on reads either.
+
 **Exit checks.** A stage can have `x-beamtalk: exitChecks`, a list of commands. They run
 after step 2, before the stage's gates and edges, and for a nested scope when it has
 reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked.
@@ -806,7 +819,8 @@ on 2026-12-23, 9 to 11, 13 and 14 on 2026-12-26):
    reached without `tailscale serve`.
 8. **Task numbers.** People call a task by a short number. The dispatcher gives each new
    one the next, per data directory, and writes it into `TaskCreated`; there is no
-   counter besides the journal. A start that fails can leave a gap. Numbers end at 99999,
+   counter besides the journal, apart from `last-number`: the greatest
+   number of the tasks that were removed, written before their journal is deleted. A start that fails can leave a gap. Numbers end at 99999,
    since more digits would look like a part of an id.
 9. **When a dependency is met.** When its pull request is merged, not when it is opened. So
    the service goes on asking the host after that task has ended, but only while a task

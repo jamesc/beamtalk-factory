@@ -1,0 +1,88 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Removing over the JSON API, over stubs.
+TestCase subclass: RemovalApiTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.fx dispatcher workspacesIn: self.fx base ++ "/data"
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  post: path => self post: path type: "application/json"
+
+  post: path type: type =>
+    self.fx request: "POST" path: path headers: #(#("content-type", type)) body: "\{}" query: #{}
+
+  get: path => self.fx json: (self.fx get: path)
+
+  over: id number: number =>
+    self.fx
+      write: id
+      events: #(
+        ((self.fx created: "p") numbered: number),
+        (JournalEvent taskCompleted: "completed")
+      )
+
+  testWhatWouldBeDeleted =>
+    self over: "t-1" number: 1
+    ws := self.fx base ++ "/data/workspaces/t-1"
+    (File mkdirAll: ws) unwrap
+    (File writeAll: ws ++ "/a.txt" contents: "text") unwrap
+    found := self get: "/api/tasks/t-1/removal"
+    self assert: {found at: "id", found at: "blocked"} equals: {"t-1", nil}
+    self assert: (found at: "bytes") > 4000
+    // Nothing says what was in there at first.
+    #(line) := found at: "unpushed"
+    self assert: (line startsWith: "it can't be told whether its workspace has changes")
+    self
+      assert: ((self get: "/api/tasks/t-open/removal") at: "blocked")
+      equals: "it is not over yet"
+
+  testNoSuchTask =>
+    #("/api/tasks/t-none/removal", "/api/tasks/.x/removal")
+      do: [:path | self assert: (self.fx get: path) status equals: 404]
+    self assert: (self post: "/api/tasks/.x/remove") status equals: 404
+    self assert: self.fx dispatcher commands equals: #()
+
+  testRemoving =>
+    response := self post: "/api/tasks/t-1/remove"
+    self assert: response status equals: 200
+    self assert: (self.fx json: response) equals: #{"id" => "t-1", "removed" => true}
+    self assert: self.fx dispatcher commands equals: #({#remove, "t-1"})
+    self assert: self.fx dispatcher askers first through equals: "the JSON API"
+    self assert: (self post: "/api/tasks/t-1/remove" type: "text/plain") status equals: 415
+    #({#argument_error, 400}, {#not_found, 404}, {#resource_error, 503}) do: [:each |
+      {kind, status} := each
+      self.fx dispatcher failWith: kind
+      self assert: (self post: "/api/tasks/t-1/remove") status equals: status
+    ]
+
+  finished: seconds =>
+    self.fx json: (self.fx get: "/api/finished" query: #{"olderThan" => seconds})
+
+  testThoseThatAreOver =>
+    self over: "t-1" number: 1
+    self over: "t-2" number: nil
+    self.fx write: "t-3" events: #(self.fx created: "p")
+    Timer sleep: 5
+    found := self finished: "0"
+    tasks :: List(Dictionary) := found at: "tasks"
+    self assert: (tasks collect: [:t | t at: "id"]) equals: #("t-2", "t-1")
+    self assert: (tasks collect: [:t | t at: "number"]) equals: #(nil, 1)
+    self assert: (found at: "missions") equals: #()
+    self assert: ((self finished: "3600") at: "tasks") equals: #()
+    self assert: (self.fx get: "/api/finished" query: #{"olderThan" => "x"}) status equals: 400
+
+  /// The end of the file is enough, also if the last record is long.
+  testTheLastRecord =>
+    long := "" padLeft: 200000
+    self.fx write: "t-1" events: #(self.fx created: "p", JournalEvent taskFailed: long)
+    last := JournalReader lastEventOf: "t-1" in: self.fx journalDir
+    self assert: {last kind, last eventId} equals: {#TaskFailed, 2}
+    self assert: (JournalReader lastEventOf: "t-9" in: self.fx journalDir) equals: nil

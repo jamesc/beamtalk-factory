@@ -27,6 +27,10 @@
 /// - **Cancelling.** A task that is being cancelled stays so when its actor
 ///   crashes: the next one is told too. If none can be started, the caller gets
 ///   an error and the task is held.
+/// - **Removing.** `remove:by:` deletes a task that is over and that nothing needs any more.
+///   This actor decides that, so no start can come in between. A `RemovalJob` deletes the
+///   files, and the task's journal goes last. If this actor or the service ends before that,
+///   the task is still there and can be removed again.
 ///
 /// It keeps nothing that matters: when it is restarted itself, it asks the
 /// tasks that are still there.
@@ -76,6 +80,13 @@ typed Server subclass: Dispatcher
   state: keys :: Dictionary(String, MissionKey) = #{}
   /// Who wants to know about the tasks of missions; nil until it has asked.
   state: missions :: Missions | Nil = nil
+
+  /// The tasks that are being removed.
+  state: removals :: Dictionary(String, RemovalUnderWay) = #{}
+  /// What each task that was started here waits for. The journal may not have the newest yet.
+  state: newAfters :: Dictionary(String, List(String)) = #{}
+  /// The journal of the missions; nil for the one of the service.
+  state: missionJournal :: Journal | Nil = nil
 
   /// How often in a row the journal could not say which tasks are open.
   state: recoverFailures :: Integer = 0
@@ -147,7 +158,10 @@ typed Server subclass: Dispatcher
     ]
     self watch: task as: known
     others :: List(String) := [task awaited] on: Error do: [:_ | #()]
-    others isEmpty ifFalse: [self task: known waitsFor: others]
+    others isEmpty ifFalse: [
+      self.newAfters := self.newAfters at: known put: others
+      self task: known waitsFor: others
+    ]
     slot := [task slot] on: Error do: [:_ | #none]
     slot =:= #held ifTrue: [self.running := self.running add: known]
     slot =:= #wanted ifTrue: [self.queue := (self.queue add: known) sort]
@@ -274,7 +288,10 @@ typed Server subclass: Dispatcher
     known := all collect: [:state :: TaskState |
       Dependency new: #{#taskId => state taskId, #number => state number}
     ]
-    (names collect: [:name | self only: name trim among: known selector: #start:]) unique
+    found := (names collect: [:name | self only: name trim among: known selector: #start:]) unique
+    gone := found detect: [:d :: Dependency | self.removals includesKey: d taskId] ifNone: [nil]
+    gone isNil ifFalse: [self refuse: #start: because: "{gone name} is just being removed"]
+    found
 
   only: name :: String
       among: known :: List(Dependency)
@@ -387,6 +404,10 @@ typed Server subclass: Dispatcher
       launch: id
       with: #{#creating => recorded, #starter => wanted starter, #startAnswer => answer}
     self.prompts := self.prompts at: id put: wanted prompt trim
+    (wanted after isNotEmpty and: [self.tasks includesKey: id]) ifTrue: [
+      ids := wanted after collect: [:d :: Dependency | d taskId]
+      self.newAfters := self.newAfters at: id put: ids
+    ]
     (key notNil and: [self.tasks includesKey: id]) ifTrue: [self.keys := self.keys at: id put: key]
     started ifFalse: [
       (self unavailable: "its actor could not be started; try again in a moment" selector: #start:
@@ -457,11 +478,14 @@ typed Server subclass: Dispatcher
   /// number is left out.
   nextNumber -> Integer | Nil =>
     last := self.lastNumber ifNil: [
-      recorded := [self.journal lastNumber] on: Error do: [:_ | nil]
-      recorded isNil ifTrue: [
-        (self unavailable: "the journal does not answer; try again in a moment" selector: #start:
-        ) signal
-      ]
+      recorded := [self.journal lastNumber]
+        on: Error
+        do: [:e |
+          why := e kind =:= #resource_error
+            ifTrue: [e hint ifNil: [e message]]
+            ifFalse: ["the journal does not answer; try again in a moment"]
+          (self unavailable: why selector: #start:) signal
+        ]
       recorded max: self.adoptedNumber
     ]
     last >= Dispatcher maxNumber ifTrue: [^nil]
@@ -584,6 +608,142 @@ typed Server subclass: Dispatcher
       through: (d at: "through")
     )
 
+  // --- Removing ---
+
+  /// Why the task `id` can't be removed now, or nil, and what files it has. Raises
+  /// `#not_found` if there is none.
+  removalOf: id :: String -> Tuple(String | Nil, TaskFiles) =>
+    why := [
+      self checkRemovable: id
+      nil
+    ]
+      on: Error
+      do: [:e |
+        e kind =:= #not_found ifTrue: [e signal]
+        e hint ifNil: [e message]
+      ]
+    {why, TaskFiles task: id settings: self.settings}
+
+  /// Deletes the task `id`, which is over, with its workspace and its journal. True once that
+  /// is done, which can take longer than a call to this actor usually may. Raises if
+  /// something still needs it, or if it can't be deleted; it can then be tried again.
+  remove: id :: String by: asker :: Asker | Nil -> Boolean =>
+    (self.removals includesKey: id) ifFalse: [
+      self checkRemovable: id
+      call := PendingCall
+        send: #remove:
+        to: RemovalJob spawn
+        withArguments: #(TaskFiles task: id settings: self.settings)
+      removal := RemovalUnderWay new: #{#call => call, #asker => asker}
+      self.removals := self.removals at: id put: removal
+    ]
+    waiter := self deferReply
+    known := self.removals at: id
+    self.removals := self.removals at: id put: (known withWaiters: (known waiters add: waiter))
+    true
+
+  /// Whether `msg` is what a `RemovalJob` says.
+  takeRemoval: msg :: Object -> Boolean =>
+    self.removals keys asList do: [:id |
+      removal := self.removals at: id
+      answer := removal call answerIn: msg
+      answer isNil ifFalse: [
+        self.removals := self.removals removeKey: id
+        [
+          self finish: id removal: removal answer: answer
+          removal waiters do: [:waiter | waiter reply: true]
+        ] on: Error do: [:e | removal waiters do: [:waiter | waiter replyError: e]]
+        ^true
+      ]
+    ]
+    false
+
+  /// The files are deleted, or not all of them. Only then does the journal forget the task.
+  finish: id :: String
+      removal: removal :: RemovalUnderWay
+      answer: answer :: Result(Object, Exception) -> Nil =>
+    why := answer match: [
+      Result ok: said -> said;
+      Result error: e -> e hint ifNil: [e message]
+    ]
+    why isNil
+      ifFalse: [(self unavailable: "task {id} is not removed: {why}" selector: #remove:) signal]
+    state := self checkRemovable: id
+    self.journal remove: id number: (state number ifNil: [0])
+    self.prompts := self.prompts removeKey: id
+    self.broken := self.broken reject: [:b | b =:= id]
+    self.crashes := self.crashes removeKey: id
+    self.startedAt := self.startedAt removeKey: id
+    asker := removal asker
+    who := asker isNil ifTrue: [""] ifFalse: [" by {asker who} through {asker through}"]
+    Logger info: "{self nameOf: state} ({id}) was removed{who}"
+    nil
+
+  /// The state of the task `id`, if it is over and nothing needs it. Else raises
+  /// `#not_found`, `#argument_error`, or `#resource_error` if that will change by itself.
+  checkRemovable: id :: String -> TaskState =>
+    state := self.journal task: id
+    state isNil ifTrue: [
+      Error
+        signalKind: #not_found
+        class: #Dispatcher
+        selector: #remove:
+        hint: "there is no task {id}"
+    ]
+    name := self nameOf: state
+    state isOpen ifTrue: [self refuse: #remove: because: "{name} is not over yet; cancel it first"]
+    // It still tidies up, or is started once more to see that it is over.
+    isEnding := (self.tasks includesKey: id)
+      or: [(self.crashes includesKey: id) and: [(self.broken includes: id) not]]
+    isEnding ifTrue: [
+      (self unavailable: "{name} is just ending; try again in a moment" selector: #remove:) signal
+    ]
+    self checkWaitersFor: id name: name
+    key := state mission
+    (key notNil and: [self isMissionOpen: key mission]) ifTrue: [
+      self
+        refuse: #remove:
+        because: "{name} belongs to the mission {key mission}, which is not over yet"
+    ]
+    state
+
+  /// Raises if an open task, or one that is being started, still waits for `id`.
+  checkWaitersFor: id :: String name: name :: String -> Nil =>
+    open := self.journal openTasks select: [:s :: TaskState |
+      s after anySatisfy: [:d :: Dependency | d taskId =:= id and: [d isSettled not]]
+    ]
+    open isEmpty ifFalse: [
+      who := (open collect: [:s :: TaskState | self nameOf: s]) join: ", "
+      self refuse: #remove: because: "{who} waits for {name}"
+    ]
+    wished := self.starts
+      anySatisfy: [:w :: WantedStart | w after anySatisfy: [:d :: Dependency | d taskId =:= id]]
+    new := self.newAfters keys asList anySatisfy: [:task |
+      ((self.newAfters at: task) includes: id) and: [(self.journal task: task) isNil]
+    ]
+    (wished or: [new]) ifTrue: [
+      (self
+        unavailable: "a task is just being started that waits for {name}; try again in a moment"
+        selector: #remove:
+      ) signal
+    ]
+    nil
+
+  /// Also true for one whose file can't be read, as that doesn't say that it is over.
+  isMissionOpen: id :: String -> Boolean =>
+    [
+      journal := self.missionJournal ifNil: [(Journal named: #factory_mission_journal) unwrap]
+      state :: TaskState | Nil := journal task: id
+      state isNil ifTrue: [journal taskIds includes: id] ifFalse: [state isOpen]
+    ]
+      on: Error
+      do: [:_ |
+        (self
+          unavailable: "it is not known whether the mission {id} still needs it, since the journal of the missions does not answer; try again in a moment"
+          selector: #remove:
+        ) signal
+      ]
+
   /// Every open task, oldest first.
   status -> List(TaskStatus) =>
     (self.journal openTasks collect: [:state | self statusOf: state])
@@ -634,7 +794,7 @@ typed Server subclass: Dispatcher
     (self.broken includes: id) ifTrue: [
       ^(blank withPhase: #held)
         |> withReason: "its actor kept crashing or could not be started"
-        |> withAction: "look at the log for the cause, then retry or cancel the task"
+        |> withAction: "look for the cause in the log (`beamtalk workspace logs`), then retry or cancel the task"
     ]
     task := self.tasks at: id ifAbsent: [nil]
     task isNil ifTrue: [^blank]
@@ -908,6 +1068,7 @@ typed Server subclass: Dispatcher
     // First, as the death of the store is a #DOWN too.
     (self takeLook: msg) ifTrue: [^nil]
     (self takeMerge: msg) ifTrue: [^nil]
+    (self takeRemoval: msg) ifTrue: [^nil]
     msg match: [
       {#DOWN, ref, #process, _, reason} -> self down: ref reason: reason;
       {#relaunch, id} -> self relaunch: id;
@@ -927,6 +1088,7 @@ typed Server subclass: Dispatcher
     self.monitors := self.monitors removeKey: ref
     self.tasks := self.tasks removeKey: id
     self.keys := self.keys removeKey: id
+    self.newAfters := self.newAfters removeKey: id
     self releaseSlot: id
     self.harnesses := self.harnesses removeKey: id
     self pausesNow: (self.pauses gone: id)
