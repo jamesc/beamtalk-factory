@@ -17,27 +17,22 @@
 /// would blame the machine for what may be an agent's doing.
 typed Object subclass: UntouchedCode
 
-  /// What git says about just this clone. Without `--git-dir` it would answer for a repository
-  /// around the workspace if the clone has lost its `.git`.
-  class ask: args :: List(String) of: clone :: String with: git :: LocalRunner -> ProcessOutcome =>
-    git run: "git" args: #("--no-optional-locks", "--git-dir=.git") ++ args in: clone
-
-  /// `{name, commit, changes}` of a clone at the start, or nil if git can't say.
+  /// `{name, commit, changes}` of a clone at the start, or nil if git can't say. The setup commands
+  /// have run by then, so the clone is trusted no more than one that an agent worked in.
   class startOf: clone :: String with: git :: LocalRunner -> Dictionary | Nil =>
-    head := self ask: #("rev-parse", "--verify", "--quiet", "HEAD") of: clone with: git
-    status := self ask: #("status", "--porcelain") of: clone with: git
-    (head succeeded and: [status succeeded]) ifFalse: [^nil]
-    #{
-      "name" => (clone split: "/") last,
-      "commit" => head output trim,
-      "changes" => (self linesOf: status)
-    }
+    CloneView
+      of: clone
+      timeoutMs: git timeoutMs
+      do: [:view :: CloneView |
+        commit := view commit
+        changes := commit isNil ifTrue: [nil] ifFalse: [view changes]
+        changes isNil
+          ifTrue: [nil]
+          ifFalse: [#{"name" => (clone split: "/") last, "commit" => commit, "changes" => changes}]
+      ]
 
-  class linesOf: status :: ProcessOutcome -> List(String) =>
-    status output lines reject: [:line | line trim isEmpty]
-
-  /// Why the code in the workspace `path` isn't untouched, or nil if it is. `git` runs with no
-  /// secret, as an agent can have changed the settings of a clone.
+  /// Why the code in the workspace `path` isn't untouched, or nil if it is. `git` is a runner for
+  /// the directory of the workspaces.
   class whyNotIn: path :: String key: key :: String with: git :: LocalRunner -> String | Nil =>
     unknown := "it isn't known how the code was at the start"
     starts := self read: (git startsFile: key)
@@ -68,23 +63,30 @@ typed Object subclass: UntouchedCode
       with: git :: LocalRunner -> String | Nil =>
     unknown := "git can't say whether the code in {name} was changed"
     ((AgentClone isCommit: commit) and: [File isDirectory: clone]) ifFalse: [^unknown]
-    kept := self ask: #("merge-base", "--is-ancestor", commit, "HEAD") of: clone with: git
+    CloneView
+      of: clone
+      timeoutMs: git timeoutMs
+      do: [:view :: CloneView | self changeIn: view name: name from: commit having: before]
+
+  class changeIn: view :: CloneView
+      name: name :: String
+      from: commit :: String
+      having: before :: Object -> String | Nil =>
+    unknown := "git can't say whether the code in {name} was changed"
+    kept := view git: #("merge-base", "--is-ancestor", commit, "HEAD")
     kept succeeded ifFalse: [
       ^kept exitCode =:= 1
         ifTrue: ["{name} no longer has the commit that the task started from"]
         ifFalse: [unknown]
     ]
-    own := self
-      ask: #("rev-list", "--max-count=1", "HEAD", "--not", "--remotes", commit)
-      of: clone
-      with: git
+    own := view git: #("rev-list", "--max-count=1", "HEAD", "--not", "--remotes", commit)
     own succeeded ifFalse: [^unknown]
     own output trim isEmpty ifFalse: [^"{name} has commits that were made in this task"]
-    status := self ask: #("status", "--porcelain") of: clone with: git
-    status succeeded ifFalse: [^unknown]
+    now := view changes
+    now isNil ifTrue: [^unknown]
     known := before match: [
       lines :: List -> lines;
       _ -> #()
     ]
-    new := (self linesOf: status) reject: [:line | known includes: line]
+    new := now reject: [:line | known includes: line]
     new isEmpty ifTrue: [nil] ifFalse: ["{name} has changed files that are in no commit"]

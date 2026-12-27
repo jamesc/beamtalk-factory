@@ -1,0 +1,265 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// CloneView — asks git about a clone that somebody else may have written in, without git reading
+/// the clone's own settings.
+///
+/// Those can name programs that a plain `git status` starts: `core.fsmonitor`, a filter, a hook.
+/// So git gets a directory of its own, in `<root>/.diffs/<key>~view`:
+///
+/// | From the clone | How |
+/// |---|---|
+/// | `HEAD`, refs, index, `info/exclude`, `shallow` and the like | copied, if they are ordinary files of at most 512 MB, as the index of a large repository is large |
+/// | Settings | only those in `plainSettings`, which are words or numbers. The user's own count too, as for git |
+/// | Objects | read where they are |
+/// | Files | read where they are. The index has when each was last seen, so only what was touched since is read |
+/// | Submodules | in the same way, one by one. Their directory has to be in the clone's `.git/modules` |
+///
+/// - Of the filters only that of Git LFS works, with a stand-in (`WorkspaceDiff pointerScript`). A
+///   file with another filter counts as changed if it was written again, even with the same
+///   contents.
+/// - The index is the agent's word: it can mark a file as not to be looked at.
+/// - **Nothing of the task may run meanwhile**, so the caller holds the `WorkspaceLease`.
+/// - A clone whose refs are in git's newer format `reftable` can't be read.
+///
+/// ## Examples
+/// <!-- btskip: needs a workspace -->
+/// ```beamtalk
+/// CloneView of: "/data/workspaces/t-1/app" timeoutMs: 60000 do: [:view | view changes]
+/// ```
+typed Value subclass: CloneView
+  field: runner :: LocalRunner
+  /// The directory with all workspaces, and the clone's path below it.
+  field: above :: String
+  field: below :: String
+
+  /// The view is gone when `block` ends.
+  class of: clone :: String timeoutMs: ms :: Integer do: block :: Block(CloneView, R) -> R =>
+    full := (File absolutePath: clone) unwrap
+    workspace := File parentDirectory: full
+    above := File parentDirectory: workspace
+    key := File fileName: workspace
+    own := LocalRunner new: #{#root => "{above}/.diffs/{key}~view", #timeoutMs => ms}
+    view := self runner: own above: above below: "{key}/{File fileName: full}"
+    File deleteAll: own root
+    [
+      view open
+      block value: view
+    ] ensure: [File deleteAll: own root]
+
+  // --- Scripts ---
+
+  /// The settings that change what git finds, and that name neither a program nor a file.
+  class plainSettings -> List(String) =>
+    #(
+      "core.fileMode", "core.symlinks", "core.ignoreCase", "core.precomposeUnicode",
+      "core.autocrlf", "core.eol", "core.trustCtime", "core.checkStat", "core.sparseCheckout",
+      "core.sparseCheckoutCone", "index.sparse", "status.showUntrackedFiles"
+    )
+
+  /// From here on no settings of the user or the machine count.
+  class environment -> String =>
+    "export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1"
+
+  class openScript -> String =>
+    #(
+      self userScript,
+      self environment,
+      self viewScript,
+      "enter",
+      "view ""$clone/.git"" ""$out/git"""
+    ) join: "\n"
+
+  class statusScript -> String =>
+    #(
+      self commonScript,
+      self plainScript,
+      self environment,
+      self viewScript,
+      self changesScript,
+      "enter",
+      "look ""$out/git"""
+    ) join: "\n"
+
+  class commonScript -> String => "set -e\nabove=$1; below=$2; out=$3"
+
+  /// Writes what the user has set to the file `user`. These files are the user's own. Git takes
+  /// the last value of a setting, so those of the machine come first.
+  class userScript -> String =>
+    #(
+      self commonScript,
+      self plainScript,
+      "cd ""$out""",
+      "plain --system > user",
+      "plain --global >> user",
+      "for pair in excludesFile:ignore attributesFile:attributes; do",
+      "  n=core.$\{pair%:*}",
+      "  v=$(git config --global --includes --type=path --get ""$n"" 2>/dev/null) ||",
+      "  v=$(git config --system --includes --type=path --get ""$n"" 2>/dev/null) ||",
+      "  v=""$HOME/.config/git/$\{pair#*:}""",
+      "  git config --file user ""$n"" ""$v""",
+      "done"
+    ) join: "\n"
+
+  /// `plain` prints the `plainSettings` in what its arguments name, in the form of git's files.
+  /// It reads them at once, as a process for each would take most of the time. A setting without
+  /// a value is a yes.
+  class plainScript -> String =>
+    names := (self plainSettings join: "|") replaceAll: "." with: "[.]"
+    #(
+      "plain() \{",
+      "  git config ""$@"" --includes --get-regexp '^({names lowercase})$' 2>/dev/null |",
+      "  awk '\{ v = NF > 1 ? $2 : ""true""; split($1, n, "".""); if (NF < 3 && v ~ /^[A-Za-z0-9-]+$/) print ""["" n[1] ""]\\n\\t"" n[2] "" = "" v }'",
+      "}"
+    ) join: "\n"
+
+  /// `enter` goes into the clone once and stays there. `view from to` makes the directory `to` for
+  /// git from the clone's own, `from`.
+  ///
+  /// `cp -pPR` takes a link and a pipe for what they are and never opens one. It keeps the time
+  /// of the index, by which git knows what may have changed since.
+  class viewScript -> String =>
+    #(
+      "fail() \{ echo ""$1""; exit 1; }",
+      "enter() \{",
+      "  cd ""$above/$below""",
+      "  clone=$(pwd -P)",
+      "  test ""$clone"" = ""$(cd ""$above"" && pwd -P)/$below"" || fail 'a link is in its place'",
+      "  test -d .git && ! test -L .git || fail 'its .git is no directory'",
+      "}",
+      "view() (",
+      "  from=$1; to=$2; new=$2.new",
+      "  test -d ""$from/objects"" && ! test -L ""$from/objects"" || fail 'its objects are elsewhere'",
+      // Git looks for a repository where it is started, so not in the clone.
+      "  cd ""$out""",
+      "  git init --quiet --bare --template= ""$new""",
+      "  rm -rf ""$new/HEAD"" ""$new/refs""",
+      "  mkdir -p ""$new/objects/info"" ""$new/info"" ""$new/theirs""",
+      "  printf '%s\\n' ""$from/objects"" > ""$new/objects/info/alternates""",
+      "  if test -L ""$from/info""; then fail 'its .git has links in it'; fi",
+      "  copy() \{ if test -e ""$from/$1"" || test -L ""$from/$1""; then test -z ""$(find ""$from/$1"" -type f -size +536870912c)"" || fail ""$1 is too large""; cp -pPR ""$from/$1"" ""$new/$2""; fi; }",
+      "  for f in HEAD refs packed-refs shallow index; do copy ""$f"" ""$f""; done",
+      "  for f in ""$from""/sharedindex.*; do copy ""$\{f##*/}"" ""$\{f##*/}""; done",
+      "  copy info/exclude info/exclude",
+      "  copy info/sparse-checkout info/sparse-checkout",
+      "  copy config theirs/config",
+      "  test -z ""$(find ""$new"" ! -type f ! -type d)"" || fail 'its .git has links or other special files in it'",
+      "  test ! -e ""$new/theirs/config"" || plain --file ""$new/theirs/config"" > ""$new/plain""",
+      "  test -e ""$new/plain"" || : > ""$new/plain""",
+      // Those of the user, then the clone's, then what has to be so.
+      "  cat user ""$new/plain"" - >> ""$new/config"" <<'END'",
+      "[core]",
+      "\tbare = false",
+      "\tfsmonitor = false",
+      "\tuntrackedCache = false",
+      "\tcommitGraph = false",
+      "\thooksPath = /dev/null",
+      "[filter ""lfs""]",
+      "\trequired = true",
+      // Git puts `%f` in single quotes itself.
+      "\tclean = sh \\""$WORK/pointer\\"" %f",
+      "END",
+      // Apart, as it leaves a file `head` there, which is `HEAD` where case doesn't count.
+      "  mkdir ""$new/lfs""",
+      "  cat > ""$new/lfs/pointer"" <<'END'",
+      WorkspaceDiff pointerScript,
+      "END",
+      "  mv ""$new"" ""$to""",
+      ")"
+    ) join: "\n"
+
+  /// `look view` prints what is changed in the work tree that it is started in. Git is told to skip
+  /// the submodules, as it would start itself in there, with their settings.
+  class changesScript -> String =>
+    #(
+      "look() (",
+      "  export GIT_DIR=""$1"" GIT_WORK_TREE=. WORK=""$1/lfs"" COMMIT=HEAD",
+      "  here=$(pwd -P)",
+      "  git rev-parse --verify --quiet HEAD > /dev/null || fail 'it has no commit'",
+      "  git ls-files -s | sed -n 's/^160000 \\([0-9a-f]*\\) [0-9]\t/\\1 /p' > ""$1/links""",
+      "  git ls-tree -r HEAD | sed -n 's/^160000 commit \\([0-9a-f]*\\)\t/\\1 /p' > ""$1/committed""",
+      "  if test -s ""$1/links""; then cut -d ' ' -f 2- ""$1/links"" | git update-index --skip-worktree --stdin; fi",
+      "  git --no-optional-locks status --porcelain --ignore-submodules=all",
+      "  sort ""$1/links"" ""$1/committed"" | uniq -u | cut -d ' ' -f 2- |",
+      "  sort -u | sed 's/^/M  /'",
+      "  n=0",
+      "  while read -r commit path; do",
+      "    n=$((n+1))",
+      "    inside ""$1/sub$n"" ""$commit"" ""$path"" < /dev/null || echo "" M $path""",
+      "  done < ""$1/links""",
+      ")",
+      // Fails if the submodule `$3` is changed, or if that can't be told.
+      "inside() (",
+      "  how=$(ignored ""$3"")",
+      "  test ""$how"" != all || exit 0",
+      "  test -e ""$3"" || test -L ""$3"" || exit 1",
+      "  cd ""./$3"" 2>/dev/null || exit 1",
+      "  test ""$(pwd -P)"" = ""$here/$3"" || exit 1",
+      // One that was not checked out.
+      "  if ! test -e .git && ! test -L .git; then exit 0; fi",
+      "  if test -L .git; then exit 1; elif test -d .git; then dir=$(pwd -P)/.git",
+      "  elif test -f .git; then",
+      "    dir=$(head -c 4096 .git); dir=$\{dir#gitdir: }",
+      "    dir=$(cd -- ""$dir"" 2>/dev/null && pwd -P) || exit 1",
+      "    case ""$dir"" in ""$clone/.git/modules/""*) ;; *) exit 1;; esac",
+      "  else exit 1; fi",
+      "  unset GIT_DIR GIT_WORK_TREE",
+      "  (view ""$dir"" ""$1"") > /dev/null 2>&1 || exit 1",
+      "  test ""$(git --git-dir ""$1"" rev-parse HEAD)"" = ""$2"" || exit 1",
+      "  test ""$how"" != dirty || exit 0",
+      "  found=$(look ""$1"" 2>/dev/null) || exit 1",
+      "  if test ""$how"" = untracked; then found=$(printf '%s\\n' ""$found"" | grep -v '^??') || true; fi",
+      "  test -z ""$found""",
+      ")",
+      // What `.gitmodules` or the clone's settings say to ignore in the submodule `$1`.
+      "ignored() \{",
+      "  if ! test -f .gitmodules || test -L .gitmodules; then return 0; fi",
+      "  name=$(git config --file .gitmodules --get-regexp '^submodule\\..*\\.path$' | P=""$1"" awk '\{ i = index($0, "".path ""); if (i && substr($0, i + 6) == ENVIRON[""P""]) \{ print substr($0, 11, i - 11); exit } }')",
+      "  test -n ""$name"" || return 0",
+      "  git config --file ""$GIT_DIR/theirs/config"" --get ""submodule.$name.ignore"" || git config --file .gitmodules --get ""submodule.$name.ignore"" || true",
+      "}"
+    ) join: "\n"
+
+  /// If it fails, there is no `git`, and so no answer to any question.
+  open -> Boolean =>
+    ready := (File mkdirAll: self.runner root)
+      andThen: [:_ | File setMode: self.runner root mode: 8r700]
+    done := ready isOk ifTrue: [self sh: CloneView openScript] ifFalse: [nil]
+    (done isNil or: [done succeeded not]) ifTrue: [
+      why := done isNil
+        ifTrue: ["its directory can't be made"]
+        ifFalse: [done abortedFor ifNil: [done output]]
+      Logger warning: "factory: git can't look at the clone {self.below}: {why take: 500}"
+    ]
+    done notNil and: [done succeeded]
+
+  // --- Questions ---
+
+  /// The commit that is checked out, or nil.
+  commit -> String | Nil =>
+    head := self git: #("rev-parse", "--verify", "--quiet", "HEAD")
+    commit := head output trim
+    (head succeeded and: [AgentClone isCommit: commit]) ifTrue: [commit] ifFalse: [nil]
+
+  /// The lines of `git status --porcelain`, or nil if git can't say.
+  changes -> List(String) | Nil =>
+    done := self sh: CloneView statusScript
+    done succeeded ifFalse: [^nil]
+    done output lines reject: [:line | line trim isEmpty]
+
+  /// For questions about commits only: git isn't in the clone.
+  git: args :: List(String) -> ProcessOutcome =>
+    self.runner
+      run: "/bin/sh"
+      args: #(
+        "-c",
+        "{CloneView environment}\nout=$1; shift; exec git --git-dir ""$out/git"" ""$@""",
+        "sh"
+      ) ++ #(self.runner root) ++ args
+      in: self.runner root
+
+  sh: script :: String -> ProcessOutcome =>
+    self.runner
+      run: "/bin/sh"
+      args: #("-c", script, "sh", self.above, self.below, self.runner root)
+      in: self.runner root
