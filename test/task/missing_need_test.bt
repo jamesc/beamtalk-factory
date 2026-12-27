@@ -1,0 +1,170 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task that comes to a stage for which this machine lacks a key or a program. The stage
+/// `one` is the foreman's and `two` that of `helper`, who needs what is missing.
+CheckTaskCase subclass: MissingNeedTest
+  field: key = ""
+
+  setUp => super setUp withKey: "FACTORY_TEST_KEY_{System uniqueId}"
+
+  tearDown =>
+    System unsetEnv: self.key
+    super tearDown
+
+  twoStages =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start:", "    to: one", "  stages:", "    one:",
+        "      worker: foreman", "      prompt: Do one.", "      to: two", "    two:",
+        "      worker: helper", "      prompt: Do two.", "      to: end"
+      )
+      )
+
+  helper: lines in: s =>
+    FactoryTreeFixture
+      write: s root
+      file: "workers/helper/worker.md"
+      text: (FactoryTreeFixture lines: #("---", "description: d") ++ lines ++ #("---", "Helps."))
+
+  needsKey: s =>
+    self helper: #("harness:", "  type: stub", "secrets: [{self.key}]") in: s
+    s
+
+  sessions => #(#{#turns => #(#ok), #resumes => true, #repeats => true})
+
+  with: block =>
+    made := TaskFixture yaml: self twoStages sessions: self sessions tweak: block writer: nil
+    self.holder keep: made
+    made loaded
+
+  held: id => self.fx until: [(self.fx phaseOf: id) =:= #held]
+
+  entered: id =>
+    (self events: #StageEntered of: id) collect: [:e | e data at: "stage"]
+
+  // --- A key ---
+  testAKeyThatALaterStageLacksHoldsTheTaskThere =>
+    self.fx := self with: [:s | self needsKey: s]
+    id := self.fx start: "p"
+    self held: id
+    status := self.fx statusOf: id
+    self
+      assert: status reason
+      equals: "the worker 'helper' can't start: not set in the environment of the service: {self.key}"
+    self assert: (status action includesSubstring: "goes on by itself")
+    self assert: (self entered: id) equals: #("one")
+    self assert: self.fx director spawns equals: 1
+
+  testItGoesOnByItselfOnceTheKeyIsThere =>
+    self.fx := self with: [:s | self needsKey: s]
+    id := self.fx start: "p"
+    self held: id
+    System setEnv: self.key value: "a-planted-value"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    // Nothing of the first stage was done again.
+    self assert: (self entered: id) equals: #("one", "two")
+    self assert: self.fx director spawns equals: 2
+
+  testAfterARestartItGoesOnByItself =>
+    self.fx := self with: [:s | self needsKey: s]
+    id := self.fx start: "p"
+    self held: id
+    self.holder keep: nil
+    self.fx die
+    System setEnv: self.key value: "a-planted-value"
+    self.fx := self.fx
+      revivedWith: self sessions
+      tweak: [:s |
+        TaskFixture write: "stub" in: s root
+        FactoryTreeFixture write: s root file: "factory.yaml" text: self twoStages
+        self needsKey: s
+      ]
+    self.holder keep: self.fx
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self entered: id) equals: #("one", "two")
+
+  /// Nothing was tried, so none of it counts as an attempt.
+  testARetryWithoutTheKeySaysWhatIsMissing =>
+    self.fx := self with: [:s | self needsKey: s]
+    id := self.fx start: "p"
+    self held: id
+    before := self.fx kinds: id
+    5 timesRepeat: [
+      why := [self.fx dispatcher retry: id] on: Error do: [:e | e hint]
+      self assert: ("{why}" includesSubstring: self.key)
+    ]
+    self assert: (self.fx phaseOf: id) equals: #held
+    self assert: (self.fx kinds: id) equals: before
+    System setEnv: self.key value: "a-planted-value"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  testAHeldTaskCanBeCancelled =>
+    self.fx := self with: [:s | self needsKey: s]
+    id := self.fx start: "p"
+    self held: id
+    self.fx dispatcher cancel: id
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCancelled
+
+  /// A held one keeps no place among the runs.
+  testOtherTasksGoOn =>
+    self.fx := self with: [:s | (self needsKey: s) withMaxRuns: 1]
+    first := self.fx start: "a"
+    self held: first
+    second := self.fx start: "b"
+    self held: second
+    System setEnv: self.key value: "a-planted-value"
+    self.fx awaitClosed: first
+    self.fx awaitClosed: second
+
+  // --- A program ---
+  testAProgramThatIsMissingHoldsTheTaskAndNoAgentIsTried =>
+    self.fx := self with: [:s |
+      self helper: #("harness:", "  type: claude-code") in: s
+      s withRunOptions: (s runOptions
+        at: #backendConfig
+        put: (s runOptions at: #backendConfig |> at: "command" put: "/factory-test/no-agent")
+      )
+    ]
+    id := self.fx start: "p"
+    self held: id
+    self
+      assert: (self.fx statusOf: id) reason
+      equals: "the worker 'helper' can't start: the program `/factory-test/no-agent` is not on the PATH of the service"
+    self
+      assert: (self entered: id)
+      equals: #("one")
+
+  /// The check is not recorded as one that ran, and is run once its program is there.
+  testAProgramOfAnExitCheckThatIsMissing =>
+    name := "factory-test-tool-{System uniqueId}"
+    path := System getEnv: "PATH" default: ""
+    bin := self.site ++ "/bin"
+    (File mkdirAll: bin) unwrap
+    self.fx := self startWith: name
+    id := self.fx start: "p"
+    self held: id
+    reason := (self.fx statusOf: id) reason
+    self assert: (reason includesSubstring: "the exit check `{name}` can't start")
+    self assert: (self events: #CheckStarted of: id) equals: #()
+    (File writeAll: bin ++ "/" ++ name contents: "#!/bin/sh\nexit 0\n") unwrap
+    self sh: "chmod 755 {name}" in: bin
+    System setEnv: "PATH" value: "{path}:{bin}"
+    [self.fx awaitClosed: id] ensure: [System setEnv: "PATH" value: path]
+    self assert: (self resultsOf: id) equals: #("passed")
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  /// As `start`, with another command.
+  startWith: command =>
+    base := TaskFixture newBase
+    director := RunStubDirector spawnWith: #{#sessions => (self sessionsOn: base)}
+    settings := self tweak: (TaskFixture settingsIn: base director: director) more: "" runs: 4
+    yaml := (self yaml: "") replaceFirst: "./ci" with: command
+    FactoryTreeFixture write: settings root file: "factory.yaml" text: yaml
+    made := TaskFixture on: base settings: settings director: director writer: nil
+    self.holder keep: made
+    made loaded

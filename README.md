@@ -238,7 +238,8 @@ says what is wrong, and it goes on once that is mended. `status` also names, all
 before the first task, each variable that isn't set and each program that isn't on the service's
 `PATH`: the secrets of the workers that a stage names, the token for a push, the agents' own
 programs, and those of the exit checks. It can't see what such a program needs in turn, such as
-a Python module, or whether you are signed in. After an edit that is
+a Python module, or whether you are signed in. You can start tasks all the same: one that comes to
+a stage for which something is missing is [held there](#when-something-is-missing). After an edit that is
 refused, open tasks go on with the last good definition, but no new task starts.
 Give the definition a directory of its own, or at least one without build output or other clones:
 all files below it are listed when it is loaded. If that takes more than 2 seconds, `status`,
@@ -284,6 +285,14 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   in, then `retry` one held task, and the others follow. `status`
   itself fails when no service is running, which is also so once it has given up
   after more than 10 crashes in a minute. `beamtalk run .` starts it again.
+- <a id="when-something-is-missing"></a>**When something is missing.** If a secret of the
+  worker isn't set, or the program of its agent or of an exit check isn't on the service's `PATH`, the
+  task is held before that stage or check, and `status` names all that is missing for it. What was finished stays, and nothing
+  counts as an attempt. It goes on by itself, without a `retry`: within a minute after you installed the
+  program, and for a variable or a changed `PATH`, which the service only gets with a restart, right after that restart.
+  A secret with the value of a push token in it holds the task in the same way. If a program is
+  found but lacks one that it needs in turn (exit status 127), or a setup command does, the task is held too, but
+  needs a `retry` or a restart. A task that an older build let fail for this stays failed.
 - **Cancel** stops the agent at once. If that can't be recorded, since the disk is
   full for example, the command says so after some seconds. The task is closed as
   soon as it can be, but goes on if the service is restarted before that.
