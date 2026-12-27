@@ -935,6 +935,7 @@ factory image build                           # later: build again what is out o
   a proxy.
 - **Old images** are deleted after a build, but not one that an open task began with. The running factories of this user are
   asked for that. If one can't be asked, all are kept, and the command says so.
+- **Only one build runs at a time.** A second one says so and ends.
 - **Without Podman**, as on most Macs, it says so and changes nothing.
 
 ### What agents may do
