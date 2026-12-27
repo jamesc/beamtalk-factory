@@ -1,0 +1,105 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Removing a closed task from the journal, and what a crash in between leaves.
+TestCase subclass: JournalRemovalTest
+  field: dir = nil
+
+  setUp =>
+    self.dir := (File absolutePath: "target/bt-test-tmp/removal-" ++ (Uuid v4) asString) unwrap
+    self
+
+  tearDown =>
+    File deleteAll: self.dir
+    self
+
+  data => self.dir ++ "/journal"
+
+  open => Journal spawnWith: #{#dataDir => self data}
+
+  path: name => "{self data}/{name}"
+
+  write: name text: text =>
+    (File writeAll: (self path: name) contents: text) unwrap
+
+  closed: id number: number in: j =>
+    self started: id number: number in: j
+    j append: (JournalEvent taskCompleted: "completed") task: id
+
+  started: id number: number in: j =>
+    created := JournalEvent taskCreated: "manual" prompt: "p" target: "foreman"
+    j append: (created numbered: number) task: id
+
+  files => (File listDirectory: self data) unwrap sort
+
+  kindOf: block =>
+    [
+      block value
+      #none
+    ] on: Error do: [:e | e kind]
+
+  testAClosedTaskGoesWithWhatBelongsToIt =>
+    j := self open
+    self closed: "t-1" number: 1 in: j
+    self closed: "t-10" number: 2 in: j
+    self write: "t-1.jsonl.corrupt" text: "one\ntwo\n"
+    self write: "t-1.jsonl.tmp" text: "x"
+    j remove: "t-1" number: 1
+    self assert: self files equals: #("last-number", "t-10.jsonl")
+    self assert: {j taskIds, j isClosed: "t-1"} equals: {#("t-10"), false}
+    j reload
+    self assert: {j taskIds, j faults} equals: {#("t-10"), #()}
+    self assert: (self kindOf: [j remove: "t-1" number: 1]) equals: #not_found
+
+  testAnOpenOneStays =>
+    j := self open
+    self started: "t-1" number: 1 in: j
+    self assert: (self kindOf: [j remove: "t-1" number: 1]) equals: #argument_error
+    self assert: self files equals: #("t-1.jsonl")
+
+  /// The number of the newest is found from the files, so it has to be kept elsewhere.
+  testTheGreatestNumberStaysKnown =>
+    j := self open
+    #({"a", 7}, {"b", 9}, {"c", 8}) do: [:each |
+      {id, number} := each
+      self closed: id number: number in: j
+    ]
+    #({"b", 9}, {"c", 8}, {"a", 7}) do: [:each |
+      {id, number} := each
+      j remove: id number: number
+      self assert: j lastNumber equals: 9
+    ]
+    j stop
+    again := self open
+    self assert: again lastNumber equals: 9
+    self write: "last-number" text: "nine"
+    self assert: (self kindOf: [again lastNumber]) equals: #resource_error
+
+  /// What was deleted before the task's own file is not missed.
+  testACrashInBetweenLeavesTheTask =>
+    j := self open
+    self closed: "t-1" number: 1 in: j
+    self write: "t-1.jsonl.corrupt" text: "one\ntwo\n"
+    // The last file can't be deleted: it is a directory with something in it now.
+    kept := (File readBinary: (self path: "t-1.jsonl")) unwrap
+    (File delete: (self path: "t-1.jsonl")) unwrap
+    (File mkdirAll: (self path: "t-1.jsonl/x")) unwrap
+    self assert: (self kindOf: [j remove: "t-1" number: 1]) equals: #resource_error
+    self assert: j taskIds equals: #("t-1")
+    j stop
+    File deleteAll: (self path: "t-1.jsonl")
+    (File writeBinary: (self path: "t-1.jsonl") contents: kept) unwrap
+    again := self open
+    self assert: {again taskIds, again unreadableTasks} equals: {#("t-1"), #()}
+    self assert: (again isClosed: "t-1")
+    again remove: "t-1" number: 1
+    self assert: self files equals: #("last-number")
+
+  testAJournalBehindALinkIsLeftAlone =>
+    real := self.dir ++ "/elsewhere"
+    (File mkdirAll: real) unwrap
+    (File makeSymlink: self data to: real) unwrap
+    j := self open
+    self closed: "t-1" number: 1 in: j
+    self assert: (self kindOf: [j remove: "t-1" number: 1]) equals: #resource_error
+    self assert: (File exists: real ++ "/t-1.jsonl")

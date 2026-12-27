@@ -257,8 +257,15 @@ session is resumed once it is needed again.
 **Workspace.** One directory per task, shared by all its workers, one after the
 other. So a later stage finds the files of the earlier ones. The first run builds
 it, with the repositories and the runners' setup commands of all workers in the
-blueprint. No agent starts while another process works in it. Workspaces are never
-deleted, whatever the outcome; removing them is up to a person.
+blueprint. No agent starts while another process works in it. The service
+deletes no workspace by itself, whatever the outcome.
+
+**Removing.** A person can remove a task that is over, by command or through the JSON API. The
+dispatcher decides whether it may go, so that no start comes in between: not while an open
+task waits for it, its mission is open, or a process runs in its workspace. The files go
+first and the task's journal last, so after a crash the task is still there and can be
+removed again. Only paths made from the task's id, below the data directory, are deleted, and
+no link is followed. A mission's record is removed by itself, once its tasks are over.
 
 **Journal.** One append-only file per task plus an in-memory index, the same
 shape as Exdura's event store. A record is on disk before anything follows from it.
@@ -292,6 +299,8 @@ InstructionPassedOn  stage, run id, the instructions that its next turn has; bef
 QuestionAsked     text, who, through: what a person asked about the task
 QuestionPassedOn  question, run id; before each time that it is sent to an agent
 QuestionAnswered  question, result (answered or failed), text, usage, backend
+StopAsked         stage, who, through: a person wants the task held once that stage is over
+StopEnded         how (withdrawn or went on), who, through
 TaskCompleted     outcome
 TaskFailed        reason
 TaskCancelled     reason
@@ -304,7 +313,7 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6, and those of questions format 7, in a file of any format, so that an
+Records of what a person told a task have format 6, those of questions format 7, and those of a stop format 8, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
@@ -353,6 +362,11 @@ turn, and never waits for that.
 - `QuestionPassedOn` is on disk before the question is sent. After a crash it is sent a second time with a further record, and
   after that it counts as failed. A task that ends or is cancelled stops the job.
 - The answer goes to the person only. No stage, routing turn or gate reads it.
+
+**A stop after a stage** (`StopAsked`) is part of the fold. As long as it stands, the walk answers a hold where it would enter a
+stage or end the task, and nowhere else, so gates and routing come first and nothing is cut off. A retry of that hold
+writes `StopEnded` and allows nothing else; a retry of any other hold leaves the wish as it is. Both survive a crash,
+since the hold follows from the events.
 
 **Signing in.** If nobody is signed in to an agent's CLI, no more agents of that
 harness start until a person has signed in and retried one of the held tasks.
@@ -842,7 +856,8 @@ on 2026-12-23, 9 to 11, 13 and 14 on 2026-12-26):
    reached without `tailscale serve`.
 8. **Task numbers.** People call a task by a short number. The dispatcher gives each new
    one the next, per data directory, and writes it into `TaskCreated`; there is no
-   counter besides the journal. A start that fails can leave a gap. Numbers end at 99999,
+   counter besides the journal, apart from `last-number`: the greatest
+   number of the tasks that were removed, written before their journal is deleted. A start that fails can leave a gap. Numbers end at 99999,
    since more digits would look like a part of an id.
 9. **When a dependency is met.** When its pull request is merged, not when it is opened. So
    the service goes on asking the host after that task has ended, but only while a task
