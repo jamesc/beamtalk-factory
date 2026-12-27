@@ -237,7 +237,7 @@ the repository that has the definition in `factory/`. A definition that doesn't 
 says what is wrong, and it goes on once that is mended. `status` also names, all at once and
 before the first task, each variable that isn't set and each program that isn't on the service's
 `PATH`: the secrets of the workers that a stage names, the token for a push, the agents' own
-programs, and those of the exit checks. It can't see what such a program needs in turn, such as
+programs, and those of the exit and entry checks. It can't see what such a program needs in turn, such as
 a Python module, or whether you are signed in; [`factory check`](#all-that-is-missing-at-once) can. You can start tasks all the same: one that comes to
 a stage for which something is missing is [held there](#when-something-is-missing). After an edit that is
 refused, open tasks go on with the last good definition, but no new task starts.
@@ -286,7 +286,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   itself fails when no service is running, which is also so once it has given up
   after more than 10 crashes in a minute. `beamtalk run .` starts it again.
 - <a id="when-something-is-missing"></a>**When something is missing.** If a secret of the
-  worker isn't set, or the program of its agent or of an exit check isn't on the service's `PATH`, the
+  worker isn't set, or the program of its agent or of a check isn't on the service's `PATH`, the
   task is held before that stage or check, and `status` names all that is missing for it. What was finished stays, and nothing
   counts as an attempt. It goes on by itself, without a `retry`: within a minute after you installed the
   program, and for a variable or a changed `PATH`, which the service only gets with a restart, right after that restart.
@@ -379,13 +379,14 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   tasks that wait or have waited for others have format 3, and the same goes for those
   and a build from before `--after`, which would otherwise start them at once. Files of
   tasks with exit checks have format 4, as an older build would leave the checks out, and
-  those of tasks that wait for their pull request format 5. All
+  those of tasks that wait for their pull request format 5. Files of tasks with
+  [entry checks](#checks-before-a-stage-begins) have format 10. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#stopping-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":[6-9]' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|10)' *.jsonl` there lists them.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
@@ -644,7 +645,7 @@ permissions  /srv/permissions.yaml                            ok
 keys         DEMO_PUSH_TOKEN  to push to acme/app             not set
              LINEAR_KEY  worker 'coder'                       ok
 programs     claude  worker 'coder'                           ok
-             just  exit checks                                ok
+             just  exit check of stage 'build'                ok
 sign-in      claude  worker 'coder'                           signed in
 needs        python3 -m pip show PyYAML  worker 'coder'       failed
                WARNING: Package(s) not found: PyYAML
@@ -679,7 +680,7 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
   for it. It is words with one space between them and no quotes, as no shell reads it: put what needs
   more into a script or a recipe. It runs in the directory of the definition, without any secret, for
   30 seconds at most. **An older factory refuses `needs`,** and the definition with it, so take the new version first.
-- **What it doesn't do:** it installs nothing, changes nothing, and doesn't run the exit checks themselves.
+- **What it doesn't do:** it installs nothing, changes nothing, and doesn't run the exit and entry checks themselves.
   It looks only when you ask. No task waits for a command under `needs`.
 
 ### Telling a task something
@@ -827,7 +828,7 @@ After 3 failures in a row the task is held, and `status` says so:
 ```text
 01a2b43f-e36a-7412-85dd-1f77bc2d56aa  (4)  held  stage build  attempt 1
     came by: start -> build: there is no other way
-    exit check: `just ci` in my-app failed with exit status 2, 3 in a row
+    check: `just ci` in my-app failed with exit status 2, 3 in a row
     reason: the exit check `just ci` in my-app of stage 'build' failed 3 times in a row, the last time with exit status 2
     to do: see in the journal on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, mend that first, as the agent can't. If the work is, mend it in the task's workspace or leave it to the agent, which gets 2 more tries. Then retry the task, which runs the checks again first, or cancel it
 ```
@@ -862,6 +863,47 @@ shows that this machine is the cause.
   just the commit that is pushed. "NOT passed on this commit as it is" means that there were changes
   or new files in the clone that are not in the commit.
 - **Other runtimes** of the Open Factory Spec ignore `x-beamtalk`, and so run no checks.
+
+### Checks before a stage begins
+
+An agent that finds a broken build looks for the cause in its own work. `entryChecks` beside `exitChecks` are
+run before the first turn of the stage's agent, on code that no worker has changed:
+
+```yaml
+      x-beamtalk:
+        entryChecks:
+          - run: just check-tools
+          - run: just build
+        exitChecks:
+          - run: just ci
+```
+
+They have the same form, and need the same entries in the permissions file. The environment, the time limit, the
+live output and the slot are the same too. Different is what follows from them:
+
+- **If one fails, the task is held at once, and no agent is started.** Nobody has changed the code yet,
+  so the cause is this machine or the branch that the task started from:
+
+  ```text
+      check: `just build` in my-app failed with exit status 1, before the stage began
+      reason: the entry check `just build` in my-app of stage 'build' failed with exit status 1, before any agent began there. No worker has changed the code yet, so the cause is this machine or the branch that the task started from
+  ```
+
+  The inbox and the page of the task have the last lines that it printed. Mend the machine. If it was the branch, mend
+  that and merge it in the task's workspace. Then retry the task: all entry checks run again, and the agent
+  starts once they pass.
+- **They pass once for each task.** If the task comes back to the stage, or if its agent is started again, they don't
+  run again. After a restart of the service only the one that was interrupted is repeated.
+- **If a worker has changed the code before,** in an earlier stage, they are left out, and the page of the task says why. The service
+  looks at each clone before the first check: a commit made in the task counts, and so does a changed or new
+  file, unless git ignores it. What the runner's setup commands did doesn't count.
+  So put them on the first stage that works on the code. An earlier one that only reads is no problem.
+- **On a stage with stages of its own** they run before the first of those.
+- **The workspace** is prepared before the first of them, so what goes wrong there shows as *the entry check could not be run*.
+- They can't wait for a pull request, and a stage that [pushes](#pushing-finished-work) can't have any, as it has no agent.
+- A task that was started before the definition had them goes on without them.
+
+**An older factory refuses `entryChecks`,** and the definition with it, so take the new version first.
 
 ### What agents may do
 
@@ -1472,7 +1514,7 @@ it, and what they may do. Nothing can be changed there: the definition stays in 
   them is refused, the page says so and shows the version that open tasks go on with. If there is
   none, it shows as much of the files as can be read;
 - **the way of a task** through the stages: who does each, what they are told, when you are asked,
-  the exit checks, and where it can go next;
+  the entry and exit checks, and where it can go next;
 - **the workers**: harness, model, MCP servers, skills, plugins, instructions, and what each may do
   by the permissions file; and where the service may push;
 - **what is imported**, at which commit, and whether it is fetched;
@@ -1489,14 +1531,14 @@ elsewhere in the definition as a secret, is the value of a secret that is set, o
 
 Each **task** has a page with its text and its stages, each with the start of what it said
 last, and a note if it was entered again. Below that is its question, if it has one, with the way
-to the inbox, what goes on [right now](#the-command-factory), and what has happened: a line for each stage, way back, exit check, question and answer,
+to the inbox, what goes on [right now](#the-command-factory), and what has happened: a line for each stage, way back, check, question and answer,
 with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
-tokens. Below an exit check that did not pass are the last lines that it printed, and a link to all that the
+tokens. Below a check that did not pass are the last lines that it printed, and a link to all that the
 journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage.
 
-**The box of a held task** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the exit check
+**The box of a held task** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the check
 if it is held for one. *Your turn: probably this machine* stands there only if a program said something that hardly has another
 cause, in the last 20 lines of a failed check:
 

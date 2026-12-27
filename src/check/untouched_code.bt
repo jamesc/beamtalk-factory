@@ -1,0 +1,89 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// UntouchedCode — whether the code in a workspace is still as it was checked out, so that no
+/// worker of the task has changed it. Entry checks run only then.
+///
+/// `LocalRunner` notes how each clone is once the setup commands are done (`startOf:with:`):
+///
+/// | what | counts as changed |
+/// |---|---|
+/// | `HEAD` | if it has a commit that is on no branch of the remote, or no longer has the first one |
+/// | files | if one is changed or new that wasn't so at the start; ignored files don't count |
+///
+/// So what the setup commands did is no change, and neither is a newer state of the remote's branch
+/// that somebody has moved to. A second change to a file that the setup commands had changed
+/// already is not seen. If something can't be told, it counts as changed: a check on such code
+/// would blame the machine for what may be an agent's doing.
+typed Object subclass: UntouchedCode
+
+  /// The arguments for git that list what is changed.
+  class statusArgs -> List(String) =>
+    #("--no-optional-locks", "status", "--porcelain")
+
+  /// `{name, commit, changes}` of a clone at the start, or nil if git can't say.
+  class startOf: clone :: String with: git :: LocalRunner -> Dictionary | Nil =>
+    head := git run: "git" args: #("rev-parse", "--verify", "--quiet", "HEAD") in: clone
+    status := git run: "git" args: self statusArgs in: clone
+    (head succeeded and: [status succeeded]) ifFalse: [^nil]
+    #{
+      "name" => (clone split: "/") last,
+      "commit" => head output trim,
+      "changes" => (self linesOf: status)
+    }
+
+  class linesOf: status :: ProcessOutcome -> List(String) =>
+    status output lines reject: [:line | line trim isEmpty]
+
+  /// Why the code in the workspace `path` isn't untouched, or nil if it is. `git` runs with no
+  /// secret, as an agent can have changed the settings of a clone.
+  class whyNotIn: path :: String key: key :: String with: git :: LocalRunner -> String | Nil =>
+    unknown := "it isn't known how the code was at the start"
+    starts := self read: (git startsFile: key)
+    (starts isNil or: [starts isEmpty]) ifTrue: [^unknown]
+    starts do: [:start :: Object |
+      why := start match: [
+        #{"name" => name, "commit" => commit, "changes" => changes} ->
+          self changeIn: "{path}/{name}" name: "{name}" from: "{commit}" having: changes with: git;
+        _ -> unknown
+      ]
+      why isNil ifFalse: [^why]
+    ]
+    nil
+
+  class read: file :: String -> List | Nil =>
+    (File readAll: file) match: [
+      Result ok: text -> (Json parse: text) match: [
+        Result ok: found :: List -> found;
+        _ -> nil
+      ];
+      Result error: _ -> nil
+    ]
+
+  class changeIn: clone :: String
+      name: name :: String
+      from: commit :: String
+      having: before :: Object
+      with: git :: LocalRunner -> String | Nil =>
+    unknown := "git can't say whether the code in {name} was changed"
+    ((AgentClone isCommit: commit) and: [File isDirectory: clone]) ifFalse: [^unknown]
+    kept := git run: "git" args: #("merge-base", "--is-ancestor", commit, "HEAD") in: clone
+    kept succeeded ifFalse: [
+      ^kept exitCode =:= 1
+        ifTrue: ["{name} no longer has the commit that the task started from"]
+        ifFalse: [unknown]
+    ]
+    own := git
+      run: "git"
+      args: #("rev-list", "--max-count=1", "HEAD", "--not", "--remotes", commit)
+      in: clone
+    own succeeded ifFalse: [^unknown]
+    own output trim isEmpty ifFalse: [^"{name} has commits that were made in this task"]
+    status := git run: "git" args: self statusArgs in: clone
+    status succeeded ifFalse: [^unknown]
+    known := before match: [
+      lines :: List -> lines;
+      _ -> #()
+    ]
+    new := (self linesOf: status) reject: [:line | known includes: line]
+    new isEmpty ifTrue: [nil] ifFalse: ["{name} has changed files that are in no commit"]

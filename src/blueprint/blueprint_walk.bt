@@ -8,8 +8,8 @@ type Decision =
 
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
-  | #start | #moving | #working | #asking | #mending | #heeding | #closing | #worked | #done | #gate
-  | #finished | #foreign
+  | #start | #moving | #entering | #working | #asking | #mending | #heeding | #closing | #worked
+  | #done | #gate | #finished | #foreign
 
 /// BlueprintWalk — where a task is in its blueprint, and what comes next.
 ///
@@ -31,6 +31,14 @@ type WalkPlace =
 /// gates up to the next one without a condition and what follows them. A choice
 /// that is not on the list is refused and asked for again. After `maxRefused`
 /// refusals the task is held.
+///
+/// **Entry checks.** Once a stage is entered, its entry checks are run before any of its work. They
+/// say something about the machine and the branch only while no worker has changed the code. So
+/// they are run until they have passed once, and never again: not when the task comes back to the
+/// stage, nor for another attempt at it. The first of them needs a look at the code before; if a
+/// worker has changed that, all are left out (`EntryChecksSkipped`). From that look on nobody but a
+/// person can change it until they have passed. One that fails holds the task at once, and a retry
+/// runs all of them again.
 ///
 /// **Exit checks.** Once the work of a stage is done, its checks are run one after the
 /// other. All have to pass before the stage is completed. After a failure all of them come
@@ -58,6 +66,7 @@ typed Value subclass: BlueprintWalk
 
   /// - `#start`: at the start of the scope in `stage`, or of the blueprint.
   /// - `#moving`: a transition to `target` was chosen.
+  /// - `#entering`: `stage` was entered, and its entry checks have not all passed.
   /// - `#working`: `stage` was entered, and its work is not done.
   /// - `#asking`: as `#working`, but waiting for the answer to `push`.
   /// - `#mending`: as `#working`, but an exit check of `stage` failed.
@@ -107,7 +116,13 @@ typed Value subclass: BlueprintWalk
   /// How often in a row a push went back to be mended.
   field: returned :: Integer = 0
 
-  /// How many exit checks of `stage` have passed since its work was done.
+  /// The stages whose entry checks are over with.
+  field: checkedIn :: List(String) = #()
+  /// Whether it is known that no worker has changed the code, while it is `#entering`.
+  field: untouched :: Boolean = false
+
+  /// How many exit checks of `stage` have passed since its work was done, or how many of its entry
+  /// checks since it was entered.
   field: checksPassed :: Integer = 0
   /// By stage, how often in a row its checks have failed, and the last failure.
   field: failures :: Dictionary(String, Tuple(Integer, CheckResult)) = #{}
@@ -132,8 +147,15 @@ typed Value subclass: BlueprintWalk
   /// `leaveWith:` says it. One that could not run says nothing about an earlier one.
   class isHeldByFailedCheck: reason :: String -> Boolean =>
     (self isHeldByAgent: reason) or: [
-      (reason startsWith: "the exit check ") and: [reason includesSubstring: " times in a row"]
+      (self isHeldOnEntering: reason) or: [
+        (reason startsWith: "the exit check ") and: [reason includesSubstring: " times in a row"]
+      ]
     ]
+
+  /// The same if that was an entry check.
+  class isHeldOnEntering: reason :: String -> Boolean =>
+    (reason startsWith: "the entry check ")
+      and: [reason includesSubstring: "' failed with exit status "]
 
   /// The same if the agent says that it can't mend it.
   class isHeldByAgent: reason :: String -> Boolean =>
@@ -156,6 +178,7 @@ typed Value subclass: BlueprintWalk
         self turned: (d at: "purpose" ifAbsent: [""]) text: (d at: "text" ifAbsent: [nil]);
       #CheckStarted -> self checkStarted;
       #CheckEnded -> self checkEnded: (CheckResult from: event);
+      #EntryChecksSkipped -> self isEntering ifTrue: [self begunWork] ifFalse: [self foreign];
       #PullRequestAwaited -> self pullAwaited: event timestamp;
       #PullRequestChecked -> self pullChecked: (PullVerdict from: event);
       #WentBack -> self wentBack: d;
@@ -238,6 +261,17 @@ typed Value subclass: BlueprintWalk
   talk -> TaskTalk =>
     (self hasField: #talk) ifTrue: [self.talk] ifFalse: [TaskTalk new]
 
+  /// See `push`.
+  checkedIn -> List(String) =>
+    (self hasField: #checkedIn) ifTrue: [self.checkedIn] ifFalse: [#()]
+
+  /// See `push`.
+  untouched -> Boolean =>
+    (self hasField: #untouched) ifTrue: [self.untouched] ifFalse: [false]
+
+  /// Whether the entry checks of `stage` come before anything else.
+  isEntering -> Boolean => self.place =:= #entering
+
   /// Whether no turn follows any more in which an agent works.
   isAtEnd -> Boolean => #(#finished, #foreign) includes: self.place
 
@@ -252,6 +286,10 @@ typed Value subclass: BlueprintWalk
   entered: name :: String attempt: attempt :: Integer -> BlueprintWalk =>
     found := self stageNamed: name
     found isNil ifTrue: [^self foreign]
+    // Only a new visit: after a new attempt somebody has been at work here already.
+    isDue := (#(#moving, #entering) includes: self.place) and: [
+      (BlueprintCodec entryChecksOf: found) isNotEmpty and: [(self checkedIn includes: name) not]
+    ]
     // A new attempt at the same visit still has the failure to mend.
     failures := self.place =:= #moving
       ifTrue: [self failures removeKey: name]
@@ -261,12 +299,25 @@ typed Value subclass: BlueprintWalk
       |> withChecksPassed: 0
       |> withBlocked: nil
       |> withGaveUp: nil
-      |> withPlace: (found scope isNil ifTrue: [#working] ifFalse: [#start])
+      |> withUntouched: false
+      |> withPlace: (isDue ifTrue: [#entering] ifFalse: [self placeToWorkIn: found])
       |> withAttempts: (self.attempts at: name put: attempt)
       |> withVisits: self.visits + (self.place =:= #moving ifTrue: [1] ifFalse: [0])
       |> withPush: nil
       |> withPull: self pull begun
       |> withoutQuestion
+
+  /// Where the work of `s` begins.
+  placeToWorkIn: s :: Stage -> WalkPlace =>
+    s scope isNil ifTrue: [#working] ifFalse: [#start]
+
+  /// The entry checks of the stage are over with, for good.
+  begunWork -> BlueprintWalk =>
+    self withCheckedIn: (self checkedIn add: self stageName)
+      |> withUntouched: false
+      |> withBlocked: nil
+      |> withChecksPassed: 0
+      |> withPlace: (self placeToWorkIn: (self stageAt: self stageName))
 
   turned: purpose :: String text: said :: Object -> BlueprintWalk =>
     text := said match: [
@@ -290,9 +341,18 @@ typed Value subclass: BlueprintWalk
   hasDoneWork -> Boolean => #(#worked, #closing) includes: self.place
 
   checkStarted -> BlueprintWalk =>
+    self isEntering ifTrue: [^self withBlocked: nil |> withUntouched: true]
     self hasDoneWork ifTrue: [self withBlocked: nil |> withGaveUp: nil] ifFalse: [self foreign]
 
+  /// After a failure all come again, as a person may have changed the branch.
+  entryCheckEnded: result :: CheckResult -> BlueprintWalk =>
+    result hasPassed ifFalse: [^self withChecksPassed: 0 |> withBlocked: result]
+    passed := self checksPassed + 1
+    all := BlueprintCodec entryChecksOf: (self stageAt: self stageName)
+    passed >= all size ifTrue: [self begunWork] ifFalse: [self withChecksPassed: passed]
+
   checkEnded: result :: CheckResult -> BlueprintWalk =>
+    self isEntering ifTrue: [^self entryCheckEnded: result]
     self hasDoneWork ifFalse: [^self foreign]
     others := self checked reject: [:each :: CheckResult | each isLike: result]
     here := self withChecked: (others add: result)
@@ -425,6 +485,7 @@ typed Value subclass: BlueprintWalk
       #start -> self route;
       #done -> self route;
       #moving -> self enterTarget;
+      #entering -> self checkOnEntering;
       #working -> self work;
       #asking -> AwaitGate stage: self stageName gate: PushQuestion gate;
       #mending -> self mend;
@@ -453,6 +514,25 @@ typed Value subclass: BlueprintWalk
       reason: "it has entered {self.visits} stages, so it may be in a loop"
       action: "look at its journal, then retry it for up to {self.maxStages} more, or cancel it"
       otherwise: entry
+
+  /// The next entry check of the stage. That nobody has changed the code is only said if one has
+  /// run, which takes that for granted.
+  checkOnEntering -> Decision =>
+    s := self stageAt: self stageName
+    run := (self nextCheck: (BlueprintCodec entryChecksOf: s)) withEntry: true
+      |> withKnown: self untouched
+    held := self blocked
+    held isNil ifTrue: [^run]
+    held hasFailed ifFalse: [
+      ^HoldTask
+        reason: "the entry check {held label} of stage '{self stageName}' could not run: {held why ifNil: ["it ended early"]}"
+        action: "mend the cause, then retry the task, which runs the entry checks again, or cancel it"
+        otherwise: run
+    ]
+    HoldTask
+      reason: "the entry check {held label} of stage '{self stageName}' failed with exit status {held exitStatus}, before any agent began there. No worker has changed the code yet, so the cause is this machine or the branch that the task started from"
+      action: "see in the journal on the task's page what the check printed. If a tool is missing or this machine is the cause otherwise, mend that. If the branch is, and has been mended since, merge it in the task's workspace. Then retry the task, which runs the entry checks again and starts the agent once they pass, or cancel it"
+      otherwise: run
 
   work -> Decision =>
     s := self stageAt: self stageName
@@ -549,9 +629,12 @@ typed Value subclass: BlueprintWalk
       check: (checks at: self checksPassed + 1)
       position: self checksPassed + 1
       total: checks size
+      entry: false
+      known: false
 
   /// What a person sees of the exit checks, or nil if there is nothing to say now.
   checkLine -> String | Nil =>
+    self isEntering ifTrue: [^self entryLine]
     (self hasDoneWork and: [self blocked isNil]) ifTrue: [
       ^self next match: [
         run :: RunCheck -> run label;
@@ -563,6 +646,18 @@ typed Value subclass: BlueprintWalk
     found := self failures at: self stageName ifAbsent: [self failures values first]
     {count, last} := found
     "{last label} failed with exit status {last exitStatus}, {count} in a row"
+
+  entryLine -> String | Nil =>
+    held := self blocked
+    held isNil ifTrue: [
+      ^self next match: [
+        run :: RunCheck -> "{run label}, before the stage begins";
+        _ -> nil
+      ]
+    ]
+    held hasFailed
+      ifTrue: ["{held label} failed with exit status {held exitStatus}, before the stage began"]
+      ifFalse: [nil]
 
   /// The same session goes on. The prompt has all that a new one needs.
   mend -> Decision =>
