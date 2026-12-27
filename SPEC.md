@@ -555,7 +555,11 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
 `ContainerPrograms` starts each program in a new container, with Podman and without root:
 
 - It sees the task's workspace and home directory at the paths that they have outside, and nothing else of
-  the machine. The system is the image's, and read-only. It has no rights and no network.
+  the machine. The system is the image's, and read-only. It has no rights.
+- Its only way to a network is nono, in a container beside it (`NonoLine`). `NonoHosts` has the list: the places of
+  packages for reading, and what the operator adds. nono sees each request, and the kernel lets nono reach no other port than 443 and
+  no private address. If any part of this can't be set up, the program doesn't start.
+- If a check failed, its output names the hosts that were refused.
 - The image is named by its id. Podman never loads one.
 - A start that needs a secret is refused, as is one outside the workspace, or whose workspace or home is a link.
 - Memory and processes are limited by the kernel. If it doesn't, nothing starts. Disk space is measured.

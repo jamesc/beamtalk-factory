@@ -4,9 +4,21 @@
 /// `ContainerPrograms` with the real Podman: what a program in a container can reach. It needs
 /// Podman without root, and in `FACTORY_TEST_IMAGE` the id of an image with a shell and the
 /// ordinary commands, such as `debian:trixie-slim`.
+///
+/// Those with nono need its image in `FACTORY_TEST_NONO`, `curl` in the other one, and the
+/// internet: `FACTORY_TEST_UPSTREAM` is the address and port of a proxy, if the machine has only
+/// that.
 ContainerProgramsCase subclass: ContainerPodmanTest
   field: tmpDir = "target/bt-test-tmp/containers-podman"
   field: mark = "00000000000000000000000000000abc"
+
+  /// Three containers for each start, which takes long on an emulated machine.
+  class testTimeouts =>
+    #{
+      #testAWorkerReachesOnlyTheHostsOnTheList => 120000,
+      #testNonoReachesNoOtherPortAndNoPrivateAddress => 120000,
+      #testARefusedHostIsNoted => 120000
+    }
 
   image -> String => System getEnv: "FACTORY_TEST_IMAGE" default: ""
 
@@ -148,3 +160,88 @@ ContainerProgramsCase subclass: ContainerPodmanTest
     beat := (File readAll: self box workspace ++ "/beat") unwrap
     Timer sleep: 500
     self assert: (File readAll: self box workspace ++ "/beat") unwrap equals: beat
+
+  // --- With nono ---
+  hasNono => System getEnv: "FACTORY_TEST_NONO" default: "" |> isEmpty |> not
+
+  whyNot => "needs Podman, FACTORY_TEST_IMAGE and FACTORY_TEST_NONO"
+
+  withNono -> ContainerPrograms =>
+    self programsWith: ((self box withNono: (System getEnv: "FACTORY_TEST_NONO"))
+      withUpstream: (System getEnv: "FACTORY_TEST_UPSTREAM")
+    )
+
+  start: script :: String online: _ -> ContainerProgram =>
+    asked := (self startOf: script) withTimeoutMs: 60000
+    self start: asked by: self withNono
+
+  /// Each line of `script` prints one word or number.
+  onlineOutputOf: script -> List(String) =>
+    self endOf: (self start: script online: true)
+    self printed
+
+  code => "curl -s -m 20 -o /dev/null -w '%\{http_code}\\n'"
+
+  testAWorkerReachesOnlyTheHostsOnTheList =>
+    self hasNono ifFalse: [^self skip: self whyNot]
+    crate := "https://index.crates.io/se/rd/serde"
+    said := self
+      onlineOutputOf: (#(
+        "{self code} {crate}",
+        "{self code} -X POST {crate}",
+        "{self code} https://example.com/ || echo refused",
+        // nono writes the name of the host itself, so this is no way to another.
+        "curl -s -m 20 -H 'Host: example.com' {crate} | grep -c serde_derive | grep -v '^0' >/dev/null && echo same host",
+        "{self code} --noproxy '*' {crate} || echo no name",
+        "{self code} --noproxy '*' -k -m 5 https://1.1.1.1/ || echo no way",
+        "{self code} -x http://nono:8080 {crate} || echo no password"
+      ) join: "\n"
+      )
+    self
+      assert: (said reject: [:line | line =:= "000"])
+      equals: #("200", "403", "refused", "same host", "no name", "no way", "no password")
+
+  /// nono would give an allowed host an open line on another port, and the server has services.
+  testNonoReachesNoOtherPortAndNoPrivateAddress =>
+    self hasNono ifFalse: [^self skip: self whyNot]
+    // A service of this machine, on all its addresses.
+    socket := (Erlang gen_tcp listen: 0 with: #(#binary)) unwrap
+    port := (Erlang inet port: socket) unwrap
+    program := self
+      start: "grep -m 1 host.containers.internal /etc/hosts | cut -f 1; exec sleep 50"
+      online: true
+    self until: [self printed isEmpty not]
+    server := self printed first
+    reach := [:address :to |
+      (OS run: "podman exec {program name}-nono timeout 5 bash -c '</dev/tcp/{address}/{to}' 2>/dev/null && echo open || echo closed"
+      ) trim
+    ]
+    self
+      assert: (OS run: "timeout 5 bash -c '</dev/tcp/127.0.0.1/{port}' && echo open") trim
+      equals: "open"
+    self
+      assert: (reach value: server value: port)
+      equals: "closed"
+    self
+      assert: (reach value: server value: 22)
+      equals: "closed"
+    self
+      assert: (reach value: "1.1.1.1" value: 80)
+      equals: "closed"
+    self
+      assert: (reach value: "1.1.1.1" value: 8443)
+      equals: "closed"
+    (System getEnv: "FACTORY_TEST_UPSTREAM") isNil
+      ifTrue: [self assert: (reach value: "1.1.1.1" value: 443) equals: "open"]
+    // Nor can it change that.
+    changed := OS run: "podman exec {program name}-nono nft flush ruleset 2>/dev/null; echo $?"
+    self deny: changed trim =:= "0"
+    self assert: program end
+    Erlang gen_tcp close: socket
+    left := OS run: "podman network ls --quiet --filter name={program name}; podman ps -aq --filter name={program name}"
+    self assert: left trim equals: ""
+
+  testARefusedHostIsNoted =>
+    self hasNono ifFalse: [^self skip: self whyNot]
+    program := self start: "{self code} https://example.com/; exit 1" online: true
+    self assert: ((self endOf: program) note includesSubstring: "example.com")

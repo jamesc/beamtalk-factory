@@ -12,6 +12,10 @@
 #   broken         if there, `run` fails with these words before the program starts
 #   kills, refused what the kernel is to have counted
 #   no-limits      if there, the kernel limits nothing
+#   <name>.net     a network, with its label
+#   no-<command>   if there, that command fails: no-network, no-create, no-start, no-rules
+#   no-ca          if there, nono makes no certificate
+#   log            what nono logged
 state=$(dirname "$0")/state
 mkdir -p "$state"
 { printf '%s ' "$@" | tr '\n' ' '; echo; } >>"$state/calls"
@@ -26,8 +30,66 @@ forget() {
   rm -f "${state:?}/${1:?}.pid" "${state:?}/${1:?}.label"
 }
 
+fails() {
+  if [ -f "$state/no-$1" ]; then
+    echo "no $1 today" >&2
+    exit 125
+  fi
+}
+
+name=
+label=
 case $command in
+  network)
+    fails network
+    verb=$1
+    shift
+    case $verb in
+      create)
+        for word in "$@"; do
+          case $word in --label=*) label=${word##*=} ;; esac
+        done
+        echo "$label" >"$state/$word.net"
+        ;;
+      connect) ;;
+      rm) for word in "$@"; do rm "${state:?}/${word:?}.net"; done ;;
+      ls)
+        for file in "$state"/*.net; do
+          [ -f "$file" ] || continue
+          name=$(basename "$file" .net)
+          case "$*" in
+            *"name=^$name\$"* | *"factory.task=$(cat "$file")") echo "$name" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+  create)
+    fails create
+    for word in "$@"; do
+      case $word in
+        --name=*) name=${word#*=} ;;
+        --label=*) label=${word##*=} ;;
+        --volume=*:/factory/out:*) out=${word#*=}; out=${out%%:*} ;;
+      esac
+    done
+    echo "$label" >"$state/$name.label"
+    echo "$out" >"$state/$name.out"
+    ;;
+  start)
+    fails start
+    [ -f "$state/no-ca" ] && ca= || ca='-----BEGIN CERTIFICATE-----\nabc\n'
+    printf '%s\n' "{\"port\":8080,\"ca_pem\":\"$ca\"}" >"$(cat "$state/$1.out")/info"
+    ;;
+  inspect)
+    for word in "$@"; do :; done
+    net=${word%-nono}
+    echo "[{\"NetworkSettings\":{\"Networks\":{\"factory-outside\":{\"IPAddress\":\"10.89.0.2\",\"Gateway\":\"10.89.0.1\"},\"$net\":{\"IPAddress\":\"10.89.1.2\"}}}}]"
+    ;;
+  # nono says it on the second channel
+  logs) cat "$state/log" >&2 ;;
   run)
+    case "$*" in *"nft --file"*) fails rules; exit 0 ;; esac
     while :; do
       case $1 in
         --name=*) name=${1#*=} ;;
@@ -73,8 +135,10 @@ case $command in
     case "$*" in
       *name=*)
         name=${*##*name=^}
-        name=${name%\$}
-        [ -f "$state/$name.label" ] && echo "$name"
+        name=${name%%(*}
+        for each in "$name" "$name-nono"; do
+          [ -f "$state/$each.label" ] && echo "$each"
+        done
         exit 0
         ;;
     esac
