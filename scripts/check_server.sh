@@ -56,7 +56,7 @@ check() { # what, command...
 
 soon() { # command...; true once it is, within a minute
   local tries
-  for tries in $(seq 120); do
+  for tries in $(seq 60); do
     if "$@" >/dev/null 2>&1; then return 0; fi
     sleep 0.5
   done
