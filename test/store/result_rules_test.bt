@@ -1,0 +1,116 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a definition needs if its stages say how they are done.
+TestCase subclass: ResultRulesTest
+  field: root = nil
+
+  setUp =>
+    self.root := (File absolutePath: "target/bt-test-tmp/rules-" ++ (Uuid v4) asString) unwrap
+    TaskFixture write: "claude-code" in: self.root
+    #({"coder", "claude-code"}, {"clerk", TrackerStep harness}, {"pusher", PushStep harness})
+      do: [:pair |
+        {name, harness} := pair
+        TaskFixture write: harness of: name in: self.root
+      ]
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    self
+
+  /// A stage of `worker` that leads to `to`, with `more` lines.
+  stage: name of: worker to: to with: more =>
+    #("    {name}:", "      worker: {worker}", "      prompt: Do it.", "      to: {to}") ++ more
+
+  result: gives => self result: gives to: "end"
+
+  result: gives to: target =>
+    way := "\{to: '{target}', when: It is done.}"
+    #("      x-willow:", "        result: \{gives: {gives}, verdicts: \{done: {way}}}")
+
+  push =>
+    #("      x-willow: \{result: \{verdicts: \{pushed: end, declined: end, refused: end}}}")
+
+  /// Fields and texts of what is wrong. Without the operator's permissions, which other tests
+  /// are about.
+  problems: stages =>
+    FactoryTreeFixture
+      write: self.root
+      file: "factory.yaml"
+      text: TaskFixture factoryYaml
+        ++ (FactoryTreeFixture lines: #(
+          "blueprint:", "  worker: foreman", "  start: \{to: one}", "  stages:"
+        ) ++ (stages flatMap: [:s | s])
+        )
+    tree := FactoryLoader read: self.root
+    factory := (FactoryResolver resolve: tree) unwrap
+    ResultRules problemsIn: factory at: (FactoryCheck blueprintIn: tree)
+
+  fields: stages => (self problems: stages) collect: [:p | p at: 1]
+
+  testADefinitionWithoutAnyIsAsBefore =>
+    all := #(
+      self stage: "one" of: "foreman" to: "two" with: #(),
+      self stage: "two" of: "coder" to: "end" with: #()
+    )
+    self assert: (self fields: all) equals: #()
+
+  testOneThatIsWhole =>
+    all := #(
+      self stage: "one" of: "coder" to: "note" with: (self result: "plan" to: "stage:note"),
+      (self stage: "note" of: "clerk" to: "two" with: #("      x-willow: \{issue: \{plan: one}}")),
+      self stage: "two" of: "coder" to: "open" with: (self result: "commits" to: "stage:open"),
+      self stage: "open" of: "pusher" to: "end" with: self push
+    )
+    self assert: (self fields: all) equals: #()
+
+  testIfOneStageHasItEachNeedsIt =>
+    all := #(
+      self stage: "one" of: "coder" to: "two" with: (self result: "task" to: "stage:two"),
+      self stage: "two" of: "coder" to: "end" with: #()
+    )
+    self assert: (self fields: all) equals: #("blueprint.stages.two")
+
+  /// Its text goes to a person before anything follows from it.
+  testTheForemanChecksNoWorkOfItsOwn =>
+    task := self stage: "one" of: "coder" to: "two" with: (self result: "task" to: "stage:two")
+    own := self stage: "two" of: "foreman" to: "end" with: (self result: "task")
+    self assert: (self fields: #(task, own)) equals: #("blueprint.stages.two.x-willow.result")
+    gate := #(
+      "      gates:", "        ok:", "          prompt: Well?", "          outputs: yes or no"
+    )
+    shown := self stage: "two" of: "foreman" to: "end" with: gate
+    self assert: (self fields: #(task, shown)) equals: #()
+    some := self stage: "two" of: "foreman" to: "end" with: gate ++ #("          when: It is big.")
+    self assert: (self fields: #(task, some)) equals: #("blueprint.stages.two")
+    // It would be opened by the foreman, so a merge there changes nothing about that.
+    merged := #("          when: It is big.", "          x-willow: \{whenMerged: end}")
+    asked := self problems: #(task, self stage: "two" of: "foreman" to: "end" with: gate ++ merged)
+    self assert: asked size equals: 1
+    why := asked first at: 2
+    self assert: (why includesSubstring: "a gate without `when`")
+    self assert: (why includesSubstring: "`pullRequest: green`")
+    // The service decides when that one is over.
+    waits := #("      x-willow:", "        exitChecks:", "          - pullRequest: green")
+    self
+      assert: (self fields: #(task, self stage: "two" of: "foreman" to: "end" with: waits))
+      equals: #()
+
+  testWhoeverChecksOnlyReads =>
+    TaskFixture write: "cursor" in: self.root
+    found := self problems: #(self stage: "one" of: "coder" to: "end" with: (self result: "task"))
+    self assert: (found collect: [:p | p at: 1]) equals: #("blueprint.worker")
+    self assert: ((found first at: 2) includesSubstring: "use claude-code or codex")
+
+  testTheServiceSeesCommitsOnlyIfItPushes =>
+    all := #(self stage: "one" of: "coder" to: "end" with: (self result: "commits"))
+    self assert: (self fields: all) equals: #("blueprint.stages.one.x-willow.result.gives")
+
+  testTheStageThatPushesHasThreeVerdicts =>
+    one := self stage: "one" of: "coder" to: "open" with: (self result: "commits" to: "stage:open")
+    two := #("      x-willow: \{result: \{verdicts: \{pushed: end, declined: end}}}")
+    #(#(), two) do: [:lines |
+      all := #(one, self stage: "open" of: "pusher" to: "end" with: lines)
+      self assert: (self fields: all) equals: #("blueprint.stages.open.x-willow.result")
+    ]

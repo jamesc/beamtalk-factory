@@ -1,0 +1,228 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose stages have `result`: the service looks at what an agent says, and then the
+/// foreman. With the real git; the agents are stubs that the tests script.
+///
+/// `code` commits, `open` pushes without a question and `verify` reviews.
+PullTaskCase subclass: ResultTaskTest
+
+  /// What the agents of `who` say next, in turn. The last one is said again and again.
+  let: who say: texts =>
+    dir := "{self.site}/says-{who}"
+    File deleteAll: dir
+    File mkdirAll: dir |> unwrap
+    (1 to: texts size) do: [:i | (File writeAll: "{dir}/{i + 100}" contents: (texts at: i)) unwrap]
+    self
+
+  sayOf: who =>
+    dir := "{self.site}/says-{who}"
+    names := ((File listDirectory: dir) unwrap) sort
+    text := (File readAll: "{dir}/{names first}") unwrap
+    names size > 1 ifTrue: [(File delete: "{dir}/{names first}") unwrap]
+    text
+
+  said: text with: object => "{text}\n\n```json\n{Json generate: object}\n```"
+
+  accept =>
+    Json generate: #{
+      "points" => #(#{"what" => "It is there", "holds" => "yes", "seen" => "a.txt:1"}),
+      "decision" => "accept"
+    }
+
+  back: why =>
+    Json generate: #{
+      "points" => #(#{"what" => "A test", "holds" => "no", "seen" => "the changes"}),
+      "decision" => "back",
+      "reason" => why
+    }
+
+  setUp =>
+    me := super setUp
+    me let: "code" say: #("commit Did it.")
+    me let: "verify" say: #(me said: "Fine." with: #{"verdict" => "clean", "findings" => #()})
+    me let: "check-code" say: #(me accept)
+    me let: "check-verify" say: #(me accept)
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: code}", "  stages:", "    code:",
+        "      worker: helper", "      prompt: Do it and commit it.", "      to: open",
+        "      x-willow:", "        result:", "          gives: commits", "          verdicts:",
+        "            done: \{to: 'stage:open', when: It is done.}", "    open:",
+        "      worker: pusher", "      prompt: Push it.", "      to:",
+        "        - \{stage: code, when: It was not pushed.}",
+        "        - \{stage: verify, when: It is pushed.}", "        - \{stage: end, when: No.}",
+        "      x-willow:", "        result:",
+        "          verdicts: \{pushed: 'stage:verify', declined: end, refused: 'stage:code'}",
+        "    verify:", "      worker: reviewer", "      prompt: Look at it.", "      to:",
+        "        - \{stage: code, when: There is a mistake.}",
+        "        - \{stage: end, when: There is none.}", "      x-willow:", "        result:",
+        "          gives: findings", "          verdicts: \{clean: end, mend: 'stage:code'}"
+      )
+      )
+
+  tweak: s =>
+    made := super tweak: s
+    TaskFixture write: "stub" of: "reviewer" in: s root
+    TaskFixture write: "claude-code" in: s root
+    made withRegistry: (made registry register: "claude-code" class: RunStubBackend)
+
+  answerTo: prompt workspaces: dir =>
+    has := [:text | prompt includesSubstring: text]
+    #("code", "verify") do: [:stage |
+      (has value: "The stage `{stage}` says that it is done")
+        ifTrue: [^self act: (self sayOf: "check-{stage}")]
+    ]
+    (has value: "larger task: `verify`") ifTrue: [^{#says, self sayOf: "verify"}]
+    text := self sayOf: "code"
+    (text startsWith: "commit") ifTrue: [
+      script := "cd $(ls -dt */app | head -1) && n=$(git rev-list --count HEAD) && echo $n > a.txt && git add -A && {self git} commit --quiet -m ""Change $n"""
+      done := TestGit sh: script in: dir root: self.site ++ "/tool"
+      done succeeded ifFalse: [^{#says, done output}]
+    ]
+    done := self said: text with: #{"verdict" => "done"}
+    (text endsWith: "slowly.") ifTrue: [{#holds, done}] ifFalse: [{#says, done}]
+
+  act: text =>
+    text =:= "held" ifTrue: [{#holds, self accept}] ifFalse: [{#says, text}]
+
+  checks: id =>
+    (self events: #ResultChecked of: id)
+      collect: [:e | "{e data at: "stage"} {e data at: "by"} {e data at: "decision"}"]
+
+  /// The prompts of the foreman.
+  asked =>
+    self.fx director prompts select: [:p | p includesSubstring: "says that it is done"]
+
+  testEachResultIsCheckedByTheServiceAndThenByTheForeman =>
+    self.fx := self start
+    id := self.fx start: "Put a number into a.txt."
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self checks: id) equals: #("code foreman accept", "verify foreman accept")
+    first := (self events: #ResultChecked of: id) first data
+    self assert: ((first at: "commits") at: "app") equals: self pushedHead
+    self assert: (first at: "worker") equals: "foreman"
+    self assert: (first at: "backend") equals: "claude-code"
+    names := (first at: "evidence") collect: [:e | e at: "name"]
+    self assert: names equals: #("task", "commits of app", "changes of app")
+    prompt := self asked first
+    #(
+      "> Put a number into a.txt.", "> - Change 1", "> +1", "> Verdict: done", "> commit Did it.",
+      "Do the worker's words and the messages of the commits agree"
+    )
+      do: [:part | self assert: (prompt includesSubstring: part)]
+    self deny: (prompt includesSubstring: self class token)
+
+  /// It works where the agent did, next to nothing that the agent has: a new session, nothing but
+  /// reading, and no network of its own.
+  testTheForemanOnlyReads =>
+    self.fx := self start
+    id := self.fx start: "Do it."
+    self.fx awaitClosed: id
+    director := self.fx director
+    checks := director configs
+      select: [:c | (c at: "systemPrompt" ifAbsent: [""]) =:= ForemanRun systemPrompt]
+    self assert: checks size equals: 2
+    self assert: director workspaces unique size equals: 1
+    checks do: [:c |
+      self assert: (c at: "resumeSessionId" ifAbsent: [nil]) equals: nil
+      shown := c printString
+      self assert: (shown includesSubstring: "WebFetch")
+    ]
+
+  /// Nobody has to say it again because the journal takes only so much.
+  testALongAnswerIsReadToItsEnd =>
+    self let: "code" say: #("commit It took {"many\n" repeat: 20000}words.")
+    self.fx := self start
+    id := self.fx start: "Do it."
+    self.fx awaitClosed: id
+    self assert: (self checks: id) equals: #("code foreman accept", "verify foreman accept")
+    self assert: (self asked first includesSubstring: "bytes are left out]")
+
+  /// The foreman isn't asked about what the service can see itself.
+  testWithoutACommitTheWorkGoesBack =>
+    self let: "code" say: #("Did it, honestly.", "commit Now I did.")
+    self.fx := self start
+    id := self.fx start: "Do it."
+    self.fx awaitClosed: id
+    self
+      assert: (self checks: id)
+      equals: #("code service back", "code foreman accept", "verify foreman accept")
+    reason := (self events: #ResultChecked of: id) first data at: "reason"
+    self assert: reason equals: "There is no new commit in `app`."
+    self assert: (self.fx director prompts anySatisfy: [:p |
+      (p includesSubstring: reason) and: [(p includesSubstring: "says that it is done") not]
+    ]
+    )
+
+  /// After two objections in a row the owner is asked, and what they say goes on.
+  testTheOwnerDecidesAfterTwoObjections =>
+    self
+      let: "check-code"
+      say: #(self back: "No test.", self back: "Still no test.", self back: "Again.")
+    self.fx := self start
+    id := self.fx start: "Do it."
+    self await: #gate of: id
+    self
+      assert: (self checks: id)
+      equals: #("code foreman back", "code foreman back", "code foreman back")
+    self assert: (self asked last includesSubstring: "> Still no test.")
+    self assert: self pushedHead equals: ""
+    self.fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "result" answer: "As the worker says" who: "ann" through: "a test")
+      opened: nil
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  testAnAnswerThatIsNoUseIsAskedForAgain =>
+    self let: "check-code" say: #("It is all fine.", self accept)
+    self.fx := self start
+    id := self.fx start: "Do it."
+    self.fx awaitClosed: id
+    self
+      assert: (self checks: id)
+      equals: #("code foreman unusable", "code foreman accept", "verify foreman accept")
+
+  /// A check that a restart cut off is done again, and the agent of the stage isn't asked again.
+  testAfterARestartItIsCheckedAgain =>
+    self let: "check-code" say: #("held")
+    self.fx := self start
+    id := self.fx start: "Do it."
+    self.fx director awaitHeld
+    self.fx die
+    self let: "check-code" say: #(self accept)
+    self.fx := self revived
+    self.fx awaitClosed: id
+    self assert: (self checks: id) equals: #("code foreman accept", "verify foreman accept")
+    self assert: (self events: #StageCompleted of: id) size equals: 3
+    self
+      deny: (self.fx director prompts anySatisfy: [:p | p includesSubstring: "larger task: `code`"])
+
+  testACancelStopsTheCheck =>
+    self let: "check-code" say: #("held")
+    self.fx := self start
+    id := self.fx start: "Do it."
+    self.fx director awaitHeld
+    self assert: (self.fx phaseOf: id) equals: #running
+    self.fx dispatcher cancel: id
+    self.fx awaitClosed: id
+    self.fx director awaitGone: 2
+    self assert: (self checks: id) equals: #()
+
+  /// `:sync` replaces the code under a task that runs, and leaves its state as it is.
+  testATaskOfAnEarlierBuildGoesOn =>
+    self let: "code" say: #("commit Did it slowly.")
+    self.fx := self start
+    id := self.fx start: "Do it."
+    self.fx director awaitHeld
+    task := self.fx taskFor: id
+    slots := #(#resultJob, #resultCall)
+    self assert: (Erlang maps is_key: #resultJob with: (Erlang sys get_state: task pid))
+    Erlang sys replace_state: task pid with: [:state | Erlang maps without: slots with: state]
+    self.fx director releaseStep
+    self.fx awaitClosed: id
+    self assert: (self checks: id) equals: #("code foreman accept", "verify foreman accept")

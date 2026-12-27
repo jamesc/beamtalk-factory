@@ -970,7 +970,7 @@ something else could drive it later.
    worker sums them up in one more turn; else the output of the last stage counts.
    The parent then evaluates the wrapper's gates and `to`.
 
-**Results.** (`docs/stage-contract.md`; `FactoryCheck` still refuses a definition with it, until the checks are there.) If the
+**Results.** (`docs/stage-contract.md`; `ResultRules` has what a definition with it needs.) If the
 stages have `x-willow: result`, steps 2 to 5 are different. An agent's last message ends with a JSON object in a fenced block, with a
 `verdict` of its stage's list (`ResultForm`). The prompt says so at its very end, and that a block ```` ```issue ```` comes before it. An answer that
 can't be read goes back to the agent in its session with all that is wrong, and after three in a row the task is held. The object is
@@ -1003,7 +1003,8 @@ quote. `IssuesRead` keeps it, and only its checksum if the task has had the same
 prompt; if the tracker can't be reached, the service tries again and then holds the task. The foreman gets the text as it is when it
 checks, and is told if that isn't the one the worker had.
 
-*The service's own look* (`ResultLook`) holds the result against what the service can see:
+*The look* (`ResultJob`, a process of its own) comes once the run of the agent has ended, and has the workspace to itself. First `ResultLook` holds
+the result against what the service can see:
 
 | `gives` | What has to be so |
 |---|---|
@@ -1014,6 +1015,16 @@ checks, and is told if that isn't the one the worker had.
 
 It reads commits from a clone of its own, as for a push, and compares them with the merge base. The agent's clone can't be trusted with that, since the
 agent can move any ref there. If the service couldn't look (no network, say), that is no fault of the agent: it tries again, and then holds the task.
+
+*The foreman* (`ForemanRun`) is the blueprint's worker, but only its harness and model. It starts a new session in the workspace, with a system prompt of the
+factory's, only reads (`AgentPermission readOffline`, so without the tools for the network), and has no secret but its login. A run has ten minutes. `ForemanPrompt`
+shows it what the service saw, then the claim. Everything that others wrote is quoted. It is told which commands haven't run yet, and why the work came back
+before. `ForemanAnswer` reads its answer, which has to name what it looked for. If the service dies meanwhile, the look is made again.
+
+*What can still get past it.* A cause, a doubt or a finding that sounds right and isn't. A text in the work that talks to the foreman: it is quoted, but a model
+reads it. A file that the foreman opens itself comes from the workspace, where the agent could write; what the service shows it does not. The program of the
+harness needs the network, and so does the foreman's; and the sandbox of Codex can read all files of the service's user. So the check lowers the number of
+wrong results that go on, and it replaces neither the commands nor a person's look at the pull request.
 
 If a person's answer at a gate has led to a verdict with checks, they run then. `stuck` holds the task only once the look has accepted it.
 

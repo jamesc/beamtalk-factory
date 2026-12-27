@@ -1,0 +1,122 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks whose agents get the issue from the service, with a `FakeTracker`. The first stage
+/// proposes what to change on the issue, and also has a result.
+NodeTestCase subclass: IssueTaskTest
+  field: holder = nil
+  field: book = nil
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_ISSUE_KEY" value: "planted-7731"
+    self.holder := Holder spawn
+    self.book := TrackerBook spawn
+    self.book set: FakeTracker issue
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.book stop
+    self
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: look}", "  stages:", "    look:",
+        "      worker: helper", "      prompt: Look at it.", "      to: record", "      x-willow:",
+        "        result:", "          gives: task", "          verdicts:",
+        "            clear: \{to: 'stage:record', when: It is clear.}", "    record:",
+        "      worker: clerk", "      prompt: Writes it down.",
+        "      x-willow: \{issue: \{proposal: look}}", "      to: plan", "    plan:",
+        "      worker: helper", "      prompt: Plan it.", "      to: end", "      x-willow:",
+        "        result:", "          gives: plan", "          verdicts:",
+        "            ready: \{to: end, when: It can be done.}"
+      )
+      )
+
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "says that it is done") ifTrue: [
+      ^{#says, "\{""points"": [\{""what"": ""It"", ""holds"": ""yes""}], ""decision"": ""accept""}"}
+    ]
+    (has value: "larger task: `look`") ifTrue: [
+      json := "\{""issue"": ""ENG-7"", ""seenStatus"": ""Backlog"", ""status"": ""In Progress"", ""seenLabels"": [""old""]}"
+      ^{
+        #says,
+        "Seen.\n```issue\n{json}\n```\n```json\n\{""verdict"": ""clear"", ""task"": ""An export.""}\n```"
+      }
+    ]
+    {
+      #says,
+      "Step 1.\n```json\n\{""verdict"": ""ready"", ""files"": \{""change"": [], ""new"": []}}\n```"
+    }
+
+  tweak: s =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    TaskFixture write: "claude-code" in: s root
+    TaskFixture write: "stub" of: "helper" in: s root
+    TaskFixture write: "factory-tracker" of: "clerk" in: s root
+    entry := TrackerPermission token: "FACTORY_TEST_ISSUE_KEY" team: "ENG"
+    s withTracker: (FakeTracker book: self.book)
+      |> withTrackerWaits: #(1)
+      |> withRegistry: (s registry register: "claude-code" class: RunStubBackend)
+      |> withPermissions: (s permissions withTracker: entry)
+
+  start =>
+    sessions := #(#{#answers => [:p | self answerTo: p], #resumes => true, #repeats => true})
+    made := TaskFixture sessions: sessions tweak: [:s | self tweak: s] writer: nil
+    self.holder keep: made
+    made loaded
+
+  issues: fx of: id =>
+    (fx journal events: id) select: [:e | e kind =:= #IssuesRead]
+      |> collect: [:e | e data at: "issues"]
+
+  prompts: fx of: text =>
+    fx director prompts select: [:p | p includesSubstring: text]
+
+  /// Of all names in the text of the task, one may be no issue at all. A block for the issue and
+  /// the object at the end are both read.
+  testEachAgentGetsWhatPeopleWrote =>
+    fx := self start
+    id := fx start: "Fix ENG-7 with UTF-8."
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+    self assert: self.book writes equals: #("change")
+    {first, second} := (Erlang erlang list_to_tuple: (self issues: fx of: id))
+    self assert: (first collect: [:i | i at: "issue"]) equals: #("ENG-7")
+    self assert: ((first first at: "text") includesSubstring: "The list of books as CSV.")
+    // Nothing has changed since, so the text isn't kept twice.
+    self assert: second first keys sort equals: #("issue", "sum")
+    #("larger task: `look`", "larger task: `plan`") do: [:stage |
+      prompt := (self prompts: fx of: stage) first
+      self assert: (prompt includesSubstring: "# The issue ENG-7, as the tracker had it")
+      self assert: (prompt includesSubstring: "> The list of books as CSV.")
+    ]
+    checks := self prompts: fx of: "says that it is done"
+    self assert: checks size equals: 2
+    checks do: [:p |
+      self assert: (p includesSubstring: "> The list of books as CSV.")
+      self deny: (p includesSubstring: "was changed after the worker got it")
+    ]
+
+  /// It is tried again, and nobody goes on without knowing what is wanted.
+  testATrackerThatIsAwayForAMoment =>
+    self.book faults: #(#down)
+    fx := self start
+    id := fx start: "Fix ENG-7"
+    fx awaitClosed: id
+    self assert: (self issues: fx of: id) size equals: 2
+
+  /// Whoever wrote the text of the task may have meant something else.
+  testANameThatIsNoIssueIsSaid =>
+    self.book faults: #(#refused)
+    fx := self start
+    id := fx start: "Fix ENG-7"
+    fx awaitClosed: id
+    prompt := (self prompts: fx of: "larger task: `look`") first
+    self assert: (prompt
+      includesSubstring: "The service could not read the issue ENG-7: Linear refused that"
+    )

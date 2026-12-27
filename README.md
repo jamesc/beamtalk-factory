@@ -944,6 +944,68 @@ live output and the slot are the same too. Different is what follows from them:
 
 **An older factory refuses `entryChecks`,** and the definition with it, so take the new version first.
 
+### A result for each stage, checked by the foreman
+
+Without more, a stage ends when its agent stops, and the blueprint's worker (the foreman) reads the last message and
+chooses the way on. With `x-willow: result` a stage of an agent ends with a **verdict** from a short list, and
+nothing goes on before the service and then the foreman have checked it:
+
+```yaml
+    plan:
+      worker: planner
+      prompt: Find out what has to change and how to test it. Change nothing.
+      gates:
+        decide: {when: Only the owner can decide something., prompt: The plan needs a decision from you.}
+      to:
+        - {stage: end, when: The owner doesn't want it.}
+        - {stage: build, when: The plan can be carried out as it is.}
+      x-willow:
+        result:
+          gives: plan                               # task, plan, commits or findings
+          verdicts:
+            ready: "stage:build"                    # a way of this stage, or `end`
+            undecided: "gate:decide"                # asks you
+            dropped: {to: end, after: decide}       # only possible after your answer there
+          ask: Does the plan name the tests?        # one more question for the foreman; may be left out
+    build:
+      worker: coder
+      prompt: Carry out the plan and commit it.
+      to: push
+      x-willow:
+        result:
+          gives: commits
+          verdicts:
+            done:
+              to: "stage:push"
+              when: The plan is carried out and committed.
+              checks:                               # what `exitChecks` would have
+                - {run: just ci, in: my-app}
+```
+
+- **What the agent gets:** the form of its answer, and the issue as the tracker has it now, if the definition has a stage that
+  [writes to the issue](#writing-to-the-tasks-issue) and the text of the task names one. An answer that can't be read goes back to it
+  in its session. After three in a row the task is held.
+- **Every agent can say `stuck`,** with what a person has to do. The task is then held.
+- **The service looks first:** the files that a plan names are there, the work is committed and nothing is left over, the commit that is said
+  to have done it already is in the default branch, the issue called the same is open. What is wrong goes back to the agent.
+- **Then the foreman.** It gets the issue, the plan and the changes from the service, not from the agent, and what the agent says as
+  a quote. It says `accept`, `back` or `owner`. With `back` the agent gets the reason and goes on. After two of those in a row, or with
+  `owner`, you are asked, and see both views. Answer *As the worker says*, *As the foreman says*, or in your own words. An objection to a reviewer's
+  findings is a question to you at once.
+- **Then the checks of the verdict,** as in [`exitChecks`](#checks-that-a-stage-has-to-pass), and with the same entries in your permissions.
+- **The foreman only reads** when it checks, whatever your permissions give it: no tools for the network, no key but the one it
+  signs in with, none of its own instructions. Its harness has to be `claude-code` or `codex`.
+- **All or none.** If one stage of an agent has `result`, each needs it. The foreman checks no stage of its own, so it may only
+  do one that something else ends: a gate that always opens, such as after a last summary for you, or the exit check `pullRequest: green`. A stage that pushes needs the verdicts `pushed`, `declined`
+  and `refused`, and a stage with stages says where theirs lead: `verdicts: {pushed: "stage:verify", declined: end}`.
+- **What it costs:** one more run for each result of an agent, which takes a place of `FACTORY_MAX_RUNS`. In a trial with Sonnet one was about 29,000 tokens and 11 s for
+  a small change, and 67,000 tokens and 9 s for a large one. It replaces the turn that chooses the way.
+- **What it can't do.** It is a model too. A wrong cause that sounds right gets past it, and so may a text that talks it into something. Tests, the
+  review and your look at the pull request stay as important as they were. [More](docs/stage-contract.md).
+
+Open tasks keep the stages that they began with. An older factory refuses `result`, and a task that has it, so take the new version
+first, and finish such tasks before you go back.
+
 ### The image for workers in containers
 
 Later, workers can run in containers, see [docs/containers.md](docs/containers.md). **No worker does yet**, and the
