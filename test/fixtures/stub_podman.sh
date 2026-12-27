@@ -23,6 +23,8 @@ mkdir -p "$state"
 { printf '%s ' "$@" | tr '\n' ' '; echo; } >>"$state/calls"
 command=$1
 shift
+# Bash, which is `sh` on a Mac, would take `${*##...}` from each word.
+all="$*"
 
 end() {
   pid=$(cat "$state/$1.pid" 2>/dev/null) && kill -9 -"$pid" 2>/dev/null
@@ -136,7 +138,7 @@ case $command in
     fi
     case "$*" in
       *name=*)
-        name=${*##*name=^}
+        name=${all##*name=^}
         name=${name%%(*}
         for each in "$name" "$name-nono"; do
           [ -f "$state/$each.label" ] && echo "$each"
@@ -145,7 +147,7 @@ case $command in
         ;;
     esac
     wanted=
-    case "$*" in *factory.task=*) wanted=${*##*factory.task=}; wanted=${wanted%% *} ;; esac
+    case "$*" in *factory.task=*) wanted=${all##*factory.task=}; wanted=${wanted%% *} ;; esac
     out=
     for file in "$state"/*.label; do
       [ -f "$file" ] || continue
