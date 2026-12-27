@@ -71,6 +71,8 @@ documentation. There were two places:
   Erlang programs, never sends one when it asks Hex. It gets the answer 407. It also trusts only the certificates that are packed
   into it, and no variable changes that, only `ssl_cacerts_path` in its own settings (tried). See
   [below](#a-way-in-without-a-password).
+- rebar3 also takes no notice of `NO_PROXY`. With `HTTP_PROXY` set, five tests of Beamtalk couldn't reach their own server on
+  `http://127.0.0.1` any more. nono lets port 443 through and nothing else, so a worker gets `HTTPS_PROXY` only.
 - nono asks `update.nono.sh` for a newer version when it starts. `NONO_NO_UPDATE_CHECK=1` stops that.
 - The service's user needs `loginctl enable-linger`, and the service `XDG_RUNTIME_DIR`. Podman doesn't start without them.
 
