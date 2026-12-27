@@ -209,7 +209,9 @@ watches them and starts a crashed one again after a backoff. After more than
 
 **Secrets.** `SecretResolver` is no process, only functions that turn a name into
 its value from the service's environment. An attempt calls them just before it
-uses the values, so a task and its journal hold names only. An agent gets the
+uses the values, so a task and its journal hold names only. `MissingNeeds` looks beforehand which
+of them aren't set, and which programs aren't on the `PATH`; `status` names them all, but a task
+can be started all the same. An agent gets the
 secrets of its own worker and a short list of variables, and nothing else of the
 service's environment. Values that the definition declares as secrets are masked in
 the journal and the log, except those of fewer than 4 characters. What a person

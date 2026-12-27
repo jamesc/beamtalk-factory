@@ -230,7 +230,11 @@ With settings that can't work, or a data directory that another service is
 using, the command exits with status 1 and names a `startup.log`, which holds
 the reason. One of them is a `FACTORY_ROOT` without a `factory.yaml` directly in it, such as
 the repository that has the definition in `factory/`. A definition that doesn't load doesn't stop the service: `status`
-says what is wrong, and it goes on once that is mended. After an edit that is
+says what is wrong, and it goes on once that is mended. `status` also names, all at once and
+before the first task, each variable that isn't set and each program that isn't on the service's
+`PATH`: the secrets of the workers that a stage names, the token for a push, the agents' own
+programs, and those of the exit checks. It can't see what such a program needs in turn, such as
+a Python module, or whether you are signed in. After an edit that is
 refused, open tasks go on with the last good definition, but no new task starts.
 Give the definition a directory of its own, or at least one without build output or other clones:
 all files below it are listed when it is loaded. If that takes more than 2 seconds, `status`,
