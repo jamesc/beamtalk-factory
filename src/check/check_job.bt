@@ -8,6 +8,9 @@
 /// in it, and what an earlier check of the task left is ended. So a check that was
 /// interrupted, by whatever, can simply be run again.
 ///
+/// **Before an entry check** it prepares the workspace, as a run does, since there may be none
+/// yet. For the first of a stage it only looks whether the code is untouched, see `look:owner:`.
+///
 /// If this job is killed, its command and everything that the command started goes too;
 /// see `CheckGuard`.
 typed Actor subclass: CheckJob
@@ -19,8 +22,41 @@ typed Actor subclass: CheckJob
   ///
   /// An `#argument_error` or `#not_found` is something that a person has to mend.
   run: step :: CheckStep owner: owner :: Actor -> Tuple =>
+    self
+      answer: step
+      owner: owner
+      with: [
+        result := self check: step owner: owner
+        {
+          #done,
+          (result withRun: step command) withDirectory: step directory |> withEntry: step isOnEntry
+        }
+      ]
+
+  /// Finds out whether the entry checks of `stage`, of which `step` is the first, are to run: only
+  /// if no worker has changed the code. Answers `{#looked, event}` with what is to be recorded, or
+  /// `{#busy, why}`. Errors are as in `run:owner:`.
+  look: step :: CheckStep stage: stage :: String owner: owner :: Actor -> Tuple =>
+    self
+      answer: step
+      owner: owner
+      with: [
+        git := (step runnerWith: #{} hiding: #{}) withTimeoutMs: 60000
+        why := UntouchedCode
+          whyNotIn: step workspace
+          key: (git workspaceKey: step spec workspaceKey)
+          with: git
+        event := why isNil
+          ifTrue: [
+            (JournalEvent checkStarted: stage run: step command directory: step directory) onEntry
+          ]
+          ifFalse: [JournalEvent entryChecksSkipped: stage why: why]
+        {#looked, event}
+      ]
+
+  answer: step :: CheckStep owner: owner :: Actor with: work :: Block(Tuple) -> Tuple =>
     waiter := self deferReply
-    (self do: step owner: owner) match: [
+    (self do: step owner: owner with: work) match: [
       Result ok: outcome -> waiter reply: outcome;
       Result error: e -> [
         problem :: Error := e
@@ -30,7 +66,9 @@ typed Actor subclass: CheckJob
     self stop
     {#none}
 
-  do: step :: CheckStep owner: owner :: Actor -> Result(Tuple, Exception) =>
+  do: step :: CheckStep
+      owner: owner :: Actor
+      with: work :: Block(Tuple) -> Result(Tuple, Exception) =>
     [
       lease := WorkspaceLease of: step spec tag: Erlang erlang make_ref
       busy := self take: lease for: step
@@ -42,9 +80,32 @@ typed Actor subclass: CheckJob
         #mark => step mark
       }
       guard isReady
-      result := self check: step owner: owner
-      Result ok: {#done, (result withRun: step command) withDirectory: step directory}
+      setup := step isOnEntry ifTrue: [step setup] ifFalse: [nil]
+      problem := setup isNil ifTrue: [nil] ifFalse: [self prepare: setup mark: step mark]
+      problem isNil ifTrue: [Result ok: work value] ifFalse: [Result error: problem]
     ] on: Error do: [:e | Result error: e]
+
+  /// Why the workspace of `spec` can't be prepared, or nil once it is ready. One that is there
+  /// stays as it is. The setup commands have the `mark` too, so that nothing of them is left if
+  /// this job is killed.
+  prepare: spec :: RunSpec mark: mark :: String -> Exception | Nil =>
+    values := spec secretValues unwrap
+    others := spec otherSecretValues unwrap
+    // As in `RunAttempt`: an error can show what the definition has for the servers.
+    hidden := (CodexServers valuesIn: spec mcpServers) merge: others
+    runner := (spec runnerWith: (values at: CheckStep markName put: mark)) unwrap
+    masking := runner withHidden: (SecretEnv from: hidden)
+    (masking prepare: spec workspaceKey repositories: spec repositories) match: [
+      Result ok: _ -> nil;
+      Result error: e -> [
+        known :: ExceptionKind := e kind
+        FactoryError
+          kind: known
+          class: #CheckJob
+          selector: #prepare:mark:
+          hint: "preparing the workspace: {e hint ifNil: [e message]}"
+      ] value
+    ]
 
   /// Why the workspace can't be had, or nil once it is this job's.
   take: lease :: WorkspaceLease for: step :: CheckStep -> String | Nil =>
@@ -88,7 +149,8 @@ typed Actor subclass: CheckJob
         #command => (runner mask: (LiveText withoutKeys: (runner mask: step command))),
         #directory => step directory,
         #startedAt => Time nowMs,
-        #timeoutMs => step timeoutMs
+        #timeoutMs => step timeoutMs,
+        #entry => step isOnEntry
       }
       )
     watcher begin

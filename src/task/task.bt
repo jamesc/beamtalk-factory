@@ -54,6 +54,10 @@ type TaskWalk = BlueprintWalk | WorkerWalk
 /// the machine like a run. What came of it is on disk before anything follows from it. If
 /// the job, this actor or the node dies meanwhile, the check is run again.
 ///
+/// **Entry checks** are run in the same way before the work of a stage begins. Before the first
+/// of them a job looks whether a worker has changed the code. Its answer goes into the journal
+/// before anything follows from it: that the check starts, or that they are left out.
+///
 /// **The pull request.** A task that waits until that is green has no agent and no slot. A
 /// `PullWatch` asks the code host, and `status` says what it waits for. That the wait began, and
 /// what came of it, is in the journal. If the watch, this actor or the node dies, it is asked
@@ -154,7 +158,7 @@ typed Server subclass: Task
   /// Failures in a row that may go away.
   state: pushFailures :: Integer = 0
 
-  // The exit check.
+  // The exit or entry check.
   state: checkJob :: CheckJob | Nil = nil
   state: checkCall :: PendingCall | Nil = nil
   /// The `PullWatch` that waits for the pull request.
@@ -487,6 +491,8 @@ typed Server subclass: Task
 
   /// That is on disk.
   wentBack -> Nil =>
+    // One that was entered and held at its entry checks never had its run.
+    self.entered := false
     waiter := self.returner
     self.returner := nil
     waiter isNil ifFalse: [waiter reply: true]
@@ -1614,13 +1620,17 @@ typed Server subclass: Task
     (self holdForNeeds: (RunNeeds missingForCheck: step)) ifTrue: [^nil]
     self.waitingFor := nil
     (self hasSlotFor: CheckStep slotName) ifFalse: [^nil]
-    self.checkEntered ifFalse: [
+    isToLook := x entry and: [x known not]
+    (isToLook or: [self.checkEntered]) ifFalse: [
       self.checkEntered := true
-      ^self write: (JournalEvent checkStarted: x stage run: step command directory: step directory)
+      started := JournalEvent checkStarted: x stage run: step command directory: step directory
+      ^self write: (x entry ifTrue: [started onEntry] ifFalse: [started])
     ]
     job := CheckJob spawn
     self.checkJob := job
-    self.checkCall := PendingCall send: #run:owner: to: job withArguments: #(step, self)
+    self.checkCall := isToLook
+      ifTrue: [PendingCall send: #look:stage:owner: to: job withArguments: #(step, x stage, self)]
+      ifFalse: [PendingCall send: #run:owner: to: job withArguments: #(step, self)]
     nil
 
   checkStepFor: x :: RunCheck -> Result(CheckStep, String) =>
@@ -1641,6 +1651,12 @@ typed Server subclass: Task
         self.checkEntered := false
         self write: (result eventIn: (self stage ifNil: [""]))
       ] value;
+      Result ok: {#looked, event :: JournalEvent} -> [
+        self.checkFailures := 0
+        self.busyRuns := 0
+        self.checkEntered := event kind =:= #CheckStarted
+        self write: event
+      ] value;
       Result ok: {#busy, why} -> [
         self.busyRuns := self.busyRuns + 1
         self
@@ -1654,7 +1670,11 @@ typed Server subclass: Task
 
   /// The command was not even started, or its job died. As `pushFailed:`.
   checkFailed: e :: Exception -> Nil =>
-    why := "the exit check could not be run: {e hint ifNil: [e message]}" take: 1000
+    what := self.walk match: [
+      walk :: BlueprintWalk -> walk isEntering ifTrue: ["entry"] ifFalse: ["exit"];
+      _ -> "exit"
+    ]
+    why := "the {what} check could not be run: {e hint ifNil: [e message]}" take: 1000
     self.checkFailures := self.checkFailures + 1
     lasting := #(#argument_error, #not_found) includes: e kind
     (lasting or: [self.checkFailures >= self.settings maxAttempts])

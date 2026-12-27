@@ -211,7 +211,7 @@ watches them and starts a crashed one again after a backoff. After more than
 its value from the service's environment. An attempt calls them just before it
 uses the values, so a task and its journal hold names only. `MissingNeeds` looks beforehand which
 of them aren't set, and which programs aren't on the `PATH`; `status` names them all, but a task
-can be started all the same. Just before a run or an exit check, the task asks the same for that one alone (`RunNeeds`).
+can be started all the same. Just before a run or a check, the task asks the same for that one alone (`RunNeeds`).
 If something is missing it is held there, with nothing in the journal, as nothing was tried. It looks again
 each minute and goes on once all is there; after a restart it looks at once, since a hold is never journaled. An agent gets the
 secrets of its own worker and a short list of variables, and nothing else of the
@@ -290,6 +290,8 @@ CheckStarted      stage, command, directory of the clone
 CheckEnded        stage, command, directory, result (passed, failed or notRun), exit
                   status or why it didn't run, time, commit, whether the clone was clean
                   before, end of the output
+                  Both have "entry" if the check is one before the stage begins
+EntryChecksSkipped  stage, why: a worker had changed the code before
 PullRequestAwaited  stage, the pull requests; its time is when the time limit begins
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
@@ -326,7 +328,8 @@ the same way, as `serversMissing`.
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
 at once. Those of tasks whose blueprint has exit checks have format 4, since an older build would
-leave them out, and of those that wait for a pull request format 5. Other tasks with a blueprint have format 2, all others format 1. Records that
+leave them out, and of those that wait for a pull request format 5. Those of tasks whose blueprint has entry checks have format 10, for
+the same reason. Other tasks with a blueprint have format 2, all others format 1. Records that
 can't be read are moved aside. If whole records were lost that way, the task is
 held.
 
@@ -836,6 +839,24 @@ reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked
   tells this and doesn't refuse the push: commits of a later stage are not covered by the checks of this one, and
   whether that matters is up to the blueprint and to whoever answers the question.
 
+**Entry checks.** `x-beamtalk: entryChecks` is a list of the same form, run by the same `CheckJob` with the same
+permissions once the stage was entered, before its first turn, or before the first of its own stages. The walk is at
+`#entering` until they have all passed.
+
+- *What they are for.* What they find can't be the work of an agent. So a failure holds the task at once, no
+  agent is asked, and a retry runs all of them again.
+- *Only on code that no worker has changed.* Before the first of them `CheckJob` prepares the workspace, as a run does, and
+  `UntouchedCode` compares each clone with what `LocalRunner` noted in `.ready/<key>~start` once the setup commands were done.
+  If a worker has changed it, or git can't say, `EntryChecksSkipped` is recorded and the work begins.
+  Else the first `CheckStarted` is recorded. From there on no worker runs before they have
+  passed, so nobody looks again, and neither what a check leaves behind nor what a person mends in between counts as a change.
+- *Once.* When all have passed, or were left out, the stage is in the walk's `checkedIn` for good. It is computed from the events, so
+  neither a restart, nor a new attempt, nor a way back runs them again. One that was sent back before
+  they had passed looks at the code anew. A task keeps the blueprint that it was started with, so one from before
+  has none.
+- *What isn't seen.* A second change to a file that the setup commands had changed already. A merge that a person makes
+  before the first look counts as a change, unless it only moves on to a commit of the remote.
+
 **Waiting for the pull request.** The last exit check of a stage can be `pullRequest: green`. It comes
 after the commands, for the pull requests that earlier stages of the task pushed to. If none did, the stage
 says so and goes on.
@@ -974,7 +995,7 @@ on 2026-12-23, 9 to 11, 13 and 14 on 2026-12-26):
 11. **What a task can wait for.** Only other tasks of the same factory for now.
 12. **Skills from other repositories.** Imports of skills are built before phase 4 (decided
     2026-12-26). The other kinds of components stay in phase 6.
-13. **Exit checks.** The service runs them, not an agent, and only what the operator's
+13. **Exit and entry checks.** The service runs them, not an agent, and only what the operator's
     permissions file allows.
 14. **Waiting for a green pull request.** With the factory's own journal, not with Exdura. It never merges.
 

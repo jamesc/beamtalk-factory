@@ -1,8 +1,11 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// CheckStep — one exit check of a stage, ready to run: a command, the repository it
+/// CheckStep — one exit or entry check of a stage, ready to run: a command, the repository it
 /// runs in, and the workspace and environment.
+///
+/// An entry check can be the first thing that a task does. So it has `setup` too, from which
+/// `CheckJob` prepares the workspace as a run would.
 ///
 /// `command` is plain words with one space between them. No shell reads it, so nothing
 /// in it means anything but itself.
@@ -22,6 +25,9 @@ typed Value subclass: CheckStep
   /// The run of the stage's worker, for the workspace and the names of the secrets.
   field: spec :: RunSpec
   field: timeoutMs :: Integer = 3600000
+  /// The same run with the names of all its secrets, for the runner's setup commands; nil for an
+  /// exit check, whose workspace is there.
+  field: setup :: RunSpec | Nil = nil
 
   /// The variable that marks each process of a check, however far it went from its parent.
   class markName -> String => "FACTORY_CHECK"
@@ -84,7 +90,7 @@ typed Value subclass: CheckStep
       worker: x worker
       permission: (settings permissions for: x worker)
       repositories: names
-    problem isNil ifFalse: [^Result error: "the exit check {x label} can't run: {problem}"]
+    problem isNil ifFalse: [^Result error: "the {x what} {x label} can't run: {problem}"]
     name := x check in ifNil: [names first]
     runner := LocalRunner new: #{#root => settings workspacesDir}
     step := self
@@ -92,7 +98,8 @@ typed Value subclass: CheckStep
       in: (runner repositoryName: #{"name" => name} url: "")
       spec: spec
       secrets: found settings secrets
-    Result ok: (step withTimeoutMs: (x check timeoutMs ifNil: [self defaultTimeoutMs]))
+    timed := step withTimeoutMs: (x check timeoutMs ifNil: [self defaultTimeoutMs])
+    Result ok: (x entry ifTrue: [timed withSetup: spec] ifFalse: [timed])
 
   /// Why the service can't or mustn't run `check` for `worker`, or nil. `repositories` are
   /// the names of those in the workspace.
@@ -109,8 +116,8 @@ typed Value subclass: CheckStep
     (permission allows: check run) ifTrue: [^nil]
     "the operator's permissions don't let the service run it. That takes the entry '{check run}' in the 'commands' of worker '{worker}' (it has the level '{permission level}'; 'edit' allows none) in {AgentPermissions file}, which is read when the service starts"
 
-  /// `{field, why}` for each exit check of the blueprint that can't run. The field is that
-  /// in `factory.yaml`.
+  /// `{field, why}` for each exit and entry check of the blueprint that can't run. The field is
+  /// that in `factory.yaml`.
   class problemsIn: factory :: Factory
       permissions: permissions :: AgentPermissions -> List(Tuple(String, String)) =>
     blueprint := factory blueprint
@@ -137,15 +144,18 @@ typed Value subclass: CheckStep
       here := "{field}.stages.{s name}"
       inner := s scope
       leader := inner isNil ifTrue: [s worker] ifFalse: [inner worker]
-      numbers := (1 to: s exitChecks size) asList
-      own := numbers flatMap: [:n :: Integer |
-        why := self
-          problemWith: (s exitChecks at: n)
-          of: leader
-          in: factory
-          permissions: permissions
-          repositories: repositories
-        why isNil ifTrue: [#()] ifFalse: [#({"{here}.x-beamtalk.exitChecks[{n - 1}].run", why})]
+      lists := #({"entryChecks", BlueprintCodec entryChecksOf: s}, {"exitChecks", s exitChecks})
+      own := lists flatMap: [:each :: Tuple(String, List(ExitCheck)) |
+        {name, checks} := each
+        (1 to: checks size) asList flatMap: [:n :: Integer |
+          why := self
+            problemWith: (checks at: n)
+            of: leader
+            in: factory
+            permissions: permissions
+            repositories: repositories
+          why isNil ifTrue: [#()] ifFalse: [#({"{here}.x-beamtalk.{name}[{n - 1}].run", why})]
+        ]
       ]
       below := inner isNil
         ifTrue: [#()]
@@ -167,7 +177,7 @@ typed Value subclass: CheckStep
       repositories: repositories :: List(String) -> String | Nil =>
     found := factory worker: worker
     (found notNil and: [PushStep isHarness: found settings harness]) ifTrue: [
-      ^"its worker '{worker}' is no agent, so nobody could mend what the check finds; put the check on the stage before the push"
+      ^"its worker '{worker}' is no agent, so nobody could mend what the check finds; put it on a stage of an agent, such as the one before the push"
     ]
     self
       problemWith: check
@@ -178,6 +188,13 @@ typed Value subclass: CheckStep
   /// That of the checks of `task`, whose workspace is in `root`, a path without links.
   class markOf: task :: String in: root :: String -> String =>
     (Digest sha256: "{root}\n{task}") asHex take: 32
+
+  /// Whether it is an entry check. A step that an earlier build made has no such field.
+  isOnEntry -> Boolean => (self hasField: #setup) and: [self.setup notNil]
+
+  /// The run whose secrets have to be there before it starts.
+  needs -> RunSpec =>
+    self isOnEntry ifTrue: [self.setup ifNil: [self.spec]] ifFalse: [self.spec]
 
   words -> List(String) => self.command split: " "
 

@@ -19,7 +19,8 @@ n-  a stage of another worker, and one with stages of its own
 g-  waits at a gate until a person answers
 c-  its routing turn never ends, so a person has to cancel it in that turn
 h-  is held after three bad choices, and goes on once a person retries it
-x-  its first stage has an exit check, which fails twice and then passes
+x-  its first stage has an entry check, which passes, and an exit check, which fails twice and
+    then passes
 """
 
 import glob
@@ -72,6 +73,7 @@ GATED = dict(BLUEPRINT, stages=[
     BLUEPRINT["stages"][1]])
 CHECKED = dict(BLUEPRINT, stages=[
     dict(stage("one", [{"stage": "two", "when": None}], "checked"),
+         entryChecks=[{"run": "./ready", "in": None, "timeoutMs": None}],
          exitChecks=[{"run": "./ci", "in": None, "timeoutMs": None}]),
     BLUEPRINT["stages"][1]])
 # Passes once the stage's agent has answered three times. It logs its processes, and one
@@ -87,6 +89,13 @@ note check $!
 sleep 1
 echo looked
 [ $(grep -c '"purpose":"stage"' "../../../journal/$key.jsonl") -ge 3 ]
+"""
+# Passes unless the agent has been asked before it.
+READY = """#!/bin/sh
+key=$(basename "$(dirname "$PWD")")
+sleep 1
+echo looked
+! grep -q " stage-one:.* $key$" 'LOG'
 """
 OVER = ("TaskCompleted", "TaskFailed", "TaskCancelled")
 
@@ -114,7 +123,7 @@ WHOLE = {
     "g": ["TaskCreated"] + ONE + ["GateOpened", "GateAnswered"] + turn("route-one") + TWO,
     "c": ["TaskCreated"] + ONE + ["TaskCancelled"],
     "h": ["TaskCreated"] + ONE + turn("route-one") + 3 * turn("again-one") + TWO,
-    "x": (["TaskCreated"] + enter("one") + 2 * (turn("stage-one") + ["CheckEnded failed"]) + turn("stage-one")
+    "x": (["TaskCreated"] + enter("one") + ["CheckEnded passed"] + 2 * (turn("stage-one") + ["CheckEnded failed"]) + turn("stage-one")
           + ["CheckEnded passed", "StageCompleted one"] + TWO),
 }
 
@@ -162,9 +171,11 @@ class Service:
         write(f"{base}/tree/workers/checked/worker.md",
               "---\ndescription: checked\nharness:\n  type: claude-code\nrequiredRepos:\n"
               "  - owner: acme\n    name: app\n---\nDo work.\n")
-        write(base + "/permissions.yaml", "workers:\n  checked:\n    level: commands\n    commands:\n      - ./ci\n")
-        write(base + "/acme/app.git/ci", CI.replace("LOG", self.log))
-        os.chmod(base + "/acme/app.git/ci", 0o755)
+        write(base + "/permissions.yaml", "workers:\n  checked:\n    level: commands\n    commands:\n"
+              "      - ./ci\n      - ./ready\n")
+        for name, script in {"ci": CI, "ready": READY}.items():
+            write(f"{base}/acme/app.git/{name}", script.replace("LOG", self.log))
+            os.chmod(f"{base}/acme/app.git/{name}", 0o755)
         subprocess.run("git init -q -b main && git add -A && git -c user.name=t -c user.email=t@example.com"
                        " commit -q -m first", shell=True, check=True, cwd=base + "/acme/app.git")
         # The runner passes PATH on, but no settings of git.
@@ -180,7 +191,7 @@ class Service:
         data = {"source": "manual", "prompt": "p", "target": "foreman"}
         if task[0] != "t":
             data["blueprint"] = {"n": NESTED, "g": GATED, "x": CHECKED}.get(task[0], BLUEPRINT)
-        event = {"v": {"t": 1, "x": 4}.get(task[0], 2), "id": 1, "task": task, "at": int(time.time() * 1000),
+        event = {"v": {"t": 1, "x": 10}.get(task[0], 2), "id": 1, "task": task, "at": int(time.time() * 1000),
                  "kind": "TaskCreated", "data": data}
         write(f"{self.data}/journal/{task}.jsonl", json.dumps(event) + "\n")
 

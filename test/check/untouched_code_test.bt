@@ -1,0 +1,97 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whether a worker has changed the code of a task, with the real `git`.
+TestCase subclass: UntouchedCodeTest
+  field: base = nil
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/untouched-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.base ++ "/app") unwrap
+    self
+      sh: "git init --quiet -b main && echo one > a.txt && echo '*.log' > .gitignore && git add -A && {self commit}"
+      in: self.base ++ "/app"
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    self
+
+  sh: script in: dir =>
+    self assert: (TestGit sh: script in: dir root: self.base ++ "/tool") succeeded
+
+  commit => "git -c user.name=t -c user.email=t@example.com commit --quiet -m c"
+
+  runner: commands =>
+    LocalRunner new: #{#root => self.base ++ "/ws", #setupCommands => commands}
+
+  prepare: commands =>
+    ((self runner: commands) prepare: "t-1" repositories: #(#{"url" => self.base ++ "/app"})) unwrap
+
+  clone => self.base ++ "/ws/t-1/app"
+
+  in: script => self sh: script in: self clone
+
+  why =>
+    UntouchedCode whyNotIn: self.base ++ "/ws/t-1" key: "t-1" with: (self runner: #())
+
+  testAFreshCloneIsAndWhatTheSetupDidIsNoChange =>
+    self prepare: #(
+      "cd app && git switch --quiet -c factory/x && echo more >> a.txt && echo new > b.txt"
+    )
+    self assert: self why equals: nil
+    // Nor is what builds leave, if git ignores it.
+    self in: "echo x > build.log"
+    self assert: self why equals: nil
+
+  testChangedAndNewFiles =>
+    self prepare: #()
+    #("echo two >> a.txt", "git checkout --quiet . && echo x > c.txt") do: [:script |
+      self in: script
+      self assert: self why equals: "app has changed files that are in no commit"
+    ]
+    self in: "rm c.txt"
+    self assert: self why equals: nil
+
+  testACommitOfTheTask =>
+    self prepare: #()
+    self in: "echo two >> a.txt && git add -A && {self commit}"
+    self assert: self why equals: "app has commits that were made in this task"
+
+  /// Nobody but the remote has changed it.
+  testANewerStateOfTheRemote =>
+    self prepare: #()
+    self sh: "echo two >> a.txt && git add -A && {self commit}" in: self.base ++ "/app"
+    self in: "git fetch --quiet && git merge --quiet --ff-only origin/main"
+    self assert: self why equals: nil
+
+  testAnOlderState =>
+    self sh: "echo two >> a.txt && git add -A && {self commit}" in: self.base ++ "/app"
+    self prepare: #()
+    self in: "git reset --quiet --hard HEAD~1"
+    self assert: self why equals: "app no longer has the commit that the task started from"
+
+  /// Then a check could blame the machine for what an agent did.
+  testWhatIsNotKnownCountsAsChanged =>
+    self prepare: #()
+    self in: "mv .git gone"
+    self assert: self why equals: "git can't say whether the code in app was changed"
+    file := (self runner: #()) startsFile: "t-1"
+    #("no JSON", "[]", "[1]", "[\{""name"": ""app""}]") do: [:text |
+      (File writeAll: file contents: text) unwrap
+      self assert: self why equals: "it isn't known how the code was at the start"
+    ]
+    (File delete: file) unwrap
+    self assert: self why equals: "it isn't known how the code was at the start"
+
+  testAWorkspaceWhereGitCannotSayIsPreparedAllTheSame =>
+    self prepare: #("rm -rf app/.git")
+    self deny: (File exists: self.base ++ "/ws/.ready/t-1~start")
+    self deny: self why isNil
+
+  testTheRecordGoesWithTheWorkspace =>
+    self prepare: #()
+    file := (self runner: #()) startsFile: "t-1"
+    self assert: (File exists: file)
+    ((self runner: #()) remove: "t-1") unwrap
+    self deny: (File exists: file)
