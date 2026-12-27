@@ -1724,12 +1724,12 @@ a login and parts of the path that may be a key. Of a command, what may be one i
 elsewhere in the definition as a secret, is the value of a secret that is set, or looks like a key.
 **Others can't be recognized**, so keep keys out of texts.
 
-Each **task** has a page with its text and its stages, each with the start of what it said
-last, and how often it was entered beside its name (`×3` where there is little room). The names are together at the top and what the stages
-said is below them, cut after three lines. On a phone you see that of the stage under way, and the others when you open them. If the work went back from a stage, that says why instead (`Sent back: 2 checks failed`),
+Each **task** has a page with its text and its stages, each with how often it was entered beside its name
+(`×3` where there is little room). Below them is the start of what the stage under way said last, and that of the others
+once you open *What the other stages said*. If the work went back from a stage, that says why instead (`Sent back: 2 checks failed`),
 and so does the stage that it went back to, until that has said something new. What a stage that is to come again said before is
 marked with `Last time:` and drawn weaker. The bar has the stages of the blueprint itself. One that holds others is
-split into those, with their names below its own. It is done, under way, waiting for you, held or still to come as they are,
+split into those: its name is above its part of the bar, and theirs are below it, tied together by a line. It is done, under way, waiting for you, held or still to come as they are,
 and what is still to come is hollow. Stages deeper than that aren't shown, but the one under way is named, as in
 `middle: two`. In lists, in the inbox and on a phone there are only the stages of the blueprint itself, and the
 one under way is named with them: `triage: look`. Below that is its question, if it has one, with the way
