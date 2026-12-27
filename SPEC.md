@@ -659,7 +659,7 @@ only the service's user can read. It has the port, the data directory and an id
 that `GET /api/service` answers too.
 
 `factory` is a program of its own (`cli/`, an escript). It finds the service by that
-file and speaks HTTP to it: start, status, watch, diff, answer, cancel, retry, open.
+file and speaks HTTP to it: start, status, watch, diff, answer, tell, cancel, retry, open.
 It needs Erlang, but neither Beamtalk nor this project's folder. At a terminal it
 asks before it answers at a gate or cancels, but never in a script. The service's
 own commands (`beamtalk run --connect Main main: -- ...`) also work with the

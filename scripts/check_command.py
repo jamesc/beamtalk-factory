@@ -154,6 +154,12 @@ def check_all(factory, service, base):
     code, out, err = factory("status", cwd=base)
     check("the only service is found from any folder", code == 0, (code, out, err))
 
+    code, out, err = factory("tell", "g-111111", "approved")
+    told = [e["data"]["text"] for e in service.events("g-111111") if e["kind"] == "InstructionGiven"]
+    check("what a task is told is recorded, and is no answer at a gate",
+          code == 0 and "is told" in out and told == ["approved"]
+          and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out, err, told))
+
     code, out, err = factory("approve", "g-111111")
     check("approve needs the question or a terminal", code == 2 and "--question" in err, (code, out, err))
     code, out, err = factory("answer", "g-111111", "yes", "--question", "1")

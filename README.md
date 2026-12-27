@@ -531,6 +531,7 @@ factory revise 1 "keep the old greeting too"
 factory answer 1 "yes, but only the first one"
 factory cancel 1
 factory retry 1
+factory tell 1 "keep the old column"      # its agents get this from their next turn on
 factory retry 14 --without 12       # don't wait for task 12 any longer
 factory open 1                      # its page of the dashboard in the browser
 factory remove 1                    # delete it for good once it is over
@@ -594,15 +595,14 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
 ### Telling a task something
 
 You can tell a task something at any time before its end: while its agent works, while it waits or is
-queued, and while it is held. For now only over the [JSON API](#the-dashboard):
+queued, and while it is held. Use *Tell it something* on its [page](#the-dashboard), the JSON API, or
 
 ```bash
-curl -H 'Content-Type: application/json' -d '{"text": "Keep the old column."}' \
-  http://127.0.0.1:<port>/api/tasks/<task>/tell
+factory tell 18 "Keep the old column."
 ```
 
-It is recorded at once, word for word, with who said it and through what. The answer's `counts` says from when
-it counts:
+It is recorded at once, word for word, with who said it and through what. The command says from when it counts, and
+the task's page whether it still waits or which stages' agents have it:
 
 - **The next turn that does a stage's work gets it, and so does every one after that.** A turn that is under
   way isn't cut off. When it is over, the same agent gets one more turn for what you said, before the
@@ -1341,27 +1341,30 @@ A **mission** has the same page, with its waves in place of the stages, and its 
 A page of something that is open loads itself again every ten seconds, but never while it has a
 field to type in. All of it works on a phone's width and with the keyboard alone, without scripts.
 
+**Tell.** *Tell it something* on the page of an open task [gives its agents an instruction](#telling-a-task-something).
+The field is on a page of its own, so that the task's page can go on loading itself.
+
 **Cancel, retry, pause.** The page of an open task has a way to cancel it, and that of a held one
 also buttons to try again or to go on without a task that failed, as `factory retry` does. The page
 of a mission has pause, go on and cancel. Cancelling can't be undone, so a page of its own
 says what is lost and asks once more. If a task is no longer held, or is held for another reason than the page
 showed, nothing is done, and the page says so. The journal has who did it.
 
-Apart from this, from answering and from starting a task, the pages only read. They show what the journal
+Apart from this, from answering, telling and starting a task, the pages only read. They show what the journal
 holds, where secrets are masked already, and what `status` says of open tasks.
 
 The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"missions": true` that it knows missions, and `"removal": true` that it can remove what is over |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"missions": true` that it knows missions, and `"removal": true` that it can remove what is over |
 | `GET /api/config` | what the page *Configuration* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=3` | the same, but if no open task has it also one that is over |
-| `GET /api/tasks/<task>` | runs, stages and newest records; with `?after=12` the first records after number 12, and `more` if there are others |
+| `GET /api/tasks/<task>` | runs, stages, newest records and `instructions`, what it was told and which stages have it; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its workspace, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names |
