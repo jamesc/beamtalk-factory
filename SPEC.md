@@ -995,6 +995,18 @@ after a retry the agent goes on in its session.
 3. *The checks of the verdict:* commands as in "Exit checks", then the pull request. If one ran on another commit than was looked at, all
    begins again. If the pull request is merged meanwhile, `whenMerged` says where that leads.
 
+*The service's own look* (`ResultLook`) holds the result against what the service can see:
+
+| `gives` | What has to be so |
+|---|---|
+| `task` | the commit in `doneBy` is in the default branch, or it is an open or merged pull request; the issue in `duplicateOf` is another one, and open |
+| `plan` | the files in `change` are there, and those in `new` aren't |
+| `commits` | there is a commit that the service would push, and nothing is left uncommitted |
+| `findings` | the files that they name are there. Lines aren't compared |
+
+It reads commits from a clone of its own, as for a push, and compares them with the merge base. The agent's clone can't be trusted with that, since the
+agent can move any ref there. If the service couldn't look (no network, say), that is no fault of the agent: it tries again, and then holds the task.
+
 If a person's answer at a gate has led to a verdict with checks, they run then. `stuck` holds the task only once the look has accepted it.
 
 **Named answers.** A gate can have `x-willow: answers`, a list of short texts. The dashboard

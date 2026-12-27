@@ -74,6 +74,9 @@ typed Value subclass: PushClone
   /// The least characters of a value, or of a line of one, that counts as a secret here.
   class secretSize -> Integer => 12
 
+  /// How the refusal of a commit begins that the default branch has already.
+  class nothing -> String => "there is nothing to push"
+
   class newsNameFor: directory :: String -> String =>
     "{directory}-pull-request.bundle"
 
@@ -428,26 +431,122 @@ typed Value subclass: PushClone
   /// repository count.
   writeChangesTo: target :: String -> Result(Boolean, Exception) =>
     Result tryDo: [
-      max := (WorkspaceDiff new limit + 1) asString
       range := "refs/heads/base...refs/heads/offered"
       // The agent's title is indented, so that it can't pass for the next commit.
       each := #("log", "--reverse", "-c", "--patch", "--format=commit %H%n    %s%n")
       #(
-        #("stat", #("diff", "--stat=76", "--stat-count=200"), range),
-        #("patch", #("diff", "--patch"), range),
-        #("commits", each, "refs/heads/base..refs/heads/offered")
+        #("stat", #("diff", "--stat=76", "--stat-count=200"), #(range)),
+        #("patch", #("diff", "--patch"), #(range)),
+        #("commits", each, #("refs/heads/base..refs/heads/offered"))
       )
-        do: [:pair |
-          #(file, how, what) := pair
-          args := #("--git-dir", self clone, "-c", "core.quotePath=false") ++ how
-            ++ #("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", what)
-          done := self
-            sh: "max=$1; to=$2; shift 2; \{ ""$@""; echo $? > code; } | head -c ""$max"" > ""$to"" && if test $(wc -c < ""$to"") -lt ""$max""; then exit ""$(cat code)""; fi"
-            with: #(max, "{target}/{file}", "env") ++ (self settings: "none") ++ args
-          done succeeded ifFalse: [self no: "the changes can't be shown" by: done]
+        do: [:row |
+          #(file, how, what) := row
+          self write: how of: what to: "{target}/{file}"
         ]
       true
     ]
+
+  /// Writes what the command of git `how` shows of `what` to the file `path`, up to a limit.
+  write: how :: List(String) of: what :: List(String) to: path :: String -> Boolean =>
+    max := (WorkspaceDiff new limit + 1) asString
+    args := #("--git-dir", self clone, "-c", "core.quotePath=false") ++ how
+      ++ #("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames") ++ what
+    done := self
+      sh: "max=$1; to=$2; shift 2; \{ ""$@""; echo $? > code; } | head -c ""$max"" > ""$to"" && if test $(wc -c < ""$to"") -lt ""$max""; then exit ""$(cat code)""; fi"
+      with: #(max, path, "env") ++ (self settings: "none") ++ args
+    done succeeded ifFalse: [self no: "the changes can't be shown" by: done]
+    true
+
+  /// Writes to the file `path` what the commit that was offered has more than `commit`, without
+  /// what came from the default branch. False if `commit` isn't one of those it was built on, as
+  /// after a rebase.
+  writeSince: commit :: String to: path :: String -> Result(Boolean, Exception) =>
+    Result tryDo: [
+      self check: commit
+      known := self run: #(
+        "--git-dir",
+        self clone,
+        "merge-base",
+        "--is-ancestor",
+        commit,
+        "refs/heads/offered"
+      )
+      known abortedFor isNil ifFalse: [self no: "git can't read what was fetched" by: known]
+      known succeeded and: [
+        self
+          write: #("log", "--reverse", "-c", "--patch", "--format=commit %H%n    %s%n")
+          of: #("refs/heads/offered", "^" ++ commit, "^refs/heads/base")
+          to: path
+      ]
+    ]
+
+  /// Fetches the default branch, and writes to `path` what `commit` of it changed; it may be
+  /// shortened. Its full id, or nil if the branch doesn't have it.
+  writeLanded: commit :: String to: path :: String -> Result(String | Nil, Exception) =>
+    Result tryDo: [
+      (commit matchesRegex: "^[0-9a-f]\{7,40}\\z") ifFalse: [self no: "this is no commit"]
+      self check
+      self made
+      self fetchBase
+      found := self run: #(
+        "--git-dir",
+        self clone,
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        commit ++ "^\{commit}"
+      )
+      full := found succeeded ifTrue: [found output trim] ifFalse: [""]
+      // Only the default branch was fetched, so what is there is in it.
+      (AgentClone isCommit: full)
+        ifFalse: [nil]
+        ifTrue: [
+          self
+            write: #(
+              "log", "-1", "-m", "--first-parent", "--stat=76", "--patch",
+              "--format=commit %H%n    %s%n"
+            )
+            of: #(full)
+            to: path
+          full
+        ]
+    ]
+
+  /// Fetches the default branch and `commit` of an open pull request, and writes to `path` what
+  /// that has more.
+  writeOpen: commit :: String to: path :: String -> Result(Boolean, Exception) =>
+    Result tryDo: [
+      self check: commit
+      self made
+      self fetchBase
+      self remoteGit: #(
+        "--git-dir",
+        self clone,
+        "fetch",
+        "--quiet",
+        "--",
+        self.remote,
+        "+{commit}:refs/heads/open"
+      )
+      self
+        write: #("diff", "--stat=76", "--patch")
+        of: #("refs/heads/base...refs/heads/open")
+        to: path
+    ]
+
+  /// Answers the name of the default branch.
+  fetchBase -> String =>
+    base := self defaultBranch
+    self remoteGit: #(
+      "--git-dir",
+      self clone,
+      "fetch",
+      "--quiet",
+      "--",
+      self.remote,
+      "+refs/heads/{base}:refs/heads/base"
+    )
+    base
 
   offer: commit :: String base: base :: String from: start :: String -> PushOffer =>
     range := "refs/heads/base..{commit}"
@@ -456,7 +555,8 @@ typed Value subclass: PushClone
       or: "git can't read what was fetched"
     ) asInteger
     count =:= 0 ifTrue: [
-      self mend: "there is nothing to push: its commit is in the branch {base} of {self.repository} already"
+      self
+        mend: "{PushClone nothing}: its commit is in the branch {base} of {self.repository} already"
     ]
     count > self.limits commits ifTrue: [
       self mend: "it has {count} commits that {base} hasn't; the service pushes at most {self.limits commits}"
