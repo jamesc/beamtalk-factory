@@ -1,0 +1,323 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ConfigData — what the service works with now: its definition, its settings, what the operator
+/// allows, and what is wrong with any of it.
+///
+/// It is asked of the `FactoryStore` and the `Dispatcher`, which know it already: no file is read,
+/// nothing is fetched and no program is started.
+///
+/// `asJson` is the only way out, for the page as for `GET /api/config`, and it goes through
+/// `Redaction`. So whatever is added to the page is without secrets too.
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// (ConfigData of: context) asJson at: "workers"
+/// ```
+typed Value subclass: ConfigData
+  /// Nil if the store doesn't answer.
+  field: report :: DefinitionReport | Nil = nil
+  /// Nil if the dispatcher doesn't answer.
+  field: settings :: FactorySettings | Nil = nil
+  /// What is wrong with the service, besides the definition.
+  field: problems :: List(String) = #()
+
+  class of: context :: DashboardContext -> ConfigData =>
+    report := [(self storeOf: context) unwrap report] on: Error do: [:_ | nil]
+    settings := [(DashboardData dispatcherOf: context) settings] on: Error do: [:_ | nil]
+    problems := [FactoryService isRunning ifTrue: [FactoryService otherProblems] ifFalse: [#()]]
+      on: Error
+      do: [:_ | #()]
+    self new: #{
+      #report => report,
+      #settings => settings,
+      #problems => problems ++ (self silent: report settings: settings)
+    }
+
+  class storeOf: context :: DashboardContext -> Result(Dynamic, Error) =>
+    given := context store
+    given isNil ifTrue: [FactoryStore named: #factory_store] ifFalse: [Result ok: given]
+
+  class silent: report :: DefinitionReport | Nil
+      settings: settings :: FactorySettings | Nil -> List(String) =>
+    (report isNil or: [settings isNil])
+      ifTrue: [
+        #(
+          "a part of the service doesn't answer, so this page is not complete; it is starting, stopping or busy: load the page again in a moment"
+        )
+      ]
+      ifFalse: [#()]
+
+  factory -> Factory | Nil =>
+    report := self.report
+    report isNil ifTrue: [nil] ifFalse: [report shown]
+
+  permissions -> AgentPermissions =>
+    settings := self.settings
+    settings isNil ifTrue: [AgentPermissions new] ifFalse: [settings permissions]
+
+  asJson -> Dictionary => self redaction maskAll: self whole
+
+  whole -> Dictionary(String, Object) =>
+    factory := self factory
+    #{
+      "problems" => self allProblems,
+      "notes" => (factory isNil ifTrue: [#()] ifFalse: [WorkerPlugins notesOn: factory]),
+      "definition" => self definition,
+      "stages" => (factory isNil
+        ifTrue: [nil]
+        ifFalse: [(StageConfig factory: factory permissions: self permissions) asJson]
+      ),
+      "workers" => (WorkerConfig new: #{#factory => factory, #settings => self.settings}) asJson,
+      "defaultPermission" => (WorkerConfig new: #{#settings => self.settings}) defaultPermission,
+      "pushes" => self pushes,
+      "secrets" => self secrets,
+      "imports" => self imports,
+      "settings" => (SettingsConfig of: self.settings),
+      "service" => self service
+    }
+
+  // --- The definition ---
+
+  /// `state` is `current`, `changed` (the files are refused and an earlier version is in use),
+  /// `refused`, `loading` or `unknown`.
+  state -> String =>
+    report := self.report
+    report isNil ifTrue: [^"unknown"]
+    isRefused := (report problems reject: [:e | e rule =:= #load_failed]) isNotEmpty
+    report factory isNil
+      ifTrue: [isRefused ifTrue: ["refused"] ifFalse: ["loading"]]
+      ifFalse: [isRefused ifTrue: ["changed"] ifFalse: ["current"]]
+
+  definition -> Dictionary =>
+    report := self.report
+    report isNil ifTrue: [^#{"state" => self state}]
+    base :: Dictionary(String, Object) := #{
+      "state" => self state,
+      "directory" => report root,
+      "loadedAt" => report loadedAt,
+      "refusedAt" => report refusedAt
+    }
+    factory := report shown
+    factory isNil ifTrue: [^base]
+    base merge: #{
+      "name" => factory name,
+      "description" => factory description,
+      "format" => report format,
+      "foreman" => factory foreman,
+      "repositories" => (factory repositories collect: [:r :: RepositorySpec |
+        #{"name" => "{r owner}/{r name}", "deferred" => r deferred}
+      ]
+      ),
+      "unused" => (self unusedOf: factory)
+    }
+
+  /// What a definition can have and this version does nothing with.
+  unusedOf: f :: Factory -> List(String) =>
+    counts := #(
+      {f automations size, "automations"},
+      {f webhooks size, "webhooks"},
+      {f scorers size, "scorers"},
+      {f suites size + f tasks size, "benchmarks"}
+    )
+    counts flatMap: [:pair |
+      {count, what} := pair
+      count > 0 ifTrue: [#("{count} {what}")] ifFalse: [#()]
+    ]
+
+  /// The skills that the definition imports, and then the plugins of its workers.
+  imports -> List(Dictionary) =>
+    report := self.report
+    report isNil ifTrue: [^#()]
+    skills := report imports collect: [:i :: ImportSpec |
+      self
+        import: #{
+          "kind" => "skills",
+          "name" => i alias,
+          "repository" => "{i owner}/{i repo}",
+          "commit" => i commit,
+          "directory" => i skillsDirectory,
+          "takes" => (i include isEmpty ifTrue: [#("all")] ifFalse: [i include]),
+          "without" => i exclude,
+          "workers" => #()
+        }
+        state: (report stateOf: i)
+    ]
+    skills ++ (self pluginsIn: report)
+
+  import: data :: Dictionary state: found :: Tuple(ImportState, String) -> Dictionary =>
+    {state, why} := found
+    data merge: #{"state" => state asString, "why" => (why isEmpty ifTrue: [nil] ifFalse: [why])}
+
+  pluginsIn: report :: DefinitionReport -> List(Dictionary) =>
+    factory := report shown
+    factory isNil ifTrue: [^#()]
+    all := factory workers flatMap: [:w :: Worker | WorkerPlugins of: w]
+    names := (all collect: [:p :: PluginSpec | p name]) unique sort
+    names collect: [:name :: String |
+      p := all detect: [:each :: PluginSpec | each name =:= name]
+      users := factory workers select: [:w :: Worker |
+        (WorkerPlugins of: w) anySatisfy: [:each :: PluginSpec | each name =:= name]
+      ]
+      self
+        import: #{
+          "kind" => "plugin",
+          "name" => name,
+          "repository" => "{p owner}/{p repo}",
+          "commit" => p commit,
+          "directory" => p directory,
+          "takes" => (p skills ifNil: [#("all")]),
+          "without" => #(),
+          "workers" => (users collect: [:w :: Worker | w name])
+        }
+        state: (report stateOfPlugin: p)
+    ]
+
+  // --- What the operator allows and sets ---
+  pushes -> List(Dictionary) =>
+    entries := self permissions pushes
+    entries keys asList sort collect: [:name :: String |
+      p := entries at: name
+      #{
+        "repository" => name,
+        "token" => (WorkerConfig secret: p token),
+        "asks" => p ask,
+        "workflows" => p workflows,
+        "bots" => p bots,
+        "resolvesThreads" => p resolve,
+        "rerunsChecks" => p rerun
+      }
+    ]
+
+  /// Each secret once, with who gets it, those of the service last.
+  secrets -> List(Dictionary) =>
+    factory := self factory
+    workers := factory isNil ifTrue: [#()] ifFalse: [factory workers]
+    given := workers flatMap: [:w :: Worker | WorkerConfig namesOf: w]
+    declared := factory isNil ifTrue: [#()] ifFalse: [WorkerRun secretsDeclaredIn: factory]
+    entries := self permissions pushes
+    ofService := self permissions tokenNames
+    own := (given ++ declared) unique sort reject: [:name :: String | ofService includes: name]
+    own ++ ofService collect: [:name :: String |
+      getters := workers select: [:w :: Worker | (WorkerConfig namesOf: w) includes: name]
+      places := entries keys asList select: [:key :: String | (entries at: key) token =:= name]
+      (WorkerConfig secret: name) merge: #{
+        "workers" => (getters collect: [:w :: Worker | w name]),
+        "pushes" => places sort
+      }
+    ]
+
+  service -> Dictionary =>
+    settings := self.settings
+    remote := settings isNil ifTrue: [nil] ifFalse: [settings remote]
+    {up, _} := Erlang erlang statistics: #wall_clock
+    #{
+      "factory" => (self versionOf: #factory),
+      "beamtalk" => (self versionOf: #beamtalk_runtime),
+      "startedAt" => Time nowMs - up,
+      "phone" => ((remote isNil or: [remote problem notNil]) ifTrue: [nil] ifFalse: [remote url])
+    }
+
+  versionOf: app :: Symbol -> String | Nil =>
+    ((Erlang application) get_key: app with: #vsn) match: [
+      Result ok: found -> "{found displayString}";
+      Result error: _ -> nil
+    ]
+
+  // --- What is wrong ---
+
+  /// In the order in which a person needs them. `kind` is `definition`, `secret` or `service`.
+  allProblems -> List(Dictionary) =>
+    report := self.report
+    errors := report isNil ifTrue: [#()] ifFalse: [report problems]
+    found := errors collect: [:e | (DefinitionProblem of: e) at: "kind" put: "definition"]
+    slow := report isNil ifTrue: [nil] ifFalse: [report slow]
+    slow isNil ifFalse: [
+      found := found add: #{
+        "kind" => "definition",
+        "title" => "Looking at the definition takes long",
+        "text" => slow,
+        "todo" => nil
+      }
+    ]
+    unset := self secrets reject: [:s :: Dictionary |
+      (s at: "set") or: [(s at: "workers") isEmpty and: [(s at: "pushes") isEmpty]]
+    ]
+      |> collect: [:s :: Dictionary | self unset: s]
+    others := self.problems collect: [:text :: String |
+      #{"kind" => "service", "title" => nil, "text" => text, "todo" => nil}
+    ]
+    found ++ unset ++ others
+
+  unset: secret :: Dictionary -> Dictionary =>
+    workers :: List(String) := secret at: "workers"
+    pushes :: List(String) := secret at: "pushes"
+    name :: String | Nil := secret at: "name"
+    agents := workers isEmpty
+      ifTrue: [#()]
+      ifFalse: [#("The agent of {workers join: ", "} can't start without it.")]
+    service := pushes isEmpty
+      ifTrue: [#()]
+      ifFalse: [#("The service can't push to {pushes join: ", "} without it.")]
+    who := agents ++ service join: " "
+    name isNil
+      ifTrue: [
+        #{
+          "kind" => "secret",
+          "title" => "A secret has no usable name",
+          "text" => "What stands there isn't shown, as it may be the value itself. {who}",
+          "todo" => "Write the name of a variable in its place, and set that variable. If it was a real token, make a new one: files are easily shared."
+        }
+      ]
+      ifFalse: [
+        #{
+          "kind" => "secret",
+          "title" => "{name} is not set",
+          "text" => who,
+          "todo" => "Set the variable where you start the service, and start it again."
+        }
+      ]
+
+  // --- What must not show ---
+  factories -> List(Factory) =>
+    report := self.report
+    report isNil ifTrue: [^#()]
+    refused := report refused
+    drafts := refused isNil ifTrue: [#()] ifFalse: [#(refused resolved)]
+    (drafts ++ #(report factory))
+      flatMap: [:f :: (Factory | Nil) | f isNil ifTrue: [#()] ifFalse: [#(f)]]
+
+  redaction -> Redaction =>
+    all := self factories
+    workers := all flatMap: [:f :: Factory | f workers]
+    servers := ((all flatMap: [:f :: Factory | f mcpServers values asList])
+      ++ (workers flatMap: [:w :: Worker | w settings mcpServers values asList])
+    ) unique
+    names := ((all flatMap: [:f :: Factory | WorkerRun secretsDeclaredIn: f])
+      ++ self permissions tokenNames
+      ++ (servers flatMap: [:s :: McpServerSpec | Redaction referencesOf: s])
+    ) unique
+    values := names collect: [:name :: String |
+      (Redaction isName: name) ifTrue: [(System getEnv: name) ifNil: [""]] ifFalse: [name]
+    ]
+    commands := (all flatMap: [:f :: Factory | self checksOf: f])
+      ++ (self permissionsOfAll flatMap: [:p :: AgentPermission | p commands])
+    shown := commands inject: #{} into: [:acc :c :: String | acc at: c put: (Redaction command: c)]
+    addresses := servers
+      inject: shown
+      into: [:acc :s :: McpServerSpec |
+        url := s url
+        url isNil ifTrue: [acc] ifFalse: [acc at: url put: (Redaction address: url)]
+      ]
+    Redaction
+      hiding: values ++ (servers flatMap: [:s :: McpServerSpec | Redaction literalsOf: s])
+      showing: addresses
+
+  checksOf: f :: Factory -> List(String) =>
+    scope := f blueprint
+    scope isNil ifTrue: [^#()]
+    scope allStages flatMap: [:s :: Stage | s exitChecks collect: [:c :: ExitCheck | c run]]
+
+  permissionsOfAll -> List(AgentPermission) =>
+    self permissions workers values asList add: self permissions default
