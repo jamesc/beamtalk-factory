@@ -279,7 +279,8 @@ the same for everyone and tried before it is published. Building from `setup-clo
 - **A newer one is your step.** `factory check` says that there is one. A command shows it and takes it over. The service never does.
 - **A definition only picks a name** from your list, with `dockerImage`, as above.
 
-**The state:** the settings can say it. The rest follows, and there is no published image yet.
+**The state:** the settings can say it, and `factory image build <name> --from <image>@sha256:…` makes the layer. I tried the layer on an
+image that I had built: 42 s, and all tools started. That `factory check` says of a newer one follows, and there is no published image yet.
 
 **The copy for the other owner can't be saved this way.** The worker has another number as its user than the service has inside of Podman, so Podman stores
 all files of an image again with other owners. I put a layer of 20 MB on the image of Beamtalk, and it copied everything again, 4.7 GB. While
