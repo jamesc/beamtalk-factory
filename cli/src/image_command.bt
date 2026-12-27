@@ -1,0 +1,335 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ImageCommand — `factory image build` and `factory image show`: the images in which workers
+/// are to run, see `docs/containers.md`.
+///
+/// This builds on the machine of the service, as its user, and doesn't ask the service for it:
+/// who can only reach its API has no way to have a script run. An image says by its labels what
+/// it was made from, so it needs its repository named only once.
+///
+/// Nothing uses an image yet.
+typed Value subclass: ImageCommand
+  field: command :: FactoryCommand
+  field: store :: ImageStore
+  /// For the logs, and the files of a build while it runs.
+  field: folder :: String
+
+  class command: command :: FactoryCommand -> ImageCommand =>
+    self
+      command: command
+      store: (ImageStore host: HostPrograms new)
+      folder: (System getEnv: "HOME" default: "") ++ "/.factory/images"
+
+  line -> CommandLine => self.command line
+
+  refuse: failure :: CommandFailure -> Result(Integer, CommandFailure) =>
+    Result error: failure
+
+  /// `rest` is what follows `image`.
+  run: rest :: List(String) -> Result(Integer, CommandFailure) =>
+    wrong := CommandFailure usage: "wrong use of image; it is `factory image build [<name>] [--from <owner>/<repository>]` or `factory image show`"
+    from := self line from
+    isAll := from isNil
+    rest match: [
+      #("show") when: [isAll] -> self with: [:images | self showAll: images];
+      #("build") when: [isAll] -> self with: [:images | self buildAll: images];
+      #("build", name) -> self with: [:images | self build: name from: from knowing: images];
+      _ -> self refuse: wrong
+    ]
+
+  with: block :: Block(List(BuiltImage), Result(Integer, CommandFailure))
+      -> Result(Integer, CommandFailure) =>
+    refusal := self.store refusal
+    refusal isNil ifFalse: [^self refuse: refusal]
+    self.store images match: [
+      Result ok: images -> block value: images;
+      Result error: failure -> self refuse: failure
+    ]
+
+  // --- What to build ---
+  build: name :: String
+      from: from :: String | Nil
+      knowing: images :: List(BuiltImage) -> Result(Integer, CommandFailure) =>
+    (ImageRecipe isName: name) ifFalse: [
+      ^self refuse: (CommandFailure usage: "'{name}' can't be the name of an image: it takes small letters, digits and single . _ - between them, and `nono` has its own"
+      )
+    ]
+    known := images detect: [:each | each isCurrent and: [each image =:= name]] ifNone: [nil]
+    setup := from ifNil: [known isNil ifTrue: [""] ifFalse: [known setup]]
+    setup isEmpty ifTrue: [
+      ^self refuse: (CommandFailure usage: "there is no image {name} yet; say whose setup script makes it, as in `factory image build {name} --from acme/app`"
+      )
+    ]
+    (SetupSource isRepository: setup) ifFalse: [
+      ^self refuse: (CommandFailure
+        usage: "--from needs a repository on GitHub, such as acme/app, not '{setup}'"
+      )
+    ]
+    self buildThose: #({name, setup}) knowing: images
+
+  buildAll: images :: List(BuiltImage) -> Result(Integer, CommandFailure) =>
+    known := self workersIn: images
+    known isEmpty ifTrue: [
+      ^self refuse: (CommandFailure usage: "there is no image yet; name the first one and whose setup script makes it, as in `factory image build app --from acme/app`"
+      )
+    ]
+    self buildThose: known knowing: images
+
+  /// `{name, repository}` of each that workers would get now.
+  workersIn: images :: List(BuiltImage) -> List(Tuple(String, String)) =>
+    ((images select: [:each | each isCurrent and: [each setup isNotEmpty]])
+      collect: [:each | {each image, each setup}]
+    )
+      sort: [:a :b |
+        {one, _} := a
+        {other, _} := b
+        one <= other
+      ]
+
+  /// That of nono comes first. It takes seconds, so if containers don't work here, its trial says
+  /// so before the long build. The first that fails ends it.
+  buildThose: wanted :: List(Tuple(String, String))
+      knowing: images :: List(BuiltImage) -> Result(Integer, CommandFailure) =>
+    work := "{self.folder}/work-{Uuid v4 asString}"
+    (File mkdirAll: work) isError
+      ifTrue: [^self refuse: (CommandFailure refused: "the folder {work} can't be made")]
+    lock := "{self.folder}/build.lock"
+    locked := self.store lock: lock
+    locked isError ifTrue: [
+      File deleteAll: work
+      ^self refuse: locked error
+    ]
+    [
+      nono := self nonoIn: "{work}/nono" knowing: images
+      nono isError ifTrue: [^self refuse: nono error]
+      done := #(nono unwrap)
+      wanted do: [:each |
+        {name, setup} := each
+        (self worker: name from: setup in: "{work}/{name}" knowing: images) match: [
+          Result ok: answer -> done := done add: answer;
+          Result error: failure -> ^self refuse: failure
+        ]
+      ]
+      self finish: done
+    ]
+      ensure: [
+        File deleteAll: work
+        File delete: lock
+      ]
+
+  worker: name :: String
+      from: setup :: String
+      in: folder :: String
+      knowing: images :: List(BuiltImage) -> Result(Dictionary, CommandFailure) =>
+    (SetupSource of: setup in: "{folder}-clone" with: self.store host) andThen: [:source |
+      self
+        image: name
+        labels: (ImageRecipe labelsFor: name from: source)
+        knowing: images
+        text: "from {setup} at {source commit take: 7}"
+        build: [:labels :log |
+          self
+            buildWorker: (labels at: "factory.commit" put: source commit)
+            from: source
+            in: folder
+            log: log
+        ]
+        trial: (ImageRecipe trialOf: source)
+    ]
+
+  /// The script and what it reads are in `setup`, and nothing else of the clone.
+  buildWorker: labels :: Dictionary(String, String)
+      from: source :: SetupSource
+      in: folder :: String
+      log: log :: String -> Result(String, String) =>
+    written := source write: self.store host
+    written isError ifTrue: [^Result error: written error text]
+    (File mkdirAll: "{folder}/setup/scripts") unwrap
+    source ids keys
+      do: [:file | (File rename: "{written unwrap}/{file}" to: "{folder}/setup/{file}") unwrap]
+    self.store
+      build: ImageRecipe worker
+      in: folder
+      labels: labels
+      values: #{"CLAUDE" => ImageRecipe claude, "CODEX" => ImageRecipe codex}
+      log: log
+
+  nonoIn: folder :: String
+      knowing: images :: List(BuiltImage) -> Result(Dictionary, CommandFailure) =>
+    self
+      image: "nono"
+      labels: ImageRecipe nonoLabels
+      knowing: images
+      text: "version {ImageRecipe nono}"
+      build: [:labels :log |
+        (File mkdirAll: folder) unwrap
+        self.store
+          build: ImageRecipe nonoImage
+          in: folder
+          labels: labels
+          values: #{"NONO" => ImageRecipe nono}
+          log: log
+      ]
+      trial: ImageRecipe nonoTrial
+
+  // --- One image ---
+
+  /// Builds it unless the present one is as it should be. The name goes to the new one only
+  /// after the trial, so a build that fails changes nothing.
+  image: name :: String
+      labels: labels :: Dictionary(String, String)
+      knowing: images :: List(BuiltImage)
+      text: text :: String
+      build: block :: Block(Dictionary(String, String), String, Result(String, String))
+      trial: trial :: String -> Result(Dictionary, CommandFailure) =>
+    known := images detect: [:each | each isCurrent and: [each image =:= name]] ifNone: [nil]
+    why := known isNil
+      ifTrue: [#("there is none yet")]
+      ifFalse: [ImageRecipe whyOld: known labels wanted: labels]
+    (known notNil and: [why isEmpty and: [self line again not]]) ifTrue: [
+      self tell: "{name}  {text}: up to date, built {self ageOf: known} ago"
+      ^Result ok: #{"image" => name, "id" => known id, "built" => false, "why" => #()}
+    ]
+    reasons := why isEmpty ifTrue: [#("--again says so")] ifFalse: [why]
+    log := "{self.folder}/{name}.log"
+    (File writeAll: log contents: "") isError
+      ifTrue: [^Result error: (CommandFailure refused: "{log} can't be written")]
+    self tell: "{name}  {text}: building, which can take many minutes, as {reasons join: "; "}"
+    began := Time monotonic: #second
+    built := (block value: labels value: log)
+      mapError: [:e | self failed: "the build of {name} failed" saying: e log: log]
+    built isError ifTrue: [^Result error: built error]
+    id := built unwrap
+    tried := self.store try: id script: trial
+    tried isError ifTrue: [
+      self.store delete: id
+      ^Result error: (CommandFailure refused: "the new image {name} was built, but doesn't work, and was deleted. {self unchanged: known}\n{tried error}"
+      )
+    ]
+    named := self.store name: id as: name
+    named isError ifTrue: [
+      self.store delete: id
+      ^Result error: (self.store
+        failure: "the new image can't be named {name}, and was deleted"
+        why: named error
+      )
+    ]
+    seconds := (Time monotonic: #second) - began
+    self tell: "{name}  {text}, {self timeText: seconds}"
+    Result ok: #{
+      "image" => name,
+      "id" => id,
+      "built" => true,
+      "why" => reasons,
+      "seconds" => seconds
+    }
+
+  unchanged: known :: BuiltImage | Nil -> String =>
+    known isNil ifTrue: ["There is still none."] ifFalse: ["The one before is still in use."]
+
+  failed: what :: String saying: why :: String log: log :: String -> CommandFailure =>
+    lines := ((File readAll: log) valueOr: "") lines reject: [:line | line trim isEmpty]
+    end := lines drop: (lines size - 15 max: 0)
+    CommandFailure refused: (#("{what}; all it said is in {log}") ++ end
+      ++ (why isEmpty ifTrue: [#()] ifFalse: [#(why)]) join: "\n"
+    )
+
+  timeText: seconds :: Integer -> String =>
+    seconds < 120 ifTrue: ["{seconds} seconds"] ifFalse: ["{(seconds + 30) div: 60} minutes"]
+
+  ageOf: image :: BuiltImage -> String =>
+    BuiltImage ageText: ((DateTime now asTimestamp - image created) max: 0)
+
+  tell: text :: String -> Boolean =>
+    self line json ifTrue: [true] ifFalse: [self.command screen say: text]
+
+  // --- After it ---
+  finish: done :: List(Dictionary) -> Result(Integer, CommandFailure) =>
+    deleted := self deleteOld
+    self line json
+      ifTrue: [self.command screen say: (Json generate: #{"images" => done, "deleted" => deleted})]
+    Result ok: 0
+
+  /// Answers the ids of those that are gone.
+  deleteOld -> List(String) =>
+    images := self.store images valueOr: #()
+    old := BuiltImage toDelete: images needed: #()
+    old isEmpty ifTrue: [^#()]
+    (NeededImages finder: self.command finder) ids match: [
+      Result error: why -> [
+        self tell: "{self countOf: old} kept, as open tasks may still need them: {why}"
+        #()
+      ] value;
+      Result ok: needed -> [
+        gone := (BuiltImage toDelete: old needed: needed)
+          select: [:each | (self.store delete: each id) isOk]
+        gone isEmpty ifFalse: [self tell: "{self countOf: gone} deleted"]
+        gone collect: [:each | each id]
+      ] value
+    ]
+
+  countOf: images :: List(BuiltImage) -> String =>
+    images size =:= 1 ifTrue: ["1 old image"] ifFalse: ["{images size} old images"]
+
+  // --- Show ---
+
+  /// The exit code is 1 if one is out of date.
+  showAll: images :: List(BuiltImage) -> Result(Integer, CommandFailure) =>
+    work := "{self.folder}/work-{Uuid v4 asString}"
+    (File mkdirAll: work) isError
+      ifTrue: [^self refuse: (CommandFailure refused: "the folder {work} can't be made")]
+    [
+      current := images select: [:each | each isCurrent]
+      current isEmpty ifTrue: [
+        ^self refuse: (CommandFailure refused: "there is no image yet; `factory image build app --from acme/app` makes the first"
+        )
+      ]
+      rows := (current sort: [:a :b | a image <= b image])
+        collect: [:each | self row: each in: work]
+      hasNono := current anySatisfy: [:each | each image =:= "nono"]
+      isOld := hasNono not or: [rows anySatisfy: [:row | (row at: "state") /= "ok"]]
+      missing := hasNono
+        ifTrue: [#()]
+        ifFalse: [#("nono  there is none yet; `factory image build` makes it")]
+      text := ((rows flatMap: [:row | self linesOf: row]) ++ missing) join: "\n"
+      self.command
+        done: #{
+          "ok" => isOld not,
+          "images" => rows,
+          "missing" => (hasNono ifTrue: [#()] ifFalse: [#("nono")])
+        }
+        text: text
+      Result ok: (isOld ifTrue: [1] ifFalse: [0])
+    ] ensure: [File deleteAll: work]
+
+  row: image :: BuiltImage in: work :: String -> Dictionary =>
+    wanted := image setup isEmpty
+      ifTrue: [Result ok: ImageRecipe nonoLabels]
+      ifFalse: [
+        (SetupSource of: image setup in: "{work}/{image image}" with: self.store host)
+          map: [:source | ImageRecipe labelsFor: image image from: source]
+      ]
+    row :: Dictionary := #{
+      "image" => image image,
+      "id" => image id,
+      "from" => image setup,
+      "commit" => image commit,
+      "age" => (self ageOf: image),
+      "bytes" => image bytes
+    }
+    wanted match: [
+      Result error: failure -> row at: "state" put: "unknown" |> at: "why" put: #(failure text);
+      Result ok: labels -> [
+        why := ImageRecipe whyOld: image labels wanted: labels
+        row at: "state" put: (why isEmpty ifTrue: ["ok"] ifFalse: ["old"]) |> at: "why" put: why
+      ] value
+    ]
+
+  linesOf: row :: Dictionary -> List(String) =>
+    says := #{"ok" => "ok", "old" => "out of date", "unknown" => "not known"} at: (row at: "state")
+    setup :: String := row at: "from"
+    why :: List(String) := row at: "why"
+    from := setup isEmpty ifTrue: [""] ifFalse: [" from {setup} at {row at: "commit"},"]
+    head := "{row at: "image"} {from} {row at: "age"} old, {RemoveCommand sizeText: (row at: "bytes")}  {says}"
+    #(head) ++ (why flatMap: [:each | PlainText wrap: each head: "  " indent: 4])

@@ -1,0 +1,162 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ImageRecipe — how the two images are built: that of the workers, and that of nono, which
+/// runs beside each worker. See `docs/containers.md`, "The image".
+///
+/// The versions of Claude Code, Codex and nono are pinned here. To take a new one, change it,
+/// for nono with both checksums of `SHA256SUMS.txt` in its release. `factory image build` then
+/// says that the images are out of date.
+///
+/// ## Examples
+/// ```beamtalk
+/// ImageRecipe nameOf: "beamtalk"    // => "localhost/factory-beamtalk:latest"
+/// ```
+typed Object subclass: ImageRecipe
+
+  class claude -> String => "2.1.358"
+
+  class codex -> String => "0.180.0"
+
+  class nono -> String => "0.84.0"
+
+  /// By the machine that `uname -m` names.
+  class nonoSums -> Dictionary(String, String) =>
+    #{
+      "x86_64" => "2d113ca50d83caf8c8ce3e04a7cc563c5a7e27056f591eaf44dc0d555baf7b85",
+      "aarch64" => "537361bf7d6d442e393f7879c7dd0867a451141a0f7523857c5da068fe7a5d11"
+    }
+
+  class base -> String => "docker.io/library/ubuntu:24.04"
+
+  class nameOf: image :: String -> String => "localhost/factory-{image}:latest"
+
+  /// `nono` is the other image.
+  class isName: name :: String -> Boolean =>
+    (name matchesRegex: "^[a-z0-9]+([._-][a-z0-9]+)*\\z")
+      and: [name size < 64 and: [name /= "nono"]]
+
+  // --- What is on an image ---
+
+  /// What an image has to be made from, as labels. If one differs, it is out of date.
+  class labelsFor: image :: String from: source :: SetupSource -> Dictionary(String, String) =>
+    labels := #{
+      "factory.image" => image,
+      "factory.setup" => source repository,
+      "factory.claude" => self claude,
+      "factory.codex" => self codex,
+      "factory.recipe" => (self digestOf: self worker)
+    }
+    SetupSource files
+      inject: labels
+      into: [:all :file |
+        all at: "factory.file.{file}" put: (source ids at: file ifAbsent: ["none"])
+      ]
+
+  class nonoLabels -> Dictionary(String, String) =>
+    #{
+      "factory.image" => "nono",
+      "factory.nono" => self nono,
+      "factory.recipe" => (self digestOf: self nonoImage)
+    }
+
+  class digestOf: text :: String -> String =>
+    ((Digest sha256: text) asHex) take: 16
+
+  /// Why an image with the labels `found` is out of date, if it is to have those of `wanted`.
+  class whyOld: found :: Dictionary wanted: wanted :: Dictionary(String, String) -> List(String) =>
+    differing := wanted keys sort
+      reject: [:key | (found at: key ifAbsent: [nil]) =:= (wanted at: key)]
+    differing collect: [:key |
+      was := found at: key ifAbsent: ["nothing"]
+      now := wanted at: key
+      key match: [
+        "factory.claude" -> "it has Claude Code {was}, and {now} is pinned";
+        "factory.codex" -> "it has Codex {was}, and {now} is pinned";
+        "factory.nono" -> "it has nono {was}, and {now} is pinned";
+        "factory.setup" -> "it was made from {was}, not from {now}";
+        "factory.recipe" -> "this command builds it in another way now";
+        _ -> self changeOf: (key drop: "factory.file." size) from: was to: now
+      ]
+    ]
+
+  class changeOf: file :: String from: was :: Object to: now :: String -> String =>
+    now =:= "none" ifTrue: [^"{file} is gone"]
+    was =:= "none" ifTrue: ["{file} is new"] ifFalse: ["{file} has changed"]
+
+  // --- The images ---
+
+  /// Everything a worker uses is outside of any home directory, as it isn't root and has another
+  /// one:
+  ///
+  /// - `mise` finds the versions of Erlang and Elixir in `/etc/mise`, and also reads the settings
+  ///   in a clone, wherever that is.
+  /// - `cargo` writes to the worker's own home, so `CARGO_HOME` is only set while it is built. The
+  ///   toolchain that the repository pins is there from the start: a worker can't fetch it.
+  /// - `npm` runs last, with the Node that the script has installed. Newer ones run the script by
+  ///   which Claude Code installs itself only if they are told to.
+  ///
+  /// It ends with an ordinary user.
+  class worker -> String =>
+    #(
+      "FROM {self base}",
+      "ARG CLAUDE",
+      "ARG CODEX",
+      "ENV LANG=C.UTF-8 RUSTUP_HOME=/opt/rustup MIX_HOME=/opt/mix MISE_DATA_DIR=/usr/local/share/mise MISE_TRUSTED_CONFIG_PATHS=/ DISABLE_AUTOUPDATER=1",
+      "ENV PATH=/opt/cargo/bin:/usr/local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates curl git python3 python3-yaml build-essential pkg-config libssl-dev xz-utils unzip procps sudo openssl",
+      "COPY setup /src",
+      "RUN cd /src && CARGO_HOME=/opt/cargo SKIP_SKILLS=1 CLAUDE_PROJECT_DIR=/src bash {SetupSource script} </dev/null",
+      "RUN if [ -f /src/.tool-versions ]; then mkdir -p /etc/mise && \{ echo '[tools]'; awk '$1 ~ /^(erlang|elixir|rebar)$/ \{print $1 "" = \\"""" $2 ""\\""""}' /src/.tool-versions; } >/etc/mise/config.toml; fi",
+      "RUN if [ -f /src/rust-toolchain.toml ]; then cd /src && CARGO_HOME=/opt/cargo rustup toolchain install; fi",
+      "RUN command -v npm >/dev/null || \{ echo 'the setup script installs no npm, which Claude Code and Codex need'; exit 1; }",
+      "RUN npm install -g --no-fund --no-audit --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@$CLAUDE @openai/codex@$CODEX",
+      "RUN rm -rf /var/lib/apt/lists/* /root/.npm /root/.cache /opt/cargo/registry /opt/cargo/git",
+      "USER 1000:1000",
+      "WORKDIR /"
+    ) join: "\n"
+
+  /// The certificates are for the connections that nono makes.
+  class nonoImage -> String =>
+    sums := self nonoSums
+    file := "nono-v$NONO-$machine-unknown-linux-gnu.tar.gz"
+    #(
+      "FROM {self base} AS fetched",
+      "ARG NONO",
+      "RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates curl",
+      "RUN machine=$(uname -m); case $machine in x86_64) sum={sums at: "x86_64"};; aarch64) sum={sums at: "aarch64"};; *) echo ""there is no nono for $machine""; exit 1;; esac; curl -fsSL --proto '=https' --retry 3 -o /nono.tar.gz ""https://github.com/always-further/nono/releases/download/v$NONO/{file}"" && echo ""$sum  /nono.tar.gz"" | sha256sum -c - && tar -xzf /nono.tar.gz -C /usr/local/bin nono",
+      "FROM {self base}",
+      "COPY --from=fetched /usr/local/bin/nono /usr/local/bin/nono",
+      "COPY --from=fetched /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt",
+      "USER 1000:1000",
+      "WORKDIR /"
+    ) join: "\n"
+
+  // --- The trial ---
+
+  /// How a worker's container is limited; the trial runs in one like it. The first with this
+  /// mapping of users makes Podman copy all files for their new owner, which takes a while, so
+  /// it is well that this is part of the build.
+  class trialFlags -> List(String) =>
+    #(
+      "--rm", "--init", "--pull=never", "--network=none", "--http-proxy=false",
+      "--userns=keep-id:uid=1000,gid=1000", "--cap-drop=all", "--security-opt=no-new-privileges",
+      "--read-only", "--tmpfs=/tmp:mode=1777", "--env=HOME=/tmp/home", "--workdir=/tmp"
+    )
+
+  /// Starts each tool, in an empty directory and where the pinned versions are. It names all
+  /// that fail.
+  class trialOf: source :: SetupSource -> String =>
+    pinned := "pinned() \{ grep -q ""^$1[[:space:]]"" /src/.tool-versions; }; if pinned erlang; then try erl -noshell -eval 'halt(0).'; fi; if pinned elixir; then try elixir --version; fi; if pinned rebar; then try rebar3 --version; fi"
+    beam := (source has: ".tool-versions") ifTrue: [pinned] ifFalse: [""]
+    rust := (source has: "rust-toolchain.toml") ifTrue: ["try cargo --version"] ifFalse: [""]
+    all := (#("try node --version", "try python3 -c 'import yaml'", "try git --version", beam, rust)
+      reject: [:each | each isEmpty]
+    ) join: "; "
+    self trial: "mkdir -p /tmp/home /tmp/empty; cd /tmp/empty; {all}; try claude --version; has '{self claude}'; try codex --version; has '{self codex}'; cd /src; {all}"
+
+  class nonoTrial -> String =>
+    self trial: "try nono --version; has '{self nono}'"
+
+  class trial: steps :: String -> String =>
+    "bad=0; try() \{ out=$(""$@"" 2>&1) || \{ bad=1; echo ""in $PWD, $* fails: $out""; }; }; has() \{ case $out in *""$1""*) ;; *) bad=1; echo ""not version $1: $out"";; esac; }; {steps}; exit $bad"

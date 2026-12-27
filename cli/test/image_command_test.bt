@@ -1,0 +1,327 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `factory image` with a stand-in for `podman`.
+TestCase subclass: ImageCommandTest
+  field: dir = nil
+  field: machine = nil
+
+  setUp =>
+    self.dir := (File absolutePath: "target/bt-test-tmp/image-" ++ (Uuid v4) asString) unwrap
+    self.machine := ImageMachine at: self.dir
+    self.machine commit: "scripts/setup-cloud.sh" text: "echo set up\n"
+    self.machine commit: ".tool-versions" text: "erlang 28.5\n"
+    self.machine commit: "secret-plan.txt" text: "no business of the image\n"
+    self
+
+  tearDown =>
+    File deleteAll: self.dir
+    self
+
+  run: args => self run: args on: self.machine host
+
+  /// The exit code, what was said, and the errors.
+  run: args on: host =>
+    screen := ScreenStub spawn
+    command := FactoryCommand new: #{
+      #line => (CommandLine parse: args) unwrap,
+      #screen => screen,
+      #finder => (ServiceFinder dir: self.dir ++ "/services" here: "/p" data: nil)
+    }
+    images := ImageCommand
+      command: command
+      store: (ImageStore host: host)
+      folder: self.dir ++ "/home/images"
+    code := (images run: command line words rest) match: [
+      Result ok: n -> n;
+      Result error: failure -> command fail: failure
+    ]
+    {code, screen said join: "\n", screen errors join: "\n"}
+
+  current: name => #("localhost/factory-{name}:latest")
+
+  nono: id =>
+    self.machine image: id names: (self current: "nono") labels: ImageRecipe nonoLabels
+
+  app: id => self app: id labels: (self.machine labels: "app")
+
+  app: id labels: labels =>
+    self.machine image: id names: (self current: "app") labels: labels
+
+  assert: text has: part =>
+    // Lines are broken at 80 characters.
+    flat := text replaceAllRegex: "\\s+" with: " "
+    self assert: ((flat includesSubstring: part) ifTrue: [part] ifFalse: [flat]) equals: part
+
+  // --- Build ---
+  testTheFirstBuild =>
+    {code, said, _} := self run: #("image", "build", "app", "--from", "acme/app")
+    self assert: code equals: 0
+    self assert: said has: "app from acme/app at"
+    self assert: said has: "there is none yet"
+    self assert: said has: "nono version {ImageRecipe nono},"
+    self
+      assert: (self.machine callsOf: "tag")
+      equals: #("tag new1 localhost/factory-nono:latest", "tag new2 localhost/factory-app:latest")
+    // Its only files are the script and the versions.
+    self
+      assert: (self.machine read: "context2/setup/scripts/setup-cloud.sh")
+      equals: "echo set up\n"
+    self assert: (self.machine has: "context2/setup/.tool-versions")
+    self deny: (self.machine has: "context2/setup/secret-plan.txt")
+    self
+      assert: (File listDirectory: self.dir ++ "/home/images") unwrap sort
+      equals: #("app.log", "nono.log")
+    #[_, build] := (self.machine callsOf: "build") asArray
+    #(
+      "--pull=newer",
+      "--no-cache",
+      "--layers=false",
+      "--label factory.setup=acme/app",
+      "--build-arg CLAUDE={ImageRecipe claude}"
+    )
+      do: [:part | self assert: build has: part]
+
+  testTheTrialIsLimitedAsAWorker =>
+    self run: #("image", "build", "app", "--from", "acme/app")
+    trial := (self.machine callsOf: "run") last
+    #(
+      "--network=none", "--read-only", "--cap-drop=all", "--userns=keep-id:uid=1000,gid=1000",
+      "--init", "try erl", "try claude --version"
+    )
+      do: [:part | self assert: trial has: part]
+    // The repository has no rust-toolchain.toml.
+    self deny: (trial includesSubstring: "cargo")
+
+  testNoKeyComesIntoTheBuild =>
+    System setEnv: "FACTORY_TEST_KEY" value: "planted\nA=b"
+    [self run: #("image", "build", "app", "--from", "acme/app")]
+      ensure: [System unsetEnv: "FACTORY_TEST_KEY"]
+    env := self.machine read: "env"
+    self assert: env has: "PATH="
+    self deny: (env includesSubstring: "FACTORY_TEST_KEY")
+    self deny: (env includesSubstring: "planted")
+    self deny: ((self.machine read: "calls") includesSubstring: "planted")
+
+  testWhatIsUpToDateIsNotBuiltAgain =>
+    self.machine listed: #(self app: "a", self nono: "n") in: "images.json"
+    // The name is enough now, and without one it is all.
+    #(#("image", "build", "app"), #("image", "build")) do: [:args |
+      {code, said, _} := self run: args
+      self assert: code equals: 0
+      self assert: said has: ": up to date, built 2 hours ago"
+      self assert: said has: "nono version {ImageRecipe nono}: up to date"
+    ]
+    self assert: (self.machine callsOf: "build") equals: #()
+    self run: #("image", "build", "app", "--again")
+    self assert: (self.machine callsOf: "build") size equals: 2
+
+  testAChangedFileIsNamedAndBuildsIt =>
+    self.machine listed: #(self app: "a", self nono: "n") in: "images.json"
+    // Another file of the repository doesn't matter.
+    self.machine commit: "secret-plan.txt" text: "changed\n"
+    {_, said, _} := self run: #("image", "build")
+    self deny: (said includesSubstring: "building")
+    self assert: (self.machine callsOf: "build") equals: #()
+    self.machine commit: "scripts/setup-cloud.sh" text: "echo more\n"
+    self.machine commit: "rust-toolchain.toml" text: "[toolchain]\n"
+    {code, said2, _} := self run: #("image", "build")
+    self assert: code equals: 0
+    self assert: said2 has: "rust-toolchain.toml is new; scripts/setup-cloud.sh has changed"
+    self assert: (self.machine callsOf: "build") size equals: 1
+
+  testABranchChangesNothing =>
+    self.machine listed: #(self app: "a", self nono: "n") in: "images.json"
+    self.machine git: "checkout --quiet -b task"
+    self.machine commit: "scripts/setup-cloud.sh" text: "echo mine\n"
+    self.machine git: "checkout --quiet main"
+    {_, said, _} := self run: #("image", "build")
+    self deny: (said includesSubstring: "building")
+    self assert: (self.machine callsOf: "build") equals: #()
+
+  testAFailedBuildLeavesTheOldOne =>
+    self.machine listed: #(self app: "a", self nono: "n") in: "images.json"
+    self.machine commit: "scripts/setup-cloud.sh" text: "apt-get install nothing\n"
+    self.machine write: "build.fails" text: "E: no such package\n"
+    {code, _, errors} := self run: #("image", "build", "app")
+    self assert: code equals: 1
+    self assert: errors has: "the build of app failed; all it said is in"
+    self assert: errors has: "E: no such package"
+    self assert: (self.machine callsOf: "tag") equals: #()
+    // The log stays, and nothing else.
+    self assert: (File listDirectory: self.dir ++ "/home/images") unwrap equals: #("app.log")
+
+  testTheLongBuildWaitsForAShortTrial =>
+    self.machine write: "run.fails" text: "container-init binary not found"
+    {code, _, errors} := self run: #("image", "build", "app", "--from", "acme/app")
+    self assert: code equals: 1
+    self assert: errors has: "container-init binary not found"
+    self assert: (self.machine callsOf: "build") size equals: 1
+
+  testOnlyOneBuildAtATime =>
+    (File mkdirAll: self.dir ++ "/home/images") unwrap
+    lock := self.dir ++ "/home/images/build.lock"
+    // The process above the shell runs as long as this test.
+    (File writeAll: lock contents: (OS run: "echo $PPID")) unwrap
+    {code, _, errors} := self run: #("image", "build", "app", "--from", "acme/app")
+    self assert: code equals: 1
+    self assert: errors has: "another `factory image build` is running"
+    self assert: (self.machine callsOf: "build") equals: #()
+    self assert: (File listDirectory: self.dir ++ "/home/images") unwrap equals: #("build.lock")
+    // One that was killed left this.
+    (File writeAll: lock contents: "999999999") unwrap
+    {code2, _, _} := self run: #("image", "build", "app", "--from", "acme/app")
+    self assert: code2 equals: 0
+    self deny: (File exists: lock)
+
+  testAnImageThatGetsNoNameIsDeleted =>
+    self.machine listed: #(self nono: "n") in: "images.json"
+    self.machine write: "tag.fails" text: "no space left"
+    {code, _, errors} := self run: #("image", "build", "app", "--from", "acme/app")
+    self assert: code equals: 1
+    self assert: errors has: "can't be named app, and was deleted: no space left"
+    self assert: (self.machine callsOf: "image rm") equals: #("image rm new1")
+
+  testAnImageThatFailsTheTrialGetsNoName =>
+    self.machine listed: #(self nono: "n") in: "images.json"
+    self.machine write: "run.fails" text: "in /tmp/empty, erl fails: No version is set"
+    {code, _, errors} := self run: #("image", "build", "app", "--from", "acme/app")
+    self assert: code equals: 1
+    self assert: errors has: "erl fails: No version is set"
+    self assert: errors has: "There is still none."
+    self assert: (self.machine callsOf: "tag") equals: #()
+    self assert: (self.machine callsOf: "image rm") equals: #("image rm new1")
+
+  testWithoutPodmanItSaysSo =>
+    {code, _, errors} := self
+      run: #("image", "build", "app", "--from", "acme/app")
+      on: self.machine poorHost
+    self assert: code equals: 1
+    self assert: errors has: "podman isn't on the PATH"
+    self assert: errors has: "nothing was changed"
+    self deny: (File exists: self.dir ++ "/home/images")
+
+  testRootIsRefused =>
+    self.machine script: "id" text: "echo 0"
+    {code, _, errors} := self run: #("image", "build", "app", "--from", "acme/app")
+    self assert: code equals: 1
+    self assert: errors has: "not as root"
+
+  testWrongUse =>
+    #(
+      {#("image"), "wrong use of image"},
+      {#("image", "burn"), "wrong use of image"},
+      {#("image", "show", "--from", "a/b"), "wrong use of image"},
+      {#("image", "build"), "there is no image yet"},
+      {#("image", "build", "app"), "there is no image app yet"},
+      {#("image", "build", "nono", "--from", "a/b"), "can't be the name"},
+      {#("image", "build", "A;b", "--from", "a/b"), "can't be the name"},
+      {#("image", "build", "app", "--from", "--x/y"), "needs a repository on GitHub"},
+      {#("image", "build", "app", "--from", "a/b/../c"), "needs a repository on GitHub"}
+    )
+      do: [:each |
+        {args, says} := each
+        {code, _, errors} := self run: args
+        self assert: code equals: 2
+        self assert: errors has: says
+      ]
+
+  testARepositoryWithoutTheScript =>
+    self.machine git: "rm --quiet scripts/setup-cloud.sh && $git commit --quiet -m gone"
+    {code, _, errors} := self run: #("image", "build", "app", "--from", "acme/app")
+    self assert: code equals: 1
+    self assert: errors has: "acme/app has no scripts/setup-cloud.sh on its default branch"
+
+  testALinkIsNoSetupScript =>
+    File delete: self.dir ++ "/github/acme/app/scripts/setup-cloud.sh"
+    File makeSymlink: self.dir ++ "/github/acme/app/scripts/setup-cloud.sh" to: "/etc/passwd"
+    self.machine git: "add -A && $git commit --quiet -m link"
+    {code, _, errors} := self run: #("image", "build", "app", "--from", "acme/app")
+    self assert: code equals: 1
+    self assert: errors has: "is no ordinary file"
+
+  testJson =>
+    {code, said, _} := self run: #("image", "build", "app", "--from", "acme/app", "--json")
+    self assert: code equals: 0
+    #{"images" => images, "deleted" => deleted} := (Json parse: said) unwrap
+    self assert: deleted equals: #()
+    #[nono, app] := images asArray
+    self assert: (app at: "id") equals: "new2"
+    self assert: (app at: "built")
+    self assert: (nono at: "image") equals: "nono"
+
+  // --- Old ones ---
+
+  /// After a build: `old` was replaced by `b`.
+  replaced =>
+    self.machine listed: #(self app: "old", self nono: "n") in: "images.json"
+    old := self.machine image: "old" names: #() labels: (self.machine labels: "app")
+    self.machine listed: #(old, self app: "b", self nono: "n") in: "after.json"
+
+  /// A running factory that answers `service`.
+  factory: service =>
+    stub := FactoryStub spawn
+    port := stub open
+    entry := #{"api" => 1, "id" => "one", "port" => port, "data" => "/d", "project" => "/p"}
+    (File mkdirAll: self.dir ++ "/services") unwrap
+    (File writeAll: self.dir ++ "/services/a.json" contents: (Json generate: entry)) unwrap
+    stub on: "GET /api/service" reply: #({200, service at: "id" put: "one"})
+    stub
+
+  testAnOldImageStaysWhileNobodySaysWhoNeedsIt =>
+    self replaced
+    {_, said, _} := self run: #("image", "build", "app", "--again")
+    self
+      assert: said
+      has: "1 old image kept, as open tasks may still need them: no factory is running"
+    self assert: (self.machine callsOf: "image rm") equals: #()
+
+  testAnOldImageIsKeptForTheTaskThatBeganWithIt =>
+    self replaced
+    stub := self factory: #{"images" => #("old")}
+    [self run: #("image", "build", "app", "--again")] ensure: [stub close]
+    self assert: (self.machine callsOf: "image rm") equals: #()
+
+  testAnOldImageThatNoTaskNeedsIsDeleted =>
+    self replaced
+    // Today's service says nothing of images, as it uses none.
+    stub := self factory: #{}
+    {_, said, _} := [self run: #("image", "build", "app", "--again")] ensure: [stub close]
+    self assert: said has: "1 old image deleted"
+    self assert: (self.machine callsOf: "image rm") equals: #("image rm old")
+
+  testAFactoryThatIsNotRunningKeepsAll =>
+    self replaced
+    stub := self factory: #{}
+    stub close
+    {_, said, _} := self run: #("image", "build", "app", "--again")
+    self assert: said has: "the factory in /p isn't running"
+    self assert: (self.machine callsOf: "image rm") equals: #()
+
+  // --- Show ---
+  testShowNamesWhatIsOutOfDate =>
+    self.machine listed: #(self app: "a", self nono: "n") in: "images.json"
+    {code, said, _} := self run: #("image", "show")
+    self assert: code equals: 0
+    self assert: said has: "app from acme/app at"
+    self assert: said has: "2 hours old, 4.4 GB ok"
+    old := (self.machine labels: "app") at: "factory.claude" put: "2.0.1"
+    self.machine listed: #(self app: "a" labels: old, self nono: "n") in: "images.json"
+    {code2, said2, _} := self run: #("image", "show")
+    self assert: code2 equals: 1
+    self
+      assert: said2
+      has: "out of date it has Claude Code 2.0.1, and {ImageRecipe claude} is pinned"
+
+  testShowMissesNono =>
+    self.machine listed: #(self app: "a") in: "images.json"
+    {code, said, _} := self run: #("image", "show")
+    self assert: code equals: 1
+    self assert: said has: "nono there is none yet"
+
+  testShowWithoutTheNetwork =>
+    self.machine listed: #(self app: "a", self nono: "n") in: "images.json"
+    File deleteAll: self.dir ++ "/github"
+    {code, said, _} := self run: #("image", "show")
+    self assert: code equals: 1
+    self assert: said has: "not known acme/app can't be cloned"
