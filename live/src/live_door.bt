@@ -1,0 +1,86 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LiveDoor — the way in for a browser: the scripts, the element that a page is in, and the
+/// check of each connection.
+///
+/// The program sends it two kinds of request below one path, such as `/live`: `websocket` for
+/// `upgrade:`, and any other name for `script:`.
+///
+/// ## Examples
+/// ```beamtalk
+/// door := LiveDoor host: aHost places: LivePlaces spawn
+/// door upgrade: request // => an HTTPResponse: 101, 403 or 429
+/// ```
+typed Value subclass: LiveDoor
+  field: host :: LiveHost
+  field: places :: LivePlaces
+  field: limits :: LiveLimits = LiveLimits new
+  /// The directory with the scripts, seen from where the program runs.
+  field: assets :: String = "live/assets"
+
+  class host: host :: LiveHost places: places :: LivePlaces -> LiveDoor =>
+    self new: #{#host => host, #places => places}
+
+  /// The tags for the end of a page, with the scripts below `path`.
+  class scriptsAt: path :: String -> String =>
+    tags := LiveAssets names collect: [:name :: String | "<script src=""{path}/{name}""></script>"]
+    tags join: ""
+
+  /// The element that the browser puts `page` into, with what it shows now. `page` ends with this;
+  /// the browser gets another one once it is connected.
+  class element: page :: LivePage token: token :: String -> String =>
+    inner := [page html] ensure: [page stop]
+    "<div id=""phx-{(Uuid v4) asString}"" data-phx-main data-phx-session=""{LiveDoor escaped: token}"" data-phx-static="""">{inner}</div>"
+
+  /// For the tag of an element whose `attributes` belong to the browser, such as the `open` of
+  /// `details`: a change of the part leaves them as they are. The element needs an `id`.
+  class keeps: attributes :: List(String) -> String =>
+    command := Json generate: #(#("ignore_attrs", #{"attrs" => attributes}))
+    "phx-mounted=""{self escaped: command}"""
+
+  /// `text` for a part, also inside the quotes of an attribute.
+  class escaped: text :: String -> String =>
+    text replaceAll: "&" with: "&amp;"
+      |> replaceAll: "<" with: "&lt;"
+      |> replaceAll: ">" with: "&gt;"
+      |> replaceAll: """" with: "&quot;"
+      |> replaceAll: "'" with: "&#39;"
+
+  script: name :: String -> HTTPResponse =>
+    LiveAssets named: name in: self.assets
+
+  /// Lets a connection begin, or says why not.
+  ///
+  /// It starts as a GET, which a browser sends for any web page, with the cookies and the login of
+  /// this server. What tells them apart is the `Origin`.
+  upgrade: request :: HTTPRequest -> HTTPResponse =>
+    (self isOurs: request)
+      ifFalse: [^self refuse: 403 why: "A connection from another origin is refused."]
+    (self.host admit: request) match: [
+      Result error: why -> self refuse: 403 why: why;
+      // Refused here, a browser waits longer each time. One that is let in and then closed
+      // would be back at once.
+      Result ok: who ->
+        (self hasPlaceFor: who)
+          ifTrue: [HTTPResponse upgradeWebSocket: self]
+          ifFalse: [self refuse: 429 why: "Too many pages are open."]
+    ]
+
+  isOurs: request :: HTTPRequest -> Boolean =>
+    found := request headers select: [:pair :: List(String) | pair first lowercase =:= "origin"]
+    found size =:= 1 and: [self.host origins includes: found first last]
+
+  hasPlaceFor: who :: String -> Boolean =>
+    [(self.places countOf: who) < self.limits pagesEach] on: Error do: [:_ | false]
+
+  refuse: status :: Integer why: why :: String -> HTTPResponse =>
+    HTTPResponse new: #{
+      #status => status,
+      #headers => #(#("content-type", "text/plain; charset=utf-8")),
+      #body => why
+    }
+
+  /// From the server, in the process of the new connection.
+  onOpen: ws :: WebSocketHandle request: request :: HTTPRequest -> LiveConnection =>
+    LiveConnection open: ws request: request door: self

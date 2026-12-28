@@ -1,0 +1,174 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LivePage — a page that is open in a browser, as an actor.
+///
+/// It holds the state, and `parts` says what it shows. A click or a form in the browser arrives
+/// at one of the methods that `messages` names. After each message the page compares its parts
+/// with those that the browser has, and sends only the ones that differ.
+///
+/// A subclass says:
+///
+/// - `messages`: all that a browser may send.
+/// - `shell` and `parts`: the HTML. They only read. Whoever writes a part escapes what is in it.
+/// - `opened`, if there is something to do once a browser is there, such as `self lookAfter: 0`.
+/// - `look`: what it does then. It comes once, so it says when the next one is.
+///
+/// **What a person types belongs into `typed`,** not into a slot of your own: it is hidden in
+/// crash logs and in the inspector. Another slot with something secret needs a `secretState` of
+/// the subclass.
+///
+/// A page ends with its connection, and a new connection gets a new page. So it must not hold
+/// anything that has to last. The browser sends the fields of a form with `phx-change` again.
+///
+/// ## Examples
+/// ```beamtalk
+/// typed LivePage subclass: Counting
+///   state: count :: Integer = 0
+///
+///   messages -> Dictionary(String, Symbol) => #{"more" => #more:}
+///
+///   more: _values :: Dictionary(String, String) -> Nil =>
+///     self.count := self.count + 1
+///     nil
+///
+///   shell -> List(String) => #("<p>", "</p><button phx-click=""more"">More</button>")
+///
+///   parts -> List(String) => #("{self.count}")
+/// ```
+abstract typed Server subclass: LivePage
+  /// The process of the connection, or nil as long as there is none.
+  state: browser :: Pid | Nil = nil
+  state: browserRef :: Reference | Nil = nil
+  /// What the browser has.
+  state: shownShell :: List(String) = #()
+  state: shownParts :: List(String) = #()
+  /// What people have typed, by the name of the field.
+  state: typed :: Dictionary(String, String) = #{}
+  /// What the browser waits for an answer to.
+  state: asked :: List(Object) = #()
+  /// Whether the connection has not yet taken what was sent last. A slow one gets the state of the
+  /// moment then, not all that was in between.
+  state: isSending :: Boolean = false
+  state: isBehind :: Boolean = false
+
+  class secretState -> List(Symbol) => #(#typed, #shownParts, #shownShell)
+
+  class secretSelectors -> List(Symbol) =>
+    #(#got:with:ref:, #html, #parts, #typedIn:, #type:in:)
+
+  /// How long a page waits for its browser before it ends.
+  class openMs -> Integer => 30000
+
+  class join: shell :: List(String) around: parts :: List(String) -> String =>
+    shell size =:= (parts size + 1)
+      ifFalse: [Error signal: "a shell of {shell size} doesn't fit around {parts size} part(s)"]
+    pairs := (1 to: parts size) collect: [:n :: Integer | (parts at: n) ++ (shell at: n + 1)]
+    shell first ++ (pairs join: "")
+
+  /// The parts that differ, by their place from 0 on. With another shell it is all of them, and
+  /// the shell as `s`.
+  class from: before :: List(String)
+      to: parts :: List(String)
+      in: shell :: List(String)
+      was: earlier :: List(String) -> Dictionary(String, Object) =>
+    isWhole := shell =/= earlier
+    places := (1 to: parts size)
+      select: [:n :: Integer | isWhole or: [(parts at: n) =/= (before at: n)]]
+    changed := places inject: #{} into: [:all :n | all at: "{n - 1}" put: (parts at: n)]
+    isWhole ifTrue: [changed at: "s" put: shell] ifFalse: [changed]
+
+  /// The names that the HTML has in `phx-click`, `phx-change` and `phx-submit`, each with the
+  /// method for it. That gets the fields or the `phx-value-…`, a Dictionary of Strings that nobody
+  /// has checked: a browser can send anything.
+  messages -> Dictionary(String, Symbol) => #{}
+
+  opened -> Nil => nil
+
+  look -> Nil => nil
+
+  /// What is around the parts: one more than there are parts.
+  shell -> List(String) => self subclassResponsibility
+
+  parts -> List(String) => self subclassResponsibility
+
+  /// A subclass with its own `initialize` sends this first.
+  initialize -> Nil =>
+    Timer send: {#live, #nobody} to: self after: LivePage openMs
+    nil
+
+  /// `look` comes in `ms` milliseconds.
+  lookAfter: ms :: Integer -> Nil =>
+    Timer send: {#live, #look} to: self after: ms
+    nil
+
+  typedIn: name :: String -> String => self.typed at: name ifAbsent: [""]
+
+  type: text :: String in: name :: String -> Nil =>
+    self.typed := self.typed at: name put: text
+    nil
+
+  /// All of it, for the page as it is before there is a connection.
+  html -> String => LivePage join: self shell around: self parts
+
+  /// From the connection: the page is shown there. `ref` is what the browser waits for.
+  open: browser :: Pid ref: ref :: Object -> Nil =>
+    self.browser := browser
+    self.browserRef := browser monitor
+    self.asked := #(ref)
+    self opened
+    self show
+
+  /// From the connection: the browser sent the message `name`.
+  got: name :: String with: values :: Dictionary(String, String) ref: ref :: Object -> Nil =>
+    self.asked := self.asked add: ref
+    selector := self messages at: name ifAbsent: [nil]
+    selector isNil
+      ifTrue: [Logger debug: "{self class name}: a browser sent a message that isn't declared"]
+      ifFalse: [self perform: selector withArguments: #(values)]
+    self show
+
+  /// From the connection: it is ready for more.
+  taken -> Nil =>
+    self.isSending := false
+    (self.isBehind or: [self.asked isNotEmpty]) ifTrue: [self show]
+    nil
+
+  /// Sends the browser what differs, if it can take it now.
+  show -> Nil =>
+    browser := self.browser
+    browser isNil ifTrue: [^nil]
+    self.isSending ifTrue: [
+      self.isBehind := true
+      ^nil
+    ]
+    self.isBehind := false
+    shell := self shell
+    parts := self parts
+    shell size =:= (parts size + 1)
+      ifFalse: [Error signal: "a shell of {shell size} doesn't fit around {parts size} part(s)"]
+    diff := LivePage from: self.shownParts to: parts in: shell was: self.shownShell
+    self.shownShell := shell
+    self.shownParts := parts
+    asked := self.asked
+    self.asked := #()
+    (diff isEmpty and: [asked isEmpty]) ifTrue: [^nil]
+    self.isSending := true
+    browser send: {#livePage, self pid, diff, asked}
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      {#live, #look} -> [
+        self look
+        self show
+      ] value;
+      {#live, #nobody} -> self.browser isNil ifTrue: [self stopSoon];
+      {#DOWN, ref, _, _, _} -> ref =:= self.browserRef ifTrue: [self stopSoon];
+      _ -> nil
+    ]
+    nil
+
+  stopSoon -> Nil =>
+    self stop!
+    nil

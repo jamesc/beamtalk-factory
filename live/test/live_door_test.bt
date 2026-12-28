@@ -1,0 +1,213 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Who gets a connection, what may come through it, and when both ends are gone.
+LiveCase subclass: LiveDoorTest
+  field: book = nil
+  field: places = nil
+  field: server = nil
+
+  setUp => self begin: LiveLimits new
+
+  tearDown =>
+    self end
+    self
+
+  begin: limits =>
+    self.book := HostBook spawn
+    self.places := LivePlaces spawn
+    door := LiveDoor host: (TestHost new: #{#book => self.book}) places: self.places
+      |> withLimits: limits
+      |> withAssets: "assets"
+    self.server := HTTPServer
+      start: 0
+      handler: (TestSite new: #{#door => door})
+      options: #{#bind => "127.0.0.1", #acceptors => 2}
+    self
+
+  end =>
+    self.server stop
+    self.places stop
+    self.book pages do: [:page | page isAlive ifTrue: [page stop]]
+    self.book stop
+
+  /// With other limits than `setUp`.
+  with: limits =>
+    self end
+    self begin: (LiveLimits new: limits)
+
+  statusWith: headers => (LiveClient to: self.server port with: headers) status
+
+  join: path => LiveClient joined: self.server port at: path
+
+  testOnlyOurOriginGetsIn =>
+    login := "x-login: ann"
+    self
+      assert: (self statusWith: #(login, "origin: http://localhost"))
+      equals: "HTTP/1.1 101 Switching Protocols"
+    refused := "HTTP/1.1 403 Forbidden"
+    #(
+      #(login),
+      #(login, "origin: null"),
+      #(login, "origin: http://evil.example"),
+      #(login, "origin: https://localhost"),
+      #(login, "origin: http://localhost:81"),
+      #(login, "origin: http://localhost.evil.example"),
+      #(login, "origin: http://localhost", "origin: http://localhost"),
+      #(login, "origin: http://localhost", "origin: http://evil.example"),
+      // Without a login.
+      #("origin: http://localhost")
+    ) do: [:headers | self assert: (self statusWith: headers) equals: refused]
+    self assert: self.book pages isEmpty
+
+  testAPageComesAndChanges =>
+    client := LiveClient to: self.server port
+    _ := client join: "/a?b=1" token: "secret"
+    #[join, ref, topic, event, payload] := client next asArray
+    self assert: #(join, ref, topic, event) equals: #("1", "1", "lv:a", "phx_reply")
+    response := payload at: "response"
+    self assert: (payload at: "status") equals: "ok"
+    self assert: (response at: "liveview_version") equals: "1.2.18"
+    rendered := response at: "rendered"
+    self assert: (rendered at: "s") size equals: 4
+    self assert: (rendered at: "0") equals: "/a?b=1"
+    _ := client event: "more" value: "" ref: 2
+    #[_, ref, _, _, payload] := client next asArray
+    self assert: ref equals: "2"
+    diff := (payload at: "response") at: "diff"
+    self assert: (diff at: "1") equals: "1"
+    self deny: (diff includesKey: "0")
+
+  testAFormArrivesAndIsEscaped =>
+    client := self join: "/"
+    _ := client event: "tell" value: "text=%3Cb%3E+%26&other=1" ref: 2
+    client next
+    page := self.book pages first
+    self assert: page notes equals: #("<b> &")
+    self assert: ((page parts at: 3) includesSubstring: "<li>&lt;b&gt; &amp;</li>")
+
+  testAWrongTokenGetsNoPage =>
+    client := LiveClient to: self.server port
+    #("", "secre", "secret2") do: [:token |
+      _ := client join: "/" token: token
+      #[_, _, _, _, payload] := client next asArray
+      self assert: (payload at: "response") equals: #{"reason" => "stale"}
+    ]
+    // What it says then reaches nobody.
+    _ := client event: "more" value: "" ref: 2
+    self assert: self.book pages isEmpty
+
+  testAnAddressWithoutAPage =>
+    client := LiveClient to: self.server port
+    _ := client join: "/none" token: "secret"
+    #[_, _, _, _, payload] := client next asArray
+    self assert: (payload at: "response") equals: #{"reason" => "unauthorized"}
+
+  testWhatIsNoMessageEndsTheConnection =>
+    #(
+      "", "\{", "[]", "7", "[1,2,3]", "[""1"",""1"",""lv:a"",""phx_join"",[]]",
+      "[""1"",""1"",7,""event"",\{}]"
+    )
+      do: [:text |
+        client := self join: "/"
+        _ := client say: text
+        self assert: client next equals: 1007
+      ]
+    self until: [self.book pages allSatisfy: [:page | page isAlive not]]
+
+  testOddMessagesDoNothing =>
+    client := self join: "/"
+    #(
+      "[null,null,""lv:a"",""event"",\{}]",
+      "[null,null,""lv:a"",""event"",\{""event"":7,""value"":[1]}]",
+      "[null,null,""lv:a"",""event"",\{""event"":""stop"",""value"":\{""a"":\{""b"":1}}}]",
+      "[null,null,""lv:a"",""event"",\{""event"":""kill"",""value"":""%FF%""}]",
+      "[[],\{},""lv:a"",""nothing"",\{}]"
+    )
+      do: [:text | _ := client say: text]
+    page := self.book pages first
+    _ := client event: "more" value: "" ref: 9
+    self until: [((page parts at: 2) =:= "1")]
+    self assert: page isAlive
+
+  testAMessageThatIsTooLong =>
+    client := self join: "/"
+    _ := client event: "draft" value: "text=" ++ ("a" repeat: 65000) ref: 2
+    client next
+    _ := client event: "draft" value: "text=" ++ ("a" repeat: 66000) ref: 3
+    self assert: client next equals: 1009
+
+  testTooManyMessages =>
+    client := self join: "/"
+    page := self.book pages first
+    (1 to: 100) do: [:n | _ := client event: "more" value: "" ref: n]
+    last := client next
+    [last isKindOf: Integer] whileFalse: [last := client next]
+    self assert: last equals: 1008
+    self until: [page isAlive not]
+
+  testTooManyPagesOfOneLogin =>
+    test := self with: #{#pagesEach => 2}
+    port := test server port
+    one := LiveClient to: port
+    LiveClient to: port
+    self assert: (LiveClient to: port) status equals: "HTTP/1.1 429 Too Many Requests"
+    // Another login has its own places.
+    other := LiveClient to: port with: #("origin: http://localhost", "x-login: bob")
+    self assert: (other status includesSubstring: "101")
+    _ := one cut
+    self until: [(test places countOf: "ann") =:= 1]
+    self assert: ((LiveClient to: port) status includesSubstring: "101")
+    test end
+
+  testALoginThatHoldsNoMore =>
+    test := self with: #{#checkMs => 50}
+    client := LiveClient joined: test server port at: "/"
+    page := test book pages first
+    Timer sleep: 200
+    self assert: page isAlive
+    test book allow: false
+    self assert: client next equals: 1008
+    self until: [page isAlive not]
+    self assert: ((LiveClient to: test server port) status includesSubstring: "403")
+    test end
+
+  testAnOldConnectionHasToComeAgain =>
+    test := self with: #{#ageMs => 100}
+    self assert: (LiveClient joined: test server port at: "/") next equals: 1012
+    test end
+
+  testOneThatAsksForNothingEnds =>
+    test := self with: #{#joinMs => 100}
+    self assert: (LiveClient to: test server port) next equals: 1008
+    test end
+
+  testAPageThatCrashesIsReplaced =>
+    client := self join: "/"
+    _ := client event: "crash" value: "" ref: 2
+    #[_, _, topic, event, _] := client next asArray
+    self assert: #(topic, event) equals: #("lv:a", "phx_error")
+    _ := client join: "/" token: "secret"
+    client next
+    self assert: self.book pages size equals: 2
+    self assert: self.book pages last isAlive
+
+  testAPageEndsWithItsConnection =>
+    client := self join: "/"
+    page := self.book pages first
+    _ := client cut
+    self until: [page isAlive not]
+    self until: [(self.places countOf: "ann") =:= 0]
+
+  testAskingAgainEndsTheFirstPage =>
+    client := self join: "/"
+    _ := client join: "/b" token: "secret"
+    client next
+    self until: [self.book pages first isAlive not]
+    self assert: self.book pages last isAlive
+
+  server => self.server
+
+  places => self.places
+
+  book => self.book
