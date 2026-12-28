@@ -4,7 +4,7 @@
 **Status:** Phases 1 to 3 are built, the rest is not. [Phases](#phases) says what
 is missing, and [Open questions](#open-questions) what is undecided.
 **Spec:** [warpdotdev/open-factory-spec](https://github.com/warpdotdev/open-factory-spec) v0.2.0
-**Repositories:** [jamesc/beamtalk-factory](https://github.com/jamesc/beamtalk-factory) (the runtime, and this document) and [jamesc/beamtalk-ofs](https://github.com/jamesc/beamtalk-ofs) (the spec library).
+**Repositories:** [jamesc/beamtalk-willow](https://github.com/jamesc/beamtalk-willow) (the runtime, and this document) and [jamesc/beamtalk-ofs](https://github.com/jamesc/beamtalk-ofs) (the spec library).
 
 This document says how the factory is built and why. How to use it is in
 [README.md](README.md).
@@ -27,7 +27,7 @@ Three decisions follow from the investigation below:
    itself does not.
 
 Names used below: `ofs` is the library, in the `beamtalk-ofs` repository, and
-`factory` is the runtime, in `beamtalk-factory`. The product is called Willow, short for Willow Run, the aircraft plant.
+`factory` is the runtime, in `beamtalk-willow`. The product is called Willow, short for Willow Run, the aircraft plant.
 
 ## What the spec requires
 
