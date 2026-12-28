@@ -123,7 +123,14 @@ typed Server subclass: Task
   // Writing it.
   state: outbox :: List(JournalEvent) = #()
   state: call :: PendingCall | Nil = nil
-  /// What `call` is for: `#load`, `#append`, `#reload`, `#compare` or
+  /// The `LoadedCode mark` from before the records were read that `position` and `walk` are made
+  /// of, and the one of the reading that is under way.
+  state: code :: Integer | Nil = nil
+  state: codeAsked :: Integer | Nil = nil
+  /// Another one that was seen since, and when it was first.
+  state: codeSeen :: Integer | Nil = nil
+  state: codeSeenAt :: Integer = 0
+  /// What `call` is for: `#load`, `#refold`, `#append`, `#reload`, `#compare` or
   /// `#lostRecords`; or `#backoff` until the next try, or `#none`.
   state: awaiting :: Symbol = #load
   /// The journal is to be read anew once the event that is being written is there.
@@ -276,6 +283,9 @@ typed Server subclass: Task
 
   class maxReasonBytes -> Integer => 8192
 
+  /// How long no class must have been replaced for a `:sync` to be over.
+  class codeSettleMs -> Integer => 3000
+
   initialize -> Nil =>
     self.position := TaskState forTask: self.taskId
     self continueWith: #begin
@@ -285,6 +295,7 @@ typed Server subclass: Task
     event := self.creating
     event isNil ifTrue: [^self load]
     self.awaiting := #none
+    self.code := LoadedCode mark
     self write: event
 
   // --- For the dispatcher ---
@@ -328,7 +339,9 @@ typed Server subclass: Task
     self.slotFor := self.harness
     self pump
 
+  /// The pages ask for it, so here a task that waits hears of a `:sync`.
   status -> TaskStatus =>
+    self noteCode
     phase := self phase
     TaskStatus
       taskId: self.taskId
@@ -1078,6 +1091,7 @@ typed Server subclass: Task
       #lookAtQuestion -> self tendQuestion;
       #lookForMerge -> self isAtGate ifTrue: [self pump];
       #lookForNeeds -> self lookForNeeds;
+      #lookAtCode -> self lookAtCode;
       {#activity, runId, activity} -> self run: runId does: activity;
       {#checkActivity, job, activity} -> self check: job does: activity;
       _ -> nil
@@ -1126,8 +1140,9 @@ typed Server subclass: Task
     isWriting := self.outbox isNotEmpty
       and: [#(#append, #reload, #compare, #backoff) includes: self.awaiting]
     self.loadNext := isWriting
-    isWriting ifFalse: [^self ask: #events: with: #(self.taskId) then: #load]
-    self journalAgain
+    isWriting ifTrue: [^self journalAgain]
+    self.codeAsked := LoadedCode mark
+    self ask: #events: with: #(self.taskId) then: #load
 
   /// Writes the next event, or when all are on disk goes on. A held task only writes what
   /// people tell it and ask about it, and that they send it back.
@@ -1145,6 +1160,7 @@ typed Server subclass: Task
     answer match: [
       Result ok: value -> step match: [
         #load -> self loaded: value;
+        #refold -> self refolded: value;
         #append -> self recorded: value;
         #reload -> self ask: #task: with: #(self.taskId) then: #compare;
         #lostRecords -> self holdIfRecordsAreLost: value =:= true;
@@ -1155,6 +1171,7 @@ typed Server subclass: Task
     nil
 
   on: step :: Symbol failed: e :: Exception -> Nil =>
+    step =:= #refold ifTrue: [^self notRefolded: e]
     // Nothing was ever recorded under this id.
     (step =:= #load and: [e kind =:= #not_found]) ifTrue: [^self over]
     self
@@ -1168,10 +1185,99 @@ typed Server subclass: Task
   loaded: events :: List(JournalEvent) -> Nil =>
     events isEmpty ifTrue: [^self over]
     self journalWorks
+    self foldAnew: events
+    self askForLostRecords
+
+  foldAnew: events :: List(JournalEvent) -> Nil =>
     self.position := TaskState forTask: self.taskId
     self.walk := nil
+    self.code := self askedCode
     events do: [:event | self apply: event]
-    self askForLostRecords
+
+  // --- After a `:sync` ---
+
+  /// Whether `position` and `walk` were made by code that was replaced since. New code may make
+  /// something else of the same records.
+  hasNewCode -> Boolean =>
+    now := LoadedCode mark
+    now notNil and: [now =/= self madeBy]
+
+  /// The mark in `code`. Nil also in a task from before it had one: it was made by older code, so
+  /// it is read again.
+  madeBy -> Integer | Nil =>
+    (self hasField: #code) ifTrue: [self.code] ifFalse: [nil]
+
+  /// See `madeBy`.
+  askedCode -> Integer | Nil =>
+    (self hasField: #codeAsked) ifTrue: [self.codeAsked] ifFalse: [nil]
+
+  /// See `madeBy`. `codeSeenAt` is there if this is.
+  seenCode -> Integer | Nil =>
+    (self hasField: #codeSeen) ifTrue: [self.codeSeen] ifFalse: [nil]
+
+  /// Whether a `:sync` is over by now, as far as that can be told: `:sync` loads one class
+  /// after the other, and what older and newer ones make of the records together must decide
+  /// nothing. Sees to it that the task looks again.
+  isCodeSettled -> Boolean =>
+    now := LoadedCode mark
+    time := Time monotonic: #millisecond
+    now =:= self seenCode ifTrue: [^time - self.codeSeenAt >= Task codeSettleMs]
+    self.codeSeen := now
+    self.codeSeenAt := time
+    Timer send: #lookAtCode to: self after: Task codeSettleMs
+    false
+
+  /// For a task that waits, whether held, at a gate or for others: nothing may come for long.
+  noteCode -> Nil =>
+    (self hasNewCode and: [self isCodeSettled and: [self isIdle]])
+      ifTrue: [Timer send: #lookAtCode to: self after: 0]
+    nil
+
+  /// Goes on if the code is again what it was, as `advance` may have waited for this.
+  lookAtCode -> Nil =>
+    self hasNewCode ifFalse: [^self pump]
+    (self isCodeSettled and: [self isIdle]) ifTrue: [self refold]
+    nil
+
+  /// Whether nothing is under way whose end the task waits for. The watch for a merge goes on
+  /// beside a gate that is open.
+  isIdle -> Boolean =>
+    isWriting := self.awaiting =/= #none or: [self.outbox isNotEmpty]
+    (isWriting or: [self.cancelling or: [self.position isClosed]]) ifTrue: [^false]
+    self isWorking not and: [self.pullCall isNil or: [self isAtGate]]
+
+  /// Whether an agent, a check or the service itself is at work for it.
+  isWorking -> Boolean =>
+    (self.run notNil and: [self.asked notNil or: [self.ending]]) or: [
+      self.pushCall notNil
+        or: [self.checkCall notNil or: [self trackerCall notNil or: [self containerLook notNil]]]
+    ]
+
+  /// Makes `position` and `walk` anew, and nothing else: what holds the task, its slot, its run
+  /// and who waits for it stay as they are.
+  refold -> Nil =>
+    self.codeAsked := LoadedCode mark
+    self ask: #eventsAnew: with: #(self.taskId) then: #refold
+
+  refolded: events :: List(JournalEvent) -> Nil =>
+    last := events isEmpty ifTrue: [0] ifFalse: [events last eventId]
+    last =:= self.position lastEventId ifFalse: [
+      // Records that were written are gone. The journal looks at its files, and then `compare:`
+      // holds the task.
+      self.code := self askedCode
+      self stopPull
+      ^self ask: #reload with: #() then: #reload
+    ]
+    self foldAnew: events
+    // The new code sees no question there, so nobody may wait for the merge.
+    self isAtGate ifFalse: [self stopPull]
+    self pump
+
+  /// The task has all it needs in memory, so this neither holds nor fails it. It is tried again.
+  notRefolded: e :: Exception -> Nil =>
+    Logger warning: "task {self.taskId}: its journal could not be read again after a new build was loaded: {e message}"
+    self.codeSeen := nil
+    self pump
 
   apply: event :: JournalEvent -> Nil =>
     self.position := self.position applying: event
@@ -1277,7 +1383,8 @@ typed Server subclass: Task
     last := found isNil ifTrue: [0] ifFalse: [found lastEventId]
     expected := self.position lastEventId
     // It was reading, or had nothing to write.
-    self.outbox isEmpty ifTrue: [^self load]
+    self.outbox isEmpty
+      ifTrue: [^last < expected ifTrue: [self lostRecords: found] ifFalse: [self load]]
     (last =:= (expected + 1) and: [found notNil])
       ifTrue: [^self recorded: (self.outbox first withEventId: last)]
     last =:= expected ifFalse: [^self lostRecords: found]
@@ -1342,10 +1449,9 @@ typed Server subclass: Task
       self.position lastEventId =:= 0 ifTrue: [^self over]
       ^self write: (JournalEvent taskCancelledBy: self.canceller)
     ]
-    (self.run notNil and: [self.asked notNil or: [self.ending]]) ifTrue: [^nil]
-    (self.pushCall isNil and: [self.checkCall isNil and: [self.pullCall isNil]]) ifFalse: [^nil]
-    self trackerCall isNil ifFalse: [^nil]
-    self containerLook isNil ifFalse: [^nil]
+    (self isWorking or: [self.pullCall notNil]) ifTrue: [^nil]
+    // Nothing is decided until then; `lookAtCode` comes back here.
+    self hasNewCode ifTrue: [^self isCodeSettled ifTrue: [self refold] ifFalse: [nil]]
     walk := self.walk
     // An earlier build left the task here.
     (walk isNil or: [self.position isOld]) ifTrue: [^self load]
@@ -1545,8 +1651,9 @@ typed Server subclass: Task
 
   holdForFailed: failed :: List(Dependency) -> Nil =>
     names := (failed collect: [:d :: Dependency | d shortName]) join: ","
+    pull := ForgeTerms pullIn: ((failed collect: [:d :: Dependency | d how]) join: " ")
     again := (failed allSatisfy: [:d :: Dependency | d mayChange])
-      ifTrue: ["reopen that pull request and retry this task, which then waits for the merge; or "]
+      ifTrue: ["reopen that {pull} and retry this task, which then waits for the merge; or "]
       ifFalse: [""]
     self
       holdFor: "it waits for other tasks, and {(failed collect: [:d :: Dependency | d how]) join: "; "}"
@@ -2003,6 +2110,14 @@ typed Server subclass: Task
       _ -> false
     ]
 
+  /// What the host calls what the task has opened.
+  pullWord -> String =>
+    self.walk match: [
+      walk :: BlueprintWalk ->
+        ForgeTerms pullIn: ((walk pull pulls collect: [:p :: PushedPull | p url]) join: " ");
+      _ -> ForgeTerms gitHub pull
+    ]
+
   mergeNote -> String | Nil =>
     (self hasField: #mergeNote) ifTrue: [self.mergeNote] ifFalse: [nil]
 
@@ -2032,7 +2147,7 @@ typed Server subclass: Task
           urls: urls
         );
       Result error: e -> [
-        self.mergeNote := "whether the pull request is merged can't be watched: {e hint ifNil: [e message]}"
+        self.mergeNote := "whether the {self pullWord} is merged can't be watched: {e hint ifNil: [e message]}"
           take: 1000
         Timer send: #lookForMerge to: self after: self.settings mergeCheckMs
       ] value;
@@ -2055,12 +2170,13 @@ typed Server subclass: Task
       Result ok: {#expired, why} -> [
         self.pullExpired := true
         self
-          holdFor: "the pull request was not green in time: {why}"
-          action: "look at the pull request, then retry the task, which gives it as much time again, or cancel it"
+          holdFor: "the {ForgeTerms pullIn: why} was not green in time: {why}"
+          action: "look at the {ForgeTerms pullIn: why}, then retry the task, which gives it as much time again, or cancel it"
       ] value;
       Result ok: verdict :: PullVerdict -> self write: (verdict eventIn: (self stage ifNil: [""]));
       Result error: e ->
-        self waitFor: ("the pull request can't be watched: {e hint ifNil: [e message]}" take: 1000);
+        self
+          waitFor: ("the {self pullWord} can't be watched: {e hint ifNil: [e message]}" take: 1000);
       _ -> nil
     ]
     nil

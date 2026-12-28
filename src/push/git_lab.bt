@@ -169,37 +169,125 @@ typed Value subclass: GitLab
     ]
 
   // --- After the push ---
-  lookAt: _url :: String
-      token: _token :: String
-      seen: _seen :: SeenAnswers -> Result(Tuple(PullLook, SeenAnswers), Exception) =>
-    self notYet
+  lookAt: url :: String
+      token: token :: String
+      seen: seen :: SeenAnswers -> Result(Tuple(PullLook, SeenAnswers), Exception) =>
+    repository := self repositoryOf: url
+    repository isNil ifTrue: [^self noPull: url]
+    pipeline := self pipelineIn: repository token: token
+    Result tryDo: [
+      {mr, now} := (pipeline reader read: (self pathOf: url in: repository) seen: seen) unwrap
+      found := (self pullFrom: mr in: repository) unwrap
+      found commit isEmpty ifTrue: [self api unreadable unwrap]
+      look := PullLook new: #{
+        #url => url,
+        #state => found state,
+        #commit => found commit,
+        #base => (ForgeJson text: "target_branch" in: mr),
+        #conflict => (self conflictIn: mr)
+      }
+      found state =:= #open
+        ifTrue: [
+          hold := GitLabHold reader: pipeline reader path: (self pathOf: url in: repository)
+          pipeline checksOf: (look withHolds: (hold why: mr)) from: mr seen: now
+        ]
+        ifFalse: [{look, now}]
+    ]
 
-  talkAt: _url :: String token: _token :: String -> Result(PullTalk, Exception) => self notYet
+  /// While GitLab works it out, `has_conflicts` has what was so before. `merge_status` says that
+  /// more simply than `detailed_merge_status`, which names only one of all that is in the way.
+  conflictIn: mr :: JsonValue -> #yes | #no | #unknown =>
+    detail := ForgeJson text: "detailed_merge_status" in: mr
+    open := #("unchecked", "checking", "preparing", "cannot_be_merged_recheck")
+    ((open includes: (ForgeJson text: "merge_status" in: mr)) or: [open includes: detail])
+      ifTrue: [^#unknown]
+    ((ForgeJson at: #("has_conflicts") in: mr) =:= true or: [detail =:= "conflict"])
+      ifTrue: [#yes]
+      ifFalse: [#no]
 
-  canWrite: _login :: String
-      in: _repository :: String
-      token: _token :: String -> Result(Boolean, Exception) =>
-    self notYet
+  talkAt: url :: String token: token :: String -> Result(PullTalk, Exception) =>
+    repository := self repositoryOf: url
+    repository isNil ifTrue: [^self noPull: url]
+    place := (self pathOf: url in: repository) drop: "/projects/" size
+    talk := GitLabTalk reader: (ForgeReader api: self api token: token) place: place
+    Result tryDo: [talk look]
 
-  logOf: _check :: PullCheck
-      in: _repository :: String
-      token: _token :: String -> Result(String, Exception) =>
-    self notYet
+  /// GitLab calls it the role Developer, 30. A higher one may do more. A role can come from a
+  /// group.
+  canWrite: login :: String
+      in: repository :: String
+      token: token :: String -> Result(Boolean, Exception) =>
+    // It becomes part of an address.
+    (login matchesRegex: "^[A-Za-z0-9_.-]+\\z") ifFalse: [^Result ok: false]
+    reader := ForgeReader api: self api token: token
+    Result tryDo: [
+      {users, _} := (reader read: "/users?username={login}" seen: SeenAnswers new) unwrap
+      same := (users match: [
+        l :: List -> l;
+        _ -> self api unreadable unwrap
+      ]
+      ) select: [:u :: JsonValue | (ForgeJson text: "username" in: u) lowercase =:= login lowercase]
+      same isEmpty ifTrue: [false] ifFalse: [self mayWrite: same first in: repository with: reader]
+    ]
 
-  rerun: _check :: PullCheck
-      in: _repository :: String
-      token: _token :: String -> Result(Boolean, Exception) =>
-    self notYet
+  mayWrite: user :: JsonValue in: repository :: String with: reader :: ForgeReader -> Boolean =>
+    id := ForgeJson at: #("id") in: user
+    path := "{self projectAt: repository}/members/all/{id}"
+    (reader read: path seen: SeenAnswers new) match: [
+      Result ok: pair -> [
+        {member, _} := pair
+        level := (ForgeJson at: #("access_level") in: member) match: [
+          n :: Integer -> n;
+          _ -> 0
+        ]
+        level >= 30 and: [(ForgeJson text: "state" in: member) =:= "active"]
+      ] value;
+      Result error: e ->
+        ((e hint ifNil: [""]) includesSubstring: "(status 404)") ifTrue: [false] ifFalse: [e signal]
+    ]
 
-  resolve: _thread :: PullThread
-      saying: _text :: String
-      token: _token :: String -> Result(Boolean, Exception) =>
-    self notYet
+  logOf: check :: PullCheck
+      in: repository :: String
+      token: token :: String -> Result(String, Exception) =>
+    check job isEmpty ifTrue: [^Result ok: ""]
+    ((self pipelineIn: repository token: token) logOf: check job) match: [
+      Result ok: text -> Result ok: (JobLog gitLab: text);
+      Result error: e -> Result error: e
+    ]
 
-  notYet -> Result(Never, Exception) =>
-    self api
-      failed: #argument_error
-      because: "the service can't follow a merge request on GitLab yet; take 'pullRequest' out of the exit checks"
+  rerun: check :: PullCheck
+      in: repository :: String
+      token: token :: String -> Result(Boolean, Exception) =>
+    check job isEmpty ifTrue: [^Result ok: false]
+    Result tryDo: [
+      never := (self pipelineIn: repository token: token) neverBegan: check job
+      path := "{self projectAt: repository}/jobs/{check job}/retry"
+      never ifTrue: [(self api ask: #post path: path body: "" token: token) unwrap]
+      never
+    ]
+
+  /// Resolved first: if the reply is then lost, nobody writes it twice. Should the reply open it
+  /// again, it is resolved once more.
+  resolve: thread :: PullThread
+      saying: text :: String
+      token: token :: String -> Result(Boolean, Exception) =>
+    // It is from `GitLabTalk`, and becomes a path.
+    (thread id matchesRegex: "^[A-Za-z0-9_.%-]+/merge_requests/[0-9]+/discussions/[0-9a-f]+\\z")
+      ifFalse: [^self api failed: #argument_error because: "there is no such discussion"]
+    path := "/projects/{thread id}"
+    Result tryDo: [
+      close := [(self api ask: #put path: "{path}?resolved=true" body: "" token: token) unwrap]
+      close value
+      body := Json generate: #{"body" => (self terms safe: text)}
+      note := (self api ask: #post path: "{path}/notes" body: body token: token) unwrap
+      (ForgeJson at: #("resolved") in: note) =:= false ifTrue: [close value]
+      true
+    ]
+
+  pipelineIn: repository :: String token: token :: String -> GitLabPipeline =>
+    GitLabPipeline
+      reader: (ForgeReader api: self api token: token)
+      project: (self projectAt: repository)
 
   // --- Paths ---
   projectAt: repository :: String -> String =>

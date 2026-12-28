@@ -1,0 +1,135 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabTalk — the discussions of a merge request on GitLab, and who asks for changes there.
+///
+/// A discussion counts until it is resolved. A comment that stands alone can't be, so it doesn't
+/// count, as with GitHub. Nor does what GitLab writes itself.
+///
+/// The author of a note comes without a mark for bots, so each is looked up. The login of a bot
+/// gets the `[bot]` that `PullComment` goes by; no name on GitLab can have it.
+typed Value subclass: GitLabTalk
+  field: reader :: ForgeReader
+  /// The path of the merge request in the API, without `/projects/`.
+  field: place :: String
+
+  path -> String => "/projects/{self.place}"
+
+  look -> PullTalk =>
+    {found, _} := self.reader all: "" at: "{self path}/discussions" with: "" seen: SeenAnswers new
+    {reviewers, _} := self.reader all: "" at: "{self path}/reviewers" with: "" seen: SeenAnswers new
+    open := found select: [:d :: JsonValue | self isOpen: d]
+    wanting := reviewers
+      select: [:r :: JsonValue | (ForgeJson text: "state" in: r) =:= "requested_changes"]
+    users := (open flatMap: [:d :: JsonValue | self notesOf: d])
+      collect: [:n :: JsonValue | ForgeJson at: #("author") in: n]
+    asking := wanting collect: [:r :: JsonValue | ForgeJson at: #("user") in: r]
+    logins := self loginsOf: users ++ asking
+    PullTalk
+      threads: (open collect: [:d :: JsonValue | self threadFrom: d by: logins])
+      reviews: (asking collect: [:u :: JsonValue | self reviewOf: u among: found by: logins])
+
+  /// What people and bots wrote in a discussion.
+  notesOf: discussion :: JsonValue -> List(JsonValue) =>
+    (ForgeJson listAt: #("notes") in: discussion)
+      reject: [:n :: JsonValue | (ForgeJson at: #("system") in: n) =:= true]
+
+  isAlone: discussion :: JsonValue -> Boolean =>
+    (ForgeJson at: #("individual_note") in: discussion) =:= true
+
+  isOpen: discussion :: JsonValue -> Boolean =>
+    (self isAlone: discussion) ifTrue: [^false]
+    (self notesOf: discussion) anySatisfy: [:n :: JsonValue |
+      (ForgeJson at: #("resolvable") in: n) =:= true
+        and: [(ForgeJson at: #("resolved") in: n) =/= true]
+    ]
+
+  threadFrom: d :: JsonValue by: logins :: Dictionary(String, String) -> PullThread =>
+    notes := self notesOf: d
+    position := ForgeJson at: #("position") in: notes first
+    path := ForgeJson text: "new_path" in: position
+    PullThread new: #{
+      // All that it takes to resolve it.
+      #id => "{self.place}/discussions/{ForgeJson text: "id" in: d}",
+      #path => (path isEmpty ifTrue: [ForgeJson text: "old_path" in: position] ifFalse: [path]),
+      #line => (self lineIn: position),
+      #comments => (notes collect: [:n :: JsonValue | self commentFrom: n by: logins])
+    }
+
+  /// A line that is gone has only the old number.
+  lineIn: position :: JsonValue -> Integer | Nil =>
+    #("new_line", "old_line")
+      inject: nil
+      into: [:acc :key |
+        acc ifNil: [
+          (ForgeJson at: #(key) in: position) match: [
+            n :: Integer -> n;
+            _ -> nil
+          ]
+        ]
+      ]
+
+  commentFrom: note :: JsonValue by: logins :: Dictionary(String, String) -> PullComment =>
+    PullComment new: #{
+      #id => (self numberIn: note),
+      #author => (self loginOf: (ForgeJson at: #("author") in: note) by: logins),
+      #text => (ForgeJson text: "body" in: note)
+    }
+
+  /// GitLab doesn't say what a review said, nor when it was. What a reviewer writes with it stands
+  /// alone, so the last such comment is taken for it. Another one makes it a new review: so does
+  /// what GitLab notes if they ask for changes again.
+  reviewOf: user :: JsonValue
+      among: found :: List(JsonValue)
+      by: logins :: Dictionary(String, String) -> PullComment =>
+    id := self numberIn: user
+    theirs := found flatMap: [:d :: JsonValue |
+      (self isAlone: d)
+        ifTrue: [
+          (ForgeJson listAt: #("notes") in: d)
+            select: [:n :: JsonValue | (self numberIn: (ForgeJson at: #("author") in: n)) =:= id]
+        ]
+        ifFalse: [#()]
+    ]
+    said := theirs reject: [:n :: JsonValue | (ForgeJson at: #("system") in: n) =:= true]
+    marks := theirs select: [:n :: JsonValue |
+      (ForgeJson at: #("system") in: n) =/= true
+        or: [(ForgeJson text: "body" in: n) startsWith: "requested changes"]
+    ]
+    mark := marks isEmpty ifTrue: ["0"] ifFalse: [self numberIn: marks last]
+    PullComment new: #{
+      #id => "{id}-{mark}",
+      #author => (self loginOf: user by: logins),
+      #text => (said isEmpty
+        ifTrue: ["(asks for changes, without a comment of its own)"]
+        ifFalse: [ForgeJson text: "body" in: said last]
+      )
+    }
+
+  // --- Who it is ---
+  numberIn: value :: JsonValue -> String =>
+    (ForgeJson at: #("id") in: value) match: [
+      n :: Integer -> n asString;
+      _ -> ""
+    ]
+
+  loginOf: user :: JsonValue by: logins :: Dictionary(String, String) -> String =>
+    logins at: (self numberIn: user) ifAbsent: [""]
+
+  /// By the number of the user. Without an answer about one it is "", and nobody hears that.
+  loginsOf: users :: List(JsonValue) -> Dictionary(String, String) =>
+    ids := (users collect: [:u :: JsonValue | self numberIn: u]) unique
+      |> reject: [:id :: String | id isEmpty]
+    ids inject: #{} into: [:acc :id | acc at: id put: (self loginFor: id)]
+
+  loginFor: id :: String -> String =>
+    (self.reader read: "/users/{id}" seen: SeenAnswers new) match: [
+      Result ok: pair -> [
+        {user, _} := pair
+        login := ForgeJson text: "username" in: user
+        isBot := (ForgeJson at: #("bot") in: user) =:= true
+          or: [login matchesRegex: "^(project|group)_[0-9]+_bot"]
+        (isBot and: [login isNotEmpty]) ifTrue: ["{login}[bot]"] ifFalse: [login]
+      ] value;
+      Result error: e -> e kind =:= #argument_error ifTrue: [""] ifFalse: [e signal]
+    ]

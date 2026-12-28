@@ -1,0 +1,94 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Against a server that stands in for a registry, and answers as ghcr.io did.
+TestCase subclass: ImageRegistryTest
+
+  old => "sha256:" ++ ("0a" repeat: 32)
+
+  latest => "sha256:" ++ ("1b" repeat: 32)
+
+  /// `{result, seen}`: what `ask` gets from a registry that wants a token from `realm`. `seen`
+  /// has the requests.
+  ask: block realm: realm digest: digest =>
+    seen := Ets new: #factoryRegistrySeen type: #orderedSet
+    server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        login := request headers
+          detect: [:pair | (pair at: 1) lowercase == "authorization"]
+          ifNone: [#("", "")]
+        seen at: seen size + 1 put: "{request path} {login at: 2}"
+        (request path startsWith: "/token")
+          ifTrue: [HTTPResponse new: #{#status => 200, #body => "\{""token"":""t1""}"}]
+          ifFalse: [
+            (login at: 2) =:= "Bearer t1"
+              ifTrue: [
+                HTTPResponse new: #{
+                  #status => 200,
+                  #headers => #(#("docker-content-digest", digest)),
+                  #body => ""
+                }
+              ]
+              ifFalse: [
+                host := request headers detect: [:pair | (pair at: 1) lowercase == "host"]
+                at := realm ifNil: ["http://{host at: 2}/token"]
+                HTTPResponse new: #{
+                  #status => 401,
+                  #headers => #(
+                    #(
+                      "www-authenticate",
+                      "Bearer realm=""{at}"",service=""ghcr.io"",scope=""repository:other:push"""
+                    )
+                  ),
+                  #body => ""
+                }
+              ]
+          ]
+      ]
+    [
+      registry := ImageRegistry new: #{#url => "http://127.0.0.1:{server port}", #timeoutMs => 5000}
+      result := block value: registry
+      {result, seen keys collect: [:key | seen at: key]}
+    ]
+      ensure: [
+        server stop
+        seen delete
+      ]
+
+  testANewerOneIsNamedByItsDigest =>
+    {result, seen} := self
+      ask: [:r | r newerThan: "ghcr.io/acme/tools@{self old}"]
+      realm: nil
+      digest: self latest
+    self assert: result unwrap equals: "ghcr.io/acme/tools@{self latest}"
+    self assert: seen size equals: 3
+    self assert: (seen first includesSubstring: "/v2/acme/tools/manifests/latest")
+
+  testTheLatestHasNoNewerOne =>
+    {result, _} := self
+      ask: [:r | r newerThan: "ghcr.io/acme/tools@{self latest}"]
+      realm: nil
+      digest: self latest
+    self assert: result unwrap isNil
+
+  testAStrangeAnswerIsNoImage =>
+    {result, _} := self
+      ask: [:r | r newerThan: "ghcr.io/acme/tools@{self old}"]
+      realm: nil
+      digest: "sha256:1; rm"
+    self assert: result error equals: "the registry named no digest"
+
+  /// It may not send the service to any address without encryption.
+  testATokenFromElsewhereIsNotAskedFor =>
+    {result, seen} := self
+      ask: [:r | r newerThan: "ghcr.io/acme/tools@{self old}"]
+      realm: "http://169.254.169.254/latest"
+      digest: self latest
+    self assert: (result error includesSubstring: "a login that isn't known here")
+    self assert: seen size equals: 1
+
+  testNoAnswerIsNoError =>
+    registry := ImageRegistry new: #{#url => "http://127.0.0.1:1", #timeoutMs => 2000}
+    result := registry newerThan: "ghcr.io/acme/tools@{self old}"
+    self assert: (result error startsWith: "the registry could not be")

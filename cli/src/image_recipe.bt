@@ -4,6 +4,9 @@
 /// ImageRecipe — how the two images are built: that of the workers, and that of nono, which
 /// runs beside each worker. See `docs/containers.md`, "The image".
 ///
+/// That of the workers is made by the setup script of a repository, or by a small layer on a
+/// published image.
+///
 /// The versions of Claude Code, Codex and nono are pinned here. To take a new one, change it,
 /// for nono with both checksums of `SHA256SUMS.txt` in its release. `factory image build` then
 /// says that the images are out of date.
@@ -36,6 +39,11 @@ typed Object subclass: ImageRecipe
     (name matchesRegex: "^[a-z0-9]+([._-][a-z0-9]+)*\\z")
       and: [name size < 64 and: [name /= "nono"]]
 
+  /// Whether `name` is a published image with its digest and without a tag. The factory asks the
+  /// same of `from` in the permissions file.
+  class isPublished: name :: String -> Boolean =>
+    name matchesRegex: "^[a-z0-9-]+(\\.[a-z0-9-]+)+(/[a-z0-9]+([._-]+[a-z0-9]+)*)+@sha256:[0-9a-f]\{64}\\z"
+
   // --- What is on an image ---
 
   /// What an image has to be made from, as labels. If one differs, it is out of date.
@@ -53,6 +61,16 @@ typed Object subclass: ImageRecipe
         all at: "factory.file.{file}" put: (source ids at: file ifAbsent: ["none"])
       ]
 
+  /// The same for one made from the published image `name`.
+  class labelsFor: image :: String fromPublished: name :: String -> Dictionary(String, String) =>
+    #{
+      "factory.image" => image,
+      "factory.from" => name,
+      "factory.claude" => self claude,
+      "factory.codex" => self codex,
+      "factory.recipe" => (self digestOf: (self layerOn: ""))
+    }
+
   class nonoLabels -> Dictionary(String, String) =>
     #{
       "factory.image" => "nono",
@@ -65,6 +83,10 @@ typed Object subclass: ImageRecipe
 
   /// Why an image with the labels `found` is out of date, if it is to have those of `wanted`.
   class whyOld: found :: Dictionary wanted: wanted :: Dictionary(String, String) -> List(String) =>
+    was := self originIn: found
+    now := self originIn: wanted
+    // Another way to make it differs in all else too, and that says nothing more.
+    was =:= now ifFalse: [^#("it was made from {self short: was}, not from {self short: now}")]
     differing := wanted keys sort
       reject: [:key | (found at: key ifAbsent: [nil]) =:= (wanted at: key)]
     differing collect: [:key |
@@ -74,11 +96,18 @@ typed Object subclass: ImageRecipe
         "factory.claude" -> "it has Claude Code {was}, and {now} is pinned";
         "factory.codex" -> "it has Codex {was}, and {now} is pinned";
         "factory.nono" -> "it has nono {was}, and {now} is pinned";
-        "factory.setup" -> "it was made from {was}, not from {now}";
         "factory.recipe" -> "this command builds it in another way now";
         _ -> self changeOf: (key drop: "factory.file." size) from: was to: now
       ]
     ]
+
+  /// The published image or the repository in `labels`, or "nothing".
+  class originIn: labels :: Dictionary -> String =>
+    labels at: "factory.from" ifAbsent: [labels at: "factory.setup" ifAbsent: ["nothing"]]
+
+  /// A published image with the start of its digest, as people read it.
+  class short: origin :: String -> String =>
+    (self isPublished: origin) ifTrue: [origin take: origin size - 52] ifFalse: [origin]
 
   class changeOf: file :: String from: was :: Object to: now :: String -> String =>
     now =:= "none" ifTrue: [^"{file} is gone"]
@@ -111,12 +140,33 @@ typed Object subclass: ImageRecipe
       "RUN if [ -f /src/.tool-versions ]; then mkdir -p /etc/mise && \{ echo '[tools]'; awk '$1 ~ /^(erlang|elixir|rebar)$/ \{print $1 "" = \\"""" $2 ""\\""""}' /src/.tool-versions; } >/etc/mise/config.toml; fi",
       "RUN if [ -f /src/rust-toolchain.toml ]; then cd /src && CARGO_HOME=/opt/cargo rustup toolchain install; fi",
       "RUN command -v npm >/dev/null || \{ echo 'the setup script installs no npm, which Claude Code and Codex need'; exit 1; }",
-      "RUN npm install -g --no-fund --no-audit --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@$CLAUDE @openai/codex@$CODEX",
+      self agents,
       "RUN rm -rf /var/lib/apt/lists/* /root/.npm /root/.cache /opt/cargo/registry /opt/cargo/git",
       "ENV MISE_OFFLINE=1",
       "USER 1000:1000",
       "WORKDIR /"
     ) join: "\n"
+
+  /// What comes on the published image `name`. That has all tools but those of the agents, as
+  /// Claude Code isn't open source. What it says of how to start it doesn't count here.
+  class layerOn: name :: String -> String =>
+    #(
+      "FROM {name}",
+      "ARG CLAUDE",
+      "ARG CODEX",
+      "USER root",
+      "ENV DISABLE_AUTOUPDATER=1 MISE_OFFLINE=1",
+      "RUN command -v npm >/dev/null || \{ echo 'the published image has no npm, which Claude Code and Codex need'; exit 1; }",
+      self agents,
+      "RUN rm -rf /root/.npm /root/.cache",
+      "ENTRYPOINT []",
+      "CMD [""sh""]",
+      "USER 1000:1000",
+      "WORKDIR /"
+    ) join: "\n"
+
+  class agents -> String =>
+    "RUN npm install -g --no-fund --no-audit --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@$CLAUDE @openai/codex@$CODEX"
 
   /// The certificates are for the connections that nono makes. `nft` sets the rules by which the
   /// kernel lets it reach one port only.
@@ -157,7 +207,16 @@ typed Object subclass: ImageRecipe
     all := (#("try node --version", "try python3 -c 'import yaml'", "try git --version", beam, rust)
       reject: [:each | each isEmpty]
     ) join: "; "
-    self trial: "mkdir -p /tmp/home /tmp/empty; cd /tmp/empty; {all}; try claude --version; has '{self claude}'; try codex --version; has '{self codex}'; cd /src; {all}"
+    self trial: "mkdir -p /tmp/home /tmp/empty; cd /tmp/empty; {all}; {self agentsTrial}; cd /src; {all}"
+
+  class agentsTrial -> String =>
+    "try claude --version; has '{self claude}'; try codex --version; has '{self codex}'"
+
+  /// The same for one made from a published image. Nobody says which tools that is to have, but
+  /// those on its PATH have to start.
+  class publishedTrial -> String =>
+    some := "some() \{ if command -v ""$1"" >/dev/null; then try ""$@""; fi; }; some erl -noshell -eval 'halt(0).'; some elixir --version; some rebar3 --version; some cargo --version; some python3 --version"
+    self trial: "mkdir -p /tmp/home /tmp/empty; cd /tmp/empty; try node --version; try git --version; {some}; {self agentsTrial}"
 
   class nonoTrial -> String =>
     self trial: "try nono --version; has '{self nono}'; try nft --version"

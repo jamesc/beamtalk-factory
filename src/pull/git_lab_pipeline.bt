@@ -1,0 +1,202 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabPipeline — finds out how it stands with the pipeline of a merge request on GitLab.
+///
+/// GitLab names the latest one, `head_pipeline`. That counts only if it is for the last commit: one
+/// for merged results runs on a commit of its own, which has that as a parent. Its jobs are the
+/// checks. A job that may fail counts as passed. So does one that waits for a person to start it,
+/// and if the pipeline stops there, all that come after it: nobody may ever do that. Whether the
+/// project can be merged into without it, GitLab says itself; see `GitLabHold`.
+///
+/// One commit can have several pipelines: for the branch, for the merge request, on a schedule, or
+/// started by hand, and each can start late. GitLab chooses the one that counts. As long as another
+/// of the same commit runs, that is waited for, since GitLab may choose it next. And all has to be
+/// well in two looks in a row, as a pipeline may not be there yet when an earlier one is done.
+///
+/// A project can want a pipeline to succeed before a merge. That goes for the whole of it, so there
+/// are no names of required checks, and one is missing only if there is no such pipeline.
+typed Value subclass: GitLabPipeline
+  field: reader :: ForgeReader
+  /// The path of the project in the API.
+  field: project :: String
+
+  /// The states of a pipeline, and of a job, that may still change by themselves.
+  class unfinished -> List(String) =>
+    #(
+      "created", "waiting_for_resource", "waiting_for_callback", "preparing", "pending", "running",
+      "canceling", "scheduled"
+    )
+
+  /// `look` with the checks of the merge request `mr`.
+  checksOf: look :: PullLook
+      from: mr :: JsonValue
+      seen: seen :: SeenAnswers -> Tuple(PullLook, SeenAnswers) =>
+    {settings, seen1} := (self.reader read: self.project seen: seen) unwrap
+    isRequired := (ForgeJson at: #("only_allow_merge_if_pipeline_succeeds") in: settings) =:= true
+    found := ForgeJson at: #("head_pipeline") in: mr
+    {isCurrent, seen2} := self is: found for: look commit seen: seen1
+    state := ForgeJson text: "status" in: found
+    mayBeSkipped := (ForgeJson at: #("allow_merge_on_skipped_pipeline") in: settings) =:= true
+    lacks := isCurrent not or: [state =:= "skipped" and: [mayBeSkipped not]]
+    (isRequired and: [lacks]) ifTrue: [
+      missing := PullCheck new: #{#name => "a pipeline that succeeds", #state => #missing}
+      ^{look withChecks: #(missing) |> withHasRequired: true, seen2}
+    ]
+    {others, seen3} := self othersOf: found from: mr for: look commit seen: seen2
+    isCurrent ifFalse: [^{look withChecks: others |> withHasRequired: false, seen3}]
+    id := ForgeJson at: #("id") in: found
+    {jobs, seen4} := self.reader
+      all: ""
+      at: "{self.project}/pipelines/{id}/jobs"
+      with: ""
+      seen: seen3
+    checks := jobs collect: [:job :: JsonValue | self checkFrom: job stopped: state =:= "manual"]
+    all := checks ++ (self restOf: found beside: checks) ++ others
+    {twice, seen5} := self secondLookAt: all of: "{id} {jobs size}" seen: seen4
+    {
+      look withChecks: all ++ twice
+        |> withHasRequired: isRequired
+        |> withJobs: checks size
+        |> withOpenJobs: (checks reject: [:c :: PullCheck | c hasResult]) size,
+      seen5
+    }
+
+  /// A check for each unfinished pipeline of the commit besides `chosen`.
+  othersOf: chosen :: JsonValue
+      from: mr :: JsonValue
+      for: commit :: String
+      seen: seen :: SeenAnswers -> Tuple(List(PullCheck), SeenAnswers) =>
+    {all, now} := self.reader
+      all: ""
+      at: "{self.project}/merge_requests/{ForgeJson at: #("iid") in: mr}/pipelines"
+      with: ""
+      seen: seen
+    commits := #(commit, ForgeJson text: "sha" in: chosen)
+    id := ForgeJson at: #("id") in: chosen
+    open := all select: [:p :: JsonValue |
+      (commits includes: (ForgeJson text: "sha" in: p)) and: [
+        (ForgeJson at: #("id") in: p) =/= id
+          and: [GitLabPipeline unfinished includes: (ForgeJson text: "status" in: p)]
+      ]
+    ]
+    checks := open collect: [:p :: JsonValue |
+      PullCheck new: #{
+        #name => "another pipeline of the commit, {ForgeJson at: #("id") in: p}",
+        #state => #running
+      }
+    ]
+    {checks, now}
+
+  /// One more check if this is the first look at which `checks` of the pipeline `mark` are fine.
+  secondLookAt: checks :: List(PullCheck)
+      of: mark :: String
+      seen: seen :: SeenAnswers -> Tuple(List(PullCheck), SeenAnswers) =>
+    key := "{self.project} was fine"
+    isFine := checks allSatisfy: [:c :: PullCheck | c state =:= #passed]
+    isFine ifFalse: [^{#(), seen at: key mark: "" answer: nil}]
+    (seen markOf: key) =:= mark ifTrue: [^{#(), seen}]
+    again := PullCheck new: #{#name => "a second look for a late pipeline", #state => #running}
+    {#(again), seen at: key mark: mark answer: nil}
+
+  is: pipeline :: JsonValue
+      for: commit :: String
+      seen: seen :: SeenAnswers -> Tuple(Boolean, SeenAnswers) =>
+    sha := ForgeJson text: "sha" in: pipeline
+    sha isEmpty ifTrue: [^{false, seen}]
+    sha =:= commit ifTrue: [^{true, seen}]
+    (AgentClone isCommit: sha) ifFalse: [^{false, seen}]
+    // It may be gone, as nothing points to it for long.
+    place := "{self.project}/repository/commits/{sha}"
+    (self.reader read: place seen: seen) match: [
+      Result ok: answer -> [
+        {made, now} := answer
+        {(ForgeJson listAt: #("parent_ids") in: made) includes: commit, now}
+      ] value;
+      Result error: e -> e kind =:= #argument_error ifTrue: [{false, seen}] ifFalse: [e signal]
+    ]
+
+  /// What the pipeline says and none of its jobs: that it can't be read, that one which it started
+  /// has failed, or that more is to come.
+  restOf: pipeline :: JsonValue beside: checks :: List(PullCheck) -> List(PullCheck) =>
+    state := ForgeJson text: "status" in: pipeline
+    (GitLabPipeline unfinished includes: state) ifTrue: [
+      (checks anySatisfy: [:c :: PullCheck | c hasResult not]) ifTrue: [^#()]
+      ^#(PullCheck new: #{#name => "the rest of the pipeline", #state => #running})
+    ]
+    (#("failed", "canceled") includes: state) ifFalse: [^#()]
+    (checks anySatisfy: [:c :: PullCheck | c hasFailed]) ifTrue: [^#()]
+    said := ForgeJson text: "yaml_errors" in: pipeline
+    why := said isEmpty
+      ifTrue: ["None of its own jobs has failed. It may be one of a pipeline that it started, or a check that another program reports."]
+      ifFalse: ["GitLab can't use the CI configuration: {said take: 4000}"]
+    #(PullCheck new: #{#name => "the pipeline", #state => #failed, #text => why})
+
+  /// `isStopped` is whether the pipeline waits for a person to start a job.
+  checkFrom: job :: JsonValue stopped: isStopped :: Boolean -> PullCheck =>
+    mayFail := (ForgeJson at: #("allow_failure") in: job) =:= true
+    status := ForgeJson text: "status" in: job
+    state := status match: [
+      "success" -> #passed;
+      "skipped" -> #passed;
+      "failed" -> mayFail ifTrue: [#passed] ifFalse: [#failed];
+      "canceled" -> mayFail ifTrue: [#passed] ifFalse: [#failed];
+      "manual" -> #passed;
+      "created" -> isStopped ifTrue: [#passed] ifFalse: [#running];
+      _ -> #running
+    ]
+    id := (ForgeJson at: #("id") in: job) match: [
+      n :: Integer -> n asString;
+      _ -> ""
+    ]
+    reason := ForgeJson text: "failure_reason" in: job
+    PullCheck new: #{
+      #name => (ForgeJson text: "name" in: job),
+      #state => state,
+      #job => id,
+      #text => ((state =:= #failed and: [reason isNotEmpty])
+        ifTrue: ["GitLab says: {reason take: 200}"]
+        ifFalse: [""]
+      )
+    }
+
+  // --- Running a job again ---
+
+  /// Whether the job `id` failed before it began with what the repository wants of it, and is the
+  /// first of its name in the pipeline.
+  neverBegan: id :: String -> Boolean =>
+    {job, _} := (self.reader read: "{self.project}/jobs/{id}" seen: SeenAnswers new) unwrap
+    (ForgeJson text: "status" in: job) =:= "failed" ifFalse: [^false]
+    (self hasBegun: job) ifTrue: [^false]
+    name := ForgeJson text: "name" in: job
+    pipeline := ForgeJson at: #("pipeline", "id") in: job
+    {all, _} := self.reader
+      all: ""
+      at: "{self.project}/pipelines/{pipeline}/jobs"
+      with: "include_retried=true&"
+      seen: SeenAnswers new
+    same := all select: [:j :: JsonValue | (ForgeJson text: "name" in: j) =:= name]
+    same size =:= 1
+
+  /// Without a start no runner had it. A runner that failed says so, and its log then has the part
+  /// in which it gets ready, but not the one with the script.
+  hasBegun: job :: JsonValue -> Boolean =>
+    (ForgeJson text: "started_at" in: job) isEmpty ifTrue: [^false]
+    (ForgeJson text: "failure_reason" in: job) =:= "runner_system_failure" ifFalse: [^true]
+    id := ForgeJson at: #("id") in: job
+    text := (self logOf: "{id}") match: [
+      Result ok: found -> found;
+      Result error: _ -> ^true
+    ]
+    (text includesSubstring: ":prepare_") not or: [text includesSubstring: ":step_script"]
+
+  /// All of it, as it is; "" if there is none.
+  logOf: id :: String -> Result(String, Exception) =>
+    asked := self.reader api textAt: "{self.project}/jobs/{id}/trace" token: self.reader token
+    asked match: [
+      Result ok: text -> Result ok: text;
+      Result error: e ->
+        ((e hint ifNil: [""]) includesSubstring: "(status 404)")
+          ifTrue: [Result ok: ""]
+          ifFalse: [Result error: e]
+    ]

@@ -410,7 +410,11 @@ task or running a finished turn again. So state from an older build must stay
 usable: new fields have defaults, and messages keep their form. That isn't enough for what
 is computed from the journal and kept in memory, since new code may make something else of the
 same records. So the dashboard and the missions compute theirs again once any class was
-replaced (`LoadedCode`); nobody has to raise a number for it. A task keeps what it has. The one
+replaced (`LoadedCode`); nobody has to raise a number for it. A task does the same with its
+place in the blueprint, and has the journal do it with its entry in the index, but only while
+no agent, check or push is at work for it, and once no class was replaced for a few seconds: what older and
+newer classes make of the records together must decide nothing. Until then it takes no next
+step. What holds it, and the question at which it waits, stay as they are. The one
 exception to all this is a turn that ends while a build is loading, which may be sent again. `:sync` loads
 changed dependencies too: Beamtalk packages with Beamtalk from commit `f969464` on,
 Erlang packages from `1a6e639` on. It doesn't start a new child of a supervisor, so a
@@ -670,7 +674,8 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
 How a task gets there, once the settings are on:
 
 - Before each start of a run or a check, `ContainerLook` asks Podman whether it works for this user, can limit, and has the
-  worker's image and nono's, in the version that `NonoLine` knows. It is an actor of its own, so the task doesn't wait. If
+  worker's image and nono's, in the version that `NonoLine` knows. The worker's has to be made from what the permissions
+  file says; `ImageRegistry` only tells `factory check` whether a published one has a newer `latest`. `ContainerLook` is an actor of its own, so the task doesn't wait. If
   something lacks, the task is held, looks again by itself, and nothing runs outside of a container instead.
 - The id of the image is recorded as `ImagesChosen` before the first start, and the task keeps it to its end.
   `GET /api/service` answers those of all open tasks as `images`, so that `factory image build` deletes none of them.

@@ -266,8 +266,33 @@ system (`/etc/mise/config.toml`), and the image sets `LANG=C.UTF-8`, which Ubunt
 ready-made. The build of the image ends with a trial: each tool is started as a worker, in an empty
 directory.
 
-*Alternative:* load a finished image from a registry, built in CI. This is better with several servers. With one, it
-is one more place with a login that could be tampered with.
+### A published image instead
+
+The owner decided on 2026-12-27 that there will also be a finished image with Beamtalk's tools, `ghcr.io/jamesc/beamtalk-dev` (BT-7273). It is
+the same for everyone and tried before it is published. Building from `setup-cloud.sh` stays, for repositories without one.
+
+- **The operator pins it by its digest**, as `from: ghcr.io/jamesc/beamtalk-dev@sha256:…` under [`images`](#6-settings). A tag alone is
+  refused: whoever can publish could put another image behind it at any time, and it would run without your doing. With the digest, a
+  stolen login of the registry changes nothing on your server.
+- **Claude Code and Codex aren't in it**, as Claude Code isn't open source. `factory image build` puts them on top on the server, at the pinned versions, in a small
+  layer. For that the image needs `npm`. The trial at the end is the same.
+- **A newer one is your step.** `factory check` asks the registry, without an account, whether `latest` has another digest than yours. It then shows the
+  command that takes it over, with the new digest. The service never does it by itself. New tasks wait until the image on the server is
+  the one that the permissions file names; those that have begun keep theirs.
+- **A definition only picks a name** from your list, with `dockerImage`, as above.
+
+**The state:** the settings can say it, and `factory image build <name> --from <image>@sha256:…` makes the layer. `factory check` says
+when there is a newer one. The first image has been there since 2026-12-27. The command made a worker's image from it in 55 s, with a download of
+774 MB, and all tools started. It has 2.7 GB instead of 4.7. That was with `fuse-overlayfs`, so without the copy below.
+
+**It is only there for a time.** A digest is deleted after 92 days, except the newest one. An image that you have built goes on
+working, but it can't be built again from an old digest. So take a newer one at least every three months.
+
+**The copy for the other owner can't be saved this way.** The worker has another number as its user than the service has inside of Podman, so Podman stores
+all files of an image again with other owners. I put a layer of 20 MB on the image of Beamtalk, and it copied everything again, 4.7 GB. While
+a new image is built, the old one and the new one are there, each twice. The only way I found around that is `fuse-overlayfs`, which changes the owners while it reads. There the first
+start copied nothing. But reading the toolchain of Rust took 10.5 s instead of 3.3, also with all in memory, and `erl` took about
+0.05 s longer to start. A build starts thousands of programs, so the disk is the lower price.
 
 ## 5. Keys and hosts
 
@@ -312,7 +337,8 @@ From that follows:
   for example, is at Cloudflare, which also takes connections on ports such as 8443. On port 443 nono sees which site is asked for. On another
   it would only pass on what the worker sends, perhaps to a site of the worker's choice. So the kernel closes all
   others (tried). This also shuts out plain `http`, and a host whose name leads to a private address, such as a mirror in the
-  company's own network.
+  company's own network. So a registry on another port, such as `git.example.com:8443`, can't be used, also if you list its host. For that
+  nono would have to look into connections to other ports too.
 - **Names only.** The operator lists hosts by name. An address, a port or a pattern such as `*.example.com` is refused.
 - **GitHub isn't on the list.** The service clones and pushes. A dependency from GitHub needs an entry by the operator.
 - **MCP servers with a `url`:** their key gets a placeholder in the same way, but only if the operator listed the host.
@@ -351,6 +377,8 @@ containers:
   images:
     beamtalk:
       setup: jamesc/beamtalk          # its scripts/setup-cloud.sh
+    tools:                            # or a published one, always with its digest
+      from: ghcr.io/acme/tools@sha256:<64 digits>
   limits: {memory: 10g, processes: 4000, disk: 40g}
   keys:                               # where each may be sent
     CLAUDE_CODE_OAUTH_TOKEN: {host: api.anthropic.com}
@@ -546,3 +574,54 @@ S is a small pull request, M a normal one, L several. The issues are those of th
 - **nono comes before the agents**, which can't work without the model. This differs from the epic's order.
 - **To try first on the real server**, before step 7: a real token through nono with one short question. Podman 5 and the limits for a
   service that systemd starts were tried in an emulated machine, see [above](#how-sure-this-is).
+
+### Step 7, how a run looks then
+
+Not built yet. This is the plan, which follows from the sections above.
+
+1. **Start:** the service checks the image and the limits, makes a network and nono for this one start, and then runs `podman run … claude …`,
+   by way of the [words before the command](#2-the-interface). That is about 1.1 s more for each start.
+2. **Claude's sign-in:** you run `claude setup-token` once and give the service the token as a key. The agent only has a placeholder, and nono
+   adds the token on the way to `api.anthropic.com`. There is no login file on the server.
+3. **Codex's sign-in:** an API key in the same way, for `api.openai.com`. A login with ChatGPT doesn't work in a container at first, as the agent could
+   read its file.
+4. **A refused key:** the service tries the key itself first and holds the task if it is refused, as Claude Code can go on trying for 40 s and more.
+5. **Resuming:** each agent of a task has a home directory that stays until the task's files are deleted. The session is in there, so a new container
+   with the same paths goes on with it. Tried by hand with Claude Code, also after a `kill` in the middle of a turn; not yet with Codex.
+6. **What the coder may write:** its workspace, its home directory and `/tmp`. It sees no other task, no file of the service, and not your
+   `~/.claude` or `~/.codex`.
+7. **What it may reach:** the model, the hosts of packages for reading, those of its MCP servers, and what you list. Not GitHub, as the service clones and pushes.
+8. **The level `read`** sees the workspace under a layer that is thrown away. So it can run tests and changes nothing.
+9. **A stop** removes the container by its name, with all that the agent started.
+10. **Without `containers` in the permissions file nothing changes**, on a Mac or elsewhere: the same programs, logins and settings. The
+    tests of today have to pass as they are.
+11. **At its end `containers` is accepted** in the permissions file. Whoever turns it on has all workers in containers, never just some.
+12. **Before it is built**, a real token has to come through nono on the real server, as follows.
+
+### A real token through nono, once
+
+This asks Claude one short question from a container and needs no factory. It counts for your subscription like any other question.
+
+On your own computer, where there is a browser:
+
+```bash
+claude setup-token
+```
+
+On the server, as the user of the service, in a clone of this repository:
+
+```bash
+sudo apt install podman uidmap catatonit                 # if they aren't there
+factory image build tools --from ghcr.io/jamesc/beamtalk-dev@sha256:<64 digits>    # makes that of nono too
+bash scripts/try_claude_sign_in.sh tools                 # then paste the token
+```
+
+Until there is a published image, `--from jamesc/beamtalk` makes one, in about 9 minutes. At the end it says `It works`, or what Claude Code said. If the
+token is refused, make a new one. If it says that nono refused a host, please note which.
+
+- **Where the token is:** the script asks for it and doesn't show it, so it isn't in the shell's history, and it is on no command line. nono reads it from a file
+  in memory, which is deleted before Claude Code starts. The script also looks whether the token is in what was printed.
+- **What is left:** the images, and the network `factory-outside`. The factory will need both. To remove them as well:
+  `podman network rm factory-outside` and `podman image rm localhost/factory-tools localhost/factory-nono`.
+- **Tried** with a made-up token and a stand-in for Anthropic, with Podman 5.4: the token arrived there, a wrong one was refused after 3 s, and nothing else was left.
+  Never with a real one.
