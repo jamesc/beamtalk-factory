@@ -1,7 +1,7 @@
 # A contract for each stage, and a foreman that checks every result
 
-**Status:** approved by the owner on 2026-12-27 (BT-7270), with [all five suggestions](#what-the-owner-decided). [Steps](#steps) 1 to 3 are being built;
-steps 4 and 5 wait until that has run on real tasks.
+**Status:** approved by the owner on 2026-12-27 (BT-7270), with [all five suggestions](#what-the-owner-decided). [Steps](#steps) 1 to 3 are built,
+and the README says [how to use them](../README.md#a-result-for-each-stage-checked-by-the-foreman); steps 4 and 5 wait until that has run on real tasks.
 
 ## The decision
 
@@ -151,6 +151,8 @@ Your own words go to the reviewer, who looks again. Findings with `must: false` 
 - **`ship`.** Today the foreman writes its text, so it can't check it. I would let the service put it together: the pull request with its title, the
   checks with their commit, the findings that were left, what the foreman marked `no` or `unseen`. You read it before you merge.
   *Alternative:* the reviewer writes it and the foreman checks: two turns for a text whose facts the service has.
+  **Until step 5,** a stage of the foreman's own may lack `result` only if something else ends it: a gate without `when`, where you decide or your merge does
+  (`whenMerged`), or the exit check `pullRequest: green`, which the service decides. Any other is refused, and the message names both ways out.
 - **The end of `triage` and `build`.** Today the triager and the coder sum up their scope in one more turn. Instead the last result of
   each kind goes on as it is. Nothing gets lost in retelling, and there is nothing new to check.
 

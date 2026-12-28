@@ -1,0 +1,153 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ResultJob — has the result of a stage checked, in a process of its own, so that the task never
+/// waits for it: first by `ResultLook`, and if that finds nothing wrong, by the foreman. It ends
+/// after its one answer.
+///
+/// It owns the foreman's run (`RunOwner`), and writes nothing: the task is the only writer of its
+/// journal. If the task dies it stops the run and ends. Nothing here changes anything, so a check
+/// that was cut off is simply done again.
+///
+/// See `ForemanRun` for what the foreman can do.
+typed Server subclass: ResultJob
+  state: waiter :: ReplyTo | Nil = nil
+  state: ownerRef :: Reference | Nil = nil
+  state: step :: ResultStep | Nil = nil
+  state: settings :: FactorySettings | Nil = nil
+  state: looker :: ResultLook | Nil = nil
+  state: look :: PendingCall | Nil = nil
+  state: evidence :: ResultEvidence = ResultEvidence new
+  state: run :: Run | Nil = nil
+  state: runRef :: Reference | Nil = nil
+  /// The answer and what it cost, once the turn is over.
+  state: said :: String = ""
+  state: usage :: Dictionary | Nil = nil
+
+  /// Answers
+  ///
+  /// - `{#checked, result}`: a `CheckedResult`;
+  /// - `{#busy, why}`: something else is in the workspace;
+  /// - `{#lacks, why}`: this machine lacks what the foreman needs;
+  /// - `{#signedOut, why}`: nobody is signed in to its harness.
+  ///
+  /// Errors are that the service could not look.
+  check: step :: ResultStep in: settings :: FactorySettings for: owner :: Actor -> Tuple =>
+    self.waiter := self deferReply
+    self.ownerRef := owner monitor
+    self.step := step
+    self.settings := settings
+    looker := ResultLook spawn
+    self.looker := looker
+    self.look := PendingCall send: #look: to: looker withArguments: #(step)
+    {#none}
+
+  /// Nobody waits for the answer any more.
+  giveUp -> Nil =>
+    run := self.run
+    run isNil ifFalse: [run cancel!]
+    looker := self.looker
+    looker isNil ifFalse: [[looker kill] on: Error do: [:_ | nil]]
+    self.waiter := nil
+    self stop
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    look := self.look
+    looked := look isNil ifTrue: [nil] ifFalse: [look answerIn: msg]
+    looked isNil ifFalse: [
+      self.look := nil
+      self.looker := nil
+      ^self looked: looked
+    ]
+    msg match: [
+      {#DOWN, ref, #process, _, _} -> self down: ref;
+      _ -> nil
+    ]
+    nil
+
+  down: ref :: Reference -> Nil =>
+    ref =:= self.ownerRef ifTrue: [^self giveUp]
+    ref =:= self.runRef
+      ifTrue: [^self checked: (ForemanAnswer unusable: "its run ended unexpectedly")]
+    nil
+
+  looked: answer :: Result(Dynamic, Exception) -> Nil =>
+    answer match: [
+      Result ok: {#right, evidence :: ResultEvidence} -> self ask: evidence;
+      Result ok: {#wrong, found} -> self end: {#checked, found};
+      Result ok: {#busy, why} -> self end: {#busy, why};
+      Result error: e -> self fail: e;
+      _ -> nil
+    ]
+    nil
+
+  // --- The foreman ---
+  ask: evidence :: ResultEvidence -> Nil =>
+    self.evidence := evidence
+    step := self.step
+    settings := self.settings
+    (step isNil or: [settings isNil]) ifTrue: [^nil]
+    run := Run start: step spec owner: self registry: settings registry
+    self.run := run
+    self.runRef := run monitor
+    run
+      turn: (ForemanPrompt of: step claim with: evidence)
+      title: "a check of the stage {step claim stage}"
+    run finish
+    nil
+
+  // --- RunOwner ---
+  run: _ :: String journal: event :: JournalEvent -> Nil =>
+    event kind =:= #RunTurnCompleted ifFalse: [^nil]
+    self.said := "{(event data at: "text" ifAbsent: [nil]) ifNil: [""]}"
+    self.usage := (event data at: "usage") match: [
+      d :: Dictionary -> d;
+      _ -> nil
+    ]
+    nil
+
+  run: _ :: String event: _ :: RunEvent -> Nil => nil
+
+  run: _ :: String refused: _ :: RefusedCall -> Nil => nil
+
+  run: _ :: String finished: outcome :: RunOutcome -> Nil =>
+    err := outcome error
+    why := err isNil ifTrue: ["its run was stopped"] ifFalse: ["{err hint ifNil: [err message]}"]
+    step := self.step
+    step isNil ifTrue: [^nil]
+    outcome status match: [
+      #completed -> self checked: (ForemanAnswer in: self.said to: step claim);
+      #workspaceBusy -> self end: {#busy, why};
+      #needsMissing -> self end: {#lacks, why};
+      #signedOut -> self end: {#signedOut, why};
+      _ -> self checked: (ForemanAnswer unusable: why)
+    ]
+    nil
+
+  checked: found :: CheckedResult -> Nil =>
+    step := self.step
+    step isNil ifTrue: [^nil]
+    whole := found withCommits: self.evidence commits
+      |> withEvidence: (self.evidence parts collect: [:p :: EvidencePart | p record])
+      |> withWorker: step spec worker
+      |> withModel: step spec model
+      |> withBackend: step spec harnessType
+      |> withUsage: self.usage
+    self end: {#checked, whole}
+
+  // --- The end ---
+  end: answer :: Tuple -> Nil =>
+    waiter := self.waiter
+    self.waiter := nil
+    waiter isNil ifFalse: [waiter reply: answer]
+    self stop
+    nil
+
+  fail: e :: Exception -> Nil =>
+    waiter := self.waiter
+    self.waiter := nil
+    problem :: Error := e
+    waiter isNil ifFalse: [waiter replyError: problem]
+    self stop
+    nil

@@ -175,6 +175,10 @@ typed Server subclass: Task
   /// How often in a row its job died.
   state: trackerFailures :: Integer = 0
 
+  // The check of a result.
+  state: resultJob :: ResultJob | Nil = nil
+  state: resultCall :: PendingCall | Nil = nil
+
   // The issues that are being read for the next agent.
   state: issueReader :: IssueReader | Nil = nil
   state: issueCall :: PendingCall | Nil = nil
@@ -417,6 +421,7 @@ typed Server subclass: Task
     self.cancelling ifTrue: [^#cancelling]
     (self.run notNil or: [self.pushCall notNil or: [self.checkCall notNil]]) ifTrue: [^#running]
     self trackerCall isNil ifFalse: [^#running]
+    self resultCall isNil ifFalse: [^#running]
     self issueCall isNil ifFalse: [^#running]
     self.waitingFor notNil ifTrue: [^#waiting]
     self openedGate notNil ifTrue: [^#gate]
@@ -1060,6 +1065,13 @@ typed Server subclass: Task
       self.issueReader := nil
       ^self issuesAnswered: read
     ]
+    judge := self resultCall
+    judged := judge isNil ifTrue: [nil] ifFalse: [judge answerIn: msg]
+    judged isNil ifFalse: [
+      self.resultCall := nil
+      self.resultJob := nil
+      ^self resultChecked: judged
+    ]
     check := self.checkCall
     checked := check isNil ifTrue: [nil] ifFalse: [check answerIn: msg]
     checked isNil ifFalse: [
@@ -1261,7 +1273,14 @@ typed Server subclass: Task
   /// Whether an agent, a check or the service itself is at work for it.
   isWorking -> Boolean =>
     (self.run notNil and: [self.asked notNil or: [self.ending]]) or: [
-      jobs := #(self.pushCall, self.checkCall, self trackerCall, self issueCall, self containerLook)
+      jobs := #(
+        self.pushCall,
+        self.checkCall,
+        self trackerCall,
+        self issueCall,
+        self resultCall,
+        self containerLook
+      )
       jobs anySatisfy: [:job | job notNil]
     ]
 
@@ -1534,6 +1553,10 @@ typed Server subclass: Task
         Result ok: step -> RunNeeds missingForCheck: step;
         Result error: _ -> nil
       ];
+      x :: CheckClaim -> (self resultStepFor: x) match: [
+        Result ok: step -> RunNeeds missingFor: step spec in: self.settings registry;
+        Result error: _ -> nil
+      ];
       _ -> nil
     ]
 
@@ -1758,10 +1781,7 @@ typed Server subclass: Task
         self endRun ifTrue: [self write: (JournalEvent taskCompleted: "completed")];
       x :: RunCheck -> self runCheck: x;
       x :: AwaitPull -> self awaitPull: x;
-      x :: CheckClaim ->
-        self
-          holdFor: "this version of the service can't check the result of stage '{x stage}' yet"
-          action: "use a newer one, or cancel the task";
+      x :: CheckClaim -> self checkClaim: x;
       x :: ReadIssues -> self readIssues: x;
       x :: HoldTask -> self hold: x
     ]
@@ -2039,11 +2059,11 @@ typed Server subclass: Task
     ]
     nil
 
-  /// A task that began before this build has none of these.
+  /// See `resultJob`.
   issueReader -> IssueReader | Nil =>
     (self hasField: #issueReader) ifTrue: [self.issueReader] ifFalse: [nil]
 
-  /// See `issueReader`.
+  /// See `resultJob`.
   issueCall -> PendingCall | Nil =>
     (self hasField: #issueCall) ifTrue: [self.issueCall] ifFalse: [nil]
 
@@ -2056,11 +2076,98 @@ typed Server subclass: Task
     reader isNil ifFalse: [[reader kill] on: Error do: [:_ | nil]]
     nil
 
+  // --- The check of a result ---
+
+  /// Has the service and then the foreman look at what the agent of a stage says. That agent has
+  /// to be gone, as nothing may change meanwhile. A look that was cut off left nothing behind, so
+  /// after a restart it is simply done again.
+  checkClaim: x :: CheckClaim -> Nil =>
+    self endRun ifFalse: [^nil]
+    made := self resultStepFor: x
+    made isError ifTrue: [^self waitFor: made error]
+    step := made unwrap
+    (self holdForNeeds: (RunNeeds missingFor: step spec in: self.settings registry)) ifTrue: [^nil]
+    (self hasContainersFor: x foreman) ifFalse: [^nil]
+    self.waitingFor := nil
+    (self hasSlotFor: step spec harnessType) ifFalse: [^nil]
+    // The next run asks anew.
+    self.slotFor := ""
+    self.imagesReady := #{}
+    job := ResultJob spawn
+    self.resultJob := job
+    self.resultCall := PendingCall
+      send: #check:in:for:
+      to: job
+      withArguments: #(step, self.settings, self)
+    nil
+
+  /// With its programs in a container, if the operator wants that. It reaches only what each agent
+  /// does.
+  resultStepFor: x :: CheckClaim -> Result(ResultStep, String) =>
+    current := [self.store current] on: Error do: [:_ | nil]
+    walk := self.walk
+    made := ResultStep
+      of: x
+      in: current
+      workers: (walk isNil ifTrue: [#()] ifFalse: [walk workers])
+      task: self.taskId
+      runId: "{x stage}-{x attempt}-check-{self.position lastEventId}"
+      settings: self.settings
+    made map: [:step :: ResultStep | step withSpec: (self boxed: step spec reaching: #(x foreman))]
+
+  resultChecked: answer :: Result(Dynamic, Exception) -> Nil =>
+    claim := self.walk match: [
+      walk :: BlueprintWalk -> walk claimSaid;
+      _ -> nil
+    ]
+    claim isNil ifTrue: [^self pump]
+    answer match: [
+      Result ok: {#checked, found :: CheckedResult} -> [
+        self.checkFailures := 0
+        self.busyRuns := 0
+        // The foreman has answered, so somebody is signed in.
+        (found by =:= #foreman and: [found points isEmpty not]) ifTrue: [self noteModel]
+        self write: (found
+          eventIn: (self stage ifNil: [""])
+          attempt: self stageAttempt
+          verdict: claim verdict
+        )
+      ] value;
+      Result ok: {#busy, why} -> [
+        self.busyRuns := self.busyRuns + 1
+        self
+          waitFor: "{why}"
+          thenAfter: (self.settings backoff intervalForAttempt: self.busyRuns - 1)
+      ] value;
+      Result ok: {#lacks, why} -> self holdFor: "{why}" action: RunNeeds lateAdvice;
+      Result ok: {#signedOut, why} -> self holdForSignInAs: "{why}";
+      Result error: e -> self checkFailed: e of: "the result of the stage could not be checked";
+      _ -> nil
+    ]
+    nil
+
   stageAttempt -> Integer =>
     self.walk match: [
       walk :: BlueprintWalk -> walk attempt;
       _ -> 1
     ]
+
+  /// A task that began before this build has none of these.
+  resultJob -> ResultJob | Nil =>
+    (self hasField: #resultJob) ifTrue: [self.resultJob] ifFalse: [nil]
+
+  /// See `resultJob`.
+  resultCall -> PendingCall | Nil =>
+    (self hasField: #resultCall) ifTrue: [self.resultCall] ifFalse: [nil]
+
+  stopResultCheck -> Nil =>
+    job := self resultJob
+    call := self resultCall
+    self.resultJob := nil
+    self.resultCall := nil
+    call isNil ifFalse: [call cancel]
+    job isNil ifFalse: [job giveUp!]
+    nil
 
   // --- Exit checks ---
 
@@ -2349,11 +2456,12 @@ typed Server subclass: Task
   /// The dispatcher hears it before the slot is free, so that it doesn't start
   /// the next agent.
   holdForSignIn: outcome :: RunOutcome -> Nil =>
+    self holdForSignInAs: (self reasonFrom: outcome error)
+
+  holdForSignInAs: why :: String -> Nil =>
     self.dispatcher signedOut: self.taskId of: self.harness!
     self.signedOut := true
-    self
-      holdFor: "{AgentSignIn held} ({self reasonFrom: outcome error})"
-      action: (AgentSignIn adviceFor: self.harness)
+    self holdFor: "{AgentSignIn held} ({why})" action: (AgentSignIn adviceFor: self.harness)
 
   /// Other tasks go on, as their workers may not need that server.
   holdForServers: outcome :: RunOutcome -> Nil =>
@@ -2622,6 +2730,7 @@ typed Server subclass: Task
   stopRun -> Nil =>
     self stopPush
     self stopTracker
+    self stopResultCheck
     self stopReading
     self stopCheck
     self stopPull
