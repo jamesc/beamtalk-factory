@@ -912,11 +912,13 @@ a running total. The run is cancelled, and `TurnCut` records what the turn used 
 same prompt is sent again in the same session once there are more tokens.
 
 **The budget of the factory** (`FactoryBudget`) is about two rolling windows of full hours. `TaskSpend` has the tokens
-of its task by the hour (`SpentHours`), so the sum over the journal's index is all that the windows need: no file is read
-for it, and it is right after a restart. Only for a state that an earlier build made, the file is read once. What
-removed tasks have used is in `budget.json` beside their files, written before a task's own is deleted. An entry whose
-task is still there doesn't count. The same file has what people gave the factory besides the settings (`BudgetRaise`).
-It keeps nothing for longer than a week. If it can't be read, the numbers say "at least" and nobody writes over it.
+of its task by the hour (`SpentHours`), so the sum over the journal's index is all that the windows need: no file is
+read for it, and it is right after a restart. Only for a state that an earlier build made, the file is read once:
+after an update the first question for the budget reads the files of all tasks of the last seven days, one after the
+other, and the journal answers nobody else meanwhile. What removed tasks have used is in `budget.json` beside their
+files, written before a task's own is deleted. An entry whose task is still there doesn't count. The same file has
+what people gave the factory besides the settings (`BudgetRaise`). It keeps nothing for longer than a week. If it
+can't be read, the numbers say "at least" and nobody writes over it.
 
 Each task asks for it where it asks for its own budget, before a turn or a check of the foreman, and waits until
 `FactoryBudget moreFrom` if it is used up. So there is one place for people, triggers and missions. `Dispatcher
