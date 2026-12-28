@@ -1,0 +1,105 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ImageRegistry — asks the registry of a published image which one is its `latest` now. It
+/// signs in as nobody, so it only sees public images, and it fetches and changes nothing.
+///
+/// ## Examples
+/// <!-- btskip: asks the registry -->
+/// ```beamtalk
+/// ImageRegistry new newerThan: "ghcr.io/acme/tools@sha256:…"
+/// ```
+typed Value subclass: ImageRegistry
+  /// Before the name of the host. A test has a server of its own in place of both.
+  field: url :: String | Nil = nil
+  field: timeoutMs :: Integer = 10000
+
+  /// The kinds of answer whose digest names an image, for one kind of machine or for several.
+  class kinds -> String =>
+    #(
+      "application/vnd.oci.image.index.v1+json",
+      "application/vnd.docker.distribution.manifest.list.v2+json",
+      "application/vnd.oci.image.manifest.v1+json",
+      "application/vnd.docker.distribution.manifest.v2+json"
+    ) join: ", "
+
+  /// The image to name in place of `pinned`, or nil if that is the `latest`. Or why it isn't known.
+  newerThan: pinned :: String -> Result(String | Nil, String) =>
+    parts := pinned split: "@"
+    name := parts first
+    host := (name split: "/") first
+    path := name drop: host size + 1
+    (self latestOf: path at: (self.url ifNil: ["https://{host}"]))
+      map: [:digest :: String | digest =:= parts last ifTrue: [nil] ifFalse: ["{name}@{digest}"]]
+
+  latestOf: path :: String at: base :: String -> Result(String, String) =>
+    place := "{base}/v2/{path}/manifests/latest"
+    (self head: place token: nil) match: [
+      Result error: why -> Result error: why;
+      Result ok: first -> [
+        first status =:= 401 ifFalse: [^self digestIn: first]
+        // A registry wants a token of everybody, and gives one to everybody.
+        (self
+          tokenFor: path
+          as: ((self header: "www-authenticate" of: first) ifNil: [""])
+          base: base
+        )
+          andThen: [:token :: String |
+            (self head: place token: token) andThen: [:second | self digestIn: second]
+          ]
+      ] value
+    ]
+
+  digestIn: response :: HTTPResponse -> Result(String, String) =>
+    response status =:= 200
+      ifFalse: [^Result error: "the registry answered with status {response status}"]
+    digest := (self header: "docker-content-digest" of: response) ifNil: [""]
+    (digest matchesRegex: "^sha256:[0-9a-f]\{64}\\z")
+      ifTrue: [Result ok: digest]
+      ifFalse: [Result error: "the registry named no digest"]
+
+  /// `challenge` says where the token is. Nothing secret goes there.
+  tokenFor: path :: String as: challenge :: String base: base :: String -> Result(String, String) =>
+    realm := self part: "realm" of: challenge
+    ((realm startsWith: "https://") or: [realm startsWith: "{base}/"])
+      ifFalse: [^Result error: "the registry wants a login that isn't known here"]
+    service := self part: "service" of: challenge
+    asked := self
+      ask: #get
+      url: "{realm}?service={service}&scope=repository:{path}:pull"
+      headers: #()
+    asked andThen: [:response :: HTTPResponse |
+      (Json parse: response body) match: [
+        Result ok: #{"token" => token :: String} -> Result ok: token;
+        Result ok: #{"access_token" => token :: String} -> Result ok: token;
+        _ -> Result error: "the registry gives no token without an account"
+      ]
+    ]
+
+  /// The value of `name="value"`, without what has no place in an address.
+  part: name :: String of: challenge :: String -> String =>
+    found := challenge allMatches: "(?<=\\b{name}="")[A-Za-z0-9._:/-]+(?="")"
+    found isEmpty ifTrue: [""] ifFalse: [found first]
+
+  head: url :: String token: token :: String | Nil -> Result(HTTPResponse, String) =>
+    login := token isNil ifTrue: [#()] ifFalse: [#(#("authorization", "Bearer {token}"))]
+    self ask: #head url: url headers: #(#("accept", ImageRegistry kinds)) ++ login
+
+  ask: method :: Symbol
+      url: url :: String
+      headers: headers :: List(List(String)) -> Result(HTTPResponse, String) =>
+    options := #{#headers => headers, #timeout => self.timeoutMs, #maxBodyBytes => 1000000}
+    answer := [HTTPClient request: method url: url options: options]
+      on: Error
+      do: [:e | ^Result error: "the registry could not be asked ({e kind})"]
+    answer mapError: [:_ | "the registry could not be reached"]
+
+  header: name :: String of: response :: HTTPResponse -> String | Nil =>
+    found := response headers
+      detect: [:pair |
+        #(key, _) := pair
+        key lowercase =:= name
+      ]
+      ifNone: [^nil]
+    #(_, value) := found
+    value asString

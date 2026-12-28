@@ -702,6 +702,7 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
   the keys of the worker. It doesn't try whether that login still works.
 - **Push** asks GitHub the first question of a `git push`, with the token, for each repository that a
   worker with `factory-push` can push to. Nothing is pushed. Whether the token may also open pull requests can't be asked that way.
+  GitLab is asked the same, and also whether the token has the scope that a merge request needs.
 - **Needs** are commands of your own that succeed if the machine has what a worker needs. The head
   of the worker's file names them:
 
@@ -1029,8 +1030,9 @@ factory image build nono                      # only the small one, see below
   small image has nono, whose download is checked against a checksum. The versions of these three belong to the command.
   `factory image build nono` makes only that one.
 - **From a published image** it takes a minute and the download. Claude Code and Codex come on top, for which the image needs
-  `npm`. It is named by its digest, as a tag can be given to another image at any time. `podman image inspect --format '{{.Digest}}'`
-  shows it once an image is pulled. So `factory image build` never takes a newer one by itself.
+  `npm`. It is named by its digest, as a tag can be given to another image at any time. The page of the image at
+  its registry shows the digest. So `factory image build` never takes a newer one by itself. At the end it removes the pulled
+  image, also if you had pulled it yourself. What the new one needs of it stays.
 - **Run it as the user of the service**, on its machine. Podman has images for each user, so root is refused. No
   factory has to be running for it.
 - **It takes many minutes and much disk.** For beamtalk it was 9 minutes and 9.4 GB: 4.7 GB of files, which Podman stores
@@ -1243,7 +1245,7 @@ Code.
 
 ### Waiting until the pull request is green
 
-A stage after the push can wait for the pull request:
+A stage after the push can wait for the pull request. For merge requests see also [With GitLab](#with-gitlab).
 
 ```yaml
     verify:
@@ -1352,7 +1354,8 @@ those under way when you add this wait for your answer as before.
 ### Pushing finished work
 
 The service itself can push the work of a task and open a pull request. No agent needs a
-token or `git push` for that. It takes two things.
+token or `git push` for that. It takes two things. What follows is about GitHub; with
+[GitLab](#with-gitlab) it is the same but for a few points.
 
 **In the factory definition**, a worker with the harness `factory-push`, and a stage of
 the blueprint for it. No agent is started for that worker; its prompt is not used.
@@ -1436,7 +1439,7 @@ allow itself anything. The file is read once, when the service starts.
   pull request could not be opened or found". If GitHub doesn't answer that either, it says
   that it isn't known. Mend it, then `factory retry <task>`. For another
   token, stop the service and start it with the new one; the task goes on.
-- **One repository per such worker**, on github.com. If the factory has several, name it
+- **One repository per such worker**, on github.com, gitlab.com or a [GitLab server of your own](#with-gitlab). If the factory has several, name it
   in the worker's `requiredRepos`. The worker can't lead a blueprint, have stages below
   it or be started by an automation.
 
@@ -1671,6 +1674,165 @@ haven't yet, do [Try it](#try-it) first, up to a finished task.
    request.
 8. **Afterwards** see what was refused, in the journal, stop the service with
    `beamtalk workspace stop`, and delete the token on GitHub.
+
+### With GitLab
+
+The service pushes to projects on gitlab.com and on GitLab servers of your own as it does to GitHub, opens a merge
+request, and follows it until it is merged. All that is said above holds, with GitLab's words in place of GitHub's; the
+fields keep their names, such as `pullRequest: green`. None of this has been tried with a real token yet.
+
+**In the definition**, `codeForge` names the host. Without it a repository is on GitHub.
+
+```yaml
+repositories:
+  - owner: my-group/my-subgroup   # all groups, or your user name
+    name: app
+    codeForge: gitlab.com
+```
+
+**In your permissions file**, the host goes in front of the project:
+
+```yaml
+push:
+  gitlab.com:my-group/my-subgroup/app:
+    token: GITLAB_TOKEN
+```
+
+**A server of your own** has an entry there too. The definition only knows its name, and you say where that is. `url` can
+have `http`, a port, and a path below which GitLab is; without it, it is `https://` and the name:
+
+```yaml
+codeForges:
+  gitlab.example.com:                   # what `codeForge` says; the name of a host with a dot in it
+    type: gitlab
+    url: http://127.0.0.1:8080/gitlab   # may be left out
+push:
+  gitlab.example.com:my-group/app:
+    token: GITLAB_TOKEN
+```
+
+The token goes only to this address, and not along if the server redirects to another one. With `http` it is sent
+unencrypted, so do that only on your own machine or in a network that you trust. The agents' workspaces are cloned from
+there too.
+
+**The token** needs the scope `api` and the role Developer. With that role it can push to branches that aren't protected, open
+the merge request, read pipelines and job logs, run a job again, answer and resolve threads, and ask who is a member.
+`read_repository` and `write_repository` aren't needed beside `api`, which includes them, and aren't enough without it.
+
+1. **A project access token**, if you can have one: in the project under Settings, Access tokens, with the role Developer, the
+   scope `api` and an early end. It reaches this one project and nothing else, and what it does carries the name of a bot of
+   its own. A server of your own has them with any license, gitlab.com only for projects with a paid plan.
+2. **A personal access token** otherwise, as a legacy token with the scope `api`. It can do all that its account can. So make a
+   second account for it, which is a Developer in this project and a member of nothing else.
+
+**A project directly under your user name on gitlab.com** usually needs the second: a paid plan belongs to a group, and your own
+namespace gets nothing from the groups that you are in. If you have such a group, a project in it can have the first.
+
+`factory check` says whether the scope is there. It can't tell that for a fine-grained token.
+
+**What is different from GitHub:**
+
+- **The checks** are the jobs of one pipeline: the one that GitLab itself shows as the latest of the merge request, if it is for the
+  last commit, or for merged results, for that commit merged. A commit can have more of them, for the branch, on a schedule
+  or started by hand. As long as another one of the same commit runs, the task waits for it, but its result doesn't
+  count. All has to be well in two looks in a row, a minute or more apart, so that a pipeline that starts late isn't missed.
+- **A job that may fail** doesn't count. Nor does one that waits for somebody to start it, with all that comes after it. If the project
+  wants a pipeline to succeed before a merge, it isn't green without that; without any pipeline, else, after 10 minutes.
+- **What else GitLab wants** before a merge, such as an approval, a security policy or an external status check, is waited for
+  once all the rest is well. `status` names it, and says if a person has to do it. It never goes to the coder.
+- **Limits of gitlab.com.** A look takes about 6 requests and 3 more for each person who has commented, at most once a minute. The free
+  plan allows 100 a minute and 5,000 an hour for all that the account of the token does. Beyond that the service waits as long as GitLab says.
+- **Threads** count if they can be resolved. For `resolve` the token needs no other right. A reviewer who has requested
+  changes has to approve or review again.
+- **Whose comments count**: those of members with the role Developer or higher, also through a group. Every other account
+  that GitLab calls a bot is left out, unless `bots` lists it, with `[bot]` after its user name:
+  `"project_123_bot_0a1b[bot]"`.
+- **`workflows`** is about the CI configuration: `.gitlab-ci.yml`, or the file that the project has set instead, and all files
+  of the project that it includes, also for child pipelines. If the service can't tell which those are, for example because
+  a name has a variable in it or the configuration is in another project, every YAML file counts, and it says why.
+- **Commands** such as `/merge` in a commit message are only text in the merge request: the service puts a `\` in front.
+- **The service never merges**, and it doesn't set a merge request to merge by itself. If you do that, the task notices the merge.
+
+Issues on GitLab can't start tasks and aren't written to.
+
+#### An example on gitlab.com
+
+`examples/merge-request` has a definition with four stages: an agent looks at what is asked, one changes the code, the
+service runs the tests, asks you, pushes, and waits until the pipeline is green and you have merged. The steps use a copy of
+[beamtalk-yaml](https://github.com/jamesc/beamtalk-yaml), a small package. If you haven't yet, do [Try it](#try-it) first.
+
+1. **On gitlab.com**, make a blank project with the name `beamtalk-yaml`, public, and *without* a README. In a private one
+   the service can push, but the agents' clones need a `git clone` that doesn't ask for a password.
+2. **Make the token**, for a few days. If the project can have a project access token, take that: Settings, Access tokens, role
+   Developer, scope `api`. Otherwise make a second account, invite it to the project as a Developer, and make a legacy
+   personal access token with the scope `api` in *its* user settings.
+3. **Fill the project** as yourself, since `main` is closed to Developers. Run this next to the directory of this project. Git asks
+   who you are; the password is a personal access token of your own with `write_repository`, which you can revoke after this step:
+
+   ```bash
+   git clone https://github.com/jamesc/beamtalk-yaml.git
+   cd beamtalk-yaml
+   cp ../beamtalk-factory/examples/merge-request/gitlab-ci.yml .gitlab-ci.yml
+   git add .gitlab-ci.yml && git commit -m "Test on GitLab"
+   git push https://gitlab.com/your-name/beamtalk-yaml.git HEAD:main
+   cd ../beamtalk-factory
+   ```
+
+   The pipeline then runs the tests, and publishes nothing. If none starts, gitlab.com may want you to verify
+   your account first, and later the same of the account that has the token. Wait until it is green.
+4. **Protect the branch.** In the project's settings, let nobody push to `main`, only Maintainers merge, and under
+   Merge requests want pipelines to succeed.
+5. **Copy the definition and the permissions**, with your user name or your groups:
+
+   ```bash
+   mkdir -p ~/.config/factory && chmod 700 ~/.config/factory
+   cp examples/merge-request/permissions.yaml ~/.config/factory/gitlab.yaml
+   chmod 600 ~/.config/factory/gitlab.yaml
+   cp -R examples/merge-request/factory ../merge-request-factory
+   OWNER=your-name
+   perl -pi -e "s{your-name}{$OWNER}g" ~/.config/factory/gitlab.yaml ../merge-request-factory/factory.yaml
+   ```
+
+6. **Start the service.** Run the first line alone, paste the token and press Enter. If the service runs already, stop it
+   first with `beamtalk workspace stop`.
+
+   ```bash
+   read -rs GITLAB_TOKEN && export GITLAB_TOKEN
+   ```
+
+   ```bash
+   export FACTORY_PERMISSIONS=~/.config/factory/gitlab.yaml
+   export FACTORY_ROOT="$PWD/../merge-request-factory"
+   export FACTORY_DATA="$PWD/../merge-request-factory-data"
+   beamtalk run .
+   factory check
+   ```
+
+   `factory check` has to say that the token may push. It needs [the command `factory`](#the-command-factory), and `just` for
+   the tests.
+7. **Start a task**, look at the commit, and say yes:
+
+   ```bash
+   factory start "Say in the README how to run the tests"
+   factory watch
+   factory diff <task>
+   factory approve <task>
+   ```
+
+8. **Follow it.** `factory watch <task>` has the address of the merge request and says what the task waits for. Write a
+   comment on a line of the change: once the pipeline is done, it goes to the agent, and you are asked again before
+   the next push. Resolve the thread when you are content. When all is green, you are asked to merge. Do that on gitlab.com, and the
+   task ends by itself within a minute or so.
+9. **Afterwards** stop the service with `beamtalk workspace stop`, and revoke the token.
+
+**With a server of your own** instead, three things change:
+
+- Everywhere `https://gitlab.com` becomes the server's address, such as `http://127.0.0.1:8080/gitlab`.
+- In `gitlab.yaml`, take the `# ` away from the lines of `codeForges`, put the address into `url`, and write
+  `gitlab.example.com:` in place of `gitlab.com:` under `push`. In `factory.yaml` write `codeForge: gitlab.example.com`.
+- The server needs a runner that can take jobs with an image, else the pipeline never begins, and the task waits until its time is over. Without
+  one, leave out `.gitlab-ci.yml` and don't want pipelines to succeed: then the merge request counts as green after 10
+  minutes without a check.
 
 ### Missions: a plan of many tasks
 
