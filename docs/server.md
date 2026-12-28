@@ -308,12 +308,20 @@ Before workers can run in containers, a real token has to reach Claude from one,
 and it can be done on a server with other apps: the container sees nothing of them. What it does is in [containers.md](containers.md#a-real-token-through-nono-once).
 
 ```bash
-sudo factory-server try-sign-in ghcr.io/jamesc/beamtalk-dev@sha256:341d74941dcf7212fdb74de34a8b364dc167e670ed22f973cc205672f80ae2ab
+image=jamesc/beamtalk-dev
+token=$(curl -fsS "https://ghcr.io/token?scope=repository:$image:pull" | jq -r .token)
+digest=$(curl -fsSI -H "Authorization: Bearer $token" -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+  "https://ghcr.io/v2/$image/manifests/latest" | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }')
+echo "$digest"
+sudo factory-server try-sign-in "ghcr.io/$image@$digest"
 ```
+
+The first lines ask the registry which digest `latest` has now; the `token` there is one that it gives to everybody. On 2026-12-28 it was
+`sha256:2636c0b0d30d7f55a7481cf8c0f3bda8134673d54d6332df5ed24f30fe16b9f3`. `latest` itself is refused, as another image could be behind it at any time.
 
 1. **It asks, then prepares Podman:** the packages `podman`, `uidmap` and `catatonit` with what they need, and "lingering", which lets the user `factory` have programs without being logged in.
    If `passwd` and `login` are older than `uidmap`, they are updated with it, and stay so.
-2. **It makes the image** `tools` from the published one with Beamtalk's tools: with a fast connection the whole command took 97 seconds, and 5.3 GB of the factory's disk. The service goes on meanwhile. A digest is deleted after three months; the newest is on the page of
+2. **It makes the image** `tools` from the published one with Beamtalk's tools: with a fast connection the whole command took 97 seconds, and 5.3 GB of the factory's disk. The service goes on meanwhile. A digest is deleted after 92 days, except that of `latest`; all are on the page of
    [beamtalk-dev](https://github.com/jamesc/beamtalk/pkgs/container/beamtalk-dev). `factory image build tools --from jamesc/beamtalk` makes the image without it, in 4 to 10 minutes and with 10 GB. Then it is `try-sign-in tools`.
 3. **It asks for the token** of `claude setup-token` and shows nothing while you paste. It ends with `It works`, or with what Claude said. With a wrong token that is `401 Invalid bearer token`: everything on the way works then, and only the token doesn't.
 

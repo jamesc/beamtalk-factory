@@ -234,6 +234,11 @@ The step that builds the runner goes through every place that touches a workspac
 them, but into a layer of its own, which is deleted with it (tried). So no task can change what another builds. The price: what isn't
 in the image is loaded again for each task.
 
+[Beamtalk's published image](#a-published-image-instead) has them in two places, and neither is used by itself:
+`cp -r /opt/cache/. ~` puts the downloads into the home directory, and `cp -r /opt/clone/. .` in a fresh clone the dependencies that
+Mix gets with git, of which it keeps no cache. Without a network a fresh clone needs both. So whatever fills a workspace has to copy
+them before the first command of the task. The second is in the images since 2026-12-28 (BT-7329).
+
 *Alternative:* one shared cache that all may write. It is the fastest, and the trial could write to it from
 inside nono. That is one task planting code for the next.
 
