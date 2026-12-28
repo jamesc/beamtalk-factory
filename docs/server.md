@@ -208,6 +208,9 @@ brings the script with the new one. Only if you have set `FACTORY_REPO` in `/etc
 `/root/beamtalk-factory`, from which the server was set up, can keep its name. Update soon all the same: if there is ever another repository
 with the old name, the old script would build and run what is in that one.
 
+That is only about where the server gets its parts. The factory itself follows no redirect when it pushes or asks GitHub. So if tasks work on this repository, the definition and
+`/etc/factory/permissions.yaml` have to name `jamesc/beamtalk-willow`; restart after that.
+
 ## Backup, and restoring
 
 A backup is a file in `/var/backups/factory`: the journals of all tasks and missions, your settings and permissions, and which versions ran. **It has

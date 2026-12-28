@@ -1494,6 +1494,9 @@ allow itself anything. The file is read once, when the service starts.
   through their environment, and nowhere else. A definition that names a token of this
   file as a secret is refused, whether or not it pushes, and a run doesn't start if one of
   its secrets has the value of a token in it. The tokens are masked in what agents say and in diffs.
+- **A repository that was renamed or moved** needs its new name in the definition and in the permissions file. GitHub
+  forwards the old one, but the service follows no such redirect, so that the token goes nowhere else: the task is held
+  and says so. The permissions file counts from the next start of the service.
 - **Not pushed:** changes below `.github/workflows` in any of the commits, unless the
   entry allows them; a file name or commit message with a secret that the service knows;
   commits that share no history with the default branch; files of more than 100 MiB,
