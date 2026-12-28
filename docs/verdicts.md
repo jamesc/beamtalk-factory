@@ -81,6 +81,7 @@ It is a `Value` that is made from a record when somebody looks, like the lines o
 - **`says` is what the check said, not what followed.** After the foreman's third `back` in a row you are asked, and so you are if it doubts a finding of the reviewer. The line below it in
   "What happened" shows that.
 - **`old` goes by the last commit that the service knows.** An agent may have committed since. So nothing is decided by it: each check goes on comparing the commit itself.
+- **`clean` and `mend` are the names of today.** The owner has agreed that a review's verdicts may get free names after the trial. Then the form goes by whether a finding has to be mended, not by the name.
 - **An answer to a question of the definition is no verdict.** The service can't know whether "take the second way" is a pass. It stays an answer, as the page shows it now.
 - **An entry check is none either.** It is about the machine and `main`, before there is any work.
 - **The one thing to add to a record** is the commit in `PullRequestChecked`, one for each pull request. The look has it (`PullLook commit`), but `PullVerdict` doesn't hand it on yet. An older build passes over a key that it
