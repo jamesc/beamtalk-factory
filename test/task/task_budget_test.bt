@@ -1,0 +1,149 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The token budget of a task. The stub reports 7 tokens for each turn, and the blueprint has
+/// two turns.
+TestCase subclass: TaskBudgetTest
+  field: base = nil
+  field: holder = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    File deleteAll: self.base
+    self.holder stop
+    self
+
+  ann => Asker who: "ann" through: "a test"
+
+  refusalOf: block =>
+    [
+      block value
+      "it was accepted"
+    ] on: Error do: [:e | e hint]
+
+  any => #{#turns => #(#ok, #ok, #ok, #ok), #resumes => true, #repeats => true}
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start:", "    to: one", "  stages:", "    one:",
+        "      worker: foreman", "      prompt: Do one.", "      to: two", "    two:",
+        "      worker: foreman", "      prompt: Do two.", "      to: end"
+      )
+      )
+
+  start: sessions limit: limit =>
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    settings := TaskFixture settingsIn: self.base director: director |> withTaskTokens: limit
+    FactoryTreeFixture write: settings root file: "factory.yaml" text: self yaml
+    made := TaskFixture on: self.base settings: settings director: director writer: nil
+    self.holder keep: made
+    made loaded
+
+  awaitHold: id in: fx => fx until: [(fx phaseOf: id) =:= #held]
+
+  eventsOf: kind of: id in: fx =>
+    (fx journal events: id) select: [:e | e kind =:= kind]
+
+  turnsOf: id in: fx => (self eventsOf: #RunTurnCompleted of: id in: fx) size
+
+  testATaskWithoutTokensIsHeldUntilItGetsMore =>
+    fx := self start: #(self any) limit: 7
+    id := fx start: "p"
+    self awaitHold: id in: fx
+    status := fx statusOf: id
+    self assert: status isAtBudget
+    // The stub doesn't tell cached input apart, so this may not be all.
+    self assert: status reason equals: "its budget is used up: at least 7 of 7 tokens (100 %)"
+    self assert: status budget equals: (TokenBudget limit: 7 used: 7 complete: false)
+    // The next stage has not begun, so nothing was paid for it.
+    self assert: (self turnsOf: id in: fx) equals: 1
+    self assert: ((self refusalOf: [fx dispatcher retry: id])
+      includesSubstring: "still held: its budget is used up"
+    )
+    self assert: (fx dispatcher retry: id tokens: 50 by: self ann)
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+    #(raised) := self eventsOf: #TokensAllowed of: id in: fx
+    self
+      assert: raised data
+      equals: #{"limit" => 57, "more" => 50, "who" => "ann", "through" => "a test"}
+    self
+      assert: raised version
+      equals: 13
+    self
+      assert: fx journal faults
+      equals: #()
+
+  /// The number of the one who starts a task counts, also if it is higher than the setting.
+  testATaskCanHaveANumberOfItsOwn =>
+    fx := self start: #(self any) limit: 7
+    started := fx dispatcher begin: "p" after: #() tokens: 1000 by: self ann
+    id := started taskId
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+    first := (fx journal events: id) first
+    self assert: (first data at: "tokens") equals: 1000
+    self assert: first version equals: 13
+
+  testWithoutALimitNothingChanges =>
+    fx := self start: #(#{#turns => #(#held, #ok), #resumes => true}) limit: nil
+    id := fx start: "p"
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    self assert: (fx statusOf: id) budget equals: nil
+    self assert: ((self refusalOf: [fx dispatcher retry: id tokens: 5 by: self ann])
+      includesSubstring: "has no token budget"
+    )
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: ((fx kinds: id) includes: #TokensAllowed) equals: false
+    self assert: (fx journal events: id) first version equals: 2
+
+  /// It counts from the limit on, not from what is used, so nothing is lost by raising early.
+  testOneThatIsAtWorkCanGetMoreBeforeItIsHeld =>
+    fx := self start: #(#{#turns => #(#held, #ok), #resumes => true}) limit: 7
+    id := fx start: "p"
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    self assert: (fx dispatcher retry: id tokens: 3 by: self ann)
+    self assert: (fx statusOf: id) budget limit equals: 10
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+
+  /// What was used and what was given come from the journal.
+  testARestartKeepsTheCountAndTheRaise =>
+    fx := self start: #(self any) limit: 7
+    id := fx start: "p"
+    self awaitHold: id in: fx
+    again := fx restartedWith: #(self any) tweak: [:s | s withTaskTokens: 7]
+    self.holder keep: again
+    self awaitHold: id in: again
+    self assert: (again statusOf: id) isAtBudget
+    again dispatcher retry: id tokens: 1 by: self ann
+    again awaitClosed: id
+    self assert: (again journal task: id) tokenLimit equals: 8
+    self assert: (self turnsOf: id in: again) equals: 2
+
+  /// A live task and its values of a build that knew no budget.
+  testATaskOfAnEarlierBuildGoesOn =>
+    fx := self start: #(#{#turns => #(#held, #ok), #resumes => true}) limit: nil
+    id := fx start: "p"
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    #(task) := fx pool children
+    OlderShape
+      in: task
+      without: #{
+        #Task => #(#atBudget, #raiser),
+        #TaskState => #(#tokenLimit, #spend),
+        #FactorySettings => #(#taskTokens)
+      }
+    self assert: (fx statusOf: id) budget equals: nil
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted

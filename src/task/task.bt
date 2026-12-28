@@ -288,6 +288,10 @@ typed Server subclass: Task
   state: stoppers :: List(ReplyTo) = #()
   /// Who waits to hear that it has gone back to a stage.
   state: returner :: ReplyTo | Nil = nil
+  /// It is held since its tokens are used up.
+  state: atBudget :: Boolean = false
+  /// Who waits to hear that it has got more.
+  state: raiser :: ReplyTo | Nil = nil
 
   class maxReasonBytes -> Integer => 8192
 
@@ -371,6 +375,8 @@ typed Server subclass: Task
       activity: self activityNow
       pullSince: (phase =:= #waiting ifTrue: [self pullSince] ifFalse: [nil])
       pullNext: (phase =:= #waiting ifTrue: [self pullNext] ifFalse: [nil])
+      budget: self budget
+      isAtBudget: (self isHeld and: [self isAtBudget])
 
   pullNext -> Integer | Nil =>
     (self.pullCall notNil and: [self hasField: #pullNext]) ifTrue: [self.pullNext] ifFalse: [nil]
@@ -564,6 +570,72 @@ typed Server subclass: Task
     waiter := self.returner
     self.returner := nil
     err :: Error := FactoryError kind: #resource_error class: #Task selector: #goBack: hint: why
+    waiter isNil ifFalse: [waiter replyError: err]
+    nil
+
+  // --- Its tokens ---
+
+  /// What it may use and has used, or nil without a limit. What was said for this task alone
+  /// comes before the setting.
+  budget -> TokenBudget | Nil =>
+    limit := self.position tokenLimit ifNil: [self.settings taskTokens]
+    spend := self.position spend
+    (limit isNil or: [spend isNil])
+      ifTrue: [nil]
+      ifFalse: [TokenBudget limit: limit of: spend usage]
+
+  isBudgetUsedUp -> Boolean =>
+    budget := self budget
+    budget notNil and: [budget isUsedUp]
+
+  /// Asked before every turn of an agent and every check of the foreman. Holds the task if no
+  /// tokens are left. What costs none goes on: exit checks, gates and pushes.
+  hasTokensLeft -> Boolean =>
+    budget := self budget
+    (budget isNil or: [budget isUsedUp not]) ifTrue: [^true]
+    name := self number ifNil: [self.taskId]
+    self
+      holdFor: "its budget is used up: {budget summary}"
+      action: "give it more tokens, such as with `factory retry {name} --tokens 2M`, or cancel it"
+    self.atBudget := true
+    false
+
+  /// One that an earlier build made has no such field.
+  isAtBudget -> Boolean =>
+    (self hasField: #atBudget) ifTrue: [self.atBudget] ifFalse: [false]
+
+  /// Gives it `more` tokens from now on. That is recorded first, and `waiter` then hears as for
+  /// `retryFor:`, or true if it wasn't held.
+  allow: more :: Integer for: waiter :: ReplyTo by: asker :: Asker -> Nil =>
+    budget := self budget
+    why := budget isNil
+      ifTrue: ["task {self.taskId} has no token budget, so it needs no more"]
+      ifFalse: [
+        (self isWriting: #TokensAllowed) ifTrue: [self busy] ifFalse: [self objectionToRecord]
+      ]
+    (budget isNil or: [why notNil])
+      ifTrue: [^self refuse: waiter selector: #retry: because: (why ifNil: [self busy])]
+    self.raiser := waiter
+    self write: (JournalEvent tokensAllowed: (budget raisedBy: more) more: more by: asker)
+
+  /// That is on disk.
+  allowed: _event :: JournalEvent -> Nil =>
+    waiter := (self hasField: #raiser) ifTrue: [self.raiser] ifFalse: [nil]
+    self.raiser := nil
+    self isAtBudget ifTrue: [
+      waiter isNil ifFalse: [self.retriers := self.retriers add: waiter]
+      // Nothing else is allowed with it: whatever comes next can hold the task as ever.
+      self unhold
+      ^self load
+    ]
+    waiter isNil ifTrue: [^nil]
+    self isHeld ifTrue: [self retryFor: waiter] ifFalse: [waiter reply: true]
+    nil
+
+  notAllowed: why :: String -> Nil =>
+    waiter := (self hasField: #raiser) ifTrue: [self.raiser] ifFalse: [nil]
+    self.raiser := nil
+    err :: Error := FactoryError kind: #resource_error class: #Task selector: #retry: hint: why
     waiter isNil ifFalse: [waiter replyError: err]
     nil
 
@@ -999,6 +1071,7 @@ typed Server subclass: Task
     self.signedOut := false
     self.lacksNeeds := false
     self.lacksContainers := false
+    self.atBudget := false
     nil
 
   // --- RunOwner ---
@@ -1169,12 +1242,12 @@ typed Server subclass: Task
     self ask: #events: with: #(self.taskId) then: #load
 
   /// Writes the next event, or when all are on disk goes on. A held task only writes what
-  /// people tell it and ask about it, and that they send it back.
+  /// people tell it and ask about it, and that they send it back or give it more tokens.
   pump -> Nil =>
     self.awaiting =:= #none ifFalse: [^nil]
     said := self.outbox isNotEmpty and: [
       kind := self.outbox first kind
-      kind =:= #WentBack or: [JournalEvent talkKinds includes: kind]
+      #(#WentBack, #TokensAllowed) ++ JournalEvent talkKinds includes: kind
     ]
     (self isHeld and: [said not]) ifTrue: [^nil]
     self.outbox isEmpty ifTrue: [^self advance]
@@ -1361,6 +1434,7 @@ typed Server subclass: Task
     (#(#StopAsked, #StopEnded) includes: event kind) ifTrue: [self stopRecorded: event]
     event kind =:= #QuestionPassedOn ifTrue: [self sendQuestion]
     event kind =:= #WentBack ifTrue: [self wentBack]
+    event kind =:= #TokensAllowed ifTrue: [self allowed: event]
     self tendQuestion
     // Also what a person said about them.
     (event kind =:= #DependencyFound and: [self hasFindingsToWrite not])
@@ -1396,6 +1470,7 @@ typed Server subclass: Task
     self notAsked: "the question is not recorded yet ({why}); look at the task before you ask again"
     self stopNotRecorded: "it is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that; look at the task before you try again"
     self notReturned: "it is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that; look at the task before you try again"
+    self notAllowed: "it is not recorded yet ({why}). It will be once the journal can be written, unless the service is restarted before that; look at the task before you try again"
     self retryRefused: "the journal can't be read or written ({why}); the task goes on once it can"
     self.awaiting := #backoff
     Timer
@@ -1434,6 +1509,7 @@ typed Server subclass: Task
       notAsked: "the question is not recorded, since task {self.taskId} is held now: {self.heldFor}"
     self stopNotRecorded: "it is not recorded, since task {self.taskId} is held now: {self.heldFor}"
     self notReturned: "it is not recorded, since the journal of task {self.taskId} has to be looked at: {self.heldFor}"
+    self notAllowed: "it is not recorded, since the journal of task {self.taskId} has to be looked at: {self.heldFor}"
     // So the same answer can be given again.
     self.taken := nil
     self.position := found isNil ifTrue: [TaskState forTask: self.taskId] ifFalse: [found]
@@ -1819,7 +1895,8 @@ typed Server subclass: Task
   /// Sends a turn to the run of its session, or first gets that run going.
   askFor: x :: SendTurn -> Nil =>
     self.run isNil ifFalse: [
-      self.runSession =:= x session ifFalse: [
+      // Without tokens it ends too, and the task is held once it is gone.
+      (self.runSession =:= x session and: [self isBudgetUsedUp not]) ifFalse: [
         self endRun
         ^nil
       ]
@@ -2083,6 +2160,7 @@ typed Server subclass: Task
   /// after a restart it is simply done again.
   checkClaim: x :: CheckClaim -> Nil =>
     self endRun ifFalse: [^nil]
+    self hasTokensLeft ifFalse: [^nil]
     made := self resultStepFor: x
     made isError ifTrue: [^self waitFor: made error]
     step := made unwrap
@@ -2532,6 +2610,7 @@ typed Server subclass: Task
   /// comes back here.
   mayLaunch: worker :: String -> Boolean =>
     self.leaving isNil ifFalse: [^false]
+    self hasTokensLeft ifFalse: [^false]
     limit := self.settings maxAttempts
     // A resume that was refused and the attempt after it count as one.
     refused := self.sessionLost and: [self.position resumed]
