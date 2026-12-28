@@ -881,7 +881,9 @@ the JSON API and only by POST with the form token. Cancelling is confirmed on a 
 journal has no record of a hold, so a retry also names what the task was held for, and
 the resume of a mission why it was paused.
 
-What a held task needs (`HeldTurn`) is computed from the reason of the hold and the last `CheckEnded`, on each look.
+What a held task needs (`HeldTurn`) is computed from the cause of the hold (`HoldCause`) and the last `CheckEnded`, on each
+look. The cause is a value beside the sentence that a person reads, and nothing is decided by that sentence. Only a
+task that was held when an earlier build was updated with `:sync` has none, so `EarlierHold` reads it from that build's words.
 `MachineFault` recognises a fault of the machine by the words of the programs that report it, and by the exit
 status. Only whole lines that look like theirs count, near the end of the output, as a project's own tests can print the
 same words. Anything else is shown as it is, without a cause.
