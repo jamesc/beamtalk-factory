@@ -1,4 +1,4 @@
-You are reviewing a pull request for beamtalk-factory: a runtime for software factories defined by the Open Factory
+You are reviewing a pull request for beamtalk-willow: a runtime for software factories defined by the Open Factory
 Spec. It runs agent sessions in workspaces, keeps a durable journal per task, and restarts tasks after a crash.
 
 BeamTalk is a Smalltalk-inspired language that compiles to the BEAM (Erlang VM). This is a
