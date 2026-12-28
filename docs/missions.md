@@ -203,6 +203,7 @@ service and not by an agent.
 | `tasks` | twice the plan | the mission pauses |
 | `tokens` | none | the mission pauses |
 | `FACTORY_MAX_RUNS` | 4, as today | for all tasks together |
+| `FACTORY_DAY_TOKENS`, `FACTORY_WEEK_TOKENS` | none | the mission goes on, but its tasks wait until there are more |
 
 - **`atOnce` counts tasks that aren't met or over with**, so also pull requests that wait
   for you. Otherwise a campaign would open 40 of them overnight. With 3 of 4 slots, a task

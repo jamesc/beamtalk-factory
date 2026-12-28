@@ -50,6 +50,9 @@
 /// has seen that (`seen:`). It is no record, as a closed task takes none, and as an older
 /// build could not read a new kind. One of a mission has none: the mission asks about it.
 ///
+/// For the budget of the factory it says what all tasks have used in the last week, from the
+/// states that it has anyway. `budget.json` has what is in none of them: see `BudgetRecord`.
+///
 /// ## Examples
 /// ```beamtalk
 /// j := Journal spawnWith: #{#dataDir => "/tmp/journal-demo"}
@@ -488,6 +491,75 @@ typed Actor subclass: Journal
   /// Files that did not read cleanly at the last `reload`.
   faults -> List(JournalFault) => self.faults
 
+  // --- The budget of the factory ---
+  budgetFile -> String => self.dataDir ++ "/budget.json"
+
+  /// What all tasks have used in the last week, also those that were removed, and what people
+  /// gave the factory besides its settings.
+  spentThisWeek -> Tuple(SpentHours, List(BudgetRaise)) =>
+    first := FactoryBudget firstHourAt: Time nowMs
+    record := (BudgetRecord read: self budgetFile) match: [
+      Result ok: found -> found;
+      Result error: why -> [
+        Logger warning: "journal: {self budgetFile} can't be read, so what removed tasks have used is not known: {why}"
+        BudgetRecord new withRemoved: #{
+          "" => (SpentHours new withGapIn: (SpentHours hourOf: Time nowMs))
+        }
+      ] value
+    ]
+    // One of a task that is still there was to be removed, and is counted with the task.
+    gone := record removed keys reject: [:id | self.index includesKey: id]
+    removed := gone
+      inject: SpentHours new
+      into: [:sum :id | sum + ((record removed at: id) from: first)]
+    spent := self.index keys
+      inject: removed
+      into: [:sum :id | sum + ((self hoursOf: id since: first) from: first)]
+    {spent, record raises}
+
+  /// The state that an earlier build made doesn't have them. It is made anew once, unless the
+  /// file is older than all that is asked for.
+  hoursOf: task :: String since: first :: Integer -> SpentHours =>
+    known := self recordedHoursOf: task
+    known isNil ifFalse: [^known]
+    changed := File lastModified: (Journal pathIn: self.dataDir task: task)
+    isOld := changed match: [
+      Result ok: at :: DateTime -> (SpentHours hourOf: at asTimestamp * 1000) < first;
+      _ -> false
+    ]
+    isOld ifTrue: [^SpentHours new]
+    self eventsAnew: task
+    (self recordedHoursOf: task) ifNil: [SpentHours new withGapIn: (SpentHours hourOf: Time nowMs)]
+
+  recordedHoursOf: task :: String -> SpentHours | Nil =>
+    spend := (self.index at: task) spend
+    spend isNil ifTrue: [nil] ifFalse: [spend hours]
+
+  /// Notes that the factory may use `more` tokens. Raises `resource_error` if that can't be
+  /// written.
+  allow: more :: Integer by: asker :: Asker -> BudgetRaise =>
+    raise := BudgetRaise of: more by: asker at: Time nowMs
+    (self noteForBudget: [:r :: BudgetRecord | r withRaises: (r raises add: raise)]) match: [
+      Result ok: _ -> raise;
+      Result error: why ->
+        Error
+          signalKind: #resource_error
+          class: #Journal
+          selector: #allow:by:
+          hint: "the factory gets no more tokens: {why}"
+    ]
+
+  noteForBudget: change :: Block(BudgetRecord, BudgetRecord) -> Result(Nil, String) =>
+    first := FactoryBudget firstHourAt: Time nowMs
+    (BudgetRecord read: self budgetFile) match: [
+      Result ok: record -> [
+        next := (change value: record) from: first
+        JournalWriter replace: self budgetFile with: "{Json generate: next asJson}\n"
+      ] value;
+      Result error: why ->
+        Result error: "{self budgetFile} can't be read: {why}. It has the tokens that removed tasks have used; delete the file if this doesn't matter"
+    ]
+
   // --- Removing ---
 
   /// Has the greatest number of the tasks that were removed.
@@ -537,6 +609,15 @@ typed Actor subclass: Journal
     ]
     number > self removedNumber ifTrue: [
       self removing: task needs: (JournalWriter replace: self numberFile with: "{number}\n")
+    ]
+    hours := (self hoursOf: task since: (FactoryBudget firstHourAt: Time nowMs))
+      from: (FactoryBudget firstHourAt: Time nowMs)
+    hours isEmpty ifFalse: [
+      self
+        removing: task
+        needs: (self
+          noteForBudget: [:r :: BudgetRecord | r withRemoved: (r removed at: task put: hours)]
+        )
     ]
     path := Journal pathIn: self.dataDir task: task
     beside := #(".corrupt.tmp", ".corrupt", ".tmp", ".unseen.tmp", ".unseen")

@@ -590,17 +590,49 @@ typed Server subclass: Task
     budget := self budget
     budget notNil and: [budget isUsedUp]
 
+  /// Whether a run that is there may have one more turn. The one under way always ends.
+  mayTakeATurn -> Boolean =>
+    self isBudgetUsedUp ifTrue: [^false]
+    self.asked notNil or: [self factoryObjection isNil]
+
   /// Asked before every turn of an agent and every check of the foreman. Holds the task if no
   /// tokens are left. What costs none goes on: exit checks, gates and pushes.
   hasTokensLeft -> Boolean =>
     budget := self budget
-    (budget isNil or: [budget isUsedUp not]) ifTrue: [^true]
+    (budget isNil or: [budget isUsedUp not]) ifTrue: [^self hasFactoryTokensLeft]
     name := self number ifNil: [self.taskId]
     self
       holdFor: "its budget is used up: {budget summary}"
       action: "give it more tokens, such as with `factory retry {name} --tokens 2M`, or cancel it"
     self.atBudget := true
     false
+
+  /// If all tasks together have used up the budget of the factory, this one waits until there is
+  /// more, and nobody has to do anything for that.
+  hasFactoryTokensLeft -> Boolean =>
+    self factoryObjection match: [
+      {why, ms} -> [
+        self waitFor: why thenAfter: ms
+        false
+      ] value;
+      _ -> true
+    ]
+
+  /// Why no turn of an agent may begin now, whichever task it is for, and after how many
+  /// milliseconds to look again. Nil if one may.
+  factoryObjection -> Tuple(String, Integer) | Nil =>
+    self.settings limitsTheFactory ifFalse: [^nil]
+    (Result tryDo: [FactoryBudget of: self.settings from: self.journal]) match: [
+      Result ok: budget :: FactoryBudget ->
+        budget isUsedUp
+          ifTrue: [{budget waiting, budget moreFrom - Time nowMs max: 1000}]
+          ifFalse: [nil];
+      Result error: e ->
+        {
+          "it is not known whether the budget of the factory is used up, since the journal says: {e hint ifNil: [e message]}",
+          self.settings backoff initialInterval
+        }
+    ]
 
   /// One that an earlier build made has no such field.
   isAtBudget -> Boolean =>
@@ -993,6 +1025,10 @@ typed Server subclass: Task
       ^self
         noAnswerTo: open
         because: "it was sent {open tries} times, and each time the service or the agent was stopped before the answer"
+    ]
+    self factoryObjection match: [
+      {why, _} -> ^self noAnswerTo: open because: "{why}; ask again then";
+      _ -> nil
     ]
     (self questionSpec: open) match: [
       nil -> [
@@ -1934,8 +1970,8 @@ typed Server subclass: Task
   /// Sends a turn to the run of its session, or first gets that run going.
   askFor: x :: SendTurn -> Nil =>
     self.run isNil ifFalse: [
-      // Without tokens it ends too, and the task is held once it is gone.
-      (self.runSession =:= x session and: [self isBudgetUsedUp not]) ifFalse: [
+      // Without tokens it ends too, and the task is held, or waits, once it is gone.
+      (self.runSession =:= x session and: [self mayTakeATurn]) ifFalse: [
         self endRun
         ^nil
       ]
