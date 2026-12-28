@@ -311,11 +311,11 @@ program that plays one, and the keys are made up.
 |---|---|---|---|
 | `setup` twice, beside another app that has port 8630 | yes | yes | yes |
 | `kill -9` of the service, a clean stop, open tasks go on | yes | yes | yes |
-| Update, back, and an update that doesn't start | yes | yes | not yet |
-| Backup, restore, copies to a share that comes and goes | yes | yes | not yet |
-| The disk full, the nightly run | yes | yes | not yet |
-| `uninstall`, and all else is as before | yes | yes | not yet |
-| Reboot | of the container | no | not yet |
+| Update, back, and an update that doesn't start | yes | yes | yes |
+| Backup, restore, copies to a share that comes and goes | yes | yes | yes |
+| The disk full, the nightly run | yes | yes | yes |
+| `uninstall`, and all else is as before | yes | yes | yes, but for `dpkg`, which setup had updated for a package |
+| Reboot | of the container | no | **yes, a real one** |
 | Agents don't reach Docker's apps, and they weren't restarted | no | yes | no |
 | `just ci-changed` with Beamtalk's real definition and tools | no | yes | no |
 
@@ -325,4 +325,4 @@ What wasn't tried:
 - **Real accounts**: no agent of Claude or Codex worked on a server that this script had made, and no key was a real one.
 - **A real NAS.** The share was a file system that was mounted and unmounted.
 - **A server that has been in use for years**, with a firewall such as `ufw`, or another version of Ubuntu.
-- **Weeks.** The longest run was an hour.
+- **Weeks.** The longest run was two hours.
