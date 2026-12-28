@@ -308,7 +308,7 @@ there is also nothing to put under `x-willow`.
 | #7407 | 17 hours | 59 | never | 2, the second after a review |
 | #7453 | 17 hours | 58 | never | 1 |
 
-- **For step 1 that is evidence against hurry.** Each was merged just as it was pushed last. I merged each branch with every commit on `main` from its start to the merge: there was no conflict at any time. Three are few, though, and small.
+- **For step 1 that is evidence against hurry.** Each was merged just as it was pushed last. I merged each branch, as it was at the end, with every later commit on `main` up to its merge: there was no conflict at any time. Three are few, though, and small.
 - **The way back works.** The review of #7407 found a case that the first commit had missed. The work went from `verify` back to `build` once, and the second commit says what was found and tests it.
 - **No count was near its limit** by what the commits show. Six is far away from that.
 - **Not known yet:** whether a check turned red or a review came while they waited for the merge, when each was opened, and how often work went back before the first push. The commits don't show that; GitHub and the journals do.
