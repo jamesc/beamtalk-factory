@@ -1,0 +1,69 @@
+name: trial-signin
+on: {push: {branches: [throwaway/bt-7264-signin]}}
+permissions: {contents: read}
+jobs:
+  signin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: set up
+        run: |
+          sudo cp -r "$PWD" /root/f; sudo git config --system --add safe.directory '*'
+          sudo git -C /root/f checkout -q -B trial
+          sudo mkdir -p /etc/factory; printf 'FACTORY_REPO=/root/f\nFACTORY_REF=trial\nDISK_GB=40\nMEMORY_GB=9\n' | sudo tee /etc/factory/server.conf
+          docker run -d --name web -p 7070:80 nginx:alpine
+          sudo /root/f/server/factory-server --yes setup >/tmp/setup.log 2>&1 || { tail -60 /tmp/setup.log; exit 1; }
+          dpkg -l podman uidmap catatonit netavark aardvark-dns slirp4netns passt | tail -7; grep factory /etc/subuid /etc/subgid; ls -la /run/user
+          sudo apt-get purge -y -q podman buildah skopeo uidmap catatonit netavark aardvark-dns slirp4netns passt conmon crun containernetworking-plugins 2>&1 | grep -i remov
+      - name: the image, with the owner's commands
+        run: |
+          sudo iptables-save | grep -v "^#" | sed 's/\[.*//' >/tmp/before; sudo nft list tables >/tmp/tables
+          sudo factory-server try-sign-in ghcr.io/jamesc/beamtalk-dev@sha256:341d74941dcf7212fdb74de34a8b364dc167e670ed22f973cc205672f80ae2ab </dev/null || true
+          sudo systemctl stop factory; sudo nft delete table inet factory_server; sudo df -BM /srv/factory
+          time (echo made-up-token | sudo factory-server --yes try-sign-in ghcr.io/jamesc/beamtalk-dev@sha256:341d74941dcf7212fdb74de34a8b364dc167e670ed22f973cc205672f80ae2ab || true)
+          sudo df -BM /srv/factory; sudo nft list tables; sudo systemctl start factory; sudo flock -n /var/lib/factory-server/lock echo lock is free
+      - name: images
+        if: always()
+        run: |
+          cd /; sudo -u factory -H env -i PATH=/usr/bin:/bin HOME=/srv/factory/home XDG_RUNTIME_DIR=/run/user/$(id -u factory) podman images; sudo du -sh /srv/factory/home/.local/share/containers; df -h /srv/factory; sudo journalctl -k --no-pager | grep -i "oom" | tail -3
+      - name: the trial, against the real host with a made-up token
+        if: always()
+        run: |
+          set +e; cd /; ls /opt/factory/current/scripts
+          echo "== with XDG_RUNTIME_DIR"; echo made-up-token | sudo factory-server try-sign-in tools; echo "exit $?"
+      - name: the trial, against a stand-in
+        if: always()
+        run: |
+          set +e; mkdir /tmp/si; cp claude_stand_in.py /tmp/si; chmod -R a+rX /tmp/si; cd /
+          P() { sudo -u factory -H env -i PATH=/usr/bin:/bin HOME=/srv/factory/home XDG_RUNTIME_DIR=/run/user/$(id -u factory) "$@"; }
+          cat >/tmp/si/A <<'F'
+          FROM docker.io/library/debian:trixie-slim
+          RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3 openssl && rm -rf /var/lib/apt/lists/*
+          COPY claude_stand_in.py /stand-in/s.py
+          WORKDIR /stand-in
+          RUN openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=stand-in CA" -keyout ca.key -out ca.pem && openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=stand-in" -CA ca.pem -CAkey ca.key -addext "basicConstraints=critical,CA:FALSE" -addext "subjectAltName=DNS:api.anthropic.com" -keyout host.key -out host.pem
+          CMD ["python3", "s.py"]
+          F
+          cat >/tmp/si/B <<'F'
+          FROM localhost/si AS s
+          FROM localhost/factory-nono:latest
+          USER 0
+          COPY --from=s /stand-in/ca.pem /s.pem
+          RUN cat /s.pem >>/etc/ssl/certs/ca-certificates.crt
+          USER 1000:1000
+          F
+          chmod -R a+rX /tmp/si; P podman build -q -t localhost/si -f /tmp/si/A /tmp/si; P podman build -q -t localhost/nono-si -f /tmp/si/B /tmp/si; P podman pull -q ghcr.io/linuxcontainers/alpine:latest
+          P podman network create --ignore --opt=isolate=true factory-outside
+          P podman run -d --name si --network factory-outside localhost/si; sleep 2
+          ip=$(P podman inspect --format '{{(index .NetworkSettings.Networks "factory-outside").IPAddress}}' si); echo "ip $ip"
+          echo made-up-token | sudo FACTORY_TRY_NONO=localhost/nono-si:latest FACTORY_TRY_UPSTREAM=$ip:9100 factory-server try-sign-in tools; echo "exit $?"
+          P podman logs si | sort | uniq -c
+      - name: afterwards
+        if: always()
+        run: |
+          set +e; cd /; docker ps; curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:7070/; sudo iptables-save | grep -v "^#" | sed 's/\[.*//' | diff /tmp/before - && echo docker rules same; sudo nft list tables | diff /tmp/tables -
+          sudo -u factory -H env -i PATH=/usr/bin:/bin HOME=/srv/factory/home XDG_RUNTIME_DIR=/run/user/$(id -u factory) podman ps -a; systemctl list-unit-files | grep podman; systemctl is-active factory; sudo factory-server check | tail -15; sudo nft list table inet factory_server | grep counter
+          (cd / && sudo -u factory -H env -u XDG_CONFIG_HOME -u XDG_DATA_HOME XDG_RUNTIME_DIR=/run/user/$(id -u factory) podman system reset --force); echo "reset $?"; sudo ls -A /srv/factory/home/.local/share/containers; sudo loginctl disable-linger factory; sleep 2; df -h /srv/factory; systemctl is-active factory
+          sudo factory-server --yes uninstall 2>&1 | tail -12; id factory; ls /var/lib/systemd/linger; grep factory /etc/subuid; mount | grep factory; losetup -a
