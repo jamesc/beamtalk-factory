@@ -312,7 +312,8 @@ sudo factory-server try-sign-in ghcr.io/jamesc/beamtalk-dev@sha256:341d74941dcf7
 ```
 
 1. **It asks, then prepares Podman:** the packages `podman`, `uidmap` and `catatonit` with what they need, and "lingering", which lets the user `factory` have programs without being logged in.
-2. **It makes the image** `tools` from the published one with Beamtalk's tools: @@TIME@@. The service goes on meanwhile. A digest is deleted after three months; the newest is on the page of
+   If `passwd` and `login` are older than `uidmap`, they are updated with it, and stay so.
+2. **It makes the image** `tools` from the published one with Beamtalk's tools: with a fast connection the whole command took 97 seconds, and 5.3 GB of the factory's disk. The service goes on meanwhile. A digest is deleted after three months; the newest is on the page of
    [beamtalk-dev](https://github.com/jamesc/beamtalk/pkgs/container/beamtalk-dev). `factory image build tools --from jamesc/beamtalk` makes the image without it, in 4 to 10 minutes and with 10 GB. Then it is `try-sign-in tools`.
 3. **It asks for the token** of `claude setup-token` and shows nothing while you paste. It ends with `It works`, or with what Claude said. With a wrong token that is `401 Invalid bearer token`: everything on the way works then, and only the token doesn't.
 
