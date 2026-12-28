@@ -1,0 +1,299 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What has happened to a task whose results are checked: in which stage, who, and what. Each
+/// result comes first, at the time when its agent gave it, and then what was found about it.
+TestCase subclass: TaskHistoryTest
+
+  /// A journal that the service has written, with one accepted result for each of two stages.
+  recorded =>
+    text := (File readAll: "test/fixtures/journals/pr195_2.jsonl") unwrap
+    (text trim split: "\n") collect: [:line | (JournalEvent decode: line) unwrap]
+
+  historyOf: events =>
+    (events inject: TaskStory new into: [:story :e | story applying: e]) history
+
+  stage: line =>
+    line stage isNil ifTrue: [""] ifFalse: ["{line stage name} {line stage visit}"]
+
+  told: events =>
+    (self historyOf: events) lines collect: [:l | {self stage: l, l who, l what}]
+
+  /// The task up to its stage `plan`, which is entered at 1000, then `events`. Each is one second
+  /// after the one before.
+  planned: events =>
+    first := (self recorded take: 13) collect: [:e | e withTimestamp: 1000]
+    at := 1000
+    first ++ (events collect: [:e |
+        at := at + 1000
+        e withTimestamp: at
+      ]
+      )
+
+  gave: text =>
+    plain := JournalEvent
+      runTurnCompleted: "plan-1"
+      turn: 1
+      usage: #{"inputTokens" => 1, "outputTokens" => 1, "totalTokens" => 2}
+      transcript: nil
+      text: "{text}\n```json\n\{""verdict"": ""ready"", ""files"": \{""change"": [], ""new"": []}}\n```"
+    plain asked: #stage stage: "plan"
+
+  by: who decided: decision why: reason =>
+    JournalEvent resultChecked: "plan" by: who decision: decision reason: reason more: #{}
+
+  done: text =>
+    JournalEvent stageCompleted: "plan" outputs: #{"text" => text, "verdict" => "ready"}
+
+  read: more =>
+    JournalEvent issuesRead: "plan" attempt: 1 issues: #(#{"issue" => "ENG-7"} merge: more)
+
+  /// Without what came before the stage `plan`, and without the stage.
+  toldOfPlan: events =>
+    ((self historyOf: (self planned: events)) lines drop: 4) collect: [:l | {l who, l what}]
+
+  testWhatTheServiceHasWritten =>
+    self
+      assert: (self told: self recorded)
+      equals: #(
+        {"look 1", "service", "Could not read ENG-7: Linear refused that"},
+        {"look 1", "helper", "Seen. What is asked for: An export."},
+        {"look 1", "foreman", "Accepted"},
+        {"record 1", "service", "Linear ENG-7: the status: Backlog → In Progress"},
+        {"plan 1", "helper", "Step 1."},
+        {"plan 1", "foreman", "Accepted"},
+        {"", "service", "Done"}
+      )
+
+  testWhatItProposesForTheIssueHasToBeUnfolded =>
+    lines := (self historyOf: self recorded) lines
+    result := lines detect: [:l | l isResult]
+    self assert: (result whole includesSubstring: "seenStatus")
+
+  testAResultThatWasSentBackIsShown =>
+    events := #(
+      (self gave: "Step 1."),
+      (self by: #service decided: #back why: "a.txt isn't there"),
+      (self gave: "Step 2."),
+      (self by: #foreman decided: #back why: "No test."),
+      (self gave: "Step 3."),
+      (self by: #foreman decided: #accept why: "It holds."),
+      (self done: "Step 3.")
+    )
+    self
+      assert: (self toldOfPlan: events)
+      equals: #(
+        {"helper", "Step 1."},
+        {"service", "Sent back: a.txt isn't there"},
+        {"helper", "Step 2."},
+        {"foreman", "Sent back: No test."},
+        {"helper", "Step 3."},
+        {"foreman", "Accepted"}
+      )
+    // At the time when the agent gave it, not when it was looked at.
+    lines := (self historyOf: (self planned: events)) lines drop: 4
+    self assert: (lines collect: [:l | l at]) equals: #(2000, 3000, 4000, 5000, 6000, 7000)
+
+  testTheSameResultTwiceHasTwoLines =>
+    once := #((self gave: "Step 1."), (self by: #foreman decided: #back why: "No test."))
+    self assert: (self toldOfPlan: once ++ once) size equals: 4
+
+  /// The foreman could not say anything the first time, and looks once more. The owner's words
+  /// then changed what the stage hands over.
+  testTwoLooksAtOneResult =>
+    events := #(
+      (self gave: "Step 1."),
+      (self by: #foreman decided: #unusable why: "no object"),
+      (self by: #foreman decided: #owner why: "Is it wanted?"),
+      (self done: "Step 1, as the owner said.")
+    )
+    self
+      assert: (self toldOfPlan: events)
+      equals: #(
+        {"helper", "Step 1, as the owner said."},
+        {"foreman", "Gave an answer that can't be used: no object"},
+        {"foreman", "Leaves it to you: Is it wanted?"}
+      )
+
+  testWhatAPersonAskedMeanwhileComesAfterTheResult =>
+    events := #(
+      (self gave: "Step 1."),
+      (JournalEvent stopAsked: "plan" by: (Asker unnamedThrough: "willow")),
+      (self by: #foreman decided: #accept why: "")
+    )
+    self
+      assert: (self toldOfPlan: events)
+      equals: #(
+        {"helper", "Step 1."},
+        {"you", "Asked it to pause after this stage"},
+        {"foreman", "Accepted"}
+      )
+
+  testAResultThatNobodyLookedAt =>
+    self
+      assert: (self toldOfPlan: #(self gave: "Step 1."))
+      equals: #()
+    self
+      assert: (self toldOfPlan: #(self gave: "Step 1.", self done: "Step 1."))
+      equals: #({"helper", "Step 1."})
+    self
+      assert: (self toldOfPlan: #(self gave: "Step 1.", JournalEvent taskFailed: "no luck"))
+      equals: #({"helper", "Step 1."}, {"service", "Failed: no luck"})
+
+  testOnlyAnIssueThatSaysSomethingNewHasALine =>
+    first := #{"text" => "a", "sum" => "1"}
+    events := #(
+      self read: first,
+      self read: #{"sum" => "1"},
+      self read: #{"text" => "b", "sum" => "2"}
+    )
+    self
+      assert: (self toldOfPlan: events)
+      equals: #({"service", "Read ENG-7 again, as it was changed"})
+
+  testTheOldestLinesGoFirst =>
+    many := (1 to: TaskHistory most) asList
+      flatMap: [:n | #((self gave: "Step {n}."), (self by: #foreman decided: #back why: "No {n}."))]
+    history := self historyOf: (self planned: many)
+    self assert: history lines size equals: TaskHistory most
+    self assert: history hidden equals: 4 + TaskHistory most
+    self assert: history lines last what equals: "Sent back: No {TaskHistory most}."
+
+  /// They count up in one line, until one fails.
+  testChecksStandTogether =>
+    check := CheckResult new: #{#run => "just a", #result => #passed, #directory => "app"}
+    entry := check withEntry: true
+    events := #(
+      (entry eventIn: "plan"),
+      (entry withRun: "just b" |> eventIn: "plan"),
+      (check eventIn: "plan"),
+      (check withResult: #failed |> withExitStatus: 1 |> eventIn: "plan"),
+      (check eventIn: "plan")
+    )
+    self
+      assert: (self toldOfPlan: events)
+      equals: #(
+        {"service", "Checks before starting: just a passed, just b passed"},
+        {
+          "service",
+          "Checks before moving on: just a passed, just a in app failed with exit status 1"
+        },
+        {"service", "Checks before moving on: just a passed"}
+      )
+
+  testTheCheckThatRunsStandsWithThoseBefore =>
+    entry := CheckResult new: #{#run => "just a", #result => #passed, #entry => true}
+    events := self planned: #(entry eventIn: "plan")
+    story := events inject: TaskStory new into: [:s :e | s applying: e]
+    split := [:isEntry |
+      running := CheckActivity new: #{#command => "just b", #entry => isEntry}
+      {before, line} := story history splitFor: running of: story
+      {before lines size, line what, line stage name}
+    ]
+    self
+      assert: (split value: true)
+      equals: {4, "Checks before starting: just a passed, just b is running", "plan"}
+    self
+      assert: (split value: false)
+      equals: {5, "Checks before moving on: just b is running", "plan"}
+
+  testWhatIsUnfolded =>
+    long := ("A <b>long</b> plan. " repeat: 40) trim
+    html := [:decision :text |
+      events := #((self gave: text), (self by: #foreman decided: decision why: "Why <i>so</i>."))
+      HistoryList of: (self historyOf: (self planned: events)) now: #()
+    ]
+    accepted := html value: #accept value: long
+    self assert: (accepted
+      includesSubstring: "<summary>Accepted</summary><p>Why &lt;i&gt;so&lt;/i&gt;.</p>"
+    )
+    self assert: (accepted
+      includesSubstring: "<summary>Show all of it</summary><pre>A &lt;b&gt;long&lt;/b&gt; plan."
+    )
+    self deny: (accepted includesSubstring: "<b>long")
+    back := html value: #back value: "Short."
+    self assert: (back includesSubstring: "<span>Sent back: Why &lt;i&gt;so&lt;/i&gt;.</span>")
+    // The line of `look` has more to unfold.
+    plan := (back split: "<h3><b>plan</b></h3>") last
+    self deny: (plan includesSubstring: "<summary>")
+
+  testCodeHasNoBackticks =>
+    html := [:decision |
+      why := "`a.txt` isn't there."
+      events := #((self gave: "Step 1."), (self by: #service decided: decision why: why))
+      HistoryList of: (self historyOf: (self planned: events)) now: #()
+    ]
+    self assert: ((html value: #back) includesSubstring: "<span>Sent back: a.txt isn&#39;t there.")
+    self assert: ((html value: #accept) includesSubstring: "<p>a.txt isn&#39;t there.</p>")
+
+  testThePageNamesAStageOnce =>
+    html := HistoryList of: (self historyOf: self recorded) now: #()
+    #("look", "record", "plan")
+      do: [:name | self assert: (html split: "<h3><b>{name}</b></h3>") size equals: 2]
+    self assert: (html includesSubstring: "Linear <a href=""https://linear.app/acme/issue/ENG-7"">ENG-7</a>: the status"
+    )
+    self assert: (html includesSubstring: "<p class=""started"">Started <time")
+    self
+      assert: (HistoryList of: TaskHistory new now: #())
+      equals: "<h2>What happened</h2><ol class=""history""></ol>"
+
+  /// The stage around is seen once for those that follow each other in it, and a second visit is a
+  /// block of its own.
+  testStagesInAnotherOne =>
+    line := [:name :visit |
+      place := StoryStage new: #{#name => name, #around => "build", #visit => visit}
+      StoryLine who: "coder" what: "x" at: 0 |> withStage: place
+    ]
+    lines := #(
+      line value: "note" value: 1,
+      line value: "code" value: 1,
+      line value: "code" value: 2
+    )
+    html := HistoryList of: (TaskHistory new withLines: lines) now: #()
+    #(
+      "<h3><span class=""around"">build<i>: </i></span><b>note</b></h3>",
+      "<h3><span class=""around same"">build<i>: </i></span><b>code</b></h3>",
+      "<b>code</b><small>2nd time</small></h3>"
+    )
+      do: [:part | self assert: (html includesSubstring: part)]
+
+  /// The checks before moving on are checks of what the agent has said.
+  testAResultComesBeforeItsChecks =>
+    failed := CheckResult new: #{#run => "just a", #result => #failed, #exitStatus => 1}
+    events := #(
+      (self gave: "Step 1."),
+      (failed eventIn: "plan"),
+      (self gave: "Step 2."),
+      (failed withResult: #passed |> eventIn: "plan"),
+      (self by: #foreman decided: #accept why: ""),
+      (self done: "Step 2.")
+    )
+    self
+      assert: (self toldOfPlan: events)
+      equals: #(
+        {"helper", "Step 1."},
+        {"service", "Checks before moving on: just a failed with exit status 1"},
+        {"helper", "Step 2."},
+        {"service", "Checks before moving on: just a passed"},
+        {"foreman", "Accepted"}
+      )
+    // Also while the first of them runs.
+    story := (self planned: (events take: 1)) inject: TaskStory new into: [:s :e | s applying: e]
+    running := CheckActivity new: #{#command => "just a"}
+    {before, _} := story history splitFor: running of: story
+    self assert: before lines last what equals: "Step 1."
+
+  testAnIssueWithNothingToChange =>
+    issue := #{
+      "tracker" => "Linear",
+      "key" => "ENG-7",
+      "url" => "https://l/ENG-7",
+      "written" => #(),
+      "failed" => #()
+    }
+    event := JournalEvent
+      stageCompleted: "plan"
+      outputs: #{"text" => "Linear, issue ENG-7", "issue" => issue}
+    self
+      assert: (self toldOfPlan: #(event))
+      equals: #({"service", "Linear ENG-7: nothing to change"})
