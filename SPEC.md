@@ -500,7 +500,8 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    the copy, and git computes all ids again. The user's git settings and hooks don't count
    either. `PushLimits` bounds what an agent could blow up.
 2. **Refuse** commits without common history or with a known secret in a name or message,
-   and changes below `.github/workflows` in any commit, unless the entry allows them.
+   and changes of what the host runs by itself in any commit (`FlowFiles`: `.github/workflows`, or the
+   files of GitLab's CI configuration), unless the entry allows them.
    What an agent can mend (`PushRefusal`) becomes the stage's output, so that the
    blueprint can send the work back; after two returns in a row, and for anything else,
    the task is held.
@@ -533,8 +534,34 @@ Each failure says first whether the commit is pushed. If the push failed or didn
 the job asks the remote for the branch, since an earlier try may have got further.
 
 A `PushJob` does this in a process of its own. After a crash all of it is done again, which
-changes nothing that was already done. A host is behind the protocol `CodeForge`; GitHub is
-the only one so far, GitLab is meant to follow.
+changes nothing that was already done. A host is behind the protocol `CodeForge`.
+
+**Which host.** `CodeForges` has them all and finds one by the `codeForge` of a repository, or by the address of a pull
+request. `github.com` and `gitlab.com` are known. Another server is only what the operator's permissions file says under
+`codeForges`: the definition has its name, never its address, so no definition can send a token anywhere. A repository's
+name has its host in front (`RepositoryName`), except on GitHub, so entries and journals from before mean the same.
+Both hosts share the requests (`ForgeApi`), the paging (`ForgeReader`), the choice among pull requests (`FoundPulls`) and
+the words (`ForgeTerms`). `ForgeApi` sends the token to the configured address and follows no redirect with it.
+
+**GitLab** differs in this:
+
+- *The CI configuration* is not one directory. `GitLabIncludes` starts from the project's first file and follows what it
+  includes from the same project. It reads commits that are on the target branch already: a file that only the agent's
+  commits include needs a change in one of those, which counts itself. If a file isn't plain, all YAML files count.
+- *Checks* (`GitLabPipeline`) are the jobs of `head_pipeline`, if its commit is the last one or, for merged results, has that as a
+  parent. GitLab requires a whole pipeline and no names, so what only the pipeline says is a check of its own: that its
+  configuration can't be read, that one which it started failed, or that more is to come.
+- *Much comes late.* Pipelines start on many events, so another unfinished one of the same commit is waited for, and green takes two
+  looks in a row; what the first one saw is in `SeenAnswers` and dies with the watch. Jobs behind a manual one count as passed,
+  since nobody may ever start it. What GitLab wants besides (`detailed_merge_status`, `GitLabHold`) becomes `PullLook holds`: a reason to
+  wait, never to send the work back. `PullVisit` knows no more than that text, so a verdict that arrives in another way could give it too.
+- *Discussions* (`GitLabTalk`) are resolved with one call and answered with another. A review has neither a text nor a time in the
+  API, so the reviewer's last comment that stands alone is taken for it, and a newer one makes the review new.
+- *Who may write* is a member with the access level 30 or more. Notes don't say whether their author is a bot, so each is
+  looked up; the login of a bot gets GitHub's `[bot]`, which no name on GitLab can have.
+- *Quick actions*: an agent's line that begins with `/` would be a command, so it gets a backslash.
+- *A job is run again* only if it never had a runner, or its runner failed before the script began, and only if it is the
+  first of its name in the pipeline.
 
 What stays: a pushed branch can run code in the repository's CI, and what runs outside a
 sandbox, such as setup commands, MCP servers and an agent's tests, can answer the question, and read the token in the environment of the
@@ -602,7 +629,7 @@ comment gets into the text of a new pull request only if it is plainly one of `h
 **Older tasks and journals.** The blueprint of a new task has `issueWrite` at its stages, which an older build ignores, so the
 format of the journal stays. A task whose blueprint lacks it and whose worker is one of the service now completes the stage without writing, and says so.
 
-**GitLab** is not built. The protocol was compared with what its issues have:
+**GitLab's issues** are not built, only its [merge requests](#pushing-finished-work). The protocol was compared with what they have:
 
 - *Status*: open and closed only, in the free edition. `TrackedIssue open` would have the one status "open", so something like "In
   Progress" has to be a label, which the operator would have to name.
@@ -676,7 +703,8 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
 How a task gets there, once the settings are on:
 
 - Before each start of a run or a check, `ContainerLook` asks Podman whether it works for this user, can limit, and has the
-  worker's image and nono's, in the version that `NonoLine` knows. It is an actor of its own, so the task doesn't wait. If
+  worker's image and nono's, in the version that `NonoLine` knows. The worker's has to be made from what the permissions
+  file says; `ImageRegistry` only tells `factory check` whether a published one has a newer `latest`. `ContainerLook` is an actor of its own, so the task doesn't wait. If
   something lacks, the task is held, looks again by itself, and nothing runs outside of a container instead.
 - The id of the image is recorded as `ImagesChosen` before the first start, and the task keeps it to its end.
   `GET /api/service` answers those of all open tasks as `images`, so that `factory image build` deletes none of them.
@@ -883,8 +911,8 @@ Each of these is asked in a process of its own (`MachineLook`) with a time limit
   definition. After a `:sync` to a build that has this, it reads the files again, as an earlier one may have ignored something.
 - A command runs only if the operator's permissions let the worker run it, as for an exit check. A missing
   entry is a line of the list and doesn't refuse the definition: a look at the machine must not stop work.
-- GitHub is asked as `git push` begins, and not by the `permissions` of its API: for a fine-grained token those
-  are the ones of its owner.
+- The host is asked as `git push` begins, and GitHub not by the `permissions` of its API: for a fine-grained token those
+  are the ones of its owner. GitLab is asked for the token's scopes as well.
 - What an agent's program answers can name a person, so only yes, no or unknown leaves `SignInQuestion`. What a command
   prints is masked by its runner, and the whole answer passes `Redaction`.
 - No task waits for a command under `needs`. Only variables and programs hold one (`RunNeeds`).
