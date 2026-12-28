@@ -76,8 +76,17 @@ typed Value subclass: PushClone
   /// The least characters of a value, or of a line of one, that counts as a secret here.
   class secretSize -> Integer => 12
 
-  /// How the refusal of a commit begins that the default branch has already.
-  class nothing -> String => "there is nothing to push"
+  // The statuses with which the scripts here end if they found something themselves. Neither git,
+  // tar nor awk ends with one of these. What a program prints is never searched for that.
+  class tooMuch -> Integer => 90
+
+  class changed -> Integer => 91
+
+  class noFit -> Integer => 92
+
+  class tooLarge -> Integer => 93
+
+  class packedAsChange -> Integer => 94
 
   class newsNameFor: directory :: String -> String =>
     "{directory}-pull-request.bundle"
@@ -296,12 +305,12 @@ typed Value subclass: PushClone
     self checkFiles: self.source gitDir
     limit := self.limits copyBytes
     done := self
-      sh: "from=$1; above=$2; below=$3; to=$4; max=$5; mkdir ""$to"" && cd ""$from"" && if test ""$(pwd -P)"" != ""$(cd ""$above"" && pwd -P)/$below""; then echo ""it was replaced meanwhile""; exit 1; fi && set -- HEAD refs objects && if test -e packed-refs; then set -- ""$@"" packed-refs; fi && \{ COPYFILE_DISABLE=1 tar -cf - ""$@""; echo $? > ""$to.code""; } | head -c ""$max"" > ""$to.tar"" && if test $(wc -c < ""$to.tar"") -ge ""$max""; then echo ""too much""; elif test ""$(cat ""$to.code"")"" = 1; then echo ""it changed""; else test ""$(cat ""$to.code"")"" = 0 && tar -xf ""$to.tar"" -C ""$to""; code=$?; chmod -R u+rwX ""$to"" && exit $code; fi"
+      sh: "from=$1; above=$2; below=$3; to=$4; max=$5; mkdir ""$to"" && cd ""$from"" && if test ""$(pwd -P)"" != ""$(cd ""$above"" && pwd -P)/$below""; then echo ""it was replaced meanwhile""; exit 1; fi && set -- HEAD refs objects && if test -e packed-refs; then set -- ""$@"" packed-refs; fi && \{ COPYFILE_DISABLE=1 tar -cf - ""$@""; echo $? > ""$to.code""; } | head -c ""$max"" > ""$to.tar"" && if test $(wc -c < ""$to.tar"") -ge ""$max""; then exit {PushClone tooMuch}; elif test ""$(cat ""$to.code"")"" = 1; then exit {PushClone changed}; else test ""$(cat ""$to.code"")"" = 0 && tar -xf ""$to.tar"" -C ""$to""; code=$?; chmod -R u+rwX ""$to"" && exit $code; fi"
       with: #(self.source gitDir, self.source above, self.source below, self copied, limit asString)
     #(".tar", ".code") do: [:end | File delete: self copied ++ end]
-    (done output includesSubstring: "too much")
+    done exitCode =:= PushClone tooMuch
       ifTrue: [self no: "the objects of '{self.source name}' are more than {limit} bytes"]
-    (done output includesSubstring: "it changed") ifTrue: [
+    done exitCode =:= PushClone changed ifTrue: [
       self
         raise: #resource_error
         because: "the .git of '{self.source name}' changed while it was copied"
@@ -333,31 +342,32 @@ typed Value subclass: PushClone
     blob := self.limits blobBytes asString
     // The names of large files first, and then what is packed as a change to one of them.
     first := self
-      objects: "NF != 4 \{ print ""no fit""; exit } $2 != ""blob"" && $3 + 0 > most + 0 \{ print ""too large""; exit } $2 == ""blob"" && $3 + 0 > blob + 0 \{ if ($4 ~ /[1-9a-f]/) \{ print ""a change""; exit } print $1 > ""large"" }"
+      objects: "NF != 4 \{ exit {PushClone noFit} } $2 != ""blob"" && $3 + 0 > most + 0 \{ exit {PushClone tooLarge} } $2 == ""blob"" && $3 + 0 > blob + 0 \{ if ($4 ~ /[1-9a-f]/) \{ exit {PushClone packedAsChange} } print $1 > ""large"" }"
       most: most
       blob: blob
-    bad := (first isEmpty and: [File exists: self.dir ++ "/large"])
+    bad := (first =:= 0 and: [File exists: self.dir ++ "/large"])
       ifTrue: [
         self
-          objects: "BEGIN \{ while ((getline id < ""large"") > 0) big[id] = 1 } $4 in big \{ print ""a change""; exit }"
+          objects: "BEGIN \{ while ((getline id < ""large"") > 0) big[id] = 1 } $4 in big \{ exit {PushClone packedAsChange} }"
           most: most
           blob: blob
       ]
       ifFalse: [first]
     File delete: self.dir ++ "/large"
     // Git can't say all of an object then: an index may leave out what others need.
-    (bad includesSubstring: "no fit")
+    bad =:= PushClone noFit
       ifTrue: [self no: "a pack in '{self.source name}' doesn't fit its index, or is incomplete"]
-    (bad includesSubstring: "too large")
+    bad =:= PushClone tooLarge
       ifTrue: [self no: "a commit or directory in '{self.source name}' has more than {most} bytes"]
-    (bad includesSubstring: "a change") ifTrue: [
+    bad =:= PushClone packedAsChange ifTrue: [
       self no: "a file of more than {blob} bytes in '{self.source name}' is packed as a change to another, which the service doesn't unpack"
     ]
     true
 
-  /// What the program for `awk` prints. Each line it gets has the id of an object, its
-  /// type, its size, and the id of the one that it is packed as a change to, or zeros.
-  objects: program :: String most: most :: String blob: blob :: String -> String =>
+  /// 0, or one of the statuses above with which the program for `awk` ended. Each line it gets has
+  /// the id of an object, its type, its size, and the id of the one that it is packed as a change
+  /// to, or zeros.
+  objects: program :: String most: most :: String blob: blob :: String -> Integer =>
     list := #(
       "--git-dir",
       self view,
@@ -367,12 +377,13 @@ typed Value subclass: PushClone
       "--batch-check=%(objectname) %(objecttype) %(objectsize) %(deltabase)"
     )
     found := self
-      sh: "most=$1; blob=$2; program=$3; shift 3; \{ ""$@""; echo $? > code; } | awk -v most=""$most"" -v blob=""$blob"" ""$program"" > found && if test -s found; then cat found; else exit ""$(cat code)""; fi"
+      sh: "most=$1; blob=$2; program=$3; shift 3; \{ ""$@""; echo $? > code; } | awk -v most=""$most"" -v blob=""$blob"" ""$program""; end=$?; test $end = 0 || exit $end; exit ""$(cat code)"""
       with: #(most, blob, program, "env") ++ (self settings: "none") ++ list
-    #("code", "found") do: [:file | File delete: "{self.dir}/{file}"]
-    found succeeded
+    File delete: "{self.dir}/code"
+    known := #(0, PushClone noFit, PushClone tooLarge, PushClone packedAsChange)
+    (found abortedFor isNil and: [known includes: found exitCode])
       ifFalse: [self no: "git can't read the objects of '{self.source name}'" by: found]
-    found output trim
+    found exitCode
 
   // --- Offering ---
   offered: commit :: String -> PushOffer =>
@@ -573,8 +584,7 @@ typed Value subclass: PushClone
       or: "git can't read what was fetched"
     ) asInteger
     count =:= 0 ifTrue: [
-      self
-        mend: "{PushClone nothing}: its commit is in the branch {base} of {self.repository} already"
+      PushRefusal signalNothing: "there is nothing to push: its commit is in the branch {base} of {self.repository} already"
     ]
     count > self.limits commits ifTrue: [
       self mend: "it has {count} commits that {base} hasn't; the service pushes at most {self.limits commits}"
@@ -680,16 +690,16 @@ typed Value subclass: PushClone
   /// objects can stand for billions of files. `ls-tree` writes each as it finds it, and
   /// ends when nobody reads on.
   checkTreesOf: start :: String and: range :: String -> Boolean =>
-    script := "max=$1; from=$2; range=$3; shift 3; list=$(""$@"" rev-list ""$range"") || exit 1; for c in ""$from"" $list; do n=$(\{ ""$@"" ls-tree -r -t -z ""$c""; echo $? > code; } | head -c ""$max"" | wc -c); if test $n -ge ""$max""; then echo ""too many files""; exit 0; fi; test ""$(cat code)"" = 0 || exit 1; done"
+    script := "max=$1; from=$2; range=$3; shift 3; list=$(""$@"" rev-list ""$range"") || exit 1; for c in ""$from"" $list; do n=$(\{ ""$@"" ls-tree -r -t -z ""$c""; echo $? > code; } | head -c ""$max"" | wc -c); if test $n -ge ""$max""; then exit {PushClone tooMuch}; fi; test ""$(cat code)"" = 0 || exit 1; done"
     // One command for all of the commits, so it may take longer.
     patient := self withRunner: (self.runner withTimeoutMs: self.limits timeoutMs * 5)
     found := patient
       sh: script
       with: #(self.limits treeBytes asString, start, range, "env") ++ (self settings: "none")
         ++ #("--git-dir", self clone)
-    found succeeded ifFalse: [self no: "git can't read what was fetched" by: found]
-    (found output includesSubstring: "too many files")
+    found exitCode =:= PushClone tooMuch
       ifTrue: [self mend: "one of its commits has too many files for the service to compare"]
+    found succeeded ifFalse: [self no: "git can't read what was fetched" by: found]
     true
 
   filesOf: args :: List(String) -> List(PushedFile) =>
@@ -833,12 +843,12 @@ typed Value subclass: PushClone
     max := self.limits outputBytes
     (File exists: self.dir ++ "/in") ifFalse: [File writeAll: self.dir ++ "/in" contents: ""]
     outcome := self
-      sh: "max=$1; shift; \{ ""$@"" < in; echo $? > code; } | head -c ""$max"" > out && if test $(wc -c < out) -ge ""$max""; then echo ""too much""; else exit ""$(cat code)""; fi"
+      sh: "max=$1; shift; \{ ""$@"" < in; echo $? > code; } | head -c ""$max"" > out && if test $(wc -c < out) -ge ""$max""; then exit {PushClone tooMuch}; else exit ""$(cat code)""; fi"
       with: #(max asString, "env") ++ (self settings: "none") ++ #("--git-dir", self clone) ++ args
-    outcome succeeded ifFalse: [self no: "git can't read what was fetched" by: outcome]
-    (outcome output includesSubstring: "too much") ifTrue: [
+    outcome exitCode =:= PushClone tooMuch ifTrue: [
       self mend: "its commits change too much for the service to show ({max} bytes of names or messages)"
     ]
+    outcome succeeded ifFalse: [self no: "git can't read what was fetched" by: outcome]
     (File readAll: self.dir ++ "/out") match: [
       Result ok: text -> text;
       Result error: _ -> self mend: "the names of its files or its commit messages are no UTF-8"
