@@ -1,0 +1,154 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a turn uses, from the messages of a harness.
+TestCase subclass: TurnUsageTest
+
+  after: raws =>
+    raws
+      inject: AgentActivity new
+      into: [:a :: AgentActivity :raw |
+        used := TurnUsage in: #{"raw" => raw}
+        used isNil ifTrue: [a] ifFalse: [a withNote: {#used, used} at: 1]
+      ]
+
+  claude: id input: input cached: cached output: output =>
+    #{
+      "type" => "assistant",
+      "message" => #{
+        "id" => id,
+        "usage" => #{
+          "input_tokens" => input,
+          "cache_read_input_tokens" => cached,
+          "cache_creation_input_tokens" => 10,
+          "output_tokens" => output
+        }
+      }
+    }
+
+  codexCount: input cached: cached output: output =>
+    #{
+      "inputTokens" => input,
+      "cachedInputTokens" => cached,
+      "outputTokens" => output,
+      "reasoningOutputTokens" => 1,
+      "totalTokens" => input + output
+    }
+
+  codex: turn last: last total: total =>
+    #{
+      "method" => "thread/tokenUsage/updated",
+      "params" => #{
+        "threadId" => "t",
+        "turnId" => turn,
+        "tokenUsage" => #{"last" => last, "total" => total, "modelContextWindow" => 9}
+      }
+    }
+
+  /// An answer of several parts comes as several messages with the same id.
+  testOfClaudeCodeEachCallCountsOnce =>
+    used := (self after: #(
+      self claude: "a" input: 5 cached: 1000 output: 1,
+      self claude: "a" input: 5 cached: 1000 output: 1,
+      #{"type" => "user", "message" => #{}},
+      self claude: "b" input: 7 cached: 2000 output: 2
+    )
+    ) used
+    self assert: used count counted equals: 35
+    self assert: used count cacheRead equals: 3000
+    self assert: used session equals: nil
+
+  /// When it resumes a thread, it repeats what the turn before it used.
+  testOfCodexOnlyThisTurnCounts =>
+    first := self codexCount: 1000 cached: 800 output: 50
+    second := self codexCount: 1200 cached: 1000 output: 20
+    whole := self codexCount: 2200 cached: 1800 output: 70
+    used := (self after: #(
+      self codex: "old" last: first total: first,
+      self codex: "new" last: second total: whole,
+      self codex: "new" last: second total: whole
+    )
+    ) used
+    self assert: used count counted equals: 220
+    self assert: used session counted equals: 470
+    self assert: used session total equals: 2270
+
+  testOfAnotherHarnessNothingIsKnown =>
+    self
+      assert: (self after: #(#{"type" => "assistant", "text" => "x"}, #{"usage" => 5})) used
+      equals: nil
+    self
+      assert: (TurnUsage in: #{})
+      equals: nil
+
+  testANewTurnBeginsAtNothing =>
+    before := self after: #(self claude: "a" input: 5 cached: 0 output: 1)
+    self assert: (before withNote: #newTurn at: 2) used equals: nil
+
+  // --- In the journal ---
+  spendAfter: events backend: backend =>
+    started := JournalEvent
+      runStarted: "r"
+      worker: "w"
+      backend: backend
+      sessionId: "s"
+      workspace: "/w"
+    (#(started) ++ events)
+      inject: TaskSpend new
+      into: [:s :: TaskSpend :e | s applying: e in: "code"]
+
+  cut: raws => JournalEvent turnCut: "r" usage: (self after: raws) used asUsage
+
+  completed: usage =>
+    whole := #{"inputTokens" => 1, "outputTokens" => 1, "totalTokens" => 2} merge: usage
+    JournalEvent runTurnCompleted: "r" turn: 1 usage: whole transcript: nil
+
+  parts: input read: read output: output =>
+    #{
+      "inputTokens" => input,
+      "cacheReadTokens" => read,
+      "cacheCreationTokens" => 0,
+      "outputTokens" => output,
+      "totalTokens" => input + read + output
+    }
+
+  /// A new process of Claude Code counts from zero, so the turn that was ended comes on top.
+  testOfClaudeCodeAnEndedTurnComesOnTop =>
+    cut := self cut: #(self claude: "a" input: 100 cached: 5000 output: 1)
+    next := self completed: #{
+      "scope" => "turn",
+      "session" => (self parts: 300 read: 9000 output: 40)
+    }
+    after := self spendAfter: #(cut, next) backend: "claude-code"
+    self assert: after usage counted equals: 111 + 340
+    self assert: after usage complete equals: false
+    self assert: after runs first turns equals: 1
+
+  /// The total of the thread has the turn that was ended in it.
+  testOfCodexAnEndedTurnIsInTheNextTotal =>
+    count := self codexCount: 1000 cached: 800 output: 50
+    cut := self cut: #(self codex: "u" last: count total: count)
+    self assert: (self spendAfter: #(cut) backend: "codex") usage counted equals: 250
+    next := self completed: #{
+      "scope" => "session",
+      "session" => (self parts: 500 read: 1500 output: 90)
+    }
+    after := self spendAfter: #(cut, next) backend: "codex"
+    self assert: after usage counted equals: 590
+    self assert: after usage complete equals: false
+
+  /// The first turn is from a build that didn't know what came from the cache.
+  testATotalOfCodexWithoutItsCacheGoesOn =>
+    old := self completed: #{
+      "scope" => "session",
+      "inputTokens" => 1000,
+      "outputTokens" => 50,
+      "totalTokens" => 1050
+    }
+    next := self completed: #{
+      "scope" => "session",
+      "session" => (self parts: 500 read: 1500 output: 90)
+    }
+    after := self spendAfter: #(old, next) backend: "codex"
+    self assert: after usage total equals: 2090
+    self assert: after usage counted equals: 590

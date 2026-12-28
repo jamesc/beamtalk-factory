@@ -808,13 +808,16 @@ Without a setting nothing is limited. With `FACTORY_TASK_TOKENS=3M` in the servi
   It is the same number that `tokens:` of a mission is about.
 - **From 80 % on** `factory status`, the task's page and the inbox say so. Nothing stops yet.
 - **When they are used up** no turn of an agent and no check of the foreman begins, and the task is held. A turn under
-  way ends as usual, so a task can use more than its budget. What costs no tokens goes on: exit
+  way may still end, and use up to a quarter of the budget more. If it needs more than that, the service ends it: what it has
+  committed and changed stays in the workspace, and with more tokens the agent goes on in the same session. What costs no tokens goes on: exit
   checks, gates and pushes. Questions about the task are still answered.
 - **It then waits for you,** and shows what the tokens went to: by stage, and by why the work came back, such as a check
   that failed or a review. `factory retry 14 --tokens 2M` gives it 2 million more from then on, and so does the
   inbox. Or cancel it. A plain `retry` only has it held again.
 - **You can give it more before that,** with the same command; its work goes on meanwhile.
-- **For Codex** what comes from the cache counts too, as its total doesn't tell that apart.
+- **Ending a turn** needs a harness that says what it uses while it works. Claude Code and Codex do. What Claude Code has
+  written itself is only known at the end of a turn, so there it comes a little later. With any other harness, turns end by
+  themselves, whatever they use, and so do the foreman's checks and the answers to questions, which are short.
 - **If an agent didn't report its usage,** the numbers say `at least`. That turn is then not limited.
 
 The count comes from the task's journal, so it survives a restart. How much to allow depends on your
@@ -2130,11 +2133,11 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   subagents included. The parts are apart, since they cost very differently: `in`
   is input that was neither read from the cache nor written to it, `cache read` is
   usually the largest and the cheapest, and the total is the sum of all four. For
-  Codex it is the total of its thread, which doesn't tell cached input apart. That,
-  and turns that an older build of the factory recorded, is marked `cache not
+  Codex it is the total of its thread, and what came from the cache is taken from the messages that
+  it sends while it works. If those are missing, or an older build of the factory recorded the turn, the count is marked `cache not
   reported`; in the JSON the two cache figures are `null` then. Those older counts
   of Claude Code also lack its subagents.
-- **At least** stands before a count of which something is missing, for example
+- **At least** stands before a count of which something is missing, for example after a turn that was ended for its tokens, or
   when Claude Code was killed in a turn: its totals can start again at zero then,
   and what that turn used isn't known.
 - **The changes of a task**, but for [what would be pushed](#pushing-finished-work), are

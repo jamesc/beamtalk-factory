@@ -260,6 +260,8 @@ typed Server subclass: Task
   state: missingServers :: String | Nil = nil
   /// The agent of this run is to keep a to-do list; see `ToDoList`.
   state: keepsToDoList :: Boolean = false
+  /// Its run was told to end, since the turn goes far over the budget.
+  state: cutting :: Boolean = false
   /// The dispatcher knows that the model has answered this run.
   state: modelSeen :: Boolean = false
   /// Who waits to hear whether the held task goes on.
@@ -1109,11 +1111,31 @@ typed Server subclass: Task
 
   run: runId :: String finished: result :: RunOutcome -> Nil =>
     (self isCurrent: runId) ifFalse: [^nil]
+    cut := self isCutting and: [result status =:= #cancelled]
+    cut ifTrue: [^self wasCut: runId]
     self.outcome := self.asked isNil ifTrue: [nil] ifFalse: [result]
     self dropRun
     // An attempt that a person allowed is still due if this one never began.
     result status =:= #cannotResume ifFalse: [self.allowed := false]
     self pump
+
+  /// The turn was ended for its tokens, unless it was over by itself just before. What it used is
+  /// recorded, and then nothing is left for another, unless a person has given more by now: the
+  /// next run goes on in the same session.
+  wasCut: runId :: String -> Nil =>
+    asked := self.asked
+    activity := self.activity
+    self dropRun
+    used := activity match: [
+      a :: AgentActivity -> a used;
+      _ -> nil
+    ]
+    (asked isNil or: [used isNil]) ifTrue: [^self pump]
+    event := JournalEvent turnCut: runId usage: used asUsage
+    self write: (self isBlueprint
+      ifTrue: [event asked: asked purpose stage: asked stage]
+      ifFalse: [event]
+    )
 
   // --- Messages ---
   handleInfo: msg :: Object -> Nil =>
@@ -1197,8 +1219,25 @@ typed Server subclass: Task
 
   /// What comes late, of a run or check that is over, counts for nothing.
   run: runId :: String does: activity :: AgentActivity | Nil -> Nil =>
-    (self isCurrent: runId) ifTrue: [self.activity := activity]
+    (self isCurrent: runId) ifFalse: [^nil]
+    self.activity := activity
+    (self isFarOver: activity) ifTrue: [
+      self.cutting := true
+      self.run cancel!
+    ]
     nil
+
+  /// Whether the turn under way is to be ended now: it has gone over the budget by a quarter of
+  /// that. The limits count as they are now, so a person can still prevent it.
+  isFarOver: activity :: AgentActivity | Nil -> Boolean =>
+    used := activity isNil ifTrue: [nil] ifFalse: [activity used]
+    budget := self budget
+    (used isNil or: [budget isNil or: [self.asked isNil or: [self isCutting]]]) ifTrue: [^false]
+    budget isFarOverWith: used count
+
+  /// One that an earlier build made has no such field.
+  isCutting -> Boolean =>
+    (self hasField: #cutting) ifTrue: [self.cutting] ifFalse: [false]
 
   check: job :: Pid does: activity :: CheckActivity -> Nil =>
     current := self.checkJob
@@ -2801,6 +2840,7 @@ typed Server subclass: Task
     self.runRef := nil
     self.asked := nil
     self.ending := false
+    self.cutting := false
     self.activity := nil
     nil
 

@@ -1,0 +1,120 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TurnUsage — what an agent has used in the turn under way, as far as its harness says so
+/// while it works. It is what ends a turn that goes far over a budget.
+///
+/// Claude Code sends what each call of its model used with the answer, several times if that has
+/// several parts, and subagents do too. How much the answer itself had is only known at the end
+/// of the turn, so this is less than the turn really used. Codex sends the last call and
+/// the total of its thread after each call. Of any other harness this has nothing.
+///
+/// ## Examples
+/// ```beamtalk
+/// TurnUsage new count total    // => 0
+/// ```
+typed Value subclass: TurnUsage
+  /// The harness's id of the turn, or "" if it says none.
+  field: turn :: String = ""
+  /// By the id of the call.
+  field: calls :: Dictionary(String, TokenCount) = #{}
+  /// All that the session has used, if the harness says that too.
+  field: session :: TokenCount | Nil = nil
+
+  /// What `event` of a backend says of one call, or nil.
+  class in: event :: Dictionary -> TurnUsage | Nil =>
+    (event at: "raw" ifAbsent: [nil]) match: [
+      #{"type" => "assistant", "message" => message :: Dictionary} -> self inClaude: message;
+      #{"method" => "thread/tokenUsage/updated", "params" => params :: Dictionary} ->
+        self inCodex: params;
+      _ -> nil
+    ]
+
+  class inClaude: message :: Dictionary -> TurnUsage | Nil =>
+    message match: [
+      #{"id" => id :: String, "usage" => usage :: Dictionary} ->
+        TurnUsage turn: "" calls: (#{} at: id put: (self ofClaude: usage)) session: nil;
+      _ -> nil
+    ]
+
+  /// The total serves as the id of the call.
+  class inCodex: params :: Dictionary -> TurnUsage | Nil =>
+    {turn, usage} := params match: [
+      #{"turnId" => id :: String, "tokenUsage" => found :: Dictionary} -> {id, found};
+      _ -> {"", #{}}
+    ]
+    usage match: [
+      #{"last" => last :: Dictionary, "total" => total :: Dictionary} -> [
+        whole := self ofCodex: total
+        TurnUsage turn: turn calls: #{"{whole total}" => (self ofCodex: last)} session: whole
+      ] value;
+      _ -> nil
+    ]
+
+  class ofClaude: usage :: Dictionary -> TokenCount =>
+    of := [:key :: String | TokenCount numberAt: key in: usage]
+    self
+      input: (of value: "input_tokens")
+      read: (of value: "cache_read_input_tokens")
+      written: (of value: "cache_creation_input_tokens")
+      output: (of value: "output_tokens")
+
+  /// Its input has what came from the cache in it.
+  class ofCodex: usage :: Dictionary -> TokenCount =>
+    read := TokenCount numberAt: "cachedInputTokens" in: usage
+    self
+      input: (TokenCount numberAt: "inputTokens" in: usage) - read
+      read: read
+      written: 0
+      output: (TokenCount numberAt: "outputTokens" in: usage)
+
+  class input: input :: Integer
+      read: read :: Integer
+      written: written :: Integer
+      output: output :: Integer -> TokenCount =>
+    TokenCount new: #{
+      #input => input,
+      #cacheRead => read,
+      #cacheCreation => written,
+      #output => output,
+      #total => input + read + written + output
+    }
+
+  /// With what came later. Codex repeats the last turn's when it resumes a thread, so with
+  /// another turn the count begins anew.
+  with: later :: TurnUsage -> TurnUsage =>
+    later turn =:= self.turn ifFalse: [^later]
+    self withCalls: (self.calls merge: later calls) |> withSession: later session
+
+  count -> TokenCount => TokenCount sum: self.calls values
+
+  /// With all calls as one, for those who only need the sum.
+  summed -> TurnUsage => self withCalls: #{"all" => self count}
+
+  /// The `usage` of a journal record about a turn that was ended. All of it can't be known.
+  asUsage -> Dictionary =>
+    whole := self.session
+    whole isNil ifTrue: [
+      ^#{"scope" => "turn", "session" => (self json: self count)} merge: (self brief: self count)
+    ]
+    #{"scope" => "session", "session" => (self json: whole)} merge: (self brief: whole)
+
+  sessionJson -> Dictionary | Nil =>
+    whole := self.session
+    whole isNil ifTrue: [nil] ifFalse: [self json: whole]
+
+  brief: count :: TokenCount -> Dictionary =>
+    #{
+      "inputTokens" => count input,
+      "outputTokens" => count output,
+      "totalTokens" => count input + count output
+    }
+
+  json: count :: TokenCount -> Dictionary =>
+    #{
+      "inputTokens" => count input,
+      "cacheReadTokens" => count cacheRead,
+      "cacheCreationTokens" => count cacheCreation,
+      "outputTokens" => count output,
+      "totalTokens" => count total
+    }
