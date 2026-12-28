@@ -965,7 +965,8 @@ factory image build nono                      # only the small one, see below
   `factory image build nono` makes only that one.
 - **From a published image** it takes a minute and the download. Claude Code and Codex come on top, for which the image needs
   `npm`. It is named by its digest, as a tag can be given to another image at any time. The page of the image at
-  its registry shows the digest. So `factory image build` never takes a newer one by itself.
+  its registry shows the digest. So `factory image build` never takes a newer one by itself. At the end it removes the pulled
+  image, also if you had pulled it yourself. What the new one needs of it stays.
 - **Run it as the user of the service**, on its machine. Podman has images for each user, so root is refused. No
   factory has to be running for it.
 - **It takes many minutes and much disk.** For beamtalk it was 9 minutes and 9.4 GB: 4.7 GB of files, which Podman stores
