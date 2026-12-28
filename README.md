@@ -375,7 +375,10 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   old code goes on, and the error says why.
   The classes are replaced one after the other, so a page that is asked for meanwhile can
   be wrong or fail. Once `:sync` is done, pages are made anew from the journal, and
-  open missions are read from it again a few seconds later.
+  open missions and open tasks are read from it again a few seconds later. A task whose agent
+  or check is at work does that once it has ended, and then goes on from where it was.
+  `:sync` doesn't read the definition again: that happens when you change a file of it, or at a
+  restart.
 - <a id="from-x-beamtalk-to-x-willow"></a>**From `x-beamtalk` to `x-willow`.** Both keys mean the same, but at one place
   only one of them can stand. **Update a running factory before its definition changes over.** One from before `x-willow` doesn't refuse
   the new key: it ignores it without a word, and with it all exit and entry checks, the wait for the
@@ -1014,6 +1017,7 @@ permissions file refuses a setting `containers`. But the image that they will ne
 ```bash
 sudo apt install podman uidmap catatonit      # once, on the server
 factory image build beamtalk --from jamesc/beamtalk
+factory image build tools --from ghcr.io/acme/tools@sha256:<64 digits>    # or from a published image
 factory image show                            # what there is, and why something is out of date
 factory image build                           # later: build again what is out of date
 factory image build nono                      # only the small one, see below
@@ -1024,13 +1028,16 @@ factory image build nono                      # only the small one, see below
   within the build, on Ubuntu 24.04, and has to install Node with `npm`. Claude Code and Codex come on top. A second,
   small image has nono, whose download is checked against a checksum. The versions of these three belong to the command.
   `factory image build nono` makes only that one.
+- **From a published image** it takes a minute and the download. Claude Code and Codex come on top, for which the image needs
+  `npm`. It is named by its digest, as a tag can be given to another image at any time. `podman image inspect --format '{{.Digest}}'`
+  shows it once an image is pulled. So `factory image build` never takes a newer one by itself.
 - **Run it as the user of the service**, on its machine. Podman has images for each user, so root is refused. No
   factory has to be running for it.
 - **It takes many minutes and much disk.** For beamtalk it was 9 minutes and 9.4 GB: 4.7 GB of files, which Podman stores
   twice, as those of a worker need another owner. At the end each tool is started in a container that is limited as that of a
   worker. Only then does the new image get the name. If anything fails, the one before stays, and the whole output is in
   `~/.factory/images/<name>.log`.
-- **It is out of date** if one of those files or a pinned version has changed, and `build` and `show` say which. `build` does
+- **It is out of date** if one of those files, the digest or a pinned version has changed, and `build` and `show` say which. `build` does
   nothing if all is as it should be, so it can run each night. `--again` builds in any case, for newer packages of Ubuntu.
   `show` has the exit code 1 if something is out of date.
 - **No key gets into it.** Podman and git get only the variables that they need, such as `PATH`, `HOME` and those of
