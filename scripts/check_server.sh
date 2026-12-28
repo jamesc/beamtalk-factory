@@ -282,6 +282,8 @@ first() {
   check "the nightly run" systemctl start factory-nightly
   check "it removed a task that was over" [ ! -e $JOURNAL/t-1.jsonl ]
   check "and left an open one" [ -e $JOURNAL/g-4.jsonl ]
+  # A start joins a run that the timer has begun, and that one may have read the settings already.
+  systemctl stop factory-watch.timer factory-watch.service
   echo DISK_PERCENT=1 >>/etc/factory/server.conf
   systemctl start factory-watch
   check "a full disk is a problem in status" says "% full"
@@ -289,6 +291,7 @@ first() {
   sed -i /DISK_PERCENT/d /etc/factory/server.conf
   systemctl start factory-watch
   check "the warning goes by itself" not says "% full"
+  systemctl start factory-watch.timer
 
   echo "== copies of the backups"
   mkdir -p /mnt/share
