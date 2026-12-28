@@ -28,7 +28,7 @@ typed Value subclass: ImageCommand
 
   /// `rest` is what follows `image`.
   run: rest :: List(String) -> Result(Integer, CommandFailure) =>
-    wrong := CommandFailure usage: "wrong use of image; it is `factory image build [<name>] [--from <owner>/<repository>]` or `factory image show`"
+    wrong := CommandFailure usage: "wrong use of image; it is `factory image build [<name>] [--from <owner>/<repository> or <published image>@sha256:<digest>]` or `factory image show`"
     from := self line from
     isAll := from isNil
     rest match: [
@@ -58,17 +58,16 @@ typed Value subclass: ImageCommand
       )
     ]
     known := images detect: [:each | each isCurrent and: [each image =:= name]] ifNone: [nil]
-    setup := from ifNil: [known isNil ifTrue: [""] ifFalse: [known setup]]
-    setup isEmpty ifTrue: [
+    origin := from ifNil: [known isNil ifTrue: [""] ifFalse: [known origin]]
+    origin isEmpty ifTrue: [
       ^self refuse: (CommandFailure usage: "there is no image {name} yet; say whose setup script makes it, as in `factory image build {name} --from acme/app`"
       )
     ]
-    (SetupSource isRepository: setup) ifFalse: [
-      ^self refuse: (CommandFailure
-        usage: "--from needs a repository on GitHub, such as acme/app, not '{setup}'"
+    ((SetupSource isRepository: origin) or: [ImageRecipe isPublished: origin]) ifFalse: [
+      ^self refuse: (CommandFailure usage: "--from needs a repository on GitHub, such as acme/app, or a published image with its digest and no tag, such as ghcr.io/acme/app@sha256:<64 digits>, not '{origin}'"
       )
     ]
-    self buildThose: #({name, setup}) knowing: images
+    self buildThose: #({name, origin}) knowing: images
 
   buildAll: images :: List(BuiltImage) -> Result(Integer, CommandFailure) =>
     known := self workersIn: images
@@ -78,10 +77,10 @@ typed Value subclass: ImageCommand
     ]
     self buildThose: known knowing: images
 
-  /// `{name, repository}` of each that workers would get now.
+  /// `{name, origin}` of each that workers would get now.
   workersIn: images :: List(BuiltImage) -> List(Tuple(String, String)) =>
-    ((images select: [:each | each isCurrent and: [each setup isNotEmpty]])
-      collect: [:each | {each image, each setup}]
+    ((images select: [:each | each isCurrent and: [each origin isNotEmpty]])
+      collect: [:each | {each image, each origin}]
     )
       sort: [:a :b |
         {one, _} := a
@@ -108,8 +107,8 @@ typed Value subclass: ImageCommand
       nono isError ifTrue: [^self refuse: nono error]
       done := #(nono unwrap)
       wanted do: [:each |
-        {name, setup} := each
-        (self worker: name from: setup in: "{work}/{name}" knowing: images) match: [
+        {name, origin} := each
+        (self worker: name from: origin in: "{work}/{name}" knowing: images) match: [
           Result ok: answer -> done := done add: answer;
           Result error: failure -> ^self refuse: failure
         ]
@@ -125,6 +124,8 @@ typed Value subclass: ImageCommand
       from: setup :: String
       in: folder :: String
       knowing: images :: List(BuiltImage) -> Result(Dictionary, CommandFailure) =>
+    (ImageRecipe isPublished: setup)
+      ifTrue: [^self worker: name fromPublished: setup in: folder knowing: images]
     (SetupSource of: setup in: "{folder}-clone" with: self.store host) andThen: [:source |
       self
         image: name
@@ -140,6 +141,34 @@ typed Value subclass: ImageCommand
         ]
         trial: (ImageRecipe trialOf: source)
     ]
+
+  /// Podman checks what it fetches against the digest.
+  worker: name :: String
+      fromPublished: published :: String
+      in: folder :: String
+      knowing: images :: List(BuiltImage) -> Result(Dictionary, CommandFailure) =>
+    done := self
+      image: name
+      labels: (ImageRecipe labelsFor: name fromPublished: published)
+      knowing: images
+      text: "from {ImageRecipe short: published}"
+      build: [:labels :log |
+        (File mkdirAll: folder) unwrap
+        self.store
+          build: (ImageRecipe layerOn: published)
+          in: folder
+          labels: labels
+          values: #{"CLAUDE" => ImageRecipe claude, "CODEX" => ImageRecipe codex}
+          log: log
+      ]
+      trial: ImageRecipe publishedTrial
+    // What the new one needs of it stays. As an image of its own it would be left behind once a
+    // newer one is taken. If Podman keeps it, only disk is lost.
+    done match: [
+      Result ok: answer -> (answer at: "built") ifTrue: [self.store delete: published];
+      Result error: _ -> nil
+    ]
+    done
 
   /// The script and what it reads are in `setup`, and nothing else of the clone.
   buildWorker: labels :: Dictionary(String, String)
@@ -307,16 +336,11 @@ typed Value subclass: ImageCommand
     ] ensure: [File deleteAll: work]
 
   row: image :: BuiltImage in: work :: String -> Dictionary =>
-    wanted := image setup isEmpty
-      ifTrue: [Result ok: ImageRecipe nonoLabels]
-      ifFalse: [
-        (SetupSource of: image setup in: "{work}/{image image}" with: self.store host)
-          map: [:source | ImageRecipe labelsFor: image image from: source]
-      ]
+    wanted := self labelsWantedBy: image in: work
     row :: Dictionary := #{
       "image" => image image,
       "id" => image id,
-      "from" => image setup,
+      "from" => image origin,
       "commit" => image commit,
       "age" => (self ageOf: image),
       "bytes" => image bytes
@@ -329,10 +353,20 @@ typed Value subclass: ImageCommand
       ] value
     ]
 
+  labelsWantedBy: image :: BuiltImage
+      in: work :: String -> Result(Dictionary(String, String), CommandFailure) =>
+    image origin isEmpty ifTrue: [^Result ok: ImageRecipe nonoLabels]
+    (ImageRecipe isPublished: image origin)
+      ifTrue: [^Result ok: (ImageRecipe labelsFor: image image fromPublished: image origin)]
+    (SetupSource of: image origin in: "{work}/{image image}" with: self.store host)
+      map: [:source | ImageRecipe labelsFor: image image from: source]
+
   linesOf: row :: Dictionary -> List(String) =>
     says := #{"ok" => "ok", "old" => "out of date", "unknown" => "not known"} at: (row at: "state")
-    setup :: String := row at: "from"
+    origin :: String := row at: "from"
+    commit :: String := row at: "commit"
     why :: List(String) := row at: "why"
-    from := setup isEmpty ifTrue: [""] ifFalse: [" from {setup} at {row at: "commit"},"]
+    at := commit isEmpty ifTrue: [""] ifFalse: [" at {commit}"]
+    from := origin isEmpty ifTrue: [""] ifFalse: [" from {ImageRecipe short: origin}{at},"]
     head := "{row at: "image"} {from} {row at: "age"} old, {RemoveCommand sizeText: (row at: "bytes")}  {says}"
     #(head) ++ (why flatMap: [:each | PlainText wrap: each head: "  " indent: 4])
