@@ -347,15 +347,19 @@ cmd_look() {
 
 # Only what is missing. needrestart, which Ubuntu Server has, would restart services of other apps.
 packages() {
-  local missing before
+  local missing
   missing=$(missing_packages | xargs)
   [ -n "$missing" ] || return 0
   step "Packages of Ubuntu"
+  install_packages $missing --no-install-recommends
+}
+
+install_packages() { # packages and options; uninstall takes away what is new by this
+  local before
   export NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive
   apt-get update -q || say "not every package source could be read; going on"
   before=$(dpkg-query -W -f='${db:Status-Abbrev}${binary:Package}\n' | grep '^ii' | sort)
-  # shellcheck disable=SC2086
-  apt-get install -y -q --no-upgrade --no-remove --no-install-recommends $missing
+  apt-get install -y -q --no-upgrade --no-remove "$@"
   comm -13 <(echo "$before") <(dpkg-query -W -f='${db:Status-Abbrev}${binary:Package}\n' | grep '^ii' | sort) |
     sed 's/^ii *//' >>$STATE/packages
 }
@@ -931,8 +935,9 @@ cmd__update() { # commit of the factory
   tools "$definition"
   if ! switch_definition "$definition"; then
     remember
+    say "The factory was updated, the definition was not."
     tools "$old"
-    die "the factory was updated, the definition was not"
+    exit 1
   fi
   # One line for both, so that `back` undoes the whole update.
   remember
@@ -1217,20 +1222,40 @@ cmd_run() {
 # What containers with workers will need, tried once before there are any: docs/containers.md, "A real
 # token through nono, once". Not `inside`, as that takes away what Podman needs to start one.
 cmd_try-sign-in() {
-  local missing='' name script=$OPT/current/scripts/try_claude_sign_in.sh id
-  [ -n "${1:-}" ] || die "which image? For example: sudo factory-server try-sign-in tools"
+  local missing='' name image=${1:-} id tries script=$OPT/current/scripts/try_claude_sign_in.sh
+  [ -n "$image" ] || die "which image? See docs/server.md, \"Try Claude's sign-in in a container\""
   [ -f $script ] || die "run setup or update first"
+  id=$(id -u factory)
   for name in podman uidmap catatonit; do
     dpkg-query -W -f='${Status}' $name 2>/dev/null | grep -q 'ok installed' || missing="$missing $name"
   done
-  [ -z "$missing" ] || die "first: sudo apt-get install -y$missing"
-  id=$(id -u factory)
-  [ -d "/run/user/$id" ] || die "first: sudo loginctl enable-linger factory"
+  if [ -n "$missing" ] || [ ! -e /var/lib/systemd/linger/factory ]; then
+    say "Containers need this first:"
+    [ -z "$missing" ] || say "  packages     $(xargs <<<"$missing"), with what they need; \`uninstall\` offers to take them away again"
+    [[ $missing != *uidmap* ]] || say "               passwd and login of Ubuntu get the same version as uidmap, if they are older"
+    [ -e /var/lib/systemd/linger/factory ] || say "  lingering    the user factory may have programs without being logged in"
+    ask "Do that now?"
+    only_one 600
+    # shellcheck disable=SC2086
+    [ -z "$missing" ] || install_packages $missing
+    loginctl enable-linger factory
+    # What Podman leaves running would keep the lock.
+    exec 9>&-
+  fi
+  for tries in $(seq 40); do [ ! -S "/run/user/$id/bus" ] || break; sleep 0.5; done
+  [ -d "/run/user/$id" ] || die "systemd didn't start the user's programs; see: systemctl status user@$id"
+  # The service may not have run since the last start of the server.
+  fence
   cd /
+  # An address instead of a name: the image is made from there, if it isn't here yet.
+  if [[ $image == */* ]]; then
+    /usr/local/bin/factory image build tools --from "$image" </dev/null || die "there is no image to try it with"
+    image=tools
+  fi
   runuser -u factory -- env -i HOME=$HOMES USER=factory LOGNAME=factory LANG=C.UTF-8 TERM="${TERM:-dumb}" \
     PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$id" \
     ${FACTORY_TRY_NONO:+FACTORY_TRY_NONO="$FACTORY_TRY_NONO"} ${FACTORY_TRY_UPSTREAM:+FACTORY_TRY_UPSTREAM="$FACTORY_TRY_UPSTREAM"} \
-    bash $script "$1"
+    bash $script "$image"
 }
 
 cmd_uninstall() {
