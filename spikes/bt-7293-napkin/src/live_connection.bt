@@ -1,0 +1,109 @@
+// THROWAWAY for BT-7293.
+
+/// LiveConnection — one WebSocket that speaks as Phoenix's client expects (phoenix_live_view
+/// 1.2.18 and phoenix 1.8.19). It starts the page, passes messages on, and turns answers into
+/// frames. `[join_ref, ref, topic, event, payload]`, each a JSON array.
+sealed typed Value subclass: LiveConnection
+  field: page :: Dynamic = nil
+  field: topic :: String = ""
+  field: joinRef :: Object = nil
+
+  class onOpen: _ws :: WebSocketHandle request: _req :: HTTPRequest -> LiveConnection => self new
+
+  onText: text :: String ws: ws :: WebSocketHandle -> LiveConnection =>
+    text size > 65536 ifTrue: [
+      _ := ws close: 1009
+      ^self
+    ]
+    (Json parse: text) match: [
+      Result ok: frame -> self frame: frame ws: ws;
+      Result error: _ -> [
+        _ := ws close: 1007
+        self
+      ] value
+    ]
+
+  frame: frame :: Dynamic ws: ws :: WebSocketHandle -> LiveConnection =>
+    (frame isKindOf: List) ifFalse: [
+      _ := ws close: 1007
+      ^self
+    ]
+    parts := frame asArray
+    parts match: [
+      #[_, ref, "phoenix", "heartbeat", _] ->
+        self reply: ref on: "phoenix" join: nil with: #{} ws: ws;
+      #[join, ref, topic, "phx_join", _] -> self join: join ref: ref topic: topic;
+      #[_, ref, _, "event", payload] -> self event: payload ref: ref;
+      #[_, ref, topic, "phx_leave", _] ->
+        self reply: ref on: topic join: self.joinRef with: #{} ws: ws;
+      _ -> self
+    ]
+
+  join: join :: Object ref: ref :: Object topic: topic :: String -> LiveConnection =>
+    page := StagePage spawn
+    page monitor
+    page open: Pid current ref: {#join, ref}!
+    self withPage: page |> withTopic: topic |> withJoinRef: join
+
+  /// A form comes as one string, a click as an object.
+  event: payload :: Dynamic ref: ref :: Object -> LiveConnection =>
+    raw := payload at: "value" ifAbsent: [#{}]
+    values := raw match: [
+      s :: String -> (QueryParser parse: s) ifNil: [#{}];
+      d :: Dictionary -> d;
+      _ -> #{}
+    ]
+    page := self.page
+    page isNil ifFalse: [page got: (payload at: "event" ifAbsent: [""]) with: values ref: ref!]
+    self
+
+  reply: ref :: Object
+      on: topic :: String
+      join: join :: Object
+      with: response :: Dictionary
+      ws: ws :: WebSocketHandle -> LiveConnection =>
+    self
+      push: "phx_reply"
+      ref: ref
+      on: topic
+      join: join
+      with: #{"status" => "ok", "response" => response}
+      ws: ws
+
+  push: event :: String
+      ref: ref :: Object
+      on: topic :: String
+      join: join :: Object
+      with: payload :: Dictionary
+      ws: ws :: WebSocketHandle -> LiveConnection =>
+    _ := ws sendText: (Json generate: #(join, ref, topic, event, payload))
+    self
+
+  onInfo: message :: Object ws: ws :: WebSocketHandle -> LiveConnection =>
+    message match: [
+      {#livePage, diff, {#join, ref}} ->
+        self
+          reply: ref
+          on: self.topic
+          join: self.joinRef
+          with: #{"rendered" => diff, "liveview_version" => "1.2.18"}
+          ws: ws;
+      {#livePage, diff, nil} ->
+        self push: "diff" ref: nil on: self.topic join: self.joinRef with: diff ws: ws;
+      {#livePage, diff, ref} ->
+        self reply: ref on: self.topic join: self.joinRef with: #{"diff" => diff} ws: ws;
+      // The page has crashed: the client joins again by itself.
+      {#DOWN, _, _, _, _} ->
+        self push: "phx_error" ref: self.joinRef on: self.topic join: self.joinRef with: #{} ws: ws;
+      _ -> nil
+    ]
+    self
+
+  onBinary: _data :: Binary ws: ws :: WebSocketHandle -> LiveConnection =>
+    _ := ws close: 1003
+    self
+
+  onClose: _reason :: Object -> Object =>
+    page := self.page
+    page isNil ifFalse: [page stop!]
+    nil
