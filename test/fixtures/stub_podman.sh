@@ -7,6 +7,8 @@
 #
 #   calls          each call, one line
 #   <name>.pid     the process of a container, <name>.label its label
+#   <name>.cgroup  what the kernel says of it. Each has its own: one that starts would else empty
+#                  these files while another reads its limits, which then ends without any
 #   no-ps          if there, Podman can't list anything
 #   stubborn       if there, the next `rm` only ends the process and fails, as the real one does
 #   broken         if there, `run` fails with these words before the program starts
@@ -34,6 +36,7 @@ end() {
 
 forget() {
   rm -f "${state:?}/${1:?}.pid" "${state:?}/${1:?}.label"
+  rm -rf "${state:?}/${1:?}.cgroup"
 }
 
 fails() {
@@ -117,14 +120,16 @@ case $command in
     fi
     shift
     # sh -c <reporter>, which finds the files of a real container elsewhere here
-    reporter=$(printf '%s' "$3" | sed "s|/run/factory|$report|; s|/sys/fs/cgroup|$state|g")
+    group=$state/$name.cgroup
+    mkdir -p "$group"
+    reporter=$(printf '%s' "$3" | sed "s|/run/factory|$report|; s|/sys/fs/cgroup|$group|g")
     shift 3
     for kind in memory pids; do
-      : >"$state/$kind.events"
-      if [ -f "$state/no-limits" ]; then echo max; else echo 100; fi >"$state/$kind.max"
+      : >"$group/$kind.events"
+      if [ -f "$state/no-limits" ]; then echo max; else echo 100; fi >"$group/$kind.max"
     done
-    [ -f "$state/kills" ] && echo "oom_kill $(cat "$state/kills")" >"$state/memory.events"
-    [ -f "$state/refused" ] && echo "max $(cat "$state/refused")" >"$state/pids.events"
+    [ -f "$state/kills" ] && echo "oom_kill $(cat "$state/kills")" >"$group/memory.events"
+    [ -f "$state/refused" ] && echo "max $(cat "$state/refused")" >"$group/pids.events"
     set -- /bin/sh -c "$reporter" "$@"
     while IFS= read -r line; do set -- "$line" "$@"; done <"$env"
     echo "$label" >"$state/$name.label"
