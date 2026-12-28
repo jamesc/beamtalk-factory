@@ -1,0 +1,328 @@
+# The factory on a server
+
+A script makes an Ubuntu server run the factory for
+[Beamtalk](https://github.com/jamesc/beamtalk), and keeps it running: after a crash, after a reboot, and through
+updates. The server can be a fresh one, or one that already runs other apps, in Docker or not. You use the factory from your
+laptop by SSH, and from your phone through Tailscale.
+
+## Read this first: an agent can read the keys
+
+**There are no containers yet, so nothing separates the agents from the service.** An agent runs as the same user,
+`factory`, and can start programs that it wrote itself. So it can read all that the service can: the GitHub token and
+the Linear keys in the service's environment, Claude's sign-in, and every task's files. It can also answer the questions
+that are meant for you. The permissions file prevents accidents. It is no wall.
+
+So until containers are ready:
+
+- **Best is a server for this alone**, without files of yours and without an SSH key that opens another machine. If it has other
+  apps, read the next section first.
+- **Give it a GitHub token for one repository that ends after some days**, and the rulesets that
+  [Beamtalk's guide](https://github.com/jamesc/beamtalk/blob/main/docs/development/factory.md#start-it) names in step 4.
+- **Give it tasks only from issues whose text you trust.**
+
+### What an agent reaches on a server with other apps
+
+The script shuts off what it can. All of it counts for the service and for everything that it starts:
+
+| | Without the script's limits | With them |
+|---|---|---|
+| **Files** of other apps | all that every user may read | none in the apps' own directories. It sees `/usr`, `/etc` and the factory's own directories, and nothing else of the disk |
+| **`/etc`** | what every user may read | **the same.** If an app has a password there, take the right to read from others: `sudo chmod o-r <file>` |
+| **Other apps' ports** on this machine, such as a database without a password | all | none. A port that an app has newly opened stays open to the agents for up to a minute |
+| **Your other devices** in the tailnet, your home or office network, Docker's networks | all that let this server in | none but the name server |
+| **The internet** | all | **all.** An agent needs it, and can send there whatever it can read |
+| **From outside to a program of an agent** | open, unless a firewall is before it | shut |
+| **Other users' programs** | their command lines | not visible |
+| **Docker** | nothing, if the user isn't in the group `docker` | nothing. The factory doesn't start if the user is in that group, or if the socket of Docker is open to everybody: whoever may use Docker is root on the server |
+
+A program of an agent reaches others of its own at `127.0.0.1` and by the server's name, but not by the server's private address.
+
+What stays: an agent that finds a hole in the kernel can break out of this. It also can't be told apart from the factory itself, whose
+dashboard it reaches. And **another app can reach the factory** in one case: a container with `--network host` can open the
+dashboard's port, and can make up a login on the second port. One in a normal Docker network can reach neither.
+
+If an agent has to reach something of these all the same, put it in `/etc/factory/server.conf` and enter `setup` again:
+`ALLOW_PORTS="5432"` for ports on this machine, `ALLOW_NET="192.168.1.20"` for addresses.
+
+### What setup changes on the server, and what not
+
+`sudo factory-server look` says it for your server, and changes nothing.
+
+- **New:** the users `factory` and `factory-build`; the directories under [Where things are](#where-things-are); systemd units whose names begin with `factory`;
+  a table of its own in nftables that counts for these two users only; `factory` and `factory-server` in `/usr/local`; one line at the login if there is a warning.
+- **Packages of Ubuntu that are missing**, such as a C compiler. No package is removed, and no package source added. Some need a newer version of one that
+  is there, the C library for instance, if the server isn't up to date. `look` names them. Update the server yourself before, at a time that suits your apps.
+- **Left alone:** Docker with its networks and rules, your firewall, Tailscale's settings, automatic updates, and the system's Node, Python and Erlang. The agents' tools
+  are in `/opt/factory/local`, and only the agents see them. No service of another app is restarted.
+- **If something is there already** that isn't the script's, such as a user `factory`, it stops before it changes anything. If a port is in use, it takes the next one.
+
+## What you need
+
+- **A server** with Ubuntu Server 24.04 LTS on Intel or AMD (x86-64), on which you may use `sudo`. **ARM isn't supported yet**, as Beamtalk has no release for
+  Linux on ARM; the script says so and stops.
+
+  | Free on it, for | Memory | Cores | Disk |
+  |---|---|---|---|
+  | one task at a time | 9 GB | 4 | 60 GB |
+  | two tasks at a time | 16 GB, better 20 | 4, better 8 | 90 GB |
+
+  Measured: `just ci-changed` of Beamtalk with a change in Rust and one in Erlang, under a limit of 9 GB on 4 cores, took 52 minutes, at most 6.8 GB of memory
+  and 10 GB of disk. An earlier measurement of a whole task had 19 GB of disk. The agent itself comes on top, and the numbers for two tasks are an estimate from this.
+- **A GitHub token** and **two Linear keys**, as in step 4 of Beamtalk's guide. The two must be different: the agents get the one that may only read.
+- **Claude's sign-in.** On your laptop, where you have a browser, enter `claude setup-token`. It gives you a key that is
+  good for a year and uses your subscription. Put the date in your calendar.
+- **[Tailscale](https://tailscale.com)**, on the server and on your phone, if you want the dashboard there.
+
+## Set it up
+
+On the server, as a user who may use `sudo`:
+
+```bash
+sudo apt-get update && sudo apt-get install -y git
+sudo git clone https://github.com/jamesc/beamtalk-factory.git /root/beamtalk-factory
+sudo /root/beamtalk-factory/server/factory-server look
+```
+
+This lists what it would do here: how much disk and memory it takes, which packages, which ports. If you want other sizes, write them down before you go on, for example:
+
+```bash
+sudo mkdir -p /etc/factory
+printf 'DISK_GB=60\nMEMORY_GB=16\n' | sudo tee /etc/factory/server.conf
+```
+
+Then:
+
+```bash
+sudo /root/beamtalk-factory/server/factory-server setup
+```
+
+It shows the same list and asks once. It takes about 3 minutes with a fast connection. If it stops in the middle, enter it again: it goes on.
+
+1. **Give it the keys.** It asks for each one. Nothing shows while you paste.
+
+   ```bash
+   sudo factory-server keys
+   sudo systemctl restart factory
+   ```
+
+2. **Read the permissions** in `/etc/factory/permissions.yaml`. It is the example of Beamtalk's definition, and says what the agents
+   may do and where the service may push.
+3. **See what is missing.** This also asks GitHub, Linear and Claude whether the keys work:
+
+   ```bash
+   sudo factory-server check
+   ```
+
+4. **Put the dashboard on your phone:**
+
+   ```bash
+   sudo factory-server remote
+   ```
+
+   It shows an address and asks before it lets anybody in. If `tailscale serve` already has the port 443 for another app, that stays, and the factory gets a
+   port of its own, such as `https://server.example.ts.net:8443`. `sudo factory-server remote off` turns only the factory's address off. If Tailscale isn't there, it asks
+   whether to install it. What all this means is in the README, under [The dashboard on your phone](../README.md#the-dashboard-on-your-phone).
+5. **Give it the first task:**
+
+   ```bash
+   factory start "BT-1234"
+   factory watch
+   ```
+
+`factory` is the [command](../README.md#the-command-factory) of the README. On the server it runs as the user of the service, so it
+asks for your password if `sudo` does.
+
+**Codex**, if a worker of the definition uses it: `sudo factory-server run codex login --device-auth` shows an address and a code, which you
+enter on any device. Codex shuts its commands off with a sandbox of its own, which Ubuntu 24.04 doesn't let start. Ubuntu has a profile that allows it, but it counts for every program on the server that uses `bwrap`,
+so the script doesn't switch it on. Beamtalk's workers all use Claude Code and don't need it. If you do:
+
+```bash
+sudo apt-get install -y bubblewrap apparmor-profiles
+sudo install -m 644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+### How much it may take
+
+- **Disk.** `/srv/factory` is a file of a fixed size, used as a disk: two thirds of what is free and at most 200 GB, or what you write as `DISK_GB`. It is taken at once. So the factory can't fill the disk of the
+  other apps, nor they the factory's. To make it larger, raise `DISK_GB` and enter `setup` again. It can't be made smaller. If you mount a disk of
+  its own at `/srv/factory` before `setup`, that one is used as it is.
+- **Memory.** `MEMORY_GB` counts for the service, its agents and their compilers together. If they want more, the kernel ends one of *their* programs. `FACTORY_MAX_RUNS` in `/etc/factory/factory.env`
+  says how many agents work at once: count 7 to 8 GB for each.
+- **Processors.** If all are busy, other apps come first: the factory has the weight 20, they have 100. If nobody else wants them, it uses all. `CPU_PERCENT=200` would keep it to two cores at any time.
+  For disk speed the same weight is set, but the kernel follows it only with some schedulers, so a build can slow down an app that reads and writes much.
+
+## Day by day
+
+| You want to | Enter |
+|---|---|
+| see what waits for you | `factory status`, or the dashboard |
+| see whether all is well | `sudo factory-server check` |
+| read the log | `sudo journalctl -u factory -f` |
+| restart, stop, start | `sudo systemctl restart factory`, `stop`, `start` |
+| replace a key | `sudo factory-server keys GH_TOKEN`, then restart |
+| change a setting of the factory | edit `/etc/factory/factory.env`, then restart |
+| change a size | edit `/etc/factory/server.conf`, then `sudo factory-server setup` |
+| allow the agents something else | edit `/etc/factory/permissions.yaml`, then restart |
+| try a command as the agents would run it | `sudo factory-server run <command>` |
+
+What it does by itself:
+
+- **It starts again** after a reboot, and 10 seconds after a crash. Open tasks go on. A turn that an agent was in the middle of begins again. After ten
+  failed starts in ten minutes it stays down, and `check` says why.
+- **Each night at about 03:20** (the server's time) it writes a backup, and then deletes the tasks that have been over for some days, with their
+  workspaces, as [`factory remove --over 3d`](../README.md#removing-what-is-over) does. What an agent changed and nobody pushed goes with them. How many days is `KEEP_DAYS`: 1 if the
+  factory's disk has less than 100 GB, 3 below 160 GB, else 7.
+- **Every minute** it looks at the disk, and at which ports belong to other apps. If the factory's disk is 85% full, or has less than 20 GB left, or the server's own has less than 5 GB, that is a problem in `factory status`
+  and on the dashboard, and you see it when you log in. So is a nightly run that failed.
+  `factory remove --over 0` then deletes all that is over. **Tasks that are held keep their workspaces** until you go on with them or cancel them.
+
+**Ubuntu's own updates** aren't the script's business. Ubuntu Server installs security updates by itself, but restarts nothing for a new kernel. You can
+reboot at any time: `sudo reboot`.
+
+## Update, and go back
+
+```bash
+sudo factory-server update
+```
+
+takes the newest factory and the newest definition from `main`:
+
+1. It builds the new factory next to the old one. The service goes on meanwhile. Then it asks.
+2. It writes a backup, and restarts with the new factory. If that doesn't start, the one before runs again.
+3. It updates the tools: those that Beamtalk's `just ci-changed` needs, Claude Code and Codex.
+4. It takes the new definition, last, since that can need the newer factory. If the factory refuses it, the one before stays.
+
+If the definition's example for the permissions has changed, it says so. Yours are never touched.
+
+```bash
+sudo factory-server back
+```
+
+goes back to what ran before, first the definition and then the factory. Once more goes forward again. The tools stay as they are. Three states are kept.
+If a task has records that the older factory doesn't know, that one doesn't start, and the newer one runs on: see "Going back to an older build" under
+[Running](../README.md#running). To stay on a version, put `FACTORY_REF=<commit>` or `DEFINITION_REF=<commit>` in `/etc/factory/server.conf`.
+
+## Backup, and restoring
+
+A backup is a file in `/var/backups/factory`: the journals of all tasks and missions, your settings and permissions, and which versions ran. **It has
+neither the keys nor the workspaces.** 14 are kept.
+
+They are on the same machine. If a directory of another one is mounted there, such as a share of a NAS, each backup can go there too:
+
+```bash
+sudo factory-server backup-to /mnt/share/factory
+```
+
+- **It never writes into an empty mount point.** It puts a file `.factory-backups` into the directory, and copies only where it finds that. If the share isn't mounted, the backup stays
+  here, `factory status` says so, and the next one brings along what is missing.
+- **Whoever can read the share can read the history**: the texts of your tasks and issues, what the agents wrote and changed, and who answered. Keys are masked in it, as far as the factory
+  knows them. Give the directory to one account of the NAS, and let `root` of the server write there (for NFS that is `no_root_squash`, or a directory that `nobody` may write to).
+- **Only backups.** The factory's own disk can't be on a share: the workspaces need locks and many small files.
+- `sudo factory-server backup-to off` ends it, and leaves what was copied.
+
+Without a share, copy them to your laptop now and then:
+
+```bash
+ssh server 'sudo cat /var/backups/factory/$(sudo ls /var/backups/factory | tail -1)' > factory-backup.tar.gz
+```
+
+To put the history back:
+
+```bash
+sudo factory-server restore /var/backups/factory/<file>
+```
+
+It asks first, and moves the present history to `/srv/factory/data/before-restore-<time>`. The settings of the backup are only laid
+beside yours, in `/etc/factory/restored`. On a new server: `setup`, `keys`, copy the file there, `restore`.
+
+**Tasks that were open in the backup** go on from where it was made. If the workspace of one is gone, as on a new server, its stage begins again in a new one, without what the agent had changed and
+nobody had pushed. Look at each before you let it go on, and cancel what was finished since.
+
+## Take it away again
+
+```bash
+sudo factory-server uninstall
+```
+
+writes a last backup, and deletes the service, the users, the settings, the keys, the tools, the factory's disk with all tasks, the table in nftables and the factory's address in `tailscale serve`. Then it
+asks whether to remove the packages that setup had installed, too. It leaves them if something else needs one by now. The backups stay, and so does Tailscale. End the tokens at GitHub and Linear yourself.
+
+## Where things are
+
+| Path | What | Who can read | Who can change |
+|---|---|---|---|
+| `/etc/factory/keys.env` | the keys | root | root |
+| `/etc/factory/factory.env` | the factory's settings | all | root |
+| `/etc/factory/permissions.yaml` | what agents may do | root, `factory` | root |
+| `/etc/factory/server.conf` | the script's settings | all | root |
+| `/opt/factory` | versions of the factory and of the definition, the agents' tools | all | root |
+| `/srv/factory/data` | journals and workspaces | `factory` | `factory` |
+| `/srv/factory/home` | the agents' home, with Rust | `factory` | `factory` |
+| `/srv/factory/tmp` | the agents' `/tmp`, emptied at each start | all | all |
+| `/var/lib/factory-server` | the file that is the factory's disk, warnings | root; the warnings all | root |
+| `/var/backups/factory` | backups | root | root |
+
+The script's settings, each as `NAME=value` in `/etc/factory/server.conf`:
+
+| Name | What | Default |
+|---|---|---|
+| `DISK_GB`, `MEMORY_GB`, `CPU_PERCENT` | [how much it may take](#how-much-it-may-take); `DISK_GB=0` for no limit | worked out at the first setup |
+| `ALLOW_PORTS`, `ALLOW_NET` | what the agents may reach all the same, with blanks between | nothing |
+| `KEEP_DAYS` | how long a task stays that is over | by the size of the disk |
+| `KEEP_BACKUPS`, `BACKUP_COPY` | how many, and where a copy goes | 14, nowhere |
+| `KEEP_VERSIONS` | states to go back to | 3 |
+| `DISK_PERCENT`, `DISK_FREE_GB` | when to warn of the factory's disk | 85, 20 |
+| `KEYS` | the names that `keys` asks for | those of Beamtalk's definition |
+| `FACTORY_REPO`, `FACTORY_REF`, `DEFINITION_REPO`, `DEFINITION_REF`, `DEFINITION_DIR` | where the parts come from, and which branch, tag or commit | `main` of both |
+
+## Why it is built like this
+
+- **systemd starts a release, not `beamtalk run .`** That command starts the service in the background and ends, so systemd wouldn't notice when the
+  service ends. `beamtalk release` makes a directory with the factory and its own Erlang, whose `bin/factory foreground` is the service itself.
+  A version is then one directory, and going back is one link.
+- **systemd's `LoadCredential` isn't used.** It keeps a key out of the environment, in a file that the service can read. The factory reads its keys from the
+  environment, and an agent that runs as the same user could read that file as well. So it would hide nothing more than a file for root alone,
+  which systemd reads before it starts the service.
+- **Beside Docker, not in it.** The factory could be a container among the others. But workers are to run in containers of their own later, and starting those from inside a Docker container needs rights that are
+  nearly those of root. systemd gives the limits that a container would, for files, network, memory and processors, and the user `factory` stays without rights.
+- **Two users.** `factory-build` builds what root then copies to `/opt/factory`. If `factory` did, an agent could change what is
+  built. If root did, the build scripts of all packages would run as root.
+- **What the tools run as.** Beamtalk's own `scripts/setup-cloud.sh` installs them. It runs as root for Erlang and Elixir, and as `factory` for Rust. It is made for a container that is thrown away: it would add package sources, change the `PATH` of all users and
+  remove another Erlang. So it runs with the same view of the disk as the agents, where it can change `/opt/factory/local` only. That stops accidents, not root:
+  **whoever can change `main` of the factory's repository or of Beamtalk can run commands as root here** at the next update.
+
+<a id="containers"></a>
+## Containers: not yet
+
+*This place is for step 7 of [containers.md](containers.md#steps).* Once workers run in containers, an agent sees neither the keys nor the other tasks. The server then also needs
+Podman, `loginctl enable-linger factory`, a timer that builds the image again, and `NoNewPrivileges=no` in the unit. Then the rules at the top of this page can be looser.
+
+What was tried for that, on Ubuntu 24.04 with Docker 28 and Podman 4.9: Podman without root runs beside Docker. The user has a range of its own in `/etc/subuid`, limits for memory work, Docker's rules in the
+firewall don't change, and the containers of both reach the internet. Containers that Podman starts are outside of `factory.slice` unless they are put there, so the limits of this page don't count for them by themselves; those
+of the network do, as they go by the user.
+
+## How sure this is
+
+`just check-server` does all of this again, on a machine with Docker, in about 8 minutes. GitHub runs it each week, and for a pull request that changes the script. The agent in it is a small
+program that plays one, and the keys are made up.
+
+| | Ubuntu 24.04 in a container with systemd | A runner of GitHub, Ubuntu 24.04, with an app in Docker | A virtual machine, Ubuntu Server 24.04 |
+|---|---|---|---|
+| `setup` twice, beside another app that has port 8630 | yes | yes | yes |
+| `kill -9` of the service, a clean stop, open tasks go on | yes | yes | yes |
+| Update, back, and an update that doesn't start | yes | yes | yes |
+| Backup, restore, copies to a share that comes and goes | yes | yes | yes |
+| The disk full, the nightly run | yes | yes | yes |
+| `uninstall`, and all else is as before | yes | yes | yes, but for `dpkg`, which setup had updated for a package |
+| Reboot | of the container | no | **yes, a real one** |
+| Agents don't reach Docker's apps, and they weren't restarted | no | yes | no |
+| `just ci-changed` with Beamtalk's real definition and tools | no | yes | no |
+
+What wasn't tried:
+
+- **A real tailnet.** `tailscale` was a program that gives the same answers, with an entry of another app in it.
+- **Real accounts**: no agent of Claude or Codex worked on a server that this script had made, and no key was a real one.
+- **A real NAS.** The share was a file system that was mounted and unmounted.
+- **A server that has been in use for years**, with a firewall such as `ufw`, or another version of Ubuntu.
+- **Weeks.** The longest run was two hours.

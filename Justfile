@@ -34,6 +34,10 @@ check-cli: build build-cli
 check-containers: build build-cli
     scripts/check_containers.sh cli/factory
 
+# Set up a server in a container with systemd, and do to it what happens to one. Needs docker
+check-server:
+    scripts/check_server.sh
+
 # Try to get past the permissions of an agent, with the real CLIs
 check-permissions: build
     python3 scripts/check_permissions.py
