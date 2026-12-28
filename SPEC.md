@@ -900,6 +900,9 @@ and the answers to questions in lines of their own. It is part of `TaskState`, s
 have the same numbers, and it is made anew where that is. Limits are about `TokenCount counted`: all but what was
 read from a cache. A turn that nobody reported on makes the count incomplete, which is said wherever it is shown.
 
+What a harness itself says a turn cost is `costUsd` in its `usage`, and `SpentMoney` sums it up. Claude Code gives the total of its process,
+so a new one counts anew. There is no list of prices, and nothing is decided by it.
+
 **The budget of a task** (`TokenBudget`) is what a person said for it, in `TaskCreated` or the last `TokensAllowed`, or else
 the setting or `tokens` under `x-willow` in `factory.yaml`, whichever is lower, as they are now. The task compares it with its spend before each turn of an agent and each check of the foreman
 (`Task hasTokensLeft`), and holds itself if nothing is left. So the hold follows from the journal, also after a
