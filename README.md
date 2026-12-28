@@ -272,6 +272,8 @@ for a few seconds.
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it is held as a possible loop; a retry allows as many again | 50 |
 | `FACTORY_TASK_TOKENS` | [tokens that a task may use](#a-token-budget-for-a-task) before it is held, such as `3M` or `500k` | none: no limit |
+| `FACTORY_DAY_TOKENS` | [tokens that all tasks together may use](#a-token-budget-for-the-whole-factory) in 24 hours before no new turn begins, such as `20M` | none: no limit |
+| `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
@@ -599,6 +601,8 @@ factory start "Try the new parser" --tokens 3M    # with a token budget of its o
 factory status                      # how many things wait for you, problems, and every open task
 factory status --all                # also the tasks that are over, 25 at a time
 factory check                       # what tasks need of this machine, and what is missing
+factory budget                      # what all tasks together have used, and may use
+factory budget --more 10M           # so many more at once, for all of them
 factory watch                       # a line for each new thing; with a task until that is over
 factory diff 1                      # what was changed in its workspace, also once it is over
 factory approve 1                   # shows the question, asks, then answers "approved"
@@ -826,6 +830,24 @@ project one task had used about 600,000 when it was at its stage `code` for the 
 came from the cache), so 2M or 3M is a number to begin with.
 
 A task that has a number of its own, or got more, has a journal that builds from before this refuse.
+
+### A token budget for the whole factory
+
+`FACTORY_DAY_TOKENS=20M` and `FACTORY_WEEK_TOKENS=80M` in the service's environment say how many tokens all tasks
+together may use in 24 hours and in 7 days. One of the two is enough. Without them nothing is limited.
+
+- **Everything counts** that counts [for a task](#a-token-budget-for-a-task), also of tasks that are over or were removed since.
+- **The windows are rolling,** by the full hour: what was used between 9 and 10 is free again at 9 the next day.
+- **From 80 % on** `factory status` and the inbox say so.
+- **When it is used up** no new turn begins, whoever started the task: you, a trigger or a mission. Turns under way end by themselves, so it
+  can get somewhat more than the limit. Tasks wait with "the budget of the factory is used up, more from 2026-12-28 09:00 UTC", and
+  go on by themselves then. New ones are taken and wait too. A question about a task gets no answer until then, and says so. What costs no
+  tokens goes on.
+- **`factory budget --more 10M`** adds 10 million at once to both windows, and the waiting tasks go on. It counts for a day in the one, and for a week in
+  the other. `factory budget` shows who gave how many more and when, for a week.
+
+`factory budget` works without a limit too: it shows what a day and a week of yours use. Begin with twice that, so that
+the limit is no plan, but stops what runs away, such as a trigger that starts one task after the other.
 
 ### Going back to a stage
 
@@ -2065,6 +2087,7 @@ The same data is JSON, and programs can do there what the command line can:
 | Request | What it does |
 |---|---|
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can remove what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `factory image build` |
+| `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
 | `GET /api/config` | what the page *Configuration* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `POST /api/check` | `{}` [looks for all that tasks need](#all-that-is-missing-at-once), which starts programs and can take 45 seconds; `ok`, `items` (each with `group`, `name`, `use`, `says`, `detail` and a `state`, which is `ok`, `missing` or `unknown`) and `steps`, what to do about it |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
@@ -2108,7 +2131,7 @@ A held task has `held`: `turn` (whose turn it is), `what` (what is wrong, in a l
 
 A task with a [token budget](#a-token-budget-for-a-task) has `budget`, else that is null: `limit`, `used`, `percent`, `near` (from 80 % on), `usedUp`,
 `incomplete`, all of it as `text`, whether the task is `held` for it, and what the tokens went to, as lines, in `byStage` and `byRound`.
-In the inbox, `notes` has a line for each task that is near its budget and still goes on.
+In the inbox, `notes` has a line for each task that is near its budget and still goes on, and one for the budget of the factory if that is near or used up.
 
 A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
 

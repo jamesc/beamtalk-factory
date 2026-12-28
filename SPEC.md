@@ -228,6 +228,7 @@ variables of the service (`FactorySettings`):
 | Attempts or resumes in a row without a completed turn before a task is held (`FACTORY_MAX_ATTEMPTS`) | 3 |
 | Stages a task enters before it is held as a possible loop (`FACTORY_MAX_STAGES`) | 50 |
 | Tokens that a task may use before it is held (`FACTORY_TASK_TOKENS`) | none: no limit |
+| Tokens that all tasks together may use in 24 hours (`FACTORY_DAY_TOKENS`), and in 7 days (`FACTORY_WEEK_TOKENS`) | none: no limit |
 | Harness of a worker with a `model` and no `harness` (`FACTORY_DEFAULT_HARNESS`) | `claude-code` |
 | Port of the dashboard, or `off` (`FACTORY_DASHBOARD_PORT`) | 8630 |
 | Public address of the dashboard for other devices (`FACTORY_REMOTE_URL`) | none: off |
@@ -909,6 +910,17 @@ A turn that uses 25 % of the limit more than that is ended (`Task isFarOver:`). 
 the harness reports each call of its model: Claude Code by the id of the message, without most of the output, Codex as
 a running total. The run is cancelled, and `TurnCut` records what the turn used at least. That is no completed turn, so the
 same prompt is sent again in the same session once there are more tokens.
+
+**The budget of the factory** (`FactoryBudget`) is about two rolling windows of full hours. `TaskSpend` has the tokens
+of its task by the hour (`SpentHours`), so the sum over the journal's index is all that the windows need: no file is read
+for it, and it is right after a restart. Only for a state that an earlier build made, the file is read once. What
+removed tasks have used is in `budget.json` beside their files, written before a task's own is deleted. An entry whose
+task is still there doesn't count. The same file has what people gave the factory besides the settings (`BudgetRaise`).
+It keeps nothing for longer than a week. If it can't be read, the numbers say "at least" and nobody writes over it.
+
+Each task asks for it where it asks for its own budget, before a turn or a check of the foreman, and waits until
+`FactoryBudget moreFrom` if it is used up. So there is one place for people, triggers and missions. `Dispatcher
+allow:by:` records a raise and then has all tasks look again. A question is answered with why no agent gets it now.
 
 What the page says about why the work came back (`TaskRounds`) is a fold of its own, from the same
 events as the notes of the stages.

@@ -1,0 +1,156 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// FactoryBudget — how many tokens all tasks together may use in a day and in a week, and how
+/// many they have. Both windows are rolling: the last 24 hours and the last 7 days, by the full
+/// hour, so that what was used in an hour is free again a day or a week later.
+///
+/// Every task counts, also one that is over or was removed. Without a limit there is still a
+/// count, as that says what a good limit would be.
+///
+/// ## Examples
+/// ```beamtalk
+/// (FactoryBudget new: #{#now => 0}) isUsedUp    // => false
+/// ```
+typed Value subclass: FactoryBudget
+  /// Nil is no limit.
+  field: day :: Integer | Nil = nil
+  field: week :: Integer | Nil = nil
+  field: spent :: SpentHours = SpentHours new
+  field: raises :: List(BudgetRaise) = #()
+  /// In milliseconds.
+  field: now :: Integer
+
+  class dayHours -> Integer => 24
+
+  class weekHours -> Integer => 168
+
+  /// The first hour that still counts for the week at `ms`.
+  class firstHourAt: ms :: Integer -> Integer =>
+    (SpentHours hourOf: ms) - self weekHours + 1
+
+  /// As it stands now. `journal` is asked, so this fails if that doesn't answer.
+  class of: settings :: FactorySettings from: journal :: Journal -> FactoryBudget =>
+    {spent, raises} := journal spentThisWeek
+    self
+      day: settings dayTokens
+      week: settings weekTokens
+      spent: spent
+      raises: raises
+      now: Time nowMs
+
+  /// Such as `2026-12-28 09:12 UTC`.
+  class timeText: ms :: Integer -> String =>
+    text := (DateTime fromTimestamp: (ms div: 1000)) asString
+    "{(text take: 16) replaceAll: "T" with: " "} UTC"
+
+  isLimited -> Boolean => self.day notNil or: [self.week notNil]
+
+  /// The budget of the last `hours` hours at `hour`, or nil if there is no limit for them.
+  budgetOf: limit :: Integer | Nil
+      over: hours :: Integer
+      at: hour :: Integer -> TokenBudget | Nil =>
+    limit isNil ifTrue: [^nil]
+    first := hour - hours + 1
+    more := (self.raises select: [:r :: BudgetRaise | r hour >= first])
+      inject: 0
+      into: [:sum :r :: BudgetRaise | sum + r tokens]
+    used := self.spent from: first
+    TokenBudget limit: limit + more used: used total complete: used isComplete
+
+  hour -> Integer => SpentHours hourOf: self.now
+
+  /// What was used in the last `hours` hours.
+  usedOver: hours :: Integer -> SpentHours =>
+    self.spent from: self hour - hours + 1
+
+  /// Those that have a limit, each with its name.
+  windowsAt: hour :: Integer -> List(Tuple(String, TokenBudget)) =>
+    day := self budgetOf: self.day over: FactoryBudget dayHours at: hour
+    week := self budgetOf: self.week over: FactoryBudget weekHours at: hour
+    (day isNil ifTrue: [#()] ifFalse: [#({"24 hours", day})])
+      ++ (week isNil ifTrue: [#()] ifFalse: [#({"7 days", week})])
+
+  windows -> List(Tuple(String, TokenBudget)) => self windowsAt: self hour
+
+  isUsedUpAt: hour :: Integer -> Boolean =>
+    (self windowsAt: hour) anySatisfy: [:pair |
+      {_, budget} := pair
+      budget isUsedUp
+    ]
+
+  isUsedUp -> Boolean => self isUsedUpAt: self hour
+
+  /// Also once it is used up.
+  isNear -> Boolean =>
+    self windows anySatisfy: [:pair |
+      {_, budget} := pair
+      budget isNear
+    ]
+
+  /// When there will be tokens again if nobody gives it more: a time in milliseconds. After a
+  /// week nothing of now counts any more.
+  moreFrom -> Integer =>
+    hour := self hour
+    last := hour + FactoryBudget weekHours
+    [hour < last and: [self isUsedUpAt: hour]] whileTrue: [hour := hour + 1]
+    hour =:= self hour ifTrue: [self.now] ifFalse: [hour * SpentHours hourMs]
+
+  /// What a task waits with.
+  waiting -> String =>
+    "the budget of the factory is used up, more from {FactoryBudget timeText: self moreFrom}"
+
+  /// Such as `16M of 20M tokens (80 %) in 24 hours`, one for each limit.
+  limitTexts -> List(String) =>
+    self windows collect: [:pair |
+      {name, budget} := pair
+      "{budget summary} in {name}"
+    ]
+
+  /// What a person has to know now, or nil.
+  warning -> String | Nil =>
+    self isNear ifFalse: [^nil]
+    used := self limitTexts join: ", "
+    self isUsedUp
+      ifTrue: [
+        "{self waiting}: {used}. No new turn of an agent begins until then; `factory budget --more 10M` gives it more at once"
+      ]
+      ifFalse: ["the budget of the factory is nearly used up: {used}"]
+
+  /// Those that still count, the newest first.
+  raisesThatCount -> List(BudgetRaise) =>
+    first := FactoryBudget firstHourAt: self.now
+    (self.raises select: [:r :: BudgetRaise | r hour >= first]) sort: [:a :b | a at >= b at]
+
+  asJson -> Dictionary =>
+    #{
+      "day" => (self jsonOver: FactoryBudget dayHours),
+      "week" => (self jsonOver: FactoryBudget weekHours),
+      "near" => self isNear,
+      "usedUp" => self isUsedUp,
+      "moreFrom" => (self isUsedUp ifTrue: [self moreFrom] ifFalse: [nil]),
+      "text" => self warning,
+      "raises" => (self raisesThatCount collect: [:r :: BudgetRaise | r asJson])
+    }
+
+  limitOver: hours :: Integer -> Integer | Nil =>
+    hours =:= FactoryBudget dayHours ifTrue: [self.day] ifFalse: [self.week]
+
+  /// Such as `16M of 20M tokens (80 %)`, or `16M tokens, no limit`.
+  textOver: hours :: Integer -> String =>
+    budget := self budgetOf: (self limitOver: hours) over: hours at: self hour
+    budget isNil ifFalse: [^budget summary]
+    used := self usedOver: hours
+    least := used isComplete ifTrue: [""] ifFalse: ["at least "]
+    "{least}{TokenCount short: used total} tokens, no limit"
+
+  jsonOver: hours :: Integer -> Dictionary =>
+    budget := self budgetOf: (self limitOver: hours) over: hours at: self hour
+    budget isNil ifFalse: [^budget asJson]
+    used := self usedOver: hours
+    #{
+      "limit" => nil,
+      "used" => used total,
+      "incomplete" => used isComplete not,
+      "text" => (self textOver: hours)
+    }
