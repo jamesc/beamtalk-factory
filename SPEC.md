@@ -410,7 +410,11 @@ task or running a finished turn again. So state from an older build must stay
 usable: new fields have defaults, and messages keep their form. That isn't enough for what
 is computed from the journal and kept in memory, since new code may make something else of the
 same records. So the dashboard and the missions compute theirs again once any class was
-replaced (`LoadedCode`); nobody has to raise a number for it. A task keeps what it has. The one
+replaced (`LoadedCode`); nobody has to raise a number for it. A task does the same with its
+place in the blueprint, and has the journal do it with its entry in the index, but only while
+no agent, check or push is at work for it, and once no class was replaced for a few seconds: what older and
+newer classes make of the records together must decide nothing. Until then it takes no next
+step. What holds it, and the question at which it waits, stay as they are. The one
 exception to all this is a turn that ends while a build is loading, which may be sent again. `:sync` loads
 changed dependencies too: Beamtalk packages with Beamtalk from commit `f969464` on,
 Erlang packages from `1a6e639` on. It doesn't start a new child of a supervisor, so a

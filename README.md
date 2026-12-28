@@ -375,7 +375,10 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   old code goes on, and the error says why.
   The classes are replaced one after the other, so a page that is asked for meanwhile can
   be wrong or fail. Once `:sync` is done, pages are made anew from the journal, and
-  open missions are read from it again a few seconds later.
+  open missions and open tasks are read from it again a few seconds later. A task whose agent
+  or check is at work does that once it has ended, and then goes on from where it was.
+  `:sync` doesn't read the definition again: that happens when you change a file of it, or at a
+  restart.
 - <a id="from-x-beamtalk-to-x-willow"></a>**From `x-beamtalk` to `x-willow`.** Both keys mean the same, but at one place
   only one of them can stand. **Update a running factory before its definition changes over.** One from before `x-willow` doesn't refuse
   the new key: it ignores it without a word, and with it all exit and entry checks, the wait for the
