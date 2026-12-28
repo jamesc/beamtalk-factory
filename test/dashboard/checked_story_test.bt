@@ -1,0 +1,157 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What has happened to a task whose results are checked: each result first, at the time when its
+/// agent gave it, and below it what was found.
+TestCase subclass: CheckedStoryTest
+
+  /// A journal that the service has written, with one accepted result for each of two stages.
+  recorded =>
+    text := (File readAll: "test/fixtures/journals/pr195_2.jsonl") unwrap
+    (text trim split: "\n") collect: [:line | (JournalEvent decode: line) unwrap]
+
+  storyOf: events =>
+    events inject: TaskStory new into: [:story :e | story applying: e]
+
+  /// Each line, with what was found about it.
+  told: events =>
+    (self storyOf: events) lines
+      collect: [:l :: StoryLine | {l who, l what, l found collect: [:n | n headline]}]
+
+  /// The task up to its stage `plan`, which is entered at 1000 after `events`. Each is one second
+  /// after the one before.
+  planned: events =>
+    first := (self recorded take: 13) collect: [:e | e withTimestamp: 1000]
+    at := 1000
+    first ++ (events collect: [:e |
+        at := at + 1000
+        e withTimestamp: at
+      ]
+      )
+
+  gave: text =>
+    plain := JournalEvent
+      runTurnCompleted: "plan-1"
+      turn: 1
+      usage: #{"inputTokens" => 1, "outputTokens" => 1, "totalTokens" => 2}
+      transcript: nil
+      text: "{text}\n```json\n\{""verdict"": ""ready"", ""files"": \{""change"": [], ""new"": []}}\n```"
+    plain asked: #stage stage: "plan"
+
+  by: who decided: decision why: reason =>
+    JournalEvent resultChecked: "plan" by: who decision: decision reason: reason more: #{}
+
+  done: text =>
+    JournalEvent stageCompleted: "plan" outputs: #{"text" => text, "verdict" => "ready"}
+
+  /// Without what came before the stage `plan`.
+  toldOfPlan: events => (self told: (self planned: events)) drop: 4
+
+  testWhatTheServiceHasWritten =>
+    seen := "Seen. \{""issue"": ""ENG-7"", ""seenStatus"": ""Backlog"", ""status"": ""In Progress"", ""seenLabels"": [""old""]} What is asked for: An export."
+    told := self told: self recorded
+    self assert: ((told at: 3) =:= {"look", seen, #("Foreman: accepted")})
+    self
+      assert: (told drop: told size - 2)
+      equals: #({"plan", "Step 1.", #("Foreman: accepted")}, {"Task", "Completed", #()})
+    // No line twice.
+    self
+      assert: (told select: [:l | (l at: 1) =:= "look"]) size
+      equals: 1
+
+  testAResultThatWasSentBackIsShown =>
+    events := #(
+      (self gave: "Step 1."),
+      (self by: #service decided: #back why: "a.txt isn't there"),
+      (self gave: "Step 2."),
+      (self by: #foreman decided: #back why: "No test."),
+      (self gave: "Step 3."),
+      (self by: #foreman decided: #accept why: "It holds."),
+      (self done: "Step 3.")
+    )
+    self
+      assert: (self toldOfPlan: events)
+      equals: #(
+        {"plan", "Step 1.", #("Service check: sent back")},
+        {"plan", "Step 2.", #("Foreman: sent back")},
+        {"plan", "Step 3.", #("Foreman: accepted")}
+      )
+    // At the time when the agent gave it, not when it was looked at.
+    lines := (self storyOf: (self planned: events)) lines
+    self assert: ((lines drop: lines size - 3) collect: [:l | l at]) equals: #(2000, 4000, 6000)
+
+  testTheSameResultTwiceHasTwoLines =>
+    once := #((self gave: "Step 1."), (self by: #foreman decided: #back why: "No test."))
+    self assert: (self toldOfPlan: once ++ once) size equals: 2
+
+  /// The foreman could not say anything the first time, and looks once more.
+  testTwoLooksAtOneResultStandTogether =>
+    events := #(
+      (self gave: "Step 1."),
+      (self by: #foreman decided: #unusable why: "no object"),
+      (self by: #foreman decided: #owner why: "Is it wanted?"),
+      (self done: "Step 1, as the owner said.")
+    )
+    self
+      assert: (self toldOfPlan: events)
+      equals: #(
+        {
+          "plan",
+          "Step 1, as the owner said.",
+          #("Foreman: gave an answer that can't be used", "Foreman: left to you")
+        }
+      )
+
+  testWhatAPersonAskedMeanwhileComesAfterTheResult =>
+    events := #(
+      (self gave: "Step 1."),
+      (JournalEvent stopAsked: "plan" by: (Asker who: "ann" through: "the dashboard")),
+      (self by: #foreman decided: #accept why: "")
+    )
+    self
+      assert: (self toldOfPlan: events)
+      equals: #(
+        {"plan", "Step 1.", #("Foreman: accepted")},
+        {"ann", "Wants it to stop after this stage", #()}
+      )
+
+  /// One whose turn is over is not told of before somebody has looked at it, as any other stage.
+  testAResultThatNobodyLookedAt =>
+    self
+      assert: (self toldOfPlan: #(self gave: "Step 1."))
+      equals: #()
+    self
+      assert: (self toldOfPlan: #(self gave: "Step 1.", self done: "Step 1."))
+      equals: #({"plan", "Step 1.", #()})
+
+  testALookWhoseResultIsNotKnown =>
+    self
+      assert: (self toldOfPlan: #(self by: #foreman decided: #back why: "No test."))
+      equals: #({"Foreman", "plan sent back: No test.", #()})
+
+  testTheOldestLinesGoFirst =>
+    many := (1 to: TaskStory most) asList
+      flatMap: [:n | #((self gave: "Step {n}."), (self by: #foreman decided: #back why: "No."))]
+    story := self storyOf: (self planned: many)
+    self assert: story lines size equals: TaskStory most
+    self assert: story hidden equals: 4
+    self assert: story lines last what equals: "Step {TaskStory most}."
+
+  testWhatThePageHas =>
+    long := ("A <b>long</b> plan. " repeat: 40) trim
+    html := [:decision :text |
+      events := #((self gave: text), (self by: #foreman decided: decision why: "Why <i>so</i>."))
+      (self storyOf: (self planned: events)) lines last asHtml
+    ]
+    accepted := html value: #accept value: long
+    self assert: (accepted includesSubstring: "<details><summary>Foreman: accepted</summary><p>Why &lt;i&gt;so&lt;/i&gt;.</p></details>"
+    )
+    self deny: (accepted includesSubstring: "The whole result")
+    back := html value: #back value: long
+    self assert: (back
+      includesSubstring: "<p><b>Foreman: sent back:</b> Why &lt;i&gt;so&lt;/i&gt;.</p>"
+    )
+    self assert: (back
+      includesSubstring: "<details><summary>The whole result</summary><pre>A &lt;b&gt;long"
+    )
+    self deny: ((html value: #back value: "Short.") includesSubstring: "The whole result")
