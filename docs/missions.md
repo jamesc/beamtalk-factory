@@ -42,7 +42,7 @@ independent, and each uses the definition's only blueprint. The dispatcher decid
 gets a run slot.
 
 **A mission starts ordinary tasks.** Each has its own workspace, blueprint, gates and
-journal, and `factory diff`, `answer` and `cancel` work on it as before. A mission never
+journal, and `willow diff`, `answer` and `cancel` work on it as before. A mission never
 touches a workspace and has no agent of its own.
 
 **It is an addition of ours.** Open Factory Spec v0.2.0 has no resource above the task: its
@@ -113,7 +113,7 @@ done: all-tests
 You send a whole new version, and the service shows the difference:
 
 ```text
-$ factory mission change M1 plan.yaml
+$ willow mission change M1 plan.yaml
 M1 New config format, version 2
   + wave build: errors, after parser
   ~ remove-old: new text
@@ -191,7 +191,7 @@ waves:
 **Why always a plan from an agent:** its texts become the orders of agents that may run
 commands. A planner also reads issues and scan results, which strangers may have written.
 
-**Where:** `factory approve M1`, or the inbox of the dashboard. The question shows in
+**Where:** `willow approve M1`, or the inbox of the dashboard. The question shows in
 `status` and `watch`, like a gate. The answers to a mission are fixed words, read by the
 service and not by an agent.
 
@@ -220,7 +220,7 @@ service and not by an agent.
 **Paused** means: no new task and no check starts, and running tasks go on. A mission pauses
 by itself at `tasks` or `tokens`, when the goal isn't reached (see [5](#5-failure)), and
 after two agent plans in a row without a merged task between them. You go on with
-`factory mission resume M1`, with a higher limit if that was the cause.
+`willow mission resume M1`, with a higher limit if that was the cause.
 
 There is no limit in time. Waiting for you costs nothing.
 
@@ -234,10 +234,10 @@ mission asks:
 |---|---|
 | `again` | a new task with the same text, and your words if you add some |
 | `without` | it is dropped, and those that wait for it start |
-| a new plan | `factory mission change` |
+| a new plan | `willow mission change` |
 
 **A task is held** or waits at a gate. That isn't a failure. The mission shows it as waiting
-for you, and `factory retry` or `answer` on the task works as today.
+for you, and `willow retry` or `answer` on the task works as today.
 
 **A check fails after a wave.** The next wave doesn't start. The mission shows the end of the
 output and asks:
@@ -253,7 +253,7 @@ often `repair` is the right answer.
 
 **The goal isn't reached.** If all waves are over and `done` fails or you say no, the mission
 pauses. You send another plan, have the planner propose one, or end it with
-`factory mission cancel M1`. Merged work stays.
+`willow mission cancel M1`. Merged work stays.
 
 **A pull request with failing CI or a conflict.** If a stage of the blueprint has the check
 `pullRequest: green`, the task mends both itself ([README](../README.md)). If not, the factory notices
@@ -309,7 +309,7 @@ tasks:
 
 Its workspace then has this repository only, and the push goes there. Your permissions file
 still needs an entry for each, or the task is refused. It is useful without missions too, as
-`factory start --repository acme/api "..."`.
+`willow start --repository acme/api "..."`.
 
 - **A change across two repositories** is two tasks with `after`. The second starts when the
   first is merged. They can't be merged as one.
@@ -320,16 +320,16 @@ still needs an entry for each, or the task is refused. It is useful without miss
 ## 8. What you see and type
 
 ```text
-factory mission import ENG-100 > plan.yaml   from a Linear epic
-factory mission start plan.yaml              shows it, asks, starts
-factory mission plan "<goal>"                an agent proposes one
-factory mission show M1                      the plan and where it is
-factory mission change M1 plan.yaml
-factory mission pause M1
-factory mission resume M1 --tokens 30M
-factory mission cancel M1                    also its running tasks
-factory approve M1                           as for a task
-factory answer M1 "again: keep the old flag"
+willow mission import ENG-100 > plan.yaml    from a Linear epic
+willow mission start plan.yaml               shows it, asks, starts
+willow mission plan "<goal>"                 an agent proposes one
+willow mission show M1                       the plan and where it is
+willow mission change M1 plan.yaml
+willow mission pause M1
+willow mission resume M1 --tokens 30M
+willow mission cancel M1                     also its running tasks
+willow approve M1                            as for a task
+willow answer M1 "again: keep the old flag"
 ```
 
 A mission is called `M1`, `M2` and so on, which can't be mistaken for a task's number or a
@@ -337,7 +337,7 @@ part of its id. Several questions can be open at once, so an answer then needs
 `--question <n>`, as in scripts today.
 
 ```text
-$ factory mission show M1
+$ willow mission show M1
 M1  running  2 of 4 done  New config format
     tasks: 3 of at most 12, tokens: 6.1M of 20M
  build
@@ -346,11 +346,11 @@ M1  running  2 of 4 done  New config format
     errors  14  its pull request was closed without being merged
     docs        waits for errors
     question 9: errors: its pull request was closed without being merged
-    to do: factory answer M1 again | without
+    to do: willow answer M1 again | without
 ```
 
-- **`factory status`** gets one line per open mission, and its tasks say `M1/cli`.
-- **`factory watch M1`** shows what happens in the mission and its tasks.
+- **`willow status`** gets one line per open mission, and its tasks say `M1/cli`.
+- **`willow watch M1`** shows what happens in the mission and its tasks.
 - **Dashboard:** a list of missions, and a page for each with the plan, the open questions
   with a form, tokens and pull requests. A list is enough. No drawn graph, no editor.
 
@@ -509,12 +509,12 @@ Marked experimental. Agents sometimes forget to mark a task as done, which block
 ### Epic, with a task that fails
 
 ```text
-$ factory mission import ENG-100 > plan.yaml
+$ willow mission import ENG-100 > plan.yaml
 open issues below ENG-100: 4 (left out, since they are over: 1)
-$ factory mission start plan.yaml        # after giving the tasks shorter names
+$ willow mission start plan.yaml         # after giving the tasks shorter names
 M1 New config format: 4 tasks in 1 wave, 3 at once
 Start it? [y/N] y
-$ factory watch M1
+$ willow watch M1
 10:02  parser   task 12 started
 10:31  parser   task 12: pull request 88 opened
 11:15  parser   merged
@@ -529,14 +529,14 @@ start. `cli` goes on.
 ```text
 12:20  errors   pull request 90 was closed, not merged
        question 9: again | without, or change the plan
-$ factory answer M1 "again: keep the error codes as they are"
+$ willow answer M1 "again: keep the error codes as they are"
 12:21  errors   task 15 started, second try
 13:05  cli      merged
 13:40  errors   merged
 13:40  docs     task 16 started
 14:30  docs     merged
        question 14: is the goal reached?
-$ factory approve M1
+$ willow approve M1
 M1 is completed: 4 merged, 5 tasks, 7.4M tokens
 ```
 
@@ -546,14 +546,14 @@ It doesn't start a third try.
 ### Large refactor, with a check that fails
 
 ```text
-$ factory mission plan "Replace the logger. Same output."
+$ willow mission plan "Replace the logger. Same output."
 task 20 is planning; it changes nothing
 ...
 M2 question 2: approve this plan?
  1 add      1 task    check all-tests
  2 callers  6 tasks   check all-tests
  3 remove   1 task    check all-tests
-$ factory approve M2
+$ willow approve M2
 ```
 
 The plan adds the new logger, moves its callers and then removes the old one. So the default
@@ -564,7 +564,7 @@ branch works after each merge.
  check all-tests failed at 3f2a91c
    test/report_test: expected 2 lines, got 3
  question 21: repair | check | without
-$ factory answer M2 repair
+$ willow answer M2 repair
  repair-1    task 28 started
  repair-1    merged
  check all-tests passed at 81bc04e
@@ -579,10 +579,10 @@ work, this design isn't for it yet.
 ### Security campaign
 
 ```text
-$ factory mission plan "Find and fix SQL built from strings in acme/api and acme/web"
+$ willow mission plan "Find and fix SQL built from strings in acme/api and acme/web"
 M3 question 2: approve this plan?
  round-1   7 tasks for 9 places, 2 repositories
-$ factory approve M3
+$ willow approve M3
 ```
 
 Each task is independent. Three run at once, and the next starts when you have merged one.
@@ -590,12 +590,12 @@ Each task is independent. Three run at once, and the next starts when you have m
 ```text
  web-search   task 34: pull request 51 was closed
  question 12: again | without, or change the plan
-$ factory answer M3 "without: that text never comes from a user"
+$ willow answer M3 "without: that text never comes from a user"
  round-1      6 merged, 1 dropped
  the planner looks again (task 38)
  question 19: approve this change?
  round-2   1 task: api-export
-$ factory approve M3
+$ willow approve M3
  round-2      1 merged
  the planner looks again (task 40): nothing found
  question 24: is the goal reached?
@@ -634,21 +634,21 @@ first.
 | 7 | An agent proposes a plan | M | 3, 4 |
 | 8 | Campaigns: look again | S | 6, 7 |
 
-1. **`factory mission start plan.yaml`**, in the command only. It checks the file and creates
+1. **`willow mission start plan.yaml`**, in the command only. It checks the file and creates
    all tasks with `--after`. A later wave waits for all tasks of the one before. If it is cut
    short, run it again: tasks that are open or completed already are found by their text. `limits`, `check`
    and `done` are refused, not ignored. There is no `M1` yet, and a failed task is handled as
    in BT-7212.
-2. **`factory mission import`** reads the open children of an epic and what blocks them, and
+2. **`willow mission import`** reads the open children of an epic and what blocks them, and
    writes the file. You look at it before you start it. A blocker outside the epic is an error
    that you resolve in the file. It needs a Linear key that can read, in your own shell.
 3. **The loop:** the journal of missions, limits, pause, the question after a failure, the
    question at the end, `ask` on waves and tasks, `mission show`, the API and a simple page. Needs from BT-7212: asking
    whether a pull request is merged also when no task waits for it.
-4. **`factory mission change`.**
+4. **`willow mission change`.**
 5. **Checks**, after a wave and at the end, with `repair`.
 6. **`repository`** for a task. Can be done at any time.
-7. **`factory mission plan`.** It starts a task for one worker without the blueprint. Today a
+7. **`willow mission plan`.** It starts a task for one worker without the blueprint. Today a
    task always starts with the foreman, and the last message of a task without a blueprint
    isn't kept. The planner is an ordinary worker of your definition, with the level `edit`,
    and is told the names of your repositories and checks. A plan that isn't valid goes back

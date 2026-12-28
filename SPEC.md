@@ -520,7 +520,7 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    text, which a person may have edited. The question then shows no title and text, but
    which commits are new and what they change. A yes to opening a new pull request also
    counts if one is open by then, but not the other way round. The job writes the
-   changes of that commit down, from the service's own repository, and `factory diff` shows
+   changes of that commit down, from the service's own repository, and `willow diff` shows
    those while the question is open (`OfferedChanges`), and each commit's if there are
    several. The question names files with other contents in an earlier commit.
    It also names files and messages with the placeholder of a key (`KeyPlaceholder`), which is no secret. No agent reads the answer to
@@ -616,7 +616,7 @@ and never too much. Linear has no change under a condition, so a person's change
 **The key.** `issues: linear: {token, team}` in the operator's permissions file names the variable and the one team. The
 rules are those of the token for pushing: only the service gets it, a definition that names it as a secret is
 refused, no agent's secret may have its value, and it is masked everywhere. If definition and permissions don't go together, the refusal
-says which one is older and what to change. `factory check` asks Linear for the team and its statuses with the key. That only reads, so
+says which one is older and what to change. `willow check` asks Linear for the team and its statuses with the key. That only reads, so
 whether the key may write shows with the first task.
 
 **After a restart.** A job first reads the issue and then writes only what differs, so doing it again changes nothing. A comment
@@ -713,10 +713,10 @@ How a task gets there, once the settings are on:
 
 - Before each start of a run or a check, `ContainerLook` asks Podman whether it works for this user, can limit, and has the
   worker's image and nono's, in the version that `NonoLine` knows. The worker's has to be made from what the permissions
-  file says; `ImageRegistry` only tells `factory check` whether a published one has a newer `latest`. `ContainerLook` is an actor of its own, so the task doesn't wait. If
+  file says; `ImageRegistry` only tells `willow check` whether a published one has a newer `latest`. `ContainerLook` is an actor of its own, so the task doesn't wait. If
   something lacks, the task is held, looks again by itself, and nothing runs outside of a container instead.
 - The id of the image is recorded as `ImagesChosen` before the first start, and the task keeps it to its end.
-  `GET /api/service` answers those of all open tasks as `images`, so that `factory image build` deletes none of them.
+  `GET /api/service` answers those of all open tasks as `images`, so that `willow image build` deletes none of them.
 - `WorkerBox` says what the containers have: a check gets the hosts of its worker; the setup commands, which run once for all
   workers that share the workspace, get those of all of them, and the image and limits of the worker that comes first.
 - If a check or setup command would get a secret that no container may have, or not in this way, it isn't started, and the task is
@@ -739,7 +739,7 @@ some minutes. `containers.yml` does that on GitHub for pull requests that touch 
 
 ### Tasks that wait for others
 
-`factory start --after 12,13` starts a task that waits for tasks of the same factory. It
+`willow start --after 12,13` starts a task that waits for tasks of the same factory. It
 has an actor and a journal, but no run, no slot and no workspace, so that its clone has
 their merged work. The list is in `TaskCreated` and names tasks that existed then, so there
 are no cycles.
@@ -848,7 +848,7 @@ have them.
 **In the workspace** the copies are `.factory-skills/plugins/<name>`, written afresh at each
 attempt, like the skills.
 
-### Dashboard, JSON API and the command `factory`
+### Dashboard, JSON API and the command `willow`
 
 The dashboard listens on 127.0.0.1. It opens on the inbox, where a person answers all that
 waits for them. Its other pages list the tasks and missions, show the stages of a task or
@@ -946,7 +946,7 @@ fixed mark that doesn't tell its length. A part of an address, a command or an a
 harmless. In free text that can't be done: values that the definition gives as secrets
 and those of the environment are hidden there, and what has the form of a key.
 
-**What the machine lacks** (`MachineCheck`, `POST /api/check`, `factory check`) is found out only when
+**What the machine lacks** (`MachineCheck`, `POST /api/check`, `willow check`) is found out only when
 somebody asks, since programs have to run for it. It takes the variables and programs of `MissingNeeds`,
 and asks the agents' programs whether somebody is signed in (`SignInQuestion`), the code host whether a token may
 push (`CodeForge whyNoPushTo:token:`), and the commands under `x-willow: needs` of the workers (`MachineNeeds`).
@@ -964,7 +964,7 @@ Each of these is asked in a process of its own (`MachineLook`) with a time limit
 - No task waits for a command under `needs`. Only variables and programs hold one (`RunNeeds`).
 
 **What goes on right now** (`AgentActivity`, `CheckActivity`) is in the status of an open task, and so in
-the JSON API, on the task's page (`LiveBox`), in `factory status` and `factory watch`. It is neither in the journal nor on the disk.
+the JSON API, on the task's page (`LiveBox`), in `willow status` and `willow watch`. It is neither in the journal nor on the disk.
 
 - *Where it comes from.* The event sink of an attempt reads the harness's events (`StepReader`) and passes on
   notes: a tool began or ended, or the agent said something. The attempt keeps the last ones, 8 steps and one text.
@@ -990,15 +990,15 @@ the JSON API, on the task's page (`LiveBox`), in `factory status` and `factory w
 only the service's user can read. It has the port, the data directory and an id
 that `GET /api/service` answers too.
 
-`factory` is a program of its own (`cli/`, an escript). It finds the service by that
+`willow` is a program of its own (`cli/`, an escript), also installed under its older name `factory`. It finds the service by that
 file and speaks HTTP to it: start, status, watch, diff, answer, tell, cancel, retry, open.
 It needs Erlang, but neither Beamtalk nor this project's folder. At a terminal it
 asks before it answers at a gate or cancels, but never in a script. The service's
 own commands (`beamtalk run --connect Main main: -- ...`) also work with the
 dashboard off.
 
-**Missions** (`docs/missions.md`) are plans of many tasks. `factory mission start` sends the file to
-the service, whose `Missions` carries it out; `factory mission import` writes a plan from an epic in
+**Missions** (`docs/missions.md`) are plans of many tasks. `willow mission start` sends the file to
+the service, whose `Missions` carries it out; `willow mission import` writes a plan from an epic in
 Linear and needs no service. A mission has a journal file of its own in `<data>/missions`, and what
 comes next is computed from its events (`MissionState`). Its tasks are ordinary ones. `TaskCreated`
 holds the mission's id, the task's name and the number of the try; the `Dispatcher` looks for that
@@ -1032,7 +1032,7 @@ something else could drive it later.
    asked for again. After 3 refusals in a row the task is held.
 5. An open gate journals `GateOpened`, and the task waits for `GateAnswered`, for as
    long as it takes, without an agent or a run slot. Nobody is notified: the
-   question shows in `status`, in `factory watch` and on the dashboard. The answer
+   question shows in `status`, in `willow watch` and on the dashboard. The answer
    is free text, recorded word for word with who gave it and through what. It has to
    name the question it answers, so one to an older question is refused. The
    routing turn then gets it, so an agent reads it and picks the way on. With a

@@ -7,7 +7,7 @@
 #
 #   bash scripts/try_claude_sign_in.sh tools
 #
-# `tools` is the name that the image got from `factory image build`. It asks for the token without
+# `tools` is the name that the image got from `willow image build`. It asks for the token without
 # showing it. The token is only in this process and, until nono has read it, in a file in memory.
 # At the end nothing is left but the network `factory-outside`, which the factory uses too.
 #
@@ -30,7 +30,7 @@ die() {
 
 [ "$(id -u)" != 0 ] || die "run this as the user of the service, not as root"
 for image in "$worker" "$nono"; do
-    podman image exists "$image" || die "there is no image $image; make it with 'factory image build'"
+    podman image exists "$image" || die "there is no image $image; make it with 'willow image build'"
 done
 memory=${XDG_RUNTIME_DIR:-/dev/shm}
 [ "$(stat -f -c %T "$memory")" = tmpfs ] || memory=/dev/shm

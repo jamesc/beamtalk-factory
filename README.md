@@ -204,9 +204,9 @@ older question is refused.
 
 - **A text that ends with a question mark is a question**, also after `yes`. Spaces and exclamation marks
   behind it don't matter. It decides nothing: the gate stays open, and an agent answers as with
-  [`factory ask`](#asking-about-a-task). You are told so, and what does decide.
+  [`willow ask`](#asking-about-a-task). You are told so, and what does decide.
 - **To send such a text to the agents**, begin it with `no,`, `no:`, `no.` or `revise:`, as in
-  `no, because where are the tests?`. `factory revise` does that by itself. An answer that the gate lists
+  `no, because where are the tests?`. `willow revise` does that by itself. An answer that the gate lists
   counts as well, whatever it ends with.
 - **Any other gate** wants your words, and takes each text as the answer. So list `answers` for a gate that is to approve something.
 
@@ -255,7 +255,7 @@ says what is wrong, and it goes on once that is mended. `status` also names, all
 before the first task, each variable that isn't set and each program that isn't on the service's
 `PATH`: the secrets of the workers that a stage names, the token for a push, the agents' own
 programs, and those of the exit and entry checks. It can't see what such a program needs in turn, such as
-a Python module, or whether you are signed in; [`factory check`](#all-that-is-missing-at-once) can. You can start tasks all the same: one that comes to
+a Python module, or whether you are signed in; [`willow check`](#all-that-is-missing-at-once) can. You can start tasks all the same: one that comes to
 a stage for which something is missing is [held there](#when-something-is-missing). After an edit that is
 refused, open tasks go on with the last good definition, but no new task starts.
 Give the definition a directory of its own, or at least one without build output or other clones:
@@ -387,7 +387,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
 - <a id="from-x-beamtalk-to-x-willow"></a>**From `x-beamtalk` to `x-willow`.** Both keys mean the same, but at one place
   only one of them can stand. **Update a running factory before its definition changes over.** One from before `x-willow` doesn't refuse
   the new key: it ignores it without a word, and with it all exit and entry checks, the wait for the
-  pull request and what is written to the issue. So load the new build first, then enter `factory check`. It has to have a line such as
+  pull request and what is written to the issue. So load the new build first, then enter `willow check`. It has to have a line such as
   `x-beamtalk, 1 entry check, 3 exit checks` below that of the definition; without such a line the factory is still the old one. Then
   change the key, and look again: now it says `x-willow`, with the same numbers. The log has the same line at the start and
   after each change of the definition. Go back to an older build only after the definition has the old key again.
@@ -591,38 +591,40 @@ x-willow:
   version, if the service was started with a Beamtalk that can load a changed package (see [Running](#running)).
   Other runtimes ignore it.
 
-### The command `factory`
+### The command `willow`
+<a id="the-command-factory"></a>
 
-A short command for the same things, from any folder. It needs Erlang on the `PATH`:
+A short command for the same things, from any folder. It needs Erlang on the `PATH`. `factory` is its older name, and stays:
+both do the same. The texts of the factory say `willow`, so after a `git pull` install the command again if you don't have that name yet.
 
 ```bash
-just install-cli                    # builds it and copies it to ~/.local/bin/factory
-factory start "Fix the login page"
-factory start "Use it in the CLI" --after 12,13   # once those two are merged
-factory start "Try the new parser" --tokens 3M    # with a token budget of its own
-factory status                      # how many things wait for you, problems, and every open task
-factory status --all                # also the tasks that are over, 25 at a time
-factory check                       # what tasks need of this machine, and what is missing
-factory budget                      # what all tasks together have used, and may use
-factory budget --more 10M           # so many more at once, for all of them
-factory watch                       # a line for each new thing; with a task until that is over
-factory diff 1                      # what was changed in its workspace, also once it is over
-factory approve 1                   # shows the question, asks, then answers "approved"
-factory revise 1 "keep the old greeting too"
-factory answer 1 "yes, but only the first one"
-factory cancel 1
-factory retry 1
-factory seen 1                      # a task that failed: take it off the inbox
-factory tell 1 "keep the old column"      # its agents get this from their next turn on
-factory ask 1 "what is left to do?"       # an agent of its own answers from the task's journal
-factory stop 1                      # hold it once its present stage is over
-factory back 1 build "the dates are wrong"  # a held task: do this stage again
-factory retry 14 --without 12       # don't wait for task 12 any longer
-factory retry 14 --tokens 2M        # give it 2 million tokens more
-factory open 1                      # its page of the dashboard in the browser
-factory remove 1                    # delete it for good once it is over
-factory remove --over 7d            # and all that have been over for 7 days
-factory image build                 # the image for workers in containers, see below
+just install-cli                    # builds it for ~/.local/bin, as willow and as factory
+willow start "Fix the login page"
+willow start "Use it in the CLI" --after 12,13    # once those two are merged
+willow start "Try the new parser" --tokens 3M     # with a token budget of its own
+willow status                       # how many things wait for you, problems, and every open task
+willow status --all                 # also the tasks that are over, 25 at a time
+willow check                        # what tasks need of this machine, and what is missing
+willow budget                       # what all tasks together have used, and may use
+willow budget --more 10M            # so many more at once, for all of them
+willow watch                        # a line for each new thing; with a task until that is over
+willow diff 1                       # what was changed in its workspace, also once it is over
+willow approve 1                    # shows the question, asks, then answers "approved"
+willow revise 1 "keep the old greeting too"
+willow answer 1 "yes, but only the first one"
+willow cancel 1
+willow retry 1
+willow seen 1                       # a task that failed: take it off the inbox
+willow tell 1 "keep the old column"       # its agents get this from their next turn on
+willow ask 1 "what is left to do?"        # an agent of its own answers from the task's journal
+willow stop 1                       # hold it once its present stage is over
+willow back 1 build "the dates are wrong"   # a held task: do this stage again
+willow retry 14 --without 12        # don't wait for task 12 any longer
+willow retry 14 --tokens 2M         # give it 2 million tokens more
+willow open 1                       # its page of the dashboard in the browser
+willow remove 1                     # delete it for good once it is over
+willow remove --over 7d             # and all that have been over for 7 days
+willow image build                  # the image for workers in containers, see below
 ```
 
 - **Which factory it uses.** The one whose data directory `--data` or
@@ -638,7 +640,7 @@ factory image build                 # the image for workers in containers, see b
   service of an older build doesn't know them: then nothing is started or changed.
 - **In a script** nothing is asked. `start` then refuses such a text unless there is
   `--again`, and an answer needs the number of its question, as in
-  `factory approve 1 --question 8`, so that it can't answer a later one.
+  `willow approve 1 --question 8`, so that it can't answer a later one.
 - **`--json`** gives JSON instead of text, one object, or with `watch` one on each
   line: first the tasks as they are, then each new record of the journal. What goes on right
   now isn't in it; ask `status --json` for that.
@@ -681,7 +683,7 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
 
 ### All that is missing, at once
 
-`factory check` lists, before the first task, all that tasks need from this machine and from the
+`willow check` lists, before the first task, all that tasks need from this machine and from the
 service, each with whether it is there, and then what to enter for the rest:
 
 ```text
@@ -738,7 +740,7 @@ You can tell a task something at any time before its end: while its agent works,
 queued, and while it is held. Use *Tell it something* on its [page](#the-dashboard), the JSON API, or
 
 ```bash
-factory tell 18 "Keep the old column."
+willow tell 18 "Keep the old column."
 ```
 
 It is recorded at once, word for word, with who said it and through what. The command says from when it counts, and
@@ -766,7 +768,7 @@ You can ask something about a task at any time before its end, also while it wai
 Use *Ask about it* on its [page](#the-dashboard), the JSON API, or
 
 ```bash
-factory ask 18 "Why did it go back to the build?"
+willow ask 18 "Why did it go back to the build?"
 ```
 
 An agent that is started only for this reads the task's journal and answers, usually within a minute. The command
@@ -775,8 +777,8 @@ waits for the answer, and ends with exit code 1 if there is none. The answer als
 - **Nothing about the task changes.** The agents at work don't hear of it and aren't held up, an open gate stays
   open, and a held task stays held. To change something, [tell the task](#telling-a-task-something).
 - **At a gate that asks for a decision** a question may also come as the answer, on each way that an answer
-  can: it is then asked like this, and the gate stays open. `factory answer` shows the hint and what the agent says, and ends
-  with exit code 1, since nothing was decided. You can type one where `factory approve` asks `[y/N]` too.
+  can: it is then asked like this, and the gate stays open. `willow answer` shows the hint and what the agent says, and ends
+  with exit code 1, since nothing was decided. You can type one where `willow approve` asks `[y/N]` too.
 - **It knows what the journal has**: the request, the stages, what each agent said at the end of a turn, checks,
   answers at gates, and how the task stands now. It doesn't see what the agent at work does at that moment, or the files. Of a
   very long journal it gets the newest part. Much of it is what agents said of their own work, so an answer can be wrong too.
@@ -792,33 +794,33 @@ A question can have 8 KiB. The journal keeps it and the answer, so don't put a s
 
 ### Stopping after a stage
 
-`factory stop 18` holds a task once its present stage is over, so that you can look at what is there before it
+`willow stop 18` holds a task once its present stage is over, so that you can look at what is there before it
 goes on. *Stop after this stage* on its [page](#the-dashboard) and the JSON API do the same.
 
 - **Nothing is cut off.** The stage ends as it always does: with its checks, its push and its gate, if it has them. The
   way on is chosen too. Then the task is held before it enters the next stage, or if there is none, before it ends. If it hasn't
   entered its first stage yet, it is held before that.
-- **It then waits in your inbox**, and has no agent and no run slot. `factory retry 18` or *Go on* lets it go
-  on, and `factory cancel 18` ends it.
-- **It counts once.** After that the task runs to its end, unless you say it again. `factory stop 18 --withdraw` takes it back.
+- **It then waits in your inbox**, and has no agent and no run slot. `willow retry 18` or *Go on* lets it go
+  on, and `willow cancel 18` ends it.
+- **It counts once.** After that the task runs to its end, unless you say it again. `willow stop 18 --withdraw` takes it back.
 - **A stage with stages in it** has several places to stop: the next one counts.
 - The journal has who wanted it and who let it go on, and it holds after a restart too.
 
 ### A token budget for a task
 
 Without a setting nothing is limited. With `FACTORY_TASK_TOKENS=3M` in the service's environment, or
-`factory start "…" --tokens 3M` for one task, whose number then counts instead, a task may use so many tokens:
+`willow start "…" --tokens 3M` for one task, whose number then counts instead, a task may use so many tokens:
 
 - **What counts** is everything but what is read from a cache, which costs far less: the turns of all its
   agents, [the foreman's checks](#a-result-for-each-stage-checked-by-the-foreman) and the answers to questions about it.
   It is the same number that `tokens:` of a mission is about.
-- **From 80 % on** `factory status`, the task's page and the inbox say so. Nothing stops yet.
+- **From 80 % on** `willow status`, the task's page and the inbox say so. Nothing stops yet.
 - **When they are used up** no turn of an agent and no check of the foreman begins, and the task is held. A turn under
   way may still end, and use up to a quarter of the budget more. If it needs more than that, the service ends it: what it has
   committed and changed stays in the workspace, and with more tokens the agent goes on in the same session. What costs no tokens goes on: exit
   checks, gates and pushes. Questions about the task are still answered.
 - **It then waits for you,** and shows what the tokens went to: by stage, and by why the work came back, such as a check
-  that failed or a review. `factory retry 14 --tokens 2M` gives it 2 million more from then on, and so does the
+  that failed or a review. `willow retry 14 --tokens 2M` gives it 2 million more from then on, and so does the
   inbox. Or cancel it. A plain `retry` only has it held again.
 - **You can give it more before that,** with the same command; its work goes on meanwhile.
 - **Ending a turn** needs a harness that says what it uses while it works. Claude Code and Codex do. What Claude Code has
@@ -850,23 +852,23 @@ together may use in 24 hours and in 7 days. One of the two is enough. Without th
 
 - **Everything counts** that counts [for a task](#a-token-budget-for-a-task), also of tasks that are over or were removed since.
 - **The windows are rolling,** by the full hour: what was used between 9 and 10 is free again at 9 the next day.
-- **From 80 % on** `factory status` and the inbox say so.
+- **From 80 % on** `willow status` and the inbox say so.
 - **When it is used up** no new turn begins, whoever started the task: you, a trigger or a mission. Turns under way end by themselves, so it
   can get somewhat more than the limit. Tasks wait with "the budget of the factory is used up, more from 2026-12-28 09:00 UTC", and
   go on by themselves then. New ones are taken and wait too. A question about a task gets no answer until then, and says so. What costs no
   tokens goes on.
-- **`factory budget --more 10M`** adds 10 million at once to both windows, and the waiting tasks go on. It counts for a day in the one, and for a week in
-  the other. `factory budget` shows who gave how many more and when, for a week.
+- **`willow budget --more 10M`** adds 10 million at once to both windows, and the waiting tasks go on. It counts for a day in the one, and for a week in
+  the other. `willow budget` shows who gave how many more and when, for a week.
 
 With a limit the list of issues on the [dashboard](#the-dashboard) has a line with a bar for the window that is used more. It leads to a
 page with both, with who gave how many more, and with a form for that. The same form is in the inbox once the budget is used up.
 
-`factory budget` works without a limit too: it shows what a day and a week of yours use. Begin with twice that, so that
+`willow budget` works without a limit too: it shows what a day and a week of yours use. Begin with twice that, so that
 the limit is no plan, but stops what runs away, such as a trigger that starts one task after the other.
 
 ### Going back to a stage
 
-`factory back 18 build "The dates are wrong"` sends a held task back to a stage, which then starts again and gets your
+`willow back 18 build "The dates are wrong"` sends a held task back to a stage, which then starts again and gets your
 reason, word for word. *Send it back* on its [page](#the-dashboard) and the JSON API do the same.
 
 - **Only while it is held**, whatever for, so that nothing is at work. To hold one that works, have it
@@ -883,13 +885,13 @@ A reason can have 8 KiB.
 ### Removing what is over
 
 A task or a mission that is over stays for as long as you like, and the service never
-deletes one by itself. `factory remove 12`, `factory remove M1` and
-`factory remove --over 7d` do. The time is in days or hours; `--over 0` takes all that are
+deletes one by itself. `willow remove 12`, `willow remove M1` and
+`willow remove --over 7d` do. The time is in days or hours; `--over 0` takes all that are
 over. On the dashboard the page of such a task or mission has a button for it, and the
 Issues page one for all of them, 25 at a time. A page that says what will be lost comes first.
 
 ```text
-$ factory remove --over 7d
+$ willow remove --over 7d
 delete M1, task 1, task 2: with journal and workspace, 412 MB
 these changes in the workspaces were not pushed by the factory, and will be lost:
   task 2, app: 3 files changed, 40 insertions(+), 2 deletions(-)
@@ -945,7 +947,7 @@ After 3 failures in a row the task is held, and `status` says so:
     to do: see in the journal on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, mend that first, as the agent can't. If the work is, mend it in the task's workspace or leave it to the agent, which gets 2 more tries. Then retry the task, which runs the checks again first, or cancel it
 ```
 
-The page of the task and the command `factory status` [say more](#the-dashboard): what the check printed, and whether that
+The page of the task and the command `willow status` [say more](#the-dashboard): what the check printed, and whether that
 shows that this machine is the cause.
 
 - **If the agent can't mend it**, such as a tool that this machine lacks, it can say so in a line that
@@ -1086,21 +1088,21 @@ permissions file refuses a setting `containers`. But the image that they will ne
 
 ```bash
 sudo apt install podman uidmap catatonit      # once, on the server
-factory image build beamtalk --from jamesc/beamtalk
-factory image build tools --from ghcr.io/acme/tools@sha256:<64 digits>    # or from a published image
-factory image show                            # what there is, and why something is out of date
-factory image build                           # later: build again what is out of date
-factory image build nono                      # only the small one, see below
+willow image build beamtalk --from jamesc/beamtalk
+willow image build tools --from ghcr.io/acme/tools@sha256:<64 digits>     # or from a published image
+willow image show                             # what there is, and why something is out of date
+willow image build                            # later: build again what is out of date
+willow image build nono                       # only the small one, see below
 ```
 
 - **What makes it:** `scripts/setup-cloud.sh` of that repository, as it is on GitHub on the default branch, with
   `.tool-versions` and `rust-toolchain.toml` if there are any. The script sees no other file of the repository. It runs as root
   within the build, on Ubuntu 24.04, and has to install Node with `npm`. Claude Code and Codex come on top. A second,
   small image has nono, whose download is checked against a checksum. The versions of these three belong to the command.
-  `factory image build nono` makes only that one.
+  `willow image build nono` makes only that one.
 - **From a published image** it takes a minute and the download. Claude Code and Codex come on top, for which the image needs
   `npm`. It is named by its digest, as a tag can be given to another image at any time. The page of the image at
-  its registry shows the digest. So `factory image build` never takes a newer one by itself. At the end it removes the pulled
+  its registry shows the digest. So `willow image build` never takes a newer one by itself. At the end it removes the pulled
   image, also if you had pulled it yourself. What the new one needs of it stays.
 - **Run it as the user of the service**, on its machine. Podman has images for each user, so root is refused. No
   factory has to be running for it.
@@ -1350,7 +1352,7 @@ reviews. What it commits is pushed to the same pull request, with your question 
 that, and then the task waits again.
 
 - **After three times in a row** without green the task is held, and also if nothing came of it within `timeout`.
-  `factory retry` looks again first.
+  `willow retry` looks again first.
 - **If you merge it**, the stage is over. If you close it, the task is held. The service never merges.
 - **Whose comments count.** Those of people who may write to the repository, and of the bots that you list. Others
   reach no agent and don't hold anything up; `status` says how many were left out. A comment is quoted to
@@ -1454,7 +1456,7 @@ allow itself anything. The file is read once, when the service starts.
   submodules, or 1 MB and more. With several commits it also names the files that
   only an earlier one has, or that have other contents in one: GitHub gets every commit,
   so a password that a later commit took out again is still published. Only `yes` or `approved` (which is what
-  `factory approve` sends) pushes. After something like `ok` or `yes please` it asks
+  `willow approve` sends) pushes. After something like `ok` or `yes please` it asks
   for a clear answer. A question, such as `Did everything complete?`, is answered and decides nothing; see
   [the rule](#with-a-blueprint). With any other answer, such as `no, because …`, that commit is not pushed, and the
   blueprint goes on from that stage with what you said.
@@ -1464,11 +1466,11 @@ allow itself anything. The file is read once, when the service starts.
   and the files that they change, and then all files that differ from the default branch.
   If the branch on GitHub has a commit that the clone doesn't have, the question can't say
   which commits are new, and shows all of them.
-- **`factory diff` shows that commit** while the question is open, compared to the
+- **`willow diff` shows that commit** while the question is open, compared to the
   default branch, and says so in its first line. It comes from the service's own copy,
   so it doesn't matter what has changed in the agent's clone since. If there are several
   commits, the changes of each follow, the oldest first. At other times
-  `factory diff` shows the workspace as it is.
+  `willow diff` shows the workspace as it is.
 - **Only what was shown is pushed.** If the agent's branch has moved since, or anything
   else of it has changed, it asks again.
 - **Where to:** the branch `factory/<task>`, new or moved forward. Never with force, no
@@ -1506,7 +1508,7 @@ allow itself anything. The file is read once, when the service starts.
   is held, and `status` says why, and whether the commit is on GitHub: "nothing was pushed
   this time", "commit … was not pushed", or "commit … is pushed to the branch …, but its
   pull request could not be opened or found". If GitHub doesn't answer that either, it says
-  that it isn't known. Mend it, then `factory retry <task>`. For another
+  that it isn't known. Mend it, then `willow retry <task>`. For another
   token, stop the service and start it with the new one; the task goes on.
 - **One repository per such worker**, on github.com, gitlab.com or a [GitLab server of your own](#with-gitlab). If the factory has several, name it
   in the worker's `requiredRepos`. The worker can't lead a blueprint, have stages below
@@ -1514,7 +1516,7 @@ allow itself anything. The file is read once, when the service starts.
 
 **What this doesn't protect from.** A pushed branch can run code in the repository's CI,
 with whatever that CI may do. The question shows names and messages, not what is in the
-files, and nobody looks there for secrets: `factory diff` shows it. Look before you say
+files, and nobody looks there for secrets: `willow diff` shows it. Look before you say
 yes. And what runs outside a sandbox runs as the service's user. It can read the
 environment of the service, and of git while that pushes, with the token in it, and
 answer a question itself. That is so for
@@ -1584,7 +1586,7 @@ issues:
 ```
 
 Create the key in Linear's settings, under *Security & access*, for this one team, with the permissions to read
-and to write. It needs no more, above all not *Admin*. Without the entry a definition with such a worker is refused. The file is read once, when the service starts. `factory check` then says
+and to write. It needs no more, above all not *Admin*. Without the entry a definition with such a worker is refused. The file is read once, when the service starts. `willow check` then says
 whether the key can read the team, and which statuses there are. It writes nothing, so whether the key may write
 shows only with the first task.
 
@@ -1608,7 +1610,7 @@ shows only with the first task.
   masked, and the comment has at most 30,000 characters and says if something was cut.
 - **Nothing here holds up a task.** If Linear can't be reached, the service tries again for about three minutes. Then, or at once if
   Linear refuses, the work goes on. What was written and what was not is in the output of the stage, on the
-  page of the task, and in `factory status` and `factory watch`. The service doesn't try later.
+  page of the task, and in `willow status` and `willow watch`. The service doesn't try later.
 - **A task without an issue** has nothing written, and says so.
 - **The key** goes to Linear only. A definition that names it as a secret of an agent is refused. What
   [pushing doesn't protect from](#pushing-finished-work) goes for this key too.
@@ -1620,7 +1622,7 @@ This was built with Linear's published schema and tested with a stand-in, not wi
 
 ### A task that waits for others
 
-`factory start "text" --after 12,13` starts a task that has no agent, takes no place
+`willow start "text" --after 12,13` starts a task that has no agent, takes no place
 among the runs and has no workspace until tasks 12 and 13 have ended well. Its clone is
 made then, so their work is in it. The tasks are named by number, id or a part of the id
 that only one has, and have to exist already. The list is fixed: it can only get shorter.
@@ -1638,8 +1640,8 @@ that only one has, and have to exist already. The list is fixed: it can only get
 
 With pull requests in several repositories, all have to be merged.
 
-- **A held one** asks you: `factory retry 14 --without 12` lets it go on without task 12,
-  and `factory cancel 14` ends it. If you reopen the pull request, `factory retry 14`
+- **A held one** asks you: `willow retry 14 --without 12` lets it go on without task 12,
+  and `willow cancel 14` ends it. If you reopen the pull request, `willow retry 14`
   looks again: it then waits for the merge, or goes on if it is merged already. Without
   the retry nobody asks. A failed or cancelled task stays so, and then `retry` alone
   doesn't help.
@@ -1670,7 +1672,7 @@ haven't yet, do [Try it](#try-it) first, up to a finished task.
 2. **On your machine** you need `just` (`brew install just`) and whatever the tests of
    the repository need. For a private repository, `git clone` has to work without asking
    for a password. In the directory of this project, install
-   [the command `factory`](#the-command-factory), which goes to `~/.local/bin`, and stop
+   [the command `willow`](#the-command-willow), which goes to `~/.local/bin`, and stop
    the service if it runs:
 
    ```bash
@@ -1710,7 +1712,7 @@ haven't yet, do [Try it](#try-it) first, up to a finished task.
    export FACTORY_ROOT="$PWD/../pull-request-factory"
    export FACTORY_DATA="$PWD/../pull-request-factory-data"
    beamtalk run .
-   factory status
+   willow status
    ```
 
    If the service doesn't start, `beamtalk run` names a file with the reason, such as a
@@ -1718,8 +1720,8 @@ haven't yet, do [Try it](#try-it) first, up to a finished task.
 5. **Start a task**, with the text of a small issue, and wait for the question:
 
    ```bash
-   factory start "Say in the README how to run the tests"
-   factory watch
+   willow start "Say in the README how to run the tests"
+   willow watch
    ```
 
 6. **Look at what would be pushed.** Ctrl-C ends `watch`, not the task. `<task>` is the
@@ -1728,18 +1730,18 @@ haven't yet, do [Try it](#try-it) first, up to a finished task.
    branch.
 
    ```bash
-   factory diff <task>
+   willow diff <task>
    ```
 
 7. **Answer.** Nothing is on GitHub before the first of these:
 
    ```bash
-   factory approve <task>                     # pushes and opens the pull request
-   factory revise <task> "leave the Justfile alone"    # back to the agent
-   factory answer <task> "no pull request, please"     # ends the task
+   willow approve <task>                      # pushes and opens the pull request
+   willow revise <task> "leave the Justfile alone"     # back to the agent
+   willow answer <task> "no pull request, please"      # ends the task
    ```
 
-   After a yes, `factory watch <task>` and the dashboard show the address of the pull
+   After a yes, `willow watch <task>` and the dashboard show the address of the pull
    request.
 8. **Afterwards** see what was refused, in the journal, stop the service with
    `beamtalk workspace stop`, and delete the token on GitHub.
@@ -1797,7 +1799,7 @@ the merge request, read pipelines and job logs, run a job again, answer and reso
 **A project directly under your user name on gitlab.com** usually needs the second: a paid plan belongs to a group, and your own
 namespace gets nothing from the groups that you are in. If you have such a group, a project in it can have the first.
 
-`factory check` says whether the scope is there. It can't tell that for a fine-grained token.
+`willow check` says whether the scope is there. It can't tell that for a fine-grained token.
 
 **What is different from GitHub:**
 
@@ -1874,21 +1876,21 @@ service runs the tests, asks you, pushes, and waits until the pipeline is green 
    export FACTORY_ROOT="$PWD/../merge-request-factory"
    export FACTORY_DATA="$PWD/../merge-request-factory-data"
    beamtalk run .
-   factory check
+   willow check
    ```
 
-   `factory check` has to say that the token may push. It needs [the command `factory`](#the-command-factory), and `just` for
+   `willow check` has to say that the token may push. It needs [the command `willow`](#the-command-willow), and `just` for
    the tests.
 7. **Start a task**, look at the commit, and say yes:
 
    ```bash
-   factory start "Say in the README how to run the tests"
-   factory watch
-   factory diff <task>
-   factory approve <task>
+   willow start "Say in the README how to run the tests"
+   willow watch
+   willow diff <task>
+   willow approve <task>
    ```
 
-8. **Follow it.** `factory watch <task>` has the address of the merge request and says what the task waits for. Write a
+8. **Follow it.** `willow watch <task>` has the address of the merge request and says what the task waits for. Write a
    comment on a line of the change: once the pipeline is done, it goes to the agent, and you are asked again before
    the next push. Resolve the thread when you are content. When all is green, you are asked to merge. Do that on gitlab.com, and the
    task ends by itself within a minute or so.
@@ -1925,15 +1927,15 @@ waves:
 ```
 
 ```bash
-factory mission start plan.yaml        # shows the plan, asks, and starts it as M1
-factory mission show M1                # the plan and where it is
-factory watch M1                       # a line for each new thing
-factory approve M1                     # at the end: yes, the goal is reached
-LINEAR_API_KEY=... factory mission import ENG-100 > plan.yaml
+willow mission start plan.yaml         # shows the plan, asks, and starts it as M1
+willow mission show M1                 # the plan and where it is
+willow watch M1                        # a line for each new thing
+willow approve M1                      # at the end: yes, the goal is reached
+LINEAR_API_KEY=... willow mission import ENG-100 > plan.yaml
 ```
 
 ```text
-$ factory mission show M1
+$ willow mission show M1
 M1  running  2 of 4 done  New config format
     tasks: 3 of at most 8, tokens: 6.1M
  build
@@ -1943,7 +1945,7 @@ M1  running  2 of 4 done  New config format
  clean
     remove-old      waits for the wave before
     question 9: errors: its pull request was closed without being merged
-    to do: factory answer M1 again | without
+    to do: willow answer M1 again | without
 ```
 
 - **The service carries it out**, also after a restart. It starts each task once the ones that
@@ -1955,16 +1957,16 @@ M1  running  2 of 4 done  New config format
   refused too.
 - **If a task fails**, is cancelled, or its pull request is closed without a merge, the
   mission asks you: `again` starts a new one, with your words if you add some
-  (`factory answer M1 "again: keep the old flag"`), and `without` goes on without it. Tasks
+  (`willow answer M1 "again: keep the old flag"`), and `without` goes on without it. Tasks
   that don't wait for it go on meanwhile. If a task is held or waits at a gate, use `retry`
   or `answer` with the task's number, as always.
 - **To look before a step starts**, give its wave or task `ask: true` in the plan. The mission
-  then asks you when its turn has come: `factory approve M1`, or `factory answer M1 "no: ..."`.
+  then asks you when its turn has come: `willow approve M1`, or `willow answer M1 "no: ..."`.
   A `no` to a wave pauses the mission, and `resume` asks again. After a `no` to a task it goes
   on without that one, and asks what to do if others wait for it. What you say with `approved`
   goes to the task's agent. Without `ask` nothing is asked before a step.
-- **At the end** it asks whether the goal is reached. `factory approve M1` completes it;
-  `factory answer M1 "no: ..."` pauses it, and `resume` asks again.
+- **At the end** it asks whether the goal is reached. `willow approve M1` completes it;
+  `willow answer M1 "no: ..."` pauses it, and `resume` asks again.
 - **Limits**, all of which may be left out:
 
   ```yaml
@@ -1974,7 +1976,7 @@ M1  running  2 of 4 done  New config format
     tokens: 20M    # without those read from a cache; no limit if left out
   ```
 
-  At `tasks` or `tokens` it pauses, and `factory mission resume M1 --tasks 20` or
+  At `tasks` or `tokens` it pauses, and `willow mission resume M1 --tasks 20` or
   `--tokens 30M` goes on. The tokens of a turn count when it ends, so running tasks can go
   beyond the limit.
 - **`pause`** starts no new task and lets those that run go on. **`cancel`** ends the mission
@@ -2051,7 +2053,7 @@ split into those: its name is above its part of the bar, and theirs are below it
 and what is still to come is hollow. Stages deeper than that aren't shown, but the one under way is named, as in
 `middle: two`. In lists, in the inbox and on a phone there are only the stages of the blueprint itself, and the
 one under way is named with them: `triage: look`. Below that is its question, if it has one, with the way
-to the inbox, what goes on [right now](#the-command-factory), and what has happened: a line for each stage, way back, check, question and answer,
+to the inbox, what goes on [right now](#the-command-willow), and what has happened: a line for each stage, way back, check, question and answer,
 with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
 tokens. Below a check that did not pass are the last lines that it printed, and a link to all that the
 journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
@@ -2073,7 +2075,7 @@ cause, in the last 20 lines of a failed check:
 *Your turn: this machine*, without "probably", stands there if the factory itself found that [something is missing](#when-something-is-missing).
 
 Without such a sign it says that the check found a fault, and shows the lines. The factory doesn't guess, and asks no agent.
-The Inbox and `factory status` say the same.
+The Inbox and `willow status` say the same.
 
 A **mission** has the same page, with its waves in place of the stages, and its tasks.
 
@@ -2091,7 +2093,7 @@ The field is on a page of its own, so that the task's page can go on loading its
 and answers are on the task's page.
 
 **Cancel, retry, pause.** The page of an open task has a way to cancel it, and that of a held one
-also buttons to try again or to go on without a task that failed, as `factory retry` does. The page
+also buttons to try again or to go on without a task that failed, as `willow retry` does. The page
 of a mission has pause, go on and cancel. Cancelling can't be undone, so a page of its own
 says what is lost and asks once more. If a task is no longer held, or is held for another reason than the page
 showed, nothing is done, and the page says so. The journal has who did it.
@@ -2103,7 +2105,7 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can remove what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `factory image build` |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can remove what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
 | `GET /api/config` | what the page *Configuration* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `POST /api/check` | `{}` [looks for all that tasks need](#all-that-is-missing-at-once), which starts programs and can take 45 seconds; `ok`, `items` (each with `group`, `name`, `use`, `says`, `detail` and a `state`, which is `ok`, `missing` or `unknown`) and `steps`, what to do about it |
@@ -2154,7 +2156,7 @@ In the inbox, `notes` has a line for each task that is near its budget and still
 
 A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
 
-Each open task has `activity`: what goes on right now, or null. It is what [`factory watch`](#the-command-factory) shows, with the
+Each open task has `activity`: what goes on right now, or null. It is what [`willow watch`](#the-command-willow) shows, with the
 same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
 `endedAt` or null), `todos` (`text`, and `state`, which is `pending`, `running` or `done`), `said` and `saidAt`; or `check`, with `command`, `directory`, `startedAt`,
 `timeoutMs`, `output` and `outputAt`. Times are in milliseconds.

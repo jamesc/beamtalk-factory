@@ -15,7 +15,7 @@ and the README says [how to use them](../README.md#a-result-for-each-stage-check
   the evidence from the service: the issue, the changes, what was found so far. It answers `accept`, `back` or `owner`, and can be
   stricter than the facts, never milder.
 - **A definition can't leave the check out for one stage.** As soon as one stage has the new field `result`, each stage of an agent
-  needs it. A definition without any works as today, so without the check, and `factory check` says so.
+  needs it. A definition without any works as today, so without the check, and `willow check` says so.
 - **The verdict that has passed its checks decides the way on.** So the check mostly *replaces* turns: a smooth task has 9 turns today that
   only choose a way or sum up. It would have 4 checks, and one choice after your answer at `ship`.
 
@@ -53,7 +53,7 @@ If the form is wrong, the agent is told what is wrong, in the same session. Afte
 
 **`stuck`** is a verdict that every stage has without listing it. It takes the place of the line `CANNOT MEND:`, and is possible at any
 time, not only after a failed check. `needs` says what a person has to do. The foreman checks it, since an agent can give up too early. If it accepts, the
-task is held and shows `needs`. After `factory retry` the worker goes on in its session and is told that a person says it is done.
+task is held and shows `needs`. After `willow retry` the worker goes on in its session and is told that a person says it is done.
 
 **Why the plan is text and not JSON:** it is for people, and a long text inside JSON is where models make mistakes in the form.
 *Alternative:* the output schema of Claude Code and Codex. It saves retries, but each harness has its own, and the contents
@@ -269,7 +269,7 @@ verify:
 
 - **`checks`** has entries of the form that `exitChecks` has today. Facts and foreman aren't listed, as they are always there. `mend` also waits
   for the pull request, as today, so that the coder gets the findings and the faults of CI together, and you are asked about one push and not two.
-- **`whenMerged`** is the word that BT-7269 has for a gate. If you merge while a `mend` waits, the task ends, and its page and `factory status` name the
+- **`whenMerged`** is the word that BT-7269 has for a gate. If you merge while a `mend` waits, the task ends, and its page and `willow status` name the
   findings that were accepted and not mended.
 - **`open`:** if you answer the question about a push in your own words, the foreman says which of the three verdicts that is.
 - **`ship`** needs a worker with a harness of the service, as the publisher has with `factory-push`: `harness: {type: factory-summary}`. Its gate stays as it is, and
@@ -392,7 +392,7 @@ read before you merge.
   belong to. A task that uses this has the next free format number, so that an older build refuses it.
 - **The task's page** has under each stage the verdict, and "accepted by the foreman" or why not, with the points folded. The plan is a part
   of its own, with your decisions. Findings are a list: must or could, place, text, and what became of it. All as text, never as markup.
-- **The inbox** shows both views, as above. `factory status` and the JSON API say the same.
+- **The inbox** shows both views, as above. `willow status` and the JSON API say the same.
 - **The issue tracker** gets the plan, once the foreman has accepted it and you have decided what was open. The findings stay on the
   pages: on GitHub anybody could read them, and the next commit makes them old.
 - **A count for each stage:** checks, how often `back` or `owner`, and how often you then agreed with the foreman. After about 20 tasks it

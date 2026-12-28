@@ -69,11 +69,11 @@ soon() { # command...; true once it is, within two minutes
 not() { ! "$@"; }
 last() { tail -n 1 "$JOURNAL/$1.jsonl" | jq -r "$2"; }
 is() { [ "$(last "$1" .kind)" = "$2" ]; }
-answer() { factory answer "$1" "go on" --question "$(last "$1" .id)"; }
+answer() { willow answer "$1" "go on" --question "$(last "$1" .id)"; }
 at() { basename "$(readlink /opt/factory/"$1")"; }
 main_pid() { systemctl show -p MainPID --value factory; }
 answers() { curl -fsS http://127.0.0.1:8631/api/service; }
-says() { factory status | tr -s ' \n' ' ' | grep -q "$1"; }
+says() { willow status | tr -s ' \n' ' ' | grep -q "$1"; }
 
 add_tasks() { # as a service finds them at its start
   PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$CHECKOUT/scripts python3 - "$@" <<'P'
@@ -204,6 +204,7 @@ first() {
   check "an agent reaches a program of its own" as_agent "python3 -m http.server --bind 127.0.0.1 18099 >/dev/null 2>&1 & sleep 1; curl -sS -o /dev/null http://127.0.0.1:18099/; s=\$?; kill \$!; exit \$s"
   check "by the server's name too" as_agent "python3 -m http.server --bind 0.0.0.0 18098 >/dev/null 2>&1 & sleep 1; curl -sS -m 5 -o /dev/null http://\$(uname -n):18098/; s=\$?; kill \$!; exit \$s"
   check "a user in the group docker is refused" refuses_docker
+  check "\`willow\` and \`factory\` are one command" cmp <(willow status --json | jq 'keys') <(factory status --json | jq 'keys')
   check "a second setup is quick and changes nothing" timeout 90 factory-server --yes setup
   check "the trial of the sign-in asks before it installs anything" grep -q "Do that now? Run it in a terminal" <(factory-server try-sign-in tools 2>&1 </dev/null)
   check "agents can't change what runs" not runuser -u factory -- touch /opt/factory/current/x
@@ -353,6 +354,7 @@ last_part() {
   check "uninstall" factory-server --yes uninstall
   check "no user, program or directory is left" not sh -c \
     'id factory || id factory-build || pgrep -f ^/opt/factory/ || ls -d /opt/factory /etc/factory /srv/factory /var/lib/factory-server'
+  check "no command is left" not sh -c 'ls -d /usr/local/bin/willow || ls -d /usr/local/bin/factory'
   check "no unit and no rule either" not sh -c 'systemctl list-unit-files | grep factory | grep -v factory-reset || nft list ruleset | grep factory'
   check "its packages are gone" not grep -qxFf <(echo "$packages") <(dpkg-query -W -f='${binary:Package}\n')
   check "all else is as before" diff <(grep -v MainPID /root/state.before) <(state | grep -v MainPID)

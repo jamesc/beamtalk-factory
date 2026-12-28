@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 factory authors
 # SPDX-License-Identifier: Apache-2.0
-"""Runs each command of `factory` against a real service.
+"""Runs each command of `willow` against a real service.
 
 usage: scripts/check_command.py <command>
 
@@ -14,6 +14,7 @@ terminal would.
 import json
 import os
 import pty
+import shutil
 import signal
 import subprocess
 import sys
@@ -473,9 +474,47 @@ class MissionCheck:
               (code, out, err, seen, status))
 
 
+def check_install(built):
+    """`install_command.sh` gives the command both names, and leaves other programs alone."""
+    def install(folder):
+        done = subprocess.run([os.path.join(PROJECT, "scripts/install_command.sh"), built, folder],
+                              capture_output=True, text=True, timeout=60)
+        return done.returncode, done.stdout + done.stderr
+
+    def says(path):
+        done = subprocess.run([path, "help"], capture_output=True, text=True, timeout=60)
+        return done.returncode, done.stdout
+
+    with tempfile.TemporaryDirectory(prefix="factory-install-") as base:
+        fresh = os.path.join(base, "a b")
+        first = install(fresh)
+        willow, factory = says(fresh + "/willow"), says(fresh + "/factory")
+        check("install-cli installs `willow`, and `factory` does the same",
+              first[0] == 0 and willow[0] == 0 and willow == factory and "usage: willow" in willow[1],
+              (first, willow, factory))
+        # As an install from before `willow` left it.
+        os.remove(fresh + "/willow")
+        os.remove(fresh + "/factory")
+        shutil.copy(built, fresh + "/factory")
+        again = [install(fresh), install(fresh)]
+        check("it takes the place of an older `factory`, and can run again",
+              [code for code, _ in again] == [0, 0] and says(fresh + "/factory") == willow, again)
+        for name, code in [("willow", 1), ("factory", 0)]:
+            other = os.path.join(base, name)
+            os.mkdir(other)
+            write(os.path.join(other, name), "#!/bin/sh\necho mine\n")
+            seen = install(other)
+            check(f"another program with the name {name} stays, and is named",
+                  seen[0] == code and "another program" in seen[1]
+                  and read(os.path.join(other, name)) == "#!/bin/sh\necho mine\n"
+                  and os.path.exists(other + "/willow") and (code == 0 or os.listdir(other) == ["willow"]),
+                  (seen, os.listdir(other)))
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit("usage: scripts/check_command.py <command>")
+    check_install(os.path.abspath(sys.argv[1]))
     for part in [check_all, lambda *given: MissionCheck(*given).run()]:
         base = os.path.realpath(tempfile.mkdtemp(prefix="factory-command-"))
         service = Service(base)

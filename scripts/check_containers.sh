@@ -6,7 +6,7 @@
 # nono as the command does, and a small one with curl. A test that is skipped is an error here.
 set -euo pipefail
 
-cli=${1:?which command, such as cli/factory}
+cli=${1:?which command, such as cli/willow}
 echo "$(podman --version), $(uname -r)"
 "$cli" image build nono
 
