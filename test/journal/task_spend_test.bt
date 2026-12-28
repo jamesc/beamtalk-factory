@@ -1,0 +1,98 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a task has used, as the journal's index knows it. `TokenFiguresTest` has the turns of a
+/// task's own agents.
+TestCase subclass: TaskSpendTest
+  field: base = nil
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/spend-" ++ (Uuid v4) asString) unwrap
+    self
+
+  tearDown => File deleteAll: self.base
+
+  journal => Journal spawnWith: #{#dataDir => self.base}
+
+  used: n =>
+    #{"inputTokens" => n, "outputTokens" => 1, "totalTokens" => n + 1, "scope" => "turn"}
+
+  check: by usage: usage =>
+    JournalEvent
+      resultChecked: "code"
+      by: by
+      decision: #accept
+      reason: ""
+      more: #{"backend" => "claude-code", "usage" => usage}
+
+  /// A turn of 11 tokens in the stage `code`, and then `more`.
+  events: more =>
+    #(
+      JournalEvent taskCreated: "manual" prompt: "p" target: "w",
+      JournalEvent stageEntered: "code" attempt: 1,
+      JournalEvent
+        runStarted: "r-1"
+        worker: "w"
+        backend: "claude-code"
+        sessionId: "s"
+        workspace: "/w",
+      JournalEvent runTurnCompleted: "r-1" turn: 1 usage: (self used: 10) transcript: nil
+    ) ++ more
+
+  /// A line for each stage, with `+` if more than that was used.
+  linesOf: spend =>
+    lines := spend stages collect: [:pair |
+      {name, count} := pair
+      "{name}: {count counted}{count complete ifTrue: [""] ifFalse: ["+"]}"
+    ]
+    lines add: "task: {spend usage counted}{spend usage complete ifTrue: [""] ifFalse: ["+"]}"
+
+  spendAfter: more =>
+    journal := self journal
+    (self events: more) do: [:e | journal append: e task: "t-1"]
+    spend := (journal task: "t-1") spend
+    journal stop
+    spend
+
+  testTheForemansChecksCount =>
+    spend := self spendAfter: #(
+      self check: #service usage: nil,
+      self check: #foreman usage: (self used: 20),
+      self check: #foreman usage: (self used: 30)
+    )
+    self assert: (self linesOf: spend) equals: #("code: 11", "(checks): 52", "task: 63")
+
+  testACheckThatNobodyReportedOnIsNamed =>
+    spend := self spendAfter: #(self check: #foreman usage: nil)
+    self assert: (self linesOf: spend) equals: #("code: 11", "(checks): 0+", "task: 11+")
+
+  testAQuestionThatNoAgentGotCostsNothing =>
+    asked := JournalEvent questionAsked: "Why?" who: "ann" through: "x"
+    ended := JournalEvent
+      questionAnswered: 5
+      result: "failed"
+      text: "x"
+      usage: nil
+      backend: "claude-code"
+    spend := self spendAfter: #(asked, ended)
+    self assert: (self linesOf: spend) equals: #("code: 11", "task: 11")
+
+  testItIsTheSameAfterARestart =>
+    before := self spendAfter: #(self check: #foreman usage: (self used: 20))
+    journal := self journal
+    self assert: (journal task: "t-1") spend equals: before
+    journal stop
+
+  /// As after a `:sync`. Nobody counted while the old build ran, so it says that it doesn't know,
+  /// until the task reads its journal again.
+  testAStateOfAnOlderBuildCountsOnlyOnceItIsMadeAnew =>
+    old := (TaskState forTask: "t-1") withSpend: nil
+    events := self events: #()
+    1 to: events size do: [:n | old := old applying: ((events at: n) stamped: n task: "t-1" at: 1)]
+    self assert: old turns equals: 1
+    self assert: old spend equals: nil
+    before := self spendAfter: #()
+    journal := self journal
+    journal eventsAnew: "t-1"
+    self assert: (journal task: "t-1") spend equals: before
+    journal stop

@@ -1,0 +1,134 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TaskSpend — the tokens that a task has used: a fold of its journal, and the only place where
+/// they are counted. The pages, the missions and the journal's index have it from
+/// `TaskState spend`.
+///
+/// It has the turns of the task's own agents, the foreman's checks of results, and the answers to
+/// questions about the task. The two last have runs of their own, of one turn each.
+///
+/// ## Examples
+/// ```beamtalk
+/// TaskSpend new usage total    // => 0
+/// ```
+typed Value subclass: TaskSpend
+  field: runs :: List(RunSummary) = #()
+  /// The tokens of each stage's turns, in the order the stages first had one, and those of the
+  /// lines `routing`, `several`, `checking` and `questioning`.
+  field: stages :: List(Tuple(String, TokenCount)) = #()
+  /// Of the checks and the questions, which are in none of `runs`.
+  field: others :: TokenCount = TokenCount new
+  /// The questions that went to an agent.
+  field: sent :: List(Integer) = #()
+
+  /// The line for the turns in which an agent chose the way on.
+  class routing -> String => "(routing)"
+
+  /// The line for a count that covers turns of more than one stage, since nobody
+  /// reported on the earlier ones.
+  class several -> String => "(several stages)"
+
+  /// The line for the foreman's checks of what the stages have made.
+  class checking -> String => "(checks)"
+
+  /// The line for the agents that answered questions about the task.
+  class questioning -> String => "(questions)"
+
+  usage -> TokenCount =>
+    (TokenCount sum: (self.runs collect: [:r :: RunSummary | r usage])) + self.others
+
+  /// The spend after `event`, which came while the task was in `stage`.
+  applying: event :: JournalEvent in: stage :: String -> TaskSpend =>
+    data := event data
+    event kind match: [
+      #RunStarted -> self runStarted: data in: stage at: event timestamp;
+      #RunTurnCompleted -> self turnCompleted: data;
+      #ResultChecked -> self resultChecked: data;
+      #QuestionPassedOn -> self withSent: (self.sent add: (data at: "question"));
+      #QuestionAnswered -> self questionAnswered: data;
+      _ -> self
+    ]
+
+  runStarted: data :: Dictionary in: stage :: String at: time :: Integer -> TaskSpend =>
+    id := self textAt: "runId" in: data
+    session := self textAt: "sessionId" in: data
+    (self.runs anySatisfy: [:r :: RunSummary | r runId =:= id])
+      ifTrue: [^self withRun: id do: [:r :: RunSummary | r withSession: session]]
+    run := RunSummary new: #{
+      #runId => id,
+      #stage => stage,
+      #worker => (self textAt: "worker" in: data),
+      #backend => (self textAt: "backend" in: data),
+      #sessionId => session,
+      #workspace => (self textAt: "workspace" in: data),
+      #startedAt => time
+    }
+    self withRuns: (self.runs add: run)
+
+  turnCompleted: data :: Dictionary -> TaskSpend =>
+    id := self textAt: "runId" in: data
+    run := self.runs detect: [:r :: RunSummary | r runId =:= id] ifNone: [nil]
+    run isNil ifTrue: [^self]
+    stage := self stageOf: data in: run
+    report := ReportedUsage from: (data at: "usage" ifAbsent: [nil]) backend: run backend
+    after := run withTurn: report for: stage
+    grown := run addedBy: report
+    next := self withRun: id do: [:_ :: RunSummary | after]
+    (report isRunningTotal not or: [run uncounted allSatisfy: [:s | s =:= stage]])
+      ifTrue: [^next adding: grown to: stage]
+    next adding: (TokenCount new: #{#complete => false}) to: stage
+      |> adding: grown to: TaskSpend several
+
+  /// What the service finds by itself costs nothing.
+  resultChecked: data :: Dictionary -> TaskSpend =>
+    (data at: "by") =:= "foreman" ifFalse: [^self]
+    self addingOther: data to: TaskSpend checking
+
+  /// One that never went to an agent used nothing.
+  questionAnswered: data :: Dictionary -> TaskSpend =>
+    (self.sent includes: (data at: "question"))
+      ifTrue: [self addingOther: data to: TaskSpend questioning]
+      ifFalse: [self]
+
+  /// A run of one turn, so what it reported is all it used.
+  addingOther: data :: Dictionary to: line :: String -> TaskSpend =>
+    report := ReportedUsage
+      from: (data at: "usage" ifAbsent: [nil])
+      backend: (self textAt: "backend" in: data)
+    count := report session ifNil: [report own]
+    self withOthers: self.others + count |> adding: count to: line
+
+  /// The stage that a turn was for. A task without a blueprint doesn't say, and
+  /// has one per run.
+  stageOf: data :: Dictionary in: run :: RunSummary -> String =>
+    (data at: "purpose" ifAbsent: [nil]) =:= "route" ifTrue: [^TaskSpend routing]
+    (data at: "stage" ifAbsent: [nil]) match: [
+      stage :: String -> stage;
+      _ -> run stage
+    ]
+
+  adding: count :: TokenCount to: stage :: String -> TaskSpend =>
+    known := self.stages anySatisfy: [:pair |
+      {name, _} := pair
+      name =:= stage
+    ]
+    known ifFalse: [^self withStages: (self.stages add: {stage, count})]
+    self
+      withStages: (self.stages collect: [:pair |
+        {name, sum} := pair
+        name =:= stage ifTrue: [{name, sum + count}] ifFalse: [pair]
+      ]
+      )
+
+  withRun: id :: String do: change :: Block(RunSummary, RunSummary) -> TaskSpend =>
+    self withRuns: (self.runs
+      collect: [:r :: RunSummary | r runId =:= id ifTrue: [change value: r] ifFalse: [r]]
+    )
+
+  textAt: key :: String in: data :: Dictionary -> String =>
+    (data at: key ifAbsent: [nil]) match: [
+      s :: String -> s;
+      nil -> "";
+      other -> other printString
+    ]

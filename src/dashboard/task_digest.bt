@@ -25,9 +25,6 @@ typed Value subclass: TaskDigest
   field: updatedAt :: Integer = 0
   /// The reason or outcome of the terminal record.
   field: ending :: String = ""
-  field: runs :: List(RunSummary) = #()
-  /// The tokens of each stage's turns, in the order the stages first had one.
-  field: stageUsage :: List(Tuple(String, TokenCount)) = #()
   /// The `LoadedCode mark` from before its first record was read. A digest of a build without
   /// this field reads as nil.
   field: code :: Integer | Nil = nil
@@ -35,8 +32,6 @@ typed Value subclass: TaskDigest
   field: story :: TaskStory = TaskStory new
   /// What people told it.
   field: talk :: TaskTalk = TaskTalk new
-  /// The tokens of the agents that answered questions about it.
-  field: questionUsage :: TokenCount = TokenCount new
   /// Why reading stopped before the end of the file, or nil.
   field: fault :: String | Nil = nil
 
@@ -44,16 +39,6 @@ typed Value subclass: TaskDigest
 
   /// How much of a prompt or reason a digest keeps.
   class excerptSize -> Integer => 500
-
-  /// The line for the turns in which an agent chose the way on.
-  class routing -> String => "(routing)"
-
-  /// The line for a count that covers turns of more than one stage, since nobody
-  /// reported on the earlier ones.
-  class several -> String => "(several stages)"
-
-  /// The line for the agents that answered questions about the task.
-  class questioning -> String => "(questions)"
 
   class forTask: id :: String -> TaskDigest =>
     TaskDigest new: #{#taskId => id, #state => (TaskState forTask: id), #code => LoadedCode mark}
@@ -72,8 +57,14 @@ typed Value subclass: TaskDigest
   pageNear: wanted :: Integer -> Integer =>
     wanted > self pageCount ifTrue: [self pageCount] ifFalse: [wanted]
 
-  usage -> TokenCount =>
-    (TokenCount sum: (self.runs collect: [:r :: RunSummary | r usage])) + self.questionUsage
+  spend -> TaskSpend => self.state spend ifNil: [TaskSpend new]
+
+  runs -> List(RunSummary) => self spend runs
+
+  /// The tokens of each stage's turns; see `TaskSpend stages`.
+  stageUsage -> List(Tuple(String, TokenCount)) => self spend stages
+
+  usage -> TokenCount => self spend usage
 
   /// The digest after `event`, a record of `bytes` bytes with its newline.
   applying: event :: JournalEvent size: bytes :: Integer -> TaskDigest =>
@@ -91,9 +82,6 @@ typed Value subclass: TaskDigest
         next withSource: (self excerptAt: "source" in: data)
           |> withPrompt: (self excerptAt: "prompt" in: data)
           |> withCreatedAt: event timestamp;
-      #RunStarted -> next withRunStarted: data at: event timestamp;
-      #RunTurnCompleted -> next withRunTurn: data;
-      #QuestionAnswered -> next withQuestion: data;
       #TaskCompleted -> next withEnding: (self excerptAt: "outcome" in: data);
       #TaskFailed -> next withEnding: (self excerptAt: "reason" in: data);
       #TaskCancelled -> next withEnding: (self excerptAt: "reason" in: data);
@@ -109,71 +97,3 @@ typed Value subclass: TaskDigest
       nil -> "";
       other -> other printString
     ]
-
-  withRunStarted: data :: Dictionary at: time :: Integer -> TaskDigest =>
-    id := self textAt: "runId" in: data
-    session := self textAt: "sessionId" in: data
-    (self.runs anySatisfy: [:r :: RunSummary | r runId =:= id])
-      ifTrue: [^self withRun: id do: [:r :: RunSummary | r withSession: session]]
-    run := RunSummary new: #{
-      #runId => id,
-      #stage => (self.state stage ifNil: [self.state target ifNil: [""]]),
-      #worker => (self textAt: "worker" in: data),
-      #backend => (self textAt: "backend" in: data),
-      #sessionId => session,
-      #workspace => (self textAt: "workspace" in: data),
-      #startedAt => time
-    }
-    self withRuns: (self.runs add: run)
-
-  withRunTurn: data :: Dictionary -> TaskDigest =>
-    id := self textAt: "runId" in: data
-    run := self.runs detect: [:r :: RunSummary | r runId =:= id] ifNone: [nil]
-    run isNil ifTrue: [^self]
-    stage := self stageOf: data in: run
-    report := ReportedUsage from: (data at: "usage" ifAbsent: [nil]) backend: run backend
-    after := run withTurn: report for: stage
-    grown := run addedBy: report
-    next := self withRun: id do: [:_ :: RunSummary | after]
-    (report isRunningTotal not or: [run uncounted allSatisfy: [:s | s =:= stage]])
-      ifTrue: [^next withStageUsage: (next adding: grown to: stage)]
-    next := next withStageUsage: (next adding: (TokenCount new: #{#complete => false}) to: stage)
-    next withStageUsage: (next adding: grown to: TaskDigest several)
-
-  /// Each question has a run of one turn, so that is all it used. One that never went to an
-  /// agent used nothing.
-  withQuestion: data :: Dictionary -> TaskDigest =>
-    id := data at: "question" ifAbsent: [nil]
-    asked := self.talk questions detect: [:q :: Question | q event =:= id] ifNone: [nil]
-    (asked isNil or: [asked tries =:= 0]) ifTrue: [^self]
-    report := ReportedUsage
-      from: (data at: "usage" ifAbsent: [nil])
-      backend: (self textAt: "backend" in: data)
-    count := report session ifNil: [report own]
-    self withQuestionUsage: self.questionUsage + count
-      |> withStageUsage: (self adding: count to: TaskDigest questioning)
-
-  /// The stage that a turn was for. A task without a blueprint doesn't say, and
-  /// has one per run.
-  stageOf: data :: Dictionary in: run :: RunSummary -> String =>
-    (data at: "purpose" ifAbsent: [nil]) =:= "route" ifTrue: [^TaskDigest routing]
-    (data at: "stage" ifAbsent: [nil]) match: [
-      stage :: String -> stage;
-      _ -> run stage
-    ]
-
-  adding: count :: TokenCount to: stage :: String -> List(Tuple(String, TokenCount)) =>
-    known := self stageUsage anySatisfy: [:pair |
-      {name, _} := pair
-      name =:= stage
-    ]
-    known ifFalse: [^self stageUsage add: {stage, count}]
-    self stageUsage collect: [:pair |
-      {name, sum} := pair
-      name =:= stage ifTrue: [{name, sum + count}] ifFalse: [pair]
-    ]
-
-  withRun: id :: String do: change :: Block(RunSummary, RunSummary) -> TaskDigest =>
-    self withRuns: (self.runs
-      collect: [:r :: RunSummary | r runId =:= id ifTrue: [change value: r] ifFalse: [r]]
-    )
