@@ -4,6 +4,9 @@
 /// What tells a task its next step.
 type TaskWalk = BlueprintWalk | WorkerWalk
 
+/// What a `Task` asked its journal for, `#backoff` until the next try, or `#none`.
+type JournalStep = #none | #load | #refold | #append | #reload | #compare | #lostRecords | #backoff
+
 /// Task — one piece of work, from its first journal event to its last.
 ///
 /// The only writer of its journal file. Without a blueprint a task has one
@@ -130,9 +133,8 @@ typed Server subclass: Task
   /// Another one that was seen since, and when it was first.
   state: codeSeen :: Integer | Nil = nil
   state: codeSeenAt :: Integer = 0
-  /// What `call` is for: `#load`, `#refold`, `#append`, `#reload`, `#compare` or
-  /// `#lostRecords`; or `#backoff` until the next try, or `#none`.
-  state: awaiting :: Symbol = #load
+  /// What `call` is for.
+  state: awaiting :: JournalStep = #load
   /// The journal is to be read anew once the event that is being written is there.
   state: loadNext :: Boolean = false
   /// Failures in a row.
@@ -160,8 +162,7 @@ typed Server subclass: Task
   state: resuming :: Boolean = false
   /// The backend couldn't resume the session of this attempt.
   state: sessionLost :: Boolean = false
-  /// `#none`, `#wanted` or `#held`.
-  state: slot :: Symbol = #none
+  state: slot :: SlotState = #none
 
   // The push.
   state: pushJob :: PushJob | Nil = nil
@@ -349,7 +350,7 @@ typed Server subclass: Task
     event isNil ifTrue: [self.position mission] ifFalse: [MissionKey in: event data]
 
   /// See `TaskHandover`.
-  signInRetry -> Symbol =>
+  signInRetry -> SignInRetry =>
     self.retriesSignIn ifFalse: [^#none]
     (self.slot =:= #held and: [self.modelSeen]) ifTrue: [#works] ifFalse: [#trying]
 
@@ -448,7 +449,7 @@ typed Server subclass: Task
       ]
     (self.position refused adding: onTheWay) adding: self.refused
 
-  phase -> Symbol =>
+  phase -> TaskPhase =>
     self.heldFor notNil ifTrue: [^#held]
     self.journalProblem notNil ifTrue: [^#recording]
     self.cancelling ifTrue: [^#cancelling]
@@ -1344,7 +1345,7 @@ typed Server subclass: Task
 
   /// Asks the journal; the answer goes to `on:answer:`, also if its process is
   /// gone for the moment.
-  ask: selector :: Symbol with: args :: List then: step :: Symbol -> Nil =>
+  ask: selector :: Symbol with: args :: List then: step :: JournalStep -> Nil =>
     self.awaiting := step
     self.call := PendingCall send: selector to: self.journal withArguments: args
     nil
@@ -1371,21 +1372,24 @@ typed Server subclass: Task
     self.outbox isEmpty ifTrue: [^self advance]
     self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
 
-  on: step :: Symbol answer: answer :: Result(Object, Exception) -> Nil =>
+  on: step :: JournalStep answer: answer :: Result(Object, Exception) -> Nil =>
     answer match: [
-      Result ok: value -> step match: [
+      Result ok: value -> step matchExhaustive: [
         #load -> self loaded: value;
         #refold -> self refolded: value;
         #append -> self recorded: value;
         #reload -> self ask: #task: with: #(self.taskId) then: #compare;
         #lostRecords -> self holdIfRecordsAreLost: value =:= true;
-        _ -> self compare: value
+        #compare -> self compare: value;
+        // Neither is a question to the journal.
+        #backoff -> nil;
+        #none -> nil
       ];
       Result error: e -> self on: step failed: e
     ]
     nil
 
-  on: step :: Symbol failed: e :: Exception -> Nil =>
+  on: step :: JournalStep failed: e :: Exception -> Nil =>
     step =:= #refold ifTrue: [^self notRefolded: e]
     // Nothing was ever recorded under this id.
     (step =:= #load and: [e kind =:= #not_found]) ifTrue: [^self over]
