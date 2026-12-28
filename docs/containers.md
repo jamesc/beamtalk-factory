@@ -123,8 +123,12 @@ The reason is rebar3, but any program that doesn't send the password of a proxy 
 print a password that it doesn't have. Nothing of ours passes on the bytes, so nono's own rules hold for all that comes this way.
 If nono ends, nobody answers there, no other way opens, and a check that fails says so.
 
-For its certificates rebar3 gets a file of one line at `~/.config/rebar3/rebar.config`, which can't be written. It hides
-a global configuration for rebar3 that the task itself put there. One in the image is never read, as the home directory is the task's. *Not done:* letting connections to Hex pass without looking into them. Then packages
+For its certificates rebar3 gets a file of one line at `~/.config/rebar3/rebar.config`. Before each start of a program the shell in the container
+writes it there, as the worker. It replaces a global configuration for rebar3 that the task itself put there. One in the image is never read, as the
+home directory is the task's. A worker can change the file, and then only its own rebar3 fails. *Earlier* the file was mounted there. For that Podman
+made the directories above it, as a user whose files the service can't delete, so the task's files couldn't be deleted either.
+
+*Not done:* letting connections to Hex pass without looking into them. Then packages
 could be written too.
 
 What would have to change in rebar3: when it asks a repository of Hex, send `Proxy-Authorization` with what the address of the proxy
