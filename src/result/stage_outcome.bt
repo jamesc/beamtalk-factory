@@ -1,0 +1,171 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// StageOutcome — what the work of a stage has come to, as a `BlueprintWalk` has it: what its agent
+/// says in the form of `ResultForm`, how that counts after the looks at it, which verdict holds,
+/// and where that leads. See "Results" in `BlueprintWalk`, which decides what comes next.
+///
+/// It is made from the walk each time that it is asked for, and nothing keeps it.
+typed Value subclass: StageOutcome
+  /// Nil if the walk is in no stage, or in one that the blueprint doesn't have.
+  field: stage :: Stage | Nil = nil
+  /// Whether the stage is completed, so that its gates and edges come next.
+  field: isDone :: Boolean = false
+  /// What its agent said last.
+  field: text :: String = ""
+  /// As in the walk.
+  field: review :: ResultReview = ResultReview new
+  field: verdict :: String | Nil = nil
+  field: decided :: String | Nil = nil
+  field: choice :: RoutingChoice | Nil = nil
+  field: push :: PushQuestion | Nil = nil
+  /// The gate at which a person has just answered, or nil.
+  field: gate :: String | Nil = nil
+
+  /// The form in which the agent of the stage ends, or nil if it ends with any text.
+  formHere -> ResultForm | Nil =>
+    self.stage match: [
+      s :: Stage -> ResultWays formOf: s;
+      _ -> nil
+    ]
+
+  /// What the agent of the stage said last, or nil if there is no form for it or it can't be read.
+  claimSaid -> StageClaim | Nil =>
+    form := self formHere
+    form isNil ifTrue: [^nil]
+    (form read: self.text) match: [
+      Result ok: claim -> claim;
+      Result error: _ -> nil
+    ]
+
+  /// The same as it counts, if the owner has sided with the foreman against a reviewer.
+  claim -> StageClaim | Nil =>
+    said := self claimSaid
+    found := self.review last
+    (said isNil or: [found isNil or: [self.review isSettled not]]) ifTrue: [^said]
+    said without: found doubted adding: found missed
+
+  /// Whether that has the findings of a reviewer.
+  isReview -> Boolean =>
+    said := self claimSaid
+    said notNil and: [
+      said isStuck not and: [
+        self formHere match: [
+          form :: ResultForm -> form gives =:= #findings;
+          _ -> false
+        ]
+      ]
+    ]
+
+  /// What the verdict means that the agent has said, or nil.
+  verdictSaid -> StageVerdict | Nil =>
+    said := self claimSaid
+    said isNil ifTrue: [nil] ifFalse: [ResultWays verdict: said verdict of: self stageHere]
+
+  /// The verdict whose checks are run, or that has decided the way once the stage is done.
+  verdictNow -> StageVerdict | Nil =>
+    s := self stageHere
+    self.isDone ifTrue: [^ResultWays verdict: self.verdict of: s]
+    decided := self.decided
+    decided isNil ifFalse: [^ResultWays verdict: decided of: s]
+    said := self claim
+    // A stage with stages has the verdict of the last one.
+    ResultWays verdict: (said isNil ifTrue: [self.verdict] ifFalse: [said verdict]) of: s
+
+  isStuck -> Boolean =>
+    said := self claimSaid
+    said notNil and: [said isStuck]
+
+  /// Both views, side by side.
+  disagreement -> String =>
+    said := self claimSaid
+    found := self.review last
+    (said isNil or: [found isNil]) ifTrue: [^""]
+    who := self isReview ifTrue: ["reviewer"] ifFalse: ["worker"]
+    musts := said musts
+    // They are looked at by number, as in the foreman's own answer.
+    own := self isReview
+      ifTrue: [((1 to: musts size) collect: [:i | "{i}. {said lineOf: (musts at: i)}"]) join: "\n"]
+      ifFalse: [said handover]
+    BlueprintPrompt paragraphs: #(
+      "The foreman disagrees with the result of the stage `{self stageHere name}`, or can't settle it.",
+      "The {who} says `{said verdict}`:\n{own take: 4000}",
+      "The foreman says:\n{found view take: 4000}",
+      (self isReview ifTrue: [self changeOf: found] ifFalse: [""])
+    )
+
+  /// What "As the foreman says" would do to the findings.
+  changeOf: found :: CheckedResult -> String =>
+    dropped := found doubted collect: [:n | "{n}"]
+    drops := dropped isEmpty ifTrue: [#()] ifFalse: [#("drops {dropped join: ", "}")]
+    adds := found missed
+      collect: [:f | "adds: {f where isEmpty ifTrue: [""] ifFalse: ["{f where}: "]}{f what}"]
+    after := self claimSaid match: [
+      said :: StageClaim -> (said without: found doubted adding: found missed) verdict;
+      _ -> ""
+    ]
+    "`{ResultReview asForeman}` {(drops ++ adds) join: "; "}. The verdict is `{after}` then."
+
+  /// The verdict with which `s` ended with these `outputs`. A stage without any passes on the one
+  /// before it.
+  verdictOf: s :: Stage in: outputs :: Dictionary -> String | Nil =>
+    (BlueprintCodec resultOf: s) isNil ifTrue: [^self.verdict]
+    (outputs at: "verdict" ifAbsent: [nil]) match: [
+      name :: String -> name;
+      _ -> s scope isNil ifTrue: [ResultWays ofPush: outputs asked: self.push] ifFalse: [nil]
+    ]
+
+  /// Whether a verdict leads on from here.
+  hasVerdicts -> Boolean =>
+    self.isDone and: [(BlueprintCodec resultOf: self stageHere) notNil]
+
+  /// The verdict that holds, or nil if the scope's worker has to say it.
+  verdictHere -> StageVerdict | Nil =>
+    s := self stageHere
+    chosen := self.choice
+    chosen isNil ifFalse: [^ResultWays verdict: chosen name of: s]
+    (self.gate isNil and: [self.verdict notNil]) ifTrue: [^ResultWays verdict: self.verdict of: s]
+    open := ResultWays of: s behind: self.gate
+    open size =:= 1 ifTrue: [open first] ifFalse: [nil]
+
+  /// The name of the verdict that holds once the work goes on at `to`. If something else led there,
+  /// such as a merge, it is the first that leads there too.
+  verdictLeadingTo: to :: String -> String | Nil =>
+    self hasVerdicts ifFalse: [^self.verdict]
+    here := self verdictHere
+    (here notNil and: [here stage =:= to]) ifTrue: [^here name]
+    same := (ResultWays of: self stageHere behind: nil)
+      detect: [:v :: StageVerdict | v stage =:= to]
+      ifNone: [nil]
+    same isNil ifTrue: [nil] ifFalse: [same name]
+
+  /// Which verdict holds, for the scope's worker.
+  verdictOptions -> List(RoutingOption) =>
+    open := ResultWays of: self stageHere behind: self.gate
+    open collect: [:v :: StageVerdict |
+      leads := v stage =:= "end"
+        ifTrue: ["This part of the work ends then."]
+        ifFalse: ["The work goes on at `{v stage}` then."]
+      RoutingOption key: "verdict:{v name}" condition: "{v when ifNil: [""]} {leads}" trim
+    ]
+
+  unclearAboutResult: answer :: String -> String | Nil =>
+    (ResultReview isUnclear: answer findings: self isReview)
+      ifTrue: ["nothing is done yet, as it is not clear who is right. Say {self resultAnswers}"]
+      ifFalse: [nil]
+
+  /// What a person can say where the worker and the foreman differ.
+  resultAnswers -> String =>
+    "'{ResultReview asWorker: self isReview}' or '{ResultReview asForeman}', or in your own words what is to be done"
+
+  /// The stage, where it is known to be there.
+  stageHere -> Stage =>
+    self.stage match: [
+      s :: Stage -> s;
+      _ ->
+        Error
+          signalKind: #not_found
+          class: #StageOutcome
+          selector: #stageHere
+          hint: "the walk is in no stage of its blueprint"
+    ]
