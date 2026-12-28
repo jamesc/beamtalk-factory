@@ -364,12 +364,44 @@ Object subclass: Frame
 Sizes take variables and arithmetic, not message sends: bind `payload size` to
 a local first. An unaligned `rest/bits` tail is a `Bitstring`, not a `Binary`.
 
-### Changing an actor's state layout
+### Changing the fields of a class
 
-When a `state:` slot is renamed, retyped or derived, bump `shapeVersion:` and
-add `class migrateFromVN: old :: Dictionary -> Dictionary` (one per step).
-Adding a defaulted slot needs neither. Details: the language reference,
-"Shape Versioning".
+A running factory is updated with `:sync` while tasks are open. Its actors go on, and the values
+that they hold keep the fields that the earlier build made them with.
+
+**A new field of a `Value`** gets a default that is right for those older values. Nothing else is
+needed: a value without the field answers the default, also to `self.field`, in a copy made with
+`withX:` and in a `match:`. Don't ask `hasField:` first. Without a default, reading it raises.
+`EarlierValuesTest` fails if you add such a field; only the first fields of a new class may do
+without, and go into `test/fixtures/fields_without_default.txt`. If older values must be told apart,
+make the default nil and say so at the field, as `TaskState` does with `runs`.
+
+**A renamed or retyped field of a `Value`**: values are never migrated. Add a new field, with a
+default, and leave the old one as long as something reads it.
+
+**Comparing**: `=:=`, `includes:` and the keys of a `Dictionary` or `Set` go by the fields that a value
+was made with. So an older value isn't equal to a new one that shows the same. Where that decides
+something, compare the fields that count, as `Question isLike:` does. A map pattern *inside* another
+pattern doesn't see defaults either.
+
+**A new slot of an actor** gets a default too, and `:sync` puts it into the running actors. But
+messages that an actor has waiting at that moment are handled first, by the new code with the old
+state, and there reading the new slot ends the actor. So in `Task`, `Run`, `RunAttempt` and whatever
+else must not die, read it through a method that asks first:
+
+```beamtalk
+Actor subclass: Waiter
+  state: note :: String | Nil = nil
+
+  note -> String | Nil =>
+    (self hasField: #note) ifTrue: [self.note] ifFalse: [nil]
+```
+
+**A renamed, retyped or derived slot of an actor** needs a higher `shapeVersion:` and
+`class migrateFromVN: old :: Dictionary -> Dictionary` (one per step). Details: the language
+reference, "Shape Versioning".
+
+The records in the journal are another matter: see `JournalEvent` for their formats.
 
 ### Actors
 
