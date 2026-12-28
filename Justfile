@@ -16,23 +16,22 @@ test:
 kill-rounds rounds="6" tasks="24": build
     python3 scripts/kill_rounds.py {{rounds}} {{tasks}}
 
-# Build the command `factory` as cli/factory
+# Build the command as cli/willow
 build-cli:
-    cd cli && beamtalk build --escript --entry "FactoryCommand main:" -o factory
+    cd cli && beamtalk build --escript --entry "FactoryCommand main:" -o willow
 
-# Install the command for this user
+# Install the command for this user, as `willow` and as `factory`
 install-cli: build-cli
-    mkdir -p ~/.local/bin
-    install -m 755 cli/factory ~/.local/bin/factory
+    scripts/install_command.sh cli/willow ~/.local/bin
 
 # Test the command, and run each part of it against a real service
 check-cli: build build-cli
     cd cli && beamtalk test
-    python3 scripts/check_command.py cli/factory
+    python3 scripts/check_command.py cli/willow
 
 # Run programs in containers with the real Podman, as an ordinary user, and try to get out
 check-containers: build build-cli
-    scripts/check_containers.sh cli/factory
+    scripts/check_containers.sh cli/willow
 
 # Set up a server in a container with systemd, and do to it what happens to one. Needs docker
 check-server:

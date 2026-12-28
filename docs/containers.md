@@ -173,7 +173,7 @@ Small, so that Kubernetes could stand behind it, though that isn't planned:
 | `leftovers` | The labels of all that still runs |
 | `ended:` | Why it ended: exit code, memory, processes, time or a stop |
 | `runsHere` | Whether they are programs of this machine, so that one can look for them before |
-| `missing` | What this machine lacks, for `factory check` |
+| `missing` | What this machine lacks, for `willow check` |
 | `wordsForAgentIn:environment:` | The words to put before an agent's command, see below |
 
 Two classes have it: one that starts programs as today (`LocalPrograms`), and one for Podman (`ContainerPrograms`). What is the same for all
@@ -246,13 +246,13 @@ inside nono. That is one task planting code for the next.
 
 - **What is in it:** Ubuntu, what `scripts/setup-cloud.sh` installs, the caches, and Claude Code and Codex at pinned
   versions that don't update themselves. nono is in a second, tiny image, also pinned with its checksum.
-- **Who builds it:** `factory image build`, on the server, as the service's user. It takes the script from the repository's default
+- **Who builds it:** `willow image build`, on the server, as the service's user. It takes the script from the repository's default
   branch, so from code that was reviewed, never from a task's branch. No key is there during the build.
-- **When again:** if the script, `.tool-versions`, `rust-toolchain.toml` or a pinned version changed. `factory check` says so. A
+- **When again:** if the script, `.tool-versions`, `rust-toolchain.toml` or a pinned version changed. `willow check` says so. A
   timer can do it at night (BT-7264).
 - **Until step 7** the setting `containers` is refused, so `image build` gets the name and the repository from the command line:
-  `factory image build beamtalk --from jamesc/beamtalk`. The image keeps both as labels, along with what it was made from. So later
-  `factory image build` is enough, and the service can compare the labels without building anything.
+  `willow image build beamtalk --from jamesc/beamtalk`. The image keeps both as labels, along with what it was made from. So later
+  `willow image build` is enough, and the service can compare the labels without building anything.
 - **A task keeps the image it began with.** Its ID is in the journal. An old image is deleted once no open task has it.
 - **`dockerImage` in a definition** is ignored today, and examples say `none`. From now on, `none` means the
   operator's image. Any other value has to be a name that the operator listed under `images`, or the definition is refused. It
@@ -264,7 +264,7 @@ inside nono. That is one task planting code for the next.
 
 **Tried:** building it without root from the present script of Beamtalk (commit `b88c880`). It works, and gives an
 image of 4.4 GB. One thing was special to this container: the script couldn't fetch Node through its proxy, so I added Node by hand.
-`factory image build` was then tried in full in the same way, with Node installed by the script's own step: 9 minutes, and 4.7 GB of
+`willow image build` was then tried in full in the same way, with Node installed by the script's own step: 9 minutes, and 4.7 GB of
 files. With the copy for the other owner the image takes 9.4 GB. Three more traps: newer versions of npm run the script by which
 Claude Code installs itself only with `--allow-scripts`, cargo's sources have to be deleted, and Podman puts the proxy's variables
 into containers unless it gets `--http-proxy=false`.
@@ -283,14 +283,14 @@ the same for everyone and tried before it is published. Building from `setup-clo
 - **The operator pins it by its digest**, as `from: ghcr.io/jamesc/beamtalk-dev@sha256:…` under [`images`](#6-settings). A tag alone is
   refused: whoever can publish could put another image behind it at any time, and it would run without your doing. With the digest, a
   stolen login of the registry changes nothing on your server.
-- **Claude Code and Codex aren't in it**, as Claude Code isn't open source. `factory image build` puts them on top on the server, at the pinned versions, in a small
+- **Claude Code and Codex aren't in it**, as Claude Code isn't open source. `willow image build` puts them on top on the server, at the pinned versions, in a small
   layer. For that the image needs `npm`. The trial at the end is the same.
-- **A newer one is your step.** `factory check` asks the registry, without an account, whether `latest` has another digest than yours. It then shows the
+- **A newer one is your step.** `willow check` asks the registry, without an account, whether `latest` has another digest than yours. It then shows the
   command that takes it over, with the new digest. The service never does it by itself. New tasks wait until the image on the server is
   the one that the permissions file names; those that have begun keep theirs.
 - **A definition only picks a name** from your list, with `dockerImage`, as above.
 
-**The state:** the settings can say it, and `factory image build <name> --from <image>@sha256:…` makes the layer. `factory check` says
+**The state:** the settings can say it, and `willow image build <name> --from <image>@sha256:…` makes the layer. `willow check` says
 when there is a newer one. The first image has been there since 2026-12-27. The command made a worker's image from it in 55 s, with a download of
 774 MB, and all tools started. It has 2.7 GB instead of 4.7. That was with `fuse-overlayfs`, so without the copy below.
 
@@ -322,7 +322,7 @@ From that follows:
 - **A key in a URL or in the body doesn't work**, nor in another header than that. It arrives as the placeholder, and the host refuses it.
   A setup command that has such a key in a URL is refused before the task starts. Other forms can't be seen beforehand.
 - **One key for each host and start.** With two, nono refuses all. So a program that would get two is refused before it starts. Setup
-  commands get the secrets of all workers in the workspace, so this counts for all of those together. `factory check` refuses such a
+  commands get the secrets of all workers in the workspace, so this counts for all of those together. `willow check` refuses such a
   definition too. The way out is one name for both, or two workers whose runners have no setup commands.
 - **The key's host can be reached**, also if it isn't under `hosts`, with all methods but `TRACE`, whose answer repeats the request. A host
   of packages stays for reading.
@@ -420,9 +420,9 @@ workers:
 **Setting it up:**
 
 ```text
-$ factory image build
+$ willow image build
 beamtalk   from jamesc/beamtalk at b88c880, 8 minutes
-$ factory check
+$ willow check
 containers   podman 5.4, rootless                             ok
              catatonit 0.1.7                                  ok
              nono 0.84.0                                      ok
@@ -470,7 +470,7 @@ No task starts. See "A server" in the README.
   1.4 GB. It had at most 56 processes with 335 threads, and the kernel counts threads for this limit. The files of the
   task grew to 13 GB, and to 20 GB with a change in Rust. (Measured every 5 seconds on 4 cores, so a short peak may be higher. An agent in the same container comes on top.)
 - **So the default for memory is too small on a small server.** With 16 GB and `FACTORY_MAX_RUNS` at its default of 4, each
-  gets 3.5 GB, less than compiling Beamtalk used here. Plan for 7 GB a run: 2 runs on 16 GB, 4 on 32 GB. `factory check` shows
+  gets 3.5 GB, less than compiling Beamtalk used here. Plan for 7 GB a run: 2 runs on 16 GB, 4 on 32 GB. `willow check` shows
   the limit that comes out.
 - **How the service knows that memory ran out:** not from Podman, whose `OOMKilled` was `false` although the limit had
   killed the program. A small shell around the command reads the kernel's own count at the end (tried).
@@ -509,7 +509,7 @@ runtime, the tools from the same image, empty caches, and nothing heavy beside t
   sends something, and nothing fails for it. `mise` would ask GitHub for versions, so the image tells it to stay offline.
 
 An agent's run lasts minutes, so its start doesn't matter. The first start is longer since Podman changes the owner of
-all files in the image once, so `factory image build` does that at its end.
+all files in the image once, so `willow image build` does that at its end.
 
 ## 10. How safe it is
 
@@ -535,7 +535,7 @@ all files in the image once, so `factory image build` does that at its end.
 Without its own network, a worker in an ordinary rootless container could reach a service that listens on all addresses
 of the server. So the network matters, and the container alone isn't enough.
 
-**These become a test in the repository** that needs Podman. CI runs it with the pinned versions, and `factory check --escape` runs it on
+**These become a test in the repository** that needs Podman. CI runs it with the pinned versions, and `willow check --escape` runs it on
 the server. Each attempt first has to succeed where it is allowed, so that a broken test can't look like a safe one.
 
 **What it doesn't stop:**
@@ -571,11 +571,11 @@ S is a small pull request, M a normal one, L several. The issues are those of th
 | 1 | The interface, with today's way behind it | BT-7262 | M | none |
 | 2 | The words before the command, in `beamtalk-agents` | BT-7262 | S | none |
 | 3 | The service trusts nothing in a workspace | BT-7262 | M | none |
-| 4 | `factory image build` | BT-7262 | M | none |
+| 4 | `willow image build` | BT-7262 | M | none |
 | 5 | Exit checks and setup commands in a container, with nono beside it and the list of hosts | BT-7262, BT-7263 | L | 1, 3, 4 |
 | 6 | Placeholders for keys | BT-7263 | M | 5 |
 | 7 | Agents in a container; resuming; limits | BT-7262 | L | 2, 6 |
-| 8 | The escape test and `factory check` | BT-7263 | M | 7 |
+| 8 | The escape test and `willow check` | BT-7263 | M | 7 |
 | 9 | The server: systemd, updates, cleaning up | BT-7264 | L | 7 |
 
 - **Steps 1 to 3 change nothing that a user sees**, and are useful without the rest.
@@ -621,7 +621,7 @@ On a server that `factory-server` has set up, it is [one line](server.md#try-cla
 
 ```bash
 sudo apt install podman uidmap catatonit                 # if they aren't there
-factory image build tools --from ghcr.io/jamesc/beamtalk-dev@sha256:<64 digits>    # makes that of nono too
+willow image build tools --from ghcr.io/jamesc/beamtalk-dev@sha256:<64 digits>     # makes that of nono too
 bash scripts/try_claude_sign_in.sh tools                 # then paste the token
 ```
 

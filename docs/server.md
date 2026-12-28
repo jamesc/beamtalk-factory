@@ -49,7 +49,7 @@ If an agent has to reach something of these all the same, put it in `/etc/factor
 `sudo factory-server look` says it for your server, and changes nothing.
 
 - **New:** the users `factory` and `factory-build`; the directories under [Where things are](#where-things-are); systemd units whose names begin with `factory`;
-  a table of its own in nftables that counts for these two users only; `factory` and `factory-server` in `/usr/local`; one line at the login if there is a warning.
+  a table of its own in nftables that counts for these two users only; `willow`, `factory` and `factory-server` in `/usr/local`; one line at the login if there is a warning.
 - **Packages of Ubuntu that are missing**, such as a C compiler. No package is removed, and no package source added. Some need a newer version of one that
   is there, the C library for instance, if the server isn't up to date. `look` names them. Update the server yourself before, at a time that suits your apps.
 - **Left alone:** Docker with its networks and rules, your firewall, Tailscale's settings, automatic updates, and the system's Node, Python and Erlang. The agents' tools
@@ -125,11 +125,11 @@ It shows the same list and asks once. It takes about 3 minutes with a fast conne
 5. **Give it the first task:**
 
    ```bash
-   factory start "BT-1234"
-   factory watch
+   willow start "BT-1234"
+   willow watch
    ```
 
-`factory` is the [command](../README.md#the-command-factory) of the README. On the server it runs as the user of the service, so it
+`willow` is the [command](../README.md#the-command-willow) of the README, and `factory` its older name. On the server it runs as the user of the service, so it
 asks for your password if `sudo` does.
 
 **Codex**, if a worker of the definition uses it: `sudo factory-server run codex login --device-auth` shows an address and a code, which you
@@ -156,7 +156,7 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 
 | You want to | Enter |
 |---|---|
-| see what waits for you | `factory status`, or the dashboard |
+| see what waits for you | `willow status`, or the dashboard |
 | see whether all is well | `sudo factory-server check` |
 | read the log | `sudo journalctl -u factory -f` |
 | restart, stop, start | `sudo systemctl restart factory`, `stop`, `start` |
@@ -171,11 +171,11 @@ What it does by itself:
 - **It starts again** after a reboot, and 10 seconds after a crash. Open tasks go on. A turn that an agent was in the middle of begins again. After ten
   failed starts in ten minutes it stays down, and `check` says why.
 - **Each night at about 03:20** (the server's time) it writes a backup, and then deletes the tasks that have been over for some days, with their
-  workspaces, as [`factory remove --over 3d`](../README.md#removing-what-is-over) does. What an agent changed and nobody pushed goes with them. How many days is `KEEP_DAYS`: 1 if the
+  workspaces, as [`willow remove --over 3d`](../README.md#removing-what-is-over) does. What an agent changed and nobody pushed goes with them. How many days is `KEEP_DAYS`: 1 if the
   factory's disk has less than 100 GB, 3 below 160 GB, else 7.
-- **Every minute** it looks at the disk, and at which ports belong to other apps. If the factory's disk is 85% full, or has less than 20 GB left, or the server's own has less than 5 GB, that is a problem in `factory status`
+- **Every minute** it looks at the disk, and at which ports belong to other apps. If the factory's disk is 85% full, or has less than 20 GB left, or the server's own has less than 5 GB, that is a problem in `willow status`
   and on the dashboard, and you see it when you log in. So is a nightly run that failed.
-  `factory remove --over 0` then deletes all that is over. **Tasks that are held keep their workspaces** until you go on with them or cancel them.
+  `willow remove --over 0` then deletes all that is over. **Tasks that are held keep their workspaces** until you go on with them or cancel them.
 
 **Ubuntu's own updates** aren't the script's business. Ubuntu Server installs security updates by itself, but restarts nothing for a new kernel. You can
 reboot at any time: `sudo reboot`.
@@ -215,7 +215,7 @@ sudo factory-server backup-to /mnt/share/factory
 ```
 
 - **It never writes into an empty mount point.** It puts a file `.factory-backups` into the directory, and copies only where it finds that. If the share isn't mounted, the backup stays
-  here, `factory status` says so, and the next one brings along what is missing.
+  here, `willow status` says so, and the next one brings along what is missing.
 - **Whoever can read the share can read the history**: the texts of your tasks and issues, what the agents wrote and changed, and who answered. Keys are masked in it, as far as the factory
   knows them. Give the directory to one account of the NAS, and let `root` of the server write there (for NFS that is `no_root_squash`, or a directory that `nobody` may write to).
 - **Only backups.** The factory's own disk can't be on a share: the workspaces need locks and many small files.
@@ -322,7 +322,7 @@ The first lines ask the registry which digest `latest` has now; the `token` ther
 1. **It asks, then prepares Podman:** the packages `podman`, `uidmap` and `catatonit` with what they need, and "lingering", which lets the user `factory` have programs without being logged in.
    If `passwd` and `login` are older than `uidmap`, they are updated with it, and stay so.
 2. **It makes the image** `tools` from the published one with Beamtalk's tools: with a fast connection the whole command took 97 seconds, and 5.3 GB of the factory's disk. The service goes on meanwhile. A digest is deleted after 92 days, except that of `latest`; all are on the page of
-   [beamtalk-dev](https://github.com/jamesc/beamtalk/pkgs/container/beamtalk-dev). `factory image build tools --from jamesc/beamtalk` makes the image without it, in 4 to 10 minutes and with 10 GB. Then it is `try-sign-in tools`.
+   [beamtalk-dev](https://github.com/jamesc/beamtalk/pkgs/container/beamtalk-dev). `willow image build tools --from jamesc/beamtalk` makes the image without it, in 4 to 10 minutes and with 10 GB. Then it is `try-sign-in tools`.
 3. **It asks for the token** of `claude setup-token` and shows nothing while you paste. It ends with `It works`, or with what Claude said. With a wrong token that is `401 Invalid bearer token`: everything on the way works then, and only the token doesn't.
 
 To take away only the images and the lingering:
