@@ -1,0 +1,79 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabServer — a server that stands in for GitLab below the path `/gitlab`, for as long as a
+/// block runs. It answers as GitLab's documentation says: lists come in pages, whoever has no token
+/// that it knows gets a 401, and what it doesn't have is a 404.
+Object subclass: GitLabServer
+
+  class token => "glpat-planted-7781"
+
+  /// `pages` has the answers by method and path, such as `GET /projects/acme%2Fapp`, without the
+  /// part `/api/v4`: a value for JSON, `{status, value}`, `{status, value, headers}`, or a block
+  /// that takes the request and answers one of these. A list is cut into pages. `question` gets the
+  /// `GitLab`. Answers `{result, seen}`, with `{method, path, query, body, headers}` of each
+  /// request.
+  class with: pages do: question =>
+    log := RequestLog spawn
+    server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        #(target, query) := self targetOf: request
+        headers := request headers
+          inject: #{}
+          into: [:acc :pair | acc at: (pair at: 1) lowercase put: (pair at: 2)]
+        method := request method asString uppercase
+        log add: {method, target, query, request body, headers}
+        self answerTo: {method, target, query, headers} from: pages of: request
+      ]
+    [
+      result := question
+        value: (GitLab host: "gitlab.example.com" url: "http://127.0.0.1:{server port}/gitlab")
+      {result, log all}
+    ]
+      ensure: [
+        server stop
+        log stop
+      ]
+
+  class targetOf: request =>
+    query := request queryParams
+    #((request path split: "?") first, query)
+
+  class answerTo: asked from: pages of: request =>
+    {method, target, query, headers} := asked
+    api := "/gitlab/api/v4"
+    (target startsWith: api ++ "/") ifFalse: [
+      found := pages at: "{method} {target}" ifAbsent: [{404, "", #()}]
+      {status, body, more} := found
+      ^HTTPResponse new: #{#status => status, #body => body, #headers => more}
+    ]
+    (headers at: "private-token" ifAbsent: [""]) =:= self token
+      ifFalse: [^self status: 401 json: #{"message" => "401 Unauthorized"} headers: #()]
+    given := pages
+      at: "{method} {target drop: api size}"
+      ifAbsent: [{404, #{"message" => "404 Not found"}, #()}]
+    found := given match: [
+      b :: Block -> b value: request;
+      other -> other
+    ]
+    found match: [
+      {status, value, more} -> self status: status json: value headers: more;
+      {status, value} -> self status: status json: value headers: #();
+      list :: List -> self page: list by: query;
+      value -> self status: 200 json: value headers: #()
+    ]
+
+  class page: list by: query =>
+    size := (query at: "per_page" ifAbsent: ["20"]) asInteger min: 100
+    page := (query at: "page" ifAbsent: ["1"]) asInteger
+    here := (list drop: (page - 1) * size) take: size
+    next := list size > (page * size) ifTrue: [(page + 1) asString] ifFalse: [""]
+    self status: 200 json: here headers: #(#("x-next-page", next))
+
+  class status: status json: value headers: headers =>
+    body := value match: [
+      s :: String -> s;
+      _ -> Json generate: value
+    ]
+    HTTPResponse new: #{#status => status, #body => body, #headers => headers}

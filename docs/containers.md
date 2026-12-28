@@ -1,6 +1,6 @@
 # Containers: a task's workers in a box of their own
 
-**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 4 are built, and of step 5 the class that starts programs with Podman, nono with the list of hosts, the settings, and the way of a task's checks and setup commands into containers. Of step 6 there are placeholders for keys that are sent in a header. Nobody can use them yet. See the [steps](#steps).
+**Status:** accepted by the owner on 2026-12-27 (BT-7261). Steps 1 to 5 are built. Of step 6 there are placeholders for keys that are sent in a header. Nobody can use them yet. See the [steps](#steps).
 
 ## The owner's decisions
 
@@ -52,6 +52,7 @@ documentation. There were two places:
 | Codex 0.180.0's own sandbox | Tried here: works in the worker's container. Its helper `bwrap` also worked on the emulated server |
 | Limits for memory, processes and CPU | Tried on the emulated server: work |
 | The same with Podman 5.4 on Debian 13, by hand and as a service of systemd | Tried before step 5: works, see below |
+| `just ci-changed` of Beamtalk as an exit check, through nono, with only the package hosts | Tried after step 5: works, [times](#9-what-it-costs) |
 | ARM, a real Claude or Codex account, a whole task of the factory | **Not tried** |
 
 **What Podman 5 showed** (5.4.2 with `crun`, `netavark` and `pasta`, on Debian 13 here and in an emulated machine). Every attempt of
@@ -249,8 +250,8 @@ inside nono. That is one task planting code for the next.
   is never loaded from the internet because a definition says so.
 - **Setup commands** can't install into the system any more: they aren't root, and the system is read-only. What they put
   into the workspace or home directory stays. The rest belongs in the image.
-- **ARM:** the image is built on the server, so it fits that server. nono has a release for ARM. Whether
-  the script runs on ARM is untested. A definition with another `arch` than the server's is refused.
+- **ARM:** the image is built on the server, so it fits that server. nono has a release for ARM. But there is
+  no release of Beamtalk for Linux on ARM yet, so its image can't be built there. A definition with another `arch` than the server's is refused.
 
 **Tried:** building it without root from the present script of Beamtalk (commit `b88c880`). It works, and gives an
 image of 4.4 GB. One thing was special to this container: the script couldn't fetch Node through its proxy, so I added Node by hand.
@@ -265,8 +266,26 @@ system (`/etc/mise/config.toml`), and the image sets `LANG=C.UTF-8`, which Ubunt
 ready-made. The build of the image ends with a trial: each tool is started as a worker, in an empty
 directory.
 
-*Alternative:* load a finished image from a registry, built in CI. This is better with several servers. With one, it
-is one more place with a login that could be tampered with.
+### A published image instead
+
+The owner decided on 2026-12-27 that there will also be a finished image with Beamtalk's tools, `ghcr.io/jamesc/beamtalk-dev` (BT-7273). It is
+the same for everyone and tried before it is published. Building from `setup-cloud.sh` stays, for repositories without one.
+
+- **The operator pins it by its digest**, as `from: ghcr.io/jamesc/beamtalk-dev@sha256:…` under [`images`](#6-settings). A tag alone is
+  refused: whoever can publish could put another image behind it at any time, and it would run without your doing. With the digest, a
+  stolen login of the registry changes nothing on your server.
+- **Claude Code and Codex aren't in it**, as Claude Code isn't open source. `factory image build` puts them on top on the server, at the pinned versions, in a small
+  layer. For that the image needs `npm`. The trial at the end is the same.
+- **A newer one is your step.** `factory check` says that there is one. A command shows it and takes it over. The service never does.
+- **A definition only picks a name** from your list, with `dockerImage`, as above.
+
+**The state:** the settings can say it. The rest follows, and there is no published image yet.
+
+**The copy for the other owner can't be saved this way.** The worker has another number as its user than the service has inside of Podman, so Podman stores
+all files of an image again with other owners. I put a layer of 20 MB on the image of Beamtalk, and it copied everything again, 4.7 GB. While
+a new image is built, the old one and the new one are there, each twice. The only way I found around that is `fuse-overlayfs`, which changes the owners while it reads. There the first
+start copied nothing. But reading the toolchain of Rust took 10.5 s instead of 3.3, also with all in memory, and `erl` took about
+0.05 s longer to start. A build starts thousands of programs, so the disk is the lower price.
 
 ## 5. Keys and hosts
 
@@ -350,6 +369,8 @@ containers:
   images:
     beamtalk:
       setup: jamesc/beamtalk          # its scripts/setup-cloud.sh
+    tools:                            # or a published one, always with its digest
+      from: ghcr.io/acme/tools@sha256:<64 digits>
   limits: {memory: 10g, processes: 4000, disk: 40g}
   keys:                               # where each may be sent
     CLAUDE_CODE_OAUTH_TOKEN: {host: api.anthropic.com}
@@ -430,7 +451,7 @@ No task starts. See "A server" in the README.
 
 - **What Beamtalk needs:** `just ci-changed` on a fresh clone used at most 5.1 GB, while Rust compiled; the tests stayed below
   1.4 GB. It had at most 56 processes with 335 threads, and the kernel counts threads for this limit. The files of the
-  task grew to 13 GB. (Measured every 5 seconds on 4 cores, so a short peak may be higher. An agent in the same container comes on top.)
+  task grew to 13 GB, and to 20 GB with a change in Rust. (Measured every 5 seconds on 4 cores, so a short peak may be higher. An agent in the same container comes on top.)
 - **So the default for memory is too small on a small server.** With 16 GB and `FACTORY_MAX_RUNS` at its default of 4, each
   gets 3.5 GB, less than compiling Beamtalk used here. Plan for 7 GB a run: 2 runs on 16 GB, 4 on 32 GB. `factory check` shows
   the limit that comes out.
@@ -449,12 +470,26 @@ No task starts. See "A server" in the README.
 | In a container that already runs | 0.17 s |
 | First start of a new image | 22 s, and the image then takes 7.9 GB instead of 4.4 |
 | Building the image | 8 minutes, much of it for tools that had to be compiled here |
-| `just ci-changed` of Beamtalk, fresh clone, 4 cores | 54 minutes, see below; without a container it was 44 minutes in BT-7244 |
+| `just ci-changed` of Beamtalk, fresh clone, 4 cores | 90 minutes, without a container 80, see below |
 
-The 54 minutes are the sum of two parts, 49 and 4 minutes, as the run stopped at the test that needs a writable system
-([section 3](#3-files)). All else passed. Nothing in the clone was changed, so the steps for changed parts were skipped. It had to
-download all packages first, so it isn't an exact comparison with the 44 minutes. In an earlier run, with a writable system and much already compiled, all passed in
-41 minutes.
+**`just ci-changed` with and without a container.** Both had the same clone (Beamtalk `d0411ea`), a small change in Rust and one in the
+runtime, the tools from the same image, empty caches, and nothing heavy beside them:
+
+| | In a container | Without |
+|---|---|---|
+| Up to the end of the slow tests | 56 min 42 s | 51 min 57 s |
+| All of it | about 90 min | 79 min 48 s |
+| The 16,152 tests in Rust | 15 min 31 s | 13 min 50 s |
+| Memory of all processes, measured once a minute | 5.1 GB | 3.3 GB |
+| Files of the task and its home directory | 19.7 GB | 19.9 GB |
+
+- **So it takes about a tenth longer.** Each ran once, so the last digits mean little. The difference in memory may only be the moment of measuring,
+  while Rust compiled.
+- **One test failed in the container:** it fetched a package from github.com, which isn't on the list. Beamtalk has mended that since
+  (jamesc/beamtalk#7396). `just` stops at a failure, so the steps after it ran one by one, most of them in the run before. They all passed,
+  and "about 90" is the sum.
+- **The hosts on the list were enough** from empty caches: `repo.hex.pm`, crates.io and `registry.npmjs.org`. `npm audit` is refused, as it
+  sends something, and nothing fails for it. `mise` would ask GitHub for versions, so the image tells it to stay offline.
 
 An agent's run lasts minutes, so its start doesn't matter. The first start is longer since Podman changes the owner of
 all files in the image once, so `factory image build` does that at its end.
@@ -531,3 +566,54 @@ S is a small pull request, M a normal one, L several. The issues are those of th
 - **nono comes before the agents**, which can't work without the model. This differs from the epic's order.
 - **To try first on the real server**, before step 7: a real token through nono with one short question. Podman 5 and the limits for a
   service that systemd starts were tried in an emulated machine, see [above](#how-sure-this-is).
+
+### Step 7, how a run looks then
+
+Not built yet. This is the plan, which follows from the sections above.
+
+1. **Start:** the service checks the image and the limits, makes a network and nono for this one start, and then runs `podman run … claude …`,
+   by way of the [words before the command](#2-the-interface). That is about 1.1 s more for each start.
+2. **Claude's sign-in:** you run `claude setup-token` once and give the service the token as a key. The agent only has a placeholder, and nono
+   adds the token on the way to `api.anthropic.com`. There is no login file on the server.
+3. **Codex's sign-in:** an API key in the same way, for `api.openai.com`. A login with ChatGPT doesn't work in a container at first, as the agent could
+   read its file.
+4. **A refused key:** the service tries the key itself first and holds the task if it is refused, as Claude Code can go on trying for 40 s and more.
+5. **Resuming:** each agent of a task has a home directory that stays until the task's files are deleted. The session is in there, so a new container
+   with the same paths goes on with it. Tried by hand with Claude Code, also after a `kill` in the middle of a turn; not yet with Codex.
+6. **What the coder may write:** its workspace, its home directory and `/tmp`. It sees no other task, no file of the service, and not your
+   `~/.claude` or `~/.codex`.
+7. **What it may reach:** the model, the hosts of packages for reading, those of its MCP servers, and what you list. Not GitHub, as the service clones and pushes.
+8. **The level `read`** sees the workspace under a layer that is thrown away. So it can run tests and changes nothing.
+9. **A stop** removes the container by its name, with all that the agent started.
+10. **Without `containers` in the permissions file nothing changes**, on a Mac or elsewhere: the same programs, logins and settings. The
+    tests of today have to pass as they are.
+11. **At its end `containers` is accepted** in the permissions file. Whoever turns it on has all workers in containers, never just some.
+12. **Before it is built**, a real token has to come through nono on the real server, as follows.
+
+### A real token through nono, once
+
+This asks Claude one short question from a container and needs no factory. It counts for your subscription like any other question.
+
+On your own computer, where there is a browser:
+
+```bash
+claude setup-token
+```
+
+On the server, as the user of the service, in a clone of this repository:
+
+```bash
+sudo apt install podman uidmap catatonit                 # if they aren't there
+factory image build tools --from ghcr.io/jamesc/beamtalk-dev@sha256:<64 digits>    # makes that of nono too
+bash scripts/try_claude_sign_in.sh tools                 # then paste the token
+```
+
+Until there is a published image, `--from jamesc/beamtalk` makes one, in about 9 minutes. At the end it says `It works`, or what Claude Code said. If the
+token is refused, make a new one. If it says that nono refused a host, please note which.
+
+- **Where the token is:** the script asks for it and doesn't show it, so it isn't in the shell's history, and it is on no command line. nono reads it from a file
+  in memory, which is deleted before Claude Code starts. The script also looks whether the token is in what was printed.
+- **What is left:** the images, and the network `factory-outside`. The factory will need both. To remove them as well:
+  `podman network rm factory-outside` and `podman image rm localhost/factory-tools localhost/factory-nono`.
+- **Tried** with a made-up token and a stand-in for Anthropic, with Podman 5.4: the token arrived there, a wrong one was refused after 3 s, and nothing else was left.
+  Never with a real one.
