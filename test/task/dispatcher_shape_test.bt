@@ -1,0 +1,161 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A `:sync` puts code into a running dispatcher that keeps one `OpenTask` for each task, where
+/// the code before had ten tables.
+TestCase subclass: DispatcherShapeTest
+  field: fx = nil
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  state => Erlang sys get_state: self.fx dispatcher pid
+
+  has: name => Erlang maps is_key: name map: self state
+
+  /// Gives the dispatcher the state that it had with the code before: all ten tables, and no
+  /// `open`.
+  makeOld =>
+    Erlang sys
+      replace_state: self.fx dispatcher pid
+      with: [:state |
+        open := Erlang maps get: #open map: state
+        table := [:has :what |
+          ids := open keys asList select: [:id | has value: (open at: id)]
+          ids inject: #{} into: [:acc :id | acc at: id put: (what value: (open at: id))]
+        ]
+        up := [:one | one isUp]
+        tables := #{
+          #tasks => (table value: up value: [:one | one actor]),
+          #harnesses => (table value: [:one | one harness =/= ""] value: [:one | one harness]),
+          #crashes => (table value: [:one | one crashes > 0] value: [:one | one crashes]),
+          #startedAt => (table value: [:one | one startedAt notNil] value: [:one | one startedAt]),
+          #cancels => (table value: [:one | one isCancelled] value: [:one | one cancelWaiters]),
+          #cancellers => (table value: [:one | one canceller notNil] value: [:one | one canceller]),
+          #prompts => (table value: [:one | one prompt notNil] value: [:one | one prompt]),
+          #keys => (table value: [:one | one key notNil] value: [:one | one key]),
+          #removals => (table value: [:one | one removal notNil] value: [:one | one removal]),
+          #newAfters => (table value: [:one | one newAfter isNotEmpty] value: [:one | one newAfter])
+        }
+        bare := Erlang maps without: #(#open, #__shape_version__) map1: state
+        Erlang maps merge: bare with: tables
+      ]
+    self deny: (self has: #open)
+
+  /// What a `:sync` does with a running actor once its new code is loaded.
+  migrate =>
+    module := Erlang erlang binary_to_existing_atom: "bt@factory@task@dispatcher"
+    done := Erlang beamtalk_hot_reload
+      trigger_code_change: module
+      with: #(self.fx dispatcher pid)
+      with: #{#module => module}
+    self assert: done equals: {#ok, 1, #()}
+
+  /// One in its turn, one that waits for a slot, one that waits for the first, and one whose
+  /// actor crashed too often.
+  parts =>
+    made := TaskFixture
+      sessions: #(#{#turns => #(#held)}, #{#turns => #(#ok), #repeats => true}, #{#turns => #(#ok)})
+      tweak: [:s | s withMaxRuns: 1]
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  began =>
+    a := self.fx start: "a"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    b := self.fx start: "b"
+    self.fx until: [(self.fx phaseOf: b) =:= #queued]
+    c := self.fx dispatcher start: "c" after: #(a)
+    self.fx until: [(self.fx phaseOf: c) =:= #waiting]
+    d := self.fx start: "d"
+    6 timesRepeat: [
+      self.fx until: [(self.fx taskFor: d) notNil]
+      (self.fx taskFor: d) kill
+      self.fx until: [(self.fx taskFor: d) isNil]
+    ]
+    self.fx until: [(self.fx phaseOf: d) =:= #held]
+    #(a, b, c, d)
+
+  phases: ids => ids collect: [:id | self.fx phaseOf: id]
+
+  goOn: ids =>
+    #(a, b, c, d) := ids
+    self assert: (self phases: ids) equals: #(#running, #queued, #waiting, #held)
+    // The one with the same text is still known, though its prompt was never looked up again.
+    self assert: (self.fx dispatcher startNew: "b") equals: {#open, b}
+    self should: [self.fx dispatcher remove: a by: nil] raise: #argument_error
+    actors := #(a, b, c) collect: [:id | (self.fx taskFor: id) pid]
+    self.fx dispatcher cancel: d
+    self.fx dispatcher cancel: c
+    self assert: (#(a, b) collect: [:id | (self.fx taskFor: id) pid]) equals: (actors take: 2)
+    self.fx director releaseStep
+    #(a, b) do: [:id |
+      self.fx awaitClosed: id
+      self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    ]
+    #(c, d) do: [:id | self assert: (self.fx kinds: id) last equals: #TaskCancelled]
+    // Nothing is kept of what is over.
+    self.fx until: [(Erlang maps get: #open map: self state) isEmpty]
+
+  testItsTasksGoOnAfterTheMigration =>
+    self.fx := self parts
+    ids := self began
+    actor := self.fx dispatcher pid
+    before := Erlang maps get: #open map: self state
+    self makeOld
+    self migrate
+    self assert: (Erlang maps get: #open map: self state) equals: before
+    self assert: ((OpenTask tables) select: [:name | self has: name]) equals: #()
+    self goOn: ids
+    self assert: self.fx dispatcher pid equals: actor
+
+  /// Messages that were waiting come before the migration, with the new code and the old state.
+  testMessagesThatComeBeforeTheMigrationAreServed =>
+    self.fx := self parts
+    ids := self began
+    actor := self.fx dispatcher pid
+    before := Erlang maps get: #open map: self state
+    self makeOld
+    self assert: (self phases: ids) equals: #(#running, #queued, #waiting, #held)
+    self assert: (Erlang maps get: #open map: self state) equals: before
+    self migrate
+    self assert: (Erlang maps get: #open map: self state) equals: before
+    self assert: ((OpenTask tables) select: [:name | self has: name]) equals: #()
+    self goOn: ids
+    self assert: self.fx dispatcher pid equals: actor
+
+  /// Somebody waits for a cancel while the shape changes.
+  testACancelThatWaitsIsAnsweredAfterTheMigration =>
+    writer := SwitchWriter spawn
+    made := TaskFixture
+      sessions: #(#{#turns => #(#quiet)})
+      tweak: [:s | s]
+      writer: (SwitchWriter blockFor: writer)
+    self.holder keep: made
+    self.fx := made loaded
+    id := self.fx start: "p"
+    self.fx until: [(self.fx kinds: id) last =:= #RunStarted]
+    writer failAlways: #none
+    answer := Holder spawn
+    dispatcher := self.fx dispatcher
+    Erlang erlang spawn: [answer keep: ([dispatcher cancel: id] on: Error do: [:e | e kind])]
+    waits := [
+      open := Erlang maps get: #open map: self state
+      (open at: id) cancelWaiters size =:= 1
+    ]
+    self.fx until: waits
+    self makeOld
+    self migrate
+    writer recover
+    self.fx until: [answer held notNil]
+    self assert: answer held equals: #TaskCancelled
+    answer stop

@@ -206,6 +206,11 @@ guard for each attempt watches the run. Whichever dies, the agent is stopped.
 would use up the restart limit and take all others with it. The `Dispatcher`
 watches them and starts a crashed one again after a backoff. After more than
 5 crashes in a row it holds the task for a person.
+What it keeps of a task is one value, `OpenTask`, which goes as a whole once the task is over.
+
+**A task that hangs holds up nobody else.** The `Dispatcher` never waits for the tasks to say how
+they are: a `StatusJob`, a process of its own for each question, asks them all at once. One that
+doesn't answer in time is `#silent` in that status.
 
 **Secrets.** `SecretResolver` is no process, only functions that turn a name into
 its value from the service's environment. An attempt calls them just before it

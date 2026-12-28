@@ -1,0 +1,98 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose actor doesn't answer, beside others that do.
+TestCase subclass: HangingTaskTest
+  field: fx = nil
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [
+      // One that is suspended would not stop.
+      made pool children do: [:task | [task kill] on: Error do: [:_ | nil]]
+      made close
+    ]
+    self.holder stop
+    self
+
+  parts =>
+    made := TaskFixture sessions: #(
+      #{#turns => #(#quiet)},
+      #{#turns => #(#quiet)},
+      #{#turns => #(#ok)}
+    )
+    self.holder keep: made
+    made loaded
+
+  /// Two tasks in their turns; the first of them hangs.
+  began =>
+    a := self.fx start: "a"
+    self.fx until: [self.fx director prompts size =:= 1]
+    b := self.fx start: "b"
+    self.fx until: [self.fx director prompts size =:= 2]
+    self.fx until: [(self.fx phaseOf: a) =:= #running and: [(self.fx phaseOf: b) =:= #running]]
+    Erlang sys suspend: (self.fx taskFor: a) pid
+    #(a, b)
+
+  taking: block =>
+    start := Time monotonic: #millisecond
+    value := block value
+    {value, (Time monotonic: #millisecond) - start}
+
+  testItIsShownAsSuchAndTheOthersAsTheyAre =>
+    self.fx := self parts
+    #(a, b) := self began
+    {all, ms} := self taking: [self.fx dispatcher status]
+    #(silent, fine) := all
+    self assert: ms < 5000
+    self assert: {silent taskId, silent phase} equals: {a, #silent}
+    self assert: silent reason equals: "its actor doesn't answer"
+    self assert: silent action equals: ServerAdvice lookInTheLog
+    // The journal knows this.
+    self assert: {silent attempt, silent stage, silent number} equals: {1, "foreman", 1}
+    self assert: {fine taskId, fine phase} equals: {b, #running}
+    Erlang sys resume: (self.fx pool children detect: [:t | t pid =:= (self pidOf: a)]) pid
+    self assert: (self.fx phaseOf: a) equals: #running
+
+  pidOf: id =>
+    open := Erlang maps get: #open map: (Erlang sys get_state: self.fx dispatcher pid)
+    (open at: id) actor pid
+
+  /// While somebody waits for a status, the dispatcher does all else.
+  testTheDispatcherServesTheOthersMeanwhile =>
+    self.fx := self parts
+    #(_, b) := self began
+    dispatcher := self.fx dispatcher
+    answer := Holder spawn
+    Erlang erlang spawn: [answer keep: dispatcher status]
+    Timer sleep: 100
+    {done, ms} := self taking: [
+      c := self.fx start: "c"
+      self.fx awaitClosed: c
+      self.fx dispatcher cancel: b
+    ]
+    self assert: done equals: #TaskCancelled
+    self assert: answer held equals: nil
+    self assert: ms < 2400
+    self.fx until: [answer held notNil]
+    self assert: answer held size equals: 2
+    answer stop
+
+  /// Who cancels it hears more than a bare timeout, and the others don't wait for that.
+  testACancelOfItSaysThatItIsNotRecorded =>
+    self.fx := self parts
+    #(a, _) := self began
+    Erlang sys
+      replace_state: self.fx dispatcher pid
+      with: [:state | Erlang maps put: #cancelNoticeMs with: 300 with: state]
+    caught := [self.fx dispatcher cancel: a] on: Error do: [:e | e]
+    self assert: caught kind equals: #resource_error
+    self assert: (caught hint includesSubstring: "the journal has not confirmed it")
+    Erlang sys resume: (self pidOf: a)
+    self.fx awaitClosed: a
+    self assert: (self.fx kinds: a) last equals: #TaskCancelled

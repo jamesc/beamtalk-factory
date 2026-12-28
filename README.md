@@ -306,6 +306,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   in, then `retry` one held task, and the others follow. `status`
   itself fails when no service is running, which is also so once it has given up
   after more than 10 crashes in a minute. `beamtalk run .` starts it again.
+  A `#silent` task has an actor that didn't answer within 2.5 seconds, so what it does isn't known;
+  the others are shown as they are, and go on. Look in the log if it stays so.
 - <a id="when-something-is-missing"></a>**When something is missing.** If a secret of the
   worker isn't set, or the program of its agent or of a check isn't on the service's `PATH`, the
   task is held before that stage or check, and `status` names all that is missing for it. What was finished stays, and nothing
