@@ -63,6 +63,7 @@ usage: sudo factory-server [--yes] <command>
   restore FILE      put the history of a backup in place of the present one
 
   run COMMAND...    run a command as the agents would, such as `codex login --device-auth`
+  try-sign-in IMAGE ask Claude one question from a container, with a token that you paste
   uninstall         take everything of the factory away, but for the backups
 
   --yes answers the questions with yes, for scripts.
@@ -528,7 +529,7 @@ build() { # commit of the factory
   # (jamesc/beamtalk#7416): then the first can go, and BEAMTALK_EXEC_PORT_BIN in factory.service.
   inside factory-build sh -ec 'cp "$2/beamtalk-exec" "$1/bin/"
     cp "$1"/erts-*/bin/start_clean.boot "$1/bin/no_dot_erlang.boot"' - "$src/built" $OPT/beamtalk/$BEAMTALK/bin
-  export_tree factory "$commit" "$BUILDS/parts" server cli/src/image_recipe.bt
+  export_tree factory "$commit" "$BUILDS/parts" server scripts/try_claude_sign_in.sh cli/src/image_recipe.bt
   inside factory-build cp -r "$BUILDS/parts/." "$src/built/"
   copy_built "$src/built" "$dir"
   rm -rf "${BUILDS:?}/factory" "${BUILDS:?}/parts"
@@ -884,7 +885,8 @@ switch_definition() { # commit
   before=$(pointed $OPT/definition)
   [ "$before" != "$1" ] || return 0
   point $OPT/definition "definitions/$1"
-  for tries in $(seq 6); do
+  # The service looks at it every few seconds; what it finds later is in `factory status`.
+  for tries in $(seq 10); do
     sleep 2
     trouble=$(definition_trouble)
     [ -z "$trouble" ] || break
@@ -929,6 +931,7 @@ cmd__update() { # commit of the factory
   tools "$definition"
   if ! switch_definition "$definition"; then
     remember
+    tools "$old"
     die "the factory was updated, the definition was not"
   fi
   # One line for both, so that `back` undoes the whole update.
@@ -1211,6 +1214,25 @@ cmd_run() {
   TERMINAL=yes inside factory "$@"
 }
 
+# What containers with workers will need, tried once before there are any: docs/containers.md, "A real
+# token through nono, once". Not `inside`, as that takes away what Podman needs to start one.
+cmd_try-sign-in() {
+  local missing='' name script=$OPT/current/scripts/try_claude_sign_in.sh id
+  [ -n "${1:-}" ] || die "which image? For example: sudo factory-server try-sign-in tools"
+  [ -f $script ] || die "run setup or update first"
+  for name in podman uidmap catatonit; do
+    dpkg-query -W -f='${Status}' $name 2>/dev/null | grep -q 'ok installed' || missing="$missing $name"
+  done
+  [ -z "$missing" ] || die "first: sudo apt-get install -y$missing"
+  id=$(id -u factory)
+  [ -d "/run/user/$id" ] || die "first: sudo loginctl enable-linger factory"
+  cd /
+  runuser -u factory -- env -i HOME=$HOMES USER=factory LOGNAME=factory LANG=C.UTF-8 TERM="${TERM:-dumb}" \
+    PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$id" \
+    ${FACTORY_TRY_NONO:+FACTORY_TRY_NONO="$FACTORY_TRY_NONO"} ${FACTORY_TRY_UPSTREAM:+FACTORY_TRY_UPSTREAM="$FACTORY_TRY_UPSTREAM"} \
+    bash $script "$1"
+}
+
 cmd_uninstall() {
   [ -e $STATE/ours ] || die "nothing of this script is here"
   local list extra unit
@@ -1223,6 +1245,10 @@ cmd_uninstall() {
   remote_off "http://127.0.0.1:$(remote_port)" || say "look at \`tailscale serve status\` yourself"
   systemctl disable -q --now factory-nightly.timer factory-watch.timer factory.service 2>/dev/null || true
   systemctl stop factory.slice 2>/dev/null || true
+  # For containers the user has a systemd of its own, and what Podman started runs under that.
+  loginctl disable-linger factory 2>/dev/null || true
+  loginctl terminate-user factory 2>/dev/null || true
+  for unit in $(seq 20); do pkill -KILL -u factory || break; sleep 0.5; done
   nft delete table $TABLE 2>/dev/null || true
   if [ -f $SYSTEMD/srv-factory.mount ]; then
     systemctl stop srv-factory.mount
@@ -1265,7 +1291,7 @@ command=${1:-help}
 [ $# -eq 0 ] || shift
 case "$command" in
   help | --help | -h) usage; exit 0 ;;
-  look | setup | keys | remote | check | update | back | backup | backup-to | restore | run | uninstall) ;;
+  look | setup | keys | remote | check | update | back | backup | backup-to | restore | run | try-sign-in | uninstall) ;;
   prepare | ready | nightly | watch | failed | _update) ;; # for the units, and for update
   *) usage >&2; exit 2 ;;
 esac

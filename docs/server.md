@@ -66,8 +66,8 @@ If an agent has to reach something of these all the same, put it in `/etc/factor
   | one task at a time | 9 GB | 4 | 60 GB |
   | two tasks at a time | 16 GB, better 20 | 4, better 8 | 90 GB |
 
-  Measured: `just ci-changed` of Beamtalk with a change in Rust and one in Erlang, under a limit of 9 GB on 4 cores, took 52 minutes, at most 6.8 GB of memory
-  and 10 GB of disk. An earlier measurement of a whole task had 19 GB of disk. The agent itself comes on top, and the numbers for two tasks are an estimate from this.
+  Measured: `just ci-changed` of Beamtalk with a change in Rust and one in Erlang, under a limit of 9 GB on 4 cores, took 108 minutes, at most 6.8 GB of memory
+  and 12 GB of disk. An earlier measurement of a whole task had 19 GB of disk. The agent itself comes on top, and the numbers for two tasks are an estimate from this.
 - **A GitHub token** and **two Linear keys**, as in step 4 of Beamtalk's guide. The two must be different: the agents get the one that may only read.
 - **Claude's sign-in.** On your laptop, where you have a browser, enter `claude setup-token`. It gives you a key that is
   good for a year and uses your subscription. Put the date in your calendar.
@@ -302,6 +302,32 @@ What was tried for that, on Ubuntu 24.04 with Docker 28 and Podman 4.9: Podman w
 firewall don't change, and the containers of both reach the internet. Containers that Podman starts are outside of `factory.slice` unless they are put there, so the limits of this page don't count for them by themselves; those
 of the network do, as they go by the user.
 
+### Try Claude's sign-in in a container
+
+Before workers can run in containers, a real token has to reach Claude from one, once. This asks Claude one short question. It needs `setup`, but none of the keys and no running task,
+and it can be done on a server with other apps: the container sees nothing of them. What it does is in [containers.md](containers.md#a-real-token-through-nono-once).
+
+```bash
+sudo apt-get install -y podman uidmap catatonit
+sudo loginctl enable-linger factory
+factory image build tools --from jamesc/beamtalk
+sudo factory-server try-sign-in tools
+```
+
+- **The second line** lets the user `factory` have programs without being logged in, as Podman needs it.
+- **The third** takes 4 to 10 minutes and 10 GB of the factory's disk. It has nothing to do with the service, which goes on meanwhile. If there is a published image, name that with its digest instead.
+- **The fourth** asks for the token of `claude setup-token` and shows nothing while you paste. It ends with `It works`, or with what Claude said. With a wrong token that is `401 Invalid bearer token`: everything on the way works then, and only the token doesn't.
+
+To take only this away again, with the images:
+
+```bash
+(cd / && sudo -u factory -H env XDG_RUNTIME_DIR=/run/user/$(id -u factory) podman system reset --force)
+sudo loginctl disable-linger factory
+sudo apt-get remove podman uidmap catatonit      # if nothing else uses them
+```
+
+`uninstall` takes the images along, but not these three packages, as you installed them yourself.
+
 ## How sure this is
 
 `just check-server` does all of this again, on a machine with Docker, in about 8 minutes. GitHub runs it each week, and for a pull request that changes the script. The agent in it is a small
@@ -318,6 +344,7 @@ program that plays one, and the keys are made up.
 | Reboot | of the container | no | **yes, a real one** |
 | Agents don't reach Docker's apps, and they weren't restarted | no | yes | no |
 | `just ci-changed` with Beamtalk's real definition and tools | no | yes | no |
+| Claude's sign-in in a container, with a made-up token | no | yes: Anthropic refused it, a stand-in took it | no |
 
 What wasn't tried:
 

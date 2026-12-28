@@ -612,7 +612,7 @@ On your own computer, where there is a browser:
 claude setup-token
 ```
 
-On the server, as the user of the service, in a clone of this repository:
+On a server that `factory-server` has set up, it is [four lines](server.md#try-claudes-sign-in-in-a-container). Elsewhere, as the user of the service, in a clone of this repository:
 
 ```bash
 sudo apt install podman uidmap catatonit                 # if they aren't there
@@ -627,5 +627,5 @@ token is refused, make a new one. If it says that nono refused a host, please no
   in memory, which is deleted before Claude Code starts. The script also looks whether the token is in what was printed.
 - **What is left:** the images, and the network `factory-outside`. The factory will need both. To remove them as well:
   `podman network rm factory-outside` and `podman image rm localhost/factory-tools localhost/factory-nono`.
-- **Tried** with a made-up token and a stand-in for Anthropic, with Podman 5.4: the token arrived there, a wrong one was refused after 3 s, and nothing else was left.
+- **Tried** with a made-up token and a stand-in for Anthropic, with Podman 5.4 and with the 4.9 of Ubuntu 24.04: the token arrived there, a wrong one was refused after 3 s, and nothing else was left.
   Never with a real one.
