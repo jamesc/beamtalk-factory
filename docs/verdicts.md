@@ -1,6 +1,6 @@
 # One form for every verdict, and one budget for going back
 
-**Status:** a design for the owner to read (BT-7282). Nothing of it is built. The trial of the foreman's checks (BT-7270) is under way, and
+**Status:** decided by the owner on 2026-12-28 (BT-7282), [as below](#what-the-owner-decided). Nothing of it is built yet. Step 1 comes first, steps 2 to 4 wait for the trial, and OPA isn't built. The trial of the foreman's checks (BT-7270) is under way, and
 [what it shows](#what-the-trial-showed) can still change this.
 
 ## The decision
@@ -10,7 +10,7 @@
 - **One way to show a verdict, not one engine.** A command, the foreman, the pull request, a policy and your yes to a push are shown in one form: what it says, why, about
   which commit, by whom. The form is worked out from the records that the journal has already. The four checks of today stay as they are.
 - **One count for going back,** for the whole task. A passed check doesn't set it back to zero, as it does with the counts of today. At six the task is held.
-- **Policies decide at the push,** not at a stage: rules in Rego that you own can ask you or send the work back. They are designed here, but I wouldn't build them now.
+- **Policies decide at the push,** not at a stage: rules in Rego that you own can ask you or send the work back. They are designed here, but not built. A [list of paths](#a-smaller-form-a-list-of-paths) could do for now.
 - **The code host is the inbox for verdicts from outside.** A scanner or another CI reports on the commit there, and the service asks for it, as it does today.
   So there is no address of our own that events are sent to.
 
@@ -158,10 +158,10 @@ already? Then answer `owner`." After that you are asked, as with each `owner`. T
 
 **At the push,** because the service has its own clone there, because what follows exists (push, ask, send back, hold), and because it is the last moment before something leaves the machine.
 
-**Beamtalk gets little from it now.** You decided for [missions](missions.md#decided) that public repositories keep the question before each push, as a push is a publication. Beamtalk's is public. So there a policy could
-only add a reason to the question, or send work back before you are asked. Fewer questions come only for a private repository, or if you change that decision.
+**For Beamtalk it decides between never and sometimes.** The owner is fine with pushes that nobody is asked about, also to this public repository (`ask: false`). For [missions](missions.md#decided) it was decided before that public
+repositories keep the question. That stays the default for everybody else.
 
-*How it would look for Beamtalk if you did change it.* Today you are asked before every push. With `ask: false` you never would be. Between the two there is nothing:
+*How it would look.* With `ask: true` you are asked before every push, with `ask: false` never. Between the two there is nothing:
 
 ```yaml
 # permissions.yaml, before
@@ -245,9 +245,41 @@ It is no stronger than the permissions file: code that the coder runs can do wha
 
 **So a mistake in a rule can still look like a pass.** Rules need tests, which `opa test` runs without the factory. One answer took about 20 ms, so no server is needed.
 
-*Alternatives.* **A few more settings instead of OPA,** such as `askFor: [".github/**"]`. For the rules above that would do, needs no second program and can't be got wrong
-in the ways of this table. It is the better choice if you never want more than paths and sizes. OPA is better once rules join facts, or if you have some already. **An exit check** `run: opa eval …` works today with no line of code, but it
+*Alternatives.* **A list of paths,** see below. OPA is better once rules join facts, or if you have some already. **An exit check** `run: opa eval …` works today with no line of code, but it
 runs in the agent's clone, has no facts, and can only send back.
+
+### A smaller form: a list of paths
+
+For you to judge, not to be built yet. With `ask: false` the entry can name paths for which you are asked all the same:
+
+```yaml
+push:
+  jamesc/beamtalk:
+    token: GH_TOKEN
+    ask: false
+    askFor:
+      - .github/            # what CI runs with secrets. Changes to workflows are refused anyway
+      - factory/            # what steers the agents
+      - AGENTS.md
+      - CLAUDE.md
+      - Justfile            # what CI and the exit checks run
+      - just/
+      - "**/Cargo.toml"     # what is built from elsewhere
+      - "**/Cargo.lock"
+      - "**/rebar.config"
+      - "**/package.json"
+```
+
+**What a push without a question exposes:**
+
+1. It is public at once, also what is taken back in a later commit. A key inside a file isn't noticed: the service looks for its secrets only in names and messages (`PushClone checkSecretsIn:`).
+2. CI runs the branch's own scripts, before anybody has read them. In Beamtalk the main workflow has a token that only reads, but what a job with secrets runs from the branch could use them.
+3. What guards it already: changes to `.github/workflows` are refused, the branch is never forced, `main` changes only by your merge, and the exit checks and `verify` or the foreman look at the work.
+
+- **It covers point 2 in part, and point 1 not at all.** A script that CI calls can lie anywhere, so no list is complete.
+- **What it would have asked:** 47 of the last 250 commits on `main` touch such paths. (The 96 above include those with more than 800 lines.)
+- **It goes by each path that a new commit touches,** also if a later one takes it back. A name in the list that matches nothing is no error, but `willow check` could say so.
+- **Against OPA:** no second program, no facts to document, no rule that is silent by mistake. It can't ask by size or send work back.
 
 ## 6. Verdicts from outside
 
@@ -304,22 +336,23 @@ there is also nothing to put under `x-willow`.
 
 | | From the last commit to the merge | Commits on `main` meanwhile | In conflict with `main` | Commits of the task |
 |---|---|---|---|---|
-| #7391 | 9 hours | 12 | never | 2, and a merge of `main` |
-| #7407 | 17 hours | 59 | never | 2, the second after a review |
-| #7453 | 17 hours | 58 | never | 1 |
+| #7391 | 9 hours, 1.5 of them green | 12 | never | 2, and a merge of `main` |
+| #7407 | 17 hours, 5.5 of them green | 59 | never | 2, the second after a review |
+| #7453 | 17 hours, 5.5 of them green | 58 | never | 1 |
 
 - **For step 1 that is evidence against hurry.** Each was merged just as it was pushed last. I merged each branch, as it was at the end, with every later commit on `main` up to its merge: there was no conflict at any time. Three are few, though, and small.
-- **The way back works.** The review of #7407 found a case that the first commit had missed. The work went from `verify` back to `build` once, and the second commit says what was found and tests it.
+- **The way back works.** The review of #7407 asked for changes three minutes after it was opened: the first commit had missed a case. 40 minutes later the mended commit was there. The work went from `verify` back to `build` once, and the second commit says what was found and tests it.
 - **No count was near its limit** by what the commits show. Six is far away from that.
-- **Not known yet:** whether a check turned red or a review came while they waited for the merge, when each was opened, and how often work went back before the first push. The commits don't show that; GitHub and the journals do.
+- **No check failed on a last commit,** and none turned red while it waited. That and the times of the reviews were looked up on GitHub by another session, the rest is from the commits.
+- **Not known yet:** how often work went back before the first push. The journals have that.
 
 *These are the questions that decide something here:*
 
 1. **How often did work go back in each task, and by whom?** That sets the six, or shows that no count is needed beside the tokens. The page of each task has it.
 2. **Did one check fail twice for the same reason? Was it a command, the foreman or `verify`?** If `verify` never repeats itself, step 4 falls away.
 3. **Was the reason for each return easy to find on the page?** If it was, step 2 is worth less than I think.
-4. **Did a task reach `ship`, and was the pull request still green when you merged?** That is the whole case for step 1. So far: three did, and none came into conflict. Whether one turned red is open.
-5. **How many questions before a push did you answer without looking?** Those are the ones that a policy could take away. If you looked each time, there is no case for step 5.
+4. **Did a task reach `ship`, and was the pull request still green when you merged?** That is the whole case for step 1. So far: three did, and all were still green.
+5. **Once pushes go without a question: was there one that you would have wanted to see first?** Its paths belong in the list of step 5. If there was none, the list isn't needed.
 6. **Did the foreman's `back` or `owner` ever contradict a command?** The form says that this can't matter.
 7. **Did you want to wave something through that a program had refused?**
 
@@ -333,19 +366,24 @@ Most useful first. S is a small pull request, M a normal one, L several.
 | 2 | **The form:** the list in the JSON, on the page and in `willow status`; the commit in `PullRequestChecked` | M | none. Takes over "checks on the pages" from BT-7270. Shows most once the definition has `result` |
 | 3 | **One count for going back** | S | none; the number from the trial |
 | 4 | **The same finding twice:** a question more for the foreman | S | a definition with `result` |
-| 5 | **A policy at the push** | L | your decision; its facts have more in them after 2 and 3 |
+| 5 | **A [list of paths](#a-smaller-form-a-list-of-paths) for which a push asks** | S | your decision |
+| | A policy with OPA | L | decided: not built |
 
-**If only one is built,** I would take the first, once a pull request has turned red or come into conflict at `ship`, or if you would rather not look at GitHub before a merge. Steps 3 and 4 can be dropped without loss if the trial shows no circles. I would leave out 5 until there is a repository in which it saves you questions.
+**Decided:** step 1 now, 2 and 3 after the trial, 4 later. The first look at the trial gives no hurry for step 1, but with pushes that go by themselves and several tasks at once, more pull requests will wait for a merge.
+Steps 3 and 4 can be dropped without loss if the trial shows no circles.
 
-*Doing nothing* is what I would do until the trial is over: nothing here is broken in a way that loses work. It costs a look at GitHub before each merge, a yes for each push, and a page on which the
+*Doing nothing* until the trial is over was my own suggestion after that first look: nothing here is broken in a way that loses work. It costs a look at GitHub before each merge, and a page on which the
 four checks look different.
 
-## What only the owner can decide
+## What the owner decided
 
-1. **If the pull request is no longer green while you are asked to merge: ask you, or send it back at once?** I suggest to ask.
-2. **After how many returns is a task held?** I suggest six, until the trial says better.
-3. **Do public repositories keep the question before each push, as you decided for missions?** I suggest yes, and to build no policy for now. If you want fewer questions and only by paths and sizes, a short list in the
-   permissions file is less than OPA.
-4. **If a policy is built: do its rules lie in a folder of yours, or in the repository's default branch?** I suggest your folder.
-5. **Is the code host enough as the inbox for verdicts from outside?** I suggest yes, so no receiver for events.
-6. **Should you be able to wave a failed command through?** I suggest no, until you miss it.
+On 2026-12-28:
+
+1. **If the pull request is no longer green while you are asked to merge, you are asked.** It isn't sent back by itself.
+2. **A task is held after six returns,** until the trial says better.
+3. **Pushes may go without a question,** also for the owner's own public repository (`ask: false`). This differs from what I had suggested. For everybody else the default stays to ask.
+4. **If a policy is ever built, its rules lie in the operator's own folder.** OPA isn't built now.
+5. **The code host is enough as the inbox for verdicts from outside.** No receiver for events.
+6. **A failed command can't be waved through.**
+
+**Still open:** whether the [list of paths](#a-smaller-form-a-list-of-paths) is wanted.
