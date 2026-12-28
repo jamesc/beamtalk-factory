@@ -1,0 +1,169 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What PushClone finds of the secrets of the service, which are planted here and open nothing.
+PushCloneCase subclass: KeySearchTest
+
+  key => "planted-secret-31"
+
+  /// Nothing that a person or an agent reads may have the value.
+  assertRefused: parts =>
+    e := self failureOf: (self offerOf: self pusher)
+    text := e hint ifNil: [e message]
+    self assert: text says: parts
+    self assert: (PushRefusal isMendable: e)
+
+  assert: text says: parts =>
+    missing := parts reject: [:part | text includesSubstring: part]
+    self assert: (missing isEmpty ifTrue: [""] ifFalse: [text]) equals: ""
+    self deny: (text includesSubstring: "planted")
+
+  head => self inClone: "git rev-parse HEAD"
+
+  testInAFile =>
+    self inClone: "echo 'token = {self key}' > conf.ini && {self commit: "b.txt" as: "Work"}"
+    self assertRefused: #(
+      "the value of OTHER is in the file 'conf.ini' of commit {self head}",
+      "a commit on top that takes it out would still publish it"
+    )
+    self deny: (self remoteRefs includesSubstring: "factory/task")
+
+  testInAFileThatALaterCommitTookOutAgain =>
+    self inClone: "echo '{self key}' > conf.ini && {self commit: "b.txt" as: "One"}"
+    first := self head
+    self inClone: "git rm --quiet conf.ini && {self commit: "c.txt" as: "Two"}"
+    self assertRefused: #("the file 'conf.ini' of commit {first}")
+    self inClone: "git reset --quiet --hard {first} && echo clean > conf.ini && {self commit: "c.txt" as: "Two"}"
+    self assertRefused: #("the file 'conf.ini' of commit {first}")
+
+  testInBase64AndOverLines =>
+    text := (Binary fromIolist: "user:{self key}") asBase64
+    self inClone: "echo 'Authorization: Basic {text}' > a.http && {self commit: "b.txt" as: "Work"}"
+    self assertRefused: #("the value of OTHER, in Base64, is in the file 'a.http'")
+
+  testInABinaryAndInALargeFile =>
+    self inClone: "\{ head -c 9000000 /dev/zero; printf '%s' '{self key}'; head -c 2000000 /dev/zero; } > big.bin && {self commit: "b.txt" as: "Work"}"
+    self assertRefused: #("the file 'big.bin'")
+
+  testInTheTargetOfALink =>
+    self inClone: "ln -s '/x/{self key}' link && {self commit: "b.txt" as: "Work"}"
+    self assertRefused: #("the file 'link'")
+
+  testInACommitItself =>
+    self inClone: (self commit: "b.txt" as: "Use {self key}")
+    self assertRefused: #("in commit {self head} itself")
+
+  /// Git shows no such line, but publishes it.
+  testInALineOfACommitThatGitDoesNotShow =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self inClone: "c=$(\{ git cat-file commit HEAD | sed '/^$/,$d'; echo 'x-note {self key}'; echo; echo Work; } | git hash-object -t commit -w --stdin) && git update-ref refs/heads/factory/task $c"
+    self assertRefused: #("in commit {self head} itself")
+
+  testInTheNameOfAFile =>
+    self inClone: "mkdir -p dir && echo x > 'dir/{self key}' && {self commit: "b.txt" as: "Work"}"
+    self assertRefused: #("in the name of a file or directory of commit {self head}")
+    // With the value in the file too, its name isn't said.
+    self inClone: "echo '{self key}' > 'dir/{self key}' && {self commit: "c.txt" as: "More"}"
+    self assertRefused: #("is in a file that also has it in its name of commit {self head}")
+
+  /// Over two directories, so in no single object.
+  testInAPath =>
+    pusher := self pusherKnowing: #{"PATH_KEY" => "planted/secret/31"}
+    self inClone: "mkdir -p planted/secret && echo x > planted/secret/31 && {self commit: "b.txt" as: "Work"}"
+    e := self failureOf: (self offerOf: pusher)
+    self assert: (PushRefusal isMendable: e)
+    self assert: e message says: #("the value of PATH_KEY, a secret", "in the names of its files")
+
+  testWhatAMergeBrings =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self inClone: "git checkout --quiet -b side HEAD~1 && echo '{self key}' > side.ini && {self commit: "s.txt" as: "Side"}"
+    side := self head
+    self inClone: "git checkout --quiet factory/task && git -c user.name=t -c user.email=t@example.com merge --quiet --no-ff -m Merge side"
+    self assertRefused: #("the file 'side.ini' of commit {side}")
+
+  /// Only the merge itself has it.
+  testInWhatAMergeAdds =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    self mergeSide: "Merge"
+    self inClone: "echo '{self key}' > evil.ini && git add -A && git -c user.name=t -c user.email=t@example.com commit --quiet --amend --no-edit"
+    self assertRefused: #("the file 'evil.ini' of commit {self head}")
+
+  // --- When a person has to act ---
+  assertHeld: parts =>
+    e := self failureOf: (self offerOf: self pusher)
+    self deny: (PushRefusal isMendable: e)
+    self assert: e kind equals: #argument_error
+    self assert: (e hint ifNil: [e message]) says: parts ++ #("Replace OTHER where it comes from")
+
+  testACommitThatIsPushedAlready =>
+    self inClone: "echo '{self key}' > conf.ini && {self commit: "b.txt" as: "One"}"
+    first := self head
+    self inClone: "git push --quiet '{self site}' HEAD:refs/heads/factory/task"
+    self inClone: "git rm --quiet conf.ini && {self commit: "c.txt" as: "Two"}"
+    self assertHeld: #(
+      "the file 'conf.ini' of commit {first}",
+      "Commit {first} is on the branch factory/task of acme/app already"
+    )
+
+  /// The branch is there, but not yet with the commit that has it.
+  testANewCommitForABranchThatIsThere =>
+    self inClone: (self commit: "b.txt" as: "One")
+    self inClone: "git push --quiet '{self site}' HEAD:refs/heads/factory/task"
+    self inClone: "echo '{self key}' > conf.ini && {self commit: "c.txt" as: "Two"}"
+    self assertRefused: #("the file 'conf.ini' of commit {self head}")
+
+  /// An agent can't change a line there without publishing the rest of it anew.
+  testAFileThatHasItOnTheDefaultBranch =>
+    self sh: "git clone --quiet site/acme/app.git other && cd other && echo '{self key}' > old.ini && {self commit: "o.txt" as: "Old"} && git push --quiet origin main"
+    self inClone: "git pull --quiet --ff-only '{self site}' main && echo more >> old.ini && {self commit: "b.txt" as: "Work"}"
+    self assertHeld: #("The default branch has it in the same file already")
+
+  /// What is on the default branch isn't published by this push.
+  testOtherFilesOfTheDefaultBranchDoNotCount =>
+    self sh: "git clone --quiet site/acme/app.git other && cd other && echo '{self key}' > old.ini && {self commit: "o.txt" as: "Old"} && git push --quiet origin main"
+    self
+      inClone: "git pull --quiet --ff-only '{self site}' main && {self commit: "b.txt" as: "Work"}"
+    self assert: self offered commits equals: 1
+
+  // --- Limits ---
+  testMoreThanItCanSearchIsNotPushed =>
+    self inClone: "head -c 3000 /dev/zero > z && {self commit: "b.txt" as: "Work"}"
+    e := self failureOf: (self offerOf: (self pusherFor: (PushLimits new withSearchBytes: 2000)))
+    self assert: (PushRefusal isMendable: e)
+    self assert: (e message includesSubstring: "looks for keys in at most")
+
+  /// More than one batch, and the names of the places have an end.
+  testManyFiles =>
+    self inClone: "for i in 1 2 3 4 5 6 7 8; do echo ""$i {self key}"" > f$i; done && head -c 70000000 /dev/zero > a.bin && {self commit: "b.txt" as: "Work"}"
+    self assertRefused: #("and in 3 more places")
+
+  testNothingStaysOfTheSearch =>
+    self inClone: "echo fine > conf.ini && {self commit: "b.txt" as: "Work"}"
+    self offered
+    self deny: (File exists: self.base ++ "/push/task/objects")
+    self deny: ((self sh: "grep -rl planted push || true") includesSubstring: "push")
+
+  // --- What the code host finds itself ---
+
+  /// As GitHub words it. Its hook ends the push before the branch is there.
+  testThePushProtectionOfTheHost =>
+    self inClone: (self commit: "b.txt" as: "Work")
+    hook := self site ++ "/hooks/pre-receive"
+    said := #(
+      "error: GH013: Repository rule violations found for refs/heads/factory/task.", "",
+      "- GITHUB PUSH PROTECTION", "  ---------------------------------",
+      "    Resolve the following violations before pushing again", "",
+      "    - Push cannot contain secrets", "", "      -- Some Token ----------------------",
+      "       locations:", "         - commit: 1234567890123456789012345678901234567890",
+      "           path: conf.ini:3"
+    )
+    File mkdirAll: self site ++ "/hooks";
+      writeAll: hook contents: "#!/bin/sh\ncat >&2 <<'END'\n{said join: "\n"}\nEND\nexit 1\n";
+      setMode: hook mode: 493
+    offer := self offered
+    e := self failureOf: (self pusher push: offer commit)
+    self assert: (PushRefusal isMendable: e)
+    self
+      assert: e message
+      says: #("GitHub found a secret in its commits", "Some Token", "path: conf.ini:3", "anew")
+    self deny: (self remoteRefs includesSubstring: "factory/task")
