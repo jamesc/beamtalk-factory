@@ -824,6 +824,16 @@ Without a setting nothing is limited. With `FACTORY_TASK_TOKENS=3M` in the servi
   themselves, whatever they use, and so do the foreman's checks and the answers to questions, which are short.
 - **If an agent didn't report its usage,** the numbers say `at least`. That turn is then not limited.
 
+A definition can lower the setting, for whoever uses it, but not raise it. Its number is in digits:
+
+```yaml
+# factory.yaml
+x-willow:
+  tokens: 3000000
+```
+
+A factory from before this refuses such a definition, so update the factory first.
+
 The count comes from the task's journal, so it survives a restart. How much to allow depends on your
 tasks: look at the tokens on the pages of a few that went well, and take about three times that. In a first trial with a real
 project one task had used about 600,000 when it was at its stage `code` for the third time (11 million with what
