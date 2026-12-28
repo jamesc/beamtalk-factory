@@ -814,6 +814,7 @@ Without a setting nothing is limited. With `FACTORY_TASK_TOKENS=3M` in the servi
   that failed or a review. `factory retry 14 --tokens 2M` gives it 2 million more from then on, and so does the
   inbox. Or cancel it. A plain `retry` only has it held again.
 - **You can give it more before that,** with the same command; its work goes on meanwhile.
+- **For Codex** what comes from the cache counts too, as its total doesn't tell that apart.
 - **If an agent didn't report its usage,** the numbers say `at least`. That turn is then not limited.
 
 The count comes from the task's journal, so it survives a restart. How much to allow depends on your
@@ -2101,6 +2102,10 @@ name. If the service can't say all that waits, there is no list, but the status 
 
 A held task has `held`: `turn` (whose turn it is), `what` (what is wrong, in a line), `why` (all of it, or null if
 `what` is that already) and `steps`. Its item in the inbox has the same `turn`. `reason` and `action` have the service's own words, as before.
+
+A task with a [token budget](#a-token-budget-for-a-task) has `budget`, else that is null: `limit`, `used`, `percent`, `near` (from 80 % on), `usedUp`,
+`incomplete`, all of it as `text`, whether the task is `held` for it, and what the tokens went to, as lines, in `byStage` and `byRound`.
+In the inbox, `notes` has a line for each task that is near its budget and still goes on.
 
 A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
 
