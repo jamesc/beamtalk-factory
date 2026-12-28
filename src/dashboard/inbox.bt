@@ -14,6 +14,9 @@ typed Value subclass: Inbox
   /// Why something may be missing here, or nil.
   field: problem :: String | Nil = nil
 
+  /// What is worth knowing but waits for nobody: each with the page that has more.
+  field: notes :: List(Tuple(String, String)) = #()
+
   /// How many tasks and missions are open, and how many tasks an agent works on.
   field: openCount :: Integer = 0
   field: workingCount :: Integer = 0
@@ -36,6 +39,7 @@ typed Value subclass: Inbox
     states :: List(TaskStatus) := live isNil ifTrue: [#()] ifFalse: [live values]
     Inbox new: #{
       #items => (all sort: [:a :: InboxItem :b :: InboxItem | a since <= b since]),
+      #notes => (self notesOn: states),
       #openCount => states size + count,
       #workingCount => (states select: [:s :: TaskStatus | s phase =:= #running]) size,
       #problem => (live isNil
@@ -47,6 +51,18 @@ typed Value subclass: Inbox
         ifFalse: [trouble]
       )
     }
+
+  /// The tasks that have nearly used up their tokens. One that has is held, and so among `items`.
+  class notesOn: states :: List(TaskStatus) -> List(Tuple(String, String)) =>
+    open := OpenTasks tasks: states
+    states flatMap: [:s :: TaskStatus |
+      budget := s budget
+      (budget isNil or: [budget isNear not or: [s isAtBudget]])
+        ifTrue: [#()]
+        ifFalse: [
+          #({"/tasks/{s taskId}", "Task {open nameFor: s taskId} has used {budget summary}"})
+        ]
+    ]
 
   // --- Tasks ---
   class tasksIn: context :: DashboardContext
@@ -171,6 +187,26 @@ typed Value subclass: Inbox
   class commits: count :: String -> String =>
     count =:= "1" ifTrue: ["1 commit"] ifFalse: ["{count} commits"]
 
+  /// Of a task that is held since its tokens are used up.
+  class spent: view :: TaskView -> List(Tuple(String, String)) =>
+    view isAtBudget
+      ifTrue: [
+        #(
+          {"Used by stage", view spentByStage join: "\n"},
+          {"Used by round", view spentByRound join: "\n"}
+        )
+      ]
+      ifFalse: [#()]
+
+  /// What a person can do to have it go on. As many tokens as half of its limit are offered.
+  class waysOn: view :: TaskView -> List(Tuple(String, Dictionary)) =>
+    budget := view budget
+    (budget notNil and: [view isAtBudget]) ifTrue: [
+      more := budget limit + 1 div: 2
+      ^#({"Give it more", #{"command" => "retry", "tokens" => more}})
+    ]
+    #({view stop =:= "reached" ifTrue: ["Go on"] ifFalse: ["Try again"], #{"command" => "retry"}})
+
   class held: view :: TaskView -> InboxItem =>
     reason := view reason ifNil: ["it is held"]
     held := (HeldTurn of: view) ifNil: [HeldTurn new: #{#what => reason}]
@@ -188,15 +224,13 @@ typed Value subclass: Inbox
         ids := failed collect: [:d :: Dependency | d taskId]
         #({"Go on without {names}", #{"command" => "retry", "without" => ids}})
       ]
-    answers :: List(Tuple(String, Dictionary)) := #(
-      {view stop =:= "reached" ifTrue: ["Go on"] ifFalse: ["Try again"], #{"command" => "retry"}}
-    )
     self base: view
       |> withAsk: (Excerpt of: held what to: Inbox askSize) capitalize
       |> withQuestion: reason
       |> withTurn: held turn
-      |> withFacts: printed ++ todo ++ calls
-      |> withAnswers: answers ++ without ++ #({"Cancel the task", #{"command" => "cancel"}})
+      |> withFacts: printed ++ todo ++ (self spent: view) ++ calls
+      |> withAnswers: (self waysOn: view) ++ without
+        ++ #({"Cancel the task", #{"command" => "cancel"}})
 
   // --- Missions ---
   class missionsIn: views :: List(MissionView) -> List(InboxItem) =>
@@ -308,4 +342,12 @@ typed Value subclass: Inbox
     self.items detect: [:i :: InboxItem | i key =:= key] ifNone: [nil]
 
   asJson -> Dictionary =>
-    #{"count" => self.items size, "items" => (self.items collect: [:i :: InboxItem | i asJson])}
+    #{
+      "count" => self.items size,
+      "items" => (self.items collect: [:i :: InboxItem | i asJson]),
+      "notes" => (self.notes collect: [:note |
+        {_, text} := note
+        text
+      ]
+      )
+    }

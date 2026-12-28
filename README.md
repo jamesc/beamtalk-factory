@@ -271,6 +271,7 @@ for a few seconds.
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it is held as a possible loop; a retry allows as many again | 50 |
+| `FACTORY_TASK_TOKENS` | [tokens that a task may use](#a-token-budget-for-a-task) before it is held, such as `3M` or `500k` | none: no limit |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
@@ -594,6 +595,7 @@ A short command for the same things, from any folder. It needs Erlang on the `PA
 just install-cli                    # builds it and copies it to ~/.local/bin/factory
 factory start "Fix the login page"
 factory start "Use it in the CLI" --after 12,13   # once those two are merged
+factory start "Try the new parser" --tokens 3M    # with a token budget of its own
 factory status                      # how many things wait for you, problems, and every open task
 factory status --all                # also the tasks that are over, 25 at a time
 factory check                       # what tasks need of this machine, and what is missing
@@ -610,6 +612,7 @@ factory ask 1 "what is left to do?"       # an agent of its own answers from the
 factory stop 1                      # hold it once its present stage is over
 factory back 1 build "the dates are wrong"  # a held task: do this stage again
 factory retry 14 --without 12       # don't wait for task 12 any longer
+factory retry 14 --tokens 2M        # give it 2 million tokens more
 factory open 1                      # its page of the dashboard in the browser
 factory remove 1                    # delete it for good once it is over
 factory remove --over 7d            # and all that have been over for 7 days
@@ -794,6 +797,32 @@ goes on. *Stop after this stage* on its [page](#the-dashboard) and the JSON API 
 - **It counts once.** After that the task runs to its end, unless you say it again. `factory stop 18 --withdraw` takes it back.
 - **A stage with stages in it** has several places to stop: the next one counts.
 - The journal has who wanted it and who let it go on, and it holds after a restart too.
+
+### A token budget for a task
+
+Without a setting nothing is limited. With `FACTORY_TASK_TOKENS=3M` in the service's environment, or
+`factory start "…" --tokens 3M` for one task, whose number then counts instead, a task may use so many tokens:
+
+- **What counts** is everything but what is read from a cache, which costs far less: the turns of all its
+  agents, [the foreman's checks](#a-result-for-each-stage-checked-by-the-foreman) and the answers to questions about it.
+  It is the same number that `tokens:` of a mission is about.
+- **From 80 % on** `factory status`, the task's page and the inbox say so. Nothing stops yet.
+- **When they are used up** no turn of an agent and no check of the foreman begins, and the task is held. A turn under
+  way ends as usual, so a task can use more than its budget. What costs no tokens goes on: exit
+  checks, gates and pushes. Questions about the task are still answered.
+- **It then waits for you,** and shows what the tokens went to: by stage, and by why the work came back, such as a check
+  that failed or a review. `factory retry 14 --tokens 2M` gives it 2 million more from then on, and so does the
+  inbox. Or cancel it. A plain `retry` only has it held again.
+- **You can give it more before that,** with the same command; its work goes on meanwhile.
+- **For Codex** what comes from the cache counts too, as its total doesn't tell that apart.
+- **If an agent didn't report its usage,** the numbers say `at least`. That turn is then not limited.
+
+The count comes from the task's journal, so it survives a restart. How much to allow depends on your
+tasks: look at the tokens on the pages of a few that went well, and take about three times that. In a first trial with a real
+project one task had used about 600,000 when it was at its stage `code` for the third time (11 million with what
+came from the cache), so 2M or 3M is a number to begin with.
+
+A task that has a number of its own, or got more, has a journal that builds from before this refuse.
 
 ### Going back to a stage
 
@@ -2073,6 +2102,10 @@ name. If the service can't say all that waits, there is no list, but the status 
 
 A held task has `held`: `turn` (whose turn it is), `what` (what is wrong, in a line), `why` (all of it, or null if
 `what` is that already) and `steps`. Its item in the inbox has the same `turn`. `reason` and `action` have the service's own words, as before.
+
+A task with a [token budget](#a-token-budget-for-a-task) has `budget`, else that is null: `limit`, `used`, `percent`, `near` (from 80 % on), `usedUp`,
+`incomplete`, all of it as `text`, whether the task is `held` for it, and what the tokens went to, as lines, in `byStage` and `byRound`.
+In the inbox, `notes` has a line for each task that is near its budget and still goes on.
 
 A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
 

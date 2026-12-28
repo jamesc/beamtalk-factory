@@ -227,6 +227,7 @@ variables of the service (`FactorySettings`):
 | Agent runs at the same time (`FACTORY_MAX_RUNS`) | 4 |
 | Attempts or resumes in a row without a completed turn before a task is held (`FACTORY_MAX_ATTEMPTS`) | 3 |
 | Stages a task enters before it is held as a possible loop (`FACTORY_MAX_STAGES`) | 50 |
+| Tokens that a task may use before it is held (`FACTORY_TASK_TOKENS`) | none: no limit |
 | Harness of a worker with a `model` and no `harness` (`FACTORY_DEFAULT_HARNESS`) | `claude-code` |
 | Port of the dashboard, or `off` (`FACTORY_DASHBOARD_PORT`) | 8630 |
 | Public address of the dashboard for other devices (`FACTORY_REMOTE_URL`) | none: off |
@@ -318,6 +319,7 @@ QuestionAnswered  question, result (answered or failed), text, usage, backend
 StopAsked         stage, who, through: a person wants the task held once that stage is over
 StopEnded         how (withdrawn or went on), who, through
 WentBack          from, to, reason, who, through: a person sent the held task back to a stage
+TokensAllowed     limit, more, who, through: a person gave the task more tokens, so its budget is limit in all
 TaskCompleted     outcome
 TaskFailed        reason
 TaskCancelled     reason
@@ -330,7 +332,7 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, and those of images format 11, in a file of any format, so that an
+Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, and those of more tokens format 13, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
@@ -339,7 +341,7 @@ A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
 at once. Those of tasks whose blueprint has exit checks have format 4, since an older build would
 leave them out, and of those that wait for a pull request format 5. Those of tasks whose blueprint has entry checks have format 10, for
-the same reason. Those of tasks whose blueprint says in which form a stage is done (`x-willow: result`) have
+the same reason. Those of tasks with a token budget of their own (`tokens` in `TaskCreated`) have format 13. Those of tasks whose blueprint says in which form a stage is done (`x-willow: result`) have
 format 12; the service refuses such a definition until it can check the results. Other tasks with a blueprint have format 2, all others format 1. Records that
 can't be read are moved aside. If whole records were lost that way, the task is
 held.
@@ -895,6 +897,13 @@ markup, and is a link only if all of it is an address with http or https.
 and the answers to questions in lines of their own. It is part of `TaskState`, so the journal's index, the pages and the missions
 have the same numbers, and it is made anew where that is. Limits are about `TokenCount counted`: all but what was
 read from a cache. A turn that nobody reported on makes the count incomplete, which is said wherever it is shown.
+
+**The budget of a task** (`TokenBudget`) is what a person said for it, in `TaskCreated` or the last `TokensAllowed`, or else
+the setting, as it is now. The task compares it with its spend before each turn of an agent and each check of the foreman
+(`Task hasTokensLeft`), and holds itself if nothing is left. So the hold follows from the journal, also after a
+restart. More tokens are recorded before the hold is lifted, as with `WentBack`, and nothing else is allowed with
+them. What the page says about why the work came back (`TaskRounds`) is a fold of its own, from the same
+events as the notes of the stages.
 
 **The configuration** (`/config`, `GET /api/config`) is read only: it shows the definition, what the
 operator allows, and the settings. It is made of what the `FactoryStore` (`DefinitionReport`) and the
