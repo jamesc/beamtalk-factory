@@ -212,7 +212,7 @@ service and not by an agent.
   running tasks go beyond it, and an agent that was killed may not be counted. `status` says
   "at least" then, as today.
 - **Which tokens:** all but those read from the cache. Those are usually most of the total,
-  and cheap. Codex doesn't report them apart, so there all count.
+  and cheap.
 - **`20M` means** 20 million, and `500k` 500 thousand. A plain whole number does too.
 - **No limit in money:** the factory knows no prices.
 

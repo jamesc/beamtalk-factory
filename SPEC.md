@@ -319,6 +319,7 @@ QuestionAnswered  question, result (answered or failed), text, usage, backend
 StopAsked         stage, who, through: a person wants the task held once that stage is over
 StopEnded         how (withdrawn or went on), who, through
 WentBack          from, to, reason, who, through: a person sent the held task back to a stage
+TurnCut           runId, usage, stage, purpose: a turn was ended since it went far over the budget; usage is the least it used
 TokensAllowed     limit, more, who, through: a person gave the task more tokens, so its budget is limit in all
 TaskCompleted     outcome
 TaskFailed        reason
@@ -332,7 +333,7 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, and those of more tokens format 13, in a file of any format, so that an
+Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, those of more tokens format 13, and those of a turn that was ended for its tokens format 14, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
@@ -902,7 +903,14 @@ read from a cache. A turn that nobody reported on makes the count incomplete, wh
 the setting, as it is now. The task compares it with its spend before each turn of an agent and each check of the foreman
 (`Task hasTokensLeft`), and holds itself if nothing is left. So the hold follows from the journal, also after a
 restart. More tokens are recorded before the hold is lifted, as with `WentBack`, and nothing else is allowed with
-them. What the page says about why the work came back (`TaskRounds`) is a fold of its own, from the same
+them.
+
+A turn that uses 25 % of the limit more than that is ended (`Task isFarOver:`). What it uses comes with the agent's activity (`TurnUsage`), if
+the harness reports each call of its model: Claude Code by the id of the message, without most of the output, Codex as
+a running total. The run is cancelled, and `TurnCut` records what the turn used at least. That is no completed turn, so the
+same prompt is sent again in the same session once there are more tokens.
+
+What the page says about why the work came back (`TaskRounds`) is a fold of its own, from the same
 events as the notes of the stages.
 
 **The configuration** (`/config`, `GET /api/config`) is read only: it shows the definition, what the
@@ -1201,7 +1209,7 @@ changing the journal.
 - MCP server configuration per session.
 - The environment of the subprocess: only what it is given.
 - Permissions per session, for Claude Code and Codex.
-- Token usage: for Claude Code with subagents and cached input apart.
+- Token usage: for Claude Code with subagents, and for both with cached input apart.
 - A registry from `harness.type` to a backend: `claude-code` and `codex`
   today. Any other type is rejected when the factory is loaded.
 
