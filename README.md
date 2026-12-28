@@ -32,7 +32,7 @@ claude              # sign in once, then leave it with /exit
 and no repositories:
 
 ```bash
-git clone https://github.com/jamesc/beamtalk-factory.git
+git clone https://github.com/jamesc/beamtalk-willow.git
 mkdir -p my-factory/workers/foreman
 cat > my-factory/factory.yaml <<'EOF'
 schemaVersion: "0.2.0"
@@ -52,7 +52,7 @@ EOF
 **3. Start the service.** The first start also builds the project:
 
 ```bash
-cd beamtalk-factory
+cd beamtalk-willow
 export FACTORY_ROOT="$PWD/../my-factory"
 export FACTORY_DATA="$PWD/../my-factory-data"
 beamtalk run .
@@ -1843,10 +1843,10 @@ service runs the tests, asks you, pushes, and waits until the pipeline is green 
    ```bash
    git clone https://github.com/jamesc/beamtalk-yaml.git
    cd beamtalk-yaml
-   cp ../beamtalk-factory/examples/merge-request/gitlab-ci.yml .gitlab-ci.yml
+   cp ../beamtalk-willow/examples/merge-request/gitlab-ci.yml .gitlab-ci.yml
    git add .gitlab-ci.yml && git commit -m "Test on GitLab"
    git push https://gitlab.com/your-name/beamtalk-yaml.git HEAD:main
-   cd ../beamtalk-factory
+   cd ../beamtalk-willow
    ```
 
    The pipeline then runs the tests, and publishes nothing. If none starts, gitlab.com may want you to verify

@@ -79,8 +79,8 @@ On the server, as a user who may use `sudo`:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git
-sudo git clone https://github.com/jamesc/beamtalk-factory.git /root/beamtalk-factory
-sudo /root/beamtalk-factory/server/factory-server look
+sudo git clone https://github.com/jamesc/beamtalk-willow.git /root/beamtalk-willow
+sudo /root/beamtalk-willow/server/factory-server look
 ```
 
 This lists what it would do here: how much disk and memory it takes, which packages, which ports. If you want other sizes, write them down before you go on, for example:
@@ -93,7 +93,7 @@ printf 'DISK_GB=60\nMEMORY_GB=16\n' | sudo tee /etc/factory/server.conf
 Then:
 
 ```bash
-sudo /root/beamtalk-factory/server/factory-server setup
+sudo /root/beamtalk-willow/server/factory-server setup
 ```
 
 It shows the same list and asks once. It takes about 3 minutes with a fast connection. If it stops in the middle, enter it again: it goes on.
@@ -202,6 +202,11 @@ sudo factory-server back
 goes back to what ran before, first the definition and then the factory. Once more goes forward again. The tools stay as they are. Three states are kept.
 If a task has records that the older factory doesn't know, that one doesn't start, and the newer one runs on: see "Going back to an older build" under
 [Running](../README.md#running). To stay on a version, put `FACTORY_REF=<commit>` or `DEFINITION_REF=<commit>` in `/etc/factory/server.conf`.
+
+**The repository was called `beamtalk-factory` until 2026-12-28.** A server from before that has nothing to change: GitHub forwards the old address, and the next `update`
+brings the script with the new one. Only if you have set `FACTORY_REPO` in `/etc/factory/server.conf`, put `https://github.com/jamesc/beamtalk-willow.git` there. The clone in
+`/root/beamtalk-factory`, from which the server was set up, can keep its name. Update soon all the same: if there is ever another repository
+with the old name, the old script would build and run what is in that one.
 
 ## Backup, and restoring
 
