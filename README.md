@@ -1987,7 +1987,8 @@ with who and when. Beside it are the pull request, the branch, what the task wai
 tokens. Below a check that did not pass are the last lines that it printed, and a link to all that the
 journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
-`(routing)` there, not for a stage.
+`(routing)` there, not for a stage, what the foreman used to check results as `(checks)`, and answers to questions about the
+task as `(questions)`. If a harness didn't report on a turn, the count says `at least`.
 
 **The box of a held task** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the check
 if it is held for one. *Your turn: probably this machine* stands there only if a program said something that hardly has another

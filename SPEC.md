@@ -891,6 +891,11 @@ The pages are made in the service and have no scripts. One with a field to type 
 doesn't load itself again. What an agent or a person wrote is shown as text, never as
 markup, and is a link only if all of it is an address with http or https.
 
+**The tokens of a task** (`TaskSpend`) are a fold of its journal, by stage, with the turns that chose the way on, the foreman's checks
+and the answers to questions in lines of their own. It is part of `TaskState`, so the journal's index, the pages and the missions
+have the same numbers, and it is made anew where that is. Limits are about `TokenCount counted`: all but what was
+read from a cache. A turn that nobody reported on makes the count incomplete, which is said wherever it is shown.
+
 **The configuration** (`/config`, `GET /api/config`) is read only: it shows the definition, what the
 operator allows, and the settings. It is made of what the `FactoryStore` (`DefinitionReport`) and the
 `FactorySettings` hold already, so opening it reads no files of the definition, fetches nothing and starts no program. The
