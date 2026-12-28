@@ -214,8 +214,9 @@ class Service:
         out = open(self.base + "/out", "w")
         self.client = subprocess.Popen(["beamtalk", "run", "."], cwd=self.copy, env=self.env,
                                        stdin=subprocess.DEVNULL, stdout=out, stderr=out)
-        end = time.time() + 40
-        while time.time() < end:
+        # The first start compiles the copy, which took up to 43 s on a runner with 342 files.
+        end = time.time() + 180
+        while time.time() < end and self.client.poll() in (None, 0):
             pid = self.pid()
             if pid:
                 return pid
