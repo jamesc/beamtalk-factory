@@ -26,11 +26,12 @@ A program needs a `LiveHost`, which says who gets in and which page an address h
 - **Who it is:** the host is asked when a connection begins and every minute after that. After an hour the browser has to connect again.
 - **The token** that the page was made with has to come back before there is a page.
 - **What may be sent:** only the names in `messages`. The values are Strings that nobody has checked.
-- **Limits:** see `LiveLimits`. The server reads a message of up to 8 MB before this package can refuse it; `http` has no setting for that yet.
+- **Limits:** see `LiveLimits`. The server reads a message of up to 8 MB before this package can refuse it, and `http` has no setting for that yet. Sent in tiny pieces, such a message takes several hundred MB of memory while it comes in. So let in only people whom you trust that far.
 - **Typed text** in `typed` is hidden in crash logs and in the inspector.
+- **An error of the host** is a refusal, with no more than the class of the error in the log.
 - **The end:** a page ends with its connection, also with one that is killed.
 
-What it can't do for you: escape what you put into a part (`LiveDoor escaped:`), and check what a message asks for.
+What it can't do for you: escape what you put into a part (`LiveDoor escaped:`), check what a message asks for, and keep other sites from showing your page in a frame, where they could lead a click to it: send `frame-ancestors 'none'` in its `content-security-policy`.
 
 ## Checks
 
