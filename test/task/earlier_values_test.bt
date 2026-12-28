@@ -1,0 +1,85 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What an earlier build has made and a running service still holds after a `:sync`: values without
+/// the fields that came since. Nothing but the default of such a field stands in for it.
+TestCase subclass: EarlierValuesTest
+  field: fx = nil
+
+  tearDown =>
+    self.fx isNil ifFalse: [self.fx close]
+    self
+
+  /// So that a new field can't be without one.
+  testAFieldThatIsAddedHasADefault =>
+    added := FieldScan added
+    self assert: added size > 300
+    added keysAndValuesDo: [:name :fields |
+      fields do: [:field |
+        self fail: "{name} has the field '{field}' without a default. If the class was there already, a running factory holds some without the field, so give it a default that is right for those. If the class is new, enter it in {FieldScan file}"
+      ]
+    ]
+
+  /// All that the live processes hold is as old as it can be.
+  ageAll: added =>
+    actors := #(self.fx dispatcher, self.fx journal, self.fx store) ++ self.fx pool children
+    changed := actors select: [:actor | OlderShape in: actor asOldAsCanBe: added]
+    self assert: changed isNotEmpty
+    self.fx pool children do: [:task |
+      run := Erlang maps get: #run map: (Erlang sys get_state: task pid)
+      run isNil ifFalse: [
+        OlderShape in: run asOldAsCanBe: added
+        attempt := Erlang maps get: #attempt map: (Erlang sys get_state: run pid)
+        attempt isNil ifFalse: [OlderShape in: attempt asOldAsCanBe: added]
+      ]
+    ]
+
+  gatedYaml =>
+    TaskFixture blueprintYaml
+      replaceFirst: "      prompt: Do two.\n"
+      with: "      prompt: Do two.\n      gates:\n        ok:\n          prompt: Good?\n          outputs: yes or no\n"
+
+  /// One task in a turn, then at a gate, and one that waits for it.
+  testTasksGoOnWithValuesOfAnEarlierBuild =>
+    added := FieldScan added
+    turns := #({#holds, "1"}, {#says, WalkPlayer choose: "stage:two"}, {#says, "2"})
+    made := TaskFixture
+      sessions: #(
+        #{#turns => turns},
+        #{#turns => #(#ok, {#says, WalkPlayer choose: "stage:two"}, #ok)}
+      )
+      tweak: [:s |
+        FactoryTreeFixture write: s root file: "factory.yaml" text: self gatedYaml
+        s
+      ]
+      writer: nil
+    self.fx := made loaded
+    id := self.fx start: "p"
+    self.fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    next := self.fx dispatcher start: "q" after: #(id)
+    self.fx
+      until: [((self.fx statusOf: next) reason ifNil: [""]) includesSubstring: "is not over yet"]
+    self ageAll: added
+    self assert: (self.fx phaseOf: id) equals: #running
+    self assert: (self.fx phaseOf: next) equals: #waiting
+    self.fx director releaseStep
+    self.fx until: [(self.fx phaseOf: id) =:= #gate]
+    self ageAll: added
+    given := GateAnswer gate: "ok" answer: "yes" who: "ann" through: "a test"
+    opened := (self.fx statusOf: id) gate event
+    self assert: (self.fx dispatcher answer: id given: given opened: opened)
+    self.fx until: [(self.fx kinds: id) last =:= #TaskCompleted]
+    // The second click of a double click.
+    self assert: (self.fx dispatcher answer: id given: given opened: opened)
+    self.fx until: [(self.fx phaseOf: next) =:= #gate]
+    self ageAll: added
+    self.fx dispatcher answer: next given: given opened: nil
+    self.fx awaitClosed: next
+    whole := #(
+      #TaskCreated, #TransitionChosen, #StageEntered, #RunEntered, #RunStarted, #RunTurnCompleted,
+      #StageCompleted, #RunTurnCompleted, #TransitionChosen, #StageEntered, #RunTurnCompleted,
+      #StageCompleted, #GateOpened, #GateAnswered, #TransitionChosen, #TaskCompleted
+    )
+    self assert: (self.fx kinds: id) equals: whole
+    self assert: (self.fx kinds: next) last equals: #TaskCompleted
+    self assert: self.fx director prompts size equals: 6
