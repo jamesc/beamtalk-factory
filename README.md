@@ -1455,7 +1455,7 @@ allow itself anything. The file is read once, when the service starts.
   title and text of the pull request. It says which files are workflows, links,
   submodules, or 1 MB and more. With several commits it also names the files that
   only an earlier one has, or that have other contents in one: GitHub gets every commit,
-  so a password that a later commit took out again is still published. Only `yes` or `approved` (which is what
+  so what a later commit took out again is still published. Only `yes` or `approved` (which is what
   `willow approve` sends) pushes. After something like `ok` or `yes please` it asks
   for a clear answer. A question, such as `Did everything complete?`, is answered and decides nothing; see
   [the rule](#with-a-blueprint). With any other answer, such as `no, because …`, that commit is not pushed, and the
@@ -1498,12 +1498,12 @@ allow itself anything. The file is read once, when the service starts.
   forwards the old one, but the service follows no such redirect, so that the token goes nowhere else: the task is held
   and says so. The permissions file counts from the next start of the service.
 - **Not pushed:** changes below `.github/workflows` in any of the commits, unless the
-  entry allows them; a file name or commit message with a secret that the service knows;
+  entry allows them; a [key that the service knows](#keys-in-what-is-pushed), wherever it is;
   commits that share no history with the default branch; files of more than 100 MiB,
   which GitHub doesn't take; and very much at once, such as more than 250 commits or
   10,000 files.
-- **What an agent can mend**, such as nothing to push, a workflow, or a secret in a
-  message, goes back to the blueprint: the reason becomes the output of the stage. So
+- **What an agent can mend**, such as nothing to push, a workflow, or a key in a
+  new commit, goes back to the blueprint: the reason becomes the output of the stage. So
   give the stage a way back to the work, as the example has. After two returns in a row
   the task is held.
 - **If it fails**, a fault of the network or of GitHub is tried again, up to
@@ -1519,8 +1519,8 @@ allow itself anything. The file is read once, when the service starts.
 
 **What this doesn't protect from.** A pushed branch can run code in the repository's CI,
 with whatever that CI may do. The question shows names and messages, not what is in the
-files, and nobody looks there for secrets: `willow diff` shows it. Look before you say
-yes. And what runs outside a sandbox runs as the service's user. It can read the
+files: `willow diff` shows it. Look before you say yes. The service looks in the files only
+for its own keys, see below. And what runs outside a sandbox runs as the service's user. It can read the
 environment of the service, and of git while that pushes, with the token in it, and
 answer a question itself. That is so for
 
@@ -1532,6 +1532,44 @@ No level is a sure protection: it wasn't tested whether the sandbox of Codex at 
 `edit` hides the environment of other programs. Give the token the one repository only,
 and let it end after some days. A container for the service protects the rest of your
 machine, but not the token, which is in there too.
+
+#### Keys in what is pushed
+
+Before each push, also with `ask: false`, the service looks for its own keys in everything that would be published:
+every version of every file, large and binary ones too, and also one that a later commit took out again; the names
+of files; and the commits with their messages and authors. If it finds one, nothing is pushed.
+
+- **In a new commit**, the agent is told in which file and commit it is, and the name of the key, never its value. It has
+  to make the commit anew, since a commit on top would still publish the key.
+- **In a commit that is on GitHub already**, or in a file that has it on the default branch too, the task is held for you.
+  Others may have seen the key, so replace it where it comes from, start the service with the new one, and then
+  `willow retry <task>`.
+
+**Which keys:** the secrets that the definition names, as far as the service has them in its environment; the tokens in your
+permissions file; `CLAUDE_CODE_OAUTH_TOKEN`; and what the definition itself has for a variable or a header of an MCP server
+that is called a token, key, password or the like. A value that is no secret doesn't belong among the
+`secrets` of a definition: work that has it in a file for a good reason couldn't be pushed.
+
+**In which form:** as it is, in Base64, with URL or JSON escapes, in hex and in UTF-16, and also if it is cut into lines or
+into pieces of a string. Of a key with several lines, one line is enough.
+
+**What isn't found:** a value of fewer than 12 characters, which would be found in honest work; a part of a value; one that is
+in a zip file or otherwise compressed, encrypted, or encoded twice; a key that was replaced before the push; and
+**every key that the service doesn't know**, such as one that an agent found on the machine or in a log.
+
+Such a push takes little longer: 1.3 seconds for 5,000 files with 45 MB, and 6 seconds for 360 MB. With more than
+1,000 MB of new contents it isn't pushed, and says so.
+
+**For other keys, turn on GitHub's push protection.** It knows the form of the keys of many providers, and refuses a push that
+has one. It is under *Settings*, *Advanced Security* of the repository, *Secret Protection*, and is free for public repositories. This says whether it is on (`enabled`), if
+you may administer the repository:
+
+```bash
+gh api repos/<owner>/<name> --jq .security_and_analysis.secret_scanning_push_protection.status
+```
+
+If GitHub refuses a push for that reason, the work goes back to the agent with what GitHub said: the kind of key, the
+commit and the file. If it isn't a real key, GitHub's message has an address under which you can let it through.
 
 ### Writing to the task's issue
 
