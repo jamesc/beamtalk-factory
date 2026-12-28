@@ -19,8 +19,8 @@
 **Where this is less than the issue asks for:** there is no `policy` check in a stage, no list of needed verdicts in the definition and no receiver for events.
 [Section 7](#7-what-i-left-out) says why, and what would bring each back.
 
-**The strongest argument against it:** no task of Beamtalk has reached a pull request yet, so most of this answers questions that nobody has had so far.
-The limit on tokens (BT-7283) already ends a task that goes round in circles, if you set one. One could build step 1 and wait.
+**The strongest argument against it:** it works today. Three pull requests of the factory are merged in Beamtalk, and [none of them](#what-the-trial-showed) came into conflict while it waited, though two waited overnight.
+No circle has been seen there either. The limit on tokens (BT-7283) already ends one, if you set it. So most of this answers questions that nobody has had so far, and one could wait with all of it until the trial is over.
 
 ## 1. What is there today
 
@@ -112,7 +112,8 @@ allows it. That is one more way past a check, and I know of no case yet that nee
 ## 3. The pull request after `verify`
 
 *What happens in Beamtalk's definition today.* `verify` ends with `pullRequest: green`, and `ship` asks you to merge (`whenMerged: end`). Beamtalk had 250 commits on
-`main` between 24 and 28 December, so a pull request that waits overnight can well be in conflict by the morning.
+`main` between 24 and 28 December, so a pull request that waits overnight can be in conflict by the morning. In the first three
+[that didn't happen](#what-the-trial-showed). The example below is what Beamtalk's guide warns of, not something that was seen.
 
 | Before | After |
 |---|---|
@@ -299,12 +300,25 @@ there is also nothing to put under `x-willow`.
 
 ## What the trial showed
 
-*Open. The owner is trying the foreman's checks on real tasks. These are the questions that decide something here:*
+*Open. The owner is trying the foreman's checks on real tasks. There is only a first look so far, at the three pull requests that the factory opened in Beamtalk and that are merged:*
+
+| | From the last commit to the merge | Commits on `main` meanwhile | In conflict with `main` | Commits of the task |
+|---|---|---|---|---|
+| #7391 | 9 hours | 12 | never | 2, and a merge of `main` |
+| #7407 | 17 hours | 59 | never | 2, the second after a review |
+| #7453 | 17 hours | 58 | never | 1 |
+
+- **For step 1 that is evidence against hurry.** Each was merged just as it was pushed last. I merged each branch with every commit on `main` from its start to the merge: there was no conflict at any time. Three are few, though, and small.
+- **The way back works.** The review of #7407 found a case that the first commit had missed. The work went from `verify` back to `build` once, and the second commit says what was found and tests it.
+- **No count was near its limit** by what the commits show. Six is far away from that.
+- **Not known yet:** whether a check turned red or a review came while they waited for the merge, when each was opened, and how often work went back before the first push. The commits don't show that; GitHub and the journals do.
+
+*These are the questions that decide something here:*
 
 1. **How often did work go back in each task, and by whom?** That sets the six, or shows that no count is needed beside the tokens. The page of each task has it.
 2. **Did one check fail twice for the same reason? Was it a command, the foreman or `verify`?** If `verify` never repeats itself, step 4 falls away.
 3. **Was the reason for each return easy to find on the page?** If it was, step 2 is worth less than I think.
-4. **Did a task reach `ship`, and was the pull request still green when you merged?** That is the whole case for step 1.
+4. **Did a task reach `ship`, and was the pull request still green when you merged?** That is the whole case for step 1. So far: three did, and none came into conflict. Whether one turned red is open.
 5. **How many questions before a push did you answer without looking?** Those are the ones that a policy could take away. If you looked each time, there is no case for step 5.
 6. **Did the foreman's `back` or `owner` ever contradict a command?** The form says that this can't matter.
 7. **Did you want to wave something through that a program had refused?**
@@ -321,9 +335,9 @@ Most useful first. S is a small pull request, M a normal one, L several.
 | 4 | **The same finding twice:** a question more for the foreman | S | a definition with `result` |
 | 5 | **A policy at the push** | L | your decision; its facts have more in them after 2 and 3 |
 
-**If only one is built,** I would take the first, before tasks reach `ship`. Steps 3 and 4 can be dropped without loss if the trial shows no circles. I would leave out 5 until there is a repository in which it saves you questions.
+**If only one is built,** I would take the first, once a pull request has turned red or come into conflict at `ship`, or if you would rather not look at GitHub before a merge. Steps 3 and 4 can be dropped without loss if the trial shows no circles. I would leave out 5 until there is a repository in which it saves you questions.
 
-*Doing nothing* is a fair choice until the trial is over: nothing here is broken in a way that loses work. It costs a look at GitHub before each merge, a yes for each push, and a page on which the
+*Doing nothing* is what I would do until the trial is over: nothing here is broken in a way that loses work. It costs a look at GitHub before each merge, a yes for each push, and a page on which the
 four checks look different.
 
 ## What only the owner can decide
