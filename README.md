@@ -2031,8 +2031,10 @@ it, and what they may do. Nothing can be changed there: the definition stays in 
 - **the definition**: whether the files as they are now are in use, and since when. If a change of
   them is refused, the page says so and shows the version that open tasks go on with. If there is
   none, it shows as much of the files as can be read;
-- **the way of a task** through the stages: who does each, what they are told, when you are asked,
-  the entry and exit checks, and where it can go next;
+- **the way of a task** through the stages: who does each, and in the box of each its *Instructions*,
+  *Input* and *Output*, the *Checks before starting* (`entryChecks`) and *before moving on* (`exitChecks`), the *Results* that its agent
+  can give, each with where it leads, and what it *Asks you*. A stage without results has *Then*, the ways on. A text with a line at its side is
+  quoted from the definition, and most of those are written for the agent;
 - **the workers**: harness, model, MCP servers, skills, plugins, instructions, and what each may do
   by the permissions file; and where the service may push;
 - **what is imported**, at which commit, and whether it is fetched;

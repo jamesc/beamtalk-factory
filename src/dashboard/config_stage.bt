@@ -10,12 +10,14 @@ typed Object subclass: ConfigStage
     start := self waysOf: (scope at: "start")
     "{strip}<p>A task begins with {start}. {self chooser: scope}</p>{self listOf: scope in: "the task"}"
 
+  /// Who picks the next stage where there are several. A stage with results needs nobody for that.
   class chooser: scope :: Dictionary(String, Dynamic) -> String =>
     worker := ConfigWorker link: (scope at: "worker")
     stages :: List(Dictionary(String, Dynamic)) := scope at: "stages"
-    forks := (scope at: "start") size > 1 or: [stages anySatisfy: [:s | (s at: "next") size > 1]]
+    forks := (scope at: "start") size > 1
+      or: [stages anySatisfy: [:s | (s at: "result") isNil and: [(s at: "next") size > 1]]]
     forks
-      ifTrue: ["Where there are several ways on, {worker} chooses by the conditions."]
+      ifTrue: ["Where there are several ways on, {worker} picks one by the conditions."]
       ifFalse: [""]
 
   /// All of them in order, each with its worker and the ones in it.
@@ -39,67 +41,172 @@ typed Object subclass: ConfigStage
     inner := s at: "inner"
     about := s at: "description"
     text := about isNil ifTrue: [""] ifFalse: ["<p>{Html text: about}</p>"]
-    nested := inner isNil
-      ifTrue: [""]
-      ifFalse: [
-        "<p>It begins with {self waysOf: (inner at: "start")}. {self chooser: inner}</p>{self listOf: inner in: (s at: "label")}"
-      ]
-    who := inner isNil ifTrue: ["Worker"] ifFalse: ["Led by"]
-    "<li class=""card""><div class=""head""><h3>{Html text: (s at: "label")}</h3><span>{who} {ConfigWorker link: (s at: "worker")}</span></div>{text}{IssuePage list: (self rowsOf: s in: whole)}{nested}</li>"
+    nested := inner isNil ifTrue: [""] ifFalse: [self listOf: inner in: (s at: "label")]
+    "<li class=""card""><div class=""head""><h3>{Html text: (s at: "label")}</h3><span>{self whoDoes: s}</span></div>{text}<dl>{(self rowsOf: s in: whole) join: ""}</dl>{nested}</li>"
 
-  class rowsOf: s :: Dictionary(String, Dynamic)
-      in: whole :: String -> List(Tuple(String, String)) =>
-    told := self text: (s at: "prompt")
-    gets := self text: (s at: "inputs")
-    gives := self text: (s at: "outputs")
-    asks := (s at: "gates") collect: [:g | self gate: g]
+  class whoDoes: s :: Dictionary(String, Dynamic) -> String =>
+    worker := ConfigWorker link: (s at: "worker")
+    (s at: "inner") isNil ifFalse: [^"Led by {worker}"]
+    (self isOfService: s) ifTrue: ["Done by the service, as {worker}"] ifFalse: ["Agent {worker}"]
+
+  /// Whether the service does it itself, without an agent.
+  class isOfService: s :: Dictionary(String, Dynamic) -> Boolean =>
+    (s at: "push") notNil or: [(s at: "issue") notNil]
+
+  /// What has to be right whatever the result is, is said once and not at each of them.
+  class rowsOf: s :: Dictionary(String, Dynamic) in: whole :: String -> List(String) =>
     push := s at: "push"
     issue := s at: "issue"
-    pull := s at: "pullRequestCheck"
     result := s at: "result"
+    verdicts :: List(Dictionary(String, Dynamic)) := result isNil
+      ifTrue: [#()]
+      ifFalse: [result at: "verdicts"]
+    checks :: List(Dictionary) | Nil := self shared: "checks" of: verdicts
+    pull := self shared: "pullRequestCheck" of: verdicts
+    before := checks isNil ifTrue: [s at: "exitChecks"] ifFalse: [checks ++ (s at: "exitChecks")]
+    waits := (s at: "pullRequestCheck") ifNil: [pull]
+    own := verdicts collect: [:v :: Dictionary(String, Dynamic) |
+      v at: "checks" put: (checks isNil ifTrue: [v at: "checks"] ifFalse: [#()])
+        |> at: "pullRequestCheck"
+           put: (pull isNil ifTrue: [v at: "pullRequestCheck"] ifFalse: [nil])
+    ]
+    asks := (s at: "gates") collect: [:g |
+      isSaid := verdicts anySatisfy: [:v :: Dictionary(String, Dynamic) |
+        (v at: "gate") =:= (g at: "name") and: [(v at: "when") notNil]
+      ]
+      self gate: g said: isSaid in: whole
+    ]
+    inner := s at: "inner"
+    reader := (self isOfService: s) ifTrue: [""] ifFalse: ["for the agent"]
     rows := #(
-      {"Must succeed before it begins", self checks: (s at: "entryChecks")},
-      {"Is told", told},
-      {"Gets", gets},
-      {"Hands on", gives},
-      {"Pushes", push isNil ifTrue: [""] ifFalse: [self push: push]},
-      {"Writes to the issue", issue isNil ifTrue: [""] ifFalse: [self issue: issue]},
-      {"Must succeed", self checks: (s at: "exitChecks")},
-      {"Waits for", pull isNil ifTrue: [""] ifFalse: [self pull: pull]},
-      {"Ends with", result isNil ifTrue: [""] ifFalse: [self result: result]},
-      {"Asks you", asks isEmpty ifTrue: [""] ifFalse: ["<ul>{asks join: ""}</ul>"]},
-      {"Then", self nextOf: (s at: "next") in: whole}
+      {"Checks before starting", "", self checks: (s at: "entryChecks")},
+      {"Instructions", reader, self text: (s at: "prompt")},
+      {"Input", reader, self text: (s at: "inputs")},
+      {"Output", reader, self text: (s at: "outputs")},
+      {"Pushes", "", push isNil ifTrue: [""] ifFalse: [self push: push]},
+      {"Updates in Linear", "", issue isNil ifTrue: [""] ifFalse: [self issue: issue]},
+      {"Checks before moving on", "", self checks: before},
+      {"Waits for", "", waits isNil ifTrue: [""] ifFalse: [self pull: waits in: whole]},
+      {
+        "Results",
+        (result notNil and: [(result at: "gives") notNil])
+          ifTrue: ["the agent gives one"]
+          ifFalse: [""],
+        result isNil ifTrue: [""] ifFalse: [self result: result of: own in: whole]
+      },
+      {"Asks you", "", asks isEmpty ifTrue: [""] ifFalse: ["<ul>{asks join: ""}</ul>"]},
+      {"Then", "", result isNil ifTrue: [self nextOf: (s at: "next") in: whole] ifFalse: [""]},
+      {"Steps", "", inner isNil ifTrue: [""] ifFalse: [self stepsOf: inner]}
     )
-    rows reject: [:row |
-      {_, html} := row
-      html isEmpty
+    rows flatMap: [:row |
+      {name, note, html} := row
+      small := note isEmpty ifTrue: [""] ifFalse: [" <small>{note}</small>"]
+      html isEmpty ifTrue: [#()] ifFalse: [#("<dt>{name}{small}</dt><dd>{html}</dd>")]
     ]
 
-  class result: r :: Dictionary(String, Dynamic) -> String =>
+  /// What each of `verdicts` has under `key`, if that is the same for all and not nothing, or nil.
+  class shared: key :: String of: verdicts :: List(Dictionary(String, Dynamic)) -> Object =>
+    verdicts isEmpty ifTrue: [^nil]
+    first := verdicts first at: key
+    isSame := verdicts allSatisfy: [:v :: Dictionary(String, Dynamic) | (v at: key) =:= first]
+    (isSame and: [first =/= #()]) ifTrue: [first] ifFalse: [nil]
+
+  /// The ones in it, in order. Each has a box of its own below.
+  class stepsOf: inner :: Dictionary(String, Dynamic) -> String =>
+    names := (inner at: "stages") collect: [:s | "<b>{Html text: (s at: "label")}</b>"]
+    start := inner at: "start"
+    begins := start size > 1 ifTrue: ["It begins with {self waysOf: start}."] ifFalse: [""]
+    more := #(begins, self chooser: inner) reject: [:text :: String | text isEmpty]
+    said := more isEmpty ifTrue: [""] ifFalse: ["<div class=""muted"">{more join: " "}</div>"]
+    "{names join: " → "}{said}"
+
+  class result: r :: Dictionary(String, Dynamic)
+      of: verdicts :: List(Dictionary(String, Dynamic))
+      in: whole :: String -> String =>
     ask := (r at: "ask") ifNil: [""]
-    more := ask isEmpty ifTrue: [""] ifFalse: [", also: {Html text: ask}"]
+    more := ask isEmpty ifTrue: [""] ifFalse: [" The foreman is also asked:{self quote: ask}"]
     looks := (r at: "gives") isNil
       ifTrue: [""]
-      ifFalse: ["<p>The service and then the foreman check the result{more}</p>"]
-    items := (r at: "verdicts") collect: [:v :: Dictionary(String, Dynamic) | self verdict: v]
-    "{looks}<ul>{items join: ""}</ul>"
+      ifFalse: [
+        "<div class=""muted"">It counts once the service and then the foreman have checked it.{more}</div>"
+      ]
+    ways := self together: (verdicts collect: [:v | self verdict: v in: whole])
+    "{self ways: ways}{looks}"
 
-  class verdict: v :: Dictionary(String, Dynamic) -> String =>
+  /// A result: its name, where it leads, its condition, and what else has to be right for it.
+  class verdict: v :: Dictionary(String, Dynamic)
+      in: whole :: String -> Tuple(String, String, String, String) =>
     gate := (v at: "gate") ifNil: [""]
     after := (v at: "after") ifNil: [""]
-    when := (v at: "when") ifNil: [""]
+    pull := v at: "pullRequestCheck"
     way := gate isEmpty
-      ifTrue: ["leads to {Html text: "{v at: "to"}"}"]
-      ifFalse: ["asks you, <b>{Html text: gate}</b>"]
+      ifTrue: [self target: "{v at: "to"}" in: whole]
+      ifFalse: ["asks you: <b>{Html text: gate}</b>"]
     behind := after isEmpty
       ifTrue: [""]
-      ifFalse: [", only after your answer at <b>{Html text: after}</b>"]
-    if := when isEmpty ifTrue: [""] ifFalse: [": {Html text: when}"]
-    pull := v at: "pullRequestCheck"
+      ifFalse: ["<div class=""muted"">only after your answer to <b>{Html text: after}</b></div>"]
+    checks := self checks: (v at: "checks")
+    first := checks isEmpty
+      ifTrue: [""]
+      ifFalse: ["<div class=""muted"">Checks before moving on:</div>{checks}"]
     waits := pull isNil
       ifTrue: [""]
-      ifFalse: ["<div class=""muted"">Waits for {self pull: pull}</div>"]
-    "<li><b>{Html text: (v at: "name")}</b> {way}{behind}{if}{self checks: (v at: "checks")}{waits}</li>"
+      ifFalse: ["<div class=""muted"">Waits for {self pull: pull in: whole}</div>"]
+    {
+      "<b>{Html text: (v at: "name")}</b>",
+      way,
+      (v at: "when") ifNil: [""],
+      "{behind}{first}{waits}"
+    }
+
+  /// Those that differ only in their name are one, with all the names. The one for all other cases
+  /// is last, as it says nothing before one knows the others.
+  class together: ways :: List(Tuple(String, String, String, String))
+      -> List(Tuple(String, String, String, String)) =>
+    joined := #()
+    ways do: [:way |
+      {name, to, when, more} := way
+      isKnown := joined anySatisfy: [:each |
+        {_, a, b, c} := each
+        {a, b, c} =:= {to, when, more}
+      ]
+      joined := isKnown
+        ifFalse: [joined add: way]
+        ifTrue: [
+          joined collect: [:each |
+            {names, a, b, c} := each
+            {a, b, c} =:= {to, when, more} ifTrue: [{"{names}, {name}", a, b, c}] ifFalse: [each]
+          ]
+        ]
+    ]
+    self restLast: joined
+
+  /// The way for all other cases says nothing before one knows the others.
+  class restLast: ways :: List(Tuple(String, String, String, String))
+      -> List(Tuple(String, String, String, String)) =>
+    (ways reject: [:way | self isRest: way]) ++ (ways select: [:way | self isRest: way])
+
+  class isRest: way :: Tuple(String, String, String, String) -> Boolean =>
+    {_, _, when, _} := way
+    when trim lowercase matchesRegex: "(?s)^(anything else|everything else|otherwise)\\b.*"
+
+  class ways: ways :: List(Tuple(String, String, String, String)) -> String =>
+    items := ways collect: [:way |
+      {names, to, when, more} := way
+      if := when isEmpty ifTrue: [""] ifFalse: [self quote: when]
+      // A way on without a result has no name.
+      name := names isEmpty ifTrue: [""] ifFalse: ["<span>{names}</span>"]
+      "<li>{name}<span>→ {to}</span><div>{if}{more}</div></li>"
+    ]
+    "<ul class=""ways"">{items join: ""}</ul>"
+
+  /// Where `label` leads. `end` is no stage.
+  class target: label :: String in: whole :: String -> String =>
+    label =:= "end" ifTrue: ["{Html text: whole} ends"] ifFalse: ["<b>{Html text: label}</b>"]
+
+  /// A text that stands in the definition as it is here.
+  class quote: text :: String -> String =>
+    "<div class=""text quote"">{Html text: text trim}</div>"
 
   class checks: checks :: List(Dictionary) -> String =>
     lines := checks collect: [:c |
@@ -114,10 +221,10 @@ typed Object subclass: ConfigStage
     text trim isEmpty ifTrue: [""] ifFalse: [self folded: text trim]
 
   class folded: text :: String -> String =>
-    shown := "<div class=""text"">{Html text: text}</div>"
+    shown := self quote: text
     text size > 240
       ifTrue: [
-        "<details><summary>{Html text: (Excerpt of: text to: 110)}</summary>{shown}</details>"
+        "<details><summary class=""quote"">{Html text: (Excerpt of: text to: 110)}</summary>{shown}</details>"
       ]
       ifFalse: [shown]
 
@@ -134,10 +241,10 @@ typed Object subclass: ConfigStage
 
   class issue: i :: Dictionary(String, Dynamic) -> String =>
     team := i at: "team"
-    from := Html text: (i at: "from")
+    from := "<b>{Html text: (i at: "from")}</b>"
     gate := i at: "duplicate"
     what := (i at: "plan")
-      ifTrue: ["one comment with the plan of {from}"]
+      ifTrue: ["one comment with the output of {from}"]
       ifFalse: [
         "the status and labels that {from} proposes{gate isNil ifTrue: [""] ifFalse: [", and that it is a duplicate, if you say yes to that"]}"
       ]
@@ -145,48 +252,53 @@ typed Object subclass: ConfigStage
       ifTrue: ["{what}. <span class=""problem"">The permissions don't allow it.</span>"]
       ifFalse: ["{what}. Only of the team {Html text: team}"]
 
-  class pull: p :: Dictionary(String, Dynamic) -> String =>
+  class pull: p :: Dictionary(String, Dynamic) in: whole :: String -> String =>
     otherwise := p at: "otherwise"
     back := otherwise isNil
-      ifTrue: ["Otherwise the way on is chosen as below."]
-      ifFalse: ["Otherwise it goes to {Html text: otherwise}."]
+      ifTrue: ["If it isn't, the way on is chosen as below."]
+      ifFalse: ["If it isn't → {self target: otherwise in: whole}."]
     way := (p at: "whenMerged" ifAbsent: [nil]) ifNil: [""]
     merged := way isEmpty
       ifTrue: [""]
-      ifFalse: [" If it is merged meanwhile it goes to {Html text: way}."]
+      ifFalse: [" If it is merged meanwhile → {self target: way in: whole}."]
     "its {p at: "word"} to be green, for at most {p at: "limit"}. {back}{merged}"
 
-  class gate: g :: Dictionary(String, Dynamic) -> String =>
+  /// A question to a person, when it is asked, and what can be said to it. `isSaid` is whether the
+  /// condition stands at the result that leads to it.
+  class gate: g :: Dictionary(String, Dynamic)
+      said: isSaid :: Boolean
+      in: whole :: String -> String =>
+    small := [:html :: String | "<div class=""muted"">{html}</div>"]
     when := g at: "when"
-    if := when isNil ifTrue: ["always"] ifFalse: ["when: {Html text: when}"]
-    answers := g at: "outputs"
+    if := isSaid
+      ifTrue: [""]
+      ifFalse: [
+        when isNil
+          ifTrue: [small value: "Asked every time"]
+          ifFalse: [small value: "Asked if: {Html text: when}"]
+      ]
+    answers := (g at: "outputs") trim
     named := (g at: "answers") collect: [:a | "<b>{Html text: a}</b>"]
-    buttons := named isEmpty
-      ifTrue: [""]
-      ifFalse: ["<div class=""muted"">Buttons: {named join: ", "}</div>"]
-    hint := answers trim isEmpty
-      ifTrue: [""]
-      ifFalse: ["<div class=""muted"">You answer: {Html text: answers}</div>"]
+    buttons := named isEmpty ifTrue: [""] ifFalse: [small value: "Buttons: {named join: ", "}"]
+    hint := answers isEmpty ifTrue: [""] ifFalse: [small value: "Your answer: {Html text: answers}"]
     way := (g at: "whenMerged") ifNil: [""]
     merged := way isEmpty
       ifTrue: [""]
       ifFalse: [
-        "<div class=""muted"">Once the {g at: "pullWord"} is merged it goes to {Html text: way}, without an answer.</div>"
+        small value: "Once the {g at: "pullWord"} is merged → {self target: way in: whole}, without an answer."
       ]
-    "<li><b>{Html text: (g at: "name")}</b>, {if}<div class=""text"">{Html text: (g at: "prompt") trim}</div>{hint}{buttons}{merged}</li>"
+    "<li><b>{Html text: (g at: "name")}</b>{self quote: (g at: "prompt")}{if}{hint}{buttons}{merged}</li>"
 
+  /// The ways on of a stage without results.
   class nextOf: edges :: List(Dictionary(String, Dynamic)) in: whole :: String -> String =>
-    items := edges collect: [:e |
-      when := e at: "when"
-      if := when isNil ifTrue: [""] ifFalse: [": {Html text: when}"]
-      "<li>{self goal: e in: whole}{if}</li>"
-    ]
-    items isEmpty ifTrue: [""] ifFalse: ["<ul class=""way"">{items join: ""}</ul>"]
+    edges isEmpty ifTrue: [^""]
+    all := edges collect: [:e | {"", self goal: e in: whole, (e at: "when") ifNil: [""], ""}]
+    self ways: (self restLast: all)
 
   class goal: e :: Dictionary(String, Dynamic) in: whole :: String -> String =>
+    (e at: "ends") ifTrue: [^self target: "end" in: whole]
     label := "<b>{Html text: (e at: "label")}</b>"
-    (e at: "ends") ifTrue: [^"<b>{Html text: whole}</b> is over"]
-    (e at: "back") ifTrue: ["back to {label}"] ifFalse: ["to {label}"]
+    (e at: "back") ifTrue: ["back to {label}"] ifFalse: [label]
 
   /// Where it begins, in a sentence.
   class waysOf: edges :: List(Dictionary(String, Dynamic)) -> String =>
