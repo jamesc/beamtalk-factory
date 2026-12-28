@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Which definitions with a `factory-push` worker load.
-TestCase subclass: PushStepTest
+NodeTestCase subclass: PushStepTest
   field: root :: String = ""
 
   setUp =>
@@ -226,7 +226,7 @@ TestCase subclass: PushStepTest
     self assert: refused isError
     self assert: (refused error includesSubstring: "'acme/app' under 'push'")
 
-  testItPushesToExactlyOneRepositoryOnGitHub =>
+  testItPushesToExactlyOneRepositoryOnAKnownHost =>
     one := self yaml: "pusher"
     here := "    name: app\n"
     self
@@ -235,8 +235,96 @@ TestCase subclass: PushStepTest
     self assert: (self refusal includesSubstring: "exactly one repository")
     self
       write: "factory.yaml"
-      text: (one replaceFirst: here with: here ++ "    codeForge: gitlab.com\n")
-    self assert: (self refusal includesSubstring: "only push to github.com")
+      text: (one replaceFirst: here with: here ++ "    codeForge: gitlab.example.com\n")
+    self assert: (self refusal includesSubstring: "only push to github.com, gitlab.com;")
+
+  /// The definition names the server, and only the operator says where that is.
+  testARepositoryOnAServerWithGitLab =>
+    one := self yaml: "pusher"
+    self
+      write: "factory.yaml"
+      text: (one
+        replaceFirst: "owner: acme\n    name: app\n"
+        with: "owner: acme/tools\n    name: app\n    codeForge: gitlab.example.com\n"
+      )
+    name := "gitlab.example.com:acme/tools/app"
+    server := AgentPermissions new withCodeForges: #{
+      "gitlab.example.com" => "http://127.0.0.1:8080/gitlab"
+    }
+    without := self loadWith: server
+    self assert: (without error first message includesSubstring: "an entry '{name}' under 'push'")
+    allowed := server withPushes: #{
+      (name) => (PushPermission token: "FACTORY_TEST_TOKEN" ask: true workflows: false)
+    }
+    factory := self assertOk: (self loadWith: allowed)
+    step := self assertOk: (PushStep
+      of: "pusher"
+      in: factory
+      task: "t-1"
+      settings: (self settings withPermissions: allowed)
+    )
+    self
+      assert: {step repository, step place, step directory}
+      equals: {"acme/tools/app", name, "app"}
+    self
+      assert: step forge terms title
+      equals: "GitLab"
+    self
+      assert: (step cloneFor: "t") remote
+      equals: "http://127.0.0.1:8080/gitlab/acme/tools/app.git"
+    // The agents clone from there too.
+    self
+      assert: (WorkerRun repositoriesOf: (factory worker: "pusher") in: factory by: allowed)
+      equals: #(#{"url" => "http://127.0.0.1:8080/gitlab/acme/tools/app.git", "name" => "app"})
+
+  /// The host of each repository is asked, with the name that it has there, and once.
+  testEachRepositoryIsLookedAtOnceOnItsHost =>
+    lab := #(
+      "requiredRepos:", "  - owner: acme/tools", "    name: app",
+      "    codeForge: gitlab.example.com"
+    )
+    here := #("requiredRepos:", "  - owner: acme", "    name: app")
+    self worker: "again" lines: here
+    self worker: "lab" lines: lab
+    self worker: "pusher" lines: here
+    self
+      write: #("a", "b", "c")
+      of: #{"a" => "pusher", "b" => "again", "c" => "lab"}
+      waiting: "none"
+    whole := (File readAll: "{self.root}/factory.yaml") unwrap
+    more := (lab drop: 1) join: "\n"
+    self
+      write: "factory.yaml"
+      text: (whole replaceFirst: "    name: app\n" with: "    name: app\n{more}\n")
+    refs := "GET /gitlab/acme/tools/app.git/info/refs"
+    pages := #{(refs) => {403, "", #()}}
+    System setEnv: "FACTORY_TEST_TOKEN" value: GitLabServer token
+    {items, seen} := [
+      GitLabServer
+        with: pages
+        do: [:gitLab |
+          entry := PushPermission token: "FACTORY_TEST_TOKEN" ask: true workflows: false
+          allowed := AgentPermissions new: #{
+            #pushes => #{"acme/app" => entry, "gitlab.example.com:acme/tools/app" => entry},
+            #codeForges => #{"gitlab.example.com" => gitLab url}
+          }
+          factory := self assertOk: (self loadWith: allowed)
+          settings := self settings withPermissions: allowed
+            |> withForge: (FakeForge book: HostBook spawn path: "/nowhere")
+          ((MachineCheck new: #{#config => nil}) pushesOf: factory with: settings)
+            collect: [:pair |
+              {_, look} := pair
+              look value
+            ]
+        ]
+    ] ensure: [System unsetEnv: "FACTORY_TEST_TOKEN"]
+    self
+      assert: (items collect: [:item | {item name, item says}])
+      equals: #({"acme/app", "may push"}, {"gitlab.example.com:acme/tools/app", "may not push"})
+    self
+      assert: seen size
+      equals: 1
+    self assert: (items last todo includesSubstring: "the scope api")
 
   testItCanNotLead =>
     self write: "workers/foreman/worker.md" text: (FactoryTreeFixture worker: "factory-push")

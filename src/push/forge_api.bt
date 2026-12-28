@@ -10,11 +10,19 @@ typed Value subclass: ForgeApi
   field: url :: String = "https://api.github.com"
   /// The host as errors name it.
   field: title :: String = "GitHub"
+  /// The name that git gives with a token.
+  field: login :: String = "x-access-token"
 
   class gitHub: url :: String -> ForgeApi => self new: #{#url => url}
 
+  /// GitLab takes any name with a token.
+  class gitLab: url :: String -> ForgeApi =>
+    self new: #{#url => url, #title => "GitLab", #login => "oauth2"}
+
   /// More than that is no log that anybody reads.
   class logBytes -> Integer => 50000000
+
+  isGitLab -> Boolean => self.title =:= "GitLab"
 
   /// The JSON that the host answers.
   ask: method :: Symbol
@@ -89,6 +97,7 @@ typed Value subclass: ForgeApi
       Result error: e -> Result error: e;
       Result ok: response -> response status match: [
         302 -> self textFrom: ((self header: "location" of: response) ifNil: [""]);
+        307 -> self textFrom: ((self header: "location" of: response) ifNil: [""]);
         200 -> Result ok: (self textIn: response body);
         _ -> (self read: response token: token) match: [
           Result error: e -> Result error: e;
@@ -128,13 +137,8 @@ typed Value subclass: ForgeApi
     (token matchesRegex: "^[!-~]+\\z")
       ifFalse: [^self failed: #argument_error because: "the token has characters that no token has"]
     options := #{
-      #headers => #(
-        #("authorization", "Bearer " ++ token),
-        #("accept", "application/vnd.github+json"),
-        #("content-type", "application/json"),
-        #("user-agent", "factory"),
-        #("x-github-api-version", "2022-11-28")
-      ) ++ more,
+      #headers => #(#("content-type", "application/json"), #("user-agent", "factory"))
+        ++ (self headersWith: token) ++ more,
       #body => body
     }
     answer := [HTTPClient request: method url: self.url ++ path options: options]
@@ -148,11 +152,19 @@ typed Value subclass: ForgeApi
           because: "{self.title} could not be reached: {self hide: token in: e message}"
     ]
 
+  headersWith: token :: String -> List(List(String)) =>
+    self isGitLab ifTrue: [^#(#("private-token", token), #("accept", "application/json"))]
+    #(
+      #("authorization", "Bearer " ++ token),
+      #("accept", "application/vnd.github+json"),
+      #("x-github-api-version", "2022-11-28")
+    )
+
   /// The question that git itself asks first when it pushes, for which `url` has to be the site
   /// and not the API. The answer is a list of the branches, and nothing is changed.
   whyNoPushTo: repository :: String token: token :: String -> Result(String | Nil, Exception) =>
     (token matchesRegex: "^[!-~]+\\z") ifFalse: [^Result ok: "it has characters that no token has"]
-    login := "x-access-token:{token}" asBase64
+    login := "{self.login}:{token}" asBase64
     options := #{
       #headers => #(#("authorization", "Basic {login}"), #("user-agent", "git/factory")),
       #maxBodyBytes => ForgeApi logBytes,
@@ -171,9 +183,20 @@ typed Value subclass: ForgeApi
           Result ok: "{self.title} doesn't accept it: it is wrong, has expired or was taken back";
         403 -> Result ok: "it may not write to {repository}";
         404 -> Result ok: "it may not see {repository}, or there is no such repository";
-        status -> self failed: #resource_error because: "{self.title} answered with status {status}"
+        status ->
+          (self isElsewhere: status)
+            ifTrue: [self failed: #argument_error because: self elsewhere]
+            ifFalse: [
+              self failed: #resource_error because: "{self.title} answered with status {status}"
+            ]
       ]
     ]
+
+  isElsewhere: status :: Integer -> Boolean =>
+    #(301, 302, 303, 307, 308) includes: status
+
+  elsewhere -> String =>
+    "{self.title} names another address for it, to which the token isn't sent. The repository may have another name now, or the address of the server is not quite right"
 
   header: name :: String of: response :: HTTPResponse -> String | Nil =>
     found := response headers
@@ -190,10 +213,11 @@ typed Value subclass: ForgeApi
     // Some orders are only noted, and answered with nothing.
     (status >= 200 and: [status < 300 and: [response body isEmpty]]) ifTrue: [^Result ok: #{}]
     parsed := response bodyAsJson
-    said := parsed match: [
-      Result ok: #{"message" => text :: String} -> ": {(self hide: token in: text) take: 500}";
-      _ -> ""
+    text := parsed match: [
+      Result ok: answer -> self saidIn: answer;
+      Result error: _ -> ""
     ]
+    said := text isEmpty ifTrue: [""] ifFalse: [": {(self hide: token in: text) take: 500}"]
     (status >= 200 and: [status < 300]) ifTrue: [
       ^parsed match: [
         Result ok: value -> Result ok: value;
@@ -201,8 +225,10 @@ typed Value subclass: ForgeApi
       ]
     ]
     why := "{self.title} refused the request (status {status}){said}"
+    (self isElsewhere: status)
+      ifTrue: [^self failed: #argument_error because: "{self elsewhere} (status {status})"]
     // Too many requests, which GitHub also says with a 403, or a fault of its own.
-    spent := (self header: "x-ratelimit-remaining" of: response) =:= "0"
+    spent := (self header: "{self limits}-remaining" of: response) =:= "0"
     limited := status =:= 429 or: [
       status =:= 403 and: [
         spent or: [
@@ -214,6 +240,21 @@ typed Value subclass: ForgeApi
     limited ifTrue: [^self later: (self pauseIn: response spent: spent) because: why]
     self failed: (status >= 500 ifTrue: [#resource_error] ifFalse: [#argument_error]) because: why
 
+  /// GitLab may say more than one thing, by the name of what is wrong.
+  saidIn: answer :: JsonValue -> String =>
+    answer match: [
+      #{"message" => text :: String} -> text;
+      #{"message" => more :: List} -> Json generate: more;
+      #{"message" => more :: Dictionary} -> Json generate: more;
+      #{"error_description" => text :: String} -> text;
+      #{"error" => text :: String} -> text;
+      _ -> ""
+    ]
+
+  /// What the names of the headers about limits begin with.
+  limits -> String =>
+    self isGitLab ifTrue: ["ratelimit"] ifFalse: ["x-ratelimit"]
+
   /// How long the host wants to be left alone. A minute is what it asks for if it doesn't say.
   pauseIn: response :: HTTPResponse spent: spent :: Boolean -> Integer =>
     number := [:name :: String |
@@ -221,7 +262,7 @@ typed Value subclass: ForgeApi
       (text matchesRegex: "^[0-9]\{1,12}\\z") ifTrue: [text asInteger] ifFalse: [nil]
     ]
     seconds := (number value: "retry-after") ifNil: [
-      reset := spent ifTrue: [number value: "x-ratelimit-reset"] ifFalse: [nil]
+      reset := spent ifTrue: [number value: "{self limits}-reset"] ifFalse: [nil]
       reset isNil ifTrue: [60] ifFalse: [reset - (Time nowMs div: 1000) + 1]
     ]
     ((seconds max: 1) min: 3600) * 1000
