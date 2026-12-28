@@ -29,6 +29,7 @@ A program needs a `LiveHost`, which says who gets in and which page an address h
 - **Limits:** see `LiveLimits`. The server reads a message of up to 8 MB before this package can refuse it, and `http` has no setting for that yet. Sent in tiny pieces, such a message takes several hundred MB of memory while it comes in. So let in only people whom you trust that far.
 - **Typed text** in `typed` is hidden in crash logs and in the inspector.
 - **An error of the host** is a refusal, with no more than the class of the error in the log.
+- **The headers of the request** stay in the memory of the connection, since `http` keeps them there. An error in this package closes the connection without a crash report, which would show them.
 - **The end:** a page ends with its connection, also with one that is killed.
 
 What it can't do for you: escape what you put into a part (`LiveDoor escaped:`), check what a message asks for, and keep other sites from showing your page in a frame, where they could lead a click to it: send `frame-ancestors 'none'` in its `content-security-policy`.
