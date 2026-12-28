@@ -35,12 +35,15 @@
 /// It keeps nothing that matters: when it is restarted itself, it asks the
 /// tasks that are still there.
 typed Server subclass: Dispatcher
+  shapeVersion: 2
   state: settings :: FactorySettings
   /// The siblings; by default those registered by `FactorySupervisor`.
   late state: journal :: Journal
   late state: store :: FactoryStore
   late state: pool :: TaskSupervisor
-  state: tasks :: Dictionary(String, Task) = #{}
+  /// What is kept of each task, by its id. Read it with `entries` or `entry:`, change it with
+  /// `keep:as:` and `forget:`.
+  state: open :: Dictionary(String, OpenTask) = #{}
   state: monitors :: Dictionary(Reference, String) = #{}
   state: running :: List(String) = #()
   state: queue :: List(String) = #()
@@ -51,22 +54,11 @@ typed Server subclass: Dispatcher
   /// The greatest number of the tasks that an earlier dispatcher started. The
   /// journal may not have the newest yet.
   state: adoptedNumber :: Integer = 0
-  /// The harness each queued task wants a slot for.
-  state: harnesses :: Dictionary(String, String) = #{}
   state: pauses :: SignInPauses = SignInPauses new
-  /// Crashes in a row, and when each task was last started.
-  state: crashes :: Dictionary(String, Integer) = #{}
-  state: startedAt :: Dictionary(String, Integer) = #{}
   /// Tasks that crashed too often.
   state: broken :: List(String) = #()
-  /// Who waits for which task to be cancelled.
-  state: cancels :: Dictionary(String, List(ReplyTo)) = #{}
-  /// Who asked first for each of these, if that is known.
-  state: cancellers :: Dictionary(String, Asker) = #{}
   /// Tasks that wait for the store to look at the definition.
   state: starts :: List(WantedStart) = #()
-  /// What was asked for in the open tasks, as far as `startNew:` needed it.
-  state: prompts :: Dictionary(String, String) = #{}
 
   state: awaited :: AwaitedTasks = AwaitedTasks new
   /// What a `MergeJob` is asked now, and for which awaited task.
@@ -75,16 +67,9 @@ typed Server subclass: Dispatcher
   /// A `#lookAtAwaited` is on its way.
   state: isLookingAgain :: Boolean = false
 
-  /// The keys of the tasks here that belong to a mission. The journal may not have the
-  /// newest yet.
-  state: keys :: Dictionary(String, MissionKey) = #{}
   /// Who wants to know about the tasks of missions; nil until it has asked.
   state: missions :: Missions | Nil = nil
 
-  /// The tasks that are being removed.
-  state: removals :: Dictionary(String, RemovalUnderWay) = #{}
-  /// What each task that was started here waits for. The journal may not have the newest yet.
-  state: newAfters :: Dictionary(String, List(String)) = #{}
   /// The journal of the missions; nil for the one of the service.
   state: missionJournal :: Journal | Nil = nil
 
@@ -104,7 +89,51 @@ typed Server subclass: Dispatcher
   /// A task that ran for this long since its last crash counts from zero.
   class crashWindowMs -> Integer => 600000
 
+  /// Version 1 had a table for each field of `OpenTask`.
+  class migrateFromV1: old :: Dictionary -> Dictionary =>
+    // A message that came before the migration may have put them together already; see `entries`.
+    whole := (old includesKey: #open)
+      ifTrue: [old]
+      ifFalse: [old at: #open put: (OpenTask fromTables: old)]
+    OpenTask tables inject: whole into: [:kept :name | kept removeKey: name]
+
   now -> Integer => Time monotonic: #millisecond
+
+  // --- What is kept of each task ---
+
+  /// After a `:sync`, messages that were waiting come here before the state is migrated. So the
+  /// tables of the earlier shape are put together by the first of them.
+  entries -> Dictionary(String, OpenTask) =>
+    (self hasField: #open) ifFalse: [
+      there := OpenTask tables select: [:name | self hasField: name]
+      old := there inject: #{} into: [:acc :name | acc at: name put: (self fieldAt: name)]
+      self.open := OpenTask fromTables: old
+    ]
+    self.open
+
+  /// That of the task `id`; a blank one if nothing is kept of it.
+  entry: id :: String -> OpenTask =>
+    self entries at: id ifAbsent: [OpenTask new]
+
+  keep: id :: String as: entry :: OpenTask -> Nil =>
+    entry isBlank ifTrue: [^self forget: id]
+    self.open := self entries at: id put: entry
+    nil
+
+  /// The one place where all of it goes.
+  forget: id :: String -> Nil =>
+    self.open := self entries removeKey: id
+    nil
+
+  actorOf: id :: String -> Task | Nil => (self entry: id) actor
+
+  /// The ids of those that have an actor.
+  idsUp -> List(String) =>
+    self entries keys asList select: [:id | (self entry: id) isUp]
+
+  tellAll: block :: Block(Task, Object) -> Nil =>
+    self idsUp do: [:id | block value: (self actorOf: id)]
+    nil
 
   initialize -> Nil =>
     self continueWith: #begin
@@ -114,8 +143,11 @@ typed Server subclass: Dispatcher
     (self hasField: #journal) ifFalse: [self.journal := (Journal named: #factory_journal) unwrap]
     (self hasField: #store) ifFalse: [self.store := (FactoryStore named: #factory_store) unwrap]
     (self hasField: #pool) ifFalse: [self.pool := (TaskSupervisor named: #factory_tasks) unwrap]
-    self.pool children do: [:task | self adopt: task]
-    self adoptSignInRetries
+    adopted := self.pool children flatMap: [:task |
+      said := self adopt: task
+      said isNil ifTrue: [#()] ifFalse: [#(said)]
+    ]
+    self adoptSignInRetries: adopted
     self recover
 
   /// Starts every open task that has no actor. Tries again while the journal
@@ -147,46 +179,43 @@ typed Server subclass: Dispatcher
     ]
     nil
 
-  /// Takes over a task started by an earlier dispatcher.
-  adopt: task :: Task -> Nil =>
-    known := [task status taskId] on: Error do: [:_ | nil]
-    known isNil ifTrue: [
+  /// Takes over a task started by an earlier dispatcher. Answers what it said, or nil.
+  adopt: task :: Task -> TaskHandover | Nil =>
+    said := [task handover] on: Error do: [:_ | nil]
+    said isNil ifTrue: [
       // It is ending, or hangs. No task may have two actors: `kill` answers once
       // the old one is gone, so `recover` can start another.
       [task kill] on: Error do: [:_ | nil]
       ^nil
     ]
-    self watch: task as: known
-    others :: List(String) := [task awaited] on: Error do: [:_ | #()]
-    others isEmpty ifFalse: [
-      self.newAfters := self.newAfters at: known put: others
-      self task: known waitsFor: others
-    ]
-    slot := [task slot] on: Error do: [:_ | #none]
-    slot =:= #held ifTrue: [self.running := self.running add: known]
-    slot =:= #wanted ifTrue: [self.queue := (self.queue add: known) sort]
-    harness := [task harness] on: Error do: [:_ | ""]
-    self.harnesses := self.harnesses at: known put: harness
-    number :: Integer | Nil := [task number] on: Error do: [:_ | nil]
+    id := said taskId
+    self
+      keep: id
+      as: ((self entry: id) withHarness: said harness
+        |> withKey: said mission
+        |> withNewAfter: said awaited
+      )
+    self watch: task as: id
+    said awaited isEmpty ifFalse: [self task: id waitsFor: said awaited]
+    said slot =:= #held ifTrue: [self.running := self.running add: id]
+    said slot =:= #wanted ifTrue: [self.queue := (self.queue add: id) sort]
+    number := said number
     (number notNil and: [number > self.adoptedNumber]) ifTrue: [self.adoptedNumber := number]
-    key :: MissionKey | Nil := [task mission] on: Error do: [:_ | nil]
-    key isNil ifFalse: [self.keys := self.keys at: known put: key]
-    ([task isSignedOut] on: Error do: [:_ | false])
-      ifTrue: [self.pauses := self.pauses signedOut: known of: harness]
-    nil
+    said isSignedOut ifTrue: [self.pauses := self.pauses signedOut: id of: said harness]
+    said
 
   /// The tests of a sign-in that an earlier dispatcher had started. One that
   /// has a slot comes first, as only one task can be the test.
-  adoptSignInRetries -> Nil =>
-    how := self.tasks collect: [:task | [task signInRetry] on: Error do: [:_ | #none]]
-    retries := how keys sort reject: [:id | (how at: id) =:= #none]
-    granted := retries select: [:id | self.running includes: id]
-    waiting := retries reject: [:id | self.running includes: id]
-    granted ++ waiting do: [:id |
-      harness := self.harnesses at: id
+  adoptSignInRetries: adopted :: List(TaskHandover) -> Nil =>
+    retries := (adopted reject: [:said | said signInRetry =:= #none])
+      sort: [:a :b | a taskId < b taskId]
+    granted := retries select: [:said | self.running includes: said taskId]
+    waiting := retries reject: [:said | self.running includes: said taskId]
+    granted ++ waiting do: [:said |
+      {id, harness} := {said taskId, said harness}
       paused := self.pauses signedOut: id of: harness
       self.pauses := paused wants: id harness: harness retried: true
-      (how at: id) =:= #works ifTrue: [self signInWorks: id of: harness]
+      said signInRetry =:= #works ifTrue: [self signInWorks: id of: harness]
     ]
     nil
 
@@ -278,7 +307,7 @@ typed Server subclass: Dispatcher
       ]
     found := recorded detect: [:state :: TaskState | state mission =:= key] ifNone: [nil]
     found isNil ifFalse: [^found taskId]
-    (self.keys values asList includes: key) ifTrue: [
+    (self entries values asList anySatisfy: [:one | one key =:= key]) ifTrue: [
       (self
         unavailable: "the task {key label} is being started; try again in a moment"
         selector: #start:
@@ -289,8 +318,9 @@ typed Server subclass: Dispatcher
   /// Whether a task of the mission `id` is being started that isn't recorded yet.
   isStartingFor: id :: String -> Boolean =>
     wanted := self.starts collect: [:w :: WantedStart | w mission]
-    new := self.keys keys asList reject: [:task | (self.journal task: task) notNil]
-    (wanted ++ (new collect: [:task | self.keys at: task]))
+    keyed := self entries keys asList select: [:task | (self entry: task) key notNil]
+    new := keyed reject: [:task | (self.journal task: task) notNil]
+    (wanted ++ (new collect: [:task | (self entry: task) key]))
       anySatisfy: [:key :: (MissionKey | Nil) | key notNil and: [key mission =:= id]]
 
   /// The tasks, open or over, that `names` mean, each once.
@@ -306,7 +336,7 @@ typed Server subclass: Dispatcher
       Dependency new: #{#taskId => state taskId, #number => state number}
     ]
     found := (names collect: [:name | self only: name trim among: known selector: #start:]) unique
-    gone := found detect: [:d :: Dependency | self.removals includesKey: d taskId] ifNone: [nil]
+    gone := found detect: [:d :: Dependency | (self entry: d taskId) isRemoved] ifNone: [nil]
     gone isNil ifFalse: [self refuse: #start: because: "{gone name} is just being removed"]
     found
 
@@ -348,7 +378,7 @@ typed Server subclass: Dispatcher
     // still have its actor. This comes first: one that is recorded meanwhile is then in the
     // other list, and otherwise it would be in none.
     ids := [
-      starting := self.tasks keys select: [:id | (self.journal task: id) isNil]
+      starting := self idsUp select: [:id | (self.journal task: id) isNil]
       recorded := self.journal openTasks collect: [:state :: TaskState | state taskId]
       (recorded ++ starting) unique sort
     ]
@@ -359,10 +389,12 @@ typed Server subclass: Dispatcher
       ]
     known :: Dictionary(String, String) := #{}
     ids do: [:id |
-      text := self.prompts at: id ifAbsent: [self promptOf: id]
+      entry := self entry: id
+      text := entry prompt ifNil: [self promptOf: id]
       text isNil ifFalse: [known := known at: id put: text]
+      // Only beside something that has an end, as it goes with that.
+      entry isBlank ifFalse: [self keep: id as: (entry withPrompt: text)]
     ]
-    self.prompts := known
     ids detect: [:id | (known at: id ifAbsent: [nil]) =:= prompt trim] ifNone: [nil]
 
   promptOf: id :: String -> String | Nil =>
@@ -424,12 +456,11 @@ typed Server subclass: Dispatcher
     started := self
       launch: id
       with: #{#creating => recorded, #starter => wanted starter, #startAnswer => answer}
-    self.prompts := self.prompts at: id put: wanted prompt trim
-    (wanted after isNotEmpty and: [self.tasks includesKey: id]) ifTrue: [
+    entry := self entry: id
+    entry isUp ifTrue: [
       ids := wanted after collect: [:d :: Dependency | d taskId]
-      self.newAfters := self.newAfters at: id put: ids
+      self keep: id as: (entry withPrompt: wanted prompt trim |> withNewAfter: ids |> withKey: key)
     ]
-    (key notNil and: [self.tasks includesKey: id]) ifTrue: [self.keys := self.keys at: id put: key]
     started ifFalse: [
       (self unavailable: "its actor could not be started; try again in a moment" selector: #start:
       ) signal
@@ -489,7 +520,7 @@ typed Server subclass: Dispatcher
         (self unavailable: "the journal does not answer; try again in a moment" selector: #start:
         ) signal
       ]
-      TaskId greatestOf: recorded ++ self.tasks keys
+      TaskId greatestOf: recorded ++ self idsUp
     ]
     id := TaskId after: last at: Time nowMs
     self.lastId := id
@@ -522,26 +553,29 @@ typed Server subclass: Dispatcher
   /// isn't known, such as in the REPL.
   cancel: id :: String by: asker :: Asker | Nil -> Symbol =>
     self checkOpen: id selector: #cancel:
-    // The first counts, but one without a name makes way for one that has one.
-    (asker isNil or: [self.cancellers includesKey: id])
-      ifFalse: [self.cancellers := self.cancellers at: id put: asker]
     waiter := self deferReply
-    waiters := self.cancels at: id ifAbsent: [#()]
-    self.cancels := self.cancels at: id put: (waiters add: waiter)
+    entry := self entry: id
+    // The first counts, but one without a name makes way for one that has one.
+    self
+      keep: id
+      as: (entry withIsCancelled: true
+        |> withCancelWaiters: (entry cancelWaiters add: waiter)
+        |> withCanceller: (entry canceller ifNil: [asker])
+      )
     Timer send: {#cancelOverdue, id, waiter} to: self after: self.cancelNoticeMs
-    task := self.tasks at: id ifAbsent: [nil]
+    task := self actorOf: id
     // One that has crashed has no actor; `watch:as:` tells the new one.
     task isNil ifTrue: [self startAgain: id by: #()] ifFalse: [self tellCancel: id to: task]
     #TaskCancelled
 
   tellCancel: id :: String to: task :: Task -> Nil =>
-    task cancelBy: (self.cancellers at: id ifAbsent: [nil])!
+    task cancelBy: (self entry: id) canceller!
     nil
 
   /// Starts a crashed task because a person asks for it. If that fails, it stays
   /// down until a person asks again. `askers` are those who had it go on.
   startAgain: id :: String by: askers :: List(Asker) -> Boolean =>
-    self.crashes := self.crashes removeKey: id
+    self keep: id as: ((self entry: id) withCrashes: 0)
     self.broken := self.broken reject: [:b | b =:= id]
     (self launch: id with: #{#retries => askers}) ifTrue: [^true]
     self hold: id because: "its actor could not be started"
@@ -549,17 +583,12 @@ typed Server subclass: Dispatcher
 
   /// `waiter` is about to time out. The cancel itself stays wanted.
   cancelOverdue: id :: String for: waiter :: ReplyTo -> Nil =>
-    waiters := self.cancels at: id ifAbsent: [#()]
-    (waiters includes: waiter) ifFalse: [^nil]
-    // The key stays, so that a new actor for the task hears of the cancel too.
-    self.cancels := self.cancels at: id put: (waiters reject: [:w | w =:= waiter])
-    task := self.tasks at: id ifAbsent: [nil]
-    found := [task status reason] on: Error do: [:_ | nil]
-    why := found ifNil: ["the journal has not confirmed it"]
-    waiter replyError: (self
-      unavailable: "the agent of task {id} is stopped, but the cancel is not recorded yet: {why}. It will be once the journal can be written. If the service is restarted before that, the task goes on: cancel it again"
-      selector: #cancel:
-    )
+    entry := self entry: id
+    (entry cancelWaiters includes: waiter) ifFalse: [^nil]
+    // It stays cancelled, so that a new actor for the task hears of that too.
+    self keep: id as: (entry withCancelWaiters: (entry cancelWaiters reject: [:w | w =:= waiter]))
+    // The task may hang, so another process asks it why.
+    StatusJob spawn overdue: id of: entry actor for: waiter!
     nil
 
   /// Lets a held task go on. False if it was not held. Raises if it is held
@@ -571,7 +600,7 @@ typed Server subclass: Dispatcher
     self checkOpen: id selector: #retry:
     askers := asker isNil ifTrue: [#()] ifFalse: [#(asker)]
     (self.broken includes: id) ifTrue: [^self startAgain: id by: askers]
-    task := self.tasks at: id ifAbsent: [nil]
+    task := self actorOf: id
     task isNil ifTrue: [^false]
     waiter := self deferReply
     task retryFor: waiter by: asker!
@@ -588,7 +617,7 @@ typed Server subclass: Dispatcher
     state := self.journal task: id
     known := state isNil ifTrue: [#()] ifFalse: [state after]
     named := (others collect: [:name | self only: name trim among: known selector: #retry:]) unique
-    task := self.tasks at: id ifAbsent: [nil]
+    task := self actorOf: id
     task isNil ifTrue: [
       self refuse: #retry: because: "task {id} is not running at the moment; look at its status"
     ]
@@ -618,7 +647,7 @@ typed Server subclass: Dispatcher
     ]
     raise := self.journal allow: more by: asker
     Logger info: "the factory gets {raise summary}"
-    self.tasks do: [:task :: Task | task lookAgain!]
+    self tellAll: [:task :: Task | task lookAgain!]
     self budget
 
   /// Gives the gate at which task `id` waits a person's answer. `event` is the
@@ -630,7 +659,7 @@ typed Server subclass: Dispatcher
       opened: event :: Integer | Nil -> Boolean | GateQuestion =>
     (self wasTheLast: id given: given opened: event) ifTrue: [^true]
     self checkOpen: id selector: #answer:
-    task := self.tasks at: id ifAbsent: [nil]
+    task := self actorOf: id
     task isNil ifTrue: [
       self refuse: #answer: because: "task {id} is not running at the moment; look at its status"
     ]
@@ -663,7 +692,7 @@ typed Server subclass: Dispatcher
   /// when it counts, once it is recorded.
   tell: id :: String given: given :: Instruction -> String =>
     self checkOpen: id selector: #tell:
-    task := self.tasks at: id ifAbsent: [nil]
+    task := self actorOf: id
     task isNil ifTrue: [
       self refuse: #tell: because: "task {id} is not running at the moment; look at its status"
     ]
@@ -675,7 +704,7 @@ typed Server subclass: Dispatcher
   /// recorded; the answer comes into the journal too.
   ask: id :: String given: given :: Question -> Integer =>
     self checkOpen: id selector: #ask:
-    task := self.tasks at: id ifAbsent: [nil]
+    task := self actorOf: id
     task isNil ifTrue: [
       self refuse: #ask: because: "task {id} is not running at the moment; look at its status"
     ]
@@ -710,7 +739,7 @@ typed Server subclass: Dispatcher
     true
 
   tasks: id :: String for: selector :: Symbol -> Task =>
-    task := self.tasks at: id ifAbsent: [nil]
+    task := self actorOf: id
     task isNil ifTrue: [
       self refuse: selector because: "task {id} is not running at the moment; look at its status"
     ]
@@ -746,27 +775,26 @@ typed Server subclass: Dispatcher
   /// is done, which can take longer than a call to this actor usually may. Raises if
   /// something still needs it, or if it can't be deleted; it can then be tried again.
   remove: id :: String by: asker :: Asker | Nil -> Boolean =>
-    (self.removals includesKey: id) ifFalse: [
+    removal := (self entry: id) removal ifNil: [
       self checkRemovable: id
       call := PendingCall
         send: #remove:
         to: RemovalJob spawn
         withArguments: #(TaskFiles task: id settings: self.settings)
-      removal := RemovalUnderWay new: #{#call => call, #asker => asker}
-      self.removals := self.removals at: id put: removal
+      RemovalUnderWay new: #{#call => call, #asker => asker}
     ]
-    waiter := self deferReply
-    known := self.removals at: id
-    self.removals := self.removals at: id put: (known withWaiters: (known waiters add: waiter))
+    waiting := removal withWaiters: (removal waiters add: self deferReply)
+    self keep: id as: ((self entry: id) withRemoval: waiting)
     true
 
   /// Whether `msg` is what a `RemovalJob` says.
   takeRemoval: msg :: Object -> Boolean =>
-    self.removals keys asList do: [:id |
-      removal := self.removals at: id
-      answer := removal call answerIn: msg
-      answer isNil ifFalse: [
-        self.removals := self.removals removeKey: id
+    self entries keys asList do: [:id |
+      entry := self entry: id
+      removal := entry removal
+      answer := removal isNil ifTrue: [nil] ifFalse: [removal call answerIn: msg]
+      (removal isNil or: [answer isNil]) ifFalse: [
+        self keep: id as: (entry withRemoval: nil)
         [
           self finish: id removal: removal answer: answer
           removal waiters do: [:waiter | waiter reply: true]
@@ -788,10 +816,8 @@ typed Server subclass: Dispatcher
       ifFalse: [(self unavailable: "task {id} is not removed: {why}" selector: #remove:) signal]
     state := self checkRemovable: id
     self.journal remove: id number: (state number ifNil: [0])
-    self.prompts := self.prompts removeKey: id
     self.broken := self.broken reject: [:b | b =:= id]
-    self.crashes := self.crashes removeKey: id
-    self.startedAt := self.startedAt removeKey: id
+    self forget: id
     asker := removal asker
     who := asker isNil ifTrue: [""] ifFalse: [" by {asker who} through {asker through}"]
     Logger info: "{self nameOf: state} ({id}) was removed{who}"
@@ -811,8 +837,8 @@ typed Server subclass: Dispatcher
     name := self nameOf: state
     state isOpen ifTrue: [self refuse: #remove: because: "{name} is not over yet; cancel it first"]
     // It still tidies up, or is started once more to see that it is over.
-    isEnding := (self.tasks includesKey: id)
-      or: [(self.crashes includesKey: id) and: [(self.broken includes: id) not]]
+    entry := self entry: id
+    isEnding := entry isUp or: [entry crashes > 0 and: [(self.broken includes: id) not]]
     isEnding ifTrue: [
       (self unavailable: "{name} is just ending; try again in a moment" selector: #remove:) signal
     ]
@@ -836,8 +862,8 @@ typed Server subclass: Dispatcher
     ]
     wished := self.starts
       anySatisfy: [:w :: WantedStart | w after anySatisfy: [:d :: Dependency | d taskId =:= id]]
-    new := self.newAfters keys asList anySatisfy: [:task |
-      ((self.newAfters at: task) includes: id) and: [(self.journal task: task) isNil]
+    new := self entries keys asList anySatisfy: [:task |
+      ((self entry: task) newAfter includes: id) and: [(self.journal task: task) isNil]
     ]
     (wished or: [new]) ifTrue: [
       (self
@@ -862,10 +888,14 @@ typed Server subclass: Dispatcher
         ) signal
       ]
 
-  /// Every open task, oldest first.
+  /// Every open task, oldest first. A `StatusJob` asks them, so that one which hangs holds up
+  /// neither this actor nor the answer about the others; such a one has the phase `#silent`.
   status -> List(TaskStatus) =>
-    (self.journal openTasks collect: [:state | self statusOf: state])
-      sort: [:a :b | a taskId < b taskId]
+    states := self.journal openTasks sort: [:a :b | a taskId < b taskId]
+    asked := states collect: [:state | {self statusOf: state, self actorOf: state taskId}]
+    waiter := self deferReply
+    StatusJob spawn collect: asked for: waiter!
+    #()
 
   /// The names of the dashboards that the settings ask for.
   wantedDashboards -> List(Symbol) =>
@@ -892,6 +922,7 @@ typed Server subclass: Dispatcher
     ]
     unknown ++ stray
 
+  /// What there is to say of a task without asking it.
   statusOf: state :: TaskState -> TaskStatus =>
     id := state taskId
     blank := TaskStatus
@@ -924,9 +955,7 @@ typed Server subclass: Dispatcher
         |> withAction: ServerAdvice lookInTheLog
         |> withCause: #other
     ]
-    task := self.tasks at: id ifAbsent: [nil]
-    task isNil ifTrue: [^blank]
-    [task status] on: Error do: [:_ | blank]
+    blank
 
   checkOpen: id :: String selector: selector :: Symbol -> Nil =>
     state := self.journal task: id
@@ -971,7 +1000,7 @@ typed Server subclass: Dispatcher
   /// run is of a harness that gets no agent now. `retried` if a person asked for
   /// the task to go on.
   wantSlot: id :: String harness: harness :: String retried: retried :: Boolean -> Nil =>
-    self.harnesses := self.harnesses at: id put: harness
+    self keep: id as: ((self entry: id) withHarness: harness)
     self pausesNow: (self.pauses wants: id harness: harness retried: retried)
     (self isBlocked: id) ifTrue: [self.running := self.running reject: [:r | r =:= id]]
     ((self.queue includes: id) or: [self.running includes: id])
@@ -995,10 +1024,10 @@ typed Server subclass: Dispatcher
     nil
 
   isBlocked: id :: String -> Boolean =>
-    self.pauses blocks: id harness: (self.harnesses at: id ifAbsent: [""])
+    self.pauses blocks: id harness: (self entry: id) harness
 
   isBlocked: id :: String by: harness :: String -> Boolean =>
-    (self.harnesses at: id ifAbsent: [""]) =:= harness and: [self isBlocked: id]
+    (self entry: id) harness =:= harness and: [self isBlocked: id]
 
   /// The task is about to be held, since nobody is signed in to `harness`.
   signedOut: id :: String of: harness :: String -> Nil =>
@@ -1018,12 +1047,12 @@ typed Server subclass: Dispatcher
     self.pauses := next
     ended do: [:harness |
       Logger info: "agents are started for {harness} again"
-      self.tasks do: [:task :: Task | task goOnAfterSignIn: harness!]
+      self tellAll: [:task :: Task | task goOnAfterSignIn: harness!]
     ]
     nil
 
   grant: id :: String -> Nil =>
-    task := self.tasks at: id ifAbsent: [nil]
+    task := self actorOf: id
     task isNil ifFalse: [task slotGranted!]
     nil
 
@@ -1052,7 +1081,7 @@ typed Server subclass: Dispatcher
       missions isNil ifFalse: [missions found: found!]
       ^nil
     ]
-    task := self.tasks at: id ifAbsent: [nil]
+    task := self actorOf: id
     task isNil ifFalse: [task dependency: found!]
     nil
 
@@ -1184,12 +1213,11 @@ typed Server subclass: Dispatcher
     ]
 
   watch: task :: Task as: id :: String -> Nil =>
-    self.tasks := self.tasks at: id put: task
-    self.startedAt := self.startedAt at: id put: self now
+    self keep: id as: ((self entry: id) withActor: task |> withStartedAt: self now)
     ref := [task monitor] on: Error do: [:_ | nil]
     ref isNil ifTrue: [^self crashed: id]
     self.monitors := self.monitors at: ref put: id
-    (self.cancels includesKey: id) ifTrue: [self tellCancel: id to: task]
+    (self entry: id) isCancelled ifTrue: [self tellCancel: id to: task]
     nil
 
   handleInfo: msg :: Object -> Nil =>
@@ -1214,29 +1242,21 @@ typed Server subclass: Dispatcher
     id := self.monitors at: ref ifAbsent: [nil]
     id isNil ifTrue: [^nil]
     self.monitors := self.monitors removeKey: ref
-    self.tasks := self.tasks removeKey: id
-    self.keys := self.keys removeKey: id
-    self.newAfters := self.newAfters removeKey: id
+    self keep: id as: (self entry: id) withoutActor
     self releaseSlot: id
-    self.harnesses := self.harnesses removeKey: id
     self pausesNow: (self.pauses gone: id)
     self.awaited := self.awaited task: id waitsFor: #()
     self dispense
     // Others may wait for this one, and it may be over.
     self lookAtAwaited
-    reason =:= #normal ifTrue: [
-      self.crashes := self.crashes removeKey: id
-      self.startedAt := self.startedAt removeKey: id
-      ^self tellWaitersOf: id
-    ]
-    self crashed: id
+    reason =:= #normal ifFalse: [^self crashed: id]
+    waiters := (self entry: id) cancelWaiters
+    self forget: id
+    self tell: waiters howItEnded: id
 
   /// Answers those who asked to cancel a task that is over by now. Only this
   /// actor does, since a second answer would stay in the caller's mailbox.
-  tellWaitersOf: id :: String -> Nil =>
-    waiters := self.cancels at: id ifAbsent: [#()]
-    self.cancels := self.cancels removeKey: id
-    self.cancellers := self.cancellers removeKey: id
+  tell: waiters :: List(ReplyTo) howItEnded: id :: String -> Nil =>
     waiters isEmpty ifTrue: [^nil]
     state := [self.journal task: id] on: Error do: [:_ | nil]
     how := state isNil ifTrue: [nil] ifFalse: [state terminalKind]
@@ -1247,13 +1267,11 @@ typed Server subclass: Dispatcher
     nil
 
   crashed: id :: String -> Nil =>
-    self.tasks := self.tasks removeKey: id
-    lived := self now - (self.startedAt at: id ifAbsent: [self now])
-    before := lived > Dispatcher crashWindowMs
-      ifTrue: [0]
-      ifFalse: [self.crashes at: id ifAbsent: [0]]
+    entry := (self entry: id) withoutActor
+    lived := self now - (entry startedAt ifNil: [self now])
+    before := lived > Dispatcher crashWindowMs ifTrue: [0] ifFalse: [entry crashes]
     count := before + 1
-    self.crashes := self.crashes at: id put: count
+    self keep: id as: (entry withCrashes: count)
     count > Dispatcher maxCrashes
       ifTrue: [^self hold: id because: "its actor crashed {count} times in a row"]
     Logger warning: "task {id}: its actor crashed; starting it again"
@@ -1266,12 +1284,12 @@ typed Server subclass: Dispatcher
     self.broken := self.broken add: id
     Logger error: "task {id} is held: {why}; retry or cancel it"
     err := self unavailable: "task {id} is not cancelled: {why}; try again" selector: #cancel:
-    (self.cancels at: id ifAbsent: [#()]) do: [:waiter | waiter replyError: err]
-    self.cancels := self.cancels removeKey: id
-    self.cancellers := self.cancellers removeKey: id
+    entry := self entry: id
+    entry cancelWaiters do: [:waiter | waiter replyError: err]
+    self keep: id as: entry withoutCancel
     nil
 
   relaunch: id :: String -> Nil =>
-    ((self.tasks includesKey: id) or: [self.broken includes: id]) ifTrue: [^nil]
+    ((self entry: id) isUp or: [self.broken includes: id]) ifTrue: [^nil]
     (self launch: id with: #{}) ifFalse: [self crashed: id]
     nil

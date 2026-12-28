@@ -1,0 +1,67 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// StatusJob — asks tasks how they are, all at once and in a process of its own, and gives the
+/// answer to who asked the `Dispatcher`. So one task that hangs costs that caller a moment, and
+/// holds up nobody else. It ends after its one answer.
+typed Actor subclass: StatusJob
+
+  /// How long the tasks have for their answers. A call to the dispatcher times out after 5 s.
+  class waitMs -> Integer => 2500
+
+  /// The same for one that is asked just before such a call times out.
+  class lastWaitMs -> Integer => 500
+
+  /// Answers `waiter` with a status for each of `asked`, in that order. A pair has what there is
+  /// to say without the task, and its actor or nil.
+  collect: asked :: List(Tuple(TaskStatus, Task | Nil)) for: waiter :: ReplyTo -> Nil =>
+    up := asked flatMap: [:each |
+      {_, task} := each
+      task isNil ifTrue: [#()] ifFalse: [#(task)]
+    ]
+    // The answers come in the order of the blocks, whichever is ready first.
+    found := Parallel all: (up collect: [:task :: Task | [task status]]) timeout: StatusJob waitMs
+    waiter
+      reply: (asked collect: [:each |
+        {known, task} := each
+        task isNil
+          ifTrue: [known]
+          ifFalse: [
+            answer := found first
+            found := found rest
+            self statusIn: answer or: known
+          ]
+      ]
+      )
+    self stop
+    nil
+
+  /// One that is just ending or crashing has no answer either, but that comes at once.
+  statusIn: answer :: Result(TaskStatus, Exception) or: known :: TaskStatus -> TaskStatus =>
+    answer match: [
+      Result ok: status -> status;
+      Result error: e ->
+        e kind =:= #timeout
+          ifTrue: [
+            known withPhase: #silent
+              |> withReason: "its actor doesn't answer"
+              |> withAction: ServerAdvice lookInTheLog
+          ]
+          ifFalse: [known]
+    ]
+
+  /// Tells `waiter`, who wanted the task `id` cancelled, that this is not recorded yet, and why.
+  overdue: id :: String of: task :: Task | Nil for: waiter :: ReplyTo -> Nil =>
+    why := task isNil
+      ifTrue: [nil]
+      ifFalse: [
+        (Parallel all: #([task status reason]) timeout: StatusJob lastWaitMs) first valueOr: nil
+      ]
+    err :: Error := FactoryError
+      kind: #resource_error
+      class: #Dispatcher
+      selector: #cancel:
+      hint: "the agent of task {id} is stopped, but the cancel is not recorded yet: {why ifNil: ["the journal has not confirmed it"]}. It will be once the journal can be written. If the service is restarted before that, the task goes on: cancel it again"
+    waiter replyError: err
+    self stop
+    nil
