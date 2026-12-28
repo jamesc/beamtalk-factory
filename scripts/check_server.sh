@@ -205,7 +205,7 @@ first() {
   check "by the server's name too" as_agent "python3 -m http.server --bind 0.0.0.0 18098 >/dev/null 2>&1 & sleep 1; curl -sS -m 5 -o /dev/null http://\$(uname -n):18098/; s=\$?; kill \$!; exit \$s"
   check "a user in the group docker is refused" refuses_docker
   check "a second setup is quick and changes nothing" timeout 90 factory-server --yes setup
-  check "the trial of the sign-in says what it needs first" grep -q "first: sudo" <(factory-server try-sign-in tools 2>&1)
+  check "the trial of the sign-in asks before it installs anything" grep -q "Do that now? Run it in a terminal" <(factory-server try-sign-in tools 2>&1 </dev/null)
   check "agents can't change what runs" not runuser -u factory -- touch /opt/factory/current/x
 
   echo "== keys"

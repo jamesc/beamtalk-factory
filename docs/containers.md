@@ -612,7 +612,7 @@ On your own computer, where there is a browser:
 claude setup-token
 ```
 
-On a server that `factory-server` has set up, it is [four lines](server.md#try-claudes-sign-in-in-a-container). Elsewhere, as the user of the service, in a clone of this repository:
+On a server that `factory-server` has set up, it is [one line](server.md#try-claudes-sign-in-in-a-container). Elsewhere, as the user of the service, in a clone of this repository:
 
 ```bash
 sudo apt install podman uidmap catatonit                 # if they aren't there
