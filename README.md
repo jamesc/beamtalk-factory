@@ -2209,6 +2209,13 @@ lets in the logins that you name, on a second port, and nobody else.
 - **Never point `tailscale serve` or Funnel at the first port**, 8630. The factory refuses requests with
   the headers that these add, but that port has no login.
 
+### On a server
+
+A script sets up an Ubuntu server for the factory and keeps it running: with systemd, keys that
+only root can read, the dashboard through Tailscale, updates and the way back, a cleanup and a
+backup each night, and a warning before the disk is full. [docs/server.md](docs/server.md) is its
+guide. It also says what isn't safe about it yet.
+
 ### On your own machine
 
 - **Your own settings of Claude Code don't count for agents**: not your
