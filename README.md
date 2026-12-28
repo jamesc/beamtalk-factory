@@ -2031,8 +2031,10 @@ it, and what they may do. Nothing can be changed there: the definition stays in 
 - **the definition**: whether the files as they are now are in use, and since when. If a change of
   them is refused, the page says so and shows the version that open tasks go on with. If there is
   none, it shows as much of the files as can be read;
-- **the way of a task** through the stages: who does each, what they are told, when you are asked,
-  the entry and exit checks, and where it can go next;
+- **the way of a task** through the stages: who does each, and in the box of each its *Instructions*,
+  *Input* and *Output*, the *Checks before starting* (`entryChecks`) and *before moving on* (`exitChecks`), the *Results* that its agent
+  can give, each with where it leads, and what it *Asks you*. A stage without results has *Then*, the ways on. A text with a line at its side is
+  quoted from the definition, and most of those are written for the agent;
 - **the workers**: harness, model, MCP servers, skills, plugins, instructions, and what each may do
   by the permissions file; and where the service may push;
 - **what is imported**, at which commit, and whether it is fetched;
@@ -2056,8 +2058,11 @@ split into those: its name is above its part of the bar, and theirs are below it
 and what is still to come is hollow. Stages deeper than that aren't shown, but the one under way is named, as in
 `middle: two`. In lists, in the inbox and on a phone there are only the stages of the blueprint itself, and the
 one under way is named with them: `triage: look`. Below that is its question, if it has one, with the way
-to the inbox, what goes on [right now](#the-command-willow), and what has happened: a line for each stage, way back, check, question and answer,
-with who and when. Beside it are the pull request, the branch, what the task waits for and holds up, and its
+to the inbox, what goes on [right now](#the-command-willow), and what has happened. On the left is the stage, once for as long as the task is in it; if it comes back, that is a
+new block (`2nd time`). Then comes who: the agent of the stage by its name, the foreman (the agent that checks results and picks the next stage), the service, you or
+the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
+[checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
+found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what the task waits for and holds up, and its
 tokens. Below a check that did not pass are the last lines that it printed, and a link to all that the
 journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
