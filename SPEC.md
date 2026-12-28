@@ -293,6 +293,8 @@ CheckEnded        stage, command, directory, result (passed, failed or notRun), 
                   Both have "entry" if the check is one before the stage begins
 ImagesChosen        images: the ids of the images that its containers have, by name
 EntryChecksSkipped  stage, why: a worker had changed the code before
+IssuesRead        stage, attempt, issues: name, checksum, and the text if it is new, or why it
+                  could not be read
 ResultChecked     stage, attempt, verdict, by (service or foreman), decision (accept, back, owner,
                   unusable or notRun), reason, what was checked out; by the foreman also its
                   points, the findings it doubts or misses, the evidence with size and checksum,
@@ -1026,6 +1028,12 @@ after a retry the agent goes on in its session.
    findings that it doubts and adds those it misses; the verdict follows from what is left.
 3. *The checks of the verdict:* commands as in "Exit checks", then the pull request. If one ran on another commit than was looked at, all
    begins again. If the pull request is merged meanwhile, `whenMerged` says where that leads.
+
+*The issue* (`ReadIssues`, `IssueReader`) comes before each attempt at a stage with a result, if the definition has a worker with
+`factory-tracker`. The names are those in the text of the task, five at most, and once the issue is settled only that one. The text goes into the prompt as a
+quote. `IssuesRead` keeps it, and only its checksum if the task has had the same text before. An issue that can't be read is said in the
+prompt; if the tracker can't be reached, the service tries again and then holds the task. The foreman gets the text as it is when it
+checks, and is told if that isn't the one the worker had.
 
 *The service's own look* (`ResultLook`) holds the result against what the service can see:
 

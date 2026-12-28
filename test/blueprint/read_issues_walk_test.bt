@@ -1,0 +1,100 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// When a walk wants issues read, which ones, and what an agent gets of them.
+TestCase subclass: ReadIssuesWalkTest
+
+  result: gives leadsTo: stage =>
+    #{
+      "result" => #{
+        "gives" => gives,
+        "verdicts" => #(#{"name" => "ok", "stage" => stage, "gate" => nil, "when" => "It is so."})
+      }
+    }
+
+  /// `look` proposes what `record` writes, then comes `plan`. Without results if not `checked`.
+  walk: checked =>
+    with := [:gives :stage | checked ifTrue: [self result: gives leadsTo: stage] ifFalse: [#{}]]
+    write := #{"issueWrite" => #{"proposal" => "look", "duplicate" => nil, "plan" => nil}}
+    look := with value: "task" value: "record"
+    plan := with value: "plan" value: "end"
+    made := GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "look"
+      stages: #(
+        GraphFixture leaf: "look" worker: "triager" to: "record" with: look,
+        GraphFixture leaf: "record" worker: "clerk" to: "plan" with: write,
+        GraphFixture leaf: "plan" worker: "planner" to: "end" with: plan
+      )
+    )
+    made withRequest: "Fix ENG-7, see ENG-9 and ENG-7 again"
+
+  looked =>
+    "Seen.\n```issue\n\{""issue"": ""ENG-7""}\n```\n```json\n\{""verdict"": ""ok"", ""task"": ""An export.""}\n```"
+
+  planned =>
+    "Step 1.\n```json\n\{""verdict"": ""ok"", ""files"": \{""change"": [], ""new"": []}}\n```"
+
+  play: walk with: more =>
+    script := #{"stage look" => #(self looked), "stage record" => #("Written.")}
+    WalkPlayer play: walk script: (script merge: more)
+
+  read: log => log select: [:line | line startsWith: "read "]
+
+  /// All names at first, and only the task's own once a proposal has said which that is.
+  testEachStageWithAResultGetsWhatThereIs =>
+    texts := #{
+      "issues look" => #("As CSV."),
+      "issues plan" => #("As CSV."),
+      "stage plan" => #(self planned)
+    }
+    #[log, events, walk, prompts] := self play: (self walk: true) with: texts
+    self assert: (self read: log) equals: #("read ENG-7, ENG-9 for look", "read ENG-7 for plan")
+    self assert: walk next class equals: FinishTask
+    #(look, plan) := prompts select: [:p | p includesSubstring: "> As CSV."]
+    self assert: (look includesSubstring: "# The issue ENG-9, as the tracker had it")
+    self assert: (plan includesSubstring: "# The issue ENG-7, as the tracker had it")
+    self deny: (plan includesSubstring: "# The issue ENG-9")
+    self assert: (events count: [:e | e kind =:= #IssuesRead]) equals: 2
+
+  testWithoutResultsNothingIsRead =>
+    #[log, _, _, prompts] := self
+      play: (self walk: false)
+      with: #{"issues look" => #("As CSV."), "stage plan" => #("Step 1.")}
+    self assert: (self read: log) equals: #()
+    self deny: (prompts anySatisfy: [:p | p includesSubstring: "# The issue"])
+
+  /// It may say something else by then.
+  testANewAttemptReadsAgain =>
+    #[_, _, walk, _] := self play: (self walk: true) with: #{"stage look" => #()}
+    self assert: (walk next isKindOf: SendTurn)
+    again := walk applying: (JournalEvent stageEntered: "look" attempt: 2)
+    asked := again next
+    self assert: (asked isKindOf: ReadIssues)
+    self assert: asked attempt equals: 2
+
+  /// An actor from an earlier build has a walk without these.
+  testAWalkOfAnEarlierBuildKnowsNone =>
+    older :: Dynamic := Erlang maps without: #(#issues, #issuesFor) map1: (self walk: true)
+    self assert: older issues equals: #()
+    self assert: older issuesFor equals: nil
+    #[_, _, begun, _] := self play: (self walk: true) with: #{"stage look" => #()}
+    before :: Dynamic := Erlang maps without: #(#issues, #issuesFor) map1: begun
+    self assert: (before next isKindOf: ReadIssues)
+
+  // --- What the journal keeps ---
+  event: issues => JournalEvent issuesRead: "plan" attempt: 1 issues: issues
+
+  testTheSameTextIsKeptOnce =>
+    one := KnownIssue key: "ENG-7" sum: "s1" text: "As CSV." why: ""
+    self
+      assert: (one recordAfter: #())
+      equals: #{"issue" => "ENG-7", "sum" => "s1", "text" => "As CSV."}
+    short := one recordAfter: #(one)
+    self assert: short equals: #{"issue" => "ENG-7", "sum" => "s1"}
+    self assert: (KnownIssue allIn: (self event: #(short)) before: #(one)) equals: #(one)
+    self assert: ((one withSum: "s2") recordAfter: #(one)) size equals: 3
+    gone := KnownIssue key: "ENG-7" sum: "" text: "" why: "it is gone"
+    back := KnownIssue allIn: (self event: #(gone recordAfter: #(one))) before: #(one)
+    self assert: back equals: #(gone)
+    self assert: gone view equals: "The service could not read the issue ENG-7: it is gone"

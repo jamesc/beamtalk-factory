@@ -175,6 +175,10 @@ typed Server subclass: Task
   /// How often in a row its job died.
   state: trackerFailures :: Integer = 0
 
+  // The issues that are being read for the next agent.
+  state: issueReader :: IssueReader | Nil = nil
+  state: issueCall :: PendingCall | Nil = nil
+
   // The exit or entry check.
   state: checkJob :: CheckJob | Nil = nil
   state: checkCall :: PendingCall | Nil = nil
@@ -413,6 +417,7 @@ typed Server subclass: Task
     self.cancelling ifTrue: [^#cancelling]
     (self.run notNil or: [self.pushCall notNil or: [self.checkCall notNil]]) ifTrue: [^#running]
     self trackerCall isNil ifFalse: [^#running]
+    self issueCall isNil ifFalse: [^#running]
     self.waitingFor notNil ifTrue: [^#waiting]
     self openedGate notNil ifTrue: [^#gate]
     self.slot =:= #wanted ifTrue: [#queued] ifFalse: [#starting]
@@ -1048,6 +1053,13 @@ typed Server subclass: Task
       self.trackerJob := nil
       ^self trackerEnded: told
     ]
+    reading := self issueCall
+    read := reading isNil ifTrue: [nil] ifFalse: [reading answerIn: msg]
+    read isNil ifFalse: [
+      self.issueCall := nil
+      self.issueReader := nil
+      ^self issuesAnswered: read
+    ]
     check := self.checkCall
     checked := check isNil ifTrue: [nil] ifFalse: [check answerIn: msg]
     checked isNil ifFalse: [
@@ -1249,8 +1261,8 @@ typed Server subclass: Task
   /// Whether an agent, a check or the service itself is at work for it.
   isWorking -> Boolean =>
     (self.run notNil and: [self.asked notNil or: [self.ending]]) or: [
-      self.pushCall notNil
-        or: [self.checkCall notNil or: [self trackerCall notNil or: [self containerLook notNil]]]
+      jobs := #(self.pushCall, self.checkCall, self trackerCall, self issueCall, self containerLook)
+      jobs anySatisfy: [:job | job notNil]
     ]
 
   /// Makes `position` and `walk` anew, and nothing else: what holds the task, its slot, its run
@@ -1750,6 +1762,7 @@ typed Server subclass: Task
         self
           holdFor: "this version of the service can't check the result of stage '{x stage}' yet"
           action: "use a newer one, or cancel the task";
+      x :: ReadIssues -> self readIssues: x;
       x :: HoldTask -> self hold: x
     ]
     nil
@@ -1976,6 +1989,79 @@ typed Server subclass: Task
       _ -> #()
     ]
 
+  // --- What the issue says ---
+
+  /// So that each agent gets it from the tracker, and not in the words of another agent. Without a
+  /// worker that may read there, the text of the task has to do.
+  readIssues: x :: ReadIssues -> Nil =>
+    self.leaving isNil ifFalse: [^nil]
+    current := [self.store current] on: Error do: [:_ | nil]
+    current isNil
+      ifTrue: [^self waitFor: "no factory definition has loaded from {self.settings root}"]
+    workers := self.walk match: [
+      walk :: BlueprintWalk -> walk workers;
+      _ -> #()
+    ]
+    step :: TrackerStep | Nil := nil
+    workers do: [:worker :: String |
+      (TrackerStep of: worker in: current task: self.taskId settings: self.settings) match: [
+        Result ok: found -> step isNil ifTrue: [step := found];
+        Result error: why -> ^self waitFor: why;
+        _ -> nil
+      ]
+    ]
+    step isNil ifTrue: [^self issuesRead: #()]
+    self.waitingFor := nil
+    reader := IssueReader spawn
+    self.issueReader := reader
+    self.issueCall := PendingCall send: #read:by: to: reader withArguments: #(x names, step)
+    nil
+
+  issuesRead: found :: List(KnownIssue) -> Nil =>
+    before := self.walk match: [
+      walk :: BlueprintWalk -> walk issues;
+      _ -> #()
+    ]
+    self write: (JournalEvent
+      issuesRead: (self stage ifNil: [""])
+      attempt: self stageAttempt
+      issues: (found collect: [:k :: KnownIssue | k recordAfter: before])
+    )
+
+  issuesAnswered: answer :: Result(Dynamic, Exception) -> Nil =>
+    answer match: [
+      Result ok: {#read, found} -> [
+        self.checkFailures := 0
+        self issuesRead: found
+      ] value;
+      Result error: e -> self checkFailed: e of: "the issue of the task could not be read";
+      _ -> nil
+    ]
+    nil
+
+  /// A task that began before this build has none of these.
+  issueReader -> IssueReader | Nil =>
+    (self hasField: #issueReader) ifTrue: [self.issueReader] ifFalse: [nil]
+
+  /// See `issueReader`.
+  issueCall -> PendingCall | Nil =>
+    (self hasField: #issueCall) ifTrue: [self.issueCall] ifFalse: [nil]
+
+  stopReading -> Nil =>
+    reader := self issueReader
+    call := self issueCall
+    self.issueReader := nil
+    self.issueCall := nil
+    call isNil ifFalse: [call cancel]
+    reader isNil ifFalse: [[reader kill] on: Error do: [:_ | nil]]
+    nil
+
+  stageAttempt -> Integer =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk attempt;
+      _ -> 1
+    ]
+
   // --- Exit checks ---
 
   /// Its agent has to be gone, as neither works next to the other. If the operator's
@@ -2052,7 +2138,10 @@ typed Server subclass: Task
       walk :: BlueprintWalk -> walk isEntering ifTrue: ["entry"] ifFalse: ["exit"];
       _ -> "exit"
     ]
-    why := "the {what} check could not be run: {e hint ifNil: [e message]}" take: 1000
+    self checkFailed: e of: "the {what} check could not be run"
+
+  checkFailed: e :: Exception of: what :: String -> Nil =>
+    why := "{what}: {e hint ifNil: [e message]}" take: 1000
     self.checkFailures := self.checkFailures + 1
     lasting := #(#argument_error, #not_found) includes: e kind
     (lasting or: [self.checkFailures >= self.settings maxAttempts])
@@ -2533,6 +2622,7 @@ typed Server subclass: Task
   stopRun -> Nil =>
     self stopPush
     self stopTracker
+    self stopReading
     self stopCheck
     self stopPull
     run := self.run
