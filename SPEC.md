@@ -674,7 +674,8 @@ What a worker starts goes through `Programs`. `LocalPrograms` starts it as the s
 How a task gets there, once the settings are on:
 
 - Before each start of a run or a check, `ContainerLook` asks Podman whether it works for this user, can limit, and has the
-  worker's image and nono's, in the version that `NonoLine` knows. It is an actor of its own, so the task doesn't wait. If
+  worker's image and nono's, in the version that `NonoLine` knows. The worker's has to be made from what the permissions
+  file says; `ImageRegistry` only tells `factory check` whether a published one has a newer `latest`. `ContainerLook` is an actor of its own, so the task doesn't wait. If
   something lacks, the task is held, looks again by itself, and nothing runs outside of a container instead.
 - The id of the image is recorded as `ImagesChosen` before the first start, and the task keeps it to its end.
   `GET /api/service` answers those of all open tasks as `images`, so that `factory image build` deletes none of them.

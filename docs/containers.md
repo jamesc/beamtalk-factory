@@ -276,11 +276,13 @@ the same for everyone and tried before it is published. Building from `setup-clo
   stolen login of the registry changes nothing on your server.
 - **Claude Code and Codex aren't in it**, as Claude Code isn't open source. `factory image build` puts them on top on the server, at the pinned versions, in a small
   layer. For that the image needs `npm`. The trial at the end is the same.
-- **A newer one is your step.** `factory check` says that there is one. A command shows it and takes it over. The service never does.
+- **A newer one is your step.** `factory check` asks the registry, without an account, whether `latest` has another digest than yours. It then shows the
+  command that takes it over, with the new digest. The service never does it by itself. New tasks wait until the image on the server is
+  the one that the permissions file names; those that have begun keep theirs.
 - **A definition only picks a name** from your list, with `dockerImage`, as above.
 
-**The state:** the settings can say it, and `factory image build <name> --from <image>@sha256:…` makes the layer. That `factory check`
-says of a newer one follows. The first image has been there since 2026-12-27. The command made a worker's image from it in 55 s, with a download of
+**The state:** the settings can say it, and `factory image build <name> --from <image>@sha256:…` makes the layer. `factory check` says
+when there is a newer one. The first image has been there since 2026-12-27. The command made a worker's image from it in 55 s, with a download of
 774 MB, and all tools started. It has 2.7 GB instead of 4.7. That was with `fuse-overlayfs`, so without the copy below.
 
 **It is only there for a time.** A digest is deleted after 92 days, except the newest one. An image that you have built goes on
@@ -335,7 +337,8 @@ From that follows:
   for example, is at Cloudflare, which also takes connections on ports such as 8443. On port 443 nono sees which site is asked for. On another
   it would only pass on what the worker sends, perhaps to a site of the worker's choice. So the kernel closes all
   others (tried). This also shuts out plain `http`, and a host whose name leads to a private address, such as a mirror in the
-  company's own network.
+  company's own network. So a registry on another port, such as `git.example.com:8443`, can't be used, also if you list its host. For that
+  nono would have to look into connections to other ports too.
 - **Names only.** The operator lists hosts by name. An address, a port or a pattern such as `*.example.com` is refused.
 - **GitHub isn't on the list.** The service clones and pushes. A dependency from GitHub needs an entry by the operator.
 - **MCP servers with a `url`:** their key gets a placeholder in the same way, but only if the operator listed the host.
