@@ -1,0 +1,53 @@
+name: trial-ci
+on: {push: {branches: [throwaway/bt-7264-ci]}}
+permissions: {contents: read}
+jobs:
+  ci-changed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: set up with Beamtalk's real definition
+        run: |
+          getent hosts $(uname -n); sudo cp own.py /opt/own.py; sudo systemd-run --quiet --wait --pipe -p IPAddressDeny=10.0.0.0/8 python3 /opt/own.py
+          python3 - <<'P'
+          p='server/factory-server'; t=open(p).read()
+          a='@theirs counter reject comment'; assert t.count(a)==1
+          t=t.replace(a,'@theirs counter log prefix \\"FSREJ \\" reject comment')
+          a="  rules=\"table $TABLE\n"; assert t.count(a)==1
+          t=t.replace(a,"  { date +%T.%N; echo \"theirs $theirs\"; ss -Hlntuep; } >>/run/fence.log\n"+a)
+          open(p,'w').write(t)
+          P
+          git config user.name t; git config user.email t@example.com; git commit -qam log
+          sudo cp -r "$PWD" /root/f; sudo git config --system --add safe.directory '*'
+          sudo git -C /root/f checkout -q -B trial
+          sudo mkdir -p /etc/factory; printf 'FACTORY_REPO=/root/f\nFACTORY_REF=trial\nDISK_GB=60\nMEMORY_GB=9\n' | sudo tee /etc/factory/server.conf
+          docker run -d --name web -p 7070:80 nginx:alpine
+          time sudo /root/f/server/factory-server --yes setup || { sudo journalctl -u 'factory*' -o cat --no-pager | tail -40; exit 1; }
+          sudo factory-server check || true
+          getent hosts $(uname -n); cat /etc/hosts; sudo cp own.py /opt/factory/own.py; sudo factory-server run python3 /opt/factory/own.py; sudo factory-server run cat /etc/hosts
+          sudo du -sh /opt/factory /opt/factory/* /srv/factory/home; df -h / /srv/factory
+      - name: ci-changed in the view
+        run: |
+          cat > /tmp/go.sh <<'T'
+          set -e
+          mkdir -p /srv/factory/data/workspaces/t; cd /srv/factory/data/workspaces/t
+          git clone -q https://github.com/jamesc/beamtalk.git; cd beamtalk
+          mkdir -p ../.cargo; printf '[build]\nincremental = false\n' >../.cargo/config.toml
+          git config user.name t; git config user.email t@example.com; mise trust --quiet mise.toml
+          f=$(git ls-files crates | grep 'src/lib.rs$' | head -1); echo '// trial' >>$f
+          f=$(git ls-files runtime/apps/beamtalk_runtime/src | grep 'erl$' | head -1); echo '% trial' >>$f
+          git commit -qam trial; git diff --stat origin/main | cat
+          time just ci-changed
+          T
+          sudo cp /tmp/go.sh /opt/factory/go.sh
+          (while sleep 5; do echo "$(date +%s) $(awk '/^anon /{print int($2/1048576)}' /sys/fs/cgroup/factory.slice/memory.stat) $(df -BM --output=used /srv/factory | tail -1)"; done >/tmp/use.log) &
+          s=0; sudo factory-server run bash /opt/factory/go.sh || s=$?
+          echo "most memory MB:"; sort -k2 -n /tmp/use.log | tail -1; echo "most disk:"; sort -k3 -n /tmp/use.log | tail -1
+          sudo cat /sys/fs/cgroup/factory.slice/memory.events; sudo nft list table inet factory_server | grep counter
+          sudo du -sh /srv/factory/*
+          echo "== rejected"; sudo journalctl -k -o short-precise --no-pager | grep FSREJ | sed -E 's/^(.{15}).*(PROTO=[A-Z]+ SPT=[0-9]+ DPT=[0-9]+).*/\1 \2/' >/tmp/rej; sed -E 's/SPT=[0-9]+ //' /tmp/rej | cut -c8-12,16- | sort | uniq -c
+          for p in $(sed -E 's/.*DPT=//' /tmp/rej | sort -u | head -8); do echo "== port $p"; grep "DPT=$p" /tmp/rej | sed -n '1p;$p'; sudo awk -v p=":$p " '/^[0-9][0-9]:/{t=$0} index($0,p){print t, $0}' /run/fence.log | head -4; done
+          sudo grep -c theirs /run/fence.log
+          exit $s
