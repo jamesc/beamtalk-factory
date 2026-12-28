@@ -1,0 +1,484 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TaskHistory — what has happened to a task, for a person: in which stage, who, and what.
+///
+/// It is a fold of the journal's records beside `TaskStory`, which knows the stages. Who is always
+/// somebody who can do something: the agent of a stage by its name, the foreman, the service, a
+/// person by name or `you`, GitHub or GitLab. A command is a part of what the service did.
+///
+/// The journal has what was found about a result before the end of its stage. A person reads the
+/// result first, at the time when the agent gave it, and then what was found about it.
+///
+/// ## Examples
+/// ```beamtalk
+/// TaskHistory new lines    // => #()
+/// ```
+typed Value subclass: TaskHistory
+  /// The oldest first, and how many lines were left out before that.
+  field: lines :: List(StoryLine) = #()
+  field: hidden :: Integer = 0
+  /// When the task was started and how, such as ` by ann`.
+  field: startedAt :: Integer = 0
+  field: started :: String = ""
+  /// What the agent of a stage has said last, until something is found about it or the stage is
+  /// over: the stage, the text and the time.
+  field: said :: Tuple(String, String, Integer) | Nil = nil
+  /// The stage whose last result has a line, until it is over; or nil.
+  field: told :: String | Nil = nil
+  /// Whether no agent does the work of the stage that was entered last.
+  field: isService :: Boolean = false
+  /// Whether the foreman has just chosen the way, so that it doesn't follow from anything else.
+  field: isChosen :: Boolean = false
+  /// The issues that were read already.
+  field: known :: List(String) = #()
+
+  /// How many lines are kept.
+  class most -> Integer => 80
+
+  class service -> String => "service"
+
+  class foreman -> String => "foreman"
+
+  class checkWord: kind :: #entry | #exit -> String =>
+    kind matchExhaustive: [
+      #entry -> "Checks before starting";
+      #exit -> "Checks before moving on"
+    ]
+
+  /// `before` and `after` are the story without and with `event`.
+  applying: event :: JournalEvent from: before :: TaskStory to: after :: TaskStory -> TaskHistory =>
+    d := event data
+    name := "{(d at: "stage" ifAbsent: [nil]) ifNil: [""]}"
+    base := self retriedIn: event before: before
+    event kind match: [
+      #TaskCreated -> base withStartedAt: event timestamp |> withStarted: (self startIn: d);
+      #RunTurnCompleted -> base turned: d at: event timestamp;
+      #StageEntered ->
+        (base add: (self tellEntered: event before: before) in: (after placeNamed: name))
+          withIsService: (d at: "mode" ifAbsent: [nil]) =:= "service";
+      #ResultChecked -> base checked: event of: name in: before;
+      #StageCompleted ->
+        base completed: event of: name in: before |> withSaid: nil |> withTold: nil;
+      #TransitionChosen ->
+        base add: (self tellBack: event in: before) in: (before placeNamed: "{d at: "from"}")
+          |> withIsChosen: false;
+      #CheckEnded ->
+        base tellingBeforeCheck: event isOnEntry of: name in: before
+          |> checkEnded: event in: (before placeNamed: name) of: before;
+      #IssuesRead -> (base add: (self tellIssues: event) in: (after placeNamed: name)) knowing: d;
+      kind -> [
+        isOver := #(#TaskCompleted, #TaskFailed, #TaskCancelled) includes: kind
+        named := before placeNamed: name
+        // Nobody will look any more at what was said last.
+        here := isOver ifTrue: [base tellingLastIn: before] ifFalse: [base]
+        here
+          add: (self tell: event in: before after: after)
+          in: (isOver ifTrue: [nil] ifFalse: [named ifNil: [before placeNow]])
+      ] value
+    ]
+
+  // --- The lines ---
+  add: line :: StoryLine | Nil in: stage :: StoryStage | Nil -> TaskHistory =>
+    line match: [
+      l :: StoryLine -> self telling: (l withStage: stage);
+      _ -> self
+    ]
+
+  telling: line :: StoryLine -> TaskHistory =>
+    // A stage that is tried again and again is told of once.
+    same := self.lines isNotEmpty and: [
+      last := self.lines last
+      last who =:= line who and: [last what =:= line what and: [last stage =:= line stage]]
+    ]
+    kept := same ifTrue: [self.lines take: self.lines size - 1] ifFalse: [self.lines]
+    self keeping: (kept add: line)
+
+  keeping: all :: List(StoryLine) -> TaskHistory =>
+    over := all size - TaskHistory most max: 0
+    self withLines: (all drop: over) |> withHidden: self.hidden + over
+
+  // --- Results ---
+
+  /// A turn that chose the way, or summed up a stage with stages, gives no result.
+  turned: d :: Dictionary at: at :: Integer -> TaskHistory =>
+    d match: [
+      #{"purpose" => "stage", "stage" => stage :: String, "text" => text :: String} ->
+        self withSaid: {stage, text, at} |> withTold: nil;
+      #{"purpose" => "route"} -> self withIsChosen: true;
+      _ -> self
+    ]
+
+  checked: event :: JournalEvent of: stage :: String in: story :: TaskStory -> TaskHistory =>
+    self tellingResultOf: stage in: story
+      |> add: (self tellChecked: event data at: event timestamp) in: (story placeNamed: stage)
+
+  /// A check before moving on is a check of the result, if the agent of `stage` gives one.
+  tellingBeforeCheck: isOnEntry :: Boolean
+      of: stage :: String
+      in: story :: TaskStory -> TaskHistory =>
+    (isOnEntry or: [(story givesResult: stage) not])
+      ifTrue: [self]
+      ifFalse: [self tellingResultOf: stage in: story]
+
+  tellingLastIn: story :: TaskStory -> TaskHistory =>
+    self.said match: [
+      {stage, _, _} -> self tellingBeforeCheck: false of: stage in: story;
+      _ -> self
+    ]
+
+  /// With a line for what the agent of `stage` has said last, if it has none yet. It is at its
+  /// time: a person may have asked something while the result was checked.
+  tellingResultOf: stage :: String in: story :: TaskStory -> TaskHistory =>
+    self.said match: [
+      {of, message, at} when: [of =:= stage] -> [
+        text := story resultOf: stage in: message
+        line := self resultLine: text by: (story workerOf: stage) at: at in: story
+        placed := line withStage: (story placeNamed: stage) |> withIsResult: true
+        later := self.lines select: [:l :: StoryLine | l at > at]
+        before := self.lines reject: [:l :: StoryLine | l at > at]
+        self keeping: (before add: placed) ++ later |> withSaid: nil |> withTold: stage
+      ] value;
+      _ -> self
+    ]
+
+  resultLine: text :: String
+      by: who :: String
+      at: at :: Integer
+      in: story :: TaskStory -> StoryLine =>
+    all := story shortHashes: text
+    start := Excerpt of: all to: StoryLine size
+    isAll := (Excerpt line: (all take: 5000)) size <= StoryLine size
+    StoryLine who: who what: (start isEmpty ifTrue: ["Done"] ifFalse: [start]) at: at
+      |> withWhole: (isAll ifTrue: [""] ifFalse: [Excerpt plain: (story start: all)])
+
+  tellChecked: d :: Dictionary(String, Object) at: at :: Integer -> StoryLine =>
+    who := (d at: "by") =:= "foreman" ifTrue: [TaskHistory foreman] ifFalse: [TaskHistory service]
+    why := (Excerpt plain: "{d at: "reason"}") trim
+    verdict := (d at: "decision") match: [
+      "accept" -> "Accepted";
+      "back" -> "Sent back";
+      "owner" -> "Leaves it to you";
+      "unusable" -> "Gave an answer that can't be used";
+      _ -> "Could not check it"
+    ]
+    // Nobody has to do anything about what was accepted.
+    (d at: "decision") =:= "accept"
+      ifTrue: [^StoryLine who: who what: verdict at: at |> withWhole: why |> withIsWhy: true]
+    StoryLine who: who what: (why isEmpty ifTrue: [verdict] ifFalse: ["{verdict}: {why}"]) at: at
+
+  /// The line of a result says it already. It gets what the stage hands over, as the owner may
+  /// have dropped a finding since.
+  completed: event :: JournalEvent of: stage :: String in: story :: TaskStory -> TaskHistory =>
+    place := story placeNamed: stage
+    // A stage that holds others has no line: those in it have.
+    (story isKnown: stage) ifFalse: [^self]
+    outputs := event data at: "outputs" ifAbsent: [nil]
+    line := self tellCompleted: outputs of: stage at: event timestamp in: story
+    self.told =:= stage ifFalse: [^self add: line in: place]
+    number := 0
+    last := self.lines
+      inject: 0
+      into: [:found :: Integer :l :: StoryLine |
+        number := number + 1
+        (l isResult and: [l stage =:= place]) ifTrue: [number] ifFalse: [found]
+      ]
+    number := 0
+    self
+      withLines: (self.lines collect: [:l :: StoryLine |
+        number := number + 1
+        number =:= last ifTrue: [l withWhat: line what |> withWhole: line whole] ifFalse: [l]
+      ]
+      )
+
+  tellCompleted: outputs :: Object
+      of: stage :: String
+      at: at :: Integer
+      in: story :: TaskStory -> StoryLine =>
+    text := outputs match: [
+      #{"text" => said :: String} -> said;
+      _ -> ""
+    ]
+    outputs match: [
+      #{"issue" => issue :: Dictionary} -> self tellIssue: issue text: text at: at in: story;
+      #{"pullRequest" => url :: String} ->
+        self resultLine: text by: TaskHistory service at: at in: story
+          |> withLinks: #(self linkTo: url);
+      _ -> [
+        who := self.isService ifTrue: [TaskHistory service] ifFalse: [story workerOf: stage]
+        self resultLine: text by: who at: at in: story
+      ] value
+    ]
+
+  /// What was written to the issue of the task, which is a link.
+  tellIssue: issue :: Dictionary
+      text: text :: String
+      at: at :: Integer
+      in: story :: TaskStory -> StoryLine =>
+    get := [:key :: String |
+      (issue at: key ifAbsent: [nil]) match: [
+        l :: List -> l;
+        _ -> #()
+      ]
+    ]
+    written := get value: "written"
+    failed := get value: "failed"
+    key := "{(issue at: "key" ifAbsent: [nil]) ifNil: [""]}"
+    isSame := written isEmpty and: [failed isEmpty]
+    (isSame and: [key isEmpty])
+      ifTrue: [^self resultLine: text by: TaskHistory service at: at in: story]
+    done := isSame ifTrue: [#("nothing to change")] ifFalse: [written]
+    not := failed isEmpty ifTrue: [#()] ifFalse: [#("not written: {failed join: "; "}")]
+    what := "{(issue at: "tracker" ifAbsent: ["Issue"])} {key}: {(not ++ done) join: "; "}"
+    line := StoryLine
+      who: TaskHistory service
+      what: (Excerpt of: (what replaceAll: "->" with: "→") to: StoryLine size)
+      at: at
+    (issue at: "url" ifAbsent: [nil]) match: [
+      url :: String -> line withLinks: #({key, key, url});
+      _ -> line
+    ]
+
+  /// The address of a pull request as its number.
+  linkTo: url :: String -> Tuple(String, String, String) =>
+    sign := (ForgeTerms pullIn: url) =:= "merge request" ifTrue: ["!"] ifFalse: ["#"]
+    {url, "{sign}{(url split: "/") last}", url}
+
+  // --- Checks ---
+
+  /// Checks that pass one after the other share a line. What a failed one printed is below it.
+  checkEnded: event :: JournalEvent
+      in: place :: StoryStage | Nil
+      of: story :: TaskStory -> TaskHistory =>
+    d := event data
+    kind :: #entry | #exit := event isOnEntry ifTrue: [#entry] ifFalse: [#exit]
+    isPassed := (d at: "result") =:= "passed"
+    command := isPassed
+      ifTrue: [Excerpt of: "{d at: "run"}" to: StoryLine size]
+      ifFalse: [story checkIn: d]
+    last := self.lines isEmpty ifTrue: [nil] ifFalse: [self.lines last]
+    isNext := last notNil
+      and: [last kind =:= kind and: [last stage =:= place and: [last record isEmpty]]]
+    checks := (isNext ifTrue: [last checks] ifFalse: [#()]) add: "{command} {story resultIn: d}"
+    line := self
+      checksLine: kind
+      checks: checks
+      running: false
+      at: event timestamp
+      in: place
+      of: story
+    kept := isNext ifTrue: [self.lines take: self.lines size - 1] ifFalse: [self.lines]
+    self keeping: (kept add: (isPassed ifTrue: [line] ifFalse: [self output: event of: line]))
+
+  checksLine: kind :: #entry | #exit
+      checks: checks :: List(String)
+      running: isRunning :: Boolean
+      at: at :: Integer
+      in: place :: StoryStage | Nil
+      of: story :: TaskStory -> StoryLine =>
+    all := kind =:= #entry ifTrue: [story entryChecksOf: (story place ifNil: [""])] ifFalse: [0]
+    // All of them need no number, unless the last one still runs.
+    isOver := checks size >= all and: [isRunning not]
+    count := (all < 2 or: [isOver]) ifTrue: [""] ifFalse: [" ({checks size} of {all})"]
+    StoryLine
+      who: TaskHistory service
+      what: "{TaskHistory checkWord: kind}: {checks join: ", "}{count}"
+      at: at
+      |> withStage: place
+      |> withKind: kind
+      |> withChecks: checks
+
+  /// Without the line of the checks that `running` goes on with, and that line with it.
+  splitFor: running :: CheckActivity of: story :: TaskStory -> Tuple(TaskHistory, StoryLine) =>
+    self tellingBeforeCheck: running entry of: (story place ifNil: [""]) in: story
+      |> splitLast: running of: story
+
+  splitLast: running :: CheckActivity of: story :: TaskStory -> Tuple(TaskHistory, StoryLine) =>
+    kind :: #entry | #exit := running entry ifTrue: [#entry] ifFalse: [#exit]
+    place := story placeNow
+    last := self.lines isEmpty ifTrue: [nil] ifFalse: [self.lines last]
+    isNext := last notNil
+      and: [last kind =:= kind and: [last stage =:= place and: [last record isEmpty]]]
+    before := isNext ifTrue: [last checks] ifFalse: [#()]
+    kept := isNext ifTrue: [self.lines take: self.lines size - 1] ifFalse: [self.lines]
+    checks := before add: "{Excerpt of: running command to: StoryLine size} is running"
+    {
+      self withLines: kept,
+      self checksLine: kind checks: checks running: true at: Time nowMs in: place of: story
+    }
+
+  /// `line` with the end of what a check printed that did not pass. The error stands there.
+  output: event :: JournalEvent of: line :: StoryLine -> StoryLine =>
+    printed := (event data at: "output" ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+    line withOutput: (Excerpt lastOf: printed lines: 20 to: 2000)
+      |> withRecord: "/tasks/{event taskId}/journal/{event eventId}"
+
+  // --- What else happens ---
+  startIn: d :: Dictionary -> String =>
+    source := "{(d at: "source" ifAbsent: [nil]) ifNil: [""]}"
+    from := (source isEmpty or: [source =:= "manual"])
+      ifTrue: [""]
+      ifFalse: [" ({Excerpt of: source to: StoryLine size})"]
+    d match: [
+      #{"who" => who :: String} -> "{from} {Asker wayOf: who else: "by"}";
+      _ -> from
+    ]
+
+  /// With a line for those who had the task go on since the event before.
+  retriedIn: event :: JournalEvent before: story :: TaskStory -> TaskHistory =>
+    given :: List(Object) := (event data at: "retried" ifAbsent: [nil]) match: [
+      l :: List -> l;
+      _ -> #()
+    ]
+    names := given flatMap: [:a |
+      a match: [
+        #{"who" => who :: String} -> #(self personOf: who);
+        _ -> #()
+      ]
+    ]
+    names isEmpty ifTrue: [^self]
+    line := StoryLine who: (names unique join: ", ") what: "Told it to go on" at: event timestamp
+    self add: line in: story placeNow
+
+  /// Who is meant by `who`, as a journal has it. Without a name it is the one person who can use
+  /// the service.
+  personOf: who :: String -> String =>
+    (who isEmpty or: [who =:= "the service"]) ifTrue: [^TaskHistory service]
+    (Asker isNamed: who) ifTrue: [who] ifFalse: ["you"]
+
+  forgeIn: text :: String -> String =>
+    (ForgeTerms pullIn: text) =:= "merge request" ifTrue: ["GitLab"] ifFalse: ["GitHub"]
+
+  /// Only a new try in the same visit. The line of a stage comes once it has ended.
+  tellEntered: event :: JournalEvent before: story :: TaskStory -> StoryLine | Nil =>
+    name := "{event data at: "stage"}"
+    (story isNewVisitOf: name) ifTrue: [^nil]
+    who := self.isService ifTrue: [TaskHistory service] ifFalse: [story workerOf: name]
+    StoryLine who: who what: "Tried again" at: event timestamp
+
+  /// The way back to an earlier stage.
+  tellBack: event :: JournalEvent in: story :: TaskStory -> StoryLine | Nil =>
+    d := event data
+    to := "{d at: "to"}"
+    (story isBack: to from: "{d at: "from"}") ifFalse: [^nil]
+    reason := "{d at: "reason"}"
+    // Those say nothing that the lines before don't.
+    isPlain := reason =:= RoutingChoice onlyWay
+      or: [reason matchesRegex: "(?s)the (verdict `|(pull|merge) request is not green, ).*"]
+    why := isPlain ifTrue: [""] ifFalse: [": {Excerpt of: reason to: StoryLine size}"]
+    who := (self.isChosen and: [isPlain not])
+      ifTrue: [TaskHistory foreman]
+      ifFalse: [TaskHistory service]
+    StoryLine who: who what: "Back to {story labelOf: to}{why}" at: event timestamp
+
+  /// Only what could not be read, and one that has changed since an agent got it.
+  tellIssues: event :: JournalEvent -> StoryLine | Nil =>
+    issues :: List(Dictionary(String, String)) := event data at: "issues"
+    lines := issues flatMap: [:i |
+      key := i at: "issue"
+      why := i at: "why" ifAbsent: [""]
+      why isEmpty
+        ifFalse: [#("Could not read {key}: {why}")]
+        ifTrue: [
+          ((i includesKey: "text") and: [self.known includes: key])
+            ifTrue: [#("Read {key} again, as it was changed")]
+            ifFalse: [#()]
+        ]
+    ]
+    lines isEmpty ifTrue: [^nil]
+    what := Excerpt of: (lines join: ". ") to: StoryLine size
+    StoryLine who: TaskHistory service what: what at: event timestamp
+
+  knowing: d :: Dictionary -> TaskHistory =>
+    issues :: List(Dictionary(String, String)) := d at: "issues"
+    found := issues select: [:i | i includesKey: "text"] |> collect: [:i | i at: "issue"]
+    self withKnown: (self.known ++ found) unique
+
+  /// The line for an event that isn't about the work of an agent, or nil if it says nothing to a
+  /// person.
+  tell: event :: JournalEvent
+      in: before :: TaskStory
+      after: after :: TaskStory -> StoryLine | Nil =>
+    pair := self pairFor: event in: before after: after
+    pair match: [
+      {who, what} -> StoryLine who: who what: what at: event timestamp;
+      _ -> nil
+    ]
+
+  pairFor: event :: JournalEvent
+      in: before :: TaskStory
+      after: after :: TaskStory -> Tuple(String, String) | Nil =>
+    d := event data
+    get := [:key :: String | "{(d at: key ifAbsent: [nil]) ifNil: [""]}"]
+    start := [:key :: String | Excerpt of: (get value: key) to: StoryLine size]
+    person := self personOf: (get value: "who")
+    service := TaskHistory service
+    event kind match: [
+      // The same question again, since something has happened to the pull request.
+      #GateOpened -> (d includesKey: "closed")
+        ifTrue: [
+          why := get value: "reason"
+          {self forgeIn: why, "The {ForgeTerms pullIn: why} {before withoutAddress: why}"}
+        ]
+        ifFalse: [
+          push := (d at: "push" ifAbsent: [nil]) match: [
+            facts :: Dictionary -> facts;
+            _ -> #{}
+          ]
+          {service, "Asks: {Inbox askOf: push else: (get value: "prompt")}"}
+        ];
+      #GateAnswered -> (d at: "merged" ifAbsent: [false]) =:= true
+        ifTrue: [
+          urls := get value: "answer"
+          {self forgeIn: urls, "The {ForgeTerms pullIn: urls} was merged"}
+        ]
+        ifFalse: [{person, "Answered: {start value: "answer"}"}];
+      #InstructionGiven -> {person, "Told it: {start value: "text"}"};
+      #QuestionAsked -> {person, "Asked: {start value: "text"}"};
+      #StopAsked -> {person, "Asked it to pause after this stage"};
+      #StopEnded -> {person, "Let it continue"};
+      #WentBack ->
+        {person, "Sent it back to {before labelOf: (get value: "to")}: {start value: "reason"}"};
+      #TurnCut -> {service, "Ended the agent's work, as it went far over the token limit"};
+      #TokensAllowed -> {person, "Gave it {TokenCount short: (d at: "more")} more tokens"};
+      #DependencyFound -> {service, "Waited for another task: {start value: "how"}"};
+      #EntryChecksSkipped ->
+        {service, "{TaskHistory checkWord: #entry}: left out, {start value: "why"}"};
+      #ImagesChosen -> {service, "Uses the container image {self imagesIn: d}"};
+      #PullRequestAwaited -> {service, "Waits until the pull request is green"};
+      #PullRequestChecked -> self pullIn: d after: after;
+      #TaskCompleted -> {service, "Done"};
+      #TaskFailed -> {service, "Failed: {start value: "reason"}"};
+      #TaskCancelled -> [
+        reason := start value: "reason"
+        reason =:= "cancelled by a person" ifTrue: [^{person, "Cancelled it"}]
+        {person, "Cancelled it: {reason}"}
+      ] value;
+      _ -> nil
+    ]
+
+  imagesIn: d :: Dictionary -> String =>
+    images :: Dictionary := d at: "images"
+    (images keys sort collect: [:name | "{name} ({"{images at: name}" take: 12})"]) join: ", "
+
+  /// What the service found out about the pull request.
+  pullIn: d :: Dictionary after: after :: TaskStory -> Tuple(String, String) =>
+    why := "{d at: "why"}"
+    pull := "The {ForgeTerms pullIn: why}"
+    what := "{d at: "result"}" match: [
+      "green" -> "{pull} is green";
+      "red" -> [
+        // Without anything to count it is a sentence that begins with the pull request.
+        fault := after fault ifNil: [why]
+        own := "the {ForgeTerms pullIn: why} "
+        "{pull} is not green: {(fault startsWith: own) ifTrue: [fault drop: own size] ifFalse: [fault]}"
+      ] value;
+      "merged" -> "{pull} was merged";
+      "closed" -> "{pull} was closed";
+      "rewritten" -> "The branch was rewritten: {why}";
+      other -> "{other}: {why}"
+    ]
+    {self forgeIn: why, Excerpt of: what to: StoryLine size}

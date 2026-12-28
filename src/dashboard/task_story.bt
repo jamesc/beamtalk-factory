@@ -50,14 +50,8 @@ typed Value subclass: TaskStory
   field: answered :: Integer = 0
   field: answer :: String = ""
 
-  /// What has happened, the oldest first, and how many lines were left out before that.
-  field: lines :: List(StoryLine) = #()
-  field: hidden :: Integer = 0
-  /// What the agent of a stage has said last, until something is found about it or the stage is
-  /// over: the stage, the text and the time.
-  field: said :: Tuple(String, String, Integer) | Nil = nil
-  /// The stage whose last result has a line, until it is over; or nil.
-  field: told :: String | Nil = nil
+  /// What has happened, line by line.
+  field: history :: TaskHistory = TaskHistory new
   /// The address of the pull request that was pushed last, and the branch it is from.
   field: pullRequest :: String | Nil = nil
   field: branch :: String | Nil = nil
@@ -67,54 +61,24 @@ typed Value subclass: TaskStory
 
   class titleSize -> Integer => 100
 
-  /// How many lines are kept.
-  class most -> Integer => 80
-
   /// How much of a stage's output is kept: as a note, and whole for the next question.
   class noteSize -> Integer => 300
 
   class outputSize -> Integer => 4000
 
   applying: event :: JournalEvent -> TaskStory =>
-    again := self retriedIn: event data
-    base := self after: event
-    next := again isNil
-      ifTrue: [base]
-      ifFalse: [base telling: (StoryLine who: "Task" what: again at: event timestamp)]
-    (event kind =:= #ResultChecked and: [next canTellResultOf: "{event data at: "stage"}"])
-      ifTrue: [^next tellingFound: (ResultNote from: event data) of: "{event data at: "stage"}"]
-    (event kind =:= #StageCompleted and: [self hasToldOf: "{event data at: "stage"}"])
-      ifTrue: [^next tellingEndOf: event data from: self]
-    (self tellOf: event data kind: event kind) match: [
-      {who, what} ->
-        next telling: (self output: event of: (StoryLine who: who what: what at: event timestamp));
-      _ -> next
-    ]
-
-  /// `line` with the end of what a check printed that did not pass. The error stands there.
-  output: event :: JournalEvent of: line :: StoryLine -> StoryLine =>
-    event kind =:= #CheckEnded ifFalse: [^line]
-    d := event data
-    (d at: "result") =:= "passed" ifTrue: [^line]
-    printed := (d at: "output" ifAbsent: [nil]) match: [
-      s :: String -> s;
-      _ -> ""
-    ]
-    line withOutput: (Excerpt lastOf: printed lines: 20 to: 2000)
-      |> withRecord: "/tasks/{event taskId}/journal/{event eventId}"
+    next := self after: event
+    next withHistory: (self.history applying: event from: self to: next)
 
   after: event :: JournalEvent -> TaskStory =>
     d := event data
     event kind match: [
       #TaskCreated -> self created: d;
       #StageEntered -> self entered: (d at: "stage");
-      #RunTurnCompleted -> self saidIn: d at: event timestamp;
       #StageCompleted ->
         self completed: (d at: "stage") outputs: (d at: "outputs")
           |> pushed: (d at: "outputs")
-          |> wrote: (d at: "outputs") by: (d at: "stage")
-          |> withSaid: nil
-          |> withTold: nil;
+          |> wrote: (d at: "outputs") by: (d at: "stage");
       #TransitionChosen -> self movedBy: d |> leftFor: (d at: "to");
       #WentBack -> self withMoved: true |> sentBack: (self sentBy: d);
       #PullRequestChecked ->
@@ -151,190 +115,6 @@ typed Value subclass: TaskStory
     text := check output
     text size <= 2000 ifTrue: [check] ifFalse: [check withOutput: (text drop: text size - 2000)]
 
-  // --- What has happened ---
-  telling: line :: StoryLine -> TaskStory =>
-    // A stage that is tried again and again is told of once.
-    same := self.lines isNotEmpty and: [
-      last := self.lines last
-      last who =:= line who and: [last what =:= line what and: [last found isEmpty]]
-    ]
-    kept := same ifTrue: [self.lines take: self.lines size - 1] ifFalse: [self.lines]
-    full := kept size >= TaskStory most
-    self withLines: ((full ifTrue: [kept rest] ifFalse: [kept]) add: line)
-      |> withHidden: self.hidden + (full ifTrue: [1] ifFalse: [0])
-
-  // --- Results that are checked ---
-  // The journal has what was found about a result before the end of its stage. A person reads the
-  // result first, at the time when the agent gave it, and what was found below it.
-
-  /// A turn that chose the way, or summed up a stage with stages, gives no result.
-  saidIn: d :: Dictionary at: at :: Integer -> TaskStory =>
-    d match: [
-      #{"purpose" => "stage", "stage" => stage :: String, "text" => text :: String} ->
-        self withSaid: {stage, text, at} |> withTold: nil;
-      _ -> self
-    ]
-
-  /// Whether the last result of `stage` has a line.
-  hasToldOf: stage :: String -> Boolean =>
-    self.told =:= stage and: [(self lineOf: stage) > 0]
-
-  canTellResultOf: stage :: String -> Boolean =>
-    (self hasToldOf: stage) or: [
-      self.said match: [
-        {of, _, _} -> of =:= stage;
-        _ -> false
-      ]
-    ]
-
-  /// The place of the last result of `stage` among `lines`, or 0.
-  lineOf: stage :: String -> Integer =>
-    (1 to: self.lines size)
-      inject: 0
-      into: [:last :: Integer :n :: Integer |
-        (self.lines at: n) stage =:= stage ifTrue: [n] ifFalse: [last]
-      ]
-
-  /// With `note` below the result that it is about.
-  tellingFound: note :: ResultNote of: stage :: String -> TaskStory =>
-    base := (self hasToldOf: stage) ifTrue: [self] ifFalse: [self tellingResultOf: stage]
-    base
-      changeLineOf: stage
-      by: [:l :: StoryLine |
-        withNote := l withFound: (l found add: note)
-        note isAccepted ifTrue: [withNote withWhole: ""] ifFalse: [withNote]
-      ]
-
-  /// With a line for what the agent of `stage` has said last.
-  tellingResultOf: stage :: String -> TaskStory =>
-    self.said match: [
-      {_, message, at} -> [
-        note := self noteOf: stage
-        text := note isNil ifTrue: [message] ifFalse: [note resultIn: message]
-        short := self tellSaid: stage text: text
-        whole := (Excerpt line: text) size <= StoryLine size
-          ifTrue: [""]
-          ifFalse: [self start: text]
-        line := StoryLine who: (self labelOf: stage) what: short at: at
-          |> withStage: stage
-          |> withWhole: whole
-        self insert: line |> withSaid: nil |> withTold: stage
-      ] value;
-      _ -> self
-    ]
-
-  /// `line` at its time: a person may have asked something while the result was checked.
-  insert: line :: StoryLine -> TaskStory =>
-    later := self.lines select: [:l :: StoryLine | l at > line at]
-    before := self.lines reject: [:l :: StoryLine | l at > line at]
-    all := (before add: line) ++ later
-    over := all size - TaskStory most max: 0
-    self withLines: (all drop: over) |> withHidden: self.hidden + over
-
-  /// The line of the result says it already. It gets what the stage hands over, as the owner may
-  /// have dropped a finding since. `before` is the story without the end.
-  tellingEndOf: d :: Dictionary from: before :: TaskStory -> TaskStory =>
-    stage := "{d at: "stage"}"
-    (before tellCompleted: stage outputs: (d at: "outputs" ifAbsent: [nil])) match: [
-      {_, what} -> self changeLineOf: stage by: [:l :: StoryLine | l withWhat: what];
-      _ -> self
-    ]
-
-  changeLineOf: stage :: String by: block :: Block(StoryLine, StoryLine) -> TaskStory =>
-    place := self lineOf: stage
-    number := 0
-    self
-      withLines: (self.lines collect: [:l :: StoryLine |
-        number := number + 1
-        number =:= place ifTrue: [block value: l] ifFalse: [l]
-      ]
-      )
-
-  /// Who and what, or nil if it says nothing to a person. This story is from before it.
-  tellOf: d :: Dictionary kind: kind :: Symbol -> Tuple(String, String) | Nil =>
-    get := [:key :: String | "{(d at: key ifAbsent: [nil]) ifNil: [""]}"]
-    start := [:key :: String | Excerpt of: (get value: key) to: StoryLine size]
-    from := [:key :: String | Asker wayOf: (get value: key) else: "from"]
-    kind match: [
-      #TaskCreated -> {"Task", "Started ({start value: "source"}){self askerIn: d}"};
-      #StageEntered -> self tellEntered: (get value: "stage");
-      #StageCompleted ->
-        self tellCompleted: (get value: "stage") outputs: (d at: "outputs" ifAbsent: [nil]);
-      #TransitionChosen ->
-        (self isBack: (get value: "to") from: (get value: "from")) not
-          ifTrue: [nil]
-          ifFalse: [
-            {
-              self labelOf: (get value: "from"),
-              "Back to {self labelOf: (get value: "to")}: {start value: "reason"}"
-            }
-          ];
-      // The same question again, since something has happened to the pull request.
-      #GateOpened -> (d includesKey: "closed")
-        ifTrue: [{"Pull request", start value: "reason"}]
-        ifFalse: [
-          push := (d at: "push" ifAbsent: [nil]) match: [
-            facts :: Dictionary -> facts;
-            _ -> #{}
-          ]
-          {"Question", Inbox askOf: push else: (get value: "prompt")}
-        ];
-      #GateAnswered -> {"Answer", "{start value: "answer"} ({from value: "who"})"};
-      #InstructionGiven -> {"Told", "{start value: "text"} ({from value: "who"})"};
-      #QuestionAsked -> {"Question of {get value: "who"}", start value: "text"};
-      #StopAsked -> {get value: "who", "Wants it to stop after this stage"};
-      #StopEnded -> {get value: "who", "Lets it go on"};
-      #WentBack ->
-        {
-          get value: "who",
-          "Sent it back to {self labelOf: (get value: "to")}: {start value: "reason"}"
-        };
-      #TurnCut -> {"Turn ended", "It went far over the budget of the task"};
-      #TokensAllowed ->
-        {get value: "who", "Gave it {TokenCount short: (d at: "more")} more tokens"};
-      #DependencyFound -> {"Waited for", start value: "how"};
-      #CheckEnded -> [
-        isEntry := (d at: "entry" ifAbsent: [false]) =:= true
-        {
-          isEntry ifTrue: ["Entry check"] ifFalse: ["Exit check"],
-          "{self checkIn: d} {self resultIn: d}"
-        }
-      ] value;
-      #EntryChecksSkipped -> {"Entry checks", "Left out: {start value: "why"}"};
-      // Only without its result, such as one from so long ago that its line is gone.
-      #ResultChecked -> [
-        note := ResultNote from: d
-        why := start value: "reason"
-        tail := why isEmpty ifTrue: [""] ifFalse: [": {why}"]
-        {note who, "{self labelOf: (get value: "stage")} {note verdict}{tail}"}
-      ] value;
-      #IssuesRead -> self issuesIn: d;
-      #ImagesChosen -> {"Containers", "Has the image {self imagesIn: d}"};
-      #PullRequestAwaited -> {"Pull request", "Waits until it is green"};
-      #PullRequestChecked -> {"Pull request", self pullIn: d};
-      #TaskCompleted -> {"Task", "Completed"};
-      #TaskFailed -> {"Task", "Failed: {start value: "reason"}"};
-      #TaskCancelled -> {"Task", "Cancelled{self askerIn: d}: {start value: "reason"}"};
-      _ -> nil
-    ]
-
-  /// Nil if there was none to read.
-  issuesIn: d :: Dictionary -> Tuple(String, String) | Nil =>
-    issues :: List(Dictionary(String, String)) := d at: "issues"
-    issues isEmpty ifTrue: [^nil]
-    lines := issues collect: [:i |
-      why := i at: "why" ifAbsent: [""]
-      how := why isEmpty
-        ifTrue: [(i includesKey: "text") ifTrue: ["read"] ifFalse: ["read again, unchanged"]]
-        ifFalse: ["could not be read: {why}"]
-      "{i at: "issue"} {how}"
-    ]
-    {"Issue", lines join: ", "}
-
-  imagesIn: d :: Dictionary -> String =>
-    images :: Dictionary := d at: "images"
-    (images keys sort collect: [:name | "{name} ({"{images at: name}" take: 12})"]) join: ", "
-
   /// The command of an exit check, and where it ran.
   checkIn: d :: Dictionary -> String =>
     directory := "{d at: "directory"}"
@@ -351,18 +131,6 @@ typed Value subclass: TaskStory
       ] value
     ]
 
-  /// What the service found out about the pull request.
-  pullIn: d :: Dictionary -> String =>
-    said := "{d at: "result"}" match: [
-      "green" -> "Is green";
-      "red" -> "Is not green";
-      "merged" -> "Is merged";
-      "closed" -> "Was closed";
-      "rewritten" -> "Its branch was rewritten";
-      other -> other
-    ]
-    "{said}: {Excerpt of: "{d at: "why"}" to: StoryLine size}"
-
   /// How each exit check ended last, a line for each, for the question whether to push
   /// `commit`. One that ran before the last change says less, so that is named.
   checksAt: commit :: String -> String =>
@@ -373,52 +141,45 @@ typed Value subclass: TaskStory
     ]
     lines join: "\n"
 
-  /// Who asked for it, if that was recorded.
-  askerIn: d :: Dictionary -> String =>
-    d match: [
-      #{"who" => who :: String} -> " {Asker wayOf: who else: "by"}";
-      _ -> ""
-    ]
-
-  /// Those who had the task go on since the event before.
-  retriedIn: d :: Dictionary -> String | Nil =>
-    given :: List(Object) := (d at: "retried" ifAbsent: [nil]) match: [
-      l :: List -> l;
-      _ -> #()
-    ]
-    names := (given collect: [:a |
-      a match: [
-        #{"who" => who :: String} -> who;
-        _ -> nil
-      ]
-    ]
-    ) reject: [:who | who isNil]
-    names isEmpty ifTrue: [nil] ifFalse: ["Told to go on by {names join: ", "}"]
-
-  /// Only a new try in the same visit. The line of a stage comes once it has ended.
-  tellEntered: name :: String -> Tuple(String, String) | Nil =>
-    (self.moved or: [(self visitsOf: name) =:= 0])
-      ifTrue: [nil]
-      ifFalse: [{self labelOf: name, "Tried again"}]
-
-  tellCompleted: name :: String outputs: outputs :: Object -> Tuple(String, String) | Nil =>
-    (self visitsOf: name) =:= 0 ifTrue: [^nil]
-    text := outputs match: [
-      #{"text" => said :: String} -> said;
-      _ -> ""
-    ]
-    {self labelOf: name, self tellSaid: name text: text}
-
-  /// The start of `text`, which the stage `name` hands over, with which visit it is.
-  tellSaid: name :: String text: text :: String -> String =>
-    visits := self visitsOf: name
-    start := Excerpt of: (self shortHashes: text) to: StoryLine size
-    said := start isEmpty ifTrue: ["Done"] ifFalse: [start]
-    visits > 1 ifTrue: ["{StageStrip nth: visits}. {said}"] ifFalse: [said]
-
   /// `goesBack:from:`, but not for the way into a stage that holds others: its check says it.
   isBack: to :: String from: from :: String -> Boolean =>
     (self indexOf: from) > 0 and: [self goesBack: to from: from]
+
+  /// Whether the stage `name`, which is about to be entered, isn't only tried once more.
+  isNewVisitOf: name :: String -> Boolean =>
+    self.moved or: [(self visitsOf: name) =:= 0]
+
+  lines -> List(StoryLine) => self.history lines
+
+  /// Where the history has what happens in the stage `name`, or nil if there is no such stage, or
+  /// the task was never in it.
+  placeNamed: name :: String -> StoryStage | Nil =>
+    s := self noteOf: name
+    (s isNil or: [s visits =:= 0]) ifTrue: [^nil]
+    around := s around isEmpty ifTrue: [""] ifFalse: [self labelOf: s around first]
+    StoryStage new: #{#name => s label, #around => around, #visit => s visits}
+
+  placeNow -> StoryStage | Nil => self placeNamed: (self.place ifNil: [""])
+
+  /// The name of the agent that does the work of the stage `name`.
+  workerOf: name :: String -> String =>
+    s := self noteOf: name
+    (s isNil or: [s worker isEmpty]) ifTrue: [name] ifFalse: [s worker]
+
+  /// What the agent of the stage `name` hands over with `message`.
+  resultOf: name :: String in: message :: String -> String =>
+    s := self noteOf: name
+    s isNil ifTrue: [message] ifFalse: [s resultIn: message]
+
+  /// Whether its agent has to say in a given form that it is done, so that this is checked.
+  givesResult: name :: String -> Boolean =>
+    s := self noteOf: name
+    s notNil and: [s form notNil]
+
+  /// How many entry checks the stage `name` has.
+  entryChecksOf: name :: String -> Integer =>
+    s := self noteOf: name
+    s isNil ifTrue: [0] ifFalse: [s entryChecks]
 
   visitsOf: name :: String -> Integer =>
     s := self.stages detect: [:each :: StageNote | each name =:= name] ifNone: [nil]
