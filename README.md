@@ -856,6 +856,9 @@ together may use in 24 hours and in 7 days. One of the two is enough. Without th
 - **`factory budget --more 10M`** adds 10 million at once to both windows, and the waiting tasks go on. It counts for a day in the one, and for a week in
   the other. `factory budget` shows who gave how many more and when, for a week.
 
+With a limit the list of issues on the [dashboard](#the-dashboard) has a line with a bar for the window that is used more. It leads to a
+page with both, with who gave how many more, and with a form for that. The same form is in the inbox once the budget is used up.
+
 `factory budget` works without a limit too: it shows what a day and a week of yours use. Begin with twice that, so that
 the limit is no plan, but stops what runs away, such as a trigger that starts one task after the other.
 
@@ -2053,6 +2056,8 @@ journal has of it, the last 10,000 characters. All of the page comes from the jo
 journal* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage, what the foreman used to check results as `(checks)`, and answers to questions about the
 task as `(questions)`. If a harness didn't report on a turn, the count says `at least`.
+Claude Code also says what its turns cost, by its own estimate, and that is shown as the price. With a subscription nobody bills it.
+The factory has no prices of its own, and no limit is about money.
 
 **The box of a held task** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the check
 if it is held for one. *Your turn: probably this machine* stands there only if a program said something that hardly has another
@@ -2128,7 +2133,7 @@ The same data is JSON, and programs can do there what the command line can:
 An item of the inbox has a `kind`: `push` (may the service push this commit?), `gate` (any
 other gate of the blueprint), `held` (a task that needs you to go on), `mission` (a question
 of a mission), `limit` (a mission that has used up its tasks or tokens), `failed` (a task that failed and
-that nobody has seen yet) or `service` (something is wrong with the service itself, so it has neither `task`
+that nobody has seen yet) or `service` (something is wrong with the service itself, or the budget of the factory is used up, so it has neither `task`
 nor `mission`, and no answers). Its `ask` is the
 question in a line and `question` all of it. `since` says when it was asked, in milliseconds,
 `why`, `facts` and `stages` help to decide, and `answers` has what the factory knows can be
@@ -2139,9 +2144,11 @@ name. If the service can't say all that waits, there is no list, but the status 
 A held task has `held`: `turn` (whose turn it is), `what` (what is wrong, in a line), `why` (all of it, or null if
 `what` is that already) and `steps`. Its item in the inbox has the same `turn`. `reason` and `action` have the service's own words, as before.
 
+`price` is what the harness says that the task cost, such as `$1.25`, or null if it says nothing.
+
 A task with a [token budget](#a-token-budget-for-a-task) has `budget`, else that is null: `limit`, `used`, `percent`, `near` (from 80 % on), `usedUp`,
 `incomplete`, all of it as `text`, whether the task is `held` for it, and what the tokens went to, as lines, in `byStage` and `byRound`.
-In the inbox, `notes` has a line for each task that is near its budget and still goes on, and one for the budget of the factory if that is near or used up.
+In the inbox, `notes` has a line for each task that is near its budget and still goes on, and one for the budget of the factory if that is near. Used up, that is an item.
 
 A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
 
