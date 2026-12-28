@@ -56,7 +56,7 @@ fmt-fix:
 
 # Lint source files
 lint:
-    beamtalk lint
+    beamtalk lint --warnings-as-errors
 
 # Remove build artifacts
 clean:
