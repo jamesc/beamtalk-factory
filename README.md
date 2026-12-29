@@ -2285,7 +2285,8 @@ the start, with the key that the operator's permissions name for the tracker. Th
 a worker that writes to the tracker has no titles.
 
 **Setup** (<http://127.0.0.1:8630/config>) shows what the service does with a task, who does
-it, and what they may do. Nothing can be changed there: the definition stays in its repository. It shows
+it, and what they may do. Nothing can be changed there: the definition stays in its repository.
+Each stage and each agent is one line, which opens on a click. What has a problem is open from the start. It shows
 
 - **what is wrong**, at the top: where, and what to do. That is a definition that can't be used, a
   secret that isn't set, and all else that `status` says;
