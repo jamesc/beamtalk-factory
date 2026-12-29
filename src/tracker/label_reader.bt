@@ -1,0 +1,58 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LabelReader — asks a tracker which issues have some labels and who set them, in a process of its
+/// own, so that nobody waits for the network. It ends after its one answer.
+///
+/// The changes of an issue are read only if something of it was changed since they were read last.
+///
+/// The token never gets into this actor's state or a message.
+typed Actor subclass: LabelReader
+
+  /// Answers `{#labelled, issues}`. `known` are those of the last answer, by name. The settings of
+  /// what was changed last up to `since` aren't wanted; nil wants none.
+  read: names :: List(String)
+      by: permission :: TrackerPermission
+      tracker: tracker :: IssueTracker
+      known: known :: Dictionary(String, LabelledIssue)
+      since: since :: Integer | Nil -> Tuple =>
+    waiter := self deferReply
+    [
+      token := (SecretResolver resolve: permission token) match: [
+        Result ok: value -> value;
+        Result error: _ ->
+          (self
+            problem: #argument_error
+            because: "{permission token} is not set in the environment of the service"
+          ) signal
+      ]
+      issues := (tracker labelled: names in: permission team token: token) unwrap
+      // One that was moved to another team has another name.
+      own := (issues collect: [:i :: LabelledIssue | self filled: i from: known])
+        select: [:i :: LabelledIssue | (IssueProposal teamOf: i key) =:= permission team]
+      wanted := own
+        select: [:i :: LabelledIssue | since notNil and: [i isRead not and: [i changedAt > since]]]
+      read := wanted isEmpty
+        ifTrue: [#()]
+        ifFalse: [(tracker settingsOf: wanted token: token) unwrap]
+      waiter reply: {#labelled, own collect: [:i :: LabelledIssue | self filled: i among: read]}
+    ]
+      on: Error
+      do: [:e |
+        kind :: ExceptionKind := e kind
+        why :: Error := self problem: kind because: (e hint ifNil: [e message])
+        waiter replyError: why
+      ]
+    self stop
+    {#none}
+
+  filled: i :: LabelledIssue from: known :: Dictionary(String, LabelledIssue) -> LabelledIssue =>
+    old := known at: i key ifAbsent: [nil]
+    isSame := old notNil and: [old changedAt =:= i changedAt and: [old labels =:= i labels]]
+    isSame ifTrue: [i withSettings: old settings] ifFalse: [i]
+
+  filled: i :: LabelledIssue among: read :: List(LabelledIssue) -> LabelledIssue =>
+    read detect: [:r :: LabelledIssue | r key =:= i key] ifNone: [i]
+
+  problem: kind :: ExceptionKind because: why :: String -> Exception =>
+    FactoryError kind: kind class: #LabelReader selector: #read:by: hint: why
