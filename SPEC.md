@@ -1070,9 +1070,10 @@ the JSON API, on the task's page (`LiveBox`), in `willow status` and `willow wat
   withheld as well if they begin or end with 4 or more characters of a secret's end or start, or are a part of one,
   since the rest may come later.
 - *Parts of secrets in an output* (`SecretParts`). A program, a limit or the harness can cut a secret in two, and masking finds only whole
-  ones. So a line is left out, with a note in its place, if it has 8 characters in a row of a secret (unless they are only small letters), or if it begins or ends
+  ones. So a line is left out, with a note in its place, if it has 8 characters in a row of a secret (12 if they are only small letters), or if it begins or ends
   with 6 of a secret's end or start. Four are enough in the first and last 3 lines and beside a mark such as `[12 lines truncated]`, where text is
-  likely missing. Not found are shorter parts, a part turned into another form such as Base64, and a secret that nobody declared and that has no known shape.
+  likely missing; of small letters it takes two more. Of an address or a JSON text only what is secret in it counts, by the rules of `SecretForms`. Not found are shorter
+  parts, a part turned into another form such as Base64, and a secret that nobody declared and that has no known shape.
 - *What it costs.* An attempt tells its task at most twice a second and a check once, each time all there is, so nothing
   piles up. An attempt whose mailbox is long gets no notes at all. They are plain messages, which an
   actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader. A log of 500 entries takes about 5 ms to
