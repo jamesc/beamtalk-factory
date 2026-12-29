@@ -68,7 +68,7 @@ typed Server subclass: Dispatcher
   /// What a `MergeJob` is asked now, and for which awaited task.
   state: mergeCall :: PendingCall | Nil = nil
   state: mergeFor :: String = ""
-  /// A `#lookAtAwaited` is on its way.
+  /// Whether `lookAgainAtAwaited` is on its way.
   state: isLookingAgain :: Boolean = false
 
   /// Who wants to know about the tasks of missions; nil until it has asked.
@@ -308,12 +308,10 @@ typed Server subclass: Dispatcher
   /// task with this key, open or over, it is that one. `asker` is who asked for it, or nil if no
   /// person did.
   startRun: key :: AutomationKey by: asker :: Asker | Nil -> String =>
-    look := PendingCall send: #lookNow to: self.store
     self want: (WantedStart new: #{
       #prompt => "",
       #starter => self deferReply,
       #described => false,
-      #look => look,
       #automation => key,
       #asker => asker
     }
@@ -397,16 +395,11 @@ typed Server subclass: Dispatcher
   /// The caller gets its answer later: first the store looks at the definition.
   wish: prompt :: String described: described :: Boolean -> WantedStart =>
     prompt trim isEmpty ifTrue: [self refuse: #start: because: "the prompt is empty"]
-    look := PendingCall send: #lookNow to: self.store
-    WantedStart new: #{
-      #prompt => prompt,
-      #starter => self deferReply,
-      #described => described,
-      #look => look
-    }
+    WantedStart new: #{#prompt => prompt, #starter => self deferReply, #described => described}
 
   want: wanted :: WantedStart -> Nil =>
     self.starts := self.starts add: wanted
+    (self ask: self.store then: #looked:for: withArguments: #(wanted)) lookNow
     nil
 
   /// The id of the open task that asks for the same as `prompt`, or nil.
@@ -450,19 +443,15 @@ typed Server subclass: Dispatcher
       _ -> nil
     ]
 
-  /// Whether `msg` is what the store says for one of the wanted tasks.
-  takeLook: msg :: Object -> Boolean =>
-    self.starts do: [:wanted |
-      answer := wanted look answerIn: msg
-      answer isNil ifFalse: [
-        self.starts := self.starts reject: [:w | w =:= wanted]
-        [self start: wanted looked: answer] on: Error do: [:e | wanted starter replyError: e]
-        ^true
-      ]
-    ]
-    false
+  /// What the store says for `wanted`.
+  looked: answer :: Result(List(LoadError | ValidationError), Exception)
+      for: wanted :: WantedStart -> Nil =>
+    self.starts := self.starts reject: [:w | w =:= wanted]
+    [self start: wanted looked: answer] on: Error do: [:e | wanted starter replyError: e]
+    nil
 
-  start: wanted :: WantedStart looked: look :: Result(Object, Exception) -> Nil =>
+  start: wanted :: WantedStart
+      looked: look :: Result(List(LoadError | ValidationError), Exception) -> Nil =>
     key := wanted mission
     run := wanted automation
     there := key isNil
@@ -686,7 +675,7 @@ typed Server subclass: Dispatcher
         |> withCancelWaiters: (entry cancelWaiters add: waiter)
         |> withCanceller: (entry canceller ifNil: [asker])
       )
-    Timer send: {#cancelOverdue, id, waiter} to: self after: self.cancelNoticeMs
+    (self after: self.cancelNoticeMs) cancelOverdue: id for: waiter
     task := self actorOf: id
     // One that has crashed has no actor; `watch:as:` tells the new one.
     task isNil ifTrue: [self startAgain: id by: #()] ifFalse: [self tellCancel: id to: task]
@@ -904,37 +893,30 @@ typed Server subclass: Dispatcher
   remove: id :: String by: asker :: Asker | Nil -> Boolean =>
     removal := (self entry: id) removal ifNil: [
       self checkRemovable: id
-      call := PendingCall
-        send: #remove:
-        to: RemovalJob spawn
-        withArguments: #(TaskFiles task: id settings: self.settings)
+      call := (self ask: RemovalJob spawn then: #removed:task: withArguments: #(id))
+        remove: (TaskFiles task: id settings: self.settings)
       RemovalUnderWay new: #{#call => call, #asker => asker}
     ]
     waiting := removal withWaiters: (removal waiters add: self deferReply)
     self keep: id as: ((self entry: id) withRemoval: waiting)
     true
 
-  /// Whether `msg` is what a `RemovalJob` says.
-  takeRemoval: msg :: Object -> Boolean =>
-    self entries keys asList do: [:id |
-      entry := self entry: id
-      removal := entry removal
-      answer := removal isNil ifTrue: [nil] ifFalse: [removal call answerIn: msg]
-      (removal isNil or: [answer isNil]) ifFalse: [
-        self keep: id as: (entry withRemoval: nil)
-        [
-          self finish: id removal: removal answer: answer
-          removal waiters do: [:waiter | waiter reply: true]
-        ] on: Error do: [:e | removal waiters do: [:waiter | waiter replyError: e]]
-        ^true
-      ]
-    ]
-    false
+  /// What the `RemovalJob` of the task `id` says.
+  removed: answer :: Result(String | Nil, Exception) task: id :: String -> Nil =>
+    entry := self entry: id
+    removal := entry removal
+    removal isNil ifTrue: [^nil]
+    self keep: id as: (entry withRemoval: nil)
+    [
+      self finish: id removal: removal answer: answer
+      removal waiters do: [:waiter | waiter reply: true]
+    ] on: Error do: [:e | removal waiters do: [:waiter | waiter replyError: e]]
+    nil
 
   /// The files are deleted, or not all of them. Only then does the journal forget the task.
   finish: id :: String
       removal: removal :: RemovalUnderWay
-      answer: answer :: Result(Object, Exception) -> Nil =>
+      answer: answer :: Result(String | Nil, Exception) -> Nil =>
     why := answer match: [
       Result ok: said -> said;
       Result error: e -> e hint ifNil: [e message]
@@ -1252,8 +1234,12 @@ typed Server subclass: Dispatcher
     self askAboutMerge
     (self.awaited isEmpty or: [self.isLookingAgain]) ifTrue: [^nil]
     self.isLookingAgain := true
-    Timer send: #lookAtAwaited to: self after: self.awaited gapMs
+    (self after: self.awaited gapMs) lookAgainAtAwaited
     nil
+
+  lookAgainAtAwaited -> Nil =>
+    self.isLookingAgain := false
+    self lookAtAwaited
 
   lookAt: id :: String -> Nil =>
     // Without an answer it is looked at again soon.
@@ -1316,22 +1302,19 @@ typed Server subclass: Dispatcher
     id isNil ifTrue: [^nil]
     self.awaited := self.awaited withNextAsk: self now + self.awaited gapMs
     self.mergeFor := id
-    self.mergeCall := PendingCall
-      send: #look:forges:permissions:
-      to: MergeJob spawn
-      withArguments: #(self.awaited pulls at: id, self.settings forges, self.settings permissions)
+    self.mergeCall := (self ask: MergeJob spawn then: #merged:)
+      look: (self.awaited pulls at: id)
+      forges: self.settings forges
+      permissions: self.settings permissions
     nil
 
-  /// Whether `msg` is what the code host said.
-  takeMerge: msg :: Object -> Boolean =>
-    call := self.mergeCall
-    answer := call isNil ifTrue: [nil] ifFalse: [call answerIn: msg]
-    answer isNil ifTrue: [^false]
+  /// What the code host says about the task `mergeFor`.
+  merged: answer :: Result(List(PullAnswer), Exception) -> Nil =>
     self.mergeCall := nil
     id := self.mergeFor
     urls := self.awaited pulls at: id ifAbsent: [nil]
     // Nobody waits for it any more.
-    urls isNil ifTrue: [^true]
+    urls isNil ifTrue: [^nil]
     answers := answer match: [
       Result ok: list -> list;
       Result error: e ->
@@ -1343,7 +1326,6 @@ typed Server subclass: Dispatcher
     found := DependencyFinding task: id name: name answers: answers
     self.awaited := self.awaited asked: id at: self now isSure: found isSure
     self found: found
-    true
 
   // --- The actors ---
 
@@ -1382,21 +1364,42 @@ typed Server subclass: Dispatcher
 
   handleInfo: msg :: Object -> Nil =>
     // First, as the death of the store is a #DOWN too.
-    (self takeLook: msg) ifTrue: [^nil]
-    (self takeMerge: msg) ifTrue: [^nil]
-    (self takeRemoval: msg) ifTrue: [^nil]
+    (self isEarlierAnswer: msg) ifTrue: [^nil]
     msg match: [
       {#DOWN, ref, #process, _, reason} -> self down: ref reason: reason;
+      // These three timers come here only if an earlier build set them.
       {#relaunch, id} -> self relaunch: id;
       {#cancelOverdue, id, waiter} -> self cancelOverdue: id for: waiter;
       #recover -> self recover;
-      #lookAtAwaited -> [
-        self.isLookingAgain := false
-        self lookAtAwaited
-      ] value;
+      #lookAtAwaited -> self lookAgainAtAwaited;
       _ -> nil
     ]
     nil
+
+  /// Whether `msg` answers what an earlier build has asked; if so, passes it on.
+  isEarlierAnswer: msg :: Object -> Boolean =>
+    self.starts do: [:wanted |
+      answer := wanted look isNil ifTrue: [nil] ifFalse: [wanted look answerIn: msg]
+      answer isNil ifFalse: [
+        self looked: answer for: wanted
+        ^true
+      ]
+    ]
+    asked := self.mergeCall
+    merged := asked isNil ifTrue: [nil] ifFalse: [asked answerIn: msg]
+    merged isNil ifFalse: [
+      self merged: merged
+      ^true
+    ]
+    self entries keys asList do: [:id |
+      removal := (self entry: id) removal
+      answer := removal isNil ifTrue: [nil] ifFalse: [removal call answerIn: msg]
+      answer isNil ifFalse: [
+        self removed: answer task: id
+        ^true
+      ]
+    ]
+    false
 
   down: ref :: Reference reason: reason :: Object -> Nil =>
     id := self.monitors at: ref ifAbsent: [nil]
@@ -1435,7 +1438,7 @@ typed Server subclass: Dispatcher
     count > Dispatcher maxCrashes
       ifTrue: [^self hold: id because: "its actor crashed {count} times in a row"]
     Logger warning: "task {id}: its actor crashed; starting it again"
-    Timer send: {#relaunch, id} to: self after: (self.settings backoff intervalForAttempt: count)
+    (self after: (self.settings backoff intervalForAttempt: count)) relaunch: id
     nil
 
   /// Leaves the task alone until a person acts, and says so to those who are
