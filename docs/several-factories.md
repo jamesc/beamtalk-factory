@@ -30,7 +30,7 @@ factories:
 by its project in Linear, and says which one it took. For an issue on GitHub or GitLab, `willow start acme/shelf#12`, its repository says it. If none or several fit, nothing starts and you are told what to enter. With one
 factory everything looks as it does now.
 
-**What I recommend**
+**What is recommended**
 
 1. One service that knows several definitions. Not a service for each repository.
 2. Each factory has its own permissions file. It names the repositories that may be fetched and **the keys that the definition may name**. The
@@ -45,18 +45,19 @@ factory everything looks as it does now.
 **What it costs.** Eight steps: two S, four M, two L. After the first two (S, L) two repositories run in one Willow, and you say
 `--factory`. After the fourth it runs by itself on the server.
 
-### Questions for you
+### What the owner decided
 
-1. **Do you trust all repositories on the list alike, until containers are done?** Suggestion: yes, and say so in `docs/server.md`. If you
-   already have one that you trust less, a second Willow with its own user on the same server is a real wall, and costs one more step (M).
-2. **May the server take a new definition from `main` by itself?** Today it needs `sudo factory-server update`. Suggestion: yes, for each
-   repository where you say so in the list, once its branch is protected so that no token on the server can merge into it.
-3. **Is this the right rule for finding the factory: the project in Linear, and the repository of the issue on GitHub and GitLab?** Suggestion: yes, with a
-   label for exceptions. If it is unclear, Willow doesn't guess.
-4. **Should a change to the common base reach all repositories at once?** Suggestion: no. Each names a commit of the base, and takes a newer
-   one with a pull request. That is one merge more for each repository, but a mistake in the base doesn't stop all of them.
-5. **What comes first after step 2: finding the factory from the issue and following `main` (steps 3 and 4), or the common base
-   (5 and 6)?** Suggestion: 3 and 4. The base saves writing, and until then a definition can be copied.
+On 2026-12-29 the owner said yes to this design as recommended, beginning with the security gap (step 1). So:
+
+1. **Until containers are ready, only repositories that are trusted alike go on one list.** `docs/server.md` says so once there is a list. A
+   repository that is trusted less gets a server of its own.
+2. **The server may take a new definition from a protected `main` by itself**, for each repository where the operator allows it with
+   `follow: true`. Everywhere else it takes `factory-server update`, as today.
+3. **The factory is found from the issue:** by its team, project or label in Linear, and by its repository on GitHub and GitLab. If it is
+   unclear, Willow doesn't guess.
+4. **A change to the common base reaches each repository through a pull request of its own.** Each repository names a commit of the base, so
+   a mistake in the base doesn't stop all of them.
+5. **Finding the factory and following `main` (steps 3 and 4) come before the common base (5 and 6).** Until then a definition can be copied.
 
 ---
 
@@ -946,7 +947,7 @@ What needs nothing: the lock, the working copies, the token budget, the limits f
 
 An independent review doubted the design and tried to break out of one factory into another, by reading the code. Its findings are worked in. These points stay:
 
-- **There is no wall before containers.** That is a decision for you (question 1), not something that this design solves.
+- **There is no wall before containers.** The owner decided what goes for until then (point 1 of the decisions); this design doesn't solve it.
 - **What GitHub and GitLab tell a token with few rights about the protection of a branch** wasn't tried.
 - **That Claude Code fills `${CLAUDE_CODE_OAUTH_TOKEN}` into an MCP address** is read from the README and the code, not tried.
 - **The counts are from before pull requests 283, 285 and 286**, which are merged by now. 276, 284, 287 and 288 are still open. Count again before step 2, above all in
