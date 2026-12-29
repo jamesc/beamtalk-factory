@@ -220,6 +220,24 @@ state() {
 as_agent() { factory-server run sh -c "$1"; }
 reach() { as_agent "curl -sS -m 5 -o /dev/null http://$1/"; }
 
+stopgap() {
+  local bin name root
+  root=$(readlink -f /opt/factory/current)
+  bin=$(echo "$root"/erts-*/bin)
+  mkdir "$bin/own"
+  for name in erl erlc escript; do
+    mv "$bin/$name" "$bin/own/$name"
+    cat >"$bin/$name" <<T
+#!/bin/sh
+case "\$PWD/" in
+  /srv/factory/data/workspaces/*) exec /usr/local/share/mise/shims/$name "\$@" ;;
+  *) ERL_ROOTDIR=$root; export ERL_ROOTDIR; exec $bin/own/$name "\$@" ;;
+esac
+T
+    chmod 755 "$bin/$name"
+  done
+}
+
 built() { # task; its check built the project, with the installed Erlang
   local output
   output=$(jq -r 'select(.kind == "CheckEnded") | .data.output' "$JOURNAL/$1.jsonl")
@@ -380,6 +398,10 @@ first() {
   check "and goes on to its end" soon is g-1 TaskCompleted
 
   echo "== update and back"
+  stopgap
+  systemctl restart factory
+  check "the service runs with the stopgap" soon answers
+  check "so does the command" willow status
   before="$(at current) $(at definition)"
   echo x >>$TEST/factory/README.md
   commit factory "Newer"
@@ -390,6 +412,7 @@ first() {
   check "a task that was open still waits" soon is g-2 GateOpened
   was="$(at current) $(at definition)"
   check "back" factory-server --yes back
+  check "the stopgap is still there" sh -c 'ls /opt/factory/current/erts-*/bin/own/erl'
   check "both are as before" [ "$(at current) $(at definition)" = "$before" ]
   check "back once more" factory-server --yes back
   check "both are the newer ones" [ "$(at current) $(at definition)" = "$was" ]
