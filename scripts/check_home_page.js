@@ -138,6 +138,8 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   check("without a script all is there, and it is loaded again", (await plain.content()).includes('http-equiv="refresh"') && await plain.isVisible("#home-tasks li"));
 
   // The first task.
+  // An open page loads itself again after a restart, which may be just when it goes elsewhere.
+  await page.goto("about:blank");
   await tell("show missing", "ready");
   const field = "#first-task textarea";
   await page.goto(url);
@@ -146,6 +148,8 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await picture(page, "first");
   await page.fill(field, "Mend the clock");
   await tell("kill", "killed");
+  // Not before it has noticed, or the next line is true at once.
+  await page.waitForSelector(".offline", { state: "visible" });
   await tell("start", "ready");
   await page.waitForSelector(".offline", { state: "hidden", timeout: 60000 });
   await connected(page);

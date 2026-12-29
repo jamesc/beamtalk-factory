@@ -282,13 +282,14 @@ for a few seconds.
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | tries or resumes in a row without a finished step before a task stops and needs you | 3 |
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it stops and needs you, as it may be going in circles; a retry allows as many again | 50 |
+| `FACTORY_MAX_CHECKS` | [checks](#checks-that-a-stage-has-to-pass) at the same time, of all tasks together | 1 |
 | `FACTORY_NICE` | how far [checks and setup commands](#the-priority-of-checks) stand back for other programs: 0 for the normal priority, 19 for the lowest | 15 |
 | `FACTORY_TASK_TOKENS` | [tokens that a task may use](#a-token-limit-for-a-task) before it stops and needs you, such as `3M` or `500k` | none: no limit |
 | `FACTORY_DAY_TOKENS` | [tokens that all tasks together may use](#a-token-limit-for-all-tasks) in 24 hours before no new step begins, such as `20M` | none: no limit |
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
-| `FACTORY_LIVE_PAGES` | Home and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds | `yes` |
+| `FACTORY_LIVE_PAGES` | Home, the inbox and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds | `yes` |
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
@@ -1094,7 +1095,10 @@ shows that this machine is the cause.
 - **No shell reads the command.** It is words with one space between them. Put pipes, quotes and
   variables into a script or a recipe, and name that.
 - **The environment** is that of a runner's setup commands with the `secrets` of the stage's worker. The
-  token that the service pushes with isn't in it.
+  token that the service pushes with isn't in it. For other variables of the service see [Fewer cores](#fewer-cores-for-a-check).
+- **One check at a time.** Many checks keep all cores busy, so a second task waits until the check of the first has ended. Its page and
+  `status` say *waiting for another check*, and an agent can use its slot meanwhile. `FACTORY_MAX_CHECKS` allows more. Commands that an agent
+  runs itself don't count.
 - **A check that could not run** is not a failed one: the command wasn't found, it took too long,
   or the task has no such repository any more. The task stops and needs you at once, and `status` says why.
   When a check ends, however it ends, all processes that it started are ended too. (On macOS
@@ -1126,6 +1130,24 @@ ps -A -o nice,pid,command | awk '$1 >= 15'
 - **It limits neither memory nor how many processes run.**
 - **On macOS** it is the same `nice`. Willow doesn't use `taskpolicy -b`: that can keep a check on the efficiency cores, where it takes
   much longer.
+
+### Fewer cores for a check
+
+Build tools have settings of their own for how many cores they use, such as `CARGO_BUILD_JOBS` and `NEXTEST_TEST_THREADS`. A check gets no
+variable of the service unless you name it in the [permissions file](#what-agents-may-do):
+
+```yaml
+variables:
+  - CARGO_BUILD_JOBS
+  - NEXTEST_TEST_THREADS
+```
+
+Then set them for the service, for example `CARGO_BUILD_JOBS=6 NEXTEST_TEST_THREADS=6` before the command that starts it, or in
+`/etc/factory/factory.env` on a server. Both need a restart.
+
+- **Who gets them:** checks and setup commands. The agents don't.
+- **They are not secret.** What a check prints of them is shown. One that the definition declares as a secret, or that has a push token in it, isn't
+  passed on.
 
 ### Checks before a stage begins
 
@@ -1172,7 +1194,10 @@ live output and the slot are the same too. Different is what follows from them:
 
 Without more, a stage ends when its agent stops, and the blueprint's worker (the foreman) reads the last message and
 chooses the way on. With `x-willow: result` a stage of an agent ends with a **verdict** from a short list, and
-nothing continues before the service and then the foreman have checked it:
+nothing continues before the service and then the foreman have checked it.
+
+**[Writing `factory.yaml`](docs/definition.md) shows the newer form,** in which each way in `to` has the name of its result. This is the older one, which
+goes on working:
 
 ```yaml
     plan:
@@ -2385,6 +2410,11 @@ a decision is asked for, the page of the task shows what an agent answers, and t
 question shows, with a line that says what was sent for which task. An answer
 belongs to the question that its page showed. If that doesn't need one any more, nothing is sent,
 and the page gives you back what you wrote.
+
+The inbox updates without reloading too, and the question that you are at stays there. A new one waits behind the same button as on
+Home. One that is answered on another device meanwhile says *Doesn't need you any more*, and *Show the next one* leaves it. What
+you type is kept in this tab of your browser until it is sent, also when the connection is lost or the service restarts. If its question is gone by
+then, your words are above the next one, never in its field.
 
 - **A task that failed** stays there until you say *Dismiss* or *Start as a new task*. The second starts a new
   task with the same text, from the first stage. The one that failed stays as it is, with its
