@@ -1072,12 +1072,14 @@ the JSON API, on the task's page (`LiveBox`), in `willow status` and `willow wat
 - *Parts of secrets in an output* (`SecretParts`). A program, a limit or the harness can cut a secret in two, and masking finds only whole
   ones. So a line is left out, with a note in its place, if it has 8 characters in a row of a secret (12 if they are only small letters), or if it begins or ends
   with 6 of a secret's end or start. Four are enough in the first and last 3 lines and beside a mark such as `[12 lines truncated]`, where text is
-  likely missing; of small letters it takes two more. Of an address or a JSON text only what is secret in it counts, by the rules of `SecretForms`. Not found are shorter
+  likely missing; of small letters it takes two more. In an address or a JSON text the names, hosts and plain words that stand in many an
+  output don't count (`SecretValues`); what is secret in one, such as its password, is found whole from 6 characters on, or 9 small letters, as only
+  the whole value is masked. What only looks like such a text counts as a whole. Not found are shorter
   parts, a part turned into another form such as Base64, and a secret that nobody declared and that has no known shape.
 - *What it costs.* An attempt tells its task at most twice a second and a check once, each time all there is, so nothing
   piles up. An attempt whose mailbox is long gets no notes at all. They are plain messages, which an
   actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader. A log of 500 entries takes about 5 ms to
-  draw; a new entry is then about 1.5 kB for the browser with all that changes beside it, and 5 kB when the oldest go. Masking an output takes at most about 0.1 s.
+  draw; a new entry is then about 1.5 kB for the browser with all that changes beside it, and 5 kB when the oldest go. Masking an output takes at most about 0.1 s with the usual few secrets; with dozens of whole key files an attempt or a check needs some seconds once to get ready.
 
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id
