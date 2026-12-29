@@ -59,6 +59,10 @@ check-live:
 check-live-page: build
     node scripts/check_live_page.js
 
+# The same for the home page, with made-up tasks
+check-home-page: build
+    node scripts/check_home_page.js
+
 # Check formatting
 fmt:
     beamtalk fmt-check
