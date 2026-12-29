@@ -86,7 +86,7 @@ Three dots say that a page follows, on which nothing has happened yet.
 ## What goes on right now
 
 *Right now* is the heading while an agent or a check is running, and *What was done last* between two of them. Above the log is *3 of 5 to-dos*,
-with *Now:* and the one under way. The buttons of the log are *To the newest*, *Larger* and *Smaller*. Where something isn't there it
+with *Now:* and the one under way, and *silent for 2 min* if nothing was heard of the agent. The buttons of the log are *To the newest*, *Larger* and *Smaller*. Where something isn't there it
 says why: *Older lines are gone*, *Lines are left out here*, and *a line is left out here: it may have a part of a secret in it*. This
 log is *the log on the page*; *full log* is only what is recorded.
 

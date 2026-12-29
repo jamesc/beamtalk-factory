@@ -711,22 +711,22 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
 
 ### The log on the page of a task
 
-Under *Right now* the page of an open task has a line with what is running and for how long, and below it a log in
+Under *Right now* the page of an open task has a log in
 the order in which things happened: what the agent says, each command after a `$`, and what it read or changed with the
-number of lines. Its to-do list is one line above, *3 of 5 to-dos*, that opens to all of it. A check scrolls there in the same way. A
+number of lines. What is running is its last line, with for how long; if nothing was heard of the agent for a minute, *silent for 2 min* stands above it. Its to-do list is one line above, *3 of 5 to-dos*, that opens to all of it. A check scrolls there in the same way. A
 line with the stage and the agent begins the next part. When a stage has ended, its log stays until the next one has more to show.
 
 - **What a command printed is shown too:** its last 5 lines, and with a click up to 200 lines or 8 kB. That can be anything that a program
   prints. Everybody who may open the page sees it, also with one of the [logins for a phone](#the-dashboard-on-your-phone).
   What is in a file, and what other tools answer, is not shown, only how many lines it was.
-- **Claude Code gives the output of a command only once the command has ended,** and Codex is read in the same way. Until then the line above says what
-  runs and for how long. A check shows its lines as they come.
+- **Claude Code gives the output of a command only once the command has ended,** and Codex is read in the same way. Until then the last line says for how long it has been
+  running. A check shows its lines as they come.
 - **Secrets** that the definition declares are masked, and so is what is shaped like a key. *A line is left out here* stands where a line may have a part of a
   secret in it, for example because the output was cut off in the middle of one. Now and then that hits a harmless line. A secret that nobody declared and that looks like nothing
   special can still be seen.
 - **Nothing of it is kept.** It is only in memory: 500 entries or 256 kB for each task, then the oldest go, and the log says so. It is gone when the task ends or the service restarts.
 - **With [`FACTORY_LIVE_PAGES`](live/README.md)** it scrolls by itself and follows the newest line. If you scroll up it stops, and what you read stays where it is; *To the newest*
-  goes on. *Larger* gives it most of the window. Without that setting the page shows the last 15 entries and loads itself again, as before.
+  goes on. What is running then stands above the log. *Larger* gives it most of the window. Without that setting the page shows the last 15 entries and loads itself again, as before.
 
 ### All that is missing, at once
 

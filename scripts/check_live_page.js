@@ -69,6 +69,9 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   check("the log shows the newest line", (await toEnd()) < 2, `${await toEnd()} px above it`);
   check("text of the agent is no HTML", (await log.locator("b").count()) === 0 && (await log.innerText()).includes("<b>ok</b>"));
   check("what a file has in it is not shown", !(await page.content()).includes("NOT SHOWN"));
+  check("what is under way is said once", !(await page.isVisible(".inlog")));
+  const topOfLog = () => log.evaluate((e) => Math.round(e.getBoundingClientRect().top + scrollY));
+  const place = await topOfLog();
   await log.hover();
   await page.mouse.wheel(0, -260);
   await page.waitForTimeout(300);
@@ -83,13 +86,15 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.waitForTimeout(4000);
   check("what one reads in the log stays where it is", (await seen()) === reading, `${reading}, ${await seen()}`);
   check("while new lines come", (await now(page)) !== newest);
+  check("the log itself stays in its place", (await topOfLog()) === place, `${place}, ${await topOfLog()}`);
+  check("above it is what is under way", await page.isVisible(".inlog"));
   await picture(page, "scrolled-up");
   await log.locator("details").first().evaluate((e) => { e.open = true; });
   await page.waitForTimeout(1500);
   check("an output that is unfolded stays so", await log.locator("details").first().evaluate((e) => e.open));
   await page.click("text='Larger'");
   await page.waitForTimeout(1500);
-  check("it stays larger", (await log.evaluate((e) => e.clientHeight)) > 600 && await page.isVisible("text='Smaller'"));
+  check("it stays larger", (await log.evaluate((e) => e.clientHeight)) > 600 && await page.isVisible("text='Smaller'") && !(await page.isVisible("text='Larger'")));
   await page.click("text='Smaller'");
   await page.click("text='To the newest'");
   await page.waitForTimeout(1500);

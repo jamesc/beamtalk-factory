@@ -18,22 +18,25 @@
     mounted() {
       const list = this.el.querySelector("ol");
       const newest = this.el.querySelector(".newest");
-      const size = this.el.querySelector(".size");
       this.toEnd = () => { list.scrollTop = list.scrollHeight; };
-      this.follow = (on) => { this.follows = on; newest.hidden = on; };
+      // The style shows above the log what is under way while its last line can't be seen.
+      this.follow = (on) => { this.follows = on; newest.hidden = on; this.el.classList.toggle("away", !on); };
       const isAtEnd = () => list.scrollHeight - list.scrollTop - list.clientHeight < 8;
       list.addEventListener("scroll", () => this.follow(isAtEnd()));
       // What one unfolds makes the list longer, and is to be read.
       list.addEventListener("toggle", () => this.follow(isAtEnd()), true);
       newest.addEventListener("click", () => { this.follow(true); this.toEnd(); list.focus({ preventScroll: true }); });
-      size.addEventListener("click", () => {
-        const large = this.el.classList.toggle("large");
-        size.textContent = large ? "Smaller" : "Larger";
+      // The button is above the log and drawn anew each second. The style has its words.
+      this.resize = (event) => {
+        if (!event.target.closest("#log-size")) return;
+        this.el.classList.toggle("large");
         if (this.follows) this.toEnd();
-      });
+      };
+      document.addEventListener("click", this.resize);
       this.follow(true);
       this.toEnd();
     },
+    destroyed() { document.removeEventListener("click", this.resize); },
     beforeUpdate() {
       const list = this.el.querySelector("ol");
       const top = list.getBoundingClientRect().top;
