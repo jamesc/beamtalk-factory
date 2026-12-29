@@ -40,8 +40,8 @@ check-containers: build build-cli
     scripts/check_containers.sh cli/willow
 
 # Set up a server in a container with systemd, and do to it what happens to one. Needs docker
-check-server:
-    scripts/check_server.sh
+check-server *args:
+    scripts/check_server.sh {{args}}
 
 # Try to get past the permissions of an agent, with the real CLIs
 check-permissions: build

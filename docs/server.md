@@ -1,6 +1,6 @@
-# The factory on a server
+# Willow on a server
 
-A script makes an Ubuntu server run the factory for
+A script makes an Ubuntu server run Willow, the factory for
 [Beamtalk](https://github.com/jamesc/beamtalk), and keeps it running: after a crash, after a reboot, and through
 updates. The server can be a fresh one, or one that already runs other apps, in Docker or not. You use the factory from your
 laptop by SSH, and from your phone through Tailscale.
@@ -8,7 +8,7 @@ laptop by SSH, and from your phone through Tailscale.
 ## Read this first: an agent can read the keys
 
 **There are no containers yet, so nothing separates the agents from the service.** An agent runs as the same user,
-`factory`, and can start programs that it wrote itself. So it can read all that the service can: the GitHub token and
+`willow`, and can start programs that it wrote itself. So it can read all that the service can: the GitHub token and
 the Linear keys in the service's environment, Claude's sign-in, and every task's files. It can also answer the questions
 that are meant for you. The permissions file prevents accidents. It is no wall.
 
@@ -41,20 +41,20 @@ What stays: an agent that finds a hole in the kernel can break out of this. It a
 dashboard it reaches. And **another app can reach the factory** in one case: a container with `--network host` can open the
 dashboard's port, and can make up a login on the second port. One in a normal Docker network can reach neither.
 
-If an agent has to reach something of these all the same, put it in `/etc/factory/server.conf` and enter `setup` again:
+If an agent has to reach something of these all the same, put it in `/etc/willow/server.conf` and enter `setup` again:
 `ALLOW_PORTS="5432"` for ports on this machine, `ALLOW_NET="192.168.1.20"` for addresses.
 
 ### What setup changes on the server, and what not
 
-`sudo factory-server look` says it for your server, and changes nothing.
+`sudo willow-server look` says it for your server, and changes nothing.
 
-- **New:** the users `factory` and `factory-build`; the directories under [Where things are](#where-things-are); systemd units whose names begin with `factory`;
-  a table of its own in nftables that counts for these two users only; `willow`, `factory` and `factory-server` in `/usr/local`; one line at the login if there is a warning.
+- **New:** the users `willow` and `willow-build`; the directories under [Where things are](#where-things-are); systemd units whose names begin with `willow`;
+  a table of its own in nftables that counts for these two users only; `willow`, `factory` (the same) and `willow-server` in `/usr/local`; one line at the login if there is a warning.
 - **Packages of Ubuntu that are missing**, such as a C compiler. No package is deleted, and no package source added. Some need a newer version of one that
   is there, the C library for instance, if the server isn't up to date. `look` names them. Update the server yourself before, at a time that suits your apps.
 - **Left alone:** Docker with its networks and rules, your firewall, Tailscale's settings, automatic updates, and the system's Node, Python and Erlang. The agents' tools
-  are in `/opt/factory/local`, and only the agents see them. No service of another app is restarted.
-- **If something is there already** that isn't the script's, such as a user `factory`, it stops before it changes anything. If a port is in use, it takes the next one.
+  are in `/opt/willow/local`, and only the agents see them. No service of another app is restarted.
+- **If something is there already** that isn't the script's, such as a user `willow`, it stops before it changes anything. If a port is in use, it takes the next one.
 
 ## What you need
 
@@ -80,20 +80,20 @@ On the server, as a user who may use `sudo`:
 ```bash
 sudo apt-get update && sudo apt-get install -y git
 sudo git clone https://github.com/jamesc/beamtalk-willow.git /root/beamtalk-willow
-sudo /root/beamtalk-willow/server/factory-server look
+sudo /root/beamtalk-willow/server/willow-server look
 ```
 
 This lists what it would do here: how much disk and memory it takes, which packages, which ports. If you want other sizes, write them down before you continue, for example:
 
 ```bash
-sudo mkdir -p /etc/factory
-printf 'DISK_GB=60\nMEMORY_GB=16\n' | sudo tee /etc/factory/server.conf
+sudo mkdir -p /etc/willow
+printf 'DISK_GB=60\nMEMORY_GB=16\n' | sudo tee /etc/willow/server.conf
 ```
 
 Then:
 
 ```bash
-sudo /root/beamtalk-willow/server/factory-server setup
+sudo /root/beamtalk-willow/server/willow-server setup
 ```
 
 It shows the same list and asks whether to go on. It takes about 3 minutes with a fast connection, and on Ubuntu 26.04 from 7 to 12, as Erlang is compiled there. If it stops in the middle, enter it again: it continues.
@@ -105,35 +105,35 @@ It shows the same list and asks whether to go on. It takes about 3 minutes with 
 1. **Give it the keys.** It asks for each one. Nothing shows while you paste.
 
    ```bash
-   sudo factory-server keys
-   sudo systemctl restart factory
+   sudo willow-server keys
+   sudo systemctl restart willow
    ```
 
-2. **Read the permissions** in `/etc/factory/permissions.yaml`. It is the example of Beamtalk's definition, and says what the agents
+2. **Read the permissions** in `/etc/willow/permissions.yaml`. It is the example of Beamtalk's definition, and says what the agents
    may do and where the service may push.
 3. **See what is missing.** This also asks GitHub, Linear and Claude whether the keys work:
 
    ```bash
-   sudo factory-server check
+   sudo willow-server check
    ```
 
 4. **Put the dashboard on your phone:**
 
    ```bash
-   sudo factory-server remote
+   sudo willow-server remote
    ```
 
    It shows an address and asks before it lets anybody in. If `tailscale serve` already has the port 443 for another app, that stays, and the factory gets a
-   port of its own, such as `https://server.example.ts.net:8443`. `sudo factory-server remote off` turns only the factory's address off. If Tailscale isn't there, it asks
+   port of its own, such as `https://server.example.ts.net:8443`. `sudo willow-server remote off` turns only the factory's address off. If Tailscale isn't there, it asks
    whether to install it. What all this means is in the README, under [The dashboard on your phone](../README.md#the-dashboard-on-your-phone).
 5. **Let it send messages to your phone**, if you want:
 
    ```bash
-   sudo factory-server phone
+   sudo willow-server phone
    ```
 
    It makes a key for that, starts the service again and shows the address to open on the phone. See
-   [Messages to your phone](../README.md#messages-to-your-phone). `sudo factory-server phone off` ends it.
+   [Messages to your phone](../README.md#messages-to-your-phone). `sudo willow-server phone off` ends it.
 6. **Give it the first task:**
 
    ```bash
@@ -144,7 +144,7 @@ It shows the same list and asks whether to go on. It takes about 3 minutes with 
 `willow` is the [command](../README.md#the-command-willow) of the README, and `factory` its older name. On the server it runs as the user of the service, so it
 asks for your password if `sudo` does.
 
-**Codex**, if a worker of the definition uses it: `sudo factory-server run codex login --device-auth` shows an address and a code, which you
+**Codex**, if a worker of the definition uses it: `sudo willow-server run codex login --device-auth` shows an address and a code, which you
 enter on any device. Codex shuts its commands off with a sandbox of its own, which Ubuntu 24.04 doesn't let start. Ubuntu has a profile that allows it, but it counts for every program on the server that uses `bwrap`,
 so the script doesn't switch it on. Beamtalk's workers all use Claude Code and don't need it. If you do:
 
@@ -156,10 +156,10 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 
 ### How much it may take
 
-- **Disk.** `/srv/factory` is a file of a fixed size, used as a disk: two thirds of what is free and at most 200 GB, or what you write as `DISK_GB`. It is taken at once. So the factory can't fill the disk of the
+- **Disk.** `/srv/willow` is a file of a fixed size, used as a disk: two thirds of what is free and at most 200 GB, or what you write as `DISK_GB`. It is taken at once. So the factory can't fill the disk of the
   other apps, nor they the factory's. To make it larger, raise `DISK_GB` and enter `setup` again. It can't be made smaller. If you mount a disk of
-  its own at `/srv/factory` before `setup`, that one is used as it is.
-- **Memory.** `MEMORY_GB` counts for the service, its agents and their compilers together. If they want more, the kernel ends one of *their* programs. That protects the other apps only if so much is really free: `setup` compares the two each time, and offers a smaller limit. `FACTORY_MAX_RUNS` in `/etc/factory/factory.env`
+  its own at `/srv/willow` before `setup`, that one is used as it is.
+- **Memory.** `MEMORY_GB` counts for the service, its agents and their compilers together. If they want more, the kernel ends one of *their* programs. That protects the other apps only if so much is really free: `setup` compares the two each time, and offers a smaller limit. `FACTORY_MAX_RUNS` in `/etc/willow/factory.env`
   says how many agents work at once: count 7 to 8 GB for each. Of checks one runs at a time, unless `FACTORY_MAX_CHECKS` says more.
 - **Processors.** If all are busy, other apps come first: the factory has the weight 20, they have 100. If nobody else wants them, it uses all. `CPU_PERCENT=200` would keep it to two cores at any time.
   For disk speed the same weight is set, but the kernel follows it only with some schedulers, so a build can slow down an app that reads and writes much.
@@ -170,14 +170,14 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 | You want to | Enter |
 |---|---|
 | see what waits for you | `willow status`, or the dashboard |
-| see whether all is well | `sudo factory-server check` |
-| read the log | `sudo journalctl -u factory -f` |
-| restart, stop, start | `sudo systemctl restart factory`, `stop`, `start` |
-| replace a key | `sudo factory-server keys GH_TOKEN`, then restart |
-| change a setting of the factory | edit `/etc/factory/factory.env`, then restart |
-| change a size | edit `/etc/factory/server.conf`, then `sudo factory-server setup` |
-| allow the agents something else | edit `/etc/factory/permissions.yaml`, then restart |
-| try a command as the agents would run it | `sudo factory-server run <command>` |
+| see whether all is well | `sudo willow-server check` |
+| read the log | `sudo journalctl -u willow -f` |
+| restart, stop, start | `sudo systemctl restart willow`, `stop`, `start` |
+| replace a key | `sudo willow-server keys GH_TOKEN`, then restart |
+| change a setting of the factory | edit `/etc/willow/factory.env`, then restart |
+| change a size | edit `/etc/willow/server.conf`, then `sudo willow-server setup` |
+| allow the agents something else | edit `/etc/willow/permissions.yaml`, then restart |
+| try a command as the agents would run it | `sudo willow-server run <command>` |
 
 What it does by itself:
 
@@ -196,7 +196,7 @@ reboot at any time: `sudo reboot`.
 ## Update, and go back
 
 ```bash
-sudo factory-server update
+sudo willow-server update
 ```
 
 takes the newest factory and the newest definition from `main`:
@@ -209,53 +209,80 @@ takes the newest factory and the newest definition from `main`:
 If the definition's example for the permissions has changed, it says so. Yours are never touched.
 
 ```bash
-sudo factory-server back
+sudo willow-server back
 ```
 
 goes back to what ran before, first the definition and then the factory. Once more goes forward again. The tools stay as they are. Three states are kept.
 If a task has records that the older factory doesn't know, that one doesn't start, and the newer one runs on: see "Going back to an older build" under
-[Running](../README.md#running). To stay on a version, put `FACTORY_REF=<commit>` or `DEFINITION_REF=<commit>` in `/etc/factory/server.conf`.
+[Running](../README.md#running). To stay on a version, put `FACTORY_REF=<commit>` or `DEFINITION_REF=<commit>` in `/etc/willow/server.conf`.
 
 **The repository was called `beamtalk-factory` until 2026-12-28.** A server from before that has nothing to change: GitHub forwards the old address, and the next `update`
-brings the script with the new one. Only if you have set `FACTORY_REPO` in `/etc/factory/server.conf`, put `https://github.com/jamesc/beamtalk-willow.git` there. The clone in
+brings the script with the new one. Only if you have set `FACTORY_REPO` in `/etc/willow/server.conf`, put `https://github.com/jamesc/beamtalk-willow.git` there. The clone in
 `/root/beamtalk-factory`, from which the server was set up, can keep its name. Update soon all the same: if there is ever another repository
 with the old name, the old script would build and run what is in that one.
 
 That is only about where the server gets its parts. The factory itself follows no redirect when it pushes or asks GitHub. So if tasks work on this repository, the definition and
-`/etc/factory/permissions.yaml` have to name `jamesc/beamtalk-willow`; restart after that.
+`/etc/willow/permissions.yaml` have to name `jamesc/beamtalk-willow`; restart after that.
+
+### The older names
+
+Until 2026-12-30 everything on a server was called `factory`: the command `factory-server`, the service, the users `factory` and `factory-build`, and the folders. Such a server gets the new names with its next update:
+
+```bash
+sudo factory-server update
+```
+
+It first builds the new version, while the service runs on. Then it asks, writes a backup, and stops the service for some seconds. Open tasks go on; a turn that an agent is in begins again.
+The service starts once with the new names and the same program, and only after that with the newer one. Nothing is deleted, and the users keep their numbers.
+
+- **If it is interrupted**, by Ctrl-C, a power cut or a full disk, enter the same again: it goes on where it was. Until the service has answered once under the new names, the old one starts, also after a reboot. After that it is the new one.
+- **If something else has one of the new names**, such as a user `willow` of yours, it says so and changes nothing. Rename that first.
+- **`back`** afterwards goes back to the older program. The names stay the new ones.
+
+What is where on such a server:
+
+| Older name | Now |
+|---|---|
+| `/etc/factory`, `/opt/factory`, `/var/lib/factory-server`, `/var/backups/factory` | links to the same with `willow` |
+| `/srv/factory` | stays where it is, and `/srv/willow` is a link to it. Working copies, the agents' sessions and Podman's images are known by their whole path, and would not be found elsewhere. For the same reason `FACTORY_DATA` and the home directory of the user `willow` keep the older path |
+| `factory-server` | goes on working, and says the new name the first time |
+| `systemctl restart factory` | works, as the older name leads to the new one. The log from before is under `sudo journalctl -u factory` |
+| the users `factory` and `factory-build` | gone. If you wrote the name into something yourself, such as a rule of `sudo`, put `willow` there |
+
+A backup from before can be restored as any other. The settings `FACTORY_...` and the file `factory.env` have the same names as before on every server.
 
 ## Backup, and restoring
 
-A backup is a file in `/var/backups/factory`: the full logs of all tasks and missions, your settings and permissions, and which versions ran. **It has
+A backup is a file in `/var/backups/willow`: the full logs of all tasks and missions, your settings and permissions, and which versions ran. **It has
 neither the keys nor the working copies.** 14 are kept.
 
 They are on the same machine. If a directory of another one is mounted there, such as a share of a NAS, each backup can go there too:
 
 ```bash
-sudo factory-server backup-to /mnt/share/factory
+sudo willow-server backup-to /mnt/share/willow
 ```
 
-- **It never writes into an empty mount point.** It puts a file `.factory-backups` into the directory, and copies only where it finds that. If the share isn't mounted, the backup stays
+- **It never writes into an empty mount point.** It puts a file `.willow-backups` into the directory, and copies only where it finds that. If the share isn't mounted, the backup stays
   here, `willow status` says so, and the next one brings along what is missing.
 - **Whoever can read the share can read the history**: the texts of your tasks and issues, what the agents wrote and changed, and who answered. Keys are masked in it, as far as the factory
   knows them. Give the directory to one account of the NAS, and let `root` of the server write there (for NFS that is `no_root_squash`, or a directory that `nobody` may write to).
 - **Only backups.** The factory's own disk can't be on a share: the working copies need locks and many small files.
-- `sudo factory-server backup-to off` ends it, and leaves what was copied.
+- `sudo willow-server backup-to off` ends it, and leaves what was copied.
 
 Without a share, copy them to your laptop now and then:
 
 ```bash
-ssh server 'sudo cat /var/backups/factory/$(sudo ls /var/backups/factory | tail -1)' > factory-backup.tar.gz
+ssh server 'sudo cat /var/backups/willow/$(sudo ls /var/backups/willow | tail -1)' > willow-backup.tar.gz
 ```
 
 To put the history back:
 
 ```bash
-sudo factory-server restore /var/backups/factory/<file>
+sudo willow-server restore /var/backups/willow/<file>
 ```
 
-It asks first, and moves the present history to `/srv/factory/data/before-restore-<time>`. The settings of the backup are only laid
-beside yours, in `/etc/factory/restored`. On a new server: `setup`, `keys`, copy the file there, `restore`.
+It asks first, and moves the present history to `/srv/willow/data/before-restore-<time>`. The settings of the backup are only laid
+beside yours, in `/etc/willow/restored`. On a new server: `setup`, `keys`, copy the file there, `restore`.
 
 **Tasks that were open in the backup** continue from where it was made. If the working copy of one is gone, as on a new server, its stage begins again in a new one, without what the agent had changed and
 nobody had pushed. Look at each before you let it continue, and cancel what was finished since.
@@ -263,7 +290,7 @@ nobody had pushed. Look at each before you let it continue, and cancel what was 
 ## Take it away again
 
 ```bash
-sudo factory-server uninstall
+sudo willow-server uninstall
 ```
 
 writes a last backup, and deletes the service, the users, the settings, the keys, the tools, the factory's disk with all tasks, the table in nftables and the factory's address in `tailscale serve`. Then it
@@ -273,18 +300,18 @@ asks whether to delete the packages that setup had installed, too. It leaves the
 
 | Path | What | Who can read | Who can change |
 |---|---|---|---|
-| `/etc/factory/keys.env` | the keys | root | root |
-| `/etc/factory/factory.env` | the factory's settings | all | root |
-| `/etc/factory/permissions.yaml` | what agents may do | root, `factory` | root |
-| `/etc/factory/server.conf` | the script's settings | all | root |
-| `/opt/factory` | versions of the factory and of the definition, the agents' tools | all | root |
-| `/srv/factory/data` | full logs and working copies | `factory` | `factory` |
-| `/srv/factory/home` | the agents' home, with Rust | `factory` | `factory` |
-| `/srv/factory/tmp` | the agents' `/tmp`, emptied at each start | all | all |
-| `/var/lib/factory-server` | the file that is the factory's disk, warnings | root; the warnings all | root |
-| `/var/backups/factory` | backups | root | root |
+| `/etc/willow/keys.env` | the keys | root | root |
+| `/etc/willow/factory.env` | the factory's settings | all | root |
+| `/etc/willow/permissions.yaml` | what agents may do | root, `willow` | root |
+| `/etc/willow/server.conf` | the script's settings | all | root |
+| `/opt/willow` | versions of the factory and of the definition, the agents' tools | all | root |
+| `/srv/willow/data` | full logs and working copies | `willow` | `willow` |
+| `/srv/willow/home` | the agents' home, with Rust | `willow` | `willow` |
+| `/srv/willow/tmp` | the agents' `/tmp`, emptied at each start | all | all |
+| `/var/lib/willow-server` | the file that is the factory's disk, warnings | root; the warnings all | root |
+| `/var/backups/willow` | backups | root | root |
 
-The script's settings, each as `NAME=value` in `/etc/factory/server.conf`:
+The script's settings, each as `NAME=value` in `/etc/willow/server.conf`:
 
 | Name | What | Default |
 |---|---|---|
@@ -306,25 +333,25 @@ The script's settings, each as `NAME=value` in `/etc/factory/server.conf`:
   environment, and an agent that runs as the same user could read that file as well. So it would hide nothing more than a file for root alone,
   which systemd reads before it starts the service.
 - **Beside Docker, not in it.** The factory could be a container among the others. But workers are to run in containers of their own later, and starting those from inside a Docker container needs rights that are
-  nearly those of root. systemd gives the limits that a container would, for files, network, memory and processors, and the user `factory` stays without rights.
-- **Two users.** `factory-build` builds what root then copies to `/opt/factory`. If `factory` did, an agent could change what is
+  nearly those of root. systemd gives the limits that a container would, for files, network, memory and processors, and the user `willow` stays without rights.
+- **Two users.** `willow-build` builds what root then copies to `/opt/willow`. If `willow` did, an agent could change what is
   built. If root did, the build scripts of all packages would run as root.
 - <a id="beamtalks-nightly-build"></a>**Beamtalk's nightly build.** Until Beamtalk 0.12.0 is released, the factory needs [the nightly](../README.md#building). `setup` and `update` download it
-  to `/opt/factory/beamtalk/nightly` each time they build a version of the factory, so you have nothing to install. It is only for building: a
+  to `/opt/willow/beamtalk/nightly` each time they build a version of the factory, so you have nothing to install. It is only for building: a
   version that is built has all that it runs with, and `back` goes back to it as it was. If the newest nightly can't build the factory, `update` ends before
   it changes anything, and the service continues; try again a day later. With 0.12.0 this becomes that release.
-- **What the tools run as.** Beamtalk's own `scripts/setup-cloud.sh` installs them. It runs as root for Erlang and Elixir, and as `factory` for Rust. It is made for a container that is thrown away: it would add package sources, change the `PATH` of all users and
-  delete another Erlang. So it runs with the same view of the disk as the agents, where it can change `/opt/factory/local` only. That stops accidents, not root:
+- **What the tools run as.** Beamtalk's own `scripts/setup-cloud.sh` installs them. It runs as root for Erlang and Elixir, and as `willow` for Rust. It is made for a container that is thrown away: it would add package sources, change the `PATH` of all users and
+  delete another Erlang. So it runs with the same view of the disk as the agents, where it can change `/opt/willow/local` only. That stops accidents, not root:
   **whoever can change `main` of the factory's repository or of Beamtalk can run commands as root here** at the next update.
 
 <a id="containers"></a>
 ## Containers: not yet
 
 *This place is for step 7 of [containers.md](containers.md#steps).* Once workers run in containers, an agent sees neither the keys nor the other tasks. The server then also needs
-Podman, `loginctl enable-linger factory`, a timer that builds the image again, and `NoNewPrivileges=no` in the unit. Then the rules at the top of this page can be looser.
+Podman, `loginctl enable-linger willow`, a timer that builds the image again, and `NoNewPrivileges=no` in the unit. Then the rules at the top of this page can be looser.
 
 What was tried for that, on Ubuntu 24.04 with Docker 28 and Podman 4.9: Podman without root runs beside Docker. The user has a range of its own in `/etc/subuid`, limits for memory work, Docker's rules in the
-firewall don't change, and the containers of both reach the internet. Containers that Podman starts are outside of `factory.slice` unless they are put there, so the limits of this page don't count for them by themselves; those
+firewall don't change, and the containers of both reach the internet. Containers that Podman starts are outside of `willow.slice` unless they are put there, so the limits of this page don't count for them by themselves; those
 of the network do, as they go by the user.
 
 ### Try Claude's sign-in in a container
@@ -338,13 +365,13 @@ token=$(curl -fsS "https://ghcr.io/token?scope=repository:$image:pull" | jq -r .
 digest=$(curl -fsSI -H "Authorization: Bearer $token" -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
   "https://ghcr.io/v2/$image/manifests/latest" | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }')
 echo "$digest"
-sudo factory-server try-sign-in "ghcr.io/$image@$digest"
+sudo willow-server try-sign-in "ghcr.io/$image@$digest"
 ```
 
 The first lines ask the registry which digest `latest` has now; the `token` there is one that it gives to everybody. On 2026-12-28 it was
 `sha256:2636c0b0d30d7f55a7481cf8c0f3bda8134673d54d6332df5ed24f30fe16b9f3`. `latest` itself is refused, as another image could be behind it at any time.
 
-1. **It asks, then prepares Podman:** the packages `podman`, `uidmap` and `catatonit` with what they need, and "lingering", which lets the user `factory` have programs without being logged in.
+1. **It asks, then prepares Podman:** the packages `podman`, `uidmap` and `catatonit` with what they need, and "lingering", which lets the user `willow` have programs without being logged in.
    If `passwd` and `login` are older than `uidmap`, they are updated with it, and stay so.
 2. **It makes the image** `tools` from the published one with Beamtalk's tools: with a fast connection the whole command took 97 seconds, and 5.3 GB of the factory's disk. The service continues meanwhile. A digest is deleted after 92 days, except that of `latest`; all are on the page of
    [beamtalk-dev](https://github.com/jamesc/beamtalk/pkgs/container/beamtalk-dev). `willow image build tools --from jamesc/beamtalk` makes the image without it, in 4 to 10 minutes and with 10 GB. Then it is `try-sign-in tools`.
@@ -353,15 +380,16 @@ The first lines ask the registry which digest `latest` has now; the `token` ther
 To take away only the images and the lingering:
 
 ```bash
-(cd / && sudo -u factory -H env XDG_RUNTIME_DIR=/run/user/$(id -u factory) podman system reset --force)
-sudo loginctl disable-linger factory
+(cd / && sudo -u willow -H env XDG_RUNTIME_DIR=/run/user/$(id -u willow) podman system reset --force)
+sudo loginctl disable-linger willow
 ```
 
 `uninstall` takes all of it away, and asks about the packages.
 
 ## How sure this is
 
-`just check-server` does all of this again, on a machine with Docker, in about 10 minutes, and with `UBUNTU=26.04` before it on that version, in about 15. GitHub runs both each week, and the one on 24.04 for a pull request that changes the script. The agent in it is a small
+`just check-server` does all of this again but for the older names, on a machine with Docker, in about 10 minutes, and with `UBUNTU=26.04` before it on that version, in about 15. GitHub runs both each week, and the one on 24.04 for a pull request that changes the script. `scripts/check_server.sh moved` sets up a server
+from before the names changed, ends its update after each step and reboots it twice, in about 10 minutes. The agent in it is a small
 program that plays one, and the keys are made up.
 
 On Ubuntu 24.04:

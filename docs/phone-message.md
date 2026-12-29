@@ -65,10 +65,10 @@ An expired key shows only once a task gets stuck on it, as today.
 
 ## Setting it up
 
-On the server, once the dashboard is on the phone (`sudo factory-server remote`). These commands are new:
+On the server, once the dashboard is on the phone (`sudo willow-server remote`). These commands are new:
 
 ```bash
-sudo factory-server phone   # makes the key for signing, restarts, shows an address that ends in /phone
+sudo willow-server phone   # makes the key for signing, restarts, shows an address that ends in /phone
 ```
 
 On the phone, with Tailscale connected: open that address in Chrome, tap *Send messages to this phone*, and allow it. On an iPhone, first delete an older icon, add the page to the home screen in Safari, and open Willow from there. Then on the server:
@@ -78,14 +78,14 @@ willow phone test           # sends "This is a test from Willow" now
 willow phone                # which phones get messages, and when the last one was accepted
 ```
 
-Settings, in `/etc/factory/factory.env`, then `sudo systemctl restart factory`:
+Settings, in `/etc/willow/factory.env`, then `sudo systemctl restart willow`:
 
 ```bash
 FACTORY_PHONE_QUIET=22:00-07:00   # by the server's clock; `timedatectl` shows its time zone
 FACTORY_PHONE_TEXT=kind           # little (default), kind or title
 ```
 
-`sudo factory-server phone off` ends it and forgets the phones. The key is kept with [the others](server.md#where-things-are), and no agent is given it. Until agents run in containers
+`sudo willow-server phone off` ends it and forgets the phones. The key is kept with [the others](server.md#where-things-are), and no agent is given it. Until agents run in containers
 one could read it all the same, and send you a false message. It could answer your questions already, so that adds little.
 
 ## Steps
