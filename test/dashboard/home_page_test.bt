@@ -1,0 +1,324 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The home page: what it shows, and that a live one moves nothing while somebody looks at it.
+/// `scripts/check_home_page.js` does the same with a browser.
+NodeTestCase subclass: HomePageTest
+  field: fx = nil
+  field: app = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.app := Dashboard spawnWith: #{
+      #wanted => 0,
+      #journalDir => self.fx journalDir,
+      #dispatcher => self.fx dispatcher,
+      #isLive => true
+    }
+    self
+
+  tearDown =>
+    self.app stop
+    self.fx close
+    self
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  lacks: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifTrue: [self fail: "{part} in {html}"]]
+
+  html => (self.fx get: "/") body
+
+  live => HomeLivePage spawnWith: #{#app => self.app}
+
+  /// A task that an agent works on.
+  runs: id =>
+    self.fx write: id events: (self.fx running: "Mend <{id}>" turns: 1)
+    TaskStatus new: #{#taskId => id, #phase => #running, #number => nil}
+
+  /// The same task, with the question `prompt`.
+  asks: id prompt: prompt =>
+    opened := JournalEvent gateOpened: "foreman" gate: "ok" prompt: prompt reason: nil
+    self.fx write: id events: (self.fx running: "Mend {id}" turns: 1) ++ #(opened)
+    gate := OpenedGate new: #{
+      #stage => "foreman",
+      #name => "ok",
+      #prompt => prompt,
+      #outputs => "yes or no",
+      #event => 5
+    }
+    TaskStatus new: #{#taskId => id, #phase => #gate, #gate => gate}
+
+  ends: id =>
+    self.fx write: id events: #((JournalEvent taskCompleted: "completed"))
+
+  /// Has the journal of the task be written to in that year.
+  wrote: id in: year =>
+    at := {{year, 1, 1}, {0, 0, 0}}
+    Erlang file change_time: (Journal pathIn: self.fx journalDir task: id) with: at with: at
+
+  /// Where each row is, from the top.
+  rows: html =>
+    ((html split: "id=""task-") rest) collect: [:part | (part split: """") first]
+
+  testAQuestionIsInABoxWithTheWayToIt =>
+    self.fx dispatcher report: #(
+      self runs: "t-1",
+      self asks: "t-2" prompt: "Is <it> right?",
+      self asks: "t-3" prompt: "And this?"
+    )
+    html := self html
+    self
+      has: html
+      all: #(
+        "<h1>2 things need you</h1>", "1 task in progress. The service reports no problem.",
+        "<b>Is &lt;it&gt; right?</b>", "Mend t-2",
+        "class=""button first"" href=""/inbox?q=t-2%3A5%3Agate"">Answer</a>",
+        "<a href=""/inbox?q=t-3%3A5%3Agate"">And this?</a>", "All in the inbox (2)",
+        "<meta http-equiv=""refresh"" content=""10;url=/"">", "aria-current=""page"">Home",
+        "Mend &lt;t-1&gt;"
+      )
+    self assert: (self rows: html) equals: #("t-1")
+    // Nothing is answered here.
+    self lacks: html all: #("action=""/inbox""", "<script")
+
+  testLinksToAQuestionFromBeforeGoToTheInbox =>
+    to := [:query | (self.fx get: "/" query: query) headers]
+    self assert: ((to value: #{"q" => "t-1:8:gate"}) includes: #(
+      "location", "/inbox?q=t-1%3A8%3Agate"
+    )
+    )
+    self assert: ((to value: #{"sent" => "t-1:8:gate"}) includes: #(
+      "location", "/inbox?sent=t-1%3A8%3Agate"
+    )
+    )
+
+  testWithNothingToAnswer =>
+    self.fx dispatcher report: #(self runs: "t-1")
+    html := self html
+    self has: html all: #("<h1>Nothing needs you</h1>", "1 task in progress")
+    self lacks: html all: #("class=""ask")
+
+  testTheLastOnesThatEndedAreThereWithHowTheyEnded =>
+    #("t-1", "t-2", "t-3", "t-4", "t-5", "t-6") do: [:id | self runs: id]
+    push := JournalEvent
+      stageCompleted: "foreman"
+      outputs: #{"pullRequest" => "https://github.com/acme/app/pull/7"}
+    self.fx write: "t-1" events: #(push)
+    #("t-2", "t-3", "t-4") do: [:id | self ends: id]
+    self.fx write: "t-5" events: #((JournalEvent taskFailed: "no <luck>"))
+    self.fx write: "t-6" events: #((JournalEvent taskCancelled: "cancelled by a person"))
+    self ends: "t-1"
+    // A file's time has no parts of a second.
+    self wrote: "t-1" in: 2035
+    html := self html
+    self
+      has: html
+      all: #(
+        "Done: <a href=""https://github.com/acme/app/pull/7"">pull request #7</a>",
+        "Failed: no &lt;luck&gt;", "Cancelled"
+      )
+    self assert: (self rows: html) size equals: 5
+
+  /// The one that ended last can be one that began long ago.
+  testTheLastOnesAreThoseWrittenToLast =>
+    #("t-1", "t-2", "t-3") do: [:id |
+      self runs: id
+      self wrote: id in: (id =:= "t-1" ifTrue: [2035] ifFalse: [2025])
+    ]
+    dir := self.fx journalDir
+    ids := JournalReader taskIds: dir
+    self assert: (JournalReader lastWritten: 2 among: ids in: dir) size equals: 2
+    self assert: (JournalReader lastWritten: 1 among: #("t-1", "none") in: dir) equals: #("t-1")
+
+  testAMergedPullRequestIsSaidToBeMerged =>
+    url := "https://gitlab.com/acme/app/-/merge_requests/8"
+    push := JournalEvent stageCompleted: "foreman" outputs: #{"pullRequest" => url}
+    story := TaskStory new applying: (push stamped: 1 task: "t-1" at: 1)
+    self deny: story isMerged
+    merged := JournalEvent gateMerged: "merge" urls: url through: "here"
+    now := story applying: (merged stamped: 2 task: "t-1" at: 2)
+    self assert: now isMerged
+    self assert: (ForgeTerms numberedPull: url) equals: "merge request !8"
+    self deny: (now applying: (push stamped: 3 task: "t-1" at: 3)) isMerged
+
+  // --- While there is no task ---
+  own: text =>
+    text replaceAll: "CONFIG_TEST" with: "HOME_TEST"
+      |> replaceAll: "make ci" with: "factory-test-no-such-tool"
+
+  first: block =>
+    files := ConfigFixture plain collect: [:text | self own: text]
+    ConfigFixture
+      with: files
+      permissions: (self own: ConfigFixture permissions)
+      do: [:config |
+        self.fx dispatcher useSettings: config settings
+        context := self.fx context withStore: config store
+        block value: (HomeData of: context)
+      ]
+
+  testTheFirstStepsSayWhatIsMissing =>
+    self first: [:data |
+      self assert: data isFirst
+      html := (HomePage pieces: data news: "" token: "secret-token") join: ""
+      self
+        has: html
+        all: #(
+          "<h1>No tasks yet</h1>", "HOME_TEST_KEY", "<b>not set</b>", "factory-test-no-such-tool",
+          "<b>not found</b>", "Tasks can start, but not get past where they need them.",
+          "<h3>What to do</h3>", "<textarea name=""prompt""", "value=""secret-token"""
+        )
+      self lacks: html all: #("<h2>Finished", "id=""first-task"" hidden")
+      // What is typed must not be lost.
+      self assert: (HomePage refreshOf: data) equals: nil
+    ]
+
+  /// The value of a key is nowhere, also where it is set.
+  testNoValueOfAKeyIsShown =>
+    System setEnv: "HOME_TEST_KEY" value: "key-value-4711"
+    [
+      self first: [:data |
+        html := (HomePage pieces: data news: "" token: "t") join: ""
+        self has: html all: #("HOME_TEST_KEY")
+        self lacks: html all: #("4711")
+      ]
+    ] ensure: [System unsetEnv: "HOME_TEST_KEY"]
+
+  testTheFieldIsGoneOnceThereIsATask =>
+    self.fx dispatcher report: #(self runs: "t-1")
+    self has: self html all: #("id=""first-task""", "phx-hook=""Draft"" hidden>")
+    self lacks: self html all: #("What a task needs")
+
+  // --- The page that changes by itself ---
+  testTheLivePageHasItsScriptsAndItsWayOfReloading =>
+    self.fx dispatcher report: #(self runs: "t-1")
+    host := "Host: 127.0.0.1:{self.app port}"
+    answer := RawHttp send: "GET /" headers: #(host) body: "" to: self.app port
+    self
+      has: answer
+      all: #(
+        "script-src 'self'; connect-src 'self'", "/live/start-3.js", "phx-hook=""Look""",
+        "<noscript><meta http-equiv=""refresh"" content=""10;url=/"">"
+      )
+    page :: Dynamic := (DashboardHost app: self.app) pageAt: "/?x=1" for: "ann@example.com"
+    self assert: page context login equals: "ann@example.com"
+    page stop
+
+  testANewQuestionWaitsBehindAButton =>
+    one := self runs: "t-1"
+    self.fx dispatcher report: #(one)
+    page := self live
+    before := page shown layout
+    self.fx dispatcher report: #(one, self asks: "t-2" prompt: "Is it right?")
+    page look
+    // The heading and the navigation say it at once.
+    self
+      has: page html
+      all: #("<h1>1 thing needs you</h1>", "Inbox <span>1</span>", "Show 1 new question</button>")
+    self lacks: page html all: #("Is it right?")
+    self assert: page shown layout equals: before
+    page got: "show" with: #{} ref: nil
+    self has: page html all: #("<b>Is it right?</b>")
+    self lacks: page html all: #("phx-click=""show""")
+    page stop
+
+  testATaskThatEndsSaysSoInItsRow =>
+    one := self runs: "t-1"
+    two := self runs: "t-2"
+    self.fx dispatcher report: #(one, two)
+    page := self live
+    self assert: (self rows: page html) equals: #("t-1", "t-2")
+    self ends: "t-1"
+    self.fx dispatcher report: #(two, self runs: "t-3")
+    page look
+    self assert: (self rows: page html) equals: #("t-1", "t-2")
+    self
+      has: page html
+      all: #("<span>Done</span>", "Show 1 new task</button>", "2 tasks in progress")
+    page got: "show" with: #{} ref: nil
+    self assert: (self rows: page html) equals: #("t-2", "t-3", "t-1")
+    page stop
+
+  testAQuestionThatIsAnsweredElsewhereKeepsItsPlace =>
+    second := self asks: "t-2" prompt: "Second?"
+    self.fx dispatcher report: #(self asks: "t-1" prompt: "First?", second)
+    page := self live
+    self.fx dispatcher report: #(TaskStatus new: #{#taskId => "t-1", #phase => #running}, second)
+    page look
+    self
+      has: page html
+      all: #(">First?<", "Doesn't need you any more", "<h1>1 thing needs you", "Show changes")
+    page got: "show" with: #{} ref: nil
+    self has: page html all: #("<b>Second?</b>")
+    self lacks: page html all: #("First?")
+    page stop
+
+  testATaskWithoutARowIsForgotten =>
+    self.fx dispatcher report: #(self runs: "t-1")
+    page := self live
+    self assert: (page shown views includesKey: "t-1")
+    #("t-2", "t-3", "t-4", "t-5", "t-6") do: [:id |
+      self runs: id
+      self ends: id
+      self wrote: id in: 2035
+    ]
+    self ends: "t-1"
+    self wrote: "t-1" in: 2025
+    self.fx dispatcher report: #()
+    page look
+    page got: "show" with: #{} ref: nil
+    // Something else happens, so that all is gathered anew.
+    self.fx dispatcher report: #(self runs: "t-7")
+    page look
+    self deny: (page shown views includesKey: "t-1")
+    self assert: (self rows: page html) size equals: 5
+    page stop
+
+  testWhatAnAgentDoesIsSaidAtOnce =>
+    one := self runs: "t-1"
+    self.fx dispatcher report: #(one)
+    page := self live
+    self has: page html all: #("Working on it")
+    step := AgentStep new: #{#tool => "Bash", #what => "just <test>", #startedAt => Time nowMs}
+    self.fx dispatcher report: #(one withActivity: (AgentActivity new withSteps: #(step)))
+    page look
+    self has: page html all: #("just &lt;test&gt;")
+    self lacks: page html all: #("phx-click=""show""")
+    page stop
+
+  /// As while the service restarts it.
+  testWithoutAnAnswerTheRowsStay =>
+    self.fx dispatcher report: #(self runs: "t-1")
+    page := self live
+    self.fx dispatcher stop
+    page look
+    self has: page html all: #("The service doesn't answer.", "id=""task-t-1""")
+    self lacks: page html all: #("phx-click=""show""")
+    page stop
+    self.fx := self.fx withDispatcher: DashboardStubDispatcher spawn
+    self
+
+  /// Many tasks don't make the page long.
+  testOnlySoManyHaveARow =>
+    all := (1 to: 12) asList collect: [:n | self runs: "t-{100 + n}"]
+    self.fx dispatcher report: all
+    html := self html
+    self assert: (self rows: html) size equals: 10
+    self has: html all: #("2 more in progress or waiting", "12 tasks in progress")
+
+  testTheTokensAreThereOnlyIfThereIsSomethingToSay =>
+    self has: (HomePage tokens: self.fx dispatcher budget) all: #("Tokens in 24 hours", "7 days")
+    self assert: (HomePage tokens: (FactoryBudget new: #{#now => 0})) equals: ""
+
+  testAnAutomationSaysWhenItStarts =>
+    view := AutomationView new: #{
+      #name => "weekly",
+      #state => #on,
+      #trigger => ScheduleTrigger new,
+      #trouble => "no <slot>"
+    }
+    data := HomeData new: #{#automations => #(view)}
+    self has: (HomePage automations: data) all: #("weekly", "Can&#39;t start now: no &lt;slot&gt;")
+    self assert: (HomePage automations: HomeData new) equals: ""

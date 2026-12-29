@@ -288,7 +288,7 @@ for a few seconds.
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
-| `FACTORY_LIVE_PAGES` | Task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds | `yes` |
+| `FACTORY_LIVE_PAGES` | Home and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds | `yes` |
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
@@ -2361,7 +2361,16 @@ M1  running  2 of 4 done  New config format
 
 ### The dashboard
 
-While the service runs, <http://127.0.0.1:8630/> opens on the **Inbox**: one list of
+While the service runs, <http://127.0.0.1:8630/> opens on **Home**: what needs you, with the question
+that waits longest and a button to where you answer it, the tasks in progress and what is done in each right now, the last five
+that ended and how, the tokens and the automations. As long as there is no task it
+shows what the first one needs and what of that is missing, in the words of `willow check`, and a field to start it.
+
+Home updates without reloading. What it says is always up to date, but nothing moves
+while you look at it: new questions and tasks wait behind a button at the top, such as *Show 1 new question*. They also
+show when you come back to the page, and when you haven't touched it for a minute.
+
+The **Inbox** (<http://127.0.0.1:8630/inbox>) is one list of
 all that needs you, the longest wait first. That is a push to approve, a question of
 the blueprint, a task that is stuck or paused or has reached its token limit, a question of a [mission](#missions-a-plan-of-many-tasks) or one that
 is at its limit, a task that failed, or something that is wrong with the service. The first of them is beside the list, or below it on a phone, with
