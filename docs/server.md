@@ -50,7 +50,7 @@ If an agent has to reach something of these all the same, put it in `/etc/factor
 
 - **New:** the users `factory` and `factory-build`; the directories under [Where things are](#where-things-are); systemd units whose names begin with `factory`;
   a table of its own in nftables that counts for these two users only; `willow`, `factory` and `factory-server` in `/usr/local`; one line at the login if there is a warning.
-- **Packages of Ubuntu that are missing**, such as a C compiler. No package is removed, and no package source added. Some need a newer version of one that
+- **Packages of Ubuntu that are missing**, such as a C compiler. No package is deleted, and no package source added. Some need a newer version of one that
   is there, the C library for instance, if the server isn't up to date. `look` names them. Update the server yourself before, at a time that suits your apps.
 - **Left alone:** Docker with its networks and rules, your firewall, Tailscale's settings, automatic updates, and the system's Node, Python and Erlang. The agents' tools
   are in `/opt/factory/local`, and only the agents see them. No service of another app is restarted.
@@ -83,7 +83,7 @@ sudo git clone https://github.com/jamesc/beamtalk-willow.git /root/beamtalk-will
 sudo /root/beamtalk-willow/server/factory-server look
 ```
 
-This lists what it would do here: how much disk and memory it takes, which packages, which ports. If you want other sizes, write them down before you go on, for example:
+This lists what it would do here: how much disk and memory it takes, which packages, which ports. If you want other sizes, write them down before you continue, for example:
 
 ```bash
 sudo mkdir -p /etc/factory
@@ -96,7 +96,7 @@ Then:
 sudo /root/beamtalk-willow/server/factory-server setup
 ```
 
-It shows the same list and asks once. It takes about 3 minutes with a fast connection. If it stops in the middle, enter it again: it goes on.
+It shows the same list and asks once. It takes about 3 minutes with a fast connection. If it stops in the middle, enter it again: it continues.
 
 1. **Give it the keys.** It asks for each one. Nothing shows while you paste.
 
@@ -168,14 +168,14 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 
 What it does by itself:
 
-- **It starts again** after a reboot, and 10 seconds after a crash. Open tasks go on. A turn that an agent was in the middle of begins again. After ten
+- **It starts again** after a reboot, and 10 seconds after a crash. Open tasks continue. A step that an agent was in the middle of begins again. After ten
   failed starts in ten minutes it stays down, and `check` says why.
 - **Each night at about 03:20** (the server's time) it writes a backup, and then deletes the tasks that have been over for some days, with their
-  workspaces, as [`willow remove --over 3d`](../README.md#removing-what-is-over) does. What an agent changed and nobody pushed goes with them. How many days is `KEEP_DAYS`: 1 if the
+  working copies, as [`willow remove --over 3d`](../README.md#deleting-finished-tasks) does. What an agent changed and nobody pushed goes with them. How many days is `KEEP_DAYS`: 1 if the
   factory's disk has less than 100 GB, 3 below 160 GB, else 7.
 - **Every minute** it looks at the disk, and at which ports belong to other apps. If the factory's disk is 85% full, or has less than 20 GB left, or the server's own has less than 5 GB, that is a problem in `willow status`
   and on the dashboard, and you see it when you log in. So is a nightly run that failed.
-  `willow remove --over 0` then deletes all that is over. **Tasks that are held keep their workspaces** until you go on with them or cancel them.
+  `willow remove --over 0` then deletes all finished ones. **Stuck and paused tasks keep their working copies** until you continue with them or cancel them.
 
 **Ubuntu's own updates** aren't the script's business. Ubuntu Server installs security updates by itself, but restarts nothing for a new kernel. You can
 reboot at any time: `sudo reboot`.
@@ -188,7 +188,7 @@ sudo factory-server update
 
 takes the newest factory and the newest definition from `main`:
 
-1. It builds the new factory next to the old one. The service goes on meanwhile. Then it asks.
+1. It builds the new factory next to the old one. The service continues meanwhile. Then it asks.
 2. It writes a backup, and restarts with the new factory. If that doesn't start, the one before runs again.
 3. It updates the tools: those that Beamtalk's `just ci-changed` needs, Claude Code and Codex.
 4. It takes the new definition, last, since that can need the newer factory. If the factory refuses it, the one before stays.
@@ -213,8 +213,8 @@ That is only about where the server gets its parts. The factory itself follows n
 
 ## Backup, and restoring
 
-A backup is a file in `/var/backups/factory`: the journals of all tasks and missions, your settings and permissions, and which versions ran. **It has
-neither the keys nor the workspaces.** 14 are kept.
+A backup is a file in `/var/backups/factory`: the full logs of all tasks and missions, your settings and permissions, and which versions ran. **It has
+neither the keys nor the working copies.** 14 are kept.
 
 They are on the same machine. If a directory of another one is mounted there, such as a share of a NAS, each backup can go there too:
 
@@ -226,7 +226,7 @@ sudo factory-server backup-to /mnt/share/factory
   here, `willow status` says so, and the next one brings along what is missing.
 - **Whoever can read the share can read the history**: the texts of your tasks and issues, what the agents wrote and changed, and who answered. Keys are masked in it, as far as the factory
   knows them. Give the directory to one account of the NAS, and let `root` of the server write there (for NFS that is `no_root_squash`, or a directory that `nobody` may write to).
-- **Only backups.** The factory's own disk can't be on a share: the workspaces need locks and many small files.
+- **Only backups.** The factory's own disk can't be on a share: the working copies need locks and many small files.
 - `sudo factory-server backup-to off` ends it, and leaves what was copied.
 
 Without a share, copy them to your laptop now and then:
@@ -244,8 +244,8 @@ sudo factory-server restore /var/backups/factory/<file>
 It asks first, and moves the present history to `/srv/factory/data/before-restore-<time>`. The settings of the backup are only laid
 beside yours, in `/etc/factory/restored`. On a new server: `setup`, `keys`, copy the file there, `restore`.
 
-**Tasks that were open in the backup** go on from where it was made. If the workspace of one is gone, as on a new server, its stage begins again in a new one, without what the agent had changed and
-nobody had pushed. Look at each before you let it go on, and cancel what was finished since.
+**Tasks that were open in the backup** continue from where it was made. If the working copy of one is gone, as on a new server, its stage begins again in a new one, without what the agent had changed and
+nobody had pushed. Look at each before you let it continue, and cancel what was finished since.
 
 ## Take it away again
 
@@ -254,7 +254,7 @@ sudo factory-server uninstall
 ```
 
 writes a last backup, and deletes the service, the users, the settings, the keys, the tools, the factory's disk with all tasks, the table in nftables and the factory's address in `tailscale serve`. Then it
-asks whether to remove the packages that setup had installed, too. It leaves them if something else needs one by now. The backups stay, and so does Tailscale. End the tokens at GitHub and Linear yourself.
+asks whether to delete the packages that setup had installed, too. It leaves them if something else needs one by now. The backups stay, and so does Tailscale. End the tokens at GitHub and Linear yourself.
 
 ## Where things are
 
@@ -265,7 +265,7 @@ asks whether to remove the packages that setup had installed, too. It leaves the
 | `/etc/factory/permissions.yaml` | what agents may do | root, `factory` | root |
 | `/etc/factory/server.conf` | the script's settings | all | root |
 | `/opt/factory` | versions of the factory and of the definition, the agents' tools | all | root |
-| `/srv/factory/data` | journals and workspaces | `factory` | `factory` |
+| `/srv/factory/data` | full logs and working copies | `factory` | `factory` |
 | `/srv/factory/home` | the agents' home, with Rust | `factory` | `factory` |
 | `/srv/factory/tmp` | the agents' `/tmp`, emptied at each start | all | all |
 | `/var/lib/factory-server` | the file that is the factory's disk, warnings | root; the warnings all | root |
@@ -297,7 +297,7 @@ The script's settings, each as `NAME=value` in `/etc/factory/server.conf`:
 - **Two users.** `factory-build` builds what root then copies to `/opt/factory`. If `factory` did, an agent could change what is
   built. If root did, the build scripts of all packages would run as root.
 - **What the tools run as.** Beamtalk's own `scripts/setup-cloud.sh` installs them. It runs as root for Erlang and Elixir, and as `factory` for Rust. It is made for a container that is thrown away: it would add package sources, change the `PATH` of all users and
-  remove another Erlang. So it runs with the same view of the disk as the agents, where it can change `/opt/factory/local` only. That stops accidents, not root:
+  delete another Erlang. So it runs with the same view of the disk as the agents, where it can change `/opt/factory/local` only. That stops accidents, not root:
   **whoever can change `main` of the factory's repository or of Beamtalk can run commands as root here** at the next update.
 
 <a id="containers"></a>
@@ -329,7 +329,7 @@ The first lines ask the registry which digest `latest` has now; the `token` ther
 
 1. **It asks, then prepares Podman:** the packages `podman`, `uidmap` and `catatonit` with what they need, and "lingering", which lets the user `factory` have programs without being logged in.
    If `passwd` and `login` are older than `uidmap`, they are updated with it, and stay so.
-2. **It makes the image** `tools` from the published one with Beamtalk's tools: with a fast connection the whole command took 97 seconds, and 5.3 GB of the factory's disk. The service goes on meanwhile. A digest is deleted after 92 days, except that of `latest`; all are on the page of
+2. **It makes the image** `tools` from the published one with Beamtalk's tools: with a fast connection the whole command took 97 seconds, and 5.3 GB of the factory's disk. The service continues meanwhile. A digest is deleted after 92 days, except that of `latest`; all are on the page of
    [beamtalk-dev](https://github.com/jamesc/beamtalk/pkgs/container/beamtalk-dev). `willow image build tools --from jamesc/beamtalk` makes the image without it, in 4 to 10 minutes and with 10 GB. Then it is `try-sign-in tools`.
 3. **It asks for the token** of `claude setup-token` and shows nothing while you paste. It ends with `It works`, or with what Claude said. With a wrong token that is `401 Invalid bearer token`: everything on the way works then, and only the token doesn't.
 
@@ -350,7 +350,7 @@ program that plays one, and the keys are made up.
 | | Ubuntu 24.04 in a container with systemd | A runner of GitHub, Ubuntu 24.04, with an app in Docker | A virtual machine, Ubuntu Server 24.04 |
 |---|---|---|---|
 | `setup` twice, beside another app that has port 8630 | yes | yes | yes |
-| `kill -9` of the service, a clean stop, open tasks go on | yes | yes | yes |
+| `kill -9` of the service, a clean stop, open tasks continue | yes | yes | yes |
 | Update, back, and an update that doesn't start | yes | yes | yes |
 | Backup, restore, copies to a share that comes and goes | yes | yes | yes |
 | The disk full, the nightly run | yes | yes | yes |
