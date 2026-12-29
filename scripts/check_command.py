@@ -288,7 +288,7 @@ def check_review(factory, started):
 def check_removal(factory, service, started, waiting):
     def there(task):
         return [os.path.exists(f"{service.data}/{path}")
-                for path in (f"journal/{task}.jsonl", f"workspaces/{task}")]
+                for path in (f"journal/{task}.jsonl", f"sessions/{task}", f"workspaces/{task}")]
 
     def number(task):
         return service.events(task)[0]["data"].get("number") or 0
@@ -299,10 +299,10 @@ def check_removal(factory, service, started, waiting):
     code, out, err = factory("remove", started)
     check("remove needs --yes or a terminal", code == 2 and "--yes" in err and there(started)[0], (code, out, err))
     code, out = factory.typing("n", "remove", started)
-    check("remove says what goes and asks", code == 1 and "full log and working copy" in out and all(there(started)),
+    check("remove says what goes and asks", code == 1 and "full log, the logs of its agents and working copy" in out and all(there(started)),
           (code, out))
     code, out = factory.typing("y", "remove", started)
-    check("remove deletes the task", code == 0 and "is deleted" in out and there(started) == [False, False],
+    check("remove deletes the task", code == 0 and "is deleted" in out and not any(there(started)),
           (code, out, there(started)))
     code, answer = factory.json("remove", "--over", "1d", "--yes")
     check("remove --over leaves what is younger", code == 0 and answer.get("removed") == [], (code, answer))
@@ -317,7 +317,7 @@ def check_removal(factory, service, started, waiting):
         time.sleep(0.5)
     check("remove --over deletes what is over",
           code == 0 and {waiting, "c-333333"} <= removed
-          and there(waiting) == there("c-333333") == [False, False] and all(there(t)[0] for t in held),
+          and not any(there(waiting) + there("c-333333")) and all(there(t)[0] for t in held),
           (code, answer))
     code, answer = factory.json("start", "after the removal")
     new = number(answer["id"]) if code == 0 else None
