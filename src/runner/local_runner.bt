@@ -237,16 +237,33 @@ Value subclass: LocalRunner
   /// a part of one, so that the rest could be in the text before or after it. A part of fewer
   /// than 4 characters doesn't count.
   hasPartOfSecret: text :: String -> Boolean =>
-    given := Binary fromIolist: text trim
+    (self beginsInSecret: text) or: [self endsInSecret: text]
+
+  /// Whether `line`, which is masked, begins with the end of a secret, or is nothing but a part of
+  /// one: then the rest could be in what stood before it. Fewer than 4 characters don't count.
+  beginsInSecret: line :: String -> Boolean =>
+    self
+      is: line trim
+      partOfSecret: [:given :: Binary :secret :: Binary :length :: Integer |
+        (given part: 0 size: length) =:= (secret part: secret size - length size: length)
+      ]
+
+  /// The same for its end and the start of a secret.
+  endsInSecret: line :: String -> Boolean =>
+    self
+      is: line trim
+      partOfSecret: [:given :: Binary :secret :: Binary :length :: Integer |
+        (given part: given size - length size: length) =:= (secret part: 0 size: length)
+      ]
+
+  is: text :: String partOfSecret: block :: Block(Binary, Binary, Integer, Boolean) -> Boolean =>
+    given := Binary fromIolist: text
     given size < 4 ifTrue: [^false]
     self secretStrings anySatisfy: [:value |
       secret := Binary fromIolist: value
-      longest := self longestPartOf: secret in: given
       (secret includesSubstring: given) or: [
-        (4 to: longest) anySatisfy: [:length |
-          (given part: given size - length size: length) =:= (secret part: 0 size: length)
-            or: [(given part: 0 size: length) =:= (secret part: secret size - length size: length)]
-        ]
+        (4 to: (self longestPartOf: secret in: given))
+          anySatisfy: [:length | block value: given value: secret value: length]
       ]
     ]
 
@@ -755,7 +772,7 @@ Value subclass: LocalRunner
     overLimit := false
     isTimedOut := false
     finished := false
-    told := {self now, 0}
+    told := {self now, 0, 0}
     [finished] whileFalse: [
       remaining := deadline - self now
       remaining <= 0
@@ -789,6 +806,7 @@ Value subclass: LocalRunner
     text := last isNil ifTrue: [nil] ifFalse: [last text]
     text isNil ifFalse: [abortedFor := self mask: text]
     started end
+    self tellRest: outFile since: told cutOff: abortedFor notNil
     output := self readTail: outFile cutOff: abortedFor notNil
     note := last isNil ifTrue: [nil] ifFalse: [last note]
     note isNil ifFalse: [output := "{output}\n{note}"]
@@ -807,24 +825,99 @@ Value subclass: LocalRunner
 
   liveLineChars -> Integer => 200
 
-  /// `told` is when the watcher heard last, and the size of the output then. Answers the
-  /// new ones. What goes wrong here is no matter of the command.
-  tell: outFile :: String since: told :: Tuple(Integer, Integer) -> Tuple(Integer, Integer) =>
+  /// How much new output is read at once. Of more, the first part is left out.
+  freshBytes -> Integer => 65536
+
+  freshLines -> Integer => 500
+
+  /// `told` is when the watcher heard last, the size of the output then, and up to where it got its
+  /// lines. Answers the new ones. What goes wrong here is no matter of the command.
+  tell: outFile :: String since: told :: Tuple -> Tuple =>
     watcher := self.watcher
     watcher isNil ifTrue: [^told]
-    {at, size} := told
+    // A loop that an earlier build began doesn't know the third, and has told of all lines.
+    {at, size, place} := told match: [
+      {t, s} -> {t, s, nil};
+      all -> all
+    ]
     now := self now
     now - at < self tellEveryMs ifTrue: [^told]
     grown := self sizeOf: outFile
     grown =:= size ifTrue: [^told]
-    [watcher output: (self liveTail: outFile)]
+    {now, grown, self tell: watcher of: outFile from: (place ifNil: [size]) atEnd: false}
+
+  /// Once the command has ended: the lines since the last look, also the last one without its end.
+  /// Answers up to where they are told.
+  tellRest: outFile :: String since: told :: Tuple cutOff: cutOff :: Boolean -> Integer =>
+    watcher := self.watcher
+    place :: Integer := told match: [
+      {_, _, n} -> n;
+      {_, n} -> n
+    ]
+    (watcher isNil or: [(self sizeOf: outFile) <= place]) ifTrue: [^place]
+    self tell: watcher of: outFile from: place atEnd: cutOff not
+
+  /// Answers up to where the lines are told.
+  tell: watcher :: CheckWatcher
+      of: outFile :: String
+      from: place :: Integer
+      atEnd: atEnd :: Boolean -> Integer =>
+    [
+      {lines, next, hasGap} := self freshIn: outFile from: place atEnd: atEnd
+      watcher output: (self liveTail: outFile) lines: lines after: hasGap
+      next
+    ]
       on: Error
       do: [:e |
         // Its message could have a part of the output in it.
         (e isKindOf: ConcurrencyError)
           ifFalse: [Logger warning: "the output so far can't be shown: {e class name} {e kind}"]
+        place
       ]
-    {now, grown}
+
+  /// The whole lines of a command's output from `place` on, masked, up to where they go, and
+  /// whether some before them are left out. As in `liveTail:`, what may be the start of a secret is
+  /// held back until the rest is there.
+  freshIn: path :: String
+      from: place :: Integer
+      atEnd: atEnd :: Boolean -> Tuple(List(String), Integer, Boolean) =>
+    size := self sizeOf: path
+    start := size - place > self freshBytes ifTrue: [size - self freshBytes] ifFalse: [place]
+    raw := self readBytes: path from: start size: size - start
+    secrets := self secretStrings collect: [:value | Binary fromIolist: value]
+    whole := atEnd ifTrue: [raw] ifFalse: [self linesOf: raw secrets: secrets]
+    next := start + whole size
+    whole isEmpty ifTrue: [^{#(), place, false}]
+    (self isBinary: whole allowed: 200) ifTrue: [^{#("(output that is no text)"), next, false}]
+    hasGap := start > place
+    hasGap ifTrue: [whole := self dropSecretRemainder: whole secrets: secrets]
+    text := self lossyText: whole
+    hasGap ifTrue: [text := self dropFirstLine: text]
+    shown := ShownOutput shown: text by: self
+    nl := String fromCodePoint: 10
+    all := ((shown endsWith: nl) ifTrue: [shown take: shown size - 1] ifFalse: [shown]) lines
+    // The command may have ended in the middle of a secret.
+    isPart := atEnd
+      and: [all isNotEmpty and: [(text endsWith: nl) not and: [self endsInSecret: all last]]]
+    lines := isPart ifTrue: [(all take: all size - 1) add: ShownOutput leftOut] ifFalse: [all]
+    kept := lines drop: (lines size - self freshLines max: 0)
+    {
+      kept collect: [:line | LiveText start: line to: ShownOutput lineSize],
+      next,
+      hasGap or: [kept size < lines size]
+    }
+
+  /// `bytes` up to a line end after which no secret goes on.
+  linesOf: bytes :: Binary secrets: secrets :: List(Binary) -> Binary =>
+    nl := String fromCodePoint: 10
+    // Each line end would be the start of one that begins with it.
+    inner := secrets reject: [:s :: Binary | s isEmpty or: [(s part: 0 size: 1) =:= nl]]
+    whole := bytes part: 0 size: bytes size - (bytes split: nl) last size
+    [whole isNotEmpty and: [self endsInSecret: whole secrets: inner]] whileTrue: [
+      rest := whole part: 0 size: whole size - 1
+      whole := rest part: 0 size: rest size - (rest split: nl) last size
+    ]
+    whole
 
   /// The last lines of a command's output so far, masked. An unfinished line is held back,
   /// since a secret in it may be unfinished too, and so is the first part of a secret with

@@ -37,9 +37,14 @@ for line in sys.stdin:
     while os.getppid() == parent:
         n += 1
         say({"type": "assistant", "message": {"content": [{"type": "text", "text": f"Now I look at file {n}."},
-             {"type": "tool_use", "id": f"t{n}", "name": "Read", "input": {"file_path": f"src/part_{n}.bt"}}]}})
+             {"type": "tool_use", "id": f"t{n}", "name": "Read", "input": {"file_path": f"src/part_{n}.bt"}},
+             {"type": "tool_use", "id": f"b{n}", "name": "Bash", "input": {"command": f"just test {n}"}}]}})
         time.sleep(1)
-        say({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{n}"}]}})
+        say({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{n}", "content": "NOT SHOWN"}]},
+             "tool_use_result": {"type": "text", "file": {"numLines": n}}})
+        out = "\n".join(f"test {n}.{i} <b>ok</b>" for i in range(1, 13))
+        say({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"b{n}", "content": out}]},
+             "tool_use_result": {"stdout": out, "stderr": ""}})
 '''
 
 BUILD = kill_rounds.stage("build", [{"stage": "verify", "when": None}])
