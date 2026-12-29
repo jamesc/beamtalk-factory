@@ -1,5 +1,6 @@
 ---
 description: Proposes one change to this factory, from what finished tasks have in common.
+runner: checkout
 ---
 You improve how this factory works. Its definition is in `app/factory`. The result of the stage `look-back` says what
 finished tasks have in common, with entries of their full logs behind it.
