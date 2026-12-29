@@ -1,0 +1,236 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// CronSchedule — the times that a cron expression names, in UTC and to the minute.
+///
+/// Five fields: minute, hour, day of the month, month, day of the week. Each is `*`, a number, a
+/// range `1-5`, a list `1,15`, or one of the first two with a step, `*/10`. Months and days have
+/// their English names too, `JAN` and `MON`; Sunday is 0 or 7. If both days are restricted,
+/// either is enough, as in every cron. `@daily` and the like are short for five fields.
+///
+/// `@every 6h` has no beginning in the definition. It counts from midnight of 1970-01-01, so that
+/// a restart shifts nothing.
+///
+/// ## Examples
+/// ```beamtalk
+/// (CronSchedule parse: "0 6 * * 1") isOk              // => true
+/// (CronSchedule parse: "0 6 31 2 *") isOk             // => false
+/// (CronSchedule parse: "@every 1h") unwrap nextAfter: 0    // => 3600000
+/// ```
+typed Value subclass: CronSchedule
+  /// As it is written.
+  field: text :: String = ""
+  field: minutes :: List(Integer) = #()
+  field: hours :: List(Integer) = #()
+  field: days :: List(Integer) = #()
+  field: months :: List(Integer) = #()
+  /// Sunday is 0.
+  field: weekdays :: List(Integer) = #()
+  /// Whether a day has to fit in both ways, since one of them begins with `*`.
+  field: isBothDays :: Boolean = true
+  /// For `@every`: the milliseconds. Then the fields above have nothing.
+  field: everyMs :: Integer | Nil = nil
+
+  class minuteMs -> Integer => 60000
+
+  class dayMs -> Integer => 86400000
+
+  /// 29 February can be eight years away.
+  class mostDays -> Integer => 366 * 8 + 1
+
+  /// 1970-01-01, as `calendar` counts days.
+  class firstDay -> Integer => 719528
+
+  class descriptors -> Dictionary(String, String) =>
+    #{
+      "@yearly" => "0 0 1 1 *",
+      "@annually" => "0 0 1 1 *",
+      "@monthly" => "0 0 1 * *",
+      "@weekly" => "0 0 * * 0",
+      "@daily" => "0 0 * * *",
+      "@midnight" => "0 0 * * *",
+      "@hourly" => "0 * * * *"
+    }
+
+  class monthNames -> List(String) =>
+    #("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+  class weekdayNames -> List(String) =>
+    #("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT")
+
+  /// The schedule, or why there is none.
+  class parse: text :: String -> Result(CronSchedule, String) =>
+    words := self wordsOf: text
+    words match: [
+      #("@every", length) -> self every: length text: text trim;
+      #(name) -> [
+        fields := self descriptors at: name ifAbsent: [nil]
+        fields isNil
+          ifTrue: [Result error: "there is no '{name}'"]
+          ifFalse: [self fields: (self wordsOf: fields) text: text trim]
+      ] value;
+      _ ->
+        words size =:= 5
+          ifTrue: [self fields: words text: text trim]
+          ifFalse: [
+            Result
+              error: "it needs five fields: minute, hour, day of the month, month, day of the week"
+          ]
+    ]
+
+  class wordsOf: text :: String -> List(String) =>
+    ((text replaceAllRegex: "\\s+" with: " ") trim split: " ")
+      reject: [:word :: String | word isEmpty]
+
+  class every: length :: String text: text :: String -> Result(CronSchedule, String) =>
+    (length matchesRegex: "^([0-9]\{1,6}h)?([0-9]\{1,6}m)?\\z") ifFalse: [
+      ^Result error: "'{length}' is no length of time in hours and minutes, such as 6h or 1h30m"
+    ]
+    hours := (length includesSubstring: "h")
+      ifTrue: [(length split: "h") first asInteger]
+      ifFalse: [0]
+    rest := (length includesSubstring: "h") ifTrue: [(length split: "h") last] ifFalse: [length]
+    minutes := (rest endsWith: "m") ifTrue: [(rest split: "m") first asInteger] ifFalse: [0]
+    ms := (hours * 60 + minutes) * self minuteMs
+    ms > 0
+      ifTrue: [Result ok: (self new: #{#text => text, #everyMs => ms})]
+      ifFalse: [Result error: "every {length} is no time at all"]
+
+  class fields: words :: List(String) text: text :: String -> Result(CronSchedule, String) =>
+    #(minute, hour, day, month, weekday) := words
+    parsed := #(
+      self numbersIn: minute from: 0 to: 59 names: #() as: "minute",
+      self numbersIn: hour from: 0 to: 23 names: #() as: "hour",
+      self numbersIn: day from: 1 to: 31 names: #() as: "day of the month",
+      self numbersIn: month from: 1 to: 12 names: self monthNames as: "month",
+      self numbersIn: weekday from: 0 to: 7 names: self weekdayNames as: "day of the week"
+    )
+    wrong := parsed detect: [:each :: Result(List(Integer), String) | each isError] ifNone: [nil]
+    wrong isNil ifFalse: [^Result error: wrong error]
+    #(minutes, hours, days, months, weekdays) := parsed
+      collect: [:each :: Result(List(Integer), String) | each unwrap]
+    made := self new: #{
+      #text => text,
+      #minutes => minutes,
+      #hours => hours,
+      #days => days,
+      #months => months,
+      #weekdays => (weekdays collect: [:n :: Integer | n % 7]) unique sort,
+      #isBothDays => ((day startsWith: "*") or: [weekday startsWith: "*"])
+    }
+    (made nextAfter: 0) isNil
+      ifTrue: [Result error: "no year has such a day"]
+      ifFalse: [Result ok: made]
+
+  /// The numbers that a field names, sorted.
+  class numbersIn: field :: String
+      from: least :: Integer
+      to: most :: Integer
+      names: names :: List(String)
+      as: what :: String -> Result(List(Integer), String) =>
+    all :: List(Integer) := #()
+    (field split: ",") do: [:part :: String |
+      found := self part: part from: least to: most names: names
+      found isNil
+        ifTrue: [^Result error: "'{part}' is no {what}, which goes from {least} to {most}"]
+      all := all ++ found
+    ]
+    Result ok: all unique sort
+
+  /// Nil if `part` isn't right.
+  class part: part :: String
+      from: least :: Integer
+      to: most :: Integer
+      names: names :: List(String) -> List(Integer) | Nil =>
+    {range, step} := (part split: "/") match: [
+      #(whole) -> {whole, 1};
+      #(whole, by) ->
+        {whole, (by matchesRegex: "^[0-9]\{1,4}\\z") ifTrue: [by asInteger] ifFalse: [0]};
+      _ -> {"", 0}
+    ]
+    step > 0 ifFalse: [^nil]
+    hasStep := part includesSubstring: "/"
+    bounds := range =:= "*"
+      ifTrue: [#(least, most)]
+      ifFalse: [
+        (range split: "-") collect: [:word :: String | self number: word names: names from: least]
+      ]
+    {first, last} := bounds match: [
+      // As other crons do: from there on.
+      #(one) -> {one, hasStep ifTrue: [most] ifFalse: [one]};
+      #(low, high) -> {low, high};
+      _ -> {nil, nil}
+    ]
+    (first isNil or: [last isNil]) ifTrue: [^nil]
+    (first >= least and: [last <= most and: [first <= last]]) ifFalse: [^nil]
+    (first to: last by: step) asList
+
+  class number: word :: String
+      names: names :: List(String)
+      from: least :: Integer -> Integer | Nil =>
+    (word matchesRegex: "^[0-9]\{1,2}\\z") ifTrue: [^word asInteger]
+    at := (1 to: names size)
+      detect: [:n :: Integer | (names at: n) =:= word uppercase]
+      ifNone: [nil]
+    at isNil ifTrue: [nil] ifFalse: [at - 1 + least]
+
+  // --- The times ---
+
+  /// The first time after `ms`, or nil if there is none for years.
+  nextAfter: ms :: Integer -> Integer | Nil =>
+    every := self.everyMs
+    every isNil ifFalse: [^(ms div: every) * every + every]
+    today := ms div: CronSchedule dayMs
+    (today to: today + CronSchedule mostDays) do: [:day :: Integer |
+      (self isOn: day) ifTrue: [
+        found := (self timesOn: day) detect: [:time :: Integer | time > ms] ifNone: [nil]
+        found isNil ifFalse: [^found]
+      ]
+    ]
+    nil
+
+  /// The last time that isn't after `ms`, or nil if that would be before `from`.
+  lastUpTo: ms :: Integer from: from :: Integer -> Integer | Nil =>
+    every := self.everyMs
+    day := ms div: CronSchedule dayMs
+    first := (from div: CronSchedule dayMs) max: day - CronSchedule mostDays
+    found := nil
+    every isNil
+      ifFalse: [found := (ms div: every) * every]
+      ifTrue: [
+        [found isNil and: [day >= first]] whileTrue: [
+          (self isOn: day) ifTrue: [
+            found := (self timesOn: day) reversed
+              detect: [:time :: Integer | time <= ms]
+              ifNone: [nil]
+          ]
+          day := day - 1
+        ]
+      ]
+    (found isNil or: [found < from]) ifTrue: [nil] ifFalse: [found]
+
+  /// Whether `day`, counted from 1970-01-01, is one of its days.
+  isOn: day :: Integer -> Boolean =>
+    {_, month, date} := Erlang calendar gregorian_days_to_date: day + CronSchedule firstDay
+    (self.months includes: month) ifFalse: [^false]
+    // The first of all days was a Thursday.
+    fitsWeek := self.weekdays includes: (day + 4) % 7
+    fitsMonth := self.days includes: date
+    self.isBothDays ifTrue: [fitsWeek and: [fitsMonth]] ifFalse: [fitsWeek or: [fitsMonth]]
+
+  timesOn: day :: Integer -> List(Integer) =>
+    self.hours flatMap: [:hour :: Integer |
+      self.minutes collect: [:minute :: Integer |
+        day * CronSchedule dayMs + ((hour * 60 + minute) * CronSchedule minuteMs)
+      ]
+    ]
+
+  /// `day` or `week` if it is one time in each, or nil.
+  rhythm -> String | Nil =>
+    isOnce := self.everyMs isNil and: [self.minutes size =:= 1 and: [self.hours size =:= 1]]
+    (isOnce and: [self.days size =:= 31 and: [self.months size =:= 12]]) ifFalse: [^nil]
+    self.weekdays size match: [
+      7 -> "day";
+      1 -> "week";
+      _ -> nil
+    ]
