@@ -1104,11 +1104,15 @@ looks back at the finished tasks and has to have a `result` with two verdicts: `
 automation can begin there with `stage:`, and nothing else in the blueprint has to lead there. See [docs/review.md](docs/review.md).
 
 - **What it takes.** The tasks that ended since the last look, and at least the last ten. Fewer than 5 new ones are too few. Tasks of automations are left out, but for those that a
-  label started: these are about an issue. The last look is that of the last completed task of the same automation, whose outputs have `looked: {until, tasks}`; nothing else keeps it.
+  label started: these are about an issue. Of more than 500 new ones the oldest are left out, and no later look takes them in. The last look is that of the last completed task of the same automation, whose outputs have `looked: {until, tasks}`; nothing else keeps it.
 - **What it hands over.** The points that at least 3 tasks have in common (`ReviewPoint`), the ways back with the most tokens first, each with a name such as `back/check/just ci` and up
   to 4 entries of the full logs behind it. That is the text of the stage, up to 32,000 characters. The next agent gets it if its stage declares `inputs`, and the foreman with the work that goes by it. It isn't a file in the
   workspace: that is made anew when the first agent starts, and an agent could change it.
 - **What others wrote.** Each line of an entry begins with `| `. Keys and what the service knows as a secret are masked before anything is cut, and control characters are replaced.
+- **What was proposed before** stands in the pull requests and nowhere else: `CodeForge proposalsIn:token:` finds those with a line `Willow-Proposal: <name of the point>` whose branch `factory/…` is in the
+  repository itself, among the newest 5000. The worker names that repository in `requiredRepos`, and the token is that of its entry under `push`. `ProposalMemory` leaves out a point with an open or a closed one. After a merge it
+  is out until 5 tasks have ended that began with a definition which no task had before, and then only those tasks count. With 2 open ones the stage is `quiet`. Of a closed one the next agent gets the comments of people who may
+  write to the repository; if the token may not read these, only that it was closed, and the result of the stage says so with what the token needs. This is there for github.com only.
 - `LookJob` does it in a process of its own and only reads, so after a crash it is done again. If it fails, the task waits and tries again, and is held at last. It never goes on without having looked.
 
 ### Blueprint execution
