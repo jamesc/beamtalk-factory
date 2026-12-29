@@ -14,7 +14,7 @@ const url = `http://127.0.0.1:${port}/tasks/t-long`;
 let failed = 0;
 const check = (what, good, more = "") => { if (!good) failed++; console.log(`${good ? "ok  " : "FAIL"} ${what} ${more}`); };
 
-const service = spawn("python3", [`${__dirname}/live_service.py`, port, 10], { stdio: ["pipe", "pipe", "inherit"] });
+const service = spawn("python3", [`${__dirname}/live_service.py`, port, 40], { stdio: ["pipe", "pipe", "inherit"] });
 let said = "";
 service.stdout.on("data", (d) => { said += d; });
 const until = async (word) => {
@@ -79,10 +79,22 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   });
   check("it looks as without the switch", moved.length === 0, moved.slice(0, 3).join("\n"));
 
+  // This task has more lines than are shown, so the oldest drops out for the one that comes.
+  const lines = page.locator(".history li li");
+  const opened = page.locator(".history details[open]");
+  const third = page.locator(".history details").nth(2);
+  await third.locator("summary").click();
+  const read = await opened.locator("xpath=ancestor::li[1]").getAttribute("id");
+  const oldest = await lines.first().getAttribute("id");
+  page.sizes = [];
   const began = Date.now();
   await page.click("text='Stop after this stage'");
   await page.waitForSelector("text=Don't stop after this stage");
   check("a click arrives without a new page", await page.evaluate(() => window.mark === 1), `${Date.now() - began} ms`);
+  await page.waitForSelector("text=Asked it to pause after this stage");
+  const reads = await opened.locator("xpath=ancestor::li[1]").evaluateAll((all) => all.map((e) => e.id).join());
+  check("what is unfolded in the history stays so when lines drop out", reads === read && (await lines.first().getAttribute("id")) !== oldest, `${read}, ${reads}`);
+  check("a new line in the history is small", Math.max(...page.sizes) < 15000, `${Math.max(...page.sizes)} bytes`);
   await page.click("text=Don't stop after this stage");
   await page.waitForSelector("text='Stop after this stage'");
 
