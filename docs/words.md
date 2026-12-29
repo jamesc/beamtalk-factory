@@ -1,0 +1,88 @@
+# The words for people
+
+What a person reads, on the pages, from `willow` and in the README, uses these words. They are for
+people who don't know the code or the Open Factory Spec.
+
+Names that programs or files use stay as they are: commands and options, addresses, the JSON, the
+records of the full log, the keys of a definition, and environment variables. The last column has
+them, so that you find one from the other.
+
+## Rules
+
+1. One word for one thing, on every page, on the command line and in the README.
+2. A state says whose turn it is. A button says what happens, with a verb.
+3. No word that only the code or the specification knows. If one has to stay, it is explained where
+   it first stands, as *foreman* is.
+4. What is quoted from the definition looks quoted, and says *for the agent*.
+5. An error says what happened, and what to do now.
+6. Short words and short sentences. A label has at most three words where that is possible.
+
+## Things
+
+| Say | It is | In files and JSON |
+|---|---|---|
+| task | one piece of work, from its text to its end | `task`; the page is `/issues` |
+| Linear issue | the entry in Linear that a task is about | `issue` |
+| stage | one part of the way of a task | `stage` |
+| agent | who does a stage. One that is the service itself says so | `worker` |
+| the foreman, the agent that checks results and picks the next stage | in full where it first stands, then *foreman* | `workerRole: foreman` |
+| agent program | Claude Code or Codex | `harness`, `backend` |
+| step | what an agent does between two messages to it | `turn` |
+| try | one attempt at a stage | `attempt`, `round` |
+| question | what a task asks you | `gate` |
+| check before starting, check before moving on | a command that has to pass | `entryChecks`, `exitChecks` |
+| result | how a stage ended | `verdict` |
+| working copy | the files that the agents of a task work on | `workspace` |
+| full log, entry | all that was recorded of a task, and one line of it | `journal`, record |
+| token limit; tokens | what may be used; what was used | `budget` |
+| key | a token or password from a variable | `secrets` |
+| instruction | what you tell the agents of a task | `tell`, `instructions` |
+| the service | the program that runs the tasks | `factory` |
+| Setup | the page with the stages, the agents and the settings | `/config` |
+
+*Your turn* is not a step: it says that the task needs you.
+
+## States
+
+| Say | When | In the JSON |
+|---|---|---|
+| Needs you | the group of all that waits for a person | |
+| Waiting for your answer | it asks something | `gate` |
+| Stuck | it can't go on by itself | `held` |
+| Paused | you asked for it | `held`, with `stop` as `reached` |
+| Limit reached | it has used its tokens | `held`, with `budget` as `held` |
+| Working on it; *In progress* for the group | an agent or a check is running | `running` |
+| Waiting, and why | *Waiting for a free slot*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
+| No status | the service doesn't answer for it | `silent` |
+| Being cancelled | | `cancelling` |
+| Done, Failed, Cancelled; *Finished* for the group | it is over | `completed`, `failed`, `cancelled` |
+
+A stage that is still to come says nothing. The others say *now*, *needs you* or *stopped here*.
+
+## Buttons
+
+| Say | What it does | Command |
+|---|---|---|
+| Continue | lets a paused one go on | `willow retry`, `willow mission resume` |
+| Try again | does again what failed | `willow retry` |
+| Continue without 12 | doesn't wait for a task that failed | `willow retry --without 12` |
+| Add tokens | raises the limit by the amount in the field | `willow retry --tokens` |
+| Start as a new task | the same text, from the first stage | `willow start` |
+| Dismiss | takes a failed one off the inbox | `willow seen` |
+| Pause after this stage | | `willow stop` |
+| Send back to a stage … | | `willow back` |
+| Add an instruction … | | `willow tell` |
+| Ask about this task … | an agent answers. Not *a question*, which is what a task asks you | `willow ask` |
+| Push, Don't push | | `willow answer` |
+| Cancel the task … | stops it for good | `willow cancel` |
+| Delete the task … | removes what is kept of a finished one | `willow remove` |
+| Have it fixed | sends the work back with what is wrong with the pull request | |
+| Open pull request #7 | shows it on GitHub | |
+| Refresh | loads the page again | |
+
+Three dots say that a page follows, on which nothing has happened yet.
+
+## The inbox
+
+The kinds are *Approve push*, *Question*, *Limit reached*, *Stuck*, *Paused* and *Failed*. The names of the facts in the
+JSON stay; `InboxItem factWords` has what the pages show for them. A new one goes in both.
