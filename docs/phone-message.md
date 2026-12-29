@@ -31,8 +31,9 @@ Apple withdraws the right to send if one shows nothing [3], and a new one doesn'
 ## What is in a message
 
 > **Willow needs you**
+> Tap to open your inbox.
 
-A tap opens the question in the dashboard, only in your tailnet and only with your login. If it was answered meanwhile, the page says so.
+A tap opens the inbox, only in your tailnet and only with your login. If it was answered meanwhile, the page says so.
 
 - **Never in it:** the text of an issue or a question, code, output, names of keys, repositories and branches.
 - **Can be switched on:** `kind` adds what for and how many (*Approve push*, *2 things need you*); `title` adds the title of the task too. Only the phone can read
@@ -75,7 +76,7 @@ sudo factory-server phone   # makes the key for signing, restarts, shows an addr
 On the phone, with Tailscale connected: open that address in Chrome, tap *Send messages to this phone*, and allow it. On an iPhone, first delete an older icon, add the page to the home screen in Safari, and open Willow from there. Then on the server:
 
 ```bash
-willow phone test           # sends "This is a test from Willow" now
+willow phone test           # sends "Willow can reach this phone" now
 willow phone                # which phones get messages, and when the last one was accepted
 ```
 
