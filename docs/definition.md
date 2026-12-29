@@ -133,7 +133,8 @@ task needs you. If one stage of an agent has results, each stage that the same t
 - **`returnsFindings: true`** marks the result that hands back mistakes. A stage with `checkAs: findings` has exactly one result with it, and
   exactly one other that the agent can give without asking you. If the foreman finds that a mistake is none, Willow changes the one into the other.
 - **A stage that pushes** has the results `pushed`, `declined` and `not-pushed`. Willow picks them.
-- **A stage with stages of its own** takes over the result of its last one. Its ways say where each leads.
+- **A stage with stages of its own** takes over the result of its last one. Its ways say where each leads. If it has only one way,
+  such as `to: end`, each leads there.
 
 ### Changing the issue in Linear
 
