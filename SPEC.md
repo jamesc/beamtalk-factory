@@ -529,6 +529,8 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    What an agent can mend (`PushRefusal`) becomes the stage's output, so that the
    blueprint can send the work back; after two returns in a row, and for anything else,
    the task is held.
+   So does a file outside the `paths` of the automation that started the task, in any of the commits, and there also a link or a
+   submodule (`PushRules`). That automation's `ask` counts in place of the entry's `ask` and `askFor`.
 3. **Ask**, unless the entry says `ask: false`. Then it asks only if a commit to be pushed changes a path that the entry's `askFor`
    names (`PathPattern`), and the question names those files first. For an open pull request that means what is new to it: the files of
    the new commits, and those that the pull request changes in another way than before (`PushClone pathsOf:newTo:`), since git lists

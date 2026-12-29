@@ -2083,6 +2083,8 @@ Look at the tasks that have ended since last Monday. What went wrong more than o
 automations:
   weekly-review:
     tokens: 3M           # the most that one run may use; or {} without `tokens`
+    paths: [factory/]    # the only files that its tasks may push; without this, all
+    ask: true            # whether you are asked before each push of its tasks
 ```
 
 Until that entry is there nothing starts. `willow check` and `willow status` say which automations wait for it.
@@ -2093,6 +2095,9 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 - **A run is an ordinary task**, with a number, a page and a full log, and its page says what started it. All that holds for tasks holds
   for it: the permissions of its agents, the token limits, `FACTORY_MAX_RUNS`, and the questions before a push. Without a token
   limit anywhere, `status` says "no token limit".
+- **What it may push.** With `paths` its tasks can only push changes to these files, and no symbolic links or submodules. Any other file in one of the commits
+  sends the work back to the agent. The paths are written as in [`askFor`](#ask-only-for-some-files), but upper and lower case differ.
+  `ask` counts for the tasks of this automation, in place of `ask` and `askFor` of the repository. An entry for the repository under `push` is still needed.
 - **Where it begins.** With neither `stage` nor `worker` like a task that you start. With `stage` the blueprint begins there and
   continues as always, so also to the push at its end. With `worker` that agent does all of it alone, without the blueprint.
 - **One at a time.** If a run is still open when the next is due, that one is left out, and `status` says so.
