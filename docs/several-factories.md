@@ -880,6 +880,7 @@ An independent review doubted the design and tried to break out of one factory i
 - **There is no wall before containers.** That is a decision for you (question 1), not something that this design solves.
 - **What GitHub and GitLab tell a token with few rights about the protection of a branch** wasn't tried.
 - **That Claude Code fills `${CLAUDE_CODE_OAUTH_TOKEN}` into an MCP address** is read from the README and the code, not tried.
-- **The pull requests of tonight** (276, 283 to 288) aren't merged. The counts change with them, above all in `Task`.
+- **The counts are from before pull requests 283, 285 and 286**, which are merged by now. 276, 284, 287 and 288 are still open. Count again before step 2, above all in
+  `Task` and `Dispatcher`.
 - **The places that the spec leaves open** (where a shared blueprint lies) should be asked there before step 6.
 - **Whether the `limits` of a factory need tokens at all**, or `runs` is enough, shows when two factories have run for a while.
