@@ -1,7 +1,7 @@
 # A message to the phone when Willow needs you
 
 The design for BT-7424. Facts about other services are from their own pages, read on 2026-12-29 ([sources](#sources)). It was decided to
-take web push, with an Android phone and Chrome first, and to have only "Willow needs you" on the lock screen. Built so far: step 1a. How to use it is in the README, under
+take web push, with an Android phone and Chrome first, and to have only "Willow needs you" on the lock screen. Built so far: steps 1a and 1b. How to use it is in the README, under
 [Messages to your phone](../README.md#messages-to-your-phone). Nothing was tried on a real phone yet.
 
 ## The recommendation

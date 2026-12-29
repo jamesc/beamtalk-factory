@@ -187,17 +187,33 @@ let shownNow = async () => "";
   const odd = await deliver("not JSON");
   check("one that can't be read shows something still", odd.length === 1 && odd[0].title === "Willow needs you", JSON.stringify(odd));
 
-  // After a restart it is there still, and one that is gone is forgotten.
-  await page.waitForTimeout(500);
+  // Something new waits for a person. After a restart that is no news.
+  const titles = () => came.map((c) => JSON.parse(open(c.body)).notification.title);
+  const needs = () => titles().filter((t) => t === "Willow needs you").length;
+  check("nothing waits, so there was no message", needs() === 0);
+  service.stdin.write("break\n");
+  for (let i = 0; i < 300 && !needs(); i++) await page.waitForTimeout(100);
+  check("something new makes one message", needs() === 1 && came[came.length - 1].headers.topic === "needs-you", titles().join());
+  const news = open(came[came.length - 1].body);
+  const seen = await deliver(news);
+  check("it says only that Willow needs you", seen.length === 1 && seen[0].title === "Willow needs you" && seen[0].body === "", JSON.stringify(seen));
+  check("a tap opens the inbox", (await tap()) === `${url}/inbox`);
+  await page.goto(`${url}/inbox`);
+  check("which has it", (await page.innerText("main")).includes("definition can't be used"), await page.innerText("main"));
   service.stdin.write("again\n");
   await until("ready");
+  await page.waitForTimeout(8000);
+  check("a restart sends nothing twice", needs() === 1, titles().join());
+  service.stdin.write("mend\n");
+  await page.waitForTimeout(3000);
   await page.goto(`${url}/phone`);
   await page.locator("li", { hasText: "This is the one you are using." }).waitFor();
   check("a restart keeps the phone", true);
   status = 410;
+  const before = came.length;
   await page.click("text=Send a test to all");
   await page.waitForSelector("text=No phone gets messages.");
-  check("one that is gone is forgotten", came.length === 2);
+  check("one that is gone is forgotten", came.length === before + 1);
   await button.waitFor();
   status = 201;
   await button.click();
