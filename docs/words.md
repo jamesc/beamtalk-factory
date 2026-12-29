@@ -83,6 +83,12 @@ A stage that is still to come says nothing. The others say *now*, *needs you* or
 
 Three dots say that a page follows, on which nothing has happened yet.
 
+## Commands that an agent was not allowed to run
+
+One line with how many, *9 commands not allowed*, that opens to the list. Only if a task is stuck because of one, or has
+failed for it, the box that says so has it under *Not allowed*, with the line that would allow it. Say *not allowed*, and
+neither *refused* nor *denied*.
+
 ## The command line
 
 `willow` has the states of the table above in small letters. Its lines begin with *why this stage*, *starts after*,
