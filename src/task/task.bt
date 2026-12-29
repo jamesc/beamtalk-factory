@@ -175,6 +175,10 @@ typed Server subclass: Task
   state: trackerCall :: PendingCall | Nil = nil
   /// How often in a row its job died.
   state: trackerFailures :: Integer = 0
+  /// The same for a look back at finished tasks.
+  state: lookJob :: LookJob | Nil = nil
+  state: lookCall :: PendingCall | Nil = nil
+  state: lookFailures :: Integer = 0
 
   // The check of a result.
   state: resultJob :: ResultJob | Nil = nil
@@ -477,6 +481,7 @@ typed Server subclass: Task
     self.cancelling ifTrue: [^#cancelling]
     (self.run notNil or: [self.pushCall notNil or: [self.checkCall notNil]]) ifTrue: [^#running]
     self trackerCall isNil ifFalse: [^#running]
+    self lookCall isNil ifFalse: [^#running]
     self resultCall isNil ifFalse: [^#running]
     self issueCall isNil ifFalse: [^#running]
     self.waitingFor notNil ifTrue: [^#waiting]
@@ -1280,6 +1285,13 @@ typed Server subclass: Task
       self.trackerJob := nil
       ^self trackerEnded: told
     ]
+    looking := self lookCall
+    looked := looking isNil ifTrue: [nil] ifFalse: [looking answerIn: msg]
+    looked isNil ifFalse: [
+      self.lookCall := nil
+      self.lookJob := nil
+      ^self lookEnded: looked
+    ]
     reading := self issueCall
     read := reading isNil ifTrue: [nil] ifFalse: [reading answerIn: msg]
     read isNil ifFalse: [
@@ -1539,6 +1551,7 @@ typed Server subclass: Task
         self.pushCall,
         self.checkCall,
         self trackerCall,
+        self lookCall,
         self issueCall,
         self resultCall,
         self containerLook
@@ -2061,23 +2074,26 @@ typed Server subclass: Task
     x mode =:= #child
       ifFalse: [^self write: (JournalEvent stageEntered: x stage attempt: x attempt mode: x mode)]
     self endRun ifFalse: [^nil]
-    (self isTracker: x worker) ifTrue: [
-      self.waitingFor := nil
-      self releaseSlot
-      ^self write: (JournalEvent stageEntered: x stage attempt: x attempt mode: #service)
+    (self isTracker: x worker) ifTrue: [^self enterOwnStage: x]
+    (self lookStepOf: x worker) match: [
+      nil -> nil;
+      Result ok: _ -> ^self enterOwnStage: x;
+      Result error: why -> ^self waitFor: why
     ]
     (self pushStepOf: x worker) match: [
       nil -> nil;
-      Result ok: _ -> [
-        self.waitingFor := nil
-        self releaseSlot
-        ^self write: (JournalEvent stageEntered: x stage attempt: x attempt mode: #service)
-      ] value;
+      Result ok: _ -> ^self enterOwnStage: x;
       Result error: why -> ^self waitFor: why
     ]
     (self mayLaunch: x worker) ifFalse: [^nil]
     self newRunIsEntered
     self write: (self childEntered: x stage attempt: x attempt)
+
+  /// One that the service does itself, which needs no run.
+  enterOwnStage: x :: EnterStage -> Nil =>
+    self.waitingFor := nil
+    self releaseSlot
+    self write: (JournalEvent stageEntered: x stage attempt: x attempt mode: #service)
 
   childEntered: stage :: String attempt: attempt :: Integer -> JournalEvent =>
     self isBlueprint
@@ -2096,6 +2112,8 @@ typed Server subclass: Task
       ^nil
     ]
     (x child and: [self isTracker: x worker]) ifTrue: [^self writeIssue: x]
+    look := x child ifTrue: [self lookStepOf: x worker] ifFalse: [nil]
+    look isNil ifFalse: [^self lookBack: look]
     // Any other turn needs an agent, and `mayLaunch:` then says that this is none.
     step := x child ifTrue: [self pushStepOf: x worker] ifFalse: [nil]
     step isNil ifFalse: [^self push: x by: step]
@@ -2177,6 +2195,69 @@ typed Server subclass: Task
     call := self trackerCall
     self.trackerJob := nil
     self.trackerCall := nil
+    call isNil ifFalse: [call cancel]
+    job isNil ifFalse: [[job kill] on: Error do: [:_ | nil]]
+    nil
+
+  // --- Looking back at finished tasks ---
+
+  /// Nil if `worker` is no such one.
+  lookStepOf: worker :: String -> Result(LookStep, String) | Nil =>
+    current := [self.store current] on: Error do: [:_ | nil]
+    LookStep of: worker in: current task: self.taskId run: self automation settings: self.settings
+
+  lookBack: found :: Result(LookStep, String) -> Nil =>
+    self.leaving isNil ifFalse: [^nil]
+    found isError ifTrue: [^self waitFor: found error]
+    self.waitingFor := nil
+    self releaseSlot
+    job := LookJob spawn
+    self.lookJob := job
+    self.lookCall := PendingCall send: #run: to: job withArguments: #(found unwrap)
+    nil
+
+  lookEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    answer match: [
+      Result ok: {#looked, outputs} -> [
+        self.lookFailures := 0
+        self write: (JournalEvent stageCompleted: (self stage ifNil: [""]) outputs: outputs)
+      ] value;
+      Result error: e -> self lookFailed: e;
+      _ -> nil
+    ]
+    nil
+
+  /// It never goes on without having looked.
+  lookFailed: e :: Exception -> Nil =>
+    why := "the finished tasks could not be looked at: {e hint ifNil: [e message]}" take: 1000
+    self.lookFailures := self lookFailures + 1
+    lasting := #(#argument_error, #not_found) includes: e kind
+    (lasting or: [self lookFailures >= self.settings maxAttempts])
+      ifTrue: [self holdFor: why action: "fix the cause, then try again or cancel the task"]
+      ifFalse: [
+        self
+          waitFor: why
+          thenAfter: (self.settings backoff intervalForAttempt: self lookFailures - 1)
+      ]
+
+  /// See `trackerJob`.
+  lookJob -> LookJob | Nil =>
+    (self hasField: #lookJob) ifTrue: [self.lookJob] ifFalse: [nil]
+
+  /// See `trackerJob`.
+  lookCall -> PendingCall | Nil =>
+    (self hasField: #lookCall) ifTrue: [self.lookCall] ifFalse: [nil]
+
+  /// See `trackerJob`.
+  lookFailures -> Integer =>
+    (self hasField: #lookFailures) ifTrue: [self.lookFailures] ifFalse: [0]
+
+  /// It only reads, so nothing is left half done.
+  stopLook -> Nil =>
+    job := self lookJob
+    call := self lookCall
+    self.lookJob := nil
+    self.lookCall := nil
     call isNil ifFalse: [call cancel]
     job isNil ifFalse: [[job kill] on: Error do: [:_ | nil]]
     nil
@@ -3118,6 +3199,7 @@ typed Server subclass: Task
   stopRun -> Nil =>
     self stopPush
     self stopTracker
+    self stopLook
     self stopResultCheck
     self stopReading
     self stopCheck
