@@ -1,6 +1,6 @@
 # Proposals from finished tasks
 
-**Status:** decided, and being built as step 2 of BT-7364. [Steps](#steps) says what is there. Step 1, the report `willow review`, is there. The owner has decided that this is a job on a schedule whose results
+**Status:** built as step 2 of BT-7364, and not tried with real agents yet. Step 1, the report `willow review`, is there. The owner has decided that this is a job on a schedule whose results
 are pull requests. [What is still open](#to-be-decided) stands at the end.
 
 ## The decision
@@ -123,13 +123,16 @@ A run that is due while the last is still open is left out, as for each automati
 `willow review` gets a part for merged proposals:
 
 ```text
-Changed    #251 Tell the coder to run the linter first (merged 4 January)
-             the check `just ci-changed` sent work back in
-             before  6 of 14 tasks   2.3M tokens after it
-             since   1 of 9 tasks    180k tokens after it
-             2 other changes of the definition fall into that time
+Changed  Tell the coder to run the linter first (merged 4 January,
+         https://github.com/acme/app/pull/251)
+         the check `just ci-changed` sent the work back in
+           before  6 of 14 tasks, and the tries after that used 2.3M tokens
+           since   1 of 9 tasks, and the tries after that used 180k tokens
+         2 other changes of the definition fall into that time
 ```
 
+- **It comes from the full logs alone.** A look back leaves with its result which proposals are merged, and the report takes that from the last one. So it needs no token and no network, and a merge shows after the next look.
+- **The three merged last** are shown, each with at most the 20 last tasks on each side.
 - **Before and since** go by `setup`, the version of the definition that a task began with. "Since" are the tasks that began after the merge with a version that no task had before it. So a merge that isn't on your machine yet counts for nothing.
 - **It gives numbers and no verdict.** With fewer than 5 tasks on one side it says "too few to compare". The tasks also differ from each other, so even 6 of 14 against 1 of 9 can be chance.
 - **It names what else changed** in that time, since the version stands for the whole definition.
@@ -190,7 +193,7 @@ A number, the name of a check and a task's number are all that the evidence need
 2. `paths` and `ask` for an automation, and the marks on top of the text. **Built.**
 3. `willow check --definition <folder>`. **Built.**
 4. An example with the stages, the agent and the automation: [`examples/weekly-review`](../examples/weekly-review). **Built.**
-5. "Changed" in `willow review`.
+5. "Changed" in `willow review`. **Built.**
 
 After 1 to 4 it runs once by hand (`willow automation run weekly-review`), and only then by its schedule. Step 5 has nothing to show before some requests are merged.
 

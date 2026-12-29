@@ -32,7 +32,7 @@ typed Actor subclass: LookJob
     since := self lastLookOf: step among: finished
     ordinary := finished reject: [:pair |
       {_, id} := pair
-      self isOwnWork: id in: dir
+      EarlierLooks isOwnWork: id in: dir
     ]
     fresh := since isNil
       ifTrue: [ordinary]
@@ -70,7 +70,17 @@ typed Actor subclass: LookJob
       put: #{
         "until" => now,
         "tasks" => ids,
-        "points" => (look shown collect: [:p :: ReviewPoint | p name])
+        "points" => (look shown collect: [:p :: ReviewPoint | p name]),
+        // For `ProposalEffect`, so that a review needs no token and no network.
+        "merged" => (memory merged collect: [:p :: EarlierProposal |
+          #{
+            "point" => p point,
+            "url" => p url,
+            "title" => (Excerpt plain: (redaction text: p title)),
+            "at" => p mergedAt
+          }
+        ]
+        )
       }
 
   /// What was proposed before. If the host doesn't answer, there is no look: it would propose the
@@ -81,110 +91,27 @@ typed Actor subclass: LookJob
     merged := found select: [:p :: EarlierProposal | p state =:= #merged]
     merged isEmpty ifTrue: [^ProposalMemory new: #{#proposals => found}]
     dir := step journalDir
-    begun := ordinary flatMap: [:pair |
-      {_, id} := pair
-      first := JournalReader firstOf: id in: dir
-      first isNil
-        ifTrue: [#()]
-        ifFalse: [#({first timestamp, first setup, self nameOf: id in: dir})]
-    ]
+    starts := TaskStarts of: ordinary in: dir
     after :: Dictionary(String, List(String)) := #{}
     merged do: [:p :: EarlierProposal |
-      after := after at: p url put: (self begun: begun after: p mergedAt)
+      names := (starts since: p mergedAt) collect: [:id :: String | EarlierLooks nameOf: id in: dir]
+      after := after at: p url put: names
     ]
     ProposalMemory new: #{#proposals => found, #after => after}
 
-  /// The names of the tasks that began after `at` with a definition that no task had before. So a
-  /// merge that isn't on this machine yet counts for nothing.
-  begun: tasks :: List(Tuple(Integer, String | Nil, String)) after: at :: Integer -> List(String) =>
-    #{"matching" => later, "nonMatching" => before} := tasks partition: [:each |
-      {began, _, _} := each
-      began >= at
-    ]
-    old := before collect: [:each |
-      {_, setup, _} := each
-      setup
-    ]
-    new := later reject: [:each |
-      {_, setup, _} := each
-      setup isNil or: [old includes: setup]
-    ]
-    new collect: [:each |
-      {_, _, name} := each
-      name
-    ]
-
-  nameOf: id :: String in: dir :: String -> String =>
-    number := JournalReader numberOf: id in: dir
-    number isNil ifTrue: [id] ifFalse: ["{number}"]
-
-  /// A task that a schedule started, or a person by the name of an automation, looks after the
-  /// factory itself. One that a label started is about an issue, as any other.
-  isOwnWork: id :: String in: dir :: String -> Boolean =>
-    key := self keyOf: id in: dir
-    key notNil and: [key issue isNil]
-
-  keyOf: id :: String in: dir :: String -> AutomationKey | Nil =>
-    first := JournalReader firstOf: id in: dir
-    first isNil ifTrue: [nil] ifFalse: [AutomationKey in: first data]
-
-  /// `finished` has the last one first.
+  /// Until when the last run of the same automation has looked.
   lastLookOf: step :: LookStep among: finished :: List(Tuple(Integer, String)) -> Integer | Nil =>
     step automation isEmpty ifTrue: [^nil]
-    dir := step journalDir
-    finished do: [:pair |
-      {_, id} := pair
-      key := self keyOf: id in: dir
-      (key notNil and: [key name =:= step automation]) ifTrue: [
-        until := self lookedIn: id in: dir
-        until isNil ifFalse: [^until]
-      ]
-    ]
-    nil
-
-  /// Until when the task `id` has looked, or nil if it hasn't, or didn't come to its end.
-  lookedIn: id :: String in: dir :: String -> Integer | Nil =>
-    events := self eventsOf: id in: dir
-    (events isEmpty or: [events last kind =/= #TaskCompleted]) ifTrue: [^nil]
-    found :: Integer | Nil := nil
-    done := events select: [:event :: JournalEvent | event kind =:= #StageCompleted]
-    done do: [:event :: JournalEvent |
-      outputs := event data at: "outputs"
-      outputs match: [
-        #{"looked" => looked} -> found := self untilIn: looked;
-        _ -> nil
-      ]
-    ]
-    found
-
-  untilIn: looked :: JsonValue -> Integer | Nil =>
-    looked match: [
+    (EarlierLooks last: step automation among: finished in: step journalDir) match: [
       #{"until" => at :: Integer} -> at;
       _ -> nil
     ]
-
-  /// Up to the first record that can't be read. None if the file can't be: the log of a task that
-  /// ended long ago must not stop the look at all others.
-  eventsOf: id :: String in: dir :: String -> List(JournalEvent) =>
-    bytes := (File readBinary: (Journal pathIn: dir task: id)) match: [
-      Result ok: read -> read;
-      Result error: _ -> ^#()
-    ]
-    events :: List(JournalEvent) := #()
-    (JournalReader split: bytes) do: [:line :: Binary |
-      line size =:= 0 ifTrue: [^events]
-      (JournalEvent decode: line) match: [
-        Result ok: event -> events := events add: event;
-        Result error: _ -> ^events
-      ]
-    ]
-    events
 
   reviewOf: ids :: List(String) in: dir :: String by: redaction :: Redaction -> Review =>
     words := ReviewWords new: #{#redaction => redaction}
     Review new: #{
       #tasks => (ids sort collect: [:id :: String |
-        TaskReview of: id in: dir words: words |> withName: (self nameOf: id in: dir)
+        TaskReview of: id in: dir words: words |> withName: (EarlierLooks nameOf: id in: dir)
       ]
       )
     }
@@ -201,7 +128,7 @@ typed Actor subclass: LookJob
         name =:= task name
       ]
       wanted isEmpty ifFalse: [
-        events := self eventsOf: task id in: dir
+        events := EarlierLooks eventsOf: task id in: dir
         wanted do: [:place |
           {_, n} := place
           event := events detect: [:e :: JournalEvent | e eventId =:= n] ifNone: [nil]
