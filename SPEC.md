@@ -237,6 +237,8 @@ variables of the service (`FactorySettings`):
 | Agent runs at the same time (`FACTORY_MAX_RUNS`) | 4 |
 | Attempts or resumes in a row without a completed turn before a task is held (`FACTORY_MAX_ATTEMPTS`) | 3 |
 | Stages a task enters before it is held as a possible loop (`FACTORY_MAX_STAGES`) | 50 |
+| Entry and exit checks at the same time, over all tasks (`FACTORY_MAX_CHECKS`) | 1 |
+| How far checks, setup commands and git stand back for other programs, 0 to 19 (`FACTORY_NICE`) | 15 |
 | Tokens that a task may use before it is held (`FACTORY_TASK_TOKENS`) | none: no limit |
 | Tokens that all tasks together may use in 24 hours (`FACTORY_DAY_TOKENS`), and in 7 days (`FACTORY_WEEK_TOKENS`) | none: no limit |
 | Harness of a worker with a `model` and no `harness` (`FACTORY_DEFAULT_HARNESS`) | `claude-code` |
@@ -332,10 +334,10 @@ InstructionPassedOn  stage, run id, the instructions that its next turn has; bef
 QuestionAsked     text, who, through: what a person asked about the task
 QuestionPassedOn  question, run id; before each time that it is sent to an agent
 QuestionAnswered  question, result (answered or failed), text, usage, backend
-StopAsked         stage, who, through: a person wants the task held once that stage is over
+StopAsked         stage, who, through: a person wants the task held once that stage is over, or with `now` at once
 StopEnded         how (withdrawn or went on), who, through
 WentBack          from, to, reason, who, through: a person sent the held task back to a stage
-TurnCut           runId, usage, stage, purpose: a turn was ended since it went far over the budget; usage is the least it used
+TurnCut           runId, usage, stage, purpose: a turn was ended since it went far over the budget, or with `paused` since a person paused the task at once; usage is the least it used
 TokensAllowed     limit, more, who, through: a person gave the task more tokens, so its budget is limit in all
 TaskCompleted     outcome
 TaskFailed        reason
@@ -412,6 +414,9 @@ turn, and never waits for that.
 stage or end the task, and nowhere else, so gates and routing come first and nothing is cut off. A retry of that hold
 writes `StopEnded` and allows nothing else; a retry of any other hold leaves the wish as it is. Both survive a crash,
 since the hold follows from the events.
+
+With `now` the walk answers that hold wherever it is, except while a question is open. The task then ends the turn or
+the check under way, and a retry begins it again. A push or a change of an issue that has begun comes to its end first.
 
 **Going back** (`WentBack`) is a transition that a person chose. It is possible only while the task is held and no question
 is open, to a stage that was entered, in the scope that the task is in or one around it (`backStages`). The stage is
@@ -1298,8 +1303,9 @@ reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked
   that covers the command, at `commands` or `read`, or `all`. `edit` allows none. It is asked at load, where
   the definition is refused, and again before each run.
 - *How it runs.* `CheckJob` starts the program without a shell, in the clone, under the same lease as an
-  agent's run, so never beside one. It has the environment of setup commands with the worker's own `secrets`;
-  those of others and the push tokens are not in it but are masked in the output. Every process has a mark in
+  agent's run, so never beside one. At most `FACTORY_MAX_CHECKS` run at once; a task that waits for that has no run
+  slot. It has the environment of setup commands, which includes the `variables` of the permissions file, with the
+  worker's own `secrets`; those of others and the push tokens are not in it but are masked in the output. Every process has a mark in
   its environment, by which all are found and ended, also those left by a service that was killed. macOS has no
   such list, so there only the process group is ended.
 - *What it says about a commit.* The commit and whether `git status` was empty, untracked files included, are read
