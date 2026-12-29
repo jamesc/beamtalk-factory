@@ -1,7 +1,8 @@
 # A message to the phone when Willow needs you
 
-A design for BT-7424, to be read before anything is built. Facts about other services are from their own pages, read on
-2026-12-29 ([sources](#sources)). Nothing was tried on a phone yet.
+The design for BT-7424. Facts about other services are from their own pages, read on 2026-12-29 ([sources](#sources)). It was decided to
+take web push, with an Android phone and Chrome first, and to have only "Willow needs you" on the lock screen. Built so far: step 1a. How to use it is in the README, under
+[Messages to your phone](../README.md#messages-to-your-phone). Nothing was tried on a real phone yet.
 
 ## The recommendation
 
@@ -70,7 +71,7 @@ On the server, once the dashboard is on the phone (`sudo factory-server remote`)
 sudo factory-server phone   # makes the key for signing, restarts, shows an address that ends in /phone
 ```
 
-On the phone, with Tailscale connected: open that address in Safari (Android: Chrome), delete an older icon, and add the page to the home screen. Open Willow from there, tap *Send messages to this phone*, and allow it. Then on the server:
+On the phone, with Tailscale connected: open that address in Chrome, tap *Send messages to this phone*, and allow it. On an iPhone, first delete an older icon, add the page to the home screen in Safari, and open Willow from there. Then on the server:
 
 ```bash
 willow phone test           # sends "This is a test from Willow" now
@@ -101,13 +102,13 @@ one could read it all the same, and send you a false message. It could answer yo
 No new package is needed: Erlang's `crypto` has the key exchange, the cipher and the signature (tried), and `beamtalk-http` sends. Willow sends only to the push services of Apple,
 Google and Mozilla, whatever a browser names, and signs with the address of this repository as contact, not with your e-mail.
 
-## What only you can decide
+## What was decided
 
-1. **iPhone or Android?** *Suggestion: web push for either; on an iPhone, 1a decides.*
-2. **How much may stand on the lock screen?** *Suggestion: `little`, and `kind` once you miss it.*
-3. **Which quiet hours, and may anything break them?** *Suggestion: 22:00 to 07:00, and nothing: a task only waits.*
-4. **A reminder after 4 hours, then daily?** *Suggestion: yes.*
-5. **May Healthchecks.io know when your server is up?** *Suggestion: yes. Else a server that is off stays unnoticed.*
+1. **Android first**, with web push. iPhones stay possible.
+2. **Only "Willow needs you"** on the lock screen. `kind` and `title` are for later.
+3. **Quiet hours are a setting**, off by default.
+4. **A reminder after 4 hours, then daily.**
+5. **Still open: may Healthchecks.io know when your server is up?** Else a server that is off stays unnoticed.
 
 ## Sources
 

@@ -122,6 +122,12 @@ def check_all(factory, service, base):
     check("check lists what tasks need", code in (0, 1) and answer.get("ok") == (code == 0)
           and {"definition", "permissions"} <= groups, (code, answer))
 
+    code, answer = factory.json("phone")
+    check("phone says which phones get messages", code == 0 and answer.get("phones") == [] and answer.get("ready") is False,
+          (code, answer))
+    code, out, err = factory("phone", "test")
+    check("phone test says what has to be set up", code == 1 and "factory-server remote" in err, (code, out, err))
+
     code, out, err = factory("check", "--definition", service.copy)
     check("check says what is wrong in another folder", code == 1 and "factory.yaml" in out, (code, out, err))
 

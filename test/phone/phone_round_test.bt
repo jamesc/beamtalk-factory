@@ -1,0 +1,66 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// That no push service can hold up who sends, or use up the memory of the service.
+TestCase subclass: PhoneRoundTest
+
+  key => (PhoneKey from: PhoneKey make) unwrap
+
+  /// Sends to two phones, of which `sender` reaches the same service, and answers the round and how
+  /// long it took.
+  roundWith: sender =>
+    key := self key
+    all := #(1, 2) collect: [:_ | StandInPhone make phone withSigner: key publicText]
+    // Only told how it went.
+    phones := Phones spawnWith: #{#file => "target/bt-test-tmp/{Uuid v4}.json", #key => key}
+    begun := Time nowMs
+    said := PhoneRound
+      send: PhoneMessage test
+      with: {all, key, "https://machine.tailnet.ts.net", sender}
+      from: phones
+    phones stop
+    {said, Time nowMs - begun}
+
+  /// A byte now and then, for ever.
+  testAnAnswerWithoutAnEnd =>
+    socket := (Erlang gen_tcp listen: 0 with: #(#binary, {#active, false}, {#ip, {127, 0, 0, 1}})
+    ) unwrap
+    port := (Erlang inet port: socket) unwrap
+    drip := [
+      conn := (Erlang gen_tcp accept: socket) unwrap
+      head := "HTTP/1.1 201 Created\r\ntransfer-encoding: chunked\r\n\r\n"
+      Erlang gen_tcp send: conn with: head
+      50 timesRepeat: [
+        Erlang gen_tcp send: conn with: "1\r\nx\r\n"
+        Timer sleep: 200
+      ]
+    ]
+    first := Erlang erlang spawn: drip
+    second := Erlang erlang spawn: drip
+    {said, took} := self
+      roundWith: (PhoneSender new: #{#standIn => {"127.0.0.1", port}, #timeoutMs => 1000})
+    #(first, second) do: [:pid | Erlang erlang exit: pid with: #kill]
+    Erlang gen_tcp close: socket
+    self assert: took < 5000
+    self assert: said size equals: 2
+    said do: [:each |
+      self deny: (each at: "accepted")
+      self assert: (each at: "problem") equals: "its push service didn't answer as it should"
+    ]
+
+  testAnAnswerThatIsMuchTooLong =>
+    text := "x" repeat: 60000000
+    // The same with little text is taken.
+    short := StandInPush named: #factoryPhoneRound answering: 201
+    {fine, _} := self roundWith: short sender
+    short close
+    self assert: (fine collect: [:each | each at: "accepted"]) equals: #(true, true)
+    server := HTTPServer
+      start: 0
+      handler: [:_ | HTTPResponse new: #{#status => 201, #headers => #(), #body => text}]
+    {said, _} := self
+      roundWith: (PhoneSender new: #{#standIn => {"127.0.0.1", server port}, #timeoutMs => 8000})
+    server stop
+    self
+      assert: (said collect: [:each | each at: "problem"]) unique
+      equals: #("its push service didn't answer as it should")

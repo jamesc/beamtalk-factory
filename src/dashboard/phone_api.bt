@@ -1,0 +1,97 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PhoneApi — the JSON API for messages to phones. No answer has the address or a key of a phone.
+///
+/// ```text
+/// GET  /api/phones        which phones get messages, and where one is added
+/// POST /api/phones        a browser as `PushSubscription.toJSON()` describes it; only with a login
+/// POST /api/phones/test   {} sends a test to all of them now
+/// ```
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// PhoneApi list: context
+/// ```
+typed Object subclass: PhoneApi
+
+  class of: context :: DashboardContext -> Dynamic =>
+    given := context phones
+    given isNil ifTrue: [ServicePart of: (Phones named: #factory_phones)] ifFalse: [given]
+
+  class isThere: context :: DashboardContext -> Boolean =>
+    context phones notNil or: [(Phones named: #factory_phones) isOk]
+
+  /// Nil if that isn't known now, or if the service has no part for them before a restart.
+  class viewIn: context :: DashboardContext -> PhonesView | Nil =>
+    [(self of: context) view] on: ConcurrencyError do: [:_ | nil]
+
+  class list: context :: DashboardContext -> HTTPResponse =>
+    view := self viewIn: context
+    view isNil ifTrue: [^self unavailable]
+    address := view at: #address
+    DashboardReply
+      json: 200
+      value: #{
+        "ready" => (view at: #key) notNil,
+        "address" => (address isNil ifTrue: [nil] ifFalse: ["{address}/phone"]),
+        "problem" => (view at: #problem),
+        "phones" => ((view at: #phones) collect: [:p :: Phone | p asJson])
+      }
+
+  class unavailable -> HTTPResponse =>
+    DashboardReply
+      error: 503
+      code: "unavailable"
+      message: "the service can't say which phones get messages now; try again in a moment"
+
+  /// Any program on this machine can use the port without a login, so a phone is only added
+  /// through the other one.
+  class add: request :: HTTPRequest context: context :: DashboardContext -> HTTPResponse =>
+    login := context login
+    login isNil ifTrue: [
+      ^DashboardReply
+        error: 403
+        code: "not_allowed"
+        message: "a phone can only be added on the phone, with its login; `willow phone` says at which address"
+    ]
+    given := (JsonBody of: request) match: [
+      Result ok: body -> Phone from: body;
+      Result error: refusal -> ^refusal
+    ]
+    phone := given match: [
+      Result ok: found -> found;
+      Result error: why -> ^DashboardReply error: 400 code: "bad_request" message: why
+    ]
+    agent := (DashboardGuard header: "user-agent" of: request) inject: "" into: [:_ :each | each]
+    named := phone withName: (Phone nameFor: agent) |> withLogin: login
+    done := [(self of: context) add: named] on: ConcurrencyError do: [:_ | ^self unavailable]
+    done match: [
+      Result ok: added -> DashboardReply json: 201 value: added asJson;
+      Result error: why -> DashboardReply error: 409 code: "conflict" message: why
+    ]
+
+  class test: request :: HTTPRequest context: context :: DashboardContext -> HTTPResponse =>
+    (JsonBody of: request) match: [
+      Result ok: _ -> (self testIn: context) match: [
+        Result ok: said -> DashboardReply json: 200 value: #{"phones" => said};
+        Result error: why -> DashboardReply error: 409 code: "conflict" message: why
+      ];
+      Result error: refusal -> refusal
+    ]
+
+  /// Sends a test to every phone, and answers how it went with each, or why nothing was sent.
+  class testIn: context :: DashboardContext -> Result(List(Dictionary), String) =>
+    [
+      phones := self of: context
+      ready := phones readyForTest
+      ready match: [
+        Result ok: all -> Result ok: (PhoneRound send: PhoneMessage test with: all from: phones);
+        Result error: why -> Result error: why
+      ]
+    ]
+      on: ConcurrencyError
+      do: [:_ |
+        Result error: "the service did not say whether the test was sent; look at the phone"
+      ]

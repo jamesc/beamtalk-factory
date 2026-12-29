@@ -1,0 +1,79 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PhoneSeal — encrypts a message so that only one browser can read it (RFC 8291, with `aes128gcm`
+/// of RFC 8188). Its push service sees when something comes, and always the same length.
+///
+/// ## Examples
+/// <!-- btskip: needs a phone -->
+/// ```beamtalk
+/// PhoneSeal seal: "Willow needs you" for: phone
+/// ```
+typed Object subclass: PhoneSeal
+
+  /// Every message is filled up to this.
+  class length -> Integer => 1024
+
+  /// A push service must take a body of 4096 bytes, and this is far below it.
+  class recordSize -> Integer => 4096
+
+  /// Whether `bytes` are a point on P-256. With another one a secret could be guessed.
+  class isPoint: bytes :: Binary -> Boolean =>
+    (bytes size =:= 65 and: [(bytes at: 1) =:= 4]) ifFalse: [^false]
+    {_, own} := Erlang crypto generate_key: #ecdh with: PhoneKey curve
+    [
+      self agreed: bytes own: own
+      true
+    ] on: Error do: [:_ | false]
+
+  class seal: text :: String for: phone :: Phone -> Binary =>
+    pair :: Tuple(Binary, Binary) := Erlang crypto generate_key: #ecdh with: PhoneKey curve
+    self
+      seal: (self filled: (Binary fromIolist: text))
+      to: phone point
+      auth: phone auth
+      pair: pair
+      salt: (Erlang crypto strong_rand_bytes: 16)
+
+  /// With the byte that ends the last record, and zeros up to `length`.
+  class filled: text :: Binary -> Binary =>
+    missing := self length - text size
+    missing < 0 ifTrue: [Error signal: "a message to a phone is too long"]
+    text concat: (Binary fromBytes: #(2) ++ ((1 to: missing) asList collect: [:_ | 0]))
+
+  /// `pair` and `salt` are new for every message; only a test gives its own.
+  class seal: filled :: Binary
+      to: point :: Binary
+      auth: auth :: Binary
+      pair: pair :: Tuple(Binary, Binary)
+      salt: salt :: Binary -> Binary =>
+    {ownPoint, own} := pair
+    zero := Binary fromBytes: #(0)
+    one := Binary fromBytes: #(1)
+    shared := self mac: (self agreed: point own: own) with: auth
+    whose := Binary fromIolist: #("WebPush: info", zero, point, ownPoint, one)
+    input := self mac: whose with: shared
+    start := self mac: input with: salt
+    key := (self mac: (Binary fromIolist: #("Content-Encoding: aes128gcm", zero, one)) with: start)
+      part: 0
+      size: 16
+    nonce := (self mac: (Binary fromIolist: #("Content-Encoding: nonce", zero, one)) with: start)
+      part: 0
+      size: 12
+    @expect type
+    {sealed, tag} := Erlang crypto
+      crypto_one_time_aead: #aes_128_gcm
+      with: key
+      with: nonce
+      with: filled
+      with: ""
+      with: true
+    size := self recordSize
+    head := <<size:32, 65:8>>
+    Binary fromIolist: #(salt, head, ownPoint, sealed, tag)
+
+  class agreed: point :: Binary own: own :: Binary -> Binary =>
+    Erlang crypto compute_key: #ecdh with: point with: own with: PhoneKey curve
+
+  class mac: text :: Binary with: key :: Binary -> Binary =>
+    Erlang crypto mac: #hmac with: #sha256 with: key with: text

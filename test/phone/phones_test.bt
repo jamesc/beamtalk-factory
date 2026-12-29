@@ -1,0 +1,168 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Which phones get messages, over restarts, and what is told of them.
+TestCase subclass: PhonesTest
+  field: base = nil
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/phones-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.base) unwrap
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    self
+
+  file => self.base ++ "/phones.json"
+
+  key => (PhoneKey from: PhoneKey make) unwrap
+
+  phones: key =>
+    Phones spawnWith: #{#file => self file, #url => "https://machine.tailnet.ts.net", #key => key}
+
+  testTheyAreThereAfterARestart =>
+    key := self key
+    phones := self phones: key
+    one := StandInPhone make phone withName: "Chrome on Android" |> withLogin: "ann@example.com"
+    added := (phones add: one) unwrap
+    self assert: added signer equals: key publicText
+    phones stop
+    again := self phones: key
+    self assert: (again view at: #phones) equals: #(added)
+    self assert: (again view at: #key) equals: key publicText
+    self assert: again problems equals: #()
+    // The same browser once more takes the place of itself.
+    (again add: one) unwrap
+    self assert: (again view at: #phones) size equals: 1
+    again stop
+
+  testWhatACrashHasLeftIsDeleted =>
+    (File writeAll: self file ++ ".new" contents: "addresses") unwrap
+    phones := self phones: self key
+    phones view
+    self deny: (File exists: self file ++ ".new")
+    phones stop
+
+  /// Any program on the machine can ask for one.
+  testThereAreOnlySoManyTests =>
+    now := Time nowMs
+    #(
+      {#(now - 3000), "just sent"},
+      {(1 to: 10) asList collect: [:n | now - (n * 60000)], "in the last hour"},
+      {(1 to: 20) asList collect: [:n | now - (n * 3700000)], "24 hours"},
+      {(1 to: 20) asList collect: [:n | now + (n * 3700000)], nil},
+      {(1 to: 20) asList collect: [:n | now - 86400001 - n], nil}
+    )
+      do: [:row |
+        {tests, why} := row
+        phones := Phones spawnWith: #{
+          #file => self file,
+          #url => "https://machine.tailnet.ts.net",
+          #key => self key,
+          #tests => tests
+        }
+        (phones view at: #phones) isEmpty ifTrue: [(phones add: StandInPhone make phone) unwrap]
+        said := phones readyForTest
+        why isNil
+          ifTrue: [self assert: said isOk]
+          ifFalse: [self assert: (said error includesSubstring: why)]
+        phones stop
+      ]
+
+  testOnlyTheUserOfTheServiceCanReadTheFile =>
+    phones := self phones: self key
+    (phones add: StandInPhone make phone) unwrap
+    self assert: (File info: self file) unwrap mode % 512 equals: 384
+    phones stop
+
+  testThereAreFiveAtMost =>
+    phones := self phones: self key
+    1 to: 5 do: [:_ | (phones add: StandInPhone make phone) unwrap]
+    self
+      assert: (phones add: StandInPhone make phone) error
+      equals: "5 phones get messages already; remove one first"
+    first := (phones view at: #phones) first
+    self assert: (phones remove: first id) unwrap
+    self deny: (phones remove: first id) unwrap
+    self assert: (phones add: StandInPhone make phone) isOk
+    phones stop
+
+  testWithoutAnAddressOrAKeyNoneIsAdded =>
+    phones := Phones spawnWith: #{#file => self file, #key => self key}
+    self assert: (phones view at: #key) equals: nil
+    self assert: ((phones add: StandInPhone make phone) error includesSubstring: "server remote")
+    phones stop
+    // The variable isn't set where the tests run.
+    other := self phones: nil
+    self assert: (other view at: #key) equals: nil
+    self assert: other problems equals: #()
+    self assert: ((other add: StandInPhone make phone) error includesSubstring: "server phone")
+    other stop
+
+  testAFileThatCantBeReadStaysAsItIs =>
+    #("\{", "[]", "\{""phones"":[\{""name"":""x""}]}") do: [:text |
+      (File writeAll: self file contents: text) unwrap
+      phones := self phones: self key
+      self assert: (phones add: StandInPhone make phone) isError
+      self assert: (phones problems first includesSubstring: "is no list of phones")
+      phones stop
+      self assert: (File readAll: self file) unwrap equals: text
+    ]
+
+  /// Not even one that somebody wrote into the file is called.
+  testAPhoneWithAnotherAddressIsNotRead =>
+    phones := self phones: self key
+    (phones add: StandInPhone make phone) unwrap
+    phones stop
+    text := (File readAll: self file) unwrap
+    bad := text replaceAll: "fcm.googleapis.com" with: "example.com"
+    (File writeAll: self file contents: bad) unwrap
+    again := self phones: self key
+    self assert: (again view at: #phones) equals: #()
+    self assert: again problems size equals: 1
+    again stop
+
+  testHowItWentIsKept =>
+    phones := self phones: self key
+    one := (phones add: StandInPhone make phone) unwrap
+    two := (phones add: StandInPhone make phone) unwrap
+    phones noted: one id as: #failed why: "its push service answered with the status 500"
+    self assert: phones notes size equals: 1
+    self assert: (phones notes first includesSubstring: "status 500")
+    self assert: phones problems equals: #()
+    phones noted: one id as: #accepted why: ""
+    self assert: phones notes equals: #()
+    self assert: (phones view at: #phones) first acceptedAt notNil
+    phones noted: one id as: #gone why: ""
+    self assert: ((phones view at: #phones) collect: [:p | p id]) equals: #(two id)
+    phones stop
+
+  testATestIsSentAtMostEveryTenSeconds =>
+    phones := self phones: self key
+    self assert: (phones readyForTest error includesSubstring: "no phone gets messages yet")
+    (phones add: StandInPhone make phone) unwrap
+    self assert: phones readyForTest isOk
+    self assert: (phones readyForTest error includesSubstring: "try again in 10 seconds")
+    phones stop
+
+  testTheNamesOfBrowsers =>
+    #(
+      {
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Mobile Safari/537.36",
+        "Chrome on Android"
+      },
+      {
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1",
+        "Safari on iPhone"
+      },
+      {
+        "Mozilla/5.0 (Android 15; Mobile; rv:140.0) Gecko/140.0 Firefox/140.0",
+        "Firefox on Android"
+      },
+      {"<script>", "A browser"}
+    )
+      do: [:row |
+        {agent, name} := row
+        self assert: (Phone nameFor: agent) equals: name
+      ]

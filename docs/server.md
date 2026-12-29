@@ -126,7 +126,15 @@ It shows the same list and asks whether to go on. It takes about 3 minutes with 
    It shows an address and asks before it lets anybody in. If `tailscale serve` already has the port 443 for another app, that stays, and the factory gets a
    port of its own, such as `https://server.example.ts.net:8443`. `sudo factory-server remote off` turns only the factory's address off. If Tailscale isn't there, it asks
    whether to install it. What all this means is in the README, under [The dashboard on your phone](../README.md#the-dashboard-on-your-phone).
-5. **Give it the first task:**
+5. **Let it send messages to your phone**, if you want:
+
+   ```bash
+   sudo factory-server phone
+   ```
+
+   It makes a key for that, starts the service again and shows the address to open on the phone. See
+   [Messages to your phone](../README.md#messages-to-your-phone). `sudo factory-server phone off` ends it.
+6. **Give it the first task:**
 
    ```bash
    willow start "BT-1234"
@@ -389,6 +397,7 @@ On Ubuntu 26.04, which has `sudo` and the usual commands in Rust, on 2026-12-29:
 What wasn't tried on either:
 
 - **A real tailnet.** `tailscale` was a program that gives the same answers, with an entry of another app in it.
+- **A real phone.** `phone` was tried up to the page; the push service was a stand-in.
 - **Real accounts**: no agent of Claude or Codex worked on a server that this script had made, and no key was a real one.
 - **A real NAS.** The share was a file system that was mounted and unmounted.
 - **A server that has been in use for years**, with a firewall such as `ufw`, or a version of Ubuntu other than these two.
