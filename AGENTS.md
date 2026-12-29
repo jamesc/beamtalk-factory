@@ -476,6 +476,12 @@ Object subclass: Search
   constructor requires every slot. Either reads better than a long `withX:`
   chain.
 
+## Words for people
+
+Every text that a person reads, on a page or from the command line, follows [docs/words.md](docs/words.md):
+one word for one thing, a state says whose turn it is, a button says what happens. Look there before
+you write a label or a message, and add a word there before you use a new one.
+
 ## Language Documentation
 
 - Full language reference: https://www.beamtalk.dev/docs/language-features (read it when starting work on a new Beamtalk codebase)
