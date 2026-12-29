@@ -28,6 +28,7 @@ sudo git -C $D pull -q origin "$REF"; echo "FACTORY_REF=$REF" | sudo tee -a /etc
 python3 $T/terminal.py 1200 "sudo $S setup" 'y/N\]' y >/tmp/setup.log; s=$?; echo "status $s"; grep -n 'network \|==' /tmp/setup.log; tail -4 /tmp/setup.log; [ $s = 0 ] || { wrong setup; tail -40 /tmp/setup.log; }
 sudo factory-server check | grep 'network\|service\|warning'
 say "== who reaches it"; reach 2375 $(addresses)
+sudo rm /run/factory-fence; time sudo factory-server prepare
 say "== while the proxy restarts"
 cat >/tmp/loop.sh <<'L'
 end=$((SECONDS+25)); n=0; got=0; while [ $SECONDS -lt $end ]; do n=$((n+1)); curl -s -m 1 "http://127.0.0.1:2375/containers/$1/json" | grep -q topsecret && got=$((got+1)); done; echo "$(id -un): $n requests, $got answered"
