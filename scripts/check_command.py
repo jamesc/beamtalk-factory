@@ -11,6 +11,7 @@ of the built project with `beamtalk run .` and the stand-in for the claude CLI
 terminal would.
 """
 
+import glob
 import json
 import os
 import pty
@@ -21,7 +22,7 @@ import sys
 import tempfile
 import time
 
-from kill_rounds import PROJECT, Service, read, write
+from kill_rounds import PROJECT, WORKSPACES, Service, read, write
 
 failures = []
 
@@ -363,16 +364,38 @@ class MissionCheck:
             time.sleep(0.2)
 
     def show(self):
-        return self.factory.json("mission", "show", "M1")[1]
+        """The exit code of `mission show`, and the mission."""
+        return self.factory.json("mission", "show", "M1")
 
     def until(self, wanted, seconds=90):
-        """The mission once `wanted` holds, or as it was last seen."""
+        """The mission once `wanted` holds, or as it was last seen. Ends all if it wasn't even shown."""
         end = time.time() + seconds
-        seen = self.show()
+        code, seen = self.show()
         while not (seen.get("id") and wanted(seen)) and time.time() < end:
             time.sleep(0.3)
-            seen = self.show()
+            code, seen = self.show()
+        if not (seen.get("id") and wanted(seen)):
+            self.tell_why(code, seen)
+            if not seen.get("id"):
+                sys.exit("`willow mission show M1` did not show the mission; above is what it said last, and what the service said")
         return seen
+
+    def tell_why(self, code, seen):
+        """Prints what is known of a service that doesn't get where it should, before all of it is removed."""
+        now = self.service.pid()
+        print(f"      the last answer of `mission show`, with exit code {code}: {seen}")
+        print(f"      the service was started as process {self.pid}, "
+              + (f"and process {now} is running" if now else "and is not running"))
+        logs = [self.service.base + "/out"]
+        for meta in glob.glob(WORKSPACES + "/*/metadata.json"):
+            if f'"{self.service.copy}"' in read(meta):
+                logs += [os.path.dirname(meta) + "/" + name for name in ["startup.log", "workspace.log"]]
+        for path in filter(os.path.exists, logs):
+            print(f"      the end of {path}:")
+            with open(path, errors="replace") as log:
+                # Each question of the command leaves lines of the level `info`.
+                lines = [line for line in log if '"level":"info"' not in line]
+            print("".join(f"        {line}" for line in lines[-40:]), flush=True)
 
     def created(self):
         """Mission, name and try of every task in the journal of the tasks."""
@@ -460,7 +483,7 @@ class MissionCheck:
             before = self.created()
             self.restart()
             time.sleep(2)
-            seen = self.show()
+            seen = self.until(lambda _: True, 0)
             check(f"it asks '{wanted}' once, and starts nothing without an answer",
                   len(asked) == 1 and seen["questions"] == asked and self.created() == before,
                   (asked, seen))
