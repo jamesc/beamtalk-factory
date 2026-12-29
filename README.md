@@ -139,7 +139,7 @@ turns so far. A stage in another one is shown with the outermost: `stage triage:
 ```text
 01a29f6c-3bc7-738d-b105-9b018d9f0914  (1)  running  stage write  attempt 1
     came by: check -> write: The greeting has a typo.
-    tokens: 10 in, 61204 cache read, 9870 cache write, 812 out, 71896 total
+    tokens: 10k: 812 out, 9k in and to the cache; 61k cache reads, not counted
 ```
 
 **A gate** is a question to a person after a stage. With a `when` the agent decides
@@ -172,7 +172,7 @@ The task then waits, for as long as it takes, with no agent and no run slot:
 ```text
 01a29f6c-3bc7-738d-b105-9b018d9f0914  (1)  gate  stage write  attempt 1
     came by: check -> write: The greeting has a typo.
-    tokens: 10 in, 61204 cache read, 9870 cache write, 812 out, 71896 total
+    tokens: 10k: 812 out, 9k in and to the cache; 61k cache reads, not counted
     gate signoff asks: The change deletes something. Is that right?
     the reason: hello.txt is replaced.
     an answer gives: 'approved', or 'revise' and what to do instead
@@ -1941,7 +1941,7 @@ LINEAR_API_KEY=... willow mission import ENG-100 > plan.yaml
 ```text
 $ willow mission show M1
 M1  running  2 of 4 done  New config format
-    tasks: 3 of at most 8, tokens: 6.1M
+    tasks: 3 of at most 8, tokens: 6.1M of 20M used (30 %)
  build
     parser      12  merged
     cli         13  merged
@@ -2183,12 +2183,13 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   they are `null` if nothing is. A later count that includes such a turn of
   another stage is listed under `(several stages)`.
 - **What a token count covers.** For Claude Code it is all that the session used,
-  subagents included. The parts are apart, since they cost very differently: `in`
-  is input that was neither read from the cache nor written to it, `cache read` is
-  usually the largest and the cheapest, and the total is the sum of all four. For
+  subagents included. The first number is what counts for a limit: all but the cache reads, which are
+  usually the most and cost the least. With a limit it says how much of that is gone: `585k of 3M used (19 %)`. The parts behind it
+  add up to it: `out` is what the agent wrote, `in` what it read anew, and `in and to the cache` that together with what was
+  written to the cache. Numbers are rounded down. All digits of each part, by stage, are under *Runs, tokens and journal*, and in the JSON. For
   Codex it is the total of its thread, and what came from the cache is taken from the messages that
-  it sends while it works. If those are missing, or an older build of the factory recorded the turn, the count is marked `cache not
-  reported`; in the JSON the two cache figures are `null` then. Those older counts
+  it sends while it works. If those are missing, or an older build of the factory recorded the turn, the count says `may include
+  cache reads`; in the JSON the two cache figures are `null` then. Those older counts
   of Claude Code also lack its subagents.
 - **At least** stands before a count of which something is missing, for example after a turn that was ended for its tokens, or
   when Claude Code was killed in a turn: its totals can start again at zero then,
