@@ -275,6 +275,7 @@ for a few seconds.
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
+| `FACTORY_LIVE_PAGES` | `yes` for a page of a task that changes by itself, without loading again; a [trial](live/README.md) | `no` |
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
