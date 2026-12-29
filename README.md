@@ -617,7 +617,7 @@ willow start "Fix the login page"
 willow start "Use it in the CLI" --after 12,13    # once those two are merged
 willow start "Try the new parser" --tokens 3M     # with a token limit of its own
 willow status                       # how many things need you, problems, and every open task
-willow status 1                     # all about one task, also what its agents weren't allowed to do
+willow status 1                     # all about one task, also which commands weren't allowed
 willow status --all                 # also the finished tasks, 25 at a time
 willow check                        # what tasks need of this machine, and what is missing
 willow check --definition factory   # whether the service could use the definition in that folder
@@ -1303,6 +1303,8 @@ only what the agents need.
 - **What was refused** is in the full log with the end of the step, as the tool with
   its command or path, and in `status` and on the dashboard. Secrets that the
   definition declares are masked there.
+  A task's page has it as one line, such as *9 commands not allowed*, that opens to the list. If the task is stuck, the page shows the
+  command and the line that would allow it, but only if the agent's own words name it or say that something isn't allowed: no record tells why.
 
 #### Only reading
 
