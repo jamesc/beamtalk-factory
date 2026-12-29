@@ -33,6 +33,9 @@ A new reader got the file with the new `verify` and `ship`, and thirteen cases. 
 
 Then you asked for an approval of each plan. Another new reader got that file and eleven cases: no way wrong, and all five gaps are closed. It also said rightly that you are
 asked twice in the normal way, for the plan and the merge. Still not in the file: who hears of mistakes that were found but not fixed because somebody merged earlier, and what
-you can choose when a time limit is over. Two sentences were changed after that.
+you can choose when a time limit is over. 
 
-The new file is longer than today's, 341 lines instead of 254. `ship` does more than before, and the top explains the form.
+Then any stage could have an approval in one line. A new reader got our file with one more after `build` and seven cases: no way wrong, and asked how to add one to `triage` and one before the
+push, it wrote both rightly. It found three sentences at the top that contradicted each other. They are mended, and no reader has seen that.
+
+The new file is longer than today's, 332 lines instead of 254. `ship` does more than before, and the top explains the form.

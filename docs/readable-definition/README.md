@@ -48,23 +48,29 @@ A person only looks at what the machine has let through. A question comes up if 
 
 ## Approvals
 
-- **`approvals: 2`** at a question without `when`. Nothing said means 1.
-- **The plan and the merge** can have different numbers. Any stage can do without: the smallest factory has no approval.
-- **The plan** begins with what you have to decide or know. A yes accepts its suggestions. If work comes back from `verify`, it isn't shown again; a new plan is.
+- **One line is enough,** at any stage: `approvals: 1`. Willow asks with a text of its own: what the stage did, its output, and the checks that passed. None is the default, and the
+  smallest factory has none. That the plan and the merge have one is Beamtalk's choice, not a rule of Willow. [One more, after `build`](other/approval-after-build.diff), is a diff of one key.
+- **What the answers do without anything written:** yes goes on, something else goes back to the same stage with your words, drop ends the task. Our `plan` needs no more than that. A gate with `approvals` is only for
+  other words, buttons or ways, as in `verify`: there a change goes to `build`, not to the reviewer. A stage without an agent has nobody to go back to, so there `willow check` wants the ways written out.
+- **The spec allows the short form,** as a stage may have `x-` keys. But another tool doesn't know it and would go on without asking. If that matters, write the shortest gate that the spec has:
+  `gates: {ok: {prompt: May this go on?, outputs: "Yes, what to change, or drop it."}}`. Willow takes it for `approvals: 1`.
+- **An approval of the push** belongs on `code`, whose end is just before the push. On `build` it comes after it. Or the machine asks (`ask`, `askFor`). If both want it, you are asked once, for the same commits.
+- **The permissions can only add an approval.** That holds today: nothing in them can answer or skip a gate, and `ask: false` is only about the push question of Willow's own. It has to stay so: with
+  `approvals` on `code`, `ask: false` doesn't take that away.
+- **The plan** begins with what you have to decide or know. If work comes back from `verify`, it isn't shown again; a new plan is.
 - **Where the merge is the yes** (`yesIs: merged`) only 1 is allowed, and `willow check` says so. How many approvals the pull request needs is GitHub's or GitLab's number.
-- **Two are two different logins.** Willow knows a person by the login from Tailscale. An answer over the local port has no name, so it counts where 1 is enough, and not where 2 are needed: it could be
+- **`approvals: 2` are two different logins.** Willow knows a person by the login from Tailscale. An answer over the local port has no name, so it counts where 1 is enough, and not where 2 are needed: it could be
   the same person.
 - **If too few people can answer:** `willow check` compares the number with the logins in `FACTORY_REMOTE_LOGINS`, and a task doesn't start.
 - **With 2 or more only the button is a yes.** With 1 an agent also reads words, such as "yes, but call it X".
 - **One no stops it,** and so does a wish for a change. Yeses that were given before don't count for the next version.
 
 **If the coder changes files that the approved plan doesn't name:** that is fine, and the merge approval lists them. The exception is what CI runs as soon as it is pushed. The
-operator's list for that exists, `askFor` in the permissions, and it stays there, so that no definition can weaken it. New is: a file that the approved plan names isn't asked about. For
+operator's list for that is `askFor` in the permissions, out of a definition's reach. New is: a file that the approved plan names isn't asked about. For
 any other on the list Willow asks before the push: "The work changes files that you didn't approve with the plan", with the difference. A yes lets the push go on, words go to the coder. It is a question, not
 a third approval, as it only comes if a fact wants it.
 
-I would not send the task back to `plan` for this. The work is done by then, so after the yes it would have to jump back over the coder to the push. That is a new kind of way through a definition (M), and you would see the same. Reading
-the plan's files at the push is S.
+I would not send the task back to `plan` for this: the work is done by then, so after the yes it would have to jump back over the coder (M). You would see the same. Reading the plan's files at the push is S.
 
 ## Who decides that a person is asked
 
@@ -112,7 +118,7 @@ After your answers two more read it: no way wrong. The first found five gaps, an
 | 3. Free names for `clean` and `mend`; `returnsFindings`; `checkAs: text`. | S |
 | 4. A list in `onlyAfter`; back to the planner; `askFor` leaves out what the approved plan names. | S |
 | 5. `updateIssue` on a way, without `record` and `note`. | M |
-| 6. An approval on a stage with results, for the plan and the merge; `yesIs: merged`. | M |
+| 6. `approvals: 1` at any stage, also one with results, with Willow's own text and ways; `yesIs: merged`. | M |
 | 7. `ship`: `main-pipeline` on GitHub, `startTask`, the question that goes away; entry checks that don't stop a task that mends main; tasks that wait for this one start at its merge. | L |
 | 8. `approvals` above 1. | M |
 | 9. Single conditions in `waitFor`, and GitLab (BT-7413). | M |

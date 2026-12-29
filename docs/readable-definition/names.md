@@ -16,7 +16,7 @@ Draft for BT-7420. What stands under `x-willow`, and the results and questions o
 | results `has`, `closed`; `refused` | `already-done`, `is-duplicate`; `not-pushed` | readable without the table |
 | `clean`, `mend` | free names; ours are `good`, `needs-changes` with `returnsFindings` | Willow has the two words built in |
 | gates `duplicate`, `clarify` with verdicts `duplicate`, `unclear` | `maybe-duplicate`, `needs-answer` | one name instead of two |
-| gate `decide` with verdict `undecided` | `approve-plan` | was a question if needed, is an approval always |
+| gate `decide` with verdict `undecided` | `approvals: 1` at `plan` | was a question if needed, is an approval always |
 | – | `approvals`, `yesIs`, `startTask`, `waitFor: main-pipeline` | new |
 
 **These stay:** `entryChecks`, `exitChecks`, `run`, `in`, `timeout`, `otherwise`, `tokens`, `plugins`, `needs`, `toDoList`, and the results `clear`, `ready`,
