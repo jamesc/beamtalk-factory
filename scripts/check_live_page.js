@@ -102,8 +102,6 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.click("main button[type=submit]");
   await page.waitForSelector("text=Look at the clock too.");
   check("the other forms work", page.url().startsWith(url), page.url());
-  await page.goBack();
-  await page.goto(url);
   await page.click("text='Runs, tokens and journal'");
   await page.waitForURL("**/journal");
   await page.goBack();
