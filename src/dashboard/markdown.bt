@@ -20,21 +20,26 @@ typed Object subclass: Markdown
     [left isNotEmpty] whileTrue: [
       {block, rest} := self blockAt: left
       left := rest
-      block isEmpty ifFalse: [blocks := blocks add: block]
+      block isEmpty ifFalse: [blocks := blocks addFirst: block]
     ]
-    blocks join: "\n"
+    blocks reversed join: "\n"
 
   /// The first block of `lines`, which has at least one, and what is after it.
   class blockAt: lines :: List(String) -> Tuple(String, List(String)) =>
     line := lines first
     line trim isEmpty ifTrue: [^{"", lines rest}]
+    (self isTable: lines) ifTrue: [^self table: lines]
+    (self isPlain: line) ifTrue: [^self paragraph: lines]
     (self isFence: line) ifTrue: [^self code: lines]
     (line matchesRegex: "^ \{0,3}#\{1,6}\\s+\\S") ifTrue: [^{self heading: line, lines rest}]
     (self isRule: line) ifTrue: [^{"<hr>", lines rest}]
-    (self isTable: lines) ifTrue: [^self table: lines]
     (self isItem: line) ifTrue: [^self items: lines]
     (self isQuote: line) ifTrue: [^self quote: lines]
     self paragraph: lines
+
+  /// Whether `line` begins with no sign that means something. This is asked first, as most don't.
+  class isPlain: line :: String -> Boolean =>
+    line matchesRegex: "^\\s*[^\\s`~*+_>#0-9-]"
 
   class isFence: line :: String -> Boolean =>
     line matchesRegex: "^\\s*(```|~~~)"
@@ -55,9 +60,9 @@ typed Object subclass: Markdown
     (line matchesRegex: "^[ |:-]+\\z")
       and: [(line includesSubstring: "|") and: [line includesSubstring: "-"]]
 
-  /// Whether `lines` begin with something else than a paragraph.
-  class isOther: lines :: List(String) -> Boolean =>
-    line := lines first
+  /// Whether `line` begins something else than a paragraph.
+  class isOther: line :: String -> Boolean =>
+    (self isPlain: line) ifTrue: [^false]
     line trim isEmpty or: [
       (self isFence: line) or: [
         (line matchesRegex: "^ \{0,3}#\{1,6}\\s+\\S")
@@ -88,40 +93,45 @@ typed Object subclass: Markdown
     {"<blockquote>{texts join: "<br>"}</blockquote>", lines drop: inside size}
 
   class paragraph: lines :: List(String) -> Tuple(String, List(String)) =>
-    own := #(lines first)
-    left := lines rest
-    [left isNotEmpty and: [(self isOther: left) not]] whileTrue: [
-      own := own add: left first
-      left := left rest
-    ]
-    {"<p>{self inline: ((own collect: [:l :: String | l trim]) join: "\n")}</p>", left}
+    more := lines rest takeWhile: [:l :: String | (self isOther: l) not]
+    own := #(lines first) ++ more collect: [:l :: String | l trim]
+    {"<p>{self inline: (own join: "\n")}</p>", lines rest drop: more size}
 
   /// A line that is further in and begins no other item belongs to the one before it. How deep an
   /// item is, is a class of it, up to four.
   class items: lines :: List(String) -> Tuple(String, List(String)) =>
-    items :: List(Tuple(String, String)) := #()
+    // The newest is the first, and so are the lines of each.
+    items :: List(Tuple(String, List(String))) := #()
     left := lines
-    [
-      left isNotEmpty and: [
-        (self isItem: left first)
-          or: [(left first matchesRegex: "^\\s+\\S") and: [(self isFence: left first) not]]
-      ]
+    [left isNotEmpty and: [self goesOn: left first]] whileTrue: [
+      line := left first
+      left := left rest
+      (self isItem: line)
+        ifTrue: [
+          text := line trim replaceRegex: "^\\S+\\s+" with: ""
+          // The code gets a block of its own after the item.
+          isCode := self isFence: text
+          isCode ifTrue: [left := left addFirst: (self indentOf: line) ++ text]
+          own := isCode ifTrue: [""] ifFalse: [text]
+          items := items addFirst: {line, #(own)}
+        ]
+        ifFalse: [
+          {first, more} := items first
+          items := items rest addFirst: {first, more addFirst: line trim}
+        ]
     ]
-      whileTrue: [
-        line := left first
-        (self isItem: line)
-          ifTrue: [items := items add: {self depthOf: line, self itemText: line}]
-          ifFalse: [
-            {depth, text} := items last
-            items := (items take: items size - 1) add: {depth, "{text}\n{self inline: line trim}"}
-          ]
-        left := left rest
-      ]
-    shown := items collect: [:item |
-      {depth, text} := item
-      "<li class=""{depth}"">{text}</li>"
+    shown := items reversed collect: [:item |
+      {line, text} := item
+      "<li class=""{self depthOf: line}"">{self item: line text: (text reversed join: "\n")}</li>"
     ]
     {"<ul>{shown join: ""}</ul>", left}
+
+  /// Whether `line` belongs to the list before it.
+  class goesOn: line :: String -> Boolean =>
+    (self isItem: line) or: [(line matchesRegex: "^\\s+\\S") and: [(self isFence: line) not]]
+
+  class indentOf: line :: String -> String =>
+    line take: line size - line trimLeft size
 
   class depthOf: line :: String -> String =>
     spaces := (line replaceAll: "\t" with: "    ") size - (line replaceAll: "\t" with: "    "
@@ -130,35 +140,32 @@ typed Object subclass: Markdown
     "l{(spaces div: 2) min: 3}{kind}"
 
   /// A number stays as it was written.
-  class itemText: line :: String -> String =>
-    text := line trim
-    isNumber := text matchesRegex: "^[0-9]"
-    mark := isNumber ifTrue: ["{(text split: " ") first} "] ifFalse: [""]
-    rest := text replaceRegex: "^\\S+\\s+" with: ""
-    box := (rest matchesRegex: "^\\[[ xX]\\]\\s")
-      ifTrue: [(rest matchesRegex: "^\\[ ") ifTrue: ["☐ "] ifFalse: ["☑ "]]
-      ifFalse: [""]
-    shown := box isEmpty ifTrue: [rest] ifFalse: [rest drop: 4]
-    "{Html text: mark}{box}{self inline: shown}"
+  class item: line :: String text: text :: String -> String =>
+    mark := line trim replaceRegex: "(?s)\\s.*\\z" with: ""
+    number := (mark matchesRegex: "^[0-9]") ifTrue: ["{Html text: mark} "] ifFalse: [""]
+    (text matchesRegex: "^\\[[ xX]\\]\\s") ifFalse: [^"{number}{self inline: text}"]
+    box := (text matchesRegex: "^\\[ ") ifTrue: ["☐ "] ifFalse: ["☑ "]
+    "{number}{box}{self inline: (text drop: 4)}"
+
+  /// The most cells of a table. One with more is shown as it was written: a short text can ask for
+  /// millions.
+  class mostCells -> Integer => 5000
 
   class table: lines :: List(String) -> Tuple(String, List(String)) =>
     body := (lines drop: 2)
       takeWhile: [:l :: String | l trim isNotEmpty and: [l includesSubstring: "|"]]
+    after := lines drop: body size + 2
     heads := self cellsOf: lines first
     count := heads size
+    (body size + 1) * count > self mostCells
+      ifTrue: [^{OutputLines html: (lines take: body size + 2), after}]
     rows := body collect: [:l :: String |
-      cells := self cellsOf: l
-      (1 to: count) asList
-        collect: [:n :: Integer | n > cells size ifTrue: [""] ifFalse: [self inline: (cells at: n)]]
+      cells := (self cellsOf: l) take: count
+      shown := cells collect: [:c :: String | "<td>{self inline: c}</td>"]
+      "<tr>{shown join: ""}{"<td></td>" repeat: count - cells size}</tr>"
     ]
     head := (heads collect: [:h :: String | "<th>{self inline: h}</th>"]) join: ""
-    shown := rows collect: [:row :: List(String) |
-      "<tr>{(row collect: [:c :: String | "<td>{c}</td>"]) join: ""}</tr>"
-    ]
-    {
-      "<div class=""wide""><table><tr>{head}</tr>{shown join: ""}</table></div>",
-      lines drop: body size + 2
-    }
+    {"<div class=""wide""><table><tr>{head}</tr>{rows join: ""}</table></div>", after}
 
   class cellsOf: line :: String -> List(String) =>
     inner := line trim replaceRegex: "^\\|" with: "" |> replaceRegex: "\\|\\z" with: ""
@@ -207,7 +214,11 @@ typed Object subclass: Markdown
     self link: "{kind}{shown}" to: address
 
   class link: label :: String to: address :: String -> String =>
-    "<a href=""{Html text: address}"" rel=""noreferrer noopener"">{label}</a>"
+    link := "<a href=""{Html text: address}"" rel=""noreferrer noopener"">{label}</a>"
+    // Where it leads is seen before the click.
+    label =:= (Html text: address)
+      ifTrue: [link]
+      ifFalse: ["{link} <small>({Html text: (LiveText start: address to: 80)})</small>"]
 
   /// `html` is escaped already, so what this puts in are the only tags.
   class marked: html :: String -> String =>

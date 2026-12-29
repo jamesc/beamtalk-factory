@@ -732,14 +732,15 @@ line with the stage and the agent begins the next part. When a stage has ended, 
 ### What is kept of an agent's work
 
 For each try of a stage the service writes down what its agent did, in the same form for Claude Code and Codex, also if it works in a container.
-Its page has all of that. A name in the bar of stages leads to it, *What … did* below a result in *What happened*, *All that … did last* on the page of the task, also of
-one that has failed, and the table of agents in the full log. If an agent did a stage three times there are three pages.
+Each agent's log has a page. To open it, click a stage in the bar, *Open the log of …* on the page of the task (also below a result in *What happened*),
+or the agent in the full log. If one agent did several stages in one session, they are on one page, and each stage links to its prompt.
 
-- **On the page** you see messages with their headings, lists, tables and code, each command with the first and last lines of its output, a change in colour, what was
-  not allowed with a way from one to the next, and the result at the end. *Find* looks for a text. The time beside an entry is a link to it, to send to somebody.
-- **A long log is shown in parts** of at most 200 entries. While the agent works the page begins with the newest part and goes on by itself with
-  [`FACTORY_LIVE_PAGES`](live/README.md); without that it loads itself again every 10 seconds.
-- **An agent from before this has no log.** The page says so and shows what the full log has of it.
+- **On the page** you see messages with their headings, lists, tables and code, each command with the first and last lines of its output, a change in colour, the calls that were
+  not allowed with a way from one to the next, and the result at the end. *Search* finds a text. The time beside an entry is a link to it, to send to somebody.
+- **A long log is shown in parts** of at most 200 entries. While the agent works, the page starts with the newest part. With
+  [`FACTORY_LIVE_PAGES`](live/README.md) new entries are added as they come; without it the page reloads every 10 seconds.
+- **An agent that ran before Willow kept these logs has none.** The page says so and shows its messages from the full log.
+- **Output is shown as it was printed.** Rows of a table and lines of more than 160 characters scroll sideways. Output that is mostly not text is one line that opens to the raw content.
 - **For programs** the same is at `GET /api/tasks/<task>/sessions` of [the dashboard](#the-dashboard).
 
 What is kept:

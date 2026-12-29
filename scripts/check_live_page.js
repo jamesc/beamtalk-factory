@@ -168,7 +168,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   check("so do links, and the way back", true);
 
   // All that the agent did, on a page of its own that follows it.
-  await page.click("text='All that foreman did last'");
+  await page.click("text='Open the log of foreman'");
   await page.waitForSelector("[data-phx-main].phx-connected");
   await page.waitForSelector("#log li");
   const first = await now(page);
@@ -180,9 +180,9 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.waitForTimeout(1500);
   check("what is unfolded there stays so", await log.locator("details").first().evaluate((e) => e.open));
   await picture(page, "agent");
-  await page.click("text='Find a text, or read from the start'");
+  await page.click("text='Search, or read from the start'");
   await page.fill("input[type=search]", "just test 1");
-  await page.click("text='Find'");
+  await page.click("main button[type=submit]");
   check("a text is found", (await page.innerText("main")).includes("have “just test 1” in them"));
 
   const { defaultBrowserType, isMobile, ...phone } = playwright.devices["iPhone 13"];
@@ -191,7 +191,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   const wide = await small.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   check("it fits a phone", wide <= 0, `${wide} px too wide`);
   await picture(small, "phone");
-  await small.click("text='All that foreman did last'");
+  await small.click("text='Open the log of foreman'");
   await small.waitForSelector("[data-phx-main].phx-connected");
   const broad = await small.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   check("so does the log of the agent", broad <= 0, `${broad} px too wide`);
