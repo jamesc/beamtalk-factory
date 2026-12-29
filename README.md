@@ -7,9 +7,8 @@ assembly line. "Factory" is the word for a definition and for a running one.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman, or through the factory's blueprint with its gates. **Automations aren't supported yet:**
-no trigger provider is registered, so a factory with an automation, enabled or not, is
-refused at load.
+foreman, or through the factory's blueprint with its gates. It also starts tasks [by a schedule](#tasks-by-a-schedule). An automation
+with any other trigger, such as a label in Linear, is refused at load.
 
 ## Try it
 
@@ -625,6 +624,8 @@ willow retry 14 --tokens 2M         # give it 2 million tokens more
 willow open 1                       # its page of the dashboard in the browser
 willow remove 1                     # delete it for good once it is over
 willow remove --over 7d             # and all that have been over for 7 days
+willow automation                   # what starts by a schedule, when next, and how it stands
+willow automation run weekly-review # now; `off` and `on` stop its schedule and go back to it
 willow image build                  # the image for workers in containers, see below
 ```
 
@@ -1458,7 +1459,7 @@ allow itself anything. The file is read once, when the service starts.
   title and text of the pull request. It says which files are workflows, links,
   submodules, or 1 MB and more. With several commits it also names the files that
   only an earlier one has, or that have other contents in one: GitHub gets every commit,
-  so a password that a later commit took out again is still published. Only `yes` or `approved` (which is what
+  so what a later commit took out again is still published. Only `yes` or `approved` (which is what
   `willow approve` sends) pushes. After something like `ok` or `yes please` it asks
   for a clear answer. A question, such as `Did everything complete?`, is answered and decides nothing; see
   [the rule](#with-a-blueprint). With any other answer, such as `no, because …`, that commit is not pushed, and the
@@ -1501,12 +1502,12 @@ allow itself anything. The file is read once, when the service starts.
   forwards the old one, but the service follows no such redirect, so that the token goes nowhere else: the task is held
   and says so. The permissions file counts from the next start of the service.
 - **Not pushed:** changes below `.github/workflows` in any of the commits, unless the
-  entry allows them; a file name or commit message with a secret that the service knows;
+  entry allows them; a [key that the service knows](#keys-in-what-is-pushed), wherever it is;
   commits that share no history with the default branch; files of more than 100 MiB,
   which GitHub doesn't take; and very much at once, such as more than 250 commits or
   10,000 files.
-- **What an agent can mend**, such as nothing to push, a workflow, or a secret in a
-  message, goes back to the blueprint: the reason becomes the output of the stage. So
+- **What an agent can mend**, such as nothing to push, a workflow, or a key in a
+  new commit, goes back to the blueprint: the reason becomes the output of the stage. So
   give the stage a way back to the work, as the example has. After two returns in a row
   the task is held.
 - **If it fails**, a fault of the network or of GitHub is tried again, up to
@@ -1549,8 +1550,8 @@ push:
 
 **What this doesn't protect from.** A pushed branch can run code in the repository's CI,
 with whatever that CI may do. The question shows names and messages, not what is in the
-files, and nobody looks there for secrets: `willow diff` shows it. Look before you say
-yes. And what runs outside a sandbox runs as the service's user. It can read the
+files: `willow diff` shows it. Look before you say yes. The service looks in the files only
+for its own keys, see below. And what runs outside a sandbox runs as the service's user. It can read the
 environment of the service, and of git while that pushes, with the token in it, and
 answer a question itself. That is so for
 
@@ -1562,6 +1563,47 @@ No level is a sure protection: it wasn't tested whether the sandbox of Codex at 
 `edit` hides the environment of other programs. Give the token the one repository only,
 and let it end after some days. A container for the service protects the rest of your
 machine, but not the token, which is in there too.
+
+#### Keys in what is pushed
+
+Before each push, also with `ask: false`, the service looks for its own keys in everything that would be published:
+every version of every file, large and binary ones too, and also one that a later commit took out again; the names
+of files; and the commits with their messages and authors. If it finds one, nothing is pushed.
+
+- **In a new commit**, the agent is told in which file and commit it is, and the name of the key, never its value. It has
+  to make the commit anew, since a commit on top would still publish the key.
+- **In a commit that is on GitHub already**, or in a file or a directory that has it on the default branch too, the task is held for you.
+  Others may have seen the key, so replace it where it comes from, start the service with the new one, and then
+  `willow retry <task>`.
+
+**Which keys:** the secrets that the definition names, as far as the service has them in its environment; the tokens in your
+permissions file; `CLAUDE_CODE_OAUTH_TOKEN`; the password in the address of a proxy, such as `HTTPS_PROXY`; and what the definition
+itself has for an MCP server in a variable, a header or an option that is called a token, key, password or the like, as the password in
+an address, or as a word that looks made up by a machine. A value that is no secret doesn't belong among the
+`secrets` of a definition: work that has it in a file for a good reason couldn't be pushed.
+
+**In which form:** as it is, in Base64, with URL or JSON escapes, in hex and in UTF-16, and also if it is cut into lines or
+into pieces of a string. Of a private key in PEM one line is enough. If a secret is a whole file, such as a kubeconfig, the keys
+and passwords in it count, and not its other lines.
+
+**What isn't found:** a value of fewer than 12 characters, which would be found in honest work; a part of a value; one that is
+in a zip file or otherwise compressed, encrypted, or encoded twice; one of fewer than 24 characters that is cut into pieces of a
+string; a key that was replaced, or taken out of the definition, before the push; and
+**every key that the service doesn't know**, such as one that an agent found on the machine or in a log.
+
+Such a push takes little longer: 1.3 seconds for 5,000 files with 45 MB, and 6 seconds for 360 MB. With more than
+1,000 MB of new contents it isn't pushed, and says so.
+
+**For other keys, turn on GitHub's push protection.** It knows the form of the keys of many providers, and refuses a push that
+has one. It is under *Settings*, *Advanced Security* of the repository, *Secret Protection*, and is free for public repositories. This says whether it is on (`enabled`), if
+you may administer the repository:
+
+```bash
+gh api repos/<owner>/<name> --jq .security_and_analysis.secret_scanning_push_protection.status
+```
+
+If GitHub refuses a push for that reason, the work goes back to the agent with what GitHub said: the kind of key, the
+commit and the file. If it isn't a real key, GitHub's message has an address under which you can let it through.
 
 ### Writing to the task's issue
 
@@ -1938,6 +1980,62 @@ service runs the tests, asks you, pushes, and waits until the pipeline is green 
   one, leave out `.gitlab-ci.yml` and don't want pipelines to succeed: then the merge request counts as green after 10
   minutes without a check.
 
+### Tasks by a schedule
+<a id="automations"></a>
+
+An automation of the definition starts a task by itself, say every Monday morning. It takes two things.
+
+**In the definition**, a file `automations/weekly-review/automation.md`:
+
+```markdown
+---
+description: Looks back at the week.
+stage: plan              # where in the blueprint it begins; leave it out to begin at the start
+triggers:
+  - provider: schedule
+    event: cron_fired
+    schedule:
+      cron: "0 6 * * 1"  # Mondays at 6:00 UTC
+---
+Look at the tasks that have ended since last Monday. What went wrong more than once? Mend one cause of it.
+```
+
+**In your permissions file**, that it may start tasks on this machine, read once when the service starts:
+
+```yaml
+automations:
+  weekly-review:
+    tokens: 3M           # the most that one run may use; or {} without `tokens`
+```
+
+Until that entry is there nothing starts. `willow check` and `willow status` say which automations wait for it.
+
+- **The time is in UTC**, as the Open Factory Spec has it: minute, hour, day of the month, month, day of the week, or `@daily`,
+  `@weekly`, `@every 6h` and the like. `status` shows it in the time zone of the service too. After the clocks change, a run
+  is an hour earlier or later on your clock.
+- **A run is an ordinary task**, with a number, a page and a journal, whose page says what started it. All that holds for tasks holds
+  for it: the permissions of its workers, the token budgets, `FACTORY_MAX_RUNS`, and the questions before a push. Without a limit of
+  tokens anywhere, `status` says "no token limit".
+- **Where it begins.** With neither `stage` nor `worker` like a task that you start. With `stage` the blueprint begins there and goes
+  on as always, so also to the push at its end. With `worker` that worker does all of it alone, without the blueprint.
+- **One at a time.** If a run is still open when the next is due, that one is left out, and `status` says so.
+- **Late, but not in a heap.** After a sleep of the computer or a time without the service there is one run, for the last time
+  that was missed. A restart starts nothing twice.
+- **Off for a while:** `willow automation off weekly-review`. That stays over restarts and changes nothing in the definition; `on` goes back to the
+  schedule. A run that is open goes on. Times that passed meanwhile are not made up for. `enabled: false` in the file does the same
+  for everybody who uses the definition.
+- **Now:** `willow automation run weekly-review`, also while it is off, but not without your permission.
+- **A change of the file** counts within seconds, without a restart. `status` says that it was changed, until you run it yourself or switch it off and on
+  again. New times count from then on.
+- **Refused when the definition is loaded:** any `provider` but `schedule`, times that never come, an empty text, and the
+  settings `model`, `harness`, `runner`, `secrets`, `mcpServers` and `requiredRepos` of an automation, which this version can't change for one.
+  Set them for the worker.
+- When each last ran and which are off is in `automations.json` in the data directory. If it can't be read, no automation starts anything, and
+  `status` says why.
+
+**When you update a service** to the first version with automations, restart it once before the first automation gets into the
+definition: an earlier version refuses a definition that has one, and `:sync` alone doesn't change that.
+
 ### Missions: a plan of many tasks
 
 Work that is too large for one task, such as an epic, can be written down as a plan:
@@ -2167,6 +2265,8 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/tasks/<task>/stop` | `{}` [holds it once its stage is over](#stopping-after-a-stage); `stops` in the answer says after what. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it is held for that, or null |
 | `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a held task back](#going-back-to-a-stage) to one of the stages in its `backTo` |
 | `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
+| `GET /api/automations` | the automations of the definition, each with `state`, `next`, `last` and a `text` |
+| `POST /api/automations/weekly-review/run` | starts a run now and answers its `id`; also `off` and `on` |
 | `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
 | `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |
 | `POST /api/missions` | `{"plan": "<the file>"}` starts one; with `"ifNotOpen": true` only if no open one has the same name (409 and its `id` otherwise); with `"dryRun": true` it only says what the plan is |

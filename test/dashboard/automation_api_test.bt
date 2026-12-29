@@ -1,0 +1,161 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Automations over the JSON API, on the page with the configuration and in `willow check`, with
+/// the real `Automations` and a stand-in for agents.
+TestCase subclass: AutomationApiTest
+  field: fx = nil
+  field: automations = nil
+  field: clock = nil
+
+  setUp =>
+    base := TaskFixture newBase
+    director := RunStubDirector spawnWith: #{
+      #sessions => #(#{#turns => #(#hang), #repeats => true})
+    }
+    settings := TaskFixture settingsIn: base director: director
+    #("weekly", "nightly") do: [:name | self define: name in: settings root]
+    allowed := settings permissions withAutomations: #{
+      "weekly" => (AutomationPermission tokens: 3000000)
+    }
+    self.fx := TaskFixture
+      on: base
+      settings: (settings withPermissions: allowed)
+      director: director
+      writer: nil
+    self.fx loaded
+    self.clock := SetClock spawn
+    self.automations := Automations spawnWith: #{
+      #settings => self.fx settings,
+      #journal => self.fx journal,
+      #store => self.fx store,
+      #dispatcher => self.fx dispatcher,
+      #clock => self.clock,
+      #tickMs => 3600000
+    }
+    self.automations look
+    self
+
+  tearDown =>
+    self.automations stop
+    self.clock stop
+    self.fx close
+    self
+
+  define: name in: root =>
+    FactoryTreeFixture
+      write: root
+      file: "automations/{name}/automation.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "triggers:", "  - provider: schedule", "    event: cron_fired", "    schedule:",
+        "      cron: ""0 6 * * *""", "---", "Go."
+      )
+      )
+
+  context =>
+    DashboardContext new: #{
+      #journalDir => self.fx journal directory,
+      #port => 8630,
+      #token => "secret-token",
+      #dispatcher => self.fx dispatcher,
+      #store => self.fx store,
+      #automations => self.automations
+    }
+
+  request: method path: path body: body type: type =>
+    DashboardHandler
+      handle: (HTTPRequest new: #{
+        #method => method,
+        #path => path,
+        #headers => #(#("host", "127.0.0.1:8630"), #("content-type", type)),
+        #body => body,
+        #queryParams => #{}
+      }
+      )
+      context: self context
+
+  post: path =>
+    self read: (self request: "POST" path: path body: "\{}" type: "application/json")
+
+  get: path =>
+    self read: (self request: "GET" path: path body: "" type: "application/json")
+
+  read: response => {response status, (Json parse: response body) unwrap}
+
+  messageOf: answer =>
+    {status, body} := answer
+    {status, (body at: "error") at: "message"}
+
+  listed =>
+    {_, body} := self get: "/api/automations"
+    body at: "automations"
+
+  testTheList =>
+    #(nightly, weekly) := self listed
+    self
+      assert: {nightly at: "name", nightly at: "state", nightly at: "next"}
+      equals: {"nightly", "waits", nil}
+    self
+      assert: {weekly at: "name", weekly at: "state", weekly at: "next", weekly at: "tokens"}
+      equals: {"weekly", "on", 21600000, 3000000}
+    {_, service} := self get: "/api/service"
+    self assert: service notNil
+
+  testRunOffAndOn =>
+    {status, begun} := self post: "/api/automations/weekly/run"
+    self assert: status equals: 200
+    created := (self.fx journal events: (begun at: "id")) first data
+    self
+      assert: (created at: "source")
+      equals: "automation weekly"
+    self
+      assert: (created at: "through")
+      equals: "the JSON API"
+    self
+      assert: (self messageOf: (self post: "/api/automations/weekly/run"))
+      equals: {400, "nothing was started: #1 of 'weekly' is still open"}
+    {off, _} := self post: "/api/automations/weekly/off"
+    self assert: off equals: 200
+    self assert: (self listed last at: "state") equals: "off"
+    {on, _} := self post: "/api/automations/weekly/on"
+    self assert: on equals: 200
+    self assert: (self listed last at: "state") equals: "on"
+    {gone, _} := self messageOf: (self post: "/api/automations/other/run")
+    self assert: gone equals: 404
+
+  /// It begins where the automation does, and not as a task that a person starts.
+  testAFailedRunIsStartedAgainAsARun =>
+    key := AutomationKey name: "weekly" cause: #schedule at: 0
+    created := JournalEvent taskCreated: "schedule of weekly" prompt: "Go." target: "foreman"
+    events := #(created forAutomation: key, JournalEvent taskFailed: "It had no key.")
+    events do: [:e | self.fx journal append: e task: "t-1"]
+    again := DashboardData startAgain: self context task: "t-1"
+    self assert: again isOk
+    state := self.fx journal task: again unwrap
+    self assert: state automation name equals: "weekly"
+    self assert: state tokenLimit equals: 3000000
+    refused := DashboardData startAgain: self context task: "t-1"
+    {status, _} := refused error
+    self assert: status equals: 400
+
+  /// So that no page of another site can start one.
+  testAFormStartsNothing =>
+    answer := self
+      request: "POST"
+      path: "/api/automations/weekly/run"
+      body: ""
+      type: "application/x-www-form-urlencoded"
+    self assert: answer status equals: 415
+    self assert: self.fx journal tasks equals: #()
+
+  testThePageAndTheCheckShowThem =>
+    page := (self request: "GET" path: "/config" body: "" type: "") body
+    #(
+      "<h2 id=""automations"">Automations</h2>", "<li><b>weekly</b> starts foreman: daily ",
+      "<li><b>nightly</b> starts foreman: waits for your permission: add `automations: \{nightly: \{tokens: 3M}}`"
+    )
+      do: [:part | self assert: (page includesSubstring: part)]
+    items := (MachineCheck of: self context) items select: [:i | i group =:= "automations"]
+    self
+      assert: (items collect: [:i | {i name, i says, i isOk}])
+      equals: #({"nightly", "waits for your permission", true}, {"weekly", "on", true})

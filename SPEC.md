@@ -184,6 +184,7 @@ FactorySupervisor             one for one
 ├── TaskSupervisor            dynamic; restarts nothing itself
 │   └── Task                  one per open task; owns the blueprint position
 ├── Dispatcher                starts tasks, restarts crashed ones, hands out run slots
+├── Automations               asks it for a task when a schedule says so
 ├── ServiceEntry              the file by which other programs find this service
 └── DashboardSupervisor       temporary: if it gives up, the tasks go on
     ├── Dashboard             HTTP: pages and JSON API
@@ -194,8 +195,8 @@ Run ── RunGuard ── RunAttempt ── agent backend      one Run per agen
 ```
 
 The children find each other by registered name, so the crash of one doesn't
-restart the others. Later phases add a supervisor for triggers (Linear, cron,
-webhooks) and one for judge runs.
+restart the others. Later phases add triggers of other kinds (Linear, webhooks) and a
+supervisor for judge runs.
 
 **Runs are not supervised.** What a crashed run needs is a decision, not a
 restart: resume the session, enter the stage again, or give up. Its task makes it,
@@ -510,7 +511,7 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    A second repository fetches the default branch from the remote and then the commit from
    the copy, and git computes all ids again. The user's git settings and hooks don't count
    either. `PushLimits` bounds what an agent could blow up.
-2. **Refuse** commits without common history or with a known secret in a name or message,
+2. **Refuse** commits without common history or with a known secret in them (see "Keys" below),
    and changes of what the host runs by itself in any commit (`FlowFiles`: `.github/workflows`, or the
    files of GitLab's CI configuration), unless the entry allows them.
    What an agent can mend (`PushRefusal`) becomes the stage's output, so that the
@@ -539,6 +540,19 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    of 4000 characters is the service's own and keeps the question short; GitHub takes 65,536.
 4. **Push** that commit, if a new look finds the same as was shown; else ask again. The
    branch is `factory/<task>`, never forced. Then the pull request is opened.
+
+**Keys.** `KeySearch` asks git for all objects that the default branch lacks (`rev-list --objects`), which are those that
+a push sends, and not for the changes of files: so nothing that git doesn't show, such as an odd line of a commit, gets past it. Git writes them
+to a file in the task's own directory, 64 MB at a time (`cat-file --batch`), and the service searches that itself. The values stay in its
+memory, as an argument or a file of patterns could be read by others. `SecretForms` makes the forms of a value and
+finds them all in one pass (`binary:matches`), 4 MB at a time. A long value may be cut into lines or pieces: then parts of it are
+found first, and what stands around them is compared without line ends, quotes and the like. If the search can't be done, or git wrote other than it
+said, nothing is pushed. The paths, messages and authors as git shows them are searched as well, since a path
+is in several objects and a message may have another encoding.
+
+A find is an agent's to mend (`PushRefusal`), unless one of the objects is on the branch of the pull request already or the default
+branch has the value in the same file or directory: that holds the task, and a person has to replace the key. An error names the secret, the file and the commit. If the file's name has the
+value too, it isn't named. When GitHub's own push protection refuses the push, the agent gets what GitHub said about it, which has no value in it.
 
 Before all that it asks the host for a pull request with this commit, open or merged. If
 there is one, an earlier try got that far, and nothing more is to be done. If a person
@@ -741,6 +755,28 @@ variable `FACTORY_UNFINISHED_CONTAINERS=yes` lets it in. That protects nobody.
 The tests use a stand-in for `podman`. `ContainerPodmanTest` tries the same with the real one, if
 `FACTORY_TEST_IMAGE` has the id of an image, and `ContainerKeysPodmanTest` where a key goes, with a stand-in for the internet. `just check-containers` builds what it needs and runs it, for which it takes
 some minutes. `containers.yml` does that on GitHub for pull requests that touch this part, and once a week.
+
+### Automations
+
+`Automations` looks every 15 seconds at the definition and at the clock of the wall. Its work has two halves.
+
+- **What is due** is all that a trigger knows. `ScheduleTrigger` computes it from the times of the definition, without any
+  state. A trigger of another kind is a class beside it, entered in `TriggerProviders`.
+- **Whether and how it starts** is the same for all: allowed by the operator, not off, no run open, once, remembered, shown.
+
+**Once.** A run has an `AutomationKey`: the automation, what caused it and the time that was due. The key is written to
+`automations.json` before the `Dispatcher` is asked, and it is in the `TaskCreated` of the task. If the service dies in between, it
+asks again after the restart, and the dispatcher answers the task that has this key, open or over. If the file can't be read or
+written, nothing starts: without it the service couldn't know what it has started.
+
+**The dispatcher decides.** It gets the key, never a prompt. The prompt and the place where the task begins come from the definition,
+and it looks at the operator's permissions itself. From then on it is a task like any other, so there is no second way to a run, a
+push or a slot. A stage as the place to begin is recorded as the start of the blueprint that the task carries, so
+neither the walk through it nor an earlier build needs to know of automations.
+
+**Whose decision.** The definition can come from a repository that others write to, and an automation spends tokens with nobody
+there. So the operator's file has to name it. The entry is a map, which can later say more, such as whose label in Linear counts.
+A changed prompt or schedule needs no new permission, but `status` shows that it was changed.
 
 ### Tasks that wait for others
 
@@ -1256,7 +1292,8 @@ changing the journal.
 | Blueprint: stages, transitions, gates, nested scopes | Full | Built |
 | `mcpServers`, `secrets` | Yes | Built |
 | Runners: local workspace with setup commands | Yes | Built. Docker image and machine shape are ignored; macOS and Windows runners rejected at load |
-| Automations: `linear`, `schedule`, custom webhooks | Yes | Not built: a factory with any automation, also a disabled one, is rejected at load |
+| Automations: `schedule` | Yes | [Built](#automations). Their own model, harness, runner, secrets, MCP servers and repositories are rejected at load |
+| Automations: `linear`, custom webhooks | Yes | Not built: a factory with one, also a disabled one, is rejected at load |
 | `networkPolicy` | No | Any non-null policy rejected at load, since it cannot be enforced |
 | `hooks` | No | Rejected at load, as the spec requires |
 | Scorers | Second phase | Loaded and validated; not run |
@@ -1279,7 +1316,7 @@ changing the journal.
 3. **Blueprint.** *Built.* Stages, routing turns, child runs, gates. Done when the
    spec's triage → spec → implement → handoff example runs end to end with a
    gate answered from the dashboard.
-4. **Automations.** Linear polling, cron, webhooks. Gates also surface as Linear
+4. **Automations.** Cron is built. Linear polling, webhooks. Gates also surface as Linear
    comments.
 5. **Scorers**, then **benchmarks**.
 6. **Docker runners**, and **Git imports** of more than skills, which are built.

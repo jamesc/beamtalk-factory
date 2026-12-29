@@ -7,10 +7,12 @@
 # Build the project
 build:
     beamtalk build
+    cd live && beamtalk build
 
 # Run the test suite
 test:
     beamtalk test
+    cd live && beamtalk test
 
 # Kill a real service at random moments and check that every task ends once
 kill-rounds rounds="6" tasks="24": build
@@ -45,17 +47,24 @@ check-permissions: build
 check-mcp-servers: build
     python3 scripts/check_mcp_servers.py
 
+# See that live pages work in a real browser. Needs Playwright
+check-live:
+    cd live/example && beamtalk build && node browser.js
+
 # Check formatting
 fmt:
     beamtalk fmt-check
+    cd live && beamtalk fmt-check
 
 # Format in place
 fmt-fix:
     beamtalk fmt
+    cd live && beamtalk fmt
 
 # Lint source files
 lint:
     beamtalk lint --warnings-as-errors
+    cd live && beamtalk lint --warnings-as-errors
 
 # Remove build artifacts
 clean:

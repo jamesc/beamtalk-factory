@@ -73,9 +73,6 @@ typed Value subclass: PushClone
       #limits => limits
     }
 
-  /// The least characters of a value, or of a line of one, that counts as a secret here.
-  class secretSize -> Integer => 12
-
   // The statuses with which the scripts here end if they found something themselves. Neither git,
   // tar nor awk ends with one of these. What a program prints is never searched for that.
   class tooMuch -> Integer => 90
@@ -604,8 +601,7 @@ typed Value subclass: PushClone
     messages := self messagesOf: #(range)
     // Git goes by the parents, whatever a message says.
     described := self messagesOf: #("--no-merges", range)
-    people := self partsOf: #("log", "--format=%an%x00%ae%x00%cn%x00%ce%x00", range)
-    self checkSecretsIn: notes keys ++ messages ++ people
+    self checkSecretsIn: range and: notes keys ++ messages ++ (self peopleOf: range)
     named := [:path :: String |
       PushedFile new: #{
         #how => "-",
@@ -747,7 +743,8 @@ typed Value subclass: PushClone
     files do: [:f :: PushedFile |
       size := sizes at: f blob ifAbsent: [0]
       size > self.limits blobBytes ifTrue: [
-        self mend: "'{PushOffer plain: f path}' has {size div: 1000000} MB, which is more than {self terms title} takes"
+        // Its name has not been looked at yet.
+        self mend: "{self keySearch named: f path} has {size div: 1000000} MB, which is more than {self terms title} takes"
       ]
     ]
     keys := self placeholdersIn: sizes
@@ -804,17 +801,45 @@ typed Value subclass: PushClone
           ifFalse: [acc]
       ]
 
-  /// What is pushed can't be masked. This only looks at names and messages, not at what
-  /// is in the files. A short value would be found in honest work.
-  checkSecretsIn: texts :: List(String) -> Boolean =>
-    all := texts join: "\n"
-    self.secrets secrets values keysAndValuesDo: [:name :: String :value :: String |
-      parts := (value lines add: value)
-        select: [:part :: String | part size >= PushClone secretSize]
-      (parts anySatisfy: [:part :: String | all includesSubstring: part]) ifTrue: [
-        self mend: "the value of {name}, a secret that the service knows, is in the names of its files, its commit messages or the names of its authors"
-      ]
-    ]
+  /// What is pushed can't be masked. `texts` are what git makes of the names, messages and authors:
+  /// a path is in several objects, and a message may be in another encoding there.
+  checkSecretsIn: range :: String and: texts :: List(String) -> Boolean =>
+    search := self keySearch
+    search check: range
+    names := search namesIn: texts
+    names isEmpty ifTrue: [^true]
+    said := "the value of {names join: ", "}, a secret that the service knows, is in the names of its files, its commit messages or the names of its authors"
+    known := search publishedRange
+    onHost := known isEmpty ifTrue: [#()] ifFalse: [search namesIn: (self textsOf: known)]
+    (onHost anySatisfy: [:name | names includes: name])
+      ifTrue: [self no: "{said}. {search whereOnHost}. {search replace: onHost}"]
+    self mend: "{said}. Make those commits anew without it"
+
+  keySearch -> KeySearch =>
+    KeySearch in: self knowing: self.secrets secrets values
+
+  /// Its paths, its messages and who made it.
+  textsOf: range :: String -> List(String) =>
+    paths := self partsOf: #(
+      "log", "--format=", "-m", "--root", "--name-only", "-z", "--no-renames", range
+    )
+    paths ++ (self messagesOf: #(range)) ++ (self peopleOf: range)
+
+  peopleOf: range :: String -> List(String) =>
+    self partsOf: #("log", "--format=%an%x00%ae%x00%cn%x00%ce%x00", range)
+
+  /// What the next command reads.
+  given: text :: String -> Boolean =>
+    (File writeAll: self.dir ++ "/in" contents: text) unwrap
+    true
+
+  /// Writes the objects whose ids it was `given:` to the file `path`.
+  writeObjectsTo: path :: String -> Boolean =>
+    done := self
+      sh: "to=$1; shift; ""$@"" <in >""$to"""
+      with: #(path, "env") ++ (self settings: "none")
+        ++ #("--git-dir", self clone, "cat-file", "--batch")
+    done succeeded ifFalse: [self no: "git can't read what would be pushed" by: done]
     true
 
   // --- Pushing ---
@@ -840,10 +865,21 @@ typed Value subclass: PushClone
       notes := self offer: commit conflict: false others: true
       self mend: "{why}. {notes join: " "}"
     ]
+    (outcome output includesSubstring: "Push cannot contain secrets") ifTrue: [
+      self mend: "the branch was not taken: {self terms title} found a secret in its commits, which it doesn't let through. Make those commits anew without it: a commit on top that takes it out would still publish it. {self terms title} says: {self protectionIn: outcome}"
+    ]
     // A line for a ref that was not taken begins like this.
     (outcome output lines anySatisfy: [:line | line startsWith: "!"])
       ifTrue: [self no: "the branch was not taken: {self said: outcome}"]
       ifFalse: [self failed: outcome]
+
+  /// What push protection says, without its frame. It names the kind of the key, the commits and
+  /// the files, never the value.
+  protectionIn: outcome :: ProcessOutcome -> String =>
+    lines := (outcome output lines asList select: [:line :: String | line startsWith: "remote:"])
+      collect: [:line :: String | (line drop: 7) trim]
+    said := lines select: [:line :: String | line matchesRegex: "[A-Za-z0-9]"]
+    (said join: "\n") take: 2000
 
   /// The branch that pull requests go to.
   defaultBranch -> String =>

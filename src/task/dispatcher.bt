@@ -24,6 +24,8 @@
 /// - **Missions.** `startFor:prompt:` starts a task of a mission, or answers the one
 ///   that is there with the same `MissionKey`. A mission learns how it stands with its
 ///   tasks in the same way as a task that waits for others.
+/// - **Automations.** `startRun:by:` does the same with an `AutomationKey`. What the task is told
+///   and where it begins is in the definition; whether it may start, in the permissions.
 /// - **Cancelling.** A task that is being cancelled stays so when its actor
 ///   crashes: the next one is told too. If none can be started, the caller gets
 ///   an error and the task is held.
@@ -193,6 +195,7 @@ typed Server subclass: Dispatcher
       keep: id
       as: ((self entry: id) withHarness: said harness
         |> withKey: said mission
+        |> withAutomation: said automation
         |> withNewAfter: said awaited
       )
     self watch: task as: id
@@ -296,21 +299,50 @@ typed Server subclass: Dispatcher
     self want: ((self wish: prompt described: false) withMission: key)
     ""
 
+  /// Starts the run `key` of an automation and answers its id once it is recorded. If there is a
+  /// task with this key, open or over, it is that one. `asker` is who asked for it, or nil if no
+  /// person did.
+  startRun: key :: AutomationKey by: asker :: Asker | Nil -> String =>
+    look := PendingCall send: #lookNow to: self.store
+    self want: (WantedStart new: #{
+      #prompt => "",
+      #starter => self deferReply,
+      #described => false,
+      #look => look,
+      #automation => key,
+      #asker => asker
+    }
+    )
+    ""
+
+  /// As `taskWith:`.
+  taskOfRun: key :: AutomationKey -> String | Nil =>
+    self
+      taskWhere: [:state :: TaskState | state automation =:= key]
+      orStarting: [:one :: OpenTask | one automation =:= key]
+      named: "of the automation {key name}"
+
   /// The id of the task with `key`, or nil. Raises `#resource_error` if there is one
   /// that isn't recorded yet.
   taskWith: key :: MissionKey -> String | Nil =>
+    self
+      taskWhere: [:state :: TaskState | state mission =:= key]
+      orStarting: [:one :: OpenTask | one key =:= key]
+      named: key label
+
+  taskWhere: isIt :: Block(TaskState, Boolean)
+      orStarting: isStarting :: Block(OpenTask, Boolean)
+      named: name :: String -> String | Nil =>
     recorded := [self.journal tasks]
       on: Error
       do: [:_ |
         (self unavailable: "the journal does not answer; try again in a moment" selector: #start:
         ) signal
       ]
-    found := recorded detect: [:state :: TaskState | state mission =:= key] ifNone: [nil]
+    found := recorded detect: isIt ifNone: [nil]
     found isNil ifFalse: [^found taskId]
-    (self entries values asList anySatisfy: [:one | one key =:= key]) ifTrue: [
-      (self
-        unavailable: "the task {key label} is being started; try again in a moment"
-        selector: #start:
+    (self entries values asList anySatisfy: isStarting) ifTrue: [
+      (self unavailable: "the task {name} is being started; try again in a moment" selector: #start:
       ) signal
     ]
     nil
@@ -414,7 +446,10 @@ typed Server subclass: Dispatcher
 
   start: wanted :: WantedStart looked: look :: Result(Object, Exception) -> Nil =>
     key := wanted mission
-    there := key isNil ifTrue: [nil] ifFalse: [self taskWith: key]
+    run := wanted automation
+    there := key isNil
+      ifFalse: [self taskWith: key]
+      ifTrue: [run isNil ifTrue: [nil] ifFalse: [self taskOfRun: run]]
     there isNil ifFalse: [
       wanted starter reply: there
       ^nil
@@ -429,6 +464,7 @@ typed Server subclass: Dispatcher
       ^(self unavailable: "the definition is being loaded again; try again" selector: #start:
       ) signal
     ]
+    run isNil ifFalse: [^self startRunOf: wanted key: run in: factory]
     same := wanted unlessOpen ifTrue: [self openWith: wanted prompt] ifFalse: [nil]
     same isNil ifFalse: [
       found := wanted described ifTrue: [StartedTask taskId: same definition: ""] ifFalse: [same]
@@ -436,15 +472,50 @@ typed Server subclass: Dispatcher
       ^nil
     ]
     blueprint := factory blueprint
-    created := blueprint isNil
-      ifTrue: [JournalEvent taskCreated: "manual" prompt: wanted prompt target: factory foreman]
-      ifFalse: [
-        JournalEvent
-          taskCreated: "manual"
-          prompt: wanted prompt
-          target: factory foreman
-          blueprint: (BlueprintCodec encode: blueprint)
-      ]
+    created := self
+      created: "manual"
+      prompt: wanted prompt
+      target: factory foreman
+      blueprint: blueprint
+    self launch: created for: wanted in: factory
+
+  created: source :: String
+      prompt: prompt :: String
+      target: target :: String
+      blueprint: blueprint :: Scope | Nil -> JournalEvent =>
+    blueprint isNil ifTrue: [^JournalEvent taskCreated: source prompt: prompt target: target]
+    JournalEvent
+      taskCreated: source
+      prompt: prompt
+      target: target
+      blueprint: (BlueprintCodec encode: blueprint)
+
+  /// The definition says what the task is told and where it begins, and the operator whether it
+  /// may. Both are looked at here, as the last place before there is a task.
+  startRunOf: wanted :: WantedStart key: key :: AutomationKey in: factory :: Factory -> Nil =>
+    name := key name
+    automation := factory automation: name
+    automation isNil
+      ifTrue: [self refuse: #startRun:by: because: "the definition has no automation '{name}'"]
+    allowed := self.settings permissions automation: name
+    allowed isNil ifTrue: [
+      self
+        refuse: #startRun:by:
+        because: "{AgentPermissions file} doesn't allow the automation '{name}'"
+    ]
+    begin := AutomationTarget of: automation in: factory
+    created := self
+      created: key source
+      prompt: automation prompt trim
+      target: begin worker
+      blueprint: begin blueprint
+    self
+      launch: (created forAutomation: key)
+      for: (wanted withPrompt: automation prompt trim |> withTokens: allowed tokens)
+      in: factory
+
+  launch: created :: JournalEvent for: wanted :: WantedStart in: factory :: Factory -> Nil =>
+    key := wanted mission
     recorded := created by: wanted asker
       |> numbered: self nextNumber
       |> after: wanted after
@@ -459,7 +530,13 @@ typed Server subclass: Dispatcher
     entry := self entry: id
     entry isUp ifTrue: [
       ids := wanted after collect: [:d :: Dependency | d taskId]
-      self keep: id as: (entry withPrompt: wanted prompt trim |> withNewAfter: ids |> withKey: key)
+      self
+        keep: id
+        as: (entry withPrompt: wanted prompt trim
+          |> withNewAfter: ids
+          |> withKey: key
+          |> withAutomation: wanted automation
+        )
     ]
     started ifFalse: [
       (self unavailable: "its actor could not be started; try again in a moment" selector: #start:
