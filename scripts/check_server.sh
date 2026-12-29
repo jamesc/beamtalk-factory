@@ -220,12 +220,14 @@ smaller_limit() { # two answers with yes, in a terminal: the smaller limit, and 
   factory-server --yes setup
 }
 
-# As Ubuntu's automatic updates do.
-hold_packages() { # seconds
-  python3 -c 'import fcntl, sys, time
+# As Ubuntu's automatic updates do, until `check` has heard that somebody waits, for at most 5 minutes.
+hold_packages() {
+  python3 -c 'import fcntl, time
 lock = open("/var/lib/dpkg/lock-frontend", "w")
 fcntl.lockf(lock, fcntl.LOCK_EX)
-time.sleep(int(sys.argv[1]))' "$1"
+for _ in range(300):
+    time.sleep(1)
+    if "Another program is changing packages" in open("/tmp/said", errors="replace").read(): break'
 }
 
 refuses_docker() {
@@ -422,7 +424,7 @@ last_part() {
   echo "== uninstall"
   local packages
   packages=$(sort -u /var/lib/factory-server/packages)
-  hold_packages 40 &
+  hold_packages &
   sleep 1
   check "uninstall" factory-server --yes uninstall
   check "it waited for another program that changed packages" grep -q "Another program is changing packages: python3" /tmp/said
