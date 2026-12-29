@@ -208,6 +208,8 @@ assert got > 500000' || result=1
   ip netns exec elsewhere timeout 2 bash -c 'exec 3<>/dev/tcp/192.168.77.1/9' || [ $? = 1 ] || result=1
   ip netns del elsewhere
   return $result
+}
+
 smaller_limit() { # two answers with yes, in a terminal: the smaller limit, and to go on
   sed -i 's/^MEMORY_GB=.*/MEMORY_GB=999/' /etc/factory/server.conf
   script -qec "factory-server setup" /dev/null <<<$'y\ny' || return 1
