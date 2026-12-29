@@ -1,0 +1,253 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The inbox that changes by itself: the question on the page stays, whatever else happens.
+/// `scripts/check_live_inbox.js` does the same with browsers, with words that are being typed.
+TestCase subclass: InboxLivePageTest
+  field: fx = nil
+  field: app = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.app := Dashboard spawnWith: #{
+      #wanted => 0,
+      #journalDir => self.fx journalDir,
+      #dispatcher => self.fx dispatcher,
+      #isLive => true
+    }
+    self
+
+  tearDown =>
+    self.app stop
+    self.fx close
+    self
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  lacks: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifTrue: [self fail: "{part} in {html}"]]
+
+  asks: id prompt: prompt =>
+    opened := JournalEvent gateOpened: "foreman" gate: "ok" prompt: prompt reason: nil
+    self.fx write: id events: (self.fx running: "Mend {id}" turns: 1) ++ #(opened)
+    TaskStatus new: #{
+      #taskId => id,
+      #phase => #gate,
+      #gate => (OpenedGate new: #{
+        #stage => "foreman",
+        #name => "ok",
+        #prompt => prompt,
+        #outputs => "yes or no",
+        #event => 5
+      }
+      )
+    }
+
+  open: path => (DashboardHost app: self.app) pageAt: path for: ""
+
+  /// What a look says, as after a second.
+  now: statuses on: page =>
+    self.fx dispatcher report: statuses
+    page look
+    page html
+
+  show: page typing: typing =>
+    page got: "show" with: #{"typing" => typing} ref: nil
+    page html
+
+  /// Which question the form on the page answers.
+  form: html =>
+    parts := html split: "name=""key"" value="""
+    parts size =:= 2 ifTrue: [(parts last split: """") first] ifFalse: [parts size - 1]
+
+  rows: html =>
+    ((html split: "class=""row") rest)
+      collect: [:part | ((part split: "/inbox?q=") last split: "%3A") first]
+
+  testThePageHasItsScriptsAndTheFormOfOneQuestion =>
+    self.fx dispatcher report: #(self asks: "t-1" prompt: "Is <it> right?")
+    host := "Host: 127.0.0.1:{self.app port}"
+    answer := RawHttp send: "GET /inbox" headers: #(host) body: "" to: self.app port
+    self
+      has: answer
+      all: #(
+        "/live/start-4.js", "phx-hook=""Look""", "<title>Inbox (1) - Willow</title>",
+        "Is &lt;it&gt; right?",
+        "phx-update=""ignore""><form method=""post"" action=""/inbox"" autocomplete=""off"">",
+        "data-at=""t-1:5:gate"""
+      )
+    // One can type, so without a script it isn't loaded again either.
+    self lacks: answer all: #("http-equiv=""refresh""")
+
+  testANewQuestionWaitsBehindTheButton =>
+    one := self asks: "t-1" prompt: "First?"
+    self.fx dispatcher report: #(one)
+    page := self open: "/inbox"
+    before := page html
+    two := self asks: "t-2" prompt: "Second?"
+    html := self now: #(one, two) on: page
+    self
+      has: html
+      all: #("2 things need you", "Inbox <span>2</span>", "Show 1 new question</button>")
+    self lacks: html all: #("Second?")
+    self assert: (self form: html) equals: (self form: before)
+    html := self show: page typing: "yes"
+    self has: html all: #("Second?")
+    self lacks: html all: #("phx-click=""show""")
+    self assert: (self form: html) equals: "t-1:5:gate"
+    page stop
+
+  /// Also one that waits longer than the one on the page, which would be the first then.
+  testTheQuestionOnThePageStaysWhateverComes =>
+    two := self asks: "t-2" prompt: "Second?"
+    self.fx dispatcher report: #(two)
+    page := self open: "/inbox"
+    self assert: (self form: page html) equals: "t-2:5:gate"
+    one := self asks: "t-1" prompt: "First?"
+    self now: #(one, two) on: page
+    self assert: (self form: (self show: page typing: "")) equals: "t-2:5:gate"
+    page stop
+
+  testAnsweredElsewhereItStaysUntilThePersonGoesOn =>
+    one := self asks: "t-1" prompt: "First?"
+    two := self asks: "t-2" prompt: "Second?"
+    self.fx dispatcher report: #(one, two)
+    page := self open: "/inbox?q=t-1%3A5%3Agate"
+    rows := self rows: page html
+    html := self now: #(two) on: page
+    self has: html all: #("No longer needs you", "Show the next one", "1 thing needs you")
+    self assert: (self form: html) equals: "t-1:5:gate"
+    self assert: (self rows: html) equals: rows
+    // The tab comes back while there are words for it.
+    html := self show: page typing: "yes"
+    self assert: (self form: html) equals: "t-1:5:gate"
+    self assert: (self rows: html) equals: #("t-2")
+    self has: html all: #("No longer needs you", "Show the next one")
+    // The button.
+    html := self show: page typing: ""
+    self assert: (self form: html) equals: "t-2:5:gate"
+    self
+      has: html
+      all: #(
+        "What you opened no longer needs you.",
+        "id=""kept:t-1:5:gate"" phx-hook=""Kept"" phx-update=""ignore"" hidden>",
+        "data-gone=""t-1:5:gate"""
+      )
+    self lacks: html all: #("phx-click=""show""")
+    page stop
+
+  /// The next question of the same task is another one.
+  testTheNextQuestionOfATaskIsNotTheOneOnThePage =>
+    one := self asks: "t-1" prompt: "First?"
+    self.fx dispatcher report: #(one)
+    page := self open: "/inbox"
+    later := one withGate: (one gate withEvent: 9 |> withPrompt: "And now?")
+    html := self now: #(later) on: page
+    self assert: (self form: html) equals: "t-1:5:gate"
+    self has: html all: #("First?", "Show 1 new question")
+    self lacks: html all: #("And now?")
+    page stop
+
+  testTwoDevicesAnswerTheSameQuestion =>
+    one := self asks: "t-1" prompt: "First?"
+    self.fx dispatcher report: #(one)
+    mine := self open: "/inbox"
+    self assert: (self form: mine html) equals: "t-1:5:gate"
+    // The other one was faster, and the task asks something else.
+    later := one withGate: (one gate withEvent: 9 |> withPrompt: "And now?")
+    self.fx dispatcher report: #(later)
+    answer := self post: "t-1:5:gate" words: "yes+please"
+    self assert: answer status equals: 409
+    self
+      has: answer body
+      all: #(
+        "This no longer needs an answer, so nothing was sent.",
+        "readonly>yes please</textarea>"
+      )
+    self assert: self.fx dispatcher commands equals: #()
+    mine stop
+
+  post: key words: words =>
+    self.fx
+      request: "POST"
+      path: "/inbox"
+      headers: #(
+        #("content-type", "application/x-www-form-urlencoded"),
+        #("origin", "http://127.0.0.1:8630")
+      )
+      body: "token=secret-token&key={key}&words={words}"
+      query: #{}
+
+  /// A new page after a lost connection, with the address that `At` has written.
+  testAfterALostConnectionTheSameQuestionIsThere =>
+    one := self asks: "t-1" prompt: "First?"
+    two := self asks: "t-2" prompt: "Second?"
+    self.fx dispatcher report: #(one, two)
+    page := self open: "/inbox?at=t-2%3A5%3Agate"
+    self assert: (self form: page html) equals: "t-2:5:gate"
+    page stop
+    self.fx dispatcher report: #(one)
+    page := self open: "/inbox?at=t-2%3A5%3Agate"
+    self assert: (self form: page html) equals: "t-1:5:gate"
+    self has: page html all: #("no longer needs you.", "id=""kept:t-2:5:gate""")
+    page stop
+    page := self open: "/inbox?at=t-1%3A5%3Agate&gone=t-2%3A5%3Agate"
+    self has: page html all: #("id=""kept:t-2:5:gate""")
+    page stop
+
+  testAnAddressThatCannotBeRead =>
+    read := (DashboardHost app: nil) queryOf: "/inbox?at=t-2%3A5&b=%C3%A4+c"
+    self assert: read equals: #{"at" => "t-2:5", "b" => "ä c"}
+    self.fx dispatcher report: #(self asks: "t-1" prompt: "First?")
+    #("/inbox?q=%zz", "/inbox?q", "/inbox?", "/inbox?a?b", "/inbox?q=<b>") do: [:path |
+      page := self open: path
+      self assert: (self form: page html) equals: "t-1:5:gate"
+      self lacks: page html all: #("<b>""")
+      page stop
+    ]
+
+  /// Nobody can tap on anything there.
+  testOnAnEmptyInboxTheFirstQuestionShowsByItself =>
+    page := self open: "/inbox"
+    self has: page html all: #("<h2>Nothing needs you")
+    html := self now: #(self asks: "t-1" prompt: "First?") on: page
+    self assert: (self form: html) equals: "t-1:5:gate"
+    self lacks: html all: #("phx-click=""show""", "<h2>Nothing needs you", "class=""kept""")
+    page stop
+
+  /// Nothing is known to be answered then.
+  testWhileTheServiceIsGoneAllStays =>
+    self.fx dispatcher report: #(self asks: "t-1" prompt: "First?")
+    page := self open: "/inbox"
+    self.fx dispatcher stop
+    page look
+    self assert: (self form: page html) equals: "t-1:5:gate"
+    self has: page html all: #("Something may be missing.")
+    self lacks: page html all: #("any more", "phx-click=""show""")
+    self assert: (self form: (self show: page typing: "")) equals: "t-1:5:gate"
+    page stop
+    self.fx := self.fx withDispatcher: DashboardStubDispatcher spawn
+    self
+
+  /// With other buttons the form is another element, with the same words.
+  testNewButtonsGetIntoTheForm =>
+    one := self asks: "t-1" prompt: "First?"
+    self.fx dispatcher report: #(one)
+    page := self open: "/inbox"
+    idOf := [:html | (((html split: "data-draft=""") first split: "id=""") last split: """") first]
+    before := idOf value: page html
+    html := self now: #(one withGate: (one gate withAnswers: #("merged"))) on: page
+    self assert: (idOf value: html) equals: before
+    self has: html all: #("Show changes")
+    html := self show: page typing: "yes"
+    self has: html all: #(">merged</button>", "data-draft=""answer:t-1:5:gate:""")
+    self deny: (idOf value: html) =:= before
+    page stop
+
+  testAnAnswerThatArrivedIsToldToTheBrowser =>
+    self.fx dispatcher report: #(self asks: "t-1" prompt: "First?")
+    sent := (DashboardReply sent: "/inbox") headers
+    self assert: (sent includes: #("set-cookie", "sent=1; Max-Age=30; Path=/; SameSite=Strict"))
+    refused := self post: "t-9:5:gate" words: "yes"
+    self deny: (refused headers anySatisfy: [:pair | pair first =:= "set-cookie"])

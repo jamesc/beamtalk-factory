@@ -288,7 +288,7 @@ for a few seconds.
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
-| `FACTORY_LIVE_PAGES` | Home and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds | `yes` |
+| `FACTORY_LIVE_PAGES` | Home, the inbox and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds | `yes` |
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
@@ -2388,6 +2388,11 @@ a decision is asked for, the page of the task shows what an agent answers, and t
 question shows, with a line that says what was sent for which task. An answer
 belongs to the question that its page showed. If that doesn't need one any more, nothing is sent,
 and the page gives you back what you wrote.
+
+The inbox updates without reloading too, and the question that you are at stays there. A new one waits behind the same button as on
+Home. One that is answered on another device meanwhile says *No longer needs you*, and *Show the next one* leaves it. What
+you type is kept in this tab of your browser until it is sent, also when the connection is lost or the service restarts. If its question is gone by
+then, your words are above the next one, never in its field.
 
 - **A task that failed** stays there until you say *Dismiss* or *Start as a new task*. The second starts a new
   task with the same text, from the first stage. The one that failed stays as it is, with its

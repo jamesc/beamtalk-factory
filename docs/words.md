@@ -91,7 +91,8 @@ A stage that is still to come says nothing. The others say *now*, *needs you* or
 | Have it fixed | sends the work back with what is wrong with the pull request | |
 | Open pull request #7 | shows it on GitHub | |
 | Refresh | loads the page again | |
-| Show 1 new question, Show 1 new task, Show what needs you, Show changes | puts what is new in its place on Home | |
+| Show 1 new question, Show 1 new task, Show what needs you, Show changes | puts what is new in its place, on Home and in the inbox | |
+| Show the next one | leaves a question that no longer needs you | |
 | Show all | the whole of a text that is cut | |
 
 Three dots say that a page follows, on which nothing has happened yet.
@@ -126,9 +127,10 @@ is as in the JSON.
 ## Home
 
 The heading is *1 thing needs you*, *Nothing needs you* or *No tasks yet*. A question that was answered elsewhere
-while you look at it says *No longer needs you*. What the first task needs has the words of `willow check`.
+while you look at it, here or in the inbox, says *No longer needs you*. What the first task needs has the words of `willow check`.
 
 ## The inbox
 
 The kinds are *Approve push*, *Question*, *Limit reached*, *Stuck*, *Paused* and *Failed*. The names of the facts in the
 JSON stay; `InboxItem factWords` has what the pages show for them. A new one goes in both.
+Above the next question, *What you wrote for it* has the words for one that is gone.
