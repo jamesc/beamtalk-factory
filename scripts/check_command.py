@@ -277,8 +277,10 @@ def check_review(factory, started):
     code, out, err = factory("review", "--since", "1d")
     check("review --since", code == 0 and " finished tasks, " in out, (code, out, err))
     code, later = factory.json("review", "--since", str(answer["until"]))
-    check("review goes on from the time of the last one", code == 0 and later["tasks"] == [],
-          (code, later))
+    # A task that still ran at the first look may have ended since, and belongs here then.
+    check("review goes on from the time of the last one",
+          code == 0 and all(t["id"] != started and t["endedAt"] >= answer["until"] for t in later["tasks"]),
+          (code, answer["until"], later))
     code, out, err = factory("review", "--since", "soon")
     check("review --since needs a time", code == 2, (code, out, err))
 

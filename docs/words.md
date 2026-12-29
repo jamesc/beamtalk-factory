@@ -32,6 +32,7 @@ them, so that you find one from the other.
 | try | one attempt at a stage | `attempt`, `round` |
 | question | what a task asks you | `gate` |
 | check before starting, check before moving on | a command that has to pass | `entryChecks`, `exitChecks` |
+| pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
 | result | how a stage ended | `verdict` |
 | working copy | the files that the agents of a task work on | `workspace` |
 | full log, entry | all that was recorded of a task, and one line of it | `journal`, record |
