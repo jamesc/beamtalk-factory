@@ -1,0 +1,476 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Automations with a real journal and dispatcher, a stand-in for the agents, and a clock that the
+/// tests set. `killed:` is a `kill -9` of every part.
+///
+/// 2026-12-28 is a Monday.
+NodeTestCase subclass: AutomationsTest
+  field: base = nil
+  field: holder = nil
+  field: clock = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self.clock := SetClock spawn
+    self.clock setTo: (self ms: "2026-12-28 05:00")
+    self
+
+  tearDown =>
+    held := self.holder held
+    held isNil ifFalse: [
+      {fx, automations} := held
+      [automations stop] on: Error do: [:_ | nil]
+      fx close
+    ]
+    self.holder stop
+    self.clock stop
+    File deleteAll: self.base
+    self
+
+  ms: text =>
+    (DateTime fromString: ((text replaceAll: " " with: "T") ++ ":00Z")) asTimestamp * 1000
+
+  // --- The parts ---
+  root => self.base ++ "/factory"
+
+  define: name text: lines =>
+    FactoryTreeFixture
+      write: self root
+      file: "automations/{name}/automation.md"
+      text: (FactoryTreeFixture lines: lines)
+
+  weekly => self weekly: #("Look back.")
+
+  weekly: text => self weekly: text with: #()
+
+  /// Mondays at six.
+  weekly: text with: settings =>
+    self weekly: text with: settings cron: "0 6 * * 1"
+
+  weekly: text with: settings cron: cron =>
+    self
+      define: "weekly"
+      text: #("---") ++ settings
+        ++ #(
+          "triggers:",
+          "  - provider: schedule",
+          "    event: cron_fired",
+          "    schedule:",
+          "      cron: ""{cron}""",
+          "---"
+        ) ++ text
+
+  permitted => #{"weekly" => AutomationPermission new}
+
+  /// `turns` is what each agent does. The definition is that on the disk, with `yaml`.
+  service: turns =>
+    self service: turns yaml: TaskFixture factoryYaml allowed: self permitted
+
+  service: turns yaml: yaml allowed: allowed =>
+    self service: turns yaml: yaml allowed: allowed tweak: [:s | s]
+
+  service: turns yaml: yaml allowed: allowed tweak: block =>
+    director := RunStubDirector spawnWith: #{#sessions => (self sessions: turns)}
+    settings := self allow: allowed in: (TaskFixture settingsIn: self.base director: director)
+    FactoryTreeFixture write: self root file: "factory.yaml" text: yaml
+    #("helper", "reviewer") do: [:name | TaskFixture write: "stub" of: name in: self root]
+    self with: (TaskFixture
+      on: self.base
+      settings: (block value: settings)
+      director: director
+      writer: nil
+    )
+
+  sessions: turns => #(#{#turns => turns, #repeats => true})
+
+  allow: allowed in: s =>
+    s withPermissions: (s permissions withAutomations: allowed)
+
+  with: fx =>
+    fx loaded
+    automations := self automationsOf: fx
+    all := {fx, automations}
+    self.holder keep: all
+    all
+
+  /// It looks only when a test says so, and once at its start.
+  automationsOf: fx =>
+    made := Automations spawnWith: #{
+      #settings => fx settings,
+      #journal => fx journal,
+      #store => fx store,
+      #dispatcher => fx dispatcher,
+      #clock => self.clock,
+      #tickMs => 3600000
+    }
+    made look
+    made
+
+  killed: parts => self killed: parts turns: #(#ok) allowed: self permitted
+
+  killed: parts turns: turns allowed: allowed =>
+    {fx, automations} := parts
+    Erlang erlang exit: automations pid with: #kill
+    self with: (fx restartedWith: (self sessions: turns) tweak: [:s | self allow: allowed in: s])
+
+  // --- What happens ---
+  at: time in: parts =>
+    {_, automations} := parts
+    self.clock setTo: (self ms: time)
+    automations look
+
+  tasksIn: parts =>
+    {fx, _} := parts
+    fx journal tasks
+
+  /// The times of the runs that there are, sorted.
+  timesIn: parts =>
+    times := (self tasksIn: parts)
+      collect: [:s | (FactoryBudget timeText: s automation at) take: 16]
+    times sort
+
+  await: count in: parts =>
+    {fx, _} := parts
+    fx
+      until: [(self tasksIn: parts) size =:= count and: [(self viewIn: parts) record pending isNil]]
+
+  awaitOver: parts =>
+    {fx, _} := parts
+    fx until: [((self tasksIn: parts) anySatisfy: [:s | s isOpen]) not]
+
+  stagesOf: state in: parts =>
+    {fx, _} := parts
+    (fx journal events: state taskId) select: [:e | e kind =:= #StageEntered]
+      |> collect: [:e | e data at: "stage"]
+
+  viewIn: parts =>
+    {_, automations} := parts
+    automations views first
+
+  noteIn: parts => (self viewIn: parts) record note
+
+  begin: parts =>
+    {fx, automations} := parts
+    fx store lookNow
+    automations look
+
+  person => Asker who: "ann" through: "a test"
+
+  hintOf: block =>
+    [
+      block value
+      "no error"
+    ] on: Error do: [:e | e hint]
+
+  // --- When it is due ---
+  testItStartsWhenItsTimeHasComeAndOnlyOnce =>
+    self weekly
+    parts := self service: #(#ok)
+    self at: "2026-12-28 05:59" in: parts
+    self assert: (self tasksIn: parts) equals: #()
+    self at: "2026-12-28 06:00" in: parts
+    self await: 1 in: parts
+    self awaitOver: parts
+    self at: "2026-12-28 06:01" in: parts
+    self at: "2027-01-04 05:59" in: parts
+    self assert: (self timesIn: parts) equals: #("2026-12-28 06:00")
+    self at: "2027-01-04 06:00" in: parts
+    self await: 2 in: parts
+    self assert: (self timesIn: parts) equals: #("2026-12-28 06:00", "2027-01-04 06:00")
+
+  testTheTaskIsAnOrdinaryOneThatSaysWhatStartedIt =>
+    self weekly
+    parts := self service: #(#ok)
+    self at: "2026-12-28 06:00" in: parts
+    self await: 1 in: parts
+    self awaitOver: parts
+    {fx, _} := parts
+    #(state) := self tasksIn: parts
+    self assert: state number equals: 1
+    created := (fx journal events: state taskId) first data
+    self assert: (created at: "source") equals: "schedule of weekly"
+    self assert: (created at: "prompt") equals: "Look back."
+    self assert: (created includesKey: "who") equals: false
+    self assert: (fx director prompts first includesSubstring: "Look back.")
+    self
+      assert: (self viewIn: parts) record last
+      equals: (AutomationKey name: "weekly" cause: #schedule at: (self ms: "2026-12-28 06:00"))
+
+  testAfterARestartNothingStartsTwice =>
+    self weekly
+    parts := self service: #(#ok)
+    self at: "2026-12-28 06:00" in: parts
+    self await: 1 in: parts
+    self awaitOver: parts
+    again := self killed: parts
+    self at: "2026-12-28 06:01" in: again
+    self at: "2026-12-28 07:00" in: again
+    self assert: (self tasksIn: again) size equals: 1
+    self assert: (self viewIn: again) record number equals: 1
+
+  /// It died after the task was there and before it had recorded that.
+  testARunThatIsNotKnownToHaveStartedIsAskedForAgainAndIsTheSame =>
+    self weekly
+    parts := self service: #(#ok)
+    self at: "2026-12-28 06:00" in: parts
+    self await: 1 in: parts
+    self awaitOver: parts
+    {fx, automations} := parts
+    [Erlang erlang exit: automations pid with: #kill] value
+    file := fx settings automationsFile
+    records := (AutomationRecord read: file) unwrap
+    record := records at: "weekly"
+    before := AutomationRecord new withSince: record since
+      |> withPending: record last
+      |> withTimes: record times
+    File writeAll: file contents: (AutomationRecord fileOf: #{"weekly" => before})
+    again := self automationsOf: fx
+    self.holder keep: {fx, again}
+    self await: 1 in: {fx, again}
+    self assert: (self viewIn: {fx, again}) record task equals: record task
+
+  testAfterASleepOverSeveralTimesThereIsOneRun =>
+    self weekly: #("Look back.") with: #() cron: "0 * * * *"
+    parts := self service: #(#ok)
+    again := self killed: parts
+    self at: "2026-12-28 09:30" in: again
+    self await: 1 in: again
+    self assert: (self timesIn: again) equals: #("2026-12-28 09:00")
+    self assert: ((self noteIn: again) startsWith: "3 times before the run of ")
+    self awaitOver: again
+    self at: "2026-12-28 09:31" in: again
+    self assert: (self tasksIn: again) size equals: 1
+    self at: "2026-12-28 10:00" in: again
+    self await: 2 in: again
+    self assert: (self noteIn: again) equals: nil
+
+  testWhileARunIsOpenTheNextIsLeftOutAndThatIsSaid =>
+    self weekly
+    parts := self service: #(#hang)
+    self at: "2026-12-28 06:00" in: parts
+    self await: 1 in: parts
+    self at: "2027-01-04 06:00" in: parts
+    self assert: (self tasksIn: parts) size equals: 1
+    self assert: ((self noteIn: parts) endsWith: "was left out, as #1 was still open")
+    {fx, _} := parts
+    #(state) := self tasksIn: parts
+    fx dispatcher cancel: state taskId
+    self awaitOver: parts
+    self at: "2027-01-04 07:00" in: parts
+    self assert: (self tasksIn: parts) size equals: 1
+    self at: "2027-01-11 06:00" in: parts
+    self await: 2 in: parts
+
+  testAClockThatWasSetBackDoesNotStopIt =>
+    self.clock setTo: (self ms: "2028-01-01 00:00")
+    self weekly
+    parts := self service: #(#ok)
+    self at: "2026-12-28 05:00" in: parts
+    self at: "2026-12-28 06:00" in: parts
+    self await: 1 in: parts
+
+  // --- Whether it may ---
+  testWithoutThePermissionNothingStartsAndNothingIsMadeUp =>
+    self weekly
+    parts := self service: #(#ok) yaml: TaskFixture factoryYaml allowed: #{}
+    self at: "2026-12-28 06:00" in: parts
+    view := self viewIn: parts
+    self assert: view state equals: #waits
+    self assert: (view text includesSubstring: "automations: \{weekly: \{tokens: 3M}}")
+    self assert: view next equals: nil
+    {_, automations} := parts
+    why := self hintOf: [automations run: "weekly" by: self person]
+    self assert: (why includesSubstring: "doesn't allow it")
+    allowed := self killed: parts
+    self at: "2026-12-28 07:00" in: allowed
+    self assert: (self tasksIn: allowed) equals: #()
+    self at: "2027-01-04 06:00" in: allowed
+    self await: 1 in: allowed
+
+  testTheDispatcherLooksAtThePermissionItself =>
+    self weekly
+    parts := self service: #(#ok) yaml: TaskFixture factoryYaml allowed: #{}
+    {fx, _} := parts
+    key := AutomationKey name: "weekly" cause: #schedule at: 0
+    why := self hintOf: [fx dispatcher startRun: key by: nil]
+    self assert: (why endsWith: "doesn't allow the automation 'weekly'")
+    self assert: (self tasksIn: parts) equals: #()
+
+  testADisabledOneStartsNothing =>
+    self weekly: #("Look back.") with: #("enabled: false")
+    parts := self service: #(#ok)
+    self at: "2026-12-28 06:00" in: parts
+    self assert: (self viewIn: parts) state equals: #disabled
+    self assert: (self tasksIn: parts) equals: #()
+
+  testOffSurvivesARestartAndOnCountsFromThen =>
+    self weekly
+    parts := self service: #(#ok)
+    {_, automations} := parts
+    automations switchOff: "weekly" by: self person
+    again := self killed: parts
+    self at: "2026-12-28 06:00" in: again
+    self assert: (self tasksIn: again) equals: #()
+    self assert: (self viewIn: again) state equals: #off
+    self assert: ((self viewIn: again) text includesSubstring: ", by ann;")
+    {_, later} := again
+    later switchOn: "weekly" by: self person
+    self at: "2026-12-28 07:00" in: again
+    self assert: (self tasksIn: again) equals: #()
+    self at: "2027-01-04 06:00" in: again
+    self await: 1 in: again
+
+  testOffSurvivesThatTheDefinitionLosesIt =>
+    self weekly
+    parts := self service: #(#ok)
+    {_, automations} := parts
+    automations switchOff: "weekly" by: self person
+    File deleteAll: self root ++ "/automations"
+    self begin: parts
+    self assert: automations views equals: #()
+    self weekly
+    self begin: parts
+    self assert: (self viewIn: parts) state equals: #off
+
+  // --- By hand ---
+  testAPersonStartsOneNowButNoSecond =>
+    self weekly
+    parts := self service: #(#hang)
+    {fx, automations} := parts
+    id := automations run: "weekly" by: self person
+    created := (fx journal events: id) first data
+    self assert: (created at: "source") equals: "automation weekly"
+    self assert: (created at: "who") equals: "ann"
+    self assert: (self viewIn: parts) record task equals: id
+    why := self hintOf: [automations run: "weekly" by: self person]
+    self assert: why equals: "nothing was started: #1 of 'weekly' is still open"
+    self at: "2026-12-28 06:00" in: parts
+    self assert: ((self noteIn: parts) endsWith: "as #1 was still open")
+
+  testOneThatIsNotThereIsNamed =>
+    self weekly
+    parts := self service: #(#ok)
+    {_, automations} := parts
+    why := self hintOf: [automations run: "daily" by: self person]
+    self assert: why equals: "the definition has no automation 'daily'; it has weekly"
+
+  // --- The definition ---
+  testAChangeCountsAtTheNextLookAndIsSaid =>
+    self weekly
+    parts := self service: #(#ok)
+    self weekly: #("Look ahead.") with: #() cron: "0 * * * *"
+    self.clock setTo: (self ms: "2026-12-28 08:30")
+    self begin: parts
+    // None is made up for the new times that had passed.
+    self assert: (self tasksIn: parts) equals: #()
+    self assert: (self viewIn: parts) record changed equals: #("its times", "its text")
+    self assert: ((self viewIn: parts) text
+      includesSubstring: "changed on 28 Dec: its times, its text"
+    )
+    self at: "2026-12-28 09:00" in: parts
+    self await: 1 in: parts
+    {fx, automations} := parts
+    #(state) := self tasksIn: parts
+    self assert: ((fx journal events: state taskId) first data at: "prompt") equals: "Look ahead."
+    self awaitOver: parts
+    automations run: "weekly" by: self person
+    self assert: (self viewIn: parts) record changed equals: #()
+
+  testOneThatIsRemovedStartsNothingMore =>
+    self weekly
+    parts := self service: #(#ok)
+    File deleteAll: self root ++ "/automations"
+    self begin: parts
+    self at: "2026-12-28 06:00" in: parts
+    self assert: (self tasksIn: parts) equals: #()
+
+  /// No new task starts then. The run waits, and comes once.
+  testWhileTheDefinitionIsRefusedTheRunWaits =>
+    self weekly
+    parts := self service: #(#ok)
+    FactoryTreeFixture write: self root file: "factory.yaml" text: "nonsense"
+    self begin: parts
+    self at: "2026-12-28 06:00" in: parts
+    {fx, automations} := parts
+    fx until: [(self viewIn: parts) trouble notNil]
+    self assert: ((self viewIn: parts) trouble includesSubstring: "was changed, but is refused")
+    FactoryTreeFixture write: self root file: "factory.yaml" text: TaskFixture factoryYaml
+    fx store lookNow
+    self at: "2026-12-28 08:00" in: parts
+    self await: 1 in: parts
+    automations look
+    self assert: (self timesIn: parts) equals: #("2026-12-28 06:00")
+    self assert: (self viewIn: parts) trouble equals: nil
+
+  // --- Its file ---
+  testWithAFileThatCanNotBeReadNothingStarts =>
+    self weekly
+    File mkdirAll: self.base ++ "/data"
+    File writeAll: self.base ++ "/data/automations.json" contents: "\{"
+    parts := self service: #(#ok)
+    self at: "2026-12-28 06:00" in: parts
+    {_, automations} := parts
+    self assert: (self tasksIn: parts) equals: #()
+    #(problem) := automations problems
+    self assert: (problem includesSubstring: "automations.json can't be read")
+    self assert: (File readAll: self.base ++ "/data/automations.json") unwrap equals: "\{"
+
+  // --- Where it begins, and its limits ---
+  testAStageIsWhereTheBlueprintBegins =>
+    self weekly: #("Look back.") with: #("stage: two")
+    parts := self service: #(#ok) yaml: TaskFixture blueprintYaml allowed: self permitted
+    self at: "2026-12-28 06:00" in: parts
+    self await: 1 in: parts
+    self awaitOver: parts
+    {fx, _} := parts
+    #(state) := self tasksIn: parts
+    self assert: (self stagesOf: state in: parts) equals: #("two")
+    self assert: (fx kinds: state taskId) last equals: #TaskCompleted
+    self assert: (self viewIn: parts) target equals: "stage two"
+
+  testAnotherWorkerDoesItAloneWithoutTheBlueprint =>
+    self weekly: #("Look back.") with: #("worker: helper")
+    parts := self service: #(#ok) yaml: TaskFixture blueprintYaml allowed: self permitted
+    self at: "2026-12-28 06:00" in: parts
+    self await: 1 in: parts
+    self awaitOver: parts
+    {fx, _} := parts
+    #(state) := self tasksIn: parts
+    self assert: state target equals: "helper"
+    self assert: (self stagesOf: state in: parts) equals: #("helper")
+    self assert: (fx kinds: state taskId) last equals: #TaskCompleted
+
+  testItHasTheTokenLimitOfItsPermission =>
+    self weekly
+    parts := self
+      service: #(#ok)
+      yaml: TaskFixture factoryYaml
+      allowed: #{"weekly" => (AutomationPermission tokens: 5000)}
+    self assert: (self viewIn: parts) tokens equals: 5000
+    self at: "2026-12-28 06:00" in: parts
+    self await: 1 in: parts
+    #(state) := self tasksIn: parts
+    self assert: state tokenLimit equals: 5000
+
+  testWithoutALimitThatIsSaid =>
+    self weekly
+    parts := self service: #(#ok)
+    self assert: ((self viewIn: parts) text endsWith: "no token limit for a run")
+
+  testItWaitsForASlotAsAnyTask =>
+    self weekly
+    parts := self
+      service: #(#hang)
+      yaml: TaskFixture factoryYaml
+      allowed: self permitted
+      tweak: [:s | s withMaxRuns: 1]
+    {fx, _} := parts
+    first := fx start: "Something else."
+    fx until: [(fx phaseOf: first) =:= #running and: [fx director mostAlive =:= 1]]
+    self at: "2026-12-28 06:00" in: parts
+    self await: 2 in: parts
+    run := (self tasksIn: parts) detect: [:s | s automation notNil] ifNone: [nil]
+    fx until: [(fx phaseOf: run taskId) =:= #queued]
+    self assert: fx director mostAlive equals: 1
