@@ -2694,6 +2694,11 @@ lets in the logins that you name, on a second port, and nobody else.
   is no proof against them. They can already use the first port without one.
   `FACTORY_DASHBOARD_PORT=off` turns only the first one off. If an agent must not be able to answer
   a gate, use neither port.
+- **Only use `tailscale serve` as above.** With `--tcp` or `--tls-terminated-tcp` it
+  passes on what a device sends without looking at it. Any device that reaches it could then make up a
+  login, and the factory can't tell. Don't put another proxy in front of this port either.
+- **Never point `tailscale serve` or Funnel at the first port**, 8630. The factory refuses requests with
+  the headers that these add, but that port has no login.
 
 ### Messages to your phone
 
@@ -2730,11 +2735,6 @@ You need [the dashboard on your phone](#the-dashboard-on-your-phone) first. Then
   by itself. With another key each phone has to be added again.
 - **To end it**, remove the phone on the page. `sudo factory-server phone off` takes the key away too and forgets all phones.
   Elsewhere start the service without the variable, and delete `phones.json` in its data directory.
-- **Only use `tailscale serve` as above.** With `--tcp` or `--tls-terminated-tcp` it
-  passes on what a device sends without looking at it. Any device that reaches it could then make up a
-  login, and the factory can't tell. Don't put another proxy in front of this port either.
-- **Never point `tailscale serve` or Funnel at the first port**, 8630. The factory refuses requests with
-  the headers that these add, but that port has no login.
 
 ### On a server
 
