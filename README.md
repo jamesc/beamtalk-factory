@@ -287,7 +287,7 @@ for a few seconds.
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
-| `FACTORY_LIVE_PAGES` | `yes` for a home page and a page of a task that change by themselves, without loading again; a [trial](live/README.md) | `no` |
+| `FACTORY_LIVE_PAGES` | Home and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds | `yes` |
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
@@ -418,7 +418,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
     some while an older build ignored them gets them when you next change a file of it.
   - It needs a newer Beamtalk than the one that the service was started with. `:sync` says so and loads
     nothing. Stop the service before you [install the newer one](#building).
-  - A setting changed: the variables and the permissions file are read at the start.
+  - A setting or its default changed: the variables and the permissions file are read at the start.
   - `:sync` refuses, and its error says that a restart is needed.
 
   To restart, enter `beamtalk workspace stop` between steps, then `beamtalk run .`
@@ -726,8 +726,9 @@ line with the stage and the agent begins the next part. When a stage has ended, 
   special can still be seen.
 - **This log is only in memory:** 500 entries or 256 kB for each task, then the oldest go, and the log says so. It is gone when the task ends or the service restarts.
   What an agent did is [kept on the disk too](#what-is-kept-of-an-agents-work).
-- **With [`FACTORY_LIVE_PAGES`](live/README.md)** it scrolls by itself and follows the newest line. If you scroll up it stops, and what you read stays where it is; *To the newest*
-  goes on. What is running then stands above the log. *Larger* gives it most of the window. Without that setting the page shows the last 15 entries and loads itself again, as before.
+- **It scrolls** and follows the newest line. If you scroll up it stops, and what you read stays where it is; *To the newest*
+  goes on. What is running then stands above the log. *Larger* gives it most of the window. With `FACTORY_LIVE_PAGES=no`, or without JavaScript, the page shows the last 15 entries
+  and reloads every 10 seconds.
 
 ### What is kept of an agent's work
 
@@ -737,8 +738,8 @@ or the agent in the full log. If one agent did several stages in one session, th
 
 - **On the page** you see messages with their headings, lists, tables and code, each command with the first and last lines of its output, a change in colour, the calls that were
   not allowed with a way from one to the next, and the result at the end. *Search* finds a text. The time beside an entry is a link to it, to send to somebody.
-- **A long log is shown in parts** of at most 200 entries. While the agent works, the page starts with the newest part. With
-  [`FACTORY_LIVE_PAGES`](live/README.md) new entries are added as they come; without it the page reloads every 10 seconds.
+- **A long log is shown in parts** of at most 200 entries. While the agent works, the page starts with the newest part. New entries are
+  added as they come. With `FACTORY_LIVE_PAGES=no` the page reloads every 10 seconds.
 - **An agent that ran before Willow kept these logs has none.** The page says so and shows its messages from the full log.
 - **Output is shown as it was printed.** Rows of a table and lines of more than 160 characters scroll sideways. Output that is mostly not text is one line that opens to the raw content.
 - **For programs** the same is at `GET /api/tasks/<task>/sessions` of [the dashboard](#the-dashboard).
@@ -2344,7 +2345,7 @@ that waits longest and a button to where you answer it, the tasks in progress an
 that ended and how, the tokens and the automations. As long as there is no task it
 shows what the first one needs and what of that is missing, in the words of `willow check`, and a field to start it.
 
-With `FACTORY_LIVE_PAGES` Home changes by itself. What it says is always up to date, but nothing moves
+Home updates without reloading. What it says is always up to date, but nothing moves
 while you look at it: new questions and tasks wait behind a button at the top, such as *Show 1 new question*. They also
 show when you come back to the page, and when you haven't touched it for a minute.
 

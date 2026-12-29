@@ -2,7 +2,7 @@
 
 Pages that are actors. A page holds its state, a click in the browser arrives at one of its methods, and only the parts that changed go back. In the browser runs the JavaScript client of [Phoenix LiveView](https://github.com/phoenixframework/phoenix_live_view), unchanged.
 
-**This is a trial** (BT-7293). It is a package of its own that knows nothing of the factory, so that it can move out later.
+It is a package of its own that knows nothing of the factory, so that it can move out later.
 
 ```beamtalk
 typed LivePage subclass: Counting
