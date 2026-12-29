@@ -1,0 +1,121 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Approvals in a definition: what is refused, and what the service makes of the rest.
+TestCase subclass: ApprovalRulesTest
+  field: root = nil
+
+  setUp =>
+    self.root := FactoryTreeFixture
+      create: (File absolutePath: "target/bt-test-tmp/approval-" ++ (Uuid v4) asString) unwrap
+    #({"coder", "claude-code"}, {"publisher", PushStep harness}) do: [:pair |
+      {name, harness} := pair
+      TaskFixture write: harness of: name in: self.root
+    ]
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    self
+
+  /// `lines` are those of the stage `work`, whose agent is `worker`.
+  yaml: worker lines: lines =>
+    head := #(
+      "blueprint:",
+      "  worker: foreman",
+      "  start: \{to: work}",
+      "  stages:",
+      "    work:",
+      "      worker: {worker}",
+      "      prompt: Do it."
+    )
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: head ++ (lines collect: [:l | "      {l}"]))
+
+  tree: worker lines: lines =>
+    text := self yaml: worker lines: lines
+    FactoryTreeFixture write: self.root file: "factory.yaml" text: text
+    FactoryLoader read: self.root
+
+  factory: worker lines: lines -> Dynamic =>
+    (FactoryResolver resolve: (self tree: worker lines: lines)) unwrap
+
+  problems: worker lines: lines =>
+    tree := self tree: worker lines: lines
+    factory := (FactoryResolver resolve: tree) unwrap
+    written := FactoryCheck blueprintIn: tree
+    scope :: Dynamic := factory blueprint
+    (ApprovalRules problemsIn: factory at: written) ++ (WayRules problemsIn: scope at: written)
+
+  results =>
+    #("to:", "  - stage: end", "    when: It is done.", "    x-willow: \{result: done}")
+
+  testOneLineIsEnough =>
+    lines := #("x-willow: \{approvals: 1}") ++ self results
+    self
+      assert: (self problems: "coder" lines: lines)
+      equals: #()
+    self
+      assert: (self problems: "coder" lines: #("x-willow: \{approvals: 2}", "to: end"))
+      equals: #()
+
+  testTheServiceCannotDoItsWorkAgain =>
+    found := self problems: "publisher" lines: #("x-willow: \{approvals: 1}", "to: end")
+    self assert: found size equals: 1
+    {_, why} := found first
+    self assert: (why includesSubstring: "'publisher' is no agent")
+
+  testSeveralAtAGateNeedAResult =>
+    gate := #(
+      "gates:", "  ok:", "    prompt: All right?", "    outputs: yes or no",
+      "    x-willow: \{approvals: 2}"
+    )
+    found := self problems: "coder" lines: gate ++ #("to: end")
+    self assert: found size equals: 1
+    {_, why} := found first
+    self assert: (why includesSubstring: "which way needs them all")
+    self assert: (self problems: "coder" lines: gate ++ self results) equals: #()
+
+  // --- As gates ---
+  gatesOf: lines =>
+    scope := Approvals into: (self factory: "coder" lines: lines) blueprint
+    (scope stage: "work") gates
+
+  testAnApprovalComesAfterTheOtherQuestions =>
+    lines := #(
+      "x-willow: \{approvals: 2}", "gates:", "  approval:", "    when: It is unclear.",
+      "    prompt: What is meant?", "    outputs: The answer."
+    )
+    gates := self gatesOf: lines ++ self results
+    self assert: (gates collect: [:g | g name]) equals: #("approval", "approval-of-work")
+    self assert: (gates collect: [:g | g approvals]) equals: #(nil, 2)
+    self assert: gates last answers equals: #("Yes, go on.", "Drop the task.")
+
+  /// Nothing else could open it, so it is an approval of one person.
+  testAGateWithoutAConditionIsAnApprovalWhereTheStageHasResults =>
+    gate := #("gates:", "  ok:", "    prompt: All right?", "    outputs: yes or no")
+    one := (self gatesOf: gate ++ self results) first
+    self assert: one approvals equals: 1
+    self assert: one answers equals: #("Yes, go on.", "Drop the task.")
+    self assert: (self gatesOf: gate ++ #("to: end")) first approvals equals: nil
+
+  testTheJournalKeepsThem =>
+    scope := (self factory: "coder" lines: #("x-willow: \{approvals: 2}") ++ self results) blueprint
+    recorded := BlueprintCodec encodeNew: scope
+    self assert: (BlueprintCodec decode: recorded) unwrap equals: (Approvals into: scope)
+    event := JournalEvent
+      taskCreated: "manual"
+      prompt: "Do it"
+      target: "foreman"
+      blueprint: recorded
+    self assert: event version equals: 17
+    plain := BlueprintCodec encodeNew: (self factory: "coder" lines: self results) blueprint
+    self deny: (BlueprintCodec hasApprovals: plain)
+
+  // --- Who can answer ---
+  testSeveralNeedAsManyLogins =>
+    settings := FactorySettings new: #{#root => "r", #data => "d"}
+    scope := (self factory: "coder" lines: #("x-willow: \{approvals: 2}", "to: end")) blueprint
+    self assert: ((Approvals tooFewFor: scope in: settings) includesSubstring: "names 0")
+    one := (self factory: "coder" lines: #("x-willow: \{approvals: 1}", "to: end")) blueprint
+    self assert: (Approvals tooFewFor: one in: settings) equals: nil

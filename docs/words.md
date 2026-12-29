@@ -31,6 +31,7 @@ them, so that you find one from the other.
 | step | what an agent does between two messages to it | `turn` |
 | try | one attempt at a stage | `attempt`, `round` |
 | question | what a task asks you | `gate` |
+| approval | the question at the end of a stage whether the task may go on; it is always asked | `approvals` |
 | check before starting, check before moving on | a command that has to pass | `entryChecks`, `exitChecks` |
 | passed on this commit before | a check that didn't run again, since nothing has changed since it passed | `CheckEnded` with that in `why` |
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |

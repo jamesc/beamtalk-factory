@@ -41,6 +41,7 @@ This is also their order in time. A stage has only those that it needs.
 | Work | `worker`, `prompt` | The agent does what the prompt says. `outputs` says what it hands on. |
 | Questions | `gates` with `when` | The agent asks you if it finds that the `when` is so. |
 | Exit checks | `exitChecks` | What has to pass before the task moves on. |
+| Approval | `approvals` | You are always asked, after everything else, whether the task may go on. |
 
 `to` says where the task goes next. `end` ends it.
 
@@ -185,11 +186,61 @@ What isn't named isn't looked at, and no agent hears of it. If the pull request 
 If something is wrong, the task goes to `otherwise`, and the agent there gets what was found. After the third time in a row, or when `timeout` is over, the
 task needs you.
 
+### Approvals
+
+One line has the task wait for your yes at the end of a stage:
+
+```yaml
+    plan:
+      worker: planner
+      prompt: Plan the work.
+      x-willow: {approvals: 1}
+      to: build
+```
+
+Without it nobody is asked. Willow shows what the stage hands on, and the commands that passed. What you can say:
+
+- **Yes:** the task goes where the result of the stage leads.
+- **What has to change:** the stage does its work again with your words, and then you are asked again.
+- **Drop the task:** it ends.
+
+You aren't asked about the result with `returnsFindings`, nor about one that ends the task while another would go on.
+
+**With words, buttons or ways of your own** it is a gate without `when`. On a stage with results that is an approval of one person, also
+without `approvals`:
+
+```yaml
+      gates:
+        merge:
+          prompt: Merge the pull request, or say what has to change.
+          outputs: The merge, or what has to change.
+          x-willow: {approvals: 1, yesIs: merged}
+      to:
+        - stage: end
+          when: It is merged.
+          x-willow: {result: clean, asSoonAs: merged}
+        - stage: build
+          when: You want a change.
+          x-willow: {result: change, onlyAfter: merge}
+```
+
+- **`onlyAfter`** gives an answer a way of its own. As soon as one way has it for this gate, Willow no longer sends the stage back to
+  work or drops the task by itself.
+- **`yesIs: merged`:** only the merge is the yes, and typing *yes* does nothing.
+- **`approvals: 2`** needs two different people. Willow knows them by their Tailscale login, so a yes from the command line of the
+  server doesn't count. Only *yes*, *approved* or the button counts, not other words that agree. One wish for a change stops it, and the next version needs
+  both again. If `FACTORY_REMOTE_LOGINS` names too few people, no task starts, and `willow check` says so.
+- **A stage of the service,** such as one that pushes, can't do its work again. So `approvals` there needs a gate with a way for each answer.
+
+The [permissions](../README.md#pushing-finished-work) can have you asked before a push as well. They can't take an approval away.
+
+Other tools don't know `approvals` and go on without asking. They do know a gate.
+
 ## What Willow can't do yet
 
 `ofs` knows these, and `willow check` refuses them:
 
-- A question without `when` on a stage with results. Put it on a stage of its own.
+- `main-pipeline` in `waitFor` and `asSoonAs`, and `startTask`, which are for the time after the merge.
 
 ## The older form
 
