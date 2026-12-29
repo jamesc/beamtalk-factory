@@ -1193,7 +1193,8 @@ nothing continues before the service and then the foreman have checked it:
 - **The service looks first:** the files that a plan names are there, the work is committed and nothing is left over, the commit that is said
   to have done it already is in the default branch, the issue called the same is open. What is wrong goes back to the agent.
 - **Then the foreman.** It gets the issue, the plan and the changes from the service, not from the agent, and what the agent says as
-  a quote. It says `accept`, `back` or `owner`. With `back` the agent gets the reason and continues. After two of those in a row, or with
+  a quote. It says `accept`, `back` or `owner`. If the agent has asked you nothing, the foreman is also told when the definition wants
+  you asked at this stage, and says `back` if that holds. With `back` the agent gets the reason and continues. After two of those in a row, or with
   `owner`, you are asked, and see both views. Answer *As the worker says*, *As the foreman says*, or in your own words. An objection to a reviewer's
   findings is a question to you at once.
 - **Then the checks of the verdict,** as in [`exitChecks`](#checks-that-a-stage-has-to-pass), and with the same entries in your permissions.
