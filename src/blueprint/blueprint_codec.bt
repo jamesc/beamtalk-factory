@@ -29,6 +29,24 @@ typed Object subclass: BlueprintCodec
   /// The same for the form in which a stage says that it is done.
   class hasResult: data :: JsonValue -> Boolean => self has: "result" in: data
 
+  /// Whether it has something that a build which reads results only in a table takes for something
+  /// else: a way that several answers open, findings that a result with a name of its own gives
+  /// back, or a text.
+  class needsWays: data :: JsonValue -> Boolean =>
+    data match: [
+      d :: Dictionary ->
+        (d includesKey: "onlyAfter") or: [
+          (d includesKey: "returnsFindings") or: [
+            (d at: "gives" ifAbsent: [nil]) =:= "text" or: [
+              #("stages", "scope", "result", "verdicts")
+                anySatisfy: [:key | self needsWays: (d at: key ifAbsent: [nil])]
+            ]
+          ]
+        ];
+      l :: List -> l anySatisfy: [:each :: JsonValue | self needsWays: each];
+      _ -> false
+    ]
+
   class has: key :: String in: data :: JsonValue -> Boolean =>
     data match: [
       d :: Dictionary ->
@@ -74,12 +92,12 @@ typed Object subclass: BlueprintCodec
     #{
       "gives" => r gives,
       "ask" => r ask,
-      "verdicts" => (r verdicts collect: [:v :: StageVerdict | self encodeVerdict: v])
+      "verdicts" => (r verdicts collect: [:v :: StageVerdict | self encodeVerdict: v of: r])
     }
 
-  class encodeVerdict: v :: StageVerdict -> Dictionary =>
+  class encodeVerdict: v :: StageVerdict of: r :: StageResult -> Dictionary =>
     pull := v pullRequestCheck
-    #{
+    base :: Dictionary := #{
       "name" => v name,
       "stage" => v stage,
       "gate" => v gate,
@@ -88,6 +106,12 @@ typed Object subclass: BlueprintCodec
       "checks" => (self encodeChecks: v checks),
       "pullRequestCheck" => (pull isNil ifTrue: [nil] ifFalse: [self encodePullCheck: pull])
     }
+    // What only the newer form can say, see `needsWays:`.
+    v onlyAfter size > 1 ifTrue: [base := base at: "onlyAfter" put: v onlyAfter]
+    returns := r gives =:= "findings" and: [ResultWays returnsFindings: v among: r verdicts]
+    byName := self returnsByName: v name of: r gives
+    returns =:= byName ifFalse: [base := base at: "returnsFindings" put: returns]
+    base
 
   class encodePullCheck: pull :: PullRequestCheck -> Dictionary =>
     base :: Dictionary := #{"otherwise" => pull otherwise, "timeoutMs" => pull timeoutMs}
@@ -193,7 +217,9 @@ typed Object subclass: BlueprintCodec
       ways: ways :: List(String)
       gates: gates :: List(String) -> StageResult =>
     d := self map: data
-    verdicts := (self list: "verdicts" in: d) collect: [:v :: JsonValue | self verdictFrom: v]
+    gives := self optional: "gives" in: d
+    verdicts := (self list: "verdicts" in: d)
+      collect: [:v :: JsonValue | self verdictFrom: v of: gives]
     verdicts isEmpty ifTrue: [self fail: "a result has no verdict"]
     verdicts do: [:v :: StageVerdict |
       leads := {v stage, v gate} match: [
@@ -201,27 +227,36 @@ typed Object subclass: BlueprintCodec
         {nil, gate :: String} -> gates includes: gate;
         _ -> false
       ]
-      after := v after
-      (leads and: [after isNil or: [gates includes: after]])
+      (leads and: [v onlyAfter allSatisfy: [:g :: String | gates includes: g]])
         ifFalse: [self fail: "a verdict leads nowhere"]
     ]
-    StageResult
-      gives: (self optional: "gives" in: d)
-      verdicts: verdicts
-      ask: (self optional: "ask" in: d)
+    StageResult gives: gives verdicts: verdicts ask: (self optional: "ask" in: d)
 
-  class verdictFrom: data :: JsonValue -> StageVerdict =>
+  class verdictFrom: data :: JsonValue of: gives :: String | Nil -> StageVerdict =>
     d := self map: data
+    name := self text: "name" in: d
+    after := self optional: "after" in: d
+    several := (d includesKey: "onlyAfter")
+      ifTrue: [self textsIn: d at: "onlyAfter"]
+      ifFalse: [after isNil ifTrue: [#()] ifFalse: [#(after)]]
     pull := d at: "pullRequestCheck" ifAbsent: [nil]
     StageVerdict new: #{
-      #name => (self text: "name" in: d),
+      #name => name,
       #stage => (self optional: "stage" in: d),
       #gate => (self optional: "gate" in: d),
       #when => (self optional: "when" in: d),
-      #after => (self optional: "after" in: d),
+      #after => after,
+      #onlyAfter => several,
+      #returnsFindings => ((d at: "returnsFindings" ifAbsent: [self returnsByName: name of: gives]
+      ) =:= true
+      ),
       #checks => (self checksFrom: "checks" in: d),
       #pullRequestCheck => (pull isNil ifTrue: [nil] ifFalse: [self pullCheckFrom: pull])
     }
+
+  /// As it is where nothing else says it.
+  class returnsByName: name :: String of: gives :: String | Nil -> Boolean =>
+    gives =:= "findings" and: [name =:= ResultWays mending]
 
   class pullCheckFrom: data :: JsonValue -> PullRequestCheck =>
     d := self map: data
@@ -266,11 +301,13 @@ typed Object subclass: BlueprintCodec
       whenMerged: (self optional: "whenMerged" in: d)
 
   class answersIn: d :: Dictionary -> List(String) =>
-    (d includesKey: "answers") ifFalse: [^#()]
-    (self list: "answers" in: d) collect: [:a :: JsonValue |
-      a match: [
+    (d includesKey: "answers") ifTrue: [self textsIn: d at: "answers"] ifFalse: [#()]
+
+  class textsIn: d :: Dictionary at: key :: String -> List(String) =>
+    (self list: key in: d) collect: [:each :: JsonValue |
+      each match: [
         s :: String -> s;
-        _ -> self fail: "an answer of a gate is not text"
+        _ -> self fail: "an entry of '{key}' is not text"
       ]
     ]
 
