@@ -400,7 +400,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   only one of them can stand. **Update a running factory before its definition changes over.** One from before `x-willow` doesn't refuse
   the new key: it ignores it without a word, and with it all checks before starting and before moving on, the wait for the
   pull request and what is written to the issue. So load the new build first, then enter `willow check`. It has to have a line such as
-  `x-beamtalk, 1 entry check, 3 exit checks` below that of the definition; without such a line the factory is still the old one. Then
+  `x-beamtalk, 1 check before starting, 2 checks before moving on, pull request green at 1 stage` below that of the definition; without such a line the factory is still the old one. Then
   change the key, and look again: now it says `x-willow`, with the same numbers. The log has the same line at the start and
   after each change of the definition. Go back to an older build only after the definition has the old key again.
 - **When a new build needs a restart.** After a `git pull`, `:sync` is enough, except
@@ -2336,7 +2336,9 @@ Each stage and each agent is one line, which opens on a click. What has a proble
   none, it shows as much of the files as can be read;
 - **the stages** of a task: who does each, and in the box of each its *Instructions*,
   *Input* and *Output*, the *Checks before starting* (`entryChecks`) and *before moving on* (`exitChecks`), the *Results* that its agent
-  can give, each with where it leads, and what it *Asks you*. A stage without results has *Then*, the ways on. A text with a line at its side is
+  can give, each with where it leads, and what it *Asks you*. The line of a stage says how many checks it and its parts have, and
+  `pull request green` if one of them waits for that. In the box is what follows if one fails. The repository of a check is
+  named if the definition has more than one. A stage without results has *Then*, the ways on. A text with a line at its side is
   quoted from the definition, and most of those are written for the agent;
 - **the agents**: agent program, model, MCP servers, skills, plugins, instructions, and what each may do
   by the permissions file;
