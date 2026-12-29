@@ -282,6 +282,7 @@ for a few seconds.
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | tries or resumes in a row without a finished step before a task stops and needs you | 3 |
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it stops and needs you, as it may be going in circles; a retry allows as many again | 50 |
+| `FACTORY_NICE` | how far [checks and setup commands](#the-priority-of-checks) stand back for other programs: 0 for the normal priority, 19 for the lowest | 15 |
 | `FACTORY_TASK_TOKENS` | [tokens that a task may use](#a-token-limit-for-a-task) before it stops and needs you, such as `3M` or `500k` | none: no limit |
 | `FACTORY_DAY_TOKENS` | [tokens that all tasks together may use](#a-token-limit-for-all-tasks) in 24 hours before no new step begins, such as `20M` | none: no limit |
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
@@ -1106,6 +1107,25 @@ shows that this machine is the cause.
   just the commit that is pushed. "NOT passed on this commit as it is" means that there were changes
   or new files in the clone that are not in the commit.
 - **Other runtimes** of the Open Factory Spec ignore `x-willow`, and so run no checks.
+
+### The priority of checks
+
+Checks, setup commands and the clone of a task run with `nice -n 15`, and so does all that they start. If all cores are
+busy, other programs come first. If nothing else wants the cores, the checks use them all, as before. The service and the
+dashboard keep their priority, and so do the agents with the commands that they run themselves. To lower
+those too, put `nice -n 15` before the command that starts the service. The dashboard gets the low priority with them.
+
+`FACTORY_NICE` sets another value, from 0 to 19. It is added to that of the service, and the system stops at 19. While a check runs, this
+lists what has a low priority, on macOS and on Linux:
+
+```bash
+ps -A -o nice,pid,command | awk '$1 >= 15'
+```
+
+- **A check takes longer** while other programs are busy, and its time limit stays the same.
+- **It limits neither memory nor how many processes run.**
+- **On macOS** it is the same `nice`. Willow doesn't use `taskpolicy -b`: that can keep a check on the efficiency cores, where it takes
+  much longer.
 
 ### Checks before a stage begins
 
