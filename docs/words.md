@@ -27,6 +27,7 @@ them, so that you find one from the other.
 | agent | who does a stage. One that is the service itself says so | `worker` |
 | the foreman, the agent that checks results and picks the next stage | in full where it first stands, then *foreman* | `workerRole: foreman` |
 | agent program | Claude Code or Codex | `harness`, `backend` |
+| part | a stage inside another one | `blueprint` of a stage |
 | step | what an agent does between two messages to it | `turn` |
 | try | one attempt at a stage | `attempt`, `round` |
 | question | what a task asks you | `gate` |
@@ -81,6 +82,13 @@ A stage that is still to come says nothing. The others say *now*, *needs you* or
 | Refresh | loads the page again | |
 
 Three dots say that a page follows, on which nothing has happened yet.
+
+## The command line
+
+`willow` has the states of the table above in small letters. Its lines begin with *why this stage*, *starts after*,
+*waiting for its pull request*, *last output*, *last message* and *not allowed*. The names of three commands say less than
+they do, so the README explains them: `retry` tries again or continues, `stop` pauses, and `remove` deletes. With `--json` all
+is as in the JSON.
 
 ## The inbox
 

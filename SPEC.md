@@ -9,6 +9,10 @@ is missing, and [Open questions](#open-questions) what is undecided.
 This document says how the factory is built and why. How to use it is in
 [README.md](README.md).
 
+It is for those who work on the code, so it uses the names of the code and of the spec: worker, gate, journal,
+harness, turn, held. What people read says agent, question, full log, agent program, step, stuck or paused;
+[docs/words.md](docs/words.md) has both, side by side.
+
 ## Summary
 
 Build a new Beamtalk application that runs a software factory defined by an
