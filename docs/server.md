@@ -96,9 +96,10 @@ Then:
 sudo /root/beamtalk-willow/server/factory-server setup
 ```
 
-It shows the same list and asks whether to go on. It takes about 3 minutes with a fast connection. If it stops in the middle, enter it again: it continues.
+It shows the same list and asks whether to go on. It takes about 3 minutes with a fast connection, and on Ubuntu 26.04 about 7, as Erlang is compiled there. If it stops in the middle, enter it again: it continues.
 
 - **If less memory is free than the limit**, it first offers a smaller limit and one task at a time. If you keep yours, the other apps can run out of memory before the limit does anything.
+- **If the machine has less than about 10 GB in all**, it says so and stops, as no task of Beamtalk could end there.
 - **If another program is changing packages**, such as Ubuntu's automatic updates, it says which one, and waits for it for up to 30 minutes.
 
 1. **Give it the keys.** It asks for each one. Nothing shows while you paste.
