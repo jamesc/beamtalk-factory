@@ -9,6 +9,7 @@
 # test/fixtures/slow_claude.sh. The tools are the real ones, so it needs the internet.
 #
 # usage: scripts/check_server.sh          needs docker, and removes its container at the end
+#                                         UBUNTU=26.04 takes that version instead of 24.04
 #        scripts/check_server.sh inside first|second|last     what runs in the container, as root
 set -euo pipefail
 umask 022
@@ -23,8 +24,9 @@ PLANTED=sk-ant-oat01-planted-key
 outside() {
   local here
   here=$(cd "$(dirname "$0")/.." && pwd)
-  docker build -q -t $NAME - <<'D'
-FROM ubuntu:24.04
+  docker build -q --build-arg "UBUNTU=${UBUNTU:-24.04}" -t $NAME - <<'D'
+ARG UBUNTU
+FROM ubuntu:$UBUNTU
 RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
     systemd systemd-sysv dbus sudo ca-certificates curl git iproute2
 RUN systemctl mask systemd-resolved.service systemd-networkd.service console-getty.service
@@ -203,9 +205,29 @@ print("got", got)
 assert got > 500000' || result=1
   wait $! || result=1
   # What the machine itself refuses, it refuses at once.
-  ip netns exec elsewhere timeout 2 bash -c 'exec 3<>/dev/tcp/192.168.77.1/9' || [ $? = 1 ] || result=1
+  ip netns exec elsewhere timeout 2 bash -c '! exec 3<>/dev/tcp/192.168.77.1/9' || result=1
   ip netns del elsewhere
   return $result
+}
+
+smaller_limit() { # two answers with yes, in a terminal: the smaller limit, and to go on
+  sed -i 's/^MEMORY_GB=.*/MEMORY_GB=999/' /etc/factory/server.conf
+  script -qec "factory-server setup" /dev/null <<<$'y\ny' || return 1
+  grep -qx 'MEMORY_GB=[4-9]' /etc/factory/server.conf || return 1
+  grep -qx FACTORY_MAX_RUNS=1 /etc/factory/factory.env || return 1
+  sed -i 's/^MEMORY_GB=.*/MEMORY_GB=16/' /etc/factory/server.conf
+  sed -i 's/^FACTORY_MAX_RUNS=.*/FACTORY_MAX_RUNS=2/' /etc/factory/factory.env
+  factory-server --yes setup
+}
+
+# As Ubuntu's automatic updates do, until `check` has heard that somebody waits, for at most 5 minutes.
+hold_packages() {
+  python3 -c 'import fcntl, time
+lock = open("/var/lib/dpkg/lock-frontend", "w")
+fcntl.lockf(lock, fcntl.LOCK_EX)
+for _ in range(300):
+    time.sleep(1)
+    if "Another program is changing packages" in open("/tmp/said", errors="replace").read(): break'
 }
 
 refuses_docker() {
@@ -253,6 +275,7 @@ first() {
   check "a user in the group docker is refused" refuses_docker
   check "\`willow\` and \`factory\` are one command" cmp <(willow status --json | jq 'keys') <(factory status --json | jq 'keys')
   check "a second setup is quick and changes nothing" timeout 90 factory-server --yes setup
+  check "too high a limit of memory is asked about" smaller_limit
   check "the trial of the sign-in asks before it installs anything" grep -q "Do that now? Run it in a terminal" <(factory-server try-sign-in tools 2>&1 </dev/null)
   check "agents can't change what runs" not runuser -u factory -- touch /opt/factory/current/x
 
@@ -401,7 +424,12 @@ last_part() {
   echo "== uninstall"
   local packages
   packages=$(sort -u /var/lib/factory-server/packages)
+  : >/tmp/said
+  hold_packages &
+  sleep 1
   check "uninstall" factory-server --yes uninstall
+  cp /tmp/said /tmp/uninstalled # as the next check writes to it
+  check "it waited for another program that changed packages" grep "Another program is changing packages: python3" /tmp/uninstalled
   check "no user, program or directory is left" not sh -c \
     'id factory || id factory-build || pgrep -f ^/opt/factory/ || ls -d /opt/factory /etc/factory /srv/factory /var/lib/factory-server'
   check "no command is left" not sh -c 'ls -d /usr/local/bin/willow || ls -d /usr/local/bin/factory'
@@ -428,5 +456,5 @@ case "${1:-}" in
     case "$2" in first | second) "$2" ;; last) last_part ;; esac
     exit $wrong
     ;;
-  *) sed -n '5,14s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+  *) sed -n '5,15s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac

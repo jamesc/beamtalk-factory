@@ -58,7 +58,7 @@ If an agent has to reach something of these all the same, put it in `/etc/factor
 
 ## What you need
 
-- **A server** with Ubuntu Server 24.04 LTS on Intel or AMD (x86-64), on which you may use `sudo`. **ARM isn't supported yet**, as Beamtalk has no release for
+- **A server** with Ubuntu Server 24.04 or 26.04 LTS on Intel or AMD (x86-64), on which you may use `sudo`. **ARM isn't supported yet**, as Beamtalk has no release for
   Linux on ARM; the script says so and stops.
 
   | Free on it, for | Memory | Cores | Disk |
@@ -96,7 +96,11 @@ Then:
 sudo /root/beamtalk-willow/server/factory-server setup
 ```
 
-It shows the same list and asks once. It takes about 3 minutes with a fast connection. If it stops in the middle, enter it again: it continues.
+It shows the same list and asks whether to go on. It takes about 3 minutes with a fast connection, and on Ubuntu 26.04 from 7 to 12, as Erlang is compiled there. If it stops in the middle, enter it again: it continues.
+
+- **If less memory is free than the limit**, it first offers a smaller limit and one task at a time. If you keep yours, the other apps can run out of memory before the limit does anything.
+- **If the machine has less than about 10 GB in all**, it says so and stops, as no task of Beamtalk could end there.
+- **If another program is changing packages**, such as Ubuntu's automatic updates, it says which one, and waits for it for up to 30 minutes.
 
 1. **Give it the keys.** It asks for each one. Nothing shows while you paste.
 
@@ -147,10 +151,11 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 - **Disk.** `/srv/factory` is a file of a fixed size, used as a disk: two thirds of what is free and at most 200 GB, or what you write as `DISK_GB`. It is taken at once. So the factory can't fill the disk of the
   other apps, nor they the factory's. To make it larger, raise `DISK_GB` and enter `setup` again. It can't be made smaller. If you mount a disk of
   its own at `/srv/factory` before `setup`, that one is used as it is.
-- **Memory.** `MEMORY_GB` counts for the service, its agents and their compilers together. If they want more, the kernel ends one of *their* programs. `FACTORY_MAX_RUNS` in `/etc/factory/factory.env`
+- **Memory.** `MEMORY_GB` counts for the service, its agents and their compilers together. If they want more, the kernel ends one of *their* programs. That protects the other apps only if so much is really free: `setup` compares the two each time, and offers a smaller limit. `FACTORY_MAX_RUNS` in `/etc/factory/factory.env`
   says how many agents work at once: count 7 to 8 GB for each.
 - **Processors.** If all are busy, other apps come first: the factory has the weight 20, they have 100. If nobody else wants them, it uses all. `CPU_PERCENT=200` would keep it to two cores at any time.
   For disk speed the same weight is set, but the kernel follows it only with some schedulers, so a build can slow down an app that reads and writes much.
+  Within the factory, checks and setup commands have a lower priority than the dashboard and the agents ([`FACTORY_NICE`](../README.md#the-priority-of-checks)).
 
 ## Day by day
 
@@ -348,10 +353,12 @@ sudo loginctl disable-linger factory
 
 ## How sure this is
 
-`just check-server` does all of this again, on a machine with Docker, in about 8 minutes. GitHub runs it each week, and for a pull request that changes the script. The agent in it is a small
+`just check-server` does all of this again, on a machine with Docker, in about 10 minutes, and with `UBUNTU=26.04` before it on that version, in about 15. GitHub runs both each week, and the one on 24.04 for a pull request that changes the script. The agent in it is a small
 program that plays one, and the keys are made up.
 
-| | Ubuntu 24.04 in a container with systemd | A runner of GitHub, Ubuntu 24.04, with an app in Docker | A virtual machine, Ubuntu Server 24.04 |
+On Ubuntu 24.04:
+
+| | In a container with systemd | A runner of GitHub, with an app in Docker | A virtual machine, Ubuntu Server |
 |---|---|---|---|
 | `setup` twice, beside another app that has port 8630 | yes | yes | yes |
 | `kill -9` of the service, a clean stop, open tasks continue | yes | yes | yes |
@@ -364,10 +371,25 @@ program that plays one, and the keys are made up.
 | `just ci-changed` with Beamtalk's real definition and tools | no | yes | no |
 | Claude's sign-in in a container, with a made-up token | no | yes: Anthropic refused it, a stand-in took it | no |
 
-What wasn't tried:
+On Ubuntu 26.04, which has `sudo` and the usual commands in Rust, on 2026-12-29:
+
+| | In a container with systemd | A runner of GitHub, with an app in Docker | A virtual machine, Ubuntu Server |
+|---|---|---|---|
+| `setup` twice, `keys`, the service stays up, `uninstall` | yes | yes | yes, with an app in Docker |
+| `kill -9`, open tasks, update and back, backup and restore, a full disk, the nightly run | yes | no | yes |
+| Reboot | no | no | **yes, a real one** |
+| `setup` while Ubuntu's automatic updates run | no | no | yes: it waited for them |
+| A user whose `sudo` asks for a password | no | no | yes |
+| `remote` installs Tailscale, up to its sign-in | no | yes | yes |
+| Agents don't reach Docker's apps, and they weren't restarted | no | yes | yes |
+| Claude's sign-in in a container, with a made-up token | no | yes: Anthropic refused it | yes: the same |
+
+`just ci-changed` of Beamtalk and Codex's sandbox weren't tried there.
+
+What wasn't tried on either:
 
 - **A real tailnet.** `tailscale` was a program that gives the same answers, with an entry of another app in it.
 - **Real accounts**: no agent of Claude or Codex worked on a server that this script had made, and no key was a real one.
 - **A real NAS.** The share was a file system that was mounted and unmounted.
-- **A server that has been in use for years**, with a firewall such as `ufw`, or another version of Ubuntu.
+- **A server that has been in use for years**, with a firewall such as `ufw`, or a version of Ubuntu other than these two.
 - **Weeks.** The longest run was two hours.

@@ -282,12 +282,13 @@ for a few seconds.
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | tries or resumes in a row without a finished step before a task stops and needs you | 3 |
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it stops and needs you, in case it is looping; a retry allows as many again | 50 |
+| `FACTORY_NICE` | the `nice` value of [checks and setup commands](#the-priority-of-checks): 0 is the normal priority, 19 the lowest | 15 |
 | `FACTORY_TASK_TOKENS` | [tokens that a task may use](#a-token-limit-for-a-task) before it stops and needs you, such as `3M` or `500k` | none: no limit |
 | `FACTORY_DAY_TOKENS` | [tokens that all tasks together may use](#a-token-limit-for-all-tasks) in 24 hours before no new step begins, such as `20M` | none: no limit |
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
-| `FACTORY_LIVE_PAGES` | Task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds | `yes` |
+| `FACTORY_LIVE_PAGES` | Home and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds | `yes` |
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
@@ -1107,6 +1108,25 @@ shows that this machine is the cause.
   or new files in the clone that are not in the commit.
 - **Other runtimes** of the Open Factory Spec ignore `x-willow`, and so run no checks.
 
+### The priority of checks
+
+Checks, setup commands and the clone of a task run with `nice -n 15`, and so does all that they start. If all cores are
+busy, other programs come first. If nothing else wants the cores, the checks use them all, as before. The service and the
+dashboard keep their priority, and so do the agents with the commands that they run themselves. To lower
+those too, put `nice -n 15` before the command that starts the service. The dashboard gets the low priority with them.
+
+`FACTORY_NICE` sets another value, from 0 to 19. It is added to that of the service, and the system stops at 19. While a check runs, this
+lists what has a low priority, on macOS and on Linux:
+
+```bash
+ps -A -o nice,pid,command | awk '$1 >= 15'
+```
+
+- **A check takes longer** while other programs are busy, and its time limit stays the same.
+- **It limits neither memory nor how many processes run.**
+- **On macOS** it is the same `nice`. Willow doesn't use `taskpolicy -b`: that can keep a check on the efficiency cores, where it takes
+  much longer.
+
 ### Checks before a stage begins
 
 An agent that finds a broken build looks for the cause in its own work. The entry checks, `entryChecks` beside `exitChecks`, are
@@ -1193,7 +1213,8 @@ nothing continues before the service and then the foreman have checked it:
 - **The service looks first:** the files that a plan names are there, the work is committed and nothing is left over, the commit that is said
   to have done it already is in the default branch, the issue called the same is open. What is wrong goes back to the agent.
 - **Then the foreman.** It gets the issue, the plan and the changes from the service, not from the agent, and what the agent says as
-  a quote. It says `accept`, `back` or `owner`. With `back` the agent gets the reason and continues. After two of those in a row, or with
+  a quote. It says `accept`, `back` or `owner`. If the agent has asked you nothing, the foreman is also told when the definition wants
+  you asked at this stage, and says `back` if that holds. With `back` the agent gets the reason and continues. After two of those in a row, or with
   `owner`, you are asked, and see both views. Answer *As the worker says*, *As the foreman says*, or in your own words. An objection to a reviewer's
   findings is a question to you at once.
 - **Then the checks of the verdict,** as in [`exitChecks`](#checks-that-a-stage-has-to-pass), and with the same entries in your permissions.
@@ -2340,7 +2361,16 @@ M1  running  2 of 4 done  New config format
 
 ### The dashboard
 
-While the service runs, <http://127.0.0.1:8630/> opens on the **Inbox**: one list of
+While the service runs, <http://127.0.0.1:8630/> opens on **Home**: what needs you, with the question
+that waits longest and a button to where you answer it, the tasks in progress and what is done in each right now, the last five
+that ended and how, the tokens and the automations. As long as there is no task it
+shows what the first one needs and what of that is missing, in the words of `willow check`, and a field to start it.
+
+Home updates without reloading. What it says is always up to date, but nothing moves
+while you look at it: new questions and tasks wait behind a button at the top, such as *Show 1 new question*. They also
+show when you come back to the page, and when you haven't touched it for a minute.
+
+The **Inbox** (<http://127.0.0.1:8630/inbox>) is one list of
 all that needs you, the longest wait first. That is a push to approve, a question of
 the blueprint, a task that is stuck or paused or has reached its token limit, a question of a [mission](#missions-a-plan-of-many-tasks) or one that
 is at its limit, a task that failed, or something that is wrong with the service. The first of them is beside the list, or below it on a phone, with
