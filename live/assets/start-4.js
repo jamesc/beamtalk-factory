@@ -55,12 +55,29 @@
     },
   };
 
+  // A form whose words the browser keeps, in this tab only, until the server has them. The server
+  // says so with a cookie, on the way to the next page. Without it, as after a lost connection, they
+  // are there again.
+  const words = {
+    read: (name) => JSON.parse(sessionStorage.getItem(name) || "null"),
+    write: (name, value) => (value ? sessionStorage.setItem(name, JSON.stringify(value)) : sessionStorage.removeItem(name)),
+  };
+  const sending = sessionStorage.getItem("sending");
+  if (sending && /(^|; )sent=1/.test(document.cookie)) words.write(sending, null);
+  sessionStorage.removeItem("sending");
+  document.cookie = "sent=; Max-Age=0; Path=/; SameSite=Strict";
+
   // Tells the page "show" when a person looks at it anew: when the tab comes back to the front, and
-  // when nobody has touched the page for a minute, unless a field has the cursor.
+  // when nobody has touched the page for a minute, unless a field has the cursor. `typing` says that
+  // there are words that nobody has sent.
   const Look = {
     mounted() {
       let last = Date.now();
-      const show = () => { last = Date.now(); this.pushEvent("show", {}); };
+      const show = () => {
+        last = Date.now();
+        const typing = [...document.querySelectorAll("[phx-hook=Draft]")].some((e) => e.hasWords);
+        this.pushEvent("show", { typing: typing ? "yes" : "" });
+      };
       this.touched = () => { last = Date.now(); };
       this.seen = () => { if (document.visibilityState === "visible") show(); };
       this.kinds = ["pointermove", "pointerdown", "wheel", "scroll", "keydown", "touchmove"];
@@ -77,23 +94,60 @@
     },
   };
 
-  // A form whose text is not lost when the page is loaded again, as after a restart of the server.
-  // This tab keeps it under the form's id. A form that the page hides is shown while it has words
-  // that weren't sent. What was sent is dropped once the page hides the form.
+  // Around a form, or the form itself: keeps the words in it under the name in `data-draft`, or its
+  // id. A form that the page hides is shown while it has words that weren't sent.
   const Draft = {
     mounted() {
-      const field = this.el.querySelector("textarea");
-      const name = `draft:${this.el.id}`;
-      const keep = (isSent) => sessionStorage.setItem(name, JSON.stringify({ text: field.value, isSent }));
-      const { text = "", isSent } = JSON.parse(sessionStorage.getItem(name) || "{}");
-      if (this.el.hidden && isSent) sessionStorage.removeItem(name);
-      else if (!field.value) field.value = text;
-      field.addEventListener("input", () => keep(false));
-      this.el.addEventListener("submit", () => keep(true));
-      this.updated = () => { if (field.value) this.el.hidden = false; };
+      const name = `draft:${this.el.dataset.draft || this.el.id}`;
+      const fields = [...this.el.querySelectorAll("textarea[name], input[name]:not([type=hidden])")];
+      const keep = (isSent) => {
+        this.el.hasWords = !isSent && fields.some((f) => f.value !== f.defaultValue);
+        const isChanged = fields.some((f) => f.value !== f.defaultValue);
+        words.write(name, isChanged ? { fields: Object.fromEntries(fields.map((f) => [f.name, f.value])), isSent } : null);
+      };
+      const draft = words.read(name);
+      if (this.el.hidden && draft?.isSent) words.write(name, null);
+      else if (draft?.fields) {
+        for (const f of fields) if (f.name in draft.fields) f.value = draft.fields[f.name];
+        this.el.hasWords = true;
+      }
+      this.el.addEventListener("input", () => keep(false));
+      this.el.addEventListener("submit", () => { keep(true); sessionStorage.setItem("sending", name); });
+      this.updated = () => { if (this.el.hasWords) this.el.hidden = false; };
       this.updated();
     },
   };
 
-  new LiveView.LiveSocket(path, Phoenix.Socket, { dom, hooks: { Log, Look, Draft } }).connect();
+  // Shows the words that were typed for a question that is gone. Its id has the key of that.
+  const Kept = {
+    mounted() {
+      const start = `draft:answer:${this.el.id.replace(/^kept:/, "")}:`;
+      const name = Object.keys(sessionStorage).find((n) => n.startsWith(start));
+      const text = name && Object.values(words.read(name)?.fields || {}).join("\n").trim();
+      if (!text) return;
+      this.el.querySelector("textarea").value = text;
+      this.el.hidden = false;
+    },
+  };
+
+  // Keeps in the address which question is on the page, so that the same one is there after a lost
+  // connection or a restart of the server, whatever is new by then.
+  const At = {
+    mounted() { this.updated(); },
+    updated() {
+      const { at, gone } = this.el.dataset;
+      const url = new URL(location.href);
+      const set = (name, value) => (value ? url.searchParams.set(name, value) : url.searchParams.delete(name));
+      const isChosen = url.searchParams.has("q");
+      set("q", isChosen ? at : "");
+      set("at", isChosen ? "" : at);
+      set("gone", gone);
+      if (url.href === location.href) return;
+      history.replaceState(history.state, "", url.href);
+      live.main?.setHref(url.href);
+    },
+  };
+
+  const live = new LiveView.LiveSocket(path, Phoenix.Socket, { dom, hooks: { Log, Look, Draft, Kept, At } });
+  live.connect();
 })();
