@@ -1079,7 +1079,7 @@ the JSON API, on the task's page (`LiveBox`), in `willow status` and `willow wat
 - *What it costs.* An attempt tells its task at most twice a second and a check once, each time all there is, so nothing
   piles up. An attempt whose mailbox is long gets no notes at all. They are plain messages, which an
   actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader. A log of 500 entries takes about 5 ms to
-  draw; a new entry is then about 1.5 kB for the browser with all that changes beside it, and 5 kB when the oldest go. Masking an output takes at most about 0.1 s with the usual few secrets; with dozens of whole key files an attempt or a check needs some seconds once to get ready.
+  draw; a new entry is then about 1.5 kB for the browser with all that changes beside it, and 5 kB when the oldest go. Masking an output takes at most about 0.1 s with the usual few secrets; with dozens of whole key files an attempt or a check needs some seconds once to get ready, and up to 2 s for an output full of marks.
 
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id
