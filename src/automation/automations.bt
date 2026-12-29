@@ -72,7 +72,7 @@ typed Server subclass: Automations
 
   tick -> Nil =>
     self lookSafely
-    Timer send: #tick to: self after: self.tickMs
+    (self after: self.tickMs) tick
     nil
 
   lookSafely -> Nil =>
@@ -306,23 +306,21 @@ typed Server subclass: Automations
     since := sinces isEmpty
       ifTrue: [nil]
       ifFalse: [sinces inject: sinces first into: [:a :b | a min: b]]
-    call := PendingCall
-      send: #read:by:tracker:known:since:
-      to: LabelReader spawn
-      withArguments: #(self.watch names, tracker, self.settings tracker, self.watch known, since)
-    self.reading := {call, self.watch names, self monotonic}
+    asked := self.watch names
+    call := (self ask: LabelReader spawn then: #labels:for: withArguments: #(asked))
+      read: asked
+      by: tracker
+      tracker: self.settings tracker
+      known: self.watch known
+      since: since
+    self.reading := {call, asked, self monotonic}
     nil
 
-  /// Whether `msg` is what the tracker says. What can start then does so at once.
-  takeLabels: msg :: Object -> Boolean =>
-    open := self.reading
-    open isNil ifTrue: [^false]
-    {call, names, _} := open
-    answer := call answerIn: msg
-    answer isNil ifTrue: [^false]
+  /// What the tracker says of the labels `names`. What can start then does so at once.
+  labels: answer :: Result(Tuple, Exception) for: names :: List(String) -> Nil =>
     self.reading := nil
     // The definition may wait for others by now.
-    names =:= self.watch names ifFalse: [^true]
+    names =:= self.watch names ifFalse: [^nil]
     answer match: [
       Result ok: said -> [
         {_, issues} := said
@@ -338,7 +336,7 @@ typed Server subclass: Automations
         self.watch := self.watch failed: why at: self now
       ] value
     ]
-    true
+    nil
 
   // --- Starting ---
 
@@ -354,28 +352,19 @@ typed Server subclass: Automations
       self.calls := self.calls removeKey: name
     ]
     key isNil ifTrue: [^nil]
-    new := self call: key by: nil
+    new := (self ask: self.dispatcher then: #started:key: withArguments: #(key))
+      startRun: key
+      by: nil
     self.calls := self.calls at: name put: {new, key, self monotonic}
     nil
 
-  call: key :: AutomationKey by: asker :: Asker | Nil -> PendingCall =>
-    PendingCall send: #startRun:by: to: self.dispatcher withArguments: #(key, asker)
-
-  /// Whether `msg` is what the dispatcher says about a run of a schedule.
-  takeStart: msg :: Object -> Boolean =>
-    self.calls keys asList do: [:name |
-      {call, key, _} := self.calls at: name
-      answer := call answerIn: msg
-      answer isNil ifFalse: [
-        self.calls := self.calls removeKey: name
-        answer match: [
-          Result ok: task -> self begun: key as: task;
-          Result error: e -> self notBegun: key because: e
-        ]
-        ^true
-      ]
+  /// What the dispatcher says about the run `key` of a schedule.
+  started: answer :: Result(String, Exception) key: key :: AutomationKey -> Nil =>
+    self.calls := self.calls removeKey: key name
+    answer matchExhaustive: [
+      Result ok: task -> self begun: key as: task;
+      Result error: e -> self notBegun: key because: e
     ]
-    false
 
   /// If this can't be recorded, the next look asks again and gets the same task.
   begun: key :: AutomationKey as: task :: String -> Nil =>
@@ -450,30 +439,29 @@ typed Server subclass: Automations
 
   start: key :: AutomationKey by: asker :: Asker -> String =>
     name := key name
-    self.asked := self.asked
-      at: name
-      put: {self call: key by: asker, key, self deferReply, self monotonic}
+    waiter := self deferReply
+    call := (self ask: self.dispatcher then: #started:key:for: withArguments: #(key, waiter))
+      startRun: key
+      by: asker
+    self.asked := self.asked at: name put: {call, key, waiter, self monotonic}
     ""
 
-  /// Whether `msg` is what the dispatcher says about a run that a person asked for.
-  takeAsked: msg :: Object -> Boolean =>
-    self.asked keys asList do: [:name |
-      {call, key, waiter, _} := self.asked at: name
-      answer := call answerIn: msg
-      answer isNil ifFalse: [
-        self.asked := self.asked removeKey: name
-        answer match: [
-          Result ok: task -> [
-            record := (self recordOf: name) known withNote: nil
-            self save: (record begun: key as: task number: (self numberOf: task)) as: name
-            waiter reply: task
-          ] value;
-          Result error: e -> waiter replyError: e
-        ]
-        ^true
-      ]
+  /// What the dispatcher says about the run `key`, which `waiter` asked for.
+  started: answer :: Result(String, Exception)
+      key: key :: AutomationKey
+      for: waiter :: ReplyTo -> Nil =>
+    name := key name
+    self.asked := self.asked removeKey: name
+    @expect type
+    answer match: [
+      Result ok: task -> [
+        record := (self recordOf: name) known withNote: nil
+        self save: (record begun: key as: task number: (self numberOf: task)) as: name
+        waiter reply: task
+      ] value;
+      Result error: e -> waiter replyError: e
     ]
-    false
+    nil
 
   /// The person was told long ago that there was no answer. If a task was started after all, the
   /// journal has it.
@@ -615,8 +603,20 @@ typed Server subclass: Automations
   unavailable: why :: String -> Never =>
     Error signalKind: #resource_error class: #Automations selector: #automation: hint: why
 
+  /// Only for what an earlier build has asked for: its answers and its timer come here.
   handleInfo: msg :: Object -> Nil =>
-    ((self takeStart: msg) or: [(self takeAsked: msg) or: [self takeLabels: msg]]) ifTrue: [^nil]
+    self.calls values asList do: [:open |
+      {call, key, _} := open
+      (call answerIn: msg) ifNotNil: [:answer | ^self started: answer key: key]
+    ]
+    self.asked values asList do: [:open |
+      {call, key, waiter, _} := open
+      (call answerIn: msg) ifNotNil: [:answer | ^self started: answer key: key for: waiter]
+    ]
+    self.reading ifNotNil: [:open |
+      {call, names, _} := open
+      (call answerIn: msg) ifNotNil: [:answer | ^self labels: answer for: names]
+    ]
     msg match: [
       #tick -> self tick;
       _ -> nil
