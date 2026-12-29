@@ -236,6 +236,7 @@ def check_all(factory, service, base):
     check("status --all lists the tasks that are over",
           code == 0 and "completed" in over and "333333  cancelled" in over and not long, (code, out, err))
 
+    check_review(factory, started)
     check_removal(factory, service, started, waiting)
 
     code, out, err = factory("dance")
@@ -251,6 +252,26 @@ def check_all(factory, service, base):
     except subprocess.TimeoutExpired:
         os.killpg(watch.pid, signal.SIGKILL)
         check("Ctrl-C ends watch", False, "still running after 10 s")
+
+
+def check_review(factory, started):
+    code, out, err = factory("review")
+    long = [line for line in out.split("\n") if len(line) > 80]
+    check("review looks back at the finished tasks",
+          code == 0 and " finished tasks, " in out and "Tokens" in out and "Setup" in out and not long,
+          (code, out, err))
+    code, answer = factory.json("review", started)
+    tasks = [t["id"] for t in answer.get("tasks", [])]
+    setups = [s["version"] for s in answer.get("setups", [])]
+    check("review of one task says which version it began with",
+          code == 0 and tasks == [started] and len(setups) == 1 and len(setups[0] or "") == 7, (code, answer))
+    code, out, err = factory("review", "--since", "1d")
+    check("review --since", code == 0 and " finished tasks, " in out, (code, out, err))
+    code, later = factory.json("review", "--since", str(answer["until"]))
+    check("review goes on from the time of the last one", code == 0 and later["tasks"] == [],
+          (code, later))
+    code, out, err = factory("review", "--since", "soon")
+    check("review --since needs a time", code == 2, (code, out, err))
 
 
 def check_removal(factory, service, started, waiting):

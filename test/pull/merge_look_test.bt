@@ -1,0 +1,211 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose pull request was green, and that then waits for a person to merge it. Meanwhile the
+/// service looks whether it is still green. `verify` waits for that and then has the gate `ship`.
+PullTaskCase subclass: MergeLookTest
+
+  setUp =>
+    ready := super setUp
+    ready book set: #script to: #(#(self passed: "ci"))
+    ready
+
+  afterVerify =>
+    #(
+      "      x-willow:", "        exitChecks:", "          - pullRequest: green",
+      "            otherwise: implement", "      gates:", "        ship:",
+      "          prompt: Merge it.", "          outputs: merged or what is wrong",
+      "          x-willow:", "            answers: [merged]", "            whenMerged: end"
+    )
+
+  answerTo: prompt workspaces: dir =>
+    isRoute := prompt includesSubstring: "The stage `verify` is done."
+    (isRoute and: [prompt includesSubstring: "please mend it"])
+      ifTrue: [^{#says, WalkPlayer choose: "stage:implement"}]
+    isRoute ifTrue: [^{#says, WalkPlayer choose: "end"}]
+    super answerTo: prompt workspaces: dir
+
+  opened: id => self events: #GateOpened of: id
+
+  /// The id of a task at its gate, with its pull request green.
+  atGate =>
+    id := self.fx start: "Do it"
+    self await: #gate of: id
+    self assert: (self results: id) equals: #("green")
+    id
+
+  /// The gate, once it was opened `n` times.
+  gate: n of: id =>
+    self.fx until: [(self opened: id) size =:= n and: [(self.fx phaseOf: id) =:= #gate]]
+    self.fx until: [(self.fx statusOf: id) gate event =:= (self opened: id) last eventId]
+    (self.fx statusOf: id) gate
+
+  /// So many looks at the pull request as a whole later.
+  looks: n =>
+    from := self.book looks
+    self.fx until: [self.book looks >= (from + n)]
+
+  answer: text at: event of: id =>
+    self.fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "ship" answer: text who: "ann" through: "a test")
+      opened: event
+
+  testAConflictIsSaidOnceAndTheAgentGetsIt =>
+    self.fx := self start
+    id := self atGate
+    first := (self opened: id) last eventId
+    self assert: (self.fx statusOf: id) gate mend equals: nil
+    self others: "a.txt" text: "theirs" on: "main"
+    self.book set: #conflict to: #yes
+    gate := self gate: 2 of: id
+    self
+      assert: gate reason
+      equals: "https://github.com/acme/app/pull/7 is not green any more: it is in conflict with main"
+    self
+      assert: gate prompt
+      equals: "Merge it."
+    self assert: gate isNews
+    self
+      assert: gate mend
+      equals: "The pull request is in conflict with main. Take main in and mend it."
+    self
+      assert: gate pulls
+      equals: #("https://github.com/acme/app/pull/7")
+    // Who has only seen the first question doesn't know that.
+    self should: [self answer: "merged" at: first of: id] raise: #argument_error
+    self looks: 3
+    self assert: (self opened: id) size equals: 2
+    self assert: ((self.fx statusOf: id) check includesSubstring: "Not green at the moment")
+    self assert: self mending equals: #()
+    // After a restart it is still known.
+    self.fx die
+    self.fx := self revived
+    self looks: 3
+    self assert: (self opened: id) size equals: 2
+    self assert: (self.fx phaseOf: id) equals: #gate
+    self assert: (self answer: "please mend it" at: gate event of: id)
+    // The first one was before the restart.
+    given := [
+      self.fx director prompts select: [:p | p includesSubstring: "larger task: `implement`"]
+    ]
+    self.fx until: [given value size =:= 1]
+    #(prompt) := given value
+    self assert: (prompt includesSubstring: "please mend it")
+    self assert: (prompt includesSubstring: "is in conflict with main")
+    self assert: (prompt includesSubstring: "git fetch ../app-pull-request.bundle")
+    self.book set: #conflict to: #no
+    // The new push was looked at by `verify`, and then the question is a new one.
+    gate := self gate: 3 of: id
+    self assert: (self results: id) equals: #("green", "green")
+    self deny: gate isNews
+    self.book set: #state to: #merged
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  testGreenAgainIsSaidToo =>
+    self.fx := self start
+    id := self atGate
+    self.book checks: #(self failed: "ci") of: self pushedHead
+    gate := self gate: 2 of: id
+    self assert: (gate reason includesSubstring: "it has 1 failed check: `ci`")
+    self assert: gate mend equals: "The pull request has 1 failed check. Mend that."
+    self.book checks: #(self running: "ci") of: self pushedHead
+    self looks: 2
+    self assert: (self opened: id) size equals: 2
+    self.book checks: #(self passed: "ci") of: self pushedHead
+    gate := self gate: 3 of: id
+    self assert: gate reason equals: "https://github.com/acme/app/pull/7 is green again"
+    // So the question is that of the definition once more.
+    self deny: gate isNews
+    self assert: gate mend equals: nil
+    self looks: 3
+    self assert: (self opened: id) size equals: 3
+    self assert: (self answer: "please mend it" at: gate event of: id)
+    self.fx until: [self mending size =:= 1]
+    #(prompt) := self mending
+    self deny: (prompt includesSubstring: "failed check")
+
+  /// It has the rights for both, but only the look of a stage uses them.
+  testItWritesNothing =>
+    self.allowed := #{#rerun => true, #resolve => true}
+    self.book set: #writers to: #("ann")
+    self.fx := self start
+    id := self atGate
+    self.book
+      checks: #((self failed: "ci") withJob: "neverBegan", self failed: "lint")
+      of: self pushedHead
+    self.book
+      set: #threads
+      to: #(self thread: "t1" comments: #(self comment: "c1" by: "ann" text: "Why?"))
+    gate := self gate: 2 of: id
+    self assert: (gate reason includesSubstring: "2 failed checks")
+    self looks: 3
+    self assert: self.book reruns equals: #()
+    self assert: self.book resolved equals: #()
+    found := (self opened: id) last data at: "pull"
+    self assert: ((found at: "threads") first at: "place") equals: "a.txt, line 3"
+    self assert: (found at: "failed") size equals: 2
+
+  /// An agent gets a thread once, and what it had doesn't make a new question.
+  testAThreadIsHandedOutOnce =>
+    self.book set: #writers to: #("ann")
+    self.fx := self start
+    id := self atGate
+    self.book
+      set: #threads
+      to: #(self thread: "t1" comments: #(self comment: "c1" by: "ann" text: "Why so?"))
+    gate := self gate: 2 of: id
+    self assert: (self answer: "please mend it" at: gate event of: id)
+    self.fx until: [self mending size =:= 1]
+    self assert: (self mending first includesSubstring: "Why so?")
+    self awaitSaid: "an agent has had this already" of: id
+    self.book set: #threads to: #()
+    self gate: 3 of: id
+    self assert: (self results: id) equals: #("green", "green")
+
+  testIfItCantLookTheMergeStillCounts =>
+    self.fx := self start
+    id := self atGate
+    self looks: 1
+    self.book set: #blind to: "GitHub shows no checks"
+    self.fx until: [
+      check := (self.fx statusOf: id) check
+      check notNil
+        and: [check includesSubstring: "can't look whether it is still green: GitHub shows"]
+    ]
+    self assert: (self opened: id) size equals: 1
+    self.book set: #state to: #merged
+    self.fx awaitClosed: id
+
+  /// What a build without all this has left.
+  testATaskFromAnEarlierBuildGetsTheLook =>
+    self.fx := self start
+    id := self atGate
+    self looks: 1
+    task := self.fx taskFor: id
+    state := Erlang sys get_state: task pid
+    watch := Erlang maps get: #pullWatch with: state
+    Erlang sys
+      replace_state: watch pid
+      with: [:old |
+        Erlang maps without: #(#step, #isGreen, #isGreenOnce, #lookFrom, #note) with: old
+      ]
+    OlderShape
+      in: task
+      without: #{
+        #PullWait => #(#isGreen, #noted),
+        #BlueprintWalk => #(#gateIsNews),
+        #OpenedGate => #(#isNews, #mend, #pulls)
+      }
+    asks := self.book asks
+    self.fx until: [self.book asks > (asks + 3)]
+    self assert: watch isAlive
+    self assert: (self.fx statusOf: id) gate isNews equals: false
+    // This comes some seconds after a `:sync`.
+    task refold!
+    // There is nothing to hand over here, which git refuses. That doesn't keep it back.
+    self.book set: #conflict to: #yes
+    self assert: ((self gate: 2 of: id) reason includesSubstring: "in conflict with main")
+    #(note) := ((self opened: id) last data at: "pull") at: "notes"
+    self assert: (note includesSubstring: "could not put the commits")

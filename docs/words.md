@@ -76,6 +76,8 @@ A stage that is still to come says nothing. The others say *now*, *needs you* or
 | Push, Don't push | | `willow answer` |
 | Cancel the task … | stops it for good | `willow cancel` |
 | Delete the task … | removes what is kept of a finished one | `willow remove` |
+| Have it fixed | sends the work back with what is wrong with the pull request | |
+| Open pull request #7 | shows it on GitHub | |
 | Refresh | loads the page again | |
 
 Three dots say that a page follows, on which nothing has happened yet.

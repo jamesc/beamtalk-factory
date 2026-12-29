@@ -1,0 +1,433 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TaskReview — what one finished task can teach, from its journal: what its agents were not
+/// allowed, where its tokens and its time went, why its work came back, and what people had to
+/// say.
+///
+/// It is a fold of the records, which are read once and not kept. What a build didn't record yet is
+/// missing here too, and all else counts.
+///
+/// ## Examples
+/// ```beamtalk
+/// (TaskReview forTask: "t-1") tokens    // => 0
+/// ```
+typed Value subclass: TaskReview
+  /// These say what a record means. `TaskDigest` has more, which takes most of the time.
+  field: state :: TaskState = (TaskState forTask: "")
+  field: story :: TaskStory = TaskStory new
+  field: startedAt :: Integer = 0
+  field: endedAt :: Integer = 0
+  field: words :: ReviewWords = ReviewWords new
+  /// What people call it, such as its number.
+  field: name :: String = ""
+  field: uses :: List(StageUse) = #()
+  field: back :: List(WayBack) = #()
+  /// Whether an agent has worked since the work came back last.
+  field: hasWorked :: Boolean = true
+  field: refusals :: List(Refusal) = #()
+  /// How many of `refusals` are from before the stage of now. Whether that is done isn't known yet.
+  field: settled :: Integer = 0
+  /// Refused calls that the journal only counted.
+  field: uncounted :: Integer = 0
+  /// The permission level of each run, by its id, if that was recorded.
+  field: levels :: Dictionary(String, String) = #{}
+  field: said :: List(PersonWord) = #()
+  /// What a person has answered since the last stage was done, or nil.
+  field: answer :: PersonWord | Nil = nil
+  /// The questions whether to push, by their names.
+  field: pushes :: List(String) = #()
+  field: time :: SpentTime = SpentTime new
+  /// When the last record came that is a step of the work.
+  field: lastAt :: Integer = 0
+  /// The version of the definition that it began with, or nil.
+  field: setup :: String | Nil = nil
+  /// Why not all of its journal could be read, or nil.
+  field: fault :: String | Nil = nil
+
+  class forTask: id :: String -> TaskReview =>
+    self new: #{#state => (TaskState forTask: id), #name => id}
+
+  /// Reads all of the task's journal in `dir`.
+  class of: id :: String in: dir :: String words: words :: ReviewWords -> TaskReview =>
+    start := self forTask: id |> withWords: words
+    (File readBinary: (Journal pathIn: dir task: id)) match: [
+      Result ok: bytes -> start reading: bytes;
+      Result error: e -> start withFault: "its journal can't be read: {e message}"
+    ]
+
+  reading: bytes :: Binary -> TaskReview =>
+    lines := JournalReader split: bytes
+    review := self
+    // After the last newline comes nothing, or a record that is still being written.
+    (lines take: lines size - 1)
+      do: [:line :: Binary | review fault isNil ifTrue: [review := review readingRecord: line]]
+    review
+
+  readingRecord: line :: Binary -> TaskReview =>
+    [
+      (JournalEvent decode: line) match: [
+        Result ok: event -> self applying: event;
+        Result error: why -> self withFault: why
+      ]
+    ] on: Error do: [:e | self withFault: "record {self.state lastEventId + 1}: {e message}"]
+
+  // --- What it says ---
+  id -> String => self.state taskId
+
+  spend -> TaskSpend => self.state spend ifNil: [TaskSpend new]
+
+  tokens -> Integer => self spend usage counted
+
+  /// Whether that is all.
+  isComplete -> Boolean => self spend usage complete
+
+  /// The tokens that were used after the work had come back once.
+  again -> Integer =>
+    self.back inject: 0 into: [:sum :way :: WayBack | sum + way tokens]
+
+  /// `completed`, `failed` or `cancelled`, or `open` if it isn't over.
+  outcome -> String =>
+    self.state terminalKind match: [
+      #TaskCompleted -> "completed";
+      #TaskFailed -> "failed";
+      #TaskCancelled -> "cancelled";
+      _ -> "open"
+    ]
+
+  asJson -> Dictionary(String, Object) =>
+    #{
+      "id" => self id,
+      "name" => self.name,
+      "title" => (self.words said: self.story heading text),
+      "issues" => self issues,
+      "outcome" => self outcome,
+      "startedAt" => self.startedAt,
+      "endedAt" => self.endedAt,
+      "setup" => self.setup,
+      "tokens" => self tokens,
+      "again" => self again,
+      "complete" => self isComplete,
+      "back" => (self.back collect: [:way :: WayBack | way asJson]),
+      "time" => self.time asJson,
+      "fault" => self.fault
+    }
+
+  // --- The fold ---
+  applying: event :: JournalEvent -> TaskReview =>
+    story := self.story after: event
+    next := self withState: (self.state applying: event)
+      |> withStory: story
+      |> withStartedAt: (event kind =:= #TaskCreated
+        ifTrue: [event timestamp]
+        ifFalse: [self.startedAt]
+      )
+      |> withEndedAt: event timestamp
+    next timed: event before: self.state
+      |> used: event before: self spend after: next spend
+      |> cameBack: event before: self.story after: story
+      |> noted: event
+
+  textAt: key :: String in: event :: JournalEvent -> String =>
+    (event data at: key ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+
+  // --- Time ---
+
+  /// The time up to `event`, which is the end of something.
+  timed: event :: JournalEvent before: state :: TaskState -> TaskReview =>
+    // People can say something at any time.
+    (JournalEvent talkKinds includes: event kind) ifTrue: [^self]
+    next := self withLastAt: event timestamp
+    self.lastAt =:= 0 ifTrue: [^next]
+    // The clock of the machine can be set back.
+    ms := 0 max: event timestamp - self.lastAt
+    held := event held min: ms
+    left := ms - held
+    spent := self.time adding: held to: #stuck
+    gate := state gate
+    // Also if the task was cancelled while it waited, or its question came once more.
+    gate notNil ifTrue: [^next withTime: (spent adding: left toQuestion: gate)]
+    part := event kind match: [
+      #RunTurnCompleted -> #agents;
+      #TurnCut -> #agents;
+      #CheckEnded -> #checks;
+      #ResultChecked -> #checks;
+      #PullRequestChecked -> #pullRequest;
+      #DependencyFound -> #tasks;
+      _ -> #rest
+    ]
+    next withTime: (spent adding: left to: part)
+
+  // --- Tokens ---
+  used: event :: JournalEvent before: before :: TaskSpend after: after :: TaskSpend -> TaskReview =>
+    isUse := #(#RunTurnCompleted, #TurnCut, #ResultChecked, #QuestionAnswered) includes: event kind
+    isUse ifFalse: [^self]
+    isWork := event kind =:= #RunTurnCompleted or: [event kind =:= #TurnCut]
+    worker := isWork ifTrue: [self workerOf: event] ifFalse: [self textAt: "worker" in: event]
+    known := before stages
+      inject: #{}
+      into: [:all :pair |
+        {stage, count} := pair
+        all at: stage put: count
+      ]
+    isAgain := self.back isNotEmpty
+    uses := after stages
+      inject: self.uses
+      into: [:all :pair |
+        {stage, count} := pair
+        was :: TokenCount := known at: stage ifAbsent: [TokenCount new]
+        count =:= was
+          ifTrue: [all]
+          ifFalse: [
+            more := count counted - was counted
+            use := StageUse new: #{
+              #stage => stage,
+              #worker => worker,
+              #tokens => more,
+              #again => (isAgain ifTrue: [more] ifFalse: [0]),
+              #complete => count complete
+            }
+            StageUse add: use to: all
+          ]
+      ]
+    base := self withUses: uses |> withHasWorked: (self.hasWorked or: [isWork])
+    isAgain ifFalse: [^base]
+    more := after usage counted - before usage counted
+    isWhole := after usage complete or: [before usage complete not]
+    last := self.back last
+    way := last withTokens: last tokens + more |> withComplete: (last complete and: [isWhole])
+    base withBack: ((self.back take: self.back size - 1) add: way)
+
+  workerOf: event :: JournalEvent -> String =>
+    run := self runOf: event
+    run isNil ifTrue: [""] ifFalse: [run worker]
+
+  runOf: event :: JournalEvent -> RecordedRun | Nil =>
+    self.state runs at: (self textAt: "runId" in: event) ifAbsent: [nil]
+
+  // --- Ways back ---
+  cameBack: event :: JournalEvent
+      before: before :: TaskStory
+      after: after :: TaskStory -> TaskReview =>
+    kind := event kind
+    result := self textAt: "result" in: event
+    (kind =:= #ResultChecked and: [(self textAt: "decision" in: event) =:= "back"])
+      ifTrue: [^self wayBack: (self backAfterResult: event)]
+    (kind =:= #CheckEnded and: [event isOnEntry not and: [result =:= "failed"]])
+      ifTrue: [^self wayBack: (self backAfterCheck: event)]
+    (kind =:= #PullRequestChecked and: [result =:= "red"])
+      ifTrue: [^self wayBack: (self backAfterPullRequest: event)]
+    kind =:= #WentBack ifTrue: [^self wayBack: (self backByPerson: event)]
+    (kind =:= #TransitionChosen and: [after back notNil and: [before back isNil]]) ifFalse: [^self]
+    here := after current ifNil: [""]
+    self turnedBack: event from: here before: before
+
+  backAfterResult: event :: JournalEvent -> WayBack =>
+    stage := self textAt: "stage" in: event
+    isForeman := (self textAt: "by" in: event) =:= "foreman"
+    WayBack new: #{
+      #record => event eventId,
+      #kind => (isForeman ifTrue: [#foreman] ifFalse: [#service]),
+      #what => stage,
+      #from => stage,
+      #to => stage,
+      #words => (self.words said: (self textAt: "reason" in: event))
+    }
+
+  backAfterCheck: event :: JournalEvent -> WayBack =>
+    stage := self textAt: "stage" in: event
+    WayBack new: #{
+      #record => event eventId,
+      #kind => #check,
+      #what => (self.words exact: (self textAt: "run" in: event)),
+      #from => stage,
+      #to => stage,
+      #words => (self.words errorIn: (self textAt: "output" in: event))
+    }
+
+  backAfterPullRequest: event :: JournalEvent -> WayBack =>
+    stage := self textAt: "stage" in: event
+    WayBack new: #{
+      #record => event eventId,
+      #kind => #pullRequest,
+      #from => stage,
+      #to => stage,
+      #words => (self.words said: (self textAt: "why" in: event))
+    }
+
+  backByPerson: event :: JournalEvent -> WayBack =>
+    WayBack new: #{
+      #record => event eventId,
+      #kind => #person,
+      #from => (self textAt: "from" in: event),
+      #to => (self textAt: "to" in: event),
+      #words => (self.words said: (self textAt: "reason" in: event))
+    }
+
+  wayBack: way :: WayBack -> TaskReview =>
+    self withBack: (self.back add: way) |> withHasWorked: false
+
+  /// The way on leads to an earlier stage. What a check has found is there already, and then this
+  /// only says where it went.
+  turnedBack: event :: JournalEvent
+      from: here :: String
+      before: before :: TaskStory -> TaskReview =>
+    to := self textAt: "to" in: event
+    known := self.back isNotEmpty and: [before fault notNil or: [self.hasWorked not]]
+    known ifTrue: [
+      ^self withBack: ((self.back take: self.back size - 1) add: (self.back last withTo: to))
+    ]
+    answer := self.answer
+    answer isNil ifFalse: [
+      ^self wayBack: (WayBack new: #{
+        #record => answer record,
+        #kind => #person,
+        #from => here,
+        #to => to,
+        #words => answer text
+      }
+      )
+    ]
+    reason := self textAt: "reason" in: event
+    verdict := (reason matchesRegex: "^the verdict `[^`]+`$")
+      ifTrue: [(reason split: "`") at: 2]
+      ifFalse: [nil]
+    self wayBack: (WayBack new: #{
+      #record => event eventId,
+      #kind => #stage,
+      #what => here,
+      #result => (verdict ifNil: [""]),
+      #from => here,
+      #to => to,
+      #words => (self.words said: (verdict isNil ifTrue: [reason] ifFalse: [before output]))
+    }
+    )
+
+  // --- What was refused, and what people said ---
+  noted: event :: JournalEvent -> TaskReview =>
+    d := event data
+    event kind match: [
+      #TaskCreated -> self withSetup: event setup;
+      #RunStarted -> event level match: [
+        level :: String ->
+          self withLevels: (self.levels at: (self textAt: "runId" in: event) put: level);
+        _ -> self
+      ];
+      #RunTurnCompleted -> self refusedIn: event;
+      #StageEntered -> self withSettled: self.refusals size |> withAnswer: nil;
+      #StageCompleted -> self settledAs: true |> withAnswer: nil;
+      #TaskCompleted -> self settledAs: true;
+      #GateOpened -> self asked: event;
+      #GateAnswered -> self answered: event;
+      #InstructionGiven ->
+        self saying: (self
+          word: #instruction
+          text: (self textAt: "text" in: event)
+          about: ""
+          in: event
+        );
+      #QuestionAsked ->
+        self
+          saying: (self word: #question text: (self textAt: "text" in: event) about: "" in: event);
+      #WentBack ->
+        self saying: (self
+          word: #back
+          text: (self textAt: "reason" in: event)
+          about: (self textAt: "to" in: event)
+          in: event
+        );
+      #TokensAllowed ->
+        self saying: (self
+          word: #tokens
+          text: "{TokenCount short: (TokenCount numberAt: "more" in: d)} more"
+          about: ""
+          in: event
+        );
+      #TaskCancelled -> self cancelled: event;
+      _ -> self
+    ]
+
+  asked: event :: JournalEvent -> TaskReview =>
+    gate := self textAt: "gate" in: event
+    isPush := (event data includesKey: "push") and: [(self.pushes includes: gate) not]
+    isPush ifTrue: [self withPushes: (self.pushes add: gate)] ifFalse: [self]
+
+  answersTo: gate :: String -> List(PersonWord) =>
+    self.said select: [:w :: PersonWord |
+      (w kind =:= #approval or: [w kind =:= #answer]) and: [w about =:= gate]
+    ]
+
+  /// Whether a person answered, and never with anything but yes.
+  alwaysYesTo: gate :: String -> Boolean =>
+    answers := self answersTo: gate
+    answers isNotEmpty and: [answers allSatisfy: [:w :: PersonWord | w kind =:= #approval]]
+
+  /// The names of its issues, the one that it is about first.
+  issues -> List(String) =>
+    title := self.story heading
+    (title names ++ (title issues collect: [:n :: IssueNote | n key])) unique
+      collect: [:key :: String | self.words exact: key]
+
+  /// A pull request that was merged answers its question without a person.
+  answered: event :: JournalEvent -> TaskReview =>
+    (event data at: "merged" ifAbsent: [false]) =:= true ifTrue: [^self]
+    text := self textAt: "answer" in: event
+    word := self
+      word: ((PersonWord isYes: text) ifTrue: [#approval] ifFalse: [#answer])
+      text: text
+      about: (self textAt: "gate" in: event)
+      in: event
+    self saying: word |> withAnswer: word
+
+  /// Without a name it was the service, with the task's mission.
+  cancelled: event :: JournalEvent -> TaskReview =>
+    (self textAt: "who" in: event) isEmpty ifTrue: [^self]
+    self saying: (self word: #cancel text: "" about: "" in: event)
+
+  word: kind :: PersonWordKind
+      text: text :: String
+      about: about :: String
+      in: event :: JournalEvent -> PersonWord =>
+    PersonWord new: #{
+      #kind => kind,
+      #text => (self.words said: text),
+      #about => (self.words exact: about),
+      #record => event eventId,
+      #who => (self.words exact: (self textAt: "who" in: event))
+    }
+
+  saying: word :: PersonWord -> TaskReview =>
+    self withSaid: (self.said add: word)
+
+  refusedIn: event :: JournalEvent -> TaskReview =>
+    calls := RefusedCalls fromJson: (event data at: "refused" ifAbsent: [nil])
+    calls isEmpty ifTrue: [^self]
+    runId := self textAt: "runId" in: event
+    run := (self runOf: event) ifNil: [RecordedRun new]
+    named := self textAt: "stage" in: event
+    // A task without a blueprint doesn't say.
+    stage := named isEmpty ifTrue: [self.state stage ifNil: [""]] ifFalse: [named]
+    more := calls counted collect: [:each |
+      {tool, what, times} := each
+      Refusal new: #{
+        #tool => (self.words exact: tool),
+        #what => (self.words exact: what),
+        #times => times,
+        #stage => stage,
+        #worker => run worker,
+        #backend => run backend,
+        #level => (self.levels at: runId ifAbsent: [nil]),
+        #workspace => (run workspace ifNil: [""]),
+        #record => event eventId
+      }
+    ]
+    self withRefusals: self.refusals ++ more |> withUncounted: self.uncounted + calls others
+
+  /// The stage in which the last ones were refused is over.
+  settledAs: isDone :: Boolean -> TaskReview =>
+    old := self.refusals take: self.settled
+    new := (self.refusals drop: self.settled) collect: [:r :: Refusal | r withWentOn: isDone]
+    self withRefusals: old ++ new |> withSettled: self.refusals size
