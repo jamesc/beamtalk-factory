@@ -524,7 +524,10 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    What an agent can mend (`PushRefusal`) becomes the stage's output, so that the
    blueprint can send the work back; after two returns in a row, and for anything else,
    the task is held.
-3. **Ask**, unless the entry says `ask: false`. The question is a gate of the stage's own,
+3. **Ask**, unless the entry says `ask: false`. Then it asks only if a commit to be pushed changes a path that the entry's `askFor`
+   names (`PathPattern`), and the question names those files first. For an open pull request that means what is new to it: the files of
+   the new commits, and those that the pull request changes in another way than before (`PushClone pathsOf:newTo:`), since git lists
+   no file for a merge that takes one side whole. If that can't be told, all commits count. The question is a gate of the stage's own,
    with the commit, its files, its messages and the pull request's text. If a pull request
    of the branch is open, the push only adds to it and changes neither its title nor its
    text, which a person may have edited. The question then shows no title and text, but

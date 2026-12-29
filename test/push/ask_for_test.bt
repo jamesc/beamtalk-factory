@@ -1,0 +1,132 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// That a push without a question still asks if it changes what `askFor` names.
+PushCloneCase subclass: AskForTest
+  field: book = nil
+
+  setUp =>
+    ready := super setUp
+    ready book: HostBook spawn
+
+  book: made =>
+    self.book := made
+    self
+
+  tearDown =>
+    self.book stop
+    super tearDown
+
+  step =>
+    PushStep new: #{
+      #worker => "pusher",
+      #repository => "acme/app",
+      #directory => "app",
+      #permission => (PushPermission token: "FACTORY_TEST_ASK_TOKEN" ask: false workflows: false
+        |> withAskFor: #("factory/", "Justfile", "**/Cargo.toml")
+      ),
+      #forge => (FakeForge book: self.book path: self site),
+      #task => "task",
+      #workspacesDir => self.base ++ "/ws",
+      #pushDir => self.base ++ "/push"
+    }
+
+  push => self pushAfter: nil
+
+  pushAfter: question =>
+    self
+      setting: "FACTORY_TEST_ASK_TOKEN"
+      to: "planted-token-4417"
+      while: [(PushJob spawn) run: self step question: question]
+
+  /// The files that the question names as its reason.
+  reasonsOf: question =>
+    marker := "You are asked because it changes files that 'askFor' names in the operator's permissions"
+    parts := question prompt split: "\n\n"
+    found := parts detect: [:p | p startsWith: marker] ifNone: [""]
+    (found lines drop: 1) collect: [:line | line trim]
+
+  assertAsksFor: paths =>
+    {what, question} := self push
+    self assert: what equals: #ask
+    self assert: (self reasonsOf: question) equals: (paths collect: [:p | "- " ++ p])
+    question
+
+  assertPushes =>
+    {what, _} := self push
+    self assert: what equals: #pushed
+    head := self inClone: "git rev-parse HEAD"
+    self assert: (self remoteRefs includesSubstring: "refs/heads/factory/task {head}")
+
+  merge: how =>
+    self sh: "git clone --quiet site/acme/app.git other && cd other && {self commit: "Justfile" as: "Of main"} && git push --quiet origin main"
+    self inClone: "git fetch --quiet origin && git -c user.name=t -c user.email=t@example.com merge --quiet {how} -m Merge origin/main"
+
+  testOtherFilesGoByThemselves =>
+    self inClone: (self commit: "src/factory/a.txt" as: "Add a")
+    self assertPushes
+
+  testAFileOnTheListAsksAndAYesPushesIt =>
+    self inClone: (self commit: "src/a.txt" as: "Add a")
+    self inClone: (self commit: "deep/Cargo.toml" as: "Add a crate")
+    question := self assertAsksFor: #("deep/Cargo.toml")
+    self deny: (self remoteRefs includesSubstring: "factory/task")
+    self
+      assert: (question facts at: "unusual")
+      equals: "You are asked because it changes what 'askFor' names: deep/Cargo.toml"
+    yes := GateAnswer gate: "push" answer: "yes" who: "ann" through: "a test"
+    {what, _} := self pushAfter: (question withAnswer: yes)
+    self assert: what equals: #pushed
+
+  /// What an earlier commit had is published too.
+  testAFileThatIsTakenBackCounts =>
+    self inClone: (self commit: "factory/a.txt" as: "Add a")
+    self inClone: "git rm --quiet -r factory && git -c user.name=t -c user.email=t@example.com commit --quiet -m Drop"
+    self inClone: (self commit: "b.txt" as: "Add b")
+    self assertAsksFor: #("factory/a.txt")
+
+  testAFileThatIsMovedAwayCounts =>
+    self sh: "git clone --quiet site/acme/app.git other && cd other && {self commit: "Justfile" as: "Of main"} && git push --quiet origin main"
+    self inClone: "git fetch --quiet origin && git merge --quiet --ff-only origin/main && git mv Justfile old.txt && git -c user.name=t -c user.email=t@example.com commit --quiet -m Move"
+    self assertAsksFor: #("Justfile")
+
+  /// Otherwise one yes to a change would be followed by a question at each later push.
+  testOnlyNewCommitsCountForAnOpenPullRequest =>
+    self inClone: (self commit: "Justfile" as: "A recipe")
+    self inClone: "git push --quiet origin factory/task"
+    self.book opened: "https://github.com/acme/app/pull/7"
+    self inClone: (self commit: "b.txt" as: "Add b")
+    self assertPushes
+    self inClone: (self commit: "Justfile" as: "Another")
+    self assertAsksFor: #("Justfile")
+
+  testWhatComesFromTheDefaultBranchIsNoReason =>
+    self inClone: (self commit: "b.txt" as: "Add b")
+    self inClone: "git push --quiet origin factory/task"
+    self.book opened: "https://github.com/acme/app/pull/7"
+    self merge: ""
+    self assertPushes
+
+  /// Git lists no file for such a merge, though it takes back what the default branch has.
+  testAMergeThatDropsTheirVersionCounts =>
+    self inClone: (self commit: "b.txt" as: "Add b")
+    self inClone: "git push --quiet origin factory/task"
+    self.book opened: "https://github.com/acme/app/pull/7"
+    self merge: "-s ours"
+    self assertAsksFor: #("Justfile")
+
+  /// Then it isn't known which commits are new.
+  testAfterARebaseAllCommitsCount =>
+    self inClone: (self commit: "Justfile" as: "A recipe")
+    self inClone: "git push --quiet origin factory/task"
+    self.book opened: "https://github.com/acme/app/pull/7"
+    self inClone: "git -c user.name=t -c user.email=t@example.com commit --quiet --amend -m Anew"
+    self assertAsksFor: #("Justfile")
+
+  /// An operator who is asked before each push sees what they saw before.
+  testWithoutAListNothingIsSaidOfIt =>
+    offer := self
+      offerWith: #(PushedFile new: #{#how => "M", #path => "Justfile"})
+      messages: #("One")
+    self deny: (offer question includesSubstring: "askFor")
+    self assert: (offer facts at: "unusual") equals: ""
