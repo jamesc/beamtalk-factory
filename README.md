@@ -1188,7 +1188,7 @@ goes on working:
         - {stage: build, when: The plan can be carried out as it is.}
       x-willow:
         result:
-          gives: plan                               # task, plan, commits or findings
+          gives: plan                               # task, plan, commits, findings or text
           verdicts:
             ready: "stage:build"                    # a way of this stage, or `end`
             undecided: "gate:decide"                # asks you
@@ -1770,6 +1770,9 @@ commit and the file. If it isn't a real key, GitHub's message has an address und
 If the text of a task names an issue in Linear, such as `ENG-7` or its address, the service itself can keep that issue up to
 date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
 can write there. Again it takes two things.
+
+In [the newer form of a definition](docs/definition.md#changing-the-issue-in-linear) one line on a way does it, `updateIssue`, with the same permission and
+without a worker or a stage for it. What follows is the older form.
 
 **In the factory definition**, a worker with the agent program `factory-tracker`, and a stage for each time it writes. No agent
 is started for that worker.
