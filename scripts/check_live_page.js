@@ -138,6 +138,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.click("text=Don't pause after this stage");
   await page.waitForSelector("text='Pause after this stage'");
 
+  await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
   service.stdin.write("kill\n");
   await until("killed");
   await page.waitForSelector(".offline", { state: "visible" });
