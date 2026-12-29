@@ -10,7 +10,7 @@
 #
 # usage: scripts/check_server.sh          needs docker, and removes its container at the end
 #                                         UBUNTU=26.04 takes that version instead of 24.04
-#        scripts/check_server.sh inside first|second|last     what runs in the container, as root
+#        scripts/check_server.sh inside first|second|pages|last     what runs in the container, as root
 set -euo pipefail
 umask 022
 
@@ -40,6 +40,11 @@ D
   docker exec $NAME $CHECKOUT/scripts/check_server.sh inside first
   docker restart $NAME >/dev/null
   docker exec $NAME $CHECKOUT/scripts/check_server.sh inside second
+  docker exec $NAME $CHECKOUT/scripts/check_server.sh inside pages
+  # The browser has a container of its own, as the server's packages are compared at the end.
+  docker run --rm --network container:$NAME -v "$here/scripts:/scripts:ro" -e NODE_PATH=/tmp/node_modules \
+    mcr.microsoft.com/playwright:v1.63.0-noble sh -ec 'npm install --silent --prefix /tmp playwright@1.63.0
+      node /scripts/check_server_page.js 8631 8632 https://server.example.ts.net:8443 ann@example.com'
   docker exec $NAME $CHECKOUT/scripts/check_server.sh inside last
 }
 
@@ -502,6 +507,17 @@ remote_answers() { # login, status
   [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: server.example.ts.net:8443' -H "Tailscale-User-Login: $1" http://127.0.0.1:8632/)" = "$2" ]
 }
 
+scripts_load() { # each script of a live page, on both ports
+  local names name
+  names=$(curl -fsS http://127.0.0.1:8631/ | grep -o '/live/[^"]*\.js' | sort -u)
+  [ -n "$names" ] || return 1
+  for name in $names; do
+    curl -fsS -o /dev/null "http://127.0.0.1:8631$name" || return 1
+    curl -fsS -o /dev/null -H 'Host: server.example.ts.net:8443' -H 'Tailscale-User-Login: ann@example.com' \
+      "http://127.0.0.1:8632$name" || return 1
+  done
+}
+
 phones_are_ready() {
   curl -fsS http://127.0.0.1:8632/api/phones -H 'Host: server.example.ts.net:8443' -H 'Tailscale-User-Login: ann@example.com' |
     jq -e '.ready and .problem == null and .address == "https://server.example.ts.net:8443/phone"'
@@ -513,7 +529,21 @@ same_phone_key() { # command...
   "$@" && [ "$before" = "$(grep '^FACTORY_PHONE_KEY=' /etc/factory/keys.env)" ]
 }
 
+# What stays on is for the browser, which comes next.
+pages() {
+  echo "== live pages"
+  # An agent can write there, so nothing of it may reach a browser.
+  mkdir -p /srv/factory/data/live
+  cp -r $CHECKOUT/live/priv /srv/factory/data/live/assets
+  echo "alert(1)" | tee /srv/factory/data/live/assets/*.js >/dev/null
+  tailscale_double
+  check "remote" factory-server --yes remote
+  check "the scripts of a page are there" scripts_load
+}
+
 last_part() {
+  check "remote off" factory-server remote off
+  rm /usr/local/bin/tailscale
   echo "== uninstall"
   local packages
   packages=$(sort -u /var/lib/factory-server/packages)
@@ -546,7 +576,7 @@ second() {
 case "${1:-}" in
   '') outside ;;
   inside)
-    case "$2" in first | second) "$2" ;; last) last_part ;; esac
+    case "$2" in first | second | pages) "$2" ;; last) last_part ;; esac
     exit $wrong
     ;;
   *) sed -n '5,15s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
