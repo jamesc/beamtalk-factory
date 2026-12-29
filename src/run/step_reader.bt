@@ -6,7 +6,8 @@
 ///
 /// It takes the tool and one field that says what it is about, by the name of the tool. Of an
 /// answer it takes what a command printed, and of a file how many lines were read or changed.
-/// All else stays out: the text of a file or an edit, what is searched for,
+/// Of an edit it also takes the lines that were changed, for the `SessionLog`.
+/// All else stays out: the text of a file that is read, what is searched for,
 /// what the agent thinks, and the input of tools that aren't known here. Text that comes
 /// in pieces (Codex's deltas) is left out too, as a secret could be split over two of
 /// them; the whole message follows.
@@ -26,7 +27,8 @@ typed Object subclass: StepReader
   class maxTodos -> Integer => 1000
 
   /// Notes such as `{#began, id, tool, what}`, `{#ended, id}` and `{#says, text}`. Before the end
-  /// can be `{#counted, id, text}` and `{#got, id, text}` with the whole answer. Claude Code
+  /// can be `{#counted, id, text}`, `{#changed, id, lines, isCut}` with a change as `changeOf:`
+  /// has it, and `{#got, id, text}` with the whole answer. Claude Code
   /// doesn't say with it of which tool it is, so who gets that has to look whether it was a
   /// command. For the to-do list `{#todoNew, callId, text}`, `{#todoId, callId, id}`,
   /// `{#todoIs, id, status, text}` and `{#todos, items}`.
@@ -98,7 +100,7 @@ typed Object subclass: StepReader
     count := ended size =:= 1 ifTrue: [self countIn: result] ifFalse: [""]
     count isEmpty ifFalse: [
       {_, id} := ended first
-      ^#({#counted, id, count})
+      ^#({#counted, id, count}) ++ (self changed: id to: (self hunksIn: result))
     ]
     isOther := result match: [
       d :: Dictionary -> (d includesKey: "stdout") not;
@@ -139,6 +141,44 @@ typed Object subclass: StepReader
         );
       _ -> ""
     ]
+
+  /// A change as a list of lines. The first sign of each says what it is: `+` a new one, `-` one
+  /// that is gone, a space one that stays, `@@` where in the file that is, and `@ ` which file.
+  class hunksIn: result :: Object -> List(String) =>
+    result match: [
+      #{"structuredPatch" => _, "type" => "create", "content" => text :: String} ->
+        (text replaceAllRegex: "\\n\\z" with: "") lines collect: [:line :: String | "+" ++ line];
+      #{"structuredPatch" => hunks :: List} -> hunks flatMap: [:h :: Object |
+        h match: [
+          #{
+            "lines" => lines :: List,
+            "oldStart" => old :: Integer,
+            "newStart" => new :: Integer
+          } -> #("@@ -{old} +{new} @@") ++ (self textsIn: lines);
+          #{"lines" => lines :: List} -> #("@@") ++ (self textsIn: lines);
+          _ -> #()
+        ]
+      ];
+      _ -> #()
+    ]
+
+  class textsIn: list :: List -> List(String) =>
+    list flatMap: [:each :: Object |
+      each match: [
+        line :: String -> #(line);
+        _ -> #()
+      ]
+    ]
+
+  /// Of a long change the first lines.
+  class changed: id :: String to: lines :: List(String) -> List(Tuple) =>
+    lines isEmpty ifTrue: [^#()]
+    left := self maxBytes
+    kept := lines takeWhile: [:line :: String |
+      left := left - (line bitSize div: 8) - 1
+      left >= 0
+    ]
+    #({#changed, id, kept, kept size < lines size})
 
   class lines: count :: Integer -> String =>
     count =:= 1 ifTrue: ["1 line"] ifFalse: ["{count} lines"]
@@ -272,14 +312,38 @@ typed Object subclass: StepReader
         text trim isEmpty ifTrue: [#()] ifFalse: [#({#got, id, text})]
       ] value;
       #{"type" => "fileChange", "changes" => changes :: List} -> [
-        lines := changes flatMap: [:c :: Object |
-          c match: [
-            #{"diff" => diff :: String} ->
-              diff lines reject: [:l | l matchesRegex: "^(\\+\\+\\+|---) "];
-            _ -> #()
-          ]
+        lines := changes flatMap: [:c :: Object | self fileChange: c]
+        (lines allSatisfy: [:line :: String | line startsWith: "@ "])
+          ifTrue: [#()]
+          ifFalse: [#({#counted, id, self changedIn: lines}) ++ (self changed: id to: lines)]
+      ] value;
+      _ -> #()
+    ]
+
+  /// See `hunksIn:`. Of a file that is new or gone Codex sends the text and no diff.
+  class fileChange: change :: Object -> List(String) =>
+    change match: [
+      #{"diff" => ""} -> #();
+      #{"diff" => diff :: String} -> [
+        c :: Dynamic := change
+        kind := (c at: "kind" ifAbsent: [nil]) match: [
+          #{"type" => type :: String} -> type;
+          type :: String -> type;
+          _ -> ""
         ]
-        lines isEmpty ifTrue: [#()] ifFalse: [#({#counted, id, self changedIn: lines})]
+        isDiff := diff matchesRegex: "^(@@|--- |diff )"
+        sign := (#{"add" => "+", "delete" => "-"}) at: kind ifAbsent: [""]
+        lines := (isDiff or: [sign isEmpty])
+          ifTrue: [
+            // What stands before the first place names the file.
+            all := (diff replaceAllRegex: "\\n\\z" with: "") lines
+            from := all dropWhile: [:l :: String | (l startsWith: "@@") not]
+            from isEmpty ifTrue: [all] ifFalse: [from]
+          ]
+          ifFalse: [
+            (diff replaceAllRegex: "\\n\\z" with: "") lines collect: [:l :: String | sign ++ l]
+          ]
+        #("@ {self textAt: "path" in: c}") ++ lines
       ] value;
       _ -> #()
     ]

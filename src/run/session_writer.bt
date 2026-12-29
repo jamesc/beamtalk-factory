@@ -1,0 +1,145 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// SessionWriter — writes the `SessionLog` of a run, in a process of its own: a disk that is slow
+/// or full must neither hold up nor fail an agent.
+///
+/// One per attempt. It gets entries that are masked already, and ends once the attempt is gone and
+/// all it got from it is written. It never waits for the disk to have them for good, so the last
+/// ones can be lost if the machine loses power.
+///
+/// If something can't be written, that is tried again with the next entry, and then the log says
+/// that some are missing. At the limit for a run or a task it says so too, and has no more.
+typed Server subclass: SessionWriter
+  state: log :: SessionLog
+  state: attempt :: Pid
+  state: attemptRef :: Reference | Nil = nil
+  /// How many bytes this run and its task may still get.
+  state: left :: Integer = 0
+  /// Whether something was lost since the last entry that is in the file.
+  state: isBehind :: Boolean = false
+  state: isFull :: Boolean = false
+  /// Whether its directory is there.
+  state: isReady :: Boolean = false
+  /// Whether the last line may have no end, as the service or a write was cut off.
+  state: isTorn :: Boolean = false
+
+  /// With more messages than this waiting for it, the attempt sends no more.
+  class maxWaiting -> Integer => 500
+
+  class missing -> String => "Some entries are missing here: they could not be written."
+
+  class skipped -> String =>
+    "Some entries are missing here: the agent did more than could be written down."
+
+  class full -> String =>
+    "The log ends here: it has reached the limit for one agent's run or for one task. The agent went on."
+
+  /// Whether one more message is no burden for `writer`.
+  class isKeepingUp: writer :: SessionWriter -> Boolean =>
+    (Erlang erlang process_info: writer pid item: #message_queue_len) match: [
+      {_, waiting :: Integer} -> waiting < SessionWriter maxWaiting;
+      _ -> false
+    ]
+
+  initialize -> Nil =>
+    self.attemptRef := self.attempt monitor
+    self continueWith: #prepare
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      #prepare -> self prepare;
+      {#DOWN, ref, #process, _, _} -> [
+        // What the attempt sent before is written by now.
+        ref =:= self.attemptRef ifTrue: [self stop]
+      ] value;
+      _ -> nil
+    ]
+    nil
+
+  prepare -> Nil =>
+    [self makeReady] on: Error do: [:e | self cannotWrite: e message]
+    nil
+
+  makeReady -> Nil =>
+    log := self.log
+    dir := log directory
+    (File mkdirAll: dir) unwrap
+    OwnerOnly directory: (File parentDirectory: dir)
+    OwnerOnly directory: dir
+    own := (File info: log path) match: [
+      Result ok: info -> info size;
+      Result error: _ -> 0
+    ]
+    self.left := (log runLimit - own) min: log taskLimit - log taskSize
+    self.isTorn := own > 0
+    self.isReady := true
+    nil
+
+  /// Adds `entries` to the file.
+  keep: entries :: List(SessionEntry) -> Nil =>
+    (entries isEmpty or: [self.isFull]) ifTrue: [^nil]
+    before := self.isBehind
+      ifTrue: [
+        #(
+          SessionEntry new: #{
+            #kind => #gap,
+            #at => entries first at,
+            #text => SessionWriter missing
+          }
+        )
+      ]
+      ifFalse: [#()]
+    self write: before ++ entries
+    nil
+
+  /// The attempt had more than it could send.
+  lost -> Nil =>
+    self.isBehind := true
+    nil
+
+  write: entries :: List(SessionEntry) -> Nil =>
+    [
+      self.isReady ifFalse: [self makeReady]
+      lines := entries collect: [:e :: SessionEntry | e line ++ "\n"]
+      bytes := Binary fromIolist: lines
+      bytes size > self.left ifTrue: [
+        self.isFull := true
+        end := SessionEntry new: #{
+          #kind => #gap,
+          #at => entries last at,
+          #text => SessionWriter full
+        }
+        bytes := Binary fromIolist: end line ++ "\n"
+      ]
+      self.isTorn ifTrue: [bytes := (Binary fromIolist: "\n") concat: bytes]
+      self append: bytes
+      self.left := self.left - bytes size
+      self.isBehind := false
+      self.isTorn := false
+    ] on: Error do: [:e | self cannotWrite: e message]
+    nil
+
+  append: bytes :: Binary -> Nil =>
+    log := self.log
+    log isInPlace
+      ifFalse: [self error: "{log path} is a link or lies behind one, which is not followed"]
+    isNew := (File exists: log path) not
+    handle := (File open: log path mode: #append) unwrap
+    isNew ifTrue: [OwnerOnly file: log path]
+    written := handle write: bytes
+    closed := handle close
+    written unwrap
+    closed unwrap
+    nil
+
+  /// Said once, until it works again.
+  cannotWrite: why :: String -> Nil =>
+    self.isBehind ifFalse: [
+      Logger warning: "the log of an agent of task {self.log task} can't be written: {why}"
+    ]
+    self.isBehind := true
+    self.isTorn := true
+    self.isFull := false
+    nil

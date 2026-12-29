@@ -1056,13 +1056,13 @@ the JSON API, on the task's page (`LiveBox`), in `willow status` and `willow wat
   With `x-willow: toDoList: true` in the worker, its agents get that, and the prompt of a stage's work asks for the list
   (`ToDoList`). The turns that choose the way on don't ask.
 - *What is left out.* A step has the tool and one field of its input, which `StepReader` names for each
-  tool it knows; for any other only the tool. No text of an edit and no unknown input is ever passed on. Of the result of a tool
-  only a number of lines is, with one exception: what a command printed.
+  tool it knows; for any other only the tool. No unknown input is ever passed on. Of the result of a tool
+  only a number of lines is, with two exceptions: what a command printed, and the lines of a change, which only the agent's log gets.
 - *The log* (`LiveLog`) is only on the page of a task. It has what the steps, the output of commands and that of checks were, in their order.
   **This is more than was promised before,** when no result of a tool was ever shown. Now the output of a command
   (`Bash`, Codex's `commandExecution`) can be seen by everybody who may open the page, a login for a phone included.
-  Declared secrets and what is shaped like a key are masked in it. It is kept in the memory of the task's actor only, neither in
-  the journal nor on the disk, and is not in the JSON API. The limits are 500 entries and 256 kB for a task, and of one output
+  Declared secrets and what is shaped like a key are masked in it. It is kept in the memory of the task's actor only, not in
+  the journal, and is not in the JSON API. What is kept on the disk is the agent's log, see below. The limits are 500 entries and 256 kB for a task, and of one output
   the last 200 lines or 8 kB. The oldest 100 entries go at once, so that a page mostly only gets more.
 - *Masking* happens in the attempt and in the runner, before anything is told, and before anything is cut. Output counts
   only up to its last complete line, less a line that a declared secret of several lines may go on after. If a secret
@@ -1077,9 +1077,29 @@ the JSON API, on the task's page (`LiveBox`), in `willow status` and `willow wat
   the whole value is masked. What only looks like such a text counts as a whole. Not found are shorter
   parts, a part turned into another form such as Base64, a plain word in the path of a declared address, and a secret that nobody declared and that has no known shape.
 - *What it costs.* An attempt tells its task at most twice a second and a check once, each time all there is, so nothing
-  piles up. An attempt whose mailbox is long gets no notes at all. They are plain messages, which an
+  piles up. An attempt whose mailbox is long gets no notes, only up to ten times the word that some are missing. They are plain messages, which an
   actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader. A log of 500 entries takes about 5 ms to
   draw; a new entry is then about 1.5 kB for the browser with all that changes beside it, and 5 kB when the oldest go. Masking an output takes at most about 0.1 s with the usual few secrets; with dozens of whole key files an attempt or a check needs some seconds once to get ready, and up to 2 s for an output full of marks.
+
+**The agent's log** (`SessionLog`). Each run of a stage has a file `<FACTORY_DATA>/sessions/<task>/<name>.jsonl`, where the name
+is made from the id of the run. The service writes it itself and reads none of the files that the agent programs keep. It is no journal: nothing
+is decided by it, and a task goes on the same without it.
+
+- *What is in it.* A `SessionEntry` in each line: a prompt, what the agent said, a step, its result (output or change), a call that was not allowed,
+  the end of a turn, why an attempt failed, or that something is missing. A result has the key of its step. A
+  second attempt of the same run goes on in the same file, with the prompt again. An entry of a kind that a build doesn't know is left out.
+- *Protection.* The directories have the rights 0700 and the files 0600. No link is followed, neither to write nor to read nor to delete. An agent outside of a container
+  runs as the same user and can read and change the files, as with all in the data directory; so what is read from there is
+  text to show and never an instruction or a fact. `TaskFiles` has the directory of the task among its paths, so it is removed with the task and counts in the size that a removal shows.
+- *Masking* is that of the log on the page, by the same code (`AgentMask`, `ShownOutput`, `SecretParts`), and happens in the attempt before the writer gets
+  anything. A change is masked without the signs in front of its lines, as a secret of several lines is found only then; if one is found, the change is left out.
+  What is not found is the same too: parts of fewer than 8 characters in the middle of an output (12 small letters), a part or a whole in another form such as Base64, a plain word in the path
+  of a declared address, and a secret that nobody declared and that has no known shape. That weighs more here, as it stays on the disk until the task is removed.
+- *Writing* (`SessionWriter`) is done by a process of its own, one for each attempt, which ends once the attempt has ended and all is written. The attempt only sends to it and never waits.
+  If 500 messages are waiting, it sends no more until there are fewer. What could not be written is lost, and the next entry that can be written comes after one that says so. The files aren't synced, so if the
+  machine stops the last entries can be missing. A line that was cut off then is left out.
+- *Limits.* 10 MB for a run and 50 MB for a task. The last entry then says that the log ends. An output is cut to its last 32 kB and 4000 lines, a line to 4000 characters, a prompt and a
+  change to their first 32 kB; the entry says that. A message of more than 32 kB is not kept, only that there was one.
 
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id

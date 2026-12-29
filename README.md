@@ -493,7 +493,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   submodules and other repositories that they make. For that `GIT_TEMPLATE_DIR` names a
   template of the factory, so `git init --template` still works, but
   `init.templateDir` has no effect.
-- **Nothing is deleted by itself.** The full log and the working copy of a task stay after it
+- **Nothing is deleted by itself.** The full log, the logs of the agents and the working copy of a task stay after it
   is over, whatever the outcome, until you [delete the task](#deleting-finished-tasks).
 
 ### Skills from other repositories
@@ -653,7 +653,7 @@ willow image build                  # the image for agents in containers, see be
 |---|---|---|
 | `willow retry` | Lets a task that needs you go ahead. A stuck one tries again what went wrong, a paused one continues with the next stage, and with `--tokens` one at its token limit gets more. | *Try again*, *Continue*, *Add tokens* |
 | `willow stop` | Pauses a task after its current stage. Nothing is cut off, and `willow retry` continues it. To end a task for good, use `willow cancel`. | *Pause after this stage* |
-| `willow remove` | Deletes a finished task with its full log and its working copy, for good. An open one has to be cancelled first. | *Delete* |
+| `willow remove` | Deletes a finished task with its full log, the logs of its agents and its working copy, for good. An open one has to be cancelled first. | *Delete* |
 
 - **Which service it uses.** The one whose data directory `--data` or
   `FACTORY_DATA` names; else the one whose project folder you are in; else the only
@@ -704,7 +704,7 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
   check. A line of output shows once it is complete, since half a secret can't be recognized. What
   looks like a password in a command, such as `TOKEN=...` or `--password ...`, is left out as well. A secret that nobody
   declared may still be seen in what an agent says or a check prints.
-- **It isn't kept:** not in the full log and not on the disk. There are at most the last 8 steps and
+- **It isn't in the full log.** What the agents do is [kept in a log of its own](#what-is-kept-of-an-agents-work); this is only a look. There are at most the last 8 steps and
   the last 20 lines of output, each cut to a fixed length; the log on the page has more. After a restart of the service it begins anew.
 - **It is a look and no record.** An agent or check that says a lot isn't slowed down;
   you then see only some of it.
@@ -724,9 +724,30 @@ line with the stage and the agent begins the next part. When a stage has ended, 
 - **Secrets** that the definition declares are masked, and so is what is shaped like a key. *A line is left out here* stands where a line may have a part of a
   secret in it, for example because the output was cut off in the middle of one. Now and then that hits a harmless line. A secret that nobody declared and that looks like nothing
   special can still be seen.
-- **Nothing of it is kept.** It is only in memory: 500 entries or 256 kB for each task, then the oldest go, and the log says so. It is gone when the task ends or the service restarts.
+- **This log is only in memory:** 500 entries or 256 kB for each task, then the oldest go, and the log says so. It is gone when the task ends or the service restarts.
+  What an agent did is [kept on the disk too](#what-is-kept-of-an-agents-work).
 - **With [`FACTORY_LIVE_PAGES`](live/README.md)** it scrolls by itself and follows the newest line. If you scroll up it stops, and what you read stays where it is; *To the newest*
   goes on. What is running then stands above the log. *Larger* gives it most of the window. Without that setting the page shows the last 15 entries and loads itself again, as before.
+
+### What is kept of an agent's work
+
+For each try of a stage the service writes down what its agent did, in the same form for Claude Code and Codex, also if it works in a container.
+A page for it is still to come.
+
+- **What is in it:** the prompts it was given, what it said, each command with all its lines and what it printed, the lines of a file that it
+  changed, the commands it was not allowed to run, where a step ended, and why the agent program ended if it failed.
+  Of a file that was only read there is the name and the number of lines, and of any other tool only its name.
+- **Where:** in `sessions/<task>` in the data directory, a file for each. Only the user that the service runs as can read them (0700 and 0600).
+  An agent that works outside of a container runs as that user, so it can read and change them like all else there.
+- **It stays until you [delete the task](#deleting-finished-tasks).** `willow remove` deletes it with the task, and nothing else does.
+- **There can be private text in it.** The same is masked as in the log on the page, before anything is written: the secrets that the definition
+  declares, and what is shaped like a key. Any other private text, such as the data of a customer in a file that was changed or in what a
+  command printed, is in it as it was. If that must not stay, delete the task.
+- **Limits:** 10 MB for one try and 50 MB for one task. Then the log ends and says so; the agent goes on. Of one output the last 32 kB are kept, and of
+  one change or prompt the first 32 kB. If the agent does more than can be written down, or the disk is full, the task goes on
+  too, and the log says that some entries are missing.
+- **Not in it:** questions that you [ask about a task](#asking-about-a-task), and tasks from before this version. A task that is open during the
+  update has it from the next try on.
 
 ### All that is missing, at once
 
@@ -988,7 +1009,7 @@ Issues page one for all of them, 25 at a time. A page that says what will be los
 
 ```text
 $ willow remove --over 7d
-delete M1, task 1, task 2: with full log and working copy, 412 MB
+delete M1, task 1, task 2: with full log, the logs of its agents and working copy, 412 MB
 the service has not pushed these changes in the working copies; they will be lost:
   task 2, app: 3 files changed, 40 insertions(+), 2 deletions(-)
 left as they are:
@@ -996,8 +1017,8 @@ left as they are:
 Delete 2 tasks and 1 mission for good? [y/N]
 ```
 
-- **What goes:** the full log of the task with what was set aside of it (`.corrupt`) and its mark `.unseen`, its
-  working copy, and the clone that the service pushed from. What was pushed stays on the host.
+- **What goes:** the full log of the task with what was set aside of it (`.corrupt`) and its mark `.unseen`, the
+  [logs of its agents](#what-is-kept-of-an-agents-work), its working copy, and the clone that the service pushed from. What was pushed stays on the host.
   Of a mission only its own record goes. Its tasks stay, and are deleted as tasks.
 - **What is refused:** a task that is not over, or stops and needs you: cancel it first. One that an open
   task still waits for. One of a mission that is not over. One in whose working copy a program
