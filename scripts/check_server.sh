@@ -151,9 +151,19 @@ T
   systemctl enable -q --now neighbour neighbour-docker
 }
 
-# Tools that the server has for itself: Ubuntu's Rust and `just`.
+# Tools that the server has for itself, from packages: Ubuntu's Rust and `just`, and one that says to be
+# the Erlang which Beamtalk's script takes away.
 own_tools() {
+  local dir=/tmp/own name
   DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends rustc cargo just
+  mkdir -p $dir/DEBIAN $dir/usr/bin
+  printf 'Package: esl-erlang\nVersion: 1\nArchitecture: all\nMaintainer: n\nDescription: made up\n' >$dir/DEBIAN/control
+  for name in erl mise node cargo-nextest cargo-binstall; do
+    printf '#!/bin/sh\necho the one of the server\n' >$dir/usr/bin/$name
+    chmod 755 $dir/usr/bin/$name
+  done
+  dpkg-deb --build $dir /tmp/own.deb
+  dpkg -i /tmp/own.deb
 }
 
 agents_have_their_own() {
@@ -276,7 +286,7 @@ first() {
   check "the tools are there" as_agent "cd /tmp && erl -noshell -eval 'halt().' && just --version && gh --version && node -e 0"
 
   check "they are the agents' own, whatever the server has" agents_have_their_own
-  check "the server's own are as they were" dpkg -V rustc cargo just
+  check "the server's own are as they were" dpkg -V rustc cargo just esl-erlang
   check "a setup that stopped at Rust goes on" stopped_in_rust
 
   echo "== the neighbour"
