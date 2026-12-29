@@ -314,7 +314,8 @@ The script's settings, each as `NAME=value` in `/etc/factory/server.conf`:
   version that is built has all that it runs with, and `back` goes back to it as it was. If the newest nightly can't build the factory, `update` ends before
   it changes anything, and the service continues; try again a day later. With 0.12.0 this becomes that release.
 - **What the tools run as.** Beamtalk's own `scripts/setup-cloud.sh` installs them. It runs as root for Erlang and Elixir, and as `factory` for Rust. It is made for a container that is thrown away: it would add package sources, change the `PATH` of all users and
-  delete another Erlang. So it runs with the same view of the disk as the agents, where it can change `/opt/factory/local` only. That stops accidents, not root:
+  delete another Erlang. So it runs with the same view of the disk as the agents, where it can change `/opt/factory/local` only. It installs only what it doesn't
+  find, so it isn't shown the Rust, `just`, `mise`, Erlang or Node.js that your server has for itself: the agents get their own, and yours stay as they are. That stops accidents, not root:
   **whoever can change `main` of the factory's repository or of Beamtalk can run commands as root here** at the next update.
 
 <a id="containers"></a>
@@ -394,10 +395,12 @@ On Ubuntu 26.04, which has `sudo` and the usual commands in Rust, on 2026-12-29:
 
 `just ci-changed` of Beamtalk and Codex's sandbox weren't tried there.
 
-What wasn't tried on either:
+On one server in real use, `remote` and `phone` were tried on 2026-12-29 with a real tailnet and an Android phone with Chrome:
+the test message arrived. In the tables above, `tailscale` and the push service were stand-ins.
 
-- **A real tailnet.** `tailscale` was a program that gives the same answers, with an entry of another app in it.
-- **A real phone.** `phone` was tried up to the page; the push service was a stand-in.
+What wasn't tried:
+
+- **Messages to a phone over days**, or while it is asleep, and any other phone or browser.
 - **Real accounts**: no agent of Claude or Codex worked on a server that this script had made, and no key was a real one.
 - **A real NAS.** The share was a file system that was mounted and unmounted.
 - **A server that has been in use for years**, with a firewall such as `ufw`, or a version of Ubuntu other than these two.

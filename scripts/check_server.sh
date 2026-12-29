@@ -10,7 +10,7 @@
 #
 # usage: scripts/check_server.sh          needs docker, and removes its container at the end
 #                                         UBUNTU=26.04 takes that version instead of 24.04
-#        scripts/check_server.sh inside first|second|last     what runs in the container, as root
+#        scripts/check_server.sh inside first|second|pages|last     what runs in the container, as root
 set -euo pipefail
 umask 022
 
@@ -40,6 +40,11 @@ D
   docker exec $NAME $CHECKOUT/scripts/check_server.sh inside first
   docker restart $NAME >/dev/null
   docker exec $NAME $CHECKOUT/scripts/check_server.sh inside second
+  docker exec $NAME $CHECKOUT/scripts/check_server.sh inside pages
+  # The browser has a container of its own, as the server's packages are compared at the end.
+  docker run --rm --network container:$NAME -v "$here/scripts:/scripts:ro" -e NODE_PATH=/tmp/node_modules \
+    mcr.microsoft.com/playwright:v1.63.0-noble sh -ec 'npm install --silent --prefix /tmp playwright@1.63.0
+      node /scripts/check_server_page.js 8631 8632 https://server.example.ts.net:8443 ann@example.com'
   docker exec $NAME $CHECKOUT/scripts/check_server.sh inside last
 }
 
@@ -80,12 +85,16 @@ says() { willow status | tr -s ' \n' ' ' | grep -q "$1"; }
 add_tasks() { # as a service finds them at its start
   PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$CHECKOUT/scripts python3 - "$@" <<'P'
 import json, sys, time
-from kill_rounds import BLUEPRINT, GATED
+from kill_rounds import BLUEPRINT, GATED, stage
+BUILT = dict(BLUEPRINT, stages=[
+    dict(stage("one", [{"stage": "two", "when": None}], "builder"), entryChecks=[],
+         exitChecks=[{"run": "./build", "in": None, "timeoutMs": None}]),
+    BLUEPRINT["stages"][1]])
 for task in sys.argv[1:]:
     data = {"source": "manual", "prompt": "p", "target": "foreman"}
     if task[0] != "t":
-        data["blueprint"] = GATED if task[0] == "g" else BLUEPRINT
-    event = {"v": 1 if task[0] == "t" else 2, "id": 1, "task": task, "at": int(time.time() * 1000), "kind": "TaskCreated", "data": data}
+        data["blueprint"] = {"g": GATED, "e": BUILT}.get(task[0], BLUEPRINT)
+    event = {"v": {"t": 1, "e": 10}.get(task[0], 2), "id": 1, "task": task, "at": int(time.time() * 1000), "kind": "TaskCreated", "data": data}
     with open(f"/srv/factory/data/journal/{task}.jsonl", "w") as out:
         out.write(json.dumps(event) + "\n")
 P
@@ -107,13 +116,15 @@ repositories() {
   git -C $TEST/definition checkout -q -B trial
   local tree=$TEST/definition/factory worker
   rm -rf "${TEST:?}/definition/factory"
-  mkdir -p $tree/workers/{foreman,helper,reviewer}
+  mkdir -p $tree/workers/{foreman,helper,reviewer,builder}
   printf 'schemaVersion: "0.2.0"\nname: f\nrepositories:\n  - owner: acme\n    name: app\n    deferred: true\nworkerDefaults:\n  model: m\n' >$tree/factory.yaml
   printf -- '---\nworkerRole: foreman\nharness:\n  type: claude-code\n---\nDo work.\n' >$tree/workers/foreman/worker.md
   for worker in helper reviewer; do
     printf -- '---\ndescription: d\nharness:\n  type: claude-code\n---\nDo work.\n' >$tree/workers/$worker/worker.md
   done
-  echo 'default: {level: edit}' >$TEST/definition/docs/development/factory-permissions.example.yaml
+  printf -- '---\ndescription: d\nharness:\n  type: claude-code\nrequiredRepos:\n  - owner: acme\n    name: app\n---\nDo work.\n' >$tree/workers/builder/worker.md
+  printf 'default: {level: edit}\nworkers:\n  builder:\n    level: commands\n    commands: [./build]\n' \
+    >$TEST/definition/docs/development/factory-permissions.example.yaml
   commit definition "A made-up definition"
   mkdir -p /etc/factory
   cat >/etc/factory/server.conf <<T
@@ -127,6 +138,28 @@ KEEP_DAYS=7
 MEMORY_GB=16
 ${TEST_SETTINGS:-}
 T
+}
+
+# The repository of the tasks, a small project in Erlang, where the service sees it. Its check says
+# which Erlang it found, and fails if anything of the service's own is in its environment.
+erlang_project() {
+  local dir=/srv/factory/app
+  mkdir -p $dir/src
+  echo '{erl_opts, []}.' >$dir/rebar.config
+  echo '{application, app, [{description, "small"}, {vsn, "1"}, {applications, [kernel, stdlib]}]}.' >$dir/src/app.app.src
+  printf -- '-module(app).\n-export([one/0]).\none() -> 1.\n' >$dir/src/app.erl
+  cat >$dir/build <<'T'
+#!/bin/sh
+env | grep -E '^(ROOTDIR|BINDIR|EMU|PROGNAME|RELEASE_|ERL_|BEAMTALK_|NOTIFY_SOCKET|INVOCATION_ID)' && exit 1
+echo "found $(command -v erl)"
+erl -noshell -eval 'io:format("runs ~s~n", [code:root_dir()]), halt().' && rebar3 compile && echo "built it"
+T
+  chmod 755 $dir/build
+  git init -q -b main $dir
+  git -C $dir add -A
+  git -C $dir -c user.name=t -c user.email=t@example.com commit -q -m first
+  git config --system "url.file://$dir.insteadOf" https://github.com/acme/app.git
+  git config --system --add "url.file://$dir.insteadOf" https://github.com/acme/app
 }
 
 # Another app: a program of another user on a port of this machine, a file that everyone may read,
@@ -151,6 +184,34 @@ T
   systemctl enable -q --now neighbour neighbour-docker
 }
 
+# Tools that the server has for itself, from packages: Ubuntu's Rust and `just`, and one that says to be
+# the Erlang which Beamtalk's script takes away.
+own_tools() {
+  local dir=/tmp/own name
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends rustc cargo just
+  mkdir -p $dir/DEBIAN $dir/usr/bin
+  printf 'Package: esl-erlang\nVersion: 1\nArchitecture: all\nMaintainer: n\nDescription: made up\n' >$dir/DEBIAN/control
+  for name in erl mise node cargo-nextest cargo-binstall; do
+    printf '#!/bin/sh\necho the one of the server\n' >$dir/usr/bin/$name
+    chmod 755 $dir/usr/bin/$name
+  done
+  dpkg-deb --build $dir /tmp/own.deb
+  dpkg -i /tmp/own.deb
+}
+
+agents_have_their_own() {
+  as_agent 'for name in rustup rustc cargo cargo-nextest cargo-binstall just; do
+      [ "$(command -v $name)" = "$HOME/.cargo/bin/$name" ] || { echo "$name: $(command -v $name)"; exit 1; }
+    done
+    cd /tmp && cargo --version && cargo nextest --version && just --version &&
+      for name in erl mise; do [ "$(readlink -f "$(command -v $name)")" = /usr/local/bin/mise ] || { echo "$name isn'"'"'t"; exit 1; }; done'
+}
+
+stopped_in_rust() { # a setup that ended while rustup got the first Rust: its commands are there, no Rust is
+  rm -rf /srv/factory/home/.rustup /var/lib/factory-server/tools
+  factory-server --yes setup && agents_have_their_own
+}
+
 # What isn't the factory's, to compare: packages with their versions, package sources, units, users.
 state() {
   { cat /var/lib/factory-server/packages 2>/dev/null || true; dpkg-query -W; } | awk 'NF == 1 { ours[$1]; next } !($1 in ours)'
@@ -164,11 +225,20 @@ state() {
 as_agent() { factory-server run sh -c "$1"; }
 reach() { as_agent "curl -sS -m 5 -o /dev/null http://$1/"; }
 
+built() { # task; its check built the project, with the installed Erlang
+  local output
+  output=$(jq -r 'select(.kind == "CheckEnded") | .data.output' "$JOURNAL/$1.jsonl")
+  echo "$output"
+  grep -qx "built it" <<<"$output" && ! grep -q "/opt/factory" <<<"$output"
+}
+
 agent() { # stands before the real one on the PATH
   { sed -n 1p $CHECKOUT/test/fixtures/slow_claude.sh
     echo "FAKE_LOG=$LOG"
     # shellcheck disable=SC2016
     echo '[ "$CLAUDE_CODE_OAUTH_TOKEN" = "'$PLANTED'" ] && echo "0 token 0 -" >>"$FAKE_LOG"'
+    # shellcheck disable=SC2016
+    echo 'echo "0 erl 0 $(command -v erl)" >>"$FAKE_LOG"'
     sed 1d $CHECKOUT/test/fixtures/slow_claude.sh; } >/srv/factory/home/.cargo/bin/claude
   chmod 755 /srv/factory/home/.cargo/bin/claude
 }
@@ -245,6 +315,7 @@ first() {
   apt-get install -y -q python3 nftables >/dev/null 2>&1
   repositories
   neighbour
+  own_tools >/tmp/own.log 2>&1 || { tail /tmp/own.log; exit 1; }
   echo "== look"
   state >/root/state.before
   check "look" $TEST/factory/server/factory-server look
@@ -255,6 +326,10 @@ first() {
   check "the service runs and answers" answers
   check "the agent's real program starts as the user" factory-server run claude --version
   check "the tools are there" as_agent "cd /tmp && erl -noshell -eval 'halt().' && just --version && gh --version && node -e 0"
+
+  check "they are the agents' own, whatever the server has" agents_have_their_own
+  check "the server's own are as they were" dpkg -V rustc cargo just esl-erlang
+  check "a setup that stopped at Rust goes on" stopped_in_rust
 
   echo "== the neighbour"
   check "nothing of the server was changed" diff /root/state.before <(state)
@@ -281,15 +356,20 @@ first() {
 
   echo "== keys"
   agent
+  erlang_project
   echo $PLANTED | factory-server keys CLAUDE_CODE_OAUTH_TOKEN >/tmp/keys.log 2>&1
   check "a key isn't shown" not grep -q planted /tmp/keys.log
   check "only root can read the file" [ "$(stat -c '%U %a' /etc/factory/keys.env)" = "root 600" ]
   check "systemctl doesn't show the key" not grep -q planted <(systemctl show factory)
   check "a key with a space in it is refused" not factory-server keys GH_TOKEN <<<"a b"
-  add_tasks t-1 g-1 g-2 g-3 g-4 c-1
+  add_tasks t-1 g-1 g-2 g-3 g-4 c-1 e-1
   systemctl restart factory
   check "a task runs to its end" soon is t-1 TaskCompleted
   check "the agent got the key" grep -q token $LOG
+  check "a check builds a project in Erlang" soon built e-1
+  built e-1 | sed 's/^/      /'
+  check "and its task runs to its end" soon is e-1 TaskCompleted
+  check "agents find the installed Erlang too" not grep -q " erl 0 \(/opt/factory\|$\)" $LOG
   for task in g-1 g-2 g-3 g-4; do check "$task waits at its gate" soon is $task GateOpened; done
 
   echo "== kill -9"
@@ -427,6 +507,17 @@ remote_answers() { # login, status
   [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: server.example.ts.net:8443' -H "Tailscale-User-Login: $1" http://127.0.0.1:8632/)" = "$2" ]
 }
 
+scripts_load() { # each script of a live page, on both ports
+  local names name
+  names=$(curl -fsS http://127.0.0.1:8631/ | grep -o '/live/[^"]*\.js' | sort -u)
+  [ -n "$names" ] || return 1
+  for name in $names; do
+    curl -fsS -o /dev/null "http://127.0.0.1:8631$name" || return 1
+    curl -fsS -o /dev/null -H 'Host: server.example.ts.net:8443' -H 'Tailscale-User-Login: ann@example.com' \
+      "http://127.0.0.1:8632$name" || return 1
+  done
+}
+
 phones_are_ready() {
   curl -fsS http://127.0.0.1:8632/api/phones -H 'Host: server.example.ts.net:8443' -H 'Tailscale-User-Login: ann@example.com' |
     jq -e '.ready and .problem == null and .address == "https://server.example.ts.net:8443/phone"'
@@ -438,7 +529,21 @@ same_phone_key() { # command...
   "$@" && [ "$before" = "$(grep '^FACTORY_PHONE_KEY=' /etc/factory/keys.env)" ]
 }
 
+# What stays on is for the browser, which comes next.
+pages() {
+  echo "== live pages"
+  # An agent can write there, so nothing of it may reach a browser.
+  mkdir -p /srv/factory/data/live
+  cp -r $CHECKOUT/live/priv /srv/factory/data/live/assets
+  echo "alert(1)" | tee /srv/factory/data/live/assets/*.js >/dev/null
+  tailscale_double
+  check "remote" factory-server --yes remote
+  check "the scripts of a page are there" scripts_load
+}
+
 last_part() {
+  check "remote off" factory-server remote off
+  rm /usr/local/bin/tailscale
   echo "== uninstall"
   local packages
   packages=$(sort -u /var/lib/factory-server/packages)
@@ -471,7 +576,7 @@ second() {
 case "${1:-}" in
   '') outside ;;
   inside)
-    case "$2" in first | second) "$2" ;; last) last_part ;; esac
+    case "$2" in first | second | pages) "$2" ;; last) last_part ;; esac
     exit $wrong
     ;;
   *) sed -n '5,15s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
