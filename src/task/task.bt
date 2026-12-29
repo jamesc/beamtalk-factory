@@ -183,6 +183,10 @@ typed Server subclass: Task
   // The issues that are being read for the next agent.
   state: issueReader :: IssueReader | Nil = nil
   state: issueCall :: PendingCall | Nil = nil
+  /// Reads what the issues of the task are about, for the pages, beside whatever else goes on; and
+  /// whether the journal has that already.
+  state: noteCall :: PendingCall | Nil = nil
+  state: isNoted :: Boolean = false
 
   // The exit or entry check.
   state: checkJob :: CheckJob | Nil = nil
@@ -310,6 +314,14 @@ typed Server subclass: Task
   class lowerOf: set :: Integer | Nil and: defined :: Integer | Nil -> Integer | Nil =>
     (set notNil and: [defined notNil]) ifTrue: [set min: defined] ifFalse: [set ifNil: [defined]]
 
+  // --- What the issue is about, for people ---
+
+  /// After this the service looks what the issues are about, if no stage has read them by then.
+  class noteDelayMs -> Integer => 3000
+
+  /// If the tracker can't be asked.
+  class noteAgainMs -> Integer => 300000
+
   initialize -> Nil =>
     self.position := TaskState forTask: self.taskId
     self continueWith: #begin
@@ -333,6 +345,7 @@ typed Server subclass: Task
       #awaited => self.awaited,
       #number => self number,
       #mission => self mission,
+      #automation => self automation,
       #isSignedOut => self.signedOut,
       #signInRetry => self signInRetry
     }
@@ -348,6 +361,11 @@ typed Server subclass: Task
   mission -> MissionKey | Nil =>
     event := self.creating
     event isNil ifTrue: [self.position mission] ifFalse: [MissionKey in: event data]
+
+  /// Which run of an automation it is, or nil. As `number`.
+  automation -> AutomationKey | Nil =>
+    event := self.creating
+    event isNil ifTrue: [self.position automation] ifFalse: [AutomationKey in: event data]
 
   /// See `TaskHandover`.
   signInRetry -> SignInRetry =>
@@ -1240,6 +1258,12 @@ typed Server subclass: Task
       self.issueReader := nil
       ^self issuesAnswered: read
     ]
+    noting := self noteCall
+    noted := noting isNil ifTrue: [nil] ifFalse: [noting answerIn: msg]
+    noted isNil ifFalse: [
+      self.noteCall := nil
+      ^self issuesNoted: noted
+    ]
     judge := self resultCall
     judged := judge isNil ifTrue: [nil] ifFalse: [judge answerIn: msg]
     judged isNil ifFalse: [
@@ -1291,6 +1315,7 @@ typed Server subclass: Task
       #lookForMerge -> self isAtGate ifTrue: [self pump];
       #lookForNeeds -> self lookForNeeds;
       #lookAtCode -> self lookAtCode;
+      #noteIssues -> self noteIssues;
       {#activity, runId, activity} -> self run: runId does: activity;
       {#checkActivity, job, activity} -> self check: job does: activity;
       _ -> nil
@@ -1411,8 +1436,10 @@ typed Server subclass: Task
   foldAnew: events :: List(JournalEvent) -> Nil =>
     self.position := TaskState forTask: self.taskId
     self.walk := nil
+    self.isNoted := false
     self.code := self askedCode
     events do: [:event | self apply: event]
+    self noteSoon: Task noteDelayMs
 
   // --- After a `:sync` ---
 
@@ -1508,6 +1535,7 @@ typed Server subclass: Task
 
   apply: event :: JournalEvent -> Nil =>
     self.position := self.position applying: event
+    (#(#IssuesRead, #IssueNoted) includes: event kind) ifTrue: [self.isNoted := true]
     walk := self.walk
     walk isNil ifFalse: [
       self.walk := walk applying: event
@@ -1541,6 +1569,7 @@ typed Server subclass: Task
     self journalWorks
     self apply: event
     self.outbox := self.outbox rest
+    event kind =:= #TaskCreated ifTrue: [self noteSoon: Task noteDelayMs]
     event kind =:= #GateAnswered ifTrue: [
       self answered: nil
       self stopPull
@@ -2217,18 +2246,9 @@ typed Server subclass: Task
     current := [self.store current] on: Error do: [:_ | nil]
     current isNil
       ifTrue: [^self waitFor: "no factory definition has loaded from {self.settings root}"]
-    workers := self.walk match: [
-      walk :: BlueprintWalk -> walk workers;
-      _ -> #()
-    ]
-    step :: TrackerStep | Nil := nil
-    workers do: [:worker :: String |
-      (TrackerStep of: worker in: current task: self.taskId settings: self.settings) match: [
-        Result ok: found -> step isNil ifTrue: [step := found];
-        Result error: why -> ^self waitFor: why;
-        _ -> nil
-      ]
-    ]
+    made := self trackerStepIn: current
+    made isError ifTrue: [^self waitFor: made error]
+    step :: TrackerStep | Nil := made unwrap
     step isNil ifTrue: [^self issuesRead: #()]
     self.waitingFor := nil
     reader := IssueReader spawn
@@ -2236,6 +2256,57 @@ typed Server subclass: Task
     self.issueCall := PendingCall send: #read:by: to: reader withArguments: #(x names, step)
     nil
 
+  noteSoon: ms :: Integer -> Nil =>
+    (self noted or: [self.position isClosed]) ifFalse: [Timer send: #noteIssues to: self after: ms]
+    nil
+
+  /// See `noteCall`. One that an earlier build made has no such field.
+  noted -> Boolean =>
+    (self hasField: #isNoted) ifTrue: [self.isNoted] ifFalse: [false]
+
+  noteCall -> PendingCall | Nil =>
+    (self hasField: #noteCall) ifTrue: [self.noteCall] ifFalse: [nil]
+
+  /// A task that waits for others or for a free place, or that is held, has a title too. Nothing
+  /// waits for this, and nothing is held if it fails.
+  noteIssues -> Nil =>
+    isOver := self.cancelling or: [self.position isClosed]
+    (isOver or: [self noted or: [self noteCall notNil]]) ifTrue: [^nil]
+    names := self.walk match: [
+      walk :: BlueprintWalk -> (IssueProposal namesIn: walk request) unique take: 5;
+      _ -> #()
+    ]
+    names isEmpty ifTrue: [^nil]
+    current := [self.store current] on: Error do: [:_ | nil]
+    current isNil ifTrue: [^self noteSoon: Task noteAgainMs]
+    (self trackerStepIn: current) match: [
+      Result ok: step :: TrackerStep ->
+        self.noteCall := PendingCall
+          send: #note:by:
+          to: IssueReader spawn
+          withArguments: #(names, step);
+      _ -> nil
+    ]
+    nil
+
+  issuesNoted: answer :: Result(Dynamic, Exception) -> Nil =>
+    ends := self.cancelling
+      or: [self.position isClosed or: [self.outbox anySatisfy: [:e :: JournalEvent | e isTerminal]]]
+    (ends or: [self noted]) ifTrue: [^nil]
+    answer match: [
+      Result ok: {#noted, found} -> [
+        notes :: List(IssueNote) := found
+        // Those that the tracker doesn't have, or this token can't read.
+        notes isEmpty ifTrue: [^nil]
+        self.outbox := self.outbox
+          add: (JournalEvent issueNoted: (notes collect: [:n :: IssueNote | n asRecord]))
+        self pump
+      ] value;
+      _ -> self noteSoon: Task noteAgainMs
+    ]
+    nil
+
+  // --- What the issue says, for an agent ---
   issuesRead: found :: List(KnownIssue) -> Nil =>
     before := self.walk match: [
       walk :: BlueprintWalk -> walk issues;
@@ -2246,6 +2317,23 @@ typed Server subclass: Task
       attempt: self stageAttempt
       issues: (found collect: [:k :: KnownIssue | k recordAfter: before])
     )
+
+  /// The first worker of the task's blueprint that may read in the tracker, or nil if none is there
+  /// for that.
+  trackerStepIn: factory :: Factory -> Result(TrackerStep | Nil, String) =>
+    workers := self.walk match: [
+      walk :: BlueprintWalk -> walk workers;
+      _ -> #()
+    ]
+    step :: TrackerStep | Nil := nil
+    workers do: [:worker :: String |
+      (TrackerStep of: worker in: factory task: self.taskId settings: self.settings) match: [
+        Result ok: found -> step isNil ifTrue: [step := found];
+        Result error: why -> ^Result error: why;
+        _ -> nil
+      ]
+    ]
+    Result ok: step
 
   issuesAnswered: answer :: Result(Dynamic, Exception) -> Nil =>
     answer match: [
