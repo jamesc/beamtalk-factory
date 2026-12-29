@@ -1529,6 +1529,9 @@ push:
     ask: false
     askFor:
       - .github/          # a directory, with all below it
+      - .claude/          # what steers the agents
+      - AGENTS.md
+      - CLAUDE.md
       - Justfile          # a file at the root of the repository
       - scripts/*.sh      # * is any part of one name
       - "**/Cargo.toml"   # ** is any number of directories, also none. It needs the quotes
@@ -1542,7 +1545,7 @@ push:
   beginning. As with any problem in this file, `willow check` and the start of the service name the entry. A path that no file has is no error.
   Upper and lower case are the same.
 - **`workflows` comes first.** Without `workflows: true` a change below `.github/workflows` is refused, whatever this list has.
-- **It is no complete guard.** CI runs the branch's own scripts, and what those call can lie anywhere, so no list has all of it. And it goes by names only: it doesn't look into the files, neither for keys nor for anything else.
+- **It is no complete guard.** CI runs the branch's own scripts, and what those call can lie anywhere, so no list has all of it. And it goes by names only: it doesn't look into the files. The search for the service's keys is another check. Both run on every push, with or without a question.
 
 **What this doesn't protect from.** A pushed branch can run code in the repository's CI,
 with whatever that CI may do. The question shows names and messages, not what is in the
