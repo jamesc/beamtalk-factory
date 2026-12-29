@@ -461,8 +461,8 @@ def main():
             if f"task {task} is cancelled" in answers and ended != "TaskCancelled":
                 problems.append(f"{task}: was said to be cancelled, but ends with {ended}")
             answered = "GateAnswered" in [e["kind"] for e in service.events(task) or []]
-            if f"the answer is recorded; task {task} goes on" in answers and not answered:
-                problems.append(f"{task}: its answer was said to be recorded, but is not")
+            if f"the answer is sent; task {task} continues" in answers and not answered:
+                problems.append(f"{task}: its answer was said to be sent, but is not")
         for task in tasks:
             found = problems_of(service, task)
             problems += found + (timeline_of(service, task) if found else [])
@@ -472,7 +472,7 @@ def main():
         if not agents:
             problems.append("no agent logged anything, so nothing could be checked with their log")
         print("agents:", {w: sum(1 for a in agents if a[1] == w) for w in ("start", "prompt", "done")})
-        said = {w: answers.count(w) for w in ("is cancelled", "was over before", "held; nothing", "is recorded", "Error")}
+        said = {w: answers.count(w) for w in ("is cancelled", "had finished before", "paused; nothing", "is sent", "Error")}
         print(f"{len(service.told)} times something was typed:", said)
     finally:
         service.remove()

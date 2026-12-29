@@ -129,14 +129,14 @@ def check_all(factory, service, base):
     check("start answers the id", code == 0 and "id" in answer and "definition" in answer, (code, answer))
     started = answer.get("id", "none")
     code, out, err = factory("watch", started)
-    check("watch of a task ends with it", code == 0 and "completed" in out, (code, out, err))
+    check("watch of a task ends with it", code == 0 and is_done(out), (code, out, err))
     name = str(service.events(started)[0]["data"].get("number", "none"))
     end = time.time() + 20
-    while f"{name}  is completed" not in read(told.name) and time.time() < end:
+    while f"{name}  is done" not in read(told.name) and time.time() < end:
         time.sleep(0.5)
     out = read(told.name)
     check("watch follows a task from its start to its end",
-          f"{name}  is new: say hello" in out and f"{name}  is completed" in out, out)
+          f"{name}  is new: say hello" in out and f"{name}  is done" in out, out)
     code, out, err = factory("diff", started)
     check("diff works for a task that is over", code == 0, (code, out, err))
     code, out, err = factory("open", name)
@@ -155,9 +155,9 @@ def check_all(factory, service, base):
     factory.await_status("h-444444", "held")
     code, out, err = factory("status")
     long = [line for line in out.split("\n") if len(line) > 80]
-    check("status shows the tasks in 80 columns", code == 0 and "gate ok asks" in out and not long,
+    check("status shows the tasks in 80 columns", code == 0 and "asks ok (question " in out and not long,
           (code, out, err))
-    check("status begins with how much waits", out.startswith("3 things wait for you\n"), out)
+    check("status begins with how much waits", out.startswith("3 things need you\n"), out)
     code, answer = factory.json("start", "look at it", "--after", "g-111111")
     waiting = answer.get("id", "none")
     task = factory.await_status(waiting, "waiting")
@@ -167,7 +167,7 @@ def check_all(factory, service, base):
           (code, answer, task, out, err))
     code, out, err = factory("retry", waiting, "--without", "g-111111")
     code2, out2, err2 = factory("watch", waiting)
-    check("retry --without lets it go on", code == 0 and "no longer waits" in out and "completed" in out2,
+    check("retry --without lets it go on", code == 0 and "continues without g-111111" in out and is_done(out2),
           (code, out, err, code2, out2, err2))
     code, out, err = factory("start", "p2", "--after", "nope")
     check("start --after refuses an unknown task", code == 1 and "there is no task 'nope'" in err, (code, out, err))
@@ -191,11 +191,11 @@ def check_all(factory, service, base):
     code, out, err = factory("stop", "g-111111")
     code2, out2, err2 = factory("stop", "g-111111", "--withdraw")
     check("a stop after the stage is recorded, and can be taken back",
-          code == 0 and "once its gate is answered" in out and code2 == 0 and "goes on as before" in out2,
+          code == 0 and "once its question is answered" in out and code2 == 0 and "won't pause" in out2,
           (code, out, err, code2, out2, err2))
 
     code, out, err = factory("back", "g-111111", "one", "Again")
-    check("a task that isn't held can't go back", code == 1 and "is not held" in err, (code, out, err))
+    check("a task that isn't held can't go back", code == 1 and "is not stuck or paused" in err, (code, out, err))
 
     code, out, err = factory("approve", "g-111111")
     check("approve needs the question or a terminal", code == 2 and "--question" in err, (code, out, err))
@@ -208,7 +208,7 @@ def check_all(factory, service, base):
     code, out = factory.typing("n", "approve", "g-111111")
     check("approve does nothing without a yes", code == 1 and "May it go on?" in out, (code, out))
     code, out = factory.typing("y", "approve", "g-111111")
-    check("approve shows the question and asks", code == 0 and "goes on" in out, (code, out))
+    check("approve shows the question and asks", code == 0 and "continues" in out, (code, out))
     code, out, err = factory("revise", "g-222222", "once", "more", "--question",
                              str((second.get("gate") or {}).get("event", 0)))
     check("revise with the question", code == 0, (code, out, err, first))
@@ -221,7 +221,7 @@ def check_all(factory, service, base):
           code == 1 and "cancel it first" in " ".join(err.split()) and os.path.exists(service.data + "/journal/h-444444.jsonl"),
           (code, out, err))
     code, out, err = factory("retry", "h-444444")
-    check("retry lets a held task go on", code == 0 and "goes on" in out, (code, out, err))
+    check("retry lets a held task go on", code == 0 and "continues" in out, (code, out, err))
     code, out = factory.typing("n", "cancel", "c-333333")
     check("cancel asks a person first", code == 1 and "for good?" in out, (code, out))
     code, out, err = factory("cancel", "c-333333")
@@ -231,10 +231,10 @@ def check_all(factory, service, base):
     factory("cancel", again)
 
     code, out, err = factory("status", "--all")
-    over = out.partition("tasks that are over")[2]
+    over = out.partition("finished tasks")[2]
     long = [line for line in out.split("\n") if len(line) > 80]
     check("status --all lists the tasks that are over",
-          code == 0 and "completed" in over and "333333  cancelled" in over and not long, (code, out, err))
+          code == 0 and "  done  " in over and "333333  cancelled" in over and not long, (code, out, err))
 
     check_review(factory, started)
     check_removal(factory, service, started, waiting)
@@ -252,6 +252,11 @@ def check_all(factory, service, base):
     except subprocess.TimeoutExpired:
         os.killpg(watch.pid, signal.SIGKILL)
         check("Ctrl-C ends watch", False, "still running after 10 s")
+
+
+def is_done(out):
+    """What `watch` shows: that the task ends, or that it had ended when `watch` began."""
+    return "  is done" in out or "  done  " in out
 
 
 def check_review(factory, started):
@@ -288,10 +293,10 @@ def check_removal(factory, service, started, waiting):
     code, out, err = factory("remove", started)
     check("remove needs --yes or a terminal", code == 2 and "--yes" in err and there(started)[0], (code, out, err))
     code, out = factory.typing("n", "remove", started)
-    check("remove says what goes and asks", code == 1 and "journal and workspace" in out and all(there(started)),
+    check("remove says what goes and asks", code == 1 and "full log and working copy" in out and all(there(started)),
           (code, out))
     code, out = factory.typing("y", "remove", started)
-    check("remove deletes the task", code == 0 and "is removed" in out and there(started) == [False, False],
+    check("remove deletes the task", code == 0 and "is deleted" in out and there(started) == [False, False],
           (code, out, there(started)))
     code, answer = factory.json("remove", "--over", "1d", "--yes")
     check("remove --over leaves what is younger", code == 0 and answer.get("removed") == [], (code, answer))
@@ -401,7 +406,7 @@ class MissionCheck:
         check("a killed mission goes on, with no more tasks at once than it may", 1 <= len(under) <= 2, seen)
         code, out, err = factory("status")
         check("status shows the mission and whose the tasks are",
-              code == 0 and "M1  running" in out and "M1/" in out and max(map(len, out.split("\n"))) <= 80,
+              code == 0 and "M1  in progress" in out and "M1/" in out and max(map(len, out.split("\n"))) <= 80,
               (code, out, err))
 
         name = under[0]["name"]
@@ -470,7 +475,7 @@ class MissionCheck:
         code, out = factory.typing("y", "approve", "M1")
         check("approve ends the mission", code == 0 and "is the goal reached?" in out, (code, out))
         code, out, err = factory("watch", "M1")
-        check("watch of a mission ends with it", code == 0 and "M1  completed" in out, (code, out, err))
+        check("watch of a mission ends with it", code == 0 and "M1  done" in out, (code, out, err))
         wanted = sorted([("M1", n, 1) for n in ["doc", "make", "tidy", "use"]] + [("M1", name, 2)])
         check("no task was started twice", self.created() == wanted, (self.created(), wanted))
         self.check_cancel()
