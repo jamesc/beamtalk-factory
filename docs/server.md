@@ -352,10 +352,12 @@ sudo loginctl disable-linger factory
 
 ## How sure this is
 
-`just check-server` does all of this again, on a machine with Docker, in about 8 minutes. GitHub runs it each week, and for a pull request that changes the script. The agent in it is a small
+`just check-server` does all of this again, on a machine with Docker, in about 10 minutes, and with `UBUNTU=26.04` before it on that version, in about 15. GitHub runs both each week, and the one on 24.04 for a pull request that changes the script. The agent in it is a small
 program that plays one, and the keys are made up.
 
-| | Ubuntu 24.04 in a container with systemd | A runner of GitHub, Ubuntu 24.04, with an app in Docker | A virtual machine, Ubuntu Server 24.04 |
+On Ubuntu 24.04:
+
+| | In a container with systemd | A runner of GitHub, with an app in Docker | A virtual machine, Ubuntu Server |
 |---|---|---|---|
 | `setup` twice, beside another app that has port 8630 | yes | yes | yes |
 | `kill -9` of the service, a clean stop, open tasks continue | yes | yes | yes |
@@ -368,10 +370,25 @@ program that plays one, and the keys are made up.
 | `just ci-changed` with Beamtalk's real definition and tools | no | yes | no |
 | Claude's sign-in in a container, with a made-up token | no | yes: Anthropic refused it, a stand-in took it | no |
 
-What wasn't tried:
+On Ubuntu 26.04, which has `sudo` and the usual commands in Rust, on 2026-12-29:
+
+| | In a container with systemd | A runner of GitHub, with an app in Docker | A virtual machine, Ubuntu Server |
+|---|---|---|---|
+| `setup` twice, `keys`, the service stays up, `uninstall` | yes | yes | yes, with an app in Docker |
+| `kill -9`, open tasks, update and back, backup and restore, a full disk, the nightly run | yes | no | yes |
+| Reboot | no | no | **yes, a real one** |
+| `setup` while Ubuntu's automatic updates run | no | no | yes: it waited for them |
+| A user whose `sudo` asks for a password | no | no | yes |
+| `remote` installs Tailscale, up to its sign-in | no | yes | yes |
+| Agents don't reach Docker's apps, and they weren't restarted | no | yes | yes |
+| Claude's sign-in in a container, with a made-up token | no | yes: Anthropic refused it | yes: the same |
+
+`just ci-changed` of Beamtalk and Codex's sandbox weren't tried there.
+
+What wasn't tried on either:
 
 - **A real tailnet.** `tailscale` was a program that gives the same answers, with an entry of another app in it.
 - **Real accounts**: no agent of Claude or Codex worked on a server that this script had made, and no key was a real one.
 - **A real NAS.** The share was a file system that was mounted and unmounted.
-- **A server that has been in use for years**, with a firewall such as `ufw`, or another version of Ubuntu.
+- **A server that has been in use for years**, with a firewall such as `ufw`, or a version of Ubuntu other than these two.
 - **Weeks.** The longest run was two hours.
