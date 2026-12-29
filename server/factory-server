@@ -224,7 +224,10 @@ need_ubuntu() {
     aarch64) die "ARM isn't supported yet, as Beamtalk has no release for Linux on ARM" ;;
     *) die "this is for x86_64, not for $(uname -m)" ;;
   esac
-  [ "$VERSION_ID" = 24.04 ] || ask "This was tried on Ubuntu 24.04 and not on $VERSION_ID. Go on?"
+  case "$VERSION_ID" in
+    24.04 | 26.04) ;;
+    *) ask "This was tried on Ubuntu 24.04 and 26.04, and not on $VERSION_ID. Go on?" ;;
+  esac
 }
 
 missing_packages() {
@@ -310,15 +313,31 @@ docker_ports_note() {
   done
 }
 
+# What the other apps leave, in GB: what the factory itself has now is its own already.
+free_memory() {
+  {
+    cat /sys/fs/cgroup/factory.slice/memory.stat 2>/dev/null || true
+    cat /proc/meminfo
+  } | awk '$1 == "anon" { own = $2 / 1024 } $1 == "MemAvailable:" { print int(($2 + own) / 1048576) }'
+}
+
 # How much the factory may take. Only what isn't in server.conf is worked out.
 sizes() {
   local memory
-  memory=$(awk '/^MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo)
-  [ -n "$MEMORY_GB" ] || MEMORY_GB=$((memory >= 20 ? 16 : 9))
+  memory=$(free_memory)
+  # The limit that fits what is free, for one task. With less than 4, nothing useful runs.
+  SMALLER=$((memory >= 9 ? 9 : memory > 4 ? memory : 4))
+  [ -n "$MEMORY_GB" ] || MEMORY_GB=$((memory >= 20 ? 16 : SMALLER))
   RUNS=$((MEMORY_GB >= 16 ? 2 : 1))
   MEMORY_NOTE='' DISK_NOTE=''
-  [ "$memory" -ge "$MEMORY_GB" ] || [ -e $STATE/ours ] ||
-    MEMORY_NOTE="Only $memory GB of memory are free now, and one task of Beamtalk takes up to 7."
+  if [ "$memory" -lt "$MEMORY_GB" ]; then
+    MEMORY_NOTE="Only $memory GB of memory are free now, and the factory may take $MEMORY_GB. If it takes more than is
+               free, the other apps get into trouble before its limit does anything."
+  elif [ "$MEMORY_GB" -lt 9 ]; then
+    MEMORY_NOTE="Only $memory GB of memory are free now. A task of Beamtalk takes up to 7, and if that is more than
+               the limit, the kernel ends its compiler or its tests."
+  fi
+  [ "$SMALLER" -lt "$MEMORY_GB" ] && [ "$memory" -lt "$MEMORY_GB" ] || SMALLER=''
   if [ -z "$DISK_GB" ]; then
     if mountpoint -q $SRV; then DISK_GB=0; else DISK_GB=$(($(free_gb /var/lib) * 2 / 3)); fi
     [ "$DISK_GB" -le 200 ] || DISK_GB=200
@@ -366,9 +385,37 @@ $found"
   [ -z "$DISK_NOTE" ] || die "$DISK_NOTE"
 }
 
+# A limit above what is free helps nobody. With --yes, what is written in server.conf counts.
+less_memory() {
+  local answer
+  LESS=
+  [ -n "$SMALLER" ] && [ -z "$YES" ] && [ -t 0 ] || return 0
+  say ""
+  read -r -p "Take $SMALLER GB as the limit instead of $MEMORY_GB, and one task at a time? [y/N] " answer
+  case "$answer" in y | Y | yes) ;; *) say "The limit stays at $MEMORY_GB GB."; return 0 ;; esac
+  LESS=yes MEMORY_GB=$SMALLER RUNS=1
+}
+
 cmd_look() {
   need_ubuntu
   look
+}
+
+# apt-get, once no other program changes packages. Ubuntu's automatic updates do that for minutes, mostly
+# soon after the server has started. apt-get can wait for one of its locks only, and doesn't say so.
+apt() {
+  local who said='' tries
+  for tries in $(seq 900); do
+    who=$(lslocks -rno COMMAND,PID,PATH 2>/dev/null |
+      awk '$3 ~ "^/var/(lib/dpkg|lib/apt/lists|cache/apt/archives)/lock" && !found++ { print $1 " (process " $2 ")" }') || true
+    [ -n "$who" ] || break
+    [ -n "$said" ] || say "Another program is changing packages: $who. Waiting until it is done, for up to 30 minutes ..."
+    said=yes
+    sleep 2
+  done
+  [ -z "$who" ] || die "$who still changes packages after $((tries / 30)) minutes. Enter this again once it is done"
+  # For one that begins just now.
+  apt-get -o DPkg::Lock::Timeout=600 "$@"
 }
 
 # Only what is missing. needrestart, which Ubuntu Server has, would restart services of other apps.
@@ -384,9 +431,9 @@ packages() {
 install_packages() { # packages and options; uninstall takes away what is new by this
   local before
   export NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive
-  apt-get update -q || say "not every package source could be read; going on"
+  apt update -q || say "not every package source could be read; going on"
   before=$(dpkg-query -W -f='${db:Status-Abbrev}${binary:Package}\n' | grep '^ii' | sort)
-  apt-get install -y -q --no-upgrade --no-remove "$@"
+  apt install -y -q --no-upgrade --no-remove "$@"
   comm -13 <(echo "$before") <(dpkg-query -W -f='${db:Status-Abbrev}${binary:Package}\n' | grep '^ii' | sort) |
     sed 's/^ii *//' >>$STATE/packages
 }
@@ -719,6 +766,10 @@ ERL_EPMD_PORT=$(free_port 8640)
 T
   [ -f $ETC/server.conf ] ||
     echo "# The settings of factory-server, as NAME=value. docs/server.md lists them." >$ETC/server.conf
+  if [ -n "$LESS" ]; then
+    put_setting MEMORY_GB "$MEMORY_GB" $ETC/server.conf
+    [ "$(setting FACTORY_MAX_RUNS 1)" = 1 ] || put_setting FACTORY_MAX_RUNS 1
+  fi
   for name in DISK_GB MEMORY_GB KEEP_DAYS; do
     grep -q "^$name=" $ETC/server.conf || echo "$name=${!name}" >>$ETC/server.conf
   done
@@ -743,6 +794,7 @@ cmd_setup() {
   say ""
   say "Without containers, an agent can read all that the service can, its keys too. The guide says" \
     "what else it can reach on this server."
+  less_memory
   ask "Go on?"
   mkdir -p $STATE
   only_one
@@ -1205,8 +1257,8 @@ cmd_remote() {
     download /usr/share/keyrings/tailscale-archive-keyring.gpg "$from/$release.noarmor.gpg"
     download /etc/apt/sources.list.d/tailscale.list "$from/$release.tailscale-keyring.list"
     export NEEDRESTART_SUSPEND=1
-    apt-get update -q
-    apt-get install -y -q --no-upgrade --no-remove tailscale
+    apt update -q
+    apt install -y -q --no-upgrade --no-remove tailscale
     say "Open the address that comes now on any device, and sign in:"
     tailscale up
   fi
@@ -1359,7 +1411,7 @@ cmd_uninstall() {
   ask "Remove them too? Whatever you have started to use of them goes as well."
   export NEEDRESTART_SUSPEND=1
   # shellcheck disable=SC2086
-  apt-get remove --purge -y -q $list
+  apt remove --purge -y -q $list
 }
 
 # --- Main ---
