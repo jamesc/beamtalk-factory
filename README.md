@@ -422,9 +422,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#stopping-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
-  records of format 9. An older build doesn't start with one of those in the journal directory, and says
+  records of format 9. What the issues of a task are about is in records of format 15. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|1[0-2])' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|1[0-5])' *.jsonl` there lists them.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
@@ -603,6 +603,7 @@ willow start "Fix the login page"
 willow start "Use it in the CLI" --after 12,13    # once those two are merged
 willow start "Try the new parser" --tokens 3M     # with a token budget of its own
 willow status                       # how many things wait for you, problems, and every open task
+willow status 1                     # all about one task, also what its agents weren't allowed to do
 willow status --all                 # also the tasks that are over, 25 at a time
 willow check                        # what tasks need of this machine, and what is missing
 willow budget                       # what all tasks together have used, and may use
@@ -2022,6 +2023,13 @@ and the page gives you back what you wrote.
 on, that wait for another task or a free place, and that are over. Each says how far it is. A task
 from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
+
+**What a task is about** stands beside its number on every page, in `willow status` and in the JSON API
+(`title`, `issues`, `summary`). If its text only names an issue of Linear, such as `Do BT-12`, that is the title of the issue, with
+its name as a link. A task with words of its own keeps them, with the title of the issue below. The page of the
+task also has a summary: what the first stage understood, and until then how the description of the issue begins. The service reads the issue soon after
+the start, with the key that the operator's permissions name for the tracker. The task never waits for that, and no agent is asked. A definition without
+a worker that writes to the tracker has no titles.
 
 **Configuration** (<http://127.0.0.1:8630/config>) shows what the factory does with a task, who does
 it, and what they may do. Nothing can be changed there: the definition stays in its repository. It shows
