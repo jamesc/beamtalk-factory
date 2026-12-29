@@ -500,6 +500,8 @@ earlier() {
   loginctl enable-linger factory
   useradd ann
   gpasswd -a ann factory
+  mkdir -p /etc/systemd/system/factory.service.d
+  printf '[Service]\nEnvironment=OWNERS=change\n' >/etc/systemd/system/factory.service.d/override.conf
   add_tasks t-1 g-1 g-2 g-3
   systemctl restart factory
   soon is t-1 TaskCompleted
@@ -590,6 +592,8 @@ moved_3() {
   check "who was in the group still is" sh -c 'id -nG ann | grep -qw willow'
   check "containers keep their numbers" [ "$(grep '^willow:' /etc/subuid | cut -d: -f2-)" = "$(cat /root/range)" ]
   check "and may run without a login" [ -e /var/lib/systemd/linger/willow ]
+  check "what the owner changed in the unit counts" grep -q OWNERS=change <(systemctl show -p Environment willow)
+  check "the service needs its disk" grep -q srv-factory.mount <(systemctl show -p Requires willow)
   check "folders" sh -c 'for d in /opt/willow /etc/willow /var/lib/willow-server /var/backups/willow; do [ -d $d ] && [ ! -L $d ] || exit 1; done'
   check "no unit has the old name but a link" [ "$(find /etc/systemd/system -name 'factory*' -printf '%P %l\n')" = "factory.service willow.service" ]
   check "one table in the firewall" [ "$(nft list tables | grep -c 'factory\|willow')" = 1 ]

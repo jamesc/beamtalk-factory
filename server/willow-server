@@ -685,7 +685,9 @@ install_units() {
     install -m 644 $here/moved.conf $SYSTEMD/willow.service.d/moved.conf
     # /srv/willow is a link here, and systemd looks for the disk by the path alone.
     install -d $SYSTEMD/willow-prepare.service.d
-    printf '[Unit]\nRequiresMountsFor=%s\n' $DATA >$SYSTEMD/willow-prepare.service.d/moved.conf
+    for unit in willow-prepare willow; do
+      printf '[Unit]\nRequiresMountsFor=%s\n' $DATA >$SYSTEMD/$unit.service.d/disk.conf
+    done
   fi
   slice_unit >$SYSTEMD/willow.slice
   systemctl daemon-reload
@@ -1205,7 +1207,8 @@ reached() { # step; check_server.sh ends the script there, as a power cut would
 
 swap_names() { # old, new: the directory gets the new name, and the old one leads to it, in one step
   local old=$1 new=$2
-  if [ ! -e "$old" ] && [ ! -L "$old" ]; then return 0; fi
+  # A setup that ended before it was made. The settings and the agents' view name the older one too.
+  if [ ! -e "$old" ] && [ ! -L "$old" ]; then ln -s "$(basename "$new")" "$old"; return 0; fi
   [ "$(readlink "$old")" != "$(basename "$new")" ] || return 0
   [ "$(readlink "$new")" != "$(basename "$old")" ] || return 0
   if [ -L "$new" ]; then rm "${new:?}"; fi # from a run that ended here
@@ -1239,7 +1242,12 @@ second_name() { # old user, new user: with the same number, home and groups, unt
 
 drop_name() { # old user, new user
   local old=$1 new=$2 file lines
-  id "$old" >/dev/null 2>&1 && [ "$(id -u "$old")" = "$(id -u "$new")" ] || return 0
+  if ! id "$old" >/dev/null 2>&1; then
+    # It ended here the last time.
+    [ "$(getent group "$old" | cut -d: -f3)" != "$(id -g "$new" 2>/dev/null)" ] || groupdel --force "$old" 2>/dev/null || true
+    return 0
+  fi
+  [ "$(id -u "$old")" = "$(id -u "$new")" ] || return 0
   for file in /etc/subuid /etc/subgid; do
     lines=$(sed -n "s/^$old:/$new:/p" $file 2>/dev/null) || true
     [ -z "$lines" ] || grep -q "^$new:" $file || printf '%s\n' "$lines" >>$file
@@ -1249,6 +1257,18 @@ drop_name() { # old user, new user
   userdel --force "$old" >/dev/null 2>&1 || true
   ! getent group "$old" >/dev/null || groupdel --force "$old" || true
   ! id "$old" >/dev/null 2>&1 || say "the user $old couldn't be deleted; it is a second name for $new"
+}
+
+# What the owner has set with `systemctl edit factory`, for the new units.
+own_changes() {
+  local file unit
+  for file in $SYSTEMD/factory{.service,.slice,-*}.d/*.conf; do
+    case "$file" in */view.conf | */names.conf) continue ;; esac
+    [ -e "$file" ] || continue
+    unit=$(basename "$(dirname "$file")")
+    install -d "$SYSTEMD/${unit/#factory/willow}"
+    cp -p "$file" "$SYSTEMD/${unit/#factory/willow}/"
+  done
 }
 
 OLD_TIMERS="factory-nightly.timer factory-watch.timer"
@@ -1287,7 +1307,9 @@ new_names() { # commit of a version that has this script; none if no version was
   done
   # The commands of before, but for `update` and `uninstall`.
   point /usr/local/sbin/factory-server $OPT/server/factory-server
+  own_changes
   install_units
+  sync # or a power cut could leave the units enabled, and what holds them back empty
   systemctl enable -q willow.service willow-nightly.timer willow-watch.timer
   reached units
   trap names_as_before EXIT
@@ -1346,7 +1368,7 @@ drop_old_names() {
   systemctl daemon-reload
   # Unless somebody is still at something with `run`.
   grep -q 'populated 1' /sys/fs/cgroup/factory.slice/cgroup.events 2>/dev/null || systemctl stop factory.slice 2>/dev/null || true
-  rm -f $SYSTEMD/factory.slice /run/factory-fence
+  rm -rf $SYSTEMD/factory.slice $SYSTEMD/factory.slice.d /run/factory-fence
   nft delete table inet factory_server 2>/dev/null || true
   reached old-units
   drop_name factory willow
@@ -1696,6 +1718,8 @@ cmd_uninstall() {
   say "It writes a last backup of the history first. The backups in $BACKUPS stay."
   ask "Delete the factory from this server?"
   only_one 600
+  # Or its older half would stay.
+  if [ -n "$MOVED" ] && [ -e $STATE/moving ]; then drop_old_names; fi
   [ ! -d $DATA/journal ] || [ ! -e $OPT/current ] || write_backup
   remote_off "http://127.0.0.1:$(remote_port)" || say "look at \`tailscale serve status\` yourself"
   systemctl disable -q --now willow-nightly.timer willow-watch.timer willow.service 2>/dev/null || true
@@ -1719,7 +1743,7 @@ cmd_uninstall() {
   find ${SRV:?} -mindepth 1 -delete 2>/dev/null || true
   rmdir ${SRV:?} 2>/dev/null || true
   # nftables stays: a stop of its service empties the rules of all, Docker's too.
-  list=$(sort -u $STATE/packages 2>/dev/null | grep -v '^nftables$' | xargs)
+  list=$(sort -u $STATE/packages 2>/dev/null | grep -v '^nftables$' | xargs) || true
   for unit in willow factory; do ! is_ours /usr/local/bin/$unit || rm -f /usr/local/bin/${unit:?}; done
   rm -rf ${OPT:?} ${ETC:?} /run/willow-fence /usr/local/sbin/willow-server /etc/update-motd.d/60-willow
   # Of two names one is a link, mostly the older one. The backups keep both.
