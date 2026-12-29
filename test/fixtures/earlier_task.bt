@@ -1,0 +1,71 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// EarlierTask — gives a running `Task` the state that it had with the code before `shapeVersion`
+/// 2: two slots for each kind of work, and helpers that were asked with `PendingCall send:to:`.
+Object subclass: EarlierTask
+
+  /// This is no message to the task. `TaskFixture taskFor:` sends one, which puts the slots of
+  /// before together already, so a test asks for the task only once.
+  class stateOf: task => Erlang sys get_state: task pid
+
+  class has: name in: task => Erlang maps is_key: name map: (self stateOf: task)
+
+  /// What the task does, or nil.
+  class workOf: task => Erlang maps get: #work map: (self stateOf: task)
+
+  /// It does nothing.
+  class make: task => self make: task with: [:_ :_ | #{}]
+
+  /// It has asked a helper for work of that kind. Answers the helper.
+  class make: task doing: kind =>
+    {job, call} := StageWork slots at: kind
+    self make: task asking: job by: call
+
+  /// It has a helper in the slot `job`, and what it asked that in the slot `call`. What was there
+  /// is ended.
+  class make: task asking: job by: call =>
+    self
+      make: task
+      with: [:helper :state |
+        self
+          end: (Erlang maps get: job map: state default: nil)
+          asked: (Erlang maps get: call map: state default: nil)
+        asked := PendingCall send: #work to: helper
+        (#{} at: job put: helper) at: call put: asked
+      ]
+
+  /// Its slots have what `asking` makes of a helper and the state. That runs in the task's own
+  /// process, as only that can ask for it. What the task did before is ended.
+  class make: task with: asking =>
+    helper := EarlierJob spawn
+    Erlang sys
+      replace_state: task pid
+      with: [:state |
+        work := Erlang maps get: #work map: state default: nil
+        work isNil ifFalse: [self end: work job asked: work call]
+        blank := StageWork slotNames inject: #{} into: [:acc :name | acc at: name put: nil]
+        old := Erlang maps merge: blank with: (asking value: helper value: state)
+        bare := Erlang maps without: #(#work, #__shape_version__) map1: state
+        Erlang maps merge: bare with: old
+      ]
+    (self has: #work in: task) ifTrue: [self error: "the task has got a message already"]
+    helper
+
+  class end: job asked: call =>
+    call isNil ifFalse: [call cancel]
+    job isNil ifFalse: [job kill]
+    nil
+
+  /// What a `:sync` does with a running actor once its new code is loaded.
+  class migrate: task =>
+    module := Erlang erlang binary_to_existing_atom: "bt@factory@task@task"
+    done := Erlang beamtalk_hot_reload
+      trigger_code_change: module
+      with: #(task pid)
+      with: #{#module => module}
+    done =:= {#ok, 1, #()} ifFalse: [self error: "not migrated: {done printString}"]
+    left := (StageWork slotNames select: [:name | self has: name in: task])
+    (left isEmpty and: [self has: #work in: task])
+      ifFalse: [self error: "the shape is still that of before"]
+    nil
