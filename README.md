@@ -2763,6 +2763,7 @@ You need [the dashboard on your phone](#the-dashboard-on-your-phone) first. Then
   already when you added the first phone isn't new. There are no reminders yet, and no quiet hours: use *Do Not Disturb* of the phone.
 - **A restart sends nothing twice**: `needs-you.json` in the data directory says what there was a message for. If no push service takes a message, Willow tries again
   every ten minutes, as long as something new waits.
+- **A phone that is off** or has no connection gets the message afterwards, for up to three days. It may be answered by then.
 - **What it can't say** is that the service or the server is down.
 - **What others see.** The message goes through Google (Chrome), Mozilla (Firefox) or Apple (Safari). It is encrypted, so they learn only
   when your phone gets one. It never says what it is about, as it stands on the lock screen. The phone needs Tailscale to open the page, not

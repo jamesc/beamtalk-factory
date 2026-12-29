@@ -55,7 +55,7 @@ What is new in the inbox is the reason, so the phone and the inbox agree.
 - **Two minutes first.** What you answer in that time isn't sent, and what else comes becomes the same message. After a message there is none for 15 minutes.
 - **Quiet hours,** if you set them. When they end, there is one message if something still waits.
 - **A reminder** after 4 hours without an answer, then one each day.
-- **Once it is answered,** no reminder comes, and a message that the phone hasn't got yet expires after 12 hours. One that it shows stays until you swipe it away;
+- **Once it is answered,** no reminder comes, and a message that the phone hasn't got yet expires after 12 hours (three days as long as there are no reminders, as else a phone that is off for a day would never get one). One that it shows stays until you swipe it away;
   whether opening Willow can clear it has to be tried.
 - **A restart sends nothing twice,** as Willow keeps on disk what it has sent.
 
