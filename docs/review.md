@@ -135,14 +135,16 @@ Changed    #251 Tell the coder to run the linter first (merged 4 January)
 A *benchmark* runs the same tasks with both definitions. That is the only fair comparison, and it costs all their tokens twice, about 2M for each task in our example. Neither is needed for a change that only spares a failed check.
 A change of a model, or of the order of stages, would need a benchmark.
 
+**More than 500 tasks between two looks** would leave out the oldest for good, as the next look begins where this one ended. The points then still come from the 500 newest, which is enough to see what they have in common.
+
 ## 7. A request in full
 
 Made up, from the example tasks of the report.
 
 > **Tell the coder to run the linter before it says that it is done**
 >
-> **Seen:** in 3 of 6 finished tasks (42, 44, 46) the check `just ci-changed` sent the work back. In all three the reason was an unused variable, which the linter finds in seconds. 2.3M tokens
-> were used after that, 19% of all. Some of them would have been needed anyway.
+> **Seen:** in 3 of 6 finished tasks (42, 44, 46) the check `just ci-changed` sent the work back. In all three the reason was an unused variable, which the linter finds in seconds. The tries
+> after that used 2.3M tokens, 19% of all. Some of them would have been needed anyway.
 >
 > **Changes:** one line in `workers/coder/worker.md`: run `just lint` before each commit. The coder may run it already.
 >
@@ -181,7 +183,7 @@ A number, the name of a check and a task's number are all that the evidence need
 
 ## Steps
 
-1. `look-back`: the harness `factory-review`, tasks of automations left out, the quiet end (**built**), and the earlier requests.
+1. `look-back`: the harness `factory-review`, tasks of automations left out, the earlier requests, the quiet end. **Built.**
 2. `paths` and `ask` for an automation, and the marks on top of the text.
 3. `willow check --definition`.
 4. An example with the stages, the agent and the automation.

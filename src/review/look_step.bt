@@ -5,8 +5,10 @@
 /// service itself, which looks back at finished tasks for the agent of the next stage. See
 /// `LookBack`.
 ///
-/// It only reads, and it starts no agent if there is too little to learn from. Its stage has the
-/// verdicts `found` and `quiet`.
+/// It only reads: the full logs, and the pull requests in which the factory proposed something
+/// before, with the token for pushes. The operator has allowed that for the same repository. And it
+/// starts no agent if there is too little to learn from. Its stage has the verdicts `found` and
+/// `quiet`.
 ///
 /// `problemsIn:` is what `FactoryCheck` refuses a definition for.
 typed Value subclass: LookStep
@@ -15,6 +17,10 @@ typed Value subclass: LookStep
   /// The automation whose run the task is, or "". Its own tasks aren't looked at.
   field: automation :: String = ""
   field: journalDir :: String
+  /// Such as `acme/app`: where the changes to the definition go, and so where the earlier ones are.
+  field: repository :: String
+  field: permission :: PushPermission
+  field: forge :: CodeForge
   /// Everything that has to be masked in what an agent wrote.
   field: secretNames :: List(String) = #()
   /// What the definition has written into it in place of a name; see `WorkerRun secretsWrittenIn:`.
@@ -34,13 +40,29 @@ typed Value subclass: LookStep
     found := factory isNil ifTrue: [nil] ifFalse: [factory worker: worker]
     (factory isNil or: [found isNil]) ifTrue: [^nil]
     (self isHarness: found settings harness) ifFalse: [^nil]
-    problem := self problemWith: found in: factory
+    problem := self
+      problemWith: found
+      in: factory
+      permissions: settings permissions
+      forges: settings forges
     problem isNil ifFalse: [^Result error: "agent '{worker}': {problem}"]
+    given := (WorkerRun secretsDeclaredIn: factory)
+      select: [:name | settings permissions tokenNames includes: name]
+    given isEmpty ifFalse: [^Result error: (FactoryCheck tokenRefusal: given first)]
+    repository := (WorkerRun specsOf: found in: factory) first
+    permission := settings permissions pushTo: (RepositoryName of: repository)
+    forge := settings forges at: (RepositoryName hostOf: repository)
+    // `problemWith:` has looked at both already.
+    (permission isNil or: [forge isNil])
+      ifTrue: [^Result error: "agent '{worker}' can't read {RepositoryName of: repository}"]
     Result ok: (self new: #{
       #worker => worker,
       #task => task,
       #automation => (key isNil ifTrue: [""] ifFalse: [key name]),
       #journalDir => settings journalDir,
+      #repository => (RepositoryName pathOf: repository),
+      #permission => permission,
+      #forge => forge,
       #secretNames => (WorkerRun secretsToMaskIn: factory settings: settings)
         ++ #(RunSpec claudeToken),
       #written => (SecretEnv from: (WorkerRun secretsWrittenIn: factory))
@@ -48,14 +70,19 @@ typed Value subclass: LookStep
     )
 
   /// `{worker, why}` for each worker that can't do it.
-  class problemsIn: factory :: Factory -> List(Tuple(Worker, String)) =>
+  class problemsIn: factory :: Factory
+      permissions: permissions :: AgentPermissions
+      forges: forges :: CodeForges -> List(Tuple(Worker, String)) =>
     lookers := factory workers select: [:w :: Worker | self isHarness: w settings harness]
     lookers flatMap: [:w :: Worker |
-      why := self problemWith: w in: factory
+      why := self problemWith: w in: factory permissions: permissions forges: forges
       why isNil ifTrue: [#()] ifFalse: [#({w, why})]
     ]
 
-  class problemWith: worker :: Worker in: factory :: Factory -> String | Nil =>
+  class problemWith: worker :: Worker
+      in: factory :: Factory
+      permissions: permissions :: AgentPermissions
+      forges: forges :: CodeForges -> String | Nil =>
     ((PushStep leadersIn: factory) includes: worker name) ifTrue: [
       ^"{self harness} is no agent, so its worker can't lead a blueprint or a stage with stages, or do a task by itself"
     ]
@@ -64,6 +91,17 @@ typed Value subclass: LookStep
       anySatisfy: [:a :: Automation | a stage isNil and: [a worker =:= worker name]]
     alone ifTrue: [
       ^"{self harness} is no agent, so an automation can't start its worker; let the automation begin at the `stage` of that worker"
+    ]
+    problem := PushStep
+      problemWith: worker
+      in: factory
+      permissions: permissions
+      forges: forges
+      as: self harness
+    problem isNil ifFalse: [^problem]
+    host := RepositoryName hostOf: (WorkerRun specsOf: worker in: factory) first
+    host =:= "github.com" ifFalse: [
+      ^"{self harness} looks for earlier proposals on the code host, and can do that on github.com only, so far"
     ]
     nil
 
