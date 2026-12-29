@@ -245,7 +245,7 @@ first() {
     sleep 1; curl -fsS http://127.0.0.1:2376/ && ! runuser -u factory -- curl -sS -m 5 http://127.0.0.1:2376/; s=$?; systemctl stop later; exit $s'
   check "an agent reaches the internet" as_agent "curl -sS -m 20 -o /dev/null https://github.com"
   check "another app's download arrives as a whole" whole_download
-  check "the look before a start is quick" timeout 8 factory-server prepare
+  check "the look before a start is quick" timeout 6 factory-server prepare
   check "an agent doesn't see its files" as_agent "! ls /srv/neighbour && ! ls /neighbour"
   check "nor its programs" as_agent "! ps -eo user | grep -q neighbour"
   check "an agent reaches a program of its own" as_agent "python3 -m http.server --bind 127.0.0.1 18099 >/dev/null 2>&1 & sleep 1; curl -sS -o /dev/null http://127.0.0.1:18099/; s=\$?; kill \$!; exit \$s"
