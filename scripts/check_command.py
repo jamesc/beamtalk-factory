@@ -362,13 +362,20 @@ class MissionCheck:
         write(base + "/bin/claude", held)
 
     def restart(self):
-        self.service.kill(self.pid)
+        try:
+            self.service.kill(self.pid)
+        except ProcessLookupError:
+            self.tell_why(*self.show())
+            sys.exit("the service had ended before it was killed; above is what it said")
         self.up()
 
     def up(self):
         self.pid = self.service.start()
         end = time.time() + 40
-        while self.factory("status")[0] != 0 and time.time() < end:
+        while self.factory("status")[0] != 0:
+            if time.time() > end:
+                self.tell_why(*self.show())
+                sys.exit("the service did not answer within 40 seconds; above is what it said")
             time.sleep(0.2)
 
     def show(self):

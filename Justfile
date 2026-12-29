@@ -67,6 +67,10 @@ check-home-page: build
 check-phone-page: build
     node scripts/check_phone_page.js
 
+# Open the inbox in a browser, with a stand-in for the agent. Needs Playwright.
+check-live-inbox: build
+    node scripts/check_live_inbox.js
+
 # Check formatting
 fmt:
     beamtalk fmt-check

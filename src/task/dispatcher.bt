@@ -9,7 +9,9 @@
 ///   edit a moment ago counts. It answers the new task's id once `TaskCreated` is
 ///   on disk.
 /// - **Slots.** At most `maxRuns` tasks run an agent at a time; the others
-///   queue, the oldest first. A task that waits or is held has no slot.
+///   queue, the oldest first. A task that waits or is held has no slot. Of those that have
+///   one, at most `maxChecks` have it for a check, as a check can keep all cores busy. One that
+///   has to wait for that gives its slot to others meanwhile.
 /// - **Crashes.** A task whose actor crashes is started again after a backoff
 ///   and goes on from its journal. After `maxCrashes` crashes in a row it is
 ///   held: `retry:` starts it again.
@@ -1083,7 +1085,14 @@ typed Server subclass: Dispatcher
         |> withAction: ServerAdvice lookInTheLog
         |> withCause: #other
     ]
-    blank
+    ((self.queue includes: id) and: [self waitsForCheck: id])
+      ifTrue: [blank withReason: self checksAreBusy]
+      ifFalse: [blank]
+
+  checksAreBusy -> String =>
+    most := self.settings maxChecks
+    what := most =:= 1 ifTrue: ["1 check runs"] ifFalse: ["{most} checks run"]
+    "{what} at the same time at most (FACTORY_MAX_CHECKS)"
 
   checkOpen: id :: String selector: selector :: Symbol -> Nil =>
     state := self.journal task: id
@@ -1135,7 +1144,8 @@ typed Server subclass: Dispatcher
   wantSlot: id :: String harness: harness :: String retried: retried :: Boolean -> Nil =>
     self keep: id as: ((self entry: id) withHarness: harness)
     self pausesNow: (self.pauses wants: id harness: harness retried: retried)
-    (self isBlocked: id) ifTrue: [self.running := self.running reject: [:r | r =:= id]]
+    ((self isBlocked: id) or: [self waitsForCheck: id])
+      ifTrue: [self.running := self.running reject: [:r | r =:= id]]
     ((self.queue includes: id) or: [self.running includes: id])
       ifFalse: [self.queue := (self.queue add: id) sort]
     (self.running includes: id) ifTrue: [self grant: id]
@@ -1148,13 +1158,28 @@ typed Server subclass: Dispatcher
     self dispense
 
   dispense -> Nil =>
-    free := self.settings maxRuns - self.running size
-    free <= 0 ifTrue: [^nil]
-    ready := (self.queue reject: [:id | self isBlocked: id]) take: free
+    ready := #()
+    self.queue do: [:id |
+      isFree := self.running size < self.settings maxRuns
+      (isFree and: [((self isBlocked: id) or: [self waitsForCheck: id]) not]) ifTrue: [
+        ready := ready add: id
+        self.running := self.running add: id
+      ]
+    ]
+    ready isEmpty ifTrue: [^nil]
     self.queue := self.queue reject: [:id | ready includes: id]
-    self.running := self.running ++ ready
     ready do: [:id | self grant: id]
     nil
+
+  /// Whether the next thing that the task `id` does is a check, and as many as may are running.
+  waitsForCheck: id :: String -> Boolean =>
+    (self isForCheck: id) and: [
+      others := self.running select: [:r | r =/= id and: [self isForCheck: r]]
+      others size >= self.settings maxChecks
+    ]
+
+  isForCheck: id :: String -> Boolean =>
+    (self entry: id) harness =:= CheckStep slotName
 
   isBlocked: id :: String -> Boolean =>
     self.pauses blocks: id harness: (self entry: id) harness

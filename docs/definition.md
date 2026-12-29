@@ -1,0 +1,177 @@
+# Writing `factory.yaml`
+
+A definition says which stages a task goes through, and what has to be true before it goes on. It is the
+file `factory.yaml`, with a directory `workers` beside it that has a `worker.md` for each agent. The format is the Open Factory
+Spec. Whatever only Willow knows stands under `x-willow`, and other tools ignore it.
+
+`willow check` says what is wrong in a definition, and where.
+
+## The smallest one
+
+One agent, one command. The task is over once `just test` has passed. If it fails, the agent gets the output and goes on.
+
+```yaml
+schemaVersion: "0.2.0"
+name: smallest
+repositories:
+  - {owner: acme, name: shelf}
+workerDefaults:
+  harness: {type: claude-code, model: sonnet}
+blueprint:
+  worker: foreman
+  start: {to: work}
+  stages:
+    work:
+      worker: foreman
+      prompt: Do what the task says, with tests, and commit it.
+      x-willow:
+        exitChecks: [just test]
+      to: end
+```
+
+The commit stays in the working copy of the task, as nothing here pushes it.
+
+## The parts of a stage
+
+This is also their order in time. A stage has only those that it needs.
+
+| Part | Key | What happens |
+|---|---|---|
+| Entry checks | `entryChecks` | Commands that have to pass before the agent begins. |
+| Work | `worker`, `prompt` | The agent does what the prompt says. `outputs` says what it hands on. |
+| Questions | `gates` with `when` | The agent asks you if it finds that the `when` is so. |
+| Exit checks | `exitChecks` | What has to pass before the task moves on. |
+
+`to` says where the task goes next. `end` ends it.
+
+## With a pull request and a review
+
+The foreman reads each result before it counts, so it does no stage itself. Willow pushes, not an agent.
+
+```yaml
+schemaVersion: "0.2.0"
+name: reviewed
+repositories:
+  - {owner: acme, name: shelf}
+workerDefaults:
+  harness: {type: claude-code, model: sonnet}
+blueprint:
+  worker: foreman
+  start: {to: build}
+  stages:
+    build:
+      worker: coder
+      prompt: Do what the task says, with tests, and commit it. Don't push.
+      gates:
+        unclear:
+          when: The task can be read in two ways.
+          prompt: What is meant?
+          outputs: The answer, or that the task is dropped.
+          x-willow:
+            buttons: [Drop the task.]
+      to:
+        - stage: open
+          when: It is done and committed.
+          x-willow: {result: done}
+        - stage: end
+          when: You drop the task.
+          x-willow: {result: dropped, onlyAfter: unclear}
+      x-willow:
+        checkAs: commits
+        foremanAlsoChecks: Is there a test for each thing that changed?
+        entryChecks: [just build]
+        exitChecks:
+          - {run: just test, timeout: 20m}
+
+    open:
+      worker: publisher
+      prompt: Push the branch, and open the pull request if there is none yet.
+      to:
+        - stage: review
+          when: It was pushed.
+          x-willow: {result: pushed}
+        - stage: end
+          when: You want no pull request.
+          x-willow: {result: declined}
+        - stage: build
+          when: It was not pushed, as something has to change first.
+          x-willow: {result: not-pushed}
+
+    review:
+      worker: reviewer
+      prompt: Look for mistakes in the commits of the pull request. Change nothing.
+      to:
+        - stage: end
+          when: There is no mistake that has to be fixed.
+          x-willow: {result: good}
+        - stage: build
+          when: There is a mistake that has to be fixed.
+          x-willow: {result: needs-changes, returnsFindings: true}
+        - stage: end
+          when: The pull request is merged.
+          x-willow: {asSoonAs: merged}
+      x-willow:
+        checkAs: findings
+        exitChecks:
+          - waitFor: [pipeline, review, no-conflict]
+            otherwise: build
+            timeout: 72h
+```
+
+`publisher` has the harness `factory-push`. What it may push to, and whether you are asked before, is in the
+[permissions](../README.md#pushing-finished-work), as are the commands that a check may run.
+
+### Results
+
+A result is the name of a way in `to`. The agent picks one of them, or asks one of the questions. It can always say `stuck`, and then the
+task needs you. If one stage of an agent has results, each stage that the same task can come to needs them.
+
+- **`onlyAfter`** closes a way until you have answered that question. With a list, an answer to any of them opens it.
+- **`asSoonAs: merged`** is a way that Willow takes itself, once the pull request is merged. The stage needs a check that waits for the pull request, or a question that
+  is open meanwhile.
+- **`returnsFindings: true`** marks the result that hands back mistakes. A stage with `checkAs: findings` has exactly one result with it, and
+  exactly one other that the agent can give without asking you. If the foreman finds that a mistake is none, Willow changes the one into the other.
+- **A stage that pushes** has the results `pushed`, `declined` and `not-pushed`. Willow picks them.
+- **A stage with stages of its own** takes over the result of its last one. Its ways say where each leads.
+
+### What is looked at before a result counts
+
+`checkAs` says what Willow looks at. Then the foreman compares the result with the task, and `foremanAlsoChecks` is one more question
+for it. The exit checks come after that.
+
+| `checkAs` | Willow looks whether |
+|---|---|
+| `task` | the commit or pull request that is said to have it already is there, and the issue that is said to be the same is open |
+| `plan` | the files that the plan changes or deletes are there, and those that it adds aren't yet |
+| `commits` | there is a new commit, and nothing is left uncommitted |
+| `findings` | the files with mistakes are there, and the result fits the mistakes |
+| `text` | nothing |
+
+## What Willow can't do yet
+
+`ofs` knows these, and `willow check` refuses them:
+
+- `updateIssue` on a way. A stage of its own can [write to the issue](../README.md#writing-to-the-tasks-issue).
+- `waitFor` with only some of `pipeline`, `review` and `no-conflict`.
+- A question without `when` on a stage with results. Put it on a stage of its own.
+
+## The older form
+
+The table `x-willow: result:` with `verdicts` goes on working, and so do its keys. One stage can't mix both forms, but the stages of
+one definition can differ.
+
+| Older | Now |
+|---|---|
+| `result: verdicts:` on the stage | `result` on each way in `to` |
+| `after` | `onlyAfter` |
+| a verdict that leads to `gate:<name>` | nothing: each question with `when` is one |
+| `gives`, `ask` | `checkAs`, `foremanAlsoChecks` |
+| `checks` of a verdict | `exitChecks` of the stage |
+| `pullRequest: green` | `waitFor: [pipeline, review, no-conflict]` |
+| `whenMerged` | `asSoonAs: merged` on the way |
+| `answers` | `buttons` |
+| the verdicts `clean` and `mend` | names of your own, and `returnsFindings: true` |
+| the verdict `refused` of a push | `not-pushed` |
+
+**Update the running factory before its definition.** An older one refuses the new keys. It also refuses a task that began with some of
+them, so finish such tasks before you go back.
