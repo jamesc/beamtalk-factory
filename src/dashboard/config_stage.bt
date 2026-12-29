@@ -59,10 +59,48 @@ typed Object subclass: ConfigStage
     nested := inner isNil ifTrue: [""] ifFalse: [self listOf: inner in: (s at: "label")]
     fold := ConfigFold
       name: (s at: "label")
-      facts: #(s at: "worker", self leadsTo: s in: whole)
+      facts: #(s at: "worker", self checkedIn: s, self leadsTo: s in: whole)
       id: ""
       body: "<p>{self whoDoes: s}</p>{text}<dl>{(self rowsOf: s in: whole) join: ""}</dl>{nested}"
     "<li>{fold}</li>"
+
+  /// What has to be right around the work of `s` and its parts, or "": `4 checks`,
+  /// `pull request green`. It is no state, so it has no sign that looks like one.
+  class checkedIn: s :: Dictionary(String, Dynamic) -> String =>
+    checks := (self countChecks: s) match: [
+      0 -> #();
+      1 -> #("1 check");
+      n -> #("{n} checks")
+    ]
+    pulls := (self pullsIn: s) collect: [:word :: String | "{word} green"]
+    checks ++ (self once: pulls) |> join: ", "
+
+  /// A command that several results of a stage need is one check.
+  class countChecks: s :: Dictionary(String, Dynamic) -> Integer =>
+    entry :: List(Dictionary) := s at: "entryChecks"
+    own :: List(Dictionary) := s at: "exitChecks"
+    all := own ++ (self verdictsOf: s |> flatMap: [:v | v at: "checks"])
+    later := all
+      inject: #()
+      into: [:seen :c | (seen includes: c) ifTrue: [seen] ifFalse: [seen ++ #(c)]]
+    entry size + later size + (self partsIn: s
+      |> inject: 0 into: [:sum :part | sum + (self countChecks: part)]
+    )
+
+  /// What the hosts call the pull requests that it or a part of it waits for.
+  class pullsIn: s :: Dictionary(String, Dynamic) -> List(String) =>
+    waits := #(s at: "pullRequestCheck")
+      ++ (self verdictsOf: s |> collect: [:v | v at: "pullRequestCheck"])
+    own := waits reject: [:p | p isNil] |> collect: [:p | "{p at: "word"}"]
+    own ++ (self partsIn: s |> flatMap: [:part | self pullsIn: part])
+
+  class verdictsOf: s :: Dictionary(String, Dynamic) -> List(Dictionary(String, Dynamic)) =>
+    result := s at: "result"
+    result isNil ifTrue: [#()] ifFalse: [result at: "verdicts"]
+
+  class partsIn: s :: Dictionary(String, Dynamic) -> List(Dictionary(String, Dynamic)) =>
+    inner := s at: "inner"
+    inner isNil ifTrue: [#()] ifFalse: [inner at: "stages"]
 
   /// In a few words where it goes on after `s`, whatever the reason:
   /// `→ plan, asks you, the task ends`.
@@ -104,9 +142,7 @@ typed Object subclass: ConfigStage
     push := s at: "push"
     issue := s at: "issue"
     result := s at: "result"
-    verdicts :: List(Dictionary(String, Dynamic)) := result isNil
-      ifTrue: [#()]
-      ifFalse: [result at: "verdicts"]
+    verdicts := self verdictsOf: s
     checks :: List(Dictionary) | Nil := self shared: "checks" of: verdicts
     pull := self shared: "pullRequestCheck" of: verdicts
     before := checks isNil ifTrue: [s at: "exitChecks"] ifFalse: [checks ++ (s at: "exitChecks")]
@@ -127,20 +163,32 @@ typed Object subclass: ConfigStage
     outputs := (self isIn: inner output: (s at: "outputs")) ifTrue: [nil] ifFalse: [s at: "outputs"]
     reader := (self isOfService: s) ifTrue: [""] ifFalse: ["for the agent"]
     rows := #(
-      {"Checks before starting", "", self checks: (s at: "entryChecks")},
+      {
+        "Checks before starting",
+        "the service runs them",
+        self checks: (s at: "entryChecks") then: [:one | self ifNotReady: one]
+      },
       {"Instructions", reader, self text: (s at: "prompt")},
       {"Input", reader, self text: (s at: "inputs")},
       {"Output", reader, self text: outputs},
       {"Pushes", "", push isNil ifTrue: [""] ifFalse: [self push: push]},
       {"Updates in Linear", "", issue isNil ifTrue: [""] ifFalse: [self issue: issue]},
-      {"Checks before moving on", "", self checks: before},
-      {"Waits for", "", waits isNil ifTrue: [""] ifFalse: [self pull: waits in: whole]},
+      {
+        "Checks before moving on",
+        "the service runs them",
+        self checks: before then: [:one | self ifWrong: one in: s]
+      },
+      {
+        "Waits for",
+        "no agent runs meanwhile",
+        waits isNil ifTrue: [""] ifFalse: [self pull: waits in: whole]
+      },
       {
         "Results",
         (result notNil and: [(result at: "gives") notNil])
           ifTrue: ["the agent gives one"]
           ifFalse: [""],
-        result isNil ifTrue: [""] ifFalse: [self result: result of: own in: whole]
+        result isNil ifTrue: [""] ifFalse: [self result: result of: own at: s in: whole]
       },
       {"Asks you", "", asks isEmpty ifTrue: [""] ifFalse: ["<ul>{asks join: ""}</ul>"]},
       {"Then", "", result isNil ifTrue: [self nextOf: (s at: "next") in: whole] ifFalse: [""]},
@@ -179,6 +227,7 @@ typed Object subclass: ConfigStage
 
   class result: r :: Dictionary(String, Dynamic)
       of: verdicts :: List(Dictionary(String, Dynamic))
+      at: s :: Dictionary(String, Dynamic)
       in: whole :: String -> String =>
     ask := (r at: "ask") ifNil: [""]
     more := ask isEmpty ifTrue: [""] ifFalse: [" The foreman is also asked:{self quote: ask}"]
@@ -187,11 +236,13 @@ typed Object subclass: ConfigStage
       ifFalse: [
         "<div class=""muted"">It counts once the service and then the foreman have checked it.{more}</div>"
       ]
-    ways := self together: (verdicts collect: [:v | self verdict: v in: whole])
+    ways := self together: (verdicts collect: [:v | self verdict: v of: s in: whole])
     "{self ways: ways}{looks}"
 
-  /// A result: its name, where it leads, its condition, and what else has to be right for it.
+  /// A result of the stage `s`: its name, where it leads, its condition, and what else has to be
+  /// right for it.
   class verdict: v :: Dictionary(String, Dynamic)
+      of: s :: Dictionary(String, Dynamic)
       in: whole :: String -> Tuple(String, String, String, String) =>
     gate := (v at: "gate") ifNil: [""]
     after := (v at: "after") ifNil: [""]
@@ -204,10 +255,12 @@ typed Object subclass: ConfigStage
       ifFalse: [
         "<span class=""muted"">, only after your answer to <b>{Html text: after}</b></span>"
       ]
-    checks := self checks: (v at: "checks")
+    checks := self checks: (v at: "checks") then: [:one | self ifWrong: one in: s]
     first := checks isEmpty
       ifTrue: [""]
-      ifFalse: ["<div class=""muted"">Checks before moving on:</div>{checks}"]
+      ifFalse: [
+        "<div class=""muted"">Checks before moving on with this result, the service runs them:</div>{checks}"
+      ]
     waits := pull isNil
       ifTrue: [""]
       ifFalse: ["<div class=""muted"">Waits for {self pull: pull in: whole}</div>"]
@@ -267,13 +320,30 @@ typed Object subclass: ConfigStage
   class quote: text :: String -> String =>
     "<div class=""text quote"">{Html text: text trim}</div>"
 
-  class checks: checks :: List(Dictionary) -> String =>
+  /// If one of the checks before starting doesn't pass. Agents of other stages may have worked.
+  /// `one` is what a check is called in it, as in the next one.
+  class ifNotReady: one :: String -> String =>
+    "If {one} fails or takes too long, the task waits for you. No agent has begun here yet."
+
+  /// If one of the checks before moving on from `s` doesn't pass; see `BlueprintWalk checkEnded:`.
+  class ifWrong: one :: String in: s :: Dictionary(String, Dynamic) -> String =>
+    again := (s at: "inner") isNil
+      ifTrue: ["the {Html text: (s at: "worker")} gets the output and tries again"]
+      ifFalse: ["the parts begin again, and their agents get the output"]
+    "If {one} fails, {again}. After {BlueprintWalk maxFailedChecks} failures in a row, or if {one} takes too long, the task waits for you."
+
+  /// The commands, one to a line, and what follows if one of them doesn't pass.
+  class checks: checks :: List(Dictionary) then: next :: Block(String, String) -> String =>
     lines := checks collect: [:c |
-      in := c at: "in"
+      in := c at: "place"
       place := in isNil ifTrue: [""] ifFalse: [" in {Html text: in}"]
       "<li><code>{Html text: (c at: "run")}</code>{place}, at most {c at: "limit"}</li>"
     ]
-    lines isEmpty ifTrue: [""] ifFalse: ["<ul>{lines join: ""}</ul>"]
+    lines isEmpty
+      ifTrue: [""]
+      ifFalse: [
+        "<ul>{lines join: ""}</ul><p>{next value: (lines size =:= 1 ifTrue: ["it"] ifFalse: ["one"])}</p>"
+      ]
 
   class text: value :: String | Nil -> String =>
     text := value ifNil: [""]
@@ -318,13 +388,13 @@ typed Object subclass: ConfigStage
   class pull: p :: Dictionary(String, Dynamic) in: whole :: String -> String =>
     otherwise := p at: "otherwise"
     back := otherwise isNil
-      ifTrue: ["If it isn't, the way on is chosen as below."]
+      ifTrue: ["If it isn't, the next stage is picked from the ways on."]
       ifFalse: ["If it isn't → {self target: otherwise in: whole}."]
     way := (p at: "whenMerged" ifAbsent: [nil]) ifNil: [""]
     merged := way isEmpty
       ifTrue: [""]
       ifFalse: [" If it is merged meanwhile → {self target: way in: whole}."]
-    "its {p at: "word"} to be green, for at most {p at: "limit"}. {back}{merged}"
+    "its {p at: "word"} to be green, for at most {p at: "limit"}. {back} After {PullWait maxRounds} times in a row that it isn't, or if the time is over, the task waits for you.{merged}"
 
   /// A question to a person, when it is asked, and what can be said to it. `isSaid` is whether the
   /// condition stands at the result that leads to it.
