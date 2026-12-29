@@ -182,7 +182,7 @@ def check_all(factory, service, base):
     code, out, err = factory("tell", "g-111111", "approved")
     told = [e["data"]["text"] for e in service.events("g-111111") if e["kind"] == "InstructionGiven"]
     check("what a task is told is recorded, and is no answer at a gate",
-          code == 0 and "is told" in out and told == ["approved"]
+          code == 0 and "has your instruction" in out and told == ["approved"]
           and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out, err, told))
 
     code, out, err = factory("ask", "g-111111", "approved?")
@@ -204,8 +204,8 @@ def check_all(factory, service, base):
     code, out, err = factory("approve", "g-111111")
     check("approve needs the question or a terminal", code == 2 and "--question" in err, (code, out, err))
     code, out = factory.typing("Is it done?", "approve", "g-111111")
-    check("a question typed at the prompt is answered and decides nothing",
-          code == 1 and "Nothing is decided" in out and "turn " in out
+    check("a question typed at the prompt is answered, and the gate stays open",
+          code == 1 and "question above is still open" in out and "turn " in out
           and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out))
     code, out, err = factory("answer", "g-111111", "yes", "--question", "1")
     check("an answer to another question is refused", code == 1, (code, out, err))
@@ -299,7 +299,7 @@ def check_removal(factory, service, started, waiting):
     code, out, err = factory("remove", started)
     check("remove needs --yes or a terminal", code == 2 and "--yes" in err and there(started)[0], (code, out, err))
     code, out = factory.typing("n", "remove", started)
-    check("remove says what goes and asks", code == 1 and "full log, the logs of its agents and working copy" in out and all(there(started)),
+    check("remove says what goes and asks", code == 1 and "full log, the sessions of its agents and working copy" in out and all(there(started)),
           (code, out))
     code, out = factory.typing("y", "remove", started)
     check("remove deletes the task", code == 0 and "is deleted" in out and not any(there(started)),
