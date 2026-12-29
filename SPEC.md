@@ -334,10 +334,10 @@ InstructionPassedOn  stage, run id, the instructions that its next turn has; bef
 QuestionAsked     text, who, through: what a person asked about the task
 QuestionPassedOn  question, run id; before each time that it is sent to an agent
 QuestionAnswered  question, result (answered or failed), text, usage, backend
-StopAsked         stage, who, through: a person wants the task held once that stage is over
+StopAsked         stage, who, through: a person wants the task held once that stage is over, or with `now` at once
 StopEnded         how (withdrawn or went on), who, through
 WentBack          from, to, reason, who, through: a person sent the held task back to a stage
-TurnCut           runId, usage, stage, purpose: a turn was ended since it went far over the budget; usage is the least it used
+TurnCut           runId, usage, stage, purpose: a turn was ended since it went far over the budget, or with `paused` since a person paused the task at once; usage is the least it used
 TokensAllowed     limit, more, who, through: a person gave the task more tokens, so its budget is limit in all
 TaskCompleted     outcome
 TaskFailed        reason
@@ -414,6 +414,9 @@ turn, and never waits for that.
 stage or end the task, and nowhere else, so gates and routing come first and nothing is cut off. A retry of that hold
 writes `StopEnded` and allows nothing else; a retry of any other hold leaves the wish as it is. Both survive a crash,
 since the hold follows from the events.
+
+With `now` the walk answers that hold wherever it is, except while a question is open. The task then ends the turn or
+the check under way, and a retry begins it again. A push or a change of an issue that has begun comes to its end first.
 
 **Going back** (`WentBack`) is a transition that a person chose. It is possible only while the task is held and no question
 is open, to a stage that was entered, in the scope that the task is in or one around it (`backStages`). The stage is
