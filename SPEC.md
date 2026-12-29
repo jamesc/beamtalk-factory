@@ -1099,6 +1099,18 @@ the JSON (`ReviewText`).
 
 It takes about 7 ms for a task of 150 kB, so 2 seconds for 300 of them. More than 500 are left out, the oldest first.
 
+**For an agent that proposes a change.** A worker with `harness.type: factory-review` stands for the service, as with `factory-push`. Its stage
+looks back at the finished tasks and has to have a `result` with two verdicts: `found`, and `quiet`, from which no agent has to start. An
+automation can begin there with `stage:`, and nothing else in the blueprint has to lead there. See [docs/review.md](docs/review.md).
+
+- **What it takes.** The tasks that ended since the last look, and at least the last ten. Fewer than 5 new ones are too few. Tasks of automations are left out, but for those that a
+  label started: these are about an issue. The last look is that of the last completed task of the same automation, whose outputs have `looked: {until, tasks}`; nothing else keeps it.
+- **What it hands over.** The points that at least 3 tasks have in common (`ReviewPoint`), the ways back with the most tokens first, each with a name such as `back/check/just ci` and up
+  to 4 entries of the full logs behind it. That is the text of the stage, up to 32,000 characters. The next agent gets it if its stage declares `inputs`, and the foreman with the work that goes by it. It isn't a file in the
+  workspace: that is made anew when the first agent starts, and an agent could change it.
+- **What others wrote.** Each line of an entry begins with `| `. Keys and what the service knows as a secret are masked before anything is cut, and control characters are replaced.
+- `LookJob` does it in a process of its own and only reads, so after a crash it is done again. If it fails, the task waits and tries again, and is held at last. It never goes on without having looked.
+
 ### Blueprint execution
 
 The runtime drives the graph. The agent supplies judgment only.

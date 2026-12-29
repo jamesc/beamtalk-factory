@@ -1,0 +1,78 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LookStep — a worker of the definition with the harness `factory-review`: not an agent, but the
+/// service itself, which looks back at finished tasks for the agent of the next stage. See
+/// `LookBack`.
+///
+/// It only reads, and it starts no agent if there is too little to learn from. Its stage has the
+/// verdicts `found` and `quiet`.
+///
+/// `problemsIn:` is what `FactoryCheck` refuses a definition for.
+typed Value subclass: LookStep
+  field: worker :: String
+  field: task :: String
+  /// The automation whose run the task is, or "". Its own tasks aren't looked at.
+  field: automation :: String = ""
+  field: journalDir :: String
+  /// Everything that has to be masked in what an agent wrote.
+  field: secretNames :: List(String) = #()
+  /// What the definition has written into it in place of a name; see `WorkerRun secretsWrittenIn:`.
+  field: written :: SecretEnv = (SecretEnv from: #{})
+
+  class harness -> String => "factory-review"
+
+  class isHarness: harness :: Harness | Nil -> Boolean =>
+    harness notNil and: [harness type =:= self harness]
+
+  /// The step of `worker` in `task`; nil if that worker is no such one.
+  class of: worker :: String
+      in: factory :: Factory | Nil
+      task: task :: String
+      run: key :: AutomationKey | Nil
+      settings: settings :: FactorySettings -> Result(LookStep, String) | Nil =>
+    found := factory isNil ifTrue: [nil] ifFalse: [factory worker: worker]
+    (factory isNil or: [found isNil]) ifTrue: [^nil]
+    (self isHarness: found settings harness) ifFalse: [^nil]
+    problem := self problemWith: found in: factory
+    problem isNil ifFalse: [^Result error: "agent '{worker}': {problem}"]
+    Result ok: (self new: #{
+      #worker => worker,
+      #task => task,
+      #automation => (key isNil ifTrue: [""] ifFalse: [key name]),
+      #journalDir => settings journalDir,
+      #secretNames => (WorkerRun secretsToMaskIn: factory settings: settings)
+        ++ #(RunSpec claudeToken),
+      #written => (SecretEnv from: (WorkerRun secretsWrittenIn: factory))
+    }
+    )
+
+  /// `{worker, why}` for each worker that can't do it.
+  class problemsIn: factory :: Factory -> List(Tuple(Worker, String)) =>
+    lookers := factory workers select: [:w :: Worker | self isHarness: w settings harness]
+    lookers flatMap: [:w :: Worker |
+      why := self problemWith: w in: factory
+      why isNil ifTrue: [#()] ifFalse: [#({w, why})]
+    ]
+
+  class problemWith: worker :: Worker in: factory :: Factory -> String | Nil =>
+    ((PushStep leadersIn: factory) includes: worker name) ifTrue: [
+      ^"{self harness} is no agent, so its worker can't lead a blueprint or a stage with stages, or do a task by itself"
+    ]
+    // One that begins at a stage has the worker of that.
+    alone := factory automations
+      anySatisfy: [:a :: Automation | a stage isNil and: [a worker =:= worker name]]
+    alone ifTrue: [
+      ^"{self harness} is no agent, so an automation can't start its worker; let the automation begin at the `stage` of that worker"
+    ]
+    nil
+
+  /// Knows the secrets as they are now. So only the process that masks has it.
+  redaction -> Redaction =>
+    named := self.secretNames flatMap: [:name :: String |
+      (SecretResolver resolve: name) match: [
+        Result ok: value -> #(value);
+        Result error: _ -> #()
+      ]
+    ]
+    Redaction hiding: named ++ self.written values values asList showing: #{}

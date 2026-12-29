@@ -1,0 +1,151 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LookJob — does one `LookStep` in a process of its own, so that its task never waits for the
+/// disk. It ends after its one answer.
+///
+/// It only reads, so doing it all again after a crash does no harm.
+///
+/// **The last look** is that of the last task of the same automation that was completed and had
+/// something to look at. If that task was cancelled, or its files were removed, the next one looks
+/// at the same tasks again.
+typed Actor subclass: LookJob
+
+  /// Answers `{#looked, outputs}`.
+  run: step :: LookStep -> Tuple =>
+    waiter := self deferReply
+    (Result tryDo: [self outputsOf: step]) match: [
+      Result ok: outputs -> waiter reply: {#looked, outputs};
+      Result error: e -> [
+        problem :: Error := e
+        waiter replyError: problem
+      ] value
+    ]
+    self stop
+    {#none}
+
+  outputsOf: step :: LookStep -> Dictionary =>
+    dir := step journalDir
+    // Before it looks, so that the next one misses none.
+    now := Time nowMs
+    finished := FinishedTasks in: dir
+    since := self lastLookOf: step among: finished
+    ordinary := finished reject: [:pair |
+      {_, id} := pair
+      self isOwnWork: id in: dir
+    ]
+    fresh := since isNil
+      ifTrue: [ordinary]
+      ifFalse: [
+        ordinary select: [:pair |
+          {at, _} := pair
+          at >= since
+        ]
+      ]
+    fresh size < LookBack leastNew ifTrue: [^LookBack tooFew: fresh size since: since]
+    chosen := ordinary take: ((LookBack usual max: fresh size) min: ReviewApi most)
+    redaction := step redaction
+    ids := chosen collect: [:pair |
+      {_, id} := pair
+      id
+    ]
+    review := self reviewOf: ids in: dir by: redaction
+    look := LookBack new: #{
+      #review => review,
+      #points => (ReviewPoint in: review),
+      #fresh => fresh size,
+      #since => since
+    }
+    whole := look withEntries: (self entries: look places of: review in: dir by: redaction)
+    whole outputs at: "looked" put: #{"until" => now, "tasks" => ids}
+
+  /// A task that a schedule started, or a person by the name of an automation, looks after the
+  /// factory itself. One that a label started is about an issue, as any other.
+  isOwnWork: id :: String in: dir :: String -> Boolean =>
+    key := self keyOf: id in: dir
+    key notNil and: [key issue isNil]
+
+  keyOf: id :: String in: dir :: String -> AutomationKey | Nil =>
+    first := JournalReader firstOf: id in: dir
+    first isNil ifTrue: [nil] ifFalse: [AutomationKey in: first data]
+
+  /// `finished` has the last one first.
+  lastLookOf: step :: LookStep among: finished :: List(Tuple(Integer, String)) -> Integer | Nil =>
+    step automation isEmpty ifTrue: [^nil]
+    dir := step journalDir
+    finished do: [:pair |
+      {_, id} := pair
+      key := self keyOf: id in: dir
+      (key notNil and: [key name =:= step automation]) ifTrue: [
+        until := self lookedIn: id in: dir
+        until isNil ifFalse: [^until]
+      ]
+    ]
+    nil
+
+  /// Until when the task `id` has looked, or nil if it hasn't, or didn't come to its end.
+  lookedIn: id :: String in: dir :: String -> Integer | Nil =>
+    events := self eventsOf: id in: dir
+    (events isEmpty or: [events last kind =/= #TaskCompleted]) ifTrue: [^nil]
+    found :: Integer | Nil := nil
+    done := events select: [:event :: JournalEvent | event kind =:= #StageCompleted]
+    done do: [:event :: JournalEvent |
+      outputs := event data at: "outputs"
+      outputs match: [
+        #{"looked" => looked} -> found := self untilIn: looked;
+        _ -> nil
+      ]
+    ]
+    found
+
+  untilIn: looked :: JsonValue -> Integer | Nil =>
+    looked match: [
+      #{"until" => at :: Integer} -> at;
+      _ -> nil
+    ]
+
+  /// Up to the first record that can't be read.
+  eventsOf: id :: String in: dir :: String -> List(JournalEvent) =>
+    bytes := (File readBinary: (Journal pathIn: dir task: id)) unwrap
+    events :: List(JournalEvent) := #()
+    (JournalReader split: bytes) do: [:line :: Binary |
+      line size =:= 0 ifTrue: [^events]
+      (JournalEvent decode: line) match: [
+        Result ok: event -> events := events add: event;
+        Result error: _ -> ^events
+      ]
+    ]
+    events
+
+  reviewOf: ids :: List(String) in: dir :: String by: redaction :: Redaction -> Review =>
+    words := ReviewWords new: #{#redaction => redaction}
+    Review new: #{
+      #tasks => (ids sort collect: [:id :: String |
+        number := JournalReader numberOf: id in: dir
+        TaskReview of: id in: dir words: words
+          |> withName: (number isNil ifTrue: [id] ifFalse: ["{number}"])
+      ]
+      )
+    }
+
+  /// What is shown of each of `places`.
+  entries: places :: List(Tuple(String, Integer))
+      of: review :: Review
+      in: dir :: String
+      by: redaction :: Redaction -> Dictionary(Tuple(String, Integer), String) =>
+    all :: Dictionary(Tuple(String, Integer), String) := #{}
+    review tasks do: [:task :: TaskReview |
+      wanted := places select: [:place |
+        {name, _} := place
+        name =:= task name
+      ]
+      wanted isEmpty ifFalse: [
+        events := self eventsOf: task id in: dir
+        wanted do: [:place |
+          {_, n} := place
+          event := events detect: [:e :: JournalEvent | e eventId =:= n] ifNone: [nil]
+          event isNil ifFalse: [all := all at: place put: (EntryText of: event by: redaction)]
+        ]
+      ]
+    ]
+    all

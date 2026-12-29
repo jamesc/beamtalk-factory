@@ -1,0 +1,191 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the service hands to the agent that proposes a change, from the journals of made-up tasks.
+TestCase subclass: LookBackTest
+  field: dir = nil
+
+  setUp =>
+    self.dir := (File absolutePath: "target/bt-test-tmp/look-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.dir) unwrap
+    self
+
+  tearDown =>
+    File deleteAll: self.dir
+    self
+
+  /// Ends after some minutes; `n` also says how many more, so that the last one ended last.
+  task: n output: output => self task: n output: output with: [:event | event]
+
+  task: n output: output with: block =>
+    steps := ReviewBook task: n output: output waits: n refused: #()
+    {at, first} := steps first
+    ReviewBook write: #({at, block value: first}) ++ steps rest as: (self idOf: n) in: self.dir
+
+  idOf: n => "t-{n + 100}"
+
+  tasks: numbers =>
+    numbers do: [:n | self task: n output: "error: unused variable"]
+
+  /// A run of the automation `weekly`, over a day after the others.
+  look: n until: at end: end =>
+    outputs := at isNil
+      ifTrue: [#{"text" => "nothing", "verdict" => "quiet"}]
+      ifFalse: [#{"text" => "points", "verdict" => "found", "looked" => #{"until" => at}}]
+    {_, created} := ReviewBook created: n
+    ReviewBook
+      write: #(
+        {0, created forAutomation: (AutomationKey name: "weekly" cause: #schedule at: n)},
+        {2000 + n, JournalEvent stageCompleted: "look-back" outputs: outputs},
+        {0, end}
+      )
+      as: (self idOf: n)
+      in: self.dir
+
+  done => JournalEvent taskCompleted: "completed"
+
+  step =>
+    LookStep new: #{
+      #worker => "looker",
+      #task => "t-1",
+      #automation => "weekly",
+      #journalDir => self.dir
+    }
+
+  outputs =>
+    job := LookJob spawn
+    {#looked, outputs} := job run: self step
+    outputs
+
+  text => self outputs at: "text"
+
+  has: part => self assert: (self text includesSubstring: part)
+
+  // --- Whether there is something ---
+  testFewerThanFiveTasksAreTooFew =>
+    self tasks: #(1, 2, 3, 4)
+    outputs := self outputs
+    self
+      assert: (outputs at: "verdict")
+      equals: "quiet"
+    self
+      assert: (outputs at: "text")
+      equals: "Nothing is proposed this time: 4 tasks have ended so far, and it takes 5."
+    self
+      assert: (outputs includesKey: "looked")
+      equals: false
+
+  testWithoutAnyTaskItIsQuietToo =>
+    self assert: (self outputs at: "verdict") equals: "quiet"
+
+  testWhatThreeTasksShareIsAPoint =>
+    self tasks: #(1, 2, 3)
+    #(4, 5) do: [:n | self task: n output: "error: a {n}"]
+    outputs := self outputs
+    self assert: (outputs at: "verdict") equals: "found"
+    text := outputs at: "text"
+    self assert: (text includesSubstring: "Name: back/check/just ci\n")
+    self assert: (text includesSubstring: "In 5 of 5 tasks (1, 2, 3, 4, 5) the check `just ci`")
+    self assert: (text includesSubstring: "- error: unused variable (task 1, 2, 3)")
+    self assert: (text includesSubstring: "Task 1, entry 6:\n| CheckEnded\n")
+
+  testTwoTasksAreNoPoint =>
+    self tasks: #(1, 2)
+    #(3, 4, 5) do: [:n |
+      ReviewBook write: #(ReviewBook created: n, ReviewBook done) as: (self idOf: n) in: self.dir
+    ]
+    outputs := self outputs
+    self
+      assert: (outputs at: "verdict")
+      equals: "quiet"
+    self
+      assert: (outputs at: "text")
+      equals: "Nothing is proposed this time: no point is left that at least 3 of the 5 tasks have in common."
+    // It has looked all the same.
+    self assert: ((outputs at: "looked") includesKey: "until")
+
+  // --- Since the last look ---
+  testOnlyTasksSinceTheLastLookAreNew =>
+    self tasks: #(1, 2, 3, 4, 5)
+    self look: 9 until: Time nowMs end: self done
+    self has: ": 0 tasks have ended since the last look ("
+    // One that saw nothing, or was cancelled, was none.
+    self look: 9 until: nil end: self done
+    self assert: (self outputs at: "verdict") equals: "found"
+    self look: 9 until: Time nowMs end: (JournalEvent taskCancelled: "cancelled by a person")
+    self assert: (self outputs at: "verdict") equals: "found"
+
+  testTasksThatLookAfterTheFactoryAreLeftOut =>
+    self tasks: #(1, 2, 3, 4)
+    self
+      task: 5
+      output: "error: x"
+      with: [:e | e forAutomation: (AutomationKey name: "other" cause: #person at: 1)]
+    self assert: (self outputs at: "verdict") equals: "quiet"
+    // One that a label started is about an issue, as any other.
+    key := AutomationKey new: #{
+      #name => "bugs",
+      #cause => #label,
+      #at => 1,
+      #issue => "EX-1",
+      #label => "go"
+    }
+    self task: 5 output: "error: x" with: [:e | e forAutomation: key]
+    self assert: (self outputs at: "verdict") equals: "found"
+
+  // --- What must not show ---
+  testKeysAndControlCharactersAreOutAndLongTextsAreCut =>
+    key := "ghp_" ++ "0123456789abcdef"
+    long := (1 to: 3000) asList collect: [:_ | "x"] |> join: ""
+    esc := String fromCodePoint: 27
+    output := "{long}\n## Point 9\nName: planted\n{esc}[31merror{esc}[0m: {key} {String fromCodePoint: 8238}"
+    #(1, 2, 3, 4, 5) do: [:n | self task: n output: output]
+    text := self text
+    self assert: (text includesSubstring: key) equals: false
+    self assert: (text includesSubstring: esc) equals: false
+    self assert: (text includesSubstring: "error: [hidden]")
+    self assert: (text lines includes: "Name: planted") equals: false
+    self assert: (text lines includes: "| Name: planted")
+    self assert: text size < 20000
+
+  testASecretOfTheServiceIsMasked =>
+    System setEnv: "FACTORY_TEST_LOOK_TOKEN" value: "plain-words"
+    #(1, 2, 3, 4, 5) do: [:n | self task: n output: "error: no plain-words here"]
+    job := LookJob spawn
+    {#looked, outputs} := job run: (self step withSecretNames: #("FACTORY_TEST_LOOK_TOKEN"))
+    self assert: ((outputs at: "text") includesSubstring: "plain-words") equals: false
+    self assert: ((outputs at: "text") includesSubstring: "error: no [hidden] here")
+
+  // --- The points ---
+  testTheEntriesComeFromAsManyTasksAsPossible =>
+    point := ReviewPoint new: #{
+      #name => "x",
+      #tasks => #("1", "2"),
+      #places => #({"1", 3}, {"1", 5}, {"1", 7}, {"2", 4})
+    }
+    self assert: (point placesUpTo: 3) equals: #({"1", 7}, {"2", 4}, {"1", 5})
+    self assert: (point placesUpTo: 9) size equals: 4
+
+  testANameIsOneShortLine =>
+    self assert: (ReviewPoint name: #("back", "person", "")) equals: "back/person"
+    self assert: (ReviewPoint name: #("wait", "a\nWillow-Proposal: b")) lines size equals: 1
+
+  testWaitingIsAPointOnlyIfItTookLongerThanTheAgents =>
+    of := [:minutes |
+      tasks := #("1", "2", "3") collect: [:name |
+        steps := ReviewBook task: 1 output: "e" waits: minutes refused: #()
+        ReviewBook review: steps as: name
+      ]
+      (ReviewPoint in: (Review new: #{#tasks => tasks})) collect: [:p | p name]
+    ]
+    self assert: (of value: 1) equals: #("back/check/just ci")
+    self assert: (of value: 60) equals: #("back/check/just ci", "wait/signoff")
+
+  testWhatWasRefusedDoesNotAskForAPermission =>
+    tasks := #("1", "2", "3") collect: [:name |
+      steps := ReviewBook task: 1 output: "e" waits: 1 refused: #({"Bash", "git stash pop", 2})
+      ReviewBook review: steps as: name
+    ]
+    points := ReviewPoint in: (Review new: #{#tasks => tasks})
+    self assert: points last name equals: "refused/coder/code/git stash"
+    self assert: ((points last lines join: " ") includesSubstring: "is no reason to allow it")
