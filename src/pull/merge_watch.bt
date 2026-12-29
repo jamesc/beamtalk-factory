@@ -4,6 +4,11 @@
 /// MergeWatch — waits until the pull requests of a task are merged or closed, while the task waits
 /// at a gate that asks for that. Neither the task nor who answers it ever waits for the network.
 ///
+/// **Whether it is still green.** Now and then it also looks at conflicts, checks and comments, as
+/// the wait of a stage does, but only to read. If that is no longer green, or green again, the
+/// person who is asked has to know, so this ends with it and the task asks anew. "Not known yet" is
+/// no news.
+///
 /// It asks at once and then steadily, since a merge can come at any time. If it can't ask, it
 /// does so ever more rarely, and at least as late as the code host wants. It ends with its one
 /// answer or with its task. All that it knows it can find out again.
@@ -22,22 +27,47 @@ typed Server subclass: MergeWatch
   /// How many looks in a row failed.
   state: failures :: Integer = 0
 
-  /// Answers `{what, urls}`: `#merged` once all are, `#closed` once one was closed without that, or
-  /// if the task knew of one, `#open` once none is any more. Until then `owner` hears with
-  /// `mergeSaid:` what there is to say.
+  /// To look at how they stand, or why that can't be.
+  state: step :: Result(PullStep, String) = (Result error: "")
+  /// Whether they were green the last time that this was known, or nil.
+  state: isGreen :: Boolean | Nil = nil
+  /// Whether the last look found them green after they were not. Checks that are about to begin
+  /// may not be there yet, so it takes a second one.
+  state: isGreenOnce :: Boolean = false
+  /// When to look the next time, or nil for at once, and what the last look has to say.
+  state: lookFrom :: Integer | Nil = nil
+  state: note :: String = ""
+
+  /// How many times rarer than for the merge it looks how they stand.
+  class rarer -> Integer => 15
+
+  /// Answers `{#changed, verdict}` if they are no longer green or green again. Else `{what, urls}`:
+  /// `#merged` once all are, `#closed` once one was closed without that, or if the task knew of
+  /// one, `#open` once none is any more. Until then `owner` hears with `mergeSaid:` what there is
+  /// to say.
   run: urls :: List(String)
       knowsClosed: known :: Boolean
+      looking: step :: Result(PullStep, String)
+      isGreen: isGreen :: Boolean | Nil
       settings: settings :: FactorySettings
       owner: owner :: Task -> Object =>
     self.waiter := self deferReply
     self.urls := urls
     self.knowsClosed := known
+    self.step := step
+    self.isGreen := isGreen
     self.forges := settings forges
     self.permissions := settings permissions
     self.pauseMs := settings mergeCheckMs
     self.task := owner
     self.taskRef := owner monitor
     Timer send: #look to: self after: 0
+    nil
+
+  /// What was not possible when it began is now.
+  lookWith: step :: PullStep -> Nil =>
+    self.step := Result ok: step
+    self.lookFrom := nil
     nil
 
   handleInfo: msg :: Object -> Nil =>
@@ -59,10 +89,94 @@ typed Server subclass: MergeWatch
     closed := found select: [:a :: PullAnswer | a state =:= #closed]
     (closed isEmpty not and: [self.knowsClosed not]) ifTrue: [^self end: #closed with: closed]
     (closed isEmpty and: [self.knowsClosed]) ifTrue: [^self end: #open with: found]
-    self
-      say: "it looks whether {self.urls join: ", "} is merged, and then goes on without an answer"
+    // One that waits since an earlier build has nothing to look with, and is replaced soon.
+    canLook := closed isEmpty and: [self hasField: #step]
+    (canLook and: [self hasEndedLooking]) ifTrue: [^nil]
+    more := canLook ifTrue: [self.note] ifFalse: [""]
+    self say: "it looks whether {self.urls join: ", "} is merged, and then goes on without an answer{more}"
     Timer send: #look to: self after: self.pauseMs
     nil
+
+  // --- Whether they are green ---
+
+  /// Looks if it is time, and answers whether this has ended with it.
+  hasEndedLooking -> Boolean =>
+    now := Time monotonic: #millisecond
+    from := self.lookFrom
+    (from notNil and: [now < from]) ifTrue: [^false]
+    self.lookFrom := now + (self.pauseMs * MergeWatch rarer)
+    self.step match: [
+      Result ok: step -> self hasEndedLookingAt: step;
+      Result error: why -> [
+        self.note := why isEmpty ifTrue: [""] ifFalse: [self cannotLook: why]
+        false
+      ] value
+    ]
+
+  hasEndedLookingAt: step :: PullStep -> Boolean =>
+    looked := self.isGreen =:= true
+      ifTrue: [self lookAndHandOver: step]
+      ifFalse: [Result tryDo: [step reading: false |> look]]
+    looked isError ifTrue: [
+      e := looked error
+      self.note := self cannotLook: (e hint ifNil: [e message])
+      pause := (HostPause in: e) ifNil: [0]
+      self.lookFrom := (Time monotonic: #millisecond) + (pause max: self.pauseMs * MergeWatch rarer)
+      ^false
+    ]
+    {verdict, after} := looked unwrap
+    self.step := Result ok: after
+    self hasEndedWith: verdict
+
+  /// Whoever is asked has to hear of it, also if the agent's clone can't get what it lacks, such as
+  /// when somebody has removed it.
+  lookAndHandOver: step :: PullStep -> Result(Tuple(PullVerdict, PullStep), Exception) =>
+    whole := Result tryDo: [step reading: true |> look]
+    whole isError ifFalse: [^whole]
+    e := whole error
+    Result tryDo: [
+      {verdict, after} := step reading: false |> look
+      why := "The service could not put the commits that your clone lacks next to it: {e hint ifNil: [e message]}"
+      told := verdict result =:= #red
+        ifTrue: [verdict withNotes: #(why take: 500)]
+        ifFalse: [verdict]
+      {told, after}
+    ]
+
+  cannotLook: why :: String -> String =>
+    ". It can't look whether it is still green: {why take: 500}"
+
+  hasEndedWith: verdict :: PullVerdict -> Boolean =>
+    wasGreen := self.isGreen
+    wasGreenOnce := self.isGreenOnce
+    self.isGreenOnce := false
+    self.note := verdict result =:= #green
+      ifTrue: [""]
+      ifFalse: [". Not green at the moment: {verdict status}"]
+    verdict result match: [
+      #green -> [
+        wasGreen =:= false ifFalse: [
+          self.isGreen := true
+          ^false
+        ]
+        wasGreenOnce ifTrue: [^self hasTold: verdict]
+        self.isGreenOnce := true
+        // At the next question whether it is merged.
+        self.lookFrom := nil
+        false
+      ] value;
+      #waiting -> false;
+      // The next question whether it is merged finds these.
+      #merged -> false;
+      #closed -> false;
+      _ -> wasGreen =:= true ifTrue: [self hasTold: verdict] ifFalse: [false]
+    ]
+
+  hasTold: verdict :: PullVerdict -> Boolean =>
+    waiter := self.waiter
+    waiter isNil ifFalse: [waiter reply: {#changed, verdict}]
+    self stop
+    true
 
   /// Whatever it is may go away: a person sees it in the status.
   failed: a :: PullAnswer -> Nil =>

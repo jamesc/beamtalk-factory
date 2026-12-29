@@ -1341,6 +1341,7 @@ typed Server subclass: Task
       #lookAgain -> self lookAgain;
       #lookAtQuestion -> self tendQuestion;
       #lookForMerge -> self isAtGate ifTrue: [self pump];
+      #stepToLook -> self retryStepToLook;
       #lookForNeeds -> self lookForNeeds;
       #lookAtCode -> self lookAtCode;
       #noteIssues -> self noteIssues;
@@ -1560,8 +1561,9 @@ typed Server subclass: Task
       ^self ask: #reload with: #() then: #reload
     ]
     self foldAnew: events
-    // The new code sees no question there, so nobody may wait for the merge.
-    self isAtGate ifFalse: [self stopPull]
+    // The new code may see no question there, and then nobody may wait for the merge. If it does,
+    // one that began with an earlier build may lack what the new one looks at, so it begins anew.
+    self stopPull
     self pump
 
   /// The task has all it needs in memory, so this neither holds nor fails it. It is tried again.
@@ -2618,12 +2620,53 @@ typed Server subclass: Task
     self releaseSlot
     x pulls isEmpty ifTrue: [^nil]
     urls := x pulls collect: [:p :: PushedPull | p url]
+    made := self stepToLook: x
     watch := MergeWatch spawn
     self.pullWatch := watch
     self.pullCall := PendingCall
-      send: #run:knowsClosed:settings:owner:
+      send: #run:knowsClosed:looking:isGreen:settings:owner:
       to: watch
-      withArguments: #(urls, x saysClosed, self.settings, self)
+      withArguments: #(urls, x saysClosed, made, x isGreen, self.settings, self)
+    made isError ifTrue: [self stepLater]
+    nil
+
+  /// To look whether the pull requests of the open question are still green, or why that can't be.
+  /// Then the task still waits for the merge.
+  stepToLook: x :: AwaitGate -> Result(PullStep, String) =>
+    PullStep
+      of: (AwaitPull new: #{
+        #stage => x stage,
+        #pulls => x pulls,
+        #handed => x handed,
+        #next => "you are asked again"
+      }
+      )
+      // It has been green, so nobody waits for a first check.
+      since: 0
+      settings: self.settings
+      stepOf: [:worker :: String | self pushStepOf: worker]
+
+  /// It may be possible soon: after a restart the definition is read a little later.
+  stepLater -> Nil =>
+    Timer send: #stepToLook to: self after: self.settings mergeCheckMs
+    nil
+
+  retryStepToLook -> Nil =>
+    watch := self.pullWatch
+    (self isAtGate and: [self.pullCall notNil]) ifFalse: [^nil]
+    walk := self.walk
+    walk isNil ifTrue: [^nil]
+    walk next match: [
+      x :: AwaitGate -> (self stepToLook: x) match: [
+        // It may be asking the code host, and nobody waits for that.
+        Result ok: step -> watch match: [
+          w :: MergeWatch -> [w lookWith: step!] value;
+          _ -> nil
+        ];
+        Result error: _ -> self stepLater
+      ];
+      _ -> nil
+    ]
     nil
 
   isAtGate -> Boolean =>
@@ -2660,6 +2703,7 @@ typed Server subclass: Task
           urls: urls
           through: (self.settings forges hostsOf: (urls split: ", "))
         );
+      Result ok: {#changed, found :: PullVerdict} -> self write: (found askedAnew: open);
       Result ok: {what, urls} ->
         self write: (JournalEvent
           gateOpened: open stage
