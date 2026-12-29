@@ -282,6 +282,7 @@ for a few seconds.
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | tries or resumes in a row without a finished step before a task stops and needs you | 3 |
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it stops and needs you, in case it is looping; a retry allows as many again | 50 |
+| `FACTORY_MAX_CHECKS` | [checks](#checks-that-a-stage-has-to-pass) at the same time, of all tasks together | 1 |
 | `FACTORY_NICE` | the `nice` value of [checks and setup commands](#the-priority-of-checks): 0 is the normal priority, 19 the lowest | 15 |
 | `FACTORY_TASK_TOKENS` | [tokens that a task may use](#a-token-limit-for-a-task) before it stops and needs you, such as `3M` or `500k` | none: no limit |
 | `FACTORY_DAY_TOKENS` | [tokens that all tasks together may use](#a-token-limit-for-all-tasks) in 24 hours before no new step begins, such as `20M` | none: no limit |
@@ -1094,7 +1095,10 @@ shows that this machine is the cause.
 - **No shell reads the command.** It is words with one space between them. Put pipes, quotes and
   variables into a script or a recipe, and name that.
 - **The environment** is that of a runner's setup commands with the `secrets` of the stage's worker. The
-  token that the service pushes with isn't in it.
+  token that the service pushes with isn't in it. For other variables of the service see [Fewer cores](#fewer-cores-for-a-check).
+- **One check at a time.** Many checks keep all cores busy, so a second task waits until the check of the first has ended. Its page and
+  `status` say *waiting for another check*, and an agent can use its slot meanwhile. `FACTORY_MAX_CHECKS` allows more. Commands that an agent
+  runs itself don't count.
 - **A check that could not run** is not a failed one: the command wasn't found, it took too long,
   or the task has no such repository any more. The task stops and needs you at once, and `status` says why.
   When a check ends, however it ends, all processes that it started are ended too. (On macOS
@@ -1126,6 +1130,24 @@ ps -A -o nice,pid,command | awk '$1 >= 15'
 - **It limits neither memory nor how many processes run.**
 - **On macOS** it is the same `nice`. Willow doesn't use `taskpolicy -b`: that can keep a check on the efficiency cores, where it takes
   much longer.
+
+### Fewer cores for a check
+
+Build tools have settings of their own for how many cores they use, such as `CARGO_BUILD_JOBS` and `NEXTEST_TEST_THREADS`. A check gets no
+variable of the service unless you name it in the [permissions file](#what-agents-may-do):
+
+```yaml
+variables:
+  - CARGO_BUILD_JOBS
+  - NEXTEST_TEST_THREADS
+```
+
+Then set them for the service, for example `CARGO_BUILD_JOBS=6 NEXTEST_TEST_THREADS=6` before the command that starts it, or in
+`/etc/factory/factory.env` on a server. Both need a restart.
+
+- **Who gets them:** checks and setup commands. The agents don't.
+- **They are not secret.** What a check prints of them is shown. One that the definition declares as a secret, or that has a push token in it, isn't
+  passed on.
 
 ### Checks before a stage begins
 
@@ -1188,7 +1210,7 @@ goes on working:
         - {stage: build, when: The plan can be carried out as it is.}
       x-willow:
         result:
-          gives: plan                               # task, plan, commits or findings
+          gives: plan                               # task, plan, commits, findings or text
           verdicts:
             ready: "stage:build"                    # a way of this stage, or `end`
             undecided: "gate:decide"                # asks you
@@ -1770,6 +1792,9 @@ commit and the file. If it isn't a real key, GitHub's message has an address und
 If the text of a task names an issue in Linear, such as `ENG-7` or its address, the service itself can keep that issue up to
 date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
 can write there. Again it takes two things.
+
+In [the newer form of a definition](docs/definition.md#changing-the-issue-in-linear) one line on a way does it, `updateIssue`, with the same permission and
+without a worker or a stage for it. What follows is the older form.
 
 **In the factory definition**, a worker with the agent program `factory-tracker`, and a stage for each time it writes. No agent
 is started for that worker.

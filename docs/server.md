@@ -152,7 +152,7 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
   other apps, nor they the factory's. To make it larger, raise `DISK_GB` and enter `setup` again. It can't be made smaller. If you mount a disk of
   its own at `/srv/factory` before `setup`, that one is used as it is.
 - **Memory.** `MEMORY_GB` counts for the service, its agents and their compilers together. If they want more, the kernel ends one of *their* programs. That protects the other apps only if so much is really free: `setup` compares the two each time, and offers a smaller limit. `FACTORY_MAX_RUNS` in `/etc/factory/factory.env`
-  says how many agents work at once: count 7 to 8 GB for each.
+  says how many agents work at once: count 7 to 8 GB for each. Of checks one runs at a time, unless `FACTORY_MAX_CHECKS` says more.
 - **Processors.** If all are busy, other apps come first: the factory has the weight 20, they have 100. If nobody else wants them, it uses all. `CPU_PERCENT=200` would keep it to two cores at any time.
   For disk speed the same weight is set, but the kernel follows it only with some schedulers, so a build can slow down an app that reads and writes much.
   Within the factory, checks and setup commands have a lower priority than the dashboard and the agents ([`FACTORY_NICE`](../README.md#the-priority-of-checks)).

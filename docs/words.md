@@ -64,7 +64,7 @@ them, so that you find one from the other.
 | Paused | you asked for it | `held`, with `stop` as `reached` |
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it; *In progress* for the group | an agent or a check is running | `running` |
-| Waiting, and why | *Waiting for a free slot*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
+| Waiting, and why | *Waiting for a free slot*, *Waiting for another check*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
