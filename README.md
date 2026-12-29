@@ -894,18 +894,18 @@ takes all that ended in that time, up to 500, and `willow review 12 15` those tw
 ```text
 6 finished tasks, 17 December to 23 December: 5 done, 1 cancelled (41 42 43 44
   46 47)
-12.0M tokens, and 4.9M of them (41%) were used after work had come back
+11.9M tokens, and 4.9M of them (41%) were used after work had come back
 
 Worth a look: what at least 2 of these tasks have in common
-  1. The check `just ci-changed` sent work back in 3 tasks (42 44 46). 2.4M
+  1. The check `just ci-changed` sent work back in 3 tasks (42 44 46). 2.3M
      tokens were used after that
   2. verify sent work back in 2 tasks (44 46). 1.1M tokens were used after that
-  3. The foreman's check after code sent work back in 2 tasks (43 44). 1.0M
-     tokens were used after that
+  3. The foreman's check after code sent work back in 2 tasks (43 44). 1M tokens
+     were used after that
   4. 6 tasks waited for you, 34 h in all. 31 h of it was for "push"
   5. coder was not allowed `just fmt` in 5 tasks (41 42 44 46 47); 1 more such
      below
-Task 44 used 4.4M tokens, the others 1.0M to 2.1M. One task shows no pattern
+Task 44 used 4.4M tokens, the others 1M to 2.1M. One task shows no pattern
 ```
 
 Then come the tokens by stage and agent, why work was sent back, what was not allowed, where the time went, what you had to say, and with which
