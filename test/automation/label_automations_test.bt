@@ -1,0 +1,465 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Automations that wait for a label, with a real journal and dispatcher, and stand-ins for the
+/// agents, the tracker and the clock. `killed:` is a `kill -9` of every part.
+NodeTestCase subclass: LabelAutomationsTest
+  field: base = nil
+  field: holder = nil
+  field: clock = nil
+  field: book = nil
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_TRACKER_KEY" value: "planted-5512"
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self.clock := SetClock spawn
+    self.book := TrackerBook spawn
+    self.clock setTo: (self at: 0)
+    self
+
+  tearDown =>
+    held := self.holder held
+    held isNil ifFalse: [
+      {fx, automations} := held
+      [automations stop] on: Error do: [:_ | nil]
+      fx close
+    ]
+    self.holder stop
+    self.clock stop
+    self.book stop
+    File deleteAll: self.base
+    self
+
+  /// So many minutes after some time.
+  at: minutes => 1798500000000 + (minutes * 60000)
+
+  root => self.base ++ "/factory"
+
+  ready => self ready: "ready" labels: "[factory-ready]"
+
+  ready: name labels: labels =>
+    FactoryTreeFixture
+      write: self root
+      file: "automations/{name}/automation.md"
+      text: (FactoryTreeFixture lines: #(
+        "---",
+        "triggers:",
+        "  - provider: linear",
+        "    event: issue_labeled",
+        "    filter:",
+        "      labels:",
+        "        in: {labels}",
+        "---",
+        "Do what it says."
+      )
+      )
+
+  allowed: labels =>
+    #{"ready" => (AutomationPermission new: #{#tokens => 5000, #labels => labels})}
+
+  permitted => self allowed: (LabelPermission new: #{#team => "ENG"})
+
+  service: turns => self service: turns allowed: self permitted
+
+  service: turns allowed: allowed =>
+    director := RunStubDirector spawnWith: #{#sessions => (self sessions: turns)}
+    settings := self allow: allowed in: (TaskFixture settingsIn: self.base director: director)
+    FactoryTreeFixture write: self root file: "factory.yaml" text: TaskFixture factoryYaml
+    fx := TaskFixture on: self.base settings: settings director: director writer: nil
+    self with: fx
+
+  sessions: turns => #(#{#turns => turns, #repeats => true})
+
+  allow: allowed in: s =>
+    tracker := TrackerPermission token: "FACTORY_TEST_TRACKER_KEY" team: "ENG"
+    s withPermissions: (s permissions withAutomations: allowed |> withTracker: tracker)
+      |> withTracker: (FakeTracker book: self.book)
+
+  /// It looks only when a test says so. The first answer of the tracker is there.
+  with: fx =>
+    fx loaded
+    automations := Automations spawnWith: #{
+      #settings => fx settings,
+      #journal => fx journal,
+      #store => fx store,
+      #dispatcher => fx dispatcher,
+      #clock => self.clock,
+      #tickMs => 3600000
+    }
+    all := {fx, automations}
+    self.holder keep: all
+    automations look
+    self quiet: all
+    all
+
+  killed: parts turns: turns allowed: allowed =>
+    {fx, automations} := parts
+    Erlang erlang exit: automations pid with: #kill
+    self with: (fx restartedWith: (self sessions: turns) tweak: [:s | self allow: allowed in: s])
+
+  /// Until no question to the tracker and no start is open.
+  quiet: parts =>
+    {fx, automations} := parts
+    fx until: [automations isAsking not]
+
+  minute: minutes in: parts =>
+    {_, automations} := parts
+    self.clock setTo: (self at: minutes)
+    automations look
+    self quiet: parts
+
+  label: key at: minutes => self label: key at: minutes by: #{}
+
+  label: key at: minutes by: more =>
+    self.book label: key with: "factory-ready" at: (self at: minutes) by: more
+
+  tasksIn: parts =>
+    {fx, _} := parts
+    fx journal tasks
+
+  /// The issues that tasks were started for, sorted.
+  issuesIn: parts =>
+    all := (self tasksIn: parts) flatMap: [:s |
+      key := s automation
+      key isNil ifTrue: [#()] ifFalse: [#(key issue)]
+    ]
+    all sort
+
+  awaitOver: parts =>
+    {fx, _} := parts
+    fx until: [((self tasksIn: parts) anySatisfy: [:s | s isOpen]) not]
+
+  viewIn: parts =>
+    {_, automations} := parts
+    automations views first
+
+  textIn: parts => (self viewIn: parts) text
+
+  has: text in: parts =>
+    said := self textIn: parts
+    (said includesSubstring: text) ifFalse: [self fail: "'{text}' is not in: {said}"]
+
+  person => Asker who: "ann" through: "a test"
+
+  hintOf: block =>
+    [
+      block value
+      "no error"
+    ] on: Error do: [:e | e hint]
+
+  // --- What starts ---
+  testALabelStartsAnOrdinaryTaskOnce =>
+    self ready
+    parts := self service: #(#ok)
+    self assert: (self tasksIn: parts) equals: #()
+    self label: "ENG-7" at: 1
+    self minute: 2 in: parts
+    self awaitOver: parts
+    #(state) := self tasksIn: parts
+    {fx, _} := parts
+    created := (fx journal events: state taskId) first data
+    self assert: (created at: "prompt") equals: "Work on ENG-7.\n\nDo what it says."
+    self assert: (created at: "source") equals: "automation ready, label factory-ready, set by Ann"
+    self assert: (created includesKey: "who") equals: false
+    self assert: state tokenLimit equals: 5000
+    self assert: (state automation asRecord includesKey: "mail") equals: false
+    self has: "last ENG-7, label set by Ann, " in: parts
+    self has: "when an issue of ENG gets the label factory-ready" in: parts
+    // The label is still there, and somebody writes a comment.
+    self.book touch: "ENG-7" at: (self at: 5)
+    self minute: 6 in: parts
+    self minute: 8 in: parts
+    self assert: (self tasksIn: parts) size equals: 1
+
+  testAfterARestartOnlyALabelThatWasSetAnewCounts =>
+    self ready
+    parts := self service: #(#ok)
+    self label: "ENG-7" at: 1
+    self minute: 2 in: parts
+    self awaitOver: parts
+    again := self killed: parts turns: #(#ok) allowed: self permitted
+    self minute: 10 in: again
+    self assert: (self tasksIn: again) size equals: 1
+    // Removed and set anew while the service was down.
+    last := self killed: again turns: #(#ok) allowed: self permitted
+    self.book unlabel: "ENG-7"
+    self label: "ENG-7" at: 15
+    self minute: 20 in: last
+    self awaitOver: last
+    self assert: (self issuesIn: last) equals: #("ENG-7", "ENG-7")
+
+  /// The journal has the run, so it is found there.
+  testWithoutItsFileNothingStartsTwice =>
+    self ready
+    parts := self service: #(#ok)
+    self label: "ENG-7" at: 1
+    self minute: 2 in: parts
+    self awaitOver: parts
+    {fx, _} := parts
+    File deleteAll: fx settings automationsFile
+    again := self killed: parts turns: #(#ok) allowed: self permitted
+    self minute: 10 in: again
+    self assert: (self tasksIn: again) size equals: 1
+
+  testLabelsFromBeforeDoNotCountAndAreCounted =>
+    self ready
+    self label: "ENG-1" at: 0 - 9000
+    self label: "ENG-2" at: 0 - 1
+    parts := self service: #(#ok)
+    self minute: 2 in: parts
+    self.book touch: "ENG-1" at: (self at: 3)
+    self minute: 4 in: parts
+    self assert: (self tasksIn: parts) equals: #()
+    self has: "2 open issues had the label before" in: parts
+    self label: "ENG-2" at: 5
+    self minute: 6 in: parts
+    self assert: (self issuesIn: parts) equals: #("ENG-2")
+    self has: "1 open issue had the label before" in: parts
+
+  testLabelsOfATimeWithoutTheServiceCountAndThoseWhileItWasOffDoNot =>
+    self ready
+    parts := self service: #(#ok)
+    down := self killed: parts turns: #(#ok) allowed: self permitted
+    self label: "ENG-1" at: 1
+    self minute: 60 in: down
+    self assert: (self issuesIn: down) equals: #("ENG-1")
+    {_, automations} := down
+    automations switchOff: "ready" by: self person
+    self label: "ENG-2" at: 61
+    count := self.book asked size
+    self minute: 70 in: down
+    self assert: self.book asked size equals: count
+    automations switchOn: "ready" by: self person
+    self minute: 71 in: down
+    self label: "ENG-3" at: 72
+    self minute: 73 in: down
+    self awaitOver: down
+    self minute: 75 in: down
+    self assert: (self issuesIn: down) equals: #("ENG-1", "ENG-3")
+
+  testOnlyAsManyAsAllowedAreOpenAndTheOldestLabelIsFirst =>
+    self ready
+    allowed := self allowed: (LabelPermission new: #{#team => "ENG", #open => 2})
+    parts := self service: #(#hang) allowed: allowed
+    self label: "ENG-3" at: 3
+    self label: "ENG-1" at: 1
+    self label: "ENG-2" at: 2
+    self minute: 4 in: parts
+    {fx, _} := parts
+    fx until: [(self tasksIn: parts) size =:= 2]
+    self quiet: parts
+    self assert: (self issuesIn: parts) equals: #("ENG-1", "ENG-2")
+    self has: "ENG-3 waits: 2 tasks of it are open" in: parts
+    self has: "are still open" in: parts
+    // The person says no, and the same label starts nothing more for it.
+    first := (self tasksIn: parts) detect: [:s | s automation issue =:= "ENG-1"] ifNone: [nil]
+    fx dispatcher cancel: first taskId
+    fx until: [((self tasksIn: parts) select: [:s | s isOpen]) size =:= 1]
+    self minute: 6 in: parts
+    fx until: [(self tasksIn: parts) size =:= 3]
+    self minute: 8 in: parts
+    self assert: (self issuesIn: parts) equals: #("ENG-1", "ENG-2", "ENG-3")
+
+  // --- What doesn't ---
+  testWhoseLabelCounts =>
+    self ready
+    allowed := self
+      allowed: (LabelPermission new: #{#team => "ENG", #people => #("ann@acme.example")})
+    parts := self service: #(#ok) allowed: allowed
+    self label: "ENG-1" at: 1 by: #{#name => "Bob", #person => "u2", #mail => "bob@acme.example"}
+    self label: "ENG-2" at: 1 by: #{#giver => #program, #name => "Zapier"}
+    self minute: 2 in: parts
+    self assert: (self tasksIn: parts) equals: #()
+    self
+      has: "ENG-1: the label factory-ready was set by Bob, who isn't in `people`"
+      in: parts
+    self
+      has: "ENG-2: the label factory-ready was set by a program (Zapier), and only a person's"
+      in: parts
+    self label: "ENG-1" at: 3
+    self minute: 4 in: parts
+    self assert: (self issuesIn: parts) equals: #("ENG-1")
+    self deny: ((self textIn: parts) includesSubstring: "Bob")
+
+  testAnIssueWithAnOpenTaskGetsNoSecondOne =>
+    self ready
+    parts := self service: #(#hang)
+    {fx, _} := parts
+    own := fx start: "Fix ENG-7"
+    other := fx start: "Follow-up to ENG-8"
+    self label: "ENG-7" at: 1
+    self label: "ENG-8" at: 1
+    self minute: 2 in: parts
+    self assert: (self issuesIn: parts) equals: #()
+    self has: "not taken: ENG-7: #1 works on it already" in: parts
+    self has: "ENG-8 waits: #2 names it and is still open" in: parts
+    fx dispatcher cancel: own
+    fx dispatcher cancel: other
+    self awaitOver: parts
+    self minute: 4 in: parts
+    fx until: [(self issuesIn: parts) =:= #("ENG-8")]
+
+  testWithoutThePartForLabelsItWaitsForThePermission =>
+    self ready
+    parts := self service: #(#ok) allowed: #{"ready" => AutomationPermission new}
+    self label: "ENG-7" at: 1
+    self minute: 2 in: parts
+    self assert: (self viewIn: parts) state equals: #waits
+    self has: "ready: \{tokens: 3M, linear: \{team: ENG}}" in: parts
+    self assert: self.book asked equals: #()
+    self assert: (self tasksIn: parts) equals: #()
+
+  testTheDispatcherLooksAtTheTeamAndTheLabelItself =>
+    self ready
+    parts := self service: #(#ok)
+    {fx, _} := parts
+    key := AutomationKey new: #{
+      #name => "ready",
+      #cause => #label,
+      #at => 1,
+      #issue => "OPS-7",
+      #label => "factory-ready"
+    }
+    why := self hintOf: [fx dispatcher startRun: key by: nil]
+    self assert: (why endsWith: "to start work on OPS-7")
+    odd := key withIssue: "ENG-7\nand more"
+    self assert: ((self hintOf: [fx dispatcher startRun: odd by: nil])
+      includesSubstring: "doesn't allow"
+    )
+    label := key withIssue: "ENG-7" |> withLabel: "other"
+    self assert: ((self hintOf: [fx dispatcher startRun: label by: nil]) endsWith: "any more")
+    self assert: (self tasksIn: parts) equals: #()
+
+  /// The reason stays after the next one has started.
+  testWhatTheDispatcherRefusesIsSaidAndNotTriedAgain =>
+    self ready
+    parts := self service: #(#ok)
+    {fx, _} := parts
+    path := fx settings automationsFile
+    record := (AutomationRecord read: path) unwrap at: "ready"
+    key := AutomationKey new: #{
+      #name => "ready",
+      #cause => #label,
+      #at => (self at: 1),
+      #issue => "ENG-9",
+      #label => "other"
+    }
+    planted := record settling: "ENG-9" at: (self at: 1) |> withPending: key
+    File writeAll: path contents: (AutomationRecord fileOf: #{"ready" => planted})
+    self label: "ENG-9" at: 1
+    again := self killed: parts turns: #(#ok) allowed: self permitted
+    self label: "ENG-7" at: 2
+    self minute: 3 in: again
+    self awaitOver: again
+    self assert: (self issuesIn: again) equals: #("ENG-7")
+    {_, automations} := again
+    said := (automations views first record skipped) join: " "
+    self assert: (said includesSubstring: "ENG-9: it did not start: ")
+
+  /// Nobody knows which issue it works on, so no label starts anything, but a schedule does.
+  testATaskThatCanNotBeReadHoldsOnlyTheLabels =>
+    self ready
+    FactoryTreeFixture
+      write: self root
+      file: "automations/weekly/automation.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "triggers:", "  - provider: schedule", "    event: cron_fired", "    schedule:",
+        "      cron: ""@every 1h""", "---", "Look back."
+      )
+      )
+    allowed := self permitted at: "weekly" put: AutomationPermission new
+    parts := self service: #(#hang) allowed: allowed
+    {fx, automations} := parts
+    id := fx start: "Fix ENG-1"
+    path := "{fx journal directory}/{id}.jsonl"
+    kept := (File readAll: path) unwrap
+    File delete: path
+    self label: "ENG-7" at: 1
+    self minute: 90 in: parts
+    self assert: (automations views first text
+      includesSubstring: "nothing starts, as an open task can't be read"
+    )
+    names := (self tasksIn: parts)
+      flatMap: [:s | s automation isNil ifTrue: [#()] ifFalse: [#(s automation name)]]
+    self assert: names equals: #("weekly")
+    File writeAll: path contents: kept
+    self minute: 92 in: parts
+    started := (self tasksIn: parts)
+      anySatisfy: [:s | s automation notNil and: [s automation issue =:= "ENG-7"]]
+    self assert: started
+
+  // --- Asking ---
+  testItAsksOnceAMinuteForAllAndReadsOnlyWhatWasChanged =>
+    self ready
+    self ready: "docs" labels: "[factory-docs, factory-ready]"
+    permission := self permitted at: "ready"
+    parts := self service: #(#hang) allowed: (self permitted at: "docs" put: permission)
+    names := #("factory-docs", "factory-ready")
+    self assert: self.book asked equals: #({names, "ENG"})
+    {_, automations} := parts
+    automations look
+    self quiet: parts
+    self assert: self.book asked size equals: 1
+    self label: "ENG-7" at: 1
+    self minute: 2 in: parts
+    self assert: self.book asked equals: #({names, "ENG"}, {names, "ENG"}, #("ENG-7"))
+    self minute: 4 in: parts
+    self assert: self.book asked size equals: 4
+
+  testATrackerThatIsAwayIsAskedMoreRarelyAndNothingStarts =>
+    self ready
+    parts := self service: #(#ok)
+    self label: "ENG-7" at: 1
+    self.book faults: #(#down, {#down, "too many; ask again in 1800 s"})
+    self minute: 2 in: parts
+    self has: "Linear can't be asked: Linear could not be reached; the next try is at" in: parts
+    self minute: 3 in: parts
+    self assert: self.book asked size equals: 1
+    self minute: 4 in: parts
+    self minute: 33 in: parts
+    self assert: (self tasksIn: parts) equals: #()
+    self minute: 34 in: parts
+    self assert: (self issuesIn: parts) equals: #("ENG-7")
+    self deny: ((self textIn: parts) includesSubstring: "can't be asked")
+
+  testWithoutTheKeyThatIsSaid =>
+    self ready
+    System setEnv: "FACTORY_TEST_TRACKER_KEY" value: ""
+    parts := self service: #(#ok)
+    self has: "FACTORY_TEST_TRACKER_KEY is not set" in: parts
+
+  testOtherLabelsInTheDefinitionBeginAnew =>
+    self ready
+    parts := self service: #(#ok)
+    self.book label: "ENG-7" with: "go" at: (self at: 1)
+    self ready: "ready" labels: "[go]"
+    {fx, _} := parts
+    fx store lookNow
+    self minute: 2 in: parts
+    self assert: (self tasksIn: parts) equals: #()
+    self has: "changed on" in: parts
+    self has: "1 open issue had the label before" in: parts
+    self.book label: "ENG-7" with: "go" at: (self at: 3)
+    self minute: 4 in: parts
+    self assert: (self issuesIn: parts) equals: #("ENG-7")
+
+  // --- By hand ---
+  testAPersonStartsAnIssueAgainButNoRunWithoutOne =>
+    self ready
+    parts := self service: #(#hang)
+    {fx, automations} := parts
+    why := self hintOf: [automations run: "ready" by: self person]
+    self assert: (why startsWith: "'ready' starts for an issue that gets the label factory-ready")
+    self label: "ENG-7" at: 1
+    self minute: 2 in: parts
+    #(state) := self tasksIn: parts
+    open := self hintOf: [automations runAgain: state automation by: self person]
+    self assert: open equals: "nothing was started: #1 works on ENG-7 already"
+    fx dispatcher cancel: state taskId
+    self awaitOver: parts
+    id := automations runAgain: state automation by: self person
+    created := (fx journal events: id) first data
+    self assert: (created at: "source") equals: "automation ready"
+    self assert: ((created at: "prompt") startsWith: "Work on ENG-7.")
+    self assert: (self issuesIn: parts) equals: #("ENG-7", "ENG-7")

@@ -7,7 +7,7 @@ assembly line. "Factory" is the word for a definition and for a running one.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman, or through the factory's blueprint with its gates. It also starts tasks [by a schedule](#tasks-by-a-schedule). An automation
+foreman, or through the factory's blueprint with its gates. It also starts tasks [by a schedule](#tasks-by-a-schedule) and [when a Linear issue gets a label](#tasks-by-a-label-in-linear). An automation
 with any other trigger, such as a label in Linear, is refused at load.
 
 ## Try it
@@ -2081,7 +2081,7 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 - **Now:** `willow automation run weekly-review`, also while it is off, but not without your permission.
 - **A change of the file** counts within seconds, without a restart. `status` says that it was changed, until you run it yourself or switch it off and on
   again. New times count from then on.
-- **Refused when the definition is loaded:** any `provider` but `schedule`, times that never come, an empty text, and the
+- **Refused when the definition is loaded:** any `provider` but `schedule` and `linear`, times that never come, an empty text, and the
   settings `model`, `harness`, `runner`, `secrets`, `mcpServers` and `requiredRepos` of an automation, which this version can't change for one.
   Set them for the worker.
 - When each last ran and which are off is in `automations.json` in the data directory. If it can't be read, no automation starts anything, and
@@ -2089,6 +2089,67 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 
 **When you update a service** to the first version with automations, restart it once before the first automation gets into the
 definition: an earlier version refuses a definition that has one, and `:sync` alone doesn't change that.
+
+### Tasks by a label in Linear
+<a id="labels"></a>
+
+An automation can also wait for a label: give an issue the label `factory-ready`, and the factory starts a task for it, as
+`willow start ENG-7` would. No address of your machine has to be open for that, as the service asks Linear once a minute.
+
+**In the definition**, a file `automations/ready-issues/automation.md`:
+
+```markdown
+---
+triggers:
+  - provider: linear
+    event: issue_labeled
+    filter:
+      labels:
+        in: [factory-ready]    # one of these; the case doesn't count
+---
+Work on the issue that got the label.
+```
+
+**In your permissions file**, whose labels count:
+
+```yaml
+issues:
+  linear: {token: LINEAR_API_KEY, team: ENG}   # the name of the variable with the key, and the team
+automations:
+  ready-issues:
+    tokens: 3M                 # the most that one task may use
+    linear:
+      team: ENG                # the same team
+      people: [ann@acme.example]   # by mail address or id in Linear; without it, every person's label counts
+      open: 1                  # how many of its tasks may be open at once; 1 if you leave it out
+```
+
+- **Who can start work on your machine.** Whoever is in `people`, or everybody who can set a label in the team if you leave that
+  out. A label that a program or an integration set never counts. **But whoever holds a person's Linear key can start work as that person, agents
+  included:** Linear doesn't tell them apart. The factory itself neither sets nor removes such a label, whatever an agent proposes, but it can't
+  keep an agent from it that writes to Linear with a key of its own. So give no agent a key that may write there.
+- **What the task is told** is "Work on ENG-7." and the text of the file. What people wrote in the issue is material for the agents, as for any
+  other task, and all other limits hold too.
+- **Each label once.** Linear's own history says when the label was set last, and the task remembers that. So neither a restart nor a
+  comment in the issue starts it again, nor does a task that failed or that you cancelled. To have it done anew, remove the label and set it
+  again, or use "Start it again" on the page of the task. If you remove and set it within moments, Linear may not record that, and then nothing starts.
+- **Removing the label** while the task is open changes nothing about the task. Cancel it if you don't want it.
+- **An issue with an open task gets no second one**, whoever started the first. If an open task only mentions the issue, it waits until
+  that one is over.
+- **Not the whole backlog.** Closed issues are left alone, and only labels count that were set after the service first asked Linear with your permission. `status` says how
+  many issues had it before. Labels from a time without the service count, those from a time while the automation was off don't.
+- **What waits or was not taken** says why in `willow status`, `willow automation` and on the page with the configuration, such as "ENG-8 waits: 1 task of it is open" or
+  "ENG-9: the label factory-ready was set by Bob, who isn't in `people`". The label that was set first is first. Nothing is written to the issue about it.
+- **If Linear can't be asked**, or wants fewer questions, nothing starts, `status` says why, and the service asks ever more rarely, up to once
+  an hour. It makes about 60 requests an hour, whatever the number of such automations, and one more when an issue with the label changes. Linear
+  allows 2500 for all keys of a user.
+- **No other event or filter** is known. One is refused when the definition is loaded, as ignoring it would start too much. Nor can one automation have
+  both times and labels.
+
+**The first time:** create the label in Linear, put the key into the environment of the service, add the entries above to the permissions file, and restart the service
+with a version that knows labels. Only then add the file to the definition, as an earlier version refuses it. `willow check` then shows the
+automation as `on` and the team under `issues` as "can be read". Label one small issue: within about a minute `willow status` shows a task
+"Work on ENG-7".
 
 ### Missions: a plan of many tasks
 
