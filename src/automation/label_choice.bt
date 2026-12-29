@@ -1,0 +1,117 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LabelChoice — which issue an automation takes next, of those that have its label, and why it
+/// doesn't take others.
+///
+/// What it goes by is the last time that an issue got the label, as the tracker's own history has
+/// it. Each such time is dealt with once: a task starts for it, or it is refused for good. So
+/// removing the label and setting it anew is a new wish, and nothing else is.
+///
+/// - Not at all: labels from before the automation counted, those that no person set or none that
+///   the operator named, and those of issues that an open task does already.
+/// - Later: while as many tasks of it are open as the operator allows, or while an open task names
+///   the issue in another way. The label that was set first goes first.
+typed Value subclass: LabelChoice
+  field: name :: String
+  field: labels :: List(String)
+  field: record :: AutomationRecord
+  field: permission :: LabelPermission
+  /// All open tasks.
+  field: works :: List(OpenWork)
+  /// Those that are neither taken nor refused, in the order in which they come, with what each
+  /// waits for.
+  field: waiting :: List(String) = #()
+
+  /// `{record, waiting}` after a look at `issues`. The record may have a new run.
+  among: issues :: List(LabelledIssue) -> LabelChoice =>
+    own := issues select: [:i :: LabelledIssue | i hasOneOf: self.labels]
+    keys := own collect: [:i :: LabelledIssue | i key]
+    // What was said of an issue that has no such label any more is of no use.
+    kept := self.record skipped
+      select: [:line :: String | keys anySatisfy: [:k :: String | line startsWith: "{k}: "]]
+    self withRecord: (self.record withSkipped: kept) |> take: own
+
+  take: issues :: List(LabelledIssue) -> LabelChoice =>
+    record := self.record
+    ready :: List(Tuple(LabelSetting, String)) := #()
+    waiting :: List(String) := #()
+    issues do: [:i :: LabelledIssue |
+      setting := i settingOf: self.labels
+      (setting notNil and: [self isNew: setting of: i key]) ifTrue: [
+        why := self refusalOf: setting of: i key
+        why isNil
+          ifTrue: [ready := ready add: {setting, i key}]
+          ifFalse: [record := record settling: i key at: setting at |> skipping: i key because: why]
+      ]
+    ]
+    sorted := ready sort: [:a :: Tuple(LabelSetting, String) :b :: Tuple(LabelSetting, String) |
+      {first, firstKey} := a
+      {second, secondKey} := b
+      first at < second at or: [first at =:= second at and: [firstKey <= secondKey]]
+    ]
+    count := self runs size
+    isBusy := record pending notNil
+    sorted do: [:each :: Tuple(LabelSetting, String) |
+      {setting, key} := each
+      naming := self.works detect: [:w :: OpenWork | w names: key] ifNone: [nil]
+      why := naming notNil
+        ifTrue: ["{naming said} names it and is still open"]
+        ifFalse: [
+          (isBusy or: [count >= self.permission open]) ifTrue: [self fullWith: count] ifFalse: [nil]
+        ]
+      why isNil
+        ifTrue: [
+          isBusy := true
+          record := record settling: key at: setting at
+            |> withPending: (self keyFor: key by: setting)
+        ]
+        ifFalse: [waiting := waiting add: "{key} waits: {why}"]
+    ]
+    self withRecord: record |> withWaiting: waiting
+
+  fullWith: count :: Integer -> String =>
+    count < self.permission open ifTrue: [^"another one is just being started"]
+    count =:= 1 ifTrue: ["1 task of it is open"] ifFalse: ["{count} tasks of it are open"]
+
+  /// The open tasks that this automation has started.
+  runs -> List(OpenWork) =>
+    self.works select: [:w :: OpenWork |
+      run := w run
+      run notNil and: [run name =:= self.name]
+    ]
+
+  isNew: setting :: LabelSetting of: key :: String -> Boolean =>
+    since := self.record labelSince
+    since notNil
+      and: [setting at > since and: [setting at > (self.record settled at: key ifAbsent: [0])]]
+
+  /// Why it is never taken for this, or nil.
+  refusalOf: setting :: LabelSetting of: key :: String -> String | Nil =>
+    said := "the label {setting label} was set by {setting who}"
+    setting isByPerson ifFalse: [^"{said}, and only a person's counts"]
+    people := self.permission people
+    (people isEmpty or: [setting isByOneOf: people]) ifFalse: [^"{said}, who isn't in `people`"]
+    work := self.works detect: [:w :: OpenWork | w isAbout: key] ifNone: [nil]
+    work isNil ifTrue: [nil] ifFalse: ["{work said} works on it already"]
+
+  keyFor: key :: String by: setting :: LabelSetting -> AutomationKey =>
+    AutomationKey new: #{
+      #name => self.name,
+      #cause => #label,
+      #at => setting at,
+      #issue => key,
+      #label => setting label,
+      #who => setting who
+    }
+
+  /// How many of `issues` have the label from before it counted.
+  oldIn: issues :: List(LabelledIssue) -> Integer =>
+    since := self.record labelSince
+    since isNil ifTrue: [^0]
+    (issues select: [:i :: LabelledIssue |
+      setting := i settingOf: self.labels
+      isOld := setting isNil ifTrue: [i changedAt <= since] ifFalse: [setting at <= since]
+      (i hasOneOf: self.labels) and: [isOld and: [(self.record settled includesKey: i key) not]]
+    ]
+    ) size

@@ -80,11 +80,11 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   check("it looks as without the switch", moved.length === 0, moved.slice(0, 3).join("\n"));
 
   const began = Date.now();
-  await page.click("text='Stop after this stage'");
-  await page.waitForSelector("text=Don't stop after this stage");
+  await page.click("text='Pause after this stage'");
+  await page.waitForSelector("text=Don't pause after this stage");
   check("a click arrives without a new page", await page.evaluate(() => window.mark === 1), `${Date.now() - began} ms`);
-  await page.click("text=Don't stop after this stage");
-  await page.waitForSelector("text='Stop after this stage'");
+  await page.click("text=Don't pause after this stage");
+  await page.waitForSelector("text='Pause after this stage'");
 
   service.stdin.write("kill\n");
   await until("killed");
@@ -103,12 +103,12 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.waitForTimeout(2500);
   check("after a restart of the service it goes on", (await now(page)) !== after);
 
-  await page.click("text='Tell it something …'");
+  await page.click("text='Add an instruction …'");
   await page.fill("textarea", "Look at the clock too.");
   await page.click("main button[type=submit]");
   await page.waitForSelector("text=Look at the clock too.");
   check("the other forms work", page.url().startsWith(url), page.url());
-  await page.click("text='Runs, tokens and journal'");
+  await page.click("text='Full log and tokens'");
   await page.waitForURL("**/journal");
   await page.goBack();
   await page.waitForSelector("[data-phx-main].phx-connected");

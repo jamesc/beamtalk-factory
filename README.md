@@ -7,7 +7,7 @@ assembly line. "Factory" is the word for a definition and for a running one.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman, or through the factory's blueprint with its gates. It also starts tasks [by a schedule](#tasks-by-a-schedule). An automation
+foreman, or through the factory's blueprint with its gates. It also starts tasks [by a schedule](#tasks-by-a-schedule) and [when a Linear issue gets a label](#tasks-by-a-label-in-linear). An automation
 with any other trigger, such as a label in Linear, is refused at load.
 
 ## Try it
@@ -742,7 +742,7 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
 ### Telling a task something
 
 You can tell a task something at any time before its end: while its agent works, while it waits or is
-queued, and while it is held. Use *Tell it something* on its [page](#the-dashboard), the JSON API, or
+queued, and while it is held. Use *Add an instruction* on its [page](#the-dashboard), the JSON API, or
 
 ```bash
 willow tell 18 "Keep the old column."
@@ -770,7 +770,7 @@ secret in one. As with answers at a gate, a program that runs under your account
 ### Asking about a task
 
 You can ask something about a task at any time before its end, also while it waits at a gate or is held.
-Use *Ask about it* on its [page](#the-dashboard), the JSON API, or
+Use *Ask about this task* on its [page](#the-dashboard), the JSON API, or
 
 ```bash
 willow ask 18 "Why did it go back to the build?"
@@ -800,12 +800,12 @@ A question can have 8 KiB. The journal keeps it and the answer, so don't put a s
 ### Stopping after a stage
 
 `willow stop 18` holds a task once its present stage is over, so that you can look at what is there before it
-goes on. *Stop after this stage* on its [page](#the-dashboard) and the JSON API do the same.
+goes on. *Pause after this stage* on its [page](#the-dashboard) and the JSON API do the same.
 
 - **Nothing is cut off.** The stage ends as it always does: with its checks, its push and its gate, if it has them. The
   way on is chosen too. Then the task is held before it enters the next stage, or if there is none, before it ends. If it hasn't
   entered its first stage yet, it is held before that.
-- **It then waits in your inbox**, and has no agent and no run slot. `willow retry 18` or *Go on* lets it go
+- **It then waits in your inbox**, and has no agent and no run slot. `willow retry 18` or *Continue* lets it go
   on, and `willow cancel 18` ends it.
 - **It counts once.** After that the task runs to its end, unless you say it again. `willow stop 18 --withdraw` takes it back.
 - **A stage with stages in it** has several places to stop: the next one counts.
@@ -874,7 +874,7 @@ the limit is no plan, but stops what runs away, such as a trigger that starts on
 ### Going back to a stage
 
 `willow back 18 build "The dates are wrong"` sends a held task back to a stage, which then starts again and gets your
-reason, word for word. *Send it back* on its [page](#the-dashboard) and the JSON API do the same.
+reason, word for word. *Send back to a stage* on its [page](#the-dashboard) and the JSON API do the same.
 
 - **Only while it is held**, whatever for, so that nothing is at work. To hold one that works, have it
   [stop after its stage](#stopping-after-a-stage). A question that is open has to be answered first.
@@ -2082,7 +2082,7 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 - **Now:** `willow automation run weekly-review`, also while it is off, but not without your permission.
 - **A change of the file** counts within seconds, without a restart. `status` says that it was changed, until you run it yourself or switch it off and on
   again. New times count from then on.
-- **Refused when the definition is loaded:** any `provider` but `schedule`, times that never come, an empty text, and the
+- **Refused when the definition is loaded:** any `provider` but `schedule` and `linear`, times that never come, an empty text, and the
   settings `model`, `harness`, `runner`, `secrets`, `mcpServers` and `requiredRepos` of an automation, which this version can't change for one.
   Set them for the worker.
 - When each last ran and which are off is in `automations.json` in the data directory. If it can't be read, no automation starts anything, and
@@ -2090,6 +2090,67 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 
 **When you update a service** to the first version with automations, restart it once before the first automation gets into the
 definition: an earlier version refuses a definition that has one, and `:sync` alone doesn't change that.
+
+### Tasks by a label in Linear
+<a id="labels"></a>
+
+An automation can also wait for a label: give an issue the label `factory-ready`, and the factory starts a task for it, as
+`willow start ENG-7` would. No address of your machine has to be open for that, as the service asks Linear once a minute.
+
+**In the definition**, a file `automations/ready-issues/automation.md`:
+
+```markdown
+---
+triggers:
+  - provider: linear
+    event: issue_labeled
+    filter:
+      labels:
+        in: [factory-ready]    # one of these; the case doesn't count
+---
+Work on the issue that got the label.
+```
+
+**In your permissions file**, whose labels count:
+
+```yaml
+issues:
+  linear: {token: LINEAR_API_KEY, team: ENG}   # the name of the variable with the key, and the team
+automations:
+  ready-issues:
+    tokens: 3M                 # the most that one task may use
+    linear:
+      team: ENG                # the same team
+      people: [ann@acme.example]   # by mail address or id in Linear; without it, every person's label counts
+      open: 1                  # how many of its tasks may be open at once; 1 if you leave it out
+```
+
+- **Who can start work on your machine.** Whoever is in `people`, or everybody who can set a label in the team if you leave that
+  out. A label that a program or an integration set never counts. **But whoever holds a person's Linear key can start work as that person, agents
+  included:** Linear doesn't tell them apart. The factory itself neither sets nor removes such a label, whatever an agent proposes, but it can't
+  keep an agent from it that writes to Linear with a key of its own. So give no agent a key that may write there.
+- **What the task is told** is "Work on ENG-7." and the text of the file. What people wrote in the issue is material for the agents, as for any
+  other task, and all other limits hold too.
+- **Each label once.** Linear's own history says when the label was set last, and the task remembers that. So neither a restart nor a
+  comment in the issue starts it again, nor does a task that failed or that you cancelled. To have it done anew, remove the label and set it
+  again, or use "Start it again" on the page of the task. If you remove and set it within moments, Linear may not record that, and then nothing starts.
+- **Removing the label** while the task is open changes nothing about the task. Cancel it if you don't want it.
+- **An issue with an open task gets no second one**, whoever started the first. If an open task only mentions the issue, it waits until
+  that one is over.
+- **Not the whole backlog.** Closed issues are left alone, and only labels count that were set after the service first asked Linear with your permission. `status` says how
+  many issues had it before. Labels from a time without the service count, those from a time while the automation was off don't.
+- **What waits or was not taken** says why in `willow status`, `willow automation` and on the page with the configuration, such as "ENG-8 waits: 1 task of it is open" or
+  "ENG-9: the label factory-ready was set by Bob, who isn't in `people`". The label that was set first is first. Nothing is written to the issue about it.
+- **If Linear can't be asked**, or wants fewer questions, nothing starts, `status` says why, and the service asks ever more rarely, up to once
+  an hour. It makes about 60 requests an hour, whatever the number of such automations, and one more when an issue with the label changes. Linear
+  allows 2500 for all keys of a user.
+- **No other event or filter** is known. One is refused when the definition is loaded, as ignoring it would start too much. Nor can one automation have
+  both times and labels.
+
+**The first time:** create the label in Linear, put the key into the environment of the service, add the entries above to the permissions file, and restart the service
+with a version that knows labels. Only then add the file to the definition, as an earlier version refuses it. `willow check` then shows the
+automation as `on` and the team under `issues` as "can be read". Label one small issue: within about a minute `willow status` shows a task
+"Work on ENG-7".
 
 ### Missions: a plan of many tasks
 
@@ -2179,30 +2240,32 @@ M1  running  2 of 4 done  New config format
 ### The dashboard
 
 While the service runs, <http://127.0.0.1:8630/> opens on the **Inbox**: one list of
-all that waits for you, the longest wait first. That is a push, a question at a gate of
-the blueprint, a held task, a question of a [mission](#missions-a-plan-of-many-tasks) or one that
+all that needs you, the longest wait first. That is a push to approve, a question of
+the blueprint, a task that is stuck or paused or has reached its token limit, a question of a [mission](#missions-a-plan-of-many-tasks) or one that
 is at its limit, a task that failed, or something that is wrong with the service. The first of them is beside the list, or below it on a phone, with
 how far the task is, the question, why it is asked, and what helps to decide, such as
-the commit, the changed files, how the exit checks ended, and the diff.
+the commit, the changed files, how the checks ended, and the diff.
+
+The pages use few words, each for one thing. [docs/words.md](docs/words.md) has them, with those that the files and the JSON use for the same.
 
 You answer right there. Where the factory knows the answers there are buttons, and
 otherwise a field for your own words, which go to the agent as you typed them. If you write a question where
-a decision is asked for, the page of the task shows what an agent answers, and the gate stays open. Else the next
+a decision is asked for, the page of the task shows what an agent answers, and the task still waits for your answer. Else the next
 question shows, with a line that says what was sent for which task. An answer
-belongs to the question that its page showed. If that doesn't wait any more, nothing is sent,
+belongs to the question that its page showed. If that doesn't need one any more, nothing is sent,
 and the page gives you back what you wrote.
 
-- **A task that failed** stays there until you say *Seen* or *Start it again*. The second starts a new
+- **A task that failed** stays there until you say *Dismiss* or *Start as a new task*. The second starts a new
   task with the same text, from the first stage. The one that failed stays as it is, with its
-  journal and its workspace. A task of a mission isn't listed: there the mission asks you. Tasks that failed
+  full log and its working copy. A task of a mission isn't listed: there the mission asks you. Tasks that failed
   before the factory had this aren't listed either. For that the factory puts an empty file, `<id>.jsonl.unseen`, next to the
   journal of the task. An older build ignores it.
 - **What is wrong with the service** is at most three items: the definition is refused, variables or
   programs are missing on this machine, and all else that `status` calls a problem. Each says what to
-  do, where the factory knows it. There is nothing to answer: an item goes by itself once that is mended.
+  do, where the factory knows it. There is nothing to answer: an item goes away by itself once that is fixed.
 
-**Issues** has all tasks and missions in groups: those that wait for you, that are being worked
-on, that wait for another task or a free place, and that are over. Each says how far it is. A task
+**Tasks** has all tasks and missions in groups: *Needs you*, *No status* (the service doesn't answer
+for them), *In progress*, *Waiting* (for another task, a free slot or tokens) and *Finished*. Each says how far it is. A task
 from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
@@ -2213,25 +2276,26 @@ task also has a summary: what the first stage understood, and until then how the
 the start, with the key that the operator's permissions name for the tracker. The task never waits for that, and no agent is asked. A definition without
 a worker that writes to the tracker has no titles.
 
-**Configuration** (<http://127.0.0.1:8630/config>) shows what the factory does with a task, who does
+**Setup** (<http://127.0.0.1:8630/config>) shows what the service does with a task, who does
 it, and what they may do. Nothing can be changed there: the definition stays in its repository. It shows
 
 - **what is wrong**, at the top: where, and what to do. That is a definition that can't be used, a
   secret that isn't set, and all else that `status` says;
-- **the definition**: whether the files as they are now are in use, and since when. If a change of
-  them is refused, the page says so and shows the version that open tasks go on with. If there is
+- **the definition**: whether the files as they are now are in use, and since when. If the changed
+  files can't be used, the page says so and shows the version that open tasks go on with. If there is
   none, it shows as much of the files as can be read;
-- **the way of a task** through the stages: who does each, and in the box of each its *Instructions*,
+- **the stages** of a task: who does each, and in the box of each its *Instructions*,
   *Input* and *Output*, the *Checks before starting* (`entryChecks`) and *before moving on* (`exitChecks`), the *Results* that its agent
   can give, each with where it leads, and what it *Asks you*. A stage without results has *Then*, the ways on. A text with a line at its side is
   quoted from the definition, and most of those are written for the agent;
-- **the workers**: harness, model, MCP servers, skills, plugins, instructions, and what each may do
-  by the permissions file; and where the service may push;
-- **what is imported**, at which commit, and whether it is fetched;
-- **the settings of the service**, each with whether it is the default, and the versions.
+- **the agents**: agent program, model, MCP servers, skills, plugins, instructions, and what each may do
+  by the permissions file;
+- **the keys**, and **what the service may change**: where it may push, and write in Linear;
+- **what comes from other repositories**, at which commit, and whether it is fetched;
+- **the settings**, each with a name, its variable, whether it is the default, and the versions.
 
 A change of the definition shows when you load the page again. A task keeps the stages it was started
-with, and its page says so if they are others now.
+with, and its page says so if Setup shows newer ones.
 
 **No secret is shown there**, only the name of its variable, who gets it, and whether it is set. Of a header
 or a variable that an MCP server gets you see the name. Of an address the part after `?` is hidden, and so are
@@ -2244,7 +2308,7 @@ Each **task** has a page with its text and its stages, each with how often it wa
 once you open *What the other stages said*. If the work went back from a stage, that says why instead (`Sent back: 2 checks failed`),
 and so does the stage that it went back to, until that has said something new. What a stage that is to come again said before is
 marked with `Last time:` and drawn weaker. The bar has the stages of the blueprint itself. One that holds others is
-split into those: its name is above its part of the bar, and theirs are below it, tied together by a line. It is done, under way, waiting for you, held or still to come as they are,
+split into those: its name is above its part of the bar, and theirs are below it, tied together by a line. It is done, under way, needs you or is still to come as they are,
 and what is still to come is hollow. Stages deeper than that aren't shown, but the one under way is named, as in
 `middle: two`. In lists, in the inbox and on a phone there are only the stages of the blueprint itself, and the
 one under way is named with them: `triage: look`. Below that is its question, if it has one, with the way
@@ -2252,17 +2316,17 @@ to the inbox, what goes on [right now](#the-command-willow), and what has happen
 new block (`2nd time`). Then comes who: the agent of the stage by its name, the foreman (the agent that checks results and picks the next stage), the service, you or
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
-found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what the task waits for and holds up, and its
+found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, and its
 tokens. Below a check that did not pass are the last lines that it printed, and a link to all that the
-journal has of it, the last 10,000 characters. All of the page comes from the journal and costs no turn of an agent. *Runs, tokens and
-journal* leads to all that is recorded. Turns in which an agent chose the way on count as
+full log has of it, the last 10,000 characters. All of the page comes from the full log and costs no step of an agent. *Full log and
+tokens* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage, what the foreman used to check results as `(checks)`, and answers to questions about the
-task as `(questions)`. If a harness didn't report on a turn, the count says `at least`.
-Claude Code also says what its turns cost, by its own estimate, and that is shown as the price. With a subscription nobody bills it.
+task as `(questions)`. If an agent program didn't report on a step, the count says `at least`.
+Claude Code also says what its steps cost, by its own estimate, and that is shown as *Cost (estimate)*. With a subscription nobody bills it.
 The factory has no prices of its own, and no limit is about money.
 
-**The box of a held task** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the check
-if it is held for one. *Your turn: probably this machine* stands there only if a program said something that hardly has another
+**The box of a task that is stuck or paused** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the check
+if it is stuck for one. *Your turn: probably something on this machine* stands there only if a program said something that hardly has another
 cause, in the last 20 lines of a failed check:
 
 - the exit status is 126 or 127, or a shell says `command not found`;
@@ -2270,9 +2334,9 @@ cause, in the last 20 lines of a failed check:
 - nobody is signed in, to the agent, `gh` or `git`;
 - GitHub answers with status 403. This and a missing sign-in are also seen in why a push failed.
 
-*Your turn: this machine*, without "probably", stands there if the factory itself found that [something is missing](#when-something-is-missing).
+*Your turn: something on this machine*, without "probably", stands there if the factory itself found that [something is missing](#when-something-is-missing).
 
-Without such a sign it says that the check found a fault, and shows the lines. The factory doesn't guess, and asks no agent.
+Without such a sign it says that the check failed, and shows the lines. The factory doesn't guess, and asks no agent.
 The Inbox and `willow status` say the same.
 
 A **mission** has the same page, with its waves in place of the stages, and its tasks.
@@ -2280,20 +2344,20 @@ A **mission** has the same page, with its waves in place of the stages, and its 
 A page of something that is open loads itself again every ten seconds, but never while it has a
 field to type in. All of it works on a phone's width and with the keyboard alone, without scripts.
 
-**Tell.** *Tell it something* on the page of an open task [gives its agents an instruction](#telling-a-task-something).
+**Tell.** *Add an instruction* on the page of an open task [gives its agents an instruction](#telling-a-task-something).
 The field is on a page of its own, so that the task's page can go on loading itself.
 
-**Stop.** *Stop after this stage* on the same page [holds the task](#stopping-after-a-stage) before the next one.
+**Pause.** *Pause after this stage* on the same page [pauses the task](#stopping-after-a-stage) before the next one.
 
-**Send back.** *Send it back* on the page of a held task [starts an earlier stage again](#going-back-to-a-stage), with your reason.
+**Send back.** *Send back to a stage* on the page of a task that is stuck or paused [starts an earlier stage again](#going-back-to-a-stage), with your reason.
 
-**Ask.** *Ask about it* on the same page [puts a question to an agent that only reads](#asking-about-a-task). Questions
+**Ask.** *Ask about this task* on the same page [puts a question to an agent that only reads](#asking-about-a-task). Questions
 and answers are on the task's page.
 
-**Cancel, retry, pause.** The page of an open task has a way to cancel it, and that of a held one
-also buttons to try again or to go on without a task that failed, as `willow retry` does. The page
-of a mission has pause, go on and cancel. Cancelling can't be undone, so a page of its own
-says what is lost and asks once more. If a task is no longer held, or is held for another reason than the page
+**Cancel, try again, continue.** The page of an open task has a way to cancel it, and that of one that is stuck
+also buttons to try again or to continue without a task that failed, as `willow retry` does. The page
+of a mission has pause, continue and cancel. Cancelling can't be undone, so a page of its own
+says what is lost and asks once more. If a task is no longer stuck, or is stuck for another reason than the page
 showed, nothing is done, and the page says so. The journal has who did it.
 
 Apart from all this, from answering and from starting a task, the pages only read. They show what the journal
@@ -2306,7 +2370,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can remove what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
 | `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said` and `setups`. `"review": true` of the service says that it knows this |
-| `GET /api/config` | what the page *Configuration* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
+| `GET /api/config` | what the page *Setup* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `POST /api/check` | `{}` [looks for all that tasks need](#all-that-is-missing-at-once), which starts programs and can take 45 seconds; `ok`, `items` (each with `group`, `name`, `use`, `says`, `detail` and a `state`, which is `ok`, `missing` or `unknown`) and `steps`, what to do about it |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
