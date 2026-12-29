@@ -21,7 +21,10 @@ typed LivePage subclass: TaskLivePage
   /// Whose page it is, if there are logins.
   state: login :: String | Nil = nil
   /// The parts as they were at the last look.
-  state: seen :: List(String) = #()
+  state: seen :: List(String | List(String)) = #()
+  /// What they were drawn from and when, or nil if they have to be drawn anew.
+  state: basis :: Tuple | Nil = nil
+  state: drawnAt :: Integer = 0
   state: isOpen :: Boolean = true
   /// Why the last click did nothing, or empty.
   state: refusal :: String = ""
@@ -29,9 +32,13 @@ typed LivePage subclass: TaskLivePage
   /// Milliseconds between two looks.
   class lookMs -> Integer => 1000
 
-  /// Two of these are HTML with the dashboard's token in it.
+  /// Milliseconds after which all is drawn anew also if nothing has happened, for the times in it
+  /// and for what other tasks have to do with this one. The page without this loads as often.
+  class drawMs -> Integer => 10000
+
+  /// Two of these are HTML with the dashboard's token in it, and `basis` has the token.
   class secretState -> List(Symbol) =>
-    #(#typed, #shownParts, #shownShell, #asked, #seen)
+    #(#typed, #shownParts, #shownShell, #asked, #seen, #basis)
 
   /// `view` as a page with a connection.
   class show: view :: TaskView
@@ -58,13 +65,50 @@ typed LivePage subclass: TaskLivePage
     self.isOpen ifTrue: [self lookAfter: TaskLivePage lookMs]
     nil
 
+  drawnAt -> Integer => self.drawnAt
+
   context -> DashboardContext => self.app context withLogin: self.login
 
+  /// From one second to the next mostly the agent alone has done something. So all else is drawn
+  /// only if the journal has grown or the service says something else of the task.
   read -> Nil =>
     context := self context
+    live := DashboardData statuses: context
+    status := live isNil ifTrue: [nil] ifFalse: [live at: self.id ifAbsent: [nil]]
+    basis := {
+      context token,
+      JournalReader sizeOf: self.id in: context journalDir,
+      status isNil ifTrue: [nil] ifFalse: [status withActivity: (self checkIn: status activity)]
+    }
+    now := Time nowMs
+    isSame := basis =:= self.basis and: [now - self.drawnAt < TaskLivePage drawMs]
+    (isSame and: [status notNil])
+      ifTrue: [self showNow: status activity]
+      ifFalse: [
+        self drawIn: context live: live
+        self.basis := basis
+        self.drawnAt := now
+      ]
+    nil
+
+  /// A check is told of in the history too, what an agent does is not.
+  checkIn: activity :: AgentActivity | CheckActivity | Nil -> CheckActivity | Nil =>
+    activity match: [
+      c :: CheckActivity -> c;
+      _ -> nil
+    ]
+
+  showNow: activity :: AgentActivity | CheckActivity | Nil -> Nil =>
+    // The pieces of `IssuePage` are the last ones.
+    place := self.seen size - IssuePage piecesOfNone size + IssuePage rightNowPlace
+    before := self.seen take: place - 1
+    self.seen := (before add: (IssuePage rightNow: activity)) ++ (self.seen drop: place)
+    nil
+
+  drawIn: context :: DashboardContext live: live :: Dictionary(String, TaskStatus) | Nil -> Nil =>
     inbox := Inbox of: context
     navigation := (PageFrame of: inbox at: #issues) navigation
-    view := DashboardData task: context id: self.id
+    view := DashboardData view: context task: self.id live: live
     self.isOpen := view notNil and: [view isOpen]
     refusal := self.refusal isEmpty
       ifTrue: [""]
@@ -72,12 +116,13 @@ typed LivePage subclass: TaskLivePage
     pieces := view isNil
       ifTrue: [IssuePage piecesOfNone]
       ifFalse: [IssuePage pieces: view inbox: inbox in: context]
-    self.seen := #(navigation, refusal) ++ pieces
+    above :: List(String | List(String)) := #(navigation, refusal)
+    self.seen := above ++ pieces
     nil
 
   /// Each piece is in an element of its own that stays. The browser finds the elements that it has
   /// already by their id or place, so a piece that appears would have it make all after that anew,
-  /// and what a person has unfolded there would close.
+  /// and what a person has unfolded there would close. A list has an element around it already.
   shell -> List(String) =>
     inner := IssuePage shell
     around := #(
@@ -85,13 +130,16 @@ typed LivePage subclass: TaskLivePage
       "<main id=""main"" class=""issuepage""><p class=""offline"" role=""status"">Not connected. What you see may be out of date.</p>"
     ) ++ (inner take: inner size - 1) ++ #("{inner last}</main>")
     last := around size
+    isList := [:n :: Integer | n >= 1 and: [n < last and: [(self.seen at: n) isKindOf: List]]]
     (1 to: last) collect: [:n :: Integer |
-      ends := n > 1 ifTrue: ["</div>"] ifFalse: [""]
-      begins := n < last ifTrue: ["<div id=""piece-{n}"" class=""piece"">"] ifFalse: [""]
+      ends := (n =:= 1 or: [isList value: n - 1]) ifTrue: [""] ifFalse: ["</div>"]
+      begins := (n =:= last or: [isList value: n])
+        ifTrue: [""]
+        ifFalse: ["<div id=""piece-{n}"" class=""piece"">"]
       "{ends}{around at: n}{begins}"
     ]
 
-  parts -> List(String) => self.seen
+  parts -> List(String | List(String)) => self.seen
 
   /// Has the task pause after this stage, or not any more.
   stop: values :: Dictionary(String, String) -> Nil =>
@@ -103,4 +151,5 @@ typed LivePage subclass: TaskLivePage
         text
       ] value
     ]
+    self.basis := nil
     self read
