@@ -1056,16 +1056,30 @@ the JSON API, on the task's page (`LiveBox`), in `willow status` and `willow wat
   With `x-willow: toDoList: true` in the worker, its agents get that, and the prompt of a stage's work asks for the list
   (`ToDoList`). The turns that choose the way on don't ask.
 - *What is left out.* A step has the tool and one field of its input, which `StepReader` names for each
-  tool it knows; for any other only the tool. So no result of a tool, no text of an edit and no unknown input is
-  ever passed on.
+  tool it knows; for any other only the tool. No text of an edit and no unknown input is ever passed on. Of the result of a tool
+  only a number of lines is, with one exception: what a command printed.
+- *The log* (`LiveLog`) is only on the page of a task. It has what the steps, the output of commands and that of checks were, in their order.
+  **This is more than was promised before,** when no result of a tool was ever shown. Now the output of a command
+  (`Bash`, Codex's `commandExecution`) can be seen by everybody who may open the page, a login for a phone included.
+  Declared secrets and what is shaped like a key are masked in it. It is kept in the memory of the task's actor only, neither in
+  the journal nor on the disk, and is not in the JSON API. The limits are 500 entries and 256 kB for a task, and of one output
+  the last 200 lines or 8 kB. The oldest 100 entries go at once, so that a page mostly only gets more.
 - *Masking* happens in the attempt and in the runner, before anything is told, and before anything is cut. Output counts
   only up to its last complete line, less a line that a declared secret of several lines may go on after. If a secret
   could be split over two texts of an agent, the second is withheld. What an agent says and an entry of its list are
   withheld as well if they begin or end with 4 or more characters of a secret's end or start, or are a part of one,
   since the rest may come later.
+- *Parts of secrets in an output* (`SecretParts`). A program, a limit or the harness can cut a secret in two, and masking finds only whole
+  ones. So a line is left out, with a note in its place, if it has 8 characters in a row of a secret (12 if they are only small letters), or if it begins or ends
+  with 6 of a secret's end or start. Four are enough in the first and last 3 lines and beside a mark such as `[12 lines truncated]`, where text is
+  likely missing; of small letters it takes two more. In a JSON text what has a harmless name such as `type` or `host` doesn't count, and
+  in an address the host and plain words (`SecretValues`), as they stand in many an output; what is secret in one, such as its password, is found whole from 6 characters on, or 9 small letters, as only
+  the whole value is masked. What only looks like such a text counts as a whole. Not found are shorter
+  parts, a part turned into another form such as Base64, a plain word in the path of a declared address, and a secret that nobody declared and that has no known shape.
 - *What it costs.* An attempt tells its task at most twice a second and a check once, each time all there is, so nothing
   piles up. An attempt whose mailbox is long gets no notes at all. They are plain messages, which an
-  actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader.
+  actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader. A log of 500 entries takes about 5 ms to
+  draw; a new entry is then about 1.5 kB for the browser with all that changes beside it, and 5 kB when the oldest go. Masking an output takes at most about 0.1 s with the usual few secrets; with dozens of whole key files an attempt or a check needs some seconds once to get ready, and up to 2 s for an output full of marks.
 
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id

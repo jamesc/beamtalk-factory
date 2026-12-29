@@ -37,7 +37,7 @@ async function open(browser, options) {
   await page.waitForSelector("[data-phx-main].phx-connected");
   return page;
 }
-const now = (page) => page.locator("section.live").innerText();
+const now = (page) => page.locator("#log ol").evaluate((e) => e.lastElementChild.id);
 const picture = async (page, what) => { if (pictures) await page.screenshot({ path: `${pictures}/${what}.png` }); };
 
 (async () => {
@@ -49,6 +49,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await box.locator("summary").click();
   await long.locator("summary").click();
   await page.evaluate(() => { window.mark = 1; scrollTo(0, 300); });
+  await page.waitForSelector("#log li");
   const before = await now(page);
   await page.waitForTimeout(3500);
   check("it changes by itself", (await now(page)) !== before);
@@ -61,10 +62,49 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   check("a usual update is small", usual < 5000, `${usual} bytes, the first ${page.sizes[0]}`);
   await page.evaluate(() => scrollTo(0, 0));
   await picture(page, "computer");
+
+  // The log follows, until one scrolls up in it.
+  const log = page.locator("#log ol");
+  const toEnd = () => log.evaluate((e) => Math.round(e.scrollHeight - e.scrollTop - e.clientHeight));
+  check("the log shows the newest line", (await toEnd()) < 2, `${await toEnd()} px above it`);
+  check("text of the agent is no HTML", (await log.locator("b").count()) === 0 && (await log.innerText()).includes("<b>ok</b>"));
+  check("what a file has in it is not shown", !(await page.content()).includes("NOT SHOWN"));
+  check("what is under way is said once", !(await page.isVisible(".inlog")));
+  const topOfLog = () => log.evaluate((e) => Math.round(e.getBoundingClientRect().top + scrollY));
+  const place = await topOfLog();
+  await log.hover();
+  await page.mouse.wheel(0, -260);
+  await page.waitForTimeout(300);
+  // Unfolds what is in view, and then follows with the eye the first line that one can see whole.
+  const seen = () => log.evaluate((e) => {
+    const box = e.getBoundingClientRect();
+    const all = [...e.children].map((c) => [c.id, Math.round(c.getBoundingClientRect().top - box.top)]);
+    return all.find(([, top]) => top >= 0).join(" at ");
+  });
+  const reading = await seen();
+  const newest = await now(page);
+  await page.waitForTimeout(4000);
+  check("what one reads in the log stays where it is", (await seen()) === reading, `${reading}, ${await seen()}`);
+  check("while new lines come", (await now(page)) !== newest);
+  check("the log itself stays in its place", (await topOfLog()) === place, `${place}, ${await topOfLog()}`);
+  check("above it is what is under way", await page.isVisible(".inlog"));
+  await picture(page, "scrolled-up");
+  await log.locator("details").first().evaluate((e) => { e.open = true; });
+  await page.waitForTimeout(1500);
+  check("an output that is unfolded stays so", await log.locator("details").first().evaluate((e) => e.open));
+  await page.click("text='Larger'");
+  await page.waitForTimeout(1500);
+  check("it stays larger", (await log.evaluate((e) => e.clientHeight)) > 600 && await page.isVisible("text='Smaller'") && !(await page.isVisible("text='Larger'")));
+  await page.click("text='Smaller'");
+  await page.click("text='To the newest'");
+  await page.waitForTimeout(1500);
+  check("it goes back to the newest line and follows", (await toEnd()) < 2 && !(await page.isVisible("text='To the newest'")));
   await page.evaluate(() => scrollTo(0, 300));
   const moved = await page.evaluate(() => {
     const seen = [...document.querySelectorAll("nav, h1, h2, summary, button, main p, .text, .history li, aside")];
     const places = () => seen.map((e) => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(); });
+    // The log scrolls, and has buttons, only with the switch.
+    document.querySelector(".log").remove();
     const with_ = places();
     const around = [...document.querySelectorAll(".piece, [data-phx-main]")];
     const back = around.map((e) => {
@@ -98,6 +138,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.click("text=Don't pause after this stage");
   await page.waitForSelector("text='Pause after this stage'");
 
+  await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
   service.stdin.write("kill\n");
   await until("killed");
   await page.waitForSelector(".offline", { state: "visible" });
@@ -110,7 +151,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   service.stdin.write("start\n");
   await until("ready");
   await page.waitForSelector(".offline", { state: "hidden", timeout: 60000 });
-  await page.waitForSelector("section.live");
+  await page.waitForSelector("#log li");
   const after = await now(page);
   await page.waitForTimeout(2500);
   check("after a restart of the service it goes on", (await now(page)) !== after);

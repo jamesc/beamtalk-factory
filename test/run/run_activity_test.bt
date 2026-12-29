@@ -176,6 +176,116 @@ TestCase subclass: RunActivityTest
       assert: (self lineOf: (self runs: "cat > notes <<EOF\nPLANTED\nEOF"))
       equals: "runs `cat > notes <<EOF …`"
 
+  // --- The log ---
+  got: text id: id =>
+    block := #{"type" => "tool_result", "tool_use_id" => id, "content" => text}
+    #{"type" => "user", "message" => #{"content" => #(block)}}
+
+  /// The log after these events, of a run that has ended its turn.
+  logOf: raws =>
+    self.owner := RunStubOwner spawn
+    run := self start: (self director: #({#emits, raws, #ok}))
+    run turn: "one" title: "T"
+    self.owner perform: #awaitTurn: withArguments: #(1) timeout: 25000
+    known := self.owner activities reject: [:a | a isNil]
+    self end: run
+    known inject: LiveLog new into: [:log :a | log with: a fresh from: "r" called: "x"]
+
+  /// What the command `command` printed, by the log.
+  printed: text =>
+    (self logOf: #((self runs: "x"), (self got: text id: "b"))) entries last lines
+
+  testTheLogHasAllInItsOrder =>
+    entries := (self logOf: #(
+      self says: "First the file.",
+      self use: "Read" id: "r" input: #{"file_path" => self.tmpDir ++ "/ws/t-1/a.bt"},
+      self got: "PLANTED" id: "r",
+      self runs: "just test",
+      self says: "It runs.",
+      self got: "one\ntwo {RunActivityTest secret}\n" id: "b",
+      self use: "mcp__s__t" id: "m" input: #{},
+      self got: "PLANTED" id: "m",
+      self got: "PLANTED" id: "unknown"
+    )
+    ) entries rest
+    self assert: (entries collect: [:e | e kind]) equals: #(#says, #step, #step, #says, #step)
+    #[_, read, test, _, other] := entries asArray
+    self assert: read step line equals: "reads `a.bt`"
+    self assert: test lines equals: #("one", "two ***")
+    self assert: read lines ++ other lines equals: #()
+
+  /// Of more calls under way than are remembered, the oldest are forgotten and not all.
+  testManyCallsAtOnce =>
+    many := (1 to: 210) asList collect: [:n | self use: "Read" id: "r{n}" input: #{}]
+    log := self logOf: (many add: (self runs: "x")) ++ #((self got: "one" id: "b"))
+    self assert: log entries last lines equals: #("one")
+    log := self logOf: #((self runs: "x")) ++ (many take: 199) ++ #((self got: "one" id: "b"))
+    self assert: (log entries select: [:e | e lines =:= #("one")]) size equals: 1
+
+  /// A turn that ends at once has told all of it by then.
+  testTheLastWordsAreInTheLog =>
+    log := self logOf: #((self says: "Done."))
+    self assert: log entries last text equals: "Done."
+
+  /// Nor is the last second lost if the agent program ends in an error.
+  testWhatCameBeforeAFailureIsInTheLog =>
+    raws := #((self says: "Now it breaks."))
+    run := self start: (self director: #({#emits, raws, "it broke"}))
+    run turn: "one" title: "T"
+    self.owner perform: #awaitOutcome withArguments: #() timeout: 25000
+    kept := (self.owner activities reject: [:a | a isNil]) flatMap: [:a | a fresh]
+    self assert: (kept collect: [:e | e text]) equals: #("Now it breaks.")
+
+  /// The rest of it may be in another output, or be cut off by the harness.
+  testHalfASecretInAnOutput =>
+    out := SecretParts leftOut
+    #(
+      {"a\nis hunter2-", #("a", out)},
+      {"hunter rest\nb", #("hunter rest", "b")},
+      {"-hunter2 rest\nb", #(out, "b")},
+      {"ter2-hun", #(out)},
+      {
+        "a\nis hunter2-\n\n... [12 lines truncated] ...\n\n-hunter2\nb",
+        #("a", out, "", "... [12 lines truncated] ...", "", out, "b")
+      },
+      {"a hunter2-…12 tokens truncated…-hunter2 b", #(out)},
+      {"a hunter2-hunter2 b", #("a *** b")}
+    )
+      do: [:pair |
+        {text, lines} := pair
+        self assert: (self printed: text) equals: lines
+      ]
+
+  testWhatLooksLikeAKeyInAnOutput =>
+    #(
+      {"AWS_SECRET_ACCESS_KEY=abc/def+ghi", "AWS_SECRET_ACCESS_KEY=***"},
+      {"export DB_PASSWORD='a b'", "export DB_PASSWORD=***"},
+      {"fetch https://me:pw123456@h.example/a", "fetch https://[hidden]@h.example/a"},
+      {"token ghp_0123456789abcdefghij x", "token [hidden] x"}
+    )
+      do: [:pair |
+        {text, shown} := pair
+        self assert: (self printed: text) equals: #(shown)
+      ]
+
+  /// It is masked before it is cut.
+  testALongOutputKeepsItsEnd =>
+    secret := RunActivityTest secret
+    lines := (1 to: 5000) asList collect: [:n | "{n} {secret} and more"]
+    shown := self printed: (lines join: "\n")
+    self assert: shown last equals: "5000 *** and more"
+    self assert: shown size <= ShownOutput keptLines
+    self deny: ((shown join: "\n") includesSubstring: "hunt")
+    // Wherever the part that is read begins.
+    (0 to: 16) do: [:n |
+      text := secret ++ "\n" ++ ("" padRight: ShownOutput maxBytes - n - 1 with: "ab\n")
+      found := ShownOutput
+        of: text
+        by: (LocalRunner new: #{#root => "x", #secrets => (SecretEnv from: #{"S" => secret})})
+      self deny: ((found join: "\n") includesSubstring: "unter")
+      self deny: ((found join: "\n") includesSubstring: "er2")
+    ]
+
   // --- A lot of it ---
 
   /// The backend reports what the agent does as it is, so its own masking doesn't help here.

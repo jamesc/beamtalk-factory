@@ -84,6 +84,13 @@ A stage that is still to come says nothing. The others say *now*, *needs you* or
 
 Three dots say that a page follows, on which nothing has happened yet.
 
+## What goes on right now
+
+*Right now* is the heading while an agent or a check is running, and *What was done last* between two of them. Above the log is *3 of 5 to-dos*,
+with *Now:* and the one under way, and *silent for 2 min* if nothing was heard of the agent. The buttons of the log are *To the newest*, *Larger* and *Smaller*. Where something isn't there it
+says why: *Older lines are gone*, *Lines are left out here*, and *a line is left out here: it may have a part of a secret in it*. This
+log is *the log on the page*; *full log* is only what is recorded.
+
 ## Commands that an agent was not allowed to run
 
 One line with how many, *9 commands not allowed*, that opens to the list. Only if a task is stuck because of one, or has

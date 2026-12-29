@@ -4,8 +4,9 @@
 /// StepReader — takes from an event of a backend what is worth showing while the agent
 /// works: that a tool is used and on what, that it is done, and what the agent says.
 ///
-/// It takes the tool and one field that says what it is about, by the name of the tool.
-/// All else stays out: what a tool answered, the text of an edit, what is searched for,
+/// It takes the tool and one field that says what it is about, by the name of the tool. Of an
+/// answer it takes what a command printed, and of a file how many lines were read or changed.
+/// All else stays out: the text of a file or an edit, what is searched for,
 /// what the agent thinks, and the input of tools that aren't known here. Text that comes
 /// in pieces (Codex's deltas) is left out too, as a secret could be split over two of
 /// them; the whole message follows.
@@ -24,15 +25,18 @@ typed Object subclass: StepReader
   /// `AgentActivity` can still choose which.
   class maxTodos -> Integer => 1000
 
-  /// Notes such as `{#began, id, tool, what}`, `{#ended, id}` and `{#says, text}`, or for the
-  /// to-do list `{#todoNew, callId, text}`, `{#todoId, callId, id}`, `{#todoIs, id, status, text}`
-  /// and `{#todos, items}`.
+  /// Notes such as `{#began, id, tool, what}`, `{#ended, id}` and `{#says, text}`. Before the end
+  /// can be `{#counted, id, text}` and `{#got, id, text}` with the whole answer. Claude Code
+  /// doesn't say with it of which tool it is, so who gets that has to look whether it was a
+  /// command. For the to-do list `{#todoNew, callId, text}`, `{#todoId, callId, id}`,
+  /// `{#todoIs, id, status, text}` and `{#todos, items}`.
   class in: event :: Dictionary -> List(Tuple) =>
     (event at: "raw" ifAbsent: [nil]) match: [
       #{"type" => "assistant", "message" => message :: Dictionary} ->
         self inMessage: message ofHelper: (self isOfHelper: (event at: "raw"));
       #{"type" => "user", "message" => message :: Dictionary} ->
-        (self endedIn: message) ++ (self todoIdIn: (event at: "raw") message: message);
+        (self gotIn: (event at: "raw") message: message) ++ (self endedIn: message)
+          ++ (self todoIdIn: (event at: "raw") message: message);
       #{"method" => "turn/plan/updated", "params" => params :: Dictionary} ->
         #({#todos, self todosIn: params at: "plan" text: "step"});
       #{"method" => "item/started", "params" => params :: Dictionary} ->
@@ -86,6 +90,71 @@ typed Object subclass: StepReader
         _ -> #()
       ]
     ]
+
+  /// What the tools answered. An answer that says of itself that it is of a file is only counted.
+  class gotIn: raw :: Dictionary message: message :: Dictionary -> List(Tuple) =>
+    result := raw at: "tool_use_result" ifAbsent: [nil]
+    ended := self endedIn: message
+    count := ended size =:= 1 ifTrue: [self countIn: result] ifFalse: [""]
+    count isEmpty ifFalse: [
+      {_, id} := ended first
+      ^#({#counted, id, count})
+    ]
+    isOther := result match: [
+      d :: Dictionary -> (d includesKey: "stdout") not;
+      _ -> false
+    ]
+    isOther ifTrue: [^#()]
+    (self blocksOf: message) flatMap: [:block :: Dictionary |
+      block match: [
+        #{"type" => "tool_result", "tool_use_id" => id :: String} -> [
+          text := self answerIn: block
+          text trim isEmpty ifTrue: [#()] ifFalse: [#({#got, id, text})]
+        ] value;
+        _ -> #()
+      ]
+    ]
+
+  class answerIn: block :: Dictionary -> String =>
+    (block at: "content" ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ :: List ->
+        ((self blocksOf: block) collect: [:b :: Dictionary | self textAt: "text" in: b]) join: "\n";
+      _ -> ""
+    ]
+
+  /// How many lines of a file were read, or changed, or empty.
+  class countIn: result :: Object -> String =>
+    result match: [
+      #{"file" => #{"numLines" => n :: Integer}} -> self lines: n;
+      #{"structuredPatch" => hunks :: List, "type" => "create", "content" => text :: String} ->
+        self lines: (text replaceAllRegex: "\\n\\z" with: "") lines size;
+      #{"structuredPatch" => hunks :: List} -> self
+        changedIn: (hunks flatMap: [:h :: Object |
+          h match: [
+            #{"lines" => lines :: List} -> lines;
+            _ -> #()
+          ]
+        ]
+        );
+      _ -> ""
+    ]
+
+  class lines: count :: Integer -> String =>
+    count =:= 1 ifTrue: ["1 line"] ifFalse: ["{count} lines"]
+
+  /// Of the lines of a diff, those that are new and those that are gone.
+  class changedIn: lines :: List -> String =>
+    begins := [:mark :: String |
+      (lines select: [:l :: Object |
+        l match: [
+          line :: String -> line startsWith: mark;
+          _ -> false
+        ]
+      ]
+      ) size
+    ]
+    "+{begins value: "+"} −{begins value: "-"}"
 
   class what: tool :: String in: block :: Dictionary -> String =>
     key := tool match: [
@@ -187,9 +256,33 @@ typed Object subclass: StepReader
 
   class done: item :: Dictionary -> List(Tuple) =>
     (self textAt: "type" in: item) =:= "agentMessage"
-      ifFalse: [^#({#ended, self textAt: "id" in: item})]
+      ifFalse: [^(self gotIn: item) add: {#ended, self textAt: "id" in: item}]
     text := self textAt: "text" in: item
     text trim isEmpty ifTrue: [#()] ifFalse: [#(self says: text)]
+
+  class gotIn: item :: Dictionary -> List(Tuple) =>
+    id := self textAt: "id" in: item
+    item match: [
+      #{"type" => "commandExecution"} -> [
+        code := (item at: "exitCode" ifAbsent: [nil]) match: [
+          n :: Integer when: [n =/= 0] -> "Exit code {n}\n";
+          _ -> ""
+        ]
+        text := code ++ (self textAt: "aggregatedOutput" in: item)
+        text trim isEmpty ifTrue: [#()] ifFalse: [#({#got, id, text})]
+      ] value;
+      #{"type" => "fileChange", "changes" => changes :: List} -> [
+        lines := changes flatMap: [:c :: Object |
+          c match: [
+            #{"diff" => diff :: String} ->
+              diff lines reject: [:l | l matchesRegex: "^(\\+\\+\\+|---) "];
+            _ -> #()
+          ]
+        ]
+        lines isEmpty ifTrue: [#()] ifFalse: [#({#counted, id, self changedIn: lines})]
+      ] value;
+      _ -> #()
+    ]
 
   class filesIn: item :: Dictionary -> String =>
     paths := (item at: "changes" ifAbsent: [nil]) match: [

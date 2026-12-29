@@ -695,8 +695,8 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
 ```
 
 - **Shown of a step:** the tool and the one thing it is about, such as the file, the first line of
-  the command, or the address without its query. Never shown: what a tool answered, the text of an edit, and
-  what a tool that the factory doesn't know was given.
+  the command, or the address without its query. Never shown: the text of an edit, what a file has in it, and what a
+  tool that the factory doesn't know was given or answered. What a command printed is shown only in [the log on the page](#the-log-on-the-page-of-a-task).
 - **The agent's to-do list** is above its steps if it keeps one: up to 20 entries, with what is done
   and what is under way. Codex tells its plan by itself. Claude Code has tools for such a list, but by default
   only with older models. A worker can [ask for one](#a-to-do-list-from-claude-code).
@@ -705,9 +705,28 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
   looks like a password in a command, such as `TOKEN=...` or `--password ...`, is left out as well. A secret that nobody
   declared may still be seen in what an agent says or a check prints.
 - **It isn't kept:** not in the full log and not on the disk. There are at most the last 8 steps and
-  the last 20 lines of output, each cut to a fixed length. After a restart of the service it begins anew.
+  the last 20 lines of output, each cut to a fixed length; the log on the page has more. After a restart of the service it begins anew.
 - **It is a look and no record.** An agent or check that says a lot isn't slowed down;
   you then see only some of it.
+
+### The log on the page of a task
+
+Under *Right now* the page of an open task has a log in
+the order in which things happened: what the agent says, each command after a `$`, and what it read or changed with the
+number of lines. What is running is its last line, with for how long; if nothing was heard of the agent for a minute, *silent for 2 min* stands above it. Its to-do list is one line above, *3 of 5 to-dos*, that opens to all of it. A check scrolls there in the same way. A
+line with the stage and the agent begins the next part. When a stage has ended, its log stays until the next one has more to show.
+
+- **What a command printed is shown too:** its last 5 lines, and with a click up to 200 lines or 8 kB. That can be anything that a program
+  prints. Everybody who may open the page sees it, also with one of the [logins for a phone](#the-dashboard-on-your-phone).
+  What is in a file, and what other tools answer, is not shown, only how many lines it was.
+- **Claude Code gives the output of a command only once the command has ended,** and Codex is read in the same way. Until then the last line says for how long it has been
+  running. A check shows its lines as they come.
+- **Secrets** that the definition declares are masked, and so is what is shaped like a key. *A line is left out here* stands where a line may have a part of a
+  secret in it, for example because the output was cut off in the middle of one. Now and then that hits a harmless line. A secret that nobody declared and that looks like nothing
+  special can still be seen.
+- **Nothing of it is kept.** It is only in memory: 500 entries or 256 kB for each task, then the oldest go, and the log says so. It is gone when the task ends or the service restarts.
+- **With [`FACTORY_LIVE_PAGES`](live/README.md)** it scrolls by itself and follows the newest line. If you scroll up it stops, and what you read stays where it is; *To the newest*
+  goes on. What is running then stands above the log. *Larger* gives it most of the window. Without that setting the page shows the last 15 entries and loads itself again, as before.
 
 ### All that is missing, at once
 
@@ -2364,7 +2383,7 @@ split into those: its name is above its part of the bar, and theirs are below it
 and what is still to come is hollow. Stages deeper than that aren't shown, but the one under way is named, as in
 `middle: two`. In lists, in the inbox and on a phone there are only the stages of the blueprint itself, and the
 one under way is named with them: `triage: look`. Below that is its question, if it has one, with the way
-to the inbox, what goes on [right now](#the-command-willow), and what has happened. On the left is the stage, once for as long as the task is in it; if it comes back, that is a
+to the inbox, what goes on [right now](#the-log-on-the-page-of-a-task), and what has happened. On the left is the stage, once for as long as the task is in it; if it comes back, that is a
 new block (`2nd time`). Then comes who: the agent of the stage by its name, the foreman (the agent that checks results and picks the next stage), the service, you or
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
@@ -2475,7 +2494,7 @@ In the inbox, `notes` has a line for each task that is near its token limit and 
 A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
 
 Each open task has `activity`: what goes on right now, or null. It is what [`willow watch`](#the-command-willow) shows, with the
-same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
+same limits. The [log](#the-log-on-the-page-of-a-task) is only on the page. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
 `endedAt` or null), `todos` (`text`, and `state`, which is `pending`, `running` or `done`), `said` and `saidAt`; or `check`, with `command`, `directory`, `startedAt`,
 `timeoutMs`, `output` and `outputAt`. Times are in milliseconds.
 
