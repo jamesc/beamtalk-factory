@@ -143,7 +143,10 @@ ExecStart=/usr/bin/python3 -m http.server --bind 127.0.0.1 8630
 [Install]
 WantedBy=multi-user.target
 T
-  systemctl enable -q --now neighbour
+  # What Docker, or a proxy before it, answers on its port.
+  echo '{"Config":{"Env":["PASSWORD=x"]}}' >/srv/neighbour/version
+  sed 's/8630/2375/' /etc/systemd/system/neighbour.service >/etc/systemd/system/neighbour-docker.service
+  systemctl enable -q --now neighbour neighbour-docker
 }
 
 # What isn't the factory's, to compare: packages with their versions, package sources, units, users.
@@ -198,6 +201,11 @@ first() {
   check "nothing of the server was changed" diff /root/state.before <(state)
   check "it still answers" curl -fsS http://127.0.0.1:8630/
   check "an agent can't reach it" not reach 127.0.0.1:8630
+  check "Docker's port answers others" curl -fsS http://127.0.0.1:2375/version
+  check "an agent can't reach it, also right after its start" sh -c 'systemctl restart neighbour-docker; sleep 1
+    curl -fsS http://127.0.0.1:2375/version && ! factory-server run curl -sS -m 5 http://127.0.0.1:2375/version'
+  check "nor does it see what one listens to later" sh -c 'systemd-run -q --unit later -p User=neighbour python3 -m http.server --bind 127.0.0.1 2376
+    sleep 1; curl -fsS http://127.0.0.1:2376/ && ! runuser -u factory -- curl -sS -m 5 http://127.0.0.1:2376/; s=$?; systemctl stop later; exit $s'
   check "an agent reaches the internet" as_agent "curl -sS -m 20 -o /dev/null https://github.com"
   check "an agent doesn't see its files" as_agent "! ls /srv/neighbour && ! ls /neighbour"
   check "nor its programs" as_agent "! ps -eo user | grep -q neighbour"
