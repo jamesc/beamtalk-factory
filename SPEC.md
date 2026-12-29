@@ -544,8 +544,8 @@ found first, and what stands around them is compared without line ends, quotes a
 said, nothing is pushed. The paths, messages and authors as git shows them are searched as well, since a path
 is in several objects and a message may have another encoding.
 
-A find is an agent's to mend (`PushRefusal`), unless the commit is on the branch of the pull request already or the default
-branch has the value in the same file: that holds the task, and a person has to replace the key. An error names the secret, the file and the commit. If the file's name has the
+A find is an agent's to mend (`PushRefusal`), unless one of the objects is on the branch of the pull request already or the default
+branch has the value in the same file or directory: that holds the task, and a person has to replace the key. An error names the secret, the file and the commit. If the file's name has the
 value too, it isn't named. When GitHub's own push protection refuses the push, the agent gets what GitHub said about it, which has no value in it.
 
 Before all that it asks the host for a pull request with this commit, open or merged. If

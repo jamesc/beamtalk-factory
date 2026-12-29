@@ -1541,20 +1541,23 @@ of files; and the commits with their messages and authors. If it finds one, noth
 
 - **In a new commit**, the agent is told in which file and commit it is, and the name of the key, never its value. It has
   to make the commit anew, since a commit on top would still publish the key.
-- **In a commit that is on GitHub already**, or in a file that has it on the default branch too, the task is held for you.
+- **In a commit that is on GitHub already**, or in a file or a directory that has it on the default branch too, the task is held for you.
   Others may have seen the key, so replace it where it comes from, start the service with the new one, and then
   `willow retry <task>`.
 
 **Which keys:** the secrets that the definition names, as far as the service has them in its environment; the tokens in your
-permissions file; `CLAUDE_CODE_OAUTH_TOKEN`; and what the definition itself has for a variable or a header of an MCP server
-that is called a token, key, password or the like. A value that is no secret doesn't belong among the
+permissions file; `CLAUDE_CODE_OAUTH_TOKEN`; the password in the address of a proxy, such as `HTTPS_PROXY`; and what the definition
+itself has for an MCP server in a variable, a header or an option that is called a token, key, password or the like, as the password in
+an address, or as a word that looks made up by a machine. A value that is no secret doesn't belong among the
 `secrets` of a definition: work that has it in a file for a good reason couldn't be pushed.
 
 **In which form:** as it is, in Base64, with URL or JSON escapes, in hex and in UTF-16, and also if it is cut into lines or
-into pieces of a string. Of a key with several lines, one line is enough.
+into pieces of a string. Of a private key in PEM one line is enough. If a secret is a whole file, such as a kubeconfig, the keys
+and passwords in it count, and not its other lines.
 
 **What isn't found:** a value of fewer than 12 characters, which would be found in honest work; a part of a value; one that is
-in a zip file or otherwise compressed, encrypted, or encoded twice; a key that was replaced before the push; and
+in a zip file or otherwise compressed, encrypted, or encoded twice; one of fewer than 24 characters that is cut into pieces of a
+string; a key that was replaced, or taken out of the definition, before the push; and
 **every key that the service doesn't know**, such as one that an agent found on the machine or in a log.
 
 Such a push takes little longer: 1.3 seconds for 5,000 files with 45 MB, and 6 seconds for 360 MB. With more than

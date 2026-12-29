@@ -12,8 +12,8 @@
 /// Whoever has to act is told:
 ///
 /// - **the agent**, if the commit isn't on the code host yet: it can make it anew;
-/// - **a person**, if it is there already, or if the default branch has the value in the same file:
-///   it is known to others then, so the key has to be replaced.
+/// - **a person**, if it is there already, or if the default branch has the value in the same file
+///   or directory: it is known to others then, so the key has to be replaced.
 typed Value subclass: KeySearch
   field: clone :: PushClone
   field: forms :: SecretForms
@@ -32,6 +32,9 @@ typed Value subclass: KeySearch
         clone no: "the service can't look for its keys, as a value of {values keys asList sort join: ", "} is no text"
     ]
 
+  /// So many files and directories of the default branch are compared.
+  class compared -> Integer => 200
+
   // --- Texts ---
 
   /// The names of the secrets in `texts`, which git has decoded and put together.
@@ -48,8 +51,14 @@ typed Value subclass: KeySearch
 
   /// Refuses the commits of `range` if a secret is in one of their objects.
   check: range :: String -> Boolean =>
-    found := self search: (self objectsIn: range)
-    found isEmpty ifTrue: [^true]
+    all := self search: (self objectsIn: range)
+    all isEmpty ifTrue: [^true]
+    onHost := self onHost: all
+    inBase := onHost isEmpty ifTrue: [self inBase: all from: range] ifFalse: [#()]
+    // What a person has to know comes first.
+    known := onHost ++ inBase
+    isKnown := known inject: #{} into: [:acc :row | acc at: row put: true]
+    found := known ++ (all reject: [:row | isKnown includesKey: row])
     shown := found take: KeySearch places
     places := shown collect: [:row |
       {object, name, how} := row
@@ -59,22 +68,26 @@ typed Value subclass: KeySearch
     more := found size > shown size
       ifTrue: [", and in {found size - shown size} more places"]
       ifFalse: [""]
-    names := (found collect: [:row |
+    names := self namesOf: found
+    said := "a secret that the service knows would be published: {(places collect: [:p | self say: p]) join: "; "}{more}"
+    onHost isEmpty ifFalse: [self.clone no: "{said}. {self whereOnHost}. {self replace: names}"]
+    inBase isEmpty ifFalse: [
+      self.clone no: "{said}. The default branch has it in the same file or directory already, so others may have seen the value. {self replace: names}"
+    ]
+    self.clone mend: "{said}. Make the commit anew without the value, and those after it: a commit on top that takes it out would still publish it. Leave the commits that are pushed already as they are"
+
+  namesOf: found :: List(Tuple) -> List(String) =>
+    (found collect: [:row |
       {_, name, _} := row
       name
     ]
     ) unique
-    said := "a secret that the service knows would be published: {(places collect: [:p | self say: p]) join: "; "}{more}"
-    replace := "Replace {names join: ", "} where it comes from, give the service the new value, and start it again"
-    commits :: List(String) := places collect: [:p | p at: #commit]
-    onHost := self published: commits
-    onHost isEmpty ifFalse: [
-      self.clone no: "{said}. Commit {onHost join: ", "} is on the branch {self.clone branch} of {self.clone repository} already, so others may have seen the value. {replace}"
-    ]
-    (places anySatisfy: [:p | self isInBase: p]) ifTrue: [
-      self.clone no: "{said}. The default branch has it in the same file already, so others may have seen the value. {replace}"
-    ]
-    self.clone mend: "{said}. Make the commit anew without the value, and those after it: a commit on top that takes it out would still publish it. Leave the commits that are pushed already as they are"
+
+  replace: names :: List(String) -> String =>
+    "Replace {names join: ", "} where it comes from, give the service the new value, and start it again"
+
+  whereOnHost -> String =>
+    "The branch {self.clone branch} of {self.clone repository} has it already, so others may have seen the value"
 
   /// `{id, type, size}` of all that a push of `range` sends.
   objectsIn: range :: String -> List(Tuple(String, String, Integer)) =>
@@ -195,8 +208,9 @@ typed Value subclass: KeySearch
     (found lines asList) detect: [:line :: String | AgentClone isCommit: line] ifNone: [""]
 
   pathOf: id :: String in: commit :: String -> String =>
-    entries := self.clone partsOf: #("ls-tree", "-r", "-z", "--full-tree", commit)
-    entry := entries
+    // Another file may have a name that can't be read.
+    entries := Result tryDo: [self.clone partsOf: #("ls-tree", "-r", "-z", "--full-tree", commit)]
+    entry := (entries valueOr: #())
       detect: [:each :: String | (each split: "\t") first endsWith: " " ++ id]
       ifNone: [""]
     entry drop: (entry split: "\t") first size + 1
@@ -222,30 +236,82 @@ typed Value subclass: KeySearch
 
   // --- Who knows it already ---
 
-  /// Those of `commits` that the branch on the code host has.
-  published: commits :: List(String) -> List(String) =>
-    tip := self.clone pushedCommit unwrap
-    tip isEmpty ifTrue: [^#()]
+  /// The commits that the branch on the code host has and the default branch hasn't, or "".
+  publishedRange -> String =>
+    self.clone pushedCommit unwrap isEmpty ifTrue: [^""]
     self.clone fetchPull
-    commits unique select: [:commit :: String |
-      commit isEmpty not and: [self.clone has: commit in: "refs/heads/pull"]
+    "refs/heads/base..refs/heads/pull"
+
+  /// Those of `found` that are there.
+  onHost: found :: List(Tuple) -> List(Tuple) =>
+    range := self publishedRange
+    range isEmpty ifTrue: [^#()]
+    known := (self objectsIn: range)
+      inject: #{}
+      into: [:acc :object |
+        {id, _, _} := object
+        acc at: id put: true
+      ]
+    found select: [:row |
+      {object, _, _} := row
+      {id, _, _} := object
+      known includesKey: id
     ]
 
-  isInBase: place :: Dictionary(Symbol, Object) -> Boolean =>
-    path :: String := place at: #path
-    path isEmpty ifTrue: [^false]
-    there := self.clone partsOf: #(
-      "ls-tree",
-      "-z",
-      "--full-tree",
-      "refs/heads/base",
-      "--",
-      ":(literal)" ++ path
-    )
-    there isEmpty ifTrue: [^false]
-    #(_, type, id) := ((there first split: "\t") first) split: " "
-    type =:= "blob" ifFalse: [^false]
-    (self search: (self described: id ++ "\n")) anySatisfy: [:row |
-      {_, name, _} := row
-      name =:= (place at: #name)
+  /// Those of `found` whose file or directory has the same secret on the default branch.
+  inBase: found :: List(Tuple) from: range :: String -> List(Tuple) =>
+    paths := self pathsIn: range
+    wanted := (found flatMap: [:row |
+      {object, _, _} := row
+      {id, _, _} := object
+      (paths includesKey: id) ifTrue: [#(paths at: id)] ifFalse: [#()]
     ]
+    ) unique
+      |> take: KeySearch compared
+    there := self baseObjectsAt: wanted
+    there isEmpty ifTrue: [^#()]
+    objects := self described: (there values unique join: "\n") ++ "\n"
+    has := (self search: objects)
+      inject: #{}
+      into: [:acc :row |
+        {object, name, _} := row
+        {id, _, _} := object
+        acc at: {id, name} put: true
+      ]
+    found select: [:row |
+      {object, name, _} := row
+      {id, _, _} := object
+      base := there at: (paths at: id ifAbsent: ["/"]) ifAbsent: [""]
+      has includesKey: {base, name}
+    ]
+
+  /// Where git first finds each file and directory of `range`, by its id; the uppermost directory
+  /// is "". Without it only the words for a person are missing, so names that can't be read are no
+  /// reason to stop.
+  pathsIn: range :: String -> Dictionary(String, String) =>
+    said := Result tryDo: [self.clone outputOf: #("rev-list", "--objects", range)]
+    said isError ifTrue: [^#{}]
+    (said unwrap lines select: [:line | line includesSubstring: " "])
+      inject: #{}
+      into: [:acc :line :: String |
+        id := (line split: " ") first
+        acc at: id put: (line drop: id size + 1)
+      ]
+
+  /// The ids of what the default branch has at `paths`.
+  baseObjectsAt: paths :: List(String) -> Dictionary(String, String) =>
+    base := "refs/heads/base"
+    top := (paths includes: "")
+      ifTrue: [#{"" => (self.clone outputOf: #("rev-parse", "{base}^\{tree}")) trim}]
+      ifFalse: [#{}]
+    others := paths reject: [:path | path isEmpty]
+    others isEmpty ifTrue: [^top]
+    entries := self.clone partsOf: #("ls-tree", "-z", "--full-tree", base, "--")
+      ++ (others collect: [:path | ":(literal)" ++ path])
+    entries
+      inject: top
+      into: [:acc :entry :: String |
+        head := (entry split: "\t") first
+        #(_, type, id) := head split: " "
+        type =:= "commit" ifTrue: [acc] ifFalse: [acc at: (entry drop: head size + 1) put: id]
+      ]
