@@ -1415,6 +1415,11 @@ a minute how the pull request stands, without an agent or a run slot. `check` in
   asked, and further gates of the stage are left out. If the task pushed several pull requests, all have to be merged.
 - **If you close it without merging**, the question is asked once more with that as the reason, and waits for you. If you
   open it again, that is said too, and a merge still counts.
+- **If it was green and isn't any more**, the question is asked once more, and the inbox begins with the reason: a conflict with the
+  default branch, a check that failed, or an open review thread. The service looks for that every 15 minutes, and only reads:
+  it resolves no thread and starts no check again. If you send the work back, the agent gets what was found: the logs, the threads, and the
+  commits for the conflict. When the pull request is green again, you are asked once more with that. Nothing goes back by itself.
+  This needs a stage before that waits for the pull request to be green, or one look that found it so.
 - **If GitHub can't be asked**, `status` says why, the question stays open, and it is tried again, at most 15 minutes later.
 - **If nothing was pushed**, it is a gate like any other.
 

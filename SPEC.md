@@ -314,6 +314,8 @@ TransitionChosen  from, to, reason
 GateOpened        stage, gate, prompt; the agent's reason if it had a choice; before a
                   push also the commit, the repository and the branch
                   if it is asked again since the pull request was closed, or opened again: `closed`
+                  if since it isn't green any more, or is again: `closed` false, and `pull` with what
+                  a `PullRequestChecked` has
                   if it is about a stage's result, and no gate of the blueprint: `result`
 GateAnswered      gate, answer, who, through (the command line, the dashboard, ...); `merged` if
                   the service wrote it since the pull request is merged
@@ -1210,9 +1212,20 @@ says so and goes on.
 - *Closed.* `GateOpened` is written once more for the same gate, with `closed` and a reason, so an answer to the question
   before is refused: who gave it didn't know. As that is in the journal, a restart doesn't ask again. The watch goes on, and
   says it in the same way if the pull request is opened again.
+- *Not green any more.* Every 15th time the `MergeWatch` also looks at conflicts, checks and comments, with the `PullVisit` of a stage that
+  waits, but `mayWrite` is off: it resolves nothing and starts nothing again. If it was green and isn't, `GateOpened` is
+  written once more with the reason and, in `pull`, all that was found, as in a `PullRequestChecked`. The walk keeps that
+  (`PullWait noted`), and gives it to the agent if the answer sends the work back. It is no return by itself and doesn't count as one. The commits
+  that the agent's clone lacks are put next to it at that time, once. Green again is said too, after a second look a minute later, as new
+  checks may not have begun. "Not known yet" is no news. What was known last is in the journal (`PullWait isGreen`), from the check of a stage or
+  from such a question, so a restart doesn't ask again. After a push nothing is known, and until a look finds it green, only
+  the status says how it stands.
+- *What it needs for that* the task looks up in the current definition and permissions. If that fails, as before the definition is read after a
+  restart, the status says why, the question for the merge goes on, and the task tries again. After a `:sync` the task starts its watch anew, so that
+  one from an earlier build gets it too.
 - *Who is first.* Only the task writes its journal. A person's answer that is on its way there wins over what the
   watch found, and once an answer is there the watch is stopped.
-- *Older builds* ignore the field and both marks: for them it is a gate with an answer. So the format of the
+- *Older builds* ignore the field and the marks: for them it is a gate with an answer. So the format of the
   journal is the same.
 
 After every 50 stages entered (`FACTORY_MAX_STAGES`), the task is held as a
