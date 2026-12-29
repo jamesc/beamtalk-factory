@@ -424,10 +424,12 @@ last_part() {
   echo "== uninstall"
   local packages
   packages=$(sort -u /var/lib/factory-server/packages)
+  : >/tmp/said
   hold_packages &
   sleep 1
   check "uninstall" factory-server --yes uninstall
-  check "it waited for another program that changed packages" grep -q "Another program is changing packages: python3" /tmp/said
+  cp /tmp/said /tmp/uninstalled # as the next check writes to it
+  check "it waited for another program that changed packages" grep "Another program is changing packages: python3" /tmp/uninstalled
   check "no user, program or directory is left" not sh -c \
     'id factory || id factory-build || pgrep -f ^/opt/factory/ || ls -d /opt/factory /etc/factory /srv/factory /var/lib/factory-server'
   check "no command is left" not sh -c 'ls -d /usr/local/bin/willow || ls -d /usr/local/bin/factory'
