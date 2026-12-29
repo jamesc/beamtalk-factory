@@ -81,6 +81,7 @@ A stage that is still to come says nothing. The others say *now*, *needs you* or
 | Have it fixed | sends the work back with what is wrong with the pull request | |
 | Open pull request #7 | shows it on GitHub | |
 | Refresh | loads the page again | |
+| Show all | the whole of a text that is cut | |
 
 Three dots say that a page follows, on which nothing has happened yet.
 
@@ -90,6 +91,12 @@ Three dots say that a page follows, on which nothing has happened yet.
 with *Now:* and the one under way, and *silent for 2 min* if nothing was heard of the agent. The buttons of the log are *To the newest*, *Larger* and *Smaller*. Where something isn't there it
 says why: *Older lines are gone*, *Lines are left out here*, and *a line is left out here: it may have a part of a secret in it*. This
 log is *the log on the page*; *full log* is only what is recorded.
+
+## The Setup page
+
+One stage or part is *selected*. Its panel has, in the order in which it happens, *Checks before starting*, *Instructions*, *Input*,
+*Parts*, *Output*, *Checks before moving on*, *Waits for*, *Asks you*, and *Results* or *Next*. A stage with parts is *led by* an agent.
+A box says *problem* if the permissions don't allow what its stage does. On a phone, *all* selects the stage around the parts.
 
 ## Commands that an agent was not allowed to run
 

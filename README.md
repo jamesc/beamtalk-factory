@@ -2346,18 +2346,19 @@ a worker that writes to the tracker has no titles.
 
 **Setup** (<http://127.0.0.1:8630/config>) shows what the service does with a task, who does
 it, and what they may do. Nothing can be changed there: the definition stays in its repository.
-Each stage and each agent is one line, which opens on a click. What has a problem is open from the start. It shows
+Each stage has a box, with a small one in it for each of its parts. A click on one shows all of it below, and its address,
+such as `/config?stage=build/code`, leads there again. Each agent is one line, which opens on a click. An agent with a problem is open
+from the start, and a stage with one says *problem* in its box. The page shows
 
 - **what is wrong**, at the top: where, and what to do. That is a definition that can't be used, a
   secret that isn't set, and all else that `status` says;
 - **the definition**: whether the files as they are now are in use, and since when. If the changed
   files can't be used, the page says so and shows the version that open tasks continue with. If there is
   none, it shows as much of the files as can be read;
-- **the stages** of a task: who does each, and in the box of each its *Instructions*,
-  *Input* and *Output*, the *Checks before starting* (`entryChecks`) and *before moving on* (`exitChecks`), the *Results* that its agent
-  can give, each with where it leads, and what it *Asks you*. The line of a stage says how many checks it and its parts have, and
-  `pull request green` if one of them waits for that. In the box is what follows if one fails. The repository of a check is
-  named if the definition has more than one. A stage without results has *Then*, the ways on. A text with a line at its side is
+- **the stages** of a task: who does each, its *Instructions*, *Input* and *Output*, the *Checks before starting* (`entryChecks`)
+  and *before moving on* (`exitChecks`) with what follows if one fails, what it *Waits for*, what it *Asks you*, and what comes *Next*. A stage whose agent gives
+  *Results* has those in place of *Next*, each with where it leads. A stage with parts shows their order, and each way that doesn't lead
+  to the next part. The repository of a check is named if the definition has more than one. A text with a line at its side is
   quoted from the definition, and most of those are written for the agent;
 - **the agents**: agent program, model, MCP servers, skills, plugins, instructions, and what each may do
   by the permissions file;
