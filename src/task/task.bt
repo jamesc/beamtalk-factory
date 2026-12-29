@@ -235,6 +235,10 @@ typed Server subclass: Task
   state: pullNext :: Integer | Nil = nil
   state: heldFor :: String | Nil = nil
   state: heldAction :: String | Nil = nil
+  /// Since when it is held, and for how long it was since the last event, for the journal. In
+  /// milliseconds of the machine's own clock, which nobody sets.
+  state: heldAt :: Integer | Nil = nil
+  state: heldMs :: Integer = 0
   /// Nil also in a task that an earlier build held; see `holdCause`.
   state: heldCause :: HoldCause | Nil = nil
   /// A person allowed one attempt beyond the limit.
@@ -1163,7 +1167,31 @@ typed Server subclass: Task
 
   isHeld -> Boolean => self.heldFor notNil and: [self.cancelling not]
 
+  /// For how long it has been held since the last event. One that an earlier build made has none of
+  /// these when it handles what waited for it.
+  heldMs -> Integer =>
+    (self hasField: #heldMs) ifTrue: [self.heldMs] ifFalse: [0]
+
+  heldAt -> Integer | Nil =>
+    (self hasField: #heldAt) ifTrue: [self.heldAt] ifFalse: [nil]
+
+  /// Held from now on, unless it is already.
+  noteHold -> Nil =>
+    self heldAt isNil ifTrue: [self.heldAt := Time monotonic: #millisecond]
+    nil
+
+  /// Adds the time up to now, if it is held.
+  countHold -> Nil =>
+    since := self heldAt
+    since isNil ifTrue: [^nil]
+    now := Time monotonic: #millisecond
+    self.heldMs := self heldMs + (now - since)
+    self.heldAt := now
+    nil
+
   unhold -> Nil =>
+    self countHold
+    self.heldAt := nil
     self.heldFor := nil
     self.heldAction := nil
     self.heldCause := nil
@@ -1362,11 +1390,20 @@ typed Server subclass: Task
 
   // --- The journal ---
   write: event :: JournalEvent -> Nil =>
-    self.outbox := self.outbox
-      add: ((event retriedBy: self.retries) withoutServers: self missingServers)
+    noted := event retriedBy: self.retries |> withoutServers: self missingServers
+    self.outbox := self.outbox add: (self withHold: noted)
     self.retries := #()
     self.missingServers := nil
     self pump
+
+  /// `event` with how long the task was held before it. What people say in between doesn't count
+  /// as a step, so it leaves that for the next one.
+  withHold: event :: JournalEvent -> JournalEvent =>
+    (JournalEvent talkKinds includes: event kind) ifTrue: [^event]
+    self countHold
+    held := self heldMs
+    self.heldMs := 0
+    event afterHold: held
 
   /// Asks the journal; the answer goes to `on:answer:`, also if its process is
   /// gone for the moment.
@@ -2793,13 +2830,15 @@ typed Server subclass: Task
     (found notNil and: [self can: x resumeWith: spec unwrap]) ifTrue: [
       self.entered := true
       self.resuming := true
-      ^self write: (JournalEvent
-        runStarted: (self runIdFor: x)
-        worker: spec unwrap worker
-        backend: spec unwrap harnessType
-        sessionId: (found sessionId ifNil: [""])
-        workspace: (found workspace ifNil: [""])
-      )
+      ^self
+        write: (JournalEvent
+          runStarted: (self runIdFor: x)
+          worker: spec unwrap worker
+          backend: spec unwrap harnessType
+          sessionId: (found sessionId ifNil: [""])
+          workspace: (found workspace ifNil: [""])
+          |> allowed: spec unwrap permission level
+        )
     ]
     self newRunIsEntered
     x child ifTrue: [^self write: (self childEntered: x stage attempt: position attempt + 1)]
@@ -2879,6 +2918,7 @@ typed Server subclass: Task
     self holdFor: why action: action cause: #other
 
   holdFor: why :: String action: action :: String cause: cause :: HoldCause -> Nil =>
+    self noteHold
     self.heldFor := why
     self.heldAction := action
     self.heldCause := cause

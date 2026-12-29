@@ -347,6 +347,11 @@ older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
 
+Three more keys are there for `willow review`, and no record needs them: `setup` in `TaskCreated` is the version of the
+definition (the first 7 digits of its `TreeStamp`, and only if what is on disk is the one in use), `level` in `RunStarted` is the permission level of the
+agent, and `heldMs` says for how many milliseconds since the last step the task was stuck or paused. What people say meanwhile
+(`talkKinds`) is no step. The time before a restart of the service is lost.
+
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
 at once. Those of tasks whose blueprint has exit checks have format 4, since an older build would
@@ -1045,6 +1050,26 @@ holds the mission's id, the task's name and the number of the try; the `Dispatch
 key before it starts one, so that a start which is asked for again after a crash finds the task that
 is there. Whether a pull request is merged is found out as for tasks that wait for others. A wave or
 task with `ask: true` starts only after a person has approved it (`MissionApproval`).
+
+### Looking back: `willow review`
+
+`GET /api/review` folds the journals of finished tasks anew for each request, in the process of the request, and keeps nothing. A
+`TaskReview` is what one task teaches, a `Review` what several have in common; both are values. `cli/` makes the text of
+the JSON (`ReviewText`).
+
+- **Way back.** A failed check, a result that the service or the foreman refused, a red pull request, `WentBack`, or a transition to an
+  earlier stage. A transition that follows one of the first only says where that led. If a person answered just before it, it is theirs.
+  All tokens until the next way back count for it, as `TaskRounds` has it for the page of a task.
+- **Time.** A record is written when something is over, so the time before it belongs to that: a turn to the agents, `CheckEnded` and `ResultChecked` to the
+  checks, `PullRequestChecked` to the pull request, and all while a question is open to the person. The rest is starting agents, waiting for a
+  free slot, pushing, and a service that didn't run.
+- **Refused calls** stand together if agent, stage and shape are the same: the program and its command, the folder, or the host. `RefusalReason` goes by the rules of
+  `HarnessPermission`. In a line of several commands nobody knows which one was refused, so it names no entry for it.
+- **Records.** Each point has the numbers of its events in the journals (`ReviewRecords`), so that a program can read them there.
+  `until` is taken before the look, so asking `from` it misses no task, but one that ended in between can come twice. `Review version` goes up when a name goes or changes its meaning.
+- **Common** is only what at least two tasks have, the ways back with the most tokens first.
+
+It takes about 7 ms for a task of 150 kB, so 2 seconds for 300 of them. More than 500 are left out, the oldest first.
 
 ### Blueprint execution
 
