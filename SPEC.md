@@ -918,7 +918,9 @@ markup, and is a link only if all of it is an address with http or https.
 **The tokens of a task** (`TaskSpend`) are a fold of its journal, by stage, with the turns that chose the way on, the foreman's checks
 and the answers to questions in lines of their own. It is part of `TaskState`, so the journal's index, the pages and the missions
 have the same numbers, and it is made anew where that is. Limits are about `TokenCount counted`: all but what was
-read from a cache. A turn that nobody reported on makes the count incomplete, which is said wherever it is shown.
+read from a cache. That number stands first wherever a person reads tokens (`TokenBox` on the pages, `TokenText` on the command
+line), with the limit if there is one, then its parts, and the cache reads as not counted. The exact numbers are on the page of the
+journal and in the JSON. A turn that nobody reported on makes the count incomplete, which is said wherever it is shown.
 
 What a harness itself says a turn cost is `costUsd` in its `usage`, and `SpentMoney` sums it up. Claude Code gives the total of its process,
 so a new one counts anew. There is no list of prices, and nothing is decided by it.
