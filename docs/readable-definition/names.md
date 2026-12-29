@@ -15,8 +15,9 @@ Draft for BT-7420. What stands under `x-willow`, and the results and questions o
 | stages `record` and `note` with `issue: {proposal, duplicate}`, `issue: {plan}` | `updateIssue: status-and-labels`, `close-as-duplicate` or `add-comment` on the way that the task goes | it is no work of its own, and `duplicate: duplicate` and `plan: plan` said nothing |
 | results `has`, `closed`; `refused` | `already-done`, `is-duplicate`; `not-pushed` | readable without the table |
 | `clean`, `mend` | free names; ours are `good`, `needs-changes` with `returnsFindings` | Willow has the two words built in |
-| gates `duplicate`, `clarify`, `decide` with verdicts `duplicate`, `unclear`, `undecided` | `maybe-duplicate`, `needs-answer`, `needs-decision` | one name instead of two |
-| – | `approvals`, `yesIs`, `askIfFiles`, `startTask`, `waitFor: main-pipeline` | new |
+| gates `duplicate`, `clarify` with verdicts `duplicate`, `unclear` | `maybe-duplicate`, `needs-answer` | one name instead of two |
+| gate `decide` with verdict `undecided` | `approve-plan` | was a question if needed, is an approval always |
+| – | `approvals`, `yesIs`, `startTask`, `waitFor: main-pipeline` | new |
 
 **These stay:** `entryChecks`, `exitChecks`, `run`, `in`, `timeout`, `otherwise`, `tokens`, `plugins`, `needs`, `toDoList`, and the results `clear`, `ready`,
 `done`, `dropped`, `pushed`, `declined`, `stuck`.

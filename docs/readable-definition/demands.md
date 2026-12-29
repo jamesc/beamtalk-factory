@@ -28,7 +28,7 @@ The other instructions stay as they are, so nothing moves there.
 | `record` prompt | status and labels, or the duplicate | `updateIssue` on the ways of `triage` |
 | `note` prompt | write the plan to the issue | `updateIssue` on the way from `plan` to `build` |
 | `plan` prompt, inputs | what has to change, how to test it, change nothing | the same |
-| `plan` outputs | cause or design; files; tests; checks; questions with a suggestion | `plan` outputs, one point each. **Changed:** "cause or design" is now the cause for a bug, and always what to change and how; the files are those that the plan changes |
+| `plan` outputs | cause or design; files; tests; checks; questions with a suggestion | `plan` outputs, one point each, the questions first. **Changed:** "cause or design" is now the cause for a bug, and always what to change and how; the files are those that the plan changes |
 | `plan` `ask` | does the plan name the tests, and for a bug its cause? | `foremanAlsoChecks`, the same words |
 | `build` outputs | address of the pull request, or none and why; commit messages in full; each check with its result; what is left open; what the owner said about a push, word for word | `build` outputs, one point each |
 | `code` prompt | carry out the plan with tests and commit; don't push | `code` prompt, 1st line |
@@ -40,12 +40,12 @@ The other instructions stay as they are, so nothing moves there.
 | `verify` inputs | task, plan, decisions, checks with results, pull request | the same |
 | `verify` outputs | each mistake with file, line, how it fails; serious ones first; or none | `verify` outputs |
 | `ship` prompt, inputs | what changes, what was checked, what is left open, in a few lines | **Changed:** `verify` outputs, last point: the reviewer writes it, not the foreman |
-| gates | all `when`, `prompt`, `outputs` | the same words; the three questions have new names |
+| gates | all `when`, `prompt`, `outputs` | the same words, but for `decide`, below; the questions have new names |
 | `to` | all `when` | the same conditions, now one for each way. **Changed:** "and the pull request is green" at `verify` is gone, as Willow checks that after the answer |
 | comments | "Once one gate was answered, only those after it can still open" | **Changed:** no second question can open. That is what Willow does today; the comment was wrong |
 | | what a person said about a push only reaches `code`; the entry checks are the first steps of `just ci-changed`, which runs on what was committed; Willow looks once a minute for the merge | comments at the same places |
 | checks | `in: beamtalk` | **Changed:** gone, as there is one repository, and Willow takes that |
-| – | – | **New:** `askIfFiles` at the plan's question |
+| `decide` | ask if the plan has a question, changes what the REPL prints, adds a CI check, breaks something for users, or needs an ADR | **Changed:** the owner sees each plan. These points come first in it: `plan` outputs, 1st point |
 | `look` | `dropped` only after `clarify` | **Changed:** also after `maybe-duplicate`, as the owner may answer there that the task is dropped |
 
 ## Triager

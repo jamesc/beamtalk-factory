@@ -31,6 +31,8 @@ A new reader got the file with the new `verify` and `ship`, and thirteen cases. 
 - what happens after 12 hours: the task waits for a person, like after each time limit;
 - how a task can repair main if its own entry checks fail because main is broken: there the coder gets the output and starts.
 
-No reader has seen these five changes.
+Then you asked for an approval of each plan. Another new reader got that file and eleven cases: no way wrong, and all five gaps are closed. It also said rightly that you are
+asked twice in the normal way, for the plan and the merge. Still not in the file: who hears of mistakes that were found but not fixed because somebody merged earlier, and what
+you can choose when a time limit is over. Two sentences were changed after that.
 
-The new file is longer than today's, 337 lines instead of 254. `ship` does more than before, and the top explains the form.
+The new file is longer than today's, 341 lines instead of 254. `ship` does more than before, and the top explains the form.
