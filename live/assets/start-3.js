@@ -55,5 +55,45 @@
     },
   };
 
-  new LiveView.LiveSocket(path, Phoenix.Socket, { dom, hooks: { Log } }).connect();
+  // Tells the page "show" when a person looks at it anew: when the tab comes back to the front, and
+  // when nobody has touched the page for a minute, unless a field has the cursor.
+  const Look = {
+    mounted() {
+      let last = Date.now();
+      const show = () => { last = Date.now(); this.pushEvent("show", {}); };
+      this.touched = () => { last = Date.now(); };
+      this.seen = () => { if (document.visibilityState === "visible") show(); };
+      this.kinds = ["pointermove", "pointerdown", "wheel", "scroll", "keydown", "touchmove"];
+      for (const kind of this.kinds) addEventListener(kind, this.touched, { capture: true, passive: true });
+      document.addEventListener("visibilitychange", this.seen);
+      this.timer = setInterval(() => {
+        if (Date.now() - last >= 60000 && !document.activeElement?.closest("input, textarea, select")) show();
+      }, 1000);
+    },
+    destroyed() {
+      clearInterval(this.timer);
+      for (const kind of this.kinds) removeEventListener(kind, this.touched, { capture: true });
+      document.removeEventListener("visibilitychange", this.seen);
+    },
+  };
+
+  // A form whose text is not lost when the page is loaded again, as after a restart of the server.
+  // This tab keeps it under the form's id. A form that the page hides is shown while it has words
+  // that weren't sent. What was sent is dropped once the page hides the form.
+  const Draft = {
+    mounted() {
+      const field = this.el.querySelector("textarea");
+      const name = `draft:${this.el.id}`;
+      const keep = (isSent) => sessionStorage.setItem(name, JSON.stringify({ text: field.value, isSent }));
+      const { text = "", isSent } = JSON.parse(sessionStorage.getItem(name) || "{}");
+      if (this.el.hidden && isSent) sessionStorage.removeItem(name);
+      else if (!field.value) field.value = text;
+      field.addEventListener("input", () => keep(false));
+      this.el.addEventListener("submit", () => keep(true));
+      this.updated = () => { if (field.value) this.el.hidden = false; };
+      this.updated();
+    },
+  };
+
+  new LiveView.LiveSocket(path, Phoenix.Socket, { dom, hooks: { Log, Look, Draft } }).connect();
 })();
