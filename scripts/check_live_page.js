@@ -1,7 +1,7 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Opens the page of a running task in a real browser, with FACTORY_LIVE_PAGES=yes, and checks that
+// Opens the page of a running task in a real browser and checks that
 // it changes by itself without disturbing its reader. The service is real, the agent is a stand-in
 // (scripts/live_service.py). Needs a built project and Playwright.
 //
@@ -173,6 +173,17 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   const wide = await small.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   check("it fits a phone", wide <= 0, `${wide} px too wide`);
   await picture(small, "phone");
+  // Something between the browser and the service doesn't let the connection through.
+  const cut = await browser.newPage();
+  await cut.routeWebSocket(/live/, (socket) => socket.close());
+  await cut.goto(url);
+  await cut.waitForSelector(".offline", { state: "visible" });
+  check("a page that can't connect says so, and shows the task", (await cut.innerText("h1")).includes("Keep people signed in"));
+  const plain = await browser.newPage({ javaScriptEnabled: false });
+  await plain.goto(url);
+  const loads = plain.waitForEvent("load", { timeout: 15000 }).then(() => true, () => false);
+  check("without JavaScript it reloads", await loads);
+  check("and shows no line about a connection", !(await plain.locator(".offline").isVisible()));
   const wrong = [...page.errors, ...small.errors].filter((e) => !/WebSocket|ERR_CONNECTION_REFUSED|can.t establish/.test(e));
   check("no errors in the browser", wrong.length === 0, wrong.join("\n"));
   await browser.close();

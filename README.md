@@ -287,7 +287,7 @@ for a few seconds.
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
-| `FACTORY_LIVE_PAGES` | `yes` for a page of a task that changes by itself, without loading again; a [trial](live/README.md) | `no` |
+| `FACTORY_LIVE_PAGES` | Task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds | `yes` |
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
@@ -418,7 +418,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
     some while an older build ignored them gets them when you next change a file of it.
   - It needs a newer Beamtalk than the one that the service was started with. `:sync` says so and loads
     nothing. Stop the service before you [install the newer one](#building).
-  - A setting changed: the variables and the permissions file are read at the start.
+  - A setting or its default changed: the variables and the permissions file are read at the start.
   - `:sync` refuses, and its error says that a restart is needed.
 
   To restart, enter `beamtalk workspace stop` between steps, then `beamtalk run .`
@@ -726,8 +726,9 @@ line with the stage and the agent begins the next part. When a stage has ended, 
   special can still be seen.
 - **This log is only in memory:** 500 entries or 256 kB for each task, then the oldest go, and the log says so. It is gone when the task ends or the service restarts.
   What an agent did is [kept on the disk too](#what-is-kept-of-an-agents-work).
-- **With [`FACTORY_LIVE_PAGES`](live/README.md)** it scrolls by itself and follows the newest line. If you scroll up it stops, and what you read stays where it is; *To the newest*
-  goes on. What is running then stands above the log. *Larger* gives it most of the window. Without that setting the page shows the last 15 entries and loads itself again, as before.
+- **It scrolls** and follows the newest line. If you scroll up it stops, and what you read stays where it is; *To the newest*
+  goes on. What is running then stands above the log. *Larger* gives it most of the window. With `FACTORY_LIVE_PAGES=no`, or without JavaScript, the page shows the last 15 entries
+  and reloads every 10 seconds.
 
 ### What is kept of an agent's work
 
