@@ -141,7 +141,7 @@ erlang_project() {
   local dir=/srv/factory/app
   mkdir -p $dir/src
   echo '{erl_opts, []}.' >$dir/rebar.config
-  echo '{application, app, [{vsn, "1"}, {applications, [kernel, stdlib]}]}.' >$dir/src/app.app.src
+  echo '{application, app, [{description, "small"}, {vsn, "1"}, {applications, [kernel, stdlib]}]}.' >$dir/src/app.app.src
   printf -- '-module(app).\n-export([one/0]).\none() -> 1.\n' >$dir/src/app.erl
   cat >$dir/build <<'T'
 #!/bin/sh
