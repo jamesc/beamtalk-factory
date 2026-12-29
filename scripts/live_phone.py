@@ -8,7 +8,8 @@ usage: scripts/live_phone.py <port> <remote port> <address> <port of the stand-i
 It sends every message to the stand-in on this machine, whatever the address of the phone. No setting
 does that, so nobody can turn the messages of a real service: this changes the source of the copy.
 
-Says `ready` once it answers. Each line on stdin ends the service with `kill -9` and starts it again.
+Says `ready` once it answers. On stdin `break` makes the definition one that is refused, `mend` takes that back,
+and any other line ends the service with `kill -9` and starts it again.
 The end of stdin ends all and removes the copy.
 """
 
@@ -34,6 +35,16 @@ def main():
     if text.count(field + "nil") != 1:
         sys.exit("phone_sender.bt has another field for the stand-in")
     kill_rounds.write(path, text.replace(field + "nil", f'{field}{{"127.0.0.1", {int(push)}}}'))
+    # What waits two minutes in a real one waits three seconds here.
+    for name, old, new in [("needs_you", "class settleMs -> Integer => 120000", "class settleMs -> Integer => 3000"),
+                           ("phone_watch", "state: tickMs :: Integer = 20000", "state: tickMs :: Integer = 300")]:
+        file = f"{service.copy}/src/phone/{name}.bt"
+        text = kill_rounds.read(file)
+        if text.count(old) != 1:
+            sys.exit(f"{file} has not '{old}'")
+        kill_rounds.write(file, text.replace(old, new))
+    definition = base + "/tree/factory.yaml"
+    good = kill_rounds.read(definition)
     service.env.update(FACTORY_DASHBOARD_PORT=port, FACTORY_REMOTE_PORT=remote, FACTORY_REMOTE_URL=address,
                        FACTORY_REMOTE_LOGINS="ann@example.com",
                        FACTORY_PHONE_KEY=base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("="))
@@ -51,7 +62,10 @@ def main():
 
     try:
         pid = start()
-        for _ in sys.stdin:
+        for line in sys.stdin:
+            if line.strip() in ("break", "mend"):
+                kill_rounds.write(definition, good + ("unknown: 1\n" if line.strip() == "break" else ""))
+                continue
             service.kill(pid)
             pid = start()
         # What a phone gets must not stand in a log.

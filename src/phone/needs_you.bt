@@ -1,0 +1,93 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// NeedsYou — what waits for a person, and when a message about it is due.
+///
+/// Each thing gets one message, once it has waited for `settleMs`: what is answered on the page
+/// right away needs none. A message says only that there is something, so one is enough for all
+/// that waits by then. A thing that went away and came back is new.
+///
+/// ## Examples
+/// ```beamtalk
+/// now := 1000000
+/// one := NeedsYou new seeing: #("a") at: now isWhole: true
+/// one isDueAt: now              // => false
+/// one isDueAt: now + 120000     // => true
+/// one told isDueAt: now + 120000 // => false
+/// ```
+typed Value subclass: NeedsYou
+  /// For each thing the time from which a message is due, in milliseconds, or 0 once there was one.
+  field: due :: Dictionary(String, Integer) = #{}
+
+  class settleMs -> Integer => 120000
+
+  /// So long after a message that no push service took there is another try.
+  class retryMs -> Integer => 600000
+
+  /// All that waits when the first phone is added: its owner is at the page right now.
+  class knowing: keys :: List(String) -> NeedsYou =>
+    (self new seeing: keys at: 0 isWhole: true) told
+
+  /// What tells one thing in the inbox from all others and from itself at another time. None for a
+  /// task that the person has paused.
+  class keysOf: items :: List(InboxItem) -> List(String) =>
+    (items flatMap: [:item :: InboxItem |
+      item kind match: [
+        #held ->
+          item word =:= "Paused"
+            ifTrue: [#()]
+            ifFalse: [#("{item id}:held:{self markOf: item question}")];
+        // One item stands for all that is wrong with the service.
+        #service -> item id =:= "service"
+          ifFalse: [#(item key)]
+          ifTrue: [
+            item facts collect: [:pair |
+              {_, text} := pair
+              "service:{self markOf: text}"
+            ]
+          ];
+        _ -> #(item key)
+      ]
+    ]
+    ) unique
+
+  /// Without numbers, which often say only for how long.
+  class markOf: text :: String -> String =>
+    PageCommand markOf: (text replaceAllRegex: "[0-9]+" with: "#")
+
+  // --- The file ---
+  class from: text :: String -> NeedsYou | Nil =>
+    (Json parse: text) match: [
+      Result ok: #{"due" => due :: Dictionary} ->
+        (due values allSatisfy: [:at | at isKindOf: Integer])
+          ifTrue: [self new: #{#due => due}]
+          ifFalse: [nil];
+      _ -> nil
+    ]
+
+  /// `isWhole` is false if something may be missing in `keys`, which is then no sign that a thing
+  /// is done.
+  seeing: keys :: List(String) at: now :: Integer isWhole: isWhole :: Boolean -> NeedsYou =>
+    next := isWhole ifTrue: [#{}] ifFalse: [self.due]
+    latest := now + NeedsYou retryMs
+    keys do: [:key |
+      at := self.due at: key ifAbsent: [now + NeedsYou settleMs]
+      // Further ahead only if the clock was set back.
+      next := next at: key put: (at > latest ifTrue: [now + NeedsYou settleMs] ifFalse: [at])
+    ]
+    self withDue: next
+
+  isDueAt: now :: Integer -> Boolean =>
+    self.due values anySatisfy: [:at :: Integer | at > 0 and: [at <= now]]
+
+  told -> NeedsYou => self withDue: (self.due collect: [:_ | 0])
+
+  /// Before a message is sent, so that neither a crash nor a restart sends it again at once. What
+  /// isn't due yet keeps its time.
+  tryingAt: now :: Integer -> NeedsYou =>
+    next := now + NeedsYou retryMs
+    self withDue: (self.due
+      collect: [:at :: Integer | (at > 0 and: [at <= now]) ifTrue: [next] ifFalse: [at]]
+    )
+
+  asText -> String => (Json generate: #{"due" => self.due}) ++ "\n"

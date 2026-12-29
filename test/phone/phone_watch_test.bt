@@ -1,0 +1,168 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// When "Willow needs you" is sent, and that a restart sends nothing twice.
+TestCase subclass: PhoneWatchTest
+  field: base = nil
+  field: push = nil
+  field: status = nil
+  field: inbox = nil
+  field: clock = nil
+  field: phones = nil
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/watch-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.base) unwrap
+    status := Holder spawn
+    status keep: 201
+    self.status := status
+    self.push := StandInPush named: #factoryPhoneWatch answering: [:_ | status held]
+    self.inbox := Holder spawn
+    self.inbox keep: Inbox new
+    self.clock := SetClock spawnWith: #{#ms => 10000000}
+    self.phones := Phones spawnWith: #{
+      #file => self.base ++ "/phones.json",
+      #url => "https://machine.tailnet.ts.net",
+      #key => (PhoneKey from: PhoneKey make) unwrap,
+      #sender => self.push sender
+    }
+    self
+
+  tearDown =>
+    #(self.status, self.inbox, self.clock, self.phones) do: [:each | each stop]
+    self.push close
+    File deleteAll: self.base
+    self
+
+  file => self.base ++ "/needs-you.json"
+
+  /// It looks only when a test says so.
+  watch =>
+    inbox := self.inbox
+    PhoneWatch spawnWith: #{
+      #file => self file,
+      #phones => self.phones,
+      #inbox => [inbox held],
+      #clock => self.clock,
+      #tickMs => 0
+    }
+
+  waits: ids => self waits: ids problem: nil
+
+  waits: ids problem: problem =>
+    items := ids collect: [:id |
+      InboxItem new: #{#kind => #gate, #id => id, #event => 3, #name => id, #ask => "?"}
+    ]
+    self.inbox keep: (Inbox new: #{#items => items, #problem => problem})
+
+  after: ms look: watch =>
+    self.clock setTo: self.clock nowMs + ms
+    watch lookSafely
+    self.push requests size
+
+  addPhone => (self.phones add: StandInPhone make phone) unwrap
+
+  testTwoMinutesAfterSomethingNew =>
+    self addPhone
+    self waits: #("old")
+    watch := self watch
+    self assert: (self after: 0 look: watch) equals: 0
+    self assert: (self after: 200000 look: watch) equals: 0
+    self waits: #("old", "new")
+    self assert: (self after: 1000 look: watch) equals: 0
+    self assert: (self after: 119000 look: watch) equals: 0
+    self assert: (self after: 1000 look: watch) equals: 1
+    {_, headers, _} := self.push requests first
+    self assert: (headers at: "topic") equals: "needs-you"
+    // Three days, as no other comes for it.
+    self assert: (headers at: "ttl") equals: "259200"
+    self assert: (self after: 9000000 look: watch) equals: 1
+    watch stop
+    // Neither what it knows nor what has come meanwhile is lost.
+    self waits: #("old", "new", "newer")
+    again := self watch
+    self assert: (self after: 1000 look: again) equals: 1
+    self assert: (self after: 120000 look: again) equals: 2
+    self assert: (self after: 120000 look: again) equals: 2
+    again stop
+
+  testWithoutAPhoneNothingIsSentOrKept =>
+    self waits: #("a")
+    watch := self watch
+    self after: 0 look: watch
+    self assert: (self after: 900000 look: watch) equals: 0
+    self deny: (File exists: self file)
+    phone := self addPhone
+    // What waits then is known to who adds it.
+    self after: 0 look: watch
+    self assert: (self after: 900000 look: watch) equals: 0
+    self assert: (File exists: self file)
+    (self.phones remove: phone id) unwrap
+    self after: 0 look: watch
+    self deny: (File exists: self file)
+    watch stop
+
+  testAPushServiceThatIsDownIsAskedAgain =>
+    self addPhone
+    watch := self watch
+    self after: 200000 look: watch
+    self waits: #("a")
+    self after: 0 look: watch
+    self.status keep: 503
+    self assert: (self after: 120000 look: watch) equals: 1
+    self assert: (self after: 599000 look: watch) equals: 1
+    watch stop
+    // Nor does a restart ask more often.
+    again := self watch
+    self assert: (self after: 0 look: again) equals: 1
+    self.status keep: 201
+    self assert: (self after: 1000 look: again) equals: 2
+    self assert: (self after: 900000 look: again) equals: 2
+    again stop
+
+  testWhatIsNotKnownForSureWaits =>
+    self addPhone
+    watch := self watch
+    self after: 200000 look: watch
+    self waits: #("a")
+    self after: 0 look: watch
+    self assert: (self after: 120000 look: watch) equals: 1
+    // Tasks may be missing for a while, and are no news when they are back.
+    self waits: #() problem: "the service does not say which tasks are open"
+    self after: 1000 look: watch
+    self waits: #("a")
+    self after: 1000 look: watch
+    self assert: (self after: 900000 look: watch) equals: 1
+    watch stop
+    // Nor are those that come back one by one after a start.
+    self waits: #()
+    again := self watch
+    self after: 1000 look: again
+    self waits: #("a")
+    self after: 1000 look: again
+    self assert: (self after: 900000 look: again) equals: 1
+    again stop
+
+  testAFileThatCantBeRead =>
+    self addPhone
+    self waits: #("a")
+    (File writeAll: self file contents: "oops") unwrap
+    watch := self watch
+    self after: 0 look: watch
+    self assert: (self after: 900000 look: watch) equals: 0
+    self waits: #("a", "b")
+    self after: 0 look: watch
+    self assert: (self after: 120000 look: watch) equals: 1
+    watch stop
+
+  /// Else each look would send one.
+  testNothingIsSentIfItCantBeKept =>
+    self addPhone
+    watch := self watch
+    self after: 200000 look: watch
+    self waits: #("a")
+    self after: 0 look: watch
+    (File delete: self file) unwrap
+    (File mkdirAll: self file ++ "/x") unwrap
+    self assert: (self after: 120000 look: watch) equals: 0
+    watch stop
