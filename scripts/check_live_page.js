@@ -59,7 +59,9 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   check("what is closed stays closed", !(await long.evaluate((e) => e.open)));
   const usual = page.sizes.slice(1).sort((a, b) => a - b)[Math.floor(page.sizes.length / 2)];
   check("a usual update is small", usual < 5000, `${usual} bytes, the first ${page.sizes[0]}`);
+  await page.evaluate(() => scrollTo(0, 0));
   await picture(page, "computer");
+  await page.evaluate(() => scrollTo(0, 300));
   const moved = await page.evaluate(() => {
     const seen = [...document.querySelectorAll("nav, h1, h2, summary, button, main p, .text, .history li, aside")];
     const places = () => seen.map((e) => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(); });
@@ -87,7 +89,11 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   service.stdin.write("kill\n");
   await until("killed");
   await page.waitForSelector(".offline", { state: "visible" });
-  check("without a connection it says so", true);
+  const inView = () => page.evaluate(() => {
+    const at = document.querySelector(".offline").getBoundingClientRect();
+    return scrollY > 0 && at.top >= 0 && at.bottom <= innerHeight;
+  });
+  check("without a connection it says so, also when one has scrolled", await inView());
   await picture(page, "not-connected");
   service.stdin.write("start\n");
   await until("ready");
