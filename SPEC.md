@@ -1143,9 +1143,9 @@ the JSON (`ReviewText`).
 - **Way back.** A failed check, a result that the service or the foreman refused, a red pull request, `WentBack`, or a transition to an
   earlier stage. A transition that follows one of the first only says where that led. If a person answered just before it, it is theirs.
   All tokens until the next way back count for it, as `TaskRounds` has it for the page of a task.
-- **Time.** A record is written when something is over, so the time before it belongs to that: a turn to the agents, `CheckEnded` and `ResultChecked` to the
-  checks, `PullRequestChecked` to the pull request, and all while a question is open to the person. The rest is starting agents, waiting for a
-  free slot, pushing, and a service that didn't run.
+- **Time.** A record is written when something is over, so the time before it belongs to that: a turn and a look of the foreman to the agents, `CheckEnded` to the
+  checks for as long as the command ran, `PullRequestChecked` to the pull request, and all while a question is open to the person. The rest is starting agents, waiting for a
+  free slot or for the turn of a check, pushing, and a service that didn't run. `StageTimes` has the same for each stage of a task (`SpentTime` decides for both), and the page counts up to now.
 - **Refused calls** stand together if agent, stage and shape are the same: the program and its command, the folder, or the host. `RefusalReason` goes by the rules of
   `HarnessPermission`. In a line of several commands nobody knows which one was refused, so it names no entry for it.
 - **Records.** Each point has the numbers of its events in the journals (`ReviewRecords`), so that a program can read them there.
