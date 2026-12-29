@@ -1172,7 +1172,10 @@ live output and the slot are the same too. Different is what follows from them:
 
 Without more, a stage ends when its agent stops, and the blueprint's worker (the foreman) reads the last message and
 chooses the way on. With `x-willow: result` a stage of an agent ends with a **verdict** from a short list, and
-nothing continues before the service and then the foreman have checked it:
+nothing continues before the service and then the foreman have checked it.
+
+**[Writing `factory.yaml`](docs/definition.md) shows the newer form,** in which each way in `to` has the name of its result. This is the older one, which
+goes on working:
 
 ```yaml
     plan:
