@@ -1,0 +1,110 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// IssueSteps — turns each `updateIssue` on a way into a stage of its own, in which the service
+/// writes to the issue before the work goes on where the way leads.
+///
+/// That happens once, when a task begins, and the journal keeps the blueprint with these stages. So
+/// a walk, a restart and the pages treat them as a stage with `x-willow: issue`, whose worker is
+/// `TrackerStep ownWorker` and not one of the definition. The definition itself stays as it is
+/// written, also on the Setup page.
+///
+/// | `updateIssue` of a way of the stage `s` | what is written |
+/// |---|---|
+/// | `status-and-labels` | what `s` proposes |
+/// | `close-as-duplicate` | the same, and the duplicate after a yes at the gate in `onlyAfter` |
+/// | `add-comment` | the output of `s`, with what people said at its gates |
+typed Object subclass: IssueSteps
+
+  class kinds -> Dictionary(String, String) =>
+    #{
+      "status-and-labels" => "changes the status and the labels of the issue",
+      "close-as-duplicate" => "closes the issue as a duplicate",
+      "add-comment" => "writes the output of this stage to the issue as a comment"
+    }
+
+  /// Whether a way in `scope`, or in a stage of it, has `updateIssue`.
+  class isIn: scope :: Scope | Nil -> Boolean =>
+    scope match: [
+      s :: Scope -> s allStages anySatisfy: [:each :: Stage | (self updatesOf: each) isNotEmpty];
+      _ -> false
+    ]
+
+  /// The results of `s` that change the issue.
+  class updatesOf: s :: Stage -> List(StageVerdict) =>
+    s result match: [
+      r :: StageResult -> r verdicts select: [:v :: StageVerdict | v updateIssue notNil];
+      _ -> #()
+    ]
+
+  /// `scope` with these stages. One without any `updateIssue` stays as it is.
+  class into: scope :: Scope -> Scope =>
+    (self isIn: scope) ifFalse: [^scope]
+    self into: scope besides: (scope allStages collect: [:s :: Stage | s name])
+
+  class into: scope :: Scope besides: taken :: List(String) -> Scope =>
+    stages := scope stages flatMap: [:s :: Stage |
+      whole := s scope match: [
+        inner :: Scope -> s withScope: (self into: inner besides: taken);
+        _ -> s
+      ]
+      self split: whole besides: taken
+    ]
+    scope withStages: stages
+
+  /// `s` and the stages that its ways lead through. Two ways that change the same and lead to the
+  /// same place share one.
+  class split: s :: Stage besides: taken :: List(String) -> List(Stage) =>
+    result := s result match: [
+      r :: StageResult -> r;
+      _ -> ^#(s)
+    ]
+    steps :: List(Stage) := #()
+    verdicts := result verdicts collect: [:v :: StageVerdict |
+      kind := v updateIssue
+      target := v stage
+      (kind isNil or: [target isNil])
+        ifTrue: [v]
+        ifFalse: [
+          write := self writeOf: v from: s
+          to := #(EdgeSpec new: #{#stage => target})
+          same := steps
+            detect: [:x :: Stage | x issueWrite =:= write and: [x to =:= to]]
+            ifNone: [nil]
+          step := same ifNil: [
+            made := Stage new: #{
+              #name => (self nameFor: s besides: taken ++ (steps collect: [:x :: Stage | x name])),
+              #displayName => "Update the issue",
+              #worker => TrackerStep ownWorker,
+              #run => #child,
+              #prompt => "The service writes to the issue.",
+              #issueWrite => write,
+              #to => to
+            }
+            steps := steps add: made
+            made
+          ]
+          v withStage: step name |> withUpdateIssue: nil
+        ]
+    ]
+    steps isEmpty ifTrue: [^#(s)]
+    ways := steps collect: [:x :: Stage | EdgeSpec new: #{#stage => x name}]
+    #(s withResult: (result withVerdicts: verdicts) |> withTo: s to ++ ways) ++ steps
+
+  class writeOf: v :: StageVerdict from: s :: Stage -> IssueWrite =>
+    v updateIssue match: [
+      "add-comment" -> IssueWrite proposal: nil duplicate: nil plan: s name;
+      "close-as-duplicate" -> IssueWrite proposal: s name duplicate: v after plan: nil;
+      _ -> IssueWrite proposal: s name duplicate: nil plan: nil
+    ]
+
+  /// A name that no stage has.
+  class nameFor: s :: Stage besides: taken :: List(String) -> String =>
+    base := "{s name}-issue"
+    name := base
+    n := 1
+    [taken includes: name] whileTrue: [
+      n := n + 1
+      name := "{base}-{n}"
+    ]
+    name

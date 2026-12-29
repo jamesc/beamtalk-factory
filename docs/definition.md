@@ -134,6 +134,28 @@ task needs you. If one stage of an agent has results, each stage that the same t
 - **A stage that pushes** has the results `pushed`, `declined` and `not-pushed`. Willow picks them.
 - **A stage with stages of its own** takes over the result of its last one. Its ways say where each leads.
 
+### Changing the issue in Linear
+
+`updateIssue` on a way with a `result` says what Willow changes on the task's issue before the work goes on:
+
+```yaml
+      to:
+        - stage: plan
+          when: The work can be planned.
+          x-willow: {result: clear, updateIssue: status-and-labels}
+        - stage: end
+          when: You say yes to the duplicate.
+          x-willow: {result: is-duplicate, onlyAfter: maybe-duplicate, updateIssue: close-as-duplicate}
+```
+
+- **`status-and-labels`** sets what the agent of the stage proposes. Willow tells it in which form.
+- **`close-as-duplicate`** needs `onlyAfter` with one question, and your yes there: *yes*, *approved*, or a button that begins with *Yes*.
+- **`add-comment`** writes what the stage hands on as a comment, with your answers. A new one replaces the old. An earlier stage has to
+  have a way with one of the other two, as its proposal says which issue the task is about.
+
+Willow does this itself, as a short stage such as `plan-issue` on the task's page. If Linear can't be changed, that page says so, and the task goes on. It needs the
+same [permission](../README.md#writing-to-the-tasks-issue) as a stage that writes to the issue. No agent can be named `willow` then.
+
 ### What is looked at before a result counts
 
 `checkAs` says what Willow looks at. Then the foreman compares the result with the task, and `foremanAlsoChecks` is one more question
@@ -151,7 +173,6 @@ for it. The exit checks come after that.
 
 `ofs` knows these, and `willow check` refuses them:
 
-- `updateIssue` on a way. A stage of its own can [write to the issue](../README.md#writing-to-the-tasks-issue).
 - `waitFor` with only some of `pipeline`, `review` and `no-conflict`.
 - A question without `when` on a stage with results. Put it on a stage of its own.
 
@@ -170,6 +191,7 @@ one definition can differ.
 | `pullRequest: green` | `waitFor: [pipeline, review, no-conflict]` |
 | `whenMerged` | `asSoonAs: merged` on the way |
 | `answers` | `buttons` |
+| `issue` on a stage of its own | `updateIssue` on the way |
 | the verdicts `clean` and `mend` | names of your own, and `returnsFindings: true` |
 | the verdict `refused` of a push | `not-pushed` |
 
