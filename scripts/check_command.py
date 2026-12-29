@@ -121,6 +121,9 @@ def check_all(factory, service, base):
     check("check lists what tasks need", code in (0, 1) and answer.get("ok") == (code == 0)
           and {"definition", "permissions"} <= groups, (code, answer))
 
+    code, out, err = factory("check", "--definition", service.copy)
+    check("check says what is wrong in another folder", code == 1 and "factory.yaml" in out, (code, out, err))
+
     told = open(base + "/told", "w+")
     watch = subprocess.Popen([factory.path, "watch"], cwd=service.copy, stdin=subprocess.DEVNULL,
                              stdout=told, stderr=subprocess.STDOUT, start_new_session=True)
