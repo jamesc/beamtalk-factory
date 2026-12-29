@@ -231,6 +231,10 @@ class Service:
         os.kill(pid, signal.SIGKILL)
         self.client.kill()
         self.client.wait()
+        # Else `start` could take it for the new one, as long as it is still ending.
+        end = time.time() + 20
+        while self.is_ours(pid) and time.time() < end:
+            time.sleep(0.05)
 
     def await_prompt(self):
         """Waits until an agent has got a prompt from this service."""

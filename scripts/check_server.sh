@@ -386,6 +386,13 @@ first() {
   check "and takes another port" grep -qx "8443 http://127.0.0.1:8632" /tmp/serve
   check "the login is let in" remote_answers ann@example.com 200
   check "another isn't" remote_answers bob@example.com 403
+  check "phone" factory-server phone
+  check "only root can read its key" [ "$(stat -c '%U %a' /etc/factory/keys.env)" = "root 600" ]
+  check "the service can use it" phones_are_ready
+  check "once more keeps it" same_phone_key factory-server phone
+  check "and the other keys are there still" grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' /etc/factory/keys.env
+  check "phone off" factory-server phone off
+  check "the key is gone" not grep -q FACTORY_PHONE_KEY /etc/factory/keys.env
   check "remote off" factory-server remote off
   check "only the other app's entry is left" [ "$(cat /tmp/serve)" = "443 http://127.0.0.1:3000" ]
   rm /usr/local/bin/tailscale
@@ -418,6 +425,17 @@ T
 
 remote_answers() { # login, status
   [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: server.example.ts.net:8443' -H "Tailscale-User-Login: $1" http://127.0.0.1:8632/)" = "$2" ]
+}
+
+phones_are_ready() {
+  curl -fsS http://127.0.0.1:8632/api/phones -H 'Host: server.example.ts.net:8443' -H 'Tailscale-User-Login: ann@example.com' |
+    jq -e '.ready and .problem == null and .address == "https://server.example.ts.net:8443/phone"'
+}
+
+same_phone_key() { # command...
+  local before
+  before=$(grep '^FACTORY_PHONE_KEY=' /etc/factory/keys.env)
+  "$@" && [ "$before" = "$(grep '^FACTORY_PHONE_KEY=' /etc/factory/keys.env)" ]
 }
 
 last_part() {

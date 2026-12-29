@@ -1,0 +1,103 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// How it went: its push service has taken the message; the phone doesn't get messages any more; it
+/// has to be added again; or something else is wrong.
+type PhoneOutcome = #accepted | #gone | #refused | #failed
+
+/// PhoneSender — brings a message to the push service of a phone (RFC 8030).
+///
+/// It runs in the process of who sends, so that nothing else waits for a push service. What goes
+/// wrong is told without the address, a key or an answer in it.
+///
+/// ## Examples
+/// <!-- btskip: calls a push service -->
+/// ```beamtalk
+/// PhoneSender new send: PhoneMessage test to: phone with: key at: "https://machine.tailnet.ts.net"
+/// ```
+typed Value subclass: PhoneSender
+  /// Only for tests: `{host, port}` of what is asked without TLS in place of every push service.
+  field: standIn :: Tuple(String, Integer) | Nil = nil
+  /// For the connection, and then for each part of the answer. `PhoneRound` limits the whole.
+  field: timeoutMs :: Integer = 8000
+
+  /// The outcome, and in the last two cases why.
+  send: message :: PhoneMessage
+      to: phone :: Phone
+      with: key :: PhoneKey
+      at: url :: String -> Tuple(PhoneOutcome, String) =>
+    phone signer =:= key publicText
+      ifFalse: [^{#refused, "the key of the service was changed since the phone was added"}]
+    parts := PhoneAddress partsOf: phone address
+    parts isNil ifTrue: [^{#refused, "its address isn't one that Willow calls"}]
+    {host, target} := parts
+    now := Time nowMs div: 1000
+    // An error may quote the request or the key, so nothing of it is kept.
+    [
+      headers := #(
+        "authorization: {key authorizationFor: "https://{host}" at: now}",
+        "content-encoding: aes128gcm",
+        "content-type: application/octet-stream",
+        "ttl: {message keptFor}",
+        "topic: {message topic}",
+        "urgency: high"
+      )
+      body := PhoneSeal seal: (message textAt: url) for: phone
+      self outcomeOf: (self post: body to: host target: target headers: headers)
+    ] on: Error do: [:_ | {#failed, "the message couldn't be sent"}]
+
+  /// The status that the push service answers, or nil if it can't be reached. `HTTPClient` sends
+  /// only text, and what is encrypted is none, so this uses its connection.
+  post: body :: Binary
+      to: host :: String
+      target: target :: String
+      headers: headers :: List(String) -> Integer | Nil =>
+    opened := self.standIn match: [
+      {other, port} -> HTTPClient connect: "http" host: other port: port timeout: self.timeoutMs;
+      _ -> HTTPClient connect: "https" host: host port: 443 timeout: self.timeoutMs
+    ]
+    opened match: [
+      Result ok: conn -> self statusOf: conn body: body target: target headers: headers;
+      Result error: _ -> nil
+    ]
+
+  statusOf: conn :: Dynamic
+      body: body :: Binary
+      target: target :: String
+      headers: headers :: List(String) -> Integer | Nil =>
+    asked := conn request: "POST" target: target headers: headers body: body
+    asked isError ifTrue: [
+      conn close
+      ^nil
+    ]
+    {sent, ref} := asked value
+    answered := sent stream: ref timeout: self.timeoutMs
+    answered isError ifTrue: [
+      sent close
+      ^nil
+    ]
+    {done, parts} := answered value
+    done close
+    self statusIn: parts
+
+  statusIn: parts :: List(Tuple) -> Integer | Nil =>
+    parts do: [:part :: Tuple |
+      part match: [
+        {#status, _, code :: Integer} -> ^code;
+        _ -> nil
+      ]
+    ]
+    nil
+
+  outcomeOf: status :: Integer | Nil -> Tuple(PhoneOutcome, String) =>
+    status match: [
+      nil -> {#failed, "its push service couldn't be reached"};
+      404 -> {#gone, ""};
+      410 -> {#gone, ""};
+      401 -> {#refused, "its push service doesn't take the key of the service"};
+      403 -> {#refused, "its push service doesn't take the key of the service"};
+      n ->
+        (n >= 200 and: [n < 300])
+          ifTrue: [{#accepted, ""}]
+          ifFalse: [{#failed, "its push service answered with the status {n}"}]
+    ]
