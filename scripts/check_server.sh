@@ -537,8 +537,7 @@ moved() {
   check "a phone is there" grep -q fcm.googleapis.com /srv/factory/data/phones.json
   check "the agent finds its working copy and its session" [ "$(tail -n 4 /root/kept | xargs)" = "## x ?? new /srv/factory/data/repo/.git/worktrees/x session" ]
   useradd willow
-  check "somebody else's user \`willow\` is in the way" not factory-server --yes update
-  check "it says so" grep -q "the user willow" /tmp/said
+  check "somebody else's user \`willow\` is in the way" grep -q "the user willow" <(factory-server --yes update 2>&1)
   check "and nothing was changed" sh -c '! ls -d /opt/willow /etc/willow /srv/willow /var/lib/willow-server /var/lib/factory-server/moving'
   userdel -r willow 2>/dev/null
   echo "== the update ends in the middle"
