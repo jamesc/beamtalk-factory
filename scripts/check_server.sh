@@ -113,7 +113,7 @@ repositories() {
   for worker in helper reviewer; do
     printf -- '---\ndescription: d\nharness:\n  type: claude-code\n---\nDo work.\n' >$tree/workers/$worker/worker.md
   done
-  echo 'default: {level: edit}' >$TEST/definition/docs/development/factory-permissions.example.yaml
+  printf 'default: {level: edit}\nkeys: []\nreads: [acme/app]\n' >$TEST/definition/docs/development/factory-permissions.example.yaml
   commit definition "A made-up definition"
   mkdir -p /etc/factory
   cat >/etc/factory/server.conf <<T

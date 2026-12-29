@@ -1,0 +1,276 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a definition names, the file it is in, and the field.
+type NamedThere = Tuple(String, String, String)
+
+/// DefinitionNeeds — the variables that a definition names and the repositories that it has
+/// fetched, each with where. The operator can say which of them it may, with `keys` and `reads` in
+/// the permissions; see `PermissionsFile`.
+///
+/// A definition can name a variable
+///
+/// - in `secrets`, of the factory, a worker, an automation, a scorer or the defaults;
+/// - as the `secretName` of a harness or a webhook, and the `registryCredentialSecretName` of a
+///   runner;
+/// - as `$\{NAME}` in `mcpServers`, for which agents put in the value of any variable that they
+///   have, also in the default of another one: `$\{OTHER:-$\{NAME}}`;
+/// - in `allowedEnvVars` of a hook in the head of a skill, which can then send it to an address.
+///
+/// Both the files as they are written and the factory that was made of them are looked at. So a
+/// name is found where it stands, and none is missed because it stands somewhere new.
+///
+/// This holds what is named. A program that the definition starts can read more than that, see
+/// "What isn't covered" in the README.
+typed Value subclass: DefinitionNeeds
+  /// What an agent or the service gets by its name.
+  field: declared :: List(NamedThere) = #()
+  /// What stands in `mcpServers` as `$\{NAME}`, or in `allowedEnvVars`.
+  field: referred :: List(NamedThere) = #()
+  /// What is cloned for tasks.
+  field: repositories :: List(NamedThere) = #()
+  /// Where skills and plugins come from. `ImportAnswers` says if one of them isn't allowed.
+  field: sources :: List(NamedThere) = #()
+
+  /// Somebody may have written a key in the place of its name.
+  class secretFields -> List(Symbol) => #(#declared, #referred)
+
+  /// `factory` is what `tree` was made into, or nil if it couldn't be. Then only the names in the
+  /// files are known.
+  class in: tree :: FactoryTree of: factory :: Factory | Nil -> DefinitionNeeds =>
+    declared :: List(NamedThere) := #()
+    referred :: List(NamedThere) := #()
+    tree resources do: [:r :: Resource |
+      declared := declared ++ (self declaredIn: r data field: "" of: r path)
+      referred := referred ++ (self referredIn: r data field: "" of: r path)
+    ]
+    factory isNil ifTrue: [^self new: #{#declared => declared unique, #referred => referred unique}]
+    known := self namesIn: declared
+    others := (WorkerRun secretsDeclaredIn: factory) reject: [:name | known includes: name]
+    declared := declared ++ (others collect: [:name :: String | {name, "factory.yaml", "secrets"}])
+    seen := self namesIn: referred
+    rest := (self namesInServersOf: factory) reject: [:name | seen includes: name]
+    referred := referred ++ (rest collect: [:name :: String | {name, "factory.yaml", "mcpServers"}])
+    self new: #{
+      #declared => declared unique,
+      #referred => referred unique,
+      #repositories => (self repositoriesOf: factory),
+      #sources => (self sourcesIn: tree)
+    }
+
+  class namesIn: all :: List(NamedThere) -> List(String) =>
+    all collect: [:each |
+      {name, _, _} := each
+      name
+    ]
+
+  // --- Keys ---
+  class declaredIn: value :: Object field: field :: String of: path :: String -> List(NamedThere) =>
+    value match: [
+      m :: YamlMapping -> self declaredIn: m asDictionary field: field of: path;
+      d :: Dictionary -> d keys asList flatMap: [:key |
+        inner := self field: field with: key
+        names :: List(Object) := {key, d at: key} match: [
+          {"secrets", l :: List} -> l;
+          {"secretName", s :: String} -> #(s);
+          {"registryCredentialSecretName", s :: String} -> #(s);
+          _ -> #()
+        ]
+        found := names flatMap: [:name |
+          name match: [
+            s :: String -> #({s, path, inner});
+            _ -> #()
+          ]
+        ]
+        // In there are names of variables and headers, which could be called the same.
+        key =:= "mcpServers"
+          ifTrue: [#()]
+          ifFalse: [found ++ (self declaredIn: (d at: key) field: inner of: path)]
+      ];
+      l :: List -> l flatMap: [:each :: Object | self declaredIn: each field: "{field}[]" of: path];
+      _ -> #()
+    ]
+
+  class referredIn: value :: Object field: field :: String of: path :: String -> List(NamedThere) =>
+    value match: [
+      m :: YamlMapping -> self referredIn: m asDictionary field: field of: path;
+      d :: Dictionary -> d keys asList flatMap: [:key |
+        inner := self field: field with: key
+        key match: [
+          "mcpServers" -> self referredInServers: (d at: key) field: inner of: path;
+          "allowedEnvVars" ->
+            (self textsIn: (d at: key)) collect: [:name :: String | {name, path, inner}];
+          _ -> self referredIn: (d at: key) field: inner of: path
+        ]
+      ];
+      l :: List -> l flatMap: [:each :: Object | self referredIn: each field: "{field}[]" of: path];
+      _ -> #()
+    ]
+
+  /// The field is no longer than `mcpServers.<server>.<part>`: what is below may be a value.
+  class referredInServers: servers :: Object
+      field: field :: String
+      of: path :: String -> List(NamedThere) =>
+    (self partsOf: servers) flatMap: [:server |
+      {name, parts} := server
+      (self partsOf: parts) flatMap: [:part |
+        {key, value} := part
+        names := (self textsIn: value) flatMap: [:text :: String | self referencesIn: text]
+        names collect: [:each :: String | {each, path, "{field}.{name}.{key}"}]
+      ]
+    ]
+
+  class partsOf: value :: Object -> List(Tuple(String, Object)) =>
+    value match: [
+      m :: YamlMapping -> self partsOf: m asDictionary;
+      d :: Dictionary -> d keys asList collect: [:key | {"{key}", d at: key}];
+      _ -> #()
+    ]
+
+  /// Every text in `value`, at any depth.
+  class textsIn: value :: Object -> List(String) =>
+    value match: [
+      s :: String -> #(s);
+      m :: YamlMapping -> self textsIn: m asDictionary;
+      d :: Dictionary -> d values asList flatMap: [:each :: Object | self textsIn: each];
+      l :: List -> l flatMap: [:each :: Object | self textsIn: each];
+      _ -> #()
+    ]
+
+  /// The names in `$\{NAME}` and `$\{NAME:-default}`. What is no name is answered as it stands, so
+  /// that it isn't passed over.
+  class referencesIn: text :: String -> List(String) =>
+    parts := (text split: "$\{") drop: 1
+    parts flatMap: [:part :: String |
+      // Without a brace after it, it may be closed after the next one: `$\{A:-$\{B}}`.
+      name := ((part split: "}") first split: ":-") first trim
+      isOpen := (part includesSubstring: "}") or: [part includesSubstring: ":-"]
+      isOpen ifTrue: [#(name)] ifFalse: [#()]
+    ]
+
+  class namesInServersOf: factory :: Factory -> List(String) =>
+    settings := (factory workers collect: [:w :: Worker | w settings])
+      ++ (factory automations collect: [:a :: Automation | a settings])
+      ++ (factory scorers collect: [:s :: Scorer | s settings])
+    servers := factory mcpServers values asList
+      ++ (settings flatMap: [:s :: Settings | s mcpServers values asList])
+    servers flatMap: [:s :: McpServerSpec |
+      texts := (s args ++ s env values asList) ++ s headers values asList
+        ++ #(s command ifNil: [""], s url ifNil: [""])
+      texts flatMap: [:text :: String | self referencesIn: text]
+    ]
+      |> unique
+
+  class field: field :: String with: key :: Object -> String =>
+    field isEmpty ifTrue: ["{key}"] ifFalse: ["{field}.{key}"]
+
+  // --- Repositories ---
+
+  /// All of `factory.yaml`, also those that only some agents need. The workers can name no others,
+  /// but that is for `ofs` to say.
+  class repositoriesOf: factory :: Factory -> List(NamedThere) =>
+    own := factory repositories
+      collect: [:r :: RepositorySpec | {RepositoryName of: r, "factory.yaml", "repositories"}]
+    known := self namesIn: own
+    ofWorkers := factory workers
+      flatMap: [:w :: Worker | self required: w requiredRepos in: w path besides: known]
+    ofAutomations := factory automations
+      flatMap: [:a :: Automation | self required: a requiredRepos in: a path besides: known]
+    (own ++ ofWorkers ++ ofAutomations) unique
+
+  class required: repositories :: List(RepositorySpec)
+      in: path :: String
+      besides: known :: List(String) -> List(NamedThere) =>
+    repositories flatMap: [:r :: RepositorySpec |
+      name := RepositoryName of: r
+      (known includes: name) ifTrue: [#()] ifFalse: [#({name, path, "requiredRepos"})]
+    ]
+
+  class sourcesIn: tree :: FactoryTree -> List(NamedThere) =>
+    skills := (SkillImports neededBy: tree)
+      collect: [:i :: ImportSpec | {ImportAnswers sourceOf: i, i path, "source"}]
+    plugins := (PluginSpec neededBy: tree) collect: [:p :: PluginSpec |
+      {ImportAnswers sourceOfPlugin: p, "factory.yaml", WorkerPlugins placeOf: p}
+    ]
+    skills ++ plugins flatMap: [:each |
+      {found, path, field} := each
+      found match: [
+        Result ok: source -> #({source name, path, field});
+        Result error: _ -> #()
+      ]
+    ]
+
+  /// Somebody may have written the value in the place of the name.
+  class refusalOf: name :: String -> String =>
+    (Redaction isName: name)
+      ifTrue: [
+        "the operator's permissions don't let the definition use the key {name}. If it may have it, add {name} to `keys` in {AgentPermissions file} and start the service again"
+      ]
+      ifFalse: [
+        "what stands here isn't in `keys` of the operator's permissions. It isn't shown, as it doesn't look like the name of a variable and could be the key itself. Write the name of a variable here, and add that to `keys` in {AgentPermissions file}"
+      ]
+
+  /// One line, or a line for each name if that would be long.
+  class line: key :: String with: names :: List(String) -> List(String) =>
+    one := "{key}: [{names join: ", "}]"
+    one size <= 100
+      ifTrue: [#(one)]
+      ifFalse: [#("{key}:") ++ (names collect: [:name :: String | "  - {name}"])]
+
+  // --- What the operator allows ---
+
+  /// A problem for each place with a name that `permissions` doesn't have. Those that nobody may
+  /// use have one from `FactoryCheck` already.
+  problemsWith: permissions :: AgentPermissions -> List(ValidationError) =>
+    tokens := permissions tokenNames add: PhoneKey variable
+    never := tokens ++ FactoryCheck reservedNames
+    keys := (self.declared reject: [:each |
+      {name, _, _} := each
+      never includes: name
+    ]
+    ) ++ self.referred
+    ofKeys := keys flatMap: [:each |
+      {name, path, field} := each
+      (permissions allowsKey: name)
+        ifTrue: [#()]
+        ifFalse: [
+          why := (tokens includes: name)
+            ifTrue: ["{name} is a token for the service alone, so the definition can't name it"]
+            ifFalse: [DefinitionNeeds refusalOf: name]
+          #(ValidationError path: path field: field rule: #unsupported message: why)
+        ]
+    ]
+    ofKeys ++ (self.repositories flatMap: [:each |
+        {name, path, field} := each
+        (permissions allowsReading: name)
+          ifTrue: [#()]
+          ifFalse: [
+            #(
+              ValidationError
+                path: path
+                field: field
+                rule: #unsupported
+                message: (AgentPermissions refusalToRead: name)
+            )
+          ]
+      ]
+      )
+
+  /// The lines for the permissions that allow what is named now and nothing else, or none if they
+  /// have them.
+  linesFor: permissions :: AgentPermissions -> List(String) =>
+    permissions isWithoutFile ifTrue: [^#()]
+    never := permissions tokenNames add: PhoneKey variable
+    names := (DefinitionNeeds namesIn: self.declared ++ self.referred)
+      reject: [:name :: String | (never includes: name) or: [(Redaction isName: name) not]]
+    fetched := (DefinitionNeeds namesIn: self.repositories ++ self.sources)
+      reject: [:name :: String |
+        (permissions pushTo: name) notNil or: [(PermissionsFile readableIn: name) isEmpty]
+      ]
+    keys := permissions keys isNil
+      ifTrue: [DefinitionNeeds line: "keys" with: names unique sort]
+      ifFalse: [#()]
+    reads := permissions reads isNil
+      ifTrue: [DefinitionNeeds line: "reads" with: fetched unique sort]
+      ifFalse: [#()]
+    keys ++ reads
