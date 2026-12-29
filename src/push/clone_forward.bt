@@ -1,0 +1,161 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// CloneForward — takes commits that others added to a pull request's branch into the clone of its
+/// task, if they only add to what the clone has checked out. Then nobody has to be asked, and no
+/// agent has to run.
+///
+/// It is the only place where the service changes an agent's clone. So it does that only if
+///
+/// - the branch at the remote is ahead of the commit in the clone, and nothing else;
+/// - nobody works in the workspace: it holds the `WorkspaceLease` until its process ends;
+/// - everything there is committed, and no merge, rebase or the like is under way;
+/// - the clone and the new commits have nothing for which git would need more than its own
+///   settings: no submodules, no filters such as Git LFS, not all of the history missing.
+///
+/// In every other case it changes nothing, and the agent gets the commits as before.
+///
+/// Git runs with a directory of the service's own, as in `CloneView`, so no program that the
+/// clone's settings name is started. The branch is moved last. If something fails before, the files
+/// are put back.
+typed Object subclass: CloneForward
+
+  /// How long it waits for the workspace.
+  class waitMs -> Integer => 5000
+
+  /// The new commit of the clone of `step`, which had `commit`; nil if it stays as it is.
+  /// `pushClone` has taken `commit`, and has to take the new one again.
+  class of: step :: PushStep clone: pushClone :: PushClone from: commit :: String -> String | Nil =>
+    [
+      ahead := pushClone aheadOf: commit
+      ahead isNil ifTrue: [^nil]
+      why := self forward: step from: commit to: ahead
+      why isNil ifTrue: [^ahead tip]
+      Logger info: "push: task {step task} gets the commits of others for its agent, since {why take: 500}"
+      nil
+    ]
+      on: Error
+      do: [:e |
+        // What is wrong with the remote shows in the push itself.
+        Logger warning: "push: the commits of others for task {step task} could not be looked at"
+        nil
+      ]
+
+  /// Nil if it is done, or why not.
+  class forward: step :: PushStep from: commit :: String to: ahead :: CloneAhead -> String | Nil =>
+    root := RealPath of: step workspacesDir
+    lease := WorkspaceLease root: root key: step task tag: Reference new
+    (self has: lease) ifFalse: [^"the working copy is in use"]
+    path := "{lease path}/{step directory}"
+    why := CloneView
+      of: path
+      timeoutMs: 120000
+      do: [:view :: CloneView | self change: view from: commit to: ahead]
+    why isNil ifFalse: [^why]
+    CloneView
+      of: path
+      timeoutMs: 120000
+      do: [:view :: CloneView |
+        (view commit =:= ahead tip and: [view changes =:= #()])
+          ifTrue: [nil]
+          ifFalse: ["the clone isn't as it should be after it"]
+      ]
+
+  /// Whether nothing works in the workspace, which is this process's then.
+  class has: lease :: WorkspaceLease -> Boolean =>
+    giveUpAt := (Time monotonic: #millisecond) + self waitMs
+    isFree := lease take and: [self isQuiet: lease]
+    [isFree or: [(Time monotonic: #millisecond) >= giveUpAt]] whileFalse: [
+      Timer sleep: 100
+      isFree := lease take and: [self isQuiet: lease]
+    ]
+    isFree
+
+  /// Not if that can't be told either.
+  class isQuiet: lease :: WorkspaceLease -> Boolean =>
+    found := WorkspaceScan processesIn: lease path
+    found notNil and: [found isEmpty]
+
+  class change: view :: CloneView from: commit :: String to: ahead :: CloneAhead -> String | Nil =>
+    view commit =:= commit ifFalse: [^"another commit is checked out by now"]
+    head := (view git: #("symbolic-ref", "--quiet", "HEAD")) output trim
+    (AgentClone isBranch: head) ifFalse: [^"no branch is checked out"]
+    changes := view changes
+    changes =:= #() ifFalse: [^"not everything in the clone is committed"]
+    done := view runner
+      run: "/bin/sh"
+      args: #(
+        "-c",
+        self script,
+        "sh",
+        view above,
+        view below,
+        view runner root,
+        commit,
+        ahead tip,
+        head,
+        ahead base,
+        ahead baseTip,
+        ahead pack
+      )
+      in: view runner root
+    done succeeded ifTrue: [nil] ifFalse: [done abortedFor ifNil: ["git says: {done output trim}"]]
+
+  class script -> String =>
+    #(
+      CloneView commonScript,
+      "old=$4; new=$5; head=$6; base=$7; basetip=$8; pack=$9",
+      CloneView environment,
+      CloneView viewScript,
+      "own=$out/git",
+      "g() \{ git --git-dir ""$own"" ""$@""; }",
+      "enter",
+      // What it doesn't deal with.
+      "for f in index.lock HEAD.lock MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge rebase-apply sequencer shallow worktrees info/attributes info/sparse-checkout .git/sharedindex.* .git/objects/pack/*.promisor; do",
+      "  f=.git/$\{f#.git/}",
+      "  if test -e ""$f"" || test -L ""$f""; then fail ""there is $f""; fi",
+      "done",
+      "g ls-files -v > ""$out/seen""",
+      "if grep -q '^[a-zS]' ""$out/seen""; then fail 'git is told not to look at some files'; fi",
+      // `into dir` fails if the directory is elsewhere.
+      "into() \{ mkdir -p "".git/$1""; test ""$(cd "".git/$1"" && pwd -P)"" = ""$clone/.git/$1"" || fail ""$1 is a link""; }",
+      "into objects/pack",
+      "name=$\{pack##*/}",
+      "for end in pack idx; do",
+      "  cp ""$pack.$end"" "".git/objects/pack/tmp_$name.$end""",
+      "  chmod 444 "".git/objects/pack/tmp_$name.$end""",
+      "  mv -f "".git/objects/pack/tmp_$name.$end"" "".git/objects/pack/$name.$end""",
+      "done",
+      "g merge-base --is-ancestor ""$old"" ""$new"" || fail 'the branch is not ahead of the clone'",
+      "for c in ""$old"" ""$new""; do g ls-tree -r ""$c"" > ""$out/seen""; if grep -q '^160000' ""$out/seen""; then fail 'there are submodules'; fi; done",
+      "code=0; g grep -q -E 'filter|working-tree-encoding|ident' ""$new"" -- ':(glob)**/.gitattributes' || code=$?",
+      "test $code = 1 || fail 'there are filters for files'",
+      "attributes=$(g config --type=path core.attributesFile) || attributes=",
+      "if test -e ""$attributes"" && grep -q -E 'filter|working-tree-encoding|ident' ""$attributes""; then fail 'there are filters for files'; fi",
+      "export GIT_WORK_TREE=.",
+      "g update-index -q --refresh || fail 'a file has changed'",
+      // Git would overwrite a file that it ignores, also one where a new directory has to be.
+      "g -c core.quotePath=false diff --no-renames --name-only --diff-filter=A ""$old"" ""$new"" > ""$out/seen""",
+      "while IFS= read -r path; do",
+      "  case ""$path"" in '""'*) fail 'a new file has an unusual name';; esac",
+      "  while :; do",
+      "    if test -L ""$path"" || \{ test -e ""$path"" && ! test -d ""$path""; }; then fail 'a file is in the way of a new one'; fi",
+      "    case ""$path"" in */*) path=$\{path%/*};; *) break;; esac",
+      "  done",
+      "done < ""$out/seen""",
+      "while IFS= read -r path; do if test -d ""$path""; then fail 'a directory is in the way of a new file'; fi; done < ""$out/seen""",
+      // It looks at everything before it changes the first file.
+      "undo() \{ g read-tree --reset -u ""$old"" || true; rm -f .git/index.factory .git/ref.factory; fail ""$1""; }",
+      "g read-tree -m -u ""$old"" ""$new"" || undo 'the files could not be changed'",
+      "rm -f .git/index.factory .git/ref.factory",
+      "\{ cp -p ""$own/index"" .git/index.factory && printf '%s\\n' ""$new"" > .git/ref.factory; } || undo 'the disk may be full'",
+      "(into ""$\{head%/*}"") || undo 'the branch could not be written'",
+      "\{ mv -f .git/index.factory .git/index && mv -f .git/ref.factory "".git/$head""; } || undo 'the branch could not be written'",
+      // As when an agent takes them in: whoever compares the work with the default branch would
+      // take the commits that came with it for the task's. It is no fault if this can't be.
+      "known=$(g rev-parse --verify --quiet ""refs/remotes/origin/$base"") || exit 0",
+      "g merge-base --is-ancestor ""$known"" ""$basetip"" 2> /dev/null || exit 0",
+      "ref=refs/remotes/origin/$base",
+      "(into ""$\{ref%/*}"") || exit 0",
+      "printf '%s\\n' ""$basetip"" > .git/ref.factory && mv -f .git/ref.factory "".git/$ref"" || true"
+    ) join: "\n"
