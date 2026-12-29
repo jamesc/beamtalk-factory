@@ -550,6 +550,8 @@ typed Server subclass: Task
   /// Nothing else is allowed with it: whatever comes next can hold the task as ever.
   goOnFromStop: waiter :: ReplyTo by: asker :: Asker | Nil -> Nil =>
     self.stoppers := self.stoppers add: waiter
+    // The run that was ended for it is no failed attempt.
+    self talk stopsNow ifTrue: [self.allowed := true]
     self unhold
     self.outbox := self.outbox add: (JournalEvent stopEnded: "went on" by: asker)
     self load
@@ -559,9 +561,23 @@ typed Server subclass: Task
   /// `waiter` hears after what it stops, once that is on disk, or why it can't be recorded. A
   /// second wish is taken for the first.
   stopFor: waiter :: ReplyTo by: asker :: Asker -> Nil =>
+    self stopFor: waiter by: asker now: false
+
+  /// With `now`, what runs is ended for it; see `stopNow`.
+  stopFor: waiter :: ReplyTo by: asker :: Asker now: now :: Boolean -> Nil =>
     (self isWriting: #StopEnded) ifTrue: [^self refuse: waiter selector: #stop: because: self busy]
-    onTheWay := self isWriting: #StopAsked
-    self talk stop isNil ifFalse: [
+    (now and: [self isHeld and: [self.atStop not]]) ifTrue: [
+      ^self
+        refuse: waiter
+        selector: #stop:
+        because: "task {self.taskId} is stuck and needs you, so nothing of it runs"
+    ]
+    onTheWay := self.outbox anySatisfy: [:e :: JournalEvent |
+      e kind =:= #StopAsked and: [now not or: [e data includesKey: "now"]]
+    ]
+    talk := self talk
+    isKnown := talk stop notNil and: [now not or: [talk stopsNow or: [self.atStop]]]
+    isKnown ifTrue: [
       waiter reply: self stopsAfter
       ^nil
     ]
@@ -569,7 +585,24 @@ typed Server subclass: Task
     why isNil ifFalse: [^self refuse: waiter selector: #stop: because: why]
     self.stoppers := self.stoppers add: waiter
     onTheWay ifTrue: [^nil]
-    self write: (JournalEvent stopAsked: (self stage ifNil: [""]) by: asker)
+    stage := self stage ifNil: [""]
+    self write: (now
+      ifTrue: [JournalEvent stopNowAsked: stage by: asker]
+      ifFalse: [JournalEvent stopAsked: stage by: asker]
+    )
+
+  /// Ends the turn, the check or the wait for a pull request that is under way; `retry` begins it
+  /// again. A push or a change of an issue that has begun comes to its end first.
+  stopNow -> Nil =>
+    walk := self.walk
+    (walk notNil and: [walk isAtStop]) ifFalse: [^nil]
+    self stopCheck
+    self stopResultCheck
+    self stopPull
+    (self.run isNil or: [self.asked isNil or: [self isCutting]]) ifTrue: [^nil]
+    self.cutting := true
+    self.run cancel!
+    nil
 
   /// `waiter` hears true once that is on disk, or false if nobody wanted it to stop.
   withdrawStopFor: waiter :: ReplyTo by: asker :: Asker -> Nil =>
@@ -781,9 +814,10 @@ typed Server subclass: Task
   stopsAfter -> String =>
     stage := self stage
     stage isNil ifTrue: [^"before its first stage"]
+    after := self talk stopsNow ifTrue: ["in"] ifFalse: ["after"]
     self openedGate isNil
-      ifTrue: ["after stage '{stage}'"]
-      ifFalse: ["after stage '{stage}', once its question is answered"]
+      ifTrue: ["{after} stage '{stage}'"]
+      ifFalse: ["{after} stage '{stage}', once its question is answered"]
 
   /// The wish, or that it is gone, is on disk.
   stopRecorded: event :: JournalEvent -> Nil =>
@@ -794,6 +828,7 @@ typed Server subclass: Task
         ifTrue: [waiter reply: self stopsAfter]
         ifFalse: [waiter reply: true]
     ]
+    (event data includesKey: "now") ifTrue: [self stopNow]
     nil
 
   stopNotRecorded: why :: String -> Nil =>

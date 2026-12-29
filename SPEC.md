@@ -237,6 +237,8 @@ variables of the service (`FactorySettings`):
 | Agent runs at the same time (`FACTORY_MAX_RUNS`) | 4 |
 | Attempts or resumes in a row without a completed turn before a task is held (`FACTORY_MAX_ATTEMPTS`) | 3 |
 | Stages a task enters before it is held as a possible loop (`FACTORY_MAX_STAGES`) | 50 |
+| Entry and exit checks at the same time, over all tasks (`FACTORY_MAX_CHECKS`) | 1 |
+| How far checks, setup commands and git stand back for other programs, 0 to 19 (`FACTORY_NICE`) | 15 |
 | Tokens that a task may use before it is held (`FACTORY_TASK_TOKENS`) | none: no limit |
 | Tokens that all tasks together may use in 24 hours (`FACTORY_DAY_TOKENS`), and in 7 days (`FACTORY_WEEK_TOKENS`) | none: no limit |
 | Harness of a worker with a `model` and no `harness` (`FACTORY_DEFAULT_HARNESS`) | `claude-code` |
@@ -1298,8 +1300,9 @@ reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked
   that covers the command, at `commands` or `read`, or `all`. `edit` allows none. It is asked at load, where
   the definition is refused, and again before each run.
 - *How it runs.* `CheckJob` starts the program without a shell, in the clone, under the same lease as an
-  agent's run, so never beside one. It has the environment of setup commands with the worker's own `secrets`;
-  those of others and the push tokens are not in it but are masked in the output. Every process has a mark in
+  agent's run, so never beside one. At most `FACTORY_MAX_CHECKS` run at once; a task that waits for that has no run
+  slot. It has the environment of setup commands, which includes the `variables` of the permissions file, with the
+  worker's own `secrets`; those of others and the push tokens are not in it but are masked in the output. Every process has a mark in
   its environment, by which all are found and ended, also those left by a service that was killed. macOS has no
   such list, so there only the process group is ended.
 - *What it says about a commit.* The commit and whether `git status` was empty, untracked files included, are read

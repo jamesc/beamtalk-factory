@@ -637,7 +637,7 @@ willow retry 1                      # stuck: try again; paused: continue
 willow seen 1                       # a failed task: take it off the inbox
 willow tell 1 "keep the old column"       # its agents get this from their next step on
 willow ask 1 "what is left to do?"        # an agent of its own answers from the task's full log
-willow stop 1                       # pause it after its current stage
+willow stop 1                       # pause it after its current stage; with --now at once
 willow back 1 build "the dates are wrong"   # a stuck or paused task: do this stage again
 willow retry 14 --without 12        # continue without task 12
 willow retry 14 --tokens 2M         # add 2 million tokens
@@ -654,7 +654,7 @@ willow image build                  # the image for agents in containers, see be
 | Command | What it does | On the pages |
 |---|---|---|
 | `willow retry` | Lets a task that needs you go ahead. A stuck one tries again what went wrong, a paused one continues with the next stage, and with `--tokens` one at its token limit gets more. | *Try again*, *Continue*, *Add tokens* |
-| `willow stop` | Pauses a task after its current stage. Nothing is cut off, and `willow retry` continues it. To end a task for good, use `willow cancel`. | *Pause after this stage* |
+| `willow stop` | Pauses a task after its current stage. Nothing is cut off, and `willow retry` continues it. With `--now` it [ends what runs](#pausing-at-once). To end a task for good, use `willow cancel`. | *Pause after this stage* |
 | `willow remove` | Deletes a finished task with its full log, the logs of its agents and its working copy, for good. An open one has to be cancelled first. | *Delete* |
 
 - **Which service it uses.** The one whose data directory `--data` or
@@ -890,6 +890,22 @@ continues. *Pause after this stage* on its [page](#the-dashboard) and the JSON A
 - **It counts once.** After that the task runs to its end, unless you say it again. `willow stop 18 --withdraw` takes it back.
 - **A stage with stages in it** has several places to stop: the next one counts.
 - The full log has who wanted it and who let it continue, and it holds after a restart too.
+
+#### Pausing at once
+
+`willow stop 18 --now` ends the check that is running, or the agent's turn, and pauses the task there. The other tasks go on.
+
+- **`willow retry 18` or *Continue*** lets it continue. A check that was ended runs again from its start, and an agent goes on in
+  its session. It doesn't count as a failed attempt.
+- **What the check started ends too.** Some processes get up to 2.5 seconds for it. What the check had written to the working
+  copy stays.
+- **A push that has begun** comes to its end first, and so does a change of an issue.
+- **With an open question** the task pauses once that is answered: nothing runs until then.
+- **A stuck task** is refused, since nothing of it runs.
+
+`beamtalk workspace stop` ends the running checks of all tasks too, within about 3 seconds, and the next start runs them again. A
+process that a check has put into a session of its own (`setsid`) goes on after that. On Linux the service ends it when
+the check runs again; on macOS you have to end it yourself.
 
 ### A token limit for a task
 
@@ -2532,7 +2548,7 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can delete what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"stopNow": true` that they can be stopped at once, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can delete what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
 | `POST /api/definition` | `{"folder": "/srv/app/factory"}` checks a definition in [another folder](#check-a-changed-definition): `ok`, `folder`, `problems` (at most 50) and `more`. `"definitionCheck": true` of the service says that it knows this |
 | `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said`, `setups` and `changed`. `"review": true` of the service says that it knows this |
@@ -2550,7 +2566,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
-| `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
+| `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"now": true}` [ends what runs](#pausing-at-once) and pauses it there. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
 | `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a stuck or paused task back](#going-back-to-a-stage) to one of the stages in its `backTo` |
 | `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
 | `GET /api/automations` | the automations of the definition, each with `state`, `next`, `last` and a `text` |
