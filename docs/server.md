@@ -188,7 +188,7 @@ sudo factory-server update
 
 takes the newest factory and the newest definition from `main`:
 
-1. It builds the new factory next to the old one. The service continues meanwhile. Then it asks.
+1. It builds the new factory next to the old one, with [Beamtalk's nightly build](#beamtalks-nightly-build) of the day. The service continues meanwhile. Then it asks.
 2. It writes a backup, and restarts with the new factory. If that doesn't start, the one before runs again.
 3. It updates the tools: those that Beamtalk's `just ci-changed` needs, Claude Code and Codex.
 4. It takes the new definition, last, since that can need the newer factory. If the factory refuses it, the one before stays.
@@ -296,6 +296,10 @@ The script's settings, each as `NAME=value` in `/etc/factory/server.conf`:
   nearly those of root. systemd gives the limits that a container would, for files, network, memory and processors, and the user `factory` stays without rights.
 - **Two users.** `factory-build` builds what root then copies to `/opt/factory`. If `factory` did, an agent could change what is
   built. If root did, the build scripts of all packages would run as root.
+- <a id="beamtalks-nightly-build"></a>**Beamtalk's nightly build.** Until Beamtalk 0.12.0 is released, the factory needs [the nightly](../README.md#building). `setup` and `update` download it
+  to `/opt/factory/beamtalk/nightly` each time they build a version of the factory, so you have nothing to install. It is only for building: a
+  version that is built has all that it runs with, and `back` goes back to it as it was. If the newest nightly can't build the factory, `update` ends before
+  it changes anything, and the service continues; try again a day later. With 0.12.0 this becomes that release.
 - **What the tools run as.** Beamtalk's own `scripts/setup-cloud.sh` installs them. It runs as root for Erlang and Elixir, and as `factory` for Rust. It is made for a container that is thrown away: it would add package sources, change the `PATH` of all users and
   delete another Erlang. So it runs with the same view of the disk as the agents, where it can change `/opt/factory/local` only. That stops accidents, not root:
   **whoever can change `main` of the factory's repository or of Beamtalk can run commands as root here** at the next update.

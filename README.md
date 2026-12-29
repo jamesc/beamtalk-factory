@@ -15,13 +15,14 @@ with any other trigger, such as a label in Linear, is refused at load.
 From nothing to one finished task on your own Mac (or Linux), with Claude Code as
 the agent. It uses your Claude account.
 
-**1. Install** Erlang/OTP 28 or 29 and Beamtalk 0.10.0 or later, which exists for
-Macs and for Linux on x86-64. You also need git and
+**1. Install** Erlang/OTP 28 or 29 and Beamtalk, which exists for
+Macs and for Linux on x86-64. Until Beamtalk 0.12.0 is released, it has to be
+[the nightly build](#building). You also need git and
 [Claude Code](https://claude.com/claude-code).
 
 ```bash
 brew install erlang
-curl -fsSL https://beamtalk.dev/install.sh | sh
+curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --nightly
 export PATH="$HOME/.beamtalk/bin:$PATH"
 beamtalk doctor     # checks the installation
 claude              # sign in once, then leave it with /exit
@@ -211,13 +212,24 @@ older question is refused.
 
 ## Building
 
-Needs Beamtalk 0.10.0 or later; `beamtalk --version` shows yours. A nightly build of
-0.10.0 from before 22 December 2026 won't do, though `min-beamtalk` in `beamtalk.toml`
-can't tell: with one of those, no git or setup command starts.
+Until Beamtalk 0.12.0 is released, this needs a nightly build of it, of 29 December 2026 or later.
+`beamtalk --version` shows yours and its day. To get it, [stop the service](#running) if it runs, then:
+
+- **If you install Beamtalk:** `curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --nightly`
+- **If you build it from its repository:** `git pull && just dist` there. `just build` isn't enough: it
+  leaves the `beamtalk` in `dist/bin` as it was.
 
 ```bash
 just build
 ```
+
+Beamtalk 0.11.0 and older refuse to build or run this, and say why. A build of 0.12.0 from before that day is
+refused by `just build`, but not by `beamtalk run .`: there you see errors of the compiler, such as
+"Map pattern value must be a variable".
+
+**For contributors:** CI takes the newest nightly each time, and also tests main with it once a day. If a check is red that your change
+has nothing to do with, look for the issue "The daily run with Beamtalk's nightly failed". Mend it here in a pull request of its own
+if the change in Beamtalk was meant, else report it there; other pull requests wait until main is green.
 
 ## Testing
 
@@ -404,6 +416,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
     such a definition and says that it needs one.
   - It is the same for a definition with [plugins](#plugins-for-claude-code). One that named
     some while an older build ignored them gets them when you next change a file of it.
+  - It needs a newer Beamtalk than the one that the service was started with. `:sync` says so and loads
+    nothing. Stop the service before you [install the newer one](#building).
   - A setting changed: the variables and the permissions file are read at the start.
   - `:sync` refuses, and its error says that a restart is needed.
 
