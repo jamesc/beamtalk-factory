@@ -1101,6 +1101,13 @@ is decided by it, and a task goes on the same without it.
   machine stops the last entries can be missing. A line that was cut off then is left out.
 - *Limits.* 10 MB for a run and 50 MB for a task. The last entry then says that the log ends. An output is cut to its last 32 kB and 2000 lines, a line to 4000 characters, a prompt and a
   change to their first 32 kB and 2000 lines; the entry says that. A message of more than 32 kB is not kept, only that there was one.
+- *The page* (`SessionPage`, `/tasks/<task>/sessions/<name>`) has the same readers as the full log. All text goes through `Html` or `Markdown`, which makes
+  the only tags there are; code and links are taken out of a text before anything else is looked for, so no tag can cross another. Links go to http and https only,
+  without a referrer, and a picture is only a link. `SessionItems` puts a step and its results together and gives each item a number that stays. A part has at most
+  200 items or about 400 kB. With 5,000 entries (2.5 MB) the page takes about 0.3 s.
+  A table with more than 5,000 cells is shown as it was written, since a few kB of text can ask for millions of cells.
+  A run can do several stages and be resumed after other runs, so `SessionLinks` goes by the stage and time of each turn, not by where the run began. `SessionLivePage` reads only the bytes that are new, once a second, and holds the log in memory while the
+  page is open. The JSON API gives the entries as they are in the file.
 
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id
