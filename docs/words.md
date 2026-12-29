@@ -41,6 +41,8 @@ them, so that you find one from the other.
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
 | the service | the program that runs the tasks | `factory` |
+| Home | the first page: what needs you, what is in progress and what has ended | `/` |
+| Inbox | the page where you answer | `/inbox` |
 | Setup | the page with the stages, the agents and the settings | `/config` |
 
 *Your turn* is not a step: it says that the task needs you.
@@ -58,7 +60,7 @@ them, so that you find one from the other.
 | Waiting, and why | *Waiting for a free slot*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
-| Done, Failed, Cancelled; *Finished* for the group | it is over | `completed`, `failed`, `cancelled` |
+| Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
 
 A stage that is still to come says nothing. The others say *now*, *needs you* or *stopped here*.
 
@@ -82,6 +84,7 @@ A stage that is still to come says nothing. The others say *now*, *needs you* or
 | Have it fixed | sends the work back with what is wrong with the pull request | |
 | Open pull request #7 | shows it on GitHub | |
 | Refresh | loads the page again | |
+| Show 1 new question, Show 1 new task, Show what needs you, Show changes | puts what is new in its place on Home | |
 
 Three dots say that a page follows, on which nothing has happened yet.
 
@@ -104,6 +107,11 @@ neither *refused* nor *denied*.
 *waiting for its pull request*, *last output*, *last message* and *not allowed*. The names of three commands say less than
 they do, so the README explains them: `retry` tries again or continues, `stop` pauses, and `remove` deletes. With `--json` all
 is as in the JSON.
+
+## Home
+
+The heading is *1 thing needs you*, *Nothing needs you* or *No tasks yet*. A question that was answered elsewhere
+while you look at it says *Doesn't need you any more*. What the first task needs has the words of `willow check`.
 
 ## The inbox
 

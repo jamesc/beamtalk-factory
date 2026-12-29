@@ -241,7 +241,7 @@ variables of the service (`FactorySettings`):
 | Tokens that all tasks together may use in 24 hours (`FACTORY_DAY_TOKENS`), and in 7 days (`FACTORY_WEEK_TOKENS`) | none: no limit |
 | Harness of a worker with a `model` and no `harness` (`FACTORY_DEFAULT_HARNESS`) | `claude-code` |
 | Port of the dashboard, or `off` (`FACTORY_DASHBOARD_PORT`) | 8630 |
-| Whether the page of a task changes by itself, `yes` or `no` (`FACTORY_LIVE_PAGES`) | `no` |
+| Whether the home page and the page of a task change by themselves, `yes` or `no` (`FACTORY_LIVE_PAGES`) | `no` |
 | Public address of the dashboard for other devices (`FACTORY_REMOTE_URL`) | none: off |
 | Tailscale logins that may use it there (`FACTORY_REMOTE_LOGINS`) | none |
 | Its port, for `tailscale serve` (`FACTORY_REMOTE_PORT`) | 8631 |
@@ -929,8 +929,9 @@ attempt, like the skills.
 
 ### Dashboard, JSON API and the command `willow`
 
-The dashboard listens on 127.0.0.1. It opens on the inbox, where a person answers all that
-waits for them. Its other pages list the tasks and missions, show the stages of a task or
+The dashboard listens on 127.0.0.1. It opens on a home page (`HomeData`), which says what
+needs a person, what is in progress and what has ended. In the inbox a person answers all that
+waits for them. The other pages list the tasks and missions, show the stages of a task or
 the waves of a mission with what has happened, runs, tokens and journals, and start a task.
 The JSON API does the same, and starts and cancels missions. **There is no login on this
 port:** every program and user on the machine can use it. Requests of other web pages are
