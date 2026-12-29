@@ -1,0 +1,175 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The page and the API, with and without a login.
+TestCase subclass: PhonePageTest
+  field: fx = nil
+  field: push = nil
+  field: phones = nil
+  field: key = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.push := StandInPush
+      named: #factoryPhonePage
+      answering: [:path | (path endsWith: "gone") ifTrue: [410] ifFalse: [201]]
+    self.key := (PhoneKey from: PhoneKey make) unwrap
+    self.phones := self phonesWith: #{#key => self.key}
+    self
+
+  tearDown =>
+    self.phones stop
+    self.push close
+    self.fx close
+    self
+
+  phonesWith: more =>
+    Phones spawnWith: (#{
+      #file => self.fx base ++ "/phones.json",
+      #url => "https://machine.tailnet.ts.net",
+      #sender => self.push sender
+    } merge: more
+    )
+
+  /// From the phone of `login`, or from this machine if that is nil. `DashboardGuard` has let it
+  /// in.
+  ask: method path: path body: body login: login =>
+    self ask: method path: path body: body login: login phones: self.phones
+
+  ask: method path: path body: body login: login phones: phones =>
+    type := body startsWith: "\{"
+    headers := #(
+      #(
+        "content-type",
+        type ifTrue: ["application/json"] ifFalse: ["application/x-www-form-urlencoded"]
+      ),
+      #("user-agent", "Mozilla/5.0 (Linux; Android 10; K) Chrome/142.0.0.0 Mobile Safari/537.36")
+    )
+    DashboardHandler
+      answer: (HTTPRequest new: #{
+        #method => method,
+        #path => path,
+        #headers => headers,
+        #body => body
+      }
+      )
+      context: (self.fx context withPhones: phones |> withLogin: login)
+
+  add: browser login: login =>
+    self ask: "POST" path: "/api/phones" body: (Json generate: browser asJson) login: login
+
+  ann => "ann@example.com"
+
+  testAPhoneIsAddedWithALogin =>
+    browser := StandInPhone make
+    page := self ask: "GET" path: "/phone" body: "" login: self ann
+    self assert: page status equals: 200
+    self assert: (page body includesSubstring: "Send messages to this phone")
+    self assert: (page body includesSubstring: "data-key=""{self.key publicText}""")
+    answer := self add: browser login: self ann
+    self assert: answer status equals: 201
+    #(phone) := self.phones view at: #phones
+    self assert: phone address equals: browser phone address
+    self assert: phone login equals: self ann
+    self assert: phone name equals: "Chrome on Android"
+    after := self ask: "GET" path: "/phone" body: "" login: self ann
+    self assert: (after body includesSubstring: "data-phones=""{phone id}""")
+    self assert: (after body includesSubstring: "<b>Chrome on Android</b>")
+    // Neither answer says where its messages go.
+    #(answer, after, self ask: "GET" path: "/api/phones" body: "" login: nil) do: [:each |
+      #(browser phone address, WebText of: browser phone auth, "googleapis")
+        do: [:text | self deny: (each body includesSubstring: text)]
+    ]
+
+  /// Every program on this machine can use the port without a login.
+  testWithoutALoginNoneIsAddedOrRemoved =>
+    answer := self add: StandInPhone make login: nil
+    self assert: answer status equals: 403
+    self assert: (self.phones view at: #phones) equals: #()
+    page := self ask: "GET" path: "/phone" body: "" login: nil
+    self assert: (page body includesSubstring: "https://machine.tailnet.ts.net/phone")
+    self deny: (page body includesSubstring: "Send messages to this phone")
+    self add: StandInPhone make login: self ann
+    #(phone) := self.phones view at: #phones
+    form := "token=secret-token&phone={phone id}"
+    refused := self ask: "POST" path: "/phone/remove" body: form login: nil
+    self assert: refused status equals: 403
+    self assert: (self.phones view at: #phones) size equals: 1
+    removed := self ask: "POST" path: "/phone/remove" body: form login: self ann
+    self assert: removed status equals: 303
+    self assert: (self.phones view at: #phones) equals: #()
+
+  testAFormNeedsTheTokenOfThePage =>
+    self add: StandInPhone make login: self ann
+    #("/phone/remove", "/phone/test") do: [:path |
+      answer := self ask: "POST" path: path body: "token=x" login: self ann
+      self assert: answer status equals: 403
+    ]
+    self assert: self.push requests equals: #()
+
+  testWhatIsNoBrowserIsRefused =>
+    good := StandInPhone make asJson
+    keys := good at: "keys"
+    #(
+      #{},
+      #{"endpoint" => 5},
+      good at: "endpoint" put: "https://example.com/a",
+      good at: "endpoint" put: "http://127.0.0.1:8630/api/tasks",
+      good at: "keys" put: "x",
+      good at: "keys" put: (keys at: "auth" put: "AAAA"),
+      good at: "keys" put: (keys at: "p256dh" put: ("B" ++ ("A" repeat: 86)))
+    )
+      do: [:body |
+        answer := self ask: "POST" path: "/api/phones" body: (Json generate: body) login: self ann
+        self assert: answer status equals: 400
+      ]
+    self assert: (self.phones view at: #phones) equals: #()
+
+  json: answer => (Json parse: answer body) unwrap
+
+  testATestGoesToEachPhone =>
+    self add: StandInPhone make login: self ann
+    self add: (StandInPhone at: "https://web.push.apple.com/gone") login: self ann
+    answer := self ask: "POST" path: "/api/phones/test" body: "\{}" login: nil
+    self assert: answer status equals: 200
+    #(one, two) := (self json: answer) at: "phones"
+    self assert: (one at: "accepted")
+    self assert: (one at: "problem") equals: nil
+    self deny: (two at: "accepted")
+    self assert: ((two at: "problem") includesSubstring: "was removed")
+    self assert: self.push requests size equals: 2
+    // The one that is gone isn't asked again.
+    self assert: (self.phones view at: #phones) size equals: 1
+    again := self ask: "POST" path: "/phone/test" body: "token=secret-token" login: self ann
+    self assert: again status equals: 409
+    self assert: (again body includesSubstring: "Try again in 10 seconds" lowercase)
+
+  testWhatHasToBeSetUpFirst =>
+    without := self phonesWith: #{#url => nil}
+    page := self ask: "GET" path: "/phone" body: "" login: nil phones: without
+    self assert: (page body includesSubstring: "sudo factory-server remote")
+    without stop
+    // The variable isn't set where the tests run.
+    other := self phonesWith: #{}
+    page2 := self ask: "GET" path: "/phone" body: "" login: self ann phones: other
+    self assert: (page2 body includesSubstring: "sudo factory-server phone")
+    test := self ask: "POST" path: "/api/phones/test" body: "\{}" login: nil phones: other
+    self assert: test status equals: 409
+    other stop
+
+  testOnlyThisPageLoadsFilesAndOnlyFromHere =>
+    page := self ask: "GET" path: "/phone" body: "" login: self ann
+    policy := self header: "content-security-policy" of: page
+    self assert: (policy startsWith: "script-src 'self'; ")
+    self assert: (policy includesSubstring: "default-src 'none'")
+    #("/phone-page.js", "/phone-worker.js", "/phone.webmanifest", "/phone-icon.png") do: [:path |
+      file := self ask: "GET" path: path body: "" login: self ann
+      self assert: file status equals: 200
+      self assert: file body size > 100
+    ]
+    worker := self ask: "GET" path: "/phone-worker.js" body: "" login: self ann
+    self assert: (self header: "content-type" of: worker) equals: "text/javascript; charset=utf-8"
+
+  header: name of: answer =>
+    #(_, value) := answer headers detect: [:pair | pair first =:= name]
+    value

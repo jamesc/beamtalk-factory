@@ -41,6 +41,7 @@ them, so that you find one from the other.
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
 | the service | the program that runs the tasks | `factory` |
+| message | what Willow sends to a phone. Not *notification* | `phones` |
 | Home | the first page: what needs you, what is in progress and what has ended | `/` |
 | Inbox | the page where you answer | `/inbox` |
 | Setup | the page with the stages, the agents and the settings | `/config` |
@@ -84,6 +85,9 @@ A stage that is still to come says nothing. The others say *now*, *needs you* or
 | Have it fixed | sends the work back with what is wrong with the pull request | |
 | Open pull request #7 | shows it on GitHub | |
 | Refresh | loads the page again | |
+| Send messages to this phone | adds the phone that you hold | |
+| Send a test to all | to each phone that gets messages | `willow phone test` |
+| Remove | the phone gets no messages any more | |
 | Show 1 new question, Show 1 new task, Show what needs you, Show changes | puts what is new in its place, on Home and in the inbox | |
 | Show the next one | leaves a question that doesn't need you any more | |
 | Show all | the whole of a text that is cut | |
