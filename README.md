@@ -1420,7 +1420,9 @@ a minute how the pull request stands, without an agent or a run slot. `check` in
 - **If it was green and isn't any more**, the question is asked once more, and the inbox begins with the reason: a conflict with the
   default branch, a check that failed, or an open review thread. The service looks for that every 15 minutes, and only reads:
   it resolves no thread and starts no check again. If you send the work back, the agent gets what was found: the logs, the threads, and the
-  commits for the conflict. When the pull request is green again, you are asked once more with that. Nothing goes back by itself.
+  commits for the conflict. *Have it fixed* in the inbox does that with an answer that says what is wrong. It is there if `to` leads to a stage
+  from which the work comes back to the gate, and an agent can mend it. Your own answers, such as `merged`, stay beside it. When the pull request is green again,
+  the question of your definition is asked once more. Nothing goes back by itself.
   This needs a stage before that waits for the pull request to be green, or one look that found it so.
 - **If GitHub can't be asked**, `status` says why, the question stays open, and it is tried again, at most 15 minutes later.
 - **If nothing was pushed**, it is a gate like any other.

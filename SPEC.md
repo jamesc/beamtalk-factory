@@ -1252,6 +1252,10 @@ says so and goes on.
 - *What it needs for that* the task looks up in the current definition and permissions. If that fails, as before the definition is read after a
   restart, the status says why, the question for the merge goes on, and the task tries again. After a `:sync` the task starts its watch anew, so that
   one from an earlier build gets it too.
+- *In the inbox* the reason is the headline as long as the walk has what was found. `OpenedGate mend` is the answer behind *Have it fixed*: the
+  service's own words, without the names of checks, as it counts as the words of the person who presses it. It is nil if no agent can mend it, or if
+  no way leads from the gate to a stage and back (`StageGraph leadsBackFrom:behind:`). What the agent said before is then only below the question.
+  `OpenedGate pulls` are the addresses that every question of the definition has a link to.
 - *Who is first.* Only the task writes its journal. A person's answer that is on its way there wins over what the
   watch found, and once an answer is there the watch is stopped.
 - *Older builds* ignore the field and the marks: for them it is a gate with an answer. So the format of the
