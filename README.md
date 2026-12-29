@@ -607,6 +607,8 @@ willow status --all                 # also the tasks that are over, 25 at a time
 willow check                        # what tasks need of this machine, and what is missing
 willow budget                       # what all tasks together have used, and may use
 willow budget --more 10M            # so many more at once, for all of them
+willow review                       # what the last ten finished tasks have in common
+willow review --since 7d            # the same for all that ended in the last 7 days
 willow watch                        # a line for each new thing; with a task until that is over
 willow diff 1                       # what was changed in its workspace, also once it is over
 willow approve 1                    # shows the question, asks, then answers "approved"
@@ -883,6 +885,42 @@ reason, word for word. *Send it back* on its [page](#the-dashboard) and the JSON
 - **To leave out a stage** that comes later isn't possible.
 
 A reason can have 8 KiB.
+
+### Looking back at finished tasks
+
+`willow review` reads the logs of the last ten finished tasks and says what cost the most and what they have in common. `willow review --since 7d`
+takes all that ended in that time, up to 500, and `willow review 12 15` those two. It starts with this:
+
+```text
+6 finished tasks, 17 December to 23 December: 5 done, 1 cancelled (41 42 43 44
+  46 47)
+12.0M tokens, and 4.9M of them (41%) were used after work had come back
+
+Worth a look: what at least 2 of these tasks have in common
+  1. The check `just ci-changed` sent work back in 3 tasks (42 44 46). 2.4M
+     tokens were used after that
+  2. verify sent work back in 2 tasks (44 46). 1.1M tokens were used after that
+  3. The foreman's check after code sent work back in 2 tasks (43 44). 1.0M
+     tokens were used after that
+  4. 6 tasks waited for you, 34 h in all. 31 h of it was for "push"
+  5. coder was not allowed `just fmt` in 5 tasks (41 42 44 46 47); 1 more such
+     below
+Task 44 used 4.4M tokens, the others 1.0M to 2.1M. One task shows no pattern
+```
+
+Then come the tokens by stage and agent, why work was sent back, what was not allowed, where the time went, what you had to say, and with which
+version of the definition each task began.
+
+- **It only reads,** and no agent runs for it, so it uses no tokens. The service has to run.
+- **It draws no conclusion from one task.** What only one task has is counted, and `--json` shows it.
+- **Tokens "after work had come back"** are all from then on, up to the next time or the end. The work that the task would have needed anyway is among them.
+  What was read from a cache doesn't count, as [for a budget](#a-token-budget-for-a-task).
+- **"Not allowed" is no advice.** With each it says which line of the [permissions file](#what-agents-may-do) would allow it, or that it is refused on purpose.
+  "Stage done anyway" means that the agent found another way. That something is refused often is no reason to allow it.
+- **Older tasks count too,** for all that they recorded. Not recorded before this version: with which version of the definition a task began, which level its agents
+  had, and for how long it was stuck. That time is then in one of the others.
+- **The version** is the start of a hash of the definition's folder. A change in a repository that it imports, or in the permissions file, doesn't show in it.
+- Agents and web pages wrote much of what it quotes. Keys are masked, control characters are taken out, and long texts are cut.
 
 ### Removing what is over
 
@@ -2180,6 +2218,7 @@ The same data is JSON, and programs can do there what the command line can:
 |---|---|
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can remove what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
+| `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, or with `?tasks=12,15` these. `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said` and `setups`. `"review": true` of the service says that it knows this |
 | `GET /api/config` | what the page *Configuration* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `POST /api/check` | `{}` [looks for all that tasks need](#all-that-is-missing-at-once), which starts programs and can take 45 seconds; `ok`, `items` (each with `group`, `name`, `use`, `says`, `detail` and a `state`, which is `ok`, `missing` or `unknown`) and `steps`, what to do about it |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |

@@ -1,0 +1,105 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ReviewApi — the part of the JSON API that looks back at finished tasks; see `Review`.
+///
+/// ```text
+/// GET /api/review                 the ten that ended last
+/// GET /api/review?since=604800    those that ended in the last so many seconds
+/// GET /api/review?tasks=12,15     these, by number or a part of the id
+/// ```
+///
+/// It reads their journals in the process of the request, and changes nothing.
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// ReviewApi of: request context: context
+/// ```
+typed Object subclass: ReviewApi
+
+  /// How many tasks there are if nothing was said.
+  class usual -> Integer => 10
+
+  /// More are left out, the oldest first, so that the answer comes in time.
+  class most -> Integer => 500
+
+  class of: request :: HTTPRequest context: context :: DashboardContext -> HTTPResponse =>
+    since := request queryParams at: "since" ifAbsent: [nil]
+    named := request queryParams at: "tasks" ifAbsent: [nil]
+    (since isNil or: [since matchesRegex: "^[0-9]\{1,12}\\z"])
+      ifFalse: [^self wrong: "'since' is a whole number of seconds"]
+    (since notNil and: [named notNil]) ifTrue: [^self wrong: "send 'since' or 'tasks', not both"]
+    DashboardApi named: [
+      ids := JournalReader taskIds: context journalDir
+      chosen := named isNil
+        ifTrue: [self finished: ids since: since in: context]
+        ifFalse: [self tasks: named among: ids in: context]
+      DashboardReply json: 200 value: (self review: chosen among: ids in: context) asJson
+    ]
+
+  class wrong: why :: String -> HTTPResponse =>
+    DashboardReply error: 400 code: "bad_request" message: why
+
+  /// The ids of the finished ones, by when they ended, the last first.
+  class finished: ids :: List(String)
+      since: seconds :: String | Nil
+      in: context :: DashboardContext -> List(String) =>
+    ended := ids flatMap: [:id :: String |
+      last := JournalReader lastEventOf: id in: context journalDir
+      (last notNil and: [last isTerminal]) ifTrue: [#({last timestamp, id})] ifFalse: [#()]
+    ]
+    sorted := ended sort: [:one :: Tuple(Integer, String) :other :: Tuple(Integer, String) |
+      {a, _} := one
+      {b, _} := other
+      a > b
+    ]
+    chosen := seconds isNil
+      ifTrue: [sorted take: self usual]
+      ifFalse: [
+        from := Time nowMs - (seconds asInteger * 1000)
+        sorted select: [:pair |
+          {at, _} := pair
+          at >= from
+        ]
+      ]
+    chosen collect: [:pair |
+      {_, id} := pair
+      id
+    ]
+
+  /// Those that `named` lists. Raises `#argument_error` for one that isn't there or isn't over.
+  class tasks: named :: String
+      among: ids :: List(String)
+      in: context :: DashboardContext -> List(String) =>
+    parts := ((named split: ",") collect: [:p :: String | p trim])
+      reject: [:p :: String | p isEmpty]
+    parts isEmpty ifTrue: [self refuse: "say which tasks, such as 12,15"]
+    live := DashboardData statuses: context
+    open := OpenTasks tasks: (live isNil ifTrue: [#()] ifFalse: [live values])
+    found := parts collect: [:part :: String |
+      id := DashboardData idLike: part among: ids open: open in: context
+      last := JournalReader lastEventOf: id in: context journalDir
+      (last notNil and: [last isTerminal]) ifFalse: [
+        self refuse: "task {part} isn't finished yet, and a review is about finished ones"
+      ]
+      id
+    ]
+    found unique
+
+  class refuse: why :: String -> Never =>
+    Error signalKind: #argument_error class: #ReviewApi selector: #of:context: hint: why
+
+  class review: chosen :: List(String)
+      among: ids :: List(String)
+      in: context :: DashboardContext -> Review =>
+    words := ReviewWords new: #{#redaction => (ConfigData of: context) redaction}
+    read := (chosen take: self most) sort collect: [:id :: String |
+      TaskReview of: id in: context journalDir words: words
+        |> withName: (self nameOf: id in: context among: ids)
+    ]
+    Review tasks: read leftOut: chosen size - read size
+
+  class nameOf: id :: String in: context :: DashboardContext among: ids :: List(String) -> String =>
+    number := JournalReader numberOf: id in: context journalDir
+    number isNil ifTrue: [(OpenTasks tasks: #()) shortFor: id of: ids] ifFalse: ["{number}"]
