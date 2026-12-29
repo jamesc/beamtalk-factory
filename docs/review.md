@@ -38,8 +38,8 @@ automation  ->  look back  ->  propose  ->  push
 - **They are the result of the stage,** and no files in the workspace, as this design had it first. The workspace is made anew when the first agent starts, so files would be lost. As a result they stand on the page of the task,
   the foreman gets them too, and no agent can change them.
 - **Tasks of the job itself aren't in it,** nor those of other automations. Otherwise it soon improves itself only. One that a label started counts: it is about an issue, as any other.
-- **An exit check** of `propose` loads the changed definition. `willow check` asks the running service about the definition that it has, so it can't do that. It needs a new form, `willow check --definition <folder>`, that
-  loads another one and starts nothing of it.
+- **An exit check** of `propose` loads the changed definition. `willow check --definition <folder>` does that: it asks the running service
+  whether it could use the definition there, and starts nothing of it.
 - **The foreman checks the result** as for any stage: is the evidence in the report, is it one change, and does the text say what could get worse?
 
 **Why not one task that opens two requests?** A task has one branch and one pull request for each repository, and going back, waiting for CI and the question before a push all go by that. Two would touch each of them.
@@ -72,7 +72,7 @@ automations:
   weekly-review:
     tokens: 1M
     paths: [factory/]     # the only paths that its tasks may push
-    ask: false            # no question before the push; the merge is the approval
+    ask: true             # you see each text before it is pushed; false once you trust it
 ```
 
 - **Paths are checked at the push,** where the service has the list of all files of all commits anyway. Anything outside, a symbolic link or a submodule sends the work back. `paths` can only narrow what
@@ -80,6 +80,9 @@ automations:
 - **`ask` holds for this automation only,** so the pushes of your other tasks still ask if they do now.
 - **A definition can run programs.** `setupCommands`, `mcpServers`, `harness`, `hooks` and scripts run as your user once you have merged and updated. So the service compares the old and the new definition and
   puts what it finds **on top of the text**, not the agent: "This changes what runs on your machine: …", "This takes away the check …". The title then begins with `[allows more]` or `[fewer checks]`.
+- **The job doesn't change itself.** The service refuses a change to what belongs to this automation alone: its file, the stages that only it leads to, and the agents that only these have. It compares what the definitions
+  resolve to, so another way of writing it doesn't get past. A skill that other agents use too isn't protected; you see its change in the request.
+- **A commit that is added to an open request** changes neither its title nor its text. So with a change to the definition the service then asks in any case, and shows the marks in the question.
 - **Your permissions file** is out of reach. If a line there would help, the text of the request has it to copy, with the risk. It says that merging doesn't change it. If that line is all there is, there is nothing to push: the task ends with it as its result,
   and you see it on the dashboard.
 
@@ -184,9 +187,9 @@ A number, the name of a check and a task's number are all that the evidence need
 ## Steps
 
 1. `look-back`: the harness `factory-review`, tasks of automations left out, the earlier requests, the quiet end. **Built.**
-2. `paths` and `ask` for an automation, and the marks on top of the text.
-3. `willow check --definition`.
-4. An example with the stages, the agent and the automation.
+2. `paths` and `ask` for an automation, and the marks on top of the text. **Built.**
+3. `willow check --definition <folder>`. **Built.**
+4. An example with the stages, the agent and the automation: [`examples/weekly-review`](../examples/weekly-review). **Built.**
 5. "Changed" in `willow review`.
 
 After 1 to 4 it runs once by hand (`willow automation run weekly-review`), and only then by its schedule. Step 5 has nothing to show before some requests are merged.
@@ -198,7 +201,10 @@ of one. The token for pushes has that right already. That was not tried with a r
 
 ## To be decided
 
-1. **Pushing without a question to a public repository.** You have allowed that for code. Here the text comes from journals, which hold your words and what private repositories print. I suggest `ask: true` for the first
-   few runs: you then see each text before it is public.
-2. **One request a run instead of two.** I suggest one, for the reasons in [section 1](#1-one-run).
-3. **The numbers:** 5 new tasks for a run, 3 for a point, 1M tokens. They are guesses, and would be settings of the harness in the definition.
+The owner has decided the first three as suggested, to begin with:
+
+1. **A question before each push** (`ask: true`), as the text comes from journals, which hold the owner's words and what private repositories print.
+2. **One request a run** instead of two, for the reasons in [section 1](#1-one-run).
+3. **The numbers:** 5 new tasks for a run, 3 for a point, 1M tokens. They are guesses. The first two are fixed in the service, and the third is `tokens` in the permissions file.
+
+Open is when to stop asking, and whether two requests a week would be better. The first few runs will show that.

@@ -1,0 +1,172 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// DefinitionFacts — what in a definition decides what runs on the machine of the factory, and what
+/// is checked before the work goes on. `DefinitionChange` compares two of them.
+///
+/// Each fact has a name in words, and what it is as it stands. The names are shown to people, so
+/// what a definition has written in them is on one line, short, and between backticks. What isn't
+/// for showing, such as the headers of an MCP server, is only in the values.
+typed Value subclass: DefinitionFacts
+  field: factory :: Factory
+
+  /// The most characters of one quoted text.
+  class quoteSize -> Integer => 120
+
+  /// `text` in backticks. It has none in it, so it can't end them.
+  class quote: text :: String -> String =>
+    plain := PushOffer plain: (text replaceAll: "`" with: "'")
+    "`{PullText cut: plain to: self quoteSize}`"
+
+  stages -> List(Stage) =>
+    self.factory blueprint match: [
+      nil -> #();
+      scope :: Scope -> scope allStages
+    ]
+
+  /// What runs, and who may reach what.
+  powers -> Dictionary(String, String) =>
+    all := (self.factory workers flatMap: [:w :: Worker | self powersOf: w])
+      ++ (self.factory runners flatMap: [:r :: RunnerSpec | self powersOfRunner: r])
+      ++ (self.factory automations collect: [:a :: Automation | self powerOf: a])
+      ++ (self stages flatMap: [:s :: Stage | self powersOfStage: s])
+      ++ #(
+        {"the webhooks", self.factory webhooks printString},
+        {"the cloud providers", self.factory cloudProviders printString},
+        {"the integrations", self.factory integrations printString},
+        {"the token limit of a task", self.factory tokens printString}
+      )
+    self table: all
+
+  /// Two may have the same name, such as a check that a stage has twice.
+  table: pairs :: List(Tuple(String, String)) -> Dictionary(String, String) =>
+    found :: Dictionary(String, String) := #{}
+    pairs do: [:pair :: Tuple(String, String) |
+      {name, value} := pair
+      found := found at: name put: (found at: name ifAbsent: [""]) ++ value
+    ]
+    found
+
+  q: text :: String -> String => DefinitionFacts quote: text
+
+  powersOf: w :: Worker -> List(Tuple(String, String)) =>
+    of := "of the agent {self q: w name}"
+    settings := w settings
+    harness := settings harness match: [
+      h :: Harness -> "{h type} {h auth printString}";
+      _ -> ""
+    ]
+    servers := settings mcpServers
+    #(
+      {"the program {of}", harness},
+      {"where the program {of} runs", settings runner printString},
+      {"the repositories {of}", w requiredRepos printString}
+    )
+      ++ (servers keys sort collect: [:name :: String |
+        {"the MCP server {self q: name} {of}", (servers at: name) printString}
+      ]
+      ) ++ (settings secrets collect: [:name :: String | {"the secret {self q: name} {of}", ""}])
+      ++ (w needs collect: [:n :: MachineNeed |
+        {"the command {self q: n run}, which tells whether the machine has what is needed {of}", ""}
+      ]
+      )
+      ++ (w plugins collect: [:p :: PluginSpec |
+        {
+          "the plugin {self q: p name} {of}",
+          "{p owner}/{p repo}/{p directory}@{p commit} {p codeForge printString} {p skills printString}"
+        }
+      ]
+      )
+
+  powersOfRunner: r :: RunnerSpec -> List(Tuple(String, String)) =>
+    of := "of the runner {self q: r name}"
+    #(
+      {
+        "the image and its settings {of}",
+        "{r dockerImage} {r registryCredentialSecretName printString} {r computerUse}"
+      }
+    ) ++ (r setupCommands collect: [:c :: String | {"the setup command {self q: c} {of}", ""}])
+
+  powerOf: a :: Automation -> Tuple(String, String) =>
+    {
+      "when the automation {self q: a name} starts, and what",
+      "{a enabled} {a worker} {a stage printString} {a triggers printString}"
+    }
+
+  powersOfStage: s :: Stage -> List(Tuple(String, String)) =>
+    of := "of the stage {self q: s name}"
+    commands := (self checksIn: s)
+      collect: [:c :: ExitCheck | {"the command {self q: c run}, a check {of}", (c in ifNil: [""])}]
+    #(
+      {"who does the stage {self q: s name}", s worker},
+      {"what is written to issues in the stage {self q: s name}", s issueWrite printString}
+    ) ++ commands
+
+  /// Those before it, those after it, and those of a single verdict.
+  checksIn: s :: Stage -> List(ExitCheck) =>
+    s entryChecks ++ s exitChecks ++ ((self verdictsOf: s) flatMap: [:v :: StageVerdict | v checks])
+
+  verdictsOf: s :: Stage -> List(StageVerdict) =>
+    s result match: [
+      r :: StageResult -> r verdicts;
+      _ -> #()
+    ]
+
+  /// What is looked at before the work goes on: by commands, by the foreman, and by people.
+  checks -> Dictionary(String, String) =>
+    self table: (self stages flatMap: [:s :: Stage | self checksOf: s])
+
+  checksOf: s :: Stage -> List(Tuple(String, String)) =>
+    of := "of the stage {self q: s name}"
+    commands := [:kind :: String :checks :: List(ExitCheck) |
+      checks collect: [:c :: ExitCheck | {"{kind} {self q: c run} {of}", (c in ifNil: [""])}]
+    ]
+    result := s result match: [
+      r :: StageResult ->
+        #(
+          {
+            "what the foreman asks for in a result {of}",
+            "{r gives printString} {r ask printString}"
+          }
+        );
+      _ -> #()
+    ]
+    byVerdict := (self verdictsOf: s) flatMap: [:v :: StageVerdict |
+      for := "for {self q: v name}, the check"
+      pulls := v pullRequestCheck isNil
+        ifTrue: [#()]
+        ifFalse: [#({"for {self q: v name}, the wait for the checks of the pull request {of}", ""})]
+      (commands value: for value: v checks) ++ pulls
+    ]
+    pull := s pullRequestCheck isNil
+      ifTrue: [#()]
+      ifFalse: [#({"the wait for the checks of the pull request {of}", ""})]
+    gates := s gates collect: [:g :: GateSpec |
+      {
+        "the question {self q: g name} to a person {of}",
+        "{g when printString} {g answers printString}"
+      }
+    ]
+    #({"the stage {self q: s name}", ""})
+      ++ (commands value: "the check before the start" value: s entryChecks)
+      ++ (commands value: "the check" value: s exitChecks) ++ byVerdict ++ pull ++ gates ++ result
+
+  /// Where the work goes after each stage.
+  ways -> Dictionary(String, String) =>
+    start := self.factory blueprint match: [
+      scope :: Scope -> #({"where the work begins", scope start printString});
+      _ -> #()
+    ]
+    self table: start ++ (self stages collect: [:s :: Stage |
+        routes := (self verdictsOf: s)
+          collect: [:v :: StageVerdict | {v name, v stage, v gate, v when, v after}]
+        inner := s scope match: [
+          scope :: Scope -> scope start printString;
+          _ -> ""
+        ]
+        {
+          "where the work goes after the stage {self q: s name}",
+          "{s to printString} {routes printString} {inner} {s run}"
+        }
+      ]
+      )

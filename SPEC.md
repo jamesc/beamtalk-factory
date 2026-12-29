@@ -531,6 +531,12 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    the task is held.
    So does a file outside the `paths` of the automation that started the task, in any of the commits, and there also a link or a
    submodule (`PushRules`). That automation's `ask` counts in place of the entry's `ask` and `askFor`.
+   If the task came from such an automation and changes a definition in the repository (a directory with a `factory.yaml` above a changed file),
+   `PushedDefinition` loads it as it was where the commits leave the default branch and as it is now, both written from the service's own clone, and compares what they
+   resolve to. What runs on the machine or who can reach what, which checks are gone and where the work goes on now (`DefinitionChange`) is said by the service: first in the
+   question, on top of the pull request's text, and with `[allows more]` and `[fewer checks]` at the start of its title. Back to the agent go commits that take a definition away, that leave one which
+   doesn't load, and that touch what belongs to the automation alone (`OwnParts`): its file, the stages that only it leads to, and the workers that only these have. If an open pull request gets such
+   a change, the service always asks, since the text above doesn't change any more. A stage that looked back also gives the names of its points, and the text then needs a line `Willow-Proposal:` with one of them.
 3. **Ask**, unless the entry says `ask: false`. Then it asks only if a commit to be pushed changes a path that the entry's `askFor`
    names (`PathPattern`), and the question names those files first. For an open pull request that means what is new to it: the files of
    the new commits, and those that the pull request changes in another way than before (`PushClone pathsOf:newTo:`), since git lists
@@ -1220,6 +1226,7 @@ harness needs the network, and so does the foreman's; and the sandbox of Codex c
 wrong results that go on, and it replaces neither the commands nor a person's look at the pull request.
 
 If a person's answer at a gate has led to a verdict with checks, they run then. `stuck` holds the task only once the look has accepted it.
+With the verdict `nothing` a stage with `gives: commits` must have no new commit; the foreman then asks whether the reason holds.
 
 **Named answers.** A gate can have `x-willow: answers`, a list of short texts. The dashboard
 has a button for each, which sends the text word for word. They limit nothing: a person

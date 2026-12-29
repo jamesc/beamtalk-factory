@@ -2070,7 +2070,6 @@ An automation of the definition starts a task by itself, say every Monday mornin
 
 ```markdown
 ---
-description: Looks back at the week.
 stage: plan              # where in the blueprint it begins; leave it out to begin at the start
 triggers:
   - provider: schedule
@@ -2121,6 +2120,22 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 
 **When you update a service** to the first version with automations, restart it once before the first automation gets into the
 definition: an earlier version refuses a definition that has one, and `:sync` alone doesn't change that.
+
+### A weekly proposal for the factory itself
+<a id="weekly-review"></a>
+
+`examples/weekly-review` has an automation that looks at the finished tasks once a week, and proposes one change to the definition that would have helped. You decide: it is a pull request like any other.
+[docs/review.md](docs/review.md) says how it works and why so.
+
+- **`look-back`** has a worker with the harness `factory-review`, so the service itself does it and no agent runs. If fewer than 5 tasks have ended since the last look, or fewer than 3 have
+  anything in common, the task ends there and has used no tokens. What an earlier pull request was about is left out too. This works for repositories on github.com.
+- **`propose`** has an agent that changes one thing in the definition, or nothing. It has no network and no secrets. What it reads comes from the full logs of your tasks, so don't let it push without a question at first (`ask: true`).
+- **The push** compares the definition before and after. What then runs on your machine, and which checks are gone, is on top of the text of the pull request, written by the service. The title begins with
+  `[allows more]` or `[fewer checks]` if there is any. The service sends back a change to the automation itself, to its stages or to its agents.
+- **Your permissions file** is changed by nobody but you. If a line there would help, the text of the pull request has it, with what it risks.
+
+To use it, copy the automation, the last three stages and the workers `looker` and `improver` into your definition, and the entries of `permissions.yaml` into your permissions file. The names of the repository are in the
+workers `looker` and `publisher`, and in the checks. The new entries count after a restart, and have to be there before the definition is. Then try it once with `willow automation run weekly-review`.
 
 ### Tasks by a label in Linear
 <a id="labels"></a>

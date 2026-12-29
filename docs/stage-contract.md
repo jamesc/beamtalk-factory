@@ -44,7 +44,7 @@ the accepted results of earlier stages, quoted.
 | `doneBy`: a commit or a pull request | `gives: task`, if the verdict leads straight to `end` | the commit is in the default branch, or the pull request is open or merged |
 | `duplicateOf` | `gives: task`, if it is one | that issue exists and is open |
 | the text before the object, and `files`: those to change and those that are new | `gives: plan` | there is text; the files to change exist, the new ones don't |
-| nothing | `gives: commits` | the service reads them: there is one on the branch, nothing is uncommitted |
+| nothing | `gives: commits` | the service reads them: there is one on the branch, or none with the verdict `nothing`; nothing is uncommitted |
 | `findings`, each with `must`, `where`, `what` | `gives: findings` | the verdict is `clean` or `mend`; `mend` has a finding with `must: true`, `clean` has none. A file in `where` exists |
 
 The line in `where` isn't checked, as models are often off by one or two. `where` may be empty if something is missing altogether.
@@ -270,6 +270,8 @@ verify:
 
 - **`checks`** has entries of the form that `exitChecks` has today. Facts and foreman aren't listed, as they are always there. `mend` also waits
   for the pull request, as today, so that the coder gets the findings and the faults of CI together, and you are asked about one push and not two.
+- **`nothing`** is a verdict with a meaning of its own in a stage that gives commits: there must be no new commit, and the text says why. Write it only where
+  changing nothing is a good end, such as `nothing: end`. Checks belong to `done` then, and not to the whole stage.
 - **`whenMerged`** is the word that BT-7269 has for a gate. If you merge while a `mend` waits, the task ends, and its page and `willow status` name the
   findings that were accepted and not mended.
 - **`open`:** if you answer the question about a push in your own words, the foreman says which of the three verdicts that is.
