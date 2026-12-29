@@ -1,6 +1,6 @@
 # Several factories in one Willow
 
-A design for BT-7444. Nothing of it is built. The code was read at `31a5d13`; what was tried says so.
+A design for BT-7444, which also says how issues on GitHub and GitLab (BT-7446) fit in. Nothing of it is built. The code was read at `31a5d13`; what was tried says so.
 
 A **factory** here is one definition (`factory.yaml` and what is beside it) with the repositories that it works on.
 
@@ -27,7 +27,7 @@ factories:
 ```
 
 **What you see.** One Home, one inbox, one list of tasks, one token limit. `willow start BT-1234` looks the issue up, finds the factory
-by its project in Linear, and says which one it took. If none or several fit, nothing starts and you are told what to enter. With one
+by its project in Linear, and says which one it took. For an issue on GitHub or GitLab, `willow start acme/shelf#12`, its repository says it. If none or several fit, nothing starts and you are told what to enter. With one
 factory everything looks as it does now.
 
 **What I recommend**
@@ -51,8 +51,8 @@ factory everything looks as it does now.
    already have one that you trust less, a second Willow with its own user on the same server is a real wall, and costs one more step (M).
 2. **May the server take a new definition from `main` by itself?** Today it needs `sudo factory-server update`. Suggestion: yes, for each
    repository where you say so in the list, once its branch is protected so that no token on the server can merge into it.
-3. **Is the project in Linear the right rule for finding the factory?** Suggestion: yes, with a label for exceptions. If it is unclear,
-   Willow doesn't guess.
+3. **Is this the right rule for finding the factory: the project in Linear, and the repository of the issue on GitHub and GitLab?** Suggestion: yes, with a
+   label for exceptions. If it is unclear, Willow doesn't guess.
 4. **Should a change to the common base reach all repositories at once?** Suggestion: no. Each names a commit of the base, and takes a newer
    one with a pull request. That is one merge more for each repository, but a mistake in the base doesn't stop all of them.
 5. **What comes first after step 2: finding the factory from the issue and following `main` (steps 3 and 4), or the common base
@@ -95,9 +95,10 @@ mean what they mean now: one factory, without a name.** Both at once is an error
 | `path` | the folder with `factory.yaml` in that repository. It is needed, and can't be a link or the root: a push that changes it always asks |
 | `follow` | `true`: the server takes new commits of the branch by itself; without it, only with `update` |
 | `permissions` | a file, or a list of files. In a list each top-level key of a later file replaces the whole key of an earlier one, as in the spec's `extends` of settings |
-| `issues` | which issues are for it: `team`, `project`, `label`; see [How a task finds its factory](#how-a-task-finds-its-factory) |
+| `issues` | which issues are for it. In Linear: `team`, `project`, `label`. On GitHub and GitLab: nothing for its own repositories, or `repository` and `label`. A list if there are several; see [How a task finds its factory](#how-a-task-finds-its-factory) |
 | `limits` | may be left out: `runs`, `tokensPerDay`, `tokensPerWeek` for this factory, below those for all |
 | `formerly` | the name that this factory had before, so that its tasks and automations stay with it |
+| `trackers` | beside `factories`: the key with which Willow finds the factory of an issue in Linear; see [Trackers and their keys](#trackers-and-their-keys) |
 | `olderTasks` | beside `factories`: the factory that tasks and automations from before the list belong to |
 
 The list is read when the service starts, as the permissions are. Changing it takes a restart. Open tasks go on after one, as they do today.
@@ -127,13 +128,13 @@ push:
 - **`reads`** lists what may be fetched: clones, and what skills, plugins and bases come from. It is asked before the cache is, since that would
   answer without asking the host. Today the definition alone decides, and each fetch uses the git login of the service. Tried: a definition
   that adds a second private repository passes `willow check`.
-- **Tokens for pushing and for Linear** can't be the variable behind a key or in `variables`, whichever factory they belong to.
-- **The keys of all factories are masked** in what agents say, and **searched for** in what the service pushes and writes to pull requests and to Linear.
+- **Tokens for pushing and for issues** can't be the variable behind a key or in `variables`, whichever factory they belong to.
+- **The keys of all factories are masked** in what agents say, and **searched for** in what the service pushes and writes to pull requests and issues.
   That needs a list of its own: today a masked name is also taken from the agent's environment, which would sign out the other factories.
 - **A repository can be below `push` in one factory only.** Otherwise the stricter of two files would mean nothing.
 - **The folder of a definition is always in `askFor`** for the factory that pushes there, without being written.
 - **With a list, a missing `keys` or `reads` means none.** Without a list it means what it does today, and `willow check` shows the line to add.
-- **An agent's key for Linear should only read.** Linear takes who writes with a person's key for that person, also when a label is set that starts a task.
+- **An agent's key for a tracker should only read.** Linear takes who writes with a person's key for that person, also when a label is set that starts a task.
 
 ### Which commit a definition is from
 
@@ -174,16 +175,29 @@ about the plan. It can't widen the permissions, as those aren't in the repositor
 | Way | What speaks against it |
 |---|---|
 | A. You always say it: `--factory shelf` | It has to be known and typed. Fine as the first step |
-| **B. A rule for each factory: team, project or label in Linear** | An issue without a project fits only a rule for the whole team |
+| **B. A rule: where the issue is, says it** | An issue in Linear without a project fits only a rule for the whole team |
 | C. The foreman of a central factory decides | Costs tokens, can be wrong, and text in an issue could steer it to another repository |
 
-**B, and A always goes first.** In this order:
+**B, and A always goes first.** What says it depends on the tracker:
+
+| | Linear | GitHub | GitLab |
+|---|---|---|---|
+| You enter | `willow start BT-1234` | `willow start acme/shelf#12` | `willow start gitlab.com:acme-gmbh/tools/depot#7` |
+| or the address of the issue | yes | yes | yes |
+| The factory is the one | whose rule has its team, project or label | that pushes to that repository | that pushes to that repository |
+| What you write for that | `issues: {team: BT, project: Shelf}` | nothing | nothing |
+| If the issues of several factories are in one place | a project or a label for each | `issues: {repository: acme/plans, label: shelf}` | the same, with the host in front |
+| Willow has to ask the tracker first | for a project or label | only for a label | only for a label |
+
+The order:
 
 1. `--factory`, or the choice on the page.
-2. If the text names one issue (as `willow start` finds it today), its team, project and labels. A rule fits if all that it says is so. A rule
-   with a label beats one with a project, and that beats one with a team only.
-3. If the text names no issue: the repository of the folder that you are in, if one factory pushes to it.
+2. If the text names one issue: the rules in the list, then the repository that the issue is in. A rule fits if all that it says is so. One with a label beats one with a project
+   or repository, and that beats one with a team only. A repository is below `push` in one factory only, so without a rule there is never a choice.
+3. If the text names no issue: the repository of the folder that you are in, if one factory pushes to it. There `'#12'` is enough for an issue (in quotes, as the shell takes `#` for a comment).
 4. If there is one factory only, that one.
+
+Without a host, `owner/repository#12` means the one repository of that name that a factory pushes to or has a rule for, on whichever host. If there are two, you are asked.
 
 Otherwise nothing starts, and the exit code is 2:
 
@@ -191,22 +205,70 @@ Otherwise nothing starts, and the exit code is 2:
 $ willow start BT-1234
 1f0c…  (57)  shelf, stage plan          # its project is Shelf
 
+$ willow start acme/crate#12
+20d7…  (58)  crate, stage plan          # its repository
+
 $ willow start BT-1240
 willow: BT-1240 fits no factory: team BT, no project. Nothing was started. Say which:
   willow start --factory beamtalk BT-1240
   willow start --factory shelf BT-1240
 ```
 
-- The service asks Linear, with the Linear token of a factory whose rule names that team. A rule with a project or label therefore needs
-  `issues: linear:` in the permissions. If Linear doesn't answer, nothing is guessed: it says so, and `--factory` works.
-- The factory is written into the task when it starts, and never changes. If the issue moves to another project, the task stays.
+- If the tracker has to be asked and doesn't answer, nothing is guessed: it says so, and `--factory` works.
+- An issue that was moved to another repository gets a new number there. Willow doesn't follow that by itself: it says where the issue is now.
+- Today the name of an issue is looked for as letters, a hyphen and a number. That also finds a `SHELF-2` in `acme/shelf-2#12` (tried with the same pattern). So the longer form has to be looked for first.
+- The factory is written into the task when it starts, and never changes. If the issue moves to another project or repository, the task stays.
 - "The same text is already open" compares the factory too.
 - **Automations** belong to the factory whose definition has them, and run with its permissions. With a common base two have the same name, so the factory
   goes into the record of what started a task. Today the name alone decides whether a run is still open, and the second would never run.
-- **The label that starts a task** starts it only in the factory that the rule above finds. So two repositories with the same base and the same label don't
+- **The label that starts a task** works alike for all three trackers. For GitHub and GitLab it is looked for in the repositories of the factory. It starts a task only in the factory that the rule above finds. So two repositories with the same base and the same label don't
   both begin. An issue that fits none is listed under *Needs you*, once. Until that rule is built (step 3), a label may be in one factory only.
 - Who can change the project of an issue can choose among your factories, agents with a writing key included. `people` holds for the label as today, and doesn't
   help against a program that has the key of one of them.
+- **In a public repository anybody can write an issue.** So by default a label starts a task only if somebody set it who may write to the repository (BT-7446), and
+  the text of the issue is material for the agents, not an order.
+
+### Trackers and their keys
+
+| Way | What speaks against it |
+|---|---|
+| A. All in each permissions file, as today | To find the factory, Willow has to ask before it knows whose key to take |
+| B. One key for all, in the list | Then each factory can write to the issues of all others |
+| **C. Once: a key that only reads, to find the factory. For each: the key that writes** | Two keys for Linear |
+
+**C.** Once for all, in the list, and only if a rule in Linear has a project or a label:
+
+```yaml
+trackers:
+  linear: {token: LINEAR_FIND_KEY}            # only reads, for the teams in the rules
+```
+
+GitHub and GitLab need nothing here: the name of the issue says the repository. For a rule with `repository` and `label`, the token of that factory reads the label.
+
+For each factory, in its permissions, what the service may write to. The form is that of `push`:
+
+```yaml
+issues:
+  linear: {token: LINEAR_WRITE_KEY, team: BT}
+  acme/shelf: {token: SHELF_ISSUES}           # GitHub
+  gitlab.com:acme-gmbh/tools/depot: {}        # GitLab; without `token`, the one below `push`
+```
+
+| Written | Once | For each factory |
+|---|---|---|
+| The key to find a factory in Linear | `trackers` in the list | |
+| Which issues are for it | | `issues` in the list; nothing for issues in its own repository |
+| Where the service may write, and with which token | | `issues` in the permissions |
+| The address of a GitLab server of your own | in a permissions file that several name, as `packages.yaml` in the example | or in its own |
+| How a field is kept that the tracker doesn't have, such as `priority: [P1, P2, P3]` as labels | the same | the same |
+| `people`, whose label counts | the same | the same |
+| The key with which an *agent* reads issues | | `keys`, and only if it reads them itself |
+
+- **A factory writes to the issues that its rule finds, and to no others.** Today the team alone is the limit, so two factories with the same team could write to each other's issues.
+- **One token for pushes and issues of a repository is enough** on GitHub and GitLab: the service has both anyway, and agents get neither. On GitLab the scope `api`, which a push needs already, covers issues. On
+  GitHub the token needs the right to write issues as well. BT-7446 has to check both.
+- **Agents need no key** if the service gives them the text of the issue. That is what I suggest for GitHub and GitLab, as it is one key less that a program can read.
+- The form of `priority:` and what else is kept as labels belongs to BT-7446. This design only says where it stands: in the permissions, since it decides which labels the service may set.
 
 ## What happens to running tasks
 
@@ -269,11 +331,12 @@ the user of the service, whatever the level of the agent ([README](../README.md)
 | a key of A | Stopped: `keys` | **Open.** It can read the environment of the service, which runs as the same user |
 | the login of the agent program, which all share | Stopped: `${NAME}` in `mcpServers` counts as a key | **Open** |
 | to read A's private repository | Stopped: `reads`, for clones, skills, plugins and bases | **Open.** The git login of the service, and A's working copies |
+| to write to A's issues | Stopped: `issues` of B's file, and B's rule | **Open**, with A's token from the environment |
 | to push to A's repository | Stopped: `push` of B's file | **Open**, with A's token from the environment |
 | to answer A's questions, such as the one about a plan | Stopped | **Open**, through the dashboard's port on this machine |
 | to change A's definition or permissions | Stopped | On the server stopped: they are root's, if bases are too. But it can merge with a token, if the branch isn't protected |
 | to change what A's next check runs | Stopped | **Open.** Shared caches, `~/.gitconfig`, `~/.claude`, A's working copies |
-| to start a task in A, or change what it is told | Stopped, if agents have keys for Linear that only read | **Open**, with a writing key from the environment |
+| to start a task in A, or change what it is told | Stopped, if agents have keys for the tracker that only read | **Open**, with a writing key from the environment |
 | to stop A | Stopped: `limits`, and a wrong key stops only those that use it | **Open**, it can end the service |
 
 The right column is so today, within one factory. New is that it reaches from one repository to another. Who can only write the text of an issue has to talk an agent with commands into
@@ -785,6 +848,8 @@ push:
     token: DEPOT_TOKEN
     ask: false
     askFor: [.gitlab-ci.yml, Justfile]
+issues:
+  gitlab.com:acme-gmbh/tools/depot: {}
 ```
 
 ### The whole list
@@ -814,7 +879,9 @@ factories:
   depot:
     definition: gitlab.com:acme-gmbh/tools/depot@main
     path: factory
-    permissions: depot.yaml          # no rule: only with --factory, as its issues aren't in Linear
+    permissions: depot.yaml          # no rule: its issues are in its own repository
+trackers:
+  linear: {token: LINEAR_FIND_KEY}
 olderTasks: beamtalk
 ```
 
@@ -859,7 +926,7 @@ What needs nothing: the lock, the working copies, the token budget, the limits f
 |---|---|---|---|
 | 1 | `keys` as a list of names, and `reads`, checked when a definition loads; `willow check` shows the lines to add | S | One factory whose definition can't name a key or repository that you didn't give it |
 | 2 | The list with folders; a store, settings and automations for each; `factory` in the task; `--factory`; the long form of `keys`; masks over all; waiting for a task of another factory; the pause by key; the name on pages and in commands. A label in two factories is refused, a mission has one factory | L | Two repositories in one Willow, one inbox, one limit |
-| 3 | The factory from the issue, the label or your folder | M | `willow start BT-1234` |
+| 3 | The factory from the issue, the label or your folder; `trackers` | M | `willow start BT-1234`, and `willow start acme/shelf#12` starts in the right factory. Reading and writing issues there comes with BT-7446 |
 | 4 | The server: `factories add` and `off`, a check without the service, the timer, a token to fetch with, `back` for each, backup | L | It runs by itself with several repositories |
 | 5 | `ofs`: `extends` for settings and workers. Willow: fetch them, beside the definition on the server | M | A common base for agents |
 | 6 | `ofs`: `blueprint.extends`, with `workers`, `staffing` and `gateOverrides` | M | A package's definition is two short files |
@@ -867,6 +934,8 @@ What needs nothing: the lock, the working copies, the token budget, the limits f
 | 8 | A factory for each task of a mission | M | A change over two repositories in one mission |
 
 - 1 needs nothing. 3, 4, 7 and 8 need 2. 5 and 6 help with one factory too; on the server they need the part of 4 that fetches beside the definition.
+- BT-7446 (issues on GitHub and GitLab) needs none of these steps, and none of them needs it. Both change `issues` in the permissions, so its first part, the places outside `src/tracker` that name
+  Linear, should be in before step 3.
 - Step 2 is large because a half of it can't be used. It can be two pull requests: first the dispatcher gives each task its settings and store, with one factory and
   no change to see; then the list.
 - Steps 2 and later wait for BT-7315 and BT-7420, which change `Task`, `Dispatcher` and the journal. BT-7417 changes the texts of 141 files, so
@@ -882,5 +951,6 @@ An independent review doubted the design and tried to break out of one factory i
 - **That Claude Code fills `${CLAUDE_CODE_OAUTH_TOKEN}` into an MCP address** is read from the README and the code, not tried.
 - **The counts are from before pull requests 283, 285 and 286**, which are merged by now. 276, 284, 287 and 288 are still open. Count again before step 2, above all in
   `Task` and `Dispatcher`.
+- **What a token needs for issues on GitHub and GitLab** wasn't tried; that is for BT-7446. This part was added after the independent review, which didn't see it.
 - **The places that the spec leaves open** (where a shared blueprint lies) should be asked there before step 6.
 - **Whether the `limits` of a factory need tokens at all**, or `runs` is enough, shows when two factories have run for a while.
