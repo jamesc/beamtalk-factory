@@ -132,7 +132,7 @@ Changed  Tell the coder to run the linter first (merged 4 January,
 ```
 
 - **It comes from the full logs alone.** A look back leaves with its result which proposals are merged, and the report takes that from the last one. So it needs no token and no network, and a merge shows after the next look.
-- **The three merged last** are shown, each with at most the 20 last tasks on each side.
+- **The three merged last** are shown, each with at most the 20 last tasks on each side. Only the 500 tasks that ended last are looked through, so an older look back or an older task before the merge no longer counts.
 - **Before and since** go by `setup`, the version of the definition that a task began with. "Since" are the tasks that began after the merge with a version that no task had before it. So a merge that isn't on your machine yet counts for nothing.
 - **It gives numbers and no verdict.** With fewer than 5 tasks on one side it says "too few to compare". The tasks also differ from each other, so even 6 of 14 against 1 of 9 can be chance.
 - **It names what else changed** in that time, since the version stands for the whole definition.
