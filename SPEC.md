@@ -1079,16 +1079,16 @@ the JSON API, on the task's page (`LiveBox`), in `willow status` and `willow wat
 - *What it costs.* An attempt tells its task at most twice a second and a check once, each time all there is, so nothing
   piles up. An attempt whose mailbox is long gets no notes, only up to ten times the word that some are missing. They are plain messages, which an
   actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader. A log of 500 entries takes about 5 ms to
-  draw; a new entry is then about 1.5 kB for the browser with all that changes beside it, and 5 kB when the oldest go. Masking an output takes at most about 0.1 s with the usual few secrets; with dozens of whole key files an attempt or a check needs some seconds once to get ready, and up to 2 s for an output full of marks.
+  draw; a new entry is then about 1.5 kB for the browser with all that changes beside it, and 5 kB when the oldest go. Masking an output takes at most about 0.1 s with the usual few secrets; with dozens of whole key files an attempt or a check needs some seconds once to get ready, and an attempt some seconds for an output full of short lines and marks. The agent goes on meanwhile.
 
 **The agent's log** (`SessionLog`). Each run of a stage has a file `<FACTORY_DATA>/sessions/<task>/<name>.jsonl`, where the name
 is made from the id of the run. The service writes it itself and reads none of the files that the agent programs keep. It is no journal: nothing
 is decided by it, and a task goes on the same without it.
 
 - *What is in it.* A `SessionEntry` in each line: a prompt, what the agent said, a step, its result (output or change), a call that was not allowed,
-  the end of a turn, why an attempt failed, or that something is missing. A result has the key of its step. A
+  the end of a turn, why an attempt failed or that the service stopped it, or that something is missing. A result has the key of its step. A
   second attempt of the same run goes on in the same file, with the prompt again. An entry of a kind that a build doesn't know is left out.
-- *Protection.* The directories have the rights 0700 and the files 0600. No link is followed, neither to write nor to read nor to delete. An agent outside of a container
+- *Protection.* The directories have the rights 0700 and the files 0600. No link is followed, neither to write nor to read nor to delete, and a directory that was deleted isn't made again by a writer that is still at it. An agent outside of a container
   runs as the same user and can read and change the files, as with all in the data directory; so what is read from there is
   text to show and never an instruction or a fact. `TaskFiles` has the directory of the task among its paths, so it is removed with the task and counts in the size that a removal shows.
 - *Masking* is that of the log on the page, by the same code (`AgentMask`, `ShownOutput`, `SecretParts`), and happens in the attempt before the writer gets
@@ -1096,10 +1096,10 @@ is decided by it, and a task goes on the same without it.
   What is not found is the same too: parts of fewer than 8 characters in the middle of an output (12 small letters), a part or a whole in another form such as Base64, a plain word in the path
   of a declared address, and a secret that nobody declared and that has no known shape. That weighs more here, as it stays on the disk until the task is removed.
 - *Writing* (`SessionWriter`) is done by a process of its own, one for each attempt, which ends once the attempt has ended and all is written. The attempt only sends to it and never waits.
-  If 500 messages are waiting, it sends no more until there are fewer. What could not be written is lost, and the next entry that can be written comes after one that says so. The files aren't synced, so if the
+  If 500 messages are waiting, it sends no more until there are fewer. What could not be written is lost, and the next entry that can be written comes after one that says so, or that one comes when the attempt ends; if the disk is still full then, nothing says it. The files aren't synced, so if the
   machine stops the last entries can be missing. A line that was cut off then is left out.
-- *Limits.* 10 MB for a run and 50 MB for a task. The last entry then says that the log ends. An output is cut to its last 32 kB and 4000 lines, a line to 4000 characters, a prompt and a
-  change to their first 32 kB; the entry says that. A message of more than 32 kB is not kept, only that there was one.
+- *Limits.* 10 MB for a run and 50 MB for a task. The last entry then says that the log ends. An output is cut to its last 32 kB and 2000 lines, a line to 4000 characters, a prompt and a
+  change to their first 32 kB and 2000 lines; the entry says that. A message of more than 32 kB is not kept, only that there was one.
 
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id
