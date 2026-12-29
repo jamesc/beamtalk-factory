@@ -314,14 +314,13 @@ typed Server subclass: RunAttempt
 
   // --- Backend calls ---
 
-  /// Sends to the backend; the answer goes to `on:answer:` under `step`.
+  /// Asks the backend; the answer goes to `on:answer:` under `step`.
   ask: selector :: Symbol with: args :: List then: step :: AttemptStep -> Nil =>
     self.awaiting := step
-    self.call := PendingCall send: selector to: self.backend withArguments: args
+    self.call := (self ask: self.backend then: #answered:) perform: selector withArguments: args
     nil
 
   handleInfo: msg :: Object -> Nil =>
-    (self isUnreadAnswer: msg) ifTrue: [^nil]
     guardDied := msg match: [
       {#DOWN, ref, #process, _, _} -> ref =:= self.guardRef;
       _ -> false
@@ -335,13 +334,17 @@ typed Server subclass: RunAttempt
       {#servers, report} -> [^self noteServers: report] value;
       _ -> nil
     ]
-    call := self.call
-    call isNil ifTrue: [^nil]
-    answer := call answerIn: msg
-    answer isNil ifTrue: [^nil]
+    // Only for an attempt that an earlier build started: the answers come here.
+    self.call ifNotNil: [:open | (open answerIn: msg) ifNotNil: [:answer | ^self answered: answer]]
+    self.unread ifNotNil: [:asked |
+      {turn, open} := asked
+      (open answerIn: msg) ifNotNil: [:answer | ^self unread: answer turn: turn]
+    ]
+    nil
+
+  answered: answer :: Result(Object, Exception) -> Nil =>
     self.call := nil
-    step := self.awaiting
-    [self on: step answer: answer]
+    [self on: self.awaiting answer: answer]
       on: Error
       do: [:e | self failWith: e doing: "handling the backend's answer"]
     nil
@@ -625,7 +628,7 @@ typed Server subclass: RunAttempt
     self.secrets at: #activity put: activity
     (self.secrets at: #tellsSoon ifAbsent: [false]) ifTrue: [^nil]
     self.secrets at: #tellsSoon put: true
-    Timer send: #tellActivity to: self after: RunAttempt tellEveryMs
+    (self after: RunAttempt tellEveryMs) tellActivity
     nil
 
   /// What the agent did just before it failed says the most.
@@ -894,24 +897,24 @@ typed Server subclass: RunAttempt
   /// error for that, which can say that it could not read some of the output.
   /// The run gets `{#unread, turn, text}`, with nil if there is nothing to say.
   askUnread -> Nil =>
-    call := PendingCall send: #turnTimeout to: self.backend
-    self.unread := {self.turnNumber, call}
+    self.unread ifNotNil: [:asked |
+      {_, call} := asked
+      call cancel
+    ]
+    turn := self.turnNumber
+    @expect dnu
+    call := (self ask: self.backend then: #unread:turn: withArguments: #(turn))
+      perform: #turnTimeout
+    self.unread := {turn, call}
     nil
 
-  /// Whether `msg` answers that question; if so, passes it on.
-  isUnreadAnswer: msg :: Object -> Boolean =>
-    asked := self.unread
-    asked isNil ifTrue: [^false]
-    {turn, call} := asked
-    answer := call answerIn: msg
-    answer isNil ifTrue: [^false]
+  unread: answer :: Result(Object, Exception) turn: turn :: Integer -> Nil =>
     self.unread := nil
     text := answer match: [
       Result ok: e -> self detailOf: e;
       Result error: _ -> nil
     ]
     self tell: {#unread, turn, (text isNil ifTrue: [nil] ifFalse: [self maskOrWithhold: text])}
-    true
 
   detailOf: e :: Object -> String | Nil =>
     e match: [

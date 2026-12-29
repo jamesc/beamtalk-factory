@@ -1,0 +1,188 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A `:sync` puts code that asks with `ask:then:` into actors that have asked something with
+/// `PendingCall send:to:` just before. Those answers still count.
+NodeTestCase subclass: EarlierQuestionsTest
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    (self.holder held ifNil: [#()]) do: [:each | [each close] on: Error do: [:_ | nil]]
+    self.holder stop
+    self
+
+  /// The parts of a service whose agents do `turns`.
+  parts: turns =>
+    fx := TaskFixture sessions: #(#{#turns => turns, #repeats => true})
+    self.holder keep: #(fx)
+    fx loaded
+
+  slot: name of: actor => EarlierCall slot: name of: actor
+
+  // --- The dispatcher ---
+  testATaskThatWaitsForTheDefinitionStarts =>
+    fx := self parts: #(#ok)
+    asker := EarlierJob spawn
+    asked := PendingCall send: #work to: asker
+    self waitUntil: [(self slot: #waiter of: asker) notNil]
+    store := EarlierCall
+      in: fx dispatcher
+      put: [:call :_ |
+        #{
+          #starts => #(
+            WantedStart new: #{
+              #prompt => "from before",
+              #starter => (self slot: #waiter of: asker),
+              #described => false,
+              #look => call
+            }
+          )
+        }
+      ]
+    store say: #()
+    self waitUntil: [fx journal tasks size =:= 1]
+    self assert: (self slot: #starts of: fx dispatcher) equals: #()
+    id := fx journal tasks first taskId
+    fx awaitClosed: id
+    self assert: ((fx journal events: id) first data at: "prompt") equals: "from before"
+    asked cancel
+    asker stop
+
+  testTheCodeHostCanBeAskedAgain =>
+    fx := self parts: #(#ok)
+    host := EarlierCall in: fx dispatcher put: [:call :_ | #{#mergeCall => call, #mergeFor => "x"}]
+    self assert: (self slot: #mergeCall of: fx dispatcher) notNil
+    host say: #()
+    self waitUntil: [(self slot: #mergeCall of: fx dispatcher) isNil]
+
+  testATaskWhoseFilesAreGoneIsForgotten =>
+    fx := self parts: #(#ok)
+    id := fx start: "a"
+    fx awaitClosed: id
+    self waitUntil: [(self slot: #open of: fx dispatcher) isEmpty]
+    job := EarlierCall
+      in: fx dispatcher
+      put: [:call :_ |
+        entry := OpenTask new withRemoval: (RemovalUnderWay new: #{#call => call})
+        #{#open => (#{} at: id put: entry)}
+      ]
+    job say: nil
+    self waitUntil: [(fx journal task: id) isNil]
+    self assert: (self slot: #open of: fx dispatcher) isEmpty
+
+  // --- Missions ---
+  testAMissionHearsOfItsTaskAndOfACancel =>
+    fx := self parts: #(#ok)
+    journal := Journal spawnWith: #{#dataDir => fx settings missionsDir}
+    missions := Missions spawnWith: #{
+      #settings => fx settings,
+      #journal => journal,
+      #taskJournal => fx journal,
+      #dispatcher => fx dispatcher,
+      #tickMs => 3600000
+    }
+    missions look
+    key := MissionKey mission: "M7" name: "a" attempt: 1
+    start := EarlierCall
+      in: missions
+      put: [:call :_ | #{#calls => #{"M7" => {call, key, Time nowMs}}}]
+    cancel := EarlierCall in: missions put: [:call :_ | #{#cancels => #{"t" => call}}]
+    start giveUp!
+    self waitUntil: [(self slot: #calls of: missions) isEmpty]
+    self assert: (self slot: #failures of: missions) equals: #{"M7" => 1}
+    self assert: (self slot: #cancels of: missions) size equals: 1
+    cancel say: #TaskCancelled
+    self waitUntil: [(self slot: #cancels of: missions) isEmpty]
+    missions stop
+    journal stop
+
+  // --- Automations ---
+  testAnAutomationHearsOfItsRunAndOfTheLabels =>
+    fx := self parts: #(#ok)
+    automations := Automations spawnWith: #{
+      #settings => fx settings,
+      #journal => fx journal,
+      #store => fx store,
+      #dispatcher => fx dispatcher,
+      #tickMs => 3600000
+    }
+    automations look
+    key := AutomationKey name: "weekly" cause: #schedule at: 0
+    start := EarlierCall
+      in: automations
+      put: [:call :_ | #{#calls => #{"weekly" => {call, key, Time monotonic: #millisecond}}}]
+    labels := EarlierCall
+      in: automations
+      put: [:call :state |
+        #{
+          #reading => {
+            call,
+            (Erlang maps get: #watch map: state) names,
+            Time monotonic: #millisecond
+          }
+        }
+      ]
+    start giveUp!
+    self waitUntil: [(self slot: #calls of: automations) isEmpty]
+    self assert: (self slot: #troubles of: automations) keys asList equals: #("weekly")
+    self deny: (self slot: #reading of: automations) isNil
+    labels giveUp!
+    self waitUntil: [(self slot: #reading of: automations) isNil]
+    self assert: (self slot: #watch of: automations) failures equals: 1
+    automations stop
+
+  testAPersonWhoStartedAnAutomationIsTold =>
+    fx := self parts: #(#ok)
+    automations := Automations spawnWith: #{
+      #settings => fx settings,
+      #journal => fx journal,
+      #store => fx store,
+      #dispatcher => fx dispatcher,
+      #tickMs => 3600000
+    }
+    automations look
+    asker := EarlierJob spawn
+    asked := PendingCall send: #work to: asker
+    self waitUntil: [(self slot: #waiter of: asker) notNil]
+    waiter := self slot: #waiter of: asker
+    key := AutomationKey name: "weekly" cause: #person at: 0
+    start := EarlierCall
+      in: automations
+      put: [:call :_ |
+        #{#asked => #{"weekly" => {call, key, waiter, Time monotonic: #millisecond}}}
+      ]
+    start say: "t-9"
+    self waitUntil: [(self slot: #asked of: automations) isEmpty]
+    said := Erlang erlang process_info: Erlang erlang self with: #messages
+    self assert: (said printString includesSubstring: "t-9")
+    asked cancel
+    automations stop
+    asker stop
+
+  // --- A run ---
+  testAnAgentsTurnThatWasAskedForBeforeEnds =>
+    fx := self parts: #(#held)
+    id := fx start: "a"
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    task := fx taskFor: id
+    attempt := self slot: #attempt of: (self slot: #run of: task)
+    self waitUntil: [(self slot: #awaiting of: attempt) =:= #step]
+    // What the run asks when it is about to give up on a turn.
+    unread := EarlierCall in: attempt put: [:call :_ | #{#unread => {99, call}}]
+    unread giveUp!
+    self waitUntil: [(self slot: #unread of: attempt) isNil]
+    step := EarlierCall
+      in: attempt
+      put: [:call :state |
+        (Erlang maps get: #call map: state) cancel
+        #{#call => call}
+      ]
+    step say: (Result ok: #ended)
+    self waitUntil: [(self slot: #awaiting of: attempt) =/= #step]
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
