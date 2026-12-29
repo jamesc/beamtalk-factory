@@ -1,0 +1,91 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PushedDefinition — what the commits of an offer change in the definitions of a factory that lie
+/// in the repository, before anybody is asked and before anything is pushed. See
+/// `DefinitionChange`.
+///
+/// A definition is a directory with a `factory.yaml`, above one of the changed files. Its state
+/// before is the one where the commits leave the default branch.
+typed Value subclass: PushedDefinition
+  field: clone :: PushClone
+  field: rules :: PushRules
+  field: imports :: ImportAnswers = ImportAnswers new
+
+  /// The change, or nil if the commits touch no definition. Signals a `PushRefusal` if the agent
+  /// has to mend something first.
+  changeBy: offer :: PushOffer -> DefinitionChange | Nil =>
+    start := self.clone startOf: offer commit
+    files := offer files ++ offer passing
+    before := self.clone definitionsAbove: files at: start
+    after := self.clone definitionsAbove: files at: offer commit
+    all := (before ++ after) unique sort
+    all isEmpty ifTrue: [^nil]
+    changes := all collect: [:directory :: String |
+      (after includes: directory) ifFalse: [
+        PushRefusal
+          signal: "its commits take away {self nameOf: directory}, a definition of a factory"
+      ]
+      (before includes: directory)
+        ifTrue: [self changeOf: directory from: start to: offer commit files: files]
+        ifFalse: [
+          DefinitionChange new: #{
+            #runs => #(
+              "a new definition of a factory in {DefinitionFacts quote: (self nameOf: directory)}"
+            )
+          }
+        ]
+    ]
+    change := changes
+      inject: DefinitionChange new
+      into: [:sum :: DefinitionChange :c :: DefinitionChange | sum ++ c]
+    change own isEmpty ifFalse: [
+      PushRefusal signal: "its commits change what belongs to the automation '{self.rules automation}' itself: {change own join: ", "}. A person has to do that. Take it out of its commits, and change something else or nothing"
+    ]
+    change
+
+  nameOf: directory :: String -> String =>
+    directory isEmpty ifTrue: ["the root of the repository"] ifFalse: [directory]
+
+  changeOf: directory :: String
+      from: start :: String
+      to: commit :: String
+      files: files :: List(PushedFile) -> DefinitionChange =>
+    new := (self factoryIn: directory at: commit) match: [
+      Result ok: factory -> factory;
+      Result error: why ->
+        PushRefusal
+          signal: "the definition in {self nameOf: directory} doesn't load any more: {why}"
+    ]
+    prefix := directory isEmpty ifTrue: [""] ifFalse: [directory ++ "/"]
+    below := (files select: [:f :: PushedFile | f path startsWith: prefix])
+      collect: [:f :: PushedFile | f withPath: (f path drop: prefix size)]
+    (self factoryIn: directory at: start) match: [
+      Result ok: old -> DefinitionChange from: old to: new by: self.rules automation files: below;
+      // Then nothing is known, and a person has to look at all of it.
+      Result error: _ ->
+        DefinitionChange new: #{
+          #runs => #(
+            "anything in {DefinitionFacts quote: (self nameOf: directory)}, since the definition before the change does not load and could not be compared"
+          )
+        }
+    ]
+
+  factoryIn: directory :: String at: commit :: String -> Result(Factory, String) =>
+    place := self.clone write: directory of: commit
+    tree := self.imports addTo: (FactoryLoader read: place)
+    outcome := FactoryResolver resolve: tree
+    File deleteAll: place
+    outcome match: [
+      Result ok: factory -> Result ok: factory;
+      Result error: errors -> Result error: (self why: errors)
+    ]
+
+  /// The first of the problems. An import that isn't on this machine can't be compared either.
+  why: errors :: List(LoadError | ValidationError) -> String =>
+    said := (errors take: 5) collect: [:e |
+      (ImportAnswers isWaiting: e)
+        ifTrue: ["it imports something that the service doesn't have yet, which such a task can't propose"]
+        ifFalse: [PushOffer plain: e describe]
+    ]
+    said unique join: "; "

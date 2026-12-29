@@ -2070,7 +2070,6 @@ An automation of the definition starts a task by itself, say every Monday mornin
 
 ```markdown
 ---
-description: Looks back at the week.
 stage: plan              # where in the blueprint it begins; leave it out to begin at the start
 triggers:
   - provider: schedule
