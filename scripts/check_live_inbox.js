@@ -137,10 +137,12 @@ const journal = async (page, id) => (await page.request.get(`http://127.0.0.1:${
   const said = await small.innerText(".alert");
   check("the second device is told that nothing was sent", said.includes("so nothing was sent"));
   check("and has its words back", (await small.inputValue(".alert textarea")) === "From the phone");
+  await picture(small, "too-late-phone");
   check("they are not in the field for another question", !(await small.isVisible(field)) || (await typed(small)) === "");
   await news(page).click();
   await page.waitForFunction(() => !document.querySelector("[name=key]").value.startsWith("t-1:"));
   check("the next question has an empty field", (await task(page)) === "t-2" && (await typed(page)) === "");
+  await picture(page, "next-question");
   check("the words for the one before are above it", (await page.inputValue(".kept textarea")).endsWith("Please."));
   await page.reload();
   await connected(page);
