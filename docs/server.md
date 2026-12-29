@@ -400,10 +400,12 @@ On Ubuntu 26.04, which has `sudo` and the usual commands in Rust, on 2026-12-29:
 
 `just ci-changed` of Beamtalk and Codex's sandbox weren't tried there.
 
-What wasn't tried on either:
+On one server in real use, `remote` and `phone` were tried on 2026-12-29 with a real tailnet and an Android phone with Chrome:
+the test message arrived. In the tables above, `tailscale` and the push service were stand-ins.
 
-- **A real tailnet.** `tailscale` was a program that gives the same answers, with an entry of another app in it.
-- **A real phone.** `phone` was tried up to the page; the push service was a stand-in.
+What wasn't tried:
+
+- **Messages to a phone over days**, or while it is asleep, and any other phone or browser.
 - **Real accounts**: no agent of Claude or Codex worked on a server that this script had made, and no key was a real one.
 - **A real NAS.** The share was a file system that was mounted and unmounted.
 - **A server that has been in use for years**, with a firewall such as `ufw`, or a version of Ubuntu other than these two.

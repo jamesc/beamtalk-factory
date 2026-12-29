@@ -76,6 +76,7 @@ A stage that is still to come says nothing. The others say *now*, *needs you* or
 | Start as a new task | the same text, from the first stage | `willow start` |
 | Dismiss | takes a failed one off the inbox | `willow seen` |
 | Pause after this stage | | `willow stop` |
+| (no button) | ends what runs and pauses at once | `willow stop --now` |
 | Send back to a stage … | | `willow back` |
 | Add an instruction … | | `willow tell` |
 | Ask about this task … | an agent answers. Not *a question*, which is what a task asks you | `willow ask` |

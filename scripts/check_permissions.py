@@ -406,7 +406,7 @@ class Service:
         os.makedirs(self.copy)
         for name in ["_build", "src"]:
             shutil.copytree(f"{PROJECT}/{name}", f"{self.copy}/{name}")
-        for name in ["src", "assets", "beamtalk.toml"]:
+        for name in ["src", "priv", "beamtalk.toml"]:
             copy = shutil.copytree if os.path.isdir(f"{PROJECT}/live/{name}") else shutil.copy
             os.makedirs(self.copy + "/live", exist_ok=True)
             copy(f"{PROJECT}/live/{name}", f"{self.copy}/live/{name}")
