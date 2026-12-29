@@ -181,7 +181,7 @@ A number, the name of a check and a task's number are all that the evidence need
 
 ## Steps
 
-1. `look-back`: the harness `factory-review`, tasks of automations left out, the quiet end (**built**), and the earlier requests.
+1. `look-back`: the harness `factory-review`, tasks of automations left out, the earlier requests, the quiet end. **Built.**
 2. `paths` and `ask` for an automation, and the marks on top of the text.
 3. `willow check --definition`.
 4. An example with the stages, the agent and the automation.

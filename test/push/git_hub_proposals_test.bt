@@ -1,0 +1,117 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Which pull requests count as proposals of the factory itself, against a server that stands in
+/// for GitHub's API.
+TestCase subclass: GitHubProposalsTest
+
+  /// A pull request as the list has it, with `more` in place of what is usual.
+  pull: number body: body with: more =>
+    #{
+      "number" => number,
+      "title" => "Change {number}",
+      "body" => body,
+      "state" => "open",
+      "html_url" => "https://github.com/acme/app/pull/{number}",
+      "head" => #{"ref" => "factory/t{number}", "repo" => #{"full_name" => "Acme/App"}}
+    } merge: more
+
+  pull: number body: body => self pull: number body: body with: #{}
+
+  line => "Why.\r\n\r\nWillow-Proposal: back/check/just ci\r\n"
+
+  /// Answers what is found and which paths were asked for; `answers` has what stands at a path,
+  /// without the query.
+  find: answers =>
+    seen := Ets new: #factoryProposalsSeen type: #orderedSet
+    server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        parts := request path split: "?"
+        seen at: seen size + 1 put: request path
+        (answers at: parts first ifAbsent: [{404, "\{}"}]) match: [
+          {status, body} -> HTTPResponse new: #{#status => status, #body => body};
+          data -> HTTPResponse new: #{#status => 200, #body => (Json generate: data)}
+        ]
+      ]
+    [
+      hub := GitHub site: "" api: "http://127.0.0.1:{server port}"
+      found := hub proposalsIn: "acme/app" token: "ghp-planted-7781"
+      {found, seen keys collect: [:key | seen at: key]}
+    ]
+      ensure: [
+        server stop
+        seen delete
+      ]
+
+  found: pulls =>
+    {found, _} := self find: #{"/repos/acme/app/pulls" => pulls}
+    found unwrap
+
+  testOneWithTheLineCounts =>
+    found := self found: #(self pull: 7 body: self line, self pull: 6 body: "Why.")
+    self assert: found size equals: 1
+    p := found first
+    self
+      assert: {p point, p url, p state}
+      equals: {"back/check/just ci", "https://github.com/acme/app/pull/7", #open}
+
+  testOneFromAForkOrFromAnotherBranchCountsForNothing =>
+    fork := #{"head" => #{"ref" => "factory/t1", "repo" => #{"full_name" => "eve/app"}}}
+    gone := #{"head" => #{"ref" => "factory/t1", "repo" => nil}}
+    other := #{"head" => #{"ref" => "fix", "repo" => #{"full_name" => "acme/app"}}}
+    found := self
+      found: (#(fork, gone, other) collect: [:more | self pull: 1 body: self line with: more])
+    self assert: found equals: #()
+
+  testAMergedOneHasItsTime =>
+    more := #{"state" => "closed", "merged_at" => "2026-01-01T00:00:02Z"}
+    #(p) := self found: #(self pull: 1 body: self line with: more)
+    self assert: {p state, p mergedAt} equals: {#merged, 1767225602000}
+
+  comment: text by: login type: type =>
+    #{"body" => text, "user" => #{"login" => login, "type" => type}}
+
+  testOfAClosedOneOnlyWhatPeopleSaidWhoMayWrite =>
+    comments := #(
+      self comment: "We want it as it is." by: "ann" type: "User",
+      self comment: "Do it!" by: "eve" type: "User",
+      self comment: "Preview" by: "some[bot]" type: "Bot"
+    )
+    {found, _} := self find: #{
+      "/repos/acme/app/pulls" => #(
+        self pull: 1 body: self line with: #{"state" => "closed", "merged_at" => nil}
+      ),
+      "/repos/acme/app/issues/1/comments" => comments,
+      "/repos/acme/app/collaborators/ann/permission" => #{"permission" => "admin"},
+      "/repos/acme/app/collaborators/eve/permission" => #{"permission" => "read"}
+    }
+    #(p) := found unwrap
+    self assert: {p state, p words} equals: {#closed, #("We want it as it is.")}
+
+  /// That it was closed counts all the same.
+  testATokenThatMayNotReadCommentsIsEnough =>
+    pulls := #(self pull: 1 body: self line with: #{"state" => "closed", "merged_at" => nil})
+    {found, _} := self find: #{
+      "/repos/acme/app/pulls" => pulls,
+      "/repos/acme/app/issues/1/comments" => {403, "\{""message"":""no""}"}
+    }
+    #(p) := found unwrap
+    self assert: {p state, p words} equals: {#closed, #()}
+
+  testWhileGitHubDoesNotAnswerNothingIsKnown =>
+    {found, _} := self find: #{"/repos/acme/app/pulls" => {503, "\{}"}}
+    self assert: found isError
+    self assert: found error kind equals: #resource_error
+    pulls := #(self pull: 1 body: self line with: #{"state" => "closed", "merged_at" => nil})
+    {other, _} := self find: #{
+      "/repos/acme/app/pulls" => pulls,
+      "/repos/acme/app/issues/1/comments" => {503, "\{}"}
+    }
+    self assert: other isError
+
+  testItLooksAtTheNextHundredToo =>
+    pulls := (1 to: 100) asList collect: [:i | self pull: i body: "Why."]
+    {found, paths} := self find: #{"/repos/acme/app/pulls" => pulls}
+    self assert: found unwrap equals: #()
+    self assert: paths size equals: GitHubProposals maxPages
