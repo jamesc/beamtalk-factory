@@ -4,7 +4,7 @@
 /// What a walk says comes next.
 type Decision =
   | EnterStage | SendTurn | CompleteStage | TakeTransition | OpenGate | AwaitGate | FinishTask
-  | HoldTask | RunCheck | AwaitPull | CheckClaim | ReadIssues
+  | HoldTask | RunCheck | AwaitPull | CheckClaim | ReadIssues | StartTask
 
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
@@ -83,6 +83,8 @@ typed Value subclass: BlueprintWalk
   field: blueprint :: Scope
   field: request :: String
   field: maxStages :: Integer = 50
+  /// Whether it is to mend the main branch, see `TaskOrigin`.
+  field: mendsMain :: Boolean = false
 
   /// - `#start`: at the start of the scope in `stage`, or of the blueprint.
   /// - `#moving`: a transition to `target` was chosen.
@@ -115,6 +117,13 @@ typed Value subclass: BlueprintWalk
   field: mergedTo :: String | Nil = nil
   /// What is known of the main branch after the merge.
   field: main :: MainWait = MainWait new
+
+  /// How many other tasks it has started, and whether the last one was for the way that it goes
+  /// now.
+  field: tasksStarted :: Integer = 0
+  field: hasStarted :: Boolean = false
+  /// Entry checks that failed in a task that is to mend the main branch.
+  field: broken :: List(CheckResult) = #()
 
   /// How often each stage was entered, and how many were in all, not counting
   /// new attempts at the same visit.
@@ -236,6 +245,7 @@ typed Value subclass: BlueprintWalk
         self isAtMain
           ifTrue: [self withMain: (self main checked: (PullVerdict from: event))]
           ifFalse: [self pullChecked: (PullVerdict from: event)];
+      #TaskStarted -> self withTasksStarted: (d at: "count") |> withHasStarted: true;
       #WentBack -> self wentBack: d;
       #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
       #TransitionChosen -> self moved: (d at: "to") reason: (d at: "reason");
@@ -398,10 +408,13 @@ typed Value subclass: BlueprintWalk
 
   /// After a failure all come again, as a person may have changed the branch.
   entryCheckEnded: result :: CheckResult -> BlueprintWalk =>
-    result hasPassed ifFalse: [^self withChecksPassed: 0 |> withBlocked: result]
+    // That is what it is there for. One that could not run says nothing about the main branch.
+    isExpected := self mendsMain and: [result hasFailed]
+    (result hasPassed or: [isExpected]) ifFalse: [^self withChecksPassed: 0 |> withBlocked: result]
+    here := isExpected ifTrue: [self withBroken: (self broken add: result)] ifFalse: [self]
     passed := self checksPassed + 1
     all := BlueprintCodec entryChecksOf: (self stageAt: self stageName)
-    passed >= all size ifTrue: [self begunWork] ifFalse: [self withChecksPassed: passed]
+    passed >= all size ifTrue: [here begunWork] ifFalse: [here withChecksPassed: passed]
 
   checkEnded: result :: CheckResult -> BlueprintWalk =>
     self isEntering ifTrue: [^self entryCheckEnded: result]
@@ -482,6 +495,7 @@ typed Value subclass: BlueprintWalk
       |> withFailures: (self failures removeKey: name)
       |> withChecksPassed: 0
       |> withPlace: #done
+      |> withHasStarted: false
       |> withOutputs: (self.outputs at: name put: text)
       |> withPoints: points
       |> withCompleted: ((self.completed reject: [:n | n =:= name]) add: name)
@@ -1226,7 +1240,7 @@ typed Value subclass: BlueprintWalk
     to isNil ifFalse: [
       approval := self approvalOf: here
       ^approval isNil
-        ifTrue: [TakeTransition from: self origin to: to reason: reason]
+        ifTrue: [self take: here to: to reason: reason]
         ifFalse: [self askApproval: approval of: here name reason: nil]
     ]
     opened := (self gateNamed: (here gate ifNil: [""])) ifNil: [^nil]
@@ -1314,7 +1328,39 @@ typed Value subclass: BlueprintWalk
     v := self outcome verdictHere
     to := v isNil ifTrue: [nil] ifFalse: [v stage]
     to isNil ifTrue: [^nil]
-    TakeTransition from: self origin to: to reason: "the verdict `{taken name}`: {chosen reason}"
+    self take: v to: to reason: "the verdict `{taken name}`: {chosen reason}"
+
+  /// The way of the result `v`, or before it the task that it starts.
+  take: v :: StageVerdict | Nil to: to :: String reason: reason :: String -> Decision =>
+    way := TakeTransition from: self origin to: to reason: reason
+    text := v match: [
+      found :: StageVerdict -> found startTask;
+      _ -> nil
+    ]
+    (text isNil or: [self hasStarted]) ifTrue: [^way]
+    said := self.answers isEmpty
+      ifTrue: [nil]
+      ifFalse: [(self.answers drop: self.answers size - 1) first]
+    StartTask new: #{
+      #stage => self stageName,
+      #text => text,
+      #found => self.text,
+      #answer => said,
+      #pulls => (self pull pulls collect: [:p :: PushedPull | p url]) unique,
+      #issue => self issueNamed,
+      #mendsMain => self main isRed,
+      #count => self tasksStarted + 1
+    }
+
+  /// The issue that the task is about, with its address if the service has read it, or nil.
+  issueNamed -> String | Nil =>
+    named := self taskIssue settledIssue ifNil: [
+      all := IssueProposal namesIn: self.request
+      all isEmpty ifTrue: [""] ifFalse: [all first]
+    ]
+    named isEmpty ifTrue: [^nil]
+    known := self issues detect: [:k :: KnownIssue | k key =:= named] ifNone: [nil]
+    (known isNil or: [known url isEmpty]) ifTrue: [named] ifFalse: ["{named}, {known url}"]
 
   /// What `answerOptions` stand for, or nil for any other choice.
   followAnswer: chosen :: RoutingChoice -> Decision | Nil =>
@@ -1796,6 +1842,7 @@ typed Value subclass: BlueprintWalk
       ]
     all ++ self issueFacts ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name))
       ++ (self reviewFacts: s name) ++ self pullFacts
+      ++ (self broken collect: [:c :: CheckResult | BlueprintPrompt broken: c])
       ++ (BlueprintPrompt instructions: self talk instructions)
 
   /// Why the result of `name` was refused, if its agent has not answered to that yet. Only that of

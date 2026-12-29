@@ -1,0 +1,118 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks that start another one.
+NodeTestCase subclass: StartTaskTest
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: look}", "  stages:", "    look:",
+        "      worker: helper", "      prompt: Look at it.", "      gates:", "        what-now:",
+        "          when: It is broken.", "          prompt: What now?",
+        "          outputs: Any words.", "      x-willow: \{checkAs: text}", "      to:",
+        "        - stage: end", "          when: It is fine.",
+        "          x-willow: \{result: fine}", "        - stage: end",
+        "          when: They want a fix.",
+        "          x-willow: \{result: fix, onlyAfter: what-now, startTask: Fix it.}"
+      )
+      )
+
+  /// The first task finds something, and the one that follows from it doesn't.
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "Decide how the work goes on") ifTrue: [^{#says, WalkPlayer choose: "verdict:fix"}]
+    (has value: "larger task: `look`") ifFalse: [
+      point := #{"what" => "It is there", "holds" => "yes", "seen" => "a.txt:1"}
+      ^{#says, Json generate: #{"points" => #(point), "decision" => "accept"}}
+    ]
+    verdict := (has value: "This follows from") ifTrue: ["fine"] ifFalse: ["what-now"]
+    asked := #{"question" => "What now?", "suggest" => "Fix it."}
+    data := verdict =:= "fine"
+      ifTrue: [#{"verdict" => verdict}]
+      ifFalse: [#{"verdict" => verdict, "questions" => #(asked)}]
+    {#says, "It is seen.\n\n```json\n{Json generate: data}\n```"}
+
+  sessions =>
+    #(#{#answers => [:p | self answerTo: p], #resumes => true, #repeats => true})
+
+  start =>
+    made := TaskFixture
+      sessions: self sessions
+      tweak: [:s |
+        FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+        TaskFixture write: "stub" of: "helper" in: s root
+        TaskFixture write: "claude-code" in: s root
+        s withMergeCheckMs: 20
+          |> withRegistry: (s registry register: "claude-code" class: RunStubBackend)
+      ]
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  answer: id in: fx =>
+    fx until: [(fx phaseOf: id) =:= #gate]
+    fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "what-now" answer: "Mend it." who: "ann" through: "a test")
+      opened: nil
+
+  testTheNewTaskSaysWhereItComesFrom =>
+    fx := self start
+    id := fx start: "Do it"
+    self answer: id in: fx
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+    #{"task" => next, "number" => number} := ((fx journal events: id)
+      detect: [:e | e kind =:= #TaskStarted]
+    ) data
+    fx awaitClosed: next
+    first := (fx journal events: next) first data
+    self assert: ((first at: "prompt") startsWith: "Fix it.\n\nThis follows from task 1.")
+    self assert: (first at: "who") equals: "ann"
+    self assert: (first at: "source") equals: "task 1"
+    self assert: (fx journal task: next) number equals: number
+    self assert: (fx journal task: next) origin task equals: id
+
+  /// As after a crash between the start and the record of it.
+  testTheSameOriginStartsOnlyOne =>
+    fx := self start
+    origin := TaskOrigin task: "t-1" number: 1 count: 1 mendsMain: false
+    one := fx dispatcher startFrom: origin prompt: "Fix it. This follows from task 1." by: nil
+    self
+      assert: (fx dispatcher startFrom: origin prompt: "This follows from task 1." by: nil)
+      equals: one
+    fx awaitClosed: one
+    self
+      assert: (fx dispatcher startFrom: origin prompt: "This follows from task 1." by: nil)
+      equals: one
+    second := origin withCount: 2
+    self deny: (fx dispatcher startFrom: second prompt: "This follows from task 1." by: nil) =:= one
+
+  /// The task isn't over until the other has begun, so nobody has to remember that.
+  testWithoutADefinitionThatCanBeUsedItWaits =>
+    fx := self start
+    id := fx start: "Do it"
+    fx until: [(fx phaseOf: id) =:= #gate]
+    FactoryTreeFixture write: fx settings root file: "factory.yaml" text: "name: [\n"
+    self answer: id in: fx
+    fx until: [
+      status := fx statusOf: id
+      status phase =:= #waiting and: [
+        status reason includesSubstring: "the task that follows from this one can't be started"
+      ]
+    ]
+    FactoryTreeFixture write: fx settings root file: "factory.yaml" text: self yaml
+    fx awaitClosed: id
+    self assert: ((fx kinds: id) includes: #TaskStarted)

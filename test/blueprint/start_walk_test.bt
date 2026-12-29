@@ -1,0 +1,147 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A way that starts another task, and that one's entry checks.
+TestCase subclass: StartWalkTest
+
+  verdict: name with: more =>
+    #{
+      "name" => name,
+      "stage" => "end",
+      "gate" => nil,
+      "when" => "They want {name}.",
+      "after" => "what-now"
+    } merge: more
+
+  /// `push` pushes, and `look` finds something and asks what shall happen.
+  scope =>
+    asked := #{"name" => "what-now", "stage" => nil, "gate" => "what-now", "when" => "Always."}
+    result := #{
+      "gives" => "text",
+      "verdicts" => #(
+        self verdict: "fix" with: #{"startTask" => "Fix what broke main."},
+        self verdict: "not-ours" with: #{},
+        asked
+      )
+    }
+    GraphFixture
+      scope: "foreman"
+      start: "push"
+      stages: #(
+        GraphFixture leaf: "push" worker: "pusher" to: "look",
+        GraphFixture
+          leaf: "look"
+          worker: "helper"
+          to: #(#("end", "They want a fix."), #("end", "They don't."))
+          with: #{"result" => result, "gates" => #(GraphFixture gate: "what-now" when: "Always.")}
+      )
+
+  walk =>
+    BlueprintWalk new: #{
+      #blueprint => (BlueprintCodec decode: self scope) unwrap,
+      #request => "Do ENG-7"
+    }
+
+  say: verdict =>
+    data := #{
+      "verdict" => verdict,
+      "questions" => #(#{"question" => "What now?", "suggest" => "Fix it."})
+    }
+    "It is `f`.\n\n```json\n{Json generate: data}\n```"
+
+  /// Once a person has answered, and that means `verdict`.
+  after: verdict =>
+    #[_, _, begun, _] := WalkPlayer play: self walk script: #{}
+    pushed := JournalEvent
+      stageCompleted: "push"
+      outputs: #{"text" => "Pushed.", "pullRequest" => "u", "commit" => "c", "worker" => "pusher"}
+    #[_, _, walk, _] := WalkPlayer
+      play: (begun applying: pushed)
+      script: #{
+        "stage look" => #(self say: "what-now"),
+        "gate what-now" => #("Mend it, but keep the name."),
+        "route look" => #(WalkPlayer choose: "verdict:{verdict}")
+      }
+    walk
+
+  started: walk =>
+    walk applying: (JournalEvent taskStarted: "look" task: "t-2" number: 2 count: 1)
+
+  testTheTaskStartsBeforeTheWorkGoesOn =>
+    walk := self after: "fix"
+    x := walk next
+    self assert: x class equals: StartTask
+    self assert: x count equals: 1
+    self assert: x asker who equals: "ann"
+    self deny: x mendsMain
+    prompt := x promptFrom: "task 1"
+    self assert: prompt lines first equals: "Fix what broke main."
+    #(
+      "This follows from task 1.", "- What it has pushed: u", "- Its issue: ENG-7", "> It is `f`.",
+      "Mend it, but keep the name."
+    )
+      do: [:part | self assert: (prompt includesSubstring: part)]
+    onward := (self started: walk) next
+    self assert: onward class equals: TakeTransition
+    self assert: onward to equals: "end"
+
+  testAnotherAnswerStartsNone =>
+    self assert: (self after: "not-ours") next class equals: FinishTask
+
+  testARedMainBranchIsWhatItMends =>
+    walk := self after: "fix"
+    red := walk withMain: (MainWait new checked: (PullVerdict new: #{#result => #red, #why => "u"}))
+    self assert: red next mendsMain
+
+  testItNeedsTheNewestFormat =>
+    event := JournalEvent
+      taskCreated: "manual"
+      prompt: "p"
+      target: "w"
+      blueprint: (BlueprintCodec encode: self walk blueprint)
+    self
+      assert: event version
+      equals: 19
+    self
+      assert: (JournalEvent taskStarted: "look" task: "t" number: nil count: 1) version
+      equals: 19
+
+  // --- The new one ---
+  entering: mendsMain =>
+    scope := GraphFixture
+      scope: "foreman"
+      start: "code"
+      stages: #(
+        GraphFixture
+          leaf: "code"
+          worker: "helper"
+          to: "end"
+          with: #{"entryChecks" => #(#{"run" => "./ci", "in" => nil, "timeoutMs" => nil})}
+      )
+    BlueprintWalk new: #{
+      #blueprint => (BlueprintCodec decode: scope) unwrap,
+      #request => "Fix it",
+      #mendsMain => mendsMain
+    }
+
+  play: walk with: result =>
+    WalkPlayer
+      play: walk
+      script: #{
+        "look code" => #("untouched"),
+        "check ./ci" => #(result),
+        "stage code" => #("Done.")
+      }
+
+  testTheChecksOfOneThatMendsMainDoNotStopIt =>
+    #[log, _, _, prompts] := self play: (self entering: true) with: "failed"
+    self assert: (log includes: "finish")
+    self
+      assert: (prompts first includesSubstring: "# The check `./ci` failed before the work began")
+    #[held, _, _, _] := self play: (self entering: false) with: "failed"
+    self deny: (held includes: "finish")
+
+  /// Then the machine is the cause, and not the main branch.
+  testACheckThatCouldNotRunStopsItAllTheSame =>
+    #[log, _, _, _] := self play: (self entering: true) with: "notRun"
+    self deny: (log includes: "finish")

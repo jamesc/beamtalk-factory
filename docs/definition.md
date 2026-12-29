@@ -269,11 +269,16 @@ review above leads to it, with `stage: main` in place of `stage: end` where the 
         what-now:
           when: Main's pipeline has failed.
           prompt: Main's pipeline has failed with this change in it. What shall happen?
-          outputs: What you do about it.
+          outputs: Whether it is to be fixed.
+          x-willow:
+            buttons: [Start a task that fixes it., It isn't ours.]
       to:
         - stage: end
-          when: You have answered.
-          x-willow: {result: seen, onlyAfter: what-now}
+          when: You want a fix.
+          x-willow: {result: fix, onlyAfter: what-now, startTask: Fix what broke main.}
+        - stage: end
+          when: You don't.
+          x-willow: {result: not-ours, onlyAfter: what-now}
         - stage: end
           when: Main's pipeline has passed after all.
           x-willow: {asSoonAs: main-pipeline}
@@ -293,14 +298,12 @@ review above leads to it, with `stage: main` in place of `stage: end` where the 
 - **A forced push** that takes the merge off the branch counts as a failure as well.
 - **`timeout`** is 12 hours if you leave it out. After that the task waits for you.
 - **`asSoonAs: main-pipeline`** on a way takes back the stage's open question once a pipeline on main has passed.
+- **`startTask`** on a way with a `result` starts a new task when the work goes that way. It goes through all stages, on a branch of its own.
+  It gets the text, what the stage has found, your answer, and the addresses of the pull request and of the issue. If main is red, the
+  entry checks of the new task may fail, as it is there to fix that; its agents get what they printed.
+  Without `onlyAfter` nobody is asked first, and the new task may start another one in the same way.
 
 Tasks that wait for this one start at its merge, and not only when main has passed.
-
-## What Willow can't do yet
-
-`ofs` knows these, and `willow check` refuses them:
-
-- `startTask`, which starts another task from the end of this one.
 
 ## The older form
 
