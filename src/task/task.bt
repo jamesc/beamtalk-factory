@@ -101,10 +101,11 @@ type JournalStep = #none | #load | #refold | #append | #reload | #compare | #los
 /// until that works, and then compares positions: the event is there, or it is
 /// appended again, or records are missing and the task is held.
 ///
-/// **It never waits.** Every call to the journal is a `PendingCall`, so no
-/// method runs while a disk is slow, and this class can be reloaded any number
-/// of times. Messages of the run queue up meanwhile, and none is lost.
+/// **It never waits.** What it asks the journal and its helpers is answered later, by a message to
+/// the method that the question names. So no method runs while a disk is slow, and this class can
+/// be reloaded any number of times. Messages of the run queue up meanwhile, and none is lost.
 typed Server subclass: Task
+  shapeVersion: 2
   state: taskId :: String
   state: journal :: Journal
   state: store :: FactoryStore
@@ -164,37 +165,21 @@ typed Server subclass: Task
   state: sessionLost :: Boolean = false
   state: slot :: SlotState = #none
 
-  // The push.
-  state: pushJob :: PushJob | Nil = nil
-  state: pushCall :: PendingCall | Nil = nil
-  /// Failures in a row that may go away.
-  state: pushFailures :: Integer = 0
+  /// What the service itself does for it now. Read it with `work`.
+  state: work :: StageWork | Nil = nil
 
-  // What is written to the issue.
-  state: trackerJob :: TrackerJob | Nil = nil
-  state: trackerCall :: PendingCall | Nil = nil
-  /// How often in a row its job died.
+  /// Failures in a row to push that may go away.
+  state: pushFailures :: Integer = 0
+  /// How often in a row the job that writes to the issue died.
   state: trackerFailures :: Integer = 0
   /// The same for a look back at finished tasks.
-  state: lookJob :: LookJob | Nil = nil
-  state: lookCall :: PendingCall | Nil = nil
   state: lookFailures :: Integer = 0
 
-  // The check of a result.
-  state: resultJob :: ResultJob | Nil = nil
-  state: resultCall :: PendingCall | Nil = nil
-
-  // The issues that are being read for the next agent.
-  state: issueReader :: IssueReader | Nil = nil
-  state: issueCall :: PendingCall | Nil = nil
   /// Reads what the issues of the task are about, for the pages, beside whatever else goes on; and
   /// whether the journal has that already.
   state: noteCall :: PendingCall | Nil = nil
   state: isNoted :: Boolean = false
 
-  // The exit or entry check.
-  state: checkJob :: CheckJob | Nil = nil
-  state: checkCall :: PendingCall | Nil = nil
   /// Asks whether containers can start; nil without them.
   state: containerLook :: PendingCall | Nil = nil
   /// The image that it asks for, by name.
@@ -212,7 +197,7 @@ typed Server subclass: Task
   /// It needs no event: after a restart the task looks and finds that out again, before it is held
   /// and can be retried.
   state: pullExpired :: Boolean = false
-  /// That it starts is on disk, and nothing came of it yet.
+  /// That an exit or entry check starts is on disk, and nothing came of it yet.
   state: checkEntered :: Boolean = false
   /// Failures in a row to run one at all, that may go away.
   state: checkFailures :: Integer = 0
@@ -318,6 +303,14 @@ typed Server subclass: Task
   state: raiser :: ReplyTo | Nil = nil
 
   class maxReasonBytes -> Integer => 8192
+
+  /// Version 1 had two slots for each kind of work; see `StageWork`.
+  class migrateFromV1: old :: Dictionary -> Dictionary =>
+    // A message that came before the migration may have put them together already; see `work`.
+    whole := (old includesKey: #work)
+      ifTrue: [old]
+      ifFalse: [old at: #work put: (StageWork fromSlots: old)]
+    StageWork slotNames inject: whole into: [:kept :name | kept removeKey: name]
 
   /// How long no class must have been replaced for a `:sync` to be over.
   class codeSettleMs -> Integer => 3000
@@ -448,7 +441,7 @@ typed Server subclass: Task
 
   /// Nil between two turns. What is known is that of the last one.
   activityNow -> AgentActivity | CheckActivity | Nil =>
-    (self.checkCall notNil or: [self.run notNil and: [self.asked notNil]])
+    (self isChecking or: [self.run notNil and: [self.asked notNil]])
       ifTrue: [(self hasField: #activity) ifTrue: [self.activity] ifFalse: [nil]]
       ifFalse: [nil]
 
@@ -491,11 +484,7 @@ typed Server subclass: Task
     self.heldFor notNil ifTrue: [^#held]
     self.journalProblem notNil ifTrue: [^#recording]
     self.cancelling ifTrue: [^#cancelling]
-    (self.run notNil or: [self.pushCall notNil or: [self.checkCall notNil]]) ifTrue: [^#running]
-    self trackerCall isNil ifFalse: [^#running]
-    self lookCall isNil ifFalse: [^#running]
-    self resultCall isNil ifFalse: [^#running]
-    self issueCall isNil ifFalse: [^#running]
+    (self.run notNil or: [self work notNil]) ifTrue: [^#running]
     self.waitingFor notNil ifTrue: [^#waiting]
     self openedGate notNil ifTrue: [^#gate]
     self.slot =:= #wanted ifTrue: [#queued] ifFalse: [#starting]
@@ -1119,7 +1108,7 @@ typed Server subclass: Task
     ]
     (self questionSpec: open) match: [
       nil -> [
-        Timer send: #lookAtQuestion to: self after: self.settings backoff initialInterval
+        (self after: self.settings backoff initialInterval) tendQuestion
         nil
       ] value;
       Result ok: spec -> self write: (JournalEvent questionPassedOn: open event runId: spec runId);
@@ -1156,10 +1145,14 @@ typed Server subclass: Task
         job := QuestionJob spawn
         self.questionJob := job
         again := JournalEvent questionPassedOn: open event runId: spec runId
-        self.questionCall := PendingCall
-          send: #ask:of:with:in:from:again:for:
-          to: job
-          withArguments: #(open, self status, spec, self.settings, self.journal, again, self)
+        self.questionCall := (self ask: job then: #questionEnded:)
+          ask: open
+          of: self status
+          with: spec
+          in: self.settings
+          from: self.journal
+          again: again
+          for: self
       ] value;
       _ -> nil
     ]
@@ -1171,6 +1164,8 @@ typed Server subclass: Task
     nil
 
   questionEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.questionCall := nil
+    self.questionJob := nil
     answer match: [
       Result ok: event :: JournalEvent -> self write: event;
       // The job was killed.
@@ -1286,90 +1281,30 @@ typed Server subclass: Task
     )
 
   // --- Messages ---
+
+  /// What a run and a check say, and that a run has ended. The timers, and the answers to what was
+  /// asked, come here only if a build from before `shapeVersion` 2 has set or asked them; now they
+  /// come to methods. A watch for a pull request can wait for days.
   handleInfo: msg :: Object -> Nil =>
-    push := self.pushCall
-    pushed := push isNil ifTrue: [nil] ifFalse: [push answerIn: msg]
-    pushed isNil ifFalse: [
-      self.pushCall := nil
-      self.pushJob := nil
-      ^self pushEnded: pushed
-    ]
-    write := self trackerCall
-    told := write isNil ifTrue: [nil] ifFalse: [write answerIn: msg]
-    told isNil ifFalse: [
-      self.trackerCall := nil
-      self.trackerJob := nil
-      ^self trackerEnded: told
-    ]
-    looking := self lookCall
-    looked := looking isNil ifTrue: [nil] ifFalse: [looking answerIn: msg]
-    looked isNil ifFalse: [
-      self.lookCall := nil
-      self.lookJob := nil
-      ^self lookEnded: looked
-    ]
-    reading := self issueCall
-    read := reading isNil ifTrue: [nil] ifFalse: [reading answerIn: msg]
-    read isNil ifFalse: [
-      self.issueCall := nil
-      self.issueReader := nil
-      ^self issuesAnswered: read
-    ]
-    noting := self noteCall
-    noted := noting isNil ifTrue: [nil] ifFalse: [noting answerIn: msg]
-    noted isNil ifFalse: [
-      self.noteCall := nil
-      ^self issuesNoted: noted
-    ]
-    judge := self resultCall
-    judged := judge isNil ifTrue: [nil] ifFalse: [judge answerIn: msg]
-    judged isNil ifFalse: [
-      self.resultCall := nil
-      self.resultJob := nil
-      ^self resultChecked: judged
-    ]
-    check := self.checkCall
-    checked := check isNil ifTrue: [nil] ifFalse: [check answerIn: msg]
-    checked isNil ifFalse: [
-      self.checkCall := nil
-      self.checkJob := nil
-      self.activity := nil
-      ^self checkEnded: checked
-    ]
-    look := self containerLook
-    looked := look isNil ifTrue: [nil] ifFalse: [look answerIn: msg]
-    looked isNil ifFalse: [
-      self.containerLook := nil
-      ^self containersLooked: looked
-    ]
-    pull := self.pullCall
-    pulled := pull isNil ifTrue: [nil] ifFalse: [pull answerIn: msg]
-    pulled isNil ifFalse: [
-      self.pullCall := nil
-      self.pullWatch := nil
-      ^self isAtGate ifTrue: [self mergeEnded: pulled] ifFalse: [self pullEnded: pulled]
-    ]
-    question := self.questionCall
-    replied := question isNil ifTrue: [nil] ifFalse: [question answerIn: msg]
-    replied isNil ifFalse: [
-      self.questionCall := nil
-      self.questionJob := nil
-      ^self questionEnded: replied
-    ]
-    call := self.call
-    answer := call isNil ifTrue: [nil] ifFalse: [call answerIn: msg]
-    answer isNil ifFalse: [
-      step := self.awaiting
-      self.call := nil
-      self.awaiting := #none
-      ^self on: step answer: answer
-    ]
+    work := self work
+    done := self answerTo: (work isNil ifTrue: [nil] ifFalse: [work call]) in: msg
+    (work notNil and: [done notNil]) ifTrue: [^self ended: work with: done]
+    noted := self answerTo: self noteCall in: msg
+    noted isNil ifFalse: [^self issuesNoted: noted]
+    looked := self answerTo: self containerLook in: msg
+    looked isNil ifFalse: [^self containersLooked: looked]
+    pulled := self answerTo: self.pullCall in: msg
+    pulled isNil ifFalse: [^self watchEnded: pulled]
+    replied := self answerTo: self.questionCall in: msg
+    replied isNil ifFalse: [^self questionEnded: replied]
+    answer := self answerTo: self.call in: msg
+    answer isNil ifFalse: [^self journalAnswered: answer]
     msg match: [
       {#DOWN, ref, #process, _, _} -> self down: ref;
       #journalAgain -> self journalAgain;
       #lookAgain -> self lookAgain;
       #lookAtQuestion -> self tendQuestion;
-      #lookForMerge -> self isAtGate ifTrue: [self pump];
+      #lookForMerge -> self lookForMerge;
       #stepToLook -> self retryStepToLook;
       #lookForNeeds -> self lookForNeeds;
       #lookAtCode -> self lookAtCode;
@@ -1377,6 +1312,57 @@ typed Server subclass: Task
       {#activity, runId, activity} -> self run: runId does: activity;
       {#checkActivity, job, activity} -> self check: job does: activity;
       _ -> nil
+    ]
+    nil
+
+  answerTo: call :: PendingCall | Nil in: msg :: Object -> Result(Dynamic, Exception) | Nil =>
+    call isNil ifTrue: [nil] ifFalse: [call answerIn: msg]
+
+  // --- What the service does for it ---
+
+  /// What is under way, or nil. After a `:sync`, messages that were waiting come here before the
+  /// state is migrated. So the slots of the earlier shape are put together by the first of them.
+  work -> StageWork | Nil =>
+    (self hasField: #work) ifFalse: [
+      there := StageWork slotNames select: [:name | self hasField: name]
+      old := there inject: #{} into: [:acc :name | acc at: name put: (self fieldAt: name)]
+      self.work := StageWork fromSlots: old
+    ]
+    self.work
+
+  isChecking -> Boolean =>
+    work := self work
+    work notNil and: [work kind =:= #check]
+
+  /// `call` is the question that `job` has just been asked.
+  begin: kind :: StageWorkKind job: job :: Actor call: call :: PendingCall -> Nil =>
+    self.work := StageWork kind: kind job: job call: call
+    nil
+
+  /// For work that an earlier build began. Else the answer comes to one of these by itself.
+  ended: work :: StageWork with: answer :: Result(Dynamic, Exception) -> Nil =>
+    work kind matchExhaustive: [
+      #push -> self pushEnded: answer;
+      #tracker -> self trackerEnded: answer;
+      #look -> self lookEnded: answer;
+      #issues -> self issuesAnswered: answer;
+      #result -> self resultChecked: answer;
+      #check -> self checkEnded: answer
+    ]
+
+  /// What has reached a server already, such as a push or a comment, stays. The programs of a
+  /// check go with its job; see `CheckGuard`.
+  stopWork -> Nil =>
+    work := self work
+    self.work := nil
+    self.checkEntered := false
+    self.activity := nil
+    work isNil ifTrue: [^nil]
+    work call cancel
+    work job match: [
+      // It has a run to end.
+      job :: ResultJob -> [job giveUp!] value;
+      job -> job kill
     ]
     nil
 
@@ -1410,8 +1396,8 @@ typed Server subclass: Task
     (self hasField: #cutting) ifTrue: [self.cutting] ifFalse: [false]
 
   check: job :: Pid does: activity :: CheckActivity -> Nil =>
-    current := self.checkJob
-    (current notNil and: [current pid =:= job]) ifTrue: [
+    work := self work
+    (self isChecking and: [work job pid =:= job]) ifTrue: [
       self keep: activity fresh from: "{job}" called: "{activity shownWhat}: {activity command}"
       self.activity := activity withFresh: #()
     ]
@@ -1445,12 +1431,18 @@ typed Server subclass: Task
     self.heldMs := 0
     event afterHold: held
 
-  /// Asks the journal; the answer goes to `on:answer:`, also if its process is
-  /// gone for the moment.
-  ask: selector :: Symbol with: args :: List then: step :: JournalStep -> Nil =>
+  /// `call` is what the journal has just been asked. The answer comes, also if its process is gone
+  /// for the moment.
+  wait: step :: JournalStep for: call :: PendingCall -> Nil =>
     self.awaiting := step
-    self.call := PendingCall send: selector to: self.journal withArguments: args
+    self.call := call
     nil
+
+  journalAnswered: answer :: Result(Dynamic, Exception) -> Nil =>
+    step := self.awaiting
+    self.call := nil
+    self.awaiting := #none
+    self on: step answer: answer
 
   /// Reads the journal anew. An event that is on its way there comes first: otherwise nobody
   /// would know whether it is there, and it would be written a second time.
@@ -1460,7 +1452,7 @@ typed Server subclass: Task
     self.loadNext := isWriting
     isWriting ifTrue: [^self journalAgain]
     self.codeAsked := LoadedCode mark
-    self ask: #events: with: #(self.taskId) then: #load
+    self wait: #load for: ((self ask: self.journal then: #journalAnswered:) events: self.taskId)
 
   /// Writes the next event, or when all are on disk goes on. A held task only writes what
   /// people tell it and ask about it, and that they send it back or give it more tokens.
@@ -1472,7 +1464,12 @@ typed Server subclass: Task
     ]
     (self isHeld and: [said not]) ifTrue: [^nil]
     self.outbox isEmpty ifTrue: [^self advance]
-    self ask: #append:task: with: #(self.outbox first, self.taskId) then: #append
+    self
+      wait: #append
+      for: ((self ask: self.journal then: #journalAnswered:)
+        append: self.outbox first
+        task: self.taskId
+      )
 
   on: step :: JournalStep answer: answer :: Result(Object, Exception) -> Nil =>
     answer match: [
@@ -1480,7 +1477,10 @@ typed Server subclass: Task
         #load -> self loaded: value;
         #refold -> self refolded: value;
         #append -> self recorded: value;
-        #reload -> self ask: #task: with: #(self.taskId) then: #compare;
+        #reload ->
+          self
+            wait: #compare
+            for: ((self ask: self.journal then: #journalAnswered:) task: self.taskId);
         #lostRecords -> self holdIfRecordsAreLost: value =:= true;
         #compare -> self compare: value;
         // Neither is a question to the journal.
@@ -1548,13 +1548,13 @@ typed Server subclass: Task
     now =:= self seenCode ifTrue: [^time - self.codeSeenAt >= Task codeSettleMs]
     self.codeSeen := now
     self.codeSeenAt := time
-    Timer send: #lookAtCode to: self after: Task codeSettleMs
+    (self after: Task codeSettleMs) lookAtCode
     false
 
   /// For a task that waits, whether held, at a gate or for others: nothing may come for long.
   noteCode -> Nil =>
     (self hasNewCode and: [self isCodeSettled and: [self isIdle]])
-      ifTrue: [Timer send: #lookAtCode to: self after: 0]
+      ifTrue: [(self after: 0) lookAtCode]
     nil
 
   /// Goes on if the code is again what it was, as `advance` may have waited for this.
@@ -1572,24 +1572,16 @@ typed Server subclass: Task
 
   /// Whether an agent, a check or the service itself is at work for it.
   isWorking -> Boolean =>
-    (self.run notNil and: [self.asked notNil or: [self.ending]]) or: [
-      jobs := #(
-        self.pushCall,
-        self.checkCall,
-        self trackerCall,
-        self lookCall,
-        self issueCall,
-        self resultCall,
-        self containerLook
-      )
-      jobs anySatisfy: [:job | job notNil]
-    ]
+    (self.run notNil and: [self.asked notNil or: [self.ending]])
+      or: [self work notNil or: [self containerLook notNil]]
 
   /// Makes `position` and `walk` anew, and nothing else: what holds the task, its slot, its run
   /// and who waits for it stay as they are.
   refold -> Nil =>
     self.codeAsked := LoadedCode mark
-    self ask: #eventsAnew: with: #(self.taskId) then: #refold
+    self
+      wait: #refold
+      for: ((self ask: self.journal then: #journalAnswered:) eventsAnew: self.taskId)
 
   refolded: events :: List(JournalEvent) -> Nil =>
     last := events isEmpty ifTrue: [0] ifFalse: [events last eventId]
@@ -1598,7 +1590,7 @@ typed Server subclass: Task
       // holds the task.
       self.code := self askedCode
       self stopPull
-      ^self ask: #reload with: #() then: #reload
+      ^self wait: #reload for: ((self ask: self.journal then: #journalAnswered:) reload)
     ]
     self foldAnew: events
     // The new code may see no question there, and then nobody may wait for the merge. If it does,
@@ -1700,15 +1692,12 @@ typed Server subclass: Task
     self notAllowed: "it is not saved yet ({why}). It will be once the full log can be written, unless the service is restarted before that; look at the task before you try again"
     self retryRefused: "the full log can't be read or written ({why}); the task goes on once it can"
     self.awaiting := #backoff
-    Timer
-      send: #journalAgain
-      to: self
-      after: (self.settings backoff intervalForAttempt: self.failures - 1)
+    (self after: (self.settings backoff intervalForAttempt: self.failures - 1)) journalAgain
     nil
 
   journalAgain -> Nil =>
     self.awaiting =:= #backoff ifFalse: [^nil]
-    self ask: #reload with: #() then: #reload
+    self wait: #reload for: ((self ask: self.journal then: #journalAnswered:) reload)
 
   /// Whether the event that failed is on disk after all. This task is the only
   /// writer, so one event more than before is that event.
@@ -1748,7 +1737,9 @@ typed Server subclass: Task
   /// The journal reads the quarantine file, so that a slow disk doesn't keep
   /// this task from its messages.
   askForLostRecords -> Nil =>
-    self ask: #lostRecords: with: #(self.taskId) then: #lostRecords
+    self
+      wait: #lostRecords
+      for: ((self ask: self.journal then: #journalAnswered:) lostRecords: self.taskId)
 
   /// Holds the task if records are lost, and goes on if not. A task that is
   /// over, or is being cancelled, has no work that could be done twice.
@@ -1815,10 +1806,7 @@ typed Server subclass: Task
     self looksForNeeds ifTrue: [^nil]
     self.looksForNeeds := true
     backoff := self.settings backoff
-    Timer
-      send: #lookForNeeds
-      to: self
-      after: (backoff maximumInterval ifNil: [backoff initialInterval])
+    (self after: (backoff maximumInterval ifNil: [backoff initialInterval])) lookForNeeds
     nil
 
   /// An earlier build had no such field.
@@ -1829,8 +1817,9 @@ typed Server subclass: Task
   lookForNeeds -> Nil =>
     self.looksForNeeds := false
     (self isHeld and: [self.lacksNeeds]) ifFalse: [^nil]
-    ((self hasField: #lacksContainers) and: [self.lacksContainers])
-      ifTrue: [^self lookAtContainersFor: self.imageWanted]
+    containers := self.settings permissions containers
+    ((self hasField: #lacksContainers) and: [self.lacksContainers and: [containers notNil]])
+      ifTrue: [^self look: containers for: self.imageWanted]
     why := self stillLacks
     why isNil ifFalse: [
       // One of two things may be there now, or the definition asks for another.
@@ -1884,7 +1873,7 @@ typed Server subclass: Task
       ^false
     ]
     (self imagesReady includesKey: image) ifTrue: [^true]
-    self lookAtContainersFor: image
+    self look: containers for: image
     false
 
   /// An earlier build had no such field, as with the next.
@@ -1894,20 +1883,17 @@ typed Server subclass: Task
   containerLook -> PendingCall | Nil =>
     (self hasField: #containerLook) ifTrue: [self.containerLook] ifFalse: [nil]
 
-  lookAtContainersFor: image :: String -> Nil =>
+  look: containers :: ContainerSettings for: image :: String -> Nil =>
     self.imageWanted := image
-    self.containerLook := PendingCall
-      send: #ask:image:known:
-      to: ContainerLook spawn
-      withArguments: #(
-        self.settings permissions containers,
-        image,
-        self.position images at: image ifAbsent: [nil]
-      )
+    self.containerLook := (self ask: ContainerLook spawn then: #containersLooked:)
+      ask: containers
+      image: image
+      known: (self.position images at: image ifAbsent: [nil])
     nil
 
   /// The task keeps the image that it began with, so its id is recorded before the first start.
   containersLooked: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.containerLook := nil
     self.cancelling ifTrue: [^self pump]
     found :: Result(Dictionary(String, String), String) := answer match: [
       Result ok: said -> said;
@@ -2153,7 +2139,9 @@ typed Server subclass: Task
   /// Whether `worker` is the service itself, which writes to issues.
   isTracker: worker :: String -> Boolean =>
     current := self definitionNow
-    found := current isNil ifTrue: [nil] ifFalse: [current worker: worker]
+    current isNil ifTrue: [^false]
+    (TrackerStep isOwn: worker in: current) ifTrue: [^true]
+    found := current worker: worker
     found notNil and: [TrackerStep isHarness: found settings harness]
 
   /// Nothing here holds the task or makes it wait for a person: what can't be written is said in
@@ -2172,8 +2160,10 @@ typed Server subclass: Task
         self.waitingFor := nil
         self releaseSlot
         job := TrackerJob spawn
-        self.trackerJob := job
-        self.trackerCall := PendingCall send: #run:order: to: job withArguments: #(step, order)
+        self
+          begin: #tracker
+          job: job
+          call: ((self ask: job then: #trackerEnded:) run: step order: order)
       ] value;
       Result error: why -> self issueTold: (TrackerReport failed: why);
       _ -> nil
@@ -2186,6 +2176,7 @@ typed Server subclass: Task
 
   /// A `TrackerJob` always answers. So an error is that it was killed, or a fault of ours.
   trackerEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
     answer match: [
       Result ok: {#told, outputs} -> self issueTold: outputs;
       Result error: e -> [
@@ -2203,27 +2194,9 @@ typed Server subclass: Task
     ]
     nil
 
-  /// A task that began before this build has none of these.
-  trackerJob -> TrackerJob | Nil =>
-    (self hasField: #trackerJob) ifTrue: [self.trackerJob] ifFalse: [nil]
-
-  /// See `trackerJob`.
-  trackerCall -> PendingCall | Nil =>
-    (self hasField: #trackerCall) ifTrue: [self.trackerCall] ifFalse: [nil]
-
-  /// See `trackerJob`.
+  /// A task that began before this build has no such field.
   trackerFailures -> Integer =>
     (self hasField: #trackerFailures) ifTrue: [self.trackerFailures] ifFalse: [0]
-
-  /// A request that is on its way may still be carried out.
-  stopTracker -> Nil =>
-    job := self trackerJob
-    call := self trackerCall
-    self.trackerJob := nil
-    self.trackerCall := nil
-    call isNil ifFalse: [call cancel]
-    job isNil ifFalse: [job kill]
-    nil
 
   // --- Looking back at finished tasks ---
 
@@ -2238,11 +2211,10 @@ typed Server subclass: Task
     self.waitingFor := nil
     self releaseSlot
     job := LookJob spawn
-    self.lookJob := job
-    self.lookCall := PendingCall send: #run: to: job withArguments: #(found unwrap)
-    nil
+    self begin: #look job: job call: ((self ask: job then: #lookEnded:) run: found unwrap)
 
   lookEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
     answer match: [
       Result ok: {#looked, outputs} -> [
         self.lookFailures := 0
@@ -2266,27 +2238,9 @@ typed Server subclass: Task
           thenAfter: (self.settings backoff intervalForAttempt: self lookFailures - 1)
       ]
 
-  /// See `trackerJob`.
-  lookJob -> LookJob | Nil =>
-    (self hasField: #lookJob) ifTrue: [self.lookJob] ifFalse: [nil]
-
-  /// See `trackerJob`.
-  lookCall -> PendingCall | Nil =>
-    (self hasField: #lookCall) ifTrue: [self.lookCall] ifFalse: [nil]
-
-  /// See `trackerJob`.
+  /// See `trackerFailures`.
   lookFailures -> Integer =>
     (self hasField: #lookFailures) ifTrue: [self.lookFailures] ifFalse: [0]
-
-  /// It only reads, so nothing is left half done.
-  stopLook -> Nil =>
-    job := self lookJob
-    call := self lookCall
-    self.lookJob := nil
-    self.lookCall := nil
-    call isNil ifFalse: [call cancel]
-    job isNil ifFalse: [job kill]
-    nil
 
   // --- Pushing ---
 
@@ -2315,9 +2269,7 @@ typed Server subclass: Task
     self.waitingFor := nil
     self releaseSlot
     job := PushJob spawn
-    self.pushJob := job
-    self.pushCall := PendingCall send: #run:question: to: job withArguments: #(step, asked)
-    nil
+    self begin: #push job: job call: ((self ask: job then: #pushEnded:) run: step question: asked)
 
   /// The push itself may have worked even if the pull request then failed.
   approvedBefore: branch :: String -> String =>
@@ -2329,6 +2281,7 @@ typed Server subclass: Task
     "\n\nCommit {commits last} was approved before, and may be on the branch {branch} already."
 
   pushEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
     stage := self stage ifNil: [""]
     answer match: [
       Result ok: {#ask, question} -> [
@@ -2402,12 +2355,13 @@ typed Server subclass: Task
     step isNil ifTrue: [^self issuesRead: #()]
     self.waitingFor := nil
     reader := IssueReader spawn
-    self.issueReader := reader
-    self.issueCall := PendingCall send: #read:by: to: reader withArguments: #(x names, step)
-    nil
+    self
+      begin: #issues
+      job: reader
+      call: ((self ask: reader then: #issuesAnswered:) read: x names by: step)
 
   noteSoon: ms :: Integer -> Nil =>
-    (self noted or: [self.position isClosed]) ifFalse: [Timer send: #noteIssues to: self after: ms]
+    (self noted or: [self.position isClosed]) ifFalse: [(self after: ms) noteIssues]
     nil
 
   /// See `noteCall`. One that an earlier build made has no such field.
@@ -2431,15 +2385,13 @@ typed Server subclass: Task
     current isNil ifTrue: [^self noteSoon: Task noteAgainMs]
     (self trackerStepIn: current) match: [
       Result ok: step :: TrackerStep ->
-        self.noteCall := PendingCall
-          send: #note:by:
-          to: IssueReader spawn
-          withArguments: #(names, step);
+        self.noteCall := (self ask: IssueReader spawn then: #issuesNoted:) note: names by: step;
       _ -> nil
     ]
     nil
 
   issuesNoted: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.noteCall := nil
     ends := self.cancelling
       or: [self.position isClosed or: [self.outbox anySatisfy: [:e :: JournalEvent | e isTerminal]]]
     (ends or: [self noted]) ifTrue: [^nil]
@@ -2486,6 +2438,7 @@ typed Server subclass: Task
     Result ok: step
 
   issuesAnswered: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
     answer match: [
       Result ok: {#read, found} -> [
         self.checkFailures := 0
@@ -2494,23 +2447,6 @@ typed Server subclass: Task
       Result error: e -> self checkFailed: e of: "the issue of the task could not be read";
       _ -> nil
     ]
-    nil
-
-  /// See `resultJob`.
-  issueReader -> IssueReader | Nil =>
-    (self hasField: #issueReader) ifTrue: [self.issueReader] ifFalse: [nil]
-
-  /// See `resultJob`.
-  issueCall -> PendingCall | Nil =>
-    (self hasField: #issueCall) ifTrue: [self.issueCall] ifFalse: [nil]
-
-  stopReading -> Nil =>
-    reader := self issueReader
-    call := self issueCall
-    self.issueReader := nil
-    self.issueCall := nil
-    call isNil ifFalse: [call cancel]
-    reader isNil ifFalse: [reader kill]
     nil
 
   // --- The check of a result ---
@@ -2532,12 +2468,10 @@ typed Server subclass: Task
     self.slotFor := ""
     self.imagesReady := #{}
     job := ResultJob spawn
-    self.resultJob := job
-    self.resultCall := PendingCall
-      send: #check:in:for:
-      to: job
-      withArguments: #(step, self.settings, self)
-    nil
+    self
+      begin: #result
+      job: job
+      call: ((self ask: job then: #resultChecked:) check: step in: self.settings for: self)
 
   /// With its programs in a container, if the operator wants that. It reaches only what each agent
   /// does.
@@ -2554,6 +2488,7 @@ typed Server subclass: Task
     made map: [:step :: ResultStep | step withSpec: (self boxed: step spec reaching: #(x foreman))]
 
   resultChecked: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
     claim := self.walk match: [
       walk :: BlueprintWalk -> walk claimSaid;
       _ -> nil
@@ -2591,23 +2526,6 @@ typed Server subclass: Task
       _ -> 1
     ]
 
-  /// A task that began before this build has none of these.
-  resultJob -> ResultJob | Nil =>
-    (self hasField: #resultJob) ifTrue: [self.resultJob] ifFalse: [nil]
-
-  /// See `resultJob`.
-  resultCall -> PendingCall | Nil =>
-    (self hasField: #resultCall) ifTrue: [self.resultCall] ifFalse: [nil]
-
-  stopResultCheck -> Nil =>
-    job := self resultJob
-    call := self resultCall
-    self.resultJob := nil
-    self.resultCall := nil
-    call isNil ifFalse: [call cancel]
-    job isNil ifFalse: [job giveUp!]
-    nil
-
   // --- Exit checks ---
 
   /// Its agent has to be gone, as neither works next to the other. If the operator's
@@ -2629,11 +2547,10 @@ typed Server subclass: Task
     ]
     job := CheckJob spawn
     self.imagesReady := #{}
-    self.checkJob := job
-    self.checkCall := isToLook
-      ifTrue: [PendingCall send: #look:stage:owner: to: job withArguments: #(step, x stage, self)]
-      ifFalse: [PendingCall send: #run:owner: to: job withArguments: #(step, self)]
-    nil
+    asked := isToLook
+      ifTrue: [(self ask: job then: #checkEnded:) look: step stage: x stage owner: self]
+      ifFalse: [(self ask: job then: #checkEnded:) run: step owner: self]
+    self begin: #check job: job call: asked
 
   checkStepFor: x :: RunCheck -> Result(CheckStep, String) =>
     current := self definitionNow
@@ -2654,6 +2571,8 @@ typed Server subclass: Task
     ]
 
   checkEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
+    self.activity := nil
     answer match: [
       Result ok: {#done, result :: CheckResult} -> [
         self.checkFailures := 0
@@ -2722,7 +2641,7 @@ typed Server subclass: Task
     self.pullNext := nil
     watch := PullWatch spawn
     self.pullWatch := watch
-    self.pullCall := PendingCall send: #run:owner: to: watch withArguments: #(step, self)
+    self.pullCall := (self ask: watch then: #watchEnded:) run: step owner: self
     nil
 
   /// Waits for an answer without an agent and without a slot, and looks for the merge if the gate
@@ -2735,10 +2654,13 @@ typed Server subclass: Task
     made := self stepToLook: x
     watch := MergeWatch spawn
     self.pullWatch := watch
-    self.pullCall := PendingCall
-      send: #run:knowsClosed:looking:isGreen:settings:owner:
-      to: watch
-      withArguments: #(urls, x saysClosed, made, x isGreen, self.settings, self)
+    self.pullCall := (self ask: watch then: #watchEnded:)
+      run: urls
+      knowsClosed: x saysClosed
+      looking: made
+      isGreen: x isGreen
+      settings: self.settings
+      owner: self
     made isError ifTrue: [self stepLater]
     nil
 
@@ -2760,7 +2682,7 @@ typed Server subclass: Task
 
   /// It may be possible soon: after a restart the definition is read a little later.
   stepLater -> Nil =>
-    Timer send: #stepToLook to: self after: self.settings mergeCheckMs
+    (self after: self.settings mergeCheckMs) retryStepToLook
     nil
 
   retryStepToLook -> Nil =>
@@ -2827,10 +2749,20 @@ typed Server subclass: Task
       Result error: e -> [
         self.mergeNote := "whether the {self pullWord} is merged can't be watched: {e hint ifNil: [e message]}"
           take: 1000
-        Timer send: #lookForMerge to: self after: self.settings mergeCheckMs
+        (self after: self.settings mergeCheckMs) lookForMerge
       ] value;
       _ -> nil
     ]
+    nil
+
+  /// The answer of a `PullWatch`, or of a `MergeWatch` at a gate.
+  watchEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.pullCall := nil
+    self.pullWatch := nil
+    self isAtGate ifTrue: [self mergeEnded: answer] ifFalse: [self pullEnded: answer]
+
+  lookForMerge -> Nil =>
+    self isAtGate ifTrue: [self pump]
     nil
 
   /// What the watch waits for; nobody needs to do anything about it.
@@ -2876,28 +2808,6 @@ typed Server subclass: Task
     self.mergeNote := nil
     call isNil ifFalse: [call cancel]
     watch isNil ifFalse: [watch kill]
-    nil
-
-  /// Its processes go with the job; see `CheckGuard`.
-  stopCheck -> Nil =>
-    job := self.checkJob
-    call := self.checkCall
-    self.checkJob := nil
-    self.checkCall := nil
-    self.checkEntered := false
-    self.activity := nil
-    call isNil ifFalse: [call cancel]
-    job isNil ifFalse: [job kill]
-    nil
-
-  /// A `git push` that has begun may still reach the server.
-  stopPush -> Nil =>
-    job := self.pushJob
-    call := self.pushCall
-    self.pushJob := nil
-    self.pushCall := nil
-    call isNil ifFalse: [call cancel]
-    job isNil ifFalse: [job kill]
     nil
 
   /// Deals with a run that ended before its turn did. Answers whether the task
@@ -3065,7 +2975,7 @@ typed Server subclass: Task
     why =:= self.waitingFor ifFalse: [Logger warning: "task {self.taskId} is waiting: {why}"]
     self.waitingFor := why
     self releaseSlot
-    Timer send: #lookAgain to: self after: ms
+    (self after: ms) lookAgain
     nil
 
   lookAgain -> Nil => self.waitingFor isNil ifTrue: [nil] ifFalse: [self pump]
@@ -3232,12 +3142,7 @@ typed Server subclass: Task
   /// Stops the run; it cleans up by itself, also after this task has ended.
   /// What it still reports is ignored.
   stopRun -> Nil =>
-    self stopPush
-    self stopTracker
-    self stopLook
-    self stopResultCheck
-    self stopReading
-    self stopCheck
+    self stopWork
     self stopPull
     run := self.run
     run isNil ifTrue: [^nil]

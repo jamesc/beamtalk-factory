@@ -63,6 +63,10 @@ check-live-page: build
 check-home-page: build
     node scripts/check_home_page.js
 
+# See that a phone can be added and gets a message, with stand-ins for Tailscale and the push service
+check-phone-page: build
+    node scripts/check_phone_page.js
+
 # Open the inbox in a browser, with a stand-in for the agent. Needs Playwright.
 check-live-inbox: build
     node scripts/check_live_inbox.js

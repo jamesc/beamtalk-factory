@@ -46,6 +46,7 @@ the accepted results of earlier stages, quoted.
 | the text before the object, and `files`: those to change and those that are new | `gives: plan` | there is text; the files to change exist, the new ones don't |
 | nothing | `gives: commits` | the service reads them: there is one on the branch, or none with the verdict `nothing`; nothing is uncommitted |
 | `findings`, each with `must`, `where`, `what` | `gives: findings` | the verdict is `clean` or `mend`; `mend` has a finding with `must: true`, `clean` has none. A file in `where` exists |
+| the text before the object | `gives: text` | there is text. What it says only the foreman checks |
 
 The line in `where` isn't checked, as models are often off by one or two. `where` may be empty if something is missing altogether.
 The object is read from the whole message, before the journal cuts that, so no agent has to repeat itself for a limit of ours. The journal keeps the

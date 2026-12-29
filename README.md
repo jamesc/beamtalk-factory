@@ -293,6 +293,7 @@ for a few seconds.
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
+| `FACTORY_PHONE_KEY` | the key that signs [messages to your phone](#messages-to-your-phone) | none: no messages |
 | `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) and [write to issues](#writing-to-the-tasks-issue) | none: `edit` for all, no pushes, nothing written to issues |
 | `FACTORY_SERVER` | the directory of the script that looks after a server: `status` names its warnings, and says what to enter there | none |
 
@@ -646,6 +647,8 @@ willow remove 1                     # delete a finished task and its files for g
 willow remove --over 7d             # and all that finished 7 days ago or earlier
 willow automation                   # what starts by a schedule, when next, and how it stands
 willow automation run weekly-review # now; `off` and `on` stop its schedule and go back to it
+willow phone                        # which phones get messages, and how to add one
+willow phone test                   # send a test to them now
 willow image build                  # the image for agents in containers, see below
 ```
 
@@ -1210,7 +1213,7 @@ goes on working:
         - {stage: build, when: The plan can be carried out as it is.}
       x-willow:
         result:
-          gives: plan                               # task, plan, commits or findings
+          gives: plan                               # task, plan, commits, findings or text
           verdicts:
             ready: "stage:build"                    # a way of this stage, or `end`
             undecided: "gate:decide"                # asks you
@@ -1792,6 +1795,9 @@ commit and the file. If it isn't a real key, GitHub's message has an address und
 If the text of a task names an issue in Linear, such as `ENG-7` or its address, the service itself can keep that issue up to
 date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
 can write there. Again it takes two things.
+
+In [the newer form of a definition](docs/definition.md#changing-the-issue-in-linear) one line on a way does it, `updateIssue`, with the same permission and
+without a worker or a stage for it. What follows is the older form.
 
 **In the factory definition**, a worker with the agent program `factory-tracker`, and a stage for each time it writes. No agent
 is started for that worker.
@@ -2555,6 +2561,9 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
 | `GET /api/automations` | the automations of the definition, each with `state`, `next`, `last` and a `text` |
 | `POST /api/automations/weekly-review/run` | starts a run now and answers its `id`; also `off` and `on` |
+| `GET /api/phones` | which phones get [messages](#messages-to-your-phone): `phones`, each with `id`, `name`, `login`, `addedAt`, `acceptedAt` and `problem`, then `ready`, `problem` and the `address` at which one is added. `"phones": true` of the service says that it knows this |
+| `POST /api/phones` | what the button of that page sends; only with a login |
+| `POST /api/phones/test` | `{}` sends a test to all of them. For each phone the answer has `accepted` and the `problem` if there is one. At most one every 10 seconds, 10 an hour and 20 a day |
 | `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
 | `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |
 | `POST /api/missions` | `{"plan": "<the file>"}` starts one; with `"ifNotOpen": true` only if no open one has the same name (409 and its `id` otherwise); with `"dryRun": true` it only says what the plan is |
@@ -2723,6 +2732,42 @@ lets in the logins that you name, on a second port, and nobody else.
   login, and the factory can't tell. Don't put another proxy in front of this port either.
 - **Never point `tailscale serve` or Funnel at the first port**, 8630. The factory refuses requests with
   the headers that these add, but that port has no login.
+
+### Messages to your phone
+
+Willow can send a message to your phone, also while its page is closed. It is a web push message, so you need no further
+app or account. **For now it sends only a test**, so that you can see whether messages reach your phone reliably. The message when
+something needs you comes with the next step, as in the [design](docs/phone-message.md).
+
+You need [the dashboard on your phone](#the-dashboard-on-your-phone) first. Then:
+
+1. **Make a key**, and start the service again with it. On a server, `sudo factory-server phone` does both, and shows the
+   address for the next step. Elsewhere enter this once, and keep the key with your others:
+
+   ```bash
+   export FACTORY_PHONE_KEY=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
+   ```
+
+2. **Add the phone.** With Tailscale connected, open your address with `/phone` at its end in Chrome, tap *Send messages to
+   this phone*, and allow it. On an iPhone, add that page to the home screen in Safari first, and open it from there.
+3. **Try it**, on this machine or with the button of the page:
+
+   ```bash
+   willow phone test
+   ```
+
+- **What others see.** The message goes through Google (Chrome), Mozilla (Firefox) or Apple (Safari). It is encrypted, so they learn only
+  when your phone gets one. It never says what it is about, as it stands on the lock screen. The phone needs Tailscale to open the page, not
+  to get the message.
+- **Only these three are ever called**, whatever a browser gives as its address, and Willow follows no redirect.
+- **A phone is added and removed only with a login**, on that page. Five can be there at once.
+- **The key is for the service alone.** A definition that names it as a secret is refused. As with every key of the service, an agent
+  that runs as the same user could find it, and send you a false message. In Safari a tap on such a one could open any
+  site; Chrome opens only pages of Willow.
+- **If a phone gets nothing**, `willow phone` says what went wrong with the last message. A phone that has taken the permission back is removed
+  by itself. With another key each phone has to be added again.
+- **To end it**, remove the phone on the page. `sudo factory-server phone off` takes the key away too and forgets all phones.
+  Elsewhere start the service without the variable, and delete `phones.json` in its data directory.
 
 ### On a server
 
