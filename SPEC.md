@@ -1052,6 +1052,8 @@ the JSON (`ReviewText`).
   free slot, pushing, and a service that didn't run.
 - **Refused calls** stand together if agent, stage and shape are the same: the program and its command, the folder, or the host. `RefusalReason` goes by the rules of
   `HarnessPermission`. In a line of several commands nobody knows which one was refused, so it names no entry for it.
+- **Records.** Each point has the numbers of its events in the journals (`ReviewRecords`), so that a program can read them there.
+  `until` is taken before the look, so asking `from` it misses no task, but one that ended in between can come twice. `Review version` goes up when a name goes or changes its meaning.
 - **Common** is only what at least two tasks have, the ways back with the most tokens first.
 
 It takes about 7 ms for a task of 150 kB, so 2 seconds for 300 of them. More than 500 are left out, the oldest first.

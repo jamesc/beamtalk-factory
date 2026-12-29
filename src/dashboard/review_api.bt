@@ -6,6 +6,7 @@
 /// ```text
 /// GET /api/review                 the ten that ended last
 /// GET /api/review?since=604800    those that ended in the last so many seconds
+/// GET /api/review?from=1798000000000    those that ended since then, in milliseconds
 /// GET /api/review?tasks=12,15     these, by number or a part of the id
 /// ```
 ///
@@ -25,26 +26,36 @@ typed Object subclass: ReviewApi
   class most -> Integer => 500
 
   class of: request :: HTTPRequest context: context :: DashboardContext -> HTTPResponse =>
-    since := request queryParams at: "since" ifAbsent: [nil]
-    named := request queryParams at: "tasks" ifAbsent: [nil]
-    (since isNil or: [since matchesRegex: "^[0-9]\{1,12}\\z"])
-      ifFalse: [^self wrong: "'since' is a whole number of seconds"]
-    (since notNil and: [named notNil]) ifTrue: [^self wrong: "send 'since' or 'tasks', not both"]
+    given := request queryParams
+    asked := #("since", "from", "tasks") select: [:key :: String | given includesKey: key]
+    asked size > 1 ifTrue: [^self wrong: "send one of 'since', 'from' and 'tasks'"]
+    number := given at: "since" ifAbsent: [given at: "from" ifAbsent: ["0"]]
+    (number matchesRegex: "^[0-9]\{1,15}\\z")
+      ifFalse: [^self wrong: "'since' is a whole number of seconds, and 'from' one of milliseconds"]
+    // Before it looks, so that the next review misses none.
+    now := Time nowMs
+    from := asked match: [
+      #("since") -> now - (number asInteger * 1000);
+      #("from") -> number asInteger;
+      _ -> nil
+    ]
     DashboardApi named: [
       ids := JournalReader taskIds: context journalDir
-      chosen := named isNil
-        ifTrue: [self finished: ids since: since in: context]
-        ifFalse: [self tasks: named among: ids in: context]
-      DashboardReply json: 200 value: (self review: chosen among: ids in: context) asJson
+      review := (given at: "tasks" ifAbsent: [nil]) match: [
+        named :: String ->
+          self review: (self tasks: named among: ids in: context) among: ids in: context;
+        _ -> self finished: ids from: from in: context
+      ]
+      DashboardReply json: 200 value: (review withUntil: now) asJson
     ]
 
   class wrong: why :: String -> HTTPResponse =>
     DashboardReply error: 400 code: "bad_request" message: why
 
-  /// The ids of the finished ones, by when they ended, the last first.
+  /// The ones that ended last, or all since `from`.
   class finished: ids :: List(String)
-      since: seconds :: String | Nil
-      in: context :: DashboardContext -> List(String) =>
+      from: from :: Integer | Nil
+      in: context :: DashboardContext -> Review =>
     ended := ids flatMap: [:id :: String |
       last := JournalReader lastEventOf: id in: context journalDir
       (last notNil and: [last isTerminal]) ifTrue: [#({last timestamp, id})] ifFalse: [#()]
@@ -54,19 +65,18 @@ typed Object subclass: ReviewApi
       {b, _} := other
       a > b
     ]
-    chosen := seconds isNil
-      ifTrue: [sorted take: self usual]
-      ifFalse: [
-        from := Time nowMs - (seconds asInteger * 1000)
-        sorted select: [:pair |
-          {at, _} := pair
-          at >= from
-        ]
-      ]
-    chosen collect: [:pair |
+    pairs := from match: [
+      ms :: Integer -> sorted select: [:pair |
+        {at, _} := pair
+        at >= ms
+      ];
+      _ -> sorted take: self usual
+    ]
+    chosen := pairs collect: [:pair |
       {_, id} := pair
       id
     ]
+    (self review: chosen among: ids in: context) withOpen: ids size - ended size
 
   /// Those that `named` lists. Raises `#argument_error` for one that isn't there or isn't over.
   class tasks: named :: String
@@ -98,7 +108,7 @@ typed Object subclass: ReviewApi
       TaskReview of: id in: context journalDir words: words
         |> withName: (self nameOf: id in: context among: ids)
     ]
-    Review tasks: read leftOut: chosen size - read size
+    Review new: #{#tasks => read, #leftOut => chosen size - read size}
 
   class nameOf: id :: String in: context :: DashboardContext among: ids :: List(String) -> String =>
     number := JournalReader numberOf: id in: context journalDir
