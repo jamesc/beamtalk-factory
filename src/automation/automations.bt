@@ -1,18 +1,22 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// Automations — starts a task whenever the schedule of an automation says so, or when a person
-/// asks for one.
+/// Automations — starts a task whenever the schedule of an automation says so, when an issue in the
+/// tracker gets a label that one waits for, or when a person asks for one.
 ///
-/// A trigger only says that something is due, see `ScheduleTrigger`. All else is here, for a
-/// trigger of any kind: whether it may start, that it starts once, and what is remembered of it.
-/// What it starts is an ordinary task of the `Dispatcher`.
+/// A trigger only says that something is due, see `ScheduleTrigger` and `LabelTrigger`. All else is
+/// here, for a trigger of any kind: whether it may start, that it starts once, and what is
+/// remembered of it. What it starts is an ordinary task of the `Dispatcher`.
 ///
 /// - **Once.** The time that is due is recorded with an `AutomationKey` before the dispatcher is
 ///   asked. If the answer gets lost it is asked again, and answers the task that has this key.
 /// - **Late.** After a sleep of the computer, or a time without the service, there is one run for
 ///   the last time that was missed.
 /// - **One at a time.** What comes due while a run is open is left out.
+/// - **Labels.** A process of its own asks the tracker, see `LabelReader`, once for all automations
+///   and only if one of them may start. What it says is kept in `LabelWatch`, and `LabelChoice`
+///   finds the issue that is next. Such an automation may have more than one task open, and what
+///   can't start yet waits.
 /// - **Off.** Without an entry in the operator's permissions nothing starts, nor while a person has
 ///   it off, nor if the definition has `enabled: false`. Times in between are not made up for.
 ///
@@ -39,6 +43,15 @@ typed Server subclass: Automations
   /// Why a run that is due can't start yet, by name.
   state: troubles :: Dictionary(String, String) = #{}
 
+  /// What the tracker said of the labels.
+  state: watch :: LabelWatch = LabelWatch new
+  /// The question to it that isn't answered: the call, and since when.
+  state: reading :: Tuple | Nil = nil
+  /// The issues that wait, by the name of the automation.
+  state: waiting :: Dictionary(String, List(String)) = #{}
+  /// What each open task was told, by its id. It never changes.
+  state: texts :: Dictionary(String, String) = #{}
+
   state: tickMs :: Integer = 15000
   /// How long a start may take until it is asked for again.
   state: startMs :: Integer = 60000
@@ -58,10 +71,14 @@ typed Server subclass: Automations
     self tick
 
   tick -> Nil =>
+    self lookSafely
+    Timer send: #tick to: self after: self.tickMs
+    nil
+
+  lookSafely -> Nil =>
     [self look]
       on: Error
       do: [:e | Logger warning: "automations: {e hint ifNil: [e message]}; trying again"]
-    Timer send: #tick to: self after: self.tickMs
     nil
 
   now -> Integer => self.clock nowMs
@@ -77,7 +94,11 @@ typed Server subclass: Automations
     self dropOldAsked
     self forgetAllBut: (factory automations collect: [:a :: Automation | a name])
     factory automations do: [:a :: Automation | self look: a]
+    self askForLabels: factory
     nil
+
+  /// Whether an answer of the tracker or of the dispatcher is awaited.
+  isAsking -> Boolean => self.reading notNil or: [self.calls isNotEmpty]
 
   /// Whether the records are there.
   load -> Boolean =>
@@ -139,14 +160,20 @@ typed Server subclass: Automations
     name := a name
     now := self now
     trigger := ScheduleTrigger of: a
+    labels := LabelTrigger of: a
     seen := (self recordOf: name)
-      seeing: trigger text
+      seeing: (labels isEmpty ifTrue: [trigger text] ifFalse: [labels text])
       target: (self targetOf: a)
       prompt: (Erlang erlang phash2: a prompt)
       at: now
     (self stateOf: a record: seen) =:= #on ifFalse: [
       self.troubles := self.troubles removeKey: name
+      self.waiting := self.waiting removeKey: name
       self save: seen asleep as: name
+      ^nil
+    ]
+    labels isEmpty ifFalse: [
+      (self save: (self choose: labels of: name as: seen) as: name) ifTrue: [self ask: name]
       ^nil
     ]
     since := seen since
@@ -186,18 +213,123 @@ typed Server subclass: Automations
         key notNil and: [key name =:= name]
       ]
       ifNone: [nil]
-    found isNil ifTrue: [^nil]
-    number := found number
-    number isNil ifTrue: ["task {found taskId}"] ifFalse: ["#{number}"]
+    found isNil ifTrue: [nil] ifFalse: [self saidOf: found]
+
+  saidOf: s :: TaskState -> String =>
+    number := s number
+    number isNil ifTrue: ["task {s taskId}"] ifFalse: ["#{number}"]
 
   stateOf: a :: Automation record: record :: AutomationRecord -> AutomationState =>
     a enabled ifFalse: [^#disabled]
-    (self.settings permissions automation: a name) isNil ifTrue: [^#waits]
+    allowed := self.settings permissions automation: a name
+    allowed isNil ifTrue: [^#waits]
+    ((LabelTrigger of: a) isEmpty not and: [allowed labels isNil]) ifTrue: [^#waits]
     record isOff ifTrue: [#off] ifFalse: [#on]
 
   targetOf: a :: Automation -> String =>
     stage := a stage
     stage isNil ifTrue: [a worker] ifFalse: ["stage {stage}"]
+
+  // --- Labels ---
+
+  /// `record` after a look at what the tracker said last.
+  choose: labels :: LabelTrigger
+      of: name :: String
+      as: record :: AutomationRecord -> AutomationRecord =>
+    issues := self.watch current
+    allowed := self.settings permissions automation: name
+    permission := allowed isNil ifTrue: [nil] ifFalse: [allowed labels]
+    isAsked := labels labels allSatisfy: [:l :: String | self.watch names includes: l]
+    (issues isNil or: [permission isNil or: [isAsked not]]) ifTrue: [^record]
+    since := record labelSince ifNil: [self.watch startAt: self now]
+    choice := LabelChoice new: #{
+      #name => name,
+      #labels => labels labels,
+      #record => record withLabelSince: since,
+      #permission => permission,
+      #works => self openWorks
+    }
+    // One that a person has asked for isn't in the journal yet, so it can't be counted.
+    (self.asked includesKey: name) ifTrue: [^choice record]
+    next := choice among: issues
+    self.waiting := self.waiting at: name put: next waiting
+    next record
+
+  openWorks -> List(OpenWork) =>
+    states := self.journal openTasks
+    texts :: Dictionary(String, String) := #{}
+    works := states collect: [:s :: TaskState |
+      text := self.texts at: s taskId ifAbsent: [self textOf: s taskId]
+      texts := texts at: s taskId put: text
+      OpenWork said: (self saidOf: s) text: text run: s automation
+    ]
+    self.texts := texts
+    works
+
+  textOf: id :: String -> String =>
+    "{(self.journal events: id) first data at: "prompt"}"
+
+  /// One question for all that may start something.
+  askForLabels: factory :: Factory -> Nil =>
+    names :: List(String) := #()
+    sinces :: List(Integer) := #()
+    factory automations do: [:a :: Automation |
+      labels := LabelTrigger of: a
+      record := self recordOf: a name
+      (labels isEmpty not and: [(self stateOf: a record: record) =:= #on]) ifTrue: [
+        names := names ++ labels labels
+        since := record labelSince
+        since isNil ifFalse: [sinces := sinces add: since]
+      ]
+    ]
+    self.watch := self.watch for: names unique
+    tracker := self.settings permissions tracker
+    (names isEmpty or: [tracker isNil]) ifTrue: [^nil]
+    open := self.reading
+    open isNil ifFalse: [
+      {call, _, since} := open
+      self monotonic - since < self.startMs ifTrue: [^nil]
+      call cancel
+      self.reading := nil
+      self.watch := self.watch failed: "it did not answer in time" at: self now
+    ]
+    (self.watch isDueAt: self now) ifFalse: [^nil]
+    since := sinces isEmpty
+      ifTrue: [nil]
+      ifFalse: [sinces inject: sinces first into: [:a :b | a min: b]]
+    call := PendingCall
+      send: #read:by:tracker:known:since:
+      to: LabelReader spawn
+      withArguments: #(self.watch names, tracker, self.settings tracker, self.watch known, since)
+    self.reading := {call, self.watch names, self monotonic}
+    nil
+
+  /// Whether `msg` is what the tracker says. What can start then does so at once.
+  takeLabels: msg :: Object -> Boolean =>
+    open := self.reading
+    open isNil ifTrue: [^false]
+    {call, names, _} := open
+    answer := call answerIn: msg
+    answer isNil ifTrue: [^false]
+    self.reading := nil
+    // The definition may wait for others by now.
+    names =:= self.watch names ifFalse: [^true]
+    answer match: [
+      Result ok: said -> [
+        {_, issues} := said
+        self.watch := self.watch answered: issues at: self now
+        self lookSafely
+      ] value;
+      Result error: e -> [
+        why := e hint ifNil: [e message]
+        why =:= self.watch trouble ifFalse: [
+          Logger
+            warning: "automations: {self.settings tracker title} can't be asked for labels: {why}"
+        ]
+        self.watch := self.watch failed: why at: self now
+      ] value
+    ]
+    true
 
   // --- Starting ---
 
@@ -241,6 +373,8 @@ typed Server subclass: Automations
     name := key name
     self.troubles := self.troubles removeKey: name
     self save: ((self recordOf: name) begun: key as: task number: (self numberOf: task)) as: name
+    // The next issue needn't wait.
+    key cause =:= #label ifTrue: [self lookSafely]
     nil
 
   numberOf: task :: String -> Integer | Nil =>
@@ -258,11 +392,7 @@ typed Server subclass: Automations
     ]
     record := self recordOf: name
     record pending =:= key ifFalse: [^nil]
-    self
-      save: (record withPending: nil
-        |> withNote: "the run of {LocalTime of: key at} did not start: {why}"
-      )
-      as: name
+    self save: (record withPending: nil |> withNote: "{key said} did not start: {why}") as: name
     nil
 
   // --- For people ---
@@ -273,15 +403,37 @@ typed Server subclass: Automations
     record := self recordOf: name
     (self stateOf: a record: record) match: [
       #waits ->
-        self refuse: "{AgentPermissions file} doesn't allow it: add `{AutomationView entryFor: name}` and restart the service";
+        self refuse: "{AgentPermissions file} doesn't allow it: add `{(self viewOf: a) entry}` and restart the service";
       // By hand it may start while its schedule is off.
       _ -> nil
+    ]
+    (LabelTrigger of: a) isEmpty ifFalse: [
+      self refuse: "'{name}' starts for an issue that gets {(LabelTrigger of: a) text}; to start one yourself, give a task the name of the issue"
     ]
     open := self openRunOf: name
     open isNil ifFalse: [self refuse: "nothing was started: {open} of '{name}' is still open"]
     (record pending notNil or: [self.asked includesKey: name])
       ifTrue: [self refuse: "nothing was started: a run of '{name}' is just being started"]
-    key := AutomationKey name: name cause: #person at: self now
+    self start: (AutomationKey name: name cause: #person at: self now) by: asker
+
+  /// Starts what the run `key` did once more. For an issue it is that one again, also if its label
+  /// is gone.
+  runAgain: key :: AutomationKey by: asker :: Asker -> String =>
+    name := key name
+    issue := key issue
+    issue isNil ifTrue: [^self run: name by: asker]
+    a := self automation: name
+    (self stateOf: a record: (self recordOf: name)) =:= #waits
+      ifTrue: [self refuse: "{AgentPermissions file} doesn't allow it any more"]
+    work := self openWorks detect: [:w :: OpenWork | w isAbout: issue] ifNone: [nil]
+    work isNil ifFalse: [self refuse: "nothing was started: {work said} works on {issue} already"]
+    ((self recordOf: name) pending notNil or: [self.asked includesKey: name]) ifTrue: [
+      self refuse: "nothing was started: a task of '{name}' is just being started; try again in a moment"
+    ]
+    self start: (key withCause: #person |> withAt: self now) by: asker
+
+  start: key :: AutomationKey by: asker :: Asker -> String =>
+    name := key name
     self.asked := self.asked
       at: name
       put: {self call: key by: asker, key, self deferReply, self monotonic}
@@ -330,6 +482,8 @@ typed Server subclass: Automations
     self automation: name
     record := self recordOf: name
     record isOff ifFalse: [^true]
+    // What was labelled until now doesn't count, so it has to know that first.
+    self.watch := LabelWatch new
     self keep: (record known withOffAt: nil |> withOffBy: nil |> withSince: self now) as: name
 
   keep: record :: AutomationRecord as: name :: String -> Boolean =>
@@ -341,29 +495,84 @@ typed Server subclass: Automations
     factory := self.store current
     factory isNil ifTrue: [^#()]
     self load
+    factory automations collect: [:a :: Automation | self viewOf: a]
+
+  viewOf: a :: Automation -> AutomationView =>
+    factory := self.store current
     now := self now
-    factory automations collect: [:a :: Automation |
-      name := a name
-      record := self recordOf: name
-      allowed := self.settings permissions automation: name
-      AutomationView new: #{
-        #name => name,
-        #state => (self stateOf: a record: record),
-        #target => (self targetOf: a),
-        #trigger => (ScheduleTrigger of: a),
-        #record => record,
-        #tokens => (Task
-          lowerOf: (Task
-            lowerOf: self.settings taskTokens
-            and: (allowed isNil ifTrue: [nil] ifFalse: [allowed tokens])
-          )
-          and: factory tokens
-        ),
-        #open => (self openRunOf: name),
-        #trouble => (self.troubles at: name ifAbsent: [nil]),
-        #now => now
-      }
+    name := a name
+    record := self recordOf: name
+    allowed := self.settings permissions automation: name
+    labels := LabelTrigger of: a
+    permission := self labelPermissionOf: allowed
+    state := self stateOf: a record: record
+    counts := labels isEmpty not and: [state =:= #on]
+    AutomationView new: #{
+      #name => name,
+      #state => state,
+      #target => (self targetOf: a),
+      #trigger => (ScheduleTrigger of: a),
+      #labels => labels,
+      #permission => permission,
+      #waiting => (counts ifTrue: [self.waiting at: name ifAbsent: [#()]] ifFalse: [#()]),
+      #before => (counts ifTrue: [self countBefore: record of: name labels: labels] ifFalse: [0]),
+      #record => record,
+      #tokens => (Task
+        lowerOf: (Task
+          lowerOf: self.settings taskTokens
+          and: (allowed isNil ifTrue: [nil] ifFalse: [allowed tokens])
+        )
+        and: (factory isNil ifTrue: [nil] ifFalse: [factory tokens])
+      ),
+      #open => (labels isEmpty ifTrue: [self openRunOf: name] ifFalse: [self openRunsOf: name]),
+      #trouble => (self.troubles
+        at: name
+        ifAbsent: [counts ifTrue: [self labelTrouble] ifFalse: [nil]]
+      ),
+      #now => now
+    }
+
+  /// The entry, or the team that one would need.
+  labelPermissionOf: allowed :: AutomationPermission | Nil -> LabelPermission | Nil =>
+    found := allowed isNil ifTrue: [nil] ifFalse: [allowed labels]
+    found isNil ifFalse: [^found]
+    tracker := self.settings permissions tracker
+    tracker isNil ifTrue: [nil] ifFalse: [LabelPermission new: #{#team => tracker team}]
+
+  countBefore: record :: AutomationRecord
+      of: name :: String
+      labels: labels :: LabelTrigger -> Integer =>
+    choice := LabelChoice new: #{
+      #name => name,
+      #labels => labels labels,
+      #record => record,
+      #permission => LabelPermission new,
+      #works => #()
+    }
+    choice oldIn: (self.watch found ifNil: [#()])
+
+  /// Why the tracker can't be asked, or nil.
+  labelTrouble -> String | Nil =>
+    title := self.settings tracker title
+    why := self.watch trouble
+    why isNil ifFalse: [
+      ^"{title} can't be asked: {why}; the next try is at {LocalTime of: self.watch nextAt}"
     ]
+    self.watch found isNil ifTrue: ["{title} has not answered yet"] ifFalse: [nil]
+
+  /// All open tasks of `name`, each with its issue, or nil.
+  openRunsOf: name :: String -> String | Nil =>
+    states := self.journal openTasks select: [:s :: TaskState |
+      key := s automation
+      key notNil and: [key name =:= name]
+    ]
+    states isEmpty ifTrue: [^nil]
+    (states collect: [:s :: TaskState |
+      key := s automation
+      issue := key isNil ifTrue: [nil] ifFalse: [key issue]
+      issue isNil ifTrue: [self saidOf: s] ifFalse: ["{self saidOf: s} for {issue}"]
+    ]
+    ) join: " and "
 
   /// What is wrong, a line for each.
   problems -> List(String) =>
@@ -391,7 +600,7 @@ typed Server subclass: Automations
     Error signalKind: #resource_error class: #Automations selector: #automation: hint: why
 
   handleInfo: msg :: Object -> Nil =>
-    ((self takeStart: msg) or: [self takeAsked: msg]) ifTrue: [^nil]
+    ((self takeStart: msg) or: [(self takeAsked: msg) or: [self takeLabels: msg]]) ifTrue: [^nil]
     msg match: [
       #tick -> self tick;
       _ -> nil

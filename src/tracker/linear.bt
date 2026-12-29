@@ -29,6 +29,22 @@ typed Value subclass: Linear
   class textQuery -> String =>
     "query Text($id: String!, $mark: ID!) \{ issue(id: $id) \{ identifier url title description state \{ name type }\n      comments(first: 250, filter: \{ id: \{ neq: $mark } }) \{ nodes \{ body createdAt user \{ name } botActor \{ name } }\n        pageInfo \{ hasNextPage } } } }"
 
+  /// With all of them it stays well below the 10000 points that Linear allows for one query: a list
+  /// counts with its `first`, whatever it has.
+  class labelledQuery -> String =>
+    "query Labelled($team: String!, $closed: [String!]!, $labels: [IssueLabelFilter!]!) \{\n      issues(first: {self mostLabelled}, orderBy: updatedAt, filter: \{ team: \{ key: \{ eq: $team } }\n        state: \{ type: \{ nin: $closed } } labels: \{ some: \{ or: $labels } } }) \{\n        nodes \{ id identifier updatedAt labels(first: 20, filter: \{ or: $labels }) \{ nodes \{ id name } } } } }"
+
+  /// Linear gives the newest changes first. One that was made with the issue isn't among them.
+  class settingsQuery -> String =>
+    "query Settings($ids: [ID!]!) \{ issues(first: {self mostRead}, filter: \{ id: \{ in: $ids } }) \{ nodes \{\n      id createdAt creator \{ id name email app } botActor \{ name }\n      history(first: 50) \{ pageInfo \{ hasNextPage } nodes \{ createdAt addedLabelIds\n        actor \{ id name email app } botActor \{ name } } } } } }"
+
+  class mostLabelled -> Integer => 100
+
+  /// How many issues it reads the changes of in one request.
+  class mostRead -> Integer => 20
+
+  mostLabelled -> Integer => Linear mostLabelled
+
   title -> String => "Linear"
 
   statusesOf: team :: String token: token :: String -> Result(List(TrackedStatus), Exception) =>
@@ -220,6 +236,131 @@ typed Value subclass: Linear
     ]
     Result ok: chosen
 
+  // --- Who set which label ---
+  labelled: names :: List(String)
+      in: team :: String
+      token: token :: String -> Result(List(LabelledIssue), Exception) =>
+    names isEmpty ifTrue: [^Result ok: #()]
+    answer := self
+      ask: Linear labelledQuery
+      with: #{
+        "team" => team,
+        "closed" => Linear closedKinds,
+        "labels" => (names collect: [:name | #{"name" => #{"eqIgnoreCase" => name}}])
+      }
+      token: token
+    answer match: [
+      Result error: e -> Result error: e;
+      Result ok: data ->
+        [
+          Result
+            ok: ((self nodes: "issues" in: data) collect: [:d :: Dictionary | self labelledFrom: d])
+        ] on: Error do: [:_ | self unreadable]
+    ]
+
+  labelledFrom: d :: Dictionary(String, Dynamic) -> LabelledIssue =>
+    d match: [
+      #{"identifier" => key :: String, "id" => id :: String, "updatedAt" => at :: String} ->
+        LabelledIssue new: #{
+          #key => key,
+          #id => id,
+          #changedAt => (self msOf: at),
+          #labels => ((self nodes: "labels" in: d) collect: [:l :: Dictionary | self labelFrom: l])
+        };
+      _ -> self unreadable unwrap
+    ]
+
+  settingsOf: issues :: List(LabelledIssue)
+      token: token :: String -> Result(List(LabelledIssue), Exception) =>
+    read :: List(LabelledIssue) := #()
+    left := issues
+    [left isNotEmpty] whileTrue: [
+      some := left take: Linear mostRead
+      left := left drop: Linear mostRead
+      answer := self
+        ask: Linear settingsQuery
+        with: #{"ids" => (some collect: [:i :: LabelledIssue | i id])}
+        token: token
+      answer match: [
+        Result error: e -> ^Result error: e;
+        Result ok: data ->
+          [read := read ++ (self settingsIn: data for: some)] on: Error do: [:_ | ^self unreadable]
+      ]
+    ]
+    Result ok: read
+
+  settingsIn: data :: Dictionary(String, Dynamic)
+      for: issues :: List(LabelledIssue) -> List(LabelledIssue) =>
+    nodes := self nodes: "issues" in: data
+    issues flatMap: [:i :: LabelledIssue |
+      d := nodes detect: [:each :: Dictionary | (self idOf: each) =:= i id] ifNone: [nil]
+      d isNil
+        ifTrue: [#()]
+        ifFalse: [
+          settings := i labels collect: [:l :: TrackedLabel | self settingOf: l in: d]
+          #(i withSettings: settings)
+        ]
+    ]
+
+  /// The last change that added `label`. If there is none, the issue was made with it.
+  settingOf: label :: TrackedLabel in: d :: Dictionary(String, Dynamic) -> LabelSetting =>
+    adding := (self nodes: "history" in: d) select: [:h :: Dictionary |
+      (h at: "addedLabelIds") match: [
+        ids :: List -> ids includes: label id;
+        _ :: Nil -> false;
+        _ -> self unreadable unwrap
+      ]
+    ]
+    newest := adding
+      inject: nil
+      into: [:best :: (Dictionary | Nil) :h :: Dictionary |
+        (best isNil or: [(self msAt: "createdAt" in: h) > (self msAt: "createdAt" in: best)])
+          ifTrue: [h]
+          ifFalse: [best]
+      ]
+    newest isNil ifFalse: [^self setting: label from: newest by: "actor"]
+    hasMore := (self in: d at: #("history", "pageInfo", "hasNextPage")) =:= true
+    hasMore
+      ifTrue: [LabelSetting label: label name at: 0]
+      ifFalse: [self setting: label from: d by: "creator"]
+
+  /// `key` is where the user is. An integration may act for one and is a program all the same.
+  setting: label :: TrackedLabel
+      from: d :: Dictionary(String, Dynamic)
+      by: key :: String -> LabelSetting =>
+    user := d at: key ifAbsent: [nil]
+    program := d at: "botActor" ifAbsent: [nil]
+    of := [:from :: Object :field :: String |
+      (self in: from at: #(field)) match: [
+        text :: String -> text;
+        _ -> nil
+      ]
+    ]
+    isProgram := program notNil or: [(self in: user at: #("app")) =:= true]
+    giver := isProgram
+      ifTrue: [#program]
+      ifFalse: [(of value: user value: "id") isNil ifTrue: [#nobody] ifFalse: [#person]]
+    name := (program isNil ifTrue: [nil] ifFalse: [of value: program value: "name"])
+      ifNil: [of value: user value: "name"]
+    LabelSetting new: #{
+      #label => label name,
+      #at => (self msAt: "createdAt" in: d),
+      #giver => giver,
+      #name => (Excerpt title: (name ifNil: [""]) to: 60),
+      #person => (of value: user value: "id"),
+      #mail => (of value: user value: "email")
+    }
+
+  msAt: key :: String in: d :: Dictionary(String, Dynamic) -> Integer =>
+    (d at: key) match: [
+      text :: String -> self msOf: text;
+      _ -> self unreadable unwrap
+    ]
+
+  /// A time as Linear writes it, such as `2026-12-29T00:45:22.242Z`, in milliseconds.
+  msOf: text :: String -> Integer =>
+    Erlang calendar rfc3339_to_system_time: text options: #({#unit, #millisecond})
+
   // --- Writing ---
   change: issue :: TrackedIssue
       status: status :: TrackedStatus | Nil
@@ -344,11 +485,38 @@ typed Value subclass: Linear
       list :: List -> list;
       _ -> #()
     ]
-    (response ok and: [errors isEmpty]) ifFalse: [^self errors: errors status: status token: token]
+    (response ok and: [errors isEmpty]) ifFalse: [
+      pause := self pauseIn: response
+      ^(self errors: errors status: status token: token) mapError: [:e :: Exception |
+        (pause isNil or: [e kind =/= #resource_error])
+          ifTrue: [e]
+          ifFalse: [
+            FactoryError
+              kind: #resource_error
+              class: #Linear
+              selector: #ask
+              hint: (HostPause tell: (e hint ifNil: [e message]) for: pause)
+          ]
+      ]
+    ]
     (self in: found at: #("data")) match: [
       data :: Dictionary -> Result ok: data;
       _ -> self unreadable
     ]
+
+  /// For how many milliseconds Linear wants no more requests, or nil if it doesn't say that.
+  pauseIn: response :: HTTPResponse -> Integer | Nil =>
+    found := response headers
+      detect: [:pair |
+        #(key, _) := pair
+        key lowercase =:= "retry-after"
+      ]
+      ifNone: [^nil]
+    #(_, value) := found
+    text := value asString
+    (text matchesRegex: "^[0-9]\{1,9}\\z")
+      ifTrue: [(text asInteger min: 3600) * 1000]
+      ifFalse: [nil]
 
   /// The error for what Linear said, which may be nothing but a status.
   errors: errors :: List

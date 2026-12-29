@@ -17,6 +17,14 @@ typed Value subclass: AutomationView
   field: target :: String = ""
   field: trigger :: ScheduleTrigger = ScheduleTrigger new
   field: record :: AutomationRecord = AutomationRecord new
+  /// For one that waits for labels.
+  field: labels :: LabelTrigger = LabelTrigger new
+  /// The entry `linear` of its permission, or that it needs.
+  field: permission :: LabelPermission | Nil = nil
+  /// The issues that it will take later, each with what it waits for.
+  field: waiting :: List(String) = #()
+  /// How many issues had the label before that counted.
+  field: before :: Integer = 0
   /// The most tokens that a run may use, or nil.
   field: tokens :: Integer | Nil = nil
   /// The run that isn't over, by what a person calls it, or nil.
@@ -28,6 +36,17 @@ typed Value subclass: AutomationView
   /// What the operator adds to the permissions file to allow `name`.
   class entryFor: name :: String -> String =>
     "automations: \{{name}: \{tokens: 3M}}"
+
+  /// The same for one that waits for labels.
+  class entryFor: name :: String team: team :: String -> String =>
+    "automations: \{{name}: \{tokens: 3M, linear: \{team: {team}}}}"
+
+  entry -> String =>
+    allowed := self.permission
+    self.labels isEmpty ifTrue: [^AutomationView entryFor: self.name]
+    team := allowed isNil ifTrue: [""] ifFalse: [allowed team]
+    team isEmpty ifFalse: [^AutomationView entryFor: self.name team: team]
+    "issues: \{linear: \{token: LINEAR_API_KEY, team: ENG}}` and `{AutomationView entryFor: self.name team: "ENG"}"
 
   isOn -> Boolean => self.state =:= #on
 
@@ -41,7 +60,7 @@ typed Value subclass: AutomationView
     offAt := record offAt
     head := self.state matchExhaustive: [
       #waits ->
-        "waits for your permission: add `{AutomationView entryFor: self.name}` to {AgentPermissions file} and restart the service";
+        "waits for your permission: add `{self entry}` to {AgentPermissions file} and restart the service";
       #disabled -> "off in the definition";
       #off -> [
         when := offAt isNil ifTrue: [""] ifFalse: [" since {LocalTime of: offAt}"]
@@ -52,7 +71,21 @@ typed Value subclass: AutomationView
     ]
     (#(head) ++ self runs ++ self notes) join: "; "
 
-  times -> String => LocalTime timesOf: self.trigger after: self.now
+  times -> String =>
+    self.labels isEmpty ifTrue: [^LocalTime timesOf: self.trigger after: self.now]
+    allowed := self.permission
+    who := allowed isNil
+      ifTrue: [#("an issue", "")]
+      ifFalse: [
+        #(
+          "an issue of {allowed team}",
+          allowed people isEmpty
+            ifTrue: [""]
+            ifFalse: [" from one of {allowed people size} in `people`"]
+        )
+      ]
+    #(what, from) := who
+    "when {what} gets {self.labels text}{from}"
 
   runs -> List(String) =>
     next := self next
@@ -62,8 +95,27 @@ typed Value subclass: AutomationView
     (next isNil ifTrue: [#()] ifFalse: [#("next {LocalTime of: next}")])
       ++ (last isNil
         ifTrue: [self isOn ifTrue: [#("no run yet")] ifFalse: [#()]]
-        ifFalse: [#("last {LocalTime of: last at} ({task})")]
+        ifFalse: [#("last {self saidOf: last} ({task})")]
       )
+
+  saidOf: key :: AutomationKey -> String =>
+    issue := key issue
+    issue isNil ifTrue: [^LocalTime of: key at]
+    who := key who
+    "{issue}, {who isNil ifTrue: [""] ifFalse: ["label set by {who}, "]}{LocalTime of: key at}"
+
+  /// What became of labels, for one that waits for them.
+  issueNotes -> List(String) =>
+    old := self.before match: [
+      0 -> #();
+      1 ->
+        #("1 open issue had the label before, which doesn't count; set it anew to have it taken");
+      n ->
+        #(
+          "{n} open issues had the label before, which doesn't count; set it anew to have them taken"
+        )
+    ]
+    self.waiting ++ (self.record skipped collect: [:line :: String | "not taken: {line}"]) ++ old
 
   notes -> List(String) =>
     record := self.record
@@ -71,15 +123,26 @@ typed Value subclass: AutomationView
     open := self.open
     trouble := self.trouble
     all := #(
-      open isNil ifTrue: [nil] ifFalse: ["{open} is still open"],
-      trouble isNil ifTrue: [nil] ifFalse: ["a run is due, but can't start yet: {trouble}"],
+      open isNil
+        ifTrue: [nil]
+        ifFalse: [
+          "{open} {(open includesSubstring: " and ") ifTrue: ["are"] ifFalse: ["is"]} still open"
+        ],
+      trouble isNil
+        ifTrue: [nil]
+        ifFalse: [
+          self.labels isEmpty
+            ifTrue: ["a run is due, but can't start yet: {trouble}"]
+            ifFalse: [trouble]
+        ],
       record note,
       changedAt isNil
         ifTrue: [nil]
         ifFalse: ["changed on {LocalTime dateOf: changedAt}: {record changed join: ", "}"],
       (self isOn and: [self.tokens isNil]) ifTrue: ["no token limit for a run"] ifFalse: [nil]
     )
-    all flatMap: [:each :: (String | Nil) | each isNil ifTrue: [#()] ifFalse: [#(each)]]
+    self issueNotes
+      ++ (all flatMap: [:each :: (String | Nil) | each isNil ifTrue: [#()] ifFalse: [#(each)]])
 
   asJson -> Dictionary =>
     last := self.record last
@@ -88,6 +151,9 @@ typed Value subclass: AutomationView
       "state" => self.state asString,
       "target" => self.target,
       "schedule" => self.trigger text,
+      "labels" => self.labels labels,
+      "waiting" => self.waiting,
+      "skipped" => self.record skipped,
       "times" => self times,
       "next" => self next,
       "last" => (last isNil ifTrue: [nil] ifFalse: [last asRecord]),
