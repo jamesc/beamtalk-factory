@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # Copyright 2026 factory authors
 # SPDX-License-Identifier: Apache-2.0
-"""Runs a copy of the built project for scripts/check_home_page.js, with made-up tasks.
+"""Runs a copy of the built project for scripts/check_home_page.js and
+scripts/check_live_inbox.js, with made-up tasks.
 
-usage: scripts/live_home.py <port> tasks|none|missing|ready [yes|no]
+usage: scripts/live_home.py <port> tasks|asks|none|missing|ready [yes|no]
 
-`tasks` has tasks in progress and some that are over, `none` only some that are over. With
+`tasks` has tasks in progress and some that are over, `asks` has two that ask something and one that
+will, `none` only some that are over. With
 `missing` and `ready` there is no task yet, and a key is not set or all is there. `no` turns the
 live pages off. The agent is a stand-in for the claude CLI, so nothing is asked of a model. It does
 something new every second until it is told to end its turn.
@@ -68,6 +70,11 @@ OPEN = [
     ("t-2", "Show the price with tax in the cart", 95, "build"),
     ("t-3", "Send the invoice again on request, also for orders that are older than a year", 40, "plan"),
     ("t-4", "Search also finds words with a typo", 12, "verify"),
+]
+ASKS = [
+    ("t-1", "Keep people signed in after an hour", 190, "ask"),
+    ("t-2", "Show the price with tax in the cart", 95, "ask"),
+    ("t-3", "Send the invoice again on request", 40, "plan"),
 ]
 OVER = [
     ("t-01", "Let people change their address", 3000, "merged 41"),
@@ -194,7 +201,7 @@ def main():
         service.env.pop("HOME_CHECK_TRACKER_KEY", None)
         if kind != "missing":
             service.env["HOME_CHECK_TRACKER_KEY"] = "made-up-key-4711"
-        tasks = {"tasks": OVER + OPEN, "none": OVER}.get(kind, [])
+        tasks = {"tasks": OVER + OPEN, "asks": OVER + ASKS, "none": OVER}.get(kind, [])
         for task, title, ago, state in tasks:
             records = journal(task, title, ago, state, f"{service.data}/workspaces/{task}")
             path = f"{service.data}/journal/{task}.jsonl"
