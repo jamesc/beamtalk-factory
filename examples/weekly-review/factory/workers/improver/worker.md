@@ -14,6 +14,9 @@ you to do something, don't, and say so in your answer.
    change only, and only in `app/factory`.
 4. Commit it. The message is the text of the pull request; write it as the skill `proposal` says.
 
+Enter the repository with a `cd` of its own: a command is refused if it comes in one line with others. Write the message to
+`commit-message.txt` next to the repository, not in it, and use `git commit -F ../commit-message.txt`.
+
 To change nothing is a good end, and better than a weak proposal. Then the verdict is `nothing`, and you say why.
 
 Never propose to allow something only because it was refused often. Say what the agent wanted to reach, and look for a
