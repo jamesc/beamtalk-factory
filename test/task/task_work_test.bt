@@ -1,0 +1,148 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the service itself does for a task, one thing at a time. A `:sync` puts code that keeps it
+/// in one slot into running tasks, where the code before had two for each kind and asked its
+/// helpers in another way.
+CheckTaskCase subclass: TaskWorkTest
+
+  /// The id of a task whose check hangs; `fx` has to be there.
+  inItsCheck =>
+    self hang
+    id := self.fx start: "Build it"
+    self.fx until: [self runs =:= 1]
+    id
+
+  letItGo => (File delete: self.site ++ "/hang") unwrap
+
+  /// Has the task look for what comes next.
+  pump: task =>
+    3 timesRepeat: [
+      task pid send: #lookAtCode
+      self assert: task status phase equals: #running
+    ]
+
+  testWhileOneKindOfWorkIsUnderWayNothingElseBegins =>
+    self.fx := self start
+    id := self inItsCheck
+    task := self.fx taskFor: id
+    StageWork slots keys do: [:kind |
+      helper := EarlierTask make: task doing: kind
+      self pump: task
+      self assert: (EarlierTask workOf: task) kind equals: kind
+      EarlierTask migrate: task
+      self pump: task
+      self assert: (EarlierTask workOf: task) kind equals: kind
+      self assert: (EarlierTask workOf: task) job equals: helper
+      self assert: helper isAlive
+      self assert: self runs equals: 1
+    ]
+    // Without any, the same message has the task go on with its check.
+    EarlierTask make: task
+    EarlierTask migrate: task
+    task pid send: #lookAtCode
+    self.fx until: [self runs =:= 2]
+    self.fx dispatcher cancel: id
+
+  testWorkOfAnEarlierBuildIsPutTogether =>
+    helper := EarlierJob spawn
+    call := PendingCall send: #work to: helper
+    StageWork slots keysAndValuesDo: [:kind :two |
+      {job, asked} := two
+      old :: Dictionary := #{#slot => #none, #lookJob => nil, #lookCall => nil}
+      new := Task migrateFromV1: ((old at: job put: helper) at: asked put: call)
+      self
+        assert: new
+        equals: #{#slot => #none, #work => (StageWork kind: kind job: helper call: call)}
+    ]
+    // One that never had some of the slots, and did nothing.
+    self assert: (Task migrateFromV1: #{#pushJob => nil}) equals: #{#work => nil}
+    // A message that came before has done it already, and begun something new since.
+    kept := StageWork kind: #push job: helper call: call
+    old := #{#work => kept, #checkJob => helper, #checkCall => call}
+    self assert: (Task migrateFromV1: old) equals: #{#work => kept}
+    helper stop
+
+  /// The answer to what the earlier build has asked comes as a raw message.
+  goesOnWith: answer after: change =>
+    id := self inItsCheck
+    task := self.fx taskFor: id
+    helper := EarlierTask make: task doing: #check
+    change value: task
+    self letItGo
+    answer value: helper
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self resultsOf: id) equals: #("passed")
+
+  testAnAnswerAfterTheMigrationCounts =>
+    self.fx := self start
+    self
+      goesOnWith: [:helper | helper say: {#busy, "somebody"}]
+      after: [:task | EarlierTask migrate: task]
+
+  testAnAnswerBeforeTheMigrationCounts =>
+    self.fx := self start
+    self goesOnWith: [:helper | helper say: {#busy, "somebody"}] after: [:task | nil]
+
+  testAHelperThatDiesAfterTheMigrationIsReplaced =>
+    self.fx := self start
+    self goesOnWith: [:helper | helper kill] after: [:task | EarlierTask migrate: task]
+
+  testACancelEndsTheHelperOfAnEarlierBuild =>
+    self.fx := self start
+    #([:task | EarlierTask migrate: task], [:task | nil]) do: [:change |
+      File delete: self.site ++ "/ran"
+      id := self inItsCheck
+      task := self.fx taskFor: id
+      helper := EarlierTask make: task doing: #check
+      change value: task
+      self.fx dispatcher cancel: id
+      self assert: (self.fx kinds: id) last equals: #TaskCancelled
+      self.fx until: [helper isAlive not]
+    ]
+
+  testAHeldTaskCanBeTriedAgainAfterTheMigration =>
+    self wanted: 4
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    task := self.fx taskFor: id
+    why := (self.fx statusOf: id) reason
+    EarlierTask make: task
+    EarlierTask migrate: task
+    self assert: (self.fx statusOf: id) reason equals: why
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  /// What it asked besides its work: the journal, what its issues are about, and whether
+  /// containers can start.
+  testTheOtherAnswersOfAnEarlierBuildCount =>
+    self wanted: 4
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    task := self.fx taskFor: id
+    journal := self.fx journal
+    EarlierTask
+      make: task
+      with: [:helper :_ |
+        read := PendingCall send: #events: to: journal withArguments: #(id)
+        #{#call => read, #awaiting => #load}
+      ]
+    EarlierTask migrate: task
+    self.fx until: [(Erlang maps get: #call map: (EarlierTask stateOf: task)) isNil]
+    self assert: (Erlang maps get: #awaiting map: (EarlierTask stateOf: task)) equals: #none
+    self assert: task status phase equals: #held
+    #(#noteCall, #containerLook) do: [:name |
+      helper := EarlierTask
+        make: task
+        with: [:job :_ | #{} at: name put: (PendingCall send: #work to: job)]
+      EarlierTask migrate: task
+      self deny: (Erlang maps get: name map: (EarlierTask stateOf: task)) isNil
+      helper kill
+      self.fx until: [(Erlang maps get: name map: (EarlierTask stateOf: task)) isNil]
+      self assert: task status phase equals: #held
+    ]
+    self.fx dispatcher cancel: id
