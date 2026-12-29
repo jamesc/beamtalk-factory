@@ -1,0 +1,78 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LiveClient — a WebSocket for the tests, which can also do what no browser does.
+typed Value subclass: LiveClient
+  field: socket :: Dynamic = nil
+  /// The first line of the answer.
+  field: status :: String = ""
+
+  /// Asks for a connection with these headers beside the usual ones.
+  class to: port :: Integer with: headers :: List(String) -> LiveClient =>
+    socket := (Erlang gen_tcp
+      connect: {127, 0, 0, 1}
+      with: port
+      with: #(#binary, {#packet, #raw}, {#active, #false})
+    ) unwrap
+    lines := #(
+      "GET /live/websocket?vsn=2.0.0 HTTP/1.1", "host: localhost", "upgrade: websocket",
+      "connection: Upgrade", "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==",
+      "sec-websocket-version: 13"
+    ) ++ headers
+    Erlang gen_tcp send: socket with: (lines join: "\r\n") ++ "\r\n\r\n"
+    head := ""
+    [head endsWith: "\r\n\r\n"] whileFalse: [
+      head := head ++ (Erlang gen_tcp recv: socket with: 1 with: 5000) unwrap asString unwrap
+    ]
+    self new: #{#socket => socket, #status => head lines first}
+
+  class to: port :: Integer -> LiveClient =>
+    self to: port with: #("origin: http://localhost", "x-login: ann")
+
+  /// Joined to the page at `path`, with the answer read.
+  class joined: port :: Integer at: path :: String -> LiveClient =>
+    client := self to: port
+    _ := client join: path token: "secret"
+    _ := client next
+    client
+
+  join: path :: String token: token :: String -> LiveClient =>
+    self say: "[""1"",""1"",""lv:a"",""phx_join"",\{""url"":""http://localhost{path}"",""session"":""{token}""}]"
+
+  event: name :: String value: value :: String ref: ref :: Integer -> LiveClient =>
+    self say: "[""1"",""{ref}"",""lv:a"",""event"",\{""type"":""form"",""event"":""{name}"",""value"":""{value}""}]"
+
+  /// A frame with a mask of zeros, which leaves the text as it is.
+  say: text :: String -> LiveClient =>
+    size := Erlang erlang byte_size: text
+    head := size < 126
+      ifTrue: [<<129:8, 1:1, size:7, 0:32>>]
+      ifFalse: [
+        size < 65536
+          ifTrue: [<<129:8, 254:8, size:16, 0:32>>]
+          ifFalse: [<<129:8, 255:8, size:64, 0:32>>]
+      ]
+    Erlang gen_tcp send: self.socket with: (Binary fromIolist: #(head, text))
+    self
+
+  read: count :: Integer -> Binary =>
+    count =:= 0 ifTrue: [^<<>>]
+    (Erlang gen_tcp recv: self.socket with: count with: 5000) unwrap
+
+  /// The next message, or the code with which the server closes.
+  next -> Dynamic =>
+    head := self read: 2
+    kind := (head byteAt: 0) bitAnd: 15
+    size := (head byteAt: 1) match: [
+      126 -> Erlang binary decode_unsigned: (self read: 2);
+      127 -> Erlang binary decode_unsigned: (self read: 8);
+      n -> n
+    ]
+    body := self read: size
+    kind =:= 8 ifTrue: [^Erlang binary decode_unsigned: (Erlang binary part: body with: 0 with: 2)]
+    (Json parse: body asString unwrap) unwrap
+
+  /// Ends it without a word.
+  cut -> LiveClient =>
+    Erlang gen_tcp close: self.socket
+    self

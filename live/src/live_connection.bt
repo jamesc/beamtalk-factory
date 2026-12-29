@@ -1,0 +1,201 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LiveConnection — the server's end of one WebSocket, in the process that the server made for it.
+///
+/// It checks what the browser sends, starts the page, and passes messages on in both directions.
+/// If the page crashes, it tells the client, which then asks for a new one. If this process ends,
+/// however that happens, the page ends too.
+typed Value subclass: LiveConnection
+  field: door :: LiveDoor
+  /// Asks the host again who it is. A block, since a crash report shows neither the headers
+  /// of the request nor the login's cookie then.
+  field: admitted :: Block(Result(String, String))
+  field: who :: String = ""
+  field: page :: LivePage | Nil = nil
+  field: pageRef :: Reference | Nil = nil
+  /// The client's message that asked for the page, without the token that was in it.
+  field: join :: ClientMessage | Nil = nil
+  /// How many messages may come now, in thousandths, and when that was so.
+  field: credit :: Integer = 0
+  field: creditAt :: Integer = 0
+
+  class open: ws :: WebSocketHandle
+      request: request :: HTTPRequest
+      door: door :: LiveDoor -> LiveConnection =>
+    limits := door limits
+    new := self new: #{
+      #door => door,
+      #admitted => [door admit: request],
+      #credit => limits messagesPerSecond * 3000,
+      #creditAt => self nowMs
+    }
+    who := new admitted value match: [
+      Result ok: who -> who;
+      Result error: _ -> ^new close: 1008 on: ws
+    ]
+    hasPlace := [door places enter: Pid current for: who most: limits pagesEach]
+      on: Error
+      do: [:_ | false]
+    hasPlace ifFalse: [^new close: 1013 on: ws]
+    self remind: #noJoin after: limits joinMs
+    self remind: #check after: limits checkMs
+    self remind: #old after: limits ageMs
+    new withWho: who
+
+  class remind: what :: Symbol after: ms :: Integer -> Nil =>
+    Timer send: {#live, what} to: Pid current after: ms
+    nil
+
+  /// It never goes back, as the time of day can.
+  class nowMs -> Integer => Erlang erlang monotonic_time: #millisecond
+
+  close: code :: Integer on: ws :: WebSocketHandle -> LiveConnection =>
+    _ := ws close: code
+    self
+
+  send: text :: String on: ws :: WebSocketHandle -> LiveConnection =>
+    _ := ws sendText: text
+    self
+
+  onText: text :: String ws: ws :: WebSocketHandle -> LiveConnection =>
+    self try: [self read: text on: ws] on: ws
+
+  /// What `step` answers. An error in it ends the connection here, with 1011, and the client comes
+  /// back: `http` would log all that the process holds, and that has the headers of the request.
+  try: step :: Block(LiveConnection) on: ws :: WebSocketHandle -> LiveConnection =>
+    step
+      on: Error
+      do: [:e |
+        Logger error: "live: a connection ends with {e class name}"
+        self close: 1011 on: ws
+      ]
+
+  read: text :: String on: ws :: WebSocketHandle -> LiveConnection =>
+    (Erlang erlang byte_size: text) > self.door limits messageBytes
+      ifTrue: [^self close: 1009 on: ws]
+    paid := self pay
+    paid credit < 0 ifTrue: [^paid close: 1008 on: ws]
+    (ClientMessage in: text) match: [
+      Result ok: message -> paid take: message on: ws;
+      Result error: _ -> paid close: 1007 on: ws
+    ]
+
+  onBinary: _data :: Binary ws: ws :: WebSocketHandle -> LiveConnection =>
+    self close: 1003 on: ws
+
+  /// With one message less to come.
+  pay -> LiveConnection =>
+    now := LiveConnection nowMs
+    each := self.door limits messagesPerSecond
+    earned := self.credit + (now - self.creditAt) * each
+    self withCredit: (earned min: each * 3000) - 1000 |> withCreditAt: now
+
+  take: message :: ClientMessage on: ws :: WebSocketHandle -> LiveConnection =>
+    message event match: [
+      "heartbeat" -> self send: (message ok: #{}) on: ws;
+      "phx_join" -> self join: message on: ws;
+      "event" -> self pass: message;
+      "phx_leave" -> self leave send: (message ok: #{}) on: ws;
+      _ -> self
+    ]
+
+  join: message :: ClientMessage on: ws :: WebSocketHandle -> LiveConnection =>
+    alone := self leave
+    (message topic startsWith: "lv:")
+      ifFalse: [^alone send: (message refused: "unauthorized") on: ws]
+    // The login may be gone since the last check.
+    self isStillAdmitted ifFalse: [^alone close: 1008 on: ws]
+    (self.door accepts: (message textAt: "session") for: self.who)
+      ifFalse: [^alone send: (message refused: "stale") on: ws]
+    page := self.door pageAt: message path for: self.who
+    page isNil ifTrue: [^alone send: (message refused: "unauthorized") on: ws]
+    ref := page monitor
+    bare := message bare
+    page open: Pid current ref: bare!
+    alone withPage: page |> withPageRef: ref |> withJoin: bare
+
+  /// Without its page.
+  leave -> LiveConnection =>
+    page := self.page
+    page isNil ifTrue: [^self]
+    ref := self.pageRef
+    ref isNil ifFalse: [ref demonitor]
+    page stop!
+    self withPage: nil |> withPageRef: nil |> withJoin: nil
+
+  pass: message :: ClientMessage -> LiveConnection =>
+    page := self.page
+    page isNil ifTrue: [^self]
+    page got: (message textAt: "event") with: message values ref: message bare!
+    self
+
+  onInfo: message :: Object ws: ws :: WebSocketHandle -> LiveConnection =>
+    self try: [self got: message on: ws] on: ws
+
+  got: message :: Object on: ws :: WebSocketHandle -> LiveConnection =>
+    message match: [
+      {#livePage, pid, diff, asked} -> self show: diff from: pid for: asked on: ws;
+      {#live, #noJoin} -> self.join isNil ifTrue: [self close: 1008 on: ws] ifFalse: [self];
+      {#live, #check} -> self checkOn: ws;
+      // Another code than 1000, for which the client doesn't come back.
+      {#live, #old} -> self close: 1012 on: ws;
+      {#DOWN, ref, _, _, _} -> ref =:= self.pageRef ifTrue: [self pageEndedOn: ws] ifFalse: [self];
+      _ -> self
+    ]
+
+  /// What `asked` waits for gets an answer: the first one with the difference, as the client
+  /// shows that at once, and the others with none.
+  show: diff :: Dictionary(String, Object)
+      from: pid :: Pid
+      for: asked :: List(ClientMessage)
+      on: ws :: WebSocketHandle -> LiveConnection =>
+    page := self.page
+    join := self.join
+    (page isNil or: [join isNil]) ifTrue: [^self]
+    // It can be from a page that was left.
+    page pid =:= pid ifFalse: [^self]
+    asked isEmpty
+      ifTrue: [
+        self
+          send: (ClientMessage event: "diff" with: diff on: join topic join: join joinRef ref: nil)
+          on: ws
+      ]
+      ifFalse: [
+        first := asked first
+        answer := first event =:= "phx_join"
+          ifTrue: [#{"rendered" => diff, "liveview_version" => LiveAssets clientVersion}]
+          ifFalse: [#{"diff" => diff}]
+        self send: (first ok: answer) on: ws
+        asked rest do: [:each :: ClientMessage | self send: (each ok: #{}) on: ws]
+      ]
+    page taken!
+    self
+
+  /// The client asks for a new one after this.
+  pageEndedOn: ws :: WebSocketHandle -> LiveConnection =>
+    join := self.join
+    alone := self withPage: nil |> withPageRef: nil
+    join isNil ifTrue: [^alone]
+    text := ClientMessage
+      event: "phx_error"
+      with: #{}
+      on: join topic
+      join: join joinRef
+      ref: join joinRef
+    alone send: text on: ws
+
+  /// Whether who began it would be let in now.
+  checkOn: ws :: WebSocketHandle -> LiveConnection =>
+    LiveConnection remind: #check after: self.door limits checkMs
+    self isStillAdmitted ifTrue: [self] ifFalse: [self close: 1008 on: ws]
+
+  isStillAdmitted -> Boolean =>
+    self.admitted value match: [
+      Result ok: who -> who =:= self.who;
+      Result error: _ -> false
+    ]
+
+  onClose: _reason :: Object -> Object =>
+    _ := self leave
+    nil
