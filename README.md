@@ -908,14 +908,14 @@ takes all that ended in that time, up to 500, `--since 2026-12-21` or `--since 2
 
 Worth a look: what at least 2 of these tasks have in common
   1. The check `just ci-changed` sent work back in 3 tasks (42 ENG-287, 44
-     ENG-301, 46 ENG-315). 2.3M tokens were used after that
+     ENG-301, 46 ENG-315). The tries after that used 2.3M tokens
        3 times: "error: unused variable `path`"
        1 time: "2 tests failed: export_test, csv_test"
   2. The review found something (verify), which sent work back in 2 tasks (44
-     ENG-301, 46 ENG-315). 1.1M tokens were used after that
+     ENG-301, 46 ENG-315). The tries after that used 1.1M tokens
        2 times: "The export drops the last line"
   3. The foreman's check after code sent work back in 2 tasks (43 ENG-294, 44
-     ENG-301). 1M tokens were used after that
+     ENG-301). The tries after that used 1M tokens
        2 times: "Point 3 of the plan is missing"
   4. 6 tasks waited for you, 34 h in all. 31 h of it was for "push"
   5. coder was not allowed `just fmt` in 5 tasks (41 ENG-280, 42 ENG-287, 44
