@@ -2,7 +2,8 @@
 
 The design for BT-7424. Facts about other services are from their own pages, read on 2026-12-29 ([sources](#sources)). It was decided to
 take web push, with an Android phone and Chrome first, and to have only "Willow needs you" on the lock screen. Built so far: steps 1a and 1b. How to use it is in the README, under
-[Messages to your phone](../README.md#messages-to-your-phone). Nothing was tried on a real phone yet.
+[Messages to your phone](../README.md#messages-to-your-phone). The test message was tried with one Android
+phone and Chrome, on 2026-12-29, and arrived. Whether messages stay reliable over days and with the phone asleep is still open.
 
 ## The recommendation
 
