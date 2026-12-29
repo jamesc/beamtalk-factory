@@ -205,7 +205,7 @@ print("got", got)
 assert got > 500000' || result=1
   wait $! || result=1
   # What the machine itself refuses, it refuses at once.
-  ip netns exec elsewhere timeout 2 bash -c 'exec 3<>/dev/tcp/192.168.77.1/9' || [ $? = 1 ] || result=1
+  ip netns exec elsewhere timeout 2 bash -c '! exec 3<>/dev/tcp/192.168.77.1/9' || result=1
   ip netns del elsewhere
   return $result
 }
