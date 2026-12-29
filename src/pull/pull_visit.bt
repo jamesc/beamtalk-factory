@@ -5,6 +5,11 @@
 ///
 /// It looks at the last commit there is, also if that is not the task's.
 ///
+/// **What it looks at** is in `waitFor`. That it was merged, closed or rewritten is always seen.
+/// What else the host wants before a merge counts only if it looks at everything, since the host
+/// doesn't say to which part that belongs. A conflict without any check counts for the pipeline as
+/// well: the host begins none then, and that must not pass for a pull request that has no checks.
+///
 /// **Who is heard.** Only what people wrote who may write to the repository, and bots that the
 /// operator lists. All else counts as if it weren't there, but the verdict says how much it was.
 ///
@@ -30,6 +35,8 @@ typed Value subclass: PullVisit
   field: handsOver :: Boolean = true
   /// What comes next if it is not green; see `AwaitPull`.
   field: next :: String = ""
+  /// Which of `PullRequestCheck conditions` count.
+  field: waitFor :: List(String) = #("pipeline", "review", "no-conflict")
 
   /// So many logs, threads and reviews an agent gets at once, and so much of each comment.
   class maxLogs -> Integer => 5
@@ -76,27 +83,36 @@ typed Value subclass: PullVisit
     ]
     {here judgeOpen: found isOurs: isOurs token: token, here}
 
+  isFor: condition :: String -> Boolean => self.waitFor includes: condition
+
+  isForAll -> Boolean =>
+    PullRequestCheck conditions allSatisfy: [:c :: String | self isFor: c]
+
   judgeOpen: found :: PullLook isOurs: isOurs :: Boolean token: token :: String -> PullVerdict =>
-    found conflict =:= #yes ifTrue: [
+    hasPipeline := self isFor: "pipeline"
+    checks := hasPipeline ifTrue: [found checks] ifFalse: [#()]
+    isInTheWay := (self isFor: "no-conflict") or: [hasPipeline and: [checks isEmpty]]
+    (isInTheWay and: [found conflict =:= #yes]) ifTrue: [
       ^self
         red: "is in conflict with {PushOffer plain: found base}"
         with: #{#notes => (self notesFor: found isOurs: isOurs token: token)}
     ]
-    found conflict =:= #unknown
+    (isInTheWay and: [found conflict =:= #unknown])
       ifTrue: [^self waiting: "whether it is in conflict with its target branch is not known yet"]
-    checks := found checks
     open := checks reject: [:c :: PullCheck | c hasResult]
     open isEmpty ifFalse: [
       why := "{self.pull url}: {open size} of {checks size} checks have no result yet: {self namesOf: open}"
       runs := found openJobs > 0 or: [open anySatisfy: [:c :: PullCheck | c state =:= #running]]
       ^PullVerdict waiting: why |> withNow: "{why}{self progressOf: found}" |> withIsRunning: runs
     ]
-    (checks isEmpty and: [Time nowMs - self.since < self.settleMs])
+    (hasPipeline and: [checks isEmpty and: [Time nowMs - self.since < self.settleMs]])
       ifTrue: [^self waiting: "no check has begun yet"]
     failed := checks select: [:c :: PullCheck | c hasFailed]
     again := self startedAgain: failed token: token
     again isEmpty ifFalse: [^self waiting: "{self namesOf: again} never began and is run again"]
-    talk := (self.push forge talkAt: self.pull url token: token) unwrap
+    talk := (self isFor: "review")
+      ifTrue: [(self.push forge talkAt: self.pull url token: token) unwrap]
+      ifFalse: [PullTalk new]
     {heard, leftOut} := self heardIn: talk token: token
     threads := heard threads select: [:t :: PullThread | self isNew: (self keyOf: t)]
       |> take: PullVisit maxThreads
@@ -104,12 +120,12 @@ typed Value subclass: PullVisit
       |> take: PullVisit maxThreads
     (failed isEmpty and: [threads isEmpty and: [reviews isEmpty]]) ifTrue: [
       left := self leftOf: heard at: found commit token: token
-      (left isEmpty and: [found holds isNotEmpty])
+      (left isEmpty and: [self isForAll and: [found holds isNotEmpty]])
         ifTrue: [^self waiting: found holds |> withLeftOut: leftOut]
       left isEmpty ifTrue: [
         ^PullVerdict new: #{
           #result => #green,
-          #why => "{self.pull url} is green",
+          #why => "{self.pull url} is green{self whatWasSeen}",
           #leftOut => leftOut
         }
       ]
@@ -163,6 +179,13 @@ typed Value subclass: PullVisit
 
   next -> String =>
     self.next isEmpty ifTrue: ["the work goes on with that"] ifFalse: [self.next]
+
+  /// What a person has to know if not everything was looked at.
+  whatWasSeen -> String =>
+    self isForAll ifTrue: [^""]
+    words := #{"pipeline" => "its pipeline", "review" => "its review", "no-conflict" => "conflicts"}
+    seen := PullRequestCheck conditions select: [:c :: String | self isFor: c]
+    " (only {(seen collect: [:c :: String | words at: c]) join: " and "} looked at)"
 
   waiting: why :: String -> PullVerdict =>
     PullVerdict waiting: "{self.pull url}: {why}"
