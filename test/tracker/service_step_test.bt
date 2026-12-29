@@ -1,0 +1,116 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the three kinds of steps that the service does itself have in common.
+TestCase subclass: ServiceStepTest
+  field: factory = nil
+
+  setUp =>
+    root := FactoryTreeFixture create: FactoryTreeFixture newBase
+    FactoryTreeFixture
+      write: root
+      file: "factory.yaml"
+      text: (FactoryTreeFixture lines: #(
+        "schemaVersion: ""0.2.0""", "name: one", "repositories:", "  - owner: acme",
+        "    name: app", "secrets: [STEP_TEST_KEY]", "workerDefaults:", "  harness:",
+        "    type: claude-code", "    model: m", "blueprint:", "  worker: foreman", "  start:",
+        "    to: push", "  stages:", "    push:", "      worker: pusher", "      prompt: Push.",
+        "      to: build", "    build:", "      worker: leader", "      to: end", "      start:",
+        "        to: note", "      stages:", "        note:", "          worker: clerk",
+        "          prompt: Note.", "          to: look", "        look:",
+        "          worker: looker", "          prompt: Look.", "          to: end"
+      )
+      )
+    #{
+      "pusher" => PushStep harness,
+      "clerk" => TrackerStep harness,
+      "looker" => LookStep harness,
+      "leader" => PushStep harness
+    }
+      keysAndValuesDo: [:name :harness |
+        FactoryTreeFixture
+          write: root
+          file: "workers/{name}/worker.md"
+          text: "---\ndescription: d\nharness:\n  type: {harness}\n---\nDoes it."
+      ]
+    made := [(FactoryResolver resolve: (FactoryLoader read: root)) unwrap]
+      ensure: [File deleteAll: root]
+    self.factory := made
+    self
+
+  /// Settings with everything that the three need; `token` is what all of them use.
+  settings: token =>
+    FactorySettings new: #{
+      #root => "/r",
+      #data => "/d",
+      #permissions => (AgentPermissions new: #{
+        #pushes => #{"acme/app" => (PushPermission new: #{#token => token})},
+        #tracker => (TrackerPermission new: #{#token => token, #team => "ENG"})
+      }
+      )
+    }
+
+  push: worker with: settings =>
+    PushStep of: worker in: self.factory task: "t-1" settings: settings
+
+  note: worker with: settings =>
+    TrackerStep of: worker in: self.factory task: "t-1" settings: settings
+
+  look: worker with: settings =>
+    LookStep of: worker in: self.factory task: "t-1" run: nil settings: settings
+
+  testEachIsForItsOwnWorkersOnly =>
+    all := self settings: "STEP_TEST_TOKEN"
+    self assert: (self push: "pusher" with: all) unwrap repository equals: "acme/app"
+    self assert: (self note: "clerk" with: all) unwrap permission team equals: "ENG"
+    self assert: (self look: "looker" with: all) unwrap repository equals: "acme/app"
+    #("clerk", "foreman", "nobody")
+      do: [:name | self assert: (self push: name with: all) equals: nil]
+    #("pusher", "foreman", "nobody") do: [:name |
+      self assert: (self note: name with: all) equals: nil
+      self assert: (self look: name with: all) equals: nil
+    ]
+    self assert: (PushStep of: "pusher" in: nil task: "t-1" settings: all) equals: nil
+
+  /// The operator's file may have changed since the definition was loaded.
+  testNoneStartsIfTheDefinitionNamesATokenOfTheService =>
+    same := self settings: "STEP_TEST_KEY"
+    #(self push: "pusher" with: same, self note: "clerk" with: same, self look: "looker" with: same)
+      do: [:made | self assert: made error equals: (FactoryCheck tokenRefusal: "STEP_TEST_KEY")]
+
+  testWithoutPermissionItSaysWhichAgentAndWhy =>
+    none := FactorySettings new: #{
+      #root => "/r",
+      #data => "/d",
+      #permissions => AgentPermissions new
+    }
+    #(
+      {
+        self push: "pusher" with: none,
+        "agent 'pusher': factory-push needs the operator's permission"
+      },
+      {self note: "clerk" with: none, "agent 'clerk': the operator's permissions are older"},
+      {
+        self look: "looker" with: none,
+        "agent 'looker': factory-review needs the operator's permission"
+      }
+    )
+      do: [:each |
+        {made, start} := each
+        self assert: (made error take: start size) equals: start
+      ]
+
+  testItsWorkerLeadsNothing =>
+    self assert: (ServiceStep leadersIn: self.factory) equals: #("foreman", "foreman", "leader")
+    found := PushStep
+      problemsIn: self.factory
+      permissions: (self settings: "STEP_TEST_TOKEN") permissions
+      forges: CodeForges new
+    #(only) := found
+    {worker, why} := only
+    self
+      assert: worker name
+      equals: "leader"
+    self
+      assert: why
+      equals: "factory-push is no agent, so its worker can't lead a blueprint or a stage with stages, or do a task by itself"
