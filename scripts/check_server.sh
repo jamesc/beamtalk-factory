@@ -151,6 +151,24 @@ T
   systemctl enable -q --now neighbour neighbour-docker
 }
 
+# Tools that the server has for itself: Ubuntu's Rust and `just`.
+own_tools() {
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends rustc cargo just
+}
+
+agents_have_their_own() {
+  as_agent 'for name in rustup rustc cargo cargo-nextest cargo-binstall just; do
+      [ "$(command -v $name)" = "$HOME/.cargo/bin/$name" ] || { echo "$name: $(command -v $name)"; exit 1; }
+    done
+    cd /tmp && cargo --version && cargo nextest --version && just --version &&
+      for name in erl mise; do [ "$(readlink -f "$(command -v $name)")" = /usr/local/bin/mise ] || { echo "$name isn'"'"'t"; exit 1; }; done'
+}
+
+stopped_in_rust() { # a setup that ended while rustup got the first Rust: its commands are there, no Rust is
+  rm -rf /srv/factory/home/.rustup /var/lib/factory-server/tools
+  factory-server --yes setup && agents_have_their_own
+}
+
 # What isn't the factory's, to compare: packages with their versions, package sources, units, users.
 state() {
   { cat /var/lib/factory-server/packages 2>/dev/null || true; dpkg-query -W; } | awk 'NF == 1 { ours[$1]; next } !($1 in ours)'
@@ -245,6 +263,7 @@ first() {
   apt-get install -y -q python3 nftables >/dev/null 2>&1
   repositories
   neighbour
+  own_tools >/tmp/own.log 2>&1 || { tail /tmp/own.log; exit 1; }
   echo "== look"
   state >/root/state.before
   check "look" $TEST/factory/server/factory-server look
@@ -255,6 +274,10 @@ first() {
   check "the service runs and answers" answers
   check "the agent's real program starts as the user" factory-server run claude --version
   check "the tools are there" as_agent "cd /tmp && erl -noshell -eval 'halt().' && just --version && gh --version && node -e 0"
+
+  check "they are the agents' own, whatever the server has" agents_have_their_own
+  check "the server's own are as they were" dpkg -V rustc cargo just
+  check "a setup that stopped at Rust goes on" stopped_in_rust
 
   echo "== the neighbour"
   check "nothing of the server was changed" diff /root/state.before <(state)
