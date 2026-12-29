@@ -1,0 +1,129 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The log of an agent that is still at work, on a page that changes by itself.
+TestCase subclass: SessionLivePageTest
+  field: fx = nil
+  field: app = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.fx write: "t-1" events: (self.fx running: "Mend it" turns: 1)
+    self.app := Dashboard spawnWith: #{
+      #wanted => 0,
+      #journalDir => self.fx journalDir,
+      #dispatcher => self.fx dispatcher,
+      #isLive => true
+    }
+    self
+
+  tearDown =>
+    self.app stop
+    self.fx close
+    self
+
+  log => SessionLog run: "foreman-1" task: "t-1" in: self.fx base
+
+  /// Adds `text` to the file as it is.
+  write: text =>
+    File mkdirAll: self log directory
+    File appendAll: self log path contents: text
+
+  keep: entries => self write: ((entries collect: [:e | "{e line}\n"]) join: "")
+
+  says: text => SessionEntry new: #{#kind => #says, #text => text}
+
+  words: from to: last =>
+    (from to: last) asList collect: [:n | self says: "word{n}."]
+
+  path => "/tasks/t-1/sessions/{self log name}"
+
+  host => DashboardHost new: #{#app => self.app}
+
+  page => self host pageAt: self path for: ""
+
+  /// All that a browser has after the next look.
+  look: page =>
+    page look
+    page html
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  hasNot: html any: parts =>
+    parts do: [:part | (html includesSubstring: part) ifTrue: [self fail: "{part} is in {html}"]]
+
+  testItGrows =>
+    page := self page
+    self has: page html all: #("Log of foreman", "no entries yet")
+    self keep: #(
+      (self says: "One."),
+      (SessionEntry new: #{#kind => #step, #tool => "Bash", #text => "ls", #key => 1})
+    )
+    html := self look: page
+    self has: html all: #("One.", "$ ls", "id=""e-2""")
+    self hasNot: html any: #("no entries yet")
+    // The half of a line is not lost, and what came of a step goes to it.
+    line := (SessionEntry new: #{#kind => #result, #key => 1, #lines => #("fíle")}) line ++ "\n"
+    self write: (line take: 30)
+    self assert: (self look: page) equals: html
+    self write: (line drop: 30)
+    self has: (self look: page) all: #("$ ls</code></div><pre>fíle</pre>")
+    page stop
+
+  testWhatOneReadsStaysWhenANewPartBegins =>
+    self keep: (self words: 1 to: 199)
+    page := self page
+    self has: page html all: #("word1.", "word199.")
+    self keep: (self words: 200 to: 250)
+    self has: (self look: page) all: #("word1.", "word250.")
+    self keep: (self words: 251 to: 401)
+    html := self look: page
+    self has: html all: #("word201.", "word401.", "?at=200#e-200"">Earlier entries")
+    self hasNot: html any: #("word200.")
+    page stop
+
+  testAFileThatWasCutBeginsAnew =>
+    self keep: (self words: 1 to: 9)
+    page := self page
+    File writeAll: self log path contents: ""
+    self keep: #((self says: "Anew."))
+    html := self look: page
+    self has: html all: #("Anew.")
+    self hasNot: html any: #("word1.")
+    page stop
+
+  testARunWithoutALogSaysSo =>
+    html := RawHttp
+      send: "GET {self path}"
+      headers: #("Host: 127.0.0.1:{self.app port}")
+      body: ""
+      to: self.app port
+    self has: html all: #("This agent has no log yet.", "http-equiv=""refresh""")
+    self hasNot: html any: #("phx-hook")
+
+  testATaskThatWasDeleted =>
+    page := self page
+    File deleteAll: self.fx journalDir
+    page readHead: self.app context
+    self has: page html all: #("This task is not there any more")
+    page stop
+
+  testOnlyWhereThereIsSuchAPage =>
+    #("/tasks/t-1/sessions/nope", "/tasks/t-9/sessions/{self log name}", "/tasks/t-1/sessions")
+      do: [:path | self assert: (self host pageAt: path for: "") isNil]
+
+  testThePageWithAndWithoutAConnection =>
+    self keep: #((self says: "One."))
+    get := [:path |
+      RawHttp
+        send: "GET {path}"
+        headers: #("Host: 127.0.0.1:{self.app port}")
+        body: ""
+        to: self.app port
+    ]
+    html := get value: self path
+    self has: html all: #("phx-hook=""Log""", "One.", "<noscript><meta http-equiv=""refresh""")
+    self hasNot: (get value: "{self path}?part=1") any: #("phx-hook", "<script")
+    self.fx write: "t-1" events: #((JournalEvent taskFailed: "it broke"))
+    self hasNot: (get value: self path) any: #("phx-hook", "<script", "http-equiv")
