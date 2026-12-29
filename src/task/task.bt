@@ -255,6 +255,8 @@ typed Server subclass: Task
   state: keepsToDoList :: Boolean = false
   /// Its run was told to end, since the turn goes far over the budget.
   state: cutting :: Boolean = false
+  /// The turn is being ended since a person paused the task at once.
+  state: pausing :: Boolean = false
   /// The dispatcher knows that the model has answered this run.
   state: modelSeen :: Boolean = false
   /// Who waits to hear what became of what they asked for. Read it with `waiting`.
@@ -522,6 +524,8 @@ typed Server subclass: Task
   /// Nothing else is allowed with it: whatever comes next can hold the task as ever.
   goOnFromStop: waiter :: ReplyTo by: asker :: Asker | Nil -> Nil =>
     self let: waiter wait: #stop
+    // The run that was ended for it is no failed attempt.
+    self talk stopsNow ifTrue: [self.allowed := true]
     self unhold
     self.outbox := self.outbox add: (JournalEvent stopEnded: "went on" by: asker)
     self load
@@ -531,9 +535,23 @@ typed Server subclass: Task
   /// `waiter` hears after what it stops, once that is on disk, or why it can't be recorded. A
   /// second wish is taken for the first.
   stopFor: waiter :: ReplyTo by: asker :: Asker -> Nil =>
+    self stopFor: waiter by: asker now: false
+
+  /// With `now`, what runs is ended for it; see `stopNow`.
+  stopFor: waiter :: ReplyTo by: asker :: Asker now: now :: Boolean -> Nil =>
     (self isWriting: #StopEnded) ifTrue: [^self refuse: waiter selector: #stop: because: self busy]
-    onTheWay := self isWriting: #StopAsked
-    self talk stop isNil ifFalse: [
+    (now and: [self isHeld and: [(self isHeldFor: #stop) not]]) ifTrue: [
+      ^self
+        refuse: waiter
+        selector: #stop:
+        because: "task {self.taskId} is stuck and needs you, so nothing of it runs"
+    ]
+    onTheWay := self.outbox anySatisfy: [:e :: JournalEvent |
+      e kind =:= #StopAsked and: [now not or: [e data includesKey: "now"]]
+    ]
+    talk := self talk
+    isKnown := talk stop notNil and: [now not or: [talk stopsNow or: [self isHeldFor: #stop]]]
+    isKnown ifTrue: [
       waiter reply: self stopsAfter
       ^nil
     ]
@@ -541,7 +559,25 @@ typed Server subclass: Task
     why isNil ifFalse: [^self refuse: waiter selector: #stop: because: why]
     self let: waiter wait: #stop
     onTheWay ifTrue: [^nil]
-    self write: (JournalEvent stopAsked: (self stage ifNil: [""]) by: asker)
+    stage := self stage ifNil: [""]
+    self write: (now
+      ifTrue: [JournalEvent stopNowAsked: stage by: asker]
+      ifFalse: [JournalEvent stopAsked: stage by: asker]
+    )
+
+  /// Ends the turn, the check or the wait for a pull request that is under way; `retry` begins it
+  /// again. A push or a change of an issue that has begun comes to its end first.
+  stopNow -> Nil =>
+    walk := self.walk
+    (walk notNil and: [walk isAtStop]) ifFalse: [^nil]
+    // Not without a check: it also forgets the activity, which has the tokens of a turn.
+    work := self work
+    (work notNil and: [#(#check, #result) includes: work kind]) ifTrue: [self stopWork]
+    self stopPull
+    (self.run isNil or: [self.asked isNil or: [self isCutting]]) ifTrue: [^nil]
+    self.pausing := true
+    self.run cancel!
+    nil
 
   /// `waiter` hears true once that is on disk, or false if nobody wanted it to stop.
   withdrawStopFor: waiter :: ReplyTo by: asker :: Asker -> Nil =>
@@ -754,13 +790,18 @@ typed Server subclass: Task
   stopsAfter -> String =>
     stage := self stage
     stage isNil ifTrue: [^"before its first stage"]
+    after := self talk stopsNow ifTrue: ["in"] ifFalse: ["after"]
     self openedGate isNil
-      ifTrue: ["after stage '{stage}'"]
-      ifFalse: ["after stage '{stage}', once its question is answered"]
+      ifTrue: ["{after} stage '{stage}'"]
+      ifFalse: ["{after} stage '{stage}', once its question is answered"]
 
   /// The wish, or that it is gone, is on disk.
   stopRecorded: event :: JournalEvent -> Nil =>
+    // One to pause at once follows a plain one. Its record is the answer to both.
+    (event kind =:= #StopAsked and: [self isWriting: #StopAsked]) ifTrue: [^nil]
     self tell: #stop said: (event kind =:= #StopAsked ifTrue: [self stopsAfter] ifFalse: [true])
+    (event data includesKey: "now") ifTrue: [self stopNow]
+    nil
 
   /// Records what a person answered, and goes on. `event` is the id of the
   /// `GateOpened` that they saw, or nil for whichever is open. `waiter` hears
@@ -1184,7 +1225,7 @@ typed Server subclass: Task
 
   run: runId :: String finished: result :: RunOutcome -> Nil =>
     (self isCurrent: runId) ifFalse: [^nil]
-    cut := self isCutting and: [result status =:= #cancelled]
+    cut := (self isCutting or: [self isPausing]) and: [result status =:= #cancelled]
     cut ifTrue: [^self wasCut: runId]
     self.outcome := self.asked isNil ifTrue: [nil] ifFalse: [result]
     self dropRun
@@ -1192,19 +1233,22 @@ typed Server subclass: Task
     result status =:= #cannotResume ifFalse: [self.allowed := false]
     self pump
 
-  /// The turn was ended for its tokens, unless it was over by itself just before. What it used is
-  /// recorded, and then nothing is left for another, unless a person has given more by now: the
-  /// next run goes on in the same session.
+  /// The turn was ended for its tokens, or as a person paused the task, unless it was over by
+  /// itself just before. What it used is recorded, and then nothing is left for another, unless a
+  /// person has given more by now: the next run goes on in the same session.
   wasCut: runId :: String -> Nil =>
     asked := self.asked
     activity := self.activity
+    isPaused := self isPausing
     self dropRun
     used := activity match: [
       a :: AgentActivity -> a used;
       _ -> nil
     ]
     (asked isNil or: [used isNil]) ifTrue: [^self pump]
-    event := JournalEvent turnCut: runId usage: used asUsage
+    event := isPaused
+      ifTrue: [JournalEvent turnPaused: runId usage: used asUsage]
+      ifFalse: [JournalEvent turnCut: runId usage: used asUsage]
     self write: (self isBlueprint
       ifTrue: [event asked: asked purpose stage: asked stage]
       ifFalse: [event]
@@ -1320,12 +1364,17 @@ typed Server subclass: Task
   isFarOver: activity :: AgentActivity | Nil -> Boolean =>
     used := activity isNil ifTrue: [nil] ifFalse: [activity used]
     budget := self budget
-    (used isNil or: [budget isNil or: [self.asked isNil or: [self isCutting]]]) ifTrue: [^false]
+    isEnding := self isCutting or: [self isPausing]
+    (used isNil or: [budget isNil or: [self.asked isNil or: [isEnding]]]) ifTrue: [^false]
     budget isFarOverWith: used count
 
   /// One that an earlier build made has no such field.
   isCutting -> Boolean =>
     (self hasField: #cutting) ifTrue: [self.cutting] ifFalse: [false]
+
+  /// As `isCutting`.
+  isPausing -> Boolean =>
+    (self hasField: #pausing) ifTrue: [self.pausing] ifFalse: [false]
 
   check: job :: Pid does: activity :: CheckActivity -> Nil =>
     work := self work
@@ -3090,6 +3139,7 @@ typed Server subclass: Task
     self.asked := nil
     self.ending := false
     self.cutting := false
+    self.pausing := false
     self.activity := nil
     nil
 
