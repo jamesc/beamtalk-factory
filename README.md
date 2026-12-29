@@ -1425,8 +1425,9 @@ reads: [acme/skills]        # besides the repositories below `push`; [] for none
 has them. Look through them before you add them. The file is read when the service starts.
 
 - **`keys`** is for each name of a variable in the definition: under `secrets`, for the login of an agent program, for a runner or a webhook, as
-  `${NAME}` in `mcpServers`, and in `allowedEnvVars` of a skill's hook. That includes `CLAUDE_CODE_OAUTH_TOKEN`, which Claude Code has
-  without a word in the definition: list it only if the definition names it. Names are compared exactly.
+  `${NAME}` in `mcpServers`, and in `allowedEnvVars` of a hook in a skill or a plugin. That includes `CLAUDE_CODE_OAUTH_TOKEN`, which Claude Code has
+  without a word in the definition: list it only if the definition names it. Names are compared exactly. In `mcpServers`, write
+  `${NAME}` or `${NAME:-default}`: with other `$` or braces around it the definition is refused, as a second name could come out of it.
 - **`reads`** is for the repositories of tasks, and for those that [skills](#skills-from-other-repositories) and [plugins](#plugins-for-claude-code) come
   from. One on GitHub is `<owner>/<name>`, any other `<host>:<path>`. What isn't listed isn't fetched, and isn't used from an earlier time either.
 - **With any other name the definition is refused.** `status` says which name it is and where it stands. No new task starts, and

@@ -15,7 +15,8 @@ type NamedThere = Tuple(String, String, String)
 ///   runner;
 /// - as `$\{NAME}` in `mcpServers`, for which agents put in the value of any variable that they
 ///   have, also in the default of another one: `$\{OTHER:-$\{NAME}}`;
-/// - in `allowedEnvVars` of a hook in the head of a skill, which can then send it to an address.
+/// - in `allowedEnvVars` of a hook in the head of a skill or in a plugin, which can then send it to
+///   an address.
 ///
 /// Both the files as they are written and the factory that was made of them are looked at. So a
 /// name is found where it stands, and none is missed because it stands somewhere new.
@@ -57,6 +58,30 @@ typed Value subclass: DefinitionNeeds
       #repositories => (self repositoriesOf: factory),
       #sources => (self sourcesIn: tree)
     }
+
+  /// The names in `allowedEnvVars` of a file of a plugin. `PluginReader` has written these files
+  /// itself, so they say the same to everybody who reads them.
+  class hooksIn: content :: Binary at: path :: String -> List(String) =>
+    isHeader := path matchesRegex: "^skills/[^/]+/SKILL[.]md\\z"
+    (isHeader or: [path =:= "hooks/hooks.json"]) ifFalse: [^#()]
+    text := content asString match: [
+      Result ok: t -> t;
+      Result error: _ -> ^#(self unclear)
+    ]
+    data :: Object := isHeader
+      ifTrue: [
+        (FrontmatterFile parse: text path: path) match: [
+          Result ok: p -> p data;
+          Result error: _ -> ^#(self unclear)
+        ]
+      ]
+      ifFalse: [
+        (Json parse: text) match: [
+          Result ok: d -> d;
+          Result error: _ -> ^#(self unclear)
+        ]
+      ]
+    self namesIn: (self referredIn: data field: "" of: path)
 
   class namesIn: all :: List(NamedThere) -> List(String) =>
     all collect: [:each |
@@ -132,21 +157,48 @@ typed Value subclass: DefinitionNeeds
     value match: [
       s :: String -> #(s);
       m :: YamlMapping -> self textsIn: m asDictionary;
-      d :: Dictionary -> d values asList flatMap: [:each :: Object | self textsIn: each];
+      d :: Dictionary ->
+        (d keys asList ++ d values asList) flatMap: [:each :: Object | self textsIn: each];
       l :: List -> l flatMap: [:each :: Object | self textsIn: each];
       _ -> #()
     ]
 
-  /// The names in `$\{NAME}` and `$\{NAME:-default}`. What is no name is answered as it stands, so
-  /// that it isn't passed over.
+  /// The names in `$\{NAME}` and `$\{NAME:-default}`, and `unclear` if there is more to it.
+  ///
+  /// Claude Code fills some places in twice, so a second name can come out of the first time:
+  /// `$\{A:-$}\{B}` becomes `$\{B}`. Only what is written plainly is taken.
   class referencesIn: text :: String -> List(String) =>
     parts := (text split: "$\{") drop: 1
-    parts flatMap: [:part :: String |
+    parts isEmpty ifTrue: [^#()]
+    names := parts flatMap: [:part :: String |
       // Without a brace after it, it may be closed after the next one: `$\{A:-$\{B}}`.
       name := ((part split: "}") first split: ":-") first trim
       isOpen := (part includesSubstring: "}") or: [part includesSubstring: ":-"]
-      isOpen ifTrue: [#(name)] ifFalse: [#()]
+      (isOpen and: [LocalRunner isShellName: name]) ifTrue: [#(name)] ifFalse: [#()]
     ]
+    (self isPlain: text) ifTrue: [names] ifFalse: [names ++ #(self unclear)]
+
+  /// Stands for a `$\{...}` that isn't taken.
+  class unclear -> String => "$\{...}"
+
+  /// Whether nothing but the names in `text` can be filled in. A mark takes the place of each plain
+  /// `$\{...}`, the inner ones first. A default is a text without `$` and braces, or one other
+  /// `$\{...}`.
+  class isPlain: text :: String -> Boolean =>
+    mark := String fromCodePoint: 1
+    (text includesSubstring: mark) ifTrue: [^false]
+    plain := "\\$\\\{[A-Za-z_][A-Za-z0-9_]*(:-([^$\{}{mark}]*|{mark}))?\\}"
+    before := ""
+    rest := text
+    [rest =:= before] whileFalse: [
+      before := rest
+      rest := rest replaceAllRegex: plain with: mark
+    ]
+    after := (rest split: "$\{") drop: 1
+    (after anySatisfy: [:part :: String | part includesSubstring: "}"]) ifTrue: [^false]
+    ((rest includesSubstring: mark)
+      and: [(rest includesSubstring: "$") and: [rest includesSubstring: "\{"]]
+    ) not
 
   class namesInServersOf: factory :: Factory -> List(String) =>
     settings := (factory workers collect: [:w :: Worker | w settings])
@@ -202,7 +254,10 @@ typed Value subclass: DefinitionNeeds
 
   /// Somebody may have written the value in the place of the name.
   class refusalOf: name :: String -> String =>
-    (Redaction isName: name)
+    name =:= self unclear ifTrue: [
+      ^"a `$\{...}` stands here in a way that can't be checked. It isn't shown, as it could be the key itself. Write it as $\{NAME} or $\{NAME:-default}, with no other $ or brace in the same text"
+    ]
+    (self isShown: name)
       ifTrue: [
         "the operator's permissions don't let the definition use the key {name}. If it may have it, add {name} to `keys` in {AgentPermissions file} and start the service again"
       ]
@@ -216,6 +271,28 @@ typed Value subclass: DefinitionNeeds
     one size <= 100
       ifTrue: [#(one)]
       ifFalse: [#("{key}:") ++ (names collect: [:name :: String | "  - {name}"])]
+
+  /// Whether `name` can be shown. A name in small letters could be a password, unless there is such
+  /// a variable.
+  class isShown: name :: String -> Boolean =>
+    (Redaction isName: name) and: [
+      (System getEnv: name) notNil
+        or: [(name includesSubstring: "_") or: [name size <= 16 and: [name uppercase =:= name]]]
+    ]
+
+  /// These, and what the plugins of `factory` name in their hooks. It has the files of the plugins
+  /// only once they are read; see `WorkerPlugins`.
+  withPluginsOf: factory :: Factory -> DefinitionNeeds =>
+    found := factory workers flatMap: [:w :: Worker |
+      (WorkerPlugins of: w) flatMap: [:p :: PluginSpec |
+        place := WorkerPlugins placeOf: p
+        p files keys asList sort flatMap: [:path :: String |
+          names := DefinitionNeeds hooksIn: (p files at: path) content at: path
+          names collect: [:name :: String | {name, "factory.yaml", "{place} ({path})"}]
+        ]
+      ]
+    ]
+    self withReferred: (self.referred ++ found) unique
 
   // --- What the operator allows ---
 
@@ -262,7 +339,7 @@ typed Value subclass: DefinitionNeeds
     permissions isWithoutFile ifTrue: [^#()]
     never := permissions tokenNames add: PhoneKey variable
     names := (DefinitionNeeds namesIn: self.declared ++ self.referred)
-      reject: [:name :: String | (never includes: name) or: [(Redaction isName: name) not]]
+      reject: [:name :: String | (never includes: name) or: [(DefinitionNeeds isShown: name) not]]
     fetched := (DefinitionNeeds namesIn: self.repositories ++ self.sources)
       reject: [:name :: String |
         (permissions pushTo: name) notNil or: [(PermissionsFile readableIn: name) isEmpty]
