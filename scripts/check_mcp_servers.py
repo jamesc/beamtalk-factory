@@ -131,7 +131,7 @@ Work.
         if started.returncode:
             sys.exit(f"the service did not start:\n{started.stdout}{started.stderr}")
         service.main("start", "go")
-        wait(service, lambda: "held" in service.main("status") or service.events()[-1]["kind"].startswith("TaskC"),
+        wait(service, lambda: "stuck" in service.main("status") or service.events()[-1]["kind"].startswith("TaskC"),
              "the task was not held")
         status = service.main("status")
         if "MCP servers" not in status or "web " not in status:
