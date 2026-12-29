@@ -318,6 +318,8 @@ TransitionChosen  from, to, reason
 GateOpened        stage, gate, prompt; the agent's reason if it had a choice; before a
                   push also the commit, the repository and the branch
                   if it is asked again since the pull request was closed, or opened again: `closed`
+                  if since it isn't green any more, or is again: `closed` false, and `pull` with what
+                  a `PullRequestChecked` has
                   if it is about a stage's result, and no gate of the blueprint: `result`
 GateAnswered      gate, answer, who, through (the command line, the dashboard, ...); `merged` if
                   the service wrote it since the pull request is merged
@@ -347,6 +349,11 @@ Records of what a person told a task have format 6, those of questions format 7,
 older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
+
+Three more keys are there for `willow review`, and no record needs them: `setup` in `TaskCreated` is the version of the
+definition (the first 7 digits of its `TreeStamp`, and only if what is on disk is the one in use), `level` in `RunStarted` is the permission level of the
+agent, and `heldMs` says for how many milliseconds since the last step the task was stuck or paused. What people say meanwhile
+(`talkKinds`) is no step. The time before a restart of the service is lost.
 
 A turn's record also lists what its agent wanted to do and was not allowed to.
 Files of tasks that wait for others have format 3, since an older build would start those
@@ -512,13 +519,16 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    A second repository fetches the default branch from the remote and then the commit from
    the copy, and git computes all ids again. The user's git settings and hooks don't count
    either. `PushLimits` bounds what an agent could blow up.
-2. **Refuse** commits without common history or with a known secret in a name or message,
+2. **Refuse** commits without common history or with a known secret in them (see "Keys" below),
    and changes of what the host runs by itself in any commit (`FlowFiles`: `.github/workflows`, or the
    files of GitLab's CI configuration), unless the entry allows them.
    What an agent can mend (`PushRefusal`) becomes the stage's output, so that the
    blueprint can send the work back; after two returns in a row, and for anything else,
    the task is held.
-3. **Ask**, unless the entry says `ask: false`. The question is a gate of the stage's own,
+3. **Ask**, unless the entry says `ask: false`. Then it asks only if a commit to be pushed changes a path that the entry's `askFor`
+   names (`PathPattern`), and the question names those files first. For an open pull request that means what is new to it: the files of
+   the new commits, and those that the pull request changes in another way than before (`PushClone pathsOf:newTo:`), since git lists
+   no file for a merge that takes one side whole. If that can't be told, all commits count. The question is a gate of the stage's own,
    with the commit, its files, its messages and the pull request's text. If a pull request
    of the branch is open, the push only adds to it and changes neither its title nor its
    text, which a person may have edited. The question then shows no title and text, but
@@ -538,6 +548,19 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    of 4000 characters is the service's own and keeps the question short; GitHub takes 65,536.
 4. **Push** that commit, if a new look finds the same as was shown; else ask again. The
    branch is `factory/<task>`, never forced. Then the pull request is opened.
+
+**Keys.** `KeySearch` asks git for all objects that the default branch lacks (`rev-list --objects`), which are those that
+a push sends, and not for the changes of files: so nothing that git doesn't show, such as an odd line of a commit, gets past it. Git writes them
+to a file in the task's own directory, 64 MB at a time (`cat-file --batch`), and the service searches that itself. The values stay in its
+memory, as an argument or a file of patterns could be read by others. `SecretForms` makes the forms of a value and
+finds them all in one pass (`binary:matches`), 4 MB at a time. A long value may be cut into lines or pieces: then parts of it are
+found first, and what stands around them is compared without line ends, quotes and the like. If the search can't be done, or git wrote other than it
+said, nothing is pushed. The paths, messages and authors as git shows them are searched as well, since a path
+is in several objects and a message may have another encoding.
+
+A find is an agent's to mend (`PushRefusal`), unless one of the objects is on the branch of the pull request already or the default
+branch has the value in the same file or directory: that holds the task, and a person has to replace the key. An error names the secret, the file and the commit. If the file's name has the
+value too, it isn't named. When GitHub's own push protection refuses the push, the agent gets what GitHub said about it, which has no value in it.
 
 Before all that it asks the host for a pull request with this commit, open or merged. If
 there is one, an earlier try got that far, and nothing more is to be done. If a person
@@ -1034,6 +1057,26 @@ key before it starts one, so that a start which is asked for again after a crash
 is there. Whether a pull request is merged is found out as for tasks that wait for others. A wave or
 task with `ask: true` starts only after a person has approved it (`MissionApproval`).
 
+### Looking back: `willow review`
+
+`GET /api/review` folds the journals of finished tasks anew for each request, in the process of the request, and keeps nothing. A
+`TaskReview` is what one task teaches, a `Review` what several have in common; both are values. `cli/` makes the text of
+the JSON (`ReviewText`).
+
+- **Way back.** A failed check, a result that the service or the foreman refused, a red pull request, `WentBack`, or a transition to an
+  earlier stage. A transition that follows one of the first only says where that led. If a person answered just before it, it is theirs.
+  All tokens until the next way back count for it, as `TaskRounds` has it for the page of a task.
+- **Time.** A record is written when something is over, so the time before it belongs to that: a turn to the agents, `CheckEnded` and `ResultChecked` to the
+  checks, `PullRequestChecked` to the pull request, and all while a question is open to the person. The rest is starting agents, waiting for a
+  free slot, pushing, and a service that didn't run.
+- **Refused calls** stand together if agent, stage and shape are the same: the program and its command, the folder, or the host. `RefusalReason` goes by the rules of
+  `HarnessPermission`. In a line of several commands nobody knows which one was refused, so it names no entry for it.
+- **Records.** Each point has the numbers of its events in the journals (`ReviewRecords`), so that a program can read them there.
+  `until` is taken before the look, so asking `from` it misses no task, but one that ended in between can come twice. `Review version` goes up when a name goes or changes its meaning.
+- **Common** is only what at least two tasks have, the ways back with the most tokens first.
+
+It takes about 7 ms for a task of 150 kB, so 2 seconds for 300 of them. More than 500 are left out, the oldest first.
+
 ### Blueprint execution
 
 The runtime drives the graph. The agent supplies judgment only.
@@ -1240,9 +1283,24 @@ says so and goes on.
 - *Closed.* `GateOpened` is written once more for the same gate, with `closed` and a reason, so an answer to the question
   before is refused: who gave it didn't know. As that is in the journal, a restart doesn't ask again. The watch goes on, and
   says it in the same way if the pull request is opened again.
+- *Not green any more.* Every 15th time the `MergeWatch` also looks at conflicts, checks and comments, with the `PullVisit` of a stage that
+  waits, but `mayWrite` is off: it resolves nothing and starts nothing again. If it was green and isn't, `GateOpened` is
+  written once more with the reason and, in `pull`, all that was found, as in a `PullRequestChecked`. The walk keeps that
+  (`PullWait noted`), and gives it to the agent if the answer sends the work back. It is no return by itself and doesn't count as one. The commits
+  that the agent's clone lacks are put next to it at that time, once. Green again is said too, after a second look a minute later, as new
+  checks may not have begun. "Not known yet" is no news. What was known last is in the journal (`PullWait isGreen`), from the check of a stage or
+  from such a question, so a restart doesn't ask again. After a push nothing is known, and until a look finds it green, only
+  the status says how it stands.
+- *What it needs for that* the task looks up in the current definition and permissions. If that fails, as before the definition is read after a
+  restart, the status says why, the question for the merge goes on, and the task tries again. After a `:sync` the task starts its watch anew, so that
+  one from an earlier build gets it too.
+- *In the inbox* the reason is the headline as long as the walk has what was found. `OpenedGate mend` is the answer behind *Have it fixed*: the
+  service's own words, without the names of checks, as it counts as the words of the person who presses it. It is nil if no agent can mend it, or if
+  no way leads from the gate to a stage and back (`StageGraph leadsBackFrom:behind:`). What the agent said before is then only below the question.
+  `OpenedGate pulls` are the addresses that every question of the definition has a link to.
 - *Who is first.* Only the task writes its journal. A person's answer that is on its way there wins over what the
   watch found, and once an answer is there the watch is stopped.
-- *Older builds* ignore the field and both marks: for them it is a gate with an answer. So the format of the
+- *Older builds* ignore the field and the marks: for them it is a gate with an answer. So the format of the
   journal is the same.
 
 After every 50 stages entered (`FACTORY_MAX_STAGES`), the task is held as a

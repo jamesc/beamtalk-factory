@@ -608,6 +608,8 @@ willow status --all                 # also the tasks that are over, 25 at a time
 willow check                        # what tasks need of this machine, and what is missing
 willow budget                       # what all tasks together have used, and may use
 willow budget --more 10M            # so many more at once, for all of them
+willow review                       # what the last ten finished tasks have in common
+willow review --since 7d            # the same for all that ended in the last 7 days
 willow watch                        # a line for each new thing; with a task until that is over
 willow diff 1                       # what was changed in its workspace, also once it is over
 willow approve 1                    # shows the question, asks, then answers "approved"
@@ -884,6 +886,51 @@ reason, word for word. *Send it back* on its [page](#the-dashboard) and the JSON
 - **To leave out a stage** that comes later isn't possible.
 
 A reason can have 8 KiB.
+
+### Looking back at finished tasks
+
+`willow review` reads the logs of the last ten finished tasks and says what cost the most and what they have in common. `willow review --since 7d`
+takes all that ended in that time, up to 500, `--since 2026-12-21` or `--since 2026-12-21T09:00Z` those since then, and `willow review 12 15` those two. It starts with this:
+
+```text
+6 finished tasks, 17 December to 23 December: 5 done, 1 cancelled (41 42 43 44
+  46 47)
+11.9M tokens, and 4.9M of them (41%) were used after work had come back
+1 task is not finished yet, and not in it
+
+Worth a look: what at least 2 of these tasks have in common
+  1. The check `just ci-changed` sent work back in 3 tasks (42 ENG-287, 44
+     ENG-301, 46 ENG-315). 2.3M tokens were used after that
+       3 times: "error: unused variable `path`"
+       1 time: "2 tests failed: export_test, csv_test"
+  2. The review found something (verify), which sent work back in 2 tasks (44
+     ENG-301, 46 ENG-315). 1.1M tokens were used after that
+       2 times: "The export drops the last line"
+  3. The foreman's check after code sent work back in 2 tasks (43 ENG-294, 44
+     ENG-301). 1M tokens were used after that
+       2 times: "Point 3 of the plan is missing"
+  4. 6 tasks waited for you, 34 h in all. 31 h of it was for "push"
+  5. coder was not allowed `just fmt` in 5 tasks (41 ENG-280, 42 ENG-287, 44
+     ENG-301, 46 ENG-315, 47 ENG-322); 1 more such below
+Task 44 used 4.4M tokens, the others 1M to 2.1M. One task shows no pattern
+```
+
+Then come the tokens by stage and agent, why work was sent back, what was not allowed, where the time went, what you had to say, and with which
+version of the definition each task began. The titles of the tasks are at the end.
+
+- **It only reads,** and no agent runs for it, so it uses no tokens. The service has to run.
+- **It draws no conclusion from one task.** What only one task has is counted, and `--json` shows it.
+- **Tokens "after work had come back"** are all from then on, up to the next time or the end, so none counts twice. The work that the task would have needed anyway is among them.
+  What was read from a cache doesn't count, as [for a budget](#a-token-budget-for-a-task).
+- **"The answer was always yes"** stands there only if no answer to that question was ever another one. It is a fact and no advice.
+- **For a program,** `willow review --json` has all of it. With each point come its `records`: the tasks, and the numbers of the lines in their journals that say it.
+  `until` is the time up to which it looked, so `--since` with that number gives those that ended after it. Names in it stay as they are as long as `version` does.
+- **"Not allowed" is no advice.** With each it says which line of the [permissions file](#what-agents-may-do) would allow it, or that it is refused on purpose.
+  "Stage done anyway" means that the agent found another way. That something is refused often is no reason to allow it.
+- **Older tasks count too,** for all that they recorded. Not recorded before this version: with which version of the definition a task began, which level its agents
+  had, and for how long it was stuck. That time is then in one of the others.
+- **The version** is the start of a hash of the definition's folder. A change in a repository that it imports, or in the permissions file, doesn't show in it.
+- Agents and web pages wrote much of what it quotes. Keys are masked, control characters are taken out, and long texts are cut.
 
 ### Removing what is over
 
@@ -1418,6 +1465,13 @@ a minute how the pull request stands, without an agent or a run slot. `check` in
   asked, and further gates of the stage are left out. If the task pushed several pull requests, all have to be merged.
 - **If you close it without merging**, the question is asked once more with that as the reason, and waits for you. If you
   open it again, that is said too, and a merge still counts.
+- **If it was green and isn't any more**, the question is asked once more, and the inbox begins with the reason: a conflict with the
+  default branch, a check that failed, or an open review thread. The service looks for that every 15 minutes, and only reads:
+  it resolves no thread and starts no check again. If you send the work back, the agent gets what was found: the logs, the threads, and the
+  commits for the conflict. *Have it fixed* in the inbox does that with an answer that says what is wrong. It is there if `to` leads to a stage
+  from which the work comes back to the gate, and an agent can mend it. Your own answers, such as `merged`, stay beside it. When the pull request is green again,
+  the question of your definition is asked once more. Nothing goes back by itself.
+  This needs a stage before that waits for the pull request to be green, or one look that found it so.
 - **If GitHub can't be asked**, `status` says why, the question stays open, and it is tried again, at most 15 minutes later.
 - **If nothing was pushed**, it is a gate like any other.
 
@@ -1450,6 +1504,8 @@ push:
     workflows: false     # the default: refuse changes below .github/workflows
 ```
 
+With `ask: false` it pushes without a question. [A list of paths](#ask-only-for-some-files) lies between the two.
+
 Without the entry the definition is refused, and the error names it. A definition can't
 allow itself anything. The file is read once, when the service starts.
 
@@ -1458,7 +1514,7 @@ allow itself anything. The file is read once, when the service starts.
   title and text of the pull request. It says which files are workflows, links,
   submodules, or 1 MB and more. With several commits it also names the files that
   only an earlier one has, or that have other contents in one: GitHub gets every commit,
-  so a password that a later commit took out again is still published. Only `yes` or `approved` (which is what
+  so what a later commit took out again is still published. Only `yes` or `approved` (which is what
   `willow approve` sends) pushes. After something like `ok` or `yes please` it asks
   for a clear answer. A question, such as `Did everything complete?`, is answered and decides nothing; see
   [the rule](#with-a-blueprint). With any other answer, such as `no, because …`, that commit is not pushed, and the
@@ -1501,12 +1557,12 @@ allow itself anything. The file is read once, when the service starts.
   forwards the old one, but the service follows no such redirect, so that the token goes nowhere else: the task is held
   and says so. The permissions file counts from the next start of the service.
 - **Not pushed:** changes below `.github/workflows` in any of the commits, unless the
-  entry allows them; a file name or commit message with a secret that the service knows;
+  entry allows them; a [key that the service knows](#keys-in-what-is-pushed), wherever it is;
   commits that share no history with the default branch; files of more than 100 MiB,
   which GitHub doesn't take; and very much at once, such as more than 250 commits or
   10,000 files.
-- **What an agent can mend**, such as nothing to push, a workflow, or a secret in a
-  message, goes back to the blueprint: the reason becomes the output of the stage. So
+- **What an agent can mend**, such as nothing to push, a workflow, or a key in a
+  new commit, goes back to the blueprint: the reason becomes the output of the stage. So
   give the stage a way back to the work, as the example has. After two returns in a row
   the task is held.
 - **If it fails**, a fault of the network or of GitHub is tried again, up to
@@ -1520,10 +1576,37 @@ allow itself anything. The file is read once, when the service starts.
   in the worker's `requiredRepos`. The worker can't lead a blueprint, have stages below
   it or be started by an automation.
 
+<a id="ask-only-for-some-files"></a>**Ask only for some files.** With `ask: false` the entry can name paths for which you are asked all the same:
+
+```yaml
+push:
+  jamesc/beamtalk-yaml:
+    token: GH_TOKEN
+    ask: false
+    askFor:
+      - .github/          # a directory, with all below it
+      - .claude/          # what steers the agents
+      - AGENTS.md
+      - CLAUDE.md
+      - Justfile          # a file at the root of the repository
+      - scripts/*.sh      # * is any part of one name
+      - "**/Cargo.toml"   # ** is any number of directories, also none. It needs the quotes
+```
+
+- **The question says which files are the reason.** Every other push goes by itself. After your yes the same commit isn't asked about again.
+- **Each commit that would be pushed counts**, not only what they come to: a file that a later commit takes back is a reason too. So are one
+  that is deleted or moved away, and one that a merge sets back to an older version. If a pull request is open, only what is new to it counts.
+  If the service can't tell what is new, all commits do.
+- **A list that can't be used is an error**, never passed over: `askFor` without `ask: false`, an empty list, or a path with `!`, `?`, `[`, `{`, `..` or a `/` at the
+  beginning. As with any problem in this file, `willow check` and the start of the service name the entry. A path that no file has is no error.
+  Upper and lower case are the same.
+- **`workflows` comes first.** Without `workflows: true` a change below `.github/workflows` is refused, whatever this list has.
+- **It is no complete guard.** CI runs the branch's own scripts, and what those call can lie anywhere, so no list has all of it. And it goes by names only: it doesn't look into the files. The search for the service's keys is another check. Both run on every push, with or without a question.
+
 **What this doesn't protect from.** A pushed branch can run code in the repository's CI,
 with whatever that CI may do. The question shows names and messages, not what is in the
-files, and nobody looks there for secrets: `willow diff` shows it. Look before you say
-yes. And what runs outside a sandbox runs as the service's user. It can read the
+files: `willow diff` shows it. Look before you say yes. The service looks in the files only
+for its own keys, see below. And what runs outside a sandbox runs as the service's user. It can read the
 environment of the service, and of git while that pushes, with the token in it, and
 answer a question itself. That is so for
 
@@ -1535,6 +1618,47 @@ No level is a sure protection: it wasn't tested whether the sandbox of Codex at 
 `edit` hides the environment of other programs. Give the token the one repository only,
 and let it end after some days. A container for the service protects the rest of your
 machine, but not the token, which is in there too.
+
+#### Keys in what is pushed
+
+Before each push, also with `ask: false`, the service looks for its own keys in everything that would be published:
+every version of every file, large and binary ones too, and also one that a later commit took out again; the names
+of files; and the commits with their messages and authors. If it finds one, nothing is pushed.
+
+- **In a new commit**, the agent is told in which file and commit it is, and the name of the key, never its value. It has
+  to make the commit anew, since a commit on top would still publish the key.
+- **In a commit that is on GitHub already**, or in a file or a directory that has it on the default branch too, the task is held for you.
+  Others may have seen the key, so replace it where it comes from, start the service with the new one, and then
+  `willow retry <task>`.
+
+**Which keys:** the secrets that the definition names, as far as the service has them in its environment; the tokens in your
+permissions file; `CLAUDE_CODE_OAUTH_TOKEN`; the password in the address of a proxy, such as `HTTPS_PROXY`; and what the definition
+itself has for an MCP server in a variable, a header or an option that is called a token, key, password or the like, as the password in
+an address, or as a word that looks made up by a machine. A value that is no secret doesn't belong among the
+`secrets` of a definition: work that has it in a file for a good reason couldn't be pushed.
+
+**In which form:** as it is, in Base64, with URL or JSON escapes, in hex and in UTF-16, and also if it is cut into lines or
+into pieces of a string. Of a private key in PEM one line is enough. If a secret is a whole file, such as a kubeconfig, the keys
+and passwords in it count, and not its other lines.
+
+**What isn't found:** a value of fewer than 12 characters, which would be found in honest work; a part of a value; one that is
+in a zip file or otherwise compressed, encrypted, or encoded twice; one of fewer than 24 characters that is cut into pieces of a
+string; a key that was replaced, or taken out of the definition, before the push; and
+**every key that the service doesn't know**, such as one that an agent found on the machine or in a log.
+
+Such a push takes little longer: 1.3 seconds for 5,000 files with 45 MB, and 6 seconds for 360 MB. With more than
+1,000 MB of new contents it isn't pushed, and says so.
+
+**For other keys, turn on GitHub's push protection.** It knows the form of the keys of many providers, and refuses a push that
+has one. It is under *Settings*, *Advanced Security* of the repository, *Secret Protection*, and is free for public repositories. This says whether it is on (`enabled`), if
+you may administer the repository:
+
+```bash
+gh api repos/<owner>/<name> --jq .security_and_analysis.secret_scanning_push_protection.status
+```
+
+If GitHub refuses a push for that reason, the work goes back to the agent with what GitHub said: the kind of key, the
+commit and the file. If it isn't a real key, GitHub's message has an address under which you can let it through.
 
 ### Writing to the task's issue
 
@@ -2181,6 +2305,7 @@ The same data is JSON, and programs can do there what the command line can:
 |---|---|
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can remove what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
+| `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said` and `setups`. `"review": true` of the service says that it knows this |
 | `GET /api/config` | what the page *Configuration* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `POST /api/check` | `{}` [looks for all that tasks need](#all-that-is-missing-at-once), which starts programs and can take 45 seconds; `ok`, `items` (each with `group`, `name`, `use`, `says`, `detail` and a `state`, which is `ok`, `missing` or `unknown`) and `steps`, what to do about it |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
