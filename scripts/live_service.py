@@ -64,7 +64,8 @@ def journal(rounds, workspace):
         records.append({"v": v, "id": len(records) + 1, "task": "t-long", "at": at, "kind": kind, "data": data})
 
     def turn(stage, purpose, text):
-        run = f"start/{len(records)}"
+        # The service numbers its own from the start, and two runs never have the same id.
+        run = f"start/{1000 + len(records)}"
         add("RunEntered", runId=run, scope="start", worker="foreman")
         add("RunStarted", runId=run, worker="foreman", backend="claude-code", sessionId="s", workspace=workspace)
         add("RunTurnCompleted", runId=run, stage=stage, purpose=purpose, turn=1, text=text, transcript=None,
