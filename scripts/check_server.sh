@@ -556,6 +556,9 @@ ended() { # step, signal; the update is over there, with the status of that sign
   [ $status = "${3:-137}" ]
 }
 
+# Of the old and the new service, and of a timer of each. It answers a moment before systemd calls it active.
+only() { [ "$(systemctl is-active factory willow factory-watch.timer willow-watch.timer | xargs)" = "$1" ]; }
+
 all_kept() { diff /root/kept <(kept); }
 
 old_works() {
@@ -598,7 +601,7 @@ moved() {
 moved_2() {
   echo "== after a reboot"
   check "the old service is there by itself" soon answers
-  check "not the new one" [ "$(systemctl is-active factory willow factory-watch.timer willow-watch.timer | xargs)" = "active inactive active inactive" ]
+  check "not the new one" soon only "active inactive active inactive"
   check "it starts again, and all is there" old_works
   check "a cut when the new one counts" ended moved
 }
@@ -608,7 +611,7 @@ moved_3() {
   uid=$(cat /root/number)
   echo "== after one more reboot"
   check "the new service is there by itself" soon answers
-  check "not the old one" [ "$(systemctl is-active factory willow factory-watch.timer willow-watch.timer | xargs)" = "inactive active inactive active" ]
+  check "not the old one" soon only "inactive active inactive active"
   check "all is there" all_kept
   check "a cut when the commands are new" ended commands
   check "a cut when the old units are gone" ended old-units
