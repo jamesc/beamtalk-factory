@@ -301,7 +301,9 @@ CheckEnded        stage, command, directory, result (passed, failed or notRun), 
 ImagesChosen        images: the ids of the images that its containers have, by name
 EntryChecksSkipped  stage, why: a worker had changed the code before
 IssuesRead        stage, attempt, issues: name, checksum, and the text if it is new, or why it
-                  could not be read
+                  could not be read, with its address
+IssueNoted        issues: name, title, address and the beginning of the description, for people; read
+                  soon after the task was created if no stage has read them by then
 ResultChecked     stage, attempt, verdict, by (service or foreman), decision (accept, back, owner,
                   unusable or notRun), reason, what was checked out; by the foreman also its
                   points, the findings it doubts or misses, the evidence with size and checksum,
@@ -339,7 +341,7 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, those of more tokens format 13, and those of a turn that was ended for its tokens format 14, in a file of any format, so that an
+Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, those of more tokens format 13, and those of a turn that was ended for its tokens format 14, and those of what its issues are about format 15, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
@@ -1080,6 +1082,10 @@ after a retry the agent goes on in its session.
 quote. `IssuesRead` keeps it, and only its checksum if the task has had the same text before. An issue that can't be read is said in the
 prompt; if the tracker can't be reached, the service tries again and then holds the task. The foreman gets the text as it is when it
 checks, and is told if that isn't the one the worker had.
+
+*The title of the issue* (`IssueNote`, `TaskTitle`) stands wherever people see the task, from `IssuesRead` or `IssueNoted`. A task whose
+text only names an issue is called by that; one with words of its own keeps them, with the issue below. `TaskSummary` is the `task` of the
+first stage that gives one, and until then the beginning of the description. Nothing waits for either, and no agent gets it.
 
 *The look* (`ResultJob`, a process of its own) comes once the run of the agent has ended, and has the workspace to itself. First `ResultLook` holds
 the result against what the service can see:
