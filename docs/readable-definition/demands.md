@@ -11,13 +11,13 @@ The other instructions stay as they are, so nothing moves there.
 
 | Today | Demand | Now |
 |---|---|---|
-| `triage` outputs | what is asked for; how to tell that it is done; main has it already, with the commit; another issue or open pull request covers it; too large; still unclear | `triage` outputs, 1st to 5th point. **Changed:** "still unclear" now says "after the owner's answers" |
-| | each answer of the owner, word for word | `triage` outputs, 6th point |
-| | what was changed in Linear, from which value to which, or what could not be changed and why | `triage` outputs, 7th point |
-| `look` prompt | one clear task that still needs doing? | `look` prompt, 1st line |
-| | what should change on its issue | `look` prompt, 2nd line |
-| | change nothing | `look` prompt, 3rd line |
-| `look` outputs | what is asked for, in your own words | "The task" |
+| `triage` outputs | what is asked for; how to tell that it is done; main has it already, with the commit; another issue or open pull request covers it; too large; still unclear | **Changed:** `triage` has no parts any more, so these are the outputs of `look`, below. The later stages get the owner's answers beside them |
+| | each answer of the owner, word for word | **Changed:** Willow gives them to each later stage with `inputs`, word for word |
+| | what was changed in Linear, from which value to which, or what could not be changed and why | **Changed:** Willow says it itself |
+| `look` prompt, now `triage` | one clear task that still needs doing? | `triage` prompt, 1st line |
+| | what should change on its issue | `triage` prompt, 2nd line |
+| | change nothing | `triage` prompt, 3rd line |
+| `look` outputs, now `triage` | what is asked for, in your own words | "The task" |
 | | how to tell that it is done | "Done when" |
 | | main has it already, with the commit; an open pull request covers it | "Already done" |
 | | another issue covers it | "Covered" |
@@ -25,7 +25,8 @@ The other instructions stay as they are, so nothing moves there.
 | | what is unclear | "Open questions" |
 | | duplicate: number and title of both, why the same, what this one says that the other doesn't | "If it is a duplicate" |
 | | the block with what to change on the issue | last point; how to write it is in Willow's form |
-| `record` prompt | status and labels, or the duplicate | the same |
+| `record` prompt | status and labels, or the duplicate | `updateIssue` on the ways of `triage` |
+| `note` prompt | write the plan to the issue | `updateIssue` on the way from `plan` to `build` |
 | `plan` prompt, inputs | what has to change, how to test it, change nothing | the same |
 | `plan` outputs | cause or design; files; tests; checks; questions with a suggestion | `plan` outputs, one point each. **Changed:** "cause or design" is now the cause for a bug, and always what to change and how; the files are those that the plan changes |
 | `plan` `ask` | does the plan name the tests, and for a bug its cause? | `foremanAlsoChecks`, the same words |
@@ -38,7 +39,7 @@ The other instructions stay as they are, so nothing moves there.
 | `verify` prompt | the commits do what the task asks; look for mistakes; change nothing | `verify` prompt, one line each |
 | `verify` inputs | task, plan, decisions, checks with results, pull request | the same |
 | `verify` outputs | each mistake with file, line, how it fails; serious ones first; or none | `verify` outputs |
-| `ship` prompt, inputs | what changes, what was checked, what is left open, in a few lines | the same |
+| `ship` prompt, inputs | what changes, what was checked, what is left open, in a few lines | **Changed:** `verify` outputs, last point: the reviewer writes it, not the foreman |
 | gates | all `when`, `prompt`, `outputs` | the same words; the three questions have new names |
 | `to` | all `when` | the same conditions, now one for each way. **Changed:** "and the pull request is green" at `verify` is gone, as Willow checks that after the answer |
 | comments | "Once one gate was answered, only those after it can still open" | **Changed:** no second question can open. That is what Willow does today; the comment was wrong |

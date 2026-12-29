@@ -12,11 +12,11 @@ Draft for BT-7420. What stands under `x-willow`, and the results and questions o
 | `pullRequest: green` | `waitFor: [pipeline, review, no-conflict]` | says what green means, and fits GitLab |
 | `whenMerged` | `asSoonAs: merged` on the way | all ways out of a stage stand in `to` |
 | `answers` | `buttons` | these are buttons; the owner can also answer in words |
-| `issue: {proposal, duplicate}`, `issue: {plan}` | `updateIssue: {statusAndLabelsFrom, closeAsDuplicateIfYesAt}`, `updateIssue: {commentFrom}` | `duplicate: duplicate` and `plan: plan` said nothing |
+| stages `record` and `note` with `issue: {proposal, duplicate}`, `issue: {plan}` | `updateIssue: status-and-labels`, `close-as-duplicate` or `add-comment` on the way that the task goes | it is no work of its own, and `duplicate: duplicate` and `plan: plan` said nothing |
 | results `has`, `closed`; `refused` | `already-done`, `is-duplicate`; `not-pushed` | readable without the table |
 | `clean`, `mend` | free names; ours are `good`, `needs-changes` with `returnsFindings` | Willow has the two words built in |
 | gates `duplicate`, `clarify`, `decide` with verdicts `duplicate`, `unclear`, `undecided` | `maybe-duplicate`, `needs-answer`, `needs-decision` | one name instead of two |
-| – | `approvalBy`, `askIfFiles` | new |
+| – | `approvals`, `yesIs`, `askIfFiles`, `startTask`, `waitFor: main-pipeline` | new |
 
 **These stay:** `entryChecks`, `exitChecks`, `run`, `in`, `timeout`, `otherwise`, `tokens`, `plugins`, `needs`, `toDoList`, and the results `clear`, `ready`,
 `done`, `dropped`, `pushed`, `declined`, `stuck`.

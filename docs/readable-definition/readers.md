@@ -21,4 +21,16 @@ had made worse. The triager is now told to put everything in one question, but a
 today's file. Now `dropped` is open after both questions. The reviewer's seven other points were small. Five are mended. Two aren't so: Beamtalk's
 `AGENTS.md` does want a `## Changelog` always, and the owner does see the question itself. These last changes have been through the script, but no reader has seen them.
 
-The new file is longer than today's, 312 lines instead of 254: the lists take more lines, and the top explains the form.
+## After your answers
+
+A new reader got the file with the new `verify` and `ship`, and thirteen cases. No way was wrong, but the file didn't say
+
+- what happens if you write "looks good" and don't merge: now `yesIs: merged`, and the question stays open;
+- how the reviewer can say `good` if its condition names a merge that hasn't happened: now two ways, one for the result and one for the merge;
+- how long Willow waits for a run on main to begin: 15 minutes;
+- what happens after 12 hours: the task waits for a person, like after each time limit;
+- how a task can repair main if its own entry checks fail because main is broken: there the coder gets the output and starts.
+
+No reader has seen these five changes.
+
+The new file is longer than today's, 337 lines instead of 254. `ship` does more than before, and the top explains the form.
