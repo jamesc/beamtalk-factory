@@ -1128,7 +1128,7 @@ nothing continues before the service and then the foreman have checked it:
 - **Then the checks of the verdict,** as in [`exitChecks`](#checks-that-a-stage-has-to-pass), and with the same entries in your permissions.
 - **The foreman only reads** when it checks, whatever your permissions give it: no tools for the network, no key but the one it
   signs in with, none of its own instructions. Its agent program has to be `claude-code` or `codex`.
-- **All or none.** If one stage of an agent has `result`, each needs it. The foreman checks no stage of its own, so it may only
+- **All or none.** If one stage of an agent has `result`, each needs it that the same task can come to. So the stages that only [an automation](#automations) leads to can have it while the others don't, or the other way round. The foreman checks no stage of its own, so it may only
   do one that something else ends: a gate that always opens, such as after a last summary for you, or the check before moving on `pullRequest: green`. A stage that pushes needs the results `pushed`, `declined`
   and `refused`, and a stage with stages says where theirs lead: `verdicts: {pushed: "stage:verify", declined: end}`.
 - **What it costs:** one more run for each result of an agent, which takes a place of `FACTORY_MAX_RUNS`. In a trial with Sonnet one was about 29,000 tokens and 11 s for
