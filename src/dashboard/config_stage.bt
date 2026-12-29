@@ -224,24 +224,27 @@ typed Object subclass: ConfigStage
     pull := self shared: "pullRequestCheck" of: verdicts
     before := checks isNil ifTrue: [s at: "exitChecks"] ifFalse: [checks ++ (s at: "exitChecks")]
     waits := (s at: "pullRequestCheck") ifNil: [pull]
+    // With results the checks belong to those, and one that asks may have none.
+    isAfter := result isNil ifTrue: [before isEmpty not] ifFalse: [checks notNil]
     own := verdicts collect: [:v :: Dictionary(String, Dynamic) |
       v at: "checks" put: (checks isNil ifTrue: [v at: "checks"] ifFalse: [#()])
         |> at: "pullRequestCheck"
            put: (pull isNil ifTrue: [v at: "pullRequestCheck"] ifFalse: [nil])
     ]
-    asks := (s at: "gates") collect: [:g |
-      isSaid := verdicts anySatisfy: [:v :: Dictionary(String, Dynamic) |
-        (v at: "gate") =:= (g at: "name") and: [(v at: "when") notNil]
-      ]
-      self gate: g said: isSaid in: whole
+    gates :: List(Dictionary(String, Dynamic)) := s at: "gates"
+    approvals := gates reject: [:g | self isQuestion: g among: verdicts]
+    questions := gates select: [:g | self isQuestion: g among: verdicts]
+    asked := [:some :: List(Dictionary(String, Dynamic)) |
+      items := some collect: [:g | self gate: g among: verdicts in: whole]
+      items isEmpty ifTrue: [""] ifFalse: ["<ul>{items join: ""}</ul>"]
     ]
     inner := s at: "inner"
     reader := (self isOfService: s) ifTrue: [""] ifFalse: ["for the agent"]
-    seen := inner isNil ifTrue: [reader] ifFalse: ["for the agent; all that later stages see"]
+    seen := inner isNil ifTrue: [reader] ifFalse: ["for the agent; later stages see only this"]
     rows := #(
       {
-        "Checks before starting",
-        "the service runs them",
+        "Entry checks",
+        "run by the service before the agent starts",
         self checks: (s at: "entryChecks") then: [:one | self ifNotReady: one]
       },
       {"Instructions", reader, self text: (s at: "prompt")},
@@ -251,20 +254,25 @@ typed Object subclass: ConfigStage
       {"Pushes", "", push isNil ifTrue: [""] ifFalse: [self push: push]},
       {"Updates in Linear", "", issue isNil ifTrue: [""] ifFalse: [self issue: issue]},
       {
-        "Checks before moving on",
-        "the service runs them",
+        "Questions",
+        isAfter ifTrue: ["asked once the exit checks have passed"] ifFalse: [""],
+        asked value: questions
+      },
+      {
+        "Exit checks",
+        "run by the service when the work is done",
         self checks: before then: [:one | self ifWrong: one in: s]
       },
       {
         "Waits for",
-        "no agent runs meanwhile",
+        "no agent is running",
         waits isNil ifTrue: [""] ifFalse: [self pull: waits in: whole]
       },
-      {"Asks you", "", asks isEmpty ifTrue: [""] ifFalse: ["<ul>{asks join: ""}</ul>"]},
+      {"Approval", "asked every time", asked value: approvals},
       {
         "Results",
         (result notNil and: [(result at: "gives") notNil])
-          ifTrue: ["the agent gives one"]
+          ifTrue: ["chosen by the agent"]
           ifFalse: [""],
         result isNil ifTrue: [""] ifFalse: [self result: result of: own at: s in: whole]
       },
@@ -274,6 +282,15 @@ typed Object subclass: ConfigStage
       {name, note, html} := row
       small := note isEmpty ifTrue: [""] ifFalse: [" <small>{note}</small>"]
       html isEmpty ifTrue: [#()] ifFalse: [#("<dt>{name}{small}</dt><dd>{html}</dd>")]
+    ]
+
+  /// Whether `gate` is asked only in some cases: it has a condition, or a result leads to it. One
+  /// that is asked each time is an approval.
+  class isQuestion: gate :: Dictionary(String, Dynamic)
+      among: verdicts :: List(Dictionary(String, Dynamic)) -> Boolean =>
+    (gate at: "when") notNil or: [
+      verdicts
+        anySatisfy: [:v :: Dictionary(String, Dynamic) | (v at: "gate") =:= (gate at: "name")]
     ]
 
   /// What each of `verdicts` has under `key`, if that is the same for all and not nothing, or nil.
@@ -292,7 +309,7 @@ typed Object subclass: ConfigStage
     looks := (r at: "gives") isNil
       ifTrue: [""]
       ifFalse: [
-        "<div class=""muted"">It counts once the service and then the foreman have checked it.{more}</div>"
+        "<div class=""muted"">The service checks the result first, then the foreman.{more}</div>"
       ]
     ways := self together: (verdicts collect: [:v | self verdict: v of: s in: whole])
     "{self ways: ways}{looks}"
@@ -324,7 +341,7 @@ typed Object subclass: ConfigStage
     first := checks isEmpty
       ifTrue: [""]
       ifFalse: [
-        "<div class=""muted"">Checks before moving on with this result, the service runs them:</div>{checks}"
+        "<div class=""muted"">Exit checks for this result, run by the service:</div>{checks}"
       ]
     waits := pull isNil
       ifTrue: [""]
@@ -385,12 +402,12 @@ typed Object subclass: ConfigStage
   class quote: text :: String -> String =>
     "<div class=""text quote"">{Html text: text trim}</div>"
 
-  /// If one of the checks before starting doesn't pass. Agents of other stages may have worked.
+  /// If one of the entry checks doesn't pass. Agents of other stages may have worked.
   /// `one` is what a check is called in it, as in the next one.
   class ifNotReady: one :: String -> String =>
-    "If {one} fails or takes too long, the task waits for you. No agent has begun here yet."
+    "If {one} fails or takes too long, the task waits for you. No agent has started in this stage yet."
 
-  /// If one of the checks before moving on from `s` doesn't pass; see `BlueprintWalk checkEnded:`.
+  /// If one of the exit checks of `s` doesn't pass; see `BlueprintWalk checkEnded:`.
   class ifWrong: one :: String in: s :: Dictionary(String, Dynamic) -> String =>
     again := (s at: "inner") isNil
       ifTrue: ["the {Html text: (s at: "worker")} gets the output and tries again"]
@@ -457,28 +474,27 @@ typed Object subclass: ConfigStage
   class pull: p :: Dictionary(String, Dynamic) in: whole :: String -> String =>
     otherwise := p at: "otherwise"
     back := otherwise isNil
-      ifTrue: ["If it isn't, the next stage is picked from the ways on."]
+      ifTrue: ["If it isn't, one of the next stages is chosen."]
       ifFalse: ["If it isn't → {self target: otherwise in: whole}."]
     way := (p at: "whenMerged" ifAbsent: [nil]) ifNil: [""]
     merged := way isEmpty
       ifTrue: [""]
-      ifFalse: [" If it is merged meanwhile → {self target: way in: whole}."]
+      ifFalse: [" If it is merged before that → {self target: way in: whole}."]
     "its {p at: "word"} to be green, for at most {p at: "limit"}. {back} If that happens {PullWait maxRounds} times in a row, or the time is up, the task waits for you.{merged}"
 
-  /// A question to a person, when it is asked, and what can be said to it. `isSaid` is whether the
-  /// condition stands at the result that leads to it.
+  /// A question to a person, when it is asked, and what can be said to it. The condition is left
+  /// out if it stands at the result that leads to it.
   class gate: g :: Dictionary(String, Dynamic)
-      said: isSaid :: Boolean
+      among: verdicts :: List(Dictionary(String, Dynamic))
       in: whole :: String -> String =>
     small := [:html :: String | "<div class=""muted"">{html}</div>"]
     when := g at: "when"
-    if := isSaid
+    isSaid := verdicts anySatisfy: [:v :: Dictionary(String, Dynamic) |
+      (v at: "gate") =:= (g at: "name") and: [(v at: "when") notNil]
+    ]
+    if := (isSaid or: [when isNil])
       ifTrue: [""]
-      ifFalse: [
-        when isNil
-          ifTrue: [small value: "Asked every time"]
-          ifFalse: [small value: "Asked if: {Html text: when}"]
-      ]
+      ifFalse: [small value: "Asked if: {Html text: when}"]
     answers := (g at: "outputs") trim
     named := (g at: "answers") collect: [:a | "<b>{Html text: a}</b>"]
     buttons := named isEmpty ifTrue: [""] ifFalse: [small value: "Buttons: {named join: ", "}"]

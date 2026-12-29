@@ -319,7 +319,8 @@ The script's settings, each as `NAME=value` in `/etc/factory/server.conf`:
   version that is built has all that it runs with, and `back` goes back to it as it was. If the newest nightly can't build the factory, `update` ends before
   it changes anything, and the service continues; try again a day later. With 0.12.0 this becomes that release.
 - **What the tools run as.** Beamtalk's own `scripts/setup-cloud.sh` installs them. It runs as root for Erlang and Elixir, and as `factory` for Rust. It is made for a container that is thrown away: it would add package sources, change the `PATH` of all users and
-  delete another Erlang. So it runs with the same view of the disk as the agents, where it can change `/opt/factory/local` only. That stops accidents, not root:
+  delete another Erlang. So it runs with the same view of the disk as the agents, where it can change `/opt/factory/local` only. It installs only what it doesn't
+  find, so it isn't shown the Rust, `just`, `mise`, Erlang or Node.js that your server has for itself: the agents get their own, and yours stay as they are. That stops accidents, not root:
   **whoever can change `main` of the factory's repository or of Beamtalk can run commands as root here** at the next update.
 
 <a id="containers"></a>
