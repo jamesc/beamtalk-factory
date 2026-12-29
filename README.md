@@ -2748,8 +2748,8 @@ lets in the logins that you name, on a second port, and nobody else.
 ### Messages to your phone
 
 Willow can send a message to your phone, also while its page is closed. It is a web push message, so you need no further
-app or account. **For now it sends only a test**, so that you can see whether messages reach your phone reliably. The message when
-something needs you comes with the next step, as in the [design](docs/phone-message.md).
+app or account. It says *Willow needs you*, two minutes after
+something new is in the [inbox](#the-dashboard) and still waits there. A tap opens the inbox. Without a phone nothing is sent.
 
 You need [the dashboard on your phone](#the-dashboard-on-your-phone) first. Then:
 
@@ -2768,6 +2768,15 @@ You need [the dashboard on your phone](#the-dashboard-on-your-phone) first. Then
    willow phone test
    ```
 
+   The phone shows *Willow can reach this phone*. That is the whole message. A tap opens the page, which says that the test
+   arrived and when it was sent.
+
+- **One message for all that waits.** What you answer within the two minutes isn't sent, nor is a task that you paused yourself. What was waiting
+  already when you added the first phone isn't new. There are no reminders yet, and no quiet hours: use *Do Not Disturb* of the phone.
+- **A restart sends nothing twice**: `needs-you.json` in the data directory says what there was a message for. If no push service takes a message, Willow tries again
+  every ten minutes, as long as something new waits.
+- **A phone that is off** or has no connection gets the message afterwards, for up to three days. It may be answered by then.
+- **What it can't say** is that the service or the server is down.
 - **What others see.** The message goes through Google (Chrome), Mozilla (Firefox) or Apple (Safari). It is encrypted, so they learn only
   when your phone gets one. It never says what it is about, as it stands on the lock screen. The phone needs Tailscale to open the page, not
   to get the message.
@@ -2776,10 +2785,14 @@ You need [the dashboard on your phone](#the-dashboard-on-your-phone) first. Then
 - **The key is for the service alone.** A definition that names it as a secret is refused. As with every key of the service, an agent
   that runs as the same user could find it, and send you a false message. In Safari a tap on such a one could open any
   site; Chrome opens only pages of Willow.
+- **If the lock screen says only that there is something**, such as *New notification*, Android hides the text there. You see it once the
+  phone is unlocked. To see it on the lock screen too, open *Settings*, *Notifications*, *Notifications on lock screen*, and turn on *Show sensitive
+  content*. On a Samsung phone, open *Settings*, *Notifications*, then *Hide content while locked* and *Show always* (One UI 8), or *Lock screen
+  notifications* and *Show content* (One UI 7). Other phones have other names for it. It shows the texts of other apps there too, unless you choose per app.
 - **If a phone gets nothing**, `willow phone` says what went wrong with the last message. A phone that has taken the permission back is removed
   by itself. With another key each phone has to be added again.
 - **To end it**, remove the phone on the page. `sudo factory-server phone off` takes the key away too and forgets all phones.
-  Elsewhere start the service without the variable, and delete `phones.json` in its data directory.
+  Elsewhere start the service without the variable, and delete `phones.json` and `needs-you.json` in its data directory.
 
 ### On a server
 
