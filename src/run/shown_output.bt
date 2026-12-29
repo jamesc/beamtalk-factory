@@ -3,10 +3,8 @@
 
 /// ShownOutput — what a command of an agent has printed, masked and cut, for looking on.
 ///
-/// A harness hands it over in one piece, but not always whole: a program may have printed only a
-/// part of a secret, and a long output lacks its middle, with a mark in its place. So wherever text
-/// may be missing, a line that has a part of a secret there is left out. All is masked before it is
-/// cut.
+/// All is masked before it is cut. What is no whole secret can still be a part of one, as a program
+/// or a harness may cut it off; `SecretParts` says which lines are left out for that.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -24,26 +22,16 @@ typed Object subclass: ShownOutput
   /// How much is shown of a line.
   class lineSize -> Integer => 1000
 
-  class leftOut -> String => "(a line is left out here: it may have a part of a secret in it)"
-
-  /// The mark of a harness for what it has left out, such as `... [12 lines truncated] ...`.
-  class gaps -> String =>
-    "[.…\\[( ]*\\d[\\d.,]*\\s?\\w+\\s+(?:truncated|omitted)\\b[.…\\]) ]*|\\.\\.\\.\\s*</persisted-output>"
-
   /// The last lines of `text` by the masks of `runner`.
   class of: text :: String by: runner :: LocalRunner -> List(String) =>
     whole := Binary fromIolist: text
     isLong := whole size > self maxBytes
     read := isLong ifTrue: [self endOf: whole by: runner] ifFalse: [text]
-    parts := (self shown: read by: runner) splitRegex: self gaps
-    // Each part on its own, with a line for what is missing between two.
-    lines := parts
-      inject: #()
-      into: [:acc :: List(String) :part :: String |
-        some := self linesOf: part by: runner
-        acc isEmpty ifTrue: [some] ifFalse: [acc ++ #("…") ++ some]
-      ]
-    self endOf: (lines collect: [:line :: String | LiveText start: line to: self lineSize])
+    all := self shown: read by: runner
+    some := all drop: (all size - (self keptLines * 2) max: 0)
+    lines := (SecretParts of: runner secretStrings) hide: some isCut: true
+    kept := lines collect: [:line :: String | LiveText start: line to: self lineSize]
+    self endOf: (self withoutBlankEnds: kept)
 
   /// The end of an output that is too long to be masked as a whole, from the start of a line on and
   /// without the rest of a secret of several lines.
@@ -53,26 +41,30 @@ typed Object subclass: ShownOutput
     text := runner lossyText: (runner dropSecretRemainder: end secrets: secrets)
     runner dropFirstLine: text
 
-  /// `text` as it may be shown, without what looks like a key that nobody has declared.
-  class shown: text :: String by: runner :: LocalRunner -> String =>
+  /// The lines of `text` as they may be shown, without what looks like a key that nobody has
+  /// declared. A part of a secret can still be in them.
+  class shown: text :: String by: runner :: LocalRunner -> List(String) =>
     // Twice, as what is taken out can have stood in the middle of a secret.
-    bare := (LiveText clean: (runner mask: text))
-      replaceAllRegex: "(?m)^(\\s*(?:export\\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|PASSW|KEY|CREDENTIAL)[A-Z0-9_]*=).+"
+    nl := String fromCodePoint: 10
+    short := (runner mask: text) lines collect: [:line :: String | self cut: line]
+    bare := (LiveText clean: (short join: nl))
+      replaceAllRegex: "(?m)^([ \\t]\{0,20}(?:export[ \\t]\{1,9})?[A-Z0-9_]\{0,60}(?:SECRET|TOKEN|PASSW|KEY|CREDENTIAL)[A-Z0-9_]\{0,60}=).+"
       with: "\\1***"
-    runner mask: (Redaction new text: bare)
+      // A line of a key file, whose first line may have been seen earlier.
+      |> replaceAllRegex: "(?m)^[ \\t]*(?=[^\\n]*[a-z])(?=[^\\n]*[A-Z])(?=[^\\n]*[0-9])[A-Za-z0-9+/]\{60,76}=\{0,2}[ \\t]*$"
+         with: Redaction mark
+    (runner mask: (Redaction new text: bare)) lines
 
-  /// Without empty lines at its start and end, and without a first or last line that may go on
-  /// where nothing is seen of it.
-  class linesOf: part :: String by: runner :: LocalRunner -> List(String) =>
-    lines := (part trimRight replaceAllRegex: "\\A(\\s*\\n)+" with: "") lines
-    (lines isEmpty or: [part trim isEmpty]) ifTrue: [^#()]
-    last := lines size
-    (1 to: last) collect: [:n :: Integer |
-      line := lines at: n
-      isEdge := (n =:= 1 and: [runner beginsInSecret: line])
-        or: [n =:= last and: [runner endsInSecret: line]]
-      isEdge ifTrue: [self leftOut] ifFalse: [line]
-    ]
+  /// No more of a line than the patterns can look at in a short time; what a terminal would have
+  /// written over goes first.
+  class cut: line :: String -> String =>
+    line size <= 4000 ifTrue: [^line]
+    parts := line split: (String fromCodePoint: 13) |> reject: [:part :: String | part isEmpty]
+    parts isEmpty ifTrue: [""] ifFalse: [LiveText start: parts last to: 4000]
+
+  class withoutBlankEnds: lines :: List(String) -> List(String) =>
+    isBlank := [:line :: String | line trim isEmpty]
+    ((lines dropWhile: isBlank) reversed dropWhile: isBlank) reversed
 
   /// The last ones that are not too much together.
   class endOf: lines :: List(String) -> List(String) =>
