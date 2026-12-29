@@ -94,6 +94,7 @@ typed Server subclass: RunAttempt
       detail: text :: String
       retryable: retryable :: Boolean -> Nil =>
     self tellLast
+    self keepFailure: what detail: text
     self tell: {#failed, (self errorOf: kind doing: what detail: text), retryable}
     self stop
     nil
@@ -102,6 +103,7 @@ typed Server subclass: RunAttempt
   /// task its work.
   lacks: text :: String doing: what :: String retryable: retryable :: Boolean -> Nil =>
     self tellLast
+    self keepFailure: what detail: text
     self tell: {#lacks, (self errorOf: #not_found doing: what detail: text), retryable}
     self stop
     nil
@@ -109,6 +111,7 @@ typed Server subclass: RunAttempt
   /// Reports that there is no session to resume, and ends this attempt.
   sessionGone: e :: Object doing: what :: String -> Nil =>
     self tellLast
+    self keepFailure: what detail: (self describe: e)
     self tell: {
       #sessionGone,
       (self errorOf: #resource_error doing: what detail: (self describe: e))
@@ -120,6 +123,7 @@ typed Server subclass: RunAttempt
   signedOut: e :: Object doing: what :: String -> Nil =>
     self tellLast
     detail := AgentSignIn reasonIn: (self describe: e) harness: self.spec harnessType
+    self keepFailure: what detail: detail
     self tell: {#signedOut, (self errorOf: #resource_error doing: what detail: detail)}
     self stop
     nil
@@ -164,6 +168,7 @@ typed Server subclass: RunAttempt
 
   cannotResume: why :: String -> Nil =>
     err := FactoryError kind: #resource_error class: #Run selector: #resume hint: why
+    self keepFailure: "going on with the session" detail: why
     self tell: {#cannotResume, err}
     self stop
     nil
@@ -362,8 +367,26 @@ typed Server subclass: RunAttempt
           withWhat: (self maskOrWithhold: each what)
         self warn: "the agent was refused {known short line}"
         self tell: {#refused, known short}
+        self keepRefused: each
       ]
     ]
+    nil
+
+  /// The call itself has the same key, if the harness told of it.
+  keepRefused: call :: RefusedCall -> Nil =>
+    self.spec sessionLog isNil ifTrue: [^nil]
+    [
+      mask := self agentMask
+      self keepSession: #(
+        SessionEntry new: #{
+          #kind => #refused,
+          #at => Time nowMs,
+          #key => (self keyOf: call id),
+          #tool => (mask tool: call tool),
+          #text => (LiveText start: (mask what: call what) to: SessionEntry lineSize)
+        }
+      )
+    ] on: Error do: [:e | self cannotShow: e]
     nil
 
   // --- Looking on ---
@@ -378,13 +401,76 @@ typed Server subclass: RunAttempt
   noteSteps: notes :: List(Tuple | Symbol) -> Nil =>
     [
       now := Time nowMs
-      runner := self masker
+      mask := self agentMask
       activity := self activity
       notes do: [:note :: Tuple |
         activity := activity withNote: note at: now
-        self keepFresh: (self entriesOf: note in: activity by: runner)
+        kept := self sessionOf: note in: activity by: mask at: now
+        self keepSession: kept
+        self keepFresh: (kept flatMap: [:entry :: SessionEntry | self liveOf: entry in: activity])
       ]
       self keepActivity: activity
+    ] on: Error do: [:e | self cannotShow: e]
+    nil
+
+  /// Gives `entries` to the writer of the agent's log, if it has one. It never waits for it, and
+  /// whatever goes wrong with it is no matter for the agent.
+  keepSession: entries :: List(SessionEntry) -> Nil =>
+    log := self.spec sessionLog
+    (log isNil or: [entries isEmpty]) ifTrue: [^nil]
+    [
+      known :: SessionWriter | Nil := self.secrets at: #writer ifAbsent: [nil]
+      writer := (known notNil and: [known isAlive])
+        ifTrue: [known]
+        ifFalse: [SessionWriter spawnWith: #{#log => log, #attempt => self pid}]
+      self.secrets at: #writer put: writer
+      (SessionWriter isKeepingUp: writer)
+        ifTrue: [
+          self.secrets at: #lostSome put: false
+          writer keep: entries!
+        ]
+        ifFalse: [
+          // Said once, right where they are missing.
+          (self.secrets at: #lostSome ifAbsent: [false]) ifFalse: [writer lost!]
+          self.secrets at: #lostSome put: true
+        ]
+    ] on: Error do: [:e | self cannotShow: e]
+    nil
+
+  /// The prompt, for the agent's log only.
+  keepPrompt: prompt :: String -> Nil =>
+    self.spec sessionLog isNil ifTrue: [^nil]
+    [
+      mask := self agentMask
+      whole := Binary fromIolist: prompt
+      isCut := whole size > StepReader maxBytes
+      // Without the last line, which is cut in two.
+      text := isCut
+        ifTrue: [
+          mask runner
+            dropLastLine: (mask runner lossyText: (whole part: 0 size: StepReader maxBytes))
+        ]
+        ifFalse: [prompt]
+      lines := mask prompt: text isCut: isCut
+      self keepSession: #(
+        SessionEntry new: #{#kind => #prompt, #at => Time nowMs, #lines => lines, #isCut => isCut}
+      )
+    ] on: Error do: [:e | self cannotShow: e]
+    nil
+
+  /// Why this attempt ends, for the agent's log only.
+  keepFailure: what :: String detail: text :: String -> Nil =>
+    (self hasField: #secrets) ifFalse: [^nil]
+    self.spec sessionLog isNil ifTrue: [^nil]
+    [
+      shown := self agentMask failure: what ++ ": " ++ text
+      self keepSession: #(
+        SessionEntry new: #{
+          #kind => #fails,
+          #at => Time nowMs,
+          #text => (LiveText start: shown to: SessionEntry textSize)
+        }
+      )
     ] on: Error do: [:e | self cannotShow: e]
     nil
 
@@ -395,29 +481,42 @@ typed Server subclass: RunAttempt
     self.secrets at: #fresh put: (fresh drop: (fresh size - LiveLog limit max: 0))
     nil
 
-  /// For the log, masked. `activity` has the note already.
-  entriesOf: note :: Tuple | Symbol
+  /// What `note` adds to the agent's log, masked. `activity` has the note already.
+  sessionOf: note :: Tuple | Symbol
       in: activity :: AgentActivity
-      by: runner :: LocalRunner -> List(LogEntry) =>
+      by: mask :: AgentMask
+      at: now :: Integer -> List(SessionEntry) =>
     calls :: List(Tuple(String, String)) := self.secrets at: #calls ifAbsent: [#()]
+    wasSkipping :: Boolean := self.secrets at: #skipping ifAbsent: [false]
+    self.secrets at: #skipping put: note =:= #skipped
+    entry := SessionEntry new: #{#at => now}
     note match: [
-      {#began, id, tool, _} -> [
+      {#began, id, tool, what} -> [
         // The oldest make room, as some never end.
         known := calls drop: (calls size - 199 max: 0)
         self.secrets at: #calls put: (known add: {id, tool})
-        step := self shownStep: activity steps last by: runner
-        #(LogEntry new: #{#kind => #step, #key => (self keyOf: id), #step => step})
+        lines := (AgentStep new: #{#tool => tool}) isCommand
+          ifTrue: [mask command: what]
+          ifFalse: [#()]
+        #(
+          entry withKind: #step
+            |> withKey: (self keyOf: id)
+            |> withTool: (mask tool: tool)
+            |> withText: (LiveText start: (mask what: what) to: SessionEntry lineSize)
+            |> withLines: lines
+        )
       ] value;
-      {#says, text} -> [
-        shown := self
-          shownText: text
-          after: activity saidBefore
-          by: runner
-          to: RunAttempt loggedSize
-        #(LogEntry new: #{#kind => #says, #text => shown})
-      ] value;
+      {#says, text} -> #(entry withText: (mask text: text after: activity saidBefore));
       {#counted, id, count} ->
-        #(LogEntry new: #{#kind => #result, #key => (self keyOf: id), #note => count});
+        #(entry withKind: #result |> withKey: (self keyOf: id) |> withNote: count);
+      {#changed, id, lines, isCut} ->
+        #(
+          entry withKind: #result
+            |> withKey: (self keyOf: id)
+            |> withLines: (mask change: lines)
+            |> withIsDiff: true
+            |> withIsCut: isCut
+        );
       {#got, id, text} -> [
         // What any other tool answered is not for the page.
         isCommand := calls anySatisfy: [:pair |
@@ -425,16 +524,12 @@ typed Server subclass: RunAttempt
           known =:= id and: [(AgentStep new: #{#tool => tool}) isCommand]
         ]
         isCommand ifFalse: [^#()]
-        // Kept with the secrets, which don't change after the start.
-        parts := self.secrets
-          at: #parts
-          ifAbsent: [
-            made := runner secretParts
-            self.secrets at: #parts put: made
-            made
-          ]
-        lines := ShownOutput of: text by: (runner withParts: parts)
-        #(LogEntry new: #{#kind => #result, #key => (self keyOf: id), #lines => lines})
+        #(
+          entry withKind: #result
+            |> withKey: (self keyOf: id)
+            |> withLines: (ShownOutput linesOf: text by: mask runner)
+            |> withIsCut: (ShownOutput isCut: text)
+        )
       ] value;
       {#ended, id} -> [
         left := calls reject: [:pair |
@@ -444,8 +539,77 @@ typed Server subclass: RunAttempt
         self.secrets at: #calls put: left
         #()
       ] value;
+      {#endedAll} -> #(entry withKind: #ends);
+      #skipped ->
+        wasSkipping
+          ifTrue: [#()]
+          ifFalse: [#(entry withKind: #gap |> withText: SessionWriter skipped)];
       _ -> #()
     ]
+
+  /// The same for the log on the page of the task, which has less of it.
+  liveOf: entry :: SessionEntry in: activity :: AgentActivity -> List(LogEntry) =>
+    entry isDiff ifTrue: [^#()]
+    entry kind match: [
+      #step ->
+        #(
+          LogEntry new: #{
+            #kind => #step,
+            #key => entry key,
+            #step => (self shown: activity steps last as: entry)
+          }
+        );
+      #says ->
+        #(
+          LogEntry new: #{
+            #kind => #says,
+            #text => (LiveText start: entry text to: RunAttempt loggedSize)
+          }
+        );
+      #result ->
+        #(
+          LogEntry new: #{
+            #kind => #result,
+            #key => entry key,
+            #lines => (ShownOutput endOfLines: entry lines),
+            #note => entry note
+          }
+        );
+      _ -> #()
+    ]
+
+  /// `step` as far as it is masked in `entry` already.
+  shown: step :: AgentStep as: entry :: SessionEntry -> AgentStep =>
+    AgentStep
+      id: ""
+      tool: entry tool
+      what: (LiveText start: entry text to: AgentStep shownSize)
+      startedAt: step startedAt
+      endedAt: step endedAt
+
+  /// Masks with the secrets of this attempt.
+  agentMask -> AgentMask =>
+    runner := self masker
+    // Before that they aren't known yet; after it they don't change.
+    (self.secrets includesKey: #masked) ifTrue: [
+      parts := self.secrets
+        at: #parts
+        ifAbsent: [
+          made := runner secretParts
+          self.secrets at: #parts put: made
+          made
+        ]
+      runner := runner withParts: parts
+    ]
+    AgentMask new: #{
+      #runner => runner,
+      // An attempt of an earlier build has not kept the path it got.
+      #folder => (self.secrets
+        at: #workspace
+        ifAbsent: ["{self.spec root}/{self.spec workspaceKey}"]
+      ),
+      #key => self.spec workspaceKey
+    }
 
   /// The harness makes the ids, so they are not masked and don't leave this.
   keyOf: id :: String -> Integer => Erlang erlang phash2: id
@@ -482,74 +646,44 @@ typed Server subclass: RunAttempt
 
   shown: activity :: AgentActivity -> AgentActivity =>
     said := activity said
-    runner := self masker
+    mask := self agentMask
     used := activity used
     AgentActivity new: #{
       #used => (used isNil ifTrue: [nil] ifFalse: [used summed]),
-      #steps => (activity steps collect: [:s :: AgentStep | self shownStep: s by: runner]),
+      #steps => (activity steps collect: [:s :: AgentStep | self shownStep: s by: mask]),
       #said => (said isNil
         ifTrue: [nil]
-        ifFalse: [self shownText: said after: activity saidBefore by: runner]
+        ifFalse: [
+          LiveText start: (mask text: said after: activity saidBefore) to: AgentActivity shownSize
+        ]
       ),
       #saidAt => activity saidAt,
-      #todos => (self shownTodos: activity shownTodos by: runner)
+      #todos => (self shownTodos: activity shownTodos by: mask)
     }
 
   /// Without any, if a secret is split over two of them. An entry that has a part of one is
   /// withheld already before the other comes, or after it has gone.
-  shownTodos: todos :: List(TodoItem) by: runner :: LocalRunner -> List(TodoItem) =>
+  shownTodos: todos :: List(TodoItem) by: mask :: AgentMask -> List(TodoItem) =>
+    runner := mask runner
     texts := todos collect: [:t :: TodoItem | t text]
     masked := texts collect: [:text :: String | runner mask: text]
     (runner mask: (texts join: "")) =:= (masked join: "") ifFalse: [^#()]
     todos collect: [:t :: TodoItem |
-      lines := (self live: t text by: runner) trim lines
+      lines := (mask live: t text) trim lines
       hasPart := lines isNotEmpty and: [runner hasPartOfSecret: lines first]
       text := hasPart
         ifTrue: [RunAttempt withheld]
-        ifFalse: [LiveText start: (self shownWhat: t text by: runner) to: AgentStep shownSize]
+        ifFalse: [LiveText start: (mask what: t text) to: AgentStep shownSize]
       t withId: "" |> withText: text
     ]
 
-  shownStep: step :: AgentStep by: runner :: LocalRunner -> AgentStep =>
+  shownStep: step :: AgentStep by: mask :: AgentMask -> AgentStep =>
     AgentStep
       id: ""
-      tool: (LiveText start: (LiveText firstLine: (self live: step tool by: runner)) to: 80)
-      what: (LiveText start: (self shownWhat: step what by: runner) to: AgentStep shownSize)
+      tool: (mask tool: step tool)
+      what: (LiveText start: (mask what: step what) to: AgentStep shownSize)
       startedAt: step startedAt
       endedAt: step endedAt
-
-  /// The first line only, as the lines after it can be the text of a file that a command
-  /// writes.
-  shownWhat: what :: String by: runner :: LocalRunner -> String =>
-    line := LiveText firstLine: (self live: what by: runner)
-    // An attempt of an earlier build has not kept the path it got.
-    inside := self.secrets at: #workspace ifAbsent: ["{self.spec root}/{self.spec workspaceKey}"]
-    bare := LiveText
-      withoutFolder: (line replaceAll: inside ++ "/" with: "")
-      of: self.spec workspaceKey
-    runner mask: (LiveText withoutKeys: bare)
-
-  /// If a secret is split over this and what was said `before`, this is not shown. Nor is it if
-  /// it has a part of one, whose rest may come next.
-  shownText: text :: String after: before :: String by: runner :: LocalRunner -> String =>
-    self shownText: text after: before by: runner to: AgentActivity shownSize
-
-  shownText: text :: String
-      after: before :: String
-      by: runner :: LocalRunner
-      to: size :: Integer -> String =>
-    masked := runner mask: text
-    (runner mask: before ++ text) =:= ((runner mask: before) ++ masked)
-      ifFalse: [^RunAttempt withheld]
-    shown := (self live: text by: runner) trim
-    (runner hasPartOfSecret: shown) ifTrue: [^RunAttempt withheld]
-    LiveText start: shown to: size
-
-  /// `text` masked, and fit to be shown.
-  live: text :: String by: runner :: LocalRunner -> String =>
-    bare := LiveText clean: (runner mask: text)
-    // For what is shaped like an API key.
-    runner mask: (ErrorText redact: bare secrets: #())
 
   /// An agent without one of its servers can't do what it is there for, so the first turn
   /// is not left to go on. Which key is wrong only a person can find out.
@@ -558,6 +692,7 @@ typed Server subclass: RunAttempt
     missing := report missing: self.spec mcpServers
     missing isEmpty ifTrue: [^nil]
     text := missing join: "; "
+    self keepFailure: "starting the agent's MCP servers" detail: text
     self tell: {
       #serversMissing,
       (self errorOf: #resource_error doing: "starting the agent's MCP servers" detail: text)
@@ -727,6 +862,7 @@ typed Server subclass: RunAttempt
     self.turnNumber := turn number
     self.said := nil
     self noteSteps: #(#newTurn)
+    self keepPrompt: turn prompt
     self.choices := turn choices
     self.endsInObject := turn endsInObject
     thread := self.sessionId ifNil: [""]
