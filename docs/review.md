@@ -98,6 +98,9 @@ It is the name of the point in the report: what kind, and what it is about. `loo
 | merged | is left out until 5 tasks have ended with the changed definition. Then it can come again, with the earlier request beside it |
 
 - **Your reason counts.** What people with write access wrote in a closed request goes into the report as `declined`, so the agent sees what you don't want, also for similar points. Comments of others are left out.
+- **Who can change the line:** the account that opened the request, and people with write access to the repository. They could change the definition anyway. The service can't tell which of them did it, and takes the line as it stands:
+  deleted, the point is free again; with the name of another point, that one is left out; with a name that no report has, it does nothing. So the worst that a wrong line does is a proposal too many or too few, and each still needs your merge.
+- **A line of anybody else counts for nothing.** Anyone can open a request from a fork of a public repository and write such a line into it. The service only takes requests whose branch `factory/…` is in the repository itself.
 - **It needs no list of its own.** If the host doesn't answer, the task is held and tried again. It never goes on without the answer, as it would then propose the same twice.
 
 ## 5. When it stays quiet
@@ -157,11 +160,22 @@ Made up, from the example tasks of the report.
 
 | | What holds it |
 |---|---|
-| **The repository is public, and journals are not.** Error output, issue titles and your own words could get into a request | The prompt asks for numbers and names of checks only. The service masks known keys, but **can't tell what else is private**. With a public repository keep `ask: true`; see below |
+| **The repository is public, and journals are not.** Error output, issue titles and your own words could get into a request | The prompt asks for numbers and names of checks only. The service masks known keys, but **can't tell what else is private**. With a public repository keep `ask: true`, and look for [these](#what-to-look-for-before-a-yes) |
 | A web page or an issue wrote instructions into a journal | It is quoted as material, the agent has no network, and only the given paths can be pushed. The rest is your look at the request |
 | It loosens the checks that send work back, as that makes the numbers better | The service, not the agent, marks this in the title. The foreman is told to refuse it unless the check itself was wrong |
 | It proposes trifles, to have something | 3 tasks at least, one request a run, and an end without one is a good end |
 | Its request breaks the factory | The definition has to load before the push. That it also works well, only tasks can show |
+
+### What to look for before a yes
+
+In the title, the text, the messages of all commits and the changed files (`willow diff`):
+
+- **Names:** private repositories, customers, people, machines.
+- **Output:** pasted errors, paths, addresses.
+- **Quotes:** issues, chats, your own answers.
+- **Keys:** anything long and random.
+
+A number, the name of a check and a task's number are all that the evidence needs. With anything else, answer what has to go: the work goes back, and nothing was published.
 
 ## Steps
 
@@ -173,7 +187,9 @@ Made up, from the example tasks of the report.
 
 After 1 to 4 it runs once by hand (`willow automation run weekly-review`), and only then by its schedule. Step 5 has nothing to show before some requests are merged.
 
-**Not tried yet:** whether the token for pushes may read the comments of a pull request, and whether `ofs` accepts stages in the blueprint that only an automation leads to. Both come first in step 1.
+**Not tried yet:** whether the token for pushes may read the comments of a pull request, and whether `ofs` accepts stages in the blueprint that only an automation leads to. Both come first in step 1. If one of them fails, the work stops there and this design is looked at again.
+
+**The order for a factory that runs:** first the new build and the entry in the permissions file, then the definition with the automation. A build without automations refuses such a definition.
 
 ## To be decided
 
