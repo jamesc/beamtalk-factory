@@ -1102,6 +1102,18 @@ shows that this machine is the cause.
 - **One check at a time.** Many checks keep all cores busy, so a second task waits until the check of the first has ended. Its page and
   `status` say *waiting for another check*, and an agent can use its slot meanwhile. `FACTORY_MAX_CHECKS` allows more. Commands that an agent
   runs itself don't count.
+- **No check runs twice on the same commit** if nothing else has changed that it could look at. When a task comes back to a stage and a
+  check has passed on just this commit, it says *passed on this commit before* and the task goes on at once. The check does run again if
+  - there are changes or new files that are not in the commit;
+  - a branch or tag in the working copy has moved, such as `origin/main`, which `just ci-changed` compares with;
+  - the definition, the time limit, the variables or the file with the secrets have changed;
+  - a program in a directory of the `PATH` was added, removed or updated;
+  - the check itself fetched something with git;
+  - you tried again, sent the task back or gave it more tokens, or it was paused or stuck in between;
+  - the check ran more than 24 hours ago.
+
+  What Willow can't see is a change on the network, in files that git ignores, and in tools that a starter picks, such as those of
+  `rustup`. *Try again* on a stuck task runs all checks for real.
 - **A check that could not run** is not a failed one: the command wasn't found, it took too long,
   or the task has no such repository any more. The task stops and needs you at once, and `status` says why.
   When a check ends, however it ends, all processes that it started are ended too. (On macOS
