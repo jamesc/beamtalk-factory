@@ -199,6 +199,8 @@ def check_all(factory, service, base):
           and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out, err, asked))
 
     code, out, err = factory("stop", "g-111111")
+    codeN, outN, errN = factory("stop", "g-111111", "--now")
+    check("a stop at once is recorded too", codeN == 0 and "pauses in stage" in outN, (codeN, outN, errN))
     code2, out2, err2 = factory("stop", "g-111111", "--withdraw")
     check("a stop after the stage is recorded, and can be taken back",
           code == 0 and "once its question is answered" in out and code2 == 0 and "won't pause" in out2,
