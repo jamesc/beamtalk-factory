@@ -151,6 +151,7 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
   says how many agents work at once: count 7 to 8 GB for each.
 - **Processors.** If all are busy, other apps come first: the factory has the weight 20, they have 100. If nobody else wants them, it uses all. `CPU_PERCENT=200` would keep it to two cores at any time.
   For disk speed the same weight is set, but the kernel follows it only with some schedulers, so a build can slow down an app that reads and writes much.
+  Within the factory, checks and setup commands have a lower priority than the dashboard and the agents ([`FACTORY_NICE`](../README.md#the-priority-of-checks)).
 
 ## Day by day
 
