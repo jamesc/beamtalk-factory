@@ -2049,7 +2049,7 @@ automations:
   other task, and all other limits hold too.
 - **Each label once.** Linear's own history says when the label was set last, and the task remembers that. So neither a restart nor a
   comment in the issue starts it again, nor does a task that failed or that you cancelled. To have it done anew, remove the label and set it
-  again, or use "Start again" on the page of the task. If you remove and set it within moments, Linear may not record that, and then nothing starts.
+  again, or use "Start it again" on the page of the task. If you remove and set it within moments, Linear may not record that, and then nothing starts.
 - **Removing the label** while the task is open changes nothing about the task. Cancel it if you don't want it.
 - **An issue with an open task gets no second one**, whoever started the first. If an open task only mentions the issue, it waits until
   that one is over.
