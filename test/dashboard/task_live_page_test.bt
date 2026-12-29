@@ -100,6 +100,33 @@ TestCase subclass: TaskLivePageTest
     )
       do: [:headers | self assert: (self connect: headers to: self.app) equals: 403]
 
+  /// The server closes at the head of such a message, and doesn't wait for the rest.
+  testAMessageThatWouldBeTooLongIsNotRead =>
+    port := self.app port
+    socket := (Erlang gen_tcp
+      connect: {127, 0, 0, 1}
+      with: port
+      with: #(#binary, {#packet, #raw}, {#active, #false})
+    ) unwrap
+    lines := #(
+      "GET /live/websocket?vsn=2.0.0 HTTP/1.1",
+      "Host: 127.0.0.1:{port}",
+      "Origin: http://127.0.0.1:{port}",
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      "Sec-WebSocket-Version: 13",
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+      "",
+      ""
+    )
+    Erlang gen_tcp send: socket with: (lines join: "\r\n")
+    size := LiveLimits new messageBytes + 1
+    Erlang gen_tcp send: socket with: <<129:8, 255:8, size:64, 0:32>>
+    got := <<>>
+    [(Erlang binary match: got with: <<136:8, 2:8, 1009:16>>) =:= #nomatch]
+      whileTrue: [got := got concat: (Erlang gen_tcp recv: socket with: 0 with: 5000) unwrap]
+    Erlang gen_tcp close: socket
+
   testFromAnotherDeviceItNeedsALoginThatIsAllowed =>
     url := "https://machine.tailnet.ts.net"
     remote := RemoteAccess from: #{
@@ -111,9 +138,24 @@ TestCase subclass: TaskLivePageTest
       here := #("Host: machine.tailnet.ts.net", "Origin: {url}")
       ann := "Tailscale-User-Login: ann@example.com"
       self assert: (self connect: here ++ #(ann) to: app) equals: 101
+      // What a connection keeps is enough to be asked again.
+      request := HTTPRequest new: #{
+        #method => "GET",
+        #headers => #(
+          #("host", "machine.tailnet.ts.net"),
+          #("tailscale-user-login", "ann@example.com"),
+          #("cookie", "id=1")
+        )
+      }
+      kept := app live kept: request
+      self assert: kept headers equals: (request headers take: 2)
+      self assert: (app live admit: kept) unwrap equals: "ann@example.com"
       self assert: (self connect: here to: app) equals: 403
       eve := #("Tailscale-User-Login: eve@example.com")
       self assert: (self connect: here ++ eve to: app) equals: 403
+      // Refused before there is a connection, so `loginHeaders` needn't name this spelling.
+      other := #("Tailscale_User_Login: ann@example.com")
+      self assert: (self connect: here ++ other to: app) equals: 403
       page := self send: "GET /tasks/t-1" headers: #(here first, ann) to: app
       self assert: (page includesSubstring: "connect-src 'self' wss://machine.tailnet.ts.net;")
     ] ensure: [app stop]
