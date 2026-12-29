@@ -71,9 +71,9 @@ typed Object subclass: FactoryService
   /// The ids of the images that the open tasks keep, or nil if that isn't known.
   class imagesInUse -> List(String) | Nil =>
     [
-      open := (Journal named: #factory_journal) unwrap openTasks
+      open := (ServicePart of: (Journal named: #factory_journal)) openTasks
       (open flatMap: [:s :: TaskState | s images values]) unique
-    ] on: Error do: [:_ | nil]
+    ] on: ConcurrencyError do: [:_ | nil]
 
   /// What is wrong with the service as a whole, and every open task.
   class status -> FactoryStatus =>
@@ -107,25 +107,36 @@ typed Object subclass: FactoryService
 
   /// That the budget of the factory is used up is a note too: the tasks go on by themselves.
   class budgetNotes -> List(String) =>
-    [
+    self unlessGone: [
       dispatcher := self dispatcher
       warning := dispatcher settings limitsTheFactory
         ifTrue: [dispatcher budget warning]
         ifFalse: [nil]
       warning isNil ifTrue: [#()] ifFalse: [#(warning)]
-    ] on: Error do: [:_ | #()]
+    ]
 
   class settingNotes -> List(String) =>
-    [
+    self unlessGone: [
       settings := self dispatcher settings
       settings isNil ifTrue: [#()] ifFalse: [DataPlace notesOn: settings]
-    ] on: Error do: [:_ | #()]
+    ]
 
   class definitionNotes -> List(String) =>
-    [
-      factory := (FactoryStore named: #factory_store) unwrap current
+    self unlessGone: [
+      factory := (ServicePart of: (FactoryStore named: #factory_store)) current
       factory isNil ifTrue: [#()] ifFalse: [WorkerPlugins notesOn: factory]
-    ] on: Error do: [:_ | #()]
+    ]
+
+  /// What `block` answers, or nothing if a part of the service is gone or doesn't answer. That
+  /// there is no dispatcher is a `#resource_error`; see `dispatcher`.
+  class unlessGone: block :: Block(List(String)) -> List(String) =>
+    block
+      on: Error
+      do: [:e |
+        isGone := (e isKindOf: ConcurrencyError) or: [e kind =:= #resource_error]
+        isGone ifFalse: [e signal]
+        #()
+      ]
 
   class partProblems -> List(String) =>
     self definitionProblems
@@ -148,14 +159,22 @@ typed Object subclass: FactoryService
   /// Looked up here, so that no actor waits for it. If it fails, `status` still says the rest.
   class missingNeeds: look :: Block(Factory, FactorySettings, List(String)) -> List(String) =>
     [
-      factory := (FactoryStore named: #factory_store) unwrap current
+      factory := (ServicePart of: (FactoryStore named: #factory_store)) current
       factory isNil ifTrue: [#()] ifFalse: [look value: factory value: self dispatcher settings]
-    ] on: Error do: [:_ | #()]
+    ]
+      on: Error
+      do: [:e |
+        (e isKindOf: ConcurrencyError)
+          ifFalse: [Logger warning: "it can't be told what the agents still need: {e message}"]
+        #()
+      ]
 
   /// The journal's files are read here, so that no actor waits for it.
   class digestsOf: tasks :: List(TaskStatus) -> List(TaskDigest) =>
     tasks isEmpty ifTrue: [^#()]
-    dir := [(Journal named: #factory_journal) unwrap directory] on: Error do: [:_ | ^#()]
+    dir := [(ServicePart of: (Journal named: #factory_journal)) directory]
+      on: ConcurrencyError
+      do: [:_ | ^#()]
     tasks flatMap: [:t :: TaskStatus |
       digest := JournalReader digest: dir task: t taskId from: nil
       digest isNil ifTrue: [#()] ifFalse: [#(digest)]
@@ -193,7 +212,9 @@ typed Object subclass: FactoryService
   /// the first time.
   class isStarting -> Boolean =>
     (Dispatcher named: #factory_dispatcher) isError ifTrue: [^FactorySettings fromEnvironment isOk]
-    [(FactoryStore named: #factory_store) unwrap isLoading] on: Error do: [:_ | true]
+    [(ServicePart of: (FactoryStore named: #factory_store)) isLoading]
+      on: ConcurrencyError
+      do: [:_ | true]
 
   /// Whether there is a service to ask. It may have given up after too many
   /// crashes, which leaves the node up.
@@ -249,7 +270,7 @@ typed Object subclass: FactoryService
       Result ok: app -> [
         found := app problem
         found isNil ifTrue: [#()] ifFalse: [#(found)]
-      ] on: Error do: [:_ | #()];
+      ] on: ConcurrencyError do: [:_ | #()];
       Result error: _ -> [
         which := name =:= #factory_dashboard
           ifTrue: ["dashboard"]
@@ -270,14 +291,15 @@ typed Object subclass: FactoryService
         [
           (self problemsOf: (Journal named: #factory_mission_journal) with: "mission")
             ++ missions problems
-        ] on: Error do: [:_ | #("missions: restarting")];
+        ] on: ConcurrencyError do: [:_ | #("missions: restarting")];
       Result error: _ -> #()
     ]
 
   class automationProblems -> List(String) =>
     // As for the missions.
     (Automations named: #factory_automations) match: [
-      Result ok: found -> [found problems] on: Error do: [:_ | #("automations: restarting")];
+      Result ok: found ->
+        [found problems] on: ConcurrencyError do: [:_ | #("automations: restarting")];
       Result error: _ -> #()
     ]
 
