@@ -1121,6 +1121,7 @@ automation can begin there with `stage:`, and nothing else in the blueprint has 
   repository itself, among the newest 5000. The worker names that repository in `requiredRepos`, and the token is that of its entry under `push`. `ProposalMemory` leaves out a point with an open or a closed one. After a merge it
   is out until 5 tasks have ended that began with a definition which no task had before, and then only those tasks count. With 2 open ones the stage is `quiet`. Of a closed one the next agent gets the comments of people who may
   write to the repository; if the token may not read these, only that it was closed, and the result of the stage says so with what the token needs. This is there for github.com only.
+- **At most 500 tasks** are looked at, the last ones. `looked.until` counts for all, so the older ones are never looked at. The result says how many (`looked.beyond`).
 - **Whether it helped.** `looked` also has the merged ones (`merged: [{point, url, title, at}]`). `GET /api/review` without `tasks` takes them from the last look of any automation and counts for each how often its point came up before and
   since (`ProposalEffect`, `changed` in the answer). It gives no verdict: `enough` is false with fewer than 5 tasks on a side, and `others` says how many further versions of the definition fall into that time.
 - `LookJob` does it in a process of its own and only reads, so after a crash it is done again. If it fails, the task waits and tries again, and is held at last. It never goes on without having looked.
