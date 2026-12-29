@@ -1075,7 +1075,7 @@ the JSON API, on the task's page (`LiveBox`), in `willow status` and `willow wat
   likely missing; of small letters it takes two more. In an address or a JSON text the names, hosts and plain words that stand in many an
   output don't count (`SecretValues`); what is secret in one, such as its password, is found whole from 6 characters on, or 9 small letters, as only
   the whole value is masked. What only looks like such a text counts as a whole. Not found are shorter
-  parts, a part turned into another form such as Base64, and a secret that nobody declared and that has no known shape.
+  parts, a part turned into another form such as Base64, a plain word in the path of a declared address, and a secret that nobody declared and that has no known shape.
 - *What it costs.* An attempt tells its task at most twice a second and a check once, each time all there is, so nothing
   piles up. An attempt whose mailbox is long gets no notes at all. They are plain messages, which an
   actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader. A log of 500 entries takes about 5 ms to
