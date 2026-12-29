@@ -282,9 +282,32 @@ too_mighty() {
   for socket in /run/docker.sock /run/podman/podman.sock /run/containerd/containerd.sock; do
     if [ -S $socket ] && runuser -u factory -- test -w $socket; then echo "every user may write to $socket, and so is as good as root"; fi
   done
-  if curl -fsS -m 2 http://127.0.0.1:2375/version >/dev/null 2>&1; then
-    echo "Docker answers on port 2375 without a password, which is as good as root for every program here"
-  fi
+}
+
+# Docker's ports: 2375 has no password, and 2376 needn't have one. Behind them can also be a proxy that only
+# lets one read, but the containers' settings, with other apps' passwords, are among what one reads there.
+DOCKER_PORTS="2375 2376"
+
+# So what counts is whether an agent reaches one. This asks as an agent, and after `fence`, which shuts them:
+# with a reset, as Linux sends only some of its other refusals at once, and each address would take seconds.
+docker_reached() {
+  local port address
+  for port in $DOCKER_PORTS; do
+    for address in 127.0.0.1 ::1 $(ip -o addr show scope global | awk '{ sub(/\/.*/, "", $4); print $4 }'); do
+      # shellcheck disable=SC2016
+      if runuser -u factory -- timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2"' - "$address" "$port" 2>/dev/null; then
+        echo "the agents reach port $port at $address, where Docker answers. Whoever may use Docker can be as good as root"
+        return 0
+      fi
+    done
+  done
+}
+
+docker_ports_note() {
+  local port
+  for port in $DOCKER_PORTS; do
+    ! taken "$port" || say "network      something listens on port $port, as Docker does; the agents can't reach it"
+  done
 }
 
 # How much the factory may take. Only what isn't in server.conf is worked out.
@@ -622,9 +645,8 @@ fence() {
 delete table $TABLE
 table $TABLE {
   set theirs { type inet_proto . inet_service; ${theirs:+elements = { $theirs \}} }
-  chain out {
-    type filter hook output priority 0; policy accept;
-    meta skuid != { factory, factory-build } accept
+  chain agents {
+    meta l4proto tcp ct original proto-dst { ${DOCKER_PORTS// /, } } counter reject with tcp reset comment \"Docker, also where its own rules lead elsewhere\"
     oifname != \"lo\" ct direction reply counter drop comment \"nobody outside reaches a program of an agent\"
     oifname \"lo\" ct state new meta l4proto . th dport @theirs counter reject comment \"other apps on this machine\""
   for resolver in $(resolvers); do
@@ -645,7 +667,13 @@ table $TABLE {
   rules="$rules
     ip daddr { ${PRIVATE4// /, } } counter reject comment \"private networks\"
     ip6 daddr { ${PRIVATE6// /, } } counter reject"
+  # Asked this way round, as some packets of other apps have no user any more: what is still to be sent
+  # when a program has closed its connection. `meta skuid != ...` isn't true for them either, and they were lost.
   rules="$rules
+  }
+  chain out {
+    type filter hook output priority 0; policy accept;
+    meta skuid { factory, factory-build } jump agents
   }
 }"
   if [ "$rules" != "$(cat /run/factory-fence 2>/dev/null)" ] || ! nft list table $TABLE >/dev/null 2>&1; then
@@ -661,6 +689,8 @@ cmd_prepare() {
   trouble=$(too_mighty)
   [ -z "$trouble" ] || die "$trouble"
   fence
+  trouble=$(docker_reached)
+  [ -z "$trouble" ] || die "$trouble"
   own_name
   # The temporary files of agents that are gone.
   find ${SRV:?}/tmp -mindepth 1 -delete || true
@@ -720,7 +750,7 @@ cmd_setup() {
   packages
   disk
   users
-  local factory definition
+  local factory definition trouble
   factory=$(fetch factory "$FACTORY_REPO" "$FACTORY_REF")
   definition=$(fetch definition "$DEFINITION_REPO" "$DEFINITION_REF")
   # A second run mends what is there. Newer versions are for `update`.
@@ -729,6 +759,9 @@ cmd_setup() {
   slice_unit >$SYSTEMD/factory.slice
   systemctl daemon-reload
   fence
+  trouble=$(docker_reached)
+  [ -z "$trouble" ] || die "$trouble"
+  docker_ports_note
   tools "$definition"
   build "$factory"
   place_definition "$definition"
@@ -848,6 +881,8 @@ cmd_check() {
   fi
   found=$(too_mighty)
   [ -z "$found" ] || { say "warning      $found"; bad=1; }
+  found=$(docker_reached)
+  if [ -n "$found" ]; then say "warning      $found"; bad=1; else docker_ports_note; fi
   say "disk         $(df -BG --output=used,size,pcent $DATA | tail -1 | xargs | awk '{ print $1 " of " $2 " used, " $3 }')"
   # Without what the kernel only keeps of files as long as nobody needs the memory.
   found=$(awk '/^anon / { print int($2 / 1048576) }' /sys/fs/cgroup/factory.slice/memory.stat 2>/dev/null) || true

@@ -33,7 +33,7 @@ The script shuts off what it can. All of it counts for the service and for every
 | **The internet** | all | **all.** An agent needs it, and can send there whatever it can read |
 | **From outside to a program of an agent** | open, unless a firewall is before it | shut |
 | **Other users' programs** | their command lines | not visible |
-| **Docker** | nothing, if the user isn't in the group `docker` | nothing. The factory doesn't start if the user is in that group, or if the socket of Docker is open to everybody: whoever may use Docker is root on the server |
+| **Docker** | nothing, if the user isn't in the group `docker` | nothing. The factory doesn't start if the user is in that group, or if the socket of Docker is open to everybody: whoever may use Docker is root on the server. Docker's ports 2375 and 2376 are always shut to the agents, also if a proxy is there that only lets one read: that shows other apps' passwords too |
 
 A program of an agent reaches others of its own at `127.0.0.1` and by the server's name, but not by the server's private address.
 

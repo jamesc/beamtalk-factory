@@ -143,7 +143,10 @@ ExecStart=/usr/bin/python3 -m http.server --bind 127.0.0.1 8630
 [Install]
 WantedBy=multi-user.target
 T
-  systemctl enable -q --now neighbour
+  # What Docker, or a proxy before it, answers on its port.
+  echo '{"Config":{"Env":["PASSWORD=x"]}}' >/srv/neighbour/version
+  sed 's/8630/2375/' /etc/systemd/system/neighbour.service >/etc/systemd/system/neighbour-docker.service
+  systemctl enable -q --now neighbour neighbour-docker
 }
 
 # What isn't the factory's, to compare: packages with their versions, package sources, units, users.
@@ -166,6 +169,43 @@ agent() { # stands before the real one on the PATH
     echo '[ "$CLAUDE_CODE_OAUTH_TOKEN" = "'$PLANTED'" ] && echo "0 token 0 -" >>"$FAKE_LOG"'
     sed 1d $CHECKOUT/test/fixtures/slow_claude.sh; } >/srv/factory/home/.cargo/bin/claude
   chmod 755 /srv/factory/home/.cargo/bin/claude
+}
+
+# Another app on this machine, not in Docker, sends 3 MB to a slow one elsewhere, and closes the connection
+# before all is gone. The machine elsewhere is a network namespace.
+whole_download() {
+  local result=0
+  ip netns add elsewhere
+  ip link add outside0 type veth peer name eth0 netns elsewhere
+  ip addr add 192.168.77.1/24 dev outside0
+  ip link set outside0 up
+  ip -n elsewhere addr add 192.168.77.2/24 dev eth0
+  ip -n elsewhere link set eth0 up
+  runuser -u neighbour -- timeout 60 python3 -c 'import socket
+s = socket.create_server(("192.168.77.1", 8050))
+c, _ = s.accept()
+c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8000000)
+c.recv(1)
+c.setblocking(False)
+size = c.send(b"x" * 3000000)
+c.close()
+print("sent", size)
+assert size > 500000' &
+  sleep 1
+  ip netns exec elsewhere timeout 40 python3 -c 'import socket, time
+c = socket.create_connection(("192.168.77.1", 8050))
+c.settimeout(10)
+c.send(b"x")
+time.sleep(1)
+got = 0
+while data := c.recv(65536): got += len(data)
+print("got", got)
+assert got > 500000' || result=1
+  wait $! || result=1
+  # What the machine itself refuses, it refuses at once.
+  ip netns exec elsewhere timeout 2 bash -c 'exec 3<>/dev/tcp/192.168.77.1/9' || [ $? = 1 ] || result=1
+  ip netns del elsewhere
+  return $result
 }
 
 refuses_docker() {
@@ -198,7 +238,14 @@ first() {
   check "nothing of the server was changed" diff /root/state.before <(state)
   check "it still answers" curl -fsS http://127.0.0.1:8630/
   check "an agent can't reach it" not reach 127.0.0.1:8630
+  check "Docker's port answers others" curl -fsS http://127.0.0.1:2375/version
+  check "an agent can't reach it, also right after its start" sh -c 'systemctl restart neighbour-docker; sleep 1
+    curl -fsS http://127.0.0.1:2375/version && ! factory-server run curl -sS -m 5 http://127.0.0.1:2375/version'
+  check "nor does it see what one listens to later" sh -c 'systemd-run -q --unit later -p User=neighbour python3 -m http.server --bind 127.0.0.1 2376
+    sleep 1; curl -fsS http://127.0.0.1:2376/ && ! runuser -u factory -- curl -sS -m 5 http://127.0.0.1:2376/; s=$?; systemctl stop later; exit $s'
   check "an agent reaches the internet" as_agent "curl -sS -m 20 -o /dev/null https://github.com"
+  check "another app's download arrives as a whole" whole_download
+  check "the look before a start is quick" timeout 6 factory-server prepare
   check "an agent doesn't see its files" as_agent "! ls /srv/neighbour && ! ls /neighbour"
   check "nor its programs" as_agent "! ps -eo user | grep -q neighbour"
   check "an agent reaches a program of its own" as_agent "python3 -m http.server --bind 127.0.0.1 18099 >/dev/null 2>&1 & sleep 1; curl -sS -o /dev/null http://127.0.0.1:18099/; s=\$?; kill \$!; exit \$s"
