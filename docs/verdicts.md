@@ -251,7 +251,7 @@ runs in the agent's clone, has no facts, and can only send back.
 
 ### A smaller form: a list of paths
 
-For you to judge, not to be built yet. With `ask: false` the entry can name paths for which you are asked all the same:
+*The owner wanted it on 2026-12-28, and it is built; the [README](../README.md#ask-only-for-some-files) has the rules.* With `ask: false` the entry can name paths for which you are asked all the same:
 
 ```yaml
 push:
@@ -353,7 +353,7 @@ there is also nothing to put under `x-willow`.
 2. **Did one check fail twice for the same reason? Was it a command, the foreman or `verify`?** If `verify` never repeats itself, step 4 falls away.
 3. **Was the reason for each return easy to find on the page?** If it was, step 2 is worth less than I think.
 4. **Did a task reach `ship`, and was the pull request still green when you merged?** That is the whole case for step 1. So far: three did, and all were still green.
-5. **Once pushes go without a question: was there one that you would have wanted to see first?** Its paths belong in the list of step 5. If there was none, the list isn't needed.
+5. **Once pushes go without a question: was there one that you would have wanted to see first?** Its paths belong in `askFor`.
 6. **Did the foreman's `back` or `owner` ever contradict a command?** The form says that this can't matter.
 7. **Did you want to wave something through that a program had refused?**
 
@@ -367,7 +367,7 @@ Most useful first. S is a small pull request, M a normal one, L several.
 | 2 | **The form:** the list in the JSON, on the page and in `willow status`; the commit in `PullRequestChecked` | M | none. Takes over "checks on the pages" from BT-7270. Shows most once the definition has `result` |
 | 3 | **One count for going back** | S | none; the number from the trial |
 | 4 | **The same finding twice:** a question more for the foreman | S | a definition with `result` |
-| 5 | **A [list of paths](#a-smaller-form-a-list-of-paths) for which a push asks** | S | your decision |
+| 5 | **A [list of paths](#a-smaller-form-a-list-of-paths) for which a push asks** | S | decided: yes, built |
 | | A policy with OPA | L | decided: not built |
 
 **Decided:** step 1 now, 2 and 3 after the trial, 4 later. The first look at the trial gives no hurry for step 1, but with pushes that go by themselves and several tasks at once, more pull requests will wait for a merge.
@@ -387,4 +387,4 @@ On 2026-12-28:
 5. **The code host is enough as the inbox for verdicts from outside.** No receiver for events.
 6. **A failed command can't be waved through.**
 
-**Still open:** whether the [list of paths](#a-smaller-form-a-list-of-paths) is wanted.
+7. **The [list of paths](#a-smaller-form-a-list-of-paths) is wanted,** as `askFor`.

@@ -1,0 +1,162 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The records of made-up tasks for the tests of the review. A step is an event with the minutes
+/// that went by before it.
+Object subclass: ReviewBook
+
+  /// The records in turn, from the first of January 2026 on.
+  class stamp: steps as: id =>
+    n := 0
+    at := 1767225600000
+    used := #{}
+    steps collect: [:step |
+      {minutes, event} := step
+      n := n + 1
+      at := at + (minutes * 60000)
+      d := event data
+      tokens := d at: "tokens" ifAbsent: [nil]
+      tokens isNil
+        ifTrue: [event stamped: n task: id at: at]
+        ifFalse: [
+          run := d at: "runId"
+          used := used at: run put: (used at: run ifAbsent: [0]) + tokens
+          usage := (self usage: 0) merge: #{
+            "scope" => "turn",
+            "session" => (self usage: (used at: run))
+          }
+          (event withData: ((d removeKey: "tokens") at: "usage" put: usage))
+            stamped: n
+            task: id
+            at: at
+        ]
+    ]
+
+  /// Of the input, as much again came from the cache, which a review doesn't count.
+  class usage: tokens =>
+    #{
+      "inputTokens" => tokens,
+      "outputTokens" => 0,
+      "cacheReadTokens" => tokens,
+      "cacheCreationTokens" => 0,
+      "totalTokens" => tokens * 2
+    }
+
+  /// What a task with these steps teaches.
+  class review: steps => self review: steps as: "t-1"
+
+  class review: steps as: name =>
+    (self stamp: steps as: name)
+      inject: (TaskReview forTask: name)
+      into: [:r :: TaskReview :event | r applying: event]
+
+  /// Writes the journal of such a task in `dir`.
+  class write: steps as: id in: dir =>
+    lines := (self stamp: steps as: id) collect: [:event | event encode ++ "\n"]
+    (File writeAll: "{dir}/{id}.jsonl" contents: (lines join: "")) unwrap
+
+  // --- Steps ---
+  class created: number =>
+    {
+      0,
+      JournalEvent
+        taskCreated: "manual"
+        prompt: "Task {number}"
+        target: "coder"
+        blueprint: #{
+          "worker" => "foreman",
+          "start" => #(#{"stage" => "code", "when" => nil}),
+          "stages" => #(
+            self stage: "code" worker: "coder" to: #("verify"),
+            self stage: "push" worker: "coder" to: #("end"),
+            self stage: "verify" worker: "verifier" to: #("code", "push")
+          )
+        }
+        |> numbered: number
+    }
+
+  class stage: name worker: worker to: names =>
+    #{
+      "name" => name,
+      "worker" => worker,
+      "prompt" => "p",
+      "gates" => #(),
+      "to" => (names collect: [:to | #{"stage" => to, "when" => "it is so"}])
+    }
+
+  class enter: name from: from =>
+    self enter: name from: from because: "there is no other way"
+
+  class enter: name from: from because: why =>
+    #(
+      {0, JournalEvent transitionChosen: from to: name reason: why},
+      {0, JournalEvent stageEntered: name attempt: 1}
+    )
+
+  class run: id worker: worker => self run: id worker: worker level: #edit
+
+  class run: id worker: worker level: level =>
+    {
+      0,
+      JournalEvent
+        runStarted: id
+        worker: worker
+        backend: "claude"
+        sessionId: "s-{id}"
+        workspace: "/data/workspaces/t"
+        |> allowed: level
+    }
+
+  class turn: run stage: stage tokens: tokens after: minutes =>
+    self turn: run stage: stage tokens: tokens after: minutes refused: #()
+
+  /// `refused` has a tool, what it was asked for and how often.
+  class turn: run stage: stage tokens: tokens after: minutes refused: refused =>
+    calls := refused
+      inject: RefusedCalls new
+      into: [:all :: RefusedCalls :each |
+        {tool, what, times} := each
+        all addTool: tool what: what times: times
+      ]
+    event := JournalEvent runTurnCompleted: run turn: 1 usage: (self usage: 0) transcript: nil
+      |> asked: #stage stage: stage
+      |> refused: calls
+    // `stamp:as:` makes the figures of the session of it.
+    {minutes, event withData: (event data at: "tokens" put: tokens)}
+
+  class check: stage result: result output: output after: minutes =>
+    {
+      minutes,
+      JournalEvent
+        checkEnded: stage
+        run: "just ci"
+        directory: "app"
+        result: result
+        more: #{"exitStatus" => 1, "output" => output}
+    }
+
+  class complete: stage =>
+    {0, JournalEvent stageCompleted: stage outputs: #{"text" => "It is done."}}
+
+  class ask: stage gate: gate =>
+    {0, JournalEvent gateOpened: stage gate: gate prompt: "Is it right?" reason: nil}
+
+  class answer: gate with: text after: minutes =>
+    {minutes, JournalEvent gateAnswered: gate answer: text who: "ada" through: "the dashboard"}
+
+  class done => {0, JournalEvent taskCompleted: "completed"}
+
+  /// A whole task: its check fails with `output`, and it waits `minutes` for an answer.
+  class task: number output: output waits: minutes refused: refused =>
+    #(self created: number) ++ (self enter: "code" from: "start")
+      ++ #(
+        self run: "a" worker: "coder",
+        self turn: "a" stage: "code" tokens: 1000 after: 10 refused: refused,
+        self check: "code" result: #failed output: output after: 2,
+        self turn: "a" stage: "code" tokens: 500 after: 5,
+        self check: "code" result: #passed output: "" after: 2,
+        self complete: "code",
+        self ask: "code" gate: "signoff",
+        self answer: "signoff" with: "approved" after: minutes,
+        self done
+      )

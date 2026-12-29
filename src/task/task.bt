@@ -235,6 +235,10 @@ typed Server subclass: Task
   state: pullNext :: Integer | Nil = nil
   state: heldFor :: String | Nil = nil
   state: heldAction :: String | Nil = nil
+  /// Since when it is held, and for how long it was since the last event, for the journal. In
+  /// milliseconds of the machine's own clock, which nobody sets.
+  state: heldAt :: Integer | Nil = nil
+  state: heldMs :: Integer = 0
   /// Nil also in a task that an earlier build held; see `holdCause`.
   state: heldCause :: HoldCause | Nil = nil
   /// A person allowed one attempt beyond the limit.
@@ -1163,7 +1167,31 @@ typed Server subclass: Task
 
   isHeld -> Boolean => self.heldFor notNil and: [self.cancelling not]
 
+  /// For how long it has been held since the last event. One that an earlier build made has none of
+  /// these when it handles what waited for it.
+  heldMs -> Integer =>
+    (self hasField: #heldMs) ifTrue: [self.heldMs] ifFalse: [0]
+
+  heldAt -> Integer | Nil =>
+    (self hasField: #heldAt) ifTrue: [self.heldAt] ifFalse: [nil]
+
+  /// Held from now on, unless it is already.
+  noteHold -> Nil =>
+    self heldAt isNil ifTrue: [self.heldAt := Time monotonic: #millisecond]
+    nil
+
+  /// Adds the time up to now, if it is held.
+  countHold -> Nil =>
+    since := self heldAt
+    since isNil ifTrue: [^nil]
+    now := Time monotonic: #millisecond
+    self.heldMs := self heldMs + (now - since)
+    self.heldAt := now
+    nil
+
   unhold -> Nil =>
+    self countHold
+    self.heldAt := nil
     self.heldFor := nil
     self.heldAction := nil
     self.heldCause := nil
@@ -1313,6 +1341,7 @@ typed Server subclass: Task
       #lookAgain -> self lookAgain;
       #lookAtQuestion -> self tendQuestion;
       #lookForMerge -> self isAtGate ifTrue: [self pump];
+      #stepToLook -> self retryStepToLook;
       #lookForNeeds -> self lookForNeeds;
       #lookAtCode -> self lookAtCode;
       #noteIssues -> self noteIssues;
@@ -1362,11 +1391,20 @@ typed Server subclass: Task
 
   // --- The journal ---
   write: event :: JournalEvent -> Nil =>
-    self.outbox := self.outbox
-      add: ((event retriedBy: self.retries) withoutServers: self missingServers)
+    noted := event retriedBy: self.retries |> withoutServers: self missingServers
+    self.outbox := self.outbox add: (self withHold: noted)
     self.retries := #()
     self.missingServers := nil
     self pump
+
+  /// `event` with how long the task was held before it. What people say in between doesn't count
+  /// as a step, so it leaves that for the next one.
+  withHold: event :: JournalEvent -> JournalEvent =>
+    (JournalEvent talkKinds includes: event kind) ifTrue: [^event]
+    self countHold
+    held := self heldMs
+    self.heldMs := 0
+    event afterHold: held
 
   /// Asks the journal; the answer goes to `on:answer:`, also if its process is
   /// gone for the moment.
@@ -1523,8 +1561,9 @@ typed Server subclass: Task
       ^self ask: #reload with: #() then: #reload
     ]
     self foldAnew: events
-    // The new code sees no question there, so nobody may wait for the merge.
-    self isAtGate ifFalse: [self stopPull]
+    // The new code may see no question there, and then nobody may wait for the merge. If it does,
+    // one that began with an earlier build may lack what the new one looks at, so it begins anew.
+    self stopPull
     self pump
 
   /// The task has all it needs in memory, so this neither holds nor fails it. It is tried again.
@@ -2581,12 +2620,53 @@ typed Server subclass: Task
     self releaseSlot
     x pulls isEmpty ifTrue: [^nil]
     urls := x pulls collect: [:p :: PushedPull | p url]
+    made := self stepToLook: x
     watch := MergeWatch spawn
     self.pullWatch := watch
     self.pullCall := PendingCall
-      send: #run:knowsClosed:settings:owner:
+      send: #run:knowsClosed:looking:isGreen:settings:owner:
       to: watch
-      withArguments: #(urls, x saysClosed, self.settings, self)
+      withArguments: #(urls, x saysClosed, made, x isGreen, self.settings, self)
+    made isError ifTrue: [self stepLater]
+    nil
+
+  /// To look whether the pull requests of the open question are still green, or why that can't be.
+  /// Then the task still waits for the merge.
+  stepToLook: x :: AwaitGate -> Result(PullStep, String) =>
+    PullStep
+      of: (AwaitPull new: #{
+        #stage => x stage,
+        #pulls => x pulls,
+        #handed => x handed,
+        #next => "you are asked again"
+      }
+      )
+      // It has been green, so nobody waits for a first check.
+      since: 0
+      settings: self.settings
+      stepOf: [:worker :: String | self pushStepOf: worker]
+
+  /// It may be possible soon: after a restart the definition is read a little later.
+  stepLater -> Nil =>
+    Timer send: #stepToLook to: self after: self.settings mergeCheckMs
+    nil
+
+  retryStepToLook -> Nil =>
+    watch := self.pullWatch
+    (self isAtGate and: [self.pullCall notNil]) ifFalse: [^nil]
+    walk := self.walk
+    walk isNil ifTrue: [^nil]
+    walk next match: [
+      x :: AwaitGate -> (self stepToLook: x) match: [
+        // It may be asking the code host, and nobody waits for that.
+        Result ok: step -> watch match: [
+          w :: MergeWatch -> [w lookWith: step!] value;
+          _ -> nil
+        ];
+        Result error: _ -> self stepLater
+      ];
+      _ -> nil
+    ]
     nil
 
   isAtGate -> Boolean =>
@@ -2623,6 +2703,7 @@ typed Server subclass: Task
           urls: urls
           through: (self.settings forges hostsOf: (urls split: ", "))
         );
+      Result ok: {#changed, found :: PullVerdict} -> self write: (found askedAnew: open);
       Result ok: {what, urls} ->
         self write: (JournalEvent
           gateOpened: open stage
@@ -2793,13 +2874,15 @@ typed Server subclass: Task
     (found notNil and: [self can: x resumeWith: spec unwrap]) ifTrue: [
       self.entered := true
       self.resuming := true
-      ^self write: (JournalEvent
-        runStarted: (self runIdFor: x)
-        worker: spec unwrap worker
-        backend: spec unwrap harnessType
-        sessionId: (found sessionId ifNil: [""])
-        workspace: (found workspace ifNil: [""])
-      )
+      ^self
+        write: (JournalEvent
+          runStarted: (self runIdFor: x)
+          worker: spec unwrap worker
+          backend: spec unwrap harnessType
+          sessionId: (found sessionId ifNil: [""])
+          workspace: (found workspace ifNil: [""])
+          |> allowed: spec unwrap permission level
+        )
     ]
     self newRunIsEntered
     x child ifTrue: [^self write: (self childEntered: x stage attempt: position attempt + 1)]
@@ -2879,6 +2962,7 @@ typed Server subclass: Task
     self holdFor: why action: action cause: #other
 
   holdFor: why :: String action: action :: String cause: cause :: HoldCause -> Nil =>
+    self noteHold
     self.heldFor := why
     self.heldAction := action
     self.heldCause := cause

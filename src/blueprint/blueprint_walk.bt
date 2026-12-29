@@ -109,6 +109,8 @@ typed Value subclass: BlueprintWalk
   field: gateReason :: String | Nil = nil
   /// Whether the question says that a pull request was closed without being merged.
   field: gateSaysClosed :: Boolean = false
+  /// Whether the question was asked anew because of the pull request.
+  field: gateIsNews :: Boolean = false
   /// Where the work goes since the pull requests were merged while a gate was open.
   field: mergedTo :: String | Nil = nil
 
@@ -229,9 +231,9 @@ typed Value subclass: BlueprintWalk
           who: (d at: "who")
           through: (d at: "through")
         )
-        (d at: "merged" ifAbsent: [false]) =:= true
-          ifTrue: [after withMergedTo: way]
-          ifFalse: [after]
+        isMerged := (d at: "merged" ifAbsent: [false]) =:= true
+        told := after withPull: (after pull answered: isMerged)
+        isMerged ifTrue: [told withMergedTo: way] ifFalse: [told]
       ] value;
       _ -> self
     ]
@@ -253,7 +255,10 @@ typed Value subclass: BlueprintWalk
         ]
         ifFalse: [self foreign]
     ]
+    found := PullVerdict inGate: event
     self withPlace: #gate
+      |> withPull: (found isNil ifTrue: [self pull] ifFalse: [self pull noted: found])
+      |> withGateIsNews: (d includesKey: "closed")
       |> withGate: (d at: "gate")
       |> withGateEvent: event eventId
       |> withGateReason: (d at: "reason" ifAbsent: [nil])
@@ -566,7 +571,9 @@ typed Value subclass: BlueprintWalk
       #stage => self stageName,
       #gate => self.gate,
       #pulls => (self wayWhenMerged isNil ifTrue: [#()] ifFalse: [self pull pulls]),
-      #saysClosed => self gateSaysClosed
+      #saysClosed => self gateSaysClosed,
+      #isGreen => self pull isGreen,
+      #handed => self pull handed
     }
 
   /// Where the open gate leads once the pull requests are merged, or nil.
@@ -739,7 +746,7 @@ typed Value subclass: BlueprintWalk
     check isNil ifTrue: [nil] ifFalse: [check otherwise]
 
   pullFacts -> List(String) =>
-    found := self pull found
+    found := self pull toMend
     found isNil ifTrue: [#()] ifFalse: [BlueprintPrompt pullRequest: found]
 
   nextCheck: checks :: List(ExitCheck) -> RunCheck =>
@@ -1239,31 +1246,44 @@ typed Value subclass: BlueprintWalk
     asked := self push
     (self.place =:= #asking and: [asked notNil]) ifTrue: [^asked openedIn: self stageName]
     self.place =:= #judging ifTrue: [
-      ^OpenedGate
-        stage: self stageName
-        name: ResultReview gate
-        prompt: self outcome disagreement
-        outputs: "one of the two answers, or in your own words what the {self outcome isReview ifTrue: ["reviewer"] ifFalse: ["worker"]} has to do"
-        reason: self.gateReason
-        event: self.gateEvent
-        answers: #(ResultReview asWorker: self outcome isReview, ResultReview asForeman)
+      ^OpenedGate new: #{
+        #stage => self stageName,
+        #name => ResultReview gate,
+        #prompt => self outcome disagreement,
+        #outputs => "one of the two answers, or in your own words what the {self outcome isReview ifTrue: ["reviewer"] ifFalse: ["worker"]} has to do",
+        #reason => self.gateReason,
+        #event => self.gateEvent,
+        #answers => #(ResultReview asWorker: self outcome isReview, ResultReview asForeman)
+      }
     ]
     self.place =:= #gate ifFalse: [^nil]
     found := (self stageAt: self stageName) gates
       detect: [:g :: GateSpec | g name =:= self.gate]
       ifNone: [nil]
     found isNil ifTrue: [^nil]
-    OpenedGate
-      stage: self stageName
-      name: self.gate
-      prompt: (self promptOf: found)
-      outputs: ((self decidesAt: found) isNil
+    noted := self.gateIsNews ifTrue: [self pull noted] ifFalse: [nil]
+    OpenedGate new: #{
+      #stage => self stageName,
+      #name => self.gate,
+      #prompt => (self promptOf: found),
+      #outputs => ((self decidesAt: found) isNil
         ifTrue: [found outputs]
         ifFalse: [GateQuestion ruleAfter: found outputs]
-      )
-      reason: self.gateReason
-      event: self.gateEvent
-      answers: (BlueprintCodec answersOf: found)
+      ),
+      #reason => self.gateReason,
+      #isNews => (self.gateIsNews and: [noted notNil or: [self gateSaysClosed]]),
+      #mend => (self mendingOf: noted at: found),
+      #pulls => (self pull pulls collect: [:p :: PushedPull | p url]) unique,
+      #event => self.gateEvent,
+      #answers => (BlueprintCodec answersOf: found)
+    }
+
+  /// The answer at `gate` that has an agent mend `noted`, or nil.
+  mendingOf: noted :: PullVerdict | Nil at: gate :: GateSpec -> String | Nil =>
+    (noted isNil or: [self gateSaysClosed]) ifTrue: [^nil]
+    (self graph leadsBackFrom: self stageName behind: gate name)
+      ifTrue: [noted mendWords]
+      ifFalse: [nil]
 
   // --- The question ---
   question -> RoutingQuestion => RoutingQuestion options: self options
