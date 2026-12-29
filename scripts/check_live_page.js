@@ -1,0 +1,125 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+// Opens the page of a running task in a real browser, with FACTORY_LIVE_PAGES=yes, and checks that
+// it changes by itself without disturbing its reader. The service is real, the agent is a stand-in
+// (scripts/live_service.py). Needs a built project and Playwright.
+//
+//   node scripts/check_live_page.js [chromium|firefox|webkit] [directory for pictures]
+const { spawn } = require("child_process");
+const playwright = require("playwright");
+const [, , name = "chromium", pictures] = process.argv;
+const port = 4180;
+const url = `http://127.0.0.1:${port}/tasks/t-long`;
+let failed = 0;
+const check = (what, good, more = "") => { if (!good) failed++; console.log(`${good ? "ok  " : "FAIL"} ${what} ${more}`); };
+
+const service = spawn("python3", [`${__dirname}/live_service.py`, port, 10], { stdio: ["pipe", "pipe", "inherit"] });
+let said = "";
+service.stdout.on("data", (d) => { said += d; });
+const until = async (word) => {
+  for (let i = 0; i < 2400; i++) {
+    if (said.includes(word)) { said = ""; return; }
+    if (service.exitCode !== null) throw new Error("the service has ended");
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`the service never said ${word}`);
+};
+
+async function open(browser, options) {
+  const page = await browser.newPage(options);
+  page.sizes = [];
+  page.errors = [];
+  page.on("websocket", (w) => w.on("framereceived", (f) => page.sizes.push(f.payload.length)));
+  page.on("pageerror", (e) => page.errors.push(String(e)));
+  page.on("console", (m) => { if (m.type() === "error") page.errors.push(m.text()); });
+  await page.goto(url);
+  await page.waitForSelector("[data-phx-main].phx-connected");
+  return page;
+}
+const now = (page) => page.locator("section.live").innerText();
+const picture = async (page, what) => { if (pictures) await page.screenshot({ path: `${pictures}/${what}.png` }); };
+
+(async () => {
+  await until("ready");
+  const browser = await playwright[name].launch();
+  const page = await open(browser, { viewport: { width: 1200, height: 900 } });
+  const box = page.locator("details", { hasText: "What the other stages said" });
+  const long = page.locator(".history details").first();
+  await box.locator("summary").click();
+  await long.locator("summary").click();
+  await page.evaluate(() => { window.mark = 1; scrollTo(0, 300); });
+  const before = await now(page);
+  await page.waitForTimeout(3500);
+  check("it changes by itself", (await now(page)) !== before);
+  check("what is open stays open", (await box.evaluate((e) => e.open)) && (await long.evaluate((e) => e.open)));
+  check("it stays where it was scrolled to", (await page.evaluate(() => scrollY)) === 300);
+  await long.locator("summary").click();
+  await page.waitForTimeout(2500);
+  check("what is closed stays closed", !(await long.evaluate((e) => e.open)));
+  const usual = page.sizes.slice(1).sort((a, b) => a - b)[Math.floor(page.sizes.length / 2)];
+  check("a usual update is small", usual < 5000, `${usual} bytes, the first ${page.sizes[0]}`);
+  await picture(page, "computer");
+  const moved = await page.evaluate(() => {
+    const seen = [...document.querySelectorAll("nav, h1, h2, summary, button, main p, .text, .history li, aside")];
+    const places = () => seen.map((e) => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(); });
+    const with_ = places();
+    const around = [...document.querySelectorAll(".piece, [data-phx-main]")];
+    const back = around.map((e) => {
+      const inner = [...e.childNodes];
+      const place = document.createComment("");
+      e.replaceWith(place, ...inner);
+      return [e, place, inner];
+    });
+    const without = places();
+    for (const [e, place, inner] of back.reverse()) { place.replaceWith(e); e.append(...inner); }
+    return seen.filter((e, n) => with_[n] !== without[n]).map((e) => e.outerHTML.slice(0, 80));
+  });
+  check("it looks as without the switch", moved.length === 0, moved.slice(0, 3).join("\n"));
+
+  const began = Date.now();
+  await page.click("text='Stop after this stage'");
+  await page.waitForSelector("text=Don't stop after this stage");
+  check("a click arrives without a new page", await page.evaluate(() => window.mark === 1), `${Date.now() - began} ms`);
+  await page.click("text=Don't stop after this stage");
+  await page.waitForSelector("text='Stop after this stage'");
+
+  service.stdin.write("kill\n");
+  await until("killed");
+  await page.waitForSelector(".offline", { state: "visible" });
+  check("without a connection it says so", true);
+  await picture(page, "not-connected");
+  service.stdin.write("start\n");
+  await until("ready");
+  await page.waitForSelector(".offline", { state: "hidden", timeout: 60000 });
+  await page.waitForSelector("section.live");
+  const after = await now(page);
+  await page.waitForTimeout(2500);
+  check("after a restart of the service it goes on", (await now(page)) !== after);
+
+  await page.click("text='Tell it something …'");
+  await page.fill("textarea", "Look at the clock too.");
+  await page.click("main button[type=submit]");
+  await page.waitForSelector("text=Look at the clock too.");
+  check("the other forms work", page.url().startsWith(url), page.url());
+  await page.goBack();
+  await page.goto(url);
+  await page.click("text='Runs, tokens and journal'");
+  await page.waitForURL("**/journal");
+  await page.goBack();
+  await page.waitForSelector("[data-phx-main].phx-connected");
+  check("so do links, and the way back", true);
+
+  const { defaultBrowserType, isMobile, ...phone } = playwright.devices["iPhone 13"];
+  const small = await open(browser, name === "firefox" ? phone : { ...phone, isMobile });
+  await small.waitForTimeout(1500);
+  const wide = await small.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+  check("it fits a phone", wide <= 0, `${wide} px too wide`);
+  await picture(small, "phone");
+  const wrong = [...page.errors, ...small.errors].filter((e) => !/WebSocket|ERR_CONNECTION_REFUSED|can.t establish/.test(e));
+  check("no errors in the browser", wrong.length === 0, wrong.join("\n"));
+  await browser.close();
+})().catch((e) => { failed++; console.log("FAIL", e.message); }).finally(() => {
+  service.on("exit", () => process.exit(failed ? 1 : 0));
+  service.stdin.end();
+});

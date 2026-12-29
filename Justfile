@@ -51,6 +51,10 @@ check-mcp-servers: build
 check-live:
     cd live/example && beamtalk build && node browser.js
 
+# The same for the live page of a task, with a real service and a stand-in for the agent
+check-live-page: build
+    node scripts/check_live_page.js
+
 # Check formatting
 fmt:
     beamtalk fmt-check

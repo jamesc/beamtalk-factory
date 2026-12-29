@@ -1,0 +1,174 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The page of a task that changes by itself: who gets a connection, what the page shows, and that
+/// all is as before without the switch. `scripts/check_live_page.js` does the same with a browser.
+TestCase subclass: TaskLivePageTest
+  field: fx = nil
+  field: app = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.fx write: "t-1" events: (self.fx running: "Mend the <login>" turns: 1)
+    self.app := self dashboard: #{#isLive => true}
+    self
+
+  tearDown =>
+    self.app stop
+    self.fx close
+    self
+
+  dashboard: more =>
+    Dashboard spawnWith: (#{
+      #wanted => 0,
+      #journalDir => self.fx journalDir,
+      #dispatcher => self.fx dispatcher
+    } merge: more
+    )
+
+  send: first headers: headers to: app =>
+    RawHttp send: first headers: headers body: "" to: app port
+
+  get: path from: app =>
+    self send: "GET {path}" headers: #("Host: 127.0.0.1:{app port}") to: app
+
+  /// The answer to a WebSocket that begins with `headers`.
+  connect: headers to: app =>
+    more := #(
+      "Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13",
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    )
+    RawHttp statusOf: (self send: "GET /live/websocket?vsn=2.0.0" headers: headers ++ more to: app)
+
+  page => TaskLivePage spawnWith: #{#app => self.app, #id => "t-1"}
+
+  shown: page => page html
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  testThePageHasItsScriptsAndMayConnectOnlyHere =>
+    port := self.app port
+    answer := self get: "/tasks/t-1" from: self.app
+    self
+      has: answer
+      all: #(
+        "script-src 'self'; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port};",
+        "default-src 'none'",
+        "frame-ancestors 'none'",
+        "<script src=""/live/start-1.js"">",
+        "<noscript><meta http-equiv=""refresh""",
+        "Mend the &lt;login&gt;",
+        "phx-submit=""stop"""
+      )
+    #("phoenix-1.8.19.min.js", "phoenix_live_view-1.2.18.min.js", "start-1.js") do: [:name |
+      self assert: (RawHttp statusOf: (self get: "/live/{name}" from: self.app)) equals: 200
+    ]
+    self assert: (RawHttp statusOf: (self get: "/live/other.js" from: self.app)) equals: 404
+
+  testWithoutTheSwitchAllIsAsBefore =>
+    app := self dashboard: #{}
+    [
+      answer := self get: "/tasks/t-1" from: app
+      self assert: (answer includesSubstring: "<head><meta charset=""utf-8"">")
+      self assert: (answer includesSubstring: "<meta http-equiv=""refresh"" content=""10;")
+      #("<script", "<noscript", "phx-", "script-src")
+        do: [:part | self deny: (answer includesSubstring: part)]
+      own := #("Host: 127.0.0.1:{app port}", "Origin: http://127.0.0.1:{app port}")
+      self assert: (self connect: own to: app) equals: 404
+      self assert: (RawHttp statusOf: (self get: "/live/start-1.js" from: app)) equals: 404
+    ] ensure: [app stop]
+
+  /// The guard alone lets a GET in from any origin.
+  testOnlyOurOwnPageConnects =>
+    host := "Host: 127.0.0.1:{self.app port}"
+    self
+      assert: (self connect: #(host, "Origin: http://127.0.0.1:{self.app port}") to: self.app)
+      equals: 101
+    #(
+      #(host),
+      #(host, "Origin: http://evil.example"),
+      #(host, "Origin: null"),
+      #("Host: evil.example", "Origin: http://127.0.0.1:{self.app port}")
+    )
+      do: [:headers | self assert: (self connect: headers to: self.app) equals: 403]
+
+  testFromAnotherDeviceItNeedsALoginThatIsAllowed =>
+    url := "https://machine.tailnet.ts.net"
+    remote := RemoteAccess from: #{
+      "FACTORY_REMOTE_URL" => url,
+      "FACTORY_REMOTE_LOGINS" => "ann@example.com"
+    }
+    app := self dashboard: #{#isLive => true, #remote => remote}
+    [
+      here := #("Host: machine.tailnet.ts.net", "Origin: {url}")
+      ann := "Tailscale-User-Login: ann@example.com"
+      self assert: (self connect: here ++ #(ann) to: app) equals: 101
+      self assert: (self connect: here to: app) equals: 403
+      eve := #("Tailscale-User-Login: eve@example.com")
+      self assert: (self connect: here ++ eve to: app) equals: 403
+      page := self send: "GET /tasks/t-1" headers: #(here first, ann) to: app
+      self assert: (page includesSubstring: "connect-src 'self' wss://machine.tailnet.ts.net;")
+    ] ensure: [app stop]
+
+  testItShowsWhatThePageWithoutItShows =>
+    page := self page
+    view :: Dynamic := DashboardData task: self.app context id: "t-1"
+    pieces := IssuePage pieces: view inbox: (Inbox of: self.app context) in: self.app context
+    self has: page html all: pieces
+    page stop
+
+  testItNoticesWhatIsNew =>
+    page := self page
+    self deny: (page html includesSubstring: "All done")
+    self.fx
+      write: "t-1"
+      events: #(
+        (JournalEvent stageCompleted: "foreman" outputs: #{"text" => "All done"}),
+        (JournalEvent taskCompleted: "completed")
+      )
+    page look
+    self has: page html all: #("All done", "Remove the task")
+    page stop
+
+  testAClickStopsAfterThisStageForWhoSentIt =>
+    page := TaskLivePage spawnWith: #{#app => self.app, #id => "t-1", #login => "ann@example.com"}
+    page got: "stop" with: #{"withdraw" => "no"} ref: nil
+    page got: "stop" with: #{"withdraw" => "yes"} ref: nil
+    // Not declared, so nothing happens.
+    page got: "cancel" with: #{} ref: nil
+    self assert: self.fx dispatcher commands equals: #({#stop, "t-1"}, {#withdrawStop, "t-1"})
+    self assert: self.fx dispatcher askers first who equals: "ann@example.com"
+    page stop
+
+  testAClickThatDidNothingSaysWhy =>
+    page := self page
+    self.fx dispatcher failWith: #resource_error
+    page got: "stop" with: #{"withdraw" => "no"} ref: nil
+    self has: page html all: #("role=""alert"">no luck</p>")
+    page stop
+
+  testATaskThatWasRemovedIsSaidToBeGone =>
+    page := self page
+    (File delete: "{self.fx journalDir}/t-1.jsonl") unwrap
+    page look
+    self has: page html all: #("This task is not there any more")
+    page stop
+
+  /// As while the service restarts it.
+  testWithoutTheDashboardItStaysAsItIs =>
+    page := self page
+    before := page html
+    self.app stop
+    page look
+    self assert: page html equals: before
+    page stop
+    self.app := self dashboard: #{}
+
+  testOnlyTasksHaveALivePage =>
+    host := DashboardHost app: self.app
+    #("/", "/tasks", "/tasks/none", "/tasks/t-1/journal", "/tasks/../t-1", "tasks/t-1")
+      do: [:path | self assert: (host pageAt: path for: "") equals: nil]
+    page := host pageAt: "/tasks/t-1" for: ""
+    self assert: page isAlive
+    page stop

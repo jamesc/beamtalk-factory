@@ -406,6 +406,10 @@ class Service:
         os.makedirs(self.copy)
         for name in ["_build", "src"]:
             shutil.copytree(f"{PROJECT}/{name}", f"{self.copy}/{name}")
+        for name in ["src", "assets", "beamtalk.toml"]:
+            copy = shutil.copytree if os.path.isdir(f"{PROJECT}/live/{name}") else shutil.copy
+            os.makedirs(self.copy + "/live", exist_ok=True)
+            copy(f"{PROJECT}/live/{name}", f"{self.copy}/live/{name}")
         for name in ["beamtalk.toml", "beamtalk.lock"]:
             shutil.copy(f"{PROJECT}/{name}", self.copy)
         write(base + "/setup.sh", SETUP)

@@ -236,6 +236,7 @@ variables of the service (`FactorySettings`):
 | Tokens that all tasks together may use in 24 hours (`FACTORY_DAY_TOKENS`), and in 7 days (`FACTORY_WEEK_TOKENS`) | none: no limit |
 | Harness of a worker with a `model` and no `harness` (`FACTORY_DEFAULT_HARNESS`) | `claude-code` |
 | Port of the dashboard, or `off` (`FACTORY_DASHBOARD_PORT`) | 8630 |
+| Whether the page of a task changes by itself, `yes` or `no` (`FACTORY_LIVE_PAGES`) | `no` |
 | Public address of the dashboard for other devices (`FACTORY_REMOTE_URL`) | none: off |
 | Tailscale logins that may use it there (`FACTORY_REMOTE_LOGINS`) | none |
 | Its port, for `tailscale serve` (`FACTORY_REMOTE_PORT`) | 8631 |
