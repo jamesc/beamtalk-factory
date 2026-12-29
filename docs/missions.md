@@ -672,7 +672,9 @@ By the owner on 2026-12-26.
    tasks too, and missions with more than 3 tasks at once need it.
 5. **The question before each push** can be switched off with `ask: false` in the permissions
    file, for repositories with a protected default branch. A mission never changes that
-   itself. Public repositories keep the question: a push is a publication.
+   itself. Public repositories keep the question: a push is a publication. *On 2026-12-28 the owner
+   decided otherwise for their own public repository: there pushes go without a question. The default
+   stays to ask. See [verdicts.md](verdicts.md#5-policies) for what that exposes.*
 6. **3 tasks at once, and no default for tokens.** `show` always says what was used, and one
    real epic tells which number makes sense.
 7. **"Done" is always the owner's decision**, also if all checks pass.
