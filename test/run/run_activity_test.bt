@@ -5,6 +5,7 @@
 TestCase subclass: RunActivityTest
   field: tmpDir = nil
   field: owner = nil
+  field: keeps = nil
 
   class secret => "hunter2-hunter2"
 
@@ -30,6 +31,7 @@ TestCase subclass: RunActivityTest
       #harnessType => "stub",
       #root => self.tmpDir ++ "/ws",
       #workspaceKey => "t-1",
+      #sessionLog => self.keeps,
       #backendConfig => #{"director" => director},
       #mcpServers => #{
         "s" => #{
@@ -286,6 +288,89 @@ TestCase subclass: RunActivityTest
       self deny: ((found join: "\n") includesSubstring: "er2")
     ]
 
+  // --- The log that is kept ---
+
+  /// What is on disk after these events, as entries and as it stands there.
+  keptOf: raws end: last =>
+    log := SessionLog run: "r-1" task: "t-1" in: self.tmpDir ++ "/data"
+    self.keeps := log
+    self.owner := RunStubOwner spawn
+    run := self start: (self director: #({#emits, raws, last}))
+    run turn: "Do it with {RunActivityTest secret}.\nNow." title: "T"
+    last =:= #ok
+      ifTrue: [self.owner perform: #awaitTurn: withArguments: #(1) timeout: 25000]
+      ifFalse: [self.owner perform: #awaitOutcome withArguments: #() timeout: 25000]
+    self until: [
+      entries := log entries
+      entries notNil and: [#(#ends, #fails) includes: entries last kind]
+    ]
+    last =:= #ok ifTrue: [self end: run]
+    log
+
+  testAllIsKept =>
+    secret := RunActivityTest secret
+    patch := #(#{"oldStart" => 1, "newStart" => 1, "lines" => #("-a", "+{secret}")})
+    change :: Dynamic := #{"structuredPatch" => patch, "originalFile" => "PLANTED"}
+    edited := (self got: "PLANTED" id: "e") at: "tool_use_result" put: change
+    denied := #{
+      "type" => "permission_denied",
+      "tool_name" => "Bash",
+      "tool_use_id" => "b",
+      "tool_input" => #{"command" => "x {secret}"}
+    }
+    log := self
+      keptOf: #(
+        self says: "# First\n\nthe *file*.",
+        self use: "Edit" id: "e" input: #{"file_path" => self.tmpDir ++ "/ws/t-1/a.bt"},
+        edited,
+        self runs: "cat <<EOF\n{secret}\nEOF",
+        self got: "Exit code 1\n{secret}" id: "b",
+        denied,
+        self use: "mcp__s__t" id: "m" input: #{},
+        self got: "PLANTED" id: "m"
+      )
+      end: #ok
+    entries := log entries
+    self
+      assert: (entries collect: [:e | e kind])
+      equals: #(#prompt, #says, #step, #result, #result, #step, #result, #refused, #step, #ends)
+    #[prompt, said, edit, count, change, command, output, refused, _, _] := entries asArray
+    self assert: prompt lines equals: #("Do it with ***.", "Now.")
+    self assert: said text equals: "# First\n\nthe *file*."
+    self assert: {edit tool, edit text} equals: {"Edit", "a.bt"}
+    self assert: count note equals: "+1 −1"
+    self assert: change isDiff
+    self assert: change lines equals: #("@@ -1 +1 @@", "-a", "+***")
+    self assert: change key equals: edit key
+    self assert: command lines equals: #("cat <<EOF", "***", "EOF")
+    self assert: output lines equals: #("Exit code 1", "***")
+    self assert: output key equals: command key
+    self assert: {refused text, refused key} equals: {"x ***", command key}
+    raw := (File readAll: log path) unwrap
+    self deny: (raw includesSubstring: secret)
+    self deny: (raw includesSubstring: "PLANTED")
+
+  testWhyItFailedIsKept =>
+    log := self keptOf: #((self says: "Now it breaks.")) end: "it broke {RunActivityTest secret}"
+    // It is tried a second time, with a session of its own.
+    failed := log entries detect: [:e | e kind =:= #fails]
+    self assert: (failed text includesSubstring: "it broke ***")
+
+  /// A long one keeps all that is read of it, and not only what the page of the task shows.
+  testALongOutputIsKept =>
+    lines := (1 to: 1500) asList collect: [:n | "line {n}"]
+    log := self keptOf: #((self runs: "x"), (self got: (lines join: "\n") id: "b")) end: #ok
+    #[_, _, output, _] := log entries asArray
+    self assert: output lines equals: lines
+    self deny: output isCut
+
+  /// The agent doesn't notice.
+  testADiskThatTakesNothing =>
+    File writeAll: self.tmpDir ++ "/data" contents: "in the way"
+    self.keeps := SessionLog new: #{#data => self.tmpDir ++ "/data", #task => "t-1", #run => "r-1"}
+    log := self logOf: #((self says: "Done."))
+    self assert: log entries last text equals: "Done."
+
   // --- A lot of it ---
 
   /// The backend reports what the agent does as it is, so its own masking doesn't help here.
@@ -407,7 +492,10 @@ TestCase subclass: RunActivityTest
     sink := RunEventSink run: self.owner pid attempt: slow pid tag: Reference new
     1000 timesRepeat: [sink value: #{"method" => "x", "raw" => (self runs: "ls"), "usage" => nil}]
     {_, waiting} := Erlang erlang process_info: slow pid item: #message_queue_len
-    self assert: waiting <= (RunEventSink maxWaiting + 1)
+    self assert: waiting <= (RunEventSink maxWaiting + 10)
+    // The log can say that something is missing.
+    {_, all} := Erlang erlang process_info: slow pid item: #messages
+    self assert: all last equals: {#notes, #(#skipped)}
     slow kill
 
   // --- Old and new code ---

@@ -1,0 +1,163 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The log of an agent's run on disk, and the process that writes it.
+TestCase subclass: SessionLogTest
+  field: base = nil
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/log-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.base
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    self
+
+  log => SessionLog run: "work/1" task: "t-1" in: self.base
+
+  says: text => SessionEntry new: #{#text => text, #at => 5}
+
+  /// Writes with a writer of its own, which ends with the one it writes for.
+  write: batches to: log =>
+    owner := Holder spawn
+    writer := SessionWriter spawnWith: #{#log => log, #attempt => owner pid}
+    batches do: [:each | writer keep: each]
+    self end: writer of: owner
+
+  /// Without what a writer adds here, as its agent was stopped in the middle.
+  textsWithoutEndOf: log =>
+    (self textsOf: log) reject: [:t | t =:= SessionWriter stopped]
+
+  end: writer of: owner =>
+    owner kill
+    self waitUntil: [writer isAlive not] timeout: 5000
+
+  textsOf: log => log entries collect: [:e | e text]
+
+  // --- Entries ---
+  testAnEntryComesBackAsItWas =>
+    entry := SessionEntry new: #{
+      #kind => #result,
+      #at => 7,
+      #key => 3,
+      #tool => "Bash",
+      #text => "ä ""x""\n\\",
+      #lines => #("+a", "", " b"),
+      #note => "+1 −0",
+      #isDiff => true,
+      #isCut => true
+    }
+    self deny: (entry line includesSubstring: "\n")
+    self assert: (SessionEntry in: entry line) equals: entry
+    self assert: (SessionEntry in: (self says: "x") line) equals: (self says: "x")
+
+  /// An agent can write there.
+  testLinesThatAreNoEntries =>
+    #("", "x", "[1]", "\{}", "\{""k"":""other""}", "\{""k"":7}")
+      do: [:line | self assert: (SessionEntry in: line) isNil]
+    odd := SessionEntry
+      in: "\{""k"":""says"",""text"":7,""lines"":[1,""a""],""at"":""x"",""new"":1}"
+    self assert: odd equals: (SessionEntry new: #{#lines => #("a")})
+
+  // --- Writing ---
+  testWhatIsWrittenIsReadInItsOrder =>
+    self assert: self log entries isNil
+    self
+      write: #(#((self says: "one"), (self says: "two")), #(), #((self says: "three")))
+      to: self log
+    self assert: (self textsWithoutEndOf: self log) equals: #("one", "two", "three")
+    // A second try of the same run goes on in it.
+    self write: #(#((self says: "four"))) to: self log
+    self assert: (self textsWithoutEndOf: self log) equals: #("one", "two", "three", "four")
+    other := SessionLog run: "work/2" task: "t-1" in: self.base
+    self assert: other entries isNil
+
+  testOnlyTheOwnerCanReadIt =>
+    self write: #(#((self says: "one"))) to: self log
+    #(self log path, self log directory, self.base ++ "/sessions")
+      do: [:path | self assert: ((File info: path) unwrap mode bitAnd: 8r077) equals: 0]
+
+  testALineThatWasCutOffHarmsNoOther =>
+    self write: #(#((self says: "one"))) to: self log
+    whole := (File readAll: self log path) unwrap
+    (File writeAll: self log path contents: whole ++ "\{""k"":""sa") unwrap
+    self write: #(#((self says: "two"))) to: self log
+    self assert: (self textsWithoutEndOf: self log) equals: #("one", "two")
+
+  // --- Limits ---
+  testTheLimitOfARun =>
+    log := self log withRunLimit: 200
+    many := (1 to: 20) asList collect: [:n | #((self says: "entry {n}"))]
+    self write: many to: log
+    texts := self textsOf: log
+    self assert: texts first equals: "entry 1"
+    self assert: texts last equals: SessionWriter full
+    self assert: (texts select: [:t | t =:= SessionWriter full]) size equals: 1
+    self assert: (File info: log path) unwrap size < 500
+
+  testTheLimitOfATask =>
+    self write: #(#((self says: ("" padRight: 1000 with: "x")))) to: self log
+    other := (SessionLog run: "work/2" task: "t-1" in: self.base) withTaskLimit: 500
+    self write: #(#((self says: "one"))) to: other
+    self assert: (self textsWithoutEndOf: other) equals: #(SessionWriter full)
+
+  // --- What goes wrong ---
+  testItGoesOnOnceItCanBeWritten =>
+    place := self.base ++ "/sessions"
+    (File writeAll: place contents: "in the way") unwrap
+    owner := Holder spawn
+    writer := SessionWriter spawnWith: #{#log => self log, #attempt => owner pid}
+    writer keep: #((self says: "lost"))
+    (File delete: place) unwrap
+    writer keep: #((self says: "kept"))
+    writer keep: #((self says: "also"))
+    self end: writer of: owner
+    self assert: (self textsWithoutEndOf: self log) equals: #(SessionWriter missing, "kept", "also")
+
+  /// The attempt ended before anything could be written again.
+  testWhatWasLostLastIsSaid =>
+    owner := Holder spawn
+    writer := SessionWriter spawnWith: #{#log => self log, #attempt => owner pid}
+    writer keep: #((SessionEntry new: #{#kind => #ends}))
+    writer lost
+    self end: writer of: owner
+    self assert: self log entries last text equals: SessionWriter missing
+
+  testAnAgentThatWasStopped =>
+    self write: #(#((self says: "one"))) to: self log
+    last := self log entries last
+    self assert: {last kind, last text} equals: {#fails, SessionWriter stopped}
+
+  /// It may be deleted while the last entries are still on their way.
+  testADeletedLogDoesNotComeBack =>
+    owner := Holder spawn
+    writer := SessionWriter spawnWith: #{#log => self log, #attempt => owner pid}
+    writer keep: #((self says: "one"))
+    (File deleteAll: self log directory) unwrap
+    writer keep: #((self says: "two"))
+    self end: writer of: owner
+    self deny: (File exists: self log directory)
+
+  testALinkIsNotTouched =>
+    outside := self.base ++ "/outside"
+    (File mkdirAll: outside) unwrap
+    before := (File info: outside) unwrap mode
+    (File makeSymlink: self.base ++ "/sessions" to: outside) unwrap
+    self write: #(#((self says: "one"))) to: self log
+    self assert: (File listDirectory: outside) unwrap equals: #()
+    self assert: (File info: outside) unwrap mode equals: before
+
+  testNoLinkIsFollowed =>
+    (File mkdirAll: self.base ++ "/outside") unwrap
+    (File mkdirAll: self.base ++ "/sessions") unwrap
+    (File makeSymlink: self log directory to: self.base ++ "/outside") unwrap
+    self write: #(#((self says: "one"))) to: self log
+    self assert: (File listDirectory: self.base ++ "/outside") unwrap equals: #()
+    (File delete: self log directory) unwrap
+    (File mkdirAll: self log directory) unwrap
+    (File writeAll: self.base ++ "/outside/x" contents: (self says: "x") line) unwrap
+    (File makeSymlink: self log path to: self.base ++ "/outside/x") unwrap
+    self write: #(#((self says: "one"))) to: self log
+    self assert: self log entries isNil
+    self assert: (File readAll: self.base ++ "/outside/x") unwrap equals: (self says: "x") line

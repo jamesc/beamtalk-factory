@@ -36,6 +36,7 @@ them, so that you find one from the other.
 | result | how a stage ended | `verdict` |
 | working copy | the files that the agents of a task work on | `workspace` |
 | full log, entry | all that was recorded of a task, and one line of it | `journal`, record |
+| agent's log | what one agent did in one try of a stage, kept on disk until the task is deleted | `sessions` |
 | token limit; tokens | what may be used; what was used | `budget` |
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
@@ -89,7 +90,7 @@ Three dots say that a page follows, on which nothing has happened yet.
 *Right now* is the heading while an agent or a check is running, and *What was done last* between two of them. Above the log is *3 of 5 to-dos*,
 with *Now:* and the one under way, and *silent for 2 min* if nothing was heard of the agent. The buttons of the log are *To the newest*, *Larger* and *Smaller*. Where something isn't there it
 says why: *Older lines are gone*, *Lines are left out here*, and *a line is left out here: it may have a part of a secret in it*. This
-log is *the log on the page*; *full log* is only what is recorded.
+log is *the log on the page*; *full log* is only what is recorded of the task, and *the agent's log* what is kept of one agent.
 
 ## Commands that an agent was not allowed to run
 
