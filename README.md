@@ -1448,6 +1448,8 @@ push:
     workflows: false     # the default: refuse changes below .github/workflows
 ```
 
+With `ask: false` it pushes without a question. [A list of paths](#ask-only-for-some-files) lies between the two.
+
 Without the entry the definition is refused, and the error names it. A definition can't
 allow itself anything. The file is read once, when the service starts.
 
@@ -1517,6 +1519,30 @@ allow itself anything. The file is read once, when the service starts.
 - **One repository per such worker**, on github.com, gitlab.com or a [GitLab server of your own](#with-gitlab). If the factory has several, name it
   in the worker's `requiredRepos`. The worker can't lead a blueprint, have stages below
   it or be started by an automation.
+
+<a id="ask-only-for-some-files"></a>**Ask only for some files.** With `ask: false` the entry can name paths for which you are asked all the same:
+
+```yaml
+push:
+  jamesc/beamtalk-yaml:
+    token: GH_TOKEN
+    ask: false
+    askFor:
+      - .github/          # a directory, with all below it
+      - Justfile          # a file at the root of the repository
+      - scripts/*.sh      # * is any part of one name
+      - "**/Cargo.toml"   # ** is any number of directories, also none. It needs the quotes
+```
+
+- **The question says which files are the reason.** Every other push goes by itself. After your yes the same commit isn't asked about again.
+- **Each commit that would be pushed counts**, not only what they come to: a file that a later commit takes back is a reason too. So are one
+  that is deleted or moved away, and one that a merge sets back to an older version. If a pull request is open, only what is new to it counts.
+  If the service can't tell what is new, all commits do.
+- **A list that can't be used is an error**, never passed over: `askFor` without `ask: false`, an empty list, or a path with `!`, `?`, `[`, `{`, `..` or a `/` at the
+  beginning. As with any problem in this file, `willow check` and the start of the service name the entry. A path that no file has is no error.
+  Upper and lower case are the same.
+- **`workflows` comes first.** Without `workflows: true` a change below `.github/workflows` is refused, whatever this list has.
+- **It is no complete guard.** CI runs the branch's own scripts, and what those call can lie anywhere, so no list has all of it. And it goes by names only: it doesn't look into the files, neither for keys nor for anything else.
 
 **What this doesn't protect from.** A pushed branch can run code in the repository's CI,
 with whatever that CI may do. The question shows names and messages, not what is in the
