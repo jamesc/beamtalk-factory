@@ -5,7 +5,7 @@ REF=$1; T=$(cd "$(dirname "$0")" && pwd); cd /; bad=0
 export SYSTEMD_PAGER=cat PAGER=cat
 ok() { local w=$1; shift; if "$@" >/tmp/said 2>&1; then echo "OK    $w"; else echo "WRONG $w"; tail -8 /tmp/said; bad=1; fi; }
 part() { printf '\n######## %s   (%s)\n' "$1" "$(date +%T)"; }
-tty() { python3 $T/tty.py "$@"; }
+tty() { python3 $T/terminal.py "$@"; }
 F="sudo factory-server"
 others() { sudo docker inspect -f '{{.State.StartedAt}} {{.State.Pid}} {{.RestartCount}}' web; sudo iptables-save | grep -v '^#' | sed 's/\[.*//'; systemctl show -p MainPID,ActiveEnterTimestamp docker containerd ssh; }
 pk() { dpkg-query -W -f='${binary:Package} ${Version}\n' | sort; }
@@ -58,7 +58,7 @@ dpkg-query -W podman uidmap catatonit crun netavark passt
 others | diff /tmp/others.before - && echo "OK    docker is untouched" || { echo "LOOK  a difference in what docker has"; }
 part uninstall
 tty 300 "$F uninstall" 'y/N\]' y | tail -40; echo "status $?"
-ok "nothing is left" sh -c '! id factory && ! id factory-build && ! ls -d /opt/factory /etc/factory /srv/factory /var/lib/factory-server /usr/local/bin/willow /usr/local/bin/factory /usr/local/sbin/factory-server && ! systemctl list-unit-files | grep factory && ! sudo nft list ruleset | grep factory && ! sudo losetup -a | grep factory'
+ok "nothing is left" sh -c '! id factory && ! id factory-build && ! ls -d /opt/factory /etc/factory /srv/factory /var/lib/factory-server /usr/local/bin/willow /usr/local/bin/factory /usr/local/sbin/factory-server && ! systemctl list-unit-files | grep factory | grep -v factory-reset && ! sudo nft list ruleset | grep factory && ! sudo losetup -a | grep factory'
 others | diff /tmp/others.before - && echo "OK    docker is untouched" || { echo "WRONG something of docker changed"; bad=1; }
 ok "web answers" curl -fsS http://127.0.0.1:7070/
 echo "-- packages that differ"; pk | diff /tmp/pk.before -
