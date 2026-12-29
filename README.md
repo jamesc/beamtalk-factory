@@ -1246,6 +1246,9 @@ goes on working:
   `owner`, you are asked, and see both views. Answer *As the worker says*, *As the foreman says*, or in your own words. An objection to a reviewer's
   findings is a question to you at once.
 - **Then the checks of the verdict,** as in [`exitChecks`](#checks-that-a-stage-has-to-pass), and with the same entries in your permissions.
+- **The foreman isn't asked about the same commits again.** If work comes back to a stage with `gives: commits` and its agent adds none, what the foreman
+  accepted before still counts. The page says *Accepted* by the service, and why. After two such rounds in a row the foreman looks again.
+  It also does if it had refused the work, if the issue has changed, if the agent asks something, and once you have said anything but yes to a push.
 - **The foreman only reads** when it checks, whatever your permissions give it: no tools for the network, no key but the one it
   signs in with, none of its own instructions. Its agent program has to be `claude-code` or `codex`.
 - **All or none.** If one stage of an agent has `result`, each needs it that the same task can come to. So the stages that only [an automation](#automations) leads to can have it while the others don't, or the other way round. The foreman checks no stage of its own, so it may only
