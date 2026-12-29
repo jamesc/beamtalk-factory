@@ -30,12 +30,16 @@ typed Value subclass: SessionLog
   class directoryIn: root :: String task: task :: String -> String =>
     "{root}/sessions/{task}"
 
+  /// The id of a run has names of the definition in it, so the file gets another one.
+  class nameOf: run :: String -> String =>
+    sum := Erlang crypto hash: #sha256 with: (Binary fromIolist: run)
+    (sum asHex lowercase) take: 32
+
   directory -> String => SessionLog directoryIn: self.data task: self.task
 
-  /// The id of a run has names of the definition in it, so the file gets another one.
-  path -> String =>
-    sum := Erlang crypto hash: #sha256 with: (Binary fromIolist: self.run)
-    "{self directory}/{(sum asHex lowercase) take: 32}.jsonl"
+  name -> String => SessionLog nameOf: self.run
+
+  path -> String => "{self directory}/{self name}.jsonl"
 
   /// Whether `path` is where its name says, and a file if it is there.
   isInPlace -> Boolean =>
@@ -61,20 +65,45 @@ typed Value subclass: SessionLog
         ]
       ]
 
-  /// All entries, the oldest first. Nil if there is no such log.
-  entries -> List(SessionEntry) | Nil =>
-    self isThere ifFalse: [^nil]
-    size := (File info: self path) match: [
+  /// How large the file is, or 0 if there is none that may be read.
+  size -> Integer =>
+    self isInPlace ifFalse: [^0]
+    (File info: self path) match: [
       Result ok: info -> info size;
       Result error: _ -> 0
     ]
-    // More was never written by the service.
-    size > (self.runLimit * 2) ifTrue: [^nil]
-    bytes := (File readBinary: self path) match: [
+
+  /// All entries, the oldest first. Nil if there is no such log.
+  entries -> List(SessionEntry) | Nil =>
+    self isThere ifFalse: [^nil]
+    {found, _} := self entriesFrom: 0
+    found
+
+  /// The entries that begin at the byte `start` or later, and where to go on. A line without its
+  /// end is still being written, so it comes the next time.
+  entriesFrom: start :: Integer -> Tuple(List(SessionEntry), Integer) =>
+    size := self size
+    // The service never wrote more than that.
+    (size <= start or: [size > (self.runLimit * 2)]) ifTrue: [^{#(), start}]
+    bytes := [
+      File
+        open: self path
+        mode: #read
+        do: [:handle :: FileHandle |
+          (handle seek: start) unwrap
+          (handle read: size - start) unwrap
+        ]
+    ] on: Error do: [:_ | ^{#(), start}]
+    found :: Binary := bytes match: [
       Result ok: b -> b;
-      Result error: _ -> ^nil
+      Result error: _ -> ^{#(), start};
+      b -> b
     ]
-    (bytes split: "\n") flatMap: [:line :: String |
-      entry := SessionEntry in: line
+    // Each is a JSON text, so a line end is never in one.
+    parts := Erlang binary split: found with: (Binary fromIolist: "\n") options: #(#global)
+    rest := parts last
+    entries := (parts take: parts size - 1) flatMap: [:line :: Binary |
+      entry := SessionEntry in: line asStringUnchecked
       entry isNil ifTrue: [#()] ifFalse: [#(entry)]
     ]
+    {entries, size - rest size}

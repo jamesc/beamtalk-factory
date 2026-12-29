@@ -1,0 +1,202 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// SessionPage — all that one agent did in one try of a stage, `/tasks/:id/sessions/:name`.
+///
+/// A long log is shown in parts, so that it opens quickly. `?part=` is one of them, `?at=` the one
+/// with that entry, and `?q=` what has a text in it. Without any it begins at the start, or, while
+/// the agent works, at the newest part, and then it changes by itself if live pages are on.
+///
+/// An agent from before there were logs has none. Then the page says so and shows what the full
+/// log has of it.
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// SessionPage show: request in: context id: "t-1" name: "5f0c…"
+/// ```
+typed Object subclass: SessionPage
+
+  class show: request :: HTTPRequest
+      in: context :: DashboardContext
+      id: id :: String
+      name: name :: String -> HTTPResponse =>
+    view := DashboardData task: context id: id
+    view isNil ifTrue: [^DashboardReply notFoundPage]
+    links := SessionLinks of: view
+    run := links named: name
+    run isNil ifTrue: [^DashboardReply notFoundPage]
+    title := "{run worker}: {links whereOf: run} - {view name} - Willow"
+    query := request queryParams
+    isNow := self isNow: run of: links in: view
+    isPlain := #("part", "at", "q") allSatisfy: [:k :: String | (query includesKey: k) not]
+    (isNow and: [isPlain and: [context live notNil]])
+      ifTrue: [^SessionLivePage show: view run: run in: context title: title]
+    log := SessionLinks logOf: run runId task: id in: context
+    entries := log entries
+    path := links pathOf: run
+    body := entries isNil
+      ifTrue: [self bodyWithout: run of: view at: path in: context]
+      ifFalse: [
+        items := SessionItems new adding: entries
+        self body: items at: path by: query now: isNow
+      ]
+    refresh := (isNow and: [isPlain]) ifTrue: [path] ifFalse: [nil]
+    frame := PageFrame of: (Inbox of: context) at: #issues
+      |> withClasses: "issuepage sessionpage"
+      |> withRefresh: refresh
+    DashboardReply
+      html: 200
+      body: (frame page: title main: "{self head: run of: view by: links now: isNow}{body}")
+
+  /// Whether the agent may still be at work.
+  class isNow: run :: RunSummary of: links :: SessionLinks in: view :: TaskView -> Boolean =>
+    newest := links newest
+    view isOpen and: [newest notNil and: [newest runId =:= run runId]]
+
+  class head: run :: RunSummary
+      of: view :: TaskView
+      by: links :: SessionLinks
+      now: isNow :: Boolean -> String =>
+    steps := run turns =:= 1 ifTrue: ["1 step"] ifFalse: ["{run turns} steps"]
+    exact := JournalPage time: run startedAt
+    began := run startedAt =:= 0
+      ifTrue: [""]
+      ifFalse: [
+        "started <time datetime=""{exact}"" title=""{exact}"">{LocalTime dateOf: run startedAt} {LocalTime clockIn: (LocalTime localOf: run startedAt)}</time> · "
+      ]
+    isAtWork := isNow and: [view status =:= "running"]
+    now := isAtWork ifTrue: [" · at work now"] ifFalse: [""]
+    "<div class=""top""><span class=""muted"">{Html link: "/tasks/{view id}" label: "{view name} {view title}"}</span>{Html link: "/tasks/{view id}/journal" label: "Full log and tokens"}</div>"
+      ++ "<h1>What {Html text: run worker} did: {Html text: (links whereOf: run)}</h1>"
+      ++ "<p class=""started"">{began}{steps} · {Html text: run usage brief} tokens{now}</p>"
+      ++ (self others: run by: links)
+
+  /// The other runs of the same agent in the same stage.
+  class others: run :: RunSummary by: links :: SessionLinks -> String =>
+    alike := links runs
+      select: [:r :: RunSummary | r stage =:= run stage and: [r worker =:= run worker]]
+    alike size < 2 ifTrue: [^""]
+    number := 0
+    ways := alike collect: [:r :: RunSummary |
+      number := number + 1
+      r runId =:= run runId
+        ifTrue: ["<b aria-current=""page"">{StageStrip nth: number}</b>"]
+        ifFalse: [Html link: (links pathOf: r) label: (StageStrip nth: number)]
+    ]
+    "<p class=""goto"">{ways join: " "}</p>"
+
+  class body: items :: SessionItems
+      at: path :: String
+      by: query :: Dictionary(String, String)
+      now: isNow :: Boolean -> String =>
+    items count =:= 0 ifTrue: [^"<p>The agent has said and done nothing yet.</p>"]
+    text := (query at: "q" ifAbsent: [""]) trim take: 200
+    text isEmpty
+      ifFalse: [^(self tools: items at: path text: text) ++ (self found: text in: items at: path)]
+    starts := items parts
+    fallback := isNow ifTrue: [starts size] ifFalse: [1]
+    part := self partIn: query of: starts or: fallback
+    pager := self pager: path part: part of: starts size
+    // A page that loads itself again has no field to type in.
+    isReloaded := isNow
+      and: [#("part", "at", "q") allSatisfy: [:k :: String | (query includesKey: k) not]]
+    tools := isReloaded
+      ifTrue: [self waysIn: items at: path]
+      ifFalse: [self tools: items at: path text: ""]
+    "{tools}{pager}{self listBegin}{(self part: part of: items from: starts at: path) join: ""}</ol></div>{pager}"
+
+  class listBegin -> String =>
+    "<div class=""log session""><ol aria-label=""What was said and done"">"
+
+  /// The items of a part, each as HTML.
+  class part: part :: Integer
+      of: items :: SessionItems
+      from: starts :: List(Integer)
+      at: path :: String -> List(String) =>
+    last := part < starts size ifTrue: [(starts at: part + 1) - 1] ifFalse: [items count]
+    items from: (starts at: part) to: last
+      |> collect: [:i :: SessionItem | self item: i of: items at: path]
+
+  class item: item :: SessionItem of: items :: SessionItems at: path :: String -> String =>
+    next := item isNotAllowed ifTrue: [items notAllowedAfter: item number] ifFalse: [nil]
+    SessionBox item: item at: path next: next
+
+  /// Which part is asked for, by its number or by that of an entry in it.
+  class partIn: query :: Dictionary(String, String)
+      of: starts :: List(Integer)
+      or: fallback :: Integer -> Integer =>
+    at := self numberIn: query at: "at"
+    at isNil ifFalse: [^(starts select: [:s :: Integer | s <= at]) size max: 1]
+    ((self numberIn: query at: "part") ifNil: [fallback]) min: starts size
+
+  class numberIn: query :: Dictionary(String, String) at: key :: String -> Integer | Nil =>
+    text := query at: key ifAbsent: [""]
+    (text matchesRegex: "^[1-9][0-9]\{0,8}\\z") ifTrue: [text asInteger] ifFalse: [nil]
+
+  class pager: path :: String part: part :: Integer of: count :: Integer -> String =>
+    count =:= 1 ifTrue: [^""]
+    way := [:n :: Integer :label :: String |
+      ((n between: 1 and: count) and: [n =/= part])
+        ifTrue: [Html link: "{path}?part={n}" label: label]
+        ifFalse: ["<span class=""muted"">{label}</span>"]
+    ]
+    "<p class=""goto"">{way value: 1 value: "Start"} {way value: part - 1 value: "Earlier"} <span>part {part} of {count}</span> {way value: part + 1 value: "Later"} {way value: count value: "End"}</p>"
+
+  /// The search, and the way to what was not allowed.
+  class tools: items :: SessionItems at: path :: String text: text :: String -> String =>
+    "<form class=""find"" method=""get"" action=""{Html text: path}"" role=""search""><input type=""search"" name=""q"" value=""{Html text: text}"" aria-label=""Text to find in this log"" maxlength=""200""><button type=""submit"">Find</button></form>{self notAllowed: items at: path}"
+
+  class waysIn: items :: SessionItems at: path :: String -> String =>
+    "<p class=""goto"">{Html link: "{path}?part=1" label: "Find a text, or read from the start"}</p>{self notAllowed: items at: path}"
+
+  class notAllowed: items :: SessionItems at: path :: String -> String =>
+    count := items notAllowed size
+    count =:= 0 ifTrue: [^""]
+    said := count =:= 1
+      ifTrue: ["1 call was not allowed"]
+      ifFalse: ["{count} calls were not allowed"]
+    "<p class=""status"">{said}. <a href=""{SessionBox addressOf: items notAllowed first at: path}"">Go to the first one</a></p>"
+
+  class found: text :: String in: items :: SessionItems at: path :: String -> String =>
+    found := items with: text
+    most := 100
+    shown := (found take: most) collect: [:i :: SessionItem | self item: i of: items at: path]
+    said := found size match: [
+      0 -> "Nothing in this log has “{Html text: text}” in it.";
+      1 -> "1 entry has “{Html text: text}” in it.";
+      n -> "{n} entries have “{Html text: text}” in them."
+    ]
+    more := found size > most ifTrue: [" These are the first {most}."] ifFalse: [""]
+    hint := found isEmpty ifTrue: [""] ifFalse: [" The time of an entry leads to its place."]
+    list := found isEmpty ifTrue: [""] ifFalse: ["{self listBegin}{shown join: ""}</ol></div>"]
+    "<p>{said}{more}{hint} {Html link: path label: "Show the whole log"}</p>{list}"
+
+  // --- Without a log ---
+
+  /// What the full log has of an agent without a log of its own.
+  class bodyWithout: run :: RunSummary
+      of: view :: TaskView
+      at: path :: String
+      in: context :: DashboardContext -> String =>
+    digest := view digest
+    found := (1 to: digest pageCount) asList flatMap: [:page :: Integer |
+      (JournalReader events: context journalDir digest: digest page: page)
+        flatMap: [:e :: JournalEvent | self saidIn: e of: run]
+    ]
+    items := SessionItems new adding: found
+    said := items from: 1 to: items count
+      |> collect: [:i :: SessionItem | self item: i of: items at: path]
+    shown := said isEmpty
+      ifTrue: ["<p>The full log has nothing that it said.</p>"]
+      ifFalse: ["<h2>What the full log has of it</h2>{self listBegin}{said join: ""}</ol></div>"]
+    "<p class=""status"">There is no log of what this agent did. Either it worked before Willow kept one, or the log could not be written.</p>{shown}"
+
+  class saidIn: event :: JournalEvent of: run :: RunSummary -> List(SessionEntry) =>
+    event kind =:= #RunTurnCompleted ifFalse: [^#()]
+    wanted := run runId
+    event data match: [
+      #{"runId" => id, "text" => text :: String} when: [id =:= wanted] ->
+        #(SessionEntry new: #{#kind => #says, #at => event timestamp, #text => text});
+      _ -> #()
+    ]

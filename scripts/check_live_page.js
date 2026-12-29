@@ -167,12 +167,34 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.waitForSelector("[data-phx-main].phx-connected");
   check("so do links, and the way back", true);
 
+  // All that the agent did, on a page of its own that follows it.
+  await page.click("text='All that foreman did last'");
+  await page.waitForSelector("[data-phx-main].phx-connected");
+  await page.waitForSelector("#log li");
+  const first = await now(page);
+  await page.waitForTimeout(3000);
+  check("the log of the agent goes on", (await now(page)) !== first, `${first}, ${await now(page)}`);
+  check("and shows its newest entry", (await toEnd()) < 2, `${await toEnd()} px above it`);
+  check("what a program printed is no HTML there", (await log.innerText()).includes("<b>ok</b>"));
+  await log.locator("details").first().evaluate((e) => { e.open = true; });
+  await page.waitForTimeout(1500);
+  check("what is unfolded there stays so", await log.locator("details").first().evaluate((e) => e.open));
+  await picture(page, "agent");
+  await page.click("text='Find a text, or read from the start'");
+  await page.fill("input[type=search]", "just test 1");
+  await page.click("text='Find'");
+  check("a text is found", (await page.innerText("main")).includes("have “just test 1” in them"));
+
   const { defaultBrowserType, isMobile, ...phone } = playwright.devices["iPhone 13"];
   const small = await open(browser, name === "firefox" ? phone : { ...phone, isMobile });
   await small.waitForTimeout(1500);
   const wide = await small.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   check("it fits a phone", wide <= 0, `${wide} px too wide`);
   await picture(small, "phone");
+  await small.click("text='All that foreman did last'");
+  await small.waitForSelector("[data-phx-main].phx-connected");
+  const broad = await small.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+  check("so does the log of the agent", broad <= 0, `${broad} px too wide`);
   const wrong = [...page.errors, ...small.errors].filter((e) => !/WebSocket|ERR_CONNECTION_REFUSED|can.t establish/.test(e));
   check("no errors in the browser", wrong.length === 0, wrong.join("\n"));
   await browser.close();
