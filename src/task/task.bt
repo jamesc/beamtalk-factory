@@ -2099,6 +2099,7 @@ typed Server subclass: Task
       ifFalse: [^self write: (JournalEvent stageEntered: x stage attempt: x attempt mode: x mode)]
     self endRun ifFalse: [^nil]
     (self isTracker: x worker) ifTrue: [^self enterOwnStage: x]
+    (WaitStep isOwn: x worker in: self definitionNow) ifTrue: [^self enterOwnStage: x]
     (self lookStepOf: x worker) match: [
       nil -> nil;
       Result ok: _ -> ^self enterOwnStage: x;
@@ -2636,7 +2637,10 @@ typed Server subclass: Task
     (since isNil or: [self.pullExpired]) ifTrue: [
       self.pullExpired := false
       urls := x pulls collect: [:p :: PushedPull | p url]
-      ^self write: (JournalEvent pullRequestAwaited: x stage urls: urls)
+      ^self write: (x isMain
+        ifTrue: [JournalEvent mainAwaited: x stage urls: urls]
+        ifFalse: [JournalEvent pullRequestAwaited: x stage urls: urls]
+      )
     ]
     made := PullStep
       of: x
@@ -2659,6 +2663,7 @@ typed Server subclass: Task
     self endRun ifFalse: [^nil]
     self releaseSlot
     x pulls isEmpty ifTrue: [^nil]
+    x isMain ifTrue: [^self awaitMainAtGate: x]
     urls := x pulls collect: [:p :: PushedPull | p url]
     made := self stepToLook: x
     watch := MergeWatch spawn
@@ -2673,6 +2678,18 @@ typed Server subclass: Task
     made isError ifTrue: [self stepLater]
     nil
 
+  /// The same until the main branch is green again.
+  awaitMainAtGate: x :: AwaitGate -> Nil =>
+    (self stepToLook: x) match: [
+      Result ok: step -> [
+        watch := PullWatch spawn
+        self.pullWatch := watch
+        self.pullCall := (self ask: watch then: #watchEnded:) run: step untilGreen owner: self
+      ] value;
+      Result error: _ -> (self after: self.settings mergeCheckMs) lookForMerge
+    ]
+    nil
+
   /// To look whether the pull requests of the open question are still green, or why that can't be.
   /// Then the task still waits for the merge.
   stepToLook: x :: AwaitGate -> Result(PullStep, String) =>
@@ -2680,6 +2697,7 @@ typed Server subclass: Task
       of: (AwaitPull new: #{
         #stage => x stage,
         #pulls => x pulls,
+        #isMain => x isMain,
         #handed => x handed,
         #next => "you are asked again",
         #waitFor => x waitFor
@@ -2712,6 +2730,13 @@ typed Server subclass: Task
       _ -> nil
     ]
     nil
+
+  /// Whether it waits for the main branch after the merge.
+  isAtMain -> Boolean =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk isAtMain;
+      _ -> false
+    ]
 
   isAtGate -> Boolean =>
     self.walk match: [
@@ -2748,6 +2773,12 @@ typed Server subclass: Task
           through: (self.settings forges hostsOf: (urls split: ", "))
         );
       Result ok: {#changed, found :: PullVerdict} -> self write: (found askedAnew: open);
+      Result ok: found :: PullVerdict ->
+        self write: (JournalEvent
+          gateMainGreen: open name
+          why: found why
+          through: (self.settings forges hostsOf: (found why split: ": "))
+        );
       Result ok: {what, urls} ->
         self write: (JournalEvent
           gateOpened: open stage
@@ -2777,7 +2808,11 @@ typed Server subclass: Task
 
   /// What the watch waits for. Whether a person has to do something about it says `pullTurn:`.
   pullSaid: why :: String -> Nil =>
-    self.pullCall isNil ifFalse: [self.waitingFor := why]
+    self.pullCall isNil ifTrue: [^nil]
+    // A person is asked meanwhile, so nothing is waited for but the answer.
+    self isAtGate
+      ifTrue: [self.mergeNote := "{why}. This question goes away once the main branch is green"]
+      ifFalse: [self.waitingFor := why]
     nil
 
   pullLooksAt: time :: Integer -> Nil =>
@@ -2793,6 +2828,11 @@ typed Server subclass: Task
     answer match: [
       Result ok: {#expired, why} -> [
         self.pullExpired := true
+        self isAtMain ifTrue: [
+          ^self
+            holdFor: "the main branch had no result in time: {why}"
+            action: "look at its pipeline, then try again, which gives it as much time again, or cancel the task. What the task has done is merged already"
+        ]
         self
           holdFor: "the {ForgeTerms pullIn: why} was not green in time: {why}"
           action: "look at the {ForgeTerms pullIn: why}, then try again, which gives it as much time again, or cancel the task"

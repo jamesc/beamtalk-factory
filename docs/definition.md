@@ -242,11 +242,63 @@ The [permissions](../README.md#pushing-finished-work) can have you asked before 
 
 Other tools don't know `approvals` and go on without asking. They do know a gate.
 
+## After the merge
+
+Is main still good with the change in it? A stage of its own waits for main's pipeline. No agent works there and no slot is taken. The
+review above leads to it, with `stage: main` in place of `stage: end` where the pull request is merged:
+
+```yaml
+    main:
+      worker: watcher
+      prompt: Wait until main's pipeline has passed with this change in it.
+      x-willow:
+        exitChecks:
+          - waitFor: main-pipeline
+            otherwise: main-is-red
+            timeout: 12h
+      to:
+        - stage: end
+          when: Main's pipeline has passed.
+        - stage: main-is-red
+          when: Main's pipeline has failed.
+
+    main-is-red:
+      worker: reviewer
+      prompt: Find out whether this change broke main's pipeline. Change nothing.
+      gates:
+        what-now:
+          when: Main's pipeline has failed.
+          prompt: Main's pipeline has failed with this change in it. What shall happen?
+          outputs: What you do about it.
+      to:
+        - stage: end
+          when: You have answered.
+          x-willow: {result: seen, onlyAfter: what-now}
+        - stage: end
+          when: Main's pipeline has passed after all.
+          x-willow: {asSoonAs: main-pipeline}
+      x-willow:
+        checkAs: text
+```
+
+`watcher` has the harness `factory-wait`: Willow itself waits, with the token that the worker who pushes has.
+
+- **What counts:** the first run on main that ends and has the merge in it, also if a later merge started it. A cancelled run doesn't count.
+  On GitHub the checks count that a merge needs, if they run on main as well, and otherwise all.
+- **If none begins within 15 minutes,** as after a change of the docs, there is nothing to wait for and the task goes on.
+- **If it fails,** the stage in `otherwise` gets the logs of the failed jobs, the merges since main was last green, and main as it is now. Without
+  `otherwise` no agent looks at it, and the task waits for you.
+- **A forced push** that takes the merge off the branch counts as a failure as well.
+- **`timeout`** is 12 hours if you leave it out. After that the task waits for you.
+- **`asSoonAs: main-pipeline`** on a way takes back the stage's open question once a pipeline on main has passed.
+
+Tasks that wait for this one start at its merge, and not only when main has passed.
+
 ## What Willow can't do yet
 
 `ofs` knows these, and `willow check` refuses them:
 
-- `main-pipeline` in `waitFor` and `asSoonAs`, and `startTask`, which are for the time after the merge.
+- `startTask`, which starts another task from the end of this one.
 
 ## The older form
 

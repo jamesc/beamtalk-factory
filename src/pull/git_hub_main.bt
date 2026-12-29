@@ -1,0 +1,95 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubMain — how it stands with a branch on GitHub since a pull request was merged into it.
+///
+/// Those checks count that a merge into the branch needs and that also run on it, or if there is
+/// none such, all that run there.
+typed Value subclass: GitHubMain
+  field: checks :: GitHubReader
+  /// The path of the repository in the API.
+  field: repository :: String
+  field: branch :: String
+
+  reader -> ForgeReader => self.checks reader
+
+  /// `merge` is the commit that the pull request was merged as.
+  since: merge :: String
+      newest: isNewest :: Boolean
+      seen: seen :: SeenAnswers -> Tuple(MainLook, SeenAnswers) =>
+    {chain, seen1} := self chainFrom: merge seen: seen
+    chain isEmpty ifTrue: [^{MainLook new: #{#branch => self.branch, #isGone => true}, seen1}]
+    {required, seen2} := self.checks requiredFor: self.branch in: self.repository seen: seen1
+    stateOf := [:commit :: String :known :: SeenAnswers |
+      self stateOf: commit required: required seen: known
+    ]
+    {found, seen3} := MainRuns among: chain newest: isNewest stateOf: stateOf seen: seen2
+    look := found withBranch: self.branch
+    (look state =:= #failed and: [isNewest not]) ifFalse: [^{look, seen3}]
+    {before, seen4} := self before: look commit seen: seen3
+    MainRuns failed: look before: before stateOf: stateOf seen: seen4
+
+  /// `merge` and the merges after it, the oldest first; none if the branch has it no more.
+  chainFrom: merge :: String seen: seen :: SeenAnswers -> Tuple(List(String), SeenAnswers) =>
+    at := "{self.repository}/compare/{merge}...{self.branch urlEncoded}"
+    {first, seen1} := (self reader read: "{at}?per_page=100&page=1" seen: seen) unwrap
+    (#("ahead", "identical") includes: (ForgeJson text: "status" in: first))
+      ifFalse: [^{#(), seen1}]
+    commits := ForgeJson listAt: #("commits") in: first
+    {rest, seen2} := commits size < 100
+      ifTrue: [{#(), seen1}]
+      ifFalse: [self reader all: "commits" at: at with: "" page: 2 seen: seen1]
+    all := commits ++ rest
+    all isEmpty ifTrue: [^{#(merge), seen2}]
+    line := self lineOf: all from: (ForgeJson text: "sha" in: all last)
+    {#(merge) ++ (line collect: [:pair | self commitOf: pair]) reversed, seen2}
+
+  commitOf: pair :: Tuple(String, String) -> String =>
+    {commit, _} := pair
+    commit
+
+  /// Those on the branch itself, from `tip` back, without what a merge brought in.
+  lineOf: commits :: List(JsonValue) from: tip :: String -> List(Tuple(String, String)) =>
+    known := commits
+      inject: #{}
+      into: [:acc :c :: JsonValue | acc at: (ForgeJson text: "sha" in: c) put: c]
+    line :: List(Tuple(String, String)) := #()
+    at := tip
+    [known includesKey: at] whileTrue: [
+      c := known at: at
+      known := known removeKey: at
+      message := ForgeJson text: "message" in: (ForgeJson at: #("commit") in: c)
+      line := line add: {at, (message split: "\n") first}
+      parents := ForgeJson listAt: #("parents") in: c
+      at := parents isEmpty ifTrue: [""] ifFalse: [ForgeJson text: "sha" in: parents first]
+    ]
+    line
+
+  before: commit :: String
+      seen: seen :: SeenAnswers -> Tuple(List(Tuple(String, String)), SeenAnswers) =>
+    path := "{self.repository}/commits?sha={commit}&per_page=100&page=1"
+    {found, now} := (self reader read: path seen: seen) unwrap
+    commits := found match: [
+      l :: List -> l;
+      _ -> self reader api unreadable unwrap
+    ]
+    {self lineOf: commits from: commit, now}
+
+  stateOf: commit :: String
+      required: required :: List(String)
+      seen: seen :: SeenAnswers -> Tuple(MainLook, SeenAnswers) =>
+    {ran, seen1} := self.checks ranFor: commit in: self.repository withOpen: true seen: seen
+    {runs, open} := ran
+    {statuses, seen2} := self.checks
+      all: "statuses"
+      at: "{self.repository}/commits/{commit}/status"
+      seen: seen1
+    found := runs ++ (statuses collect: [:s :: JsonValue | self.checks statusFrom: s])
+    has := [:name :: String | found anySatisfy: [:c :: PullCheck | c name =:= name]]
+    #{"matching" => here, "nonMatching" => missing} := required partition: has
+    // One that comes after others isn't there before they are over.
+    more := missing isEmpty ifTrue: [#()] ifFalse: [open]
+    checks := here isEmpty
+      ifTrue: [found ++ open]
+      ifFalse: [(here collect: [:name | self.checks named: name among: found]) ++ more]
+    {MainLook commit: commit checks: checks, seen2}

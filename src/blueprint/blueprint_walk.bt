@@ -113,6 +113,8 @@ typed Value subclass: BlueprintWalk
   field: gateIsNews :: Boolean = false
   /// Where the work goes since the pull requests were merged while a gate was open.
   field: mergedTo :: String | Nil = nil
+  /// What is known of the main branch after the merge.
+  field: main :: MainWait = MainWait new
 
   /// How often each stage was entered, and how many were in all, not counting
   /// new attempts at the same visit.
@@ -226,8 +228,14 @@ typed Value subclass: BlueprintWalk
       #IssuesRead ->
         self withIssues: (KnownIssue allIn: event before: self issues)
           |> withIssuesFor: {d at: "stage", d at: "attempt"};
-      #PullRequestAwaited -> self pullAwaited: event timestamp;
-      #PullRequestChecked -> self pullChecked: (PullVerdict from: event);
+      #PullRequestAwaited ->
+        self isAtMain
+          ifTrue: [self withMain: (self main awaited: event timestamp)]
+          ifFalse: [self pullAwaited: event timestamp];
+      #PullRequestChecked ->
+        self isAtMain
+          ifTrue: [self withMain: (self main checked: (PullVerdict from: event))]
+          ifFalse: [self pullChecked: (PullVerdict from: event)];
       #WentBack -> self wentBack: d;
       #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
       #TransitionChosen -> self moved: (d at: "to") reason: (d at: "reason");
@@ -251,7 +259,9 @@ typed Value subclass: BlueprintWalk
         )
         isMerged := (d at: "merged" ifAbsent: [false]) =:= true
         told := after withPull: (after pull answered: isMerged)
-        isMerged ifTrue: [told withMergedTo: way] ifFalse: [told]
+        (isMerged or: [(d at: "main" ifAbsent: [false]) =:= true])
+          ifTrue: [told withMergedTo: way]
+          ifFalse: [told]
       ] value;
       _ -> self
     ]
@@ -287,6 +297,10 @@ typed Value subclass: BlueprintWalk
         _ -> self approving
       ]
       )
+
+  /// Whether it is in a stage in which nobody works, and the service waits for the main branch.
+  isAtMain -> Boolean =>
+    self.place =:= #working and: [(self stageAt: self stageName) mainPipelineCheck notNil]
 
   /// Whether the entry checks of `stage` come before anything else.
   isEntering -> Boolean => self.place =:= #entering
@@ -330,6 +344,7 @@ typed Value subclass: BlueprintWalk
       |> withVisits: self.visits + (self.place =:= #moving ifTrue: [1] ifFalse: [0])
       |> withPush: nil
       |> withPull: self pull begun
+      |> withMain: (found mainPipelineCheck isNil ifTrue: [self main] ifFalse: [MainWait new])
       // The next plan needs a yes of its own.
       |> withPlanned: ((ResultWays formOf: found) match: [
         form :: ResultForm -> form gives =:= #plan ifTrue: [#()] ifFalse: [self planned];
@@ -638,17 +653,24 @@ typed Value subclass: BlueprintWalk
       #stage => self stageName,
       #gate => self.gate,
       #pulls => (self wayWhenMerged isNil ifTrue: [#()] ifFalse: [self pull pulls]),
+      #isMain => self isUntilMainIsGreen,
       #saysClosed => self gateSaysClosed,
       #isGreen => self pull isGreen,
       #handed => self pull handed,
       #waitFor => self pull waitFor
     }
 
-  /// Where the open gate leads once the pull requests are merged, or nil.
+  /// Where the open gate leads without an answer, once the pull requests are merged or the main
+  /// branch is green again, or nil.
   wayWhenMerged -> String | Nil =>
     self.place =:= #gate ifFalse: [^nil]
     found := self gates detect: [:g :: GateSpec | g name =:= self.gate] ifNone: [nil]
-    found isNil ifTrue: [nil] ifFalse: [BlueprintCodec whenMergedOf: found]
+    merged := found isNil ifTrue: [nil] ifFalse: [BlueprintCodec whenMergedOf: found]
+    merged ifNil: [BlueprintCodec whenMainGreenOf: (self stageAt: self stageName)]
+
+  /// Whether the open question goes away once the main branch is green, and not at the merge.
+  isUntilMainIsGreen -> Boolean =>
+    (BlueprintCodec whenMainGreenOf: (self stageAt: self stageName)) notNil
 
   enterTarget -> Decision =>
     found := self stageAt: self.target
@@ -686,6 +708,10 @@ typed Value subclass: BlueprintWalk
 
   work -> Decision =>
     s := self stageAt: self stageName
+    s mainPipelineCheck match: [
+      check :: MainPipelineCheck -> ^self awaitMain: check;
+      _ -> nil
+    ]
     names := self issuesToRead
     names isEmpty ifFalse: [^ReadIssues stage: s name attempt: self attempt names: names]
     child := s run =:= #child
@@ -802,6 +828,48 @@ typed Value subclass: BlueprintWalk
       ifTrue: [HoldTask reason: pull reason action: pull action otherwise: wait]
       ifFalse: [wait]
 
+  /// Nobody works in such a stage. What comes of it is all that there is to say.
+  awaitMain: check :: MainPipelineCheck -> Decision =>
+    pulls := self pull pulls
+    said := pulls isEmpty
+      ifTrue: ["The service waited for nothing, since nothing was pushed."]
+      ifFalse: [self main found isNil ifTrue: [nil] ifFalse: ["{self main why}."]]
+    said isNil ifFalse: [^CompleteStage stage: self stageName outputs: #{"text" => said}]
+    AwaitPull new: #{
+      #stage => self stageName,
+      #pulls => pulls,
+      #isMain => true,
+      #since => self main since,
+      #timeoutMs => (check timeoutMs ifNil: [MainWait defaultTimeoutMs])
+    }
+
+  /// How it goes on after a stage that waited for the main branch, or nil if it is no such stage.
+  /// Without a stage for a red one a person has to see it.
+  afterMain -> Decision | Nil =>
+    self.place =:= #done ifFalse: [^nil]
+    s := self stageAt: self stageName
+    s mainPipelineCheck match: [
+      check :: MainPipelineCheck -> [
+        ways := s to collect: [:e :: EdgeSpec | e stage]
+          |> reject: [:way :: String | way =:= check otherwise]
+        // `WaitStep` refuses a definition with more or none.
+        onward := self wayFromMain: (ways isEmpty ifTrue: ["end"] ifFalse: [ways first])
+        self main isRed ifFalse: [^onward]
+        check otherwise match: [
+          way :: String -> self wayFromMain: way;
+          _ ->
+            HoldTask
+              reason: self main why
+              action: "look at that pipeline. Then try again, and the task goes on without another look at it, or cancel the task. What it has done is merged already"
+              otherwise: onward
+        ]
+      ] value;
+      _ -> nil
+    ]
+
+  wayFromMain: way :: String -> TakeTransition =>
+    TakeTransition from: self origin to: way reason: self main why
+
   /// Where the work goes since the pull request was merged while the stage waited for it, or nil.
   wayAfterMerge -> String | Nil =>
     (self.place =:= #done and: [self pull isMerged]) ifFalse: [^nil]
@@ -816,7 +884,9 @@ typed Value subclass: BlueprintWalk
 
   pullFacts -> List(String) =>
     found := self pull toMend
-    found isNil ifTrue: [#()] ifFalse: [BlueprintPrompt pullRequest: found]
+    own := found isNil ifTrue: [#()] ifFalse: [BlueprintPrompt pullRequest: found]
+    red := self main toMend
+    red isNil ifTrue: [own] ifFalse: [own ++ (BlueprintPrompt mainBranch: red)]
 
   nextCheck: checks :: List(ExitCheck) -> RunCheck =>
     s := self stageAt: self stageName
@@ -1481,8 +1551,13 @@ typed Value subclass: BlueprintWalk
   route -> Decision =>
     merged := self mergedTo
     merged isNil ifFalse: [
-      ^TakeTransition from: self origin to: merged reason: "the {self pull pullWord} is merged"
+      why := self isUntilMainIsGreen
+        ifTrue: ["the main branch is green again"]
+        ifFalse: ["the {self pull pullWord} is merged"]
+      ^TakeTransition from: self origin to: merged reason: why
     ]
+    onward := self afterMain
+    onward isNil ifFalse: [^onward]
     after := self wayAfterMerge
     after isNil ifFalse: [
       ^TakeTransition from: self origin to: after reason: "the {self pull pullWord} is merged"
