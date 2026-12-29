@@ -603,6 +603,7 @@ willow start "Fix the login page"
 willow start "Use it in the CLI" --after 12,13    # once those two are merged
 willow start "Try the new parser" --tokens 3M     # with a token budget of its own
 willow status                       # how many things wait for you, problems, and every open task
+willow status 1                     # all about one task, also what its agents weren't allowed to do
 willow status --all                 # also the tasks that are over, 25 at a time
 willow check                        # what tasks need of this machine, and what is missing
 willow budget                       # what all tasks together have used, and may use
