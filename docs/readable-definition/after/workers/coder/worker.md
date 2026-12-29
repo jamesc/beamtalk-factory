@@ -10,7 +10,8 @@ The repository is in `beamtalk`, on the branch of this task. Read its `AGENTS.md
   the repository with a `cd` in a call of its own.
 - You may run `just`, `cargo`, `git add`, `git commit`, and commands that only read. Of git those are `git status`,
   `git log`, `git diff`, `git show` and `git blame`.
-- `git fetch` and `git merge` only if Willow gives you a `git fetch` from a file next to the repository.
+- If Willow gives you a `git fetch` from a file next to the repository, you may run that one, and `git merge`.
+  Otherwise neither.
 - If another command is not allowed, don't look for a way around it. Say in your last message what you could
   not do.
 
@@ -46,7 +47,7 @@ Its first line becomes the title and the rest the text, so put everything in one
 | No: the owner said no to the first push, or there was none yet | Fix it and amend that commit (`git commit --amend -F ../commit-message.txt`), so that its message fits what it does now |
 | Yes, or you aren't sure | Add a commit that says what it fixes and why. Never amend or rebase what was pushed: the next push would be refused |
 
-- A push can have worked although opening the pull request failed.
+- If opening the pull request failed, the push can still have worked. Then you aren't sure: the second row holds.
 - The text of an open pull request stays as it is. If it is wrong now, say in your last message what the owner
   should change in it.
 

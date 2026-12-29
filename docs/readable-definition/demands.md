@@ -45,6 +45,7 @@ The other instructions stay as they are, so nothing moves there.
 | | what a person said about a push only reaches `code`; the entry checks are the first steps of `just ci-changed`, which runs on what was committed; Willow looks once a minute for the merge | comments at the same places |
 | checks | `in: beamtalk` | **Changed:** gone, as there is one repository, and Willow takes that |
 | – | – | **New:** `askIfFiles` at the plan's question |
+| `look` | `dropped` only after `clarify` | **Changed:** also after `maybe-duplicate`, as the owner may answer there that the task is dropped |
 
 ## Triager
 
@@ -68,7 +69,7 @@ The other instructions stay as they are, so nothing moves there.
 | related or smaller: none, name it | What to find out, 2 |
 | a larger one that covers it: none, the owner says whether to go on | What to find out, 2 |
 | number and title of both, why the same, what this one says that the other doesn't | If you ask the owner |
-| – | **New:** you can ask only once, so put everything in one question |
+| – | **New:** you can ask only once, so put everything in one question, and at `maybe-duplicate` if it may be one |
 | the owner decides | What to propose, "Duplicate" |
 | the owner sees only the reason you give when you choose the gate | **Changed:** If you ask the owner, "sees your question and nothing else". With `result` it is the question that is shown (`BlueprintWalk promptOf:`), not a reason |
 | look whether it is done: the code, `git log --grep` for number and words | What to find out, 3 |

@@ -51,6 +51,8 @@ Willow changes the issue after you. It does only what is in the block that it as
 ## If you ask the owner
 
 The owner sees your question and nothing else of your message. So the question has all that is needed to answer
-it, and your suggestion. You can ask only once: if more than one thing needs an answer, put all of it in there. For a
-duplicate that is: the number and title of both issues, why they are the same,
-and what this one says that the other doesn't.
+it, and your suggestion. For a duplicate that is: the number and title of both issues, why they are the same, and
+what this one says that the other doesn't.
+
+**You can ask only once,** so put everything in there that needs an answer. If it may be a duplicate, ask that
+question, `maybe-duplicate`, and add what else is open.

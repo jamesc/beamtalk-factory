@@ -10,7 +10,8 @@ Draft for BT-7420, for the owner to read. Nothing is built, and nothing is sent 
 - [What isn't in the form, as nobody needs it yet](later.md), such as policies, and what the spec's authors could be offered.
 
 The new file sends a task the same ways as the old one. A script turned it back into today's form and compared the ways,
-results, questions, checks and limits: the only difference is `askIfFiles`, which is new (question 3).
+results, questions, checks and limits: two things are new: `askIfFiles` (question 3), and that you can drop
+a task at the duplicate's question too. Today no way is open for that answer.
 It is valid by the spec, with and without `x-willow`. Today's Willow refuses it, as it doesn't know the new keys.
 
 ## The picture of a stage
@@ -79,8 +80,8 @@ several answers, so they stay stages and gates of the spec instead of entries in
 
 **Short and long.** The smallest factory needs one stage and `exitChecks: [just test]`. Results, limits and questions come only when needed.
 
-**Kinds of output.** `checkAs` says which facts Willow checks before a result counts: `commits` (there is one, all is committed), `plan` and `task`
-(what they have to name is there), `findings` (the result fits them), `text` (nothing, only the foreman reads it). A definition can't describe kinds of its own. None of the
+**Kinds of output.** `checkAs` says what Willow looks at before a result counts, `commits`, `plan`, `task`, `findings` or `text`; the top of the new file has a line for
+each. With `text` only the foreman reads it. A definition can't describe kinds of its own. None of the
 four factories needs it: the handbook gets by with `text`, `commits` and `findings`.
 
 ## The other instructions
@@ -91,7 +92,7 @@ are shorter: same treatment. Foreman: small changes. Clerk and publisher: nothin
 ## What the readers got wrong
 
 A new agent got one file and nothing else, and told what happens in eleven cases. With today's file it got two things wrong, with the first new version one, with the
-present one none. It still can't tell what each word of `checkAs` checks. [All results](readers.md). The new file is longer: 301 lines, not 254.
+present one none. A new reviewer confirmed that no demand on an agent is lost. [All results](readers.md). The new file is longer: 312 lines, not 254.
 
 ## What it costs
 
@@ -100,7 +101,7 @@ present one none. It still can't tell what each word of `checkAs` checks. [All r
 | 1. `ofs` reads both forms and turns the new one into the same values as today. A stage can't mix them. | M |
 | 2. Willow: `willow check` names the new key for each old one; prompts and pages use the new words; the foreman learns the questions that weren't asked. | S |
 | 3. Free names for `clean` and `mend`; `returnsFindings`; `checkAs: text`. | S |
-| 4. `askIfFiles`. | S |
+| 4. `askIfFiles`; a list in `onlyAfter`. | S |
 | 5. Beamtalk's definition and instructions change, after the trial. | S |
 | 6. If you say yes: questions 1, 2 and 4. | M |
 | 7. Single conditions in `waitFor`, with GitLab (BT-7413). Until then only all three together. | M |

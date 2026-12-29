@@ -5,7 +5,7 @@ Draft for BT-7420. What stands under `x-willow`, and the results and questions o
 | Today | New | Why |
 |---|---|---|
 | `result.verdicts`, a table beside `to` | `result` on each way in `to` | each condition stood twice, not always with the same words |
-| `after` | `onlyAfter` | says that the way is closed before |
+| `after` | `onlyAfter` | says that the way is closed before; can be a list |
 | `gives` | `checkAs` | it decides what Willow checks, not what the agent gives |
 | `ask` | `foremanAlsoChecks` | says who is asked |
 | `checks` under two verdicts | `exitChecks` of the stage | your word, and stands once |
