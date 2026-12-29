@@ -58,7 +58,7 @@ If an agent has to reach something of these all the same, put it in `/etc/factor
 
 ## What you need
 
-- **A server** with Ubuntu Server 24.04 LTS on Intel or AMD (x86-64), on which you may use `sudo`. **ARM isn't supported yet**, as Beamtalk has no release for
+- **A server** with Ubuntu Server 24.04 or 26.04 LTS on Intel or AMD (x86-64), on which you may use `sudo`. **ARM isn't supported yet**, as Beamtalk has no release for
   Linux on ARM; the script says so and stops.
 
   | Free on it, for | Memory | Cores | Disk |
@@ -96,7 +96,10 @@ Then:
 sudo /root/beamtalk-willow/server/factory-server setup
 ```
 
-It shows the same list and asks once. It takes about 3 minutes with a fast connection. If it stops in the middle, enter it again: it continues.
+It shows the same list and asks whether to go on. It takes about 3 minutes with a fast connection. If it stops in the middle, enter it again: it continues.
+
+- **If less memory is free than the limit**, it first offers a smaller limit and one task at a time. If you keep yours, the other apps can run out of memory before the limit does anything.
+- **If another program is changing packages**, such as Ubuntu's automatic updates, it says which one, and waits for it for up to 30 minutes.
 
 1. **Give it the keys.** It asks for each one. Nothing shows while you paste.
 
@@ -147,7 +150,7 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 - **Disk.** `/srv/factory` is a file of a fixed size, used as a disk: two thirds of what is free and at most 200 GB, or what you write as `DISK_GB`. It is taken at once. So the factory can't fill the disk of the
   other apps, nor they the factory's. To make it larger, raise `DISK_GB` and enter `setup` again. It can't be made smaller. If you mount a disk of
   its own at `/srv/factory` before `setup`, that one is used as it is.
-- **Memory.** `MEMORY_GB` counts for the service, its agents and their compilers together. If they want more, the kernel ends one of *their* programs. `FACTORY_MAX_RUNS` in `/etc/factory/factory.env`
+- **Memory.** `MEMORY_GB` counts for the service, its agents and their compilers together. If they want more, the kernel ends one of *their* programs. That protects the other apps only if so much is really free: `setup` compares the two each time, and offers a smaller limit. `FACTORY_MAX_RUNS` in `/etc/factory/factory.env`
   says how many agents work at once: count 7 to 8 GB for each.
 - **Processors.** If all are busy, other apps come first: the factory has the weight 20, they have 100. If nobody else wants them, it uses all. `CPU_PERCENT=200` would keep it to two cores at any time.
   For disk speed the same weight is set, but the kernel follows it only with some schedulers, so a build can slow down an app that reads and writes much.
