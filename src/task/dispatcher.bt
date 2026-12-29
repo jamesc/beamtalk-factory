@@ -156,7 +156,7 @@ typed Server subclass: Dispatcher
   /// doesn't answer.
   recover -> Nil =>
     open := (self hasField: #journal)
-      ifTrue: [[self.journal openTasks] on: Error do: [:_ | nil]]
+      ifTrue: [[self.journal openTasks] on: ConcurrencyError do: [:_ | nil]]
       ifFalse: [nil]
     open isNil ifTrue: [
       self.recoverFailures := self.recoverFailures + 1
@@ -176,20 +176,23 @@ typed Server subclass: Dispatcher
   sweepPushes -> Nil =>
     dir := self.settings pushDir
     ((File listDirectory: dir) valueOr: #()) do: [:name :: String |
-      ([self.journal isClosed: name] on: Error do: [:_ | false])
+      ([self.journal isClosed: name] on: ConcurrencyError do: [:_ | false])
         ifTrue: [File deleteAll: "{dir}/{name}"]
     ]
     nil
 
   /// Takes over a task started by an earlier dispatcher. Answers what it said, or nil.
   adopt: task :: Task -> TaskHandover | Nil =>
-    said := [task handover] on: Error do: [:_ | nil]
-    said isNil ifTrue: [
-      // It is ending, or hangs. No task may have two actors: `kill` answers once
-      // the old one is gone, so `recover` can start another.
-      [task kill] on: Error do: [:_ | nil]
-      ^nil
-    ]
+    said := [task handover]
+      on: Error
+      do: [:e |
+        // It is ending, hangs, or has a fault, which must not keep the other tasks waiting. No task
+        // may have two actors: `kill` answers once the old one is gone, so `recover` can start
+        // another.
+        Logger warning: "a task can't be taken over, so its actor is started again: {e message}"
+        task kill
+        ^nil
+      ]
     id := said taskId
     self
       keep: id
@@ -334,7 +337,7 @@ typed Server subclass: Dispatcher
       orStarting: isStarting :: Block(OpenTask, Boolean)
       named: name :: String -> String | Nil =>
     recorded := [self.journal tasks]
-      on: Error
+      on: ConcurrencyError
       do: [:_ |
         (self unavailable: "the full log doesn't answer; try again in a moment" selector: #start:
         ) signal
@@ -359,7 +362,7 @@ typed Server subclass: Dispatcher
   tasksNamed: names :: List(String) -> List(Dependency) =>
     names isEmpty ifTrue: [^#()]
     all := [self.journal tasks]
-      on: Error
+      on: ConcurrencyError
       do: [:_ |
         (self unavailable: "the full log doesn't answer; try again in a moment" selector: #start:
         ) signal
@@ -414,7 +417,7 @@ typed Server subclass: Dispatcher
       recorded := self.journal openTasks collect: [:state :: TaskState | state taskId]
       (recorded ++ starting) unique sort
     ]
-      on: Error
+      on: ConcurrencyError
       do: [:_ |
         (self unavailable: "the full log doesn't answer; try again in a moment" selector: #start:
         ) signal
@@ -429,8 +432,20 @@ typed Server subclass: Dispatcher
     ]
     ids detect: [:id | (known at: id ifAbsent: [nil]) =:= prompt trim] ifNone: [nil]
 
+  /// Nil if it can't be read, as with a damaged full log.
   promptOf: id :: String -> String | Nil =>
-    [((self.journal events: id) first data at: "prompt") trim] on: Error do: [:_ | nil]
+    events :: List(JournalEvent) := [self.journal events: id]
+      on: Error
+      do: [:e |
+        isUnread := (e isKindOf: ConcurrencyError)
+          or: [#(#not_found, #resource_error) includes: e kind]
+        isUnread ifTrue: [^nil]
+        e signal
+      ]
+    events first data match: [
+      #{"prompt" => text :: String} -> text trim;
+      _ -> nil
+    ]
 
   /// Whether `msg` is what the store says for one of the wanted tasks.
   takeLook: msg :: Object -> Boolean =>
@@ -619,7 +634,7 @@ typed Server subclass: Dispatcher
   /// that are not in there yet.
   nextId -> String =>
     last := self.lastId ifNil: [
-      recorded := [self.journal taskIds] on: Error do: [:_ | nil]
+      recorded := [self.journal taskIds] on: ConcurrencyError do: [:_ | nil]
       recorded isNil ifTrue: [
         (self unavailable: "the full log doesn't answer; try again in a moment" selector: #start:
         ) signal
@@ -637,9 +652,11 @@ typed Server subclass: Dispatcher
       recorded := [self.journal lastNumber]
         on: Error
         do: [:e |
-          why := e kind =:= #resource_error
-            ifTrue: [e hint ifNil: [e message]]
-            ifFalse: ["the full log doesn't answer; try again in a moment"]
+          isGone := e isKindOf: ConcurrencyError
+          (isGone or: [e kind =:= #resource_error]) ifFalse: [e signal]
+          why := isGone
+            ifTrue: ["the full log doesn't answer; try again in a moment"]
+            ifFalse: [e hint ifNil: [e message]]
           (self unavailable: why selector: #start:) signal
         ]
       recorded max: self.adoptedNumber
@@ -870,7 +887,10 @@ typed Server subclass: Dispatcher
     ]
       on: Error
       do: [:e |
-        e kind =:= #not_found ifTrue: [e signal]
+        // That there is no such task isn't among them, nor is a fault.
+        isReason := (e isKindOf: ConcurrencyError)
+          or: [#(#argument_error, #resource_error) includes: e kind]
+        isReason ifFalse: [e signal]
         e hint ifNil: [e message]
       ]
     {why, TaskFiles task: id settings: self.settings}
@@ -985,7 +1005,7 @@ typed Server subclass: Dispatcher
       state :: TaskState | Nil := journal task: id
       state isNil ifTrue: [journal taskIds includes: id] ifFalse: [state isOpen]
     ]
-      on: Error
+      on: ConcurrencyError
       do: [:_ |
         (self
           unavailable: "it is not known whether the mission {id} still needs it, since the full log of the missions doesn't answer; try again in a moment"
@@ -1012,7 +1032,7 @@ typed Server subclass: Dispatcher
 
   /// What the permissions say about workers that the definition doesn't have.
   permissionProblems -> List(String) =>
-    factory := [self.store current] on: Error do: [:_ | nil]
+    factory := [self.store current] on: ConcurrencyError do: [:_ | nil]
     factory isNil ifTrue: [^#()]
     known := factory workers collect: [:w :: Worker | w name]
     permissions := self.settings permissions
@@ -1209,7 +1229,7 @@ typed Server subclass: Dispatcher
 
   lookAt: id :: String -> Nil =>
     // Without an answer it is looked at again soon.
-    state :: TaskState | Nil := [self.journal task: id] on: Error do: [:_ | ^nil]
+    state :: TaskState | Nil := [self.journal task: id] on: ConcurrencyError do: [:_ | ^nil]
     state isNil ifTrue: [
       ^self found: (DependencyFinding new: #{
         #taskId => id,
@@ -1319,14 +1339,16 @@ typed Server subclass: Dispatcher
         self watch: task as: id
         true
       ] value;
-      Result error: _ -> false
+      Result error: e -> [
+        Logger warning: "task {id}: its actor can't be started: {e message}"
+        false
+      ] value
     ]
 
   watch: task :: Task as: id :: String -> Nil =>
     self keep: id as: ((self entry: id) withActor: task |> withStartedAt: self now)
-    ref := [task monitor] on: Error do: [:_ | nil]
-    ref isNil ifTrue: [^self crashed: id]
-    self.monitors := self.monitors at: ref put: id
+    // Of one that is gone already, the monitor says so.
+    self.monitors := self.monitors at: task monitor put: id
     (self entry: id) isCancelled ifTrue: [self tellCancel: id to: task]
     nil
 
@@ -1368,7 +1390,7 @@ typed Server subclass: Dispatcher
   /// actor does, since a second answer would stay in the caller's mailbox.
   tell: waiters :: List(ReplyTo) howItEnded: id :: String -> Nil =>
     waiters isEmpty ifTrue: [^nil]
-    state := [self.journal task: id] on: Error do: [:_ | nil]
+    state := [self.journal task: id] on: ConcurrencyError do: [:_ | nil]
     how := state isNil ifTrue: [nil] ifFalse: [state terminalKind]
     err := self
       unavailable: "task {id} has ended, but its full log doesn't say how"

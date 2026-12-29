@@ -922,14 +922,14 @@ takes all that ended in that time, up to 500, `--since 2026-12-21` or `--since 2
 
 Worth a look: what at least 2 of these tasks have in common
   1. The check `just ci-changed` sent work back in 3 tasks (42 ENG-287, 44
-     ENG-301, 46 ENG-315). 2.3M tokens were used after that
+     ENG-301, 46 ENG-315). The tries after that used 2.3M tokens
        3 times: "error: unused variable `path`"
        1 time: "2 tests failed: export_test, csv_test"
   2. The review found something (verify), which sent work back in 2 tasks (44
-     ENG-301, 46 ENG-315). 1.1M tokens were used after that
+     ENG-301, 46 ENG-315). The tries after that used 1.1M tokens
        2 times: "The export drops the last line"
   3. The foreman's check after code sent work back in 2 tasks (43 ENG-294, 44
-     ENG-301). 1M tokens were used after that
+     ENG-301). The tries after that used 1M tokens
        2 times: "Point 3 of the plan is missing"
   4. 6 tasks waited for you, 34 h in all. 31 h of it was for "push"
   5. coder was not allowed `just fmt` in 5 tasks (41 ENG-280, 42 ENG-287, 44
@@ -1142,7 +1142,7 @@ nothing continues before the service and then the foreman have checked it:
 - **Then the checks of the verdict,** as in [`exitChecks`](#checks-that-a-stage-has-to-pass), and with the same entries in your permissions.
 - **The foreman only reads** when it checks, whatever your permissions give it: no tools for the network, no key but the one it
   signs in with, none of its own instructions. Its agent program has to be `claude-code` or `codex`.
-- **All or none.** If one stage of an agent has `result`, each needs it. The foreman checks no stage of its own, so it may only
+- **All or none.** If one stage of an agent has `result`, each needs it that the same task can come to. So the stages that only [an automation](#automations) leads to can have it while the others don't, or the other way round. The foreman checks no stage of its own, so it may only
   do one that something else ends: a gate that always opens, such as after a last summary for you, or the check before moving on `pullRequest: green`. A stage that pushes needs the results `pushed`, `declined`
   and `refused`, and a stage with stages says where theirs lead: `verdicts: {pushed: "stage:verify", declined: end}`.
 - **What it costs:** one more run for each result of an agent, which takes a place of `FACTORY_MAX_RUNS`. In a trial with Sonnet one was about 29,000 tokens and 11 s for
@@ -2083,6 +2083,8 @@ Look at the tasks that have ended since last Monday. What went wrong more than o
 automations:
   weekly-review:
     tokens: 3M           # the most that one run may use; or {} without `tokens`
+    paths: [factory/]    # the only files that its tasks may push; without this, all
+    ask: true            # whether you are asked before each push of its tasks
 ```
 
 Until that entry is there nothing starts. `willow check` and `willow status` say which automations wait for it.
@@ -2093,6 +2095,9 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 - **A run is an ordinary task**, with a number, a page and a full log, and its page says what started it. All that holds for tasks holds
   for it: the permissions of its agents, the token limits, `FACTORY_MAX_RUNS`, and the questions before a push. Without a token
   limit anywhere, `status` says "no token limit".
+- **What it may push.** With `paths` its tasks can only push changes to these files, and no symbolic links or submodules. Any other file in one of the commits
+  sends the work back to the agent. The paths are written as in [`askFor`](#ask-only-for-some-files), but upper and lower case differ.
+  `ask` counts for the tasks of this automation, in place of `ask` and `askFor` of the repository. An entry for the repository under `push` is still needed.
 - **Where it begins.** With neither `stage` nor `worker` like a task that you start. With `stage` the blueprint begins there and
   continues as always, so also to the push at its end. With `worker` that agent does all of it alone, without the blueprint.
 - **One at a time.** If a run is still open when the next is due, that one is left out, and `status` says so.

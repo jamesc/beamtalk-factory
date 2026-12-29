@@ -1,0 +1,100 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// That a part is gone, or doesn't answer, is part of the day. A fault in the code is not: it isn't
+/// taken for the same, and it stays with the task that has it.
+TestCase subclass: TaskFaultTest
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  with: sessions =>
+    made := TaskFixture sessions: sessions
+    self.holder keep: made
+    made loaded
+
+  put: value in: slot of: actor =>
+    Erlang sys replace_state: actor pid with: [:s | Erlang maps put: slot with: value with: s]
+
+  slot: slot of: actor =>
+    Erlang maps get: slot with: (Erlang sys get_state: actor pid)
+
+  /// A task with the first of two turns under way, whose run takes no other.
+  withRunThatSays: kind =>
+    made := TaskFixture
+      sessions: #(#{#turns => #(#held, #quiet)})
+      tweak: [:s |
+        FactoryTreeFixture write: s root file: "factory.yaml" text: TaskFixture blueprintYaml
+        s
+      ]
+      writer: nil
+    self.holder keep: made
+    fx := made loaded
+    id := fx start: "p"
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    asked := Holder spawnWith: #{#held => #()}
+    run := RefusingRun spawnWith: #{#kind => kind, #holder => asked}
+    {fx, id, fx taskFor: id, run, asked}
+
+  /// Its outcome is still on its way to the task then.
+  testATaskWhoseRunIsAlreadyOverLivesOn =>
+    {fx, id, task, run, asked} := self withRunThatSays: #argument_error
+    self put: run in: #run of: task
+    fx director releaseStep
+    fx until: [asked held size =:= 1]
+    self assert: (fx phaseOf: id) equals: #running
+    self assert: task isAlive
+    #(run, asked) do: [:each | each stop]
+
+  /// The next actor of the task goes on from the full log.
+  testAnyOtherErrorOfTheRunEndsTheActor =>
+    {fx, _, task, run, asked} := self withRunThatSays: #does_not_understand
+    self put: run in: #run of: task
+    fx director releaseStep
+    fx until: [task isAlive not]
+    self assert: asked held equals: #(#asked)
+    #(run, asked) do: [:each | each stop]
+
+  testATaskThatCannotBeTakenOverDoesNotKeepTheOthers =>
+    fx := self with: #(
+      #{#turns => #(#held)},
+      #{#turns => #(#held)},
+      #{#turns => #(#ok), #resumes => true}
+    )
+    a := fx start: "a"
+    b := fx start: "b"
+    fx until: [(fx phaseOf: a) =:= #running and: [(fx phaseOf: b) =:= #running]]
+    faulty := fx taskFor: a
+    sound := fx taskFor: b
+    // Not an event, so it doesn't know its number.
+    self put: #broken in: #creating of: faulty
+    fx dispatcher kill
+    again := fx withDispatcher: fx newDispatcher
+    self.holder keep: again
+    again until: [
+      next := again taskFor: a
+      next notNil and: [next pid =/= faulty pid]
+    ]
+    self deny: faulty isAlive
+    self assert: sound isAlive
+    self assert: (again taskFor: b) pid equals: sound pid
+
+  /// What a gone log leads to is in `JournalDeathTest`.
+  testAFaultOfTheFullLogIsNotCalledSilence =>
+    fx := self with: #()
+    journal := fx journal
+    other := Holder spawn
+    self put: other in: #journal of: fx dispatcher
+    caught := [fx dispatcher start: "p"] on: Error do: [:e | e]
+    self assert: caught kind equals: #does_not_understand
+    self put: journal in: #journal of: fx dispatcher
+    other stop
+    self assert: fx dispatcher isAlive

@@ -15,7 +15,8 @@ and the README says [how to use them](../README.md#a-result-for-each-stage-check
   the evidence from the service: the issue, the changes, what was found so far. It answers `accept`, `back` or `owner`, and can be
   stricter than the facts, never milder.
 - **A definition can't leave the check out for one stage.** As soon as one stage has the new field `result`, each stage of an agent
-  needs it. A definition without any works as today, so without the check, and `willow check` says so.
+  needs it that the same task can come to. A definition without any works as today, so without the check, and `willow check` says so. Only the stages of an
+  automation with a `stage` of its own can differ from the rest, if neither leads to the other.
 - **The verdict that has passed its checks decides the way on.** So the check mostly *replaces* turns: a smooth task has 9 turns today that
   only choose a way or sum up. It would have 4 checks, and one choice after your answer at `ship`.
 

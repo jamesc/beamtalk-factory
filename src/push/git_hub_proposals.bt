@@ -1,0 +1,116 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubProposals — finds the pull requests in which the factory has proposed a change to its own
+/// definition; see `EarlierProposal`. It only reads.
+///
+/// Only one whose branch `factory/…` is in the repository itself counts. Anybody can open one from
+/// a fork and write such a line into it.
+typed Value subclass: GitHubProposals
+  field: hub :: GitHub
+  field: repository :: String
+  field: token :: String
+
+  /// So many hundreds of pull requests are looked at, the newest first.
+  class maxPages -> Integer => 50
+
+  /// Of so many closed ones it is read what people said, the newest first.
+  class mostClosed -> Integer => 10
+
+  class wordsSize -> Integer => 600
+
+  found -> Result(List(EarlierProposal), Exception) =>
+    Result tryDo: [
+      pulls := self pullsFrom: 1
+      own := pulls flatMap: [:pull :: JsonValue | self proposalIn: pull]
+      closed := own select: [:pair :: Tuple(Integer, EarlierProposal) |
+        {_, p} := pair
+        p state =:= #closed
+      ]
+      read := (closed take: GitHubProposals mostClosed)
+        collect: [:pair :: Tuple(Integer, EarlierProposal) |
+          {number, _} := pair
+          number
+        ]
+      own collect: [:pair :: Tuple(Integer, EarlierProposal) |
+        {number, p} := pair
+        (read includes: number) ifTrue: [self withWordsOf: number in: p] ifFalse: [p]
+      ]
+    ]
+
+  pullsFrom: page :: Integer -> List(JsonValue) =>
+    here := self listAt: "/repos/{self.repository}/pulls?state=all&sort=created&direction=desc&per_page=100&page={page}"
+    (here size < 100 or: [page >= GitHubProposals maxPages])
+      ifTrue: [here]
+      ifFalse: [here ++ (self pullsFrom: page + 1)]
+
+  listAt: path :: String -> List(JsonValue) =>
+    answer := (self.hub ask: #get path: path body: "" token: self.token) unwrap
+    answer match: [
+      list :: List -> list;
+      _ -> self unreadable
+    ]
+
+  unreadable -> Never =>
+    (FactoryError
+      kind: #resource_error
+      class: #GitHubProposals
+      selector: #found
+      hint: "GitHub's answer could not be read"
+    ) signal
+
+  /// `{number, proposal}`, or nothing if it is none.
+  proposalIn: pull :: JsonValue -> List(Tuple(Integer, EarlierProposal)) =>
+    head := FoundPull from: pull
+    isOwn := head head lowercase startsWith: "{self.repository lowercase}:factory/"
+    point := EarlierProposal pointIn: (ForgeJson text: "body" in: pull)
+    (isOwn not or: [point isNil]) ifTrue: [^#()]
+    number := (ForgeJson at: #("number") in: pull) match: [
+      n :: Integer -> n;
+      _ -> self unreadable
+    ]
+    #(
+      {
+        number,
+        EarlierProposal new: #{
+          #point => point,
+          #url => head url,
+          #title => (ForgeJson text: "title" in: pull),
+          #state => head state,
+          #mergedAt => (head state =:= #merged
+            ifTrue: [self msOf: (ForgeJson text: "merged_at" in: pull)]
+            ifFalse: [0]
+          )
+        }
+      }
+    )
+
+  /// A time such as `2026-12-29T00:45:22Z`, in milliseconds.
+  msOf: text :: String -> Integer =>
+    Erlang calendar rfc3339_to_system_time: text options: #({#unit, #millisecond})
+
+  /// `p` with what people said in its pull request. That it was closed counts also without that. So
+  /// it is only marked if the token may not read it.
+  withWordsOf: number :: Integer in: p :: EarlierProposal -> EarlierProposal =>
+    path := "/repos/{self.repository}/issues/{number}/comments?per_page=100"
+    comments := [self listAt: path]
+      on: Error
+      do: [:e | e kind =:= #argument_error ifTrue: [nil] ifFalse: [e signal]]
+    comments isNil ifTrue: [p withIsUnread: true] ifFalse: [p withWords: (self wordsIn: comments)]
+
+  /// Those of people who may write to the repository.
+  wordsIn: comments :: List(JsonValue) -> List(String) =>
+    byPeople := comments
+      select: [:c :: JsonValue | (ForgeJson at: #("user", "type") in: c) =:= "User"]
+    // Each person is asked about once.
+    writers := (byPeople collect: [:c :: JsonValue | self authorOf: c]) unique
+      select: [:login :: String | self mayWrite: login]
+    byPeople select: [:c :: JsonValue | writers includes: (self authorOf: c)]
+      |> collect: [:c :: JsonValue | (ForgeJson text: "body" in: c) take: GitHubProposals wordsSize]
+      |> reject: [:text :: String | text trim isEmpty]
+
+  authorOf: comment :: JsonValue -> String =>
+    ForgeJson text: "login" in: (ForgeJson at: #("user") in: comment)
+
+  mayWrite: login :: String -> Boolean =>
+    (self.hub canWrite: login in: self.repository token: self.token) unwrap
