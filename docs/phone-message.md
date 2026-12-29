@@ -1,8 +1,9 @@
 # A message to the phone when Willow needs you
 
 The design for BT-7424. Facts about other services are from their own pages, read on 2026-12-29 ([sources](#sources)). It was decided to
-take web push, with an Android phone and Chrome first, and to have only "Willow needs you" on the lock screen. Built so far: step 1a. How to use it is in the README, under
-[Messages to your phone](../README.md#messages-to-your-phone). Nothing was tried on a real phone yet.
+take web push, with an Android phone and Chrome first, and to have only "Willow needs you" on the lock screen. Built so far: steps 1a and 1b. How to use it is in the README, under
+[Messages to your phone](../README.md#messages-to-your-phone). The test message was tried with one Android
+phone and Chrome, on 2026-12-29, and arrived. Whether messages stay reliable over days and with the phone asleep is still open.
 
 ## The recommendation
 
@@ -30,8 +31,9 @@ Apple withdraws the right to send if one shows nothing [3], and a new one doesn'
 ## What is in a message
 
 > **Willow needs you**
+> Tap to open your inbox.
 
-A tap opens the question in the dashboard, only in your tailnet and only with your login. If it was answered meanwhile, the page says so.
+A tap opens the inbox, only in your tailnet and only with your login. If it was answered meanwhile, the page says so.
 
 - **Never in it:** the text of an issue or a question, code, output, names of keys, repositories and branches.
 - **Can be switched on:** `kind` adds what for and how many (*Approve push*, *2 things need you*); `title` adds the title of the task too. Only the phone can read
@@ -53,7 +55,7 @@ What is new in the inbox is the reason, so the phone and the inbox agree.
 - **Two minutes first.** What you answer in that time isn't sent, and what else comes becomes the same message. After a message there is none for 15 minutes.
 - **Quiet hours,** if you set them. When they end, there is one message if something still waits.
 - **A reminder** after 4 hours without an answer, then one each day.
-- **Once it is answered,** no reminder comes, and a message that the phone hasn't got yet expires after 12 hours. One that it shows stays until you swipe it away;
+- **Once it is answered,** no reminder comes, and a message that the phone hasn't got yet expires after 12 hours (three days as long as there are no reminders, as else a phone that is off for a day would never get one). One that it shows stays until you swipe it away;
   whether opening Willow can clear it has to be tried.
 - **A restart sends nothing twice,** as Willow keeps on disk what it has sent.
 
@@ -74,7 +76,7 @@ sudo willow-server phone   # makes the key for signing, restarts, shows an addre
 On the phone, with Tailscale connected: open that address in Chrome, tap *Send messages to this phone*, and allow it. On an iPhone, first delete an older icon, add the page to the home screen in Safari, and open Willow from there. Then on the server:
 
 ```bash
-willow phone test           # sends "This is a test from Willow" now
+willow phone test           # sends "Willow can reach this phone" now
 willow phone                # which phones get messages, and when the last one was accepted
 ```
 

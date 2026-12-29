@@ -105,7 +105,7 @@ type JournalStep = #none | #load | #refold | #append | #reload | #compare | #los
 /// the method that the question names. So no method runs while a disk is slow, and this class can
 /// be reloaded any number of times. Messages of the run queue up meanwhile, and none is lost.
 typed Server subclass: Task
-  shapeVersion: 3
+  shapeVersion: 4
   state: taskId :: String
   state: journal :: Journal
   state: store :: FactoryStore
@@ -186,8 +186,6 @@ typed Server subclass: Task
   state: imageWanted :: String = ""
   /// What it found for the next start: the ids of that image and of nono, by name.
   state: imagesReady :: Dictionary(String, String) = #{}
-  /// Whether it is held as no container can start.
-  state: lacksContainers :: Boolean = false
   /// What waits for the pull request, or at a gate for its merge.
   state: pullWatch :: PullWatch | MergeWatch | Nil = nil
   state: pullCall :: PendingCall | Nil = nil
@@ -225,14 +223,10 @@ typed Server subclass: Task
   state: waitingFor :: String | Nil = nil
   /// When the watch of the pull request looks again, or nil.
   state: pullNext :: Integer | Nil = nil
-  state: heldFor :: String | Nil = nil
-  state: heldAction :: String | Nil = nil
-  /// Since when it is held, and for how long it was since the last event, for the journal. In
-  /// milliseconds of the machine's own clock, which nobody sets.
-  state: heldAt :: Integer | Nil = nil
+  /// Why it needs a person, or nil. Read it with `held`.
+  state: held :: TaskHold | Nil = nil
+  /// For how long it was held since the last event, for the journal, in milliseconds.
   state: heldMs :: Integer = 0
-  /// Nil also in a task that an earlier build held; see `holdCause`.
-  state: heldCause :: HoldCause | Nil = nil
   /// A person allowed one attempt beyond the limit.
   state: allowed :: Boolean = false
   /// A person allowed what the walk holds the task for. That is used up by a turn
@@ -251,13 +245,9 @@ typed Server subclass: Task
   /// Every run asks anew: the next one may be of another harness, or nobody may
   /// be signed in to this one any more.
   state: slotFor :: String = ""
-  /// It is held since nobody is signed in to `harness`.
-  state: signedOut :: Boolean = false
-  /// It was held for that, and a person's retry of it is under way.
+  /// It was held since nobody was signed in to `harness`, and a person's retry of it is under way.
   state: retriesSignIn :: Boolean = false
-  /// It is held for something that this machine lacks, and goes on once that is there.
-  state: lacksNeeds :: Boolean = false
-  /// It will look for that again.
+  /// It will look again for what this machine lacks.
   state: looksForNeeds :: Boolean = false
   /// Why the task was held for an MCP server, for the next event.
   state: missingServers :: String | Nil = nil
@@ -281,10 +271,6 @@ typed Server subclass: Task
   state: questionJob :: QuestionJob | Nil = nil
   state: questionCall :: PendingCall | Nil = nil
 
-  /// It is held since a person wanted it to stop there.
-  state: atStop :: Boolean = false
-  /// It is held since its tokens are used up.
-  state: atBudget :: Boolean = false
   /// How many tokens the definition allows a task, as of the last look at it, or nil.
   state: definedTokens :: Integer | Nil = nil
   /// What it last waited for tokens with, and when there are more, which can be nil.
@@ -307,6 +293,14 @@ typed Server subclass: Task
       ifTrue: [old]
       ifFalse: [old at: #waiting put: (WaitingPeople fromSlots: old)]
     WaitingPeople slotNames inject: whole into: [:kept :name | kept removeKey: name]
+
+  /// Version 3 had a slot for each thing that a hold is made of; see `TaskHold`.
+  class migrateFromV3: old :: Dictionary -> Dictionary =>
+    // As above; see `held`.
+    whole := (old includesKey: #held)
+      ifTrue: [old]
+      ifFalse: [old at: #held put: (TaskHold fromSlots: old)]
+    TaskHold slotNames inject: whole into: [:kept :name | kept removeKey: name]
 
   /// How long no class must have been replaced for a `:sync` to be over.
   class codeSettleMs -> Integer => 3000
@@ -346,7 +340,7 @@ typed Server subclass: Task
       #number => self number,
       #mission => self mission,
       #automation => self automation,
-      #isSignedOut => self.signedOut,
+      #isSignedOut => (self isHeldFor: #signIn),
       #signInRetry => self signInRetry
     }
 
@@ -374,7 +368,7 @@ typed Server subclass: Task
 
   /// The sign-in to `harness` works again, so a task held for that goes on.
   goOnAfterSignIn: harness :: String -> Nil =>
-    (self isHeld and: [self.signedOut and: [self.harness =:= harness]]) ifFalse: [^nil]
+    (self isHeld and: [(self isHeldFor: #signIn) and: [self.harness =:= harness]]) ifFalse: [^nil]
     self unhold
     self.allowed := true
     self load
@@ -397,8 +391,8 @@ typed Server subclass: Task
       phase: phase
       attempt: self.position attempt
       turns: self.position turns
-      reason: (self.heldFor ifNil: [self.journalProblem ifNil: [self.waitingFor]])
-      action: self.heldAction
+      reason: (self heldReason ifNil: [self.journalProblem ifNil: [self.waitingFor]])
+      action: self heldAction
       stage: self stage
       route: (self.walk isNil ifTrue: [nil] ifFalse: [self.walk lastRoute])
       gate: self openedGate
@@ -407,23 +401,16 @@ typed Server subclass: Task
       after: self after
       mission: self mission
       check: self checkLine
-      isAtStop: (self isHeld and: [self.atStop])
+      isAtStop: (self isHeld and: [self isHeldFor: #stop])
       backTo: self backStages
       activity: self activityNow
       log: self logNow
       pullSince: (phase =:= #waiting ifTrue: [self pullSince] ifFalse: [nil])
       pullNext: (phase =:= #waiting ifTrue: [self pullNext] ifFalse: [nil])
       budget: self budget
-      isAtBudget: (self isHeld and: [self isAtBudget])
+      isAtBudget: (self isHeld and: [self isHeldFor: #tokens])
       tokensFrom: self tokensFrom
-      cause: self holdCause
-
-  /// Why it is held, or nil if it isn't. An earlier build has left only the sentence.
-  holdCause -> HoldCause | Nil =>
-    reason := self.heldFor
-    reason isNil ifTrue: [^nil]
-    known := (self hasField: #heldCause) ifTrue: [self.heldCause] ifFalse: [nil]
-    known ifNil: [EarlierHold causeOf: reason action: (self.heldAction ifNil: [""])]
+      cause: self heldCause
 
   pullNext -> Integer | Nil =>
     (self.pullCall notNil and: [self hasField: #pullNext]) ifTrue: [self.pullNext] ifFalse: [nil]
@@ -477,7 +464,7 @@ typed Server subclass: Task
     (self.position refused adding: onTheWay) adding: self.refused
 
   phase -> TaskPhase =>
-    self.heldFor notNil ifTrue: [^#held]
+    self held notNil ifTrue: [^#held]
     self.journalProblem notNil ifTrue: [^#recording]
     self.cancelling ifTrue: [^#cancelling]
     (self.run notNil or: [self work notNil]) ifTrue: [^#running]
@@ -507,18 +494,18 @@ typed Server subclass: Task
 
   /// `asker` is recorded with the next event.
   retryFor: waiter :: ReplyTo by: asker :: Asker | Nil -> Nil =>
-    self.heldFor isNil ifTrue: [
+    self held isNil ifTrue: [
       waiter reply: false
       ^nil
     ]
-    self.atStop ifTrue: [^self goOnFromStop: waiter by: asker]
+    (self isHeldFor: #stop) ifTrue: [^self goOnFromStop: waiter by: asker]
     asker isNil ifFalse: [self.retries := self.retries add: asker]
     self let: waiter wait: #retry
     self letGoOn
 
   /// What a person has looked at no longer holds it.
   letGoOn -> Nil =>
-    self.retriesSignIn := self.signedOut
+    self.retriesSignIn := self isHeldFor: #signIn
     self.modelSeen := false
     self unhold
     self.allowed := true
@@ -558,7 +545,7 @@ typed Server subclass: Task
 
   /// `waiter` hears true once that is on disk, or false if nobody wanted it to stop.
   withdrawStopFor: waiter :: ReplyTo by: asker :: Asker -> Nil =>
-    self.atStop ifTrue: [^self retryFor: waiter by: asker]
+    (self isHeldFor: #stop) ifTrue: [^self retryFor: waiter by: asker]
     (self isWriting: #StopAsked)
       ifTrue: [^self refuse: waiter selector: #withdrawStop: because: self busy]
     onTheWay := self isWriting: #StopEnded
@@ -661,7 +648,8 @@ typed Server subclass: Task
     self
       holdFor: "it has used {budget summary}"
       action: "add tokens, such as with `willow retry {name} --tokens 2M`, or cancel it"
-    self.atBudget := true
+      cause: #other
+      kind: #tokens
     false
 
   /// If all tasks together have used up the budget of the factory, this one waits until there is
@@ -703,10 +691,6 @@ typed Server subclass: Task
         }
     ]
 
-  /// One that an earlier build made has no such field.
-  isAtBudget -> Boolean =>
-    (self hasField: #atBudget) ifTrue: [self.atBudget] ifFalse: [false]
-
   /// Gives it `more` tokens from now on. That is recorded first, and `waiter` then hears as for
   /// `retryFor:`, or true if it wasn't held.
   allow: more :: Integer for: waiter :: ReplyTo by: asker :: Asker -> Nil =>
@@ -723,7 +707,7 @@ typed Server subclass: Task
 
   /// That is on disk.
   allowed: _event :: JournalEvent -> Nil =>
-    self isAtBudget ifTrue: [
+    (self isHeldFor: #tokens) ifTrue: [
       self.waiting := self waiting turn: #tokens into: #retry
       // Nothing else is allowed with it: whatever comes next can hold the task as ever.
       self unhold
@@ -790,7 +774,7 @@ typed Server subclass: Task
       waiter reply: true
       ^nil
     ]
-    (again and: [self.heldFor isNil]) ifTrue: [^self let: waiter wait: #answer]
+    (again and: [self held isNil]) ifTrue: [^self let: waiter wait: #answer]
     asked := self questionIn: given opened: event
     asked isNil ifFalse: [^self ask: asked for: waiter]
     why := self objectionTo: given opened: event
@@ -816,7 +800,7 @@ typed Server subclass: Task
   /// What `given` asks instead of deciding at the open gate, or nil. One that can't be taken at
   /// that gate anyway is left to `objectionTo:opened:`.
   questionIn: given :: GateAnswer opened: event :: Integer | Nil -> Question | Nil =>
-    (given problem notNil or: [self.heldFor notNil]) ifTrue: [^nil]
+    (given problem notNil or: [self held notNil]) ifTrue: [^nil]
     open := self openedGate
     (open isNil or: [open name =/= given gate]) ifTrue: [^nil]
     (event isNil or: [event =:= open event]) ifFalse: [^nil]
@@ -837,7 +821,7 @@ typed Server subclass: Task
   objectionTo: given :: GateAnswer opened: event :: Integer | Nil -> String | Nil =>
     problem := given problem
     problem isNil ifFalse: [^problem]
-    self.heldFor isNil ifFalse: [^"task {self.taskId} needs you: {self.heldFor}; {self.heldAction}"]
+    self held isNil ifFalse: [^self needsYou]
     open := self openedGate
     open isNil ifTrue: [^"task {self.taskId} is not asking anything"]
     open name =:= given gate
@@ -908,8 +892,7 @@ typed Server subclass: Task
     ]
     // It is held since its journal has to be looked at.
     others := self.outbox reject: [:e :: JournalEvent | JournalEvent talkKinds includes: e kind]
-    (self isHeld and: [others isEmpty not])
-      ifTrue: [^"task {self.taskId} needs you: {self.heldFor}; {self.heldAction}"]
+    (self isHeld and: [others isEmpty not]) ifTrue: [^self needsYou]
     before := self instructionsOnTheWay
       inject: self talk bytes
       into: [:sum :i :: Instruction | sum + i bytes]
@@ -920,7 +903,7 @@ typed Server subclass: Task
 
   /// From when what a person told counts, for that person.
   whenItCounts -> String =>
-    self.heldFor isNil ifFalse: [
+    self held isNil ifFalse: [
       ^"The task needs you, and that stays so. Its agent gets this with the next step, once you let the task continue."
     ]
     asked := self.asked
@@ -1004,8 +987,7 @@ typed Server subclass: Task
     ends ifTrue: [^"task {self.taskId} has finished"]
     // It is held since its journal has to be looked at.
     others := self.outbox reject: [:e :: JournalEvent | JournalEvent talkKinds includes: e kind]
-    (self isHeld and: [others isEmpty not])
-      ifTrue: [^"task {self.taskId} needs you: {self.heldFor}; {self.heldAction}"]
+    (self isHeld and: [others isEmpty not]) ifTrue: [^self needsYou]
     nil
 
   /// The question is on disk as `event`.
@@ -1110,41 +1092,61 @@ typed Server subclass: Task
     job isNil ifFalse: [job giveUp!]
     nil
 
-  isHeld -> Boolean => self.heldFor notNil and: [self.cancelling not]
+  // --- What holds it ---
 
-  /// For how long it has been held since the last event. One that an earlier build made has none of
-  /// these when it handles what waited for it.
+  /// As `work`: the slots of the earlier shape may still be there.
+  held -> TaskHold | Nil =>
+    (self hasField: #held)
+      ifFalse: [self.held := TaskHold fromSlots: (self slots: TaskHold slotNames)]
+    self.held
+
+  isHeld -> Boolean => self held notNil and: [self.cancelling not]
+
+  isHeldFor: kind :: HoldKind -> Boolean =>
+    held := self held
+    held notNil and: [held kind =:= kind]
+
+  heldReason -> String | Nil =>
+    held := self held
+    held isNil ifTrue: [nil] ifFalse: [held reason]
+
+  heldAction -> String | Nil =>
+    held := self held
+    held isNil ifTrue: [nil] ifFalse: [held action]
+
+  heldCause -> HoldCause | Nil =>
+    held := self held
+    held isNil ifTrue: [nil] ifFalse: [held cause]
+
+  /// Why something can't be done while it is held, for a person.
+  needsYou -> String =>
+    held := self held
+    "task {self.taskId} needs you: {held isNil ifTrue: [""] ifFalse: [held text]}"
+
+  /// It is still held for the same, but `why` says more of it now.
+  heldReason: why :: String -> Nil =>
+    held := self held
+    held isNil ifFalse: [self.held := held withReason: why]
+    nil
+
+  /// For how long it has been held since the last event. One that an earlier build made has no such
+  /// slot when it handles what waited for it.
   heldMs -> Integer =>
     (self hasField: #heldMs) ifTrue: [self.heldMs] ifFalse: [0]
 
-  heldAt -> Integer | Nil =>
-    (self hasField: #heldAt) ifTrue: [self.heldAt] ifFalse: [nil]
-
-  /// Held from now on, unless it is already.
-  noteHold -> Nil =>
-    self heldAt isNil ifTrue: [self.heldAt := Time monotonic: #millisecond]
-    nil
-
   /// Adds the time up to now, if it is held.
   countHold -> Nil =>
-    since := self heldAt
-    since isNil ifTrue: [^nil]
+    held := self held
+    since := held isNil ifTrue: [nil] ifFalse: [held since]
+    (held isNil or: [since isNil]) ifTrue: [^nil]
     now := Time monotonic: #millisecond
     self.heldMs := self heldMs + (now - since)
-    self.heldAt := now
+    self.held := held withSince: now
     nil
 
   unhold -> Nil =>
     self countHold
-    self.heldAt := nil
-    self.heldFor := nil
-    self.heldAction := nil
-    self.heldCause := nil
-    self.atStop := false
-    self.signedOut := false
-    self.lacksNeeds := false
-    self.lacksContainers := false
-    self.atBudget := false
+    self.held := nil
     nil
 
   // --- RunOwner ---
@@ -1663,19 +1665,19 @@ typed Server subclass: Task
     self.outbox := #()
     self
       refuse: #tell
-      because: "the instruction is not saved, since task {self.taskId} needs you now: {self.heldFor}"
+      because: "the instruction is not saved, since task {self.taskId} needs you now: {self heldReason}"
     self
       refuse: #ask
-      because: "the question is not saved, since task {self.taskId} needs you now: {self.heldFor}"
+      because: "the question is not saved, since task {self.taskId} needs you now: {self heldReason}"
     self
       refuse: #stop
-      because: "it is not saved, since task {self.taskId} needs you now: {self.heldFor}"
+      because: "it is not saved, since task {self.taskId} needs you now: {self heldReason}"
     self
       refuse: #goBack
-      because: "it is not saved, since the full log of task {self.taskId} has to be looked at: {self.heldFor}"
+      because: "it is not saved, since the full log of task {self.taskId} has to be looked at: {self heldReason}"
     self
       refuse: #tokens
-      because: "it is not saved, since the full log of task {self.taskId} has to be looked at: {self.heldFor}"
+      because: "it is not saved, since the full log of task {self.taskId} has to be looked at: {self heldReason}"
     // So the same answer can be given again.
     self.taken := nil
     self.position := found isNil ifTrue: [TaskState forTask: self.taskId] ifFalse: [found]
@@ -1745,9 +1747,11 @@ typed Server subclass: Task
 
   /// Holds it if `why` isn't nil. Answers whether it did.
   holdForNeeds: why :: String | Nil -> Boolean =>
+    self holdForNeeds: why kind: #needs
+
+  holdForNeeds: why :: String | Nil kind: kind :: HoldKind -> Boolean =>
     why isNil ifTrue: [^false]
-    self holdFor: why action: RunNeeds advice cause: #machineLacks
-    self.lacksNeeds := true
+    self holdFor: why action: RunNeeds advice cause: #machineLacks kind: kind
     self lookForNeedsLater
     true
 
@@ -1765,14 +1769,15 @@ typed Server subclass: Task
   /// Goes on if all is there now. Nothing else is allowed with that, unlike a person's retry.
   lookForNeeds -> Nil =>
     self.looksForNeeds := false
-    (self isHeld and: [self.lacksNeeds]) ifFalse: [^nil]
+    held := self held
+    (self isHeld and: [held notNil and: [held isForNeeds]]) ifFalse: [^nil]
     containers := self.settings permissions containers
-    ((self hasField: #lacksContainers) and: [self.lacksContainers and: [containers notNil]])
+    ((self isHeldFor: #containers) and: [containers notNil])
       ifTrue: [^self look: containers for: self.imageWanted]
     why := self stillLacks
     why isNil ifFalse: [
       // One of two things may be there now, or the definition asks for another.
-      self.heldFor := why
+      self heldReason: why
       ^self lookForNeedsLater
     ]
     Logger info: "task {self.taskId} looks again, as what this machine lacked is there or no longer asked for"
@@ -1850,7 +1855,7 @@ typed Server subclass: Task
     ]
     found isError ifTrue: [^self lacksContainers: "no container can start: {found error}"]
     self isHeld ifTrue: [
-      self.lacksContainers ifFalse: [^nil]
+      (self isHeldFor: #containers) ifFalse: [^nil]
       self unhold
       ^self load
     ]
@@ -1864,12 +1869,11 @@ typed Server subclass: Task
   /// Without them nothing starts, and never something outside of them in their place.
   lacksContainers: why :: String -> Nil =>
     self isHeld ifFalse: [
-      self holdForNeeds: why
-      self.lacksContainers := true
+      self holdForNeeds: why kind: #containers
       ^nil
     ]
-    self.lacksContainers ifFalse: [^nil]
-    self.heldFor := why
+    (self isHeldFor: #containers) ifFalse: [^nil]
+    self heldReason: why
     self lookForNeedsLater
 
   /// With its programs in containers, if the operator wants that. `reaching` are the workers whose
@@ -2002,13 +2006,13 @@ typed Server subclass: Task
     next := decision otherwise
     (self.goAhead and: [next notNil]) ifTrue: [^self carryOut: next]
     self endRun ifFalse: [^nil]
+    walk := self.walk
+    isAtStop := walk notNil and: [walk isAtStop]
     self
       holdFor: (self.walkProblem ifNil: [decision reason])
       action: decision action
       cause: (self.walkProblem isNil ifTrue: [decision cause] ifFalse: [#other])
-    walk := self.walk
-    self.atStop := walk notNil and: [walk isAtStop]
-    nil
+      kind: (isAtStop ifTrue: [#stop] ifFalse: [#other])
 
   carryOut: decision :: Decision -> Nil =>
     decision matchExhaustive: [
@@ -2178,14 +2182,15 @@ typed Server subclass: Task
   lookFailed: e :: Exception -> Nil =>
     why := "the finished tasks could not be looked at: {e hint ifNil: [e message]}" take: 1000
     self.lookFailures := self lookFailures + 1
+    self failed: e because: why times: self.lookFailures
+
+  /// What a person has to mend holds the task at once, anything else after `maxAttempts` failures
+  /// in a row. Until then it tries again.
+  failed: e :: Exception because: why :: String times: count :: Integer -> Nil =>
     lasting := #(#argument_error, #not_found) includes: e kind
-    (lasting or: [self lookFailures >= self.settings maxAttempts])
-      ifTrue: [self holdFor: why action: "fix the cause, then try again or cancel the task"]
-      ifFalse: [
-        self
-          waitFor: why
-          thenAfter: (self.settings backoff intervalForAttempt: self lookFailures - 1)
-      ]
+    (lasting or: [count >= self.settings maxAttempts])
+      ifTrue: [^self holdFor: why action: "fix the cause, then try again or cancel the task"]
+    self waitFor: why thenAfter: (self.settings backoff intervalForAttempt: count - 1)
 
   /// See `trackerFailures`.
   lookFailures -> Integer =>
@@ -2264,9 +2269,7 @@ typed Server subclass: Task
           action: "fix it in the working copy, then try again, or cancel the task"
       ]
 
-  /// What a person has to mend holds the task at once, anything else after
-  /// `maxAttempts` failures in a row. A `PushJob` says itself whether it has pushed; one
-  /// that was killed can't.
+  /// A `PushJob` says itself whether it has pushed; one that was killed can't.
   pushFailed: e :: Exception -> Nil =>
     said := e hint ifNil: [e message]
     why := (e errorClass =:= #PushJob
@@ -2274,14 +2277,7 @@ typed Server subclass: Task
       ifFalse: ["it is not known whether the commit is pushed, since the push was cut off: {said}"]
     ) take: 1000
     self.pushFailures := self.pushFailures + 1
-    lasting := #(#argument_error, #not_found) includes: e kind
-    (lasting or: [self.pushFailures >= self.settings maxAttempts])
-      ifTrue: [self holdFor: why action: "fix the cause, then try again or cancel the task"]
-      ifFalse: [
-        self
-          waitFor: why
-          thenAfter: (self.settings backoff intervalForAttempt: self.pushFailures - 1)
-      ]
+    self failed: e because: why times: self.pushFailures
 
   /// What the exit checks of this task came to; the last of each.
   checked -> List(CheckResult) =>
@@ -2546,7 +2542,7 @@ typed Server subclass: Task
     ]
     nil
 
-  /// The command was not even started, or its job died. As `pushFailed:`.
+  /// The command was not even started, or its job died.
   checkFailed: e :: Exception -> Nil =>
     what := self.walk match: [
       walk :: BlueprintWalk ->
@@ -2558,14 +2554,7 @@ typed Server subclass: Task
   checkFailed: e :: Exception of: what :: String -> Nil =>
     why := "{what}: {e hint ifNil: [e message]}" take: 1000
     self.checkFailures := self.checkFailures + 1
-    lasting := #(#argument_error, #not_found) includes: e kind
-    (lasting or: [self.checkFailures >= self.settings maxAttempts])
-      ifTrue: [self holdFor: why action: "fix the cause, then try again or cancel the task"]
-      ifFalse: [
-        self
-          waitFor: why
-          thenAfter: (self.settings backoff intervalForAttempt: self.checkFailures - 1)
-      ]
+    self failed: e because: why times: self.checkFailures
 
   // --- The pull request ---
 
@@ -2805,11 +2794,11 @@ typed Server subclass: Task
 
   holdForSignInAs: why :: String -> Nil =>
     self.dispatcher signedOut: self.taskId of: self.harness!
-    self.signedOut := true
     self
       holdFor: "the agent is not signed in ({why})"
       action: (AgentSignIn adviceFor: self.harness)
       cause: #notSignedIn
+      kind: #signIn
 
   /// Other tasks go on, as their workers may not need that server.
   holdForServers: outcome :: RunOutcome -> Nil =>
@@ -2933,10 +2922,22 @@ typed Server subclass: Task
     self holdFor: why action: action cause: #other
 
   holdFor: why :: String action: action :: String cause: cause :: HoldCause -> Nil =>
-    self noteHold
-    self.heldFor := why
-    self.heldAction := action
-    self.heldCause := cause
+    self holdFor: why action: action cause: cause kind: #other
+
+  /// Of a hold before it only the time is left.
+  holdFor: why :: String
+      action: action :: String
+      cause: cause :: HoldCause
+      kind: kind :: HoldKind -> Nil =>
+    before := self held
+    since := before isNil ifTrue: [nil] ifFalse: [before since]
+    self.held := TaskHold new: #{
+      #reason => why,
+      #action => action,
+      #cause => cause,
+      #kind => kind,
+      #since => (since ifNil: [Time monotonic: #millisecond])
+    }
     self.waitingFor := nil
     // It hears nothing while it is held, so it asks again after that.
     self await: #()

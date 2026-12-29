@@ -1,0 +1,127 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PhoneWatch — sends "Willow needs you" to the phones, two minutes after something new is in the
+/// inbox and still there. Without a phone it does nothing.
+///
+/// It looks at the inbox now and then, and doesn't wait for news: a look finds all that came
+/// meanwhile, also after a restart. What it has sent a message for is in a file; see `NeedsYou`.
+///
+/// Nobody waits for it, so it may wait for a push service. If one can't be reached, it tries again
+/// after ten minutes, as long as something waits.
+///
+/// ## Examples
+/// <!-- btskip: needs a running service -->
+/// ```beamtalk
+/// PhoneWatch spawnWith: #{#file => "data/needs-you.json", #journalDir => "data/journal"}
+/// ```
+typed Server subclass: PhoneWatch
+  state: file :: String = ""
+  state: journalDir :: String = ""
+  /// Who knows the phones; nil for the service's `Phones`.
+  state: phones :: Dynamic = nil
+  /// Answers an `Inbox`; nil for the one of the service.
+  state: inbox :: Block | Nil = nil
+  /// Answers `nowMs`.
+  state: clock :: Dynamic = Time
+  state: tickMs :: Integer = 20000
+  /// Nil without a phone.
+  state: needs :: NeedsYou | Nil = nil
+  state: isRead :: Boolean = false
+  /// When it started. Tasks come back one by one then.
+  state: begunAt :: Integer = 0
+  /// What was wrong at the last look, or "". The log has it once.
+  state: problem :: String = ""
+
+  initialize -> Nil =>
+    self.begunAt := self.clock nowMs
+    self.tickMs > 0 ifTrue: [Timer send: #tick to: self after: self.tickMs]
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg =:= #tick ifTrue: [
+      self lookSafely
+      Timer send: #tick to: self after: self.tickMs
+    ]
+    nil
+
+  /// The text of an error may have what an agent wrote, so the log has only its kind.
+  lookSafely -> Nil =>
+    before := self.problem
+    self.problem := ""
+    [self look]
+      on: Error
+      do: [:e | self.problem := "the inbox couldn't be looked at ({e kind}); trying again"]
+    (self.problem isEmpty or: [self.problem =:= before])
+      ifFalse: [Logger warning: "messages to phones: {self.problem}"]
+    nil
+
+  look -> Nil =>
+    phones := self phonesNow
+    ready := phones ready
+    ready isError ifTrue: [^nil]
+    {all, _, _, _} := ready value
+    self readFile
+    all isEmpty ifTrue: [
+      self keep: nil
+      ^nil
+    ]
+    inbox := self inboxNow
+    now := self.clock nowMs
+    keys := NeedsYou keysOf: inbox items
+    known := self.needs
+    known isNil ifTrue: [
+      // What isn't whole would make the rest look new.
+      inbox problem isNil ifTrue: [self keep: (NeedsYou knowing: keys)]
+      ^nil
+    ]
+    settled := (now - self.begunAt) abs >= NeedsYou settleMs
+    next := known seeing: keys at: now isWhole: (settled and: [inbox problem isNil])
+    // Else it could be answered already.
+    (inbox problem isNil and: [next isDueAt: now]) ifFalse: [
+      self keep: next
+      ^nil
+    ]
+    // If that can't be kept, each look would send another one.
+    (self keep: (next tryingAt: now)) ifFalse: [^nil]
+    said := PhoneRound send: PhoneMessage needsYou with: ready value from: phones
+    (said anySatisfy: [:each | each at: "accepted"]) ifTrue: [self keep: next told]
+    nil
+
+  phonesNow -> Dynamic =>
+    given := self.phones
+    given isNil ifTrue: [(Phones named: #factory_phones) unwrap] ifFalse: [given]
+
+  inboxNow -> Inbox =>
+    given := self.inbox
+    given isNil ifFalse: [^given value]
+    // It keeps what it has read of the journals. There are phones only with this dashboard.
+    app := (Dashboard named: #factory_remote_dashboard) match: [
+      Result ok: found -> found;
+      Result error: _ -> nil
+    ]
+    Inbox of: (DashboardContext new: #{#journalDir => self.journalDir, #app => app})
+
+  // --- The file ---
+  readFile -> Nil =>
+    self.isRead ifTrue: [^nil]
+    self.isRead := true
+    (File exists: self.file) ifFalse: [^nil]
+    found := NeedsYou from: ((File readAll: self.file) valueOr: "")
+    // Then all that waits now counts as known.
+    found isNil ifTrue: [self.problem := "{self.file} can't be read and is written again"]
+    self.needs := found
+    nil
+
+  /// Whether `next` is in the file.
+  keep: next :: NeedsYou | Nil -> Boolean =>
+    next =:= self.needs ifTrue: [^true]
+    done := next isNil
+      ifTrue: [File delete: self.file]
+      ifFalse: [JournalWriter replace: self.file with: next asText]
+    done isError ifTrue: [
+      self.problem := "{self.file} can't be written, so no message is sent"
+      ^false
+    ]
+    self.needs := next
+    true

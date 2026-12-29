@@ -17,9 +17,9 @@ set -euo pipefail
 umask 022
 
 NAME=willow-server-check
-# The last commit with the older names. Once Beamtalk's newest build can't build it any more, no server
+# A commit with the older names, from before a release found its scripts and a task its Erlang. Once Beamtalk's newest build can't build it any more, no server
 # has them either, and `moved` can go.
-EARLIER=44827b9f416f327037b7f10c0c4cbe7382e31ba7
+EARLIER=49c5f8374fecce9c55f9fb8b018d9346ba114f90
 N=willow
 case "${1:-} ${2:-}" in moved* | "inside moved"*) N=factory ;; esac
 CHECKOUT=/checkout
@@ -492,11 +492,42 @@ kept() {
     sha256sum <"$file"
     stat -c '%n %u %g %a' "$file"
   done
+  for file in $(</root/by-hand); do
+    sha256sum <"$file"
+    stat -c '%n %u %g %a' "$file"
+  done
   find $dir/data $dir/home ! -uid "$(stat -c %u $dir/data)"
   stat -c '%n %u %g %a %Y' /root/secret /root
   sha256sum </root/secret
   cat /root/serve
   as_agent 'pwd -P; cd /srv/factory/data/workspaces/x && pwd -P && git status --porcelain --branch && git rev-parse --git-dir && claude-session' 2>/dev/null
+}
+
+# What was changed by hand on a server before an update brought it: programs of the version that runs
+# call the installed Erlang for a task, and the scripts of the live pages lie where the service starts.
+by_hand() {
+  local bin name own version
+  version=$(basename "$(readlink /opt/factory/current)")
+  bin=$(echo /opt/factory/versions/"$version"/erts-*/bin)
+  mkdir $bin/own
+  for name in erl erlc escript; do
+    mv $bin/$name $bin/own/
+    # One names its place, the others look where they are.
+    # shellcheck disable=SC2016
+    if [ $name = erl ]; then own=$bin; else own='$(cd "$(dirname "$0")" && pwd -P)'; fi
+    cat >$bin/$name <<T
+#!/bin/sh
+here=$own
+if [ -z "\${ROOTDIR:-}" ]; then ERL_ROOTDIR=\${here%/erts-*}; export ERL_ROOTDIR; exec "\$here/own/$name" "\$@"; fi
+unset ERL_ROOTDIR ROOTDIR BINDIR EMU PROGNAME
+PATH=/usr/local/share/mise/shims:/usr/bin:/bin exec $name "\$@"
+T
+    chmod 755 $bin/$name
+  done
+  as_agent 'mkdir -p /srv/factory/data/live/assets'
+  cp $TEST/factory/live/assets/* /srv/factory/data/live/assets/
+  chown -R factory: /srv/factory/data/live
+  ls $bin/{,own/}{erl,erlc,escript} /srv/factory/data/live/assets/*.js >/root/by-hand
 }
 
 earlier() {
@@ -535,6 +566,7 @@ earlier() {
   gpasswd -a ann factory
   mkdir -p /etc/systemd/system/factory.service.d
   printf '[Service]\nEnvironment=OWNERS=change\n' >/etc/systemd/system/factory.service.d/override.conf
+  by_hand
   add_tasks t-1 g-1 g-2 g-3
   systemctl restart factory
   soon is t-1 TaskCompleted
