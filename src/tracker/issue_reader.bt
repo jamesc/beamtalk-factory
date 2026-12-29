@@ -1,20 +1,52 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// IssueReader — reads issues for the agent of a stage, in a process of its own, so that the task
-/// never waits for the tracker. It ends after its one answer.
+/// IssueReader — reads issues for the agent of a stage, or for the pages, in a process of its own,
+/// so that the task never waits for the tracker. It ends after its one answer.
 typed Actor subclass: IssueReader
+
+  /// `{#noted, notes}` with an `IssueNote` for each of `names` that there is, for the pages. Else
+  /// as `read:by:`.
+  note: names :: List(String) by: step :: TrackerStep -> Tuple =>
+    self
+      answer: #noted
+      for: self deferReply
+      by: [
+        token := (SecretResolver resolve: step permission token) unwrap
+        mask := step maskWith: token
+        (self ownOf: names by: step) flatMap: [:name :: String |
+          (self ask: name by: step token: token) match: [
+            Result ok: text -> #((self noteFrom: text named: name mask: mask));
+            Result error: _ -> #()
+          ]
+        ]
+      ]
+
+  noteFrom: text :: IssueText named: name :: String mask: mask :: LocalRunner -> IssueNote =>
+    IssueNote
+      key: name
+      title: (mask mask: text title)
+      url: text url
+      description: (mask mask: text description)
 
   /// `{#read, issues}` with a `KnownIssue` for each of `names` that is of the operator's team: any
   /// other name in the text of a task may be none of an issue. An error is that the tracker could
   /// not be asked.
   read: names :: List(String) by: step :: TrackerStep -> Tuple =>
-    waiter := self deferReply
-    [
-      token := (SecretResolver resolve: step permission token) unwrap
-      own := names select: [:name :: String | (IssueProposal teamOf: name) =:= step permission team]
-      waiter reply: {#read, own collect: [:name :: String | self issue: name by: step token: token]}
-    ]
+    self
+      answer: #read
+      for: self deferReply
+      by: [
+        token := (SecretResolver resolve: step permission token) unwrap
+        (self ownOf: names by: step)
+          collect: [:name :: String | self issue: name by: step token: token]
+      ]
+
+  ownOf: names :: List(String) by: step :: TrackerStep -> List(String) =>
+    names select: [:name :: String | (IssueProposal teamOf: name) =:= step permission team]
+
+  answer: kind :: Symbol for: waiter :: ReplyTo by: block :: Block(List) -> Tuple =>
+    [waiter reply: {kind, block value}]
       on: Error
       do: [:e |
         kind :: ExceptionKind := e kind
@@ -29,16 +61,28 @@ typed Actor subclass: IssueReader
     {#none}
 
   issue: name :: String by: step :: TrackerStep token: token :: String -> KnownIssue =>
-    mask := step maskWith: token
+    (self ask: name by: step token: token) match: [
+      Result ok: text ->
+        KnownIssue new: #{
+          #key => name,
+          #sum => text sum,
+          #text => ((step maskWith: token) mask: text view),
+          #url => text url
+        };
+      Result error: why -> KnownIssue new: #{#key => name, #why => why}
+    ]
+
+  /// What the tracker has of `name`, or why it gives nothing. That it can't be asked is an error.
+  ask: name :: String by: step :: TrackerStep token: token :: String -> Result(IssueText, String) =>
     asked := step tracker textOf: name without: (PlanComment markOf: step task) token: token
     asked match: [
-      Result ok: text -> KnownIssue key: name sum: text sum text: (mask mask: text view) why: "";
+      Result ok: text -> Result ok: text;
       Result error: e -> [
         kind :: ExceptionKind := e kind
-        why := mask mask: (e hint ifNil: [e message])
+        why := (step maskWith: token) mask: (e hint ifNil: [e message])
         kind =:= #argument_error ifFalse: [
           (FactoryError kind: kind class: #IssueReader selector: #read:by: hint: why) signal
         ]
-        KnownIssue key: name sum: "" text: "" why: why
+        Result error: why
       ] value
     ]

@@ -7,9 +7,8 @@ assembly line. "Factory" is the word for a definition and for a running one.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman, or through the factory's blueprint with its gates. **Automations aren't supported yet:**
-no trigger provider is registered, so a factory with an automation, enabled or not, is
-refused at load.
+foreman, or through the factory's blueprint with its gates. It also starts tasks [by a schedule](#tasks-by-a-schedule). An automation
+with any other trigger, such as a label in Linear, is refused at load.
 
 ## Try it
 
@@ -422,9 +421,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#stopping-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
-  records of format 9. An older build doesn't start with one of those in the journal directory, and says
+  records of format 9. What the issues of a task are about is in records of format 15. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|1[0-2])' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|1[0-5])' *.jsonl` there lists them.
 - **Damaged journals.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task is held: look at the file, then
@@ -603,6 +602,7 @@ willow start "Fix the login page"
 willow start "Use it in the CLI" --after 12,13    # once those two are merged
 willow start "Try the new parser" --tokens 3M     # with a token budget of its own
 willow status                       # how many things wait for you, problems, and every open task
+willow status 1                     # all about one task, also what its agents weren't allowed to do
 willow status --all                 # also the tasks that are over, 25 at a time
 willow check                        # what tasks need of this machine, and what is missing
 willow budget                       # what all tasks together have used, and may use
@@ -624,6 +624,8 @@ willow retry 14 --tokens 2M         # give it 2 million tokens more
 willow open 1                       # its page of the dashboard in the browser
 willow remove 1                     # delete it for good once it is over
 willow remove --over 7d             # and all that have been over for 7 days
+willow automation                   # what starts by a schedule, when next, and how it stands
+willow automation run weekly-review # now; `off` and `on` stop its schedule and go back to it
 willow image build                  # the image for workers in containers, see below
 ```
 
@@ -1913,6 +1915,62 @@ service runs the tests, asks you, pushes, and waits until the pipeline is green 
   one, leave out `.gitlab-ci.yml` and don't want pipelines to succeed: then the merge request counts as green after 10
   minutes without a check.
 
+### Tasks by a schedule
+<a id="automations"></a>
+
+An automation of the definition starts a task by itself, say every Monday morning. It takes two things.
+
+**In the definition**, a file `automations/weekly-review/automation.md`:
+
+```markdown
+---
+description: Looks back at the week.
+stage: plan              # where in the blueprint it begins; leave it out to begin at the start
+triggers:
+  - provider: schedule
+    event: cron_fired
+    schedule:
+      cron: "0 6 * * 1"  # Mondays at 6:00 UTC
+---
+Look at the tasks that have ended since last Monday. What went wrong more than once? Mend one cause of it.
+```
+
+**In your permissions file**, that it may start tasks on this machine, read once when the service starts:
+
+```yaml
+automations:
+  weekly-review:
+    tokens: 3M           # the most that one run may use; or {} without `tokens`
+```
+
+Until that entry is there nothing starts. `willow check` and `willow status` say which automations wait for it.
+
+- **The time is in UTC**, as the Open Factory Spec has it: minute, hour, day of the month, month, day of the week, or `@daily`,
+  `@weekly`, `@every 6h` and the like. `status` shows it in the time zone of the service too. After the clocks change, a run
+  is an hour earlier or later on your clock.
+- **A run is an ordinary task**, with a number, a page and a journal, whose page says what started it. All that holds for tasks holds
+  for it: the permissions of its workers, the token budgets, `FACTORY_MAX_RUNS`, and the questions before a push. Without a limit of
+  tokens anywhere, `status` says "no token limit".
+- **Where it begins.** With neither `stage` nor `worker` like a task that you start. With `stage` the blueprint begins there and goes
+  on as always, so also to the push at its end. With `worker` that worker does all of it alone, without the blueprint.
+- **One at a time.** If a run is still open when the next is due, that one is left out, and `status` says so.
+- **Late, but not in a heap.** After a sleep of the computer or a time without the service there is one run, for the last time
+  that was missed. A restart starts nothing twice.
+- **Off for a while:** `willow automation off weekly-review`. That stays over restarts and changes nothing in the definition; `on` goes back to the
+  schedule. A run that is open goes on. Times that passed meanwhile are not made up for. `enabled: false` in the file does the same
+  for everybody who uses the definition.
+- **Now:** `willow automation run weekly-review`, also while it is off, but not without your permission.
+- **A change of the file** counts within seconds, without a restart. `status` says that it was changed, until you run it yourself or switch it off and on
+  again. New times count from then on.
+- **Refused when the definition is loaded:** any `provider` but `schedule`, times that never come, an empty text, and the
+  settings `model`, `harness`, `runner`, `secrets`, `mcpServers` and `requiredRepos` of an automation, which this version can't change for one.
+  Set them for the worker.
+- When each last ran and which are off is in `automations.json` in the data directory. If it can't be read, no automation starts anything, and
+  `status` says why.
+
+**When you update a service** to the first version with automations, restart it once before the first automation gets into the
+definition: an earlier version refuses a definition that has one, and `:sync` alone doesn't change that.
+
 ### Missions: a plan of many tasks
 
 Work that is too large for one task, such as an epic, can be written down as a plan:
@@ -2028,6 +2086,13 @@ on, that wait for another task or a free place, and that are over. Each says how
 from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
+**What a task is about** stands beside its number on every page, in `willow status` and in the JSON API
+(`title`, `issues`, `summary`). If its text only names an issue of Linear, such as `Do BT-12`, that is the title of the issue, with
+its name as a link. A task with words of its own keeps them, with the title of the issue below. The page of the
+task also has a summary: what the first stage understood, and until then how the description of the issue begins. The service reads the issue soon after
+the start, with the key that the operator's permissions name for the tracker. The task never waits for that, and no agent is asked. A definition without
+a worker that writes to the tracker has no titles.
+
 **Configuration** (<http://127.0.0.1:8630/config>) shows what the factory does with a task, who does
 it, and what they may do. Nothing can be changed there: the definition stays in its repository. It shows
 
@@ -2135,6 +2200,8 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/tasks/<task>/stop` | `{}` [holds it once its stage is over](#stopping-after-a-stage); `stops` in the answer says after what. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it is held for that, or null |
 | `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a held task back](#going-back-to-a-stage) to one of the stages in its `backTo` |
 | `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
+| `GET /api/automations` | the automations of the definition, each with `state`, `next`, `last` and a `text` |
+| `POST /api/automations/weekly-review/run` | starts a run now and answers its `id`; also `off` and `on` |
 | `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
 | `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |
 | `POST /api/missions` | `{"plan": "<the file>"}` starts one; with `"ifNotOpen": true` only if no open one has the same name (409 and its `id` otherwise); with `"dryRun": true` it only says what the plan is |

@@ -1,0 +1,399 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Automations — starts a task whenever the schedule of an automation says so, or when a person
+/// asks for one.
+///
+/// A trigger only says that something is due, see `ScheduleTrigger`. All else is here, for a
+/// trigger of any kind: whether it may start, that it starts once, and what is remembered of it.
+/// What it starts is an ordinary task of the `Dispatcher`.
+///
+/// - **Once.** The time that is due is recorded with an `AutomationKey` before the dispatcher is
+///   asked. If the answer gets lost it is asked again, and answers the task that has this key.
+/// - **Late.** After a sleep of the computer, or a time without the service, there is one run for
+///   the last time that was missed.
+/// - **One at a time.** What comes due while a run is open is left out.
+/// - **Off.** Without an entry in the operator's permissions nothing starts, nor while a person has
+///   it off, nor if the definition has `enabled: false`. Times in between are not made up for.
+///
+/// It reads the definition at each look, so a change needs nothing else. If its file can't be read
+/// or written it starts nothing, since it couldn't know what it has started.
+///
+/// The clock is that of the wall, as a schedule means that one.
+typed Server subclass: Automations
+  state: settings :: FactorySettings
+  late state: journal :: Journal
+  late state: store :: FactoryStore
+  late state: dispatcher :: Dispatcher
+  /// Answers `nowMs`.
+  state: clock :: Dynamic = Time
+  /// By name, as they are in the file; nil until it is read.
+  state: records :: Dictionary(String, AutomationRecord) | Nil = nil
+  /// Why the file can't be read or written, or nil.
+  state: fault :: String | Nil = nil
+  /// The starts that the dispatcher was asked for by the schedule, by name: the call, its key, and
+  /// since when.
+  state: calls :: Dictionary(String, Tuple) = #{}
+  /// Those of people: the call, its key, who waits for the answer, and since when.
+  state: asked :: Dictionary(String, Tuple) = #{}
+  /// Why a run that is due can't start yet, by name.
+  state: troubles :: Dictionary(String, String) = #{}
+
+  state: tickMs :: Integer = 15000
+  /// How long a start may take until it is asked for again.
+  state: startMs :: Integer = 60000
+
+  /// How far the clock may be behind what is recorded. Further means that it was set back.
+  class mostBack -> Integer => 3600000
+
+  initialize -> Nil =>
+    self continueWith: #begin
+    nil
+
+  begin -> Nil =>
+    (self hasField: #journal) ifFalse: [self.journal := (Journal named: #factory_journal) unwrap]
+    (self hasField: #store) ifFalse: [self.store := (FactoryStore named: #factory_store) unwrap]
+    (self hasField: #dispatcher)
+      ifFalse: [self.dispatcher := (Dispatcher named: #factory_dispatcher) unwrap]
+    self tick
+
+  tick -> Nil =>
+    [self look]
+      on: Error
+      do: [:e | Logger warning: "automations: {e hint ifNil: [e message]}; trying again"]
+    Timer send: #tick to: self after: self.tickMs
+    nil
+
+  now -> Integer => self.clock nowMs
+
+  monotonic -> Integer => Time monotonic: #millisecond
+
+  // --- Looking ---
+
+  /// Starts what is due now.
+  look -> Nil =>
+    factory := self.store current
+    (factory isNil or: [self load not]) ifTrue: [^nil]
+    self dropOldAsked
+    self forgetAllBut: (factory automations collect: [:a :: Automation | a name])
+    factory automations do: [:a :: Automation | self look: a]
+    nil
+
+  /// Whether the records are there.
+  load -> Boolean =>
+    self.records isNil ifFalse: [^true]
+    (AutomationRecord read: self file) match: [
+      Result ok: found -> [
+        self.records := found
+        self.fault := nil
+      ] value;
+      Result error: why ->
+        self failed: "{self file} can't be read: {why}; correct it, or delete it if it doesn't matter when automations last ran and which are off"
+    ]
+    self.records notNil
+
+  file -> String => self.settings automationsFile
+
+  failed: why :: String -> Nil =>
+    self.fault =:= why ifFalse: [Logger warning: "automations: {why}"]
+    self.fault := why
+    nil
+
+  recordOf: name :: String -> AutomationRecord =>
+    (self.records ifNil: [#{}]) at: name ifAbsent: [AutomationRecord new]
+
+  /// Whether it is in the file now. Only then does it count.
+  save: record :: AutomationRecord as: name :: String -> Boolean =>
+    self saveAll: ((self.records ifNil: [#{}]) at: name put: record)
+
+  saveAll: next :: Dictionary(String, AutomationRecord) -> Boolean =>
+    next =:= self.records ifTrue: [^true]
+    (JournalWriter replace: self file with: (AutomationRecord fileOf: next)) match: [
+      Result ok: _ -> [
+        self.records := next
+        self.fault := nil
+        true
+      ] value;
+      Result error: why -> [
+        self failed: "{self file} can't be written, so no automation starts a task: {why}"
+        false
+      ] value
+    ]
+
+  /// One that comes back begins anew, but stays off if a person has it off.
+  forgetAllBut: names :: List(String) -> Boolean =>
+    next :: Dictionary(String, AutomationRecord) := #{}
+    records := self.records ifNil: [#{}]
+    records keys asList do: [:name |
+      record := records at: name
+      (names includes: name) ifTrue: [next := next at: name put: record]
+      ((names includes: name) not and: [record isOff]) ifTrue: [
+        next := next
+          at: name
+          put: (AutomationRecord new withOffAt: record offAt |> withOffBy: record offBy)
+      ]
+    ]
+    self saveAll: next
+
+  look: a :: Automation -> Nil =>
+    name := a name
+    now := self now
+    trigger := ScheduleTrigger of: a
+    seen := (self recordOf: name)
+      seeing: trigger text
+      target: (self targetOf: a)
+      prompt: (Erlang erlang phash2: a prompt)
+      at: now
+    (self stateOf: a record: seen) =:= #on ifFalse: [
+      self.troubles := self.troubles removeKey: name
+      self save: seen asleep as: name
+      ^nil
+    ]
+    since := seen since
+    isStrange := since isNil or: [since > now + Automations mostBack]
+    current := isStrange ifTrue: [seen withSince: now] ifFalse: [seen]
+    due := trigger lastUpTo: now after: (current since ifNil: [now])
+    next := due isNil ifTrue: [current] ifFalse: [self take: due of: name by: trigger as: current]
+    (self save: next as: name) ifTrue: [self ask: name]
+    nil
+
+  /// `record` after the time `due` has come: with a run for it, or with why there is none.
+  take: due :: Integer
+      of: name :: String
+      by: trigger :: ScheduleTrigger
+      as: record :: AutomationRecord -> AutomationRecord =>
+    next := record withSince: due
+    open := self openRunOf: name
+    isBusy := record pending notNil or: [self.asked includesKey: name]
+    (open notNil or: [isBusy]) ifTrue: [
+      ^next withNote: "the run of {LocalTime of: due} was left out, as {open ifNil: ["the one before"]} was still open"
+    ]
+    missed := trigger countAfter: (record since ifNil: [due]) before: due
+    note := missed =:= 0
+      ifTrue: [nil]
+      ifFalse: [
+        most := missed =:= ScheduleTrigger mostCounted ifTrue: [" or more"] ifFalse: [""]
+        times := missed =:= 1 ifTrue: ["1 time"] ifFalse: ["{missed}{most} times"]
+        "{times} before the run of {LocalTime of: due} had passed while the service didn't run, and got none"
+      ]
+    next withNote: note |> withPending: (AutomationKey name: name cause: #schedule at: due)
+
+  /// The run of `name` that isn't over, by its number, or nil.
+  openRunOf: name :: String -> String | Nil =>
+    found := self.journal openTasks
+      detect: [:s :: TaskState |
+        key := s automation
+        key notNil and: [key name =:= name]
+      ]
+      ifNone: [nil]
+    found isNil ifTrue: [^nil]
+    number := found number
+    number isNil ifTrue: ["task {found taskId}"] ifFalse: ["#{number}"]
+
+  stateOf: a :: Automation record: record :: AutomationRecord -> AutomationState =>
+    a enabled ifFalse: [^#disabled]
+    (self.settings permissions automation: a name) isNil ifTrue: [^#waits]
+    record isOff ifTrue: [#off] ifFalse: [#on]
+
+  targetOf: a :: Automation -> String =>
+    stage := a stage
+    stage isNil ifTrue: [a worker] ifFalse: ["stage {stage}"]
+
+  // --- Starting ---
+
+  /// Asks the dispatcher for the run of `name` that is recorded, unless it has been asked.
+  ask: name :: String -> Nil =>
+    key := (self recordOf: name) pending
+    call := self.calls at: name ifAbsent: [nil]
+    call isNil ifFalse: [
+      {pending, of, since} := call
+      isLost := self monotonic - since >= self.startMs
+      (isLost or: [of =/= key]) ifFalse: [^nil]
+      pending cancel
+      self.calls := self.calls removeKey: name
+    ]
+    key isNil ifTrue: [^nil]
+    new := self call: key by: nil
+    self.calls := self.calls at: name put: {new, key, self monotonic}
+    nil
+
+  call: key :: AutomationKey by: asker :: Asker | Nil -> PendingCall =>
+    PendingCall send: #startRun:by: to: self.dispatcher withArguments: #(key, asker)
+
+  /// Whether `msg` is what the dispatcher says about a run of a schedule.
+  takeStart: msg :: Object -> Boolean =>
+    self.calls keys asList do: [:name |
+      {call, key, _} := self.calls at: name
+      answer := call answerIn: msg
+      answer isNil ifFalse: [
+        self.calls := self.calls removeKey: name
+        answer match: [
+          Result ok: task -> self begun: key as: task;
+          Result error: e -> self notBegun: key because: e
+        ]
+        ^true
+      ]
+    ]
+    false
+
+  /// If this can't be recorded, the next look asks again and gets the same task.
+  begun: key :: AutomationKey as: task :: String -> Nil =>
+    name := key name
+    self.troubles := self.troubles removeKey: name
+    self save: ((self recordOf: name) begun: key as: task number: (self numberOf: task)) as: name
+    nil
+
+  numberOf: task :: String -> Integer | Nil =>
+    state := [self.journal task: task] on: Error do: [:_ | nil]
+    state isNil ifTrue: [nil] ifFalse: [state number]
+
+  /// A refusal is final, all else is tried again at the next look.
+  notBegun: key :: AutomationKey because: e :: Exception -> Nil =>
+    name := key name
+    why := e hint ifNil: [e message]
+    Logger warning: "automation {name}: {why}"
+    e kind =:= #argument_error ifFalse: [
+      self.troubles := self.troubles at: name put: why
+      ^nil
+    ]
+    record := self recordOf: name
+    record pending =:= key ifFalse: [^nil]
+    self
+      save: (record withPending: nil
+        |> withNote: "the run of {LocalTime of: key at} did not start: {why}"
+      )
+      as: name
+    nil
+
+  // --- For people ---
+
+  /// Starts a run now and answers the id of its task. Refused if one is open.
+  run: name :: String by: asker :: Asker -> String =>
+    a := self automation: name
+    record := self recordOf: name
+    (self stateOf: a record: record) match: [
+      #waits ->
+        self refuse: "{AgentPermissions file} doesn't allow it: add `{AutomationView entryFor: name}` and restart the service";
+      // By hand it may start while its schedule is off.
+      _ -> nil
+    ]
+    open := self openRunOf: name
+    open isNil ifFalse: [self refuse: "nothing was started: {open} of '{name}' is still open"]
+    (record pending notNil or: [self.asked includesKey: name])
+      ifTrue: [self refuse: "nothing was started: a run of '{name}' is just being started"]
+    key := AutomationKey name: name cause: #person at: self now
+    self.asked := self.asked
+      at: name
+      put: {self call: key by: asker, key, self deferReply, self monotonic}
+    ""
+
+  /// Whether `msg` is what the dispatcher says about a run that a person asked for.
+  takeAsked: msg :: Object -> Boolean =>
+    self.asked keys asList do: [:name |
+      {call, key, waiter, _} := self.asked at: name
+      answer := call answerIn: msg
+      answer isNil ifFalse: [
+        self.asked := self.asked removeKey: name
+        answer match: [
+          Result ok: task -> [
+            record := (self recordOf: name) known withNote: nil
+            self save: (record begun: key as: task number: (self numberOf: task)) as: name
+            waiter reply: task
+          ] value;
+          Result error: e -> waiter replyError: e
+        ]
+        ^true
+      ]
+    ]
+    false
+
+  /// The person was told long ago that there was no answer. If a task was started after all, the
+  /// journal has it.
+  dropOldAsked -> Nil =>
+    self.asked keys asList do: [:name |
+      {call, _, _, since} := self.asked at: name
+      self monotonic - since < self.startMs ifFalse: [
+        call cancel
+        self.asked := self.asked removeKey: name
+      ]
+    ]
+    nil
+
+  /// It starts nothing by itself until `switchOn:by:`. An open run goes on.
+  switchOff: name :: String by: asker :: Asker -> Boolean =>
+    self automation: name
+    record := self recordOf: name
+    record isOff ifTrue: [^true]
+    self keep: (record asleep withOffAt: self now |> withOffBy: asker who |> withNote: nil) as: name
+
+  switchOn: name :: String by: _asker :: Asker -> Boolean =>
+    self automation: name
+    record := self recordOf: name
+    record isOff ifFalse: [^true]
+    self keep: (record known withOffAt: nil |> withOffBy: nil |> withSince: self now) as: name
+
+  keep: record :: AutomationRecord as: name :: String -> Boolean =>
+    (self save: record as: name) ifFalse: [self unavailable: (self.fault ifNil: ["try again"])]
+    true
+
+  /// All in the definition, in its order.
+  views -> List(AutomationView) =>
+    factory := self.store current
+    factory isNil ifTrue: [^#()]
+    self load
+    now := self now
+    factory automations collect: [:a :: Automation |
+      name := a name
+      record := self recordOf: name
+      allowed := self.settings permissions automation: name
+      AutomationView new: #{
+        #name => name,
+        #state => (self stateOf: a record: record),
+        #target => (self targetOf: a),
+        #trigger => (ScheduleTrigger of: a),
+        #record => record,
+        #tokens => (Task
+          lowerOf: (Task
+            lowerOf: self.settings taskTokens
+            and: (allowed isNil ifTrue: [nil] ifFalse: [allowed tokens])
+          )
+          and: factory tokens
+        ),
+        #open => (self openRunOf: name),
+        #trouble => (self.troubles at: name ifAbsent: [nil]),
+        #now => now
+      }
+    ]
+
+  /// What is wrong, a line for each.
+  problems -> List(String) =>
+    fault := self.fault
+    fault isNil ifTrue: [#()] ifFalse: [#("automations: {fault}")]
+
+  automation: name :: String -> Automation =>
+    factory := self.store current
+    (factory isNil or: [self load not])
+      ifTrue: [self unavailable: (self.fault ifNil: ["the definition is not loaded; try again"])]
+    found := factory automation: name
+    found isNil ifFalse: [^found]
+    names := factory automations collect: [:a :: Automation | a name]
+    known := names isEmpty ifTrue: ["it has none"] ifFalse: ["it has {names join: ", "}"]
+    Error
+      signalKind: #not_found
+      class: #Automations
+      selector: #automation:
+      hint: "the definition has no automation '{name take: 60}'; {known}"
+
+  refuse: why :: String -> Never =>
+    Error signalKind: #argument_error class: #Automations selector: #automation: hint: why
+
+  unavailable: why :: String -> Never =>
+    Error signalKind: #resource_error class: #Automations selector: #automation: hint: why
+
+  handleInfo: msg :: Object -> Nil =>
+    ((self takeStart: msg) or: [self takeAsked: msg]) ifTrue: [^nil]
+    msg match: [
+      #tick -> self tick;
+      _ -> nil
+    ]
+    nil
