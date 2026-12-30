@@ -1051,6 +1051,8 @@ version of the definition each task began. The titles of the tasks are at the en
 - **Tokens "after work had come back"** are all from then on, up to the next time or the end, so none counts twice. The work that the task would have needed anyway is among them.
   What was read from a cache doesn't count, as [for a token limit](#a-token-limit-for-a-task).
 - **"The answer was always yes"** stands there only if no answer to that question was ever another one. It is a fact and no advice.
+- **Skipped stages** are listed with the condition that let a task skip the stage, so you see whether it is too wide. With each comes which tasks needed the stage after all, which came back later from
+  another stage, the pull request or a person, where the main branch was red after the merge, and which tasks followed from them. A check that failed in a stage doesn't count here.
 - **For a program,** `willow review --json` has all of it. With each point come its `records`: the tasks, and the numbers of the lines in their full logs that say it.
   `until` is the time up to which it looked, so `--since` with that number gives those that ended after it. Names in it stay as they are as long as `version` does.
 - **"Changed"** is there once a pull request of [the weekly proposal](#weekly-review) is merged: how many tasks had its point before and since. It is no verdict, as the tasks differ and other changes fall into that time.
