@@ -1,0 +1,203 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// EnvironmentWatch — makes the checks of `willow check --environment`, one at a time, and one by
+/// itself after the setup commands, the image or the repositories of a definition have changed. If
+/// that fails, it is in the inbox until a check is fine.
+///
+/// The first definition that it ever sees is only noted: nothing has changed then.
+///
+/// In its file is, for each factory, for what the last check was made and why it failed.
+///
+/// ## Examples
+/// <!-- btskip: needs a running service -->
+/// ```beamtalk
+/// (EnvironmentWatch named: #factory_environment) unwrap stateOf: ""
+/// ```
+typed Server subclass: EnvironmentWatch
+  state: settings :: FactorySettings
+  state: file :: String
+  state: tickMs :: Integer = 15000
+  /// By the name of the factory, or "" if there is only one: `mark`, `at`, and `problem` or nil.
+  state: records :: Dictionary(String, Dictionary) = #{}
+  /// Of this run of the service, with all their lines.
+  state: reports :: Dictionary(String, EnvironmentReport) = #{}
+  /// The factories whose check has yet to begin.
+  state: waiting :: List(String) = #()
+  /// `{factory, mark, since}` of the check that runs, or nil.
+  state: running :: Tuple(String, String, Integer) | Nil = nil
+  state: workRef :: Reference | Nil = nil
+
+  initialize -> Nil =>
+    self.records := self readFile
+    self continueWith: #begin
+    nil
+
+  begin -> Nil =>
+    self tick
+    nil
+
+  tick -> Nil =>
+    [self look]
+      on: Error
+      do: [:e | Logger warning: "environment: {e hint ifNil: [e message]}; trying again"]
+    (self after: self.tickMs) tick
+    nil
+
+  // --- What others ask ---
+
+  /// Begins a check, unless one is about to be made or is under way.
+  check: name :: String -> Dictionary =>
+    isAsked := (self.waiting includes: name) or: [self runningFor =:= name]
+    isAsked ifFalse: [
+      self.waiting := self.waiting add: name
+      self beginNext
+    ]
+    self stateOf: name
+
+  /// `state` is `running`, `done` with the `report`, or `none`.
+  stateOf: name :: String -> Dictionary =>
+    ((self.waiting includes: name) or: [self runningFor =:= name])
+      ifTrue: [^#{"state" => "running"}]
+    report := self.reports at: name ifAbsent: [nil]
+    report isNil
+      ifTrue: [#{"state" => "none"}]
+      ifFalse: [#{"state" => "done", "report" => report asJson}]
+
+  /// Why the last check failed, and when: `{at, why}`, or nil.
+  failureOf: name :: String -> Tuple(Integer, String) | Nil =>
+    (self.records at: name ifAbsent: [#{}]) match: [
+      #{"problem" => why :: String, "at" => at :: Integer} -> {at, why};
+      _ -> nil
+    ]
+
+  runningFor -> String | Nil =>
+    self.running match: [
+      {name, _, _} -> name;
+      _ -> nil
+    ]
+
+  // --- By itself ---
+  nameOf: own :: FactorySettings -> String => own factory ifNil: [""]
+
+  look -> Nil =>
+    self.settings all do: [:own :: FactorySettings |
+      check := self checkFor: own
+      check isNil ifFalse: [self look: check named: (self nameOf: own)]
+    ]
+    self beginNext
+    nil
+
+  /// Nil while there is no definition that can be used.
+  checkFor: own :: FactorySettings -> EnvironmentCheck | Nil =>
+    factory := [(ServicePart of: (FactoryStore named: own storeName)) current]
+      on: ConcurrencyError
+      do: [:_ | nil]
+    factory isNil ifTrue: [nil] ifFalse: [EnvironmentCheck of: factory with: own]
+
+  look: check :: EnvironmentCheck named: name :: String -> Nil =>
+    mark := check mark
+    known := (self.records at: name ifAbsent: [#{}]) at: "mark" ifAbsent: [nil]
+    known =:= mark ifTrue: [^nil]
+    isAsked := (self.waiting includes: name) or: [self runningFor =:= name]
+    isAsked ifTrue: [^nil]
+    // Without an agent no task has a working copy. Without setup commands the clone can still fail.
+    (known isNil or: [check agents isEmpty])
+      ifTrue: [self note: name mark: mark at: Time nowMs problem: nil]
+      ifFalse: [
+        Logger
+          info: "environment: the setup of tasks has changed; a working copy is made to check it"
+        self.waiting := self.waiting add: name
+      ]
+    nil
+
+  beginNext -> Nil =>
+    (self.running notNil or: [self.waiting isEmpty]) ifTrue: [^nil]
+    name := self.waiting first
+    self.waiting := self.waiting rest
+    own := name isEmpty ifTrue: [self.settings] ifFalse: [self.settings of: name]
+    check := own isNil ifTrue: [nil] ifFalse: [self checkFor: own]
+    check isNil ifTrue: [
+      item := MachineItem in: "environment" name: "a working copy" use: ""
+      why := "there is no definition that can be used; `willow check` says why"
+      self.reports := self.reports
+        at: name
+        put: (EnvironmentReport new: #{
+          #at => Time nowMs,
+          #items => #(item missing: "can't be made" |> withDetail: why)
+        }
+        )
+      ^self beginNext
+    ]
+    self.running := {name, check mark, Time nowMs}
+    work := EnvironmentWork spawn
+    self.workRef := work monitor
+    work begin: [check run] for: self pid!
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      {#checked, report :: EnvironmentReport} -> self ended: report;
+      {#DOWN, ref, #process, _, reason} -> ref =:= self.workRef ifTrue: [self died: reason];
+      _ -> nil
+    ]
+    nil
+
+  died: reason :: Object -> Nil =>
+    why := "the check ended unexpectedly: {reason printString}"
+    item := MachineItem in: "environment" name: "a working copy" use: ""
+    self ended: (EnvironmentReport new: #{
+      #at => Time nowMs,
+      #problem => why,
+      #items => #(item missing: "can't be checked" |> withDetail: why)
+    }
+    )
+
+  ended: report :: EnvironmentReport -> Nil =>
+    self.running match: [
+      {name, mark, _} -> [
+        self.running := nil
+        self.workRef := nil
+        self.reports := self.reports at: name put: report
+        self note: name mark: mark at: report at problem: report problem
+        report problem isNil
+          ifTrue: [Logger info: "environment: a working copy could be made"]
+          ifFalse: [
+            Logger warning: "environment: a working copy could not be made: {report problem}"
+          ]
+        self beginNext
+      ] value;
+      _ -> nil
+    ]
+    nil
+
+  // --- The file ---
+  note: name :: String
+      mark: mark :: String
+      at: at :: Integer
+      problem: problem :: String | Nil -> Nil =>
+    self.records := self.records at: name put: #{"mark" => mark, "at" => at, "problem" => problem}
+    self write
+    nil
+
+  readFile -> Dictionary(String, Dictionary) =>
+    text := (File readAll: self.file) valueOr: "\{}"
+    known :: Dictionary(String, Dictionary) := #{}
+    (Json parse: text) match: [
+      Result ok: found :: Dictionary ->
+        found keysAndValuesDo: [:name :each |
+          (each isKindOf: Dictionary) ifTrue: [known := known at: name put: each]
+        ];
+      _ -> nil
+    ]
+    known
+
+  /// What a setup command printed can be in it, so only the user of the service can read it. If it
+  /// can't be written, the same is only noted anew after the next start.
+  write -> Nil =>
+    new := "{self.file}.new"
+    done := (File writeAll: new contents: "") andThen: [:_ | File setMode: new mode: 384]
+      |> andThen: [:_ | File writeAll: new contents: (Json generate: self.records) ++ "\n"]
+      |> andThen: [:_ | File rename: new to: self.file]
+    done isError ifTrue: [Logger warning: "environment: {self.file} can't be written"]
+    nil

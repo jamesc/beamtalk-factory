@@ -650,6 +650,7 @@ willow status 1                     # all about one task, also which commands we
 willow status --all                 # also the finished tasks, 25 at a time
 willow check                        # what tasks need of this machine, and what is missing
 willow check --definition factory   # whether the service could use the definition in that folder
+willow check --environment          # make a working copy as for a task, and say what is missing in it
 willow budget                       # the tokens that all tasks used, and their limit
 willow budget --more 10M            # so many more at once, for all of them
 willow review                       # what the last ten finished tasks have in common
@@ -819,6 +820,16 @@ needs        python3 -m pip show PyYAML  worker 'coder'       failed
 The service does the looking, since its environment is the one that counts. So it has to run; it does so with
 keys missing too. Only names of keys are shown, never a value. The exit code is 0 if all is there, else 1.
 
+- <a id="check-the-environment"></a>**The setup commands:** `willow check --environment` makes a working copy as for a task: it clones the repositories, runs the
+  setup commands with the keys that they get for a task, and deletes the copy at the end. It says how long that took, or shows what the failed command printed.
+  - **Programs:** it looks in the copy whether the program of each entry and exit check is there, and of each command that you allow an agent. It runs none of them.
+    For `python -m flake8` it asks Python whether it has the module.
+  - **Hints:** commands between backticks in the repository's `AGENTS.md` and `CLAUDE.md`, and those in its CI configuration (`.github/workflows`, `.gitlab-ci.yml`), that
+    aren't in the environment or that no agent may run: *The CI runs flake8. It isn't in the environment, and no agent may run it.* A hint doesn't change the exit
+    code. The files are read as text, so it can miss a command, or name one that no task needs.
+  - **By itself:** the service does the same once after the setup commands, the image or the repositories of the definition have changed. If no copy could be made, that is
+    in the inbox until a check succeeds. The first definition that it sees is only noted.
+  - **After an update** of Willow from a version without this check, restart the service once: `:sync` doesn't start the part that checks.
 - <a id="check-a-changed-definition"></a>**A definition that you have changed** but not taken into use: `willow check --definition <folder>` says whether the service could use it, with its agent programs, your permissions and the
   imports that it has, and lists all problems. It only reads, starts nothing of it, and the service goes on with its own. The exit code is 0 if it could, else 1. So it can also be a check of a stage
   whose agent changes a definition. In a container there is no way to the service, so it can't be one there.

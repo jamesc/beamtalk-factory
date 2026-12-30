@@ -1,0 +1,236 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// EnvironmentCheck — makes a working copy as for a task, runs the setup commands in it, looks what
+/// is there, and deletes it. So a mistake in them shows before the first task has it.
+///
+/// It looks whether the program of each check of a stage and of each command that an agent may run
+/// is there, and runs none of them. Of `python -m flake8` it asks Python whether it has the module.
+/// What the repository names for the work on it, and no agent could run, is a hint.
+///
+/// The copy has a name of its own that no task has. If the service ends meanwhile, the next check
+/// deletes what is left.
+///
+/// ## Examples
+/// <!-- btskip: clones repositories -->
+/// ```beamtalk
+/// (EnvironmentCheck of: factory with: settings) run isOk
+/// ```
+typed Value subclass: EnvironmentCheck
+  field: factory :: Factory
+  field: settings :: FactorySettings
+
+  class of: factory :: Factory with: settings :: FactorySettings -> EnvironmentCheck =>
+    self factory: factory settings: settings
+
+  class workspaceName -> String => "environment-check"
+
+  key -> String =>
+    name := self.settings ownFactory
+    name isNil
+      ifTrue: [EnvironmentCheck workspaceName]
+      ifFalse: ["{EnvironmentCheck workspaceName}-{name}"]
+
+  workers -> List(Worker) => MissingNeeds workersOf: self.factory
+
+  agents -> List(Worker) =>
+    self workers reject: [:w :: Worker | ServiceWorker isHarness: w settings harness]
+
+  setupCommands -> List(String) =>
+    WorkerRun setupOf: self workers in: self.factory
+
+  /// The same as long as nothing has changed that the working copy is made of.
+  mark -> String =>
+    repositories := WorkerRun
+      repositoriesOfAll: self workers
+      in: self.factory
+      by: self.settings permissions
+    images := self workers collect: [:w :: Worker |
+      name := w settings runner
+      name isNil ifTrue: [""] ifFalse: ["{(self.factory runner: name) dockerImage}"]
+    ]
+    parts := self setupCommands ++ #("--") ++ (repositories collect: [:r | r at: "url"]) ++ #("--")
+      ++ images unique
+    (Digest sha256: (Json generate: parts)) asHex take: 32
+
+  spec -> Result(RunSpec, String) =>
+    agents := self agents
+    agents isEmpty
+      ifTrue: [^Result error: "the definition has no agent, so no task has a working copy"]
+    WorkerRun
+      of: agents first name
+      sharedWith: (self workers collect: [:w :: Worker | w name])
+      in: self.factory
+      task: self key
+      runId: self key
+      settings: self.settings
+
+  runner -> Result(LocalRunner, String) =>
+    self spec match: [
+      Result error: why -> Result error: why;
+      Result ok: spec -> [
+        values := spec secretValues
+        values isError ifTrue: [^Result error: (self textOf: values error)]
+        (spec runnerWith: values unwrap) mapError: [:e | self textOf: e]
+      ] value
+    ]
+
+  textOf: e :: Exception -> String => e hint ifNil: [e message]
+
+  item -> MachineItem =>
+    count := self setupCommands size
+    use := count =:= 1 ifTrue: ["with 1 setup command"] ifFalse: ["with {count} setup commands"]
+    MachineItem in: "environment" name: "a working copy" use: use
+
+  failed: why :: String says: says :: String -> EnvironmentReport =>
+    self
+      report: #(
+        self item missing: says
+          |> withDetail: why
+          |> withTodo: "correct what is said under 'a working copy', and check again"
+      )
+      problem: why
+
+  report: items :: List(MachineItem) problem: problem :: String | Nil -> EnvironmentReport =>
+    EnvironmentReport new: #{
+      #mark => self mark,
+      #at => Time nowMs,
+      #items => items,
+      #problem => problem
+    }
+
+  run -> EnvironmentReport =>
+    self runner match: [
+      Result error: why -> self failed: why says: "can't be made";
+      Result ok: runner -> [self runWith: runner] ensure: [runner remove: self key]
+    ]
+
+  runWith: runner :: LocalRunner -> EnvironmentReport =>
+    // One that is left would be taken as it is.
+    old := runner remove: self key
+    old isError ifTrue: [^self failed: (self textOf: old error) says: "can't be made"]
+    spec := self spec unwrap
+    began := Time monotonic: #millisecond
+    made := runner prepare: self key repositories: spec repositories
+    took := "after {self timeText: (Time monotonic: #millisecond) - began}"
+    made isError ifTrue: [^self failed: (self textOf: made error) says: "failed {took}"]
+    clones := spec repositories collect: [:r |
+      "{runner workspacePath: self key}/{runner repositoryName: r url: (r at: "url")}"
+    ]
+    places := (clones collect: [:c :: String | TruePath of: c])
+      add: (TruePath of: (runner workspacePath: self key))
+    programs := self programsIn: places with: runner
+    hints := self hintsIn: places with: runner
+    self report: #(self item withSays: "ready {took}") ++ programs ++ hints problem: nil
+
+  timeText: ms :: Integer -> String =>
+    seconds := ms div: 1000
+    seconds < 120 ifTrue: ["{seconds} s"] ifFalse: ["{seconds div: 60} min"]
+
+  // --- Programs ---
+
+  /// Each command that the checks or the permissions name, with what for.
+  commands -> List(Tuple(String, String)) =>
+    blueprint := self.factory blueprint
+    stages := blueprint isNil ifTrue: [#()] ifFalse: [blueprint allStages]
+    facts := DefinitionFacts factory: self.factory
+    checks := stages flatMap: [:s :: Stage |
+      (facts checksIn: s) select: [:c :: ExitCheck | c isCommand]
+        |> collect: [:c :: ExitCheck | {c run, "check of stage '{s name}'"}]
+    ]
+    listed := self agents flatMap: [:w :: Worker |
+      permission := self.settings permissions for: w name
+      counts := #(#read, #commands) includes: permission level
+      commands := counts ifTrue: [permission commands] ifFalse: [#()]
+      commands collect: [:c :: String | {c, "allowed for '{w name}'"}]
+    ]
+    checks ++ listed
+
+  /// What of `command` has to be there: its program, and for `python -m x` the module too.
+  programOf: command :: String -> String =>
+    words := command split: " "
+    isModule := (words first matchesRegex: "(\\S*/)?python[0-9.]*")
+      and: [words size > 2 and: [(words at: 2) =:= "-m"]]
+    isModule ifTrue: ["{words first} -m {words at: 3}"] ifFalse: [words first]
+
+  programsIn: places :: List(String) with: runner :: LocalRunner -> List(MachineItem) =>
+    needs := MissingNeeds
+      grouped: (self commands collect: [:pair :: Tuple(String, String) |
+        {command, use} := pair
+        {self programOf: command, use}
+      ]
+      )
+    needs collect: [:need :: Tuple(String, List(String)) |
+      {name, uses} := need
+      item := MachineItem in: "programs" name: name use: (uses join: ", ")
+      (self has: name in: places with: runner)
+        ifTrue: [item]
+        ifFalse: [
+          item missing: "not found"
+            |> withTodo: "add {name} to the setup commands, or install it for the service"
+        ]
+    ]
+
+  /// Starts the shell, and Python for a module, but not the program itself.
+  has: name :: String in: places :: List(String) with: runner :: LocalRunner -> Boolean =>
+    words := name split: " "
+    script := words size =:= 3
+      ifTrue: ["command -v ""$1"" >/dev/null && exec ""$1"" -c 'import importlib.util, sys; sys.exit(importlib.util.find_spec(sys.argv[1].split(""."")[0]) is None)' ""$3"""]
+      ifFalse: ["command -v ""$1"" >/dev/null"]
+    // One with a path is that of a clone, or of the folder with all of them.
+    wanted := (words first includesSubstring: "/") ifTrue: [places] ifFalse: [places take: 1]
+    wanted anySatisfy: [:place :: String |
+      (runner runForWorker: "/bin/sh" args: #("-c", script, "sh") ++ words in: place) succeeded
+    ]
+
+  // --- Hints ---
+
+  /// The commands of the repositories that aren't there, or that no agent may run.
+  hintsIn: places :: List(String) with: runner :: LocalRunner -> List(MachineItem) =>
+    agents := self agents select: [:w :: Worker |
+      (WorkerRun harnessOf: w settings settings: self.settings) type =:= "claude-code"
+    ]
+    clones := places take: places size - 1
+    seen :: List(String) := #()
+    clones flatMap: [:clone :: String |
+      (RepositoryCommands in: clone) flatMap: [:pair :: Tuple(String, String) |
+        {command, where} := pair
+        shape := self shapeOf: command
+        isKnown := seen includes: shape
+        seen := seen add: shape
+        isKnown
+          ifTrue: [#()]
+          ifFalse: [
+            isThere := self has: (self programOf: shape) in: places with: runner
+            mayRun := agents isEmpty or: [
+              agents anySatisfy: [:w :: Worker |
+                NamedCommands is: shape allowedBy: (self.settings permissions for: w name)
+              ]
+            ]
+            self hintFor: shape from: where isThere: isThere mayRun: mayRun
+          ]
+      ]
+    ]
+
+  /// `just test` of `just test --all`: what one entry in the permissions is about.
+  shapeOf: command :: String -> String =>
+    (Refusal new: #{#tool => "Bash", #what => command}) shape
+
+  hintFor: command :: String
+      from: where :: String
+      isThere: isThere :: Boolean
+      mayRun: mayRun :: Boolean -> List(MachineItem) =>
+    (isThere and: [mayRun]) ifTrue: [^#()]
+    verb := where =:= "the CI" ifTrue: ["runs"] ifFalse: ["names"]
+    text := isThere
+      ifTrue: ["No agent may run it"]
+      ifFalse: [
+        mayRun
+          ifTrue: ["It isn't in the environment"]
+          ifFalse: ["It isn't in the environment, and no agent may run it"]
+      ]
+    #(
+      MachineItem in: "hints" name: command use: "in {where}"
+        |> withSays: (isThere ifTrue: ["not allowed"] ifFalse: ["not found"])
+        |> withDetail: "{where capitalize} {verb} {command}. {text}."
+    )

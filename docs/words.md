@@ -187,6 +187,11 @@ at the question of that stage. In the list each kind of command has the line tha
 It *was changed at 15:36*, and the service *still goes by the earlier version*. One that the service wouldn't start with is *invalid*. Then comes what to do:
 *Restart the service*, or *Correct the file first*.
 
+## The check of the environment
+
+It makes *a working copy*, which is *ready after 40 s* or *failed after 40 s*. A program is *not found*, a command is *not allowed*.
+In the inbox: *No working copy can be made*. What the repository names, and no agent could run, is a *hint*.
+
 ## The command line
 
 `willow` has the states of the table above in small letters. Its lines begin with *why this stage*, *starts after*,
