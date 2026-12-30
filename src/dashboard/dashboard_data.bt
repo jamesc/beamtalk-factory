@@ -19,7 +19,7 @@ typed Object subclass: DashboardData
   class tasks: context :: DashboardContext page: wanted :: Integer -> TaskPage =>
     self
       page: wanted
-      of: (JournalReader taskIds: context journalDir)
+      of: (self shown: (JournalReader taskIds: context journalDir) in: context)
       in: context
       live: (self statuses: context)
 
@@ -30,14 +30,24 @@ typed Object subclass: DashboardData
     all := JournalReader taskIds: context journalDir
     live := self statuses: context
     live isNil ifTrue: [^TaskPage new: #{#live => false}]
-    found := self page: wanted of: (all reject: [:id | live includesKey: id]) in: context live: live
+    over := self shown: (all reject: [:id | live includesKey: id]) in: context
+    found := self page: wanted of: over in: context live: live
     self shorten: found among: all
 
   /// All tasks, newest first, each with a short id. For when the service doesn't say
   /// which are open.
   class tasksNamed: context :: DashboardContext page: wanted :: Integer -> TaskPage =>
     all := JournalReader taskIds: context journalDir
-    self shorten: (self page: wanted of: all in: context live: nil) among: all
+    shown := self shown: all in: context
+    self shorten: (self page: wanted of: shown in: context live: nil) among: all
+
+  /// Those of `ids` whose task belongs to the factory that is asked for, or all.
+  class shown: ids :: List(String) in: context :: DashboardContext -> List(String) =>
+    (context factory isNil or: [context several isNil]) ifTrue: [^ids]
+    ids select: [:id :: String |
+      first := JournalReader firstOf: id in: context journalDir
+      first notNil and: [context shows: first factory]
+    ]
 
   class shorten: found :: TaskPage among: ids :: List(String) -> TaskPage =>
     found withTasks: (found tasks collect: [:view :: TaskView | self name: view among: ids])
@@ -70,13 +80,22 @@ typed Object subclass: DashboardData
     live isNil ifTrue: [^TaskPage new: #{#live => false}]
     open := OpenTasks tasks: live values
     ids := part isNil
-      ifTrue: [open ids sort]
+      ifTrue: [self shown: open ids sort in: context]
       ifFalse: [#(open taskFor: part) select: [:id | live includesKey: id]]
+    part isNil ifFalse: [ids do: [:id :: String | self refuse: id in: context]]
     views :: List(TaskView) := ids flatMap: [:id :: String |
       view := self view: context task: id live: live
       view isNil ifTrue: [#()] ifFalse: [#(view)]
     ]
     TaskPage tasks: views page: 1 pages: 1 total: views size live: true
+
+  /// Raises `#argument_error` if the request names another factory than that of the task `id`.
+  class refuse: id :: String in: context :: DashboardContext -> Nil =>
+    why := context whyNotOf: id isMission: false
+    why isNil ifFalse: [
+      Error signalKind: #argument_error class: #DashboardData selector: #refuse:in: hint: why
+    ]
+    nil
 
   /// The task that `part`, its number or a part of its id, names, also one that is over: if an open
   /// one can be meant, it is. Raises `#argument_error` for none or several.
@@ -86,6 +105,7 @@ typed Object subclass: DashboardData
     ids := JournalReader taskIds: context journalDir
     id := self idLike: part among: ids open: open in: context
     view := self view: context task: id live: live
+    self refuse: id in: context
     views :: List(TaskView) := view isNil ifTrue: [#()] ifFalse: [#(self name: view among: ids)]
     TaskPage tasks: views page: 1 pages: 1 total: views size live: live notNil
 
@@ -120,7 +140,7 @@ typed Object subclass: DashboardData
     digest := JournalReader digest: context journalDir task: id from: previous
     digest isNil ifTrue: [^nil]
     app isNil ifFalse: [app keep: digest]
-    self view: digest live: live
+    (self view: digest live: live) withFactory: (context labelOf: digest state factory)
 
   class view: digest :: TaskDigest live: live :: Dictionary(String, TaskStatus) | Nil -> TaskView =>
     id := digest taskId
@@ -148,9 +168,16 @@ typed Object subclass: DashboardData
   class start: context :: DashboardContext
       prompt: prompt :: String
       after: after :: List(String) -> Result(String, StartRefusal) =>
-    [Result ok: ((self dispatcherOf: context) start: prompt after: after by: context pageUser)]
-      on: Error
-      do: [:e | Result error: (StartRefusal from: e)]
+    dispatcher := self dispatcherOf: context
+    [
+      begun := dispatcher
+        begin: prompt
+        after: after
+        tokens: nil
+        by: context pageUser
+        in: context factory
+      Result ok: begun taskId
+    ] on: Error do: [:e | Result error: (StartRefusal from: e)]
 
   /// Starts a task for `asker` and says which definition it has. If `unlessOpen`, an open task with
   /// the same text is enough, and the answer is `{#open, task}`. It may use `tokens` tokens, or if
@@ -164,9 +191,20 @@ typed Object subclass: DashboardData
     dispatcher := self dispatcherOf: context
     [
       unlessOpen
-        ifTrue: [Result ok: (dispatcher beginNew: prompt after: after tokens: tokens by: asker)]
+        ifTrue: [
+          Result ok: (dispatcher
+            beginNew: prompt
+            after: after
+            tokens: tokens
+            by: asker
+            in: context factory
+          )
+        ]
         ifFalse: [
-          Result ok: {#started, dispatcher begin: prompt after: after tokens: tokens by: asker}
+          Result ok: {
+            #started,
+            dispatcher begin: prompt after: after tokens: tokens by: asker in: context factory
+          }
         ]
     ] on: Error do: [:e | Result error: (StartRefusal from: e)]
 
@@ -199,9 +237,13 @@ typed Object subclass: DashboardData
   /// after a double click. It waits for the tasks that the failed one still waited for, and has its
   /// token budget. Answers
   /// the id of the new or the open one.
-  class startAgain: context :: DashboardContext
+  class startAgain: given :: DashboardContext
       task: id :: String -> Result(String, Tuple(Integer, String)) =>
-    first := JournalReader firstOf: id in: context journalDir
+    first := JournalReader firstOf: id in: given journalDir
+    // It is of the same factory.
+    context := first isNil
+      ifTrue: [given]
+      ifFalse: [given withFactory: (given factoryOf: first factory)]
     prompt := (first isNil ifTrue: [nil] ifFalse: [first data at: "prompt" ifAbsent: [nil]]
     ) match: [
       s :: String -> s;
