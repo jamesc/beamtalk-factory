@@ -1,0 +1,108 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whether an answer ends the task or throws its work away.
+///
+/// - `#yes`: it does.
+/// - `#maybe`: an agent reads the answer, and one of the ways that it can take does.
+/// - `#no`: it doesn't.
+type AnswerEnd = #yes | #maybe | #no
+
+/// AnswerEnds — what the answers that a question lists do to the task, so that no page offers one
+/// that ends it as the thing to do. It only looks at where the ways of the definition lead.
+///
+/// **What counts as an end:** the task is dropped, or nothing comes after the answer. At a question
+/// about a merge it is also each way that doesn't come back to the question, as the pull request is
+/// left unmerged then. Inside a part, `end` only ends the part.
+///
+/// **Which way an answer takes** an agent says once it is given. Before that it is certain only if
+/// the answer has the words of a way, or if all ways do the same.
+typed Value subclass: AnswerEnds
+  field: graph :: StageGraph
+  field: stage :: Stage
+  field: gate :: GateSpec | Nil = nil
+  /// The result that waits for a yes, or nil.
+  field: approving :: String | Nil = nil
+  /// Whether it is about the merge of a pull request, and whether a yes has Willow merge it.
+  field: isAboutMerge :: Boolean = false
+  field: merges :: Boolean = false
+
+  class plain: text :: String -> String =>
+    (text trim lowercase replaceAllRegex: "\\s+" with: " ") replaceRegex: "[.!]+$" with: ""
+
+  /// Those of `answers` that end it or may do so.
+  of: answers :: List(String) -> Dictionary(String, AnswerEnd) =>
+    answers
+      inject: #{}
+      into: [:acc :a |
+        end := self endOf: a
+        end =:= #no ifTrue: [acc] ifFalse: [acc at: a put: end]
+      ]
+
+  endOf: answer :: String -> AnswerEnd =>
+    (Approvals isDrop: answer) ifTrue: [^#yes]
+    g := self.gate ifNil: [^self among: self allWays for: answer]
+    isYes := Approvals isYes: answer at: g
+    (isYes and: [self.merges]) ifTrue: [^#no]
+    (isYes and: [self.approving notNil]) ifTrue: [^self endOfResult: self.approving]
+    opened := self verdicts
+      select: [:v :: StageVerdict | v gate isNil and: [ResultWays is: v openedBy: g name]]
+    opened isEmpty ifFalse: [^self among: (self waysOf: opened) for: answer]
+    // The stage does its work again.
+    self.approving isNil ifFalse: [^#no]
+    self among: self allWays for: answer
+
+  /// The same for the result `name`, or if the stage has no such one, for any.
+  endOfResult: name :: String | Nil -> AnswerEnd =>
+    found := self verdicts select: [:v :: StageVerdict | v name =:= name]
+    self among: (found isEmpty ifTrue: [self allWays] ifFalse: [self waysOf: found]) for: ""
+
+  among: ways :: List(Tuple(List(String), String)) for: answer :: String -> AnswerEnd =>
+    text := AnswerEnds plain: answer
+    named := ways select: [:way |
+      {words, _} := way
+      text isNotEmpty and: [words anySatisfy: [:w :: String | (AnswerEnds plain: w) =:= text]]
+    ]
+    open := named isEmpty ifTrue: [ways] ifFalse: [named]
+    lost := open select: [:way |
+      {_, to} := way
+      self loses: to
+    ]
+    lost isEmpty ifTrue: [^#no]
+    lost size =:= open size ifTrue: [#yes] ifFalse: [#maybe]
+
+  // --- The ways ---
+  verdicts -> List(StageVerdict) =>
+    self.stage result match: [
+      r :: StageResult -> r verdicts;
+      _ -> #()
+    ]
+
+  /// What stands at each way that is open without any other question, and where it leads.
+  allWays -> List(Tuple(List(String), String)) =>
+    free := self verdicts
+      select: [:v :: StageVerdict | v gate isNil and: [v after isNil and: [v onlyAfter isEmpty]]]
+    free isEmpty ifFalse: [^self waysOf: free]
+    self.stage to collect: [:e :: EdgeSpec | {#(e when ifNil: [""]), e stage}]
+
+  waysOf: verdicts :: List(StageVerdict) -> List(Tuple(List(String), String)) =>
+    verdicts flatMap: [:v :: StageVerdict |
+      words := #(v name, v when ifNil: [""])
+      own := #(v) ++ v conditional
+      own flatMap: [:each :: StageVerdict |
+        to := each stage
+        to isNil ifTrue: [#()] ifFalse: [#({words, to})]
+      ]
+    ]
+
+  scope -> Scope =>
+    (self.graph blueprint scopeOf: self.stage name) ifNil: [self.graph blueprint]
+
+  loses: to :: String -> Boolean =>
+    self.isAboutMerge ifTrue: [^(self comesBackFrom: to) not]
+    (self.graph holderOf: self scope) isNil and: [self.graph ends: to in: self scope]
+
+  comesBackFrom: to :: String -> Boolean =>
+    (to =/= "end" and: [self.graph is: self.stage name reachedFrom: #(to)]) ifTrue: [^true]
+    holder := self.graph holderOf: self scope
+    holder notNil and: [self.graph leadsBackFrom: holder name behind: nil]

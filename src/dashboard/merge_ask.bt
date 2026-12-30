@@ -1,0 +1,232 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the main button at the question of a merge does.
+///
+/// - `#host`: it opens the pull request, where the person merges it, or approves it first.
+/// - `#merge`: it is the yes after which Willow merges.
+/// - `#agree`: it is a yes, and other people have to say yes too before Willow merges.
+/// - `#fix`: it sends the work back with what is wrong with the pull request.
+type MergeStepKind = #host | #merge | #agree | #fix
+
+/// MergeAsk — the question whether to merge, as a person sees it: what is wanted, what to do, and
+/// how the pull request stands. The pages and `willow` have the same from it.
+///
+/// Willow can't give an approval that GitHub or GitLab wants from a person. So the button then
+/// leads there.
+///
+/// ## Examples
+/// ```beamtalk
+/// url := "https://github.com/acme/app/pull/7"
+/// (MergeAsk new: #{#title => "Low stock badge", #urls => #(url), #isByHand => true}) label
+/// // => "Merge #7 on GitHub"
+/// ```
+typed Value subclass: MergeAsk
+  /// What the task is called.
+  field: title :: String = ""
+  field: urls :: List(String) = #()
+  /// How they stand; empty if Willow has not looked yet.
+  field: stands :: List(PullStand) = #()
+  /// What a yes merges, or nil if the person merges, and the answer that is this yes.
+  field: question :: MergeQuestion | Nil = nil
+  field: yes :: String = "yes"
+  /// Whether the question goes away once somebody has merged.
+  field: isByHand :: Boolean = false
+  /// How many other people have to say yes after this one.
+  field: moreYes :: Integer = 0
+  /// The answer that has an agent fix what is wrong, or nil.
+  field: mend :: String | Nil = nil
+  /// Whether something is wrong with the pull request, as the question says.
+  field: isNews :: Boolean = false
+
+  /// That of `gate`, or nil if it is no question about a merge or nothing was pushed.
+  class of: gate :: OpenedGate title: title :: String -> MergeAsk | Nil =>
+    urls := gate pulls select: [:url :: String | Html isAddress: url]
+    (gate isAboutMerge and: [urls isNotEmpty]) ifFalse: [^nil]
+    yes := gate answers
+      detect: [:a :: String | PushQuestion approves: a]
+      ifNone: [(gate answers includes: Approvals yes) ifTrue: [Approvals yes] ifFalse: ["yes"]]
+    self new: #{
+      #title => title,
+      #urls => urls,
+      #stands => (gate stands select: [:s :: PullStand | urls includes: s url]),
+      #question => gate merge,
+      #yes => yes,
+      #isByHand => gate endsWithMerge,
+      #moreYes => gate moreYes,
+      #mend => gate mend,
+      #isNews => gate isNews
+    }
+
+  /// In quotes, unless the title has some of its own.
+  heading -> String =>
+    (self.title includesSubstring: """")
+      ifTrue: ["Merge {self.title}?"]
+      ifFalse: ["Merge ""{self.title}""?"]
+
+  // --- The pull request ---
+  url -> String => self.urls first
+
+  /// Such as "#7" or "!37". The name of the repository comes first if there are several.
+  short: url :: String -> String =>
+    name := ForgeTerms numberedPull: url
+    number := (name split: " ") last
+    self.urls size =:= 1 ifTrue: [^number]
+    path := (url replaceRegex: "^https?://[^/]+/" with: "") split: "/"
+    place := path takeWhile: [:p :: String | p =/= "-" and: [p =/= "pull"]]
+    "{place last}{number}"
+
+  host -> String =>
+    (ForgeTerms pullIn: self url) =:= ForgeTerms gitHub pull ifTrue: ["GitHub"] ifFalse: ["GitLab"]
+
+  /// Those that are not known to be merged; all if none is left.
+  openUrls -> List(String) =>
+    merged := self.stands select: [:s :: PullStand | s state =:= #merged]
+      |> collect: [:s :: PullStand | s url]
+    open := self.urls reject: [:url :: String | merged includes: url]
+    open isEmpty ifTrue: [self.urls] ifFalse: [open]
+
+  isMerged -> Boolean => self all: [:s :: PullStand | s state =:= #merged]
+
+  isClosed -> Boolean =>
+    self.stands anySatisfy: [:s :: PullStand | s state =:= #closed]
+
+  all: test :: Block(PullStand, Boolean) -> Boolean =>
+    self.stands isNotEmpty and: [self.stands allSatisfy: test]
+
+  lacksApproval -> Boolean =>
+    self.stands anySatisfy: [:s :: PullStand | s lacksApproval]
+
+  /// Whether something is known to be wrong with it, so that nobody should merge it as it is.
+  isBroken -> Boolean =>
+    self.isNews or: [self isClosed or: [self.stands anySatisfy: [:s :: PullStand | s isBroken]]]
+
+  // --- What to do ---
+  kind -> MergeStepKind =>
+    self isBroken ifTrue: [^self.mend isNil ifTrue: [#host] ifFalse: [#fix]]
+    self.question isNil ifTrue: [^#host]
+    (self lacksApproval and: [self isMerged not]) ifTrue: [^#host]
+    self.moreYes > 0 ifTrue: [#agree] ifFalse: [#merge]
+
+  /// The answer that the main button sends, or nil if it leads to GitHub or GitLab.
+  answer -> String | Nil =>
+    self kind matchExhaustive: [
+      #host -> nil;
+      #fix -> self.mend;
+      #merge -> self.yes;
+      #agree -> self.yes
+    ]
+
+  label -> String => self labelFor: self url
+
+  labelFor: url :: String -> String =>
+    short := self short: url
+    self kind matchExhaustive: [
+      #fix -> "Have it fixed";
+      #agree -> "Agree to merge {short}";
+      #merge -> self isMerged ifTrue: ["Continue"] ifFalse: ["Merge {short}"];
+      #host -> [
+        self isBroken ifTrue: [^"Open {short} on {self host}"]
+        self lacksApproval ifFalse: [^"Merge {short} on {self host}"]
+        self.isByHand
+          ifTrue: ["Approve and merge {short} on {self host}"]
+          ifFalse: ["Approve {short} on {self host}"]
+      ] value
+    ]
+
+  /// What stands beside the yes: the whole commit, as two can be made that begin alike.
+  beside -> String =>
+    self.question match: [
+      q :: MergeQuestion -> "commit {q commit} into {PushOffer plain: q base}";
+      _ -> ""
+    ]
+
+  /// What happens then, or what has to happen first.
+  note -> String =>
+    them := self.urls size =:= 1 ifTrue: ["it is"] ifFalse: ["all of them are"]
+    short := self short: self url
+    self kind matchExhaustive: [
+      #fix -> "An agent gets what is wrong and fixes it. You are asked again after that.";
+      #agree -> [
+        people := self.moreYes =:= 1
+          ifTrue: ["1 more person"]
+          ifFalse: ["{self.moreYes} more people"]
+        "Willow merges after {people} said yes."
+      ] value;
+      #merge ->
+        self isMerged
+          ifTrue: ["{short} is merged already."]
+          ifFalse: ["Willow merges it on {self host}."];
+      #host -> [
+        self isClosed ifTrue: [^"It was closed without being merged. Reopen it there to merge it."]
+        self.isByHand ifTrue: [^"This page continues automatically once {them} merged."]
+        self isBroken ifTrue: [^"Willow doesn't merge it like this."]
+        "{self host} wants an approval that Willow can't give. After that, choose ""Merge {short}"" here."
+      ] value
+    ]
+
+  /// The yes as a second button, if the main one is something else that has to come first, or nil.
+  second -> Tuple(String, String) | Nil =>
+    isFirst := #(#merge, #agree) includes: self kind
+    (self.question isNil or: [isFirst or: [self isBroken]]) ifTrue: [^nil]
+    short := self short: self url
+    {self.moreYes > 0 ifTrue: ["Agree to merge {short}"] ifFalse: ["Merge {short}"], self.yes}
+
+  /// The answers for which the two have a button.
+  answers -> List(String) =>
+    first := self answer
+    main := first isNil ifTrue: [#()] ifFalse: [#(first)]
+    self second match: [
+      {_, answer} -> main add: answer;
+      _ -> main
+    ]
+
+  /// A warning about the commit, or "".
+  warning -> String =>
+    self.question match: [
+      q :: MergeQuestion ->
+        q isForeign
+          ifTrue: ["The last commit was not pushed by this task, so no agent may have reviewed it. Look at it first."]
+          ifFalse: [""];
+      _ -> ""
+    ]
+
+  // --- How it stands ---
+
+  /// Names and values, for each pull request in turn.
+  state -> List(Tuple(String, String)) =>
+    word := ForgeTerms pullIn: self url
+    self.stands isEmpty ifTrue: [^#({"State", "Willow is looking at the {word} now."})]
+    self.stands flatMap: [:s :: PullStand |
+      lines := StandWords of: s
+      self.urls size =:= 1
+        ifTrue: [lines]
+        ifFalse: [
+          lines collect: [:pair |
+            {name, value} := pair
+            {"{self short: s url}: {name}", value}
+          ]
+        ]
+    ]
+
+  asJson -> Dictionary =>
+    second := self second match: [
+      {label, answer} -> #{"label" => label, "answer" => answer};
+      _ -> nil
+    ]
+    #{
+      "heading" => self heading,
+      "kind" => self kind asString,
+      "label" => self label,
+      "answer" => self answer,
+      "urls" => self.urls,
+      "commit" => self beside,
+      "note" => self note,
+      "warning" => self warning,
+      "second" => second,
+      "state" => (self state collect: [:pair |
+        {name, value} := pair
+        #{"name" => name, "value" => value}
+      ]
+      )
+    }
