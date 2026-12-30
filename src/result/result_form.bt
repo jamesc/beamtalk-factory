@@ -21,6 +21,13 @@ typed Value subclass: ResultForm
   /// Those that the agent can say. One that only an answer at a gate leads to isn't among them,
   /// nor is `stuck`, which is always possible.
   field: verdicts :: List(ResultVerdict)
+  /// What it says about the points of the task, or nil if nobody answers them.
+  field: points :: PointsForm | Nil = nil
+  /// Whether it is only read to show it, as on a page, where nobody has the points of the task.
+  field: isOnlyShown :: Boolean = false
+
+  class gives: kind :: ResultKind verdicts: verdicts :: List(ResultVerdict) -> ResultForm =>
+    self new: #{#gives => kind, #verdicts => verdicts}
 
   class stuck -> String => "stuck"
 
@@ -42,10 +49,14 @@ typed Value subclass: ResultForm
       self shape,
       "`verdict` is one of\n{(lines add: stuck) join: "\n"}",
       self rules,
+      (self.points match: [
+        p :: PointsForm -> p rules;
+        _ -> ""
+      ]
+      ),
       "The whole message has at most {MessageText maxRead div: 1024} KiB, and the object at most {MessageText maxBytes div: 1024} KiB. Of a text before it that is longer than {MessageText maxBytes div: 1024} KiB, later stages get only the start and the end.",
       "Your result is checked against what the service itself can see. If you leave something out, say so and why."
-    )
-      reject: [:part :: String | part isEmpty]
+    ) reject: [:part :: String | part isEmpty]
       |> join: "\n\n"
 
   withIt: v :: ResultVerdict -> String =>
@@ -67,7 +78,11 @@ typed Value subclass: ResultForm
         ", ""findings"": [\{""must"": true, ""where"": ""<file:line>"", ""what"": ""...""}]";
       #text -> ""
     ]
-    "```json\n\{""verdict"": ""...""{own}, ""questions"": [\{""question"": ""..."", ""suggest"": ""...""}]}\n```"
+    more := self.points match: [
+      p :: PointsForm -> p shape;
+      _ -> ""
+    ]
+    "```json\n\{""verdict"": ""...""{own}{more}, ""questions"": [\{""question"": ""..."", ""suggest"": ""...""}]}\n```"
 
   rules -> String =>
     self.gives matchExhaustive: [
@@ -108,26 +123,33 @@ typed Value subclass: ResultForm
       names := self.verdicts collect: [:v | "`{v name}`"]
       ^Result error: "`verdict` has to be one of {(names add: "`{self class stuck}`") join: ", "}"
     ]
-    problems := (self questionProblemsIn: d for: verdict)
+    problems := (self questionProblemsIn: d for: verdict) ++ (self pointProblemsIn: d for: verdict)
       ++ (self ownProblemsIn: d for: verdict text: before)
     problems isEmpty ifFalse: [^Result error: (problems join: "; ")]
     files := d at: "files" ifAbsent: [#{}]
     isTask := self.gives =:= #task
     isPlan := self.gives =:= #plan
-    Result ok: (StageClaim new: #{
-      #verdict => verdict name,
-      #text => before,
-      #questions => (self listIn: d at: "questions") collect: [:q :: Dictionary |
-        ClaimQuestion question: (q at: "question") suggest: (q at: "suggest")
-      ],
-      #task => isTask ifTrue: [d at: "task"] ifFalse: [nil],
-      #doneBy => isTask ifTrue: [d at: "doneBy" ifAbsent: [nil]] ifFalse: [nil],
-      #duplicateOf => isTask ifTrue: [d at: "duplicateOf" ifAbsent: [nil]] ifFalse: [nil],
-      #change => isPlan ifTrue: [self listIn: files at: "change"] ifFalse: [#()],
-      #added => isPlan ifTrue: [self listIn: files at: "new"] ifFalse: [#()],
-      #findings => self.gives =:= #findings ifTrue: [self findingsIn: d] ifFalse: [#()]
-    }
-    )
+    Result
+      ok: (StageClaim new: #{
+        #verdict => verdict name,
+        #text => before,
+        #questions => (self listIn: d at: "questions") collect: [:q :: Dictionary |
+          ClaimQuestion question: (q at: "question") suggest: (q at: "suggest")
+        ],
+        #task => isTask ifTrue: [d at: "task"] ifFalse: [nil],
+        #doneBy => isTask ifTrue: [d at: "doneBy" ifAbsent: [nil]] ifFalse: [nil],
+        #duplicateOf => isTask ifTrue: [d at: "duplicateOf" ifAbsent: [nil]] ifFalse: [nil],
+        #change => isPlan ifTrue: [self listIn: files at: "change"] ifFalse: [#()],
+        #added => isPlan ifTrue: [self listIn: files at: "new"] ifFalse: [#()],
+        #findings => self.gives =:= #findings ifTrue: [self findingsIn: d] ifFalse: [#()],
+        #points => (self.points match: [
+          p :: PointsForm -> p textsIn: d;
+          _ -> #()
+        ]
+        ),
+        #answers => self answersIn: d
+      }
+      )
 
   /// An agent that can't go on may have nothing of what the stage gives.
   checkStuck: d :: Dictionary(String, Dynamic)
@@ -161,6 +183,28 @@ typed Value subclass: ResultForm
     (verdict asks not and: [none not])
       ifTrue: [^#("there are `questions`, but `{verdict name}` asks nobody")]
     #()
+
+  /// The points have to be known as soon as the work can go on with the result.
+  pointProblemsIn: d :: Dictionary(String, Dynamic) for: verdict :: ResultVerdict -> List(String) =>
+    self.points match: [
+      p :: PointsForm ->
+        p
+          problemsIn: d
+          isNeeded: (verdict asks or: [verdict ends or: [self isDone: d]]) not
+          asks: verdict asks;
+      _ -> #()
+    ]
+
+  /// Whether a task is found to be done already, so that there is nothing left to look at.
+  isDone: d :: Dictionary(String, Dynamic) -> Boolean =>
+    #("doneBy", "duplicateOf") anySatisfy: [:key | (d at: key ifAbsent: [nil]) notNil]
+
+  /// What it says of single points, for an object without problems.
+  answersIn: d :: Dictionary(String, Dynamic) -> List(PointAnswer) =>
+    self.points match: [
+      p :: PointsForm -> p answersIn: d;
+      _ -> #()
+    ]
 
   /// What is wrong with that which only this kind of stage gives.
   ownProblemsIn: d :: Dictionary(String, Dynamic)
@@ -213,7 +257,7 @@ typed Value subclass: ResultForm
   settle: said :: StageClaim
       without: doubted :: List(Integer)
       adding: missed :: List(ClaimFinding) -> StageClaim =>
-    left := said without: doubted adding: missed
+    left := (said without: doubted adding: missed) withoutDropped: said findings
     fits := self.verdicts select: [:v | v returnsFindings =:= left musts isNotEmpty]
     (fits isEmpty or: [fits anySatisfy: [:v | v name =:= said verdict]])
       ifTrue: [left]
@@ -234,14 +278,43 @@ typed Value subclass: ResultForm
           ++ "and the texts `where` and `what`"
       )
     ]
+    // Without the points if there is something wrong with them, which is said anyway.
+    hasPoints := (self pointProblemsIn: d for: verdict) isEmpty
+    hasPoints ifFalse: [^#()]
     musts := (self findingsIn: d) select: [:f | f must]
-    (verdict returnsFindings not and: [musts isNotEmpty])
-      ifTrue: [^#("`{verdict name}` can't have a finding that must be mended")]
-    (verdict returnsFindings and: [musts isEmpty])
+    (verdict returnsFindings not and: [musts isNotEmpty]) ifTrue: [
+      what := (self unmetIn: d) isEmpty
+        ifTrue: ["a finding that must be mended"]
+        ifFalse: ["a point that is `not-met`"]
+      ^#("`{verdict name}` can't have {what}")
+    ]
+    // Its reason may be a point that is not met.
+    hasOther := self.isOnlyShown and: [d includesKey: "points"]
+    (verdict returnsFindings and: [musts isEmpty and: [hasOther not]])
       ifTrue: [^#("`{verdict name}` needs a finding with `must` as true")]
     #()
 
+  unmetIn: d :: Dictionary(String, Dynamic) -> List(PointAnswer) =>
+    (self answersIn: d) select: [:a :: PointAnswer | a isUnmet]
+
+  /// With the points that are not met, which have to be mended too.
   findingsIn: d :: Dictionary(String, Dynamic) -> List(ClaimFinding) =>
+    (self ownFindingsIn: d) ++ ((self unmetIn: d) collect: [:a :: PointAnswer | a finding])
+      ++ (self.isOnlyShown ifTrue: [self shownPointsIn: d] ifFalse: [#()])
+
+  /// The points that are not met, by their numbers alone.
+  shownPointsIn: d :: Dictionary(String, Dynamic) -> List(ClaimFinding) =>
+    (self listIn: d at: "points") select: [:p :: JsonValue |
+      (self in: p at: "is") =:= "not-met" and: [self isText: (self in: p at: "why")]
+    ]
+      |> collect: [:p :: JsonValue |
+        ClaimFinding
+          must: true
+          where: ""
+          what: "Point {self in: p at: "point"} of the task: {self in: p at: "why"}"
+      ]
+
+  ownFindingsIn: d :: Dictionary(String, Dynamic) -> List(ClaimFinding) =>
     (self listIn: d at: "findings") collect: [:f :: Dictionary |
       place := (f at: "where" ifAbsent: [nil]) ifNil: [""]
       ClaimFinding must: (f at: "must") where: place what: (f at: "what")
