@@ -651,8 +651,9 @@ typed Value subclass: PushClone
     gone := (touched inject: #{} into: [:acc :f :: PushedFile | acc at: f path put: true]) keys
       reject: [:path | paths includesKey: path]
     messages := self messagesOf: #(range)
+    known := self knownTo: "refs/heads/base" upTo: commit
     // Git goes by the parents, whatever a message says.
-    described := self messagesOf: #("--no-merges", range)
+    described := self messagesOf: #("--no-merges", range) without: known
     self checkSecretsIn: range and: notes keys ++ messages ++ (self peopleOf: range)
     named := [:path :: String |
       PushedFile new: #{
@@ -668,6 +669,7 @@ typed Value subclass: PushClone
       #base => base,
       #commit => commit,
       #commits => count,
+      #known => known size,
       #messages => messages,
       #terms => self terms,
       #flowsWhy => self flows why,
@@ -705,14 +707,20 @@ typed Value subclass: PushClone
     known succeeded ifFalse: [^open]
     // Those of the default branch are no news either, if it was merged into the branch.
     range := #(offer commit, "^refs/heads/base", "^" ++ pull commit)
-    count := (self
-      git: #("--git-dir", self clone, "rev-list", "--count") ++ range
+    new := (self
+      git: #("--git-dir", self clone, "rev-list") ++ range
       or: "git can't read what was fetched"
-    ) asInteger
+    ) lines
+      reject: [:line :: String | line isEmpty]
+    known := offer known =:= 0
+      ifTrue: [#()]
+      ifFalse: [self knownTo: "refs/heads/base" upTo: offer commit]
+    own := new reject: [:each :: String | known includes: each]
     touched := self filesOf: #(
       "log", "--format=", "-c", "--raw", "-z", "--no-abbrev", "--no-renames"
     ) ++ range
-    open withNewCommits: count
+    // 0 would say that it isn't known.
+    open withNewCommits: (own isEmpty ifTrue: [new size] ifFalse: [own size])
       |> withNewMessages: (self messagesOf: range)
       |> withNewFiles: (touched collect: [:f :: PushedFile | f path]) unique sort
 
@@ -746,6 +754,33 @@ typed Value subclass: PushClone
     (self partsOf: #("log", "--reverse", "--topo-order", "--format=%B%x00") ++ range)
       |> collect: [:m :: String | m trim]
       |> reject: [:m :: String | m isEmpty]
+
+  /// The same without those of the commits `known`.
+  messagesOf: range :: List(String) without: known :: List(String) -> List(String) =>
+    known isEmpty ifTrue: [^self messagesOf: range]
+    all := self partsOf: #("log", "--reverse", "--topo-order", "--format=%H %B%x00") ++ range
+    (all collect: [:part :: String | part trim])
+      |> reject: [:part :: String | known includes: (part take: 40)]
+      |> collect: [:part :: String | (part drop: 40) trim]
+      |> reject: [:m :: String | m isEmpty]
+
+  /// Those of the commits up to `commit` that `base` lacks, but whose change it has under another
+  /// id, as after a cherry-pick.
+  ///
+  /// Git looks for the same change only among what `base` has more than a commit. So once `base`
+  /// was merged, that has to be asked for what was there before the merge, too: for each own parent
+  /// of one. If git can't say it, nobody has to be kept from pushing.
+  knownTo: base :: String upTo: commit :: String -> List(String) =>
+    script := "base=$1; tip=$2; shift 2; merged=$(""$@"" rev-list --merges --parents ""$base..$tip"" | cut -d ' ' -f 2-) && own=$(""$@"" rev-list ""$base..$tip"") || exit 1; for t in ""$tip"" $(echo ""$merged"" | tr ' ' '\n' | sort -u); do case ""$own"" in *""$t""*) ""$@"" rev-list --cherry-mark --right-only --no-merges ""$base...$t"" || exit 1;; esac; done >known && grep '^=' known | sort -u | cut -c 2-"
+    done := self
+      sh: script
+      with: #(base, commit, "env") ++ (self settings: "none") ++ #("--git-dir", self clone)
+    File delete: self.dir ++ "/known"
+    done succeeded ifFalse: [
+      Logger warning: "push: git can't look for changes that {base} has: {self said: done}"
+      ^#()
+    ]
+    done output lines select: [:line :: String | AgentClone isCommit: line]
 
   /// Git compares a merge with each of its parents, all in memory. The same one may be
   /// named any number of times.

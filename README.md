@@ -1726,7 +1726,8 @@ allow itself anything. The file is read once, when the service starts.
   If somebody closed that one, the task stops and needs you.
 - **Title and text of the pull request** are the message of the task's first commit: its first line
   and all the rest. If there are more commits, a part `Further commits` follows, with the
-  first line and the text of each. Merges are left out. Lines like `Co-Authored-By: …` of all
+  first line and the text of each. Merges are left out, and so are commits whose change the default branch has
+  already, such as a fix that you took over from it. Lines like `Co-Authored-By: …` of all
   commits come at the end. The text has at most 4000 characters. If that is too few, it leaves
   out first the texts of the further commits, then their first lines, the latest first, and then the
   `Co-Authored-By` lines. Only after that it cuts the end of the first commit's text, but keeps a line like
