@@ -250,6 +250,10 @@ Put it before the slow checks. It needs a stage that pushes, takes a few seconds
 
 ### What is looked at before a result counts
 
+**If work comes back that needs no change:** an agent of a stage with `checkAs: commits` can then also end with the verdict `nothing` and say why. The foreman looks whether that holds.
+Nothing is pushed, and the task goes on with the stage that sent the work back, such as the one that asks about the merge. You see the reason there. A verdict `nothing` of your own has its own way.
+The agent is told how the pull request stood last: pipeline, reviews, open threads and approvals.
+
 `checkAs` says what Willow looks at. Then the foreman compares the result with the task, and `foremanAlsoChecks` is one more question
 for it. The exit checks come after that.
 
@@ -638,6 +642,12 @@ Without this you merge yourself, and Willow notices it. To have Willow do it aft
   have passed. After an approval of several people it doesn't ask one of them. The task needs you then, and you can send it back to the stage with the approval.
 - **Only `yes`, `approved` or the button *Yes, go on.* merges.** After any other words, buttons of your own included, and without an approval before, the stage
   `ship` asks by itself, as at a question named `merge`.
+- **What other words do** is up to what they ask for. The foreman reads them together with how the pull request stands:
+  - *Has anybody reviewed it?* or *tell me what failed*: you get the reply, and the same question again.
+  - *Wait for the pipeline* or *check that the review of ann is through*: Willow looks, waits for that for up to a day, and asks you again. If something is wrong with the pull request, the question says so.
+  - *Please add a test*: the work goes back, as the definition says.
+  - If it isn't clear, the foreman asks you. No agent of another stage starts for a question or a wait.
+  - An answer that begins with `No,` is a change, and nobody has to read it first.
 - **On the page this button reads *Merge #7*,** with the first 8 characters of the commit and the target branch beside it. *The question in full* has the whole commit.
 - **The rules of GitHub or GitLab hold.** If an approval or a check is missing there, Willow says which and waits. It never uses a right to pass them by.
 - **With a conflict** the result is `not-merged`, and so it is if you say no. After what the agent changes you are asked again.
