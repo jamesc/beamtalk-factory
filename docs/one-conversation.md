@@ -34,6 +34,7 @@ Point 2 needs a key in any case. The same key does point 1, and `verify` stays w
 ```yaml
     plan:
       worker: planner
+      # Point 2. I suggest to leave this line out for now, see section 3.
       x-willow: {session: author}
     build:
       worker: coder
@@ -104,8 +105,9 @@ example of a skipped `plan`:
           when: The plan can be carried out, with what the owner decided.
           x-willow: {result: ready, updateIssue: add-comment}
       x-willow:
-        # One conversation with build. Until the owner's yes it can only read. This line is point 2.
-        session: author
+        # Point 2, left out until agents run in containers (section 3). With this line it is one conversation with
+        # build, and until the owner's yes it can only read.
+        # session: author
         checkAs: plan
         approvals: 1
         foremanAlsoChecks: Does the plan name the tests, and for a bug its cause?
@@ -303,7 +305,7 @@ The reviewing agent accepts this, with these rules.
 the comment is still in it. Today the coder gets the plan and the facts, but not what the planner's tools have read. You approve the plan and not the conversation, and nobody sees the difference. Before the push nothing limits what the coder runs on the machine.
 
 I agree with that as long as agents run as the service's user. The gain is one reading of the code for each task, about $0.80 and some minutes. So my suggestion is to
-build points 1, 3 and 4 now, and point 2 once workers run in containers. In the definition above it is one line, `session: author` on `plan`. That line stays out until then.
+build points 1, 3 and 4 now, and point 2 once workers run in containers. In the definition above it is one line, `session: author` on `plan`. It is commented out there until then.
 
 ### An exemption that is too wide
 
