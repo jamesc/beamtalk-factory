@@ -1580,6 +1580,7 @@ workers:
 sandbox:                     # may be left out
   hosts: [registry.npmjs.org, "*.pythonhosted.org"]
   reads: [~/.cargo]
+  closed: [/srv/other-app]
   variables: [CARGO_HOME]
 ```
 
@@ -1592,7 +1593,7 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 
 | | What a command can do |
 |---|---|
-| Files | Read the task's working copy, the programs of the system, and the places in `reads`. It can't read your home directory, the files of Willow, the definition, the permissions file or what other tasks have. |
+| Files | Read the task's working copy, the places in `reads`, and **everything else on this machine that the service's user can read, but for what is closed.** Closed are your home directory, Willow with its files, the definition, the permissions file, what other tasks have, `/tmp`, some places of the system with keys, and what you list in `closed`. |
 | Writing | With `edit` and `commands`: in the working copy and in a directory for temporary files. With `read`: only in the directory for temporary files. |
 | Network | Reach the names in `hosts`, and nothing if there are none. Not this machine either, so not Willow's pages. |
 | Variables | See a few common ones such as `PATH` and `LANG`, and those in `variables`. No key of the service, and none that the definition gives the worker. |
@@ -1603,9 +1604,11 @@ It has been tried on Linux, and not yet with Willow on a Mac.
   can't be in `hosts`: not github.com, gitlab.com or those in `codeForges`. The service pushes, see [Pushing finished work](#pushing-finished-work).
 - **What is in `hosts` can also be sent to.** An agent that reads something hostile can put your code into a request to such a host. List
   only what the work needs, and no host where anybody can store files.
-- **`reads`** opens directories in your home directory, such as those of a compiler. What has keys or logins, such as `~/.ssh`, is refused.
+- **`reads`** opens directories in your home directory, such as those of a compiler. Known places with keys or logins, such as `~/.ssh`, are refused,
+  and stay closed inside of what you open, such as `~/.cargo/credentials.toml`. A directory that many programs share, such as `~/.config`, can't be opened as a whole. No list knows every program, so look into what you open.
+- **`closed`** is for what else on this machine agents shouldn't read, outside of the home directory: the files of another app, or a disk with backups.
 - **Downloaded packages** aren't there for a build that needs your home directory. Let a setup command of the definition fetch them into the working copy, or list their place in `reads`.
-- **Commits** have the name and the address from your `~/.gitconfig`. Nothing else of that file is passed on, but for filters such as those of git-lfs.
+- **Commits** have the name and the address from your `~/.gitconfig`. Nothing else of that file is passed on, but for filters such as those of git-lfs, which agents can read, so write no key into one.
 - **Not in the sandbox:** the exit checks, the setup commands, the MCP servers and the hooks of plugins. **An exit check runs what the agent
   wrote, with all the rights of the service's user.** So the sandbox alone doesn't protect you against a hostile repository. For that, run the service under a user of its own.
 - **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
