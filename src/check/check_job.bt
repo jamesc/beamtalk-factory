@@ -11,6 +11,10 @@
 /// **Before an entry check** it prepares the workspace, as a run does, since there may be none
 /// yet. For the first of a stage it only looks whether the code is untouched, see `look:owner:`.
 ///
+/// **A check before moving on** that has passed on this commit isn't run again if nothing that it
+/// may look at has changed, see `CheckBasis` and `EarlierPasses`. The job looks at the clone all
+/// the same.
+///
 /// If this job is killed, its command and everything that the command started goes too;
 /// see `CheckGuard`.
 typed Actor subclass: CheckJob
@@ -125,7 +129,11 @@ typed Actor subclass: CheckJob
         ifFalse: ["on the PATH of the service"]
       ^CheckResult notRun: "command not found: there is no program '{step program}' {place}"
     ]
-    before := self stateOf: step
+    {commit, clean, _, basis} := self stateOf: step
+    earlier := clean
+      ifTrue: [step passes of: step on: commit basis: basis at: Time nowMs]
+      ifFalse: [nil]
+    earlier isNil ifFalse: [^earlier again]
     watcher := CheckWatcher
       task: owner pid
       job: self pid
@@ -138,6 +146,7 @@ typed Actor subclass: CheckJob
       }
       )
     watcher begin
+    begun := Time nowMs
     start := Time monotonic: #millisecond
     outcome := (runner withWatcher: watcher)
       runForWorker: step program
@@ -146,12 +155,15 @@ typed Actor subclass: CheckJob
     ms := (Time monotonic: #millisecond) - start
     // What the runner can't see: a process that left the group.
     step spec programs stop: step mark
-    after := self stateOf: step
+    {later, _, kept, stood} := self stateOf: step
     result :: #passed | #failed | #notRun := outcome abortedFor isNil
       ifTrue: [outcome succeeded ifTrue: [#passed] ifFalse: [#failed]]
       ifFalse: [#notRun]
-    {commit, clean, _} := before
-    {later, _, kept} := after
+    isClean := commit notNil and: [clean and: [kept and: [commit =:= later]]]
+    isSteady := isClean and: [
+      basis =:= stood and: [(CheckBasis hasFetchedIn: step path since: (begun div: 1000)) not]
+    ]
+    isKnown := result =:= #passed and: [isSteady and: [basis notNil]]
     CheckResult new: #{
       #result => result,
       #exitStatus => (result =:= #notRun ifTrue: [nil] ifFalse: [outcome exitCode]),
@@ -159,7 +171,9 @@ typed Actor subclass: CheckJob
       #output => (CheckResult endOf: outcome output),
       #ms => ms,
       #commit => commit,
-      #clean => (commit notNil and: [clean and: [kept and: [commit =:= later]]])
+      #clean => isClean,
+      #basis => (isKnown ifTrue: [basis] ifFalse: [nil]),
+      #passedAt => (isKnown ifTrue: [begun] ifFalse: [nil])
     }
 
   reasonFor: outcome :: ProcessOutcome of: step :: CheckStep -> String | Nil =>
@@ -177,16 +191,22 @@ typed Actor subclass: CheckJob
     ]
     TaskEnvironment hasProgram: program
 
-  /// `{commit, clean, kept}` of the clone: what is checked out, whether there is nothing
-  /// else, and whether at least the files of the commit are as they were.
+  /// `{commit, clean, kept, basis}` of the clone: what is checked out, whether there is nothing
+  /// else, whether at least the files of the commit are as they were, and the `CheckBasis`, nil for
+  /// an entry check.
   stateOf: step :: CheckStep -> Tuple =>
     CloneView
       of: step path
       timeoutMs: 60000
       do: [:view :: CloneView |
         commit := view commit
+        basis := (commit isNil or: [step isOnEntry])
+          ifTrue: [nil]
+          ifFalse: [CheckBasis of: step in: view]
         lines := commit isNil ifTrue: [nil] ifFalse: [view changes]
         lines isNil
-          ifTrue: [{commit, false, false}]
-          ifFalse: [{commit, lines isEmpty, lines allSatisfy: [:line | line startsWith: "??"]}]
+          ifTrue: [{commit, false, false, nil}]
+          ifFalse: [
+            {commit, lines isEmpty, lines allSatisfy: [:line | line startsWith: "??"], basis}
+          ]
       ]
