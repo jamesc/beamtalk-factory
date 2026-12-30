@@ -61,6 +61,7 @@ them, so that you find one from the other.
 | Waiting for your answer | it asks something | `gate` |
 | Stuck | it can't go on by itself | `held` |
 | Paused | you asked for it | `held`, with `stop` as `reached` |
+| Open review comments | an agent got the review comments of its pull request, and only you can resolve them on GitHub. It goes on by itself after that | `waiting`, with `pullTurn` |
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it; *In progress* for the group | an agent or a check is running | `running` |
 | Waiting, and why | *Waiting for a free slot*, *Waiting for another check*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
@@ -144,6 +145,6 @@ while you look at it, here or in the inbox, says *Doesn't need you any more*. Wh
 
 ## The inbox
 
-The kinds are *Approve push*, *Question*, *Limit reached*, *Stuck*, *Paused* and *Failed*. The names of the facts in the
+The kinds are *Approve push*, *Question*, *Open review comments*, *Limit reached*, *Stuck*, *Paused* and *Failed*. The names of the facts in the
 JSON stay; `InboxItem factWords` has what the pages show for them. A new one goes in both.
 Above the next question, *What you wrote for it* has the words for one that is gone.
