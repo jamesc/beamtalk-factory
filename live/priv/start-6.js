@@ -150,6 +150,11 @@
     },
   };
 
-  const live = new LiveView.LiveSocket(path, Phoenix.Socket, { dom, hooks: { Log, Look, Draft, Kept, At } });
+  // `again-1.js` makes sure that the server is there before the page is loaded again, so that need
+  // not take long then.
+  const live = new LiveView.LiveSocket(path, Phoenix.Socket, {
+    dom, hooks: { Log, Look, Draft, Kept, At }, reloadJitterMin: 500, reloadJitterMax: 2000,
+  });
+  Again.guard(live);
   live.connect();
 })();

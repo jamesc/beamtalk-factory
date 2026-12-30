@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Copyright 2026 factory authors
 # SPDX-License-Identifier: Apache-2.0
-"""Runs a copy of the built project for scripts/check_home_page.js and
-scripts/check_live_inbox.js, with made-up tasks.
+"""Runs a copy of the built project for scripts/check_home_page.js,
+scripts/check_live_inbox.js and scripts/check_restart.js, with made-up tasks.
 
 usage: scripts/live_home.py <port> tasks|asks|none|missing|ready [yes|no]
 
@@ -13,7 +13,7 @@ live pages off. The agent is a stand-in for the claude CLI, so nothing is asked 
 something new every second until it is told to end its turn.
 
 Each line on stdin is a command: `end <task>` ends the turn of its agent, `kill` ends the service
-with `kill -9`, `start` starts it again, and `show missing` starts it with the tasks of another kind.
+with `kill -9`, `stop` as a person does, `start` starts it again, and `show missing` starts it with the tasks of another kind.
 Says `ready` once it answers. The end of stdin ends all and removes the copy.
 """
 
@@ -229,6 +229,9 @@ def main():
             elif command == "kill":
                 service.kill(pid)
                 print("killed", flush=True)
+            elif command == "stop":
+                service.stop(pid)
+                print("stopped", flush=True)
             elif command == "start":
                 pid = start()
             elif command == "show":
