@@ -116,6 +116,130 @@ NodeTestCase subclass: CheckJobTest
     result := self resultOf: (self step: "./env")
     self assert: result output equals: "FACTORY_CHECK=***"
 
+  // --- What has passed before ---
+
+  /// One that writes down each run, outside of the clone.
+  noting: more =>
+    self committed: "ci" does: "echo run >> '{self.tmpDir}/ran'{more}"
+    self step: "./ci" |> withDefinition: "v1"
+
+  runs =>
+    (File readAll: self.tmpDir ++ "/ran") match: [
+      Result ok: text -> text trim lines size;
+      Result error: _ -> 0
+    ]
+
+  git: script =>
+    self assert: (TestGit sh: script in: self clone root: self.tmpDir ++ "/git") succeeded
+
+  after: result => EarlierPasses new noted: result
+
+  testWhatPassedOnThisCommitDoesNotRunAgain =>
+    step := self noting: ""
+    first := self resultOf: step
+    self assert: first basis notNil
+    self assert: first why equals: nil
+    passes := self after: first
+    second := self resultOf: (step withPasses: passes)
+    self assert: self runs equals: 1
+    self assert: second hasPassed
+    self assert: second why equals: "passed on this commit before"
+    self assert: second clean
+    self assert: second commit equals: first commit
+    self assert: second ms equals: 0
+    // The age is that of the real run.
+    self assert: second passedAt equals: first passedAt
+    // Through the journal, and once more.
+    event := second eventIn: "build"
+    again := EarlierPasses new applying: event
+    self assert: (self resultOf: (step withPasses: again)) basis equals: first basis
+    self assert: self runs equals: 1
+
+  runsAgain: step for: why =>
+    before := self runs
+    result := self resultOf: step
+    self assert: {why, self runs} equals: {why, before + 1}
+    self assert: result why equals: nil
+
+  /// Each of these could make another run find something else.
+  testWhateverMayMatterMakesItRunAgain =>
+    step := self noting: ""
+    first := self resultOf: step
+    passes := self after: first
+    known := step withPasses: passes
+    self runsAgain: (known withDefinition: "v2") for: "a newer definition"
+    self runsAgain: (known withDefinition: nil) for: "an unknown definition"
+    self runsAgain: (known withTimeoutMs: 5000) for: "another time limit"
+    self runsAgain: (known withCommand: "./ci --all") for: "another command"
+    old := first withPassedAt: Time nowMs - EarlierPasses maxAgeMs
+    self runsAgain: (step withPasses: (self after: old)) for: "it is long ago"
+    self git: "git update-ref refs/remotes/origin/main HEAD"
+    self runsAgain: known for: "another base"
+    self git: "git update-ref -d refs/remotes/origin/main"
+    self git: "echo x > new"
+    self runsAgain: known for: "a new file"
+    self git: "rm new"
+    self git: "git update-index --assume-unchanged ok"
+    self runsAgain: known for: "a file that git doesn't look at"
+    self git: "git update-index --no-assume-unchanged ok"
+    // All is as it was.
+    self assert: (self resultOf: known) why equals: "passed on this commit before"
+    self git: "git commit --quiet --allow-empty -m other"
+    self runsAgain: known for: "another commit"
+
+  testAnotherToolMakesItRunAgain =>
+    tools := self.tmpDir ++ "/tools"
+    File mkdirAll: tools
+    System setEnv: "PATH" value: "{tools}:{System getEnv: "PATH"}"
+    [
+      step := self noting: ""
+      passes := self after: (self resultOf: step)
+      self resultOf: (step withPasses: passes)
+      self assert: self runs equals: 1
+      File writeAll: tools ++ "/new-tool" contents: "x"
+      self resultOf: (step withPasses: passes)
+      self assert: self runs equals: 2
+    ] ensure: [System setEnv: "PATH" value: ((System getEnv: "PATH") drop: tools size + 1)]
+
+  /// What such a directory has depends on where one looks from.
+  testARelativeDirectoryInThePathMakesItRunAlways =>
+    before := (System getEnv: "PATH") ifNil: [""]
+    System setEnv: "PATH" value: "{before}:tools"
+    [
+      first := self resultOf: (self noting: "")
+      self assert: first hasPassed
+      self assert: first basis equals: nil
+    ] ensure: [System setEnv: "PATH" value: before]
+
+  /// In a container the image says what the tools are.
+  testTheToolsOfAContainerAreThoseOfItsImage =>
+    programs := ContainerPrograms data: "/d" box: nil podman: Podman new diskEvery: 20
+    spec := self spec: #{#programs => programs}
+    self assert: (CheckBasis toolsOf: spec) equals: nil
+    boxed := programs withBox: (ContainerBox new: #{
+      #root => "/w",
+      #key => "t-1",
+      #mark => "m",
+      #image => "sha256:1"
+    }
+    )
+    self assert: (CheckBasis toolsOf: (spec withPrograms: boxed)) equals: "sha256:1"
+
+  /// What it compared with was that of the moment.
+  testACheckThatFetchesAlwaysRuns =>
+    first := self resultOf: (self noting: "; git fetch --quiet . HEAD")
+    self assert: first hasPassed
+    self assert: first clean
+    self assert: first basis equals: nil
+
+  testOnlyACleanPassIsKept =>
+    failed := self resultOf: (self noting: "; exit 1")
+    self assert: failed basis equals: nil
+    self assert: (self after: failed) all size equals: 0
+    messy := self resultOf: (self noting: "; echo x >> ok")
+    self assert: messy hasPassed
+    self assert: messy basis equals: nil
+
   // --- What came of it ---
   testACheckThatPasses =>
     result := self resultOf: (self step: "./ok")

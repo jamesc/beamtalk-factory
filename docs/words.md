@@ -39,6 +39,7 @@ them, so that you find one from the other.
 | entry check | a command that has to pass before the agent of a stage starts | `entryChecks` |
 | exit check | a command that has to pass when the work of a stage is done | `exitChecks` |
 | approval | what a stage asks you every time. A *question* it asks only in some cases | `gate` without a condition |
+| passed on this commit before | a check that didn't run again, since nothing has changed since it passed | `CheckEnded` with that in `why` |
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
 | result | how a stage ended | `verdict` |
 | working copy | the files that the agents of a task work on | `workspace` |
