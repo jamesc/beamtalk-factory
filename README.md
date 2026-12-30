@@ -1689,6 +1689,7 @@ that, and then the task waits again.
   the agent as data. It can't change what the agent may do or where is pushed.
 - **The review of a bot that you list** is waited for while it is under way, so that the agent gets all of it at once: from the time the bot is asked for a review
   until it has written one, but at most 30 minutes after the push. Then the task goes on, and its page says that the review didn't come. A person's review isn't waited for.
+  On GitHub it is also under way while a check of that bot's app runs, required or not. For a review by GitHub Actions (`github-actions[bot]`) these are all jobs of Actions.
 - **A thread goes to an agent once.** After that you resolve it, or write something more in it, which sends
   it back once more. The agent can't answer there; what it says is in the stage's output. A review that asks for
   changes has to be dismissed or replaced by its author.
@@ -2011,6 +2012,10 @@ issues:
     team: ENG                   # only issues of this team
     setPriority: true           # optional: it may set the priority that an agent proposes
     assignee: ann@acme.example  # optional: who gets an issue that nobody has
+    labels:                     # optional: what the names in the check `issue` stand for
+      size: {group: Item Size}          # the labels of this group
+      area: {prefix: "area: "}          # those that begin with this
+      type: {oneOf: [Bug, Feature]}     # these
 ```
 
 Create the key in Linear's settings, under *Security & access*, for this one team, with the permissions to read
@@ -2033,6 +2038,9 @@ shows only with the first task.
   one that is set, it says so in its message, and the priority stays.
 - **The assignee** only if `assignee` names a person, by mail address or by name as in Linear, and only on an issue that nobody has. An
   agent can't propose one. A duplicate gets neither a priority nor an assignee.
+- **What `labels` is for:** the exit check [`issue`](docs/definition.md#checking-the-issue) can want one label for `size`. How your tracker
+  keeps the sizes stands here, so the definition fits any tracker. A name without an entry is the group with that name. For a tracker without a field for priorities,
+  `priority` can have such an entry too; the priority is then a label.
 - **What Linear didn't take** is said. After a change the service reads the issue again and compares.
 - **A duplicate** is marked, and so closed, only after your yes at the gate: `yes`, `approved` or an answer that the gate
   lists and that begins with yes. The question says which issue is meant. After `ok` or `yes, but …` it asks for a clear answer.
