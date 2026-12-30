@@ -1,0 +1,99 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Where a stage may stand in which the service merges, and which results it has.
+TestCase subclass: MergeRulesTest
+  field: root = nil
+
+  setUp =>
+    self.root := FactoryTreeFixture
+      create: (File absolutePath: "target/bt-test-tmp/merge-" ++ (Uuid v4) asString) unwrap
+    #({"coder", "claude-code"}, {"publisher", PushStep harness}, {"merger", MergeStep harness})
+      do: [:pair |
+        {name, harness} := pair
+        TaskFixture write: harness of: name in: self.root
+      ]
+    TaskFixture write: "claude-code" in: self.root
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    self
+
+  /// The problems if `worker` does the work before, with `more` at the stage that merges, and
+  /// with the result `other` beside `merged`.
+  problems: worker more: more other: other =>
+    lines := #(
+      "blueprint:",
+      "  worker: foreman",
+      "  start: \{to: code}",
+      "  stages:",
+      "    code:",
+      "      worker: coder",
+      "      prompt: Do it.",
+      "      x-willow: \{checkAs: commits}",
+      "      to: [\{stage: push, when: Done., x-willow: \{result: done}}]",
+      "    push:",
+      "      worker: {worker}",
+      "      prompt: Push it.",
+      "      to:",
+      "        - \{stage: ship, when: Yes., x-willow: \{result: pushed}}",
+      "        - \{stage: end, when: No., x-willow: \{result: declined}}",
+      "        - \{stage: code, when: It was not., x-willow: \{result: not-pushed}}",
+      "    ship:",
+      "      worker: merger",
+      "      prompt: Merge it."
+    ) ++ more
+      ++ #(
+        "      to:",
+        "        - \{stage: end, when: Yes., x-willow: \{result: merged}}",
+        "        - \{stage: code, when: No., x-willow: \{result: {other}}}"
+      )
+    FactoryTreeFixture
+      write: self.root
+      file: "factory.yaml"
+      text: TaskFixture factoryYaml ++ (FactoryTreeFixture lines: lines)
+    tree := FactoryLoader read: self.root
+    factory := (FactoryResolver resolve: tree) unwrap
+    written := FactoryCheck blueprintIn: tree
+    self assert: (MergeStep problemsIn: factory) equals: #()
+    (MergeRules problemsIn: factory at: written) ++ (ResultRules problemsIn: factory at: written)
+
+  has: found one: words =>
+    self assert: found size equals: 1
+    {_, why} := found first
+    self assert: (why includesSubstring: words)
+
+  testItFollowsAPushAndHasItsTwoResults =>
+    self assert: (self problems: "publisher" more: #() other: "not-merged") equals: #()
+    self
+      has: (self
+        problems: "publisher"
+        more: #("      x-willow: \{approvals: 1}")
+        other: "not-merged"
+      )
+      one: "does nothing else"
+    found := self problems: "publisher" more: #() other: "fix"
+    self assert: found isNotEmpty
+    self
+      assert: (found anySatisfy: [:p |
+        {_, why} := p
+        why includesSubstring: "not-merged"
+      ]
+      )
+    File deleteAll: "{self.root}/workers/publisher"
+    // One that pushes nothing.
+    found := self problems: "coder" more: #() other: "not-merged"
+    self
+      assert: (found anySatisfy: [:p |
+        {_, why} := p
+        why includesSubstring: "no pull request to merge"
+      ]
+      )
+
+  /// Only the question about a merge needs a build that knows it.
+  testARecordOfAMergeHasItsFormat =>
+    asked :: Dictionary := #{"stage" => "ship", "gate" => "merge", "prompt" => "?"}
+    versions := #(asked, (asked at: "ownMerge" put: true))
+      collect: [:data | (JournalEvent kind: #GateOpened data: data) version]
+    self assert: versions equals: #(1, 28)
