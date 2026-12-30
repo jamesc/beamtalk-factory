@@ -183,6 +183,8 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.click("text='Search, or read from the start'");
   await page.fill("input[type=search]", "just test 1");
   await page.click("main button[type=submit]");
+  // WebKit goes on before the page of the results is there.
+  await page.waitForURL(/[?&]q=just/);
   check("a text is found", (await page.innerText("main")).includes("have “just test 1” in them"));
 
   const { defaultBrowserType, isMobile, ...phone } = playwright.devices["iPhone 13"];
