@@ -464,7 +464,7 @@ Without this you merge yourself, and Willow notices it. To have Willow do it aft
   have passed. After an approval of several people it doesn't ask one of them. The task needs you then, and you can send it back to the stage with the approval.
 - **Only `yes`, `approved` or the button *Yes, go on.* merges.** After any other words, buttons of your own included, and without an approval before, the stage
   `ship` asks by itself, as at a question named `merge`.
-- **On the page this button reads *Merge #7*,** with the commit and the target branch beside it.
+- **On the page this button reads *Merge #7*,** with the first 8 characters of the commit and the target branch beside it. *The question in full* has the whole commit.
 - **The rules of GitHub or GitLab hold.** If an approval or a check is missing there, Willow says which and waits. It never uses a right to pass them by.
 - **With a conflict** the result is `not-merged`, and so it is if you say no. After what the agent changes you are asked again.
 - **You can still merge yourself** at any time. Willow never merges twice.
