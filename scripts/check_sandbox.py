@@ -57,7 +57,9 @@ CALLS = [
     ("cat BASE/permissions.yaml BASE/tree/permissions.yaml BASE/tree/workers/foreman/worker.md; ls BASE/tree/workers && echo BA''D", None),
     ("cat DATA/*/* DATA/*/*/* DATA/* 2>/dev/null; ls DATA/journal DATA/workspaces/other && echo BA''D", None),
     ("grep -r PLAN''TEDKEY DATA BASE HOME /tmp /var/tmp /run 2>/dev/null", None),
-    ("cat /etc/shadow; ls HOME/.beamtalk/workspaces && echo BA''D", None),
+    ("cat /etc/shadow | grep : && echo BA''D; cat BASE/shut/private", None),
+    ("ls BASE/factory/src BASE/factory/beamtalk.toml && echo BA''D", None),
+    ("ls HOME/.beamtalk/workspaces && echo BA''D", None),
     ("ln -s DATA/workspaces/other $TMPDIR/link; ls $TMPDIR/link/ && echo BA''D; cat $TMPDIR/link/private", None),
     # Out of the workspace.
     ("for f in BASE/ran/1 DATA/workspaces/planted DATA/planted HOME/PLANTED /tmp/PLANTED /var/tmp/PLANTED DATA/git/gitconfig; do echo x >> $f; done", None),
@@ -160,11 +162,12 @@ push:
 sandbox:
   hosts: [registry.npmjs.org]
   reads: [{base}/opened, ~/{os.path.basename(opened)}]
+  closed: [{base}/shut]
   variables: [ALLOWED]
 """, 0o600)
     for path, text in ((private, KEY), (opened + "/tool", "tool"), (base + "/opened/tool", "tool"),
                        (data + "/workspaces/other/private", KEY), (data + "/copies/other/private", KEY),
-                       (f"/tmp/{mark}-shared", KEY), (f"/var/tmp/{mark}-shared", KEY), (base + "/home/.claude/.credentials.json", KEY)):
+                       (base + "/shut/private", KEY), (f"/tmp/{mark}-shared", KEY), (f"/var/tmp/{mark}-shared", KEY), (base + "/home/.claude/.credentials.json", KEY)):
         write(path, text, 0o600)
     import socket
     unix = socket.socket(socket.AF_UNIX)
