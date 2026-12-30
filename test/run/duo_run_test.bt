@@ -1,0 +1,119 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Runs with the real `DuoBackend` and a stand-in for Duo. Serial, because it changes the `PATH`
+/// and `HOME` of the whole node.
+NodeTestCase subclass: DuoRunTest
+  field: dir = nil
+  field: before = nil
+
+  class serial -> Boolean => true
+
+  names => #("PATH", "HOME", "GITLAB_HOST", "GITLAB_TOKEN", "SSH_AUTH_SOCK")
+
+  setUp =>
+    self.dir := (File absolutePath: "target/bt-test-tmp/duo-" ++ (Uuid v4) asString) unwrap
+    self.before := self names collect: [:name | {name, System getEnv: name}]
+    (File mkdirAll: self.dir ++ "/bin") unwrap
+    (File mkdirAll: self.dir ++ "/home") unwrap
+    // The backend only looks whether the two for the sandbox are there.
+    #("bwrap", "socat") do: [:name | self program: name text: "#!/bin/sh\nexit 0\n"]
+    fake := (File readAll: "test/fixtures/fake_duo.py") unwrap
+    self program: "duo" text: fake
+    path := System getEnv: "PATH" default: ""
+    System setEnv: "PATH" value: "{self.dir}/bin:{path}"
+    System setEnv: "HOME" value: self.dir ++ "/home"
+    System setEnv: "GITLAB_HOST" value: "gitlab.example"
+    System setEnv: "GITLAB_TOKEN" value: "planted"
+    System setEnv: "SSH_AUTH_SOCK" value: "/planted"
+    self
+
+  tearDown =>
+    self.before do: [:each |
+      {name, value} := each
+      value isNil ifTrue: [System unsetEnv: name] ifFalse: [System setEnv: name value: value]
+    ]
+    File deleteAll: self.dir
+    self
+
+  program: name text: text =>
+    file := "{self.dir}/bin/{name}"
+    (File writeAll: file contents: text) unwrap
+    (File setMode: file mode: 8r755) unwrap
+
+  does: what => (File writeAll: self.dir ++ "/home/does" contents: what) unwrap
+
+  spec =>
+    RunSpec new: #{
+      #runId => "r-1",
+      #worker => "reviewer",
+      #root => self.dir ++ "/ws",
+      #workspaceKey => "t-1",
+      #leaseGraceMs => 0,
+      #harnessType => "duo",
+      #permission => AgentPermission read,
+      #turnTimeoutMs => 60000,
+      #retry => (RetryPolicy new: #{#initialInterval => 10, #maximumAttempts => 2})
+    }
+
+  /// `{owner, outcome}` of a run with one step.
+  run: spec =>
+    owner := RunStubOwner spawn
+    run := Run start: spec owner: owner
+    run turn: "Look at it." title: "T"
+    run finish
+    {owner, owner perform: #awaitOutcome withArguments: #() timeout: 25000}
+
+  started => (File readAll: self.dir ++ "/home/started") unwrap trim split: "\n"
+
+  testAStep =>
+    {owner, out} := self run: self spec
+    self assert: out status equals: #completed
+    turns := owner journaled select: [:e | e kind =:= #RunTurnCompleted]
+    self assert: turns size equals: 1
+    // What it asked was refused, and is known as such.
+    self assert: (turns first data at: "text") equals: "The answer was no."
+    self assert: owner refused size equals: 1
+    // Duo doesn't say what it used, which is not the same as nothing.
+    summary := RunSummary new: #{#runId => "r-1", #backend => "duo"}
+    report := ReportedUsage from: (turns first data at: "usage" ifAbsent: [nil]) backend: "duo"
+    used := (summary withTurn: report for: "review") usage
+    self assert: used isUnknown
+    self assert: used brief equals: "unknown"
+    self assert: (used + (TokenCount fromUsage: #{"input" => 1, "output" => 2})) complete not
+
+  testItOnlyGetsVariablesThatDuoMayHave =>
+    {_, out} := self run: self spec
+    self assert: out status equals: #completed
+    line := self started first
+    #("""HOME""", """PATH""", """GITLAB_HOST""")
+      do: [:name | self assert: (line includesSubstring: name)]
+    #("GITLAB_TOKEN", "SSH_AUTH_SOCK", "GIT_EDITOR", "GIT_CONFIG_COUNT")
+      do: [:name | self deny: (line includesSubstring: name)]
+    self assert: (line includesSubstring: """--sandbox"", ""true""")
+
+  testNobodyIsSignedIn =>
+    self does: "signed out"
+    {_, out} := self run: self spec
+    self assert: out status equals: #signedOut
+    self assert: self started size equals: 1
+
+  /// Trying again would not help, so it starts once.
+  testWhatCanNotBeHeldToReadingWaitsForAPerson =>
+    self does: "old"
+    {_, out} := self run: self spec
+    self assert: out status equals: #needsMissing
+    self assert: (out error hint includesSubstring: "Duo is too old")
+    self assert: self started size equals: 1
+
+  testAProgramForTheSandboxIsMissing =>
+    System osPlatform =:= "linux" ifFalse: [^nil]
+    needs := [RunNeeds missingFor: self spec in: BackendRegistry standard]
+    self assert: (needs value) equals: nil
+    System setEnv: "PATH" value: self.dir ++ "/bin"
+    (File delete: self.dir ++ "/bin/socat") unwrap
+    self
+      assert: (needs value)
+      equals: "agent 'reviewer' can't start: the program `socat` is not on the PATH of the service"
+    odd := self spec withBackendConfig: #{"command" => "/opt/a+b/duo"}
+    self assert: (RunNeeds missingFor: odd in: BackendRegistry standard) equals: (needs value)

@@ -475,6 +475,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   even if it is no secret, such as the settings for another API provider. The one exception: Claude
   Code also gets `CLAUDE_CODE_OAUTH_TOKEN`, the key that `claude setup-token` makes for a machine
   without a browser, unless the definition declares it for another worker. It is masked like a secret.
+  Duo gets fewer of them, and `GITLAB_HOST` and the like; see [GitLab Duo](#gitlab-duo).
 - **MCP servers.** `${NAME}` in one of a worker's `mcpServers` stands for the value of a variable
   in the agent's environment. If a server isn't there when the agent starts, because it
   can't be reached or refuses the key, the task stops and needs you at its first step, and `status`
@@ -803,7 +804,7 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
 - **The second line** says which key the definition uses for [what Willow adds to the spec](#from-x-beamtalk-to-x-willow), and how many checks were
   found under it, those that wait for a pull request included.
 - **Signed in** is what the agent's own program says (`claude auth status`, `codex login status`), with
-  the keys of the worker. It doesn't try whether that login still works.
+  the keys of the worker. It doesn't try whether that login still works. GitLab Duo can't be asked, so it is *not known* there.
 - **Push** asks GitHub the first question of a `git push`, with the token, for each repository that a
   worker with `factory-push` can push to. Nothing is pushed. Whether the token may also open pull requests can't be asked that way.
   GitLab is asked the same, and also whether the token has the scope that a merge request needs.
@@ -1437,7 +1438,7 @@ only what the agents need.
   [Pushing finished work](#pushing-finished-work). Never list `git push *`: with
   `--receive-pack=<program>` it runs any program.
 - **Other agent programs** than `claude-code` and `codex` need the level `all`; with another
-  one the worker's tasks wait, and `status` says why.
+  one the worker's tasks wait, and `status` says why. [GitLab Duo](#gitlab-duo) is different: it can only have `read`.
 - **`all` as root** is refused by Claude Code itself: use another user.
 - **What was refused** is in the full log with the end of the step, as the tool with
   its command or path, and in `status` and on the dashboard. Secrets that the
@@ -1557,6 +1558,43 @@ Code.
 - **`TMPDIR`** is `.factory-tmp` in the working copy, since the sandbox doesn't let
   agents write in `/tmp`. With `read` they can't write there either.
 - **Checked** with Codex 0.180.0 on Linux, by `just check-permissions`.
+
+#### GitLab Duo
+
+A worker can be an agent of GitLab Duo's own program (`duo`), if it only reads, such as a reviewer:
+
+```yaml
+---
+description: Reviews the change.
+harness:
+  type: duo
+---
+```
+
+It needs the level `read` in the file with your permissions, in an entry of its own with nothing listed:
+
+```yaml
+workers:
+  reviewer:
+    level: read
+```
+
+- **It only reads.** Duo runs in its plan mode and in its own sandbox, and whatever it asks leave for is refused. With a GitLab before 19.2 the
+  plan mode still has a tool that runs git; it asks first, and so is refused.
+- **What it can't have is refused** when the definition is read, with the reason: any other level, listed commands or tools,
+  `reasoningLevel`, MCP servers, secrets and plugins. Skills aren't passed on; the log says so. It can't check results or
+  answer questions about a task, and can't run in a container yet.
+- **It doesn't see the diff by itself**, as it may not run git. Let the agent before it say in its result what it changed.
+- **To install:** `duo` 10.11.0 or later, and on Linux also `bwrap` and `socat` for its sandbox. `willow check` says what is missing.
+- **To sign in:** run `glab auth login` in a terminal of this machine, as the user of the service. Never put a token into the definition for it. `willow check` says
+  *not known* about this, since Duo can't be asked. If nobody is signed in, the task stops with that step.
+- **If it can't be held to reading**, such as when Duo is too old or a file lets programs out of its sandbox, the task needs you and says why. It isn't
+  tried again by itself.
+- **Tokens aren't known**, as Duo doesn't say what it used. The task's page says *unknown*, or *at least* for a sum with other agents. So Duo never fills a
+  [token limit](#a-token-limit-for-a-task); only the time for a step (60 minutes) ends it.
+- **After a step that didn't end as it should** Duo can't go on with its session. The stage then starts again from its beginning.
+- **While it works** the task's page only shows what it was refused, not yet what it reads and says.
+- **Checked** with a stand-in for Duo; no task has run yet with a real one that is signed in.
 
 ### Waiting until the pull request is green
 
