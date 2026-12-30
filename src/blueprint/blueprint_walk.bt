@@ -135,6 +135,10 @@ typed Value subclass: BlueprintWalk
   /// All answers at gates so far, each as `{stage, attempt, answer}`, the oldest first.
   field: told :: List(Tuple(String, Integer, GateAnswer)) = #()
   field: choice :: RoutingChoice | Nil = nil
+  /// The result that waits for the approval of a person, or nil; see "Approvals".
+  field: approving :: String | Nil = nil
+  /// Those who have said yes there so far, if it takes several.
+  field: agreed :: List(GateAnswer) = #()
   field: refused :: Integer = 0
   field: refusal :: String | Nil = nil
 
@@ -275,6 +279,12 @@ typed Value subclass: BlueprintWalk
       |> withGateEvent: event eventId
       |> withGateReason: (d at: "reason" ifAbsent: [nil])
       |> withGateSaysClosed: (d at: "closed" ifAbsent: [false]) =:= true
+      // Not there if the same is asked again, as of a pull request that is no longer green.
+      |> withApproving: ((d at: "verdict" ifAbsent: [nil]) match: [
+        name :: String -> name;
+        _ -> self approving
+      ]
+      )
 
   /// Whether the entry checks of `stage` come before anything else.
   isEntering -> Boolean => self.place =:= #entering
@@ -538,17 +548,27 @@ typed Value subclass: BlueprintWalk
     names := self gates collect: [:g :: GateSpec | g name]
     at := (1 to: names size) detect: [:i | (names at: i) =:= answer gate] ifNone: [nil]
     at isNil ifTrue: [^self foreign]
-    kept := self.answers add: answer
-    self withoutQuestion
+    g := self gates at: at
+    said := self withTold: (self told add: {self stageName, self attempt, answer})
+    (Approvals needsMore: answer at: g agreed: self agreed)
+      ifTrue: [^said withAgreed: (self agreed add: answer)]
+    isYes := g approvals notNil and: [Approvals isYes: answer answer at: g]
+    // Only the last yes was the answer to the question; the others stand with it.
+    kept := (isYes ifTrue: [self.answers ++ self agreed] ifFalse: [self.answers]) add: answer
+    said withoutQuestion
       |> withPlace: #done
       |> withPassed: at
       |> withAnswers: kept
-      |> withTold: (self told add: {self stageName, self attempt, answer})
+      |> withApproving: self approving
+      |> withAgreed: (isYes ifTrue: [#()] ifFalse: [self agreed])
+      |> withChoice: (self choiceBy: answer at: g)
       |> decidedHere
 
   /// If a person's answer has led to a verdict with checks of its own, these are run before it
   /// counts. The result itself was looked at before the gate.
   decidedHere -> BlueprintWalk =>
+    // What waited for an approval has passed its checks before that.
+    self approving isNil ifFalse: [^self]
     (self outcome hasVerdicts and: [self.passed > 0]) ifFalse: [^self]
     here := self outcome verdictHere
     (here isNil or: [here checks isEmpty and: [here pullRequestCheck isNil]]) ifTrue: [^self]
@@ -562,6 +582,8 @@ typed Value subclass: BlueprintWalk
 
   withoutQuestion -> BlueprintWalk =>
     self withChoice: nil
+      |> withApproving: nil
+      |> withAgreed: #()
       |> withRefused: 0
       |> withRefusal: nil
       |> withPassed: 0
@@ -882,7 +904,7 @@ typed Value subclass: BlueprintWalk
       #review => self review,
       #verdict => self verdict,
       #decided => self decided,
-      #choice => self.choice,
+      #choice => self choiceOfVerdict,
       #push => self push,
       #gatePassed => self gatePassed
     }
@@ -1106,6 +1128,7 @@ typed Value subclass: BlueprintWalk
     self takeVerdict
 
   takeVerdict -> Decision | Nil =>
+    self approving isNil ifFalse: [^self takeApproved]
     here := self outcome verdictHere
     here isNil ifTrue: [
       known := self verdict
@@ -1120,14 +1143,174 @@ typed Value subclass: BlueprintWalk
       ifTrue: ["the verdict `{here name}`"]
       ifFalse: ["the verdict `{here name}`: {chosen reason}"]
     to := here stage
-    to isNil ifFalse: [^TakeTransition from: self origin to: to reason: reason]
+    to isNil ifFalse: [
+      approval := self approvalOf: here
+      ^approval isNil
+        ifTrue: [TakeTransition from: self origin to: to reason: reason]
+        ifFalse: [self askApproval: approval of: here name reason: nil]
+    ]
     opened := (self gateNamed: (here gate ifNil: [""])) ifNil: [^nil]
-    OpenGate
-      stage: self stageName
-      gate: opened name
-      prompt: (self promptOf: opened)
-      reason: (here when ifNil: [reason])
-      aboutResult: false
+    OpenGate new: #{
+      #stage => self stageName,
+      #gate => opened name,
+      #prompt => (self promptOf: opened),
+      #reason => (here when ifNil: [reason])
+    }
+
+  // --- Approvals ---
+  // A gate with `approvals` opens once a result has led on, after all checks. `approving` is that
+  // result. A stage without results asks as at any gate without `when`, after its other gates.
+
+  /// The gate at which a person has to approve that the work goes the way of `v`, or nil. What goes
+  /// back with mistakes needs no yes, nor what ends the task where another result would lead on.
+  approvalOf: v :: StageVerdict -> GateSpec | Nil =>
+    s := self stageAt: self stageName
+    g := (Approvals gateOf: s) ifNil: [^nil]
+    all := s result match: [
+      r :: StageResult -> r verdicts;
+      _ -> ^nil
+    ]
+    isReviewed := (ResultWays formOf: s) match: [
+      form :: ResultForm -> form gives =:= #findings;
+      _ -> false
+    ]
+    returns := [:each :: StageVerdict |
+      isReviewed and: [ResultWays returnsFindings: each among: all]
+    ]
+    ((ResultWays is: v openedBy: g name) or: [returns value: v]) ifTrue: [^nil]
+    leadsOn := all anySatisfy: [:each :: StageVerdict |
+      each gate isNil and: [
+        each onlyAfter isEmpty
+          and: [each after isNil and: [(returns value: each) not and: [(self endsTask: each) not]]]
+      ]
+    ]
+    ((self endsTask: v) and: [leadsOn]) ifTrue: [nil] ifFalse: [g]
+
+  /// Whether nothing comes after `v`. A stage that only writes to the issue doesn't count.
+  endsTask: v :: StageVerdict -> Boolean =>
+    (self graph holderOf: self scope) isNil ifFalse: [^false]
+    to := v stage ifNil: [^false]
+    (self scope stage: to) match: [
+      s :: Stage ->
+        s issueWrite notNil and: [
+          s worker =:= TrackerStep ownWorker
+            and: [s to allSatisfy: [:e :: EdgeSpec | e stage =:= "end"]]
+        ];
+      _ -> to =:= "end"
+    ]
+
+  askApproval: g :: GateSpec of: verdict :: String | Nil reason: why :: String | Nil -> Decision =>
+    OpenGate new: #{
+      #stage => self stageName,
+      #gate => g name,
+      #prompt => (self promptOf: g),
+      #reason => why,
+      #verdict => verdict
+    }
+
+  /// What the answer at `g` alone decides, so that no agent has to read it, or nil.
+  choiceBy: answer :: GateAnswer at: g :: GateSpec -> RoutingChoice | Nil =>
+    s := self stageAt: self stageName
+    ((Approvals isPlain: g at: s) and: [Approvals isDrop: answer answer])
+      ifTrue: [^RoutingChoice key: "drop" reason: "the task was dropped"]
+    (self approving notNil and: [g approvals notNil and: [Approvals isYes: answer answer at: g]])
+      ifTrue: [RoutingChoice key: "yes" reason: "it was approved"]
+      ifFalse: [nil]
+
+  /// As `StageOutcome` reads it: a yes takes the result that waited for it.
+  choiceOfVerdict -> RoutingChoice | Nil =>
+    chosen := self.choice
+    held := self approving
+    (chosen isNil or: [held isNil]) ifTrue: [^chosen]
+    chosen key =:= "yes" ifTrue: [^chosen withKey: "verdict:{held}"]
+    (chosen key startsWith: "verdict:") ifTrue: [chosen] ifFalse: [nil]
+
+  /// Where the answer to the approval leads, or nil if an agent has to read it first.
+  takeApproved -> Decision | Nil =>
+    chosen := self.choice
+    chosen isNil ifTrue: [^nil]
+    taken := self choiceOfVerdict
+    taken isNil ifTrue: [^self followAnswer: chosen]
+    v := self outcome verdictHere
+    to := v isNil ifTrue: [nil] ifFalse: [v stage]
+    to isNil ifTrue: [^nil]
+    TakeTransition from: self origin to: to reason: "the verdict `{taken name}`: {chosen reason}"
+
+  /// What `answerOptions` stand for, or nil for any other choice.
+  followAnswer: chosen :: RoutingChoice -> Decision | Nil =>
+    chosen key match: [
+      "again" ->
+        TakeTransition
+          from: self origin
+          to: self stageName
+          reason: "it was not approved: {chosen reason}";
+      // At a part, `end` would only end the part.
+      "drop" ->
+        (self graph holderOf: self scope) isNil
+          ifTrue: [TakeTransition from: self origin to: "end" reason: chosen reason]
+          ifFalse: [FinishTask new];
+      "stay" -> self stay: chosen;
+      _ -> nil
+    ]
+
+  stay: chosen :: RoutingChoice -> Decision | Nil =>
+    g := (Approvals gateOf: (self stageAt: self stageName)) ifNil: [^nil]
+    what := g yesIs isNil ifTrue: ["the button"] ifFalse: ["the merge"]
+    self
+      askApproval: g
+      of: self approving
+      reason: "The last answer changes nothing, and only {what} counts as a yes. {chosen reason}"
+
+  /// The gate with `approvals` at which a person has just answered, if the service has something to
+  /// decide there, or nil.
+  approvalPassed -> GateSpec | Nil =>
+    (self.place =:= #done and: [self.passed > 0]) ifFalse: [^nil]
+    g := self gates at: self.passed
+    s := self stageAt: self stageName
+    (g approvals notNil and: [self approving notNil or: [Approvals isPlain: g at: s]])
+      ifTrue: [g]
+      ifFalse: [nil]
+
+  /// What the words of a person at `g` can mean, for the scope's worker.
+  answerOptions: g :: GateSpec -> List(RoutingOption) =>
+    s := self stageAt: self stageName
+    held := self approving
+    isYes := Approvals isYes: self.answers last answer at: g
+    ways := held isNil
+      ifTrue: [self edgeOptions]
+      ifFalse: [
+        #(
+          RoutingOption
+            key: "yes"
+            condition: "The person agrees, also with a remark or a small wish such as another name. The work goes on, and the next stages get these words."
+        )
+      ]
+    isYes ifTrue: [^ways]
+    agrees := (Approvals isStrict: g)
+      ifTrue: [
+        #(
+          RoutingOption
+            key: "stay"
+            condition: "The person agrees and wants nothing changed. That is not the yes yet, so they are asked again."
+        )
+      ]
+      ifFalse: [ways]
+    others := (Approvals isPlain: g at: s)
+      ifTrue: [
+        #(
+          RoutingOption
+            key: "again"
+            condition: "The person wants something changed or done in another way. The stage does its work again, with these words.",
+          RoutingOption key: "drop" condition: "The person drops the task. It ends then."
+        )
+      ]
+      ifFalse: [
+        free := ResultWays of: s behind: nil
+        self outcome verdictOptions reject: [:o :: RoutingOption |
+          free anySatisfy: [:v :: StageVerdict | o key =:= "verdict:{v name}"]
+        ]
+      ]
+    agrees ++ others
 
   /// The agent says it once more, or a person has to look.
   askAgain: why :: String -> Decision =>
@@ -1162,17 +1345,42 @@ typed Value subclass: BlueprintWalk
     asked := said isNil ifTrue: [""] ifFalse: [said questionText]
     doubt := self review doubt
     view := doubt isNil ifTrue: [""] ifFalse: ["The foreman checked the result and says:\n{doubt}"]
-    own := BlueprintPrompt paragraphs: #(gate prompt, asked, view)
+    own := BlueprintPrompt paragraphs: #(
+      gate prompt,
+      asked,
+      view,
+      self passedBefore: gate,
+      Approvals countAt: gate agreed: self agreed
+    )
     line := self taskIssue lineAt: gate
     line isNil ifTrue: [own] ifFalse: ["{own}\n\n{line}"]
 
-  /// Why `answer` can't be taken at the gate that is open, as it is not clear whether an issue
-  /// should be marked as a duplicate, or nil.
-  unclear: answer :: String -> String | Nil =>
+  /// The commands that have passed, for a person who is asked to approve, or "".
+  passedBefore: gate :: GateSpec -> String =>
+    gate approvals isNil ifTrue: [^""]
+    wanted := (ResultWays checksOf: (self stageAt: self stageName)) flatMap: [:each |
+      {_, checks} := each
+      checks collect: [:c :: ExitCheck | c run]
+    ]
+    passed := (self.checked select: [:c :: CheckResult | c hasPassed and: [wanted includes: c run]])
+      collect: [:c :: CheckResult | "`{c run}`"]
+    passed isEmpty ifTrue: [""] ifFalse: ["Passed: {passed unique join: ", "}."]
+
+  /// Why `given` can't be taken at the gate that is open, or nil: it is not clear whether an issue
+  /// should be marked as a duplicate, or it is no yes at an approval.
+  unclear: given :: GateAnswer -> String | Nil =>
+    answer := given answer
     self.place =:= #judging ifTrue: [^self outcome unclearAboutResult: answer]
     self.place =:= #gate ifFalse: [^nil]
     found := self gates detect: [:g :: GateSpec | g name =:= self.gate] ifNone: [^nil]
-    self taskIssue unclear: answer at: found
+    (Approvals problemOf: given at: found agreed: self agreed)
+      ifNil: [self taskIssue unclear: answer at: found]
+
+  /// Whether the open question stays open after `given`, as others have to say yes too.
+  needsMore: given :: GateAnswer -> Boolean =>
+    self.place =:= #gate ifFalse: [^false]
+    found := self gates detect: [:g :: GateSpec | g name =:= given gate] ifNone: [^false]
+    Approvals needsMore: given at: found agreed: self agreed
 
   /// What to tell a person whose `answer` is a question, or nil if it counts as an answer. That
   /// is so at each gate that wants words and no decision, and for an answer that the gate lists.
@@ -1194,6 +1402,10 @@ typed Value subclass: BlueprintWalk
   decidesAt: gate :: GateSpec -> String | Nil =>
     only := self taskIssue decidesAt: gate
     only isNil ifFalse: [^only]
+    gate approvals isNil ifFalse: [
+      yes := gate yesIs isNil ifTrue: ["a yes"] ifFalse: ["the merge"]
+      ^"{yes}, or what has to change, or that the task is dropped"
+    ]
     listed := BlueprintCodec answersOf: gate
     listed isEmpty ifTrue: [^nil]
     "it lists the answers {(listed collect: [:a :: String | "'{a}'"]) join: ", "}"
@@ -1283,18 +1495,20 @@ typed Value subclass: BlueprintWalk
     ]
 
   follow: chosen :: RoutingChoice -> Decision =>
+    answered := self approvalPassed isNil ifTrue: [nil] ifFalse: [self followAnswer: chosen]
+    answered isNil ifFalse: [^answered]
     opened := chosen isGate
       ifTrue: [self gateNamed: chosen name]
       ifFalse: [chosen key =:= "none" ifTrue: [self openGate] ifFalse: [nil]]
     opened isNil
       ifTrue: [TakeTransition from: self origin to: chosen name reason: chosen reason]
       ifFalse: [
-        OpenGate
-          stage: self stageName
-          gate: opened name
-          prompt: (self promptOf: opened)
-          reason: (chosen isGate ifTrue: [chosen reason] ifFalse: [nil])
-          aboutResult: false
+        OpenGate new: #{
+          #stage => self stageName,
+          #gate => opened name,
+          #prompt => (self promptOf: opened),
+          #reason => (chosen isGate ifTrue: [chosen reason] ifFalse: [nil])
+        }
       ]
 
   /// What a person is asked now, or nil.
@@ -1359,6 +1573,8 @@ typed Value subclass: BlueprintWalk
     self gatesLeft detect: [:g :: GateSpec | g when isNil] ifNone: [nil]
 
   options -> List(RoutingOption) =>
+    approval := self approvalPassed
+    approval isNil ifFalse: [^self answerOptions: approval]
     self outcome hasVerdicts ifTrue: [^self outcome verdictOptions]
     judged := self gatesLeft takeWhile: [:g :: GateSpec | g when notNil]
     gates := judged collect: [:g :: GateSpec |

@@ -1,0 +1,174 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Approvals — what `approvals` in a definition means: a question that a person always gets, after
+/// everything else in a stage.
+///
+/// **In a task** each approval is a gate, see `into:`. That of a stage with only `approvals: 1`
+/// gets words and buttons of the service. A gate without `when` on a stage with results is an
+/// approval of one person, as nothing else could open it.
+///
+/// **What an answer does,** if the definition has no ways of its own for the answers:
+///
+/// - a yes goes where the result of the stage leads;
+/// - with anything else the stage does its work again;
+/// - the task can be dropped.
+///
+/// `BlueprintWalk` decides that; see "Approvals" there.
+///
+/// ## Examples
+/// ```beamtalk
+/// Approvals into: Scope new // => Scope new
+/// ```
+typed Object subclass: Approvals
+
+  class yes -> String => "Yes, go on."
+
+  class drop -> String => "Drop the task."
+
+  class outputs -> String =>
+    "With a yes the task goes on. With anything else this stage does its work again, with your words. Or drop the task."
+
+  // --- As gates ---
+
+  /// `scope` with each approval as a gate. One without any stays as it is.
+  class into: scope :: Scope -> Scope =>
+    stages := scope stages collect: [:s :: Stage |
+      s scope match: [
+        inner :: Scope -> self opened: (s withScope: (self into: inner));
+        _ -> self opened: s
+      ]
+    ]
+    scope withStages: stages
+
+  /// `s` alone. `approvals` stays at the stage, which says that the gate is the service's own.
+  class opened: s :: Stage -> Stage =>
+    count := s approvals
+    count isNil ifTrue: [^s withGates: (s gates collect: [:g :: GateSpec | self asked: g at: s])]
+    names := s gates collect: [:g :: GateSpec | g name]
+    own := GateSpec new: #{
+      #name => ((names includes: "approval") ifTrue: ["approval-of-{s name}"] ifFalse: ["approval"]
+      ),
+      #prompt => "`{s name}` is done. May the task go on?",
+      #outputs => self outputs,
+      #answers => #(self yes, self drop),
+      #approvals => count
+    }
+    s withGates: (s gates add: own)
+
+  /// With a button for the yes, if the yes is no merge.
+  class asked: g :: GateSpec at: s :: Stage -> GateSpec =>
+    count := g approvals ifNil: [(self isAlways: g at: s) ifTrue: [1] ifFalse: [nil]]
+    count isNil ifTrue: [^g]
+    hasYes := g yesIs notNil or: [g answers anySatisfy: [:a :: String | self isYes: a at: g]]
+    more := hasYes ifTrue: [#()] ifFalse: [#(self yes)]
+    last := (g answers isEmpty and: [s result notNil and: [(self hasWaysOf: g at: s) not]])
+      ifTrue: [#(self drop)]
+      ifFalse: [#()]
+    g withApprovals: count |> withAnswers: more ++ g answers ++ last
+
+  class isAlways: g :: GateSpec at: s :: Stage -> Boolean =>
+    s result match: [
+      r :: StageResult ->
+        g when isNil and: [(r verdicts anySatisfy: [:v :: StageVerdict | v gate =:= g name]) not];
+      _ -> false
+    ]
+
+  /// That of `s` in a task, or nil.
+  class gateOf: s :: Stage -> GateSpec | Nil =>
+    s gates detect: [:g :: GateSpec | g approvals notNil] ifNone: [nil]
+
+  /// Whether the definition says where the answers at `g` lead.
+  class hasWaysOf: g :: GateSpec at: s :: Stage -> Boolean =>
+    s result match: [
+      r :: StageResult ->
+        r verdicts anySatisfy: [:v :: StageVerdict | ResultWays is: v openedBy: g name];
+      _ -> s approvals isNil
+    ]
+
+  /// Whether the answers at `g` do what the service says.
+  class isPlain: g :: GateSpec at: s :: Stage -> Boolean =>
+    g approvals notNil and: [(self hasWaysOf: g at: s) not]
+
+  // --- Answers ---
+
+  /// Where only the merge is the yes, no words are.
+  class isYes: answer :: String at: gate :: GateSpec -> Boolean =>
+    gate yesIs isNil and: [self saysYes: answer at: gate]
+
+  /// Only these two words, or an answer that the gate itself names and that begins with a yes.
+  class saysYes: answer :: String at: gate :: GateSpec -> Boolean =>
+    text := answer trim lowercase
+    (#("yes", "approved") includes: text) or: [
+      (text matchesRegex: "^yes\\b")
+        and: [gate answers anySatisfy: [:a :: String | a trim lowercase =:= text]]
+    ]
+
+  class isDrop: answer :: String -> Boolean =>
+    answer trim lowercase =:= self drop lowercase
+
+  /// Whether nothing but a button, or the merge, is a yes at `g`.
+  class isStrict: g :: GateSpec -> Boolean =>
+    g yesIs notNil or: [(g approvals ifNil: [1]) > 1]
+
+  /// Why `given` can't be taken at `g`, where `agreed` have said yes so far, or nil.
+  class problemOf: given :: GateAnswer
+      at: g :: GateSpec
+      agreed: agreed :: List(GateAnswer) -> String | Nil =>
+    count := g approvals ifNil: [^nil]
+    g yesIs isNil ifFalse: [
+      words := (given answer lowercase replaceAllRegex: "[^a-z]+" with: " ") trim
+      isBare := words matchesRegex: "^(yes|yep|yeah|y|ok|okay|sure|approve|approved|lgtm|looks good|merge it|merged)$"
+      ^(isBare or: [self saysYes: given answer at: g])
+        ifTrue: ["nothing is done yet, as only the merge counts as the yes here. Merge it, or say what has to change"]
+        ifFalse: [nil]
+    ]
+    (count > 1 and: [self isYes: given answer at: g]) ifFalse: [^nil]
+    (Asker isNamed: given who) ifFalse: [
+      ^"nothing is done yet, as {count} different people have to say yes, and nobody can tell here who you are. Open the page with your Tailscale login and say it there"
+    ]
+    (agreed anySatisfy: [:a :: GateAnswer | a who =:= given who])
+      ifTrue: [
+        "you have said yes already. {count - agreed size} more have to, each a different person"
+      ]
+      ifFalse: [nil]
+
+  /// Whether `given` is a yes after which others are still needed.
+  class needsMore: given :: GateAnswer
+      at: g :: GateSpec
+      agreed: agreed :: List(GateAnswer) -> Boolean =>
+    (self isYes: given answer at: g) and: [agreed size + 1 < (g approvals ifNil: [1])]
+
+  /// How many people are needed and who has said yes, or "".
+  class countAt: g :: GateSpec agreed: agreed :: List(GateAnswer) -> String =>
+    count := g approvals ifNil: [1]
+    count =:= 1 ifTrue: [^""]
+    said := agreed isEmpty
+      ifTrue: ["Nobody has yet."]
+      ifFalse: ["Yes so far: {(agreed collect: [:a :: GateAnswer | a who]) join: ", "}."]
+    "{count} different people have to say yes, each with the button. {said}"
+
+  // --- Who can answer ---
+
+  /// The most people that one approval in `scope` needs, or 0.
+  class mostIn: scope :: Scope | Nil -> Integer =>
+    scope match: [
+      found :: Scope -> found allStages
+        inject: 0
+        into: [:most :s :: Stage |
+          counts := (s gates collect: [:g :: GateSpec | g approvals]) add: s approvals
+          counts inject: most into: [:acc :n | acc max: (n ifNil: [0])]
+        ];
+      _ -> 0
+    ]
+
+  /// Why nobody could end a task of `scope`, as it needs more people than may use the dashboard
+  /// with a name, or nil. One person needs none.
+  class tooFewFor: scope :: Scope | Nil in: settings :: FactorySettings -> String | Nil =>
+    most := self mostIn: scope
+    logins := settings remote match: [
+      r :: RemoteAccess -> r login allowed unique size;
+      _ -> 0
+    ]
+    (most < 2 or: [logins >= most]) ifTrue: [^nil]
+    "an approval needs {most} different people, and FACTORY_REMOTE_LOGINS names {logins}. Without a login nobody can tell who said yes"
