@@ -19,8 +19,8 @@ n-  a stage of another worker, and one with stages of its own
 g-  waits at a gate until a person answers
 c-  its routing turn never ends, so a person has to cancel it in that turn
 h-  is held after three bad choices, and goes on once a person retries it
-x-  its first stage has an entry check, which passes, and an exit check, which fails twice and
-    then passes
+x-  its first stage has an entry check, which passes, and an exit check, which fails twice,
+    each time on a new commit, and then passes
 """
 
 import glob

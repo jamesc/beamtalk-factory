@@ -40,6 +40,7 @@ them, so that you find one from the other.
 | question | what a task asks you | `gate` |
 | entry check | a command that has to pass before the agent of a stage starts | `entryChecks` |
 | exit check | a command that has to pass when the work of a stage is done | `exitChecks` |
+| failure 2 of 3 | the second failure in a row of a stage's exit checks; a check that failed again without a new commit doesn't count. Not *try 2*, which is the second start of a stage | `failure` in `CheckEnded` |
 | the exit check `issue` | whether the task's issue has the labels, the priority and the assignee that the definition asks for; Willow looks itself, with no command | `issue` under `exitChecks` |
 | the exit check `commits` | whether the titles of the task's new commits look as the definition says; Willow looks itself, with no command | `commits` under `exitChecks` |
 | approval | the question at the end of a stage whether the task may go on; it is always asked. Other *questions* are asked only in some cases | `approvals`, `gate` without a condition |
@@ -130,6 +131,13 @@ log is *the log on the page*; *full log* is only what is recorded of the task, a
 While checks run, it says which one and what comes after them: *Entry checks, 2 of 3: `just build` is running, for 1 min. The coder starts
 after them.* An agent's answer to the service is shown as what it means: *Goes on with build*, *Nothing more to do here*, *Asks you first*, *Accepts
 the result*, *Sends it back*, *Leaves it to you* and *Result: done*, with the reason below it. The JSON is only in the full log.
+
+## An instruction
+
+Below each one is how it stands. *Handed to the agent, which hasn't read it yet*, then *Read by the agent of build at 12:03*. If it came too
+late, *The step ended before the agent read this. An agent gets it with the next step*. *Given to: build, verify* if it came with a prompt. While
+Codex or GitLab Duo works it is *Waits until the current step is over, as Codex can't read an instruction in the middle of one*. *Handed*
+and the name of the program only stand there while an agent works, and not while a check runs.
 
 ## The full log
 
