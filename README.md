@@ -441,11 +441,11 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [entry checks](#checks-before-a-stage-begins) have format 10, and those of tasks whose stages have a
   `result` format 12. Files of tasks whose stages wait for a part of the pull request only have format 16, those with
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
-  with `updateBranch` format 20, and with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 21, and with [a draft at first](docs/definition.md#a-draft-at-first) format 22. All
+  with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22, and with [a draft at first](docs/definition.md#a-draft-at-first) format 23. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
-  records of format 9. What the issues of a task are about is in records of format 15. That [Willow asked whether to merge](#let-willow-merge), and what came of it, is in records of format 23. An older build doesn't start with one of those in the journal directory, and says
+  records of format 9. What the issues of a task are about is in records of format 15. That [Willow asked whether to merge](#let-willow-merge), and what came of it, is in records of format 24. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
   the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
