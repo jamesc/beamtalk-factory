@@ -218,7 +218,8 @@ they are: a `StatusJob`, a process of its own for each question, asks them all a
 doesn't answer in time is `#silent` in that status.
 
 **Secrets.** `SecretResolver` is no process, only functions that turn a name into
-its value from the service's environment. An attempt calls them just before it
+its value from the service's environment. A key can be in a variable that is called otherwise than in the definition: `KeyVariables`,
+from `keys` in the permissions, says which. Agents get it by the name in the definition; masks, checks and messages go by the variable. An attempt calls them just before it
 uses the values, so a task and its journal hold names only. `MissingNeeds` looks beforehand which
 of them aren't set, and which programs aren't on the `PATH`; `status` names them all, but a task
 can be started all the same. Just before a run or a check, the task asks the same for that one alone (`RunNeeds`).
@@ -633,7 +634,8 @@ title, the description and the comments (`IssueText`), without the comment that 
 ````
 ```issue
 {"issue": "ENG-7", "seenStatus": "Backlog", "status": "In Progress",
- "seenLabels": ["old"], "addLabels": ["bug"], "removeLabels": [], "duplicateOf": null}
+ "seenLabels": ["old"], "addLabels": ["bug"], "removeLabels": [],
+ "priority": "High", "duplicateOf": null}
 ```
 ````
 
@@ -646,7 +648,8 @@ wrong proposal goes back to the same session with the reason, before the checks 
 stage and needs no event of its own; the third wrong one in a row holds the task. Whether Linear has the status and the labels is only
 known later, and then it is said and hinders nothing else.
 
-**What can be written:** status, labels, a relation "duplicate", and one comment for each task. **What never:** title, description, assignee, a new
+**What can be written:** status, labels, a relation "duplicate", one comment for each task, and if the operator allows it a priority and
+an assignee. **What never:** title, description, a new
 issue or label, or any other issue, apart from the relation, which Linear also shows at the original. The protocol has no
 operation for them. The service sets only a status of an open kind, and changes nothing at all on a closed issue. A
 duplicate needs a clear yes at the gate, in the same visit of the stage; the question names both issues as the service has read them, not as an agent tells it.
@@ -656,6 +659,17 @@ right before it writes. If the status is neither the one seen nor the one wanted
 not as wanted already, all labels are left. Linear's tools for agents show a label of a group as `Issue Type › Feature` and its API
 as `Feature`, so only the last part of a label counts. The outputs say so. What an agent says it has seen can be wrong; then too little is written
 and never too much. Linear has no change under a condition, so a person's change in the moment between reading and writing is overwritten.
+
+**Priority and assignee.** Both are off until the permissions file has `setPriority: true` or `assignee: <person>`. Both are only
+written to an issue that has none, so nothing that a person set is changed. The priority is a name in the proposal, and the tracker says
+which names there are (`priorities`; empty for one without that field). The assignee never comes from an agent: `assignee` is no key of a proposal,
+which is refused with it. The service looks the person up right before it writes, and one that isn't there or isn't clear hinders nothing else. The setting
+is one name now and can become a list of rules under the same key.
+
+**What the tracker took.** `IssueChange` works out what to write, without writing. After a change the job reads the issue again, and only what
+is there then counts as written; the rest is said with what the tracker has instead. If that reading fails, also after the waits below, the
+outputs say that it isn't certain, and nothing is written twice. A job that dies between writing and reading starts over: it finds everything as
+it should be and has nothing to write.
 
 **The key.** `issues: linear: {token, team}` in the operator's permissions file names the variable and the one team. The
 rules are those of the token for pushing: only the service gets it, a definition that names it as a secret is
