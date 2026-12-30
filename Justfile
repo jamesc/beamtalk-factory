@@ -47,6 +47,10 @@ check-server *args:
 check-permissions: build
     python3 scripts/check_permissions.py
 
+# Try to get out of the sandbox of an agent, with the real Claude Code, signed out
+check-sandbox: build
+    python3 scripts/check_sandbox.py
+
 # See that the real CLIs get the MCP servers of a worker, and what happens without one
 check-mcp-servers: build
     python3 scripts/check_mcp_servers.py
