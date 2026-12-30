@@ -103,6 +103,10 @@ typed Value subclass: PushClone
       collect: [:form :: String | (text trim replaceRegex: form with: "\\1") asInteger ifNil: [0]]
     major > 2 or: [major =:= 2 and: [minor >= 38]]
 
+  /// The end of a script: git fails if the rest of what it writes is cut off, which is no error.
+  class uncut -> String =>
+    "read -r code <code; test ""$\{code:-1}"" = 0 || test $(wc -c <""$to"") -ge ""$max"" || exit 1"
+
   /// Copies what the clone has now, and answers the commit that is checked out. This
   /// begins everything anew.
   take -> Result(String, Exception) =>
@@ -176,13 +180,13 @@ typed Value subclass: PushClone
     (File mkdirAll: self.dir ++ "/home")
       ifError: [:e | self raise: #resource_error because: "{self.dir} can't be made: {e message}"]
     (OwnerOnly directory: self.dir)
-    #(self view, self clone) do: [:path |
-      // The template could have hooks in it.
-      self
-        git: #("init", "--quiet", "--bare", "--template=", path)
-        or: "git can't make a repository"
-      self limitMemoryIn: path
-    ]
+    // The template could have hooks in it. Git passes no `-c` on to the programs that it starts for
+    // a fetch, so the rest is in the repository's own file. It writes larger files as they come,
+    // and the others one after the other.
+    done := self
+      gitScript: "for path in ""$1"" ""$2""; do git init --quiet --bare --template= ""$path"" && printf '[core]\n\tbigFileThreshold = 1m\n[pack]\n\tthreads = 1\n' >>""$path/config"" || exit 1; done"
+      with: #(self view, self clone)
+    done succeeded ifFalse: [self no: "git can't make a repository" by: done]
     true
 
   // --- Definitions of a factory ---
@@ -250,8 +254,8 @@ typed Value subclass: PushClone
     (self isInPull: commit) ifTrue: [#added] ifFalse: [#replaced]
 
   /// `{base, files}`: the default branch, and what the commits of the branch up to `commit` change,
-  /// see `changesTo:`. `commit` has to be the last one of the branch at the remote. The agent's
-  /// clone isn't looked at.
+  /// see `changesTo:`. `commit` has to be the last one of the branch at the remote. The
+  /// agent's clone isn't looked at.
   changesAt: commit :: String -> Result(Tuple(String, List(PushedFile)), Exception) =>
     Result tryDo: [
       self check: commit
@@ -260,19 +264,29 @@ typed Value subclass: PushClone
       self pullTip =:= commit
         ifFalse: [self raise: #resource_error because: "the branch has another commit now"]
       range := "refs/heads/base..{commit}"
-      self checkParentsIn: range
-      (self startsOf: commit) do: [:start :: String | self checkTreesOf: start and: range]
+      // Only the parents: the messages may be anything here, as others have commits in the branch.
+      self checkParents: ((self outputOf: #("log", "--format=%P", range)) lines
+        collect: [:line :: String | self parentsIn: line]
+      )
+      starts := self startsOf: commit
+      starts do: [:start :: String | self checkTreesOf: start and: range]
       merged := (self mergedFiles: commit)
         ifNil: [self raise: #argument_error because: "git can't tell what the merge would change"]
-      {base, self changesTo: commit merged: merged}
+      {base, self changesFrom: starts to: commit merged: merged}
     ]
 
   /// Each version of a file that a commit up to `commit` has and the default branch hasn't, also
   /// one that a later commit takes back. Both have been fetched and looked at.
   changesTo: commit :: String -> List(PushedFile) =>
-    self changesTo: commit merged: ((self mergedFiles: commit) ifNil: [#()])
+    self
+      changesFrom: (self startsOf: commit)
+      to: commit
+      merged: ((self mergedFiles: commit) ifNil: [#()])
 
-  changesTo: commit :: String merged: merged :: List(PushedFile) -> List(PushedFile) =>
+  /// `starts` are the last commits that `commit` and the default branch have in common.
+  changesFrom: starts :: List(String)
+      to: commit :: String
+      merged: merged :: List(PushedFile) -> List(PushedFile) =>
     steps := self filesOf: #(
       "log",
       "--format=",
@@ -283,7 +297,7 @@ typed Value subclass: PushClone
       "--no-renames",
       "refs/heads/base..{commit}"
     )
-    (self endsAt: commit merged: merged) ++ steps
+    (self endsFrom: starts to: commit merged: merged) ++ steps
 
   /// What `commit` changes compared to where it left the default branch. If the two have several
   /// last commits in common, that counts for each: compared to one alone, it wouldn't show that an
@@ -295,7 +309,12 @@ typed Value subclass: PushClone
     self endsAt: commit merged: ((self mergedFiles: commit) ifNil: [#()])
 
   endsAt: commit :: String merged: merged :: List(PushedFile) -> List(PushedFile) =>
-    all := (self startsOf: commit) flatMap: [:start :: String |
+    self endsFrom: (self startsOf: commit) to: commit merged: merged
+
+  endsFrom: starts :: List(String)
+      to: commit :: String
+      merged: merged :: List(PushedFile) -> List(PushedFile) =>
+    all := starts flatMap: [:start :: String |
       self filesOf: #("diff", "--raw", "-z", "--no-abbrev", "--no-renames", start, commit)
     ]
     seen :: Dictionary(String, PushedFile) := #{}
@@ -343,9 +362,16 @@ typed Value subclass: PushClone
     baseTip := self tipOf: "refs/heads/base"
     self given: "{tip}\n{baseTip}\n^{commit}\n"
     made := self
-      sh: "prefix=$1; shift; ""$@"" ""$prefix"" <in"
-      with: #("{self.dir}/news", "env") ++ (self settings: "none")
-        ++ #("--git-dir", self clone, "pack-objects", "--quiet", "--revs")
+      gitScript: "prefix=$1; shift; ""$@"" ""$prefix"" <in"
+      with: #(
+        "{self.dir}/news",
+        "git",
+        "--git-dir",
+        self clone,
+        "pack-objects",
+        "--quiet",
+        "--revs"
+      )
     name := made output trim
     (made succeeded and: [AgentClone isCommit: name])
       ifFalse: [self no: "the commits of others can't be packed" by: made]
@@ -576,16 +602,6 @@ typed Value subclass: PushClone
       ifError: [:e | self raise: #resource_error because: "{name} can't be written: {e message}"]
     name
 
-  /// Git passes no `-c` on to the programs that it starts for a fetch, so these are in the
-  /// repository's own file. It writes larger files as they come, and the others one after
-  /// the other.
-  limitMemoryIn: path :: String -> Boolean =>
-    #(#("core.bigFileThreshold", "1m"), #("pack.threads", "1")) do: [:pair |
-      #(name, value) := pair
-      self git: #("--git-dir", path, "config", name, value) or: "git can't set up a repository"
-    ]
-    true
-
   copied -> String => self.dir ++ "/copied"
 
   view -> String => self.dir ++ "/view.git"
@@ -692,8 +708,8 @@ typed Value subclass: PushClone
       "--batch-check=%(objectname) %(objecttype) %(objectsize) %(deltabase)"
     )
     found := self
-      sh: "most=$1; blob=$2; program=$3; shift 3; \{ ""$@""; echo $? > code; } | awk -v most=""$most"" -v blob=""$blob"" ""$program""; end=$?; test $end = 0 || exit $end; exit ""$(cat code)"""
-      with: #(most, blob, program, "env") ++ (self settings: "none") ++ list
+      gitScript: "most=$1; blob=$2; program=$3; shift 3; \{ ""$@""; echo $? > code; } | awk -v most=""$most"" -v blob=""$blob"" ""$program""; end=$?; test $end = 0 || exit $end; exit ""$(cat code)"""
+      with: #(most, blob, program, "git") ++ list
     File delete: "{self.dir}/code"
     known := #(0, PushClone noFit, PushClone tooLarge, PushClone packedAsChange)
     (found abortedFor isNil and: [known includes: found exitCode])
@@ -728,14 +744,9 @@ typed Value subclass: PushClone
         "+refs/heads/offered:refs/heads/fetched"
       )
       or: incomplete
-    start := self run: #("--git-dir", self clone, "merge-base", "refs/heads/base", commit)
-    start exitCode =:= 1 ifTrue: [
-      self mend: "its commit has no history in common with the branch {base} of {self.repository}"
-    ]
-    start succeeded ifFalse: [self no: "git can't read what was fetched" by: start]
-    from := start output trim
-    known := self withFlows: (self flowsAt: #(from, "refs/heads/base"))
-    offer := known offer: commit base: base
+    starts := self startsOf: commit
+    known := self withFlows: (self flowsAt: #(starts first, "refs/heads/base"))
+    offer := known offer: commit base: base from: starts
     // Only now, so that `push:` never takes a commit that was refused.
     self
       git: #("--git-dir", self clone, "update-ref", "refs/heads/offered", commit)
@@ -790,18 +801,12 @@ typed Value subclass: PushClone
   /// repository count.
   writeChangesTo: target :: String -> Result(Boolean, Exception) =>
     Result tryDo: [
-      range := "refs/heads/base...refs/heads/offered"
       // The agent's title is indented, so that it can't pass for the next commit.
-      each := #("log", "--reverse", "-c", "--patch", "--format=commit %H%n    %s%n")
-      #(
-        #("stat", #("diff", "--stat=76", "--stat-count=200"), #(range)),
-        #("patch", #("diff", "--patch"), #(range)),
-        #("commits", each, #("refs/heads/base..refs/heads/offered"))
-      )
-        do: [:row |
-          #(file, how, what) := row
-          self write: how of: what to: "{target}/{file}"
-        ]
+      script := "max=$1; dir=$2; clone=$3\nshow() \{\n  to=$dir/$1; range=$2; shift 2\n  \{\n    git --git-dir ""$clone"" -c core.quotePath=false ""$@"" --no-ext-diff --no-textconv --no-color --no-renames ""$range""\n    echo $? >code\n  } | head -c ""$max"" >""$to"" || exit 1\n  {PushClone uncut}\n}\nboth=refs/heads/base...refs/heads/offered\nshow stat ""$both"" diff --stat=76 --stat-count=200\nshow patch ""$both"" diff --patch\nshow commits refs/heads/base..refs/heads/offered log --reverse -c --patch '--format=commit %H%n    %s%n'"
+      done := self
+        gitScript: script
+        with: #((WorkspaceDiff new limit + 1) asString, target, self clone)
+      done succeeded ifFalse: [self no: "the changes can't be shown" by: done]
       true
     ]
 
@@ -830,8 +835,8 @@ typed Value subclass: PushClone
     args := #("--git-dir", self clone, "-c", "core.quotePath=false") ++ how
       ++ #("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames") ++ what
     done := self
-      sh: "max=$1; to=$2; shift 2; \{ ""$@""; echo $? > code; } | head -c ""$max"" > ""$to"" && if test $(wc -c < ""$to"") -lt ""$max""; then exit ""$(cat code)""; fi"
-      with: #(max, path, "env") ++ (self settings: "none") ++ args
+      gitScript: "max=$1; to=$2; shift 2; \{ ""$@""; echo $? >code; } | head -c ""$max"" >""$to"" || exit 1; {PushClone uncut}"
+      with: #(max, path, "git") ++ args
     done succeeded ifFalse: [self no: "the changes can't be shown" by: done]
     true
 
@@ -926,7 +931,8 @@ typed Value subclass: PushClone
     )
     base
 
-  offer: commit :: String base: base :: String -> PushOffer =>
+  /// `starts` are the last commits that it has in common with the default branch.
+  offer: commit :: String base: base :: String from: starts :: List(String) -> PushOffer =>
     range := "refs/heads/base..{commit}"
     count := (self
       git: #("--git-dir", self clone, "rev-list", "--count", range)
@@ -938,11 +944,25 @@ typed Value subclass: PushClone
     count > self.limits commits ifTrue: [
       self mend: "it has {count} commits that {base} hasn't; the service pushes at most {self.limits commits}"
     ]
-    self checkParentsIn: range
-    // `endsAt:` compares with each of them.
-    (self startsOf: commit) do: [:each :: String | self checkTreesOf: each and: range]
+    commits := self commitsOf: range
+    // The checks below see only what is in this list.
+    (commits size =:= count and: [
+      commits allSatisfy: [:each |
+        {id, _, _, _} := each
+        AgentClone isCommit: id
+      ]
+    ]
+    ) ifFalse: [self no: "git doesn't list each of its commits once"]
+    self
+      checkParents: (commits collect: [:each |
+        {_, parents, _, _} := each
+        parents
+      ]
+      )
+    // `endsFrom:to:` compares with each of them.
+    starts do: [:each :: String | self checkTreesOf: each and: range]
     raw := #("--raw", "-z", "--no-abbrev", "--no-renames")
-    final := self endsAt: commit
+    final := self endsFrom: starts to: commit merged: ((self mergedFiles: commit) ifNil: [#()])
     // `-c` lists what a merge has that none of its parents has.
     touched := self filesOf: #("log", "--format=", "-c") ++ raw ++ #(range)
     notes := self notesOf: final ++ touched
@@ -951,11 +971,20 @@ typed Value subclass: PushClone
     paths := final inject: #{} into: [:acc :f :: PushedFile | acc at: f path put: true]
     gone := (touched inject: #{} into: [:acc :f :: PushedFile | acc at: f path put: true]) keys
       reject: [:path | paths includesKey: path]
-    messages := self messagesOf: #(range)
+    messages := self messagesIn: commits
     known := self knownTo: "refs/heads/base" upTo: commit
     // Git goes by the parents, whatever a message says.
-    described := self messagesOf: #("--no-merges", range) without: known
-    self checkSecretsIn: range and: notes keys ++ messages ++ (self peopleOf: range)
+    described := self
+      messagesIn: (commits reject: [:each |
+        {id, parents, _, _} := each
+        parents size > 1 or: [known includes: id]
+      ]
+      )
+    people := commits flatMap: [:each |
+      {_, _, those, _} := each
+      those
+    ]
+    self checkSecretsIn: range and: notes keys ++ messages ++ people
     named := [:path :: String |
       PushedFile new: #{
         #how => "-",
@@ -1055,13 +1084,40 @@ typed Value subclass: PushClone
       |> collect: [:m :: String | m trim]
       |> reject: [:m :: String | m isEmpty]
 
-  /// The same without those of the commits `known`.
-  messagesOf: range :: List(String) without: known :: List(String) -> List(String) =>
-    known isEmpty ifTrue: [^self messagesOf: range]
-    all := self partsOf: #("log", "--reverse", "--topo-order", "--format=%H %B%x00") ++ range
-    (all collect: [:part :: String | part trim])
-      |> reject: [:part :: String | known includes: (part take: 40)]
-      |> collect: [:part :: String | (part drop: 40) trim]
+  /// `{id, parents, people, message}` of each commit in `range`, in the same order. The people are
+  /// the names and addresses of the author and the committer.
+  commitsOf: range :: String -> List(Tuple(String, List(String), List(String), String)) =>
+    format := "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x00"
+    parts := (self outputOf: #("log", "--reverse", "--topo-order", format, range))
+      split: (String fromCodePoint: 0)
+    found :: List(Tuple(String, List(String), List(String), String)) := #()
+    fields :: List(String) := #()
+    // Each has seven, and a line end after the last NUL.
+    parts do: [:part :: String |
+      fields := fields add: part
+      fields asArray match: [
+        #[id, parents, a, b, c, d, message] -> [
+          found := found addFirst: {
+            id trim,
+            self parentsIn: parents,
+            #(a, b, c, d) reject: [:p | p isEmpty],
+            message trim
+          }
+          fields := #()
+        ] value;
+        _ -> nil
+      ]
+    ]
+    found reversed
+
+  parentsIn: line :: String -> List(String) =>
+    (line split: " ") reject: [:p :: String | p isEmpty]
+
+  messagesIn: commits :: List(Tuple(String, List(String), List(String), String)) -> List(String) =>
+    commits collect: [:each |
+      {_, _, _, message} := each
+      message
+    ]
       |> reject: [:m :: String | m isEmpty]
 
   unpushedOf: commit :: String -> List(Tuple(String, String)) =>
@@ -1096,9 +1152,7 @@ typed Value subclass: PushClone
   /// of one. If git can't say it, nobody has to be kept from pushing.
   knownTo: base :: String upTo: commit :: String -> List(String) =>
     script := "base=$1; tip=$2; shift 2; merged=$(""$@"" rev-list --merges --parents ""$base..$tip"" | cut -d ' ' -f 2-) && own=$(""$@"" rev-list ""$base..$tip"") || exit 1; for t in ""$tip"" $(echo ""$merged"" | tr ' ' '\n' | sort -u); do case ""$own"" in *""$t""*) ""$@"" rev-list --cherry-mark --right-only --no-merges ""$base...$t"" || exit 1;; esac; done >known && grep '^=' known | sort -u | cut -c 2-"
-    done := self
-      sh: script
-      with: #(base, commit, "env") ++ (self settings: "none") ++ #("--git-dir", self clone)
+    done := self gitScript: script with: #(base, commit, "git", "--git-dir", self clone)
     File delete: self.dir ++ "/known"
     done succeeded ifFalse: [
       Logger warning: "push: git can't look for changes that {base} has: {self said: done}"
@@ -1108,9 +1162,8 @@ typed Value subclass: PushClone
 
   /// Git compares a merge with each of its parents, all in memory. The same one may be
   /// named any number of times.
-  checkParentsIn: range :: String -> Boolean =>
-    (self outputOf: #("rev-list", "--parents", range)) lines do: [:line :: String |
-      parents := line split: " " |> drop: 1
+  checkParents: all :: List(List(String)) -> Boolean =>
+    all do: [:parents :: List(String) |
       parents size > self.limits parents
         ifTrue: [self mend: "one of its commits has more than {self.limits parents} parents"]
       parents asSet size < parents size
@@ -1126,9 +1179,8 @@ typed Value subclass: PushClone
     // One command for all of the commits, so it may take longer.
     patient := self withRunner: (self.runner withTimeoutMs: self.limits timeoutMs * 5)
     found := patient
-      sh: script
-      with: #(self.limits treeBytes asString, start, range, "env") ++ (self settings: "none")
-        ++ #("--git-dir", self clone)
+      gitScript: script
+      with: #(self.limits treeBytes asString, start, range, "git", "--git-dir", self clone)
     found exitCode =:= PushClone tooMuch
       ifTrue: [self mend: "one of its commits has too many files for the service to compare"]
     found succeeded ifFalse: [self no: "git can't read what was fetched" by: found]
@@ -1177,9 +1229,7 @@ typed Value subclass: PushClone
     // `git grep` ends with 1 if it finds nothing. What a command prints would come masked.
     script := "max=$1; shift; xargs sh -c '""$@""; test $? -le 1' sh ""$@"" <in >all && sort -u all | head -c ""$max"" >found; code=$?; rm -f all; exit $code"
     args := #("--git-dir", self clone, "grep", "-a", "-o", "-E", "-e", KeyPlaceholder form)
-    done := self
-      sh: script
-      with: #(self.limits outputBytes asString, "env") ++ (self settings: "none") ++ args
+    done := self gitScript: script with: #(self.limits outputBytes asString, "git") ++ args
     text := (File readAll: self.dir ++ "/found") valueOr: ""
     File delete: self.dir ++ "/found"
     done succeeded ifFalse: [
@@ -1247,9 +1297,8 @@ typed Value subclass: PushClone
   /// Writes the objects whose ids it was `given:` to the file `path`.
   writeObjectsTo: path :: String -> Boolean =>
     done := self
-      sh: "to=$1; shift; ""$@"" <in >""$to"""
-      with: #(path, "env") ++ (self settings: "none")
-        ++ #("--git-dir", self clone, "cat-file", "--batch")
+      gitScript: "to=$1; shift; ""$@"" <in >""$to"""
+      with: #(path, "git", "--git-dir", self clone, "cat-file", "--batch")
     done succeeded ifFalse: [self no: "git can't read what would be pushed" by: done]
     true
 
@@ -1315,9 +1364,11 @@ typed Value subclass: PushClone
     max := self.limits outputBytes
     (File exists: self.dir ++ "/in") ifFalse: [File writeAll: self.dir ++ "/in" contents: ""]
     outcome := self
-      sh: "max=$1; shift; \{ ""$@"" < in; echo $? > code; } | head -c ""$max"" > out && if test $(wc -c < out) -ge ""$max""; then exit {PushClone tooMuch}; else exit ""$(cat code)""; fi"
-      with: #(max asString, "env") ++ (self settings: "none") ++ #("--git-dir", self clone) ++ args
-    outcome exitCode =:= PushClone tooMuch ifTrue: [
+      gitScript: "max=$1; shift; \{ ""$@"" <in; echo $? >code; } | head -c ""$max"" >out; read -r code <code; exit ""$\{code:-1}"""
+      with: #(max asString, "git", "--git-dir", self clone) ++ args
+    // What was cut off comes first, as git fails then.
+    size := Erlang filelib file_size: self.dir ++ "/out"
+    (outcome abortedFor isNil and: [size >= max]) ifTrue: [
       self mend: "its commits change too much for the service to show ({max} bytes of names or messages)"
     ]
     outcome succeeded ifFalse: [self no: "git can't read what was fetched" by: outcome]
@@ -1328,6 +1379,16 @@ typed Value subclass: PushClone
 
   sh: script :: String with: args :: List(String) -> ProcessOutcome =>
     self.runner run: "/bin/sh" args: #("-c", script, "sh") ++ args in: self.dir
+
+  /// The same with the settings for each git that the script starts.
+  ///
+  /// To start a program takes longer than most of what git does here, on a Mac about four times as
+  /// long as on Linux. So what belongs together is one script, with no more programs than it needs.
+  gitScript: script :: String with: args :: List(String) -> ProcessOutcome =>
+    self.runner
+      run: "env"
+      args: (self variables: "none") ++ #("/bin/sh", "-c", script, "sh") ++ args
+      in: self.dir
 
   /// Its output; if it fails, a person has to act.
   git: args :: List(String) or: problem :: String -> String =>
@@ -1365,13 +1426,15 @@ typed Value subclass: PushClone
   /// memory. The programs that git starts have it too. It is the last barrier, behind the
   /// checks of sizes, and more than the largest file that GitHub takes.
   settings: protocol :: String -> List(String) =>
+    (self variables: protocol) ++ #("git")
+
+  variables: protocol :: String -> List(String) =>
     #(
       "GIT_CONFIG_NOSYSTEM=1",
       "GIT_ALLOW_PROTOCOL={protocol}",
       "HOME={self.dir}/home",
       "LC_ALL=C",
-      "GIT_ALLOC_LIMIT=256m",
-      "git"
+      "GIT_ALLOC_LIMIT=256m"
     )
 
   said: outcome :: ProcessOutcome -> String =>
