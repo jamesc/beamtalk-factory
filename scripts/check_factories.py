@@ -114,8 +114,8 @@ def check_all(factory, service, base, older):
         check(f"a task starts for {name}", code == 0 and task, (code, answer))
         tasks.append(task)
         record = service.first(task)
-        check("its first record has the factory, in format 20",
-              (record["v"], record["data"].get("factory")) == (20, name), record)
+        check("its first record has the factory, in format 21",
+              (record["v"], record["data"].get("factory")) == (21, name), record)
 
     # --- In the middle of all of them ---
     service.await_prompt()

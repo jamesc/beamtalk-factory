@@ -255,7 +255,7 @@ variables of the service (`FactorySettings`):
 if there is no `factory.yaml` directly in the first.
 
 **Several factories.** With `FACTORY_LIST` one service works for several definitions, each with its own permissions, store and
-automations; journal, slots, checks and token limits are one for all. `TaskCreated` and `MissionCreated` record the `factory`, in format 20, and a task or mission
+automations; journal, slots, checks and token limits are one for all. `TaskCreated` and `MissionCreated` record the `factory`, in format 21, and a task or mission
 only ever gets the settings and the definition of that one. What has no `factory` in its records belongs to `olderTasks` of the list. See
 [docs/factories.md](docs/factories.md), and [docs/several-factories.md](docs/several-factories.md) for the design.
 
