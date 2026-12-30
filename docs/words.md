@@ -54,6 +54,7 @@ them, so that you find one from the other.
 | *nobody has reviewed this commit* | the pull request is green, and there is no review at all | `waitFor: review` without `from` |
 | *no good review of commit … by …* | a review that the definition names has not come, or doesn't approve. Never *late* or *skipped* | `from`, `ReviewAwaited` |
 | ask for a review | what Willow or you do so that a bot begins one | `requestReview` |
+| key for asking for reviews | a person's token that Willow uses only for that | `requestReviewWith` |
 | draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | Willow merges | what Willow does with the pull request after your yes, if the permissions file lets it. Always say of which commit | `factory-merge`, `merge` |
 | merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |
