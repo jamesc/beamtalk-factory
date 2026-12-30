@@ -456,16 +456,16 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
   with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
   with the exit check `issue` or `commits` format 24, with [a draft at first](docs/definition.md#a-draft-at-first) format 25, and with
-  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. All
+  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 30. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. What the issues of a task are about is in records of format 15. That a check failed again without a
   new commit is in records of format 26, and so can be the first failure after you tried again. A failed entry check is in a record of format 27. That
   [Willow asked whether to merge](#let-willow-merge), and what came of it, is in records of format 28, and that it merged
-  [without your yes](#let-willow-merge) in records of format 30. An older build doesn't start with one of those in the journal directory, and says
+  [without your yes](#let-willow-merge) in records of format 31. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9]|30)' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9]|3[01])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task stops and needs you: look at the file, then
@@ -1990,6 +1990,8 @@ Willow merges only if all of this holds for the very commit, and asks you otherw
 - **The review by an agent:** at least one stage with `checkAs: findings` has looked at this commit, found nothing to fix, and the foreman accepted that.
 - **The files:** you have said yes to those under [`askFor`](#ask-only-for-some-files) as they are now, before a push, or to their names in the plan if nobody but the task has changed the branch.
 - **The main branch** isn't red. If it becomes red after a merge, no other task is merged there without your yes until it is green again.
+- **A review on GitHub or GitLab** isn't expected. If the definition has `waitFor: review`, or you list `bots`, Willow asks you even if that review is there, as it can't tell yet whether it came.
+  Without both, reviews that ask for changes and open threads still count.
 
 If you have answered a question of the task with something else than a yes since the push, Willow asks before the merge. `willow stop` holds the task until Willow gives the order to merge. The page of the task says which commit
 Willow merged and why it could.

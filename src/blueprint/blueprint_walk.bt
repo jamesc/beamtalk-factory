@@ -210,6 +210,9 @@ typed Value subclass: BlueprintWalk
   /// has changed it, or only the stage's agent after one of them had failed.
   field: untouched :: Boolean = false
 
+  /// Whether the service itself waits for the pull request in `stage`, and no agent works there.
+  field: isWait :: Boolean = false
+
   /// How many exit checks of `stage` have passed since its work was done, or how many of its entry
   /// checks since it was entered.
   field: checksPassed :: Integer = 0
@@ -255,7 +258,13 @@ typed Value subclass: BlueprintWalk
   folding: event :: JournalEvent -> BlueprintWalk =>
     d := event data
     event kind match: [
-      #StageEntered -> self entered: (d at: "stage") attempt: (d at: "attempt");
+      #StageEntered -> [
+        after := self entered: (d at: "stage") attempt: (d at: "attempt")
+        isWait := (d at: "waits" ifAbsent: [false]) =:= true
+        (isWait and: [after isAtEnd not])
+          ifTrue: [after withIsWait: true |> withText: "" |> withPlace: #worked]
+          ifFalse: [after withIsWait: false]
+      ] value;
       #RunTurnCompleted ->
         self turned: (d at: "purpose" ifAbsent: [""]) text: (d at: "text" ifAbsent: [nil]);
       #CheckStarted -> self checkStarted;
@@ -674,7 +683,8 @@ typed Value subclass: BlueprintWalk
       #reviewers => (self reviewed stagesOf: pull commit),
       #allowed => self allowedFiles,
       #planned => self planned,
-      #hasOthers => self hasOthers
+      #hasOthers => self hasOthers,
+      #awaitsReview => (MergeTrust awaitsReviewIn: self.blueprint)
     }
 
   completed: name :: String outputs: outputs :: Dictionary -> BlueprintWalk =>
@@ -1155,7 +1165,7 @@ typed Value subclass: BlueprintWalk
               "The service waited for the {pull pullWord}, which is NOT green: {pull whyNow}."
             ]
         ]
-      ^self completeWith: "{text}\n\n{said}"
+      ^self completeWith: ("{text}\n\n{said}" trim)
     ]
     wait := AwaitPull new: #{
       #stage => self stageName,
@@ -1167,7 +1177,8 @@ typed Value subclass: BlueprintWalk
       #criteria => (PullCriterion of: check next: [:back :: (String | Nil) | pull nextIfRed: back]),
       #waitFor => check waitFor,
       #update => (self updateFor: check),
-      #updatedAt => pull updatedAt
+      #updatedAt => pull updatedAt,
+      #isEarly => self.isWait
     }
     pull isBlocked
       ifTrue: [HoldTask reason: pull reason action: pull action otherwise: wait]
@@ -1225,6 +1236,21 @@ typed Value subclass: BlueprintWalk
       ] value;
       _ -> nil
     ]
+
+  /// Whether the stage `name` waits for the pull request, if its worker is no agent.
+  waitsForPullIn: name :: String -> Boolean =>
+    (self stageAt: name) pullRequestCheck notNil
+
+  /// How it goes on after a stage in which the service waited for the pull request and nothing has
+  /// to be done about it, or nil. No agent is there that could choose.
+  afterWait -> Decision | Nil =>
+    (self.isWait and: [self.place =:= #done]) ifFalse: [^nil]
+    ways := WaitStep waysOn: (self stageAt: self stageName)
+    // `WaitStep` refuses a definition with more or none.
+    ways size =:= 1 ifFalse: [^nil]
+    pull := self pull
+    why := pull pulls isEmpty ifTrue: ["nothing was pushed"] ifFalse: [pull ended]
+    TakeTransition from: self origin to: ways first reason: why
 
   wayFromMain: way :: String -> TakeTransition =>
     TakeTransition from: self origin to: way reason: self main why
@@ -1377,6 +1403,8 @@ typed Value subclass: BlueprintWalk
   /// Whether the stage's agent has to go on, since a person has said something. What holds the
   /// task comes first: nobody has let it go on.
   isToHeed -> Boolean =>
+    // The next agent gets what a person has said.
+    self.isWait ifTrue: [^false]
     held := self blocked notNil or: [
       self gaveUp notNil or: [
         self pull isBlocked or: [
@@ -2050,6 +2078,8 @@ typed Value subclass: BlueprintWalk
         to: back
         reason: "the {self pull pullWord} is not green: {self pull whyNow}"
     ]
+    ready := self afterWait
+    ready isNil ifFalse: [^ready]
     options := self options
     self outcome hasVerdicts ifTrue: [
       way := self followVerdict

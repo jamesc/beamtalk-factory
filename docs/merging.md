@@ -54,7 +54,9 @@ does. In its place:
 5. **The main branch isn't red.** Willow asks if its last pipeline failed. One without a check that the host requires doesn't count, and the one before does. If none of the last 30 commits has a
    pipeline, Willow takes the branch for one without any, unless GitHub requires a check there: then it asks. A
    required check that none of them has runs on pull requests alone, and doesn't count here.
-6. **Before the order it is written down** which commit is merged and why. A wish to stop that comes before the order holds.
+6. **No review on the host is expected.** GitHub and GitLab say who asks for changes, and Willow can't tell yet whether somebody has reviewed the commit at all. So it asks if the definition has
+   `waitFor: review`, or if you list `bots`: a review that never came must not count as a good one. Reviews and threads that are there count in any case, by rule 2.
+7. **Before the order it is written down** which commit is merged and why. A wish to stop that comes before the order holds.
 
 What isn't certain is a reason to ask, and so is something that doesn't end within 30 minutes. A fault that may go away is tried again.
 
@@ -70,6 +72,7 @@ What isn't certain is a reason to ask, and so is something that doesn't end with
 | | delete or replace the pipeline in the pull request, so that nothing checks it | No checks aren't enough. | A pipeline that says yes to all does pass. Put its files under `askFor`, and require checks on the host. |
 | **A changed definition** | leave out the approval | Where you have set `withoutApproval`, that is how it is switched on. | Who changes the definition of such a repository decides whether you are asked. Protect its files, or leave `withoutApproval` out. |
 | | leave out the review | Without a stage with `checkAs: findings` Willow asks. | The prompt of that stage may ask for little. |
+| **A reviewer that never comes** | a bot is down, or nobody has asked it | Willow asks where a review is expected, by rule 6. | Without `waitFor: review` and without `bots` it doesn't miss one. |
 | **Bad luck** | two tasks merge right after each other | Each is right on its own, and the pipeline of the main branch finds the rest. | Have the host want an up-to-date branch. Then the second is checked together with the first. |
 | | a review or a thread comes in the moment of the merge | Willow has looked a moment before. | A moment is left. The host's own rules have none. |
 | | you want to stop it in the same moment | Either the order is held, or you are told that it is out. If you cancel the task then, the log still says that it was merged. If the answer to the order got lost, Willow looks once more first. | If that doesn't show that it is merged, the log says that it isn't known. |

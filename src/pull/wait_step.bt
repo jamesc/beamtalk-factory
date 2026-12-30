@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// WaitStep — a worker of the definition with the harness `factory-wait`: not an agent, but the
-/// service itself, which waits until the pipeline of the main branch has passed after the merge.
-/// See `MainVisit`.
+/// service itself, which waits until the pull request is ready (see `PullVisit`), or until the
+/// pipeline of the main branch has passed after the merge (see `MainVisit`).
 ///
 /// It asks with the token of the worker that has pushed, so it needs no repository and no
 /// permission of its own.
@@ -62,16 +62,10 @@ typed Object subclass: WaitStep
   class of: s :: Stage at: here :: SpecNode in: factory :: Factory -> List(Tuple(String, String)) =>
     isOwn := s scope isNil and: [self isOwn: s worker in: factory]
     place := FactoryCheck own: "exitChecks" of: here
-    s mainPipelineCheck isNil ifTrue: [
-      isOwn ifFalse: [^#()]
-      ^#(
-        {
-          here field,
-          "its worker '{s worker}' only waits, so the stage has to say for what: an exit check with `waitFor: main-pipeline`"
-        }
-      )
-    ]
+    isForMain := s mainPipelineCheck notNil
+    isForPull := s pullRequestCheck notNil
     isOwn ifFalse: [
+      isForMain ifFalse: [^#()]
       ^#(
         {
           place,
@@ -79,29 +73,66 @@ typed Object subclass: WaitStep
         }
       )
     ]
-    more := s gates isNotEmpty or: [
-      s result notNil
-        or: [s approvals notNil or: [s exitChecks isNotEmpty or: [s pullRequestCheck notNil]]]
+    (isForMain or: [isForPull]) ifFalse: [
+      ^#(
+        {
+          here field,
+          "its worker '{s worker}' only waits, so the stage has to say for what: an exit check with `waitFor`"
+        }
+      )
     ]
-    more ifFalse: [^self waysOf: s at: here]
-    #(
-      {
-        here field,
-        "a stage that waits for the main branch does nothing else. Put its gates, approvals, results and other exit checks on another stage"
-      }
-    )
+    more := (isForMain and: [isForPull]) or: [
+      s gates isNotEmpty or: [
+        s result notNil or: [
+          s approvals notNil
+            or: [s exitChecks isNotEmpty or: [(BlueprintCodec entryChecksOf: s) isNotEmpty]]
+        ]
+      ]
+    ]
+    more ifTrue: [
+      ^#(
+        {
+          here field,
+          "a stage in which Willow waits does nothing else. Put its gates, approvals, results and other checks on another stage"
+        }
+      )
+    ]
+    self waysOf: s at: here
+
+  /// Where the work goes from `s` if all is as it should be.
+  class waysOn: s :: Stage -> List(String) =>
+    others := self otherwiseOf: s
+    s to collect: [:e :: EdgeSpec | e stage] |> reject: [:way :: String | others includes: way]
+
+  /// Where it goes if not. An entry that doesn't say it has nil.
+  class otherwiseOf: s :: Stage -> List(String | Nil) =>
+    s pullRequestCheck match: [
+      check :: PullRequestCheck ->
+        check steps isEmpty
+          ifTrue: [#(check otherwise)]
+          ifFalse: [check steps collect: [:one :: PullRequestCheck | one otherwise]];
+      _ -> s mainPipelineCheck match: [
+        check :: MainPipelineCheck -> #(check otherwise);
+        _ -> #()
+      ]
+    ]
 
   /// No agent is there that could choose.
   class waysOf: s :: Stage at: here :: SpecNode -> List(Tuple(String, String)) =>
-    otherwise := s mainPipelineCheck match: [
-      check :: MainPipelineCheck -> check otherwise;
-      _ -> nil
+    isForPull := s pullRequestCheck notNil
+    (isForPull and: [(self otherwiseOf: s) includes: nil]) ifTrue: [
+      ^#(
+        {
+          FactoryCheck own: "exitChecks" of: here,
+          "nobody chooses the way in a stage in which Willow waits, so each `waitFor` needs an `otherwise`"
+        }
+      )
     ]
-    ways := s to reject: [:e :: EdgeSpec | e stage =:= otherwise]
-    ways size =:= 1 ifTrue: [^#()]
+    (self waysOn: s) size =:= 1 ifTrue: [^#()]
+    what := isForPull ifTrue: ["the pull request"] ifFalse: ["the main branch"]
     #(
       {
         "{here field}.to",
-        "a stage that waits for the main branch needs exactly one way besides the one of `otherwise`, for a main branch that is green"
+        "a stage that waits for {what} needs exactly one way besides the one of `otherwise`, for when all is green"
       }
     )
