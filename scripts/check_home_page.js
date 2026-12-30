@@ -137,6 +137,34 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await plain.goto(url);
   check("without a script all is there, and it is loaded again", (await plain.content()).includes('http-equiv="refresh"') && await plain.isVisible("#home-tasks li"));
 
+  // Its scripts don't load.
+  for (const lost of ["**/live/*.js", "**/live/phoenix_live_view*.js"]) {
+    const bare = await browser.newPage();
+    await bare.route(lost, (route) => route.fulfill({ status: 500, body: "" }));
+    await bare.goto(url);
+    const note = bare.locator(".unscripted");
+    const before = await places(bare);
+    check("a page without its scripts says nothing at first", !(await note.isVisible()));
+    await note.waitFor({ timeout: 10000 });
+    check("and then that it doesn't update", (await note.innerText()).includes("doesn't update by itself"));
+    stays("over the page, so nothing moves", before, await places(bare));
+    await bare.setViewportSize({ width: 390, height: 664 });
+    await bare.evaluate(() => scrollTo(0, document.body.scrollHeight));
+    const free = await bare.evaluate(() => {
+      const at = document.querySelector(".unscripted").getBoundingClientRect();
+      const ends = [...document.querySelectorAll("main li, main p")].map((e) => e.getBoundingClientRect().bottom);
+      return [at.top - Math.max(...ends), document.querySelector("nav").getBoundingClientRect().top - at.bottom];
+    });
+    check("nor does it hide the end of the page or the way to the others, on a phone", free.every((n) => n >= 0), free);
+    await picture(bare, "without-scripts-phone");
+    await bare.setViewportSize({ width: 1280, height: 800 });
+    await picture(bare, "without-scripts");
+    await bare.close();
+  }
+  check("a page with them never says it", !(await page.isVisible(".unscripted")));
+  await plain.waitForTimeout(6000);
+  check("nor one that loads itself again", !(await plain.isVisible(".unscripted")));
+
   // The first task.
   // An open page loads itself again after a restart, which may be just when it goes elsewhere.
   await page.goto("about:blank");
