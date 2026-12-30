@@ -9,7 +9,8 @@ Why it is built like this, and what is still to come, is in [several-factories.m
 
 **Put only repositories into one Willow that you trust alike. Agents don't run in containers yet, so nothing separates the factories from
 somebody who wants to break out.** Whoever can merge into one of the repositories can get every key and token of that Willow, also those of the
-others: a definition starts programs, and so do the checks, and all of them run as your user.
+others: a definition starts programs, and so do the checks, and all of them run as your user. An agent can get them too, for example if a text that it reads
+misleads it: it runs as your user as well, and can read the environment of the service.
 
 What Willow does keep apart protects against mistakes, not against that:
 
@@ -94,7 +95,7 @@ no new task starts there, and the others continue.
 | Setup | a line for each factory, and behind it the page of that one |
 | `willow start`, `mission start`, `automation run`, `off` and `on` | need `--factory <name>`. Without it nothing starts, and the names are listed |
 | `willow status`, `check`, `automation` and the like | are about all, or with `--factory` about one |
-| `willow status 57` and other commands with the number of a task | as before: the numbers count through all factories |
+| `willow status 57` and other commands with the number of a task | as before: the numbers count through all factories. With `--factory` it has to be a task of that one |
 | The JSON API | `?factory=<name>` at any address, and `factory` in each task, question, mission and automation |
 
 A task can wait for one of another factory with `--after`. A mission belongs to one factory.
