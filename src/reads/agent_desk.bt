@@ -1,0 +1,121 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// AgentDesk — answers what the agent of one attempt asks through the service.
+///
+/// It brings three things together, each of which knows nothing of the others: `McpMailbox` carries
+/// the messages, `McpServer` knows what they mean, and `AgentReads` decides what may be answered.
+///
+/// It answers one question after the other, in a process of its own, so a host that is slow holds
+/// up nobody else. It ends with the attempt and takes its directory along.
+///
+/// An answer is kept for a short time, as an agent may ask the same again and again, and hosts
+/// limit how often they may be asked. For the same reason there is a most for an attempt.
+typed Server subclass: AgentDesk
+  state: box :: McpMailbox
+  state: reads :: AgentReads
+  /// What else has to be masked: all that the run knows of.
+  state: masked :: SecretEnv = SecretEnv new
+  state: attempt :: Pid
+  state: attemptRef :: Reference | Nil = nil
+  /// By tool and arguments: when it was asked for, and what was answered.
+  state: kept :: Dictionary(Tuple(String, Dictionary), Tuple(Integer, String)) = #{}
+  /// How many questions went out.
+  state: asked :: Integer = 0
+  /// Until when a host wants no more of them.
+  state: pausedUntil :: Integer = 0
+
+  class pollMs -> Integer => 200
+
+  class keepMs -> Integer => 60000
+
+  class mostKept -> Integer => 20
+
+  class mostAsked -> Integer => 200
+
+  /// Below `root`, the directory with the workspaces, but in none of them. All attempts of a task
+  /// have the same one, and no two of them run at a time.
+  class directoryIn: root :: String key: key :: String -> String => "{root}/.desk/{key}"
+
+  /// Whether it is ready; then the agent can start. What an earlier attempt left is deleted. This
+  /// one has a directory of its own, so that one of those that ends late doesn't take it along.
+  open -> Boolean =>
+    TreeRemoval delete: (File parentDirectory: self.box path)
+    self.box open isError ifTrue: [^false]
+    self.attemptRef := self.attempt monitor
+    Timer send: #look to: self after: AgentDesk pollMs
+    true
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      #look -> [
+        [self look] on: Error do: [:e | Logger warning: "the tools of an agent: {e class name}"]
+        Timer send: #look to: self after: AgentDesk pollMs
+      ] value;
+      {#DOWN, ref, #process, _, _} -> ref =:= self.attemptRef ifTrue: [self stop];
+      _ -> nil
+    ]
+    nil
+
+  terminate: _reason :: Object -> Nil =>
+    self.box close
+    nil
+
+  look -> Nil =>
+    self.box messages do: [:pair |
+      {name, message} := pair
+      self.box answer: name with: (self answerTo: message)
+    ]
+
+  answerTo: message :: Result(String, String) -> String =>
+    server := self.reads asServer
+    line := message match: [
+      Result ok: text -> text;
+      // As with a line that is no JSON: nobody knows whose question it was.
+      Result error: _ -> ""
+    ]
+    request := server read: line
+    request what matchExhaustive: [
+      #nothing -> "";
+      #said -> request text;
+      #call -> server answer: (self call: request) to: request
+    ]
+
+  call: request :: McpRequest -> Result(String, String) =>
+    now := Time nowMs
+    key := {request tool, request arguments}
+    fresh := self.kept select: [:pair |
+      {at, _} := pair
+      now - at < AgentDesk keepMs
+    ]
+    self.kept := fresh
+    (fresh at: key ifAbsent: [nil]) match: [
+      {at, text :: String} ->
+        ^Result ok: "{text}\n\n(This answer is {(now - at) div: 1000} s old. The service asks again after {AgentDesk keepMs div: 1000} s.)";
+      _ -> nil
+    ]
+    now < self.pausedUntil ifTrue: [^Result error: (self pauseFrom: now)]
+    self.asked >= AgentDesk mostAsked
+      ifTrue: [^Result error: "that was the last of {AgentDesk mostAsked} questions that one run of an agent has; go on without"]
+    self.asked := self.asked + 1
+    (self.reads call: request tool with: request arguments) match: [
+      Result ok: said -> [
+        text := self mask: said
+        self.kept size < AgentDesk mostKept
+          ifTrue: [self.kept := self.kept at: key put: {now, text}]
+        Result ok: text
+      ] value;
+      Result error: why -> [
+        (HostPause inText: why) match: [
+          ms :: Integer -> self.pausedUntil := now + ms;
+          _ -> nil
+        ]
+        Result error: (self mask: why)
+      ] value
+    ]
+
+  pauseFrom: now :: Integer -> String =>
+    HostPause tell: "the host wants no more questions for now" for: self.pausedUntil - now
+
+  mask: text :: String -> String =>
+    (LocalRunner new: #{#root => self.box path, #secrets => self.masked}) mask: text

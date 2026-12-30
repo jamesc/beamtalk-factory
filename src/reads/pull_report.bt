@@ -24,9 +24,9 @@ typed Value subclass: PullReport
       Result ok: found -> found;
       Result error: e -> ^#(self missing: "The checks" because: e)
     ]
-    // Of one that is closed nobody waits for anything.
-    look state =:= #open ifFalse: [^self reviews]
-    #(self checksOf: look) ++ self reviews ++ self wants
+    look state =:= #open
+      ifFalse: [^#("It isn't open any more, so its checks and reviews are not shown.")]
+    #(self checksOf: look) ++ (self reviewsOf: look commit) ++ self wants
 
   look -> Result(PullLook, Exception) =>
     (self.forge lookAt: self.url token: self.token seen: SeenAnswers new) match: [
@@ -70,88 +70,49 @@ typed Value subclass: PullReport
     look conflict =:= #yes ifTrue: [" It is in conflict with its target branch."] ifFalse: [""]
 
   // --- The reviews ---
-  reviews -> List(String) =>
-    [self readReviews] on: Error do: [:e | #(self missing: "The reviews" because: e)]
+  reviewsOf: commit :: String -> List(String) =>
+    [self readReviewsOf: commit] on: Error do: [:e | #(self missing: "The reviews" because: e)]
 
-  readReviews -> List(String) =>
+  /// Who has reviewed, and what those wrote who ask for changes.
+  readReviewsOf: commit :: String -> List(String) =>
     talk := (self.forge talkAt: self.url token: self.token) unwrap
-    approvers := self approvers
+    all := (self.forge reviewsAt: self.url of: commit token: self.token) unwrap
     ears := PullEars new: #{
       #forge => self.forge,
       #repository => self.repository,
       #token => self.token,
       #bots => self.bots
     }
-    wanting := talk reviews collect: [:r :: PullComment | r author]
-    heard := ears heardAmong: wanting ++ approvers
-    good := approvers select: [:login :: String | heard includes: login]
+    heard := ears heardAmong: (talk reviews collect: [:r :: PullComment | r author])
+      ++ (all collect: [:r :: HostReview | r author])
     changes := talk reviews select: [:r :: PullComment | heard includes: r author]
-    left := (wanting ++ approvers) size - good size - changes size
+    counting := all select: [:r :: HostReview | heard includes: r author]
+    left := talk reviews size + all size - changes size - counting size
+    states := #(
+      {"Reviewed the last commit and asked for nothing", #(#good)},
+      {"Commented on the last commit in a review", #(#said)},
+      {"Asked for changes of the last commit", #(#changes)},
+      {"Reviewed an earlier commit only", #(#old)},
+      {"Asked for a review, which isn't there yet", #(#asked, #running, #failed)}
+    )
+    lines := states flatMap: [:pair |
+      {what, wanted} := pair
+      names := counting select: [:r :: HostReview | wanted includes: r state]
+        |> collect: [:r :: HostReview | self quoted: r author]
+      names isEmpty ifTrue: [#()] ifFalse: [#("{what}:\n{(names take: 20) join: "\n"}")]
+    ]
     parts := changes collect: [:r :: PullComment |
       "Review by {r author}, who asks for changes:\n{QuotedText of: r text with: "  "}"
     ]
-    lines := #(
-      {"Approved by", good},
-      {"Asked for a review of the last commit, without an answer yet", talk asked}
-    )
-      reject: [:pair |
-        {_, names} := pair
-        names isEmpty
-      ]
-      |> collect: [:pair |
-        {what, names} := pair
-        "{what}:\n{((names unique take: 20) collect: [:n | self quoted: n]) join: "\n"}"
-      ]
     others := left > 0
       ifTrue: [
         #(
-          "Reviews that are left out: {left} of people who may not write to the repository, or of bots that the operator hasn't listed."
+          "Some reviews are left out: they are by people who may not write to the repository, or by bots that the operator hasn't listed."
         )
       ]
       ifFalse: [#()]
-    all := lines ++ parts ++ others
-    all isEmpty ifTrue: [#("Reviews: none that approves or asks for changes.")] ifFalse: [all]
-
-  /// The logins of those whose last word is an approval.
-  approvers -> List(String) =>
-    reader := self.forge match: [
-      hub :: GitHub -> ForgeReader api: (ForgeApi gitHub: hub api) token: self.token;
-      lab :: GitLab -> ForgeReader api: lab api token: self.token;
-      _ -> ^#()
-    ]
-    self.forge match: [
-      _ :: GitHub -> self approversIn: (self allAt: "reviews" by: reader);
-      lab :: GitLab -> [
-        path := "/projects/{self.repository urlEncoded}/merge_requests/{self.number}/approvals"
-        {found, _} := (reader read: path seen: SeenAnswers new) unwrap
-        users := (ForgeJson listAt: #("approved_by") in: found)
-          collect: [:a :: JsonValue | ForgeJson at: #("user") in: a]
-        talk := GitLabTalk reader: reader place: ""
-        logins := talk loginsOf: users
-        users collect: [:u :: JsonValue | talk loginOf: u by: logins]
-      ] value;
-      _ -> #()
-    ]
-
-  allAt: name :: String by: reader :: ForgeReader -> List(JsonValue) =>
-    {found, _} := reader
-      all: ""
-      at: "/repos/{self.repository}/pulls/{self.number}/{name}"
-      with: ""
-      seen: SeenAnswers new
-    found
-
-  /// GitHub lists all reviews, the oldest first. One without an opinion takes back nothing.
-  approversIn: reviews :: List(JsonValue) -> List(String) =>
-    last :: Dictionary(String, String) := #{}
-    reviews do: [:r :: JsonValue |
-      user := ForgeJson at: #("user") in: r
-      login := ForgeJson text: "login" in: user
-      state := ForgeJson text: "state" in: r
-      (#("APPROVED", "CHANGES_REQUESTED", "DISMISSED") includes: state)
-        ifTrue: [last := last at: login put: state]
-    ]
-    last keys asList sort select: [:login :: String | (last at: login) =:= "APPROVED"]
+    found := lines ++ parts ++ others
+    found isEmpty ifTrue: [#("Reviews: none.")] ifFalse: [found]
 
   // --- What is missing ---
   wants -> List(String) =>
