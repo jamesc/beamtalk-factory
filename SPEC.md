@@ -340,6 +340,8 @@ GateAnswered      gate, answer, who, through (the command line, the dashboard, .
                   the service wrote it since the pull request is merged
 InstructionGiven  text, who, through: what a person told the foreman
 InstructionPassedOn  stage, run id, the instructions that its next turn has; before each time it is sent
+InstructionHandedOver  stage, run id, the instructions that its agent is given while it works; before that
+InstructionRead   stage, run id, those of them that it has read in that turn
 QuestionAsked     text, who, through: what a person asked about the task
 QuestionPassedOn  question, run id; before each time that it is sent to an agent
 QuestionAnswered  question, result (answered or failed), text, usage, backend
@@ -360,7 +362,7 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, those of more tokens format 13, and those of a turn that was ended for its tokens format 14, and those of what its issues are about format 15, in a file of any format, so that an
+Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, those of more tokens format 13, and those of a turn that was ended for its tokens format 14, and those of what its issues are about format 15, and those of an instruction that reached an agent at work format 23, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
@@ -399,11 +401,18 @@ at a gate. It is only recorded; what follows is up to the walk, which computes i
 - Every prompt of a stage's work has all instructions so far, quoted, with who gave them. Prompts that choose the
   way or sum up a scope don't, and an open question stays open. So no text can stand in for an answer or open the way past
   a gate.
-- If one comes while the agent of a stage works, that agent gets one more turn in its session (`#heeding`), before the exit checks.
+- If one comes while the agent of a stage works, and it hasn't read it in that turn, that agent gets one more turn in its session (`#heeding`), before the exit checks.
   Not so in a stage that holds others or that the service does itself: there the next stage gets it. A task that waits
   for its pull request stops waiting for that turn, and waits anew after it.
 - `InstructionPassedOn` is on disk before the turn is sent, and again before each time it is sent again, also by a `Run`
   that tries a failed turn once more. There the record may come just after.
+- **While the agent works.** If the agent program takes messages during a turn (Claude Code does, Codex and GitLab Duo
+  don't), the instruction goes into the turn under way, if that does the work of a stage. `InstructionHandedOver` is on disk before
+  it is sent, and `InstructionRead` once the agent program says that the model has got it. Only then it counts as passed on. The program ends
+  no turn with a message that it has and that isn't read. So if there is no `InstructionRead` before the
+  `RunTurnCompleted`, the agent hasn't seen it, it still waits, and the one more turn of above follows. It is never both.
+- If an attempt fails, or the service ends, nobody knows how much the session still has of what was handed over. Then it goes along with the prompt that is
+  sent again, read or not, with an `InstructionPassedOn` as for any other. The limits of the turn stay as they are, also if the agent goes on for an instruction after its answer; if one is reached then, the turn failed and is sent again.
 - Nothing that an agent writes is ever read as an instruction, and none changes a permission.
 
 **What a person asks about a task** (`QuestionAsked`) is no part of its work. The walk only keeps it (`TaskTalk`), its

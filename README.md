@@ -444,7 +444,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
   with the exit check `issue` or `commits` format 24, and with [a draft at first](docs/definition.md#a-draft-at-first) format 25. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
-  records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
+  records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. What the issues of a task are about is in records of format 15. That [Willow asked whether to merge](#let-willow-merge), and what came of it, is in records of format 26, and that it merged [without your yes](#let-willow-merge) in records of format 27. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
@@ -645,7 +645,7 @@ willow answer 1 "yes, but only the first one"
 willow cancel 1                     # stop it for good; it stays to look at
 willow retry 1                      # stuck: try again; paused: continue
 willow seen 1                       # a failed task: take it off the inbox
-willow tell 1 "keep the old column"       # its agents get this from their next step on
+willow tell 1 "keep the old column"       # its agents get this, also while they work
 willow ask 1 "what is left to do?"        # an agent of its own answers from the task's full log
 willow stop 1                       # pause it after its current stage; with --now at once
 willow back 1 build "the dates are wrong"   # a stuck or paused task: do this stage again
@@ -843,18 +843,22 @@ willow tell 18 "Keep the old column."
 It is recorded at once, word for word, with who said it and through what. The command says from when it counts, and
 the task's page whether it still waits or which stages' agents have it:
 
-- **The next step that does a stage's work gets it, and so does every one after that.** A step that is under
-  way isn't cut off. When it is over, the same agent gets one more turn for what you said, before the
-  stage's checks and what comes after. A stage that holds other stages, or that pushes, has no
+- **An agent at work reads it between two of its tool calls,** if its agent program can do that. Claude Code can. It goes
+  on with its step, and you wait for nothing.
+- **Codex and GitLab Duo take nothing while they work.** Then, and also if the step ends before the agent has read it,
+  the same agent gets one more turn for what you said, before the
+  stage's checks and what comes after. It gets it in one of the two ways and never in both.
+- **Every later step that does a stage's work gets it too.** No step is cut off for it. A stage that holds other stages, or that pushes, has no
   agent for that; there the next stage gets it. If no stage follows, no agent does.
-- **All that waits goes along in one step**, so ten instructions while an agent works are one more step and not ten. That step
+- **All that waits goes along in one step**, so ten instructions while Codex works are one more step and not ten. That step
   has the time limit of any other, and takes no place of its own in `FACTORY_MAX_RUNS`.
 - **It is no answer at a gate**, whatever it says. The question stays open, also the one before a push. The agent that
   chooses how the work continues doesn't get it either, so "skip the review" doesn't change the way.
 - **It gives no permission.** What an agent may do is only in your permissions file.
 - **A stuck or paused task stays stuck or paused** until you continue it.
-- **Each time that an agent gets it is in the full log**, before it is sent. After a crash in the middle of a step that step is
-  sent again, and then there are two such records.
+- **Each time that an agent gets it is in the full log**, before it is sent, and for one that reaches an agent at work also when that
+  has read it. After a crash in the middle of a step that step is
+  sent again with all that you said, and then there are two such records.
 
 One instruction can have 32 KiB, and all of a task 64 KiB. The full log keeps them unmasked, so don't put a
 secret in one. As with answers at a gate, a program that runs under your account can send one too.
@@ -1095,7 +1099,7 @@ service runs itself once the stage's agent is done:
 
 All of them have to end with exit status 0, in their order, before the stage's gates are
 asked and the task continues. If one doesn't, the stage's agent gets the command, the exit
-status and the end of the output, in the same session, and then all checks run again.
+status, the end of the output and the path of a file with all of it, in the same session, and then all checks run again.
 After 3 failures in a row the task stops and needs you, and `status` says so:
 
 ```text
@@ -1139,7 +1143,13 @@ shows that this machine is the cause.
 
   What Willow can't see is a change on the network, in files that git ignores, and in tools that a starter picks, such as those of
   `rustup`. *Try again* on a stuck task runs all checks for real.
-- **A check that could not run** is not a failed one: the command wasn't found, it took too long,
+- **A check that takes longer than its `timeout`** is stopped, and that is a failure like any other: the agent gets
+  what was printed until then and the limit that was reached. An agent can't change the limit, as it is set in the definition.
+- **The whole output of a failed check** is in `.factory-checks` in the task's working copy, a file for each check. It is beside the
+  repositories and in none of them, so it is in no commit, and an agent can read it at every level. The next run of the check
+  replaces it, and it is deleted once the check passes or you delete the task. Secrets and what is shaped like a key are masked as in
+  [the log on the page](#the-log-on-the-page-of-a-task). Of more than 10 MB only the end is kept.
+- **A check that could not run** is not a failed one: the command wasn't found, it printed more than 100 MB,
   or the task has no such repository any more. The task stops and needs you at once, and `status` says why.
   When a check ends, however it ends, all processes that it started are ended too. (On macOS
   only those of its process group.)
