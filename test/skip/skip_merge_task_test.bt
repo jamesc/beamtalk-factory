@@ -1,0 +1,109 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks that leave `plan` out and whose pull request the service merges without a yes.
+/// `code` changes one line of one file, which counts as two.
+MergeTaskCase subclass: SkipMergeTaskTest
+
+  setUp =>
+    me := super setUp withHasApproval: false
+    me book set: #before to: (MainLook new: #{#state => #passed, #commit => "abc"})
+    me := me withAllowed: (self allowing: (SizeLimit files: 5 lines: 100) more: #{})
+    me
+      let: "look"
+      say: #(
+        me said: "Seen." with: #{"verdict" => "small", "task" => "One line."}
+      ); let: "check-look" say: #(me accept)
+
+  allowing: limit more: more =>
+    #{#merge => (MergePermission new: #{#withoutApproval => true}), #withoutApproval => limit}
+      merge: more
+
+  yaml =>
+    first := FactoryTreeFixture lines: #(
+      "  start: \{to: look}", "  stages:", "    look:", "      worker: helper",
+      "      prompt: Look at it.", "      to:", "        - stage: code",
+      "          when: It is small.",
+      "          x-willow: \{result: small, onlyIf: \{files: 1, lines: 5}, skips: plan}",
+      "        - \{stage: plan, when: It is small., x-willow: \{result: small}}",
+      "      x-willow: \{checkAs: task}", "    plan:", "      worker: helper",
+      "      prompt: Plan it.", "      to:",
+      "        - \{stage: code, when: It can be done., x-willow: \{result: ready}}",
+      "      x-willow: \{checkAs: plan, approvals: 1}"
+    )
+    declined := "        - \{stage: end, when: No., x-willow: \{result: declined}}\n"
+    needed := "        - \{stage: plan, when: It needs a plan., x-willow: \{result: was-needed}}\n"
+    super yaml replaceAll: "  start: \{to: code}\n  stages:\n" with: first
+      |> replaceAll: declined with: declined ++ needed
+
+  answerTo: prompt workspaces: dir =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "The stage `look` says that it is done")
+      ifTrue: [^{#says, self sayOf: "check-look"}]
+    (has value: "larger task: `look`") ifTrue: [^{#says, self sayOf: "look"}]
+    super answerTo: prompt workspaces: dir
+
+  grounds: id => (self events: #MergeDecided of: id) first data at: "grounds"
+
+  /// A task that has pushed and waits for the main branch, and then a start with other permissions.
+  restartedWith: allowed =>
+    self.book set: #before to: (MainLook new: #{#state => #running})
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitSaid: "no pipeline of main has said yet that all is well there" of: id
+    self.fx die
+    self.allowed := allowed
+    self.book set: #before to: (MainLook new: #{#state => #passed})
+    self.fx := self revived
+    {self, id}
+
+  testItIsMergedAndTheRecordSaysThatNobodyHasApprovedThePlan =>
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx awaitClosed: id
+    self
+      assert: (self events: #WayChosen of: id) size
+      equals: 1
+    self
+      assert: (self events: #GateOpened of: id)
+      equals: #()
+    self
+      assert: self merges
+      equals: #(self pushedHead)
+    self
+      assert: (self grounds: id) last
+      equals: "nobody has approved `plan`, as it was skipped, and the change is within the limits"
+
+  testItIsMeasuredOnceMoreBeforeTheMerge =>
+    {me, id} := self restartedWith: (self allowing: (SizeLimit files: 5 lines: 1) more: #{})
+    open := me askedAt: "merge" of: id
+    self
+      assert: open reason
+      equals: "it was made without the stage `plan`, which it needs: 2 lines, 1 is allowed"
+    self
+      assert: me merges
+      equals: #()
+    me answer: "yes" to: open of: id
+    me fx awaitClosed: id
+    self assert: me merges equals: #(me pushedHead)
+
+  testWithoutThePermissionAPersonIsAsked =>
+    {me, id} := self restartedWith: (self allowing: nil more: #{})
+    open := me askedAt: "merge" of: id
+    self assert: (open reason includesSubstring: "don't allow a push without an approval any more")
+    self assert: me merges equals: #()
+
+  testTheOperatorCanLeaveTheMergeToAPerson =>
+    self.allowed := self allowing: (SizeLimit files: 5 lines: 100) more: #{#aPersonMerges => true}
+    self.fx := self start
+    id := self.fx start: "Do it"
+    open := self askedAt: "merge" of: id
+    self
+      assert: open reason
+      equals: "nobody has approved `plan`, as it was skipped, and the operator's permissions leave the merge to a person then"
+    self
+      assert: self merges
+      equals: #()
+    self
+      assert: (self events: #MergeDecided of: id)
+      equals: #()
