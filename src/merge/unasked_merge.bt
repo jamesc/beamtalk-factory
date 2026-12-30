@@ -53,16 +53,13 @@ typed Value subclass: UnaskedMerge
     (alone isNotEmpty and: [self.step push permission aPersonMerges]) ifTrue: [
       ^self ask: "{alone}, and the operator's permissions leave the merge to a person then"
     ]
-    // The host says who wants changes, and not who has reviewed this commit and found it good. So
-    // a review that is expected and never came would look like a good one.
-    // TODO(BT-7516): ask only if that review isn't there.
-    isExpected := self.step trust awaitsReview or: [self.step push permission bots isNotEmpty]
-    isExpected ifTrue: [
-      ^self ask: "a review on {self.step push forge terms title} is expected, and Willow can't tell yet whether it came"
-    ]
-    // The two before took a while, and somebody may have objected meanwhile.
+    {lacking, reviewed} := self reviewProblem: token
+    lacking isNil ifFalse: [^lacking]
+    // The two before took a while. Somebody may have objected meanwhile, or taken a review back.
     late := self pullProblem
     late isNil ifFalse: [^late]
+    {gone, _} := self reviewProblem: token
+    gone isNil ifFalse: [^gone]
     title := self.step push forge terms title
     {
       #merge,
@@ -71,7 +68,7 @@ typed Value subclass: UnaskedMerge
         "stage {(reviewers collect: [:n :: String | "`{n}`"]) join: ", "} found nothing to fix in this commit, and the foreman accepted that",
         files,
         main
-      )
+      ) ++ (reviewed isEmpty ifTrue: [#()] ifFalse: [#(reviewed)])
         ++ (alone isEmpty ifTrue: [#()] ifFalse: [#("{alone}, and the change is within the limits")]
         )
     }
@@ -116,6 +113,58 @@ typed Value subclass: UnaskedMerge
     result =:= #waiting ifFalse: [^{#waits, verdict why, false}]
     verdict turn isNil ifFalse: [^{#waits, verdict line, true}]
     self waitFor: verdict why
+
+  /// `{outcome, ground}`: whether everybody has reviewed the commit of whom a review is expected.
+  ///
+  /// That is everybody whom the definition names. If it names nobody, it is each bot that the
+  /// operator lists, and with `waitFor: review` at least one person who may write or such a bot. If
+  /// others that the operator lists are at it, or ask for changes, that counts too.
+  reviewProblem: token :: String -> Tuple(Tuple | Nil, String) =>
+    push := self.step push
+    trust := self.step trust
+    bots := push permission bots
+    (trust awaitsReview or: [trust named isNotEmpty or: [bots isNotEmpty]]) ifFalse: [^{nil, ""}]
+    title := push forge terms title
+    found := (push forge reviewsAt: self.now url of: self.now commit token: token) match: [
+      Result ok: all -> all;
+      Result error: e -> [
+        e kind =:= #argument_error ifFalse: [e signal]
+        ^{self ask: "who has reviewed it can't be read: {e hint ifNil: [e message]}", ""}
+      ] value
+    ]
+    visit := PullVisit new: #{#push => push, #pull => self.step pull}
+    // Whatever runs in a workflow can write a review in the name of GitHub Actions, also the code
+    // of the pull request itself.
+    heard := found select: [:r :: HostReview |
+      (visit isHeard: r author token: token)
+        and: [(r isGood and: [r author lowercase =:= "github-actions[bot]"]) not]
+    ]
+    isSame := [:one :: String :other :: String | push forge terms isAccount: one as: other]
+    of := [:name :: String | heard select: [:r :: HostReview | isSame value: r author value: name]]
+    expected := trust named isEmpty ifTrue: [bots] ifFalse: [trust named]
+    others := bots select: [:bot :: String |
+      (of value: bot)
+        anySatisfy: [:r :: HostReview | #(#running, #asked, #changes) includes: r state]
+    ]
+    asked := (expected ++ others) unique
+    open := asked
+      reject: [:name :: String | (of value: name) anySatisfy: [:r :: HostReview | r isGood]]
+    open isEmpty ifFalse: [
+      forgeable := (open
+        anySatisfy: [:name :: String | isSame value: name value: "github-actions[bot]"]
+      )
+        ifTrue: [". A review by github-actions[bot] doesn't count here, since the code of the pull request can write one when a workflow runs it"]
+        ifFalse: [""]
+      why := "{open join: ", "} has not reviewed commit {self short} on {title} and found it good{forgeable}"
+      isComing := open allSatisfy: [:name :: String |
+        (of value: name) anySatisfy: [:r :: HostReview | #(#running, #asked) includes: r state]
+      ]
+      ^{isComing ifTrue: [self waitFor: why] ifFalse: [self ask: why], ""}
+    ]
+    good := heard select: [:r :: HostReview | r isGood]
+    good isEmpty ifTrue: [^{self ask: "nobody has reviewed commit {self short} on {title}", ""}]
+    names := (good collect: [:r :: HostReview | PushOffer plain: r author]) unique join: ", "
+    {nil, "{names} reviewed this commit on {title} and asked for nothing"}
 
   /// For a while. Then a person is asked.
   waitFor: why :: String -> Tuple =>
