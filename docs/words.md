@@ -160,6 +160,9 @@ One line with how many, *9 commands not allowed*, that opens to the list. Only i
 failed for it, the box that says so has it under *Not allowed*, with the line that would allow it. Say *not allowed*, and
 neither *refused* nor *denied*.
 
+If an agent said that it needed one, *Needed, but not allowed* stands with the name of the stage below the stages, and in the inbox
+at the question of that stage. In the list each kind of command has the line that would allow it, as in the box.
+
 ## A changed permissions file
 
 It *was changed at 15:36*, and the service *still goes by the earlier version*. One that the service wouldn't start with is *invalid*. Then comes what to do:
