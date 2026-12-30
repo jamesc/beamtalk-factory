@@ -249,6 +249,73 @@ typed Value subclass: PushClone
     tip =:= commit ifTrue: [^#none]
     (self isInPull: commit) ifTrue: [#added] ifFalse: [#replaced]
 
+  /// `{base, files}`: the default branch, and what the commits of the branch up to `commit` change,
+  /// see `changesTo:`. `commit` has to be the last one of the branch at the remote. The agent's
+  /// clone isn't looked at.
+  changesAt: commit :: String -> Result(Tuple(String, List(PushedFile)), Exception) =>
+    Result tryDo: [
+      self check: commit
+      self made
+      base := self fetchPull
+      self pullTip =:= commit
+        ifFalse: [self raise: #resource_error because: "the branch has another commit now"]
+      range := "refs/heads/base..{commit}"
+      self checkParentsIn: range
+      (self startsOf: commit) do: [:start :: String | self checkTreesOf: start and: range]
+      (self mergedFiles: commit)
+        ifNil: [self raise: #argument_error because: "git can't tell what the merge would change"]
+      {base, self changesTo: commit}
+    ]
+
+  /// Each version of a file that a commit up to `commit` has and the default branch hasn't, also
+  /// one that a later commit takes back. Both have been fetched and looked at.
+  changesTo: commit :: String -> List(PushedFile) =>
+    steps := self filesOf: #(
+      "log",
+      "--format=",
+      "-c",
+      "--raw",
+      "-z",
+      "--no-abbrev",
+      "--no-renames",
+      "refs/heads/base..{commit}"
+    )
+    (self endsAt: commit) ++ steps
+
+  /// What `commit` changes compared to where it left the default branch. If the two have several
+  /// last commits in common, that counts for each: compared to one alone, it wouldn't show that an
+  /// older version of a file is taken back in.
+  ///
+  /// It also has the files that only the merge changes: if the default branch has renamed one by
+  /// now, the change goes to its new name.
+  endsAt: commit :: String -> List(PushedFile) =>
+    all := (self startsOf: commit) flatMap: [:start :: String |
+      self filesOf: #("diff", "--raw", "-z", "--no-abbrev", "--no-renames", start, commit)
+    ]
+    seen :: Dictionary(String, PushedFile) := #{}
+    (all ++ ((self mergedFiles: commit) ifNil: [#()]))
+      do: [:f :: PushedFile | (seen includesKey: f path) ifFalse: [seen := seen at: f path put: f]]
+    seen keys sort collect: [:path :: String | seen at: path]
+
+  /// What the default branch gets if `commit` is merged into it, or nil if git can't say that, as
+  /// with a conflict or before git 2.38.
+  mergedFiles: commit :: String -> List(PushedFile) | Nil =>
+    base := "refs/heads/base"
+    merged := self
+      run: #("--git-dir", self clone, "merge-tree", "--write-tree", "--no-messages", base, commit)
+      with: #("GIT_ATTR_SOURCE={base}")
+    tree := merged output trim
+    (merged succeeded and: [AgentClone isCommit: tree]) ifFalse: [^nil]
+    self filesOf: #("diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, tree)
+
+  /// The last commits that `commit` and the default branch have in common.
+  startsOf: commit :: String -> List(String) =>
+    (self
+      git: #("--git-dir", self clone, "merge-base", "--all", "refs/heads/base", commit)
+      or: "git can't read what was fetched"
+    ) lines
+      reject: [:line :: String | line isEmpty]
+
   /// What the branch has more than `commit`, which `take` has answered; nil if it has nothing more,
   /// or doesn't only add to that.
   aheadOf: commit :: String -> CloneAhead | Nil =>
@@ -824,7 +891,7 @@ typed Value subclass: PushClone
     self checkParentsIn: range
     self checkTreesOf: start and: range
     raw := #("--raw", "-z", "--no-abbrev", "--no-renames")
-    final := self filesOf: #("diff") ++ raw ++ #(start, commit)
+    final := self endsAt: commit
     // `-c` lists what a merge has that none of its parents has.
     touched := self filesOf: #("log", "--format=", "-c") ++ raw ++ #(range)
     notes := self notesOf: final ++ touched
@@ -927,11 +994,9 @@ typed Value subclass: PushClone
 
   /// What each path has that `commit` changes, compared to where it left the default branch.
   endsOf: commit :: String -> Dictionary(String, Tuple(String, String, String)) =>
-    start := self
-      git: #("--git-dir", self clone, "merge-base", "refs/heads/base", commit)
-      or: "git can't read what was fetched"
-    files := self filesOf: #("diff", "--raw", "-z", "--no-abbrev", "--no-renames", start, commit)
-    files inject: #{} into: [:acc :f :: PushedFile | acc at: f path put: {f how, f mode, f blob}]
+    (self endsAt: commit)
+      inject: #{}
+      into: [:acc :f :: PushedFile | acc at: f path put: {f how, f mode, f blob}]
 
   /// The oldest first, and none before those it is built on, whatever its date says.
   messagesOf: range :: List(String) -> List(String) =>
