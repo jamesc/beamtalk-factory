@@ -439,13 +439,14 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   tasks with exit checks have format 4, as an older build would leave the checks out, and
   those of tasks that wait for their pull request format 5. Files of tasks with
   [entry checks](#checks-before-a-stage-begins) have format 10, and those of tasks whose stages have a
-  `result` format 12. All
+  `result` format 12. Files of tasks whose stages wait for a part of the pull request only have format 16, those with
+  [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, and with `startTask` format 19. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. What the issues of a task are about is in records of format 15. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|1[0-5])' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|1[0-9])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task stops and needs you: look at the file, then
