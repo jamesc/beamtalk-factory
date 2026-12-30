@@ -218,7 +218,8 @@ they are: a `StatusJob`, a process of its own for each question, asks them all a
 doesn't answer in time is `#silent` in that status.
 
 **Secrets.** `SecretResolver` is no process, only functions that turn a name into
-its value from the service's environment. An attempt calls them just before it
+its value from the service's environment. A key can be in a variable that is called otherwise than in the definition: `KeyVariables`,
+from `keys` in the permissions, says which. Agents get it by the name in the definition; masks, checks and messages go by the variable. An attempt calls them just before it
 uses the values, so a task and its journal hold names only. `MissingNeeds` looks beforehand which
 of them aren't set, and which programs aren't on the `PATH`; `status` names them all, but a task
 can be started all the same. Just before a run or a check, the task asks the same for that one alone (`RunNeeds`).
