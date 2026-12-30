@@ -56,6 +56,7 @@ them, so that you find one from the other.
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
 | the service | the program that runs the tasks | `factory` |
+| factory | what works for one repository: a definition with its permissions, by the name on the list. Only where a service has several | `factory`, `factories.yaml` |
 | you | whoever looks at the page. Somebody else has the part of the login before the `@`, or all of it if two would look the same; *someone* if nobody signed in | `who` |
 | triage: look | a part, always with the stage that it is in | `look` |
 | message | what Willow sends to a phone. Not *notification* | `phones` |

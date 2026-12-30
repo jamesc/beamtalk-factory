@@ -1,0 +1,140 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The JSON API of a service that works for the factories `crate` and `shelf`.
+SeveralFactoriesCase subclass: SeveralFactoriesApiTest
+
+  /// The agents start, and never answer.
+  service => self both: #(#{#turns => #(#quiet), #repeats => true})
+
+  contextOf: fx =>
+    DashboardContext new: #{
+      #journalDir => fx settings journalDir,
+      #port => 8630,
+      #token => "secret-token",
+      #dispatcher => fx dispatcher,
+      #factories => fx settings factories
+    }
+
+  ask: method path: path query: query body: body in: fx -> Tuple(Integer, Dynamic) =>
+    response := DashboardHandler
+      handle: (HTTPRequest new: #{
+        #method => method,
+        #path => path,
+        #headers => #(#("host", "127.0.0.1:8630"), #("content-type", "application/json")),
+        #body => (Json generate: body),
+        #queryParams => query
+      }
+      )
+      context: (self contextOf: fx)
+    json :: Dynamic := (Json parse: response body) valueOr: #{}
+    {response status, json}
+
+  get: path query: query in: fx -> Tuple(Integer, Dynamic) =>
+    self ask: "GET" path: path query: query body: #{} in: fx
+
+  start: prompt query: query in: fx -> Tuple(Integer, Dynamic) =>
+    self ask: "POST" path: "/api/tasks" query: query body: #{"prompt" => prompt} in: fx
+
+  /// Such as "Do it: shelf".
+  tasksIn: answer =>
+    {200, json} := answer
+    lines := (json at: "tasks")
+      collect: [:t | "{t at: "prompt"}: {t at: "factory" ifAbsent: ["-"]}"]
+    lines sort
+
+  testWhoStartsHasToSayWhichFactory =>
+    fx := self service
+    {status, json} := self start: "Do it" query: #{} in: fx
+    self assert: status equals: 400
+    self assert: ((json at: "error") at: "code") equals: "which_factory"
+    self assert: (json at: "factories") equals: #("crate", "shelf")
+    self assert: fx journal tasks equals: #()
+
+  testAnUnknownFactoryIsRefusedEverywhere =>
+    fx := self service
+    #("/api/tasks", "/api/inbox", "/api/config") do: [:path |
+      {status, json} := self get: path query: #{"factory" => "rack"} in: fx
+      self assert: status equals: 400
+      self assert: ((json at: "error") at: "code") equals: "no_factory"
+    ]
+
+  testATaskIsOfTheFactoryThatWasNamed =>
+    fx := self service
+    {201, _} := self start: "Do it" query: #{"factory" => "shelf"} in: fx
+    #(state) := fx journal tasks
+    self assert: state factory equals: "shelf"
+
+  testAListHasAllOrThoseOfOne =>
+    fx := self service
+    self start: "One" query: #{"factory" => "crate"} in: fx
+    self start: "Two" query: #{"factory" => "shelf"} in: fx
+    #(#{}, #{"open" => "true"}) do: [:query |
+      all := self get: "/api/tasks" query: query in: fx
+      self assert: (self tasksIn: all) equals: #("One: crate", "Two: shelf")
+      own := self get: "/api/tasks" query: (query at: "factory" put: "shelf") in: fx
+      self assert: (self tasksIn: own) equals: #("Two: shelf")
+    ]
+
+  /// What needs a person has the name too.
+  testTheInbox =>
+    fx := self service
+    {201, json} := self start: "One" query: #{"factory" => "crate"} in: fx
+    fx dispatcher stopNow: (json at: "id") by: (Asker who: "ann" through: "a test")
+    fx until: [(fx phaseOf: (json at: "id")) =:= #held]
+    names := [:query |
+      {200, inbox} := self get: "/api/inbox" query: query in: fx
+      tasks := (inbox at: "items") select: [:i | (i at: "task") notNil]
+      tasks collect: [:i | i at: "factory"]
+    ]
+    self assert: (names value: #{}) equals: #("crate")
+    self assert: (names value: #{"factory" => "shelf"}) equals: #()
+
+  /// It is of the same factory as the one that failed.
+  testStartingAgain =>
+    fx := self both: #(#{#turns => #("no such agent"), #repeats => true})
+    {201, json} := self start: "One" query: #{"factory" => "shelf"} in: fx
+    id := json at: "id"
+    fx dispatcher cancel: id by: (Asker who: "ann" through: "a test")
+    fx awaitClosed: id
+    self assert: (DashboardData startAgain: (self contextOf: fx) task: id) isOk
+    self assert: (fx journal tasks collect: [:t | t factory]) equals: #("shelf", "shelf")
+
+  testTheFactories =>
+    fx := self service
+    {200, json} := self get: "/api/factories" query: #{} in: fx
+    self assert: ((json at: "factories") collect: [:f | f at: "name"]) equals: #("crate", "shelf")
+    self assert: (((json at: "factories") first at: "directory") endsWith: "/crate")
+
+  /// With one on the list nobody has to say which, and what belongs to one that was on it isn't
+  /// left out.
+  testAListOfOneIsAsNone =>
+    fx := self service
+    self start: "One" query: #{"factory" => "crate"} in: fx
+    {201, _} := self start: "Two" query: #{"factory" => "shelf"} in: fx
+    ids := fx journal tasks collect: [:t | t taskId]
+    fx die
+    again := self
+      on: fx base
+      sessions: #(#{#turns => #(#quiet), #repeats => true})
+      names: #("crate")
+      older: nil
+    ids do: [:id | again until: [(again phaseOf: id) notNil]]
+    self
+      assert: (self tasksIn: (self get: "/api/tasks" query: #{} in: again))
+      equals: #("One: -", "Two: -")
+    {status, _} := self start: "Three" query: #{} in: again
+    self assert: status equals: 201
+
+  /// A service with one factory answers as before.
+  testWithoutAListNothingHasAName =>
+    fx := TaskFixture sessions: #(#{#turns => #(#quiet)}) tweak: [:s | s] writer: nil
+    self.holder keep: fx
+    fx loaded
+    self start: "One" query: #{} in: fx
+    {200, json} := self get: "/api/tasks" query: #{} in: fx
+    #(task) := json at: "tasks"
+    self assert: (task includesKey: "factory") equals: false
+    self assert: (self get: "/api/factories" query: #{} in: fx) equals: {200, #{"factories" => #()}}
+    {status, _} := self get: "/api/tasks" query: #{"factory" => "shelf"} in: fx
+    self assert: status equals: 400
