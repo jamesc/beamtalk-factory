@@ -1,6 +1,6 @@
 # A stage whose code GitLab Duo writes
 
-**Status:** a design for BT-7411, 2026-12-30. Nothing of it is built. The Developer flow is GitLab's agent that writes code in a pipeline on GitLab and opens a merge request.
+**Status:** a design for BT-7411, 2026-12-30. Steps 1 to 4 are being built, each as a pull request, before the trial by hand. What the trial has to settle is an assumption until then. The Developer flow is GitLab's agent that writes code in a pipeline on GitLab and opens a merge request.
 Facts with a number are from GitLab's documentation, read on 2026-12-30 ([sources](#sources)). *Trial* is the owner's trial by hand, which is in the issue. *Unknown* means that neither says it.
 
 ## The recommendation
@@ -30,7 +30,8 @@ This section and the next are what you need for the decision. The rest is the de
 5. Can you approve the merge request, and what did a round cost by the dashboard?
 6. If you like: is a narrow token (A) enough, and does a project's token work too (D)?
 
-All of this is **unknown** until then.
+All of this is **unknown** until then. What is built before assumes that the plan may have 20,000 characters, that a message to an idle session works over REST, and that a session which is over without a new commit has not done the task. Each assumption is in one place in
+the code, and if it turns out wrong the task needs you.
 
 ## In the definition
 
