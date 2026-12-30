@@ -14,21 +14,23 @@ This section and the next are what you need for the decision. The rest is the de
 
 | | Recommendation |
 |---|---|
-| 1. Whose account? | A second one, Developer in this project only. For the trial your own is enough |
-| 2. Which key? | A, the fine-grained token, 90 days. If the trial shows that it isn't enough, decide again; don't fall back to B |
-| 3. Is it all right that code is on GitLab before Willow has checked it? | Yes, if the settings under *Trust* are in place. If not, don't build this |
-| 4. Merge without asking? | No, always ask |
-| 5. May the flow ask questions? | Not in the first version |
-| 6. Limits | 5 rounds, 45 minutes, one session at a time |
+| 1. Is it enough that a person is named as *committer*, with GitLab's service account as author? | No, as you want commits in a person's name. GitLab documents no setting for it, so squash at the merge: then the author on the main branch is a person ([Names](#names-in-the-commits)) |
+| 2. Whose account? | Your own, as the squashed commit gets the name of this account. Turn Duo's flows on only in the projects that need them. If your own name isn't needed there, a second account is safer |
+| 3. Which key? | A, the fine-grained token, 90 days. If the trial shows that it isn't enough, decide again; don't fall back to B |
+| 4. Is it all right that code is on GitLab before Willow has checked it? | Yes, if the settings under *Trust* are in place. If not, don't build this |
+| 5. Merge without asking? | No, always ask |
+| 6. May the flow ask questions? | Not in the first version |
+| 7. Limits | 5 rounds, 45 minutes, one session at a time |
 
 **The trial by hand, in a project for tests, with a key of kind A:**
 
-1. Is the key enough to start the flow, read its status and merge request, and send a message when it is `idle`? This decides question 2.
+1. Is the key enough to start the flow, read its status and merge request, and send a message when it is `idle`? This decides question 3.
 2. Does it take a goal of 20,000 characters?
 3. What is the status when nothing has to be changed, when the task can't be done, when the flow has a question, and when you cancel it?
 4. Does a new session for an existing merge request continue on the same branch, and does it rewrite the branch?
 5. Can you approve the merge request, and what did a round cost by the dashboard?
-6. If you like: does a project's token work too (way D)?
+6. Who is the author after a squash, also when the merge request has only one commit?
+7. If you like: does a project's token work too (way D)?
 
 All of this is **unknown** until then.
 
@@ -86,8 +88,16 @@ A flow always acts for a person: it can do what both that person and GitLab's se
 | **C. Sign-in in the browser (OAuth), for MCP** | 2 hours; Willow renews it, and must store a new renewal key each time [10] | every MCP tool in that person's name, merging included: it isn't limited by action [11] |
 | **D. Token of a project, group or service account** | up to a year | least, but probably not possible: MCP refuses project and group tokens [11], and automations need a human [4]. For REST it is unknown |
 
-**Take A, on a second normal GitLab account that is a Developer in this one project only.** The account then sets the limit that the token can't. It needs a seat, Duo access and credits.
-Also, the merge request's author is the person behind the key [7], and by default authors can't approve their own [12]. With your own account you might not be able to approve it.
+**Take A.** Whose account it is decides two things, the reach of the key and the name on the code:
+
+| | Your own account | A second normal account, Developer in this project only |
+|---|---|---|
+| A leaked key reaches | the projects where you have access and a flow is turned on [7] | this project |
+| Author of the merge request, and of a squashed commit | you | the second account |
+| Your approval of the merge request | not possible by default, as you are its author [12]. A project setting changes that | possible |
+| Costs | your credits | a seat, Duo access and credits |
+
+I recommend your own account, because you want the commits in a person's name, and flows turned on only where you need them. For safety alone, the second account would be better.
 
 The key is in an environment variable of its own, which only the service gets: no agent, check or setup command. Let it expire after 90 days; `willow check` warns before. If it is refused, the task needs you, and no
 other key stands in.
@@ -105,6 +115,21 @@ Willow can fetch the branch with its normal `token`; it does so today when other
 | only adding commits | **needs a new rule.** The flow can rewrite its branch, after a backup as `duo-developer-backup/…` [13]. Willow stops at that today. It would be allowed for this stage only, and everything is checked again |
 
 Willow itself doesn't push to that branch while a round is running.
+
+## Names in the commits
+
+GitLab sets both names itself: the **author** is the service account, the **committer** is the person who started the flow [7]. I found no documented setting for another author, nor that the flow names the person in the message.
+
+| Where | Who is shown |
+|---|---|
+| merge request | the person, as its author [7] |
+| GitLab's list of commits, and blame | the author, so the service account [20] |
+| page of one commit | both [20] |
+| `git log` | the author; both with `--format=fuller` |
+
+**With a squash at the merge,** the main branch gets one commit. By default its author is who created the merge request, so the person, and its committer is who started the squash [21]: you, or the account of Willow's `token` if Willow merges.
+Willow can already merge with `method: squash`. The commits on the branch keep their names. Without a squash, the service account stays the author on the main branch too. Whether a merge request with only one commit gets a new
+commit isn't documented, so it is in the trial.
 
 ## Trust
 
@@ -178,3 +203,5 @@ All below `https://docs.gitlab.com`.
 17. [Sandbox](https://docs.gitlab.com/user/duo_agent_platform/environment_sandbox/)
 18. [Dashboard and limits for credits](https://docs.gitlab.com/subscriptions/gitlab_credits_dashboard/)
 19. [Code review flow](https://docs.gitlab.com/user/duo_agent_platform/flows/foundational_flows/code_review/)
+20. [Commits](https://docs.gitlab.com/user/project/repository/commits/) and [blame](https://docs.gitlab.com/user/project/repository/files/git_blame/)
+21. [Squash and merge](https://docs.gitlab.com/user/project/merge_requests/squash_and_merge/)
