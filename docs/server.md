@@ -330,7 +330,7 @@ The script's settings, each as `NAME=value` in `/etc/willow/server.conf`:
   service ends. `beamtalk release` makes a directory with the factory and its own Erlang, whose `bin/factory foreground` is the service itself.
   A version is then one directory, and going back is one link.
 - **Tasks don't get that Erlang.** It has only the libraries that the service needs, so no other project could be built with it. Checks, setup commands and agents
-  find the installed one: they get the `PATH` from `factory.service`, without the directories of the release that Erlang puts first. `willow check` looks for their programs there too.
+  find the installed one: they get the `PATH` from `willow.service`, without the directories of the release that Erlang puts first. `willow check` looks for their programs there too.
 - **systemd's `LoadCredential` isn't used.** It keeps a key out of the environment, in a file that the service can read. The factory reads its keys from the
   environment, and an agent that runs as the same user could read that file as well. So it would hide nothing more than a file for root alone,
   which systemd reads before it starts the service.

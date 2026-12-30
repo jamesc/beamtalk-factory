@@ -12,16 +12,19 @@
 #                                         UBUNTU=26.04 takes that version instead of 24.04
 #        scripts/check_server.sh moved    the same for a server from before the names changed from `factory` to
 #                                         `willow`: its update, which is ended after each step
+#        scripts/check_server.sh later    and for one that had an update after a change by hand, which it goes back to
 #        scripts/check_server.sh inside <part>     what runs in the container, as root
 set -euo pipefail
 umask 022
 
 NAME=willow-server-check
-# A commit with the older names, from before a release found its scripts and a task its Erlang. Once Beamtalk's newest build can't build it any more, no server
-# has them either, and `moved` can go.
+# Commits with the older names: one from before a release found its scripts and a task its Erlang, and the
+# last one. Once Beamtalk's newest build can't build them any more, no server has them either, and `moved`
+# and `later` can go.
 EARLIER=49c5f8374fecce9c55f9fb8b018d9346ba114f90
+LATER=f04cce77deb7ea22e1bef05c968c1dacdf6ee299
 N=willow
-case "${1:-} ${2:-}" in moved* | "inside moved"*) N=factory ;; esac
+case "${1:-} ${2:-}" in moved* | later* | "inside moved"* | "inside later"*) N=factory ;; esac
 CHECKOUT=/checkout
 TEST=/srv/test
 JOURNAL=/srv/$N/data/journal
@@ -32,7 +35,7 @@ outside() {
   local here part parts=("$@")
   here=$(cd "$(dirname "$0")/.." && pwd)
   # The checkout of a workflow has only the newest commit.
-  [ $N = willow ] || git -C "$here" cat-file -e $EARLIER 2>/dev/null || git -C "$here" fetch -q --depth 1 origin $EARLIER
+  [ $N = willow ] || git -C "$here" cat-file -e $EARLIER 2>/dev/null || git -C "$here" fetch -q --depth 1 origin $EARLIER $LATER
   docker build -q --build-arg "UBUNTU=${UBUNTU:-24.04}" -t $NAME - <<'D'
 ARG UBUNTU
 FROM ubuntu:$UBUNTU
@@ -580,33 +583,38 @@ kept() {
   as_agent 'pwd -P; cd /srv/factory/data/workspaces/x && pwd -P && git status --porcelain --branch && git rev-parse --git-dir && claude-session' 2>/dev/null
 }
 
-# What was changed by hand on a server before an update brought it: programs of the version that runs
-# call the installed Erlang for a task, and the scripts of the live pages lie where the service starts.
+# What was changed by hand on a server before an update brought it: a task gets the installed Erlang and the
+# service its own, by where they are, and the scripts of the live pages lie where the service starts.
 by_hand() {
-  local bin name own version
-  version=$(basename "$(readlink /opt/factory/current)")
-  bin=$(echo /opt/factory/versions/"$version"/erts-*/bin)
-  mkdir $bin/own
+  local bin name
+  bin=$(echo /opt/factory/versions/"$(basename "$(readlink /opt/factory/current)")"/erts-*/bin)
+  mkdir "$bin/own"
   for name in erl erlc escript; do
-    mv $bin/$name $bin/own/
-    # One names its place, the others look where they are.
-    # shellcheck disable=SC2016
-    if [ $name = erl ]; then own=$bin; else own='$(cd "$(dirname "$0")" && pwd -P)'; fi
-    cat >$bin/$name <<T
+    mv "$bin/$name" "$bin/own/"
+    cat >"$bin/$name" <<'T'
 #!/bin/sh
-here=$own
-case " \$* " in *" -sname "* | *" -name "* | */releases/* | */bin/factory-cli*)
-  ERL_ROOTDIR=\${here%/erts-*} exec "\$here/own/$name" "\$@" ;;
+name=${0##*/} dir=${0%/*}
+case "$PWD" in
+  / | /srv/factory/data | /opt/factory/*)
+    [ "$name" != erl ] || { . "$dir/own/erl"; exit; }
+    export ESCRIPT_EMULATOR="$dir/erl" ERLC_EMULATOR="$dir/erl"
+    exec "$dir/own/$name" "$@" ;;
+  *) exec "/usr/local/share/mise/shims/$name" "$@" ;;
 esac
-unset ERL_ROOTDIR ROOTDIR BINDIR EMU PROGNAME
-PATH=/usr/local/share/mise/shims:/usr/bin:/bin exec $name "\$@"
 T
-    chmod 755 $bin/$name
+    chmod 755 "$bin/$name"
   done
   as_agent 'mkdir -p /srv/factory/data/live/assets'
   cp $TEST/factory/live/assets/* /srv/factory/data/live/assets/
   chown -R factory: /srv/factory/data/live
-  ls $bin/{,own/}{erl,erlc,escript} /srv/factory/data/live/assets/*.js >/root/by-hand
+  ls "$bin"/{,own/}{erl,erlc,escript} /srv/factory/data/live/assets/*.js >/root/by-hand
+}
+
+own_erlang() { # service; it runs with the Erlang of its version, and not with the one for the tasks
+  local pid
+  pid=$(systemctl show -p MainPID --value "$1")
+  readlink "/proc/$pid/exe"
+  [[ "$(readlink "/proc/$pid/exe")" == /opt/*/versions/*/beam.smp ]]
 }
 
 earlier() {
@@ -652,6 +660,11 @@ earlier() {
   soon is t-1 TaskCompleted
   soon is g-3 GateOpened
   soon is e-1 TaskCompleted
+  if [ "${1:-}" = later ]; then
+    git -C $TEST/factory fetch -q --depth 1 $CHECKOUT $LATER
+    git -C $TEST/factory reset -q --hard $LATER
+    factory-server --yes update
+  fi
   factory-server backup
   id -u factory >/root/number
   grep factory /etc/subuid | cut -d: -f2- >/root/range
@@ -675,7 +688,7 @@ only() { [ "$(systemctl is-active factory willow factory-watch.timer willow-watc
 all_kept() { diff /root/kept <(kept); }
 
 old_works() {
-  systemctl restart factory && soon answers && is g-1 GateOpened && all_kept && [ ! -e /var/lib/willow-server/moved ] &&
+  systemctl restart factory && soon answers && own_erlang factory && is g-1 GateOpened && all_kept && [ ! -e /var/lib/willow-server/moved ] &&
     factory-server backup && [ "$(systemctl is-active willow)" != active ]
 }
 
@@ -727,6 +740,7 @@ moved_3() {
   echo "== after one more reboot"
   check "the new service is there by itself" soon answers
   check "not the old one" soon only "inactive active inactive active"
+  check "with its own Erlang" own_erlang willow
   check "all is there" all_kept
   check "a cut when the commands are new" ended commands
   check "a cut when the old units are gone" ended old-units
@@ -768,6 +782,7 @@ moved_3() {
   echo "== back"
   check "back" willow-server --yes back
   check "to the older program, with the new names" [ "$(at current) $(systemctl is-active willow)" = "$version active" ]
+  check "with its own Erlang" own_erlang willow
   check "all is there" all_kept
   check "its command works" says "g-2"
   check "the scripts of a page are there" scripts_load
@@ -785,6 +800,46 @@ moved_3() {
   check "old and new ones are there" sh -c 'ls /var/backups/willow/factory-*.tar.gz && ls /var/backups/willow/willow-*.tar.gz'
   check "restore" willow-server --yes restore "$(find /var/backups/willow/ -name 'factory-*' | sort | head -n 1)"
   check "a task is as it was" is g-2 GateOpened
+}
+
+# The same for a server that had an update after the change by hand, so that the changed version is the one to go back to.
+later() {
+  local changed version
+  earlier later >/root/earlier.log 2>&1 || { tail -40 /root/earlier.log; exit 1; }
+  changed=$(head -n 1 /root/by-hand | cut -d/ -f5)
+  version=$(basename "$(readlink /opt/factory/current)")
+  echo "== the older names, one update later"
+  check "another version runs" not [ "$version" = "$changed" ]
+  check "it works, and all is there" old_works
+  check "a cut after the folders have their names" ended folders
+  check "back to the changed one" factory-server --yes back
+  check "it works, and all is there" old_works
+  check "and to the other one" factory-server --yes back
+  check "a cut when the new names count" ended old-units
+  check "the service answers" soon answers
+  check "all is there" all_kept
+  echo "== back before the update is done"
+  check "back" willow-server --yes back
+  check "to the changed one" [ "$(at current) $(systemctl is-active willow)" = "$changed active" ]
+  check "with its own Erlang" own_erlang willow
+  check "all is there" all_kept
+  check "its command works" says "g-2"
+  check "the scripts of a page are there" scripts_load
+  check "an open task takes its answer" answer g-1
+  check "and goes on to its end" soon is g-1 TaskCompleted
+  echo "== the update"
+  check "the update goes through" willow-server --yes update
+  check "the service answers" soon answers
+  check "with a third program" not grep -q "$(at current)" <<<"$changed $version"
+  check "with its own Erlang" own_erlang willow
+  check "all is there" all_kept
+  add_tasks e-2
+  systemctl restart willow
+  check "a check builds a project in Erlang" soon built e-2
+  check "back" willow-server --yes back
+  check "all is there" all_kept
+  check "an open task takes its answer" answer g-2
+  check "and goes on to its end" soon is g-2 TaskCompleted
 }
 
 moved_last() {
@@ -831,10 +886,11 @@ second() {
 
 case "${1:-}" in
   '') outside first reboot second pages browser last ;;
+  later) outside later moved_last ;;
   moved) outside moved reboot moved_2 reboot moved_3 moved_last ;;
   inside)
-    case "$2" in first | second | pages | moved | moved_2 | moved_3 | moved_last) "$2" ;; last) last_part ;; esac
+    case "$2" in first | second | pages | later | moved | moved_2 | moved_3 | moved_last) "$2" ;; last) last_part ;; esac
     exit $wrong
     ;;
-  *) sed -n '5,17s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+  *) sed -n '5,18s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac
