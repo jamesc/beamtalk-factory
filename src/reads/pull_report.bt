@@ -1,0 +1,170 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PullReport — how it stands with a pull request, for an agent that asks: its checks, its reviews
+/// and who gave them, and what the host still wants before a merge. It only reads.
+///
+/// Whoever changes the repository chooses the names of its jobs, so each stands on a line of its
+/// own, indented, as in the other facts of an `IssueText`.
+typed Value subclass: PullReport
+  field: forge :: CodeForge
+  field: url :: String
+  /// As the host has it, such as `acme/app`.
+  field: repository :: String
+  field: number :: Integer
+  field: token :: String
+  field: bots :: List(String) = #()
+
+  /// So many checks are named.
+  class maxChecks -> Integer => 50
+
+  /// What there is to say. A part that the host refuses is replaced by why.
+  facts -> List(String) =>
+    look := (self look) match: [
+      Result ok: found -> found;
+      Result error: e -> ^#(self missing: "The checks" because: e)
+    ]
+    // Of one that is closed nobody waits for anything.
+    look state =:= #open ifFalse: [^self reviews]
+    #(self checksOf: look) ++ self reviews ++ self wants
+
+  look -> Result(PullLook, Exception) =>
+    (self.forge lookAt: self.url token: self.token seen: SeenAnswers new) match: [
+      Result ok: pair -> [
+        {found, _} := pair
+        Result ok: found
+      ] value;
+      Result error: e -> Result error: e
+    ]
+
+  /// Only a wish of the host for a pause ends all of it.
+  missing: what :: String because: e :: Exception -> String =>
+    (HostPause in: e) isNil ifFalse: [e signal]
+    "{what} could not be read: {PushOffer plain: (e hint ifNil: [e message])}"
+
+  quoted: text :: String -> String => "  {PushOffer plain: text}"
+
+  // --- The checks ---
+  checksOf: look :: PullLook -> String =>
+    checks := look checks
+    which := look hasRequired ifTrue: ["Required checks"] ifFalse: ["Checks"]
+    checks isEmpty ifTrue: [^"{which} of the last commit: none.{self conflictIn: look}"]
+    states := #({"failed", #failed}, {"running or waiting", #running}, {"not begun", #missing})
+    lines := states flatMap: [:pair |
+      {word, state} := pair
+      (checks select: [:c :: PullCheck | c state =:= state])
+        collect: [:c :: PullCheck | self quoted: "{word}: {c name}{self jobOf: c}"]
+    ]
+    passed := (checks select: [:c :: PullCheck | c state =:= #passed]) size
+    more := lines size > PullReport maxChecks
+      ifTrue: ["\n(Others that haven't passed: {lines size - PullReport maxChecks}.)"]
+      ifFalse: [""]
+    head := "{which} of the last commit: {passed} of {checks size} passed."
+    lines isEmpty ifTrue: [^"{head}{self conflictIn: look}"]
+    "{head}{self conflictIn: look} The others:\n{(lines take: PullReport maxChecks) join: "\n"}{more}"
+
+  jobOf: check :: PullCheck -> String =>
+    check job isEmpty ifTrue: [""] ifFalse: [" (job {check job})"]
+
+  conflictIn: look :: PullLook -> String =>
+    look conflict =:= #yes ifTrue: [" It is in conflict with its target branch."] ifFalse: [""]
+
+  // --- The reviews ---
+  reviews -> List(String) =>
+    [self readReviews] on: Error do: [:e | #(self missing: "The reviews" because: e)]
+
+  readReviews -> List(String) =>
+    talk := (self.forge talkAt: self.url token: self.token) unwrap
+    approvers := self approvers
+    ears := PullEars new: #{
+      #forge => self.forge,
+      #repository => self.repository,
+      #token => self.token,
+      #bots => self.bots
+    }
+    wanting := talk reviews collect: [:r :: PullComment | r author]
+    heard := ears heardAmong: wanting ++ approvers
+    good := approvers select: [:login :: String | heard includes: login]
+    changes := talk reviews select: [:r :: PullComment | heard includes: r author]
+    left := (wanting ++ approvers) size - good size - changes size
+    parts := changes collect: [:r :: PullComment |
+      "Review by {r author}, who asks for changes:\n{QuotedText of: r text with: "  "}"
+    ]
+    lines := #(
+      {"Approved by", good},
+      {"Asked for a review of the last commit, without an answer yet", talk asked}
+    )
+      reject: [:pair |
+        {_, names} := pair
+        names isEmpty
+      ]
+      |> collect: [:pair |
+        {what, names} := pair
+        "{what}:\n{((names unique take: 20) collect: [:n | self quoted: n]) join: "\n"}"
+      ]
+    others := left > 0
+      ifTrue: [
+        #(
+          "Reviews that are left out: {left} of people who may not write to the repository, or of bots that the operator hasn't listed."
+        )
+      ]
+      ifFalse: [#()]
+    all := lines ++ parts ++ others
+    all isEmpty ifTrue: [#("Reviews: none that approves or asks for changes.")] ifFalse: [all]
+
+  /// The logins of those whose last word is an approval.
+  approvers -> List(String) =>
+    reader := self.forge match: [
+      hub :: GitHub -> ForgeReader api: (ForgeApi gitHub: hub api) token: self.token;
+      lab :: GitLab -> ForgeReader api: lab api token: self.token;
+      _ -> ^#()
+    ]
+    self.forge match: [
+      _ :: GitHub -> self approversIn: (self allAt: "reviews" by: reader);
+      lab :: GitLab -> [
+        path := "/projects/{self.repository urlEncoded}/merge_requests/{self.number}/approvals"
+        {found, _} := (reader read: path seen: SeenAnswers new) unwrap
+        users := (ForgeJson listAt: #("approved_by") in: found)
+          collect: [:a :: JsonValue | ForgeJson at: #("user") in: a]
+        talk := GitLabTalk reader: reader place: ""
+        logins := talk loginsOf: users
+        users collect: [:u :: JsonValue | talk loginOf: u by: logins]
+      ] value;
+      _ -> #()
+    ]
+
+  allAt: name :: String by: reader :: ForgeReader -> List(JsonValue) =>
+    {found, _} := reader
+      all: ""
+      at: "/repos/{self.repository}/pulls/{self.number}/{name}"
+      with: ""
+      seen: SeenAnswers new
+    found
+
+  /// GitHub lists all reviews, the oldest first. One without an opinion takes back nothing.
+  approversIn: reviews :: List(JsonValue) -> List(String) =>
+    last :: Dictionary(String, String) := #{}
+    reviews do: [:r :: JsonValue |
+      user := ForgeJson at: #("user") in: r
+      login := ForgeJson text: "login" in: user
+      state := ForgeJson text: "state" in: r
+      (#("APPROVED", "CHANGES_REQUESTED", "DISMISSED") includes: state)
+        ifTrue: [last := last at: login put: state]
+    ]
+    last keys asList sort select: [:login :: String | (last at: login) =:= "APPROVED"]
+
+  // --- What is missing ---
+  wants -> List(String) =>
+    (self.forge wantsOf: self.url token: self.token) match: [
+      Result error: e -> #(self missing: "What the host still wants before a merge" because: e);
+      Result ok: found -> [
+        lines := #(found approvals, found text) reject: [:t :: String | t trim isEmpty]
+        lines isEmpty
+          ifTrue: [#()]
+          ifFalse: [
+            #(
+              "Before a merge {self.forge terms title} still looks at:\n{(lines collect: [:l | self quoted: l]) join: "\n"}"
+            )
+          ]
+      ] value
+    ]

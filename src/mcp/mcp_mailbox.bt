@@ -1,0 +1,124 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// McpMailbox — carries the messages between an agent's program and the service, as files in a
+/// directory of the machine.
+///
+/// The agent's program starts what `asServer` says, which is a shell with a short script. For each
+/// line that it gets, the script puts a file into `in`, waits for the file with the same name in
+/// `out`, and prints that. So it takes no network, no address and no key, and in a container
+/// nothing but `/bin/sh`, `cat`, `date`, `mv` and `sleep`, and these two directories.
+///
+/// **The agent can write in `in`** whatever it likes, also without the script. So nothing in there
+/// is opened where it lies: a file is first moved into `taken`, which no container sees. It is
+/// read only if it is a plain file there and not too large. A link leads nowhere then, and a pipe
+/// holds up nobody. The agent only reads in `out`; a container gets that read-only.
+///
+/// What it may ask is not decided by where a message comes from: every message is the agent's.
+typed Value subclass: McpMailbox
+  /// A directory of its own, in which nobody else writes. It must not lie in a workspace.
+  field: path :: String
+
+  /// The most bytes of a message, and how many are taken in one go.
+  class mostBytes -> Integer => 65536
+
+  class mostAtOnce -> Integer => 20
+
+  /// How long the script waits for an answer, in fifths of a second.
+  class patience -> Integer => 1500
+
+  in -> String => "{self.path}/in"
+
+  out -> String => "{self.path}/out"
+
+  taken -> String => "{self.path}/taken"
+
+  /// For nobody but the user of the service.
+  open -> Result(Object, Exception) =>
+    #(self.path, self in, self out, self taken)
+      inject: (Result ok: nil)
+      into: [:acc :: Result(Object, Exception) :dir :: String |
+        acc
+          |> andThen: [:_ | File mkdirAll: dir]
+          |> andThen: [:_ | File setMode: dir mode: 8r700]
+      ]
+
+  /// The script ends by itself once the directory is gone.
+  close -> Result(Boolean, Exception) => TreeRemoval delete: self.path
+
+  /// The entry for the agent's program.
+  asServer -> Dictionary =>
+    #{
+      "command" => "/bin/sh",
+      "args" => #("-c", McpMailbox script, "willow", self in, self out)
+    }
+
+  /// A name has the time and the number of the shell in it, as a program may start its servers more
+  /// than once. A file gets it only when it is complete.
+  class script -> String =>
+    #(
+      "umask 077",
+      "in=$1 out=$2 run=$(date +%s)-$$ n=0",
+      "while IFS= read -r line; do",
+      "  [ -d ""$in"" ] || exit 0",
+      "  n=$((n + 1)) name=$run-$n left={self patience}",
+      "  printf '%s\\n' ""$line"" >""$in/.$name"" && mv ""$in/.$name"" ""$in/$name"" || exit 1",
+      "  while [ ! -f ""$out/$name"" ]; do",
+      "    [ -d ""$out"" ] || exit 0",
+      "    left=$((left - 1))",
+      "    [ ""$left"" -gt 0 ] || exit 1",
+      "    sleep 0.2 2>/dev/null || sleep 1",
+      "  done",
+      "  cat ""$out/$name""",
+      "done"
+    )
+      join: "\n"
+
+  class isName: name :: String -> Boolean =>
+    name matchesRegex: "^[0-9]\{1,12}-[0-9]\{1,12}-[0-9]\{1,9}\\z"
+
+  /// The messages that have come, `{name, text}`, the oldest first; an error for one that can't be
+  /// read. Each is answered once.
+  messages -> List(Tuple(String, Result(String, String))) =>
+    names := ((File listDirectory: self in) valueOr: #())
+      select: [:name :: String | McpMailbox isName: name]
+      |> sort: [:a :: String :b :: String | (self orderOf: a) <= (self orderOf: b)]
+      |> take: McpMailbox mostAtOnce
+    names collect: [:name :: String | {name, (self take: name)}]
+
+  /// Such that names sort as text by their numbers.
+  orderOf: name :: String -> String =>
+    (name split: "-") collect: [:part :: String | part padLeft: 12 with: "0"] |> join: "-"
+
+  take: name :: String -> Result(String, String) =>
+    place := "{self taken}/{name}"
+    (File rename: "{self in}/{name}" to: place) isError
+      ifTrue: [^Result error: "the message could not be taken"]
+    text := (File info: place) match: [
+      Result ok: info ->
+        info type =:= #file
+          ifFalse: [Result error: "a message has to be a plain file"]
+          ifTrue: [
+            info size > McpMailbox mostBytes
+              ifTrue: [Result error: "the message is too large"]
+              ifFalse: [self textIn: place]
+          ];
+      Result error: _ -> Result error: "the message could not be read"
+    ]
+    (File delete: place) isError ifTrue: [TreeRemoval delete: place]
+    text
+
+  /// No more than the limit, as whoever wrote the file may still have it open.
+  textIn: place :: String -> Result(String, String) =>
+    read := (File open: place do: [:file | file read: McpMailbox mostBytes])
+      andThen: [:bytes | bytes]
+    read match: [
+      Result ok: bytes :: Binary -> Result ok: bytes asStringLossy;
+      _ -> Result error: "the message could not be read"
+    ]
+
+  /// Puts the answer to the message `name` there, as one line, or nothing for "".
+  answer: name :: String with: text :: String -> Result(Object, Exception) =>
+    made := "{self taken}/{name}.answer"
+    line := text isEmpty ifTrue: [""] ifFalse: [text ++ "\n"]
+    (File writeAll: made contents: line) andThen: [:_ | File rename: made to: "{self out}/{name}"]
