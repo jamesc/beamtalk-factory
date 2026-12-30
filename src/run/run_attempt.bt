@@ -291,6 +291,16 @@ typed Server subclass: RunAttempt
         ifTrue: [trusted := ReadableClones in: path named: clones]
     ]
     options := self.spec optionsWith: (self.secrets at: #values ifAbsent: [#{}])
+    self.spec isInSandbox ifTrue: [
+      (self sandboxed: config env: options env in: path) match: [
+        Result ok: made -> [
+          {all, env} := made
+          config := all
+          options := options withEnv: env
+        ] value;
+        Result error: why -> [^self lacks: why doing: "preparing the sandbox" retryable: true] value
+      ]
+    ]
     (HarnessPermission isSandboxed: self.spec harnessType permission: self.spec permission)
       ifTrue: [
         home := CodexHome of: self.spec codexName in: self.spec absoluteRoot
@@ -332,6 +342,31 @@ typed Server subclass: RunAttempt
     mine ifFalse: [^nil]
     self.reports := [started respondsTo: #sessionResult] on: ConcurrencyError do: [:_ | false]
     self ask: #startSession with: #() then: #session
+
+  /// `config` and `env` for an agent whose commands run in the sandbox, with the workspace `path`.
+  sandboxed: config :: Dictionary
+      env: env :: Dictionary(String, String)
+      in: path :: String -> Result(Tuple, String) =>
+    dir := self.spec gitDir
+    identity := dir isNil
+      ifTrue: [Result ok: nil]
+      ifFalse: [GitIdentity writeIn: (File absolutePath: dir) unwrap]
+    identity isError ifTrue: [^Result error: identity error]
+    file := identity unwrap
+    all := file isNil ifTrue: [env] ifFalse: [env at: GitIdentity variable put: file]
+    template := all at: "GIT_TEMPLATE_DIR" ifAbsent: [nil]
+    open := #(file ifNil: [""], template ifNil: [""]) reject: [:each :: String | each isEmpty]
+    names := LocalRunner gitEnvNames ++ SandboxRules passedNames
+    Result ok: {
+      SandboxRules
+        config: config
+        permission: self.spec permission
+        closed: self.spec closed
+        open: open
+        kept: #("{path}/{WorkspaceSkills plugin}")
+        variables: (names select: [:name | all includesKey: name]),
+      all
+    }
 
   /// The directory in which Claude Code is given its MCP servers, or nil if the spec names none.
   placeForServers -> Result(String | Nil, Exception) =>
@@ -1192,9 +1227,21 @@ typed Server subclass: RunAttempt
       _ -> false
     ]
 
+  /// Whether the agent was not started, or stopped, because its sandbox can't be had as it was
+  /// asked for. It may not run without, and a new try would end the same.
+  isWithoutSandbox: e :: Object -> Boolean =>
+    self.spec isInSandbox ifFalse: [^false]
+    e match: [
+      a :: AgentError -> #("sandbox_unavailable", "invalid_option") includes: a kind;
+      _ -> false
+    ]
+
   failBackend: e :: Object doing: what :: String -> Nil =>
     (self isSessionGone: e) ifTrue: [^self sessionGone: e doing: what]
     (self isUnsafe: e) ifTrue: [^self lacks: (self describe: e) doing: what retryable: false]
+    (self isWithoutSandbox: e) ifTrue: [
+      ^self lacks: (SandboxRules whyNoAgent: (self describe: e)) doing: what retryable: false
+    ]
     (AgentSignIn isMissingIn: e harness: self.spec harnessType)
       ifTrue: [^self signedOut: e doing: what]
     note := MissingProgram noteFor: e

@@ -238,6 +238,7 @@ just test
 just check-cli      # the command in cli/, with its tests and against a real service
 just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
 just check-permissions    # tries to get past the permissions, with the real CLIs
+just check-sandbox        # tries to get out of the sandbox, with the real Claude Code
 just check-mcp-servers    # sees that the real CLIs get a worker's MCP servers
 ```
 
@@ -1455,7 +1456,7 @@ workers:
 ```
 
 A list of `tools` can stand next to `level`; see **MCP tools** below. So can `commandMinutes`;
-see **Long commands**, and `readGit`; see **Reading git**.
+see **Long commands**, `readGit`; see **Reading git**, and `sandbox`; see [Commands in a sandbox](#commands-in-a-sandbox).
 
 | Level | What the agent may do |
 |---|---|
@@ -1473,7 +1474,8 @@ the `Justfile` or a test and then run it. That code has all the rights of the
 service's user: the network, and files outside the working copy too. The same goes for
 the tests of a repository that you don't trust, even if the agent changes nothing.
 Against that, run the service in a container, or under a user of its own that has
-only what the agents need.
+only what the agents need. With Claude Code, [a sandbox](#commands-in-a-sandbox) keeps the agent's commands away from
+your files and the network.
 
 - **An agent with a shell can read whatever the service's user can read**, such as
   SSH keys and other logins. It can also send that elsewhere, change this file for
@@ -1564,6 +1566,52 @@ only what the agents need.
   command and the line that would allow it, but only if the agent's own words name it or say that something isn't allowed: no record tells why.
   The list has the line for each kind of command. If an agent said that it needed one, *Needed, but not allowed* stands below the stages, and in the inbox
   at the question of that stage, also when the stage is done.
+
+#### Commands in a sandbox
+
+Without a list of commands: an agent of Claude Code can run any command, in any form, and the system keeps the command
+inside the task's working copy. It's off until you switch it on, for one worker or for all:
+
+```yaml
+workers:
+  coder:
+    level: edit
+    sandbox: true
+sandbox:                     # may be left out
+  hosts: [registry.npmjs.org, "*.pythonhosted.org"]
+  reads: [~/.cargo]
+  variables: [CARGO_HOME]
+```
+
+Restart the service after a change. `sandbox: true` below `default` is for each worker that doesn't say otherwise. `forAll: true` below
+`sandbox:` is for every worker that has no `sandbox: false` and not the level `all`.
+
+**It needs** Linux with `bwrap` (the package `bubblewrap`) and `socat`, or a Mac, and Claude Code 2.1.345 or later. On Ubuntu 24.04
+the system has to allow `bwrap` too. **If the sandbox can't start, no agent of that worker starts without it.** The task waits for you, and says why.
+It has been tried on Linux, and not yet with Willow on a Mac.
+
+| | What a command can do |
+|---|---|
+| Files | Read the task's working copy, the programs of the system, and the places in `reads`. It can't read your home directory, the files of Willow, the definition, the permissions file or what other tasks have. |
+| Writing | With `edit` and `commands`: in the working copy and in a directory for temporary files. With `read`: only in the directory for temporary files. |
+| Network | Reach the names in `hosts`, and nothing if there are none. Not this machine either, so not Willow's pages. |
+| Variables | See a few common ones such as `PATH` and `LANG`, and those in `variables`. No key of the service, and none that the definition gives the worker. |
+
+- **`edit` and `commands`** are the same for the agent. The `commands` that you list are then for the checks of the service. `all` has no sandbox, so `sandbox: true` with it is an error.
+- **`read`** can run anything that writes nothing. Tests that write into the repository fail.
+- **Always refused:** `git push`, `gh pr merge` and `glab mr merge`, and the tools that fetch pages or search the web. A host that code is pushed to
+  can't be in `hosts`: not github.com, gitlab.com or those in `codeForges`. The service pushes, see [Pushing finished work](#pushing-finished-work).
+- **What is in `hosts` can also be sent to.** An agent that reads something hostile can put your code into a request to such a host. List
+  only what the work needs, and no host where anybody can store files.
+- **`reads`** opens directories in your home directory, such as those of a compiler. What has keys or logins, such as `~/.ssh`, is refused.
+- **Downloaded packages** aren't there for a build that needs your home directory. Let a setup command of the definition fetch them into the working copy, or list their place in `reads`.
+- **Commits** have the name and the address from your `~/.gitconfig`. Nothing else of that file is passed on, but for filters such as those of git-lfs.
+- **Not in the sandbox:** the exit checks, the setup commands, the MCP servers and the hooks of plugins. **An exit check runs what the agent
+  wrote, with all the rights of the service's user.** So the sandbox alone doesn't protect you against a hostile repository. For that, run the service under a user of its own.
+- **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
+- **An older build** doesn't know `sandbox` and doesn't start with it. Take it out before you go back.
+
+`just check-sandbox` tries to get out of it with the Claude Code that you have, without signing in and without cost. It takes about four minutes.
 
 #### What the definition may use
 
