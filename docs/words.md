@@ -28,6 +28,8 @@ them, so that you find one from the other.
 |---|---|---|
 | task | one piece of work, from its text to its end | `task`; the page is `/issues` |
 | Linear issue | the entry in Linear that a task is about | `issue` |
+| priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
+| assignee | the person whom an issue is assigned to, or *nobody* | `assignee` |
 | stage | one part of the way of a task | `stage` |
 | agent | who does a stage. One that is the service itself says so | `worker` |
 | the foreman, the agent that checks results and picks the next stage | in full where it first stands, then *foreman* | `workerRole: foreman` |
