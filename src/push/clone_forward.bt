@@ -1,0 +1,275 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// CloneForward — takes commits that others added to a pull request's branch into the clone of its
+/// task, if they only add to what the clone has checked out. Then nobody has to be asked, and no
+/// agent has to run.
+///
+/// It is the only place where the service changes an agent's clone. So it does that only if
+///
+/// - the branch at the remote is ahead of the commit in the clone, and nothing else;
+/// - nobody works in the workspace: it holds the `WorkspaceLease` meanwhile;
+/// - everything there is committed, and no merge, rebase or the like is under way;
+/// - the clone and the new commits have nothing for which git would need more than its own
+///   settings: no submodules, no filters such as Git LFS, not all of the history missing.
+///
+/// In every other case it changes nothing, and the agent gets the commits as before.
+///
+/// Git runs with a directory of the service's own, as in `CloneView`, so no program that the
+/// clone's settings name is started. The branch is moved last.
+///
+/// **If it is cut off** while it writes files, some of them are new and the branch is not. So right
+/// before the first one it leaves a note in the task's directory for pushes, where no agent works,
+/// and takes it away once all is done. As long as there is one, `settle:` puts the files back,
+/// which each push does before anything else. It only touches files that are as one of the two
+/// commits has them, or the beginning of a new one.
+typed Object subclass: CloneForward
+
+  /// How long it waits for the workspace.
+  class waitMs -> Integer => 5000
+
+  /// The new commit of the clone of `step`, which had `commit`; nil if it stays as it is.
+  /// `pushClone` has taken `commit`, and has to take the new one again.
+  class of: step :: PushStep clone: pushClone :: PushClone from: commit :: String -> String | Nil =>
+    [
+      ahead := pushClone aheadOf: commit
+      ahead isNil ifTrue: [^nil]
+      why := self forward: step from: commit to: ahead
+      why isNil ifTrue: [^ahead tip]
+      Logger info: "push: task {step task} gets the commits of others for its agent, since {why take: 500}"
+      nil
+    ]
+      on: Error
+      do: [:e |
+        // What is wrong with the remote shows in the push itself.
+        Logger warning: "push: the commits of others for task {step task} could not be looked at"
+        nil
+      ]
+
+  /// Nil if it is done, or why not.
+  class forward: step :: PushStep from: commit :: String to: ahead :: CloneAhead -> String | Nil =>
+    lease := self leaseOf: step
+    (self has: lease) ifFalse: [^"the working copy is in use"]
+    path := "{lease path}/{step directory}"
+    [
+      CloneView
+        of: path
+        timeoutMs: 120000
+        do: [:view :: CloneView |
+          self change: view from: commit to: ahead noting: (self noteOf: step)
+        ]
+    ]
+      ensure: [lease release]
+
+  class leaseOf: step :: PushStep -> WorkspaceLease =>
+    WorkspaceLease root: (RealPath of: step workspacesDir) key: step task tag: Reference new
+
+  class noteOf: step :: PushStep -> String =>
+    "{(File absolutePath: step root) unwrap}/taking"
+
+  /// Puts back what a `CloneForward` that was cut off has left in the clone. An error if that can't
+  /// be done now, as then nobody should work there.
+  class settle: step :: PushStep -> Nil =>
+    note := self noteOf: step
+    (File exists: note) ifFalse: [^nil]
+    commits := ((File readAll: note) valueOr: "") trim split: " "
+    // It is written at once, so one without two commits was never followed by a change.
+    (commits size =:= 2 and: [commits allSatisfy: [:c | AgentClone isCommit: c]]) ifFalse: [
+      File delete: note
+      ^nil
+    ]
+    #(old, new) := commits
+    lease := self leaseOf: step
+    (File isDirectory: "{lease path}/{step directory}") ifFalse: [
+      File delete: note
+      ^nil
+    ]
+    (self has: lease) ifFalse: [
+      ^self unsettled: "the working copy is still in use, and files in it have to be put back"
+    ]
+    path := "{lease path}/{step directory}"
+    done := [
+      CloneView
+        of: path
+        timeoutMs: 120000
+        do: [:view :: CloneView | self run: self settleScript in: view with: #(old, new)]
+    ]
+      ensure: [lease release]
+    done exitCode =:= self stays ifTrue: [
+      Logger warning: "push: files in the clone of task {step task} stay as they are: {done output trim take: 500}"
+    ]
+    (done succeeded or: [done exitCode =:= self stays]) ifFalse: [
+      why := done abortedFor ifNil: [done output trim take: 500]
+      ^self unsettled: "files in the working copy could not be put back: {why}"
+    ]
+    File delete: note
+    nil
+
+  /// The status with which `settleScript` ends if somebody has worked there since.
+  class stays -> Integer => 95
+
+  class unsettled: why :: String -> Never =>
+    Error signalKind: #resource_error class: #CloneForward selector: #settle: hint: why
+
+  /// Whether nothing works in the workspace, which is this process's then, until it is released.
+  class has: lease :: WorkspaceLease -> Boolean =>
+    giveUpAt := (Time monotonic: #millisecond) + self waitMs
+    isFree := lease take and: [self isQuiet: lease]
+    [isFree or: [(Time monotonic: #millisecond) >= giveUpAt]] whileFalse: [
+      Timer sleep: 100
+      isFree := lease take and: [self isQuiet: lease]
+    ]
+    isFree ifFalse: [lease release]
+    isFree
+
+  /// Not if that can't be told either.
+  class isQuiet: lease :: WorkspaceLease -> Boolean =>
+    found := WorkspaceScan processesIn: lease path
+    found notNil and: [found isEmpty]
+
+  class change: view :: CloneView
+      from: commit :: String
+      to: ahead :: CloneAhead
+      noting: note :: String -> String | Nil =>
+    view commit =:= commit ifFalse: [^"another commit is checked out by now"]
+    head := (view git: #("symbolic-ref", "--quiet", "HEAD")) output trim
+    (AgentClone isBranch: head) ifFalse: [^"no branch is checked out"]
+    changes := view changes
+    changes =:= #() ifFalse: [^"not everything in the clone is committed"]
+    done := self
+      run: self script
+      in: view
+      with: #(commit, ahead tip, head, ahead base, ahead baseTip, ahead pack, note)
+    done succeeded ifTrue: [nil] ifFalse: [done abortedFor ifNil: ["git says: {done output trim}"]]
+
+  class run: script :: String in: view :: CloneView with: args :: List(String) -> ProcessOutcome =>
+    view runner
+      run: "/bin/sh"
+      args: #("-c", script, "sh", view above, view below, view runner root) ++ args
+      in: view runner root
+
+  /// `into dir` makes a directory in `.git`, and fails if a part of its path is a link.
+  class intoScript -> String =>
+    #(
+      "into() (", "  d=.git; rest=$1/", "  while test -n ""$rest""; do",
+      "    d=$d/$\{rest%%/*}; rest=$\{rest#*/}",
+      "    if test -L ""$d""; then fail ""$d is a link""; fi", "    test -d ""$d"" || mkdir ""$d""",
+      "  done", ")"
+    ) join: "\n"
+
+  /// Files that the commit `new` has changed go back to what they were in `old`. First it makes
+  /// sure that all is from one of the two, and only then it changes something.
+  class settleScript -> String =>
+    #(
+      CloneView commonScript,
+      "old=$4; new=$5",
+      CloneView environment,
+      CloneView viewScript,
+      "stay() \{ echo ""$1""; exit {self stays}; }",
+      "own=$out/git",
+      "g() \{ git --git-dir ""$own"" -c core.quotePath=false ""$@""; }",
+      "enter",
+      "head=$(g rev-parse HEAD)",
+      // The branch is moved last.
+      "test ""$head"" != ""$new"" || exit 0",
+      "test ""$head"" = ""$old"" || stay 'another commit is checked out'",
+      "tree=$(g write-tree) || stay 'a merge is under way'",
+      "test ""$tree"" = ""$(g rev-parse ""$old^\{tree}"")"" || test ""$tree"" = ""$(g rev-parse ""$new^\{tree}"")"" || stay 'something else is staged'",
+      "export GIT_WORK_TREE=.",
+      "g read-tree ""$old""",
+      "g update-index -q --refresh > /dev/null || true",
+      "g diff --no-renames --name-only ""$old"" ""$new"" | sort > ""$out/ours""",
+      "\{ g diff-files --name-only; g ls-files --others --exclude-standard; } | sort -u > ""$out/changed""",
+      "test -z ""$(comm -13 ""$out/ours"" ""$out/changed"")"" || stay 'other files have changed'",
+      // Whether the file `$2` is what the commit `$1` has, or with `$3` the beginning of that.
+      "is() (",
+      "  g cat-file -e ""$1:$2"" 2> /dev/null || exit 1",
+      "  if test -L ""$2""; then test ""$(readlink ""$2"")"" = ""$(g cat-file blob ""$1:$2"")""; exit; fi",
+      "  if test -z ""$\{3-}""; then g cat-file blob ""$1:$2"" | cmp -s - ""$2""; exit; fi",
+      "  g cat-file blob ""$1:$2"" > ""$out/blob""",
+      "  head -c ""$(wc -c < ""$2"" | tr -d ' ')"" ""$out/blob"" | cmp -s - ""$2""",
+      ")",
+      "while IFS= read -r path; do",
+      "  if ! test -e ""$path"" && ! test -L ""$path""; then continue; fi",
+      "  if test -d ""$path"" && ! test -L ""$path""; then continue; fi",
+      "  is ""$old"" ""$path"" || is ""$new"" ""$path"" part || stay 'one of the files is of somebody else'",
+      "done < ""$out/ours""",
+      "while IFS= read -r path; do",
+      "  if g cat-file -e ""$old:$path"" 2> /dev/null; then continue; fi",
+      "  if test -d ""$path"" && ! test -L ""$path""; then continue; fi",
+      "  rm -f ""$path""",
+      // As git does with directories that are empty then.
+      "  while :; do case ""$path"" in */*) path=$\{path%/*};; *) break;; esac; rmdir ""$path"" 2> /dev/null || break; done",
+      "done < ""$out/ours""",
+      "while IFS= read -r path; do",
+      "  if g cat-file -e ""$old:$path"" 2> /dev/null; then g checkout-index -f -- ""$path""; fi",
+      "done < ""$out/ours""",
+      "g update-index -q --refresh || stay 'the files are not as they were'",
+      "rm -f .git/index.factory .git/ref.factory",
+      "cp -p ""$own/index"" .git/index.factory",
+      "mv -f .git/index.factory .git/index"
+    ) join: "\n"
+
+  class script -> String =>
+    #(
+      CloneView commonScript,
+      "old=$4; new=$5; head=$6; base=$7; basetip=$8; pack=$9; note=$\{10}",
+      CloneView environment,
+      CloneView viewScript,
+      "own=$out/git",
+      "g() \{ git --git-dir ""$own"" ""$@""; }",
+      "enter",
+      // What it doesn't deal with.
+      "for f in index.lock HEAD.lock MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge rebase-apply sequencer shallow worktrees info/attributes info/sparse-checkout .git/sharedindex.* .git/objects/pack/*.promisor; do",
+      "  f=.git/$\{f#.git/}",
+      "  if test -e ""$f"" || test -L ""$f""; then fail ""there is $f""; fi",
+      "done",
+      "g ls-files -v > ""$out/seen""",
+      "if grep -q '^[a-zS]' ""$out/seen""; then fail 'git is told not to look at some files'; fi",
+      self intoScript,
+      "into objects/pack",
+      "name=$\{pack##*/}",
+      "for end in pack idx; do",
+      "  cp ""$pack.$end"" "".git/objects/pack/tmp_$name.$end""",
+      "  chmod 444 "".git/objects/pack/tmp_$name.$end""",
+      "  mv -f "".git/objects/pack/tmp_$name.$end"" "".git/objects/pack/$name.$end""",
+      "done",
+      "g merge-base --is-ancestor ""$old"" ""$new"" || fail 'the branch is not ahead of the clone'",
+      "for c in ""$old"" ""$new""; do g ls-tree -r ""$c"" > ""$out/seen""; if grep -q '^160000' ""$out/seen""; then fail 'there are submodules'; fi; done",
+      "code=0; g grep -q -E 'filter|working-tree-encoding|ident' ""$new"" -- ':(glob)**/.gitattributes' || code=$?",
+      "test $code = 1 || fail 'there are filters for files'",
+      "attributes=$(g config --type=path core.attributesFile) || attributes=",
+      "if test -e ""$attributes"" && grep -q -E 'filter|working-tree-encoding|ident' ""$attributes""; then fail 'there are filters for files'; fi",
+      "export GIT_WORK_TREE=.",
+      "g update-index -q --refresh || fail 'a file has changed'",
+      // `settle:` reads these line by line.
+      "g -c core.quotePath=false diff --no-renames --name-only ""$old"" ""$new"" > ""$out/seen""",
+      "if grep -q '^""' ""$out/seen""; then fail 'a file has an unusual name'; fi",
+      // Git would overwrite a file that it ignores, also one where a new directory has to be.
+      "g -c core.quotePath=false diff --no-renames --name-only --diff-filter=A ""$old"" ""$new"" > ""$out/seen""",
+      "while IFS= read -r path; do",
+      "  while :; do",
+      "    if test -L ""$path"" || \{ test -e ""$path"" && ! test -d ""$path""; }; then fail 'a file is in the way of a new one'; fi",
+      "    case ""$path"" in */*) path=$\{path%/*};; *) break;; esac",
+      "  done",
+      "done < ""$out/seen""",
+      "while IFS= read -r path; do if test -d ""$path""; then fail 'a directory is in the way of a new file'; fi; done < ""$out/seen""",
+      // It looks at everything before it changes the first file.
+      "rm -f .git/index.factory .git/ref.factory",
+      "into ""$\{head%/*}""",
+      // From here on `settle:` is needed if it doesn't come to the end.
+      "printf '%s %s\\n' ""$old"" ""$new"" > ""$note""",
+      "g read-tree -m -u ""$old"" ""$new""",
+      "cp -p ""$own/index"" .git/index.factory",
+      "printf '%s\\n' ""$new"" > .git/ref.factory",
+      "mv -f .git/index.factory .git/index",
+      "mv -f .git/ref.factory "".git/$head""",
+      "rm -f ""$note""",
+      // As when an agent takes them in: whoever compares the work with the default branch would
+      // take the commits that came with it for the task's. It is no fault if this can't be.
+      "known=$(g rev-parse --verify --quiet ""refs/remotes/origin/$base"") || exit 0",
+      "g merge-base --is-ancestor ""$known"" ""$basetip"" 2> /dev/null || exit 0",
+      "ref=refs/remotes/origin/$base",
+      "into ""$\{ref%/*}"" || exit 0",
+      "printf '%s\\n' ""$basetip"" > .git/ref.factory && mv -f .git/ref.factory "".git/$ref"" || true"
+    ) join: "\n"

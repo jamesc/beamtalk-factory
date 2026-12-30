@@ -1276,6 +1276,9 @@ goes on working:
   `owner`, you are asked, and see both views. Answer *As the worker says*, *As the foreman says*, or in your own words. An objection to a reviewer's
   findings is a question to you at once.
 - **Then the checks of the verdict,** as in [`exitChecks`](#checks-that-a-stage-has-to-pass), and with the same entries in your permissions.
+- **The foreman isn't asked about the same commits again.** If work comes back to a stage with `gives: commits` and its agent adds none, what the foreman
+  accepted before still counts. The page says *Accepted* by the service, and why. After two such rounds in a row the foreman looks again.
+  It also does if it had refused the work, if the issue has changed, if the agent asks something, and once you have said anything but yes to a push.
 - **The foreman only reads** when it checks, whatever your permissions give it: no tools for the network, no key but the one it
   signs in with, none of its own instructions. Its agent program has to be `claude-code` or `codex`.
 - **All or none.** If one stage of an agent has `result`, each needs it that the same task can come to. So the stages that only [an automation](#automations) leads to can have it while the others don't, or the other way round. The foreman checks no stage of its own, so it may only
@@ -1619,6 +1622,10 @@ access to `Actions` and `Commit statuses`, and write access to `Actions` for `re
 permission for such a token to read the checks of other apps than its own Actions in a private repository. If one of
 those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
 GitHub refuses a question, `status` says so. None of this has been tried with a real token yet.
+
+If others only added commits to the branch and the task has none of its own since, the service takes theirs into the clone at the next push. No
+agent runs for that, and the task goes on with the pull request as it is. The service leaves it to an agent if the task has new commits or
+something that isn't committed, and in a repository with submodules, Git LFS or other filters.
 
 An agent needs `git fetch *` and `git merge *` among its `commands` to take in commits of others and to solve
 conflicts. The service puts those commits next to the clone, so neither needs the network.
@@ -2545,8 +2552,10 @@ to the inbox, what goes on [right now](#the-log-on-the-page-of-a-task), and what
 new block (`2nd time`). Then comes who: the agent of the stage by its name, the foreman (the agent that checks results and picks the next stage), the service, you or
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
-found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, and its
-tokens. Below a check that did not pass are the last lines that it printed, and a link to all that the
+found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, its
+tokens, and the *Time in each stage*, by the clock: the total, and the longest of checks, waiting for you and
+waiting for the pull request. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
+`willow status <task>` and the JSON (`times`, `time`) have it too. If an older build didn't record how long a task was stuck, it says *unknown*. Below a check that did not pass are the last lines that it printed, and a link to all that the
 full log has of it, the last 10,000 characters. All of the page comes from the full log and costs no step of an agent. *Full log and
 tokens* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage, what the foreman used to check results as `(checks)`, and answers to questions about the

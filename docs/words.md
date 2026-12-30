@@ -34,6 +34,7 @@ them, so that you find one from the other.
 | check before starting, check before moving on | a command that has to pass | `entryChecks`, `exitChecks` |
 | passed on this commit before | a check that didn't run again, since nothing has changed since it passed | `CheckEnded` with that in `why` |
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
+| time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
 | result | how a stage ended | `verdict` |
 | working copy | the files that the agents of a task work on | `workspace` |
 | full log, entry | all that was recorded of a task, and one line of it | `journal`, record |
@@ -42,6 +43,8 @@ them, so that you find one from the other.
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
 | the service | the program that runs the tasks | `factory` |
+| you | whoever looks at the page. Somebody else has the part of the login before the `@`, or all of it if two would look the same; *someone* if nobody signed in | `who` |
+| triage: look | a part, always with the stage that it is in | `look` |
 | message | what Willow sends to a phone. Not *notification* | `phones` |
 | Home | the first page: what needs you, what is in progress and what has ended | `/` |
 | Inbox | the page where you answer | `/inbox` |
@@ -102,6 +105,17 @@ Three dots say that a page follows, on which nothing has happened yet.
 with *Now:* and the one under way, and *silent for 2 min* if nothing was heard of the agent. The buttons of the log are *To the newest*, *Larger* and *Smaller*. Where something isn't there it
 says why: *Older lines are gone*, *Lines are left out here*, and *a line is left out here: it may have a part of a secret in it*. This
 log is *the log on the page*; *full log* is only what is recorded of the task, and *the agent's log* what is kept of one agent.
+
+While checks run, it says which one and what comes after them: *Checks before starting, 2 of 3: `just build` is running, for 1 min. The coder starts
+after them.* An agent's answer to the service is shown as what it means: *Goes on with build*, *Nothing more to do here*, *Asks you first*, *Accepts
+the result*, *Sends it back*, *Leaves it to you* and *Result: done*, with the reason below it. The JSON is only in the full log.
+
+## The full log
+
+Above the entries are the tables *Agents* and *Tokens*. An agent has the stage that it began in, with the try, such as *plan, try 1*. One that worked
+on more than that, as the foreman does, has the others too: *plan, try 1, also verify*. Tokens that no stage has used are *foreman: next stage*,
+*foreman: checks of results*, *answers to your questions* and *several stages together*. In the JSON these are `(routing)`, `(checks)`, `(questions)`
+and `(several stages)`. The last column of *Tokens* is the *total*.
 
 ## The Setup page
 
