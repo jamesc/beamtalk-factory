@@ -1,0 +1,86 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubReviews — who has reviewed the commit `commit` of a pull request on GitHub.
+///
+/// GitHub keeps the commit with each review. Only those of `commit` count, and not one that was
+/// dismissed. The last word of a reviewer counts, and if that was dismissed, none before it does.
+/// Only an approval is good: what a bot comments can as well be a list of faults, or that it could
+/// not review. Copilot alone never approves. Its comment is good if it says that it has reviewed;
+/// what it asks for is in its threads. An answer in a thread is a review for GitHub too, and none
+/// here. If a reviewer is asked again, the one before doesn't count until they have answered.
+///
+/// After the target branch was changed nothing from before counts, as the same commit then brings
+/// other changes.
+///
+/// **Limit.** A program that sends a review without its commit gets that of the last one, also if
+/// it has looked at the one before. Nothing here can tell.
+typed Value subclass: GitHubReviews
+  field: talk :: GitHubTalk
+  field: commit :: String
+
+  class query -> String =>
+    "query($owner: String!, $name: String!, $number: Int!) \{ repository(owner: $owner, name: $name) \{ pullRequest(number: $number) \{ reviews(last: 100) \{ nodes \{ state body submittedAt commit \{ oid } author \{ __typename login } comments(first: 1) \{ nodes \{ replyTo \{ id } } } } } timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT]) \{ nodes \{ ... on BaseRefChangedEvent \{ createdAt } } } reviewRequests(first: 100) \{ nodes \{ requestedReviewer \{ ... on Actor \{ __typename login } } } } } } }"
+
+  of: repository :: String number: number :: Integer -> List(HostReview) =>
+    #(owner, name) := repository split: "/"
+    values := #{"owner" => owner, "name" => name, "number" => number}
+    api := self.talk api
+    data := (api query: GitHubReviews query with: values token: self.talk token) unwrap
+    pull := ForgeJson at: #("repository", "pullRequest") in: data
+    nodes := ForgeJson at: #("reviews", "nodes") in: pull
+    (nodes isKindOf: List) ifFalse: [api unreadable unwrap]
+    moved := ForgeJson listAt: #("timelineItems", "nodes") in: pull
+      |> inject: ""
+         into: [:last :: String :e :: JsonValue | last max: (ForgeJson text: "createdAt" in: e)]
+    found :: Dictionary(String, HostReview) := #{}
+    nodes do: [:r :: JsonValue |
+      login := self.talk loginOf: (ForgeJson at: #("author") in: r)
+      login isEmpty ifFalse: [
+        before := found at: login ifAbsent: [HostReview new: #{#author => login}]
+        // Both times are GitHub's, in one form. One at the same moment could be from before.
+        isNew := moved isEmpty or: [(ForgeJson text: "submittedAt" in: r) > moved]
+        isNew ifTrue: [found := found at: login put: (self after: before comes: r)]
+      ]
+    ]
+    (ForgeJson listAt: #("reviewRequests", "nodes") in: pull) do: [:r :: JsonValue |
+      login := self.talk loginOf: (ForgeJson at: #("requestedReviewer") in: r)
+      // A team has no login.
+      login isEmpty ifFalse: [
+        found := found at: login put: (HostReview new: #{#author => login, #state => #asked})
+      ]
+    ]
+    found values asList
+
+  after: before :: HostReview comes: r :: JsonValue -> HostReview =>
+    (ForgeJson at: #("commit", "oid") in: r) =:= self.commit ifFalse: [^before]
+    state := (ForgeJson text: "state" in: r) match: [
+      "APPROVED" -> #good;
+      "CHANGES_REQUESTED" -> #changes;
+      "COMMENTED" -> self comment: r after: before;
+      "DISMISSED" -> #old;
+      _ -> ^before
+    ]
+    state isNil ifTrue: [^before]
+    before withState: state |> withAt: (HostReview timeOf: (ForgeJson text: "submittedAt" in: r))
+
+  /// What a review that only comments comes to, or nil if it changes nothing.
+  comment: r :: JsonValue after: before :: HostReview -> ReviewState | Nil =>
+    comments := ForgeJson listAt: #("comments", "nodes") in: r
+    isOwn := (ForgeJson text: "body" in: r) trim isNotEmpty
+      or: [comments isNotEmpty and: [(ForgeJson at: #("replyTo") in: comments first) isNil]]
+    // It takes nothing back.
+    (isOwn not or: [before isGood or: [before state =:= #changes]]) ifTrue: [^nil]
+    before author lowercase =:= GitHub copilot ifFalse: [^#said]
+    body := (ForgeJson text: "body" in: r) lowercase
+    (self saysNoReview: body) ifTrue: [^#failed]
+    (self saysReview: body) ifTrue: [#good] ifFalse: [#said]
+
+  /// Whether Copilot says that it has reviewed. With words that aren't known here its review counts
+  /// as a comment only, which is not good.
+  saysReview: body :: String -> Boolean =>
+    body matchesRegex: "(?s).*(reviewed [1-9][0-9]* out of [0-9]+ changed files?|did not comment on any files).*"
+
+  /// Whether Copilot says that it has not reviewed.
+  saysNoReview: body :: String -> Boolean =>
+    body matchesRegex: "(?s).*(unable to|not able to|n.t able to|could not|couldn.t|can.t|cannot|did not|didn.t) (fully )?review.*|(?s).*(encountered an error|quota|rate limit).*"
