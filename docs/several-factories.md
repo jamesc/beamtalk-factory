@@ -267,7 +267,8 @@ issues:
 
 - **A factory writes to the issues that its rule finds, and to no others.** Today the team alone is the limit, so two factories with the same team could write to each other's issues.
 - **One token for pushes and issues of a repository is enough** on GitHub and GitLab: the service has both anyway, and agents get neither. On GitLab the scope `api`, which a push needs already, covers issues. On
-  GitHub the token needs the right to write issues as well. BT-7446 has to check both.
+  GitHub the token needs the right to write issues as well. BT-7446 has to check both. Reading work items on GitLab is built: the entry `<host>:<path>` without a `token` uses the one below `push`, and
+  `read_api` is enough for a token of its own.
 - **Agents need no key** if the service gives them the text of the issue. That is what I suggest for GitHub and GitLab, as it is one key less that a program can read.
 - The form of `priority:` and what else is kept as labels belongs to BT-7446. This design only says where it stands: in the permissions, since it decides which labels the service may set.
 

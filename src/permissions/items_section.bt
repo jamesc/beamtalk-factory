@@ -1,0 +1,99 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ItemsSection — reads those entries under `issues` of the operator's `PermissionsFile` that are
+/// for projects on GitLab:
+///
+/// ```yaml
+/// issues:
+///   gitlab.com:group/project: {}
+///   gitlab.example.com:group/other:
+///     token: GITLAB_READ_TOKEN
+///     confidential: true
+/// ```
+///
+/// Without `token` it is the one that the project has under `push`.
+typed Object subclass: ItemsSection
+
+  /// Whether `key` is meant as a project, and not as the name of a tracker.
+  class isPlace: key :: Object -> Boolean =>
+    key match: [
+      s :: String -> (s includesSubstring: ":") or: [s includesSubstring: "/"];
+      _ -> false
+    ]
+
+  /// By the name of the project, as `RepositoryName` has it.
+  class in: map :: Dictionary
+      pushes: pushes :: Dictionary(String, PushPermission)
+      hosts: hosts :: List(String) -> Result(Dictionary(String, ItemPermission), List(String)) =>
+    // Whatever else is there is looked at with `linear`.
+    given := (map at: "issues" ifAbsent: [nil]) match: [
+      d :: Dictionary -> d;
+      _ -> ^Result ok: #{}
+    ]
+    found :: Dictionary(String, ItemPermission) := #{}
+    problems :: List(String) := #()
+    servers := hosts reject: [:host :: String | host =:= "github.com"]
+    names := given keys asList
+    1
+      to: names size
+      do: [:n |
+        written := names at: n
+        (self isPlace: written) ifTrue: [
+          name := PermissionsFile repositoryIn: written among: servers
+          (name includesSubstring: ":")
+            ifFalse: [
+              problems := problems add: "key {n} of 'issues' is not a project on GitLab, <host>:<path> with one of the hosts {servers join: ", "}; {self others}"
+            ]
+            ifTrue: [
+              (found keys anySatisfy: [:other :: String | other lowercase =:= name lowercase])
+                ifTrue: [problems := problems add: "'issues' has the project '{name}' twice"]
+              (self entry: (given at: written) of: name pushes: pushes) match: [
+                Result ok: p -> found := found at: name put: p;
+                Result error: more -> problems := problems ++ more
+              ]
+            ]
+        ]
+      ]
+    problems isEmpty ifTrue: [Result ok: found] ifFalse: [Result error: problems]
+
+  class others -> String =>
+    "another server with GitLab needs an entry in 'codeForges', and issues on GitHub can't be read yet"
+
+  class entry: given :: Object
+      of: name :: String
+      pushes: pushes :: Dictionary(String, PushPermission)
+      -> Result(ItemPermission, List(String)) =>
+    place := "issues '{name}'"
+    map := given match: [
+      d :: Dictionary -> d;
+      _ -> ^Result error: #("{place} must be a map, which can be empty: \{}")
+    ]
+    problems := PermissionsFile strangeKeysIn: map known: #("token", "confidential") at: place
+    own := pushes keys asList
+      detect: [:each :: String | each lowercase =:= name lowercase]
+      ifNone: [nil]
+    token := (map includesKey: "token")
+      ifFalse: [
+        own isNil ifTrue: [
+          ^Result error: (problems add: "{place} needs a 'token', as 'push' has no entry for this project whose token it could use"
+          )
+        ]
+        (pushes at: own) token
+      ]
+      ifTrue: [
+        (map at: "token") match: [
+          s :: String -> (SecretResolver isName: s) ifTrue: [s] ifFalse: [""];
+          _ -> ""
+        ]
+      ]
+    problems := problems ++ (PermissionsFile problemsOfToken: token at: place)
+    confidential := (map at: "confidential" ifAbsent: [false]) match: [
+      b :: Boolean -> b;
+      _ -> [
+        problems := problems add: "the 'confidential' of {place} must be true or false"
+        false
+      ] value
+    ]
+    problems isEmpty ifFalse: [^Result error: problems]
+    Result ok: (ItemPermission new: #{#token => token, #confidential => confidential})
