@@ -1242,7 +1242,10 @@ goes on working:
       worker: planner
       prompt: Find out what has to change and how to test it. Change nothing.
       gates:
-        decide: {when: Only the owner can decide something., prompt: The plan needs a decision from you.}
+        decide:
+          when: Only the owner can decide something.
+          prompt: The plan needs a decision from you.
+          outputs: The decision, or that the owner doesn't want it.
       to:
         - {stage: end, when: The owner doesn't want it.}
         - {stage: build, when: The plan can be carried out as it is.}
@@ -1268,6 +1271,39 @@ goes on working:
               checks:                               # what `exitChecks` would have
                 - {run: just ci, in: my-app}
 ```
+
+<a id="older-form"></a>
+**If your definition has this form,** you don't have to do anything. To change it to the newer one, update Willow first, as an older one refuses the new keys. Then
+rewrite one stage after the other: a stage can't mix both forms, but the stages of a definition can differ. `willow check --definition <folder>` says what is wrong,
+without using it. Open tasks keep the stages that they began with. The two stages above in the newer form:
+
+```yaml
+    plan:
+      worker: planner
+      prompt: Find out what has to change and how to test it. Change nothing.
+      gates:
+        decide:
+          when: Only the owner can decide something.
+          prompt: The plan needs a decision from you.
+          outputs: The decision, or that the owner doesn't want it.
+      to:
+        - {stage: build, when: The plan can be carried out as it is., x-willow: {result: ready}}
+        - {stage: end, when: The owner doesn't want it., x-willow: {result: dropped, onlyAfter: decide}}
+      x-willow:
+        checkAs: plan
+        foremanAlsoChecks: Does the plan name the tests?
+    build:
+      worker: coder
+      prompt: Carry out the plan and commit it.
+      to:
+        - {stage: push, when: The plan is carried out and committed., x-willow: {result: done}}
+      x-willow:
+        checkAs: commits
+        exitChecks:
+          - {run: just ci, in: my-app}
+```
+
+The verdict `undecided` is gone: each question with `when` is one that the agent can ask. [The table of the older names](docs/definition.md#the-older-form) has the rest.
 
 - **What the agent gets:** the form of its answer, and the issue as the tracker has it now, if the definition has a stage that
   [writes to the issue](#writing-to-the-tasks-issue) and the text of the task names one. An answer that can't be read goes back to it
