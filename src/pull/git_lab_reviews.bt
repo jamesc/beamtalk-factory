@@ -1,0 +1,115 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabReviews — who has reviewed the commit `commit` of a merge request on GitLab.
+///
+/// **What counts.** GitLab keeps no commit with a review. It has the state of each reviewer, which
+/// a push leaves as it is, and the time of an approval. So only an approval that is newer than the
+/// last push counts as good. A comment doesn't: whoever has written one may not be done, and the
+/// state `reviewed` can be of an earlier commit.
+///
+/// GitLab also has to list the approval as one that still counts: approvals can be reset while the
+/// state of the reviewer and the note stay.
+///
+/// The time is that of GitLab's own note, or that of the approval itself where GitLab gives it.
+/// What somebody only writes is no such note. If GitLab doesn't know the last push yet, nothing is
+/// good.
+///
+/// **Limit.** Who opened the page before a push and approves after it approves what they haven't
+/// seen, and nothing here can tell.
+typed Value subclass: GitLabReviews
+  field: talk :: GitLabTalk
+  field: commit :: String
+
+  look -> List(HostReview) =>
+    path := self.talk path
+    all := [:what :: String |
+      {found, _} := self.talk reader all: "" at: "{path}/{what}" with: "" seen: SeenAnswers new
+      found
+    ]
+    // Before all else: what is newer than this is about this commit or a later one.
+    pushed := self pushedIn: (all value: "versions")
+    reviewers :: List(JsonValue) := all value: "reviewers"
+    {approvals, _} := (self.talk reader read: "{path}/approvals" seen: SeenAnswers new) unwrap
+    approved := ForgeJson listAt: #("approved_by") in: approvals
+    notes :: List(JsonValue) := (all value: "discussions")
+      flatMap: [:d :: JsonValue | ForgeJson listAt: #("notes") in: d]
+    states := reviewers
+      collect: [:r :: JsonValue | {ForgeJson at: #("user") in: r, ForgeJson text: "state" in: r}]
+    known := reviewers
+      collect: [:r :: JsonValue | self.talk numberIn: (ForgeJson at: #("user") in: r)]
+    // Who approves needn't be a reviewer.
+    counts := approved
+      collect: [:a :: JsonValue | self.talk numberIn: (ForgeJson at: #("user") in: a)]
+    others := approved collect: [:a :: JsonValue | {ForgeJson at: #("user") in: a, "approved"}]
+      |> reject: [:pair |
+        {user, _} := pair
+        known includes: (self.talk numberIn: user)
+      ]
+    states ++ others flatMap: [:pair |
+      {user, state} := pair
+      id := self.talk numberIn: user
+      own := notes
+        select: [:n :: JsonValue | (self.talk numberIn: (ForgeJson at: #("author") in: n)) =:= id]
+      login := id isEmpty ifTrue: [""] ifFalse: [self.talk loginFor: id]
+      times := approved
+        select: [:a :: JsonValue | (self.talk numberIn: (ForgeJson at: #("user") in: a)) =:= id]
+        |> collect: [:a :: JsonValue | ForgeJson text: "approved_at" in: a]
+      login isEmpty
+        ifTrue: [#()]
+        ifFalse: [
+          review := self review: login state: state notes: own approvedAt: times pushed: pushed
+          isReset := review isGood and: [(counts includes: id) not]
+          #(isReset ifTrue: [review withState: #old] ifFalse: [review])
+        ]
+    ]
+
+  /// When the last push came, or "" if that isn't the one of `commit`.
+  pushedIn: versions :: List(JsonValue) -> String =>
+    last := versions
+      inject: nil
+      into: [:found :v :: JsonValue |
+        (ForgeJson text: "created_at" in: v) > (ForgeJson text: "created_at" in: found)
+          ifTrue: [v]
+          ifFalse: [found]
+      ]
+    (ForgeJson text: "head_commit_sha" in: last) =:= self.commit
+      ifTrue: [ForgeJson text: "created_at" in: last]
+      ifFalse: [""]
+
+  review: login :: String
+      state: state :: String
+      notes: notes :: List(JsonValue)
+      approvedAt: times :: List(String)
+      pushed: pushed :: String -> HostReview =>
+    // One at the same moment could be from before.
+    isNew := [:at :: String | pushed isNotEmpty and: [at > pushed]]
+    lastOf := [:own :: Boolean :text :: String |
+      notes
+        inject: ""
+        into: [:last :: String :n :: JsonValue |
+          isOwn := (ForgeJson at: #("system") in: n) =:= true
+          fits := isOwn =:= own and: [(ForgeJson text: "body" in: n) startsWith: text]
+          at := ForgeJson text: "created_at" in: n
+          (fits and: [at > last]) ifTrue: [at] ifFalse: [last]
+        ]
+    ]
+    {found, at} := state match: [
+      "review_started" -> {#running, ""};
+      "unreviewed" -> {#asked, ""};
+      "review_failed" -> {#failed, ""};
+      "approved" -> [
+        noted := lastOf value: true value: "approved this merge request"
+        last := times inject: noted into: [:a :: String :b :: String | a max: b]
+        {(isNew value: last) ifTrue: [#good] ifFalse: [#old], last}
+      ] value;
+      "requested_changes" -> [
+        last := lastOf value: true value: "requested changes"
+        {(isNew value: last) ifTrue: [#changes] ifFalse: [#old], last}
+      ] value;
+      _ -> [
+        last := lastOf value: false value: ""
+        {(isNew value: last) ifTrue: [#said] ifFalse: [#old], last}
+      ] value
+    ]
+    HostReview new: #{#author => login, #state => found, #at => (HostReview timeOf: at)}
