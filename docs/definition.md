@@ -184,6 +184,36 @@ need. Whether it is the *right* size or priority no check can tell; ask that wit
 It needs the same [permission](../README.md#writing-to-the-tasks-issue) as writing to the issue. There you also say what a name such
 as `size` stands for in your tracker. No model is asked, and it takes about a second.
 
+### Checking the titles of the commits
+
+The exit check `commits` looks at the first line of each commit that the task made. There are two rules, and none unless you name one:
+
+| You write | A title looks like this |
+|---|---|
+| `commits: issue-number` | `ENG-7: Read empty files` |
+| `commits: conventional` | `fix(parser): read empty files`, by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) |
+| `commits: [conventional, issue-number]` | `fix(parser): read empty files (ENG-7)` |
+
+Both rules want to stand first in the title, so with both the number goes to the end. The types can then be read by the tools that make a changelog, and
+trackers find the number there too.
+
+```yaml
+      x-willow:
+        checkAs: commits
+        exitChecks:
+          - {commits: conventional, types: [feat, fix], scopes: [parser, cli]}
+          - {run: just test, timeout: 20m}
+```
+
+- **`types` and `scopes`** are what a title may have. Without `types` it is one of feat, fix, build, chore, ci, docs, perf, refactor, revert,
+  style and test; without `scopes` any scope is right. A title never needs a scope. `!` before the colon, or a paragraph that begins with `BREAKING CHANGE: `, marks a change that breaks something.
+- **The agent is told the rule** before it begins, also at a stage without the check whose result is commits. A wrong title goes back to it, with the commit and what is wrong.
+- **Only new commits of the task count**, not merges and not what comes from the target branch. What is pushed already is not rewritten.
+- **The title of the pull request** is that of the first commit that fits the rule. An open pull request keeps its title.
+- **A task without an issue** needs no number.
+
+Put it before the slow checks. It needs a stage that pushes, takes a few seconds, and asks no model.
+
 ### What is looked at before a result counts
 
 `checkAs` says what Willow looks at. Then the foreman compares the result with the task, and `foremanAlsoChecks` is one more question
