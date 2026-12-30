@@ -1,6 +1,6 @@
 # Merging by Willow: what can go wrong
 
-After your yes, Willow can merge the pull request itself (BT-7461). It is off unless you switch it on in the permissions file. This page says who could misuse that, what stops
+After your yes, Willow can merge the pull request itself (BT-7461), and [without one](#without-a-yes) if you allow that too. Both are off unless you switch them on in the permissions file. This page says who could misuse that, what stops
 them, and what is left. The code refers to it, so change both together.
 
 ## The rules
@@ -35,6 +35,37 @@ them, and what is left. The code refers to it, so change both together.
 | **Bad luck** | the service ends between the merge and its note | It looks first, sees that it is merged, and goes on. | |
 | | no answer comes to the order | The same. | |
 | | you and Willow merge at the same time | One of the two is refused, and Willow sees that it is merged. | |
+
+## Without a yes
+
+The operator can go further, with `withoutApproval: true`: then Willow merges though nobody has said yes. **With that the last look of a person is gone.** Rule 2 doesn't hold there, and all else
+does. In its place:
+
+1. **Both sides want it.** The permissions file has `withoutApproval`, and the definition has no approval on any way from the push to the merge. If Willow can't tell, it asks.
+2. **Everything is looked at once more, for the commit that is merged,** whatever the definition waits for: checks (none at all isn't enough), reviews, threads, conflicts, and the rules of the
+   host.
+3. **The task has pushed that commit, and an agent has reviewed it.** Each stage with `checkAs: findings` that the task was in must have found nothing to fix in exactly this commit, and the
+   foreman must have accepted that. After Willow has merged the main branch into it with `updateBranch`, the review of the commit before counts, as the definition says.
+4. **The files under `askFor` still need a person.** Willow reads from the host which files the pull request changes, not from the agent's clone, and asks if nobody has said yes to one.
+5. **The main branch isn't red.** Willow asks if its last pipeline failed.
+6. **Before the order it is written down** which commit is merged and why. A wish to stop that comes before the order holds.
+
+What isn't certain is a reason to ask. A fault that may go away is tried again.
+
+| Who | What they could try | What stops it | What is left |
+|---|---|---|---|
+| **An agent** | write bad code and call it reviewed | The review is another stage, and the foreman accepts it. The checks and the host's rules hold. | **Agents judge agents.** If text that they read misleads all of them, only the checks, the host's rules and `askFor` are left. Put the files that decide about those under `askFor`, and require an approval on the host where that isn't enough. |
+| | change a file under `askFor` and take the change back in the next commit | Each commit is looked at, not only the last state. | |
+| | change such a file again after a yes to it | A push that changes it asks again. | |
+| **A comment on the pull request** | mislead the agent that answers it | What it changes is a new commit, and needs the review, the checks and the yes for its files again. | As in the first row. |
+| | hold up the merge with a thread | That is what threads are for. | Willow asks, and you decide. |
+| **Somebody who may write to the repository** | push a commit | It isn't the commit that the task has pushed and an agent has reviewed, so Willow asks. | |
+| | delete or replace the pipeline in the pull request, so that nothing checks it | No checks aren't enough. | A pipeline that says yes to all does pass. Put its files under `askFor`, and require checks on the host. |
+| **A changed definition** | leave out the approval | Where you have set `withoutApproval`, that is how it is switched on. | Who changes the definition of such a repository decides whether you are asked. Protect its files, or leave `withoutApproval` out. |
+| | leave out the review | Without a stage with `checkAs: findings` Willow asks. | The prompt of that stage may ask for little. |
+| **Bad luck** | two tasks merge right after each other | Each is right on its own, and the pipeline of the main branch finds the rest. | Have the host want an up-to-date branch. Then the second is checked together with the first. |
+| | a review or a thread comes in the moment of the merge | Willow has looked a moment before. | A moment is left. The host's own rules have none. |
+| | you want to stop it in the same moment | Either the order is held, or you are told that it is out. | |
 
 ## What it doesn't do
 
