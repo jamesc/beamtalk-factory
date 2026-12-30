@@ -222,5 +222,5 @@ Above the next question, *What you wrote for it* has the words for one that is g
 ## Links
 
 A link to another site has the sign ↗ and opens in a new tab. In what an agent wrote it has no sign, but a screen reader says so. One to a page of
-Willow stays in the same tab. A work item is `#58`, and the whole path stands where the pointer rests; if a task names items of several projects,
+Willow stays in the same tab. A work item is `#58` and a merge request `!35`, and the whole path stands where the pointer rests; if a task names items of several projects,
 it is `group/project#58`.
