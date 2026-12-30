@@ -925,7 +925,7 @@ What needs nothing: the lock, the working copies, the token budget, the limits f
 
 | # | Step | Size | What you have then |
 |---|---|---|---|
-| 1 | `keys` as a list of names, and `reads`, checked when a definition loads; `willow check` shows the lines to add | S | One factory whose definition can't name a key or repository that you didn't give it |
+| 1, done | `keys` as a list of names, and `reads`, checked when a definition loads; `willow check` shows the lines to add. See [What the definition may use](../README.md#what-the-definition-may-use) | S | One factory whose definition can't name a key or repository that you didn't give it |
 | 2 | The list with folders; a store, settings and automations for each; `factory` in the task; `--factory`; the long form of `keys`; masks over all; waiting for a task of another factory; the pause by key; the name on pages and in commands. A label in two factories is refused, a mission has one factory | L | Two repositories in one Willow, one inbox, one limit |
 | 3 | The factory from the issue, the label or your folder; `trackers` | M | `willow start BT-1234`, and `willow start acme/shelf#12` starts in the right factory. Reading and writing issues there comes with BT-7446 |
 | 4 | The server: `factories add` and `off`, a check without the service, the timer, a token to fetch with, `back` for each, backup | L | It runs by itself with several repositories |
@@ -949,7 +949,9 @@ An independent review doubted the design and tried to break out of one factory i
 
 - **There is no wall before containers.** The owner decided what goes for until then (point 1 of the decisions); this design doesn't solve it.
 - **What GitHub and GitLab tell a token with few rights about the protection of a branch** wasn't tried.
-- **That Claude Code fills `${CLAUDE_CODE_OAUTH_TOKEN}` into an MCP address** is read from the README and the code, not tried.
+- **Claude Code and `${NAME}` in `mcpServers`** was tried with version 2.1.358. It puts in the value of any variable that the agent has, also of one in the default of another,
+  `${OTHER:-${NAME}}`. For an MCP server with an address that version leaves out `CLAUDE_CODE_OAUTH_TOKEN` by itself, and doesn't pass it on to MCP programs. An earlier or later one
+  may do otherwise, so the name counts as a key like any other. It also gives a hook in the head of a skill the variables of its `allowedEnvVars`; `keys` holds for those too.
 - **The counts are from before pull requests 283, 285 and 286**, which are merged by now. 276, 284, 287 and 288 are still open. Count again before step 2, above all in
   `Task` and `Dispatcher`.
 - **What a token needs for issues on GitHub and GitLab** wasn't tried; that is for BT-7446. This part was added after the independent review, which didn't see it.

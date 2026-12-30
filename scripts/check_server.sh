@@ -19,10 +19,10 @@ umask 022
 
 NAME=willow-server-check
 # Commits with the older names: one from before a release found its scripts and a task its Erlang, and the
-# last one. Once Beamtalk's newest build can't build them any more, no server has them either, and `moved`
+# last. Once Beamtalk's newest build can't build them any more, no server has them either, and `moved`
 # and `later` can go.
 EARLIER=49c5f8374fecce9c55f9fb8b018d9346ba114f90
-LATER=f04cce77deb7ea22e1bef05c968c1dacdf6ee299
+LATER=878dd6eca7cf1c2617c575c17c530ae89ebc5b35
 N=willow
 case "${1:-} ${2:-}" in moved* | later* | "inside moved"* | "inside later"*) N=factory ;; esac
 CHECKOUT=/checkout
@@ -138,7 +138,7 @@ repositories() {
     printf -- '---\ndescription: d\nharness:\n  type: claude-code\n---\nDo work.\n' >$tree/workers/$worker/worker.md
   done
   printf -- '---\ndescription: d\nharness:\n  type: claude-code\nrequiredRepos:\n  - owner: acme\n    name: app\n---\nDo work.\n' >$tree/workers/builder/worker.md
-  printf 'default: {level: edit}\nworkers:\n  builder:\n    level: commands\n    commands: [./build]\n' \
+  printf 'default: {level: edit}\nkeys: []\nreads: [acme/app]\nworkers:\n  builder:\n    level: commands\n    commands: [./build]\n' \
     >$TEST/definition/docs/development/factory-permissions.example.yaml
   commit definition "A made-up definition"
   mkdir -p /etc/$N
@@ -621,6 +621,9 @@ earlier() {
   local link
   apt-get install -y -q python3 nftables >/dev/null 2>&1
   repositories
+  # A factory from before these two doesn't start with them.
+  sed -i '/^\(keys\|reads\):/d' $TEST/definition/docs/development/factory-permissions.example.yaml
+  commit definition "Permissions as they were"
   git -C $TEST/factory branch newer
   git -C $TEST/factory fetch -q --depth 1 $CHECKOUT $EARLIER
   git -C $TEST/factory reset -q --hard $EARLIER

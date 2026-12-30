@@ -110,7 +110,10 @@ It shows the same list and asks whether to go on. It takes about 3 minutes with 
    ```
 
 2. **Read the permissions** in `/etc/willow/permissions.yaml`. It is the example of Beamtalk's definition, and says what the agents
-   may do and where the service may push.
+   may do and where the service may push. It should also have `keys` and `reads`, the only keys and repositories that
+   [the definition may use](../README.md#what-the-definition-may-use): whoever can change the definition could otherwise use every key of the service. If the
+   example lacks them, `setup` adds them empty. Then a definition that needs more is refused at first, and the check in the next step says what to add.
+   Restart after a change.
 3. **See what is missing.** This also asks GitHub, Linear and Claude whether the keys work:
 
    ```bash
@@ -206,13 +209,15 @@ takes the newest factory and the newest definition from `main`:
 3. It updates the tools: those that Beamtalk's `just ci-changed` needs, Claude Code and Codex.
 4. It takes the new definition, last, since that can need the newer factory. If the factory refuses it, the one before stays.
 
-If the definition's example for the permissions has changed, it says so. Yours are never touched.
+If the definition's example for the permissions has changed, it says so. Yours are never touched. If yours lack the two
+lines `keys` and `reads`, add them: `sudo willow-server check` shows them, ready to copy.
 
 ```bash
 sudo willow-server back
 ```
 
 goes back to what ran before, first the definition and then the factory. Once more goes forward again. The tools stay as they are. Three states are kept.
+If the older factory is from before `keys` and `reads` in the permissions, take these two out of `/etc/willow/permissions.yaml` first.
 If a task has records that the older factory doesn't know, that one doesn't start, and the newer one runs on: see "Going back to an older build" under
 [Running](../README.md#running). To stay on a version, put `FACTORY_REF=<commit>` or `DEFINITION_REF=<commit>` in `/etc/willow/server.conf`.
 

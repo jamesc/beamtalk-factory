@@ -294,7 +294,7 @@ for a few seconds.
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
 | `FACTORY_PHONE_KEY` | the key that signs [messages to your phone](#messages-to-your-phone) | none: no messages |
-| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) and [write to issues](#writing-to-the-tasks-issue) | none: `edit` for all, no pushes, nothing written to issues |
+| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do), [where the service may push](#pushing-finished-work), [write to issues](#writing-to-the-tasks-issue), and [which keys and repositories](#what-the-definition-may-use) the definition may use | none: `edit` for all, no pushes, nothing written to issues, any key and repository |
 | `FACTORY_SERVER` | the directory of the script that looks after a server: `status` names its warnings, and says what to enter there | none |
 
 Commands go to that service with `--connect`. One that is sent while the service
@@ -427,7 +427,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   To restart, enter `beamtalk workspace stop` between steps, then `beamtalk run .`
   with the same variables. Open tasks continue. One that was stuck in between needs a
   retry.
-- **Going back to an older build.** Files of tasks with a blueprint have format 2.
+- **Going back to an older build.** One from before [`keys` and `reads`](#what-the-definition-may-use) doesn't start with these
+  in the permissions file: take them out first. Files of tasks with a blueprint have format 2.
   A build from before blueprints doesn't start with one in the full log
   directory: finish or cancel those tasks, and move their files away first. Files of
   tasks that wait or have waited for others have format 3, and the same goes for those
@@ -528,6 +529,7 @@ rules for the file.
 - **If a name occurs twice**, a worker's own skill is used before one of the factory's
   `skills/`, and that before an imported one. Two imports with a skill of the same name are
   refused; leave it out of one of them with `exclude`.
+- **Which repositories** a definition may import from, you can say with [`reads`](#what-the-definition-may-use) in your permissions.
 - **Read what you import.** A skill tells your agents what to do. The service takes only
   files from the repository and runs nothing in it, but an agent may run a script that comes
   with a skill, as far as its [permissions](#what-agents-may-do) allow. Those are not widened
@@ -1392,7 +1394,8 @@ only what the agents need.
 - **What isn't covered.** The setup commands and the `mcpServers` of a definition run
   as programs of your user, whatever the level is. So only run a definition that you
   trust: a definition can't raise what its agents may do, but it can run programs
-  itself.
+  itself. Such a program can also read more than you list under
+  [`keys` and `reads`](#what-the-definition-may-use).
 - **MCP tools.** Below `all`, an agent can only use the tools of its worker's own
   `mcpServers` that you list under `tools`, with the level `read`, `edit` or `commands`:
 
@@ -1435,6 +1438,33 @@ only what the agents need.
   definition declares are masked there.
   A task's page has it as one line, such as *9 commands not allowed*, that opens to the list. If the task is stuck, the page shows the
   command and the line that would allow it, but only if the agent's own words name it or say that something isn't allowed: no record tells why.
+
+#### What the definition may use
+
+A definition can name a key, that is a variable of the service, and a repository to fetch. If others can change
+the definition too, say which ones it may have, in the same file:
+
+```yaml
+keys: [LINEAR_API_KEY]      # names of variables, never their values; [] for none
+reads: [acme/skills]        # besides the repositories below `push`; [] for none
+```
+
+`willow check` and the Setup page show the two lines for the definition that you have now, ready to copy, until the file
+has them. Look through them before you add them. The file is read when the service starts.
+
+- **`keys`** is for each name of a variable in the definition: under `secrets`, for the login of an agent program, for a runner or a webhook, as
+  `${NAME}` in `mcpServers`, and in `allowedEnvVars` of a hook in a skill or a plugin. That includes `CLAUDE_CODE_OAUTH_TOKEN`, which Claude Code has
+  without a word in the definition: list it only if the definition names it. Names are compared exactly. In `mcpServers`, write
+  `${NAME}` or `${NAME:-default}`: with other `$` or braces around it the definition is refused, as a second name could come out of it.
+- **`reads`** is for the repositories of tasks, and for those that [skills](#skills-from-other-repositories) and [plugins](#plugins-for-claude-code) come
+  from. One on GitHub is `<owner>/<name>`, any other `<host>:<path>`. What isn't listed isn't fetched, and isn't used from an earlier time either.
+- **With any other name the definition is refused.** `status` says which name it is and where it stands. No new task starts, and
+  open tasks go on with the last good definition, as with any mistake in it.
+- **Without `keys` the definition may name any key, and without `reads` any repository** that the service's user can read, as before there were these lists.
+- **The tokens for pushing and for issues** can't be named by a definition, with or without the list, and can't be in `keys`.
+- **It holds what is named, and is no wall.** A program that the definition starts, or that an agent may run, can still read
+  the environment of the service and use its git login.
+- **An older build** doesn't know the two lists and doesn't start with them. Take them out before you go back.
 
 #### Only reading
 
