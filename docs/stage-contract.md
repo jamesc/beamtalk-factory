@@ -104,7 +104,7 @@ coder mends it, the foreman looks once more. *The other order* is right if your 
 
 - **`exitChecks`** stay for definitions without `result` and work as today. In a stage with `result` they are refused; there the checks are
   under the verdicts. It is the same code and the same events.
-- **`entryChecks`** stay as they are. They run before anybody works and find faults of the machine or of `main`. There is no verdict yet.
+- **`entryChecks`** stay as they are. They run before anybody works and find faults of the machine or of `main`. If one fails, the stage's agent finds out why first. That turn has no verdict.
 - **`CANNOT MEND:`** also stays for definitions without `result`.
 - **A gate** is no check. A person's yes, such as for a duplicate, stays a gate of the spec, so that other tools ask too. The verdict leads there.
 
