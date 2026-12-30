@@ -776,7 +776,7 @@ format of the journal stays. A task whose blueprint lacks it and whose worker is
 
 *What is written* are a work item for a task that has none, and an approved plan. That is no stage of the definition, so it needs no change there:
 
-- *Decided once.* When a person starts a task, the dispatcher puts into `TaskCreated` what applies to it (`writes`, format 36; `ItemWrites`): the project, whether a person is
+- *Decided once.* When a person starts a task, the dispatcher puts into `TaskCreated` what applies to it (`writes`, format 37; `ItemWrites`): the project, whether a person is
   asked first, and whether plans are saved. Before each write `ItemStep` looks at the permission again, so turning it off works for tasks that go on.
 - *When.* `BlueprintWalk itemToWrite` comes before the way to the next stage. A work item is created once the first stage has led on to a stage that wasn't entered yet and behind which
   something comes. The plan is that of the stage at which a person said yes, or of the last stage in it. An agent can have read the answer as a yes (`isReadAsYes`).
