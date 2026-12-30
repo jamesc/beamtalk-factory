@@ -145,6 +145,83 @@ PushCloneCase subclass: CloneForwardTest
     self assert: self forward equals: tip
     self assertNothingRan
 
+  // --- If it is cut off ---
+  note => self.base ++ "/push/task/taking"
+
+  /// As if the service were killed right before the program `name` gets an argument with `part`.
+  cutOffAt: name with: part =>
+    real := self sh: "command -v {name}"
+    script := "case ""$*"" in *{part}*) kill -9 $PPID; exit 1;; esac\nexec {real} ""$@"""
+    self replacing: name with: script while: [self assert: self forward equals: nil]
+    self assert: (File exists: self note)
+
+  /// Others change a file and add one, as `text`.
+  othersWrite: text =>
+    self others: "{self commit: "a.txt" as: text} && {self commit: "new/c.txt" as: text}"
+
+  testWhatWasCutOffIsPutBack =>
+    before := self head
+    #({"cp", "index.factory"}, {"mv", "index.factory"}, {"mv", "ref.factory"}) do: [:at |
+      {name, part} := at
+      self othersWrite: "before {name} {part}"
+      self cutOffAt: name with: part
+      self assert: self head equals: before
+      self deny: (self inClone: "cat a.txt") =:= "first"
+      CloneForward settle: self step
+      self deny: (File exists: self note)
+      self
+        assert: (self inClone: "git status --porcelain; cat a.txt b.txt; test ! -e new")
+        equals: "first\nWork"
+      // The agent gets these.
+      self
+        assert: self forward
+        equals: nil
+    ]
+    tip := self othersWrite: "last"
+    self assert: self forward equals: tip
+    self assert: (self inClone: "git status --porcelain") equals: ""
+
+  /// Git was still writing a file, and has not come to another one.
+  testAFileThatIsHalfWrittenIsPutBack =>
+    self othersAdd
+    self cutOffAt: "cp" with: "index.factory"
+    self inClone: "printf 'first\nth' > a.txt && : > new/c.txt && echo Work > b.txt"
+    CloneForward settle: self step
+    self
+      assert: (self inClone: "git status --porcelain; cat a.txt b.txt; test ! -e new")
+      equals: "first\nWork"
+
+  /// Somebody has worked there since, so nothing is touched.
+  testWorkOfSomebodyElseIsNotPutBack =>
+    #(
+      "echo mine > a.txt", "git checkout --quiet a.txt; echo mine > other.txt",
+      "echo x > s.txt; git add s.txt"
+    )
+      do: [:work |
+        self othersWrite: work size printString
+        self cutOffAt: "cp" with: "index.factory"
+        self inClone: work
+        show := "git status --porcelain; cat *.txt"
+        before := self inClone: show
+        CloneForward settle: self step
+        self assert: {work, self inClone: show} equals: {work, before}
+        self deny: (File exists: self note)
+        self inClone: "git reset --quiet --hard && git clean --quiet -d --force"
+      ]
+
+  /// A push begins with it, and says that it has to wait.
+  testNothingGoesOnWhileItCanNotBePutBack =>
+    self othersAdd
+    self cutOffAt: "cp" with: "index.factory"
+    busy := LeaseHolder spawn
+    lease := WorkspaceLease root: (RealPath of: self.base ++ "/ws") key: "task" tag: Reference new
+    [
+      self assert: (busy hold: lease)
+      e := self failureOf: (Result tryDo: [CloneForward settle: self step])
+      self assert: e kind equals: #resource_error
+      self assert: (File exists: self note)
+    ] ensure: [busy stop]
+
   // --- The whole step ---
   testNothingIsLeftToPush =>
     tip := self othersAdd
