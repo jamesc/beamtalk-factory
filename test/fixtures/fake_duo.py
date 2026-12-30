@@ -38,8 +38,17 @@ for line in sys.stdin:
             "sessionId": p["sessionId"], "toolCall": call, "options": [
                 {"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]})
         said = json.loads(sys.stdin.readline())["result"]["outcome"]
-        send(method="session/update", params={"sessionId": p["sessionId"], "update": {
-            "sessionUpdate": "agent_message_chunk", "messageId": "m1",
-            "content": {"type": "text", "text": "The answer was %s." % said.get("optionId")}}})
+
+        def update(what, **more):
+            send(method="session/update", params={"sessionId": p["sessionId"], "update": {"sessionUpdate": what, **more}})
+
+        def says(message, *pieces):
+            for piece in pieces:
+                update("agent_message_chunk", messageId=message, content={"type": "text", "text": piece})
+
+        says("m0", "I look at ", "a file first.")
+        update("tool_call", toolCallId="t2", title="Read a.txt", kind="read", status="pending")
+        update("tool_call_update", toolCallId="t2", status="completed", rawOutput="ANSWERED")
+        says("m1", "The answer ", "was %s." % said.get("optionId"))
         result = {"stopReason": "end_turn"}
     send(id=m["id"], result=result)

@@ -1590,10 +1590,10 @@ workers:
   *not known* about this, since Duo can't be asked. If nobody is signed in, the task stops with that step.
 - **If it can't be held to reading**, such as when Duo is too old or a file lets programs out of its sandbox, the task needs you and says why. It isn't
   tried again by itself.
-- **Tokens aren't known**, as Duo doesn't say what it used. The task's page says *unknown*, or *at least* for a sum with other agents. So Duo never fills a
+- **Tokens aren't known**, as Duo doesn't say what it used. The task's page and `willow status` say *not known (Duo)*, or *at least* for a sum with other agents, with the reason. So Duo never fills a
   [token limit](#a-token-limit-for-a-task); only the time for a step (60 minutes) ends it.
 - **After a step that didn't end as it should** Duo can't go on with its session. The stage then starts again from its beginning.
-- **While it works** the task's page only shows what it was refused, not yet what it reads and says.
+- **While it works** the task's page shows its steps by what kind they are (`read`, `search`) and the title that Duo gives them. What it says comes a whole message at a time.
 - **Checked** with a stand-in for Duo; no task has run yet with a real one that is signed in.
 
 ### Waiting until the pull request is green
