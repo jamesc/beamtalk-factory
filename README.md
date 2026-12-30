@@ -2781,7 +2781,7 @@ lets in the logins that you name, on a second port, and nobody else.
 `FACTORY_REMOTE_` variables. The first alone already ends the access from other devices.
 
 - **Every request needs a login that is on the list**, the JSON API and the pages for errors
-  included. It is checked once a request has arrived in full, so what is no valid HTTP gets a short
+  included. It is checked once a request has arrived in full, so what is not valid HTTP gets a short
   error of the web server instead, which says nothing about the factory. Devices with a tag have none, nor does what comes through Funnel, so they are
   refused. A login that isn't plain ASCII can't be used.
 - **The full log has the login** as `who`, with an answer, a start, a cancel and the commands
