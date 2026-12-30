@@ -1,0 +1,214 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// SandboxSection — reads the part `sandbox` of the operator's `PermissionsFile`, for all agents
+/// whose commands run in the sandbox of Claude Code:
+///
+/// ```yaml
+/// workers:
+///   coder:
+///     level: edit
+///     sandbox: true
+/// sandbox:
+///   forAll: false
+///   hosts: [registry.npmjs.org, "*.pythonhosted.org"]
+///   reads: [~/.cargo, /opt/tools]
+///   variables: [CARGO_HOME]
+/// ```
+///
+/// No agent pushes, so none of the code hosts can be on the list, nor a pattern that one of them
+/// fits. Nor can this machine, where the dashboard is. A problem doesn't quote what is written
+/// there, as nothing of the file is.
+typed Object subclass: SandboxSection
+
+  /// `hosts` are those of the code: where the service may push.
+  /// `tokens` are the variables that only the service may have.
+  class from: given :: Object
+      codeHosts: hosts :: List(String)
+      tokens: tokens :: List(String) -> Result(SandboxSettings, List(String)) =>
+    map := given match: [
+      d :: Dictionary -> d;
+      _ ->
+        ^Result error: #(
+          "'sandbox' must be a map with the keys 'forAll', 'hosts', 'reads', 'closed' and 'variables', each of which can be left out"
+        )
+    ]
+    problems := PermissionsFile
+      strangeKeysIn: map
+      known: #("forAll", "hosts", "reads", "closed", "variables")
+      at: "'sandbox'"
+    all := (map at: "forAll" ifAbsent: [false]) match: [
+      b :: Boolean -> b;
+      _ -> [
+        problems := problems add: "'forAll' of 'sandbox' must be true or false"
+        false
+      ] value
+    ]
+    names := self listAt: "hosts" in: map
+    names isNil ifTrue: [
+      problems := problems
+        add: "'hosts' of 'sandbox' must be a list of names, such as registry.npmjs.org, or []"
+    ]
+    problems := problems ++ (self problemsOfHosts: (names ifNil: [#()]) codeHosts: hosts)
+    places := self listAt: "reads" in: map
+    places isNil ifTrue: [
+      problems := problems
+        add: "'reads' of 'sandbox' must be a list of paths, such as ~/.cargo, or []"
+    ]
+    paths := (places ifNil: [#()]) collect: [:each :: Object | self pathIn: each]
+    (1 to: paths size) do: [:n :: Integer |
+      why := self problemOfPath: (paths at: n)
+      why isNil ifFalse: [
+        problems := problems add: "entry {n} of 'reads' of 'sandbox' can't be used: {why}"
+      ]
+    ]
+    shut := self listAt: "closed" in: map
+    shut isNil ifTrue: [
+      problems := problems
+        add: "'closed' of 'sandbox' must be a list of paths, such as /srv/other-app, or []"
+    ]
+    hidden := (shut ifNil: [#()]) collect: [:p :: Object | self pathIn: p]
+    (1 to: hidden size) asList do: [:n :: Integer |
+      why := self problemOfClosed: (hidden at: n)
+      why isNil ifFalse: [
+        problems := problems add: "entry {n} of 'closed' of 'sandbox' can't be used: {why}"
+      ]
+    ]
+    variables := self listAt: "variables" in: map
+    (variables isNil
+      or: [(variables allSatisfy: [:v :: Object | PermissionsFile isVariable: v]) not]
+    )
+      ifTrue: [
+        problems := problems add: "'variables' of 'sandbox' must be a list of names of variables, such as CARGO_HOME, without their values"
+      ]
+      ifFalse: [
+        (variables anySatisfy: [:v :: Object | tokens ++ self closedVariables includes: v])
+          ifTrue: [
+            problems := problems add: "'variables' of 'sandbox' names a key of the service or of Claude Code, which no command may have"
+          ]
+      ]
+    problems isEmpty ifFalse: [^Result error: problems]
+    Result ok: (SandboxSettings new: #{
+      #forAll => all,
+      #hosts => ((names ifNil: [#()]) collect: [:h :: String | h lowercase]) unique,
+      #reads => paths unique,
+      #closed => hidden unique,
+      #variables => (variables ifNil: [#()]) unique
+    }
+    )
+
+  /// Nil if it is something else than a list.
+  class listAt: key :: String in: map :: Dictionary -> List | Nil =>
+    (map at: key ifAbsent: [#()]) match: [
+      l :: List -> l;
+      _ -> nil
+    ]
+
+  /// The keys that sign Claude Code in, and the one of the dashboard. And those with which a
+  /// variable would change what a program does before the agent's command is reached.
+  class closedVariables -> List(String) =>
+    #(
+      "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+      "CLAUDE_CODE_MESSAGING_TOKEN", "SSH_AUTH_SOCK"
+    ) add: PhoneKey variable
+
+  /// Where a push or a merge would go on the two hosts that everybody has. Files can be read from
+  /// others of theirs, such as raw.githubusercontent.com.
+  class codeHosts -> List(String) =>
+    #(
+      "github.com", "api.github.com", "ssh.github.com", "uploads.github.com", "gist.github.com",
+      "gitlab.com", "altssh.gitlab.com"
+    )
+
+  class problemsOfHosts: names :: List codeHosts: others :: List(String) -> List(String) =>
+    closed := (self codeHosts ++ others) unique
+    (1 to: names size) asList flatMap: [:n :: Integer |
+      text := (names at: n) match: [
+        s :: String -> s lowercase;
+        _ -> ""
+      ]
+      (self isHost: text)
+        ifFalse: [
+          #(
+            "entry {n} of 'hosts' of 'sandbox' must be the name of a host, such as registry.npmjs.org, or with *. in front of at least two parts, such as *.pythonhosted.org; no addresses with numbers, no ports and no https://"
+          )
+        ]
+        ifTrue: [
+          (closed anySatisfy: [:each :: String | self host: each fits: text])
+            ifTrue: [
+              #(
+                "entry {n} of 'hosts' of 'sandbox' is a host that code is pushed to, or a pattern that fits one. Only the service pushes, so agents don't reach it"
+              )
+            ]
+            ifFalse: [#()]
+        ]
+    ]
+
+  /// A name with a dot in it whose last part has a letter, so not an address, and not one that
+  /// means this machine or its network.
+  class isHost: text :: String -> Boolean =>
+    label := "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    isName := text matchesRegex: "^([*]\\.)?({label}\\.)+[a-z]([a-z0-9-]*[a-z0-9])?\\z"
+    isBroad := (text startsWith: "*.") and: [((text drop: 2) includesSubstring: ".") not]
+    ends := #(".localhost", ".local", ".internal", ".localdomain")
+    isName and: [isBroad not and: [ends noneSatisfy: [:end :: String | text endsWith: end]]]
+
+  /// Whether `entry` lets commands reach `host`.
+  class host: host :: String fits: entry :: String -> Boolean =>
+    (entry startsWith: "*.") ifTrue: [host endsWith: (entry drop: 1)] ifFalse: [host =:= entry]
+
+  /// With the home directory in place of `~`, or "" if it is no text.
+  class pathIn: given :: Object -> String =>
+    text := given match: [
+      s :: String -> s;
+      _ -> ^""
+    ]
+    home := (System getEnv: "HOME" default: "") trim
+    whole := (text startsWith: "~/") ifTrue: ["{home}/{text drop: 2}"] ifFalse: [text]
+    (whole matchesRegex: "^/.*[^/]/+\\z")
+      ifTrue: [whole replaceRegex: "/+\\z" with: ""]
+      ifFalse: [whole]
+
+  /// Why agents can't be given `path`, or nil. Links count for what they lead to.
+  class problemOfPath: path :: String -> String | Nil =>
+    odd := self problemOfForm: path
+    odd isNil ifFalse: [^odd]
+    home := (System getEnv: "HOME" default: "") trim
+    ((TruePath of: path) =:= "/" or: [home isNotEmpty and: [TruePath is: home in: path]])
+      ifTrue: [^"it is the home directory, or has it in it; name the directories that are needed"]
+    (SandboxRules secretPlaces anySatisfy: [:each :: String | TruePath is: path in: each])
+      ifTrue: [^"it is where keys or logins are kept"]
+    // Others can be next to those that are known, such as in ~/.config.
+    (SandboxRules mixedPlaces anySatisfy: [:each :: String | TruePath is: each in: path])
+      ifTrue: [^"many programs keep their logins there; name the directories in it that are needed"]
+    nil
+
+  /// Why `path` can't be closed, or nil. One that isn't there is no fault: it may come.
+  class problemOfClosed: path :: String -> String | Nil =>
+    odd := self problemOfForm: path
+    odd isNil ifFalse: [^odd]
+    needed := #("/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev")
+    (needed anySatisfy: [:each :: String | TruePath is: each in: path])
+      ifTrue: [^"without it no program starts"]
+    nil
+
+  /// Whether it is written as a path has to be here.
+  class problemOfForm: path :: String -> String | Nil =>
+    plain := (path matchesRegex: "^/[^*?\\[\\]'\\\\\\x00-\\x1f]*\\z")
+      and: [(path matchesRegex: ".*(/\\.\\.?(/|\\z)| (/|\\z)).*") not]
+    plain ifFalse: [
+      ^"it must be a path that begins with / or ~/, without wildcards, quotes, backslashes, '.' and '..'"
+    ]
+    nil
+
+  /// The entries of `reads` that lie in one of `closed`, which are what the service has of its own,
+  /// each with what it is.
+  class problemsOf: settings :: SandboxSettings | Nil
+      closed: closed :: Dictionary(String, String) -> List(String) =>
+    settings isNil ifTrue: [^#()]
+    paths := settings reads
+    (1 to: paths size) asList flatMap: [:n :: Integer |
+      closed keys asList sort
+        select: [:what :: String | TruePath is: (paths at: n) in: (closed at: what)]
+        |> collect: [:what :: String | "entry {n} of 'reads' of 'sandbox' is inside {what}"]
+    ]

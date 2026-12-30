@@ -17,6 +17,7 @@
 ///       - mcp__linear__get_issue
 ///     commandMinutes: 30
 ///     readGit: false
+///     sandbox: true
 ///   reviewer:
 ///     level: read
 /// push:
@@ -29,6 +30,7 @@
 ///     resolve: false
 ///     rerun: false
 ///     requestReview: off
+///     requestReviewWith: REVIEW_TOKEN
 ///     withoutApproval: {files: 5, lines: 100}
 ///   gitlab.com:group/subgroup/project:
 ///     token: GITLAB_TOKEN
@@ -47,6 +49,8 @@
 /// variables: [CARGO_BUILD_JOBS]
 /// keys: {LINEAR_API_KEY: APP_LINEAR_READ}
 /// reads: [acme/skills]
+/// sandbox:
+///   hosts: [registry.npmjs.org]
 /// ```
 ///
 /// `push` is not about agents: it lets the service itself push to a repository, see
@@ -58,7 +62,9 @@
 /// get. `keys` names those that the definition may name, each with the variable that it is in, or
 /// only the names if that is the same, and `reads` the repositories that it may
 /// have fetched besides those of `push`; `[]` is for none, and without the key any may be, see
-/// `DefinitionNeeds`. Every key may be left out. Whatever is not understood is a
+/// `DefinitionNeeds`. `sandbox` is for the agents whose commands run in one, see `SandboxSection`;
+/// with `forAll` they all do, but for those with the level `all` or `sandbox: false`. Every key may
+/// be left out. Whatever is not understood is a
 /// problem, and none is passed over: a key that is ignored could be one that was meant to narrow
 /// something.
 ///
@@ -172,7 +178,7 @@ typed Object subclass: PermissionsFile
     what := e kind match: [
       #duplicate_key -> "a key occurs twice";
       #not_a_mapping ->
-        "it must have the keys 'default', 'workers', 'push', 'codeForges', 'issues', 'automations', 'variables', 'keys' or 'reads'";
+        "it must have the keys 'default', 'workers', 'push', 'codeForges', 'issues', 'automations', 'variables', 'keys', 'reads' or 'sandbox'";
       #multiple_documents -> "it must be one YAML document";
       _ -> "it is not valid YAML"
     ]
@@ -186,7 +192,7 @@ typed Object subclass: PermissionsFile
       strangeKeysIn: map
       known: #(
         "default", "workers", "push", "codeForges", "issues", "automations", "variables", "keys",
-        "reads"
+        "reads", "sandbox"
       )
       at: "the file"
     (hasContainers and: [unfinished not]) ifTrue: [problems := problems add: self notYet]
@@ -278,7 +284,7 @@ typed Object subclass: PermissionsFile
         #()
       ] value
     ]
-    tokens := (pushes values asList collect: [:p :: PushPermission | p token])
+    tokens := (pushes values asList flatMap: [:p :: PushPermission | p tokens])
       ++ (tracker isNil ifTrue: [#()] ifFalse: [#(tracker token)])
       ++ (items values asList collect: [:i :: ItemPermission | i token])
     (variables anySatisfy: [:name | tokens includes: name]) ifTrue: [
@@ -300,14 +306,39 @@ typed Object subclass: PermissionsFile
       Result ok: found -> reads := found;
       Result error: found -> problems := problems ++ found
     ]
+    sandbox := SandboxSettings new
+    (map includesKey: "sandbox") ifTrue: [
+      (SandboxSection from: (map at: "sandbox") codeHosts: (self codeHostsOf: forges) tokens: tokens
+      ) match: [
+        Result ok: found -> sandbox := found;
+        Result error: found -> problems := problems ++ found
+      ]
+    ]
+    // Whoever has an entry of its own is in it as that says, and the others as `forAll` does.
+    saysDefault := self sandboxIn: (map at: "default" ifAbsent: [nil])
+    default := self put: default into: sandbox if: (saysDefault ifNil: [sandbox forAll])
+    placed :: Dictionary(String, AgentPermission) := #{}
+    workers keysAndValuesDo: [:name :: String :own :: AgentPermission |
+      says := self sandboxIn: (given at: name ifAbsent: [nil])
+      placed := placed
+        at: name
+        put: (self put: own into: sandbox if: (says ifNil: [sandbox forAll]))
+    ]
+    isUsed := default sandbox notNil
+      or: [placed values asList anySatisfy: [:p :: AgentPermission | p sandbox notNil]]
+    (isUsed and: [hasContainers]) ifTrue: [
+      problems := problems
+        add: "'sandbox' and 'containers' can't be used together; take one of them out of the file"
+    ]
     problems isEmpty ifFalse: [^Result error: problems]
-    Result ok: (AgentPermissions new: #{
+    made := AgentPermissions new: #{
+      #sandbox => sandbox,
       #variables => variables,
       #keys => keys,
       #keyVariables => keyVariables,
       #reads => reads,
       #default => default,
-      #workers => workers,
+      #workers => placed,
       #pushes => pushes,
       #codeForges => forges,
       #tracker => tracker,
@@ -315,7 +346,38 @@ typed Object subclass: PermissionsFile
       #automations => automations,
       #containers => containers
     }
+    both := made askerNames select: [:name :: String | made workingTokenNames includes: name]
+    both isEmpty ifTrue: [^Result ok: made]
+    Result error: (both collect: [:name :: String |
+      "'requestReviewWith' names {name}, which is also a 'token'. That key may only ask for reviews: give it a variable of its own, or leave 'requestReviewWith' out to ask with 'token'"
+    ]
     )
+
+  /// What an entry says about the sandbox, or nil.
+  class sandboxIn: entry :: Object -> Boolean | Nil =>
+    entry match: [
+      d :: Dictionary -> (d at: "sandbox" ifAbsent: [nil]) match: [
+        b :: Boolean -> b;
+        _ -> nil
+      ];
+      _ -> nil
+    ]
+
+  /// An agent that can do everything has none.
+  class put: permission :: AgentPermission
+      into: sandbox :: SandboxSettings
+      if: isIn :: Boolean -> AgentPermission =>
+    (isIn and: [permission level =/= #all])
+      ifTrue: [permission withSandbox: sandbox]
+      ifFalse: [permission]
+
+  /// The servers of `codeForges`, by their names and by where they are.
+  class codeHostsOf: forges :: Dictionary(String, String) -> List(String) =>
+    CodeForgesSection known ++ forges keys asList
+      ++ (forges values asList collect: [:url :: String |
+        (url replaceRegex: "^[a-z]+://" with: "") replaceRegex: "[:/].*\\z" with: "" |> lowercase
+      ]
+      )
 
   /// Nil if it isn't a list of names.
   class variablesIn: map :: Dictionary -> List(String) | Nil =>
@@ -602,11 +664,15 @@ typed Object subclass: PermissionsFile
   /// `token` is "" if what is there is no name. That is most likely the token itself, so it isn't
   /// quoted.
   class problemsOfToken: token :: String at: place :: String -> List(String) =>
+    self problemsOf: "token" named: token at: place
+
+  /// The same for the key `key` of the file.
+  class problemsOf: key :: String named: token :: String at: place :: String -> List(String) =>
     token isEmpty ifTrue: [
-      ^#("the 'token' of {place} must be the name of the environment variable that holds it")
+      ^#("the '{key}' of {place} must be the name of the environment variable that holds it")
     ]
     (FactoryCheck reservedNames includes: token)
-      ifTrue: [#("the 'token' of {place} is a variable that other programs use")]
+      ifTrue: [#("the '{key}' of {place} is a variable that other programs use")]
       ifFalse: [#()]
 
   /// On GitHub.
@@ -649,7 +715,7 @@ typed Object subclass: PermissionsFile
       strangeKeysIn: map
       known: #(
         "token", "ask", "askFor", "workflows", "bots", "resolve", "rerun", "merge",
-        "withoutApproval", "requestReview"
+        "withoutApproval", "requestReview", "requestReviewWith"
       )
       at: place
     token := (map at: "token" ifAbsent: [nil]) match: [
@@ -665,6 +731,13 @@ typed Object subclass: PermissionsFile
     request := self requestIn: (map at: "requestReview" ifAbsent: ["off"])
     request isNil
       ifTrue: [problems := problems add: "'requestReview' of {place} must be allow, ask or off"]
+    asker := (map at: "requestReviewWith" ifAbsent: [nil]) match: [
+      s :: String -> (SecretResolver isName: s) ifTrue: [s] ifFalse: [""];
+      _ -> ""
+    ]
+    (map includesKey: "requestReviewWith") ifTrue: [
+      problems := problems ++ (self problemsOf: "requestReviewWith" named: asker at: place)
+    ]
     bots := map at: "bots" ifAbsent: [#()]
     (self areBots: bots) ifFalse: [
       problems := problems add: "'bots' of {place} must be a list of logins such as 'name[bot]', or for a project on GitLab also 'name'"
@@ -697,6 +770,7 @@ typed Object subclass: PermissionsFile
         #resolve => (map at: "resolve" ifAbsent: [false]),
         #rerun => (map at: "rerun" ifAbsent: [false]),
         #requestReview => (request ifNil: [#off]),
+        #requestReviewWith => (asker isEmpty ifTrue: [nil] ifFalse: [asker]),
         #merge => merge,
         #withoutApproval => free,
         #aPersonMerges => ((map at: "withoutApproval" ifAbsent: [nil]) match: [
@@ -794,7 +868,7 @@ typed Object subclass: PermissionsFile
       at: place :: String -> Result(AgentPermission, List(String)) =>
     problems := self
       strangeKeysIn: map
-      known: #("level", "commands", "tools", "commandMinutes", "readGit")
+      known: #("level", "commands", "tools", "commandMinutes", "readGit", "sandbox")
       at: place
     level := (map at: "level" ifAbsent: [nil]) match: [
       s :: String -> AgentPermission levelNamed: s;
@@ -843,6 +917,11 @@ typed Object subclass: PermissionsFile
     (level =:= #all and: [map includesKey: "readGit"]) ifTrue: [
       problems := problems
         add: "{place} has 'readGit', but with the level all an agent can do everything"
+    ]
+    (#(true, false) includes: (map at: "sandbox" ifAbsent: [false]))
+      ifFalse: [problems := problems add: "the 'sandbox' of {place} must be true or false"]
+    (level =:= #all and: [(map at: "sandbox" ifAbsent: [false]) =:= true]) ifTrue: [
+      problems := problems add: "{place} has 'sandbox: true', but with the level all an agent can do everything; give it the level edit"
     ]
     problems isEmpty ifFalse: [^Result error: problems]
     base := level match: [

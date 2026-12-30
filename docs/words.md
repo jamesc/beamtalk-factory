@@ -54,6 +54,7 @@ them, so that you find one from the other.
 | *nobody has reviewed this commit* | the pull request is green, and there is no review at all | `waitFor: review` without `from` |
 | *no good review of commit … by …* | a review that the definition names has not come, or doesn't approve. Never *late* or *skipped* | `from`, `ReviewAwaited` |
 | ask for a review | what Willow or you do so that a bot begins one | `requestReview` |
+| key for asking for reviews | a person's token that Willow uses only for that | `requestReviewWith` |
 | draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | Willow merges | what Willow does with the pull request after your yes, if the permissions file lets it. Always say of which commit | `factory-merge`, `merge` |
 | merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |
@@ -120,6 +121,7 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Continue without 12 | doesn't wait for a task that failed | `willow retry --without 12` |
 | Add tokens | raises the limit by the amount in the field | `willow retry --tokens` |
 | Start as a new task | the same text, from the first stage | `willow start` |
+| Start another one | starts a task though one with the same text is open | `willow start --again` |
 | Dismiss | takes a failed one off the inbox | `willow seen` |
 | Pause after this stage | | `willow stop` |
 | Look now | has the service look at the pull request or its pipeline at once, not at the next time that the page says | |
@@ -187,6 +189,9 @@ A box says *problem* if the permissions don't allow what its stage does. On a ph
 One line with how many, *9 commands not allowed*, that opens to the list. Only if a task is stuck because of one, or has
 failed for it, the box that says so has it under *Not allowed*, with the line that would allow it. Say *not allowed*, and
 neither *refused* nor *denied*.
+
+*Sandbox* is what the system keeps the commands of an agent in. Say *a command can't read* or *can't reach*, and *the sandbox
+can't start*. A *host* is a name on the network, such as registry.npmjs.org.
 
 If an agent said that it needed one, *Needed, but not allowed* stands with the name of the stage below the stages, and in the inbox
 at the question of that stage. In the list each kind of command has the line that would allow it, as in the box.

@@ -61,7 +61,10 @@ beamtalk run .
 `FACTORY_DATA` is where the full logs and the working copies of the tasks go. Keep it
 [outside of any project](#on-your-own-machine), and so of this one too.
 
-Then give it a task. Each time you run this, it starts another one:
+The service keeps running in the background, and `beamtalk run .` doesn't print where its pages are: open
+<http://127.0.0.1:8630/>, or the port in `FACTORY_DASHBOARD_PORT`. You can start tasks there with *Start a task*, or here.
+
+Give it a task. Each time you run this, it starts another one:
 
 ```bash
 beamtalk run --connect Main main: -- start "Create a file hello.txt that says hello"
@@ -238,6 +241,7 @@ just test
 just check-cli      # the command in cli/, with its tests and against a real service
 just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
 just check-permissions    # tries to get past the permissions, with the real CLIs
+just check-sandbox        # tries to get out of the sandbox, with the real Claude Code
 just check-mcp-servers    # sees that the real CLIs get a worker's MCP servers
 ```
 
@@ -444,7 +448,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
 
   To restart, enter `beamtalk workspace stop` between steps, then `beamtalk run .`
   with the same variables. Open tasks continue. One that was stuck in between needs a
-  retry.
+  retry. Pages that are open stay, say *Not connected*, and continue automatically once the service is back.
 - **Going back to an older build.** One from before [`keys` and `reads`](#what-the-definition-may-use) doesn't start with these
   in the permissions file: take them out first. One from before `keys` with a colon needs them as a list. Files of tasks with a blueprint have format 2.
   A build from before blueprints doesn't start with one in the full log
@@ -1455,7 +1459,7 @@ workers:
 ```
 
 A list of `tools` can stand next to `level`; see **MCP tools** below. So can `commandMinutes`;
-see **Long commands**, and `readGit`; see **Reading git**.
+see **Long commands**, `readGit`; see **Reading git**, and `sandbox`; see [Commands in a sandbox](#commands-in-a-sandbox).
 
 | Level | What the agent may do |
 |---|---|
@@ -1473,7 +1477,8 @@ the `Justfile` or a test and then run it. That code has all the rights of the
 service's user: the network, and files outside the working copy too. The same goes for
 the tests of a repository that you don't trust, even if the agent changes nothing.
 Against that, run the service in a container, or under a user of its own that has
-only what the agents need.
+only what the agents need. With Claude Code, [a sandbox](#commands-in-a-sandbox) keeps the agent's commands away from
+your files and the network.
 
 - **An agent with a shell can read whatever the service's user can read**, such as
   SSH keys and other logins. It can also send that elsewhere, change this file for
@@ -1564,6 +1569,57 @@ only what the agents need.
   command and the line that would allow it, but only if the agent's own words name it or say that something isn't allowed: no record tells why.
   The list has the line for each kind of command. If an agent said that it needed one, *Needed, but not allowed* stands below the stages, and in the inbox
   at the question of that stage, also when the stage is done.
+
+#### Commands in a sandbox
+
+Without a list of commands: an agent of Claude Code can run any command, in any form, and the system keeps the command
+inside the task's working copy. It's off until you switch it on, for one worker or for all:
+
+```yaml
+workers:
+  coder:
+    level: edit
+    sandbox: true
+sandbox:                     # may be left out
+  hosts: [registry.npmjs.org, "*.pythonhosted.org"]
+  reads: [~/.cargo]
+  closed: [/srv/other-app]
+  variables: [CARGO_HOME]
+```
+
+Restart the service after a change. `sandbox: true` below `default` is for each worker that doesn't say otherwise. `forAll: true` below
+`sandbox:` is for every worker that has no `sandbox: false` and not the level `all`.
+
+**It needs** Linux with `bwrap` (the package `bubblewrap`) and `socat`, or a Mac, and Claude Code 2.1.345 or later. Ubuntu 24.04 also needs
+a profile, see [Commands in a sandbox](docs/server.md#commands-in-a-sandbox) in the guide. **If the sandbox can't start, no agent of that worker starts without it.** The task waits for you, and says why.
+It has been tried on Linux, and not yet with Willow on a Mac.
+
+| | What a command can do |
+|---|---|
+| Files | Read the task's working copy, the places in `reads`, and **everything else on this machine that the service's user can read, but for what is closed.** Closed are your home directory, Willow with its files, the definition, the permissions file, what other tasks have, `/tmp`, some places of the system with keys, and what you list in `closed`. |
+| Writing | With `edit` and `commands`: in the working copy and in a directory for temporary files. With `read`: only in the directory for temporary files. |
+| Network | Reach the names in `hosts`, and nothing if there are none. Not this machine either, so not Willow's pages. |
+| Variables | See a few common ones such as `PATH` and `LANG`, and those in `variables`. No key of the service, and none that the definition gives the worker. |
+
+- **`edit` and `commands`** are the same for the agent. The `commands` that you list are then for the checks of the service. `all` has no sandbox, so `sandbox: true` with it is an error.
+- **`read`** can run anything that writes nothing. Tests that write into the repository fail.
+- **Always refused:** `git push`, `gh pr merge` and `glab mr merge`, and the tools that fetch pages or search the web. A host that code is pushed to
+  can't be in `hosts`: not github.com, gitlab.com or those in `codeForges`. The service pushes, see [Pushing finished work](#pushing-finished-work).
+- **What is in `hosts` can also be sent to.** An agent that reads something hostile can put your code into a request to such a host. List
+  only what the work needs, and no host where anybody can store files.
+- **`reads`** opens directories in your home directory, such as those of a compiler. Known places with keys or logins, such as `~/.ssh`, are refused,
+  and stay closed inside of what you open, such as `~/.cargo/credentials.toml`. A directory that many programs share, such as `~/.config`, can't be opened as a whole. No list knows every program, so look into what you open.
+- **`closed`** is for what else on this machine agents shouldn't read, outside of the home directory: the files of another app, or a disk with backups.
+- **Downloaded packages** aren't there for a build that needs your home directory. Let a setup command of the definition fetch them into the working copy, or list their place in `reads`.
+- **Commits** have the name and the address from your `~/.gitconfig`. Nothing else of that file is passed on, but for filters such as those of git-lfs, which agents can read, so write no key into one.
+- **Not in the sandbox:** the exit checks, the setup commands, the MCP servers and the hooks of plugins. **An exit check runs what the agent
+  wrote, with all the rights of the service's user.** So the sandbox alone doesn't protect you against a hostile repository. For that, run the service under a user of its own.
+- **No notes for the next session:** Claude Code's automatic memory is off for an agent in the sandbox, as it writes that outside of it.
+- **A name in `hosts` is trusted.** Data can be sent there too, and it is up to that host where its name and its answers lead.
+- **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
+- **An older build** doesn't know `sandbox` and doesn't start with it. Take it out before you go back.
+
+`just check-sandbox` tries to get out of it with the Claude Code that you have, without signing in and without cost. It takes about four minutes.
 
 #### What the definition may use
 
@@ -1799,10 +1855,16 @@ push:
     resolve: false                 # true: resolve a thread once a newer commit is pushed
     rerun: false                   # true: run a job again, once, if none of its own steps began
     requestReview: off             # allow: ask a bot for a review that the definition waits for
+    # requestReviewWith: REVIEW_TOKEN  # ask with this key and not with `token`
 ```
 
 **`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
+
+**`requestReviewWith`** names a variable with a second key, for asking for these reviews and nothing else. Willow uses it only on the pull request that the task itself opened, and only for a
+bot that is in `from` and in `bots`. All else stays with `token`. No agent, check or setup command gets it. If it isn't set or the host refuses it, the task needs you and says why; `token` doesn't
+stand in. Without this line Willow asks with `token`. On GitLab you need it if `token` belongs to a project or a group, see [below](#a-key-for-asking-for-reviews-on-gitlab). On GitHub you don't: there a
+[bot can ask Copilot too](https://docs.github.com/en/copilot/concepts/agents/code-review), and the review is billed to the organization then. With the key of a person it is billed for that person.
 
 Without the last three the service only reads. **A fine-grained token** needs, besides what the push needs, read
 access to `Actions` and `Commit statuses`, and write access to `Actions` for `rerun`. GitHub has no
@@ -2414,9 +2476,9 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **Whose comments count**: those of members with the role Developer or higher, also through a group. Every other account
   that GitLab calls a bot is left out, unless `bots` lists it, with `[bot]` after its user name:
   `"project_123_bot_0a1b[bot]"`. You can leave the `[bot]` out here.
-- **Reviews by GitLab Duo** come from the account `GitLabDuo`. To pass them on to the agent, write `bots: ["GitLabDuo"]`. A push starts its next review by itself, if the project has that.
+- **Reviews by GitLab Duo** come from the account `GitLabDuo`. To pass them on to the agent, write `bots: ["GitLabDuo"]`. If a person opened the merge request, a push can start the next review by itself (*Start a new review on push* in the project). For one that a bot opened, as with a project access token, don't count on that.
   To have a task wait for its review, write `from: [GitLabDuo]` in the [definition](docs/definition.md#a-review-that-has-to-come). [Only a person can ask for one](https://docs.gitlab.com/user/duo_agent_platform/flows/foundational_flows/code_review/): GitLab begins no review if an access token of a project or group, or a service account, does, and doesn't
-  review its merge requests by itself. So with `requestReview: allow` the token has to be a person's. With such a token write `ask`: then the task tells you when to ask, which a comment with `/request_review @GitLabDuo` does. `willow check` says before the first task if the token can't ask.
+  review its merge requests by itself. So either give Willow [a key of a person for that](#a-key-for-asking-for-reviews-on-gitlab), or write `requestReview: ask`: then the task tells you when to ask, which a comment with `/request_review @GitLabDuo` does. `willow check` says before the first task if Willow can't ask.
 - **`workflows`** is about the CI configuration: `.gitlab-ci.yml`, or the file that the project has set instead, and all files
   of the project that it includes, also for child pipelines. If the service can't tell which those are, for example because
   a name has a variable in it or the configuration is in another project, every YAML file counts, and it says why.
@@ -2424,6 +2486,34 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **The service merges only if you [let it](#let-willow-merge)**, and it never sets a merge request to merge by itself. If you do that, the task notices the merge.
 
 - **Work items** can be [what a task is about](#a-task-about-a-work-item-on-gitlab). Nothing is written to them, and a label on one starts no task.
+
+#### A key for asking for reviews on GitLab
+
+GitLab begins a review by GitLab Duo only if a person asks. So Willow can push with the token of a project and ask for the review with a token of yours:
+
+```yaml
+push:
+  gitlab.com:my-group/app:
+    token: GITLAB_TOKEN                     # a project access token: pushes, opens, reads, resolves, merges
+    bots: [GitLabDuo]
+    requestReview: allow
+    requestReviewWith: GITLAB_REVIEW_TOKEN  # a personal access token, only for asking for reviews
+```
+
+1. **Make the token** under *your* user settings, Access tokens. You need the role Developer in the project. A legacy token needs the scope `api`; `read_api` can't write the comment that asks.
+2. **Give it an early end.** With the scope `api` it can do all that you can, in every project of yours. Willow writes nothing else with it, but whoever gets hold of it could.
+3. **Set the variable** where the service gets its others, add the line to the permissions file and restart the service. `:sync` doesn't read that file again.
+4. **Who else can get at it:** Willow gives the key to no agent, check or setup command. But their programs run as the same user as the service, and on Linux such a program can look up the variables that the service was started
+   with. So can it with the token for pushes, but a key of yours reaches more than one of a project. Before you use it for a project whose code you don't trust, make a second account that is a Developer in this project
+   only, or a fine-grained token, see below.
+5. **`willow check`** says whose key it is, whether that is a person, and whether they may ask in this project.
+
+- **What it does with it:** it asks GitLab whose key it is, and writes the comment `/request_review @GitLabDuo` on the task's merge request, once the pipeline of a commit has passed. The comment
+  carries your name. For each commit it asks at most twice, and not while a review is under way or if one of the commit is there.
+- **Who pays:** GitLab [bills the review to the person who asks](https://docs.gitlab.com/user/duo_agent_platform/flows/foundational_flows/code_review/), so to you.
+- **A fine-grained token** can do less: it has only [the rights that you give it](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens/), in the projects that you choose. By
+  [GitLab's list](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/) these requests need *Work Item: Create* for the comment and *User: Read*, and `willow check` also *Personal Access Token: Read* and
+  *Member: Read*. The list doesn't say whether the command in the comment needs more, and nobody has tried it with Willow yet.
 
 #### A task about a work item on GitLab
 
@@ -3039,8 +3129,8 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   add up to it: `out` is what the agent wrote, `in` what it read anew, and `in and to the cache` that together with what was
   written to the cache. Numbers are rounded down. All digits of each part, by stage, are under *Runs, tokens and full log*, and in the JSON. For
   Codex it is the total of its thread, and what came from the cache is taken from the messages that
-  it sends while it works. If those are missing, or an older build of the factory recorded the step, the count says `may include
-  cache reads`; in the JSON the two cache figures are `null` then. Those older counts
+  it sends while it works. If those are missing, or an older build of the factory recorded the step, the count says
+  `cache reads may be counted, as the agent doesn't report them`; in the JSON the two cache figures are `null` then. Those older counts
   of Claude Code also lack its subagents.
 - **At least** stands before a count of which something is missing, for example after a step that was ended for its tokens, or
   when Claude Code was killed in a step: its totals can start again at zero then,
