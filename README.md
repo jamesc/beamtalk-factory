@@ -2554,8 +2554,8 @@ new block (`2nd time`). Then comes who: the agent of the stage by its name, the 
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
 found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, its
-tokens, and the *Time in each stage*, by the clock: the total, and the longest of checks, waiting for you and
-waiting for the pull request. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
+tokens, and the *Time in each stage*, by the clock: the total, and the longest of checks, waiting for you,
+waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
 `willow status <task>` and the JSON (`times`, `time`) have it too. If an older build didn't record how long a task was stuck, it says *unknown*. Below a check that did not pass are the last lines that it printed, and a link to all that the
 full log has of it, the last 10,000 characters. All of the page comes from the full log and costs no step of an agent. *Full log and
 tokens* leads to all that is recorded. Turns in which an agent chose the way on count as
