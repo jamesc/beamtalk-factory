@@ -1,0 +1,46 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A deletion while somebody changes the directory. Serial, because the test changes the `PATH` of
+/// the whole node.
+NodeTestCase subclass: TreeRemovalPathTest
+  field: base = nil
+
+  class serial -> Boolean => true
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/tree-" ++ (Uuid v4) asString) unwrap
+    (File mkdirAll: self.base ++ "/outside") unwrap
+    (File mkdirAll: self.base ++ "/tree/a") unwrap
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    self
+
+  sh: script => OS run: "cd '{self.base}' && {script}" timeout: 60000
+
+  /// While `tree/a` is being emptied, a link takes its place. The files behind that have the same
+  /// names, so whoever deletes by the whole path deletes them.
+  ///
+  /// The system's `rm` says each name here, into a pipe. The names are more than a pipe and its
+  /// buffers hold, so `rm` stands still in `tree/a` until they are read, which is after the swap.
+  testADirectoryThatBecomesALinkMeanwhile =>
+    path := System getEnv: "PATH" default: ""
+    long := (1 to: 180) inject: "" into: [:text :_ | text ++ "x"]
+    names := "i=0; while test $i -lt 2000; do echo $i-{long}; i=$((i+1)); done"
+    self sh: "(cd tree/a && {names} | xargs touch); (cd outside && {names} | xargs touch); mkfifo said; mkdir bin"
+    // Only the first call has the pipe.
+    script := "#!/bin/sh\nif mkdir '{self.base}/once' 2>/dev/null; then exec /bin/rm -v ""$@"" > '{self.base}/said'; fi\nexec /bin/rm ""$@""\n"
+    File writeAll: self.base ++ "/bin/rm" contents: script
+    self sh: "chmod +x bin/rm"
+    swap := "exec 3< said; dd bs=1 count=1 <&3 >/dev/null 2>&1; mv tree/a moved && ln -s ../outside tree/a; ls moved | wc -l > left; cat <&3 >/dev/null"
+    swapper := (Subprocess open: "/bin/sh" args: #("-c", swap) env: #{} dir: self.base) unwrap
+    System setEnv: "PATH" value: "{self.base}/bin:{path}"
+    [self assert: (TreeRemoval delete: self.base ++ "/tree") isOk]
+      ensure: [System setEnv: "PATH" value: path]
+    TaskFixture new until: [swapper exitCode notNil]
+    left := (File readAll: self.base ++ "/left") unwrap trim asInteger
+    self assert: (left between: 1 and: 1999)
+    self assert: (File info: self.base ++ "/tree") isError
+    self assert: (self sh: "ls outside | wc -l") trim equals: "2000"
