@@ -37,13 +37,25 @@ This is also their order in time. A stage has only those that it needs.
 
 | Part | Key | What happens |
 |---|---|---|
-| Entry checks | `entryChecks` | Commands that have to pass before the agent begins. |
+| Entry checks | `entryChecks` | Commands that have to pass before the work begins. If one fails, the agent finds out why first. |
 | Work | `worker`, `prompt` | The agent does what the prompt says. `outputs` says what it hands on. |
 | Questions | `gates` with `when` | The agent asks you if it finds that the `when` is so. |
 | Exit checks | `exitChecks` | What has to pass before the task moves on. |
 | Approval | `approvals` | You are always asked, after everything else, whether the task may go on. |
 
 `to` says where the task goes next. `end` ends it.
+
+### Which check goes where
+
+| Check | Where | Why |
+|---|---|---|
+| a short one: the build, the linter, the tests of what was changed | `exitChecks` | It runs again after each fix, and the agent waits for it. |
+| the long one, such as all tests | in the `prompt`, for the agent to run once before it is done, and in the CI of the pull request, with `pipeline` in `waitFor` of the stage that waits | CI runs it anyway, and has the last word before the merge. |
+| the long one in a project without CI | `exitChecks`, with a `timeout` that is long enough | Nothing else would run it. |
+| whether the branch builds at all | `entryChecks` | The agent hears of it before it looks for the cause in its own work. |
+
+What an agent says about a check never counts as a pass. If a check failed by chance, the agent can say so, and it runs once more. If it fails again
+without a new commit, the task needs you.
 
 ## With a pull request and a review
 
