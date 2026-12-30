@@ -198,7 +198,8 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.waitForTimeout(500);
   check("once it is sent the field is gone", !(await page.isVisible(field)) && (await page.locator("#home-tasks li").count()) === 2);
 
-  const wrong = errors.filter((e) => !/WebSocket|ERR_CONNECTION_REFUSED|Could not connect|can.t establish/.test(e));
+  // What the browsers say of a request that the service, killed above, didn't answer.
+  const wrong = errors.filter((e) => !/WebSocket|ERR_CONNECTION_REFUSED|Could not connect|Connection terminated unexpectedly|can.t establish/.test(e));
   check("no errors in the browser", wrong.length === 0, wrong.join("\n"));
   await browser.close();
 })().catch((e) => { failed++; console.log("FAIL", e.message); }).finally(() => {
