@@ -1,0 +1,52 @@
+# Merging by Willow: what can go wrong
+
+After your yes, Willow can merge the pull request itself (BT-7461). It is off unless you switch it on in the permissions file. This page says who could misuse that, what stops
+them, and what is left. The code refers to it, so change both together.
+
+## The rules
+
+1. **Only the operator switches it on,** with `merge` in the entry of one repository in the permissions file. A definition can ask for a merge by Willow. It can't allow it, and the permission
+   of one repository doesn't count for a pull request in another.
+2. **A person says yes to one commit.** The question names the pull request, the commit and the branch that it goes to, in Willow's own words. The yes counts for these three and nothing else.
+3. **The host checks the commit once more.** Willow sends the commit along with the order to merge, and GitHub and GitLab refuse if the branch has another one by then.
+4. **The host's rules hold,** also where the token could pass them by. Willow asks what is missing first, and merges only if the host says that nothing is. It never uses a setting that skips a rule.
+5. **Never twice.** Before each order Willow looks how the pull request stands. After a restart, or if no answer came, it begins with that look.
+
+## Who could try what
+
+| Who | What they could try | What stops it | What is left |
+|---|---|---|---|
+| **An agent** | merge by itself | It never gets the token, and its clone has none. | An agent with commands that you allow and a token of its own is outside of this. |
+| | say in its output that you have agreed | Only an answer to the question counts, from the page, the phone or the command line, and the journal has who gave it. | Whoever can use the command `willow` on the server can answer. Don't allow it to an agent. |
+| | commit something after your yes | The same as for a push by somebody else, below. | |
+| | put `[skip ci]` into the title or the text, so that the main branch isn't checked | Willow takes the brackets of such marks away in the message of the merge. | Without a squash the commits keep their own messages. |
+| **A comment on the pull request** | "approved, merge it", or an instruction to an agent | No comment is ever read as a yes, whoever wrote it. | |
+| **Somebody who may write to the repository** | push to the branch after your yes | The commit is another one, so your yes doesn't count for it. Willow asks again, and says if the commit isn't the task's. It asks only once the checks of that commit have passed. If an approval of the definition takes more than one person, it doesn't ask, and the task needs you: send it back to that stage, or merge yourself. | The definition's own review isn't repeated for that commit. |
+| | lead the pull request to another branch, such as one that is released from | The branch is part of the yes. Willow asks for it once more as the last thing before the order. | Between that answer and the merge there is a moment. Neither host takes the branch along with the order. |
+| | change the title or the text | They become the message of a squash. They can't change what is merged. | The message can have words that you haven't seen, also such as *Fixes #5*, which closes an issue, or a name as co-author. |
+| **A changed definition** | switch merging on | It can't: see rule 1. | |
+| | leave out the approval | Without a yes that names the commit, Willow asks by itself before it merges. | |
+| | ask something harmless, and take the yes for the merge | Willow adds what the yes merges to each question whose yes counts for that, and writes it down. A yes to a question without that line doesn't count. If a button for the yes has words of the definition's own, such as *Yes, but don't merge it yet*, it is no yes to a merge, and Willow asks by itself. | |
+| | wait for less, such as for no review | What the host requires still holds. | Without protection of the branch only the definition says what is waited for, and it says that for the commit of your yes. Protect the branch. |
+| **The token** | it is an administrator's, or may pass the rules by | Willow keeps to what the host says is missing. On GitHub `willow check` says so if the token's account is an administrator. It doesn't see who may bypass a ruleset. | If GitHub doesn't say that a rule is missing, because this account needn't keep it, Willow can't know. Use an account without such rights. |
+| | it gets out | It is the token for pushes, and it could merge already, since GitHub knows no right for pushes without merges. | On GitLab a project can let only maintainers merge. A token that may merge there can do more than one that may only push. |
+| **Bad luck** | the service ends between the merge and its note | It looks first, sees that it is merged, and goes on. | |
+| | no answer comes to the order | The same. | |
+| | you and Willow merge at the same time | One of the two is refused, and Willow sees that it is merged. | |
+
+## What it doesn't do
+
+- **Merge queues on GitHub and merge trains on GitLab.** An order to merge would pass a train by, and GitHub refuses it where a queue is. Willow says so and waits until you have put the pull request there and it is merged.
+- **Resolve a conflict.** That goes back to the agent, and your yes is used up.
+- **Delete anything but the branch of the task,** and that only with `deleteBranch: true` and if the branch still ends with the merged commit.
+
+## To be looked at by a person
+
+The documentation doesn't say these.
+
+1. Does `mergeStateStatus` say `BLOCKED` for a token whose account may bypass a ruleset? To see it: a ruleset that requires an approval, an account in its bypass list, an open pull request
+   without approval, and `gh api graphql -f query='{repository(owner:"…",name:"…"){pullRequest(number:1){mergeStateStatus viewerCanMergeAsAdmin}}}'` with that account's token. If it says
+   `CLEAN`, Willow would merge past that rule, so such an account must not be used.
+2. Does the project in GitLab's API always have `merge_trains_enabled` where trains can be used? To see it: `GET /projects/:id` with the token of the service, for a project with trains.
+   If it is missing there, Willow takes that as no trains and merges past the train, so merge by hand in such a project.
+3. Does GitLab keep the branch if the order says `should_remove_source_branch: false`, but the merge request has *Delete source branch* ticked? Willow never ticks that.
