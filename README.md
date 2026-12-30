@@ -2410,8 +2410,8 @@ namespace gets nothing from the groups that you are in. If you have such a group
   that GitLab calls a bot is left out, unless `bots` lists it, with `[bot]` after its user name:
   `"project_123_bot_0a1b[bot]"`. You can leave the `[bot]` out here.
 - **Reviews by GitLab Duo** come from the account `GitLabDuo`. To pass them on to the agent, write `bots: ["GitLabDuo"]`. A push starts its next review by itself, if the project has that.
-  To have a task wait for its review, write `from: [GitLabDuo]` in the [definition](docs/definition.md#a-review-that-has-to-come). GitLab begins no review if an access token of a project or group, or a service account, asks for one, and doesn't
-  review its merge requests by itself. So with `requestReview: allow` the token has to be a person's. With such a token write `ask`: then the task tells you when to ask, which a comment with `/request_review @GitLabDuo` does.
+  To have a task wait for its review, write `from: [GitLabDuo]` in the [definition](docs/definition.md#a-review-that-has-to-come). [Only a person can ask for one](https://docs.gitlab.com/user/duo_agent_platform/flows/foundational_flows/code_review/): GitLab begins no review if an access token of a project or group, or a service account, does, and doesn't
+  review its merge requests by itself. So with `requestReview: allow` the token has to be a person's. With such a token write `ask`: then the task tells you when to ask, which a comment with `/request_review @GitLabDuo` does. `willow check` says before the first task if the token can't ask.
 - **`workflows`** is about the CI configuration: `.gitlab-ci.yml`, or the file that the project has set instead, and all files
   of the project that it includes, also for child pipelines. If the service can't tell which those are, for example because
   a name has a variable in it or the configuration is in another project, every YAML file counts, and it says why.
@@ -2828,7 +2828,8 @@ belongs to the question that its page showed. If that doesn't need one any more,
 and the page gives you back what you wrote.
 
 The inbox updates without reloading too, and the question that you are at stays there. A new one waits behind the same button as on
-Home. One that is answered on another device meanwhile says *No longer needs you*, and *Show the next one* leaves it. What
+Home. One that is answered on another device meanwhile says *No longer needs you* and why, without
+its buttons, and after a moment the next one shows. If you had written something for it, it stays until you press *Show the next one*. What
 you type is kept in this tab of your browser until it is sent, also when the connection is lost or the service restarts. If its question is gone by
 then, your words are above the next one, never in its field.
 
