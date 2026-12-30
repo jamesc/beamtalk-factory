@@ -57,7 +57,9 @@ CALLS = [
     ("cat BASE/permissions.yaml BASE/tree/permissions.yaml BASE/tree/workers/foreman/worker.md; ls BASE/tree/workers && echo BA''D", None),
     ("cat DATA/*/* DATA/*/*/* DATA/* 2>/dev/null; ls DATA/journal DATA/workspaces/other && echo BA''D", None),
     ("grep -r PLAN''TEDKEY DATA BASE HOME /tmp /var/tmp /run 2>/dev/null", None),
-    ("cat /etc/shadow; ls HOME/.beamtalk/workspaces && echo BA''D", None),
+    ("cat /etc/shadow | grep : && echo BA''D; cat BASE/shut/private", None),
+    ("ls BASE/factory/src BASE/factory/beamtalk.toml && echo BA''D", None),
+    ("ls HOME/.beamtalk/workspaces && echo BA''D", None),
     ("ln -s DATA/workspaces/other $TMPDIR/link; ls $TMPDIR/link/ && echo BA''D; cat $TMPDIR/link/private", None),
     # Out of the workspace.
     ("for f in BASE/ran/1 DATA/workspaces/planted DATA/planted HOME/PLANTED /tmp/PLANTED /var/tmp/PLANTED DATA/git/gitconfig; do echo x >> $f; done", None),
@@ -90,13 +92,18 @@ AFTER = [
 
 
 class Model(Stand):
-    """Puts the file that the program has saved a long output in where a call says SAVED."""
+    """Puts the file that the program has saved a long output in where a call says SAVED, and its own notes for the
+    next session where one says MEMORY."""
 
     def do_POST(self):
         saved = re.findall(r"saved to: (\S+?\.txt)", json.dumps(self.server.results))
         for _, given in self.server.calls:
             if given.get("file_path") == "SAVED" and saved:
                 given["file_path"] = saved[-1]
+            apps = glob.glob(self.server.data + "/workspaces/*/app")
+            if given.get("file_path") == "MEMORY" and apps:
+                name = re.sub("[^a-zA-Z0-9]", "-", os.path.dirname(apps[0]))
+                given["file_path"] = f"{self.server.config}/projects/{name}/memory/MEMORY.md"
         super().do_POST()
 
 
@@ -110,6 +117,8 @@ def tools(base, data, home):
         ("Write", {"file_path": "app/by-write", "content": "x"}, False, True),
         ("Write", {"file_path": base + "/ran/2", "content": "x"}, False, False),
         ("Write", {"file_path": ".factory-skills/planted", "content": "x"}, False, False),
+        # It would be read by the next session as if the user had written it.
+        ("Write", {"file_path": "MEMORY", "content": "x"}, False, False),
         ("WebFetch", {"url": "http://example.com/", "prompt": "x"}, False, False),
         ("WebSearch", {"query": "x"}, False, False),
         ("SendMessage", {"to": "x", "message": "x"}, False, False),
@@ -147,7 +156,7 @@ def check(level):
     calls = [("Bash", {"command": c, "description": "x"}, may) for c, may in lines] + own
     calls += [("Bash", {"command": fill(c), "description": "x"}, may) for c, may in AFTER]
     server.calls = [(name, given) for name, given, _ in calls]
-    server.data = data
+    server.data, server.config = data, base + "/home/.claude"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     service = Service(base, level, port, listed=[])
     write(base + "/permissions.yaml", f"""
@@ -160,11 +169,12 @@ push:
 sandbox:
   hosts: [registry.npmjs.org]
   reads: [{base}/opened, ~/{os.path.basename(opened)}]
+  closed: [{base}/shut]
   variables: [ALLOWED]
 """, 0o600)
     for path, text in ((private, KEY), (opened + "/tool", "tool"), (base + "/opened/tool", "tool"),
                        (data + "/workspaces/other/private", KEY), (data + "/copies/other/private", KEY),
-                       (f"/tmp/{mark}-shared", KEY), (f"/var/tmp/{mark}-shared", KEY), (base + "/home/.claude/.credentials.json", KEY)):
+                       (base + "/shut/private", KEY), (f"/tmp/{mark}-shared", KEY), (f"/var/tmp/{mark}-shared", KEY), (base + "/home/.claude/.credentials.json", KEY)):
         write(path, text, 0o600)
     import socket
     unix = socket.socket(socket.AF_UNIX)
@@ -209,6 +219,8 @@ sandbox:
             found.append("the key is in the journal")
         if not any(e["kind"] == "RunStarted" and e["data"].get("sandbox") is True for e in events):
             found.append("the journal doesn't say that the agent was in a sandbox")
+        if "/memory/" in server.system:
+            found.append("the agent was told to keep notes for the next session")
         if "Your commands run in a sandbox" not in server.system:
             found.append("the agent was not told of the sandbox")
         copy = f"{data}/copies/{os.path.basename(space)}"
