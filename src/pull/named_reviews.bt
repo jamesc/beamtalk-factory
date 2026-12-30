@@ -1,0 +1,177 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// NamedReviews — how it stands with those whom the definition names in `from`: each has to have
+/// reviewed the last commit and to have found it good.
+///
+/// **A verdict belongs to one commit.** After any push all of them have to come again, also after a
+/// merge of the target branch by the service.
+///
+/// **One that doesn't come.** Until `limitMs` after `wait since` the task waits. A bot is asked
+/// after a short while in which it can begin by itself, and once more after half of the time,
+/// if the operator allows that. Nobody is asked while their review is under way. After the time
+/// limit it is said that no review came, which is never as good as one.
+///
+/// **People** are never asked by the service. That they have to review is their turn.
+typed Value subclass: NamedReviews
+  field: push :: PushStep
+  field: url :: String
+  field: names :: List(String)
+  field: found :: List(HostReview)
+  field: wait :: ReviewWait
+  field: limitMs :: Integer
+  /// How long a bot has to begin by itself.
+  field: graceMs :: Integer = 120000
+  field: now :: Integer = 0
+
+  /// The longest `graceMs`.
+  class mostGraceMs -> Integer => 120000
+
+  /// How often a bot is asked for the review of one commit.
+  class maxAsks -> Integer => 2
+
+  class graceEnd: wait :: ReviewWait
+      until: end :: Integer
+      settleMs: settleMs :: Integer -> Integer =>
+    grace := (settleMs min: NamedReviews mostGraceMs) min: (end - wait since div: 4)
+    wait since + grace
+
+  /// The times after `now` at which there is something to do though nothing has changed.
+  class dueIn: wait :: ReviewWait
+      until: end :: Integer
+      settleMs: settleMs :: Integer
+      after: now :: Integer -> List(Integer) =>
+    half := wait since + (end - wait since div: 2)
+    #(self graceEnd: wait until: end settleMs: settleMs, half, end)
+      select: [:t :: Integer | t > now]
+
+  class isBot: name :: String for: entry :: PushPermission on: forge :: CodeForge -> Boolean =>
+    (name endsWith: "[bot]") or: [
+      (self isListed: name for: entry on: forge)
+        or: [forge terms isGitLab and: [GitLabTalk isDuo: name]]
+    ]
+
+  class isListed: name :: String for: entry :: PushPermission on: forge :: CodeForge -> Boolean =>
+    entry bots anySatisfy: [:listed :: String | forge terms isAccount: listed as: name]
+
+  reviewOf: name :: String -> HostReview | Nil =>
+    self.found
+      detect: [:r :: HostReview | self.push forge terms isAccount: r author as: name]
+      ifNone: [nil]
+
+  /// With those as running whose app has a check that is not over.
+  underWay: apps :: List(String) -> NamedReviews =>
+    same := [:one :: String :other :: String | self.push forge terms isAccount: one as: other]
+    busy := self.names
+      select: [:name :: String | apps anySatisfy: [:app :: String | same value: app value: name]]
+    busy isEmpty ifTrue: [^self]
+    rest := self.found reject: [:r :: HostReview |
+      busy anySatisfy: [:name :: String | same value: r author value: name]
+    ]
+    self withFound: rest
+      ++ (busy collect: [:name :: String | HostReview new: #{#author => name, #state => #running}])
+
+  stateOf: name :: String -> ReviewState | Nil =>
+    (self reviewOf: name) match: [
+      r :: HostReview -> r state;
+      _ -> nil
+    ]
+
+  /// Those whose review isn't there.
+  missing -> List(String) =>
+    self.names reject: [:name :: String | #(#good, #changes, #said) includes: (self stateOf: name)]
+
+  /// Those without a good one.
+  open -> List(String) =>
+    self.names reject: [:name :: String | (self stateOf: name) =:= #good]
+
+  isLate -> Boolean => self.now - self.wait since >= self.limitMs
+
+  /// Whether `name` is that of a bot, as far as its name or the operator says it.
+  isBot: name :: String -> Boolean =>
+    NamedReviews isBot: name for: self.push permission on: self.push forge
+
+  isListed: name :: String -> Boolean =>
+    NamedReviews isListed: name for: self.push permission on: self.push forge
+
+  // --- Asking ---
+
+  /// The bots that Willow is to ask now.
+  toAsk -> List(String) =>
+    self.push permission requestReview =:= #allow ifFalse: [^#()]
+    self open select: [:name :: String | (self isBot: name) and: [self isTimeToAsk: name]]
+
+  /// After half of the time it is asked again, also if somebody else had asked and nothing came.
+  isTimeToAsk: name :: String -> Boolean =>
+    state := self stateOf: name
+    (state =:= #running or: [state =:= #changes]) ifTrue: [^false]
+    asks := self.wait asksOf: name
+    asks size >= NamedReviews maxAsks ifTrue: [^false]
+    half := self.wait since + (self.limitMs div: 2)
+    self.now >= half ifTrue: [^asks isEmpty or: [asks last < half]]
+    asks isEmpty and: [state =/= #asked and: [self.now >= self graceEnd]]
+
+  graceEnd -> Integer =>
+    NamedReviews graceEnd: self.wait until: self.wait since + self.limitMs settleMs: self.graceMs
+
+  // --- Words ---
+  short -> String => self.wait commit take: 12
+
+  title -> String => self.push forge terms title
+
+  listed: some :: List(String) -> String => some join: ", "
+
+  /// What a task says that waits for `some`.
+  waitingFor: some :: List(String) -> String =>
+    each := some collect: [:name :: String | "{name} {self stateWords: name}{self askWords: name}"]
+    "no good review of commit {self short} by {self listed: some} yet, since {LocalTime of: self.wait since}: {each join: "; "}"
+
+  stateWords: name :: String -> String =>
+    (self stateOf: name) match: [
+      #running -> "is reviewing it now";
+      #asked -> "was asked and has not begun";
+      #failed -> "began, and {self title} says that the review failed";
+      #said -> "has commented and not approved it, and only an approval counts";
+      #changes -> "asks for changes";
+      #good -> "has reviewed it";
+      #old -> "has reviewed only an earlier commit";
+      _ -> "has not begun"
+    ]
+
+  askWords: name :: String -> String =>
+    asks := self.wait asksOf: name
+    asks isEmpty ifTrue: [""] ifFalse: [", Willow asked at {LocalTime of: asks last}"]
+
+  /// What a person has to do for `some`, or nil.
+  turnFor: some :: List(String) -> PullTurn | Nil =>
+    what := some flatMap: [:name :: String | self turnsFor: name]
+    what isEmpty ifTrue: [^nil]
+    PullTurn what: (what join: "; ") places: #(self.url)
+
+  turnsFor: name :: String -> List(String) =>
+    state := self stateOf: name
+    pull := self.push forge terms pull
+    (self isBot: name)
+      ifFalse: [^#("{name} has to review commit {self short} of the {pull} on {self title}")]
+    #(#running, #asked, #changes) includes: state |> ifTrue: [^#()]
+    refused := self.wait refused at: name ifAbsent: [""]
+    refused isEmpty ifFalse: [
+      ^#("ask {name} for a review of the {pull} on {self title}, since Willow can't: {refused}")
+    ]
+    isTold := self.push permission requestReview =:= #ask and: [self.now >= self graceEnd]
+    isTold ifTrue: [#("ask {name} for a review of the {pull} on {self title}")] ifFalse: [#()]
+
+  /// Why the time is over, after "has".
+  lateFor: some :: List(String) -> String =>
+    asked := some collect: [:name :: String |
+      n := self.wait countOf: name
+      times := n =:= 1 ifTrue: ["once"] ifFalse: ["{n} times"]
+      n =:= 0
+        ifTrue: ["{name} {self stateWords: name}"]
+        ifFalse: ["{name} {self stateWords: name}, Willow asked {times}"]
+    ]
+    "no good review of commit {self short} by {self listed: some} within {CheckStep timeText: self.limitMs} ({asked join: "; "})"
+
+  /// For the agent that gets it: only findings are for an agent.
+  note -> String =>
+    "A review of the last commit did not come in time. There is nothing to change in the code for that."
