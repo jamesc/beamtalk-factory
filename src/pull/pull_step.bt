@@ -45,6 +45,8 @@ typed Value subclass: PullStep
             #next => x next,
             #waitFor => x waitFor,
             #criteria => x criteria,
+            #reviewers => x reviewers,
+            #limitMs => x timeoutMs,
             #mayUpdate => (x update notNil and: [push asks not]),
             #refused => (self refusedIn: x of: pull),
             #isEarly => x isEarly,
@@ -137,11 +139,70 @@ typed Value subclass: PullStep
     ]
     {PullVerdict of: verdicts, self withVisits: after}
 
-  /// Until when it waits for what the entry with this number is about; 0 if there is only one.
+  /// Until when it waits for what the entry with this number is about; 0 if there is only one. The
+  /// time for reviews that the definition names begins when the task gets to them, and with each
+  /// commit anew, so what comes after them moves with it. `PullVisit` says at the end of it what
+  /// happens then, and needs a moment for that.
   deadlineOf: criterion :: Integer -> Integer =>
-    (criterion between: 1 and: self.ends size)
+    plain := (criterion between: 1 and: self.ends size)
       ifTrue: [self.ends at: criterion]
       ifFalse: [self.deadline]
+    waits := self waitsForNamed
+    waits isEmpty ifTrue: [^plain]
+    (waits collect: [:each |
+      {number, end} := each
+      isBefore := number > 0 and: [criterion > 0 and: [criterion < number]]
+      isBefore
+        ifTrue: [plain]
+        ifFalse: [
+          // `ends` can be of an earlier build.
+          rest := (number between: 1 and: self.ends size)
+            ifTrue: [plain - (self.ends at: number)]
+            ifFalse: [0]
+          plain max: end + 60000 + rest
+        ]
+    ]
+    ) max
+
+  /// `{number, end}` of each entry whose named reviews are waited for, with the end of its time.
+  waitsForNamed -> List(Tuple(Integer, Integer)) =>
+    self visitsAtReview collect: [:pair |
+      {p, wait} := pair
+      number := (1 to: p criteria size)
+        detect: [:n | (p criteria at: n) reviewers isNotEmpty]
+        ifNone: [0]
+      limit := number =:= 0 ifTrue: [p limitMs] ifFalse: [(p criteria at: number) timeoutMs]
+      {number, wait since + limit}
+    ]
+
+  visitsAtReview -> List(Tuple(PullVisit, ReviewWait)) =>
+    self.visits flatMap: [:v |
+      v match: [
+        p :: PullVisit -> p pull review match: [
+          w :: ReviewWait -> #({p, w});
+          _ -> #()
+        ];
+        _ -> #()
+      ]
+    ]
+
+  /// When a visit has something to do next though nothing has changed, or nil.
+  dueAfter: now :: Integer -> Integer | Nil =>
+    times := self visitsAtReview flatMap: [:pair |
+      {p, wait} := pair
+      {_, end} := (self withVisits: #(p)) waitsForNamed first
+      NamedReviews dueIn: wait until: end settleMs: p settleMs after: now
+    ]
+    times isEmpty ifTrue: [nil] ifFalse: [times min]
+
+  /// How it stands with the reviews that the definition names, by the address.
+  reviews -> Dictionary(String, ReviewWait) =>
+    self visitsAtReview
+      inject: #{}
+      into: [:acc :pair |
+        {p, wait} := pair
+        acc at: p pull url put: wait
+      ]
 
   /// The addresses of those that the service still has to mark ready.
   drafts -> List(String) =>
