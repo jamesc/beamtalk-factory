@@ -62,6 +62,10 @@ them, so that you find one from the other.
 | time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
 | pipeline of the main branch, *green* or *not green* | what runs on it after a merge, on GitHub and GitLab | `waitFor: main-pipeline` |
 | result | how a stage ended | `verdict` |
+| point of the task; *met*, *not met*, *can't tell* | one thing that has to be so when the task is done, and what an agent has seen of it | `points`, `answersPoints` |
+| evidence | what an agent has run or looked at to say so, and what that showed | `evidence` |
+| *nothing has run* | a test that the task changed, and that no exit check and no job has run on the commit that was pushed | `tests` |
+| *failed on the target branch too* | a job that was failing before the task | `jobs` |
 | a new task that follows from this one | one that a task starts at the end of a stage | `startTask` |
 | working copy | the files that the agents of a task work on | `workspace` |
 | full log, entry | all that was recorded of a task, and one line of it | `journal`, record |

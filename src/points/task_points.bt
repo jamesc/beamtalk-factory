@@ -1,0 +1,147 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TaskPoints — the points of a task: how to tell that it is done, and how it stands with each.
+///
+/// They come from the stage that finds out what is asked for. If there is none, the text of the
+/// task is the only point. Stages with `answersPoints` say of each whether it is met. What they
+/// say is about the commits that are there, so it is forgotten once there are new ones.
+///
+/// A plan can say that a point can't be met. That holds as soon as a person has answered the
+/// question that shows it.
+typed Value subclass: TaskPoints
+  /// The text of the task.
+  field: request :: String = ""
+  field: texts :: List(String) = #()
+  field: answers :: Dictionary(Integer, PointAnswer) = #{}
+  field: left :: List(PointAnswer) = #()
+  field: isSettled :: Boolean = false
+
+  /// Whether a stage of `blueprint` answers the points. Without one nobody is asked about them.
+  class areIn: blueprint :: Scope -> Boolean =>
+    blueprint allStages anySatisfy: [:s :: Stage | s answersPoints]
+
+  /// The points, one for each number from 1.
+  all -> List(String) =>
+    self.texts isEmpty
+      ifTrue: [#("All that the task asks for: {Excerpt line: self.request |> take: 600}")]
+      ifFalse: [self.texts]
+
+  numbers -> List(Integer) => (1 to: self all size) asList
+
+  /// Those that a person has agreed to leave.
+  leftNumbers -> List(Integer) =>
+    self.isSettled ifTrue: [self.left collect: [:a :: PointAnswer | a number]] ifFalse: [#()]
+
+  /// Those that nobody has seen to be met yet, and that aren't left.
+  open -> List(Integer) =>
+    gone := self leftNumbers
+    self numbers reject: [:n :: Integer | (gone includes: n) or: [(self isMet: n)]]
+
+  isMet: n :: Integer -> Boolean =>
+    (self.answers at: n ifAbsent: [nil]) match: [
+      a :: PointAnswer -> a isMet;
+      _ -> false
+    ]
+
+  /// What is known of `n`, also if nobody has said anything.
+  answerOf: n :: Integer -> PointAnswer =>
+    (self leftNumbers includes: n) ifTrue: [^self.left detect: [:a :: PointAnswer | a number =:= n]]
+    self.answers
+      at: n
+      ifAbsent: [
+        PointAnswer new: #{
+          #number => n,
+          #text => (self all) at: n,
+          #why => "nobody has looked at it"
+        }
+      ]
+
+  // --- What has happened ---
+
+  /// After a stage of the kind `gives` ended with `outputs`.
+  after: gives :: ResultKind | Nil outputs: outputs :: Dictionary -> TaskPoints =>
+    gives match: [
+      #task ->
+        self withTexts: ((self listIn: outputs at: "points") collect: [:t :: JsonValue | "{t}"])
+          |> withAnswers: #{}
+          |> withLeft: #()
+          |> withIsSettled: false;
+      #plan -> self withLeft: (self answersIn: outputs at: "cannotMeet") |> withIsSettled: false;
+      #commits -> self withAnswers: #{};
+      #findings -> self answered: (self answersIn: outputs at: "answers");
+      _ -> self
+    ]
+
+  /// What was seen isn't taken back by somebody who can't tell.
+  answered: list :: List(PointAnswer) -> TaskPoints =>
+    self withAnswers: (list
+      inject: self.answers
+      into: [:all :: Dictionary :a :: PointAnswer |
+        (a state =:= #unclear and: [self isMet: a number])
+          ifTrue: [all]
+          ifFalse: [all at: a number put: a]
+      ]
+    )
+
+  /// A person has answered at a gate that showed what the plan leaves.
+  settled -> TaskPoints => self withIsSettled: self.left isNotEmpty
+
+  listIn: outputs :: Dictionary at: key :: String -> List =>
+    (outputs at: key ifAbsent: [nil]) match: [
+      l :: List -> l;
+      _ -> #()
+    ]
+
+  answersIn: outputs :: Dictionary at: key :: String -> List(PointAnswer) =>
+    (self listIn: outputs at: key) collect: [:d :: Dictionary | PointAnswer from: d]
+
+  // --- For agents and people ---
+
+  /// The form for the agent of a stage of the kind `gives`, or nil if it says nothing about them.
+  /// `s` is the stage, and `hasApproval` says whether a person approves what it makes.
+  formFor: s :: Stage
+      gives: gives :: ResultKind
+      hasApproval: hasApproval :: Boolean -> PointsForm | Nil =>
+    kind :: PointsKind | Nil := gives match: [
+      #task -> #list;
+      #plan -> #leave;
+      #findings -> s answersPoints ifTrue: [#answer] ifFalse: [nil];
+      _ -> nil
+    ]
+    kind isNil ifTrue: [^nil]
+    due := self open
+    PointsForm new: #{
+      #kind => kind,
+      #texts => kind =:= #list ifTrue: [#()] ifFalse: [self all],
+      #needed => kind =:= #answer ifTrue: [due] ifFalse: [#()],
+      #known => kind =:= #answer
+        ifTrue: [
+          self numbers reject: [:n :: Integer | due includes: n]
+            |> collect: [:n :: Integer | self answerOf: n]
+        ]
+        ifFalse: [#()],
+      #hasApproval => hasApproval
+    }
+
+  /// Which of them a person has to know of before they say yes, or "".
+  questionText -> String =>
+    shown := self numbers collect: [:n :: Integer | self answerOf: n]
+      |> reject: [:a :: PointAnswer | a isMet]
+    shown isEmpty ifTrue: [^"All {self numbers size} points of the task are met."]
+    met := self numbers size - shown size
+    "Points of the task that nobody has seen to be met ({met} of {self numbers size} are met):\n{(shown collect: [:a :: PointAnswer | a line]) join: "\n"}"
+
+  /// What a plan leaves, for the question to whoever approves it, or "".
+  leftText -> String =>
+    (self.left isEmpty or: [self.isSettled]) ifTrue: [^""]
+    lines := self.left collect: [:a :: PointAnswer | "{a number}. {a text} ({Excerpt line: a why})"]
+    "Points of the task that the plan can't meet:\n{lines join: "\n"}\n\nIf the work goes on after your answer, they are left out."
+
+  /// Why a person has to be asked before the merge, or "".
+  mergeProblem -> String =>
+    due := self open
+    due isEmpty ifTrue: [^""]
+    first := self answerOf: due first
+    more := due size > 1 ifTrue: [", and {due size - 1} more"] ifFalse: [""]
+    "point {first line}{more}"
