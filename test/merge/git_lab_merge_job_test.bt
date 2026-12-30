@@ -1,0 +1,88 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a `MergeTaskJob` asks about on GitLab, where a pipeline counts only at the second look.
+NodeTestCase subclass: GitLabMergeJobTest
+
+  class serial -> Boolean => true
+
+  class tokenName => "FACTORY_TEST_MERGE_JOB_TOKEN"
+
+  class project => "/projects/acme%2Fapp"
+
+  setUp =>
+    System setEnv: self class tokenName value: GitLabServer token
+    self
+
+  tearDown =>
+    System unsetEnv: self class tokenName
+    self
+
+  head => "c1" repeat: 20
+
+  pages: pipeline =>
+    #{
+      "GET {self class project}" => #{"only_allow_merge_if_pipeline_succeeds" => false},
+      "GET {self class project}/merge_requests/7" => #{
+        "iid" => 7,
+        "state" => "opened",
+        "sha" => self head,
+        "target_branch" => "main",
+        "merge_status" => "can_be_merged",
+        "has_conflicts" => false,
+        "head_pipeline" => pipeline
+      },
+      "GET {self class project}/merge_requests/7/pipelines" => #(),
+      "GET {self class project}/pipelines/40/jobs" => #(
+        #{"id" => 5, "name" => "test", "status" => "success", "allow_failure" => false}
+      )
+    }
+
+  /// The outcomes of two tries in a row, if checks have `ms` milliseconds to begin.
+  tries: pipeline settleMs: ms =>
+    permission := PushPermission new: #{
+      #token => self class tokenName,
+      #merge => MergePermission new
+    }
+    {found, _} := GitLabServer
+      with: (self pages: pipeline)
+      do: [:lab |
+        push := PushStep new: #{
+          #worker => "pusher",
+          #repository => "acme/app",
+          #directory => "app",
+          #permission => permission,
+          #forge => lab,
+          #task => "task",
+          #workspacesDir => "/none",
+          #pushDir => "/none"
+        }
+        pull := PushedPull new: #{
+          #stage => "open",
+          #url => "{lab url}/acme/app/-/merge_requests/7",
+          #commit => self head
+        }
+        step := MergeStep new: #{#push => push, #pull => pull, #settleMs => ms}
+        {first, sight} := (MergeTaskJob spawn) run: #(step)
+        {second, _} := (MergeTaskJob spawn) run: #(step withSight: sight)
+        #(first, second)
+      ]
+    found
+
+  testAPassedPipelineIsAskedAboutAtTheSecondLook =>
+    #(first, second) := self
+      tries: #{"id" => 40, "sha" => self head, "status" => "success"}
+      settleMs: 60000
+    {what, why, _} := first
+    self assert: what equals: #waits
+    self assert: (why includesSubstring: "a second look")
+    {what, question} := second
+    self assert: {what, question commit} equals: {#ask, self head}
+
+  /// It may still begin.
+  testWithoutAPipelineItIsAskedOnlyAfterAWhile =>
+    #({60000, #waits}, {0, #ask}) do: [:each |
+      {ms, expected} := each
+      #(_, second) := self tries: nil settleMs: ms
+      self assert: (Erlang erlang element: 1 with: second) equals: expected
+    ]

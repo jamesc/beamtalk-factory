@@ -167,6 +167,7 @@ task needs you. If one stage of an agent has results, each stage that the same t
 - **`returnsFindings: true`** marks the result that hands back mistakes. A stage with `checkAs: findings` has exactly one result with it, and
   exactly one other that the agent can give without asking you. If the foreman finds that a mistake is none, Willow changes the one into the other.
 - **A stage that pushes** has the results `pushed`, `declined` and `not-pushed`. Willow picks them. If a stage can be [skipped](#skipping-a-stage), it also has `was-needed`.
+- **A stage that merges** has the results `merged` and `not-merged`. Willow picks these too.
 - **A stage with stages of its own** takes over the result of its last one. Its ways say where each leads. If it has only one way,
   such as `to: end`, each leads there.
 
@@ -417,6 +418,7 @@ without `approvals`:
   server doesn't count. Only *yes*, *approved* or the button counts, not other words that agree. One wish for a change stops it, and the next version needs
   both again. If `FACTORY_REMOTE_LOGINS` names too few people, no task starts, and `willow check` says so.
 - **A stage of the service,** such as one that pushes, can't do its work again. So `approvals` there needs a gate with a way for each answer.
+- **To have Willow merge after your yes,** see [Willow merges](#willow-merges).
 
 **With `checkAs: plan`** the question lists the files that the plan names. After your yes the next push doesn't ask again about those that the
 operator's permissions have under [`askFor`](../README.md#ask-only-for-some-files). A push after that one asks.
@@ -462,6 +464,48 @@ stage a way leaves out.
 - **What was skipped is recorded** in the full log before the task goes on: which stage, by which condition, the labels, the limits, and who decided. The task's page shows the stage as *skipped*, with the
   reason, and `willow status <task>` says it too. Each push adds the size that Willow measured.
 - **If one of the ways has `updateIssue`,** the others with the same result need the same one.
+
+## Willow merges
+
+Without this you merge yourself, and Willow notices it. To have Willow do it after your yes, give the merge a stage of its own, after the one with the approval:
+
+```yaml
+    verify:
+      # … as above, with approvals: 1
+      to:
+        - stage: ship
+          when: There is nothing to fix.
+          x-willow: {result: clean}
+        # …
+
+    ship:
+      worker: merger
+      prompt: Merge the pull request.
+      to:
+        - stage: main
+          when: It is merged.
+          x-willow: {result: merged}
+        - stage: build
+          when: It has a conflict, or you want a change.
+          x-willow: {result: not-merged}
+```
+
+`merger` has the harness `factory-merge`. No agent works there: Willow merges with the token that the worker who pushes has.
+
+**The operator has to allow it** with [`merge` in the permissions file](../README.md#let-willow-merge). Without that the stage waits until you have merged.
+
+- **Your yes is for one commit.** The question of the approval ends with a line such as *With a yes, Willow merges https://github.com/acme/app/pull/7 with commit
+  1f0c… into main.* If the branch gets another commit after your yes, or the pull request another target branch, Willow asks again, once the checks of that commit
+  have passed. After an approval of several people it doesn't ask one of them. The task needs you then, and you can send it back to the stage with the approval.
+- **Only `yes`, `approved` or the button *Yes, go on.* merges.** After any other words, buttons of your own included, and without an approval before, the stage
+  `ship` asks by itself, as at a question named `merge`.
+- **The rules of GitHub or GitLab hold.** If an approval or a check is missing there, Willow says which and waits. It never uses a right to pass them by.
+- **With a conflict** the result is `not-merged`, and so it is if you say no. After what the agent changes you are asked again.
+- **You can still merge yourself** at any time. Willow never merges twice.
+- **A merge queue or a merge train** isn't used. Willow asks you to put the pull request there, and goes on once it is merged.
+- **A task with several pull requests** leaves the merges to you.
+
+What could go wrong, and what stops it, is in [Merging by Willow](merging.md).
 
 ## After the merge
 
