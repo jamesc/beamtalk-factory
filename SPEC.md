@@ -356,7 +356,7 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, those of more tokens format 13, and those of a turn that was ended for its tokens format 14, and those of what its issues are about format 15, and those of an instruction that reached an agent at work format 20, in a file of any format, so that an
+Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, those of more tokens format 13, and those of a turn that was ended for its tokens format 14, and those of what its issues are about format 15, and those of an instruction that reached an agent at work format 23, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
