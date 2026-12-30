@@ -707,6 +707,7 @@ user anyway, so this matters in full only once workers run in
 | Shows the changes (`WorkspaceDiff`) | With git settings, an index and a filter for Git LFS of its own. It goes into the clone once, asks the system where it is, and stays there. A clone, a `.git` or a store of objects that is a link is refused |
 | Asks what is checked out and changed, for checks (`CloneView`) | With a git directory of its own, and copies of the clone's `HEAD`, refs and index. Of its settings only those count that are words or numbers, such as `core.fileMode`. Submodules are looked at in the same way, one by one |
 | Copies commits for a push (`PushClone`) | Only ordinary files, up to a size, and git reads only the copy |
+| Takes commits of others into the clone (`CloneForward`) | Only before a push, if they only add to its commit and all is committed. Git runs with a directory and settings of the service's own, the task's `WorkspaceLease` is held, and the branch moves last. A note in the push directory says that it has begun, so a later push puts the files back if the service was cut off |
 | Leaves commits of others for the agent | It moves the finished file into the workspace, which replaces a link and doesn't follow it |
 | Writes skills and plugins (`WorkspaceSkills`) | While it holds the `WorkspaceLease` and nothing works in the workspace. Its own folders are deleted first; a link above them is refused |
 | Makes the directory for Codex's temporary files | Then too. A link or file in its place is deleted, since Codex may write there from its sandbox |
@@ -1270,6 +1271,11 @@ factory's, only reads (`AgentPermission readOffline`, so without the tools for t
 shows it what the service saw, then the claim. Everything that others wrote is quoted. It is told which commands haven't run yet, and why the work came back
 before. `ForemanAnswer` reads its answer, which has to name what it looked for. If the service dies meanwhile, the look is made again.
 
+*Not twice about the same commits* (`AcceptedWork`). The walk keeps what the foreman accepted last in each stage that gives commits: the verdict, the commits, and the checksum of the
+issue. The service looks at each result all the same. If it finds nothing wrong and those three are as they were, it records a `ResultChecked` by
+`service` with `accept`, and the foreman isn't started. That holds for two rounds in a row. It is forgotten if the foreman refuses the stage's work, and whenever
+a person gives an instruction, sends the task back or answers a question, other than with yes to a push.
+
 *What can still get past it.* A cause, a doubt or a finding that sounds right and isn't. A text in the work that talks to the foreman: it is quoted, but a model
 reads it. A file that the foreman opens itself comes from the workspace, where the agent could write; what the service shows it does not. The program of the
 harness needs the network, and so does the foreman's; and the sandbox of Codex can read all files of the service's user. So the check lowers the number of
@@ -1368,6 +1374,8 @@ says so and goes on.
   commit is there. The agent has no way to answer in a thread.
 - *What it writes.* Nothing, unless the push entry says `resolve` or `rerun`. The second runs a job again of which none
   of the repository's own steps began, once.
+- *Commits of others that only add to the task's.* `CloneForward` moves the clone forward before the push, and the stage ends as pushed with the last of them. No check of the task has run on that
+  commit, which its text says; the pull request's own checks have to. In doubt it changes nothing.
 - *Commits of others.* The branch is never forced. If it has commits that the task doesn't, or is in
   conflict, `PushClone` packs what the agent's clone lacks into a bundle next to it, as an agent has no
   access to the host. The prompt has the two git commands. A push that is refused for that reason gives the same. If the

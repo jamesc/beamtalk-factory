@@ -1276,6 +1276,9 @@ goes on working:
   `owner`, you are asked, and see both views. Answer *As the worker says*, *As the foreman says*, or in your own words. An objection to a reviewer's
   findings is a question to you at once.
 - **Then the checks of the verdict,** as in [`exitChecks`](#checks-that-a-stage-has-to-pass), and with the same entries in your permissions.
+- **The foreman isn't asked about the same commits again.** If work comes back to a stage with `gives: commits` and its agent adds none, what the foreman
+  accepted before still counts. The page says *Accepted* by the service, and why. After two such rounds in a row the foreman looks again.
+  It also does if it had refused the work, if the issue has changed, if the agent asks something, and once you have said anything but yes to a push.
 - **The foreman only reads** when it checks, whatever your permissions give it: no tools for the network, no key but the one it
   signs in with, none of its own instructions. Its agent program has to be `claude-code` or `codex`.
 - **All or none.** If one stage of an agent has `result`, each needs it that the same task can come to. So the stages that only [an automation](#automations) leads to can have it while the others don't, or the other way round. The foreman checks no stage of its own, so it may only
@@ -1619,6 +1622,10 @@ access to `Actions` and `Commit statuses`, and write access to `Actions` for `re
 permission for such a token to read the checks of other apps than its own Actions in a private repository. If one of
 those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
 GitHub refuses a question, `status` says so. None of this has been tried with a real token yet.
+
+If others only added commits to the branch and the task has none of its own since, the service takes theirs into the clone at the next push. No
+agent runs for that, and the task goes on with the pull request as it is. The service leaves it to an agent if the task has new commits or
+something that isn't committed, and in a repository with submodules, Git LFS or other filters.
 
 An agent needs `git fetch *` and `git merge *` among its `commands` to take in commits of others and to solve
 conflicts. The service puts those commits next to the clone, so neither needs the network.
