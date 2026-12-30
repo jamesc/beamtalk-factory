@@ -1,0 +1,101 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabMain — how it stands with a branch on GitLab since a merge request was merged into it.
+///
+/// What counts is a pipeline of the branch, and what GitLab says it came to. If it only waits for a
+/// person to start a job, all before that has passed.
+typed Value subclass: GitLabMain
+  field: pipeline :: GitLabPipeline
+  field: branch :: String
+
+  reader -> ForgeReader => self.pipeline reader
+
+  project -> String => self.pipeline project
+
+  /// `merge` is the commit that the merge request was merged as.
+  since: merge :: String
+      newest: isNewest :: Boolean
+      seen: seen :: SeenAnswers -> Tuple(MainLook, SeenAnswers) =>
+    {isThere, seen0} := self has: merge seen: seen
+    isThere ifFalse: [^{MainLook new: #{#branch => self.branch, #isGone => true}, seen0}]
+    {after, seen1} := self reader
+      all: ""
+      at: "{self project}/repository/commits"
+      with: "ref_name={"{merge}..{self.branch}" urlEncoded}&first_parent=true&"
+      seen: seen0
+    later := after collect: [:c :: JsonValue | ForgeJson text: "id" in: c]
+    stateOf := [:commit :: String :known :: SeenAnswers |
+      self stateOf: commit newest: isNewest seen: known
+    ]
+    {found, seen2} := MainRuns
+      among: #(merge) ++ later reversed
+      newest: isNewest
+      stateOf: stateOf
+      seen: seen1
+    look := found withBranch: self.branch
+    (look state =:= #failed and: [isNewest not]) ifFalse: [^{look, seen2}]
+    path := "{self project}/repository/commits?ref_name={look commit}&first_parent=true&per_page=100&page=1"
+    {found2, seen3} := (self reader read: path seen: seen2) unwrap
+    commits := found2 match: [
+      l :: List -> l;
+      _ -> self reader api unreadable unwrap
+    ]
+    before := commits
+      collect: [:c :: JsonValue | {ForgeJson text: "id" in: c, ForgeJson text: "title" in: c}]
+    MainRuns failed: look before: before stateOf: stateOf seen: seen3
+
+  /// Whether the branch still has `merge`. The list of the commits after it doesn't say that.
+  has: merge :: String seen: seen :: SeenAnswers -> Tuple(Boolean, SeenAnswers) =>
+    path := "{self project}/repository/merge_base?refs%5B%5D={merge}&refs%5B%5D={self.branch urlEncoded}"
+    {base, now} := (self reader read: path seen: seen) unwrap
+    {(ForgeJson text: "id" in: base) =:= merge, now}
+
+  /// By the first of its pipelines that has ended, or the last.
+  stateOf: commit :: String
+      newest: isNewest :: Boolean
+      seen: seen :: SeenAnswers -> Tuple(MainLook, SeenAnswers) =>
+    {all, now} := self reader
+      all: ""
+      at: "{self project}/pipelines"
+      with: "ref={self.branch urlEncoded}&sha={commit}&"
+      seen: seen
+    sorted := all sort: [:a :: JsonValue :b :: JsonValue | (self numberOf: a) <= (self numberOf: b)]
+    looks := (isNewest ifTrue: [sorted reversed] ifFalse: [sorted])
+      collect: [:p :: JsonValue | {self lookOf: p at: commit, self numberOf: p}]
+    ended := looks detect: [:pair | (self lookIn: pair) hasEnded] ifNone: [nil]
+    ended isNil ifTrue: [
+      open := looks collect: [:pair | self lookIn: pair]
+      best := #(#running, #cancelled)
+        detect: [:state | open anySatisfy: [:l :: MainLook | l state =:= state]]
+        ifNone: [#none]
+      ^{MainLook new: #{#commit => commit, #state => best}, now}
+    ]
+    {look, id} := ended
+    look state =:= #failed ifFalse: [^{look, now}]
+    {jobs, last} := self reader all: "" at: "{self project}/pipelines/{id}/jobs" with: "" seen: now
+    checks := jobs collect: [:j :: JsonValue | self.pipeline checkFrom: j stopped: false]
+    whole := all detect: [:p :: JsonValue | (self numberOf: p) =:= id] ifNone: [nil]
+    {look withChecks: checks ++ (self.pipeline restOf: whole beside: checks), last}
+
+  lookIn: pair :: Tuple(MainLook, Integer) -> MainLook =>
+    {look, _} := pair
+    look
+
+  numberOf: p :: JsonValue -> Integer =>
+    p match: [
+      #{"id" => id :: Integer} -> id;
+      _ -> self reader api unreadable unwrap
+    ]
+
+  /// One without a state that is known here isn't over.
+  lookOf: p :: JsonValue at: commit :: String -> MainLook =>
+    state := (ForgeJson text: "status" in: p) match: [
+      "success" -> #passed;
+      "manual" -> #passed;
+      "failed" -> #failed;
+      "canceled" -> #cancelled;
+      "skipped" -> #none;
+      _ -> #running
+    ]
+    MainLook new: #{#commit => commit, #state => state}

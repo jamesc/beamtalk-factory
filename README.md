@@ -422,6 +422,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   - It needs a newer Beamtalk than the one that the service was started with. `:sync` says so and loads
     nothing. Stop the service before you [install the newer one](#building).
   - A setting or its default changed: the variables and the permissions file are read at the start.
+  - <a id="agents-0-6"></a>The service was started by a build with `agents = "0.2.0"` in its `beamtalk.toml`, and the new one
+    has 0.6.0. A class got another name with that, and `:sync` needs over a minute until all have the new one.
+    A task that works in that time can fail, so don't use `:sync` here.
   - `:sync` refuses, and its error says that a restart is needed.
 
   To restart, enter `beamtalk workspace stop` between steps, then `beamtalk run .`
@@ -1557,7 +1560,8 @@ Code.
 
 ### Waiting until the pull request is green
 
-A stage after the push can wait for the pull request. For merge requests see also [With GitLab](#with-gitlab).
+A stage after the push can wait for the pull request. For merge requests see also [With GitLab](#with-gitlab). Another one can wait for
+[main's pipeline after the merge](docs/definition.md#after-the-merge).
 
 ```yaml
     verify:
