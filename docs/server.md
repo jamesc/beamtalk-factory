@@ -56,6 +56,12 @@ If an agent has to reach something of these all the same, put it in `/etc/willow
   are in `/opt/willow/local`, and only the agents see them. No service of another app is restarted.
 - **If something is there already** that isn't the script's, such as a user `willow`, it stops before it changes anything. If a port is in use, it takes the next one.
 
+### One factory on a server
+
+`willow-server` works for one definition. [Several repositories in one Willow](factories.md) are possible only where you start the service yourself, until `willow-server`
+knows the list of factories: `update`, `back`, the backup and the clean-up know one definition and one permissions file. Also then only repositories that you trust alike belong
+into one Willow, as long as agents don't run in containers.
+
 ## What you need
 
 - **A server** with Ubuntu Server 24.04 or 26.04 LTS on Intel or AMD (x86-64), on which you may use `sudo`. **ARM isn't supported yet**, as Beamtalk has no release for

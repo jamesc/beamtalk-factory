@@ -12,7 +12,8 @@
 # In a task with a blueprint it logs what it is asked and how many turns the
 # journal has by then, such as `route-one:1`, and answers so that the task takes
 # the way that scripts/kill_rounds.py expects. A question that comes back after a
-# bad answer is `again-one`.
+# bad answer is `again-one`. In a task whose id begins with x- each turn of the stage `one` leaves a
+# commit, as that of an agent does that fixes something.
 # Milliseconds; `date` of macOS has none.
 now() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }
 sid=session-$$-$(now)
@@ -31,6 +32,13 @@ note start
 # 0.2 to 1.2 seconds
 pause() { sleep "$(awk -v n="$(now)" 'BEGIN { print 0.2 + (n % 1000) / 1000 }')"; }
 choose() { said='{\\"choice\\":\\"'$1'\\",\\"reason\\":\\"because\\"}'; }
+# An empty commit in the clone `app`. It is put in place by a rename, as git's own way would leave a
+# lock file if it were killed in it.
+commit() {
+  new=$(git -C app -c user.name=a -c user.email=a@example.com commit-tree 'HEAD^{tree}' -p HEAD -m "turn $1") || return
+  ref=app/.git/$(git -C app symbolic-ref -q HEAD || echo HEAD)
+  mkdir -p "$(dirname "$ref")" && echo "$new" > app/.git/new-commit && mv app/.git/new-commit "$ref"
+}
 while read -r line; do
   # Like the real CLI: nothing is printed before this request or a prompt.
   case "$line" in *'"subtype":"initialize"'*)
@@ -76,6 +84,7 @@ while read -r line; do
   esac
   pause
   echo '{"type":"assistant","text":"working"}'
+  case "$key:$asked" in x-*:stage-one) commit "$turns" ;; esac
   pause
   note done
   echo '{"type":"result","subtype":"success","result":"'"$said"'","usage":{"input_tokens":5,"output_tokens":6}}'
