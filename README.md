@@ -1793,6 +1793,9 @@ push:
 ```
 
 - **The question says which files are the reason.** Every other push goes by itself. After your yes the same commit isn't asked about again.
+- **A file that you have approved with the plan is no reason.** If the stage that gives the plan has [`approvals`](docs/definition.md#approvals), the question there lists the
+  files that the plan names. After *yes*, *approved* or the button, a push
+  doesn't ask about these, until the task has a new plan. Upper and lower case differ here, as they can be two files. Other words don't count for that. Nor does a file after the 50th that the plan names, or a plan in a factory with several repositories.
 - **Each commit that would be pushed counts**, not only what they come to: a file that a later commit takes back is a reason too. So are one
   that is deleted or moved away, and one that a merge sets back to an older version. If a pull request is open, only what is new to it counts.
   If the service can't tell what is new, all commits do.
