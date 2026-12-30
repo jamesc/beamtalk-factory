@@ -297,7 +297,8 @@ TaskCreated       source, prompt, target (the foreman); if it has one, number; w
                   numbers
 DependencyFound   task, state (met, failed, dropped, or waiting again), how; if the host
                   was asked, each pull request with its state and the commit of its merge
-StageEntered      stage, attempt; in a blueprint also mode (child, inline, scope, service)
+StageEntered      stage, attempt; in a blueprint also mode (child, inline, scope, service), and
+                  waits, if the service waits for the pull request in it
 RunEntered        run id, worker, scope: a new session for a scope's worker is about to start.
                   This and StageEntered, if the stage has `session`: conversation (its word), and
                   continues (the run whose conversation goes on) or anew (why it doesn't)

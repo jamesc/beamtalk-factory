@@ -314,6 +314,33 @@ pipeline fails.
 - GitHub has no drafts in private repositories of some plans. There the pull request is ready from the beginning.
 - A stage has to wait for the pull request with `waitFor`, or nobody would mark it.
 
+#### A stage that only waits
+
+The wait can be a stage of its own, whose worker has the harness `factory-wait`. Willow waits there itself: no agent works and no slot is taken. So the
+work goes back as often as needed before the next stage looks at it, and a reviewer sees only what is green.
+
+```yaml
+    ready:
+      worker: watcher
+      prompt: Wait until the pull request is ready.
+      x-willow:
+        exitChecks:
+          - waitFor: [pipeline, no-conflict]
+            otherwise: build
+      to:
+        - stage: verify
+          when: The pull request is green.
+        - stage: build
+          when: Something has to be fixed.
+```
+
+- **The way on:** nobody chooses it. Each entry needs an `otherwise`, and `to` needs exactly one other way, for when all is green.
+- **A failed check** sends the work back 10 minutes after it was first seen, or sooner if all checks are over. So two failures that come close together cost one round.
+  The agent also hears which checks had no result yet. In a stage with an agent, Willow waits until all checks are over.
+- **The third time in a row** without green the task waits for you, as in any other stage.
+- **An instruction** that you give meanwhile goes to the next agent.
+- The stage has no gates, approvals, results or other checks.
+
 #### When the main branch has moved on
 
 `updateBranch` is a command. With it, Willow merges the main branch into the pull request itself, runs the command on that and pushes it, and the pipeline

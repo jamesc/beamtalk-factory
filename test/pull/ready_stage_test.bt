@@ -1,0 +1,120 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A stage of the harness `factory-wait` that waits for the pull request: no agent works in it, and
+/// the work goes back from it as long as something is wrong.
+PullTaskCase subclass: ReadyStageTest
+  /// How long after the first failed check the work goes back, if others still run.
+  field: settleMs = 600000
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start:", "    to: implement", "  stages:",
+        "    implement:", "      worker: helper", "      prompt: Do it and commit it.",
+        "      inputs: What was wrong.", "      to: publish", "    publish:",
+        "      worker: pusher", "      prompt: Push it.", "      to: ready", "    ready:",
+        "      worker: watcher", "      prompt: Wait."
+      ) ++ self afterVerify
+        ++ #(
+          "      to:", "        - stage: implement", "          when: It has to be mended.",
+          "        - stage: end", "          when: It is ready."
+        )
+      )
+
+  tweak: s =>
+    FactoryTreeFixture
+      write: s root
+      file: "workers/watcher/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "harness:", "  type: factory-wait", "---", "Waits."
+      )
+      )
+    (super tweak: s) withPullSettleMs: self.settleMs
+
+  ways: id =>
+    (self events: #TransitionChosen of: id) collect: [:e | e data at: "to"]
+
+  /// The foreman has nothing to choose, and nobody else is asked either.
+  testTheWorkGoesBackUntilThePullRequestIsGreen =>
+    self.book set: #script to: #(#(self failed: "ci", self passed: "lint"), #(self passed: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx awaitClosed: id
+    self
+      assert: (self.fx kinds: id) last
+      equals: #TaskCompleted
+    self
+      assert: (self results: id)
+      equals: #("red", "green")
+    self
+      assert: (self ways: id)
+      equals: #("implement", "publish", "ready", "implement", "publish", "ready", "end")
+    self assert: (self mending first includesSubstring: "> log of ci, with ")
+    self assert: self.fx director prompts size equals: 2
+    entered := (self events: #StageEntered of: id) select: [:e | (e data at: "stage") =:= "ready"]
+    self
+      assert: entered first data
+      equals: #{"stage" => "ready", "attempt" => 1, "mode" => "service", "waits" => true}
+    self
+      assert: entered first version
+      equals: 27
+    last := (self events: #TransitionChosen of: id) last
+    self assert: ((last data at: "reason") includesSubstring: "is green")
+
+  testItWaitsOnAfterARestart =>
+    self.book set: #script to: #(#(self running: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitSaid: "no result yet" of: id
+    self.fx die
+    self.fx := self revived
+    self awaitSaid: "no result yet" of: id
+    self.book checks: #(self passed: "ci") of: self pushedHead
+    self.fx awaitClosed: id
+    self assert: (self results: id) equals: #("green")
+    self assert: (self events: #PullRequestAwaited of: id) size equals: 1
+    self assert: self mending equals: #()
+
+  /// The other check never ends here.
+  testAFailedCheckDoesNotWaitForTheOthersForLong =>
+    self.settleMs := 200
+    self.book set: #script to: #(#(self failed: "ci", self running: "slow"), #(self passed: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx awaitClosed: id
+    self assert: (self results: id) equals: #("red", "green")
+    asked := self mending first
+    self assert: (asked includesSubstring: "1 failed check: `ci`")
+    self assert: (asked includesSubstring: "1 check without a result yet: `slow`")
+
+  /// So that a second failure soon after the first costs no round of its own.
+  testBeforeThatItWaitsForTheOthers =>
+    self.book set: #script to: #(#(self failed: "ci", self running: "slow"), #(self passed: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitSaid: "1 of 2 checks have no result yet: `slow`" of: id
+    self.book checks: #(self failed: "ci", self failed: "slow") of: self pushedHead
+    self.fx awaitClosed: id
+    self assert: (self mending first includesSubstring: "2 failed checks: `ci`, `slow`")
+
+  /// The next agent gets it.
+  testAnInstructionDoesNotStartAnAgentHere =>
+    self.book set: #script to: #(#(self running: "ci"), #(self passed: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitSaid: "no result yet" of: id
+    said := Instruction text: "Name it better." who: "ann" through: "a test" event: 0 passed: #()
+    self.fx dispatcher tell: id given: said
+    self.fx until: [(self events: #InstructionGiven of: id) isNotEmpty]
+    self assert: self.fx director prompts size equals: 1
+    self.book checks: #(self failed: "ci") of: self pushedHead
+    self.fx awaitClosed: id
+    self assert: (self mending first includesSubstring: "Name it better.")
+
+  testTheThirdTimeInARowAPersonHasToLook =>
+    self.book set: #script to: #(#(self failed: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self await: #held of: id
+    self assert: ((self.fx statusOf: id) reason includesSubstring: "3 times in a row")
