@@ -249,9 +249,15 @@ variables of the service (`FactorySettings`):
 | Tailscale logins that may use it there (`FACTORY_REMOTE_LOGINS`) | none |
 | Its port, for `tailscale serve` (`FACTORY_REMOTE_PORT`) | 8631 |
 | File that says what agents may do (`FACTORY_PERMISSIONS`) | none: `edit` for all |
+| For several factories, the file that names them, in place of `FACTORY_ROOT` and `FACTORY_PERMISSIONS` (`FACTORY_LIST`) | none: one factory |
 
 `FACTORY_ROOT` names the definition and `FACTORY_DATA` the data directory. The service doesn't start
 if there is no `factory.yaml` directly in the first.
+
+**Several factories.** With `FACTORY_LIST` one service works for several definitions, each with its own permissions, store and
+automations; journal, slots, checks and token limits are one for all. `TaskCreated` and `MissionCreated` record the `factory`, in format 20, and a task or mission
+only ever gets the settings and the definition of that one. What has no `factory` in its records belongs to `olderTasks` of the list. See
+[docs/factories.md](docs/factories.md), and [docs/several-factories.md](docs/several-factories.md) for the design.
 
 **Task.** A task is one piece of work entering the factory. Its actor holds
 the blueprint position and is the only writer of that task's journal. With no
