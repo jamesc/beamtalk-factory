@@ -1611,6 +1611,8 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 - **Commits** have the name and the address from your `~/.gitconfig`. Nothing else of that file is passed on, but for filters such as those of git-lfs, which agents can read, so write no key into one.
 - **Not in the sandbox:** the exit checks, the setup commands, the MCP servers and the hooks of plugins. **An exit check runs what the agent
   wrote, with all the rights of the service's user.** So the sandbox alone doesn't protect you against a hostile repository. For that, run the service under a user of its own.
+- **No notes for the next session:** Claude Code's automatic memory is off for an agent in the sandbox, as it writes that outside of it.
+- **A name in `hosts` is trusted.** Data can be sent there too, and it is up to that host where its name and its answers lead.
 - **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
 - **An older build** doesn't know `sandbox` and doesn't start with it. Take it out before you go back.
 
