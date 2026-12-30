@@ -90,7 +90,40 @@ typed Object subclass: TellPage
       ++ (Html hidden: "token" value: context token)
       ++ "<label>Your instruction<textarea name=""text"" rows=""6"" required>{"\n"}{Html escaped: words}</textarea></label>"
       ++ "<div class=""answers""><button type=""submit"" class=""first"">Add instruction</button></div></form>"
-      ++ "<p class=""muted"">The agent finishes its current step and then gets this word for word, as do the agents of all later stages. An instruction doesn't answer a question or change permissions. The full log keeps it, so don't write a password or a key in it.</p>"
+      ++ "<p class=""muted"">{Html text: (self gets: view)} The instruction is passed on word for word, also to the agents of all later stages. An instruction doesn't answer a question or change permissions. The full log keeps it, so don't write a password or a key in it.</p>"
+
+  /// When an agent gets it, which the program of the one at work decides.
+  class gets: view :: TaskView -> String =>
+    (self isAgentAtWorkIn: view) ifFalse: [^"The agent of the next step gets this."]
+    program := self programOf: view
+    program isEmpty
+      ifTrue: ["An agent that does the work of a stage reads this between two of its tool calls. If it can't, or is done first, it gets one more step for it."]
+      ifFalse: [
+        "{program} can't read an instruction in the middle of a step. The agent gets this one right after the step."
+      ]
+
+  /// Not while the task waits, or while a check runs: then there is only the agent before that.
+  class isAgentAtWorkIn: view :: TaskView -> Boolean =>
+    view status =:= "running" and: [
+      view activity match: [
+        _ :: CheckActivity -> false;
+        _ -> true
+      ]
+    ]
+
+  /// The name of the agent program at work if that takes no instruction in the middle of a step,
+  /// or empty. Also empty for a foreman that chooses the way on, as that one gets none at all.
+  class programOf: view :: TaskView -> String =>
+    links := SessionLinks of: view
+    run := links current
+    run isNil ifTrue: [^""]
+    note := view digest story noteOf: links stage
+    (note notNil and: [(view digest story workerOf: links stage) =/= run worker]) ifTrue: [^""]
+    run backend match: [
+      "codex" -> "Codex";
+      "duo" -> "GitLab Duo";
+      _ -> ""
+    ]
 
   /// What was typed isn't lost.
   class over: why :: String words: words :: String -> String =>
@@ -114,16 +147,43 @@ typed Object subclass: TellPage
       ifFalse: ["<h2>Instructions so far</h2><ul class=""told"">{rows join: ""}</ul>"]
 
   class stateOf: i :: Instruction in: view :: TaskView -> String =>
-    i isWaiting ifTrue: [^self whenFor: view status]
+    i isWaiting ifTrue: [^self waits: i in: view]
     story := view digest story
+    names := story labels
     labels := i passed
       inject: #()
       into: [:sum :pair |
         {stage, _} := pair
-        label := story labelOf: stage
+        label := names at: stage ifAbsent: [stage]
         (sum includes: label) ifTrue: [sum] ifFalse: [sum add: label]
       ]
-    "Given to: {labels join: ", "}"
+    i readAt =:= 0 ifTrue: [^"Given to: {labels join: ", "}"]
+    read := "Read by the agent of {labels first} {self whenRead: i readAt}"
+    labels size =:= 1 ifTrue: [read] ifFalse: ["{read}. Given to: {labels rest join: ", "}"]
+
+  /// `at 12:03`, with the day if that is not the last one.
+  class whenRead: time :: Integer -> String =>
+    clock := LocalTime clockIn: (LocalTime localOf: time)
+    Time nowMs - time < 43200000
+      ifTrue: ["at {clock}"]
+      ifFalse: ["on {LocalTime dateOf: time} at {clock}"]
+
+  /// What `i` waits for.
+  class waits: i :: Instruction in: view :: TaskView -> String =>
+    usual := self whenFor: view status
+    (#("running", "waiting", "queued") includes: view status) ifFalse: [^usual]
+    isAtWork := self isAgentAtWorkIn: view
+    i handover matchExhaustive: [
+      #handed ->
+        isAtWork ifTrue: ["Handed to the agent, which hasn't read it yet"] ifFalse: [usual];
+      #missed -> "The step ended before the agent read this. An agent gets it with the next step";
+      #none -> [
+        program := isAtWork ifTrue: [self programOf: view] ifFalse: [""]
+        program isEmpty
+          ifTrue: [usual]
+          ifFalse: ["{usual}, as {program} can't read an instruction in the middle of one"]
+      ] value
+    ]
 
   /// What one waits for that no agent has got yet, by the status of its task.
   class whenFor: status :: String -> String =>
@@ -131,6 +191,7 @@ typed Object subclass: TellPage
       "held" -> "Waits until you let the task continue";
       "gate" -> "Waits for the next stage, which starts once the question is answered";
       "running" -> "Waits until the current step is over";
+      "cancelling" -> "The task is being cancelled, so no agent gets it";
       "completed" -> "No agent got it before the task finished";
       "failed" -> "No agent got it before the task finished";
       "cancelled" -> "No agent got it before the task finished";

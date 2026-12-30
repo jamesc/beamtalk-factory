@@ -841,7 +841,7 @@ willow tell 18 "Keep the old column."
 ```
 
 It is recorded at once, word for word, with who said it and through what. The command says from when it counts, and
-the task's page whether it still waits or which stages' agents have it:
+the task's page whether it still waits, whether the agent at work has read it, or which stages' agents have it:
 
 - **An agent at work reads it between two of its tool calls,** if its agent program can do that. Claude Code can. It goes
   on with its step, and you wait for nothing.
@@ -2735,7 +2735,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=3` | the same, but if no open task has it also one that is over |
-| `GET /api/tasks/<task>` | runs, stages, `stagePaths` (for each stage in another one its name with the outermost, such as `"look": "triage: look"`; `stage` is always the plain name), newest records, `instructions`, what it was told and which stages have it, and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
+| `GET /api/tasks/<task>` | runs, stages, `stagePaths` (for each stage in another one its name with the outermost, such as `"look": "triage: look"`; `stage` is always the plain name), newest records, `instructions`, what it was told and which stages have it (`passedOn`), with `readAt` if an agent read it in the middle of a step, and while it `waits` a `handover` of `handed` (the agent has not read it yet; that counts only while the `status` is `running`) or `missed` (the step was over first); and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/sessions` | the agents that worked on it, each with the `name` of its log, its stage and whether it `hasLog` |
 | `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
