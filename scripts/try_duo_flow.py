@@ -512,8 +512,9 @@ class Trial:
         report, client = self.report, client or self.flow
         begin = time.monotonic()
         before, misses, refusals, has_worked = None, 0, 0, False
-        # Right after a message the session can still show that it is idle. Tests look faster.
-        settles = 120 if self.every >= 1 else 6 * self.every
+        # Right after a message the session can still show that it is idle. Only the
+        # stand-in server of the tests, on this machine, has http, and there nobody waits so long.
+        settles = max(120, 6 * self.every) if self.base.startswith("https://") else 6 * self.every
         while True:
             time.sleep(self.every)
             passed = time.monotonic() - begin
