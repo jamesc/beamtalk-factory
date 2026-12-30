@@ -753,7 +753,7 @@ comment gets into the text of a new pull request only if it is plainly one of `h
 **Older tasks and journals.** The blueprint of a new task has `issueWrite` at its stages, which an older build ignores, so the
 format of the journal stays. A task whose blueprint lacks it and whose worker is one of the service now completes the stage without writing, and says so.
 
-**GitLab's work items** can be read, but not written.
+**GitLab's work items** and merge requests can be read, but not written.
 
 - *Which ones.* `NamedItems` looks once, when the task starts, at which work items its text names (`HostItem`), and `TaskCreated` keeps their
   whole names in `items` (format 32). A definition or permissions that change later don't change that. `IssueProposal namesIn:` leaves them out, so
@@ -768,6 +768,9 @@ format of the journal stays. A task whose blueprint lacks it and whose worker is
 - *What GitLab notes.* Any note by somebody who may not write counts as a possible change of the text, unless it is one of `GitLabItem harmless`: with a ticked checkbox GitLab notes only that.
 - *Pages.* GitLab takes out of a page what the token may not see, so the header `x-next-page` says whether there is more, not the size. A page of more than 10 MB is left out, and agents are told that comments are missing.
 - *Confidential* ones and internal notes need `confidential: true`.
+- *Merge requests* have a `!` in their name (`HostItem isPull`), and a task that names one has format 35. `GitLabPull` reads them; `GitLabWriters` has what both share. They are material only:
+  the task's issue and the line in a new merge request are always a work item. `LocalRunner` fetches `refs/merge-requests/<n>/head` into a new clone, with git's own check of
+  each object (`transfer.fsckObjects`), under a ref that is no branch, so that `UntouchedCode` doesn't take it for the remote's.
 
 Writing to them isn't built. The protocol was compared with what they have:
 
