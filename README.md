@@ -445,7 +445,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
 
   To restart, enter `beamtalk workspace stop` between steps, then `beamtalk run .`
   with the same variables. Open tasks continue. One that was stuck in between needs a
-  retry. Pages that are open stay, say *Not connected*, and go on by themselves once the service is back.
+  retry. Pages that are open stay, say *Not connected*, and continue automatically once the service is back.
 - **Going back to an older build.** One from before [`keys` and `reads`](#what-the-definition-may-use) doesn't start with these
   in the permissions file: take them out first. One from before `keys` with a colon needs them as a list. Files of tasks with a blueprint have format 2.
   A build from before blueprints doesn't start with one in the full log
