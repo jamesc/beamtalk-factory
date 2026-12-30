@@ -192,7 +192,7 @@ class GuardTest(unittest.TestCase):
         branches, merge = "/api/v4/projects/5/repository/branches", "/api/v4/projects/5/merge_requests/0/merge"
         bad = [("PUT", "/api/v4/projects/5/merge_requests/3/merge", {}), ("DELETE", "/api/v4/projects/5", None),
                ("POST", "/api/v4/projects/5/merge_requests/3/approve", {}), ("POST", flows + "/7/restart", {}),
-               ("POST", flows + "/7/resume/../../x", {}), ("POST", flows + "\n", {}), ("GET", "/api/v4/user", {}),
+               ("POST", flows + "/7/resume/../../x", {}), ("POST", flows + "\n", {}), ("GET", "/api/v4/user", {}), ("GET", "@other.example/x", None),
                ("POST", "/api/graphql", {"query": "mutation { mergeRequestAccept }"})]
         for wrong in [*bad, ("POST", branches, {}), ("PUT", merge, {})]:
             self.assertFalse(client.may_send(*wrong), wrong)
@@ -370,6 +370,24 @@ class TrialTest(unittest.TestCase):
         with StandIn() as gitlab:
             _, out, _ = self.run_script(gitlab)
         self.assertNotIn("RUNNING", out)
+        with StandIn() as gitlab:
+            gitlab.resume = (409, {"error": "session_in_flight"})
+            _, out, _ = self.run_script(gitlab)
+        self.assertIn("The session may still be RUNNING", out)
+
+    def test_a_message_after_which_the_session_stays_idle(self):
+        with StandIn() as gitlab:
+            gitlab.statuses = ["RUNNING", "IDLE"]
+            gitlab.after = ["IDLE"]
+            _, out, pasted = self.run_script(gitlab)
+        self.assertIn("never seen at work after the message", pasted)
+        self.assertIn("The session may still be RUNNING", out)
+
+    def test_a_long_text_of_gitlab_is_cut(self):
+        with StandIn() as gitlab:
+            gitlab.start = (422, {"message": "x" * 100000})
+            _, out, _ = self.run_script(gitlab)
+        self.assertLess(len(out), 10000)
 
     def test_answers_of_the_wrong_kind_are_not_ok(self):
         for path, answer, wrong in (

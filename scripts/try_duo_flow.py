@@ -191,6 +191,8 @@ class GitLab:
         self.opener = urllib.request.build_opener(*handlers)
 
     def may_send(self, method, path, body):
+        if not path.startswith("/"):
+            return False
         if method == "GET":
             return body is None
         if method == "POST" and path == "/api/graphql":
@@ -353,7 +355,7 @@ class Trial:
         report = self.report
         answer = self.read.get(f"/projects/{self.own}")
         if answer.status != 200:
-            report.say(f"GitLab says: {answer.text}")
+            report.say(report.hide(f"GitLab says: {answer.text}")[:500])
             report.problem(f"the token can't read the project ({answer.reason})")
             raise Stop("Check the address and the scope of the token.")
         self.project = answer.fields
@@ -441,7 +443,7 @@ class Trial:
         if self.has_read(answer):
             self.report.ok(text)
         else:
-            self.report.say(f"GitLab says: {answer.text}")
+            self.report.say(self.report.hide(f"GitLab says: {answer.text}")[:500])
             self.report.problem(f"not so: {text} ({answer.reason}).{hint}")
 
     def refused(self, what, answer, is_public=False, has_word=True):
@@ -487,7 +489,7 @@ class Trial:
             raise Stop("Stopped. The script doesn't ask twice, as two sessions would cost twice.") from None
         number = answer.fields.get("id")
         if answer.status != 201 or not is_number(number):
-            report.say(f"GitLab says: {answer.text}")
+            report.say(report.hide(f"GitLab says: {answer.text}")[:500])
             if answer.status in REFUSED:
                 report.running = None
                 report.problem(f"GitLab didn't start the session ({answer.reason})")
@@ -507,25 +509,27 @@ class Trial:
         """Looks until the session waits or is over. Answers its last state, or nil if that isn't known."""
         report, client = self.report, client or self.flow
         begin = time.monotonic()
-        before, misses, has_worked = None, 0, False
+        before, misses, refusals, has_worked = None, 0, 0, False
+        # Right after a message the session can still show that it is idle. Tests look faster.
+        settles = 120 if self.every >= 1 else 6 * self.every
         while True:
             time.sleep(self.every)
             passed = time.monotonic() - begin
             clock = f"{int(passed) // 60}:{int(passed) % 60:02}"
-            why, limit = "it doesn't show the session", 5
+            why, is_refusal = "it doesn't show the session", True
             try:
                 found = client.session(number)
             except NoAnswer as error:
                 # A laptop can lose its network for a while. A refusal stays one.
-                found, why, limit = None, f"{error}. {error.hint}", 30 if error.passes else 5
+                found, why, is_refusal = None, f"{error}. {error.hint}", not error.passes
             if found is None:
-                misses += 1
-                if misses >= limit:
+                refusals, misses = (refusals + 1, misses) if is_refusal else (refusals, misses + 1)
+                if refusals >= 5 or misses >= 30:
                     report.say(f"The last cause: {why}")
-                    report.problem(f"the status can't be read with this key, {misses} times in a row")
+                    report.problem("the status can't be read with this key" if is_refusal else "GitLab didn't answer for too long")
                     return None
             else:
-                misses = 0
+                misses = refusals = 0
                 status = word(found["status"], KNOWN)
                 if status != before:
                     report.ok(f"status after {clock}: {status}")
@@ -534,18 +538,20 @@ class Trial:
                         report.note("this status isn't in GitLab's documentation of December 2026")
                 before = status
                 has_worked = has_worked or status in WORKING
-                # Right after a message the session can still show that it is idle.
-                is_old = after_message and not has_worked and passed < 6 * self.every
+                is_unseen = after_message and not has_worked
+                is_old = is_unseen and passed < settles
                 if status in KNOWN and status not in WORKING and not is_old:
                     if status == "failed":
                         report.say(f"GitLab's category of the failure: {found.get('failureCategory')}")
                         report.note(f"GitLab's category of the failure: {word(found.get('failureCategory'), CATEGORIES)}")
-                    if status in OVER:
+                    if is_unseen and status == "idle":
+                        report.note("the session was never seen at work after the message, so it may begin later")
+                    elif status in OVER:
                         report.running = None
                     else:
                         self.may_run("waits for an answer" if status in WAITING else "is paused")
                     return found
-            if passed > self.options.minutes * 60:
+            if time.monotonic() - begin > self.options.minutes * 60:
                 report.problem(f"not done after {self.options.minutes:g} minutes. The script stops waiting")
                 return None
 
@@ -705,9 +711,10 @@ class Trial:
             self.report.problem(f"GitLab gave no answer to the message ({error}), so nobody knows if it was taken")
             return
         if answer.status not in (200, 201):
-            self.report.say(f"GitLab says: {answer.text}")
+            self.report.say(self.report.hide(f"GitLab says: {answer.text}")[:500])
             if answer.status in REFUSED:
-                self.report.running = None
+                # A 409 is said to mean that the session is at work.
+                self.report.running = self.report.running if answer.status == 409 else None
                 self.report.problem(f"GitLab didn't take the message ({answer.reason})")
             else:
                 self.report.problem(f"GitLab's answer to the message isn't clear ({answer.reason}), so nobody knows if it was taken")
@@ -726,6 +733,7 @@ class Trial:
             raise Stop("This is the same token. The option needs a narrow one too, see docs/duo-trial.md.")
         self.flow = GitLab(self.base, narrow, probes=True)
         self.look_at_key()
+        self.flow.probes = False
         self.task()
 
     def long(self):
@@ -737,12 +745,14 @@ class Trial:
         begin = "This is a trial of the length of a task. Do nothing. "
         text = begin + "x" * (LONG - len(begin))
         number = self.start(text, start_workflow=False)
-        self.report.running = None
         self.report.ok(f"GitLab took a task of {LONG} characters")
         try:
             found = self.flow.session(number)
         except NoAnswer:
             found = None
+        if found and found["status"].lower() not in WORKING[1:]:
+            # It was created and not started.
+            self.report.running = None
         kept = dig(found, "goal")
         if not isinstance(kept, str):
             self.report.note("how much of it GitLab has kept can't be read")
@@ -907,6 +917,7 @@ def main(argv):
         report.say(str(stop))
         status = 1
     except KeyboardInterrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         report.say("\nYou have stopped the script. If it has started a session, that goes on: cancel it on its page.")
         status = 130
     except Exception as error:  # Its text could hold anything, also a key.
