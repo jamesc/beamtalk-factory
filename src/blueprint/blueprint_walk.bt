@@ -426,7 +426,9 @@ typed Value subclass: BlueprintWalk
     self hasDoneWork ifFalse: [^self foreign]
     others := self checked reject: [:each :: CheckResult | each isLike: result]
     here := self withChecked: (others add: result)
-    (self formHere notNil and: [(self review isAbout: result commit in: result directory) not])
+    // One without a command looks at no clone, so it can't tell.
+    isAsLooked := result isCommand not or: [self review isAbout: result commit in: result directory]
+    (self formHere notNil and: [isAsLooked not])
       ifTrue: [^here withChecksPassed: 0 |> withReview: self review moved]
     result hasPassed ifTrue: [^here withChecksPassed: self checksPassed + 1]
     again := here withChecksPassed: 0
@@ -783,21 +785,40 @@ typed Value subclass: BlueprintWalk
     {count, _} := self failures at: self stageName ifAbsent: [{0, held}]
     reason := held hasFailed
       ifTrue: [
-        "the exit check {held label} failed {count} times in a row at stage '{self stageName}', the last time with exit status {held exitStatus}"
+        "the exit check {held label} failed {count} times in a row at stage '{self stageName}', the last time{held how}"
       ]
       ifFalse: [
-        "the exit check {held label} could not run at stage '{self stageName}': {held why ifNil: ["it ended early"]}"
+        held isCommand
+          ifTrue: [
+            "the exit check {held label} could not run at stage '{self stageName}': {held why ifNil: ["it ended early"]}"
+          ]
+          ifFalse: [
+            "the exit check {held label} needs a person at stage '{self stageName}': {held why ifNil: [""]}"
+          ]
       ]
-    action := held hasFailed
+    action := held isCommand
+      ifFalse: [self actionFor: held]
       ifTrue: [
-        "see on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, fix that first, as the agent can't. If the work is, fix it in the task's working copy or leave it to the agent, which gets {BlueprintWalk maxFailedChecks - 1} more tries. Then try again, which runs the checks again first, or cancel the task"
+        held hasFailed
+          ifTrue: [
+            "see on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, fix that first, as the agent can't. If the work is, fix it in the task's working copy or leave it to the agent, which gets {BlueprintWalk maxFailedChecks - 1} more tries. Then try again, which runs the checks again first, or cancel the task"
+          ]
+          ifFalse: ["fix the cause, then try again, which checks it again, or cancel the task"]
       ]
-      ifFalse: ["fix the cause, then try again, which runs the checks again, or cancel the task"]
     HoldTask
       reason: reason
       action: action
       otherwise: run
-      cause: (held hasFailed ifTrue: [#exitCheckFailed] ifFalse: [#other])
+      cause: ((held hasFailed and: [held isCommand]) ifTrue: [#exitCheckFailed] ifFalse: [#other])
+
+  /// What a person does about a check of the service's own that holds the task.
+  actionFor: held :: CheckResult -> String =>
+    more := held hasFailed
+      ifTrue: [
+        "change that yourself, or leave it to the agent, which gets {BlueprintWalk maxFailedChecks - 1} more tries"
+      ]
+      ifFalse: ["change that"]
+    "{more}. Then try again, which runs the checks again first, or cancel the task"
 
   checksOf: s :: Stage -> List(ExitCheck) =>
     (BlueprintCodec resultOf: s) isNil ifFalse: [
@@ -910,14 +931,23 @@ typed Value subclass: BlueprintWalk
   nextCheck: checks :: List(ExitCheck) -> RunCheck =>
     s := self stageAt: self stageName
     inner := s scope
-    RunCheck
-      stage: s name
-      worker: (inner isNil ifTrue: [s worker] ifFalse: [inner worker])
-      check: (checks at: self checksPassed + 1)
-      position: self checksPassed + 1
-      total: checks size
-      entry: false
-      known: false
+    check := checks at: self checksPassed + 1
+    RunCheck new: #{
+      #stage => s name,
+      #worker => (inner isNil ifTrue: [s worker] ifFalse: [inner worker]),
+      #check => check,
+      #position => self checksPassed + 1,
+      #total => checks size,
+      #issue => (check issue isNil ifTrue: [nil] ifFalse: [self issueToCheck])
+    }
+
+  /// The proposal is in what the stage hands over, and written on the way that its result leads.
+  issueToCheck -> IssueOrder =>
+    said := self outcome claim
+    verdict := self outcome verdictNow
+    self taskIssue
+      orderToCheck: (said isNil ifTrue: [self.text] ifFalse: [said handover])
+      leadingTo: (verdict isNil ifTrue: [nil] ifFalse: [verdict stage])
 
   /// What a person sees of the exit checks, or nil if there is nothing to say now.
   checkLine -> String | Nil =>
@@ -932,7 +962,7 @@ typed Value subclass: BlueprintWalk
     // Of this stage, or else of one that it is in.
     found := self failures at: self stageName ifAbsent: [self failures values first]
     {count, last} := found
-    "{last label} failed with exit status {last exitStatus}, {count} in a row"
+    "{last label} failed{last how}, {count} in a row"
 
   entryLine -> String | Nil =>
     held := self blocked
@@ -946,6 +976,12 @@ typed Value subclass: BlueprintWalk
       ifTrue: ["{held label} failed with exit status {held exitStatus}, before the stage began"]
       ifFalse: [nil]
 
+  /// The last failure of the checks of the stage `name` since they passed, or nil.
+  failureAt: name :: String -> CheckResult | Nil =>
+    (self failures includesKey: name) ifFalse: [^nil]
+    {_, last} := self failures at: name
+    last
+
   /// The same session goes on. The prompt has all that a new one needs.
   mend -> Decision =>
     s := self stageAt: self stageName
@@ -956,6 +992,7 @@ typed Value subclass: BlueprintWalk
         mend: (self taskIssue told: s)
         said: self.text
         facts: (self factsForWork: s)
+        after: (self failureAt: s name)
       )
 
   /// Whether the stage's agent has to go on, since a person has said something. What holds the

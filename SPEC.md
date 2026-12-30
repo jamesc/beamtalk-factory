@@ -666,8 +666,16 @@ which names there are (`priorities`; empty for one without that field). The assi
 which is refused with it. The service looks the person up right before it writes, and one that isn't there or isn't clear hinders nothing else. The setting
 is one name now and can become a list of rules under the same key.
 
+**The check `issue`.** `x-willow: exitChecks: [{issue: {labels, priority, assignee}}]` is a check without a command, a repository or a
+workspace. The walk hands an `IssueOrder` with the proposal of the turn that just ended to the task, and an `IssueCheckJob` reads the issue and works out with
+`IssueChange` what it would be after the write. It writes nothing and asks no model. `IssueGaps` divides what is missing in two: what another proposal could
+mend is a failed check, which goes back to the session of the agent; if there is only what a person or the permissions can mend, the check is
+`notRun` and holds the task at once. Three failures in a row hold it as with a command. A tracker that can't be reached is asked again as before a
+stage; then the task is held. No issue, an issue of another team and a proposed duplicate pass, with the reason in `why`. The result is a `CheckEnded` with `issue` as
+`run` and an empty `directory`. After a restart a check that has no result starts again.
+
 **Labels, priority and assignee mean the same for each tracker.** How a tracker keeps them is a setting of the operator, not of the
-definition: `labels` under the tracker's entry has a `LabelRule` for a name, which is a group, a prefix or a list. A tracker that
+check: `labels` under the tracker's entry has a `LabelRule` for a name, which is a group, a prefix or a list. A tracker that
 says that it has no priorities can keep them as labels, under the name `priority`. `PlainTracker` in the tests is such a one.
 
 **What the tracker took.** `IssueChange` works out what to write, without writing. After a change the job reads the issue again, and only what

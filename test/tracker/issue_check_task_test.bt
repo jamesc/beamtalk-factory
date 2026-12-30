@@ -1,0 +1,143 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks with the exit check `issue`, and a `FakeTracker`.
+NodeTestCase subclass: IssueCheckTaskTest
+  field: holder = nil
+  field: book = nil
+  /// Whether the operator allows a priority and names an assignee.
+  field: isAllowed = true
+  /// Whether the agent proposes what is missing once it is told.
+  field: learns = true
+  /// Whether the service hears nothing after the change.
+  field: hangs = false
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_CHECKS_KEY" value: "planted-9012"
+    self.holder := Holder spawn
+    self.book := TrackerBook spawn
+    self.book set: FakeTracker issue
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.book stop
+    self
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: look}", "  stages:", "    look:",
+        "      worker: helper", "      prompt: Look at it.", "      to:", "        - stage: end",
+        "          when: It is clear.",
+        "          x-willow: \{result: clear, updateIssue: status-and-labels}", "      x-willow:",
+        "        checkAs: task", "        exitChecks:",
+        "          - issue: \{labels: [size], priority: set, assignee: set}"
+      )
+      )
+
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "says that it is done") ifTrue: [
+      // The check looks at the issue and for the person, as does the write before its change.
+      (self.hangs and: [has value: "addLabels"])
+        ifTrue: [self.book faults: #(nil, nil, nil, nil, nil, #hangs)]
+      ^{#says, "\{""points"": [\{""what"": ""It"", ""holds"": ""yes""}], ""decision"": ""accept""}"}
+    ]
+    knows := self.learns and: [has value: "# The check `issue` failed"]
+    more := knows ifTrue: [", ""addLabels"": [""S""], ""priority"": ""High"""] ifFalse: [""]
+    json := "\{""issue"": ""ENG-7"", ""seenLabels"": [""old""]{more}}"
+    {
+      #says,
+      "Seen.\n```issue\n{json}\n```\n```json\n\{""verdict"": ""clear"", ""task"": ""An export.""}\n```"
+    }
+
+  tweak: s =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    TaskFixture write: "claude-code" in: s root; write: "stub" of: "helper" in: s root
+    entry := TrackerPermission new: #{
+      #token => "FACTORY_TEST_CHECKS_KEY",
+      #team => "ENG",
+      #setsPriority => self.isAllowed,
+      #assignee => (self.isAllowed ifTrue: ["ann@acme.example"] ifFalse: [nil])
+    }
+    s withTracker: (FakeTracker book: self.book)
+      |> withTrackerWaits: #(1)
+      |> withRegistry: (s registry register: "claude-code" class: RunStubBackend)
+      |> withPermissions: (s permissions withTracker: entry)
+
+  sessions =>
+    #(#{#answers => [:p | self answerTo: p], #resumes => true, #repeats => true})
+
+  start =>
+    made := TaskFixture sessions: self sessions tweak: [:s | self tweak: s] writer: nil
+    self.holder keep: made
+    made loaded
+
+  results: fx of: id =>
+    (fx journal events: id) select: [:e | e kind =:= #CheckEnded]
+      |> collect: [:e | e data at: "result"]
+
+  now =>
+    issue := self.book issue: "m"
+    {issue priority, issue assignee, issue labels collect: [:l | l name]}
+
+  /// Nothing is written before the check has passed.
+  testWhatIsMissingGoesBackToTheAgent =>
+    fx := self start
+    id := fx start: "Fix ENG-7"
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+    self assert: (self results: fx of: id) equals: #("failed", "passed")
+    self assert: self.book writes equals: #("change")
+    self assert: self now equals: {"High", "Ann", #("old", "S")}
+    prompt := fx director prompts detect: [:p | p includesSubstring: "# The check `issue` failed"]
+    self
+      assert: (prompt includesSubstring: "> - it has no label of the group size. There are S, M, L")
+    self assert: (prompt includesSubstring: "> - it has no priority. There are Urgent, High")
+    self deny: (prompt includesSubstring: "exit status")
+    // An older build must not take the check for a command.
+    self assert: (fx journal events: id) first version equals: 20
+
+  testAnAgentThatDoesNotManageItStopsForAPerson =>
+    self.learns := false
+    fx := self start
+    id := fx start: "Fix ENG-7"
+    fx until: [(fx phaseOf: id) =:= #held]
+    self assert: (self results: fx of: id) equals: #("failed", "failed", "failed")
+    self assert: ((fx statusOf: id) reason startsWith: "the exit check `issue` failed 3 times in a row at stage 'look', the last time: ENG-7: it has no label"
+    )
+    self assert: self.book writes equals: #()
+
+  /// Not a single try of the agent is spent on it. Once a person has set it, the task goes on.
+  testWhatOnlyAPersonCanChangeHoldsAtOnce =>
+    self.isAllowed := false
+    self.book
+      set: (FakeTracker issue withLabels: #(FakeTracker label: "old", FakeTracker label: "S"))
+    fx := self start
+    id := fx start: "Fix ENG-7"
+    fx until: [(fx phaseOf: id) =:= #held]
+    self assert: (self results: fx of: id) equals: #("notRun")
+    self assert: ((fx statusOf: id) reason startsWith: "the exit check `issue` needs a person at stage 'look': ENG-7: it has no priority."
+    )
+    done := self.book issue: "m"
+    self.book set: (done withPriority: "Low" |> withAssignee: "Bo")
+    fx dispatcher retry: id
+    fx awaitClosed: id
+    self assert: (self results: fx of: id) equals: #("notRun", "passed")
+    self assert: self now equals: {"Low", "Bo", #("old", "S")}
+
+  /// The service dies after it has written, before it has read the issue again.
+  testAfterARestartNothingIsWrittenTwice =>
+    self.hangs := true
+    fx := self start
+    id := fx start: "Fix ENG-7"
+    fx until: [self.book writes includes: "change"]
+    fx die
+    again := fx revivedWith: self sessions tweak: [:s | self tweak: s]
+    self.holder keep: again
+    again loaded awaitClosed: id
+    self assert: self.book writes equals: #("change")
+    self assert: self now equals: {"High", "Ann", #("old", "S")}
