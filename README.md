@@ -13,3 +13,12 @@ All names, tasks and addresses in them are made up.
 ## 2-service-stopped
 
 The pages after 30 seconds without the service: `list` (new: the notice, instead of the browser's error page), `question` and `task`, on a computer.
+
+## 3-home-phone-words
+
+Each on a computer and a phone: `home` (which task a question is about), `tasks` (the title is the link, a narrower column for the number),
+`task` (space below the stages), `full-log` (fits a phone's width), `same-text` (a text that an open task has already).
+
+## 4-look-now
+
+A task that waits for its merge request: when the service looked last, when it looks again, and *Look now*. The names and the times were put in afterwards.
