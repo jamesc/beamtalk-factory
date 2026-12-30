@@ -111,9 +111,10 @@ the result*, *Sends it back*, *Leaves it to you* and *Result: done*, with the re
 
 ## The full log
 
-Above the entries are the tables *Agents* and *Tokens*. An agent has *begun in* a stage, with its try, such as *plan, try 1*, and has *worked on* one
-or more. Tokens that no stage has used are *foreman: next stage*, *foreman: checks of results*, *answers to your questions* and
-*several stages together*. In the JSON these are `(routing)`, `(checks)`, `(questions)` and `(several stages)`.
+Above the entries are the tables *Agents* and *Tokens*. An agent has the stage that it began in, with the try, such as *plan, try 1*. One that worked
+on more than that, as the foreman does, has the others too: *plan, try 1, also verify*. Tokens that no stage has used are *foreman: next stage*,
+*foreman: checks of results*, *answers to your questions* and *several stages together*. In the JSON these are `(routing)`, `(checks)`, `(questions)`
+and `(several stages)`. The last column of *Tokens* is the *total*.
 
 ## The Setup page
 
