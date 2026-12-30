@@ -184,6 +184,36 @@ need. Whether it is the *right* size or priority no check can tell; ask that wit
 It needs the same [permission](../README.md#writing-to-the-tasks-issue) as writing to the issue. There you also say what a name such
 as `size` stands for in your tracker. No model is asked, and it takes about a second.
 
+### Checking the titles of the commits
+
+The exit check `commits` looks at the first line of each commit that the task made. There are two rules, and none unless you name one:
+
+| You write | A title looks like this |
+|---|---|
+| `commits: issue-number` | `ENG-7: Read empty files` |
+| `commits: conventional` | `fix(parser): read empty files`, by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) |
+| `commits: [conventional, issue-number]` | `fix(parser): read empty files (ENG-7)` |
+
+Both rules want to stand first in the title, so with both the number goes to the end. The types can then be read by the tools that make a changelog, and
+trackers find the number there too.
+
+```yaml
+      x-willow:
+        checkAs: commits
+        exitChecks:
+          - {commits: conventional, types: [feat, fix], scopes: [parser, cli]}
+          - {run: just test, timeout: 20m}
+```
+
+- **`types` and `scopes`** are what a title may have. Without `types` it is one of feat, fix, build, chore, ci, docs, perf, refactor, revert,
+  style and test; without `scopes` any scope is right. A title never needs a scope. `!` before the colon, or a paragraph that begins with `BREAKING CHANGE: `, marks a change that breaks something.
+- **The agent is told the rule** before it begins, also at a stage without the check whose result is commits. A wrong title goes back to it, with the commit and what is wrong.
+- **Only new commits of the task count**, not merges and not what comes from the target branch. What is pushed already is not rewritten.
+- **The title of the pull request** is that of the first commit that fits the rule. An open pull request keeps its title.
+- **A task without an issue** needs no number.
+
+Put it before the slow checks. It needs a stage that pushes, takes a few seconds, and asks no model.
+
 ### What is looked at before a result counts
 
 `checkAs` says what Willow looks at. Then the foreman compares the result with the task, and `foremanAlsoChecks` is one more question
@@ -240,6 +270,28 @@ A stage can have several entries with `waitFor`, each with its own `otherwise` a
 - **`timeout`** of an entry is added to those of the entries before it, 24 hours each if there is none. Time that one didn't need is left for the next.
 - Each condition can be in one entry only, and one entry can have `updateBranch`. If the host only wants an up-to-date branch, Willow merges before the first
   entry with `host-approvals` or `host-rules`.
+
+#### A draft at first
+
+`draft: true` on the stage that pushes has it open the pull request as a draft. Reviewers and review bots leave a draft alone, so they don't look at work whose
+pipeline fails.
+
+```yaml
+    publish:
+      worker: publisher
+      prompt: Push the commits of the working copy.
+      x-willow: {draft: true}
+```
+
+- **When it becomes ready:** Willow marks it as ready once `pipeline` and `no-conflict` are right and nothing but the review and what comes after it is left. With one entry for all, that is in the
+  middle of it; with several, right before the first one that has something else in it. So put these two into the first entry. Later pushes don't make it a draft again.
+- **The review** has to begin by itself then, as review bots and GitLab Duo do if they are set up for that. Willow asks nobody for one. If the permissions file lists
+  [`bots`](../README.md#waiting-until-the-pull-request-is-green), it waits up to 10 minutes for one of them to begin.
+  If a workflow of GitHub Actions writes the review, list `github-actions[bot]`.
+- **If you mark it as ready earlier,** that counts. If you make it a draft again afterwards, the task waits until you mark it as ready, and needs you.
+- **The token** needs no more than for opening the pull request. If the host refuses it, the task says so, and you can mark the pull request as ready yourself.
+- GitHub has no drafts in private repositories of some plans. There the pull request is ready from the beginning.
+- A stage has to wait for the pull request with `waitFor`, or nobody would mark it.
 
 #### When the main branch has moved on
 

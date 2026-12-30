@@ -320,6 +320,8 @@ ResultChecked     stage, attempt, verdict, by (service or foreman), decision (ac
 PullRequestAwaited  stage, the pull requests; its time is when the time limit begins
 PullRequestUpdated  stage, the pull request, commit, base, run: while it waits, the service has merged
                   the target branch into it, run that command and pushed the commit
+PullRequestReady  stage, the pull request: while it waits, the service has marked it as ready, which
+                  was a draft until then
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
 StageCompleted    stage, outputs
@@ -675,6 +677,13 @@ mend is a failed check, which goes back to the session of the agent; if there is
 `notRun` and holds the task at once. Three failures in a row hold it as with a command. A tracker that can't be reached is asked again as before a
 stage; then the task is held. No issue, an issue of another team and a proposed duplicate pass, with the reason in `why`. The result is a `CheckEnded` with `issue` as
 `run` and an empty `directory`. After a restart a check that has no result starts again.
+
+**The check `commits`.** It is made by the service like `issue`, in a `CommitsCheckJob`. The commits are read from a clone of the service's own, as for a
+push: those that neither the default branch nor the task's branch at the remote has, without merges and without changes that the default branch has under another
+id. A `TitleRule` has the rules of the definition and the names that count as the task's issue: what a proposal names, else each that the text of the task
+has, of the operator's team if there is one. The walk makes it anew each time, and it goes into the prompt of a stage that has the check, is inside of one that has it, or
+gives commits. `PushStep` gets it too, so that the text of a new pull request begins with the first commit whose title is right. A definition with the check but no
+stage that pushes is refused.
 
 **Labels, priority and assignee mean the same for each tracker.** How a tracker keeps them is a setting of the operator, not of the
 check: `labels` under the tracker's entry has a `LabelRule` for a name, which is a group, a prefix or a list. A tracker that
@@ -1404,6 +1413,8 @@ says so and goes on.
 - *The host's own rules.* `host-approvals` and `host-rules` ask the host what it still wants before a merge (`CodeForge wantsOf:token:`, `HostWants`), and only then.
   What isn't known, such as a rule that a later GitHub or GitLab adds, counts as a rule that is missing. Only people can fulfil these, so none goes to an agent. Several entries
   in `exitChecks` are looked at in their order in one wait: one counts once those before it hold, and after each push it begins with the first again.
+- *A draft at first.* With `draft: true` on the stage that pushes, the watch marks the pull request as ready (`CodeForge markReady:`) once `pipeline` and
+  `no-conflict` hold and only later conditions are left. It is written down (`PullRequestReady`) and done once. A draft after that is a person's, and waits for them.
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
   reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions
