@@ -80,6 +80,12 @@ type JournalStep = #none | #load | #refold | #append | #reload | #compare | #los
 /// turn is sent, that is recorded too, so an instruction is never passed on twice without the
 /// journal saying it.
 ///
+/// If the agent at work takes messages between its tool calls, it is handed over right then
+/// (`handOver`). That is recorded before, and once more when the agent has read it. Only then it
+/// counts as passed on. If the step is over first, the instruction still waits, and goes along as
+/// any other. So it is never both. Should an attempt fail, the `Run` sends all of it again with the
+/// prompt, and that is recorded as an instruction that was passed on.
+///
 /// **After other tasks.** One that waits for others (`Dependency`) has no slot, no
 /// run and no workspace before the first stage. The dispatcher finds out how it
 /// stands with them (`dependency:`); each result goes into the journal before
@@ -278,6 +284,13 @@ typed Server subclass: Task
   state: passing :: Tuple(String, List(Integer)) | Nil = nil
   /// The same of the turn that was sent last.
   state: passed :: Tuple(String, List(Integer)) | Nil = nil
+
+  /// The turn of its run in which the agent at work takes a message now, or nil. Read it with
+  /// `takes`.
+  state: takes :: Integer | Nil = nil
+  /// The instructions that were handed over in the turn under way, or are about to be. Read it with
+  /// `handed`.
+  state: handed :: List(Integer) = #()
 
   // What people ask about it. None of this holds the task up, or is held up by it.
   state: questionJob :: QuestionJob | Nil = nil
@@ -1003,9 +1016,22 @@ typed Server subclass: Task
       _ ->
         (asked notNil and: [asked purpose =:= #stage])
           ifTrue: [
-            "The agent that works on stage '{asked stage}' gets your instruction as soon as its current step is over."
+            "The agent that works on stage '{asked stage}' gets your instruction {self whenTheAgentGetsIt}"
           ]
           ifFalse: ["The next agent that works on a stage gets your instruction. If no stage follows, no agent gets it."]
+    ]
+
+  /// One that begins to work may take it a moment later.
+  whenTheAgentGetsIt -> String =>
+    self isAtWorkAndTakes ifTrue: [
+      ^"while it works, between two of its tool calls, or right after its current step if that ends first."
+    ]
+    later := "as soon as its current step is over"
+    self.harness match: [
+      "claude-code" -> "{later}, or before that if it can take one while it works.";
+      "codex" -> "{later}. Codex takes none before that.";
+      "duo" -> "{later}. GitLab Duo takes none before that.";
+      _ -> "{later}."
     ]
 
   /// Tells those whose instruction is on disk as `event`.
@@ -1027,8 +1053,116 @@ typed Server subclass: Task
     self write: (self passedOn: x)
     false
 
-  passedOn: x :: SendTurn -> JournalEvent =>
-    JournalEvent instructionPassedOn: x instructions stage: x stage runId: (self runIdFor: x)
+  passedOn: x :: SendTurn -> JournalEvent => self passedOn: x with: #()
+
+  /// With those that came to its agent meanwhile.
+  passedOn: x :: SendTurn with: more :: List(Integer) -> JournalEvent =>
+    JournalEvent
+      instructionPassedOn: x instructions ++ more
+      stage: x stage
+      runId: (self runIdFor: x)
+
+  // --- What a person tells it while its agent works ---
+
+  /// An earlier build had no such field, nor the next.
+  takes -> Integer | Nil =>
+    (self hasField: #takes) ifTrue: [self.takes] ifFalse: [nil]
+
+  handed -> List(Integer) =>
+    (self hasField: #handed) ifTrue: [self.handed] ifFalse: [#()]
+
+  /// Only the work of a stage is for instructions, not the choice of the way on.
+  isAtWorkAndTakes -> Boolean =>
+    asked := self.asked
+    isWork := self.run notNil and: [asked notNil and: [asked purpose =:= #stage]]
+    isEnding := self.cancelling or: [self isHeld or: [self isCutting or: [self isPausing]]]
+    isWork and: [self takes notNil and: [isEnding not]]
+
+  /// The agent of a run takes a message now, or no longer, as its attempt is over.
+  run: runId :: String takes: turn :: Integer | Nil -> Nil =>
+    (self isCurrent: runId) ifFalse: [^nil]
+    self.takes := turn
+    self handOver
+
+  /// Its agent may have said so while the build before still ran here, which didn't listen.
+  askWhetherItTakes -> Nil =>
+    asked := self.asked
+    run := self.run
+    isWork := asked notNil and: [asked purpose =:= #stage]
+    (isWork and: [run notNil and: [self takes isNil]]) ifTrue: [run pid send: #whetherItTakes]
+    nil
+
+  /// Records that the agent at work gets what still waits. It is sent once that is on disk; see
+  /// `handedOver:`. One such record at a time.
+  handOver -> Nil =>
+    asked := self.asked
+    (self isAtWorkAndTakes and: [asked notNil]) ifFalse: [^nil]
+    (self isWriting: #InstructionHandedOver) ifTrue: [^nil]
+    known := asked instructions ++ self handed
+    due := self talk waiting collect: [:i :: Instruction | i event]
+      |> reject: [:id :: Integer | known includes: id]
+    due isEmpty ifTrue: [^nil]
+    (self canHandOver: due at: asked stage) ifFalse: [^nil]
+    self.handed := self handed ++ due
+    self write: (JournalEvent instructionHandedOver: due stage: asked stage runId: self.runId)
+
+  /// Whether all that this needs is loaded. While a new build is loaded some classes can still be
+  /// of the one before, and one that doesn't know these records would stop the task, or have the
+  /// agent told again what it has read. So this tries them on what the task has, and keeps nothing
+  /// of it. If it can't, they wait for the end of the step.
+  canHandOver: ids :: List(Integer) at: stage :: String -> Boolean =>
+    walk := self.walk
+    walk isNil ifTrue: [^false]
+    [
+      mine := [:talk :: TaskTalk |
+        talk instructions select: [:i :: Instruction | ids includes: i event]
+      ]
+      handed := walk
+        applying: (JournalEvent instructionHandedOver: ids stage: stage runId: self.runId)
+      read := handed applying: (JournalEvent instructionRead: ids stage: stage runId: self.runId)
+      theirs := mine value: handed talk
+      isKnown := theirs allSatisfy: [:i :: Instruction | i handover =:= #handed]
+      isRead := (mine value: read talk) allSatisfy: [:i :: Instruction | i isWaiting not]
+      isKnown and: [isRead and: [(BlueprintPrompt meanwhile: theirs) isNotEmpty]]
+    ]
+      on: Error
+      do: [:e |
+        Logger warning: "an instruction waits for the end of the step, as it can't be handed over: {e class name} {e kind}"
+        false
+      ]
+
+  /// That is on disk. Now they are sent, unless the step is over by now, or its attempt: then the
+  /// next that takes one gets them. If the run has ended its turn already, it does nothing, and
+  /// they wait for the next.
+  handedOver: event :: JournalEvent -> Nil =>
+    asked := self.asked
+    run := self.run
+    ids :: List(Integer) := event data at: "instructions"
+    isSame := (event data at: "runId") =:= self.runId
+    (isSame and: [self isAtWorkAndTakes and: [asked notNil and: [run notNil]]]) ifFalse: [
+      self.handed := self handed reject: [:id :: Integer | ids includes: id]
+      ^nil
+    ]
+    given := self talk instructions select: [:i :: Instruction | ids includes: i event]
+    again := self passedOn: asked with: self handed
+    // No cast, as the run may be one of an earlier build.
+    run pid send: {#steer, self takes, ids, (BlueprintPrompt meanwhile: given), again}
+    // What came while that was written.
+    self handOver
+
+  /// The agent has read them. The run says so before it says that the turn is over.
+  run: runId :: String read: ids :: List(Object) -> Nil =>
+    asked := self.asked
+    ((self isCurrent: runId) and: [asked notNil]) ifFalse: [^nil]
+    read := self handed select: [:id :: Integer | ids includes: id]
+    read isEmpty ifTrue: [^nil]
+    self write: (JournalEvent instructionRead: read stage: asked stage runId: runId)
+
+  /// The turn is over, or its run.
+  handNothingOver -> Nil =>
+    self.takes := nil
+    self.handed := #()
+    nil
 
   // --- What a person asks about it ---
 
@@ -1250,6 +1384,7 @@ typed Server subclass: Task
     self noteModel
     asked := self.asked
     self.asked := nil
+    self handNothingOver
     self.allowed := false
     whole := event refused: self.refused
     self.refused := RefusedCalls new
@@ -1337,6 +1472,8 @@ typed Server subclass: Task
       #lookAtCode -> self lookAtCode;
       #noteIssues -> self noteIssues;
       {#activity, runId, activity} -> self run: runId does: activity;
+      {#takes, runId, turn} -> self run: runId takes: turn;
+      {#read, runId, ids} -> self run: runId read: ids;
       {#checkActivity, job, activity} -> self check: job does: activity;
       _ -> nil
     ]
@@ -1691,7 +1828,10 @@ typed Server subclass: Task
     event kind =:= #InstructionGiven ifTrue: [
       self told: event
       self leavePull
+      self askWhetherItTakes
+      self handOver
     ]
+    event kind =:= #InstructionHandedOver ifTrue: [self handedOver: event]
     event kind =:= #QuestionAsked ifTrue: [self asked: event]
     (#(#StopAsked, #StopEnded) includes: event kind) ifTrue: [self stopRecorded: event]
     event kind =:= #QuestionPassedOn ifTrue: [self sendQuestion]
@@ -3556,6 +3696,7 @@ typed Server subclass: Task
     run := self.run
     run isNil ifTrue: [^nil]
     self.asked := x
+    self handNothingOver
     // A check whose start was recorded just before this turn starts anew after it.
     self.checkEntered := false
     self.ending := x child
@@ -3615,6 +3756,7 @@ typed Server subclass: Task
     self.run := nil
     self.runRef := nil
     self.asked := nil
+    self handNothingOver
     self.ending := false
     self.cutting := false
     self.pausing := false
