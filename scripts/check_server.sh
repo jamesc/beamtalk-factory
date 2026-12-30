@@ -123,7 +123,7 @@ repositories() {
     printf -- '---\ndescription: d\nharness:\n  type: claude-code\n---\nDo work.\n' >$tree/workers/$worker/worker.md
   done
   printf -- '---\ndescription: d\nharness:\n  type: claude-code\nrequiredRepos:\n  - owner: acme\n    name: app\n---\nDo work.\n' >$tree/workers/builder/worker.md
-  printf 'default: {level: edit}\nworkers:\n  builder:\n    level: commands\n    commands: [./build]\n' \
+  printf 'default: {level: edit}\nkeys: []\nreads: [acme/app]\nworkers:\n  builder:\n    level: commands\n    commands: [./build]\n' \
     >$TEST/definition/docs/development/factory-permissions.example.yaml
   commit definition "A made-up definition"
   mkdir -p /etc/factory

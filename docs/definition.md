@@ -169,11 +169,26 @@ for it. The exit checks come after that.
 | `findings` | the files with mistakes are there, and the result fits the mistakes |
 | `text` | nothing |
 
+### What the pull request has to have
+
+`waitFor` names one or more of these. All three together are what the pages call *green*.
+
+| `waitFor` | What has to be so |
+|---|---|
+| `pipeline` | the required checks have passed, or all of them if none is required |
+| `review` | no review asks for changes, and no thread is open |
+| `no-conflict` | the branch is not in conflict with its target |
+
+What isn't named isn't looked at, and no agent hears of it. If the pull request has no check at all because of a conflict, that counts as a failed
+`pipeline`. Only with all three does Willow also wait for what else the host wants before a merge, such as an approval on GitLab.
+
+If something is wrong, the task goes to `otherwise`, and the agent there gets what was found. After the third time in a row, or when `timeout` is over, the
+task needs you.
+
 ## What Willow can't do yet
 
 `ofs` knows these, and `willow check` refuses them:
 
-- `waitFor` with only some of `pipeline`, `review` and `no-conflict`.
 - A question without `when` on a stage with results. Put it on a stage of its own.
 
 ## The older form
