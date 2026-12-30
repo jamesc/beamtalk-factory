@@ -38,7 +38,7 @@ them, so that you find one from the other.
 | question | what a task asks you | `gate` |
 | entry check | a command that has to pass before the agent of a stage starts | `entryChecks` |
 | exit check | a command that has to pass when the work of a stage is done | `exitChecks` |
-| approval | what a stage asks you every time. A *question* it asks only in some cases | `gate` without a condition |
+| approval | the question at the end of a stage whether the task may go on; it is always asked. Other *questions* are asked only in some cases | `approvals`, `gate` without a condition |
 | passed on this commit before | a check that didn't run again, since nothing has changed since it passed | `CheckEnded` with that in `why` |
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
 | time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
