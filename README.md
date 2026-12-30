@@ -61,7 +61,10 @@ beamtalk run .
 `FACTORY_DATA` is where the full logs and the working copies of the tasks go. Keep it
 [outside of any project](#on-your-own-machine), and so of this one too.
 
-Then give it a task. Each time you run this, it starts another one:
+The service keeps running in the background, and `beamtalk run .` doesn't print where its pages are: open
+<http://127.0.0.1:8630/>, or the port in `FACTORY_DASHBOARD_PORT`. You can start tasks there with *Start a task*, or here.
+
+Give it a task. Each time you run this, it starts another one:
 
 ```bash
 beamtalk run --connect Main main: -- start "Create a file hello.txt that says hello"
@@ -3070,8 +3073,8 @@ curl -H 'Content-Type: application/json' -d '{"prompt":"Fix the login page"}' \
   add up to it: `out` is what the agent wrote, `in` what it read anew, and `in and to the cache` that together with what was
   written to the cache. Numbers are rounded down. All digits of each part, by stage, are under *Runs, tokens and full log*, and in the JSON. For
   Codex it is the total of its thread, and what came from the cache is taken from the messages that
-  it sends while it works. If those are missing, or an older build of the factory recorded the step, the count says `may include
-  cache reads`; in the JSON the two cache figures are `null` then. Those older counts
+  it sends while it works. If those are missing, or an older build of the factory recorded the step, the count says
+  `cache reads may be counted, as the agent doesn't report them`; in the JSON the two cache figures are `null` then. Those older counts
   of Claude Code also lack its subagents.
 - **At least** stands before a count of which something is missing, for example after a step that was ended for its tokens, or
   when Claude Code was killed in a step: its totals can start again at zero then,

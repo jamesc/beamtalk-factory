@@ -121,6 +121,7 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Continue without 12 | doesn't wait for a task that failed | `willow retry --without 12` |
 | Add tokens | raises the limit by the amount in the field | `willow retry --tokens` |
 | Start as a new task | the same text, from the first stage | `willow start` |
+| Start another one | starts a task though one with the same text is open | `willow start --again` |
 | Dismiss | takes a failed one off the inbox | `willow seen` |
 | Pause after this stage | | `willow stop` |
 | (no button) | ends what runs and pauses at once | `willow stop --now` |
