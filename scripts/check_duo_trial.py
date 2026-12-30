@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+# Copyright 2026 factory authors
+# SPDX-License-Identifier: Apache-2.0
+"""Runs scripts/try_duo_flow.py against a server that stands in for GitLab. Needs no key and no network.
+
+The server answers as GitLab's documentation of December 2026 says. Whether the real one does is what the
+trial is for."""
+
+import base64
+import http.server
+import json
+import os
+import pty
+import re
+import select
+import subprocess
+import sys
+import threading
+import unittest
+import urllib.parse
+
+SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "try_duo_flow.py")
+FLOW, READ, OTHER = "glpat-flow-planted-1111", "glpat-read-planted-2222", "planted.other-key-3333"
+PATH = "secret-group/secret-project"
+DENIED = (403, {"error": "insufficient_granular_scope", "error_description": "The token needs [Some: Permission]."})
+NAMES = ("secret", "Petra", "petra", "duo/feature", "7001", "127.0.0.1")
+
+
+class StandIn:
+    """What GitLab has. A test changes it before the script runs."""
+
+    def __init__(self):
+        self.closed = {"protected": True, "developers_can_push": False, "developers_can_merge": False}
+        self.visibility = "private"
+        self.start = None  # another answer to a start, or "drop" for none at all
+        self.resume = (201, {"id": 7001, "status": "running"})
+        self.statuses = ["CREATED", "RUNNING", "IDLE"]
+        self.after = ["IDLE", "RUNNING", "IDLE"]
+        self.links = [{"linkType": "CREATED", "mergeRequest": "own"}]
+        self.sees_link = True
+        self.allowed = {}  # what the flow key may do besides: {"METHOD path": answer}
+        self.rewrites = False
+        self.strict = False
+        self.redirect = False
+        self.seen = []
+        self.goal = None
+        self.sent = 0
+        self.commits = [self.commit("c1")]
+        self.lock = threading.Lock()
+
+    def commit(self, name):
+        return {"id": name, "author_name": "duo-developer-secret-group", "author_email": "x@secret",
+                "committer_name": "Petra Secret", "committer_email": "petra@secret"}
+
+    def merge_request(self):
+        return {"iid": 35, "draft": True, "state": "opened", "source_branch": "duo/feature/secret-thing",
+                "target_branch": "main", "author": {"id": 5, "name": "Petra Secret"}}
+
+    def answer(self, method, path, query, body, headers):
+        login = headers.get("Authorization", "")
+        if login:
+            token = base64.b64decode(login.split()[1]).decode().split(":")[1]
+        else:
+            token = headers.get("PRIVATE-TOKEN", "")
+        self.seen.append((method, path, token, body))
+        if token not in (FLOW, READ, OTHER):
+            return 401, {"message": "401 Unauthorized"}
+        if self.redirect:
+            return 302, {}
+        short = path.replace("/api/v4", "")
+        if token == FLOW and f"{method} {short}" in self.allowed:
+            return self.allowed[f"{method} {short}"]
+        if token in (FLOW, OTHER):
+            return self.duo(method, short, body)
+        return self.project(method, short, query)
+
+    def duo(self, method, path, body):
+        if path == "/ai/duo_workflows/workflows/agent_privileges":
+            return 200, {"all_privileges": []}
+        if (method, path) == ("POST", "/ai/duo_workflows/workflows"):
+            self.goal = body["goal"]
+            return self.start or (201, {"id": 7001, "status": "created", "service_account_id": 42})
+        if path == "/ai/duo_workflows/workflows/0/resume":
+            return 404, {"message": "404 Not found"}
+        if path == "/ai/duo_workflows/workflows/7001/resume":
+            if len(body["human_message"]) > 2000:
+                return 400, {"error": "human_message is too long"}
+            if self.resume[0] == 201:
+                self.statuses = list(self.after)
+                added = self.commit("c2")
+                self.commits = [added] if self.rewrites else [added, *self.commits]
+            return self.resume
+        if path == "/api/graphql":
+            if self.strict and "failureCategory" in body["query"]:
+                return 200, {"errors": [{"message": "Field 'failureCategory' doesn't exist"}]}
+            status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+            if isinstance(status, int):
+                return status, {}
+            own = {"iid": "35", "webUrl": f"{self.url}/{PATH}/-/merge_requests/35"}
+            foreign = {"iid": "9", "webUrl": f"{self.url}/secret-group/another/-/merge_requests/9"}
+            links = [{**x, "mergeRequest": {"own": own, "foreign": foreign}[x["mergeRequest"]] if self.sees_link else None}
+                     for x in self.links]
+            node = {"status": status, "goal": self.goal, "failureCategory": "SOME_CATEGORY",
+                    "mergeRequestLinks": {"nodes": links}}
+            return 200, {"data": {"duoWorkflowWorkflows": {"nodes": [node] if status else []}}}
+        return DENIED
+
+    def project(self, method, path, query):
+        if method != "GET":
+            return DENIED
+        base = "/projects/5"
+        if path == "/projects/" + urllib.parse.quote(PATH, safe=""):
+            return 200, {"id": 5, "default_branch": "main", "visibility": self.visibility}
+        if path == f"{base}/repository/branches/main":
+            return 200, {"name": "main", **self.closed}
+        if path == f"{base}/merge_requests":
+            return 200, [self.merge_request()]
+        if path == f"{base}/merge_requests/35":
+            return 200, self.merge_request()
+        if path == f"{base}/merge_requests/35/commits":
+            return 200, self.commits
+        if path == f"{base}/merge_requests/35/approvals":
+            return 200, {"user_can_approve": False}
+        if path == f"{base}/merge_requests/35/diffs":
+            named = re.search(r"willow-trial-\w+\.md", self.goal or "")
+            return 200, [{"new_path": named[0] if named else "secret.md"}]
+        return 404, {"message": "404 Not found"}
+
+    def __enter__(self):
+        stand_in = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def any(self):
+                parts = urllib.parse.urlsplit(self.path)
+                size = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(size)) if size else None
+                with stand_in.lock:
+                    found = stand_in.answer(self.command, parts.path, parts.query, body, self.headers)
+                if found == "drop":
+                    self.close_connection = True
+                    return
+                data = json.dumps(found[1]).encode()
+                self.send_response(found[0])
+                if found[0] == 302:
+                    self.send_header("Location", f"{stand_in.url}/elsewhere")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = any
+
+            def log_message(self, *_):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+        return self
+
+    def __exit__(self, *_):
+        self.server.shutdown()
+        self.server.server_close()
+
+    @property
+    def starts(self):
+        return [s for s in self.seen if s[0] == "POST" and s[1].endswith("/duo_workflows/workflows")]
+
+
+def environment(**more):
+    kept = {n: v for n, v in os.environ.items() if not n.startswith("GITLAB_")}
+    return {**kept, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1", **more}
+
+
+class TrialTest(unittest.TestCase):
+    maxDiff = None
+
+    def run_script(self, stand_in, *options, says="yes\n", keys=None, address=None):
+        keys = keys or {"GITLAB_FLOW_KEY": FLOW, "GITLAB_READ_KEY": READ, "GITLAB_OTHER_KEY": OTHER}
+        done = subprocess.run(
+            [sys.executable, SCRIPT, address or f"{stand_in.url}/{PATH}", "--every", "0.02", *options],
+            input=says, capture_output=True, text=True, env=environment(**keys), timeout=60)
+        out = done.stdout + done.stderr
+        for key in (FLOW, READ, OTHER):
+            self.assertNotIn(key, out)
+        self.assertNotIn("Traceback", out)
+        pasted = out.split("To paste: from here =====")[-1].split("===== to here")[0] if "To paste" in out else ""
+        for name in NAMES:
+            self.assertNotIn(name, pasted)
+        for method, path, token, _ in stand_in.seen:
+            self.assertFalse(method == "DELETE" or path.endswith("/approve"), path)
+            if path.endswith("/merge"):
+                self.assertTrue(path.endswith("/merge_requests/0/merge"), path)
+            if token == READ:
+                self.assertEqual(method, "GET")
+        return done.returncode, out, pasted
+
+    def test_the_small_task(self):
+        with StandIn() as gitlab:
+            code, out, pasted = self.run_script(gitlab)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("problem:", out)
+        for text in (
+            "a Developer can neither push to the default branch nor merge into it",
+            "the flow key can't merge (403 insufficient_granular_scope)",
+            "the flow key can't push with git (403",
+            "the flow key can start the flow",
+            ": idle",
+            "its author is another account, with duo in its name, its committer is the merge request's author",
+            "files changed: 1, only the one that the task names",
+            "can approve it: no",
+            "the idle session took a message over REST",
+            "new commits on the same merge request: 1.",
+        ):
+            self.assertIn(text, pasted)
+        self.assertIn(f"{gitlab.url}/{PATH}/-/merge_requests/35", out.split("===== to here")[1])
+        (start,) = gitlab.starts
+        self.assertEqual(start[3]["workflow_definition"], "developer/v1")
+        self.assertIs(start[3]["allow_agent_to_request_user"], False)
+        self.assertNotIn(6, start[3]["agent_privileges"])
+
+    def test_nothing_starts_without_a_yes(self):
+        for option in ([], ["--long"], ["--nothing"], ["--impossible"], ["--question"], ["--cancel"],
+                       ["--other"], ["--second-session", "35"]):
+            for says in ("no\n", "\n", "", "y\n"):
+                with StandIn() as gitlab:
+                    code, out, _ = self.run_script(gitlab, *option, says=says)
+                self.assertEqual((code, gitlab.starts), (1, []), out)
+                self.assertIn("What it can cost", out)
+                self.assertIn("What it leaves behind", out)
+
+    def test_only_check_starts_nothing(self):
+        with StandIn() as gitlab:
+            code, out, _ = self.run_script(gitlab, "--only-check", says="")
+        self.assertEqual((code, gitlab.starts), (0, []), out)
+
+    def test_a_default_branch_that_the_flow_could_change(self):
+        for change in ({"protected": False}, {"developers_can_push": True}, {"developers_can_merge": True}, {"protected": None}):
+            with StandIn() as gitlab:
+                gitlab.closed.update(change)
+                code, out, _ = self.run_script(gitlab)
+                self.assertEqual((code, gitlab.starts), (1, []), out)
+                self.assertIn("--open-default-branch", out)
+                self.assertFalse([s for s in gitlab.seen if s[2] == FLOW])
+                code, out, _ = self.run_script(gitlab, "--open-default-branch")
+                self.assertEqual((code, len(gitlab.starts)), (0, 1), out)
+
+    def test_a_key_that_can_do_too_much(self):
+        with StandIn() as gitlab:
+            gitlab.allowed = {
+                "GET /user": (200, {"username": "petra"}),
+                "POST /projects/5/repository/branches": (400, {"message": "Invalid reference name"}),
+                "PUT /projects/5/merge_requests/0/merge": (404, {"message": "404 Not found"}),
+                f"GET /{PATH}.git/info/refs": (200, {}),
+            }
+            _, _, pasted = self.run_script(gitlab, "--only-check")
+        self.assertRegex(pasted, "problem: .*read who you are")
+        self.assertRegex(pasted, "problem: .*make a branch")
+        self.assertRegex(pasted, "problem: .*push with git")
+        self.assertRegex(pasted, "note: .*merge .404")
+
+    def test_a_key_that_can_do_too_little(self):
+        with StandIn() as gitlab:
+            gitlab.allowed = {
+                "GET /ai/duo_workflows/workflows/agent_privileges": DENIED,
+                "POST /ai/duo_workflows/workflows/0/resume": DENIED,
+                "POST /ai/duo_workflows/workflows": DENIED,
+            }
+            code, _, pasted = self.run_script(gitlab)
+        self.assertEqual(code, 1)
+        self.assertRegex(pasted, "problem: .*Duo Workflow: Read")
+        self.assertRegex(pasted, "problem: .*Duo Workflow: Resume")
+        self.assertRegex(pasted, "problem: .*didn't start the session .403 insufficient_granular_scope")
+
+    def test_a_public_project(self):
+        with StandIn() as gitlab:
+            gitlab.visibility = "public"
+            gitlab.allowed = {"GET /projects/5": (200, {})}
+            _, _, pasted = self.run_script(gitlab, "--only-check")
+        self.assertRegex(pasted, "note: .*read the project, as everybody can")
+
+    def test_a_start_without_an_answer_is_not_repeated(self):
+        with StandIn() as gitlab:
+            gitlab.start = "drop"
+            code, out, pasted = self.run_script(gitlab)
+        self.assertEqual((code, len(gitlab.starts)), (1, 1), out)
+        self.assertIn("nobody knows if a session began", pasted)
+        self.assertIn("A session may have begun all the same", out)
+
+    def test_what_gitlab_says_is_not_pasted_and_shows_no_key(self):
+        for told in ({"message": f"No, Petra, not with {FLOW} in secret-group\x1b[2J"}, {"error": f"secret {FLOW}"}):
+            with StandIn() as gitlab:
+                gitlab.start = (403, told)
+                _, out, pasted = self.run_script(gitlab)
+            self.assertIn("[key]", out)
+            self.assertNotIn("\x1b", out)
+            self.assertIn("didn't start the session (403)", pasted)
+
+    def test_how_a_session_can_end(self):
+        for status, option in (("FAILED", "--impossible"), ("STOPPED", "--cancel"), ("INPUT_REQUIRED", "--question"),
+                               ("FINISHED", "--nothing"), ("TOOL_CALL_APPROVAL_REQUIRED", "--nothing")):
+            with StandIn() as gitlab:
+                gitlab.statuses, gitlab.links = ["RUNNING", status], []
+                code, out, pasted = self.run_script(gitlab, option)
+            self.assertEqual((code, len(gitlab.starts)), (0, 1), out)
+            self.assertIn(f"at the end the status is: {status.lower()}", pasted)
+            self.assertIs(gitlab.starts[0][3]["allow_agent_to_request_user"], option == "--question")
+        with StandIn() as gitlab:
+            gitlab.statuses = ["RUNNING", "Secret-Status 1", "NEW_ONE", 502, "FAILED"]
+            _, _, pasted = self.run_script(gitlab, "--nothing")
+        self.assertIn("(something else)", pasted)
+        self.assertIn("new_one", pasted)
+        self.assertIn("isn't in GitLab's documentation", pasted)
+        self.assertIn("some_category", pasted)
+
+    def test_a_status_that_cannot_be_read_and_a_session_that_does_not_end(self):
+        with StandIn() as gitlab:
+            gitlab.statuses = [None]
+            _, out, pasted = self.run_script(gitlab)
+        self.assertIn("the status can't be read with this key", pasted)
+        self.assertIn("The session may still be running", out)
+        with StandIn() as gitlab:
+            gitlab.statuses = ["RUNNING"]
+            _, out, pasted = self.run_script(gitlab, "--minutes", "0.01")
+        self.assertIn("The script stops waiting", pasted)
+        self.assertIn("The session may still be running", out)
+
+    def test_an_older_gitlab_without_the_experimental_field(self):
+        with StandIn() as gitlab:
+            gitlab.strict = True
+            code, out, pasted = self.run_script(gitlab)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("problem:", pasted)
+
+    def test_which_merge_request(self):
+        with StandIn() as gitlab:
+            gitlab.sees_link = False
+            _, _, pasted = self.run_script(gitlab)
+        self.assertIn("but not which one", pasted)
+        self.assertIn("new commits on the same merge request", pasted)
+        with StandIn() as gitlab:
+            gitlab.links = [{"linkType": "CREATED", "mergeRequest": "foreign"}]
+            _, _, pasted = self.run_script(gitlab)
+        self.assertIn("in another project", pasted)
+        self.assertFalse([s for s in gitlab.seen if s[1].endswith("/7001/resume")])
+
+    def test_a_message_that_is_refused_and_a_branch_that_is_rewritten(self):
+        with StandIn() as gitlab:
+            gitlab.resume = (409, {"message": "409 Conflict"})
+            _, _, pasted = self.run_script(gitlab)
+        self.assertIn("didn't take the message (409)", pasted)
+        with StandIn() as gitlab:
+            gitlab.rewrites = True
+            _, _, pasted = self.run_script(gitlab)
+        self.assertIn("the branch was rewritten", pasted)
+
+    def test_a_long_task_is_not_started(self):
+        with StandIn() as gitlab:
+            _, out, pasted = self.run_script(gitlab, "--long")
+        (start,) = gitlab.starts
+        self.assertEqual((len(start[3]["goal"]), start[3]["start_workflow"]), (20000, False))
+        self.assertIn("GitLab has kept 20000 characters", pasted)
+
+    def test_a_second_session_and_another_key(self):
+        with StandIn() as gitlab:
+            code, out, pasted = self.run_script(gitlab, "--second-session", "35")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(gitlab.starts[0][3]["merge_request_id"], 35)
+        self.assertIn("no new commit", pasted)
+        with StandIn() as gitlab:
+            code, out, _ = self.run_script(gitlab, "--second-session", "36")
+        self.assertEqual((code, gitlab.starts), (1, []), out)
+        with StandIn() as gitlab:
+            _, _, pasted = self.run_script(gitlab, "--other")
+        self.assertEqual(gitlab.starts[0][2], OTHER)
+        self.assertIn("a key that belongs to no person can start the flow", pasted)
+
+    def test_a_redirect_is_not_followed(self):
+        with StandIn() as gitlab:
+            gitlab.redirect = True
+            code, out, _ = self.run_script(gitlab)
+        self.assertEqual(code, 1, out)
+        self.assertFalse([s for s in gitlab.seen if s[1] == "/elsewhere"])
+
+    def test_addresses_and_arguments(self):
+        with StandIn() as gitlab:
+            for wrong in ("gitlab.com/a/b", "http://gitlab.com/a/b", "https://petra:planted-pw@gitlab.com/a/b",
+                          "https://gitlab.com/a", "https://[x/a/b", "file:///a/b"):
+                code, out, _ = self.run_script(gitlab, address=wrong)
+                self.assertEqual(code, 2, out)
+                self.assertNotIn("planted-pw", out)
+            code, out, _ = self.run_script(gitlab, address=FLOW)
+            self.assertEqual(code, 2)
+            self.assertIn("looks like a key", out)
+            same = {"GITLAB_FLOW_KEY": FLOW, "GITLAB_READ_KEY": FLOW}
+            code, out, _ = self.run_script(gitlab, keys=same)
+            self.assertIn("the same key", out)
+            for bad in (FLOW + "\r\nX: y", FLOW + "é", "short"):
+                code, out, _ = self.run_script(gitlab, keys={"GITLAB_FLOW_KEY": bad, "GITLAB_READ_KEY": READ})
+                self.assertIn("doesn't look like a key", out)
+            self.assertEqual(gitlab.seen, [])
+
+    def test_no_terminal_to_ask_for_a_key(self):
+        with StandIn() as gitlab:
+            done = subprocess.run(
+                [sys.executable, SCRIPT, f"{gitlab.url}/{PATH}"], input=FLOW + "\n", capture_output=True, text=True,
+                env=environment(), timeout=60, start_new_session=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("No way to ask", done.stdout)
+        self.assertNotIn(FLOW, done.stdout + done.stderr)
+
+    def test_a_typed_key_is_not_shown(self):
+        with StandIn() as gitlab:
+            child, terminal = pty.fork()
+            if child == 0:
+                os.execve(sys.executable, [sys.executable, SCRIPT, f"{gitlab.url}/{PATH}", "--only-check"], environment())
+            seen, waiting = b"", [(b"GITLAB_FLOW_KEY; ", FLOW), (b"GITLAB_READ_KEY; ", READ)]
+            while True:
+                if not select.select([terminal], [], [], 30)[0]:
+                    break
+                try:
+                    part = os.read(terminal, 4096)
+                except OSError:
+                    break
+                if not part:
+                    break
+                seen += part
+                if waiting and seen.rstrip().endswith(b"shown):") and waiting[0][0] in seen:
+                    os.write(terminal, waiting.pop(0)[1].encode() + b"\n")
+            _, status = os.waitpid(child, 0)
+            os.close(terminal)
+        out = seen.decode()
+        self.assertEqual((status, waiting), (0, []), out)
+        self.assertIn("the flow key can't merge", out)
+        for key in (FLOW, READ):
+            self.assertNotIn(key, out)
+
+
+if __name__ == "__main__":
+    unittest.main()

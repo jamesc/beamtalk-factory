@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+# Copyright 2026 factory authors
+# SPDX-License-Identifier: Apache-2.0
+"""Tries by hand what Willow would need from GitLab Duo's Developer flow. See docs/duo-trial.md.
+
+usage: python3 scripts/try_duo_flow.py https://gitlab.com/my-group/my-test-project [option]
+
+Without an option it checks the two keys, asks, and then runs one small task. Each option tries one
+other thing instead, and asks first too. The keys are never arguments: the script takes them from the
+variables GITLAB_FLOW_KEY and GITLAB_READ_KEY, or asks for them without showing them.
+
+It never merges, approves or deletes anything. It needs Python 3.9 or later and nothing else.
+"""
+
+import argparse
+import base64
+import getpass
+import http.client
+import json
+import os
+import re
+import secrets
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import warnings
+
+FLOW = "developer/v1"
+# Files, reading and writing in GitLab, commands, git. Not 6, MCP tools.
+PRIVILEGES = [1, 2, 3, 4, 5]
+LONG = 20000
+MESSAGE_LIMIT = 2000
+AT_MOST = 4 * 1024 * 1024
+WORKING = ("created", "running")
+KNOWN = WORKING + (
+    "idle", "finished", "failed", "stopped", "paused",
+    "input_required", "plan_approval_required", "tool_call_approval_required",
+)
+KEY_SHAPE = re.compile(r"[A-Za-z0-9_.\-]{16,512}\Z")
+LOOKS_LIKE_KEY = re.compile(r"\bgl[a-z]{2,12}-[A-Za-z0-9_.\-]{8,}")
+SESSIONS = """query($id: AiDuoWorkflowsWorkflowID!) { duoWorkflowWorkflows(workflowId: $id) { nodes {
+  status goal %s
+  mergeRequestLinks { nodes { linkType mergeRequest { iid webUrl } } } } } }"""
+
+
+class Stop(Exception):
+    """The trial can't go on. The text is for the person."""
+
+
+class Report:
+    """Everything that is printed goes through here, and no key gets out.
+
+    `say` is for the person alone. `ok`, `problem` and `note` are also for pasting: their texts are
+    fixed ones of this script with numbers and `word`s, so nothing in them names the project."""
+
+    def __init__(self):
+        self.keys = []
+        self.lines = []
+        self.left = []
+
+    def hide(self, text):
+        for key in self.keys:
+            text = text.replace(key, "[key]")
+        text = LOOKS_LIKE_KEY.sub("[key]", text)
+        return "".join(c if c == "\n" or c.isprintable() else "?" for c in text)
+
+    def say(self, text=""):
+        print(self.hide(text), flush=True)
+
+    def line(self, kind, text):
+        text = self.hide(f"{kind + ':':<9}{text}")
+        self.lines.append(text)
+        print(text, flush=True)
+
+    def ok(self, text):
+        self.line("ok", text)
+
+    def problem(self, text):
+        self.line("problem", text)
+
+    def note(self, text):
+        self.line("note", text)
+
+    def leave(self, text):
+        """Something that the person can clean up. It can name the project, so it isn't for pasting."""
+        if text not in self.left:
+            self.left.append(text)
+
+    def end(self):
+        if self.lines:
+            self.say("\n===== To paste: from here =====")
+            for text in self.lines:
+                self.say(text)
+            self.say("===== to here =====")
+        self.say("\nOnly for you, as it names the project. What you can clean up:")
+        for text in self.left:
+            self.say(f"- {text}")
+        self.say("- The keys: revoke them on GitLab under Edit profile > Access > Personal access tokens.")
+        self.say("- If you have set GITLAB_FLOW_KEY or GITLAB_READ_KEY in this terminal: unset them.")
+
+
+def word(value):
+    """A word of GitLab's that may be pasted, such as a status. Anything longer could name something."""
+    text = str(value)
+    return text.lower() if re.match(r"[A-Za-z_]{1,40}\Z", text) else "(something else)"
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect would take the key to another address."""
+
+    def redirect_request(self, *_):
+        return None
+
+
+class Answer:
+    def __init__(self, status, body):
+        self.status = status
+        self.body = body
+        try:
+            self.json = json.loads(body.decode("utf-8")) if body else None
+        except (ValueError, RecursionError):
+            self.json = None
+
+    @property
+    def fields(self):
+        return self.json if isinstance(self.json, dict) else {}
+
+    @property
+    def reason(self):
+        """GitLab's word for a refusal, such as `insufficient_granular_scope`, for pasting."""
+        for name in ("error", "reason"):
+            found = self.fields.get(name)
+            if isinstance(found, str) and re.match(r"[a-z_]{1,40}\Z", found):
+                return f"{self.status} {found}"
+        return str(self.status)
+
+    @property
+    def text(self):
+        """What GitLab says, for the person alone."""
+        found = [self.fields.get(n) for n in ("message", "error_description", "error")]
+        return " / ".join(str(f)[:300] for f in found if f) or "(GitLab gave no text)"
+
+
+class NoAnswer(Exception):
+    """Nobody knows whether GitLab got the request."""
+
+
+class GitLab:
+    """One key at one GitLab. The key is only ever sent to that address."""
+
+    def __init__(self, base, key):
+        self.base = base
+        self.key = key
+        self.more = "failureCategory"
+        self.opener = urllib.request.build_opener(NoRedirects)
+
+    def send(self, method, path, body=None, headers=None):
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(self.base + path, data=data, method=method)
+        request.add_header("User-Agent", "duo-trial")
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
+        # Unredirected, so that not even a handler for redirects would pass it on.
+        for name, value in (headers or {"PRIVATE-TOKEN": self.key}).items():
+            request.add_unredirected_header(name, value)
+        try:
+            with self.opener.open(request, timeout=30) as response:
+                return Answer(response.status, response.read(AT_MOST))
+        except urllib.error.HTTPError as error:
+            with error:
+                try:
+                    return Answer(error.code, error.read(AT_MOST))
+                except (OSError, http.client.HTTPException):
+                    return Answer(error.code, b"")
+        except (OSError, http.client.HTTPException) as error:
+            cause = getattr(error, "reason", error)
+            if isinstance(cause, ssl.SSLCertVerificationError):
+                raise Stop(
+                    "GitLab's certificate can't be checked. With Python from python.org on a Mac, run "
+                    "'Install Certificates.command' in its folder under Applications once."
+                ) from None
+            if isinstance(cause, socket.gaierror):
+                raise Stop("This address isn't found. Is the network on?") from None
+            raise NoAnswer(type(cause).__name__) from None
+
+    def get(self, path):
+        return self.send("GET", "/api/v4" + path)
+
+    def post(self, path, body):
+        return self.send("POST", "/api/v4" + path, body)
+
+    def git_push(self, path):
+        """Asks as `git push` does at first, before it sends anything."""
+        login = base64.b64encode(f"oauth2:{self.key}".encode()).decode()
+        return self.send(
+            "GET", f"/{path}.git/info/refs?service=git-receive-pack", headers={"Authorization": "Basic " + login}
+        )
+
+    def session(self, number):
+        """`{status, goal, links}` of a session, or nil if this key doesn't see it."""
+        asked = {"query": SESSIONS % self.more, "variables": {"id": f"gid://gitlab/Ai::DuoWorkflows::Workflow/{number}"}}
+        answer = self.send("POST", "/api/graphql", asked)
+        if answer.status != 200:
+            raise NoAnswer(answer.reason)
+        if answer.fields.get("errors") and self.more:
+            # That field is an experiment of GitLab's, so it may be the one that is missing.
+            self.more = ""
+            return self.session(number)
+        nodes = dig(answer.json, "data", "duoWorkflowWorkflows", "nodes")
+        found = nodes[0] if isinstance(nodes, list) and nodes else None
+        return found if isinstance(found, dict) and found.get("status") else None
+
+
+def dig(value, *names):
+    for name in names:
+        value = value.get(name) if isinstance(value, dict) else None
+    return value
+
+
+def listed(answer):
+    return [x for x in answer.json if isinstance(x, dict)] if isinstance(answer.json, list) else []
+
+
+def quote(text):
+    return urllib.parse.quote(str(text), safe="")
+
+
+def address(text):
+    """`(https://host, group/project)` of the project's address."""
+    parts = urllib.parse.urlsplit(text)
+    path = parts.path.split("/-/")[0].strip("/")
+    path = path[:-4] if path.endswith(".git") else path
+    is_here = parts.hostname in ("127.0.0.1", "localhost")
+    if parts.scheme != "https" and not (parts.scheme == "http" and is_here):
+        raise Stop("Give the project's address as the browser shows it, beginning with https://")
+    if "@" in parts.netloc or not re.match(r"[\w.\-]+(/[\w.\-]+)+\Z", path):
+        raise Stop("This isn't the address of a project, such as https://gitlab.com/my-group/my-test-project")
+    return f"{parts.scheme}://{parts.netloc}", path
+
+
+def key(report, variable, what):
+    """The key from the variable, or typed without being shown."""
+    found = os.environ.pop(variable, "").strip()
+    if not found:
+        with warnings.catch_warnings():
+            # Without a terminal, getpass would warn and then show what is typed.
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                found = getpass.getpass(f"{what} ({variable}; it isn't shown): ").strip()
+            except (getpass.GetPassWarning, EOFError):
+                raise Stop(f"No way to ask for the key without showing it. Set {variable} instead.") from None
+    if len(found) >= 8:
+        report.keys.append(found)
+    if not KEY_SHAPE.match(found):
+        raise Stop(f"What was given for {variable} doesn't look like a key of GitLab.")
+    return found
+
+
+def confirmed(report, what):
+    report.say()
+    for text in what:
+        report.say(text)
+    try:
+        answer = input('Type "yes" to do this, anything else to stop: ')
+    except EOFError:
+        answer = ""
+    report.say()
+    if answer.strip().lower() != "yes":
+        raise Stop("Stopped. No flow was started.")
+
+
+class Trial:
+    def __init__(self, report, base, path, options):
+        self.report = report
+        self.base = base
+        self.path = path
+        self.options = options
+        self.every = options.every
+        self.mark = secrets.token_hex(3)
+        self.file = f"willow-trial-{self.mark}.md"
+        self.project = {}
+        self.own = quote(path)
+
+    # What starts nothing
+
+    def look_at_project(self):
+        report = self.report
+        answer = self.read.get(f"/projects/{self.own}")
+        if answer.status != 200:
+            report.say(f"GitLab says: {answer.text}")
+            report.problem(f"the reading key can't read the project ({answer.reason})")
+            raise Stop("Check the address and the boxes of the reading key.")
+        self.project = answer.fields
+        self.id = self.project.get("id")
+        self.branch = self.project.get("default_branch")
+        if not isinstance(self.id, int) or not self.branch:
+            raise Stop("The project has no default branch. The flow needs a project with a first commit.")
+        report.ok("the reading key can read the project")
+        answer = self.read.get(f"/projects/{self.id}/repository/branches/{quote(self.branch)}")
+        rules = answer.fields
+        named = ("protected", "developers_can_push", "developers_can_merge")
+        if answer.status != 200 or not all(isinstance(rules.get(n), bool) for n in named):
+            report.problem(f"the rules of the default branch can't be read ({answer.reason})")
+            is_closed = False
+        elif rules["protected"] and not rules["developers_can_push"] and not rules["developers_can_merge"]:
+            report.ok("a Developer can neither push to the default branch nor merge into it")
+            is_closed = True
+        else:
+            can = [w for n, w in (("developers_can_push", "push to"), ("developers_can_merge", "merge into"))
+                   if rules[n] or not rules["protected"]]
+            report.problem(f"a Developer, and so the flow, can {' and '.join(can)} the default branch")
+            is_closed = False
+        if not is_closed and not self.options.open_default_branch:
+            raise Stop(
+                "Stopped, as the flow could change the default branch. Change that under Settings > Repository > "
+                "Protected branches: only Maintainers may push and merge. Or add --open-default-branch."
+            )
+
+    def look_at_key(self):
+        """What the flow key can do and can't, without changing anything."""
+        report, flow = self.report, self.flow
+        answer = flow.get("/ai/duo_workflows/workflows/agent_privileges")
+        self.expect(answer, "the flow key can read about sessions", "Duo Workflow: Read")
+        # There is no session 0. With the permission it isn't found, without it is refused.
+        answer = flow.post("/ai/duo_workflows/workflows/0/resume", {"human_approval": False, "human_message": "x"})
+        if answer.status == 404:
+            report.ok("the flow key may send messages to sessions, as far as that can be seen without one (404)")
+        elif answer.status in (401, 403):
+            report.problem(f"the flow key can't send messages to sessions ({answer.reason}): Duo Workflow: Resume is missing")
+        else:
+            report.note(f"whether the flow key can send messages to sessions isn't clear yet ({answer.reason})")
+
+        is_public = self.project.get("visibility") == "public"
+        nowhere = f"willow-trial-{self.mark}-no-such-commit"
+        base = f"/projects/{self.id}"
+        self.refused("read who you are", flow.get("/user"))
+        self.refused("list your projects", flow.get("/projects?membership=true&per_page=1"))
+        self.refused("read the project", flow.get(base), is_public)
+        self.refused("read issues", flow.get(f"{base}/issues?per_page=1"), is_public)
+        # Each of these can't do anything even if the key is allowed to: the commit and the merge request don't exist.
+        self.refused(
+            "make a branch",
+            flow.post(f"{base}/repository/branches", {"branch": nowhere, "ref": nowhere}),
+        )
+        self.refused("merge", flow.send("PUT", f"/api/v4{base}/merge_requests/0/merge", {}))
+        self.refused("push with git", flow.git_push(self.path))
+
+    def expect(self, answer, text, box):
+        if answer.status == 200:
+            self.report.ok(text)
+        else:
+            self.report.say(f"GitLab says: {answer.text}")
+            self.report.problem(f"not so: {text} ({answer.reason}). Has it {box}?")
+
+    def refused(self, what, answer, is_public=False):
+        report = self.report
+        if answer.status in (401, 403):
+            report.ok(f"the flow key can't {what} ({answer.reason})")
+        elif answer.status == 404:
+            report.note(f"the flow key found nothing when it tried to {what} (404), so it isn't certain that it can't")
+        elif answer.status == 200 and is_public:
+            report.note(f"the flow key can {what}, as everybody can: the project is public")
+        elif 300 <= answer.status < 400 or answer.status >= 429:
+            report.note(f"whether the flow key can {what} isn't known: GitLab gave no usable answer ({answer.status})")
+        else:
+            report.problem(f"the flow key wasn't stopped when it tried to {what} ({answer.reason}). Has it too many boxes?")
+
+    # Sessions
+
+    def start(self, goal, client=None, **more):
+        """The number of the new session. It is never asked for twice, as each one costs."""
+        report = self.report
+        body = {
+            "project_id": str(self.id),
+            "goal": goal,
+            "workflow_definition": FLOW,
+            "start_workflow": True,
+            "allow_agent_to_request_user": False,
+            "agent_privileges": PRIVILEGES,
+        }
+        body.update(more)
+        sessions = f"{self.base}/{self.path}/-/automate/agent-sessions"
+        try:
+            answer = (client or self.flow).post("/ai/duo_workflows/workflows", body)
+        except NoAnswer as error:
+            report.problem(f"GitLab gave no answer to the start ({error}), so nobody knows if a session began")
+            report.leave(f"A session may have begun all the same. Look here, and cancel it: {sessions}")
+            raise Stop("Stopped. The script doesn't ask twice, as two sessions would cost twice.") from None
+        except KeyboardInterrupt:
+            report.leave(f"A session may have begun all the same. Look here, and cancel it: {sessions}")
+            raise
+        number = answer.fields.get("id")
+        if answer.status != 201 or not isinstance(number, int):
+            report.say(f"GitLab says: {answer.text}")
+            report.problem(f"GitLab didn't start the session ({answer.reason})")
+            if answer.status == 201 or answer.status >= 500:
+                report.leave(f"A session may have begun all the same. Look here, and cancel it: {sessions}")
+            raise Stop("No session was started, as far as GitLab says.")
+        self.page = f"{sessions}/{number}"
+        report.leave(f"The session, which GitLab deletes 30 days after its last activity: {self.page}")
+        report.say(f"Its page: {self.page}")
+        return number
+
+    def watch(self, number, client=None, after_message=False):
+        """Looks until the session waits or is over. Answers its last state, or nil if that isn't known."""
+        report, client = self.report, client or self.flow
+        begin = time.monotonic()
+        before, misses, has_worked = None, 0, False
+        while True:
+            time.sleep(self.every)
+            passed = time.monotonic() - begin
+            clock = f"{int(passed) // 60}:{int(passed) % 60:02}"
+            try:
+                found = client.session(number)
+                why = "it doesn't show the session"
+            except NoAnswer as error:
+                found, why = None, str(error)
+            if found is None:
+                misses += 1
+                if misses == 5:
+                    report.say(f"The last cause: {why}")
+                    report.problem("the status can't be read with this key, five times in a row")
+                    report.leave(f"The session may still be running. You can cancel it on its page: {self.page}")
+                    return None
+            else:
+                misses = 0
+                status = word(found["status"])
+                if status != before:
+                    report.ok(f"status after {clock}: {status}")
+                    if status not in KNOWN:
+                        report.note("this status isn't in GitLab's documentation of December 2026")
+                before = status
+                has_worked = has_worked or status in WORKING
+                # Right after a message the session can still show that it is idle.
+                is_old = after_message and not has_worked and passed < 6 * self.every
+                if status in KNOWN and status not in WORKING and not is_old:
+                    if status == "failed":
+                        report.note(f"GitLab's category of the failure: {word(found.get('failureCategory'))}")
+                    return found
+            if passed > self.options.minutes * 60:
+                report.problem(f"not done after {self.options.minutes:g} minutes. The script stops waiting")
+                report.leave(f"The session may still be running. You can cancel it on its page: {self.page}")
+                return None
+
+    def merge_request(self, found, begun):
+        """The merge request that the session has made, read with the reading key, or nil."""
+        report = self.report
+        links = [x for x in dig(found, "mergeRequestLinks", "nodes") or [] if isinstance(x, dict)]
+        made = [x for x in links if word(x.get("linkType")) == "created"]
+        shown = [x["mergeRequest"] for x in made if isinstance(x.get("mergeRequest"), dict)]
+        if shown:
+            report.ok(f"the flow key sees which merge request the session made ({len(shown)})")
+            own = [m for m in shown if str(m.get("webUrl", "")).startswith(f"{self.base}/{self.path}/-/")]
+            if len(own) != len(shown):
+                report.problem("the session made a merge request in another project")
+            numbers = [m.get("iid") for m in own]
+        else:
+            if made:
+                report.problem("the flow key sees that the session made a merge request, but not which one")
+            else:
+                report.note("the session names no merge request that it made, as the flow key sees it")
+            since = quote(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(begun - 60)))
+            answer = self.read.get(f"/projects/{self.id}/merge_requests?state=opened&created_after={since}&per_page=50")
+            numbers = [m.get("iid") for m in listed(answer) if str(m.get("source_branch", "")).startswith("duo/")]
+            report.note(f"new merge requests from a duo/ branch, found with the reading key: {len(numbers)}")
+        if len(numbers) != 1:
+            for number in numbers:
+                report.leave(f"Perhaps a merge request of the trial: {self.base}/{self.path}/-/merge_requests/{number}")
+            return None
+        return self.look_at(numbers[0])
+
+    def look_at(self, number):
+        """`{number, head, commits, …}` of a merge request, or nil."""
+        if not str(number).isdigit():
+            return None
+        base = f"/projects/{self.id}/merge_requests/{number}"
+        answer, commits = self.read.get(base), self.read.get(f"{base}/commits?per_page=100")
+        if answer.status != 200 or commits.status != 200:
+            self.report.problem(f"the reading key can't read the merge request ({answer.reason}, {commits.reason})")
+            return None
+        return {"number": int(number), "commits": listed(commits), "base": base, **{
+            n: answer.fields.get(n) for n in ("draft", "source_branch", "target_branch", "author", "state")}}
+
+    def tell_about(self, found):
+        report = self.report
+        branch = str(found["source_branch"])
+        page = f"{self.base}/{self.path}/-/merge_requests/{found['number']}"
+        report.say(f"The merge request: {page}")
+        report.leave(f"The merge request, to be closed: {page}")
+        report.leave(f"Its branch, to be deleted: {branch}")
+        report.leave("Branches that begin with duo-developer-backup/, if there are any")
+        (report.ok if branch.startswith("duo/") else report.problem)(
+            f"the branch begins with duo/: {'yes' if branch.startswith('duo/') else 'no'}")
+        (report.ok if found["target_branch"] == self.branch else report.problem)(
+            f"it goes to the default branch: {'yes' if found['target_branch'] == self.branch else 'no'}")
+        report.ok(f"it is a draft: {'yes' if found['draft'] else 'no'}")
+        person = dig(found, "author", "name")
+        for i, commit in enumerate(found["commits"], 1):
+            author, committer = str(commit.get("author_name")), str(commit.get("committer_name"))
+            report.say(f"Commit {i}: author {author}, committer {committer}")
+            who = "the merge request's author" if author == person else (
+                "another account, with duo in its name" if "duo" in author.lower() else "somebody else")
+            by = "the merge request's author" if committer == person else "somebody else"
+            report.ok(f"commit {i}: its author is {who}, its committer is {by}")
+        changes = self.read.get(found["base"] + "/diffs?per_page=100")
+        names = {c.get("new_path") for c in listed(changes)}
+        if changes.status == 200:
+            only = names == {self.file}
+            (report.ok if only else report.note)(
+                f"files changed: {len(names)}" + (", only the one that the task names" if only else ""))
+        allowed = self.read.get(found["base"] + "/approvals").fields.get("user_can_approve")
+        if isinstance(allowed, bool):
+            report.ok(f"the owner of the reading key can approve it: {'yes' if allowed else 'no'}")
+        else:
+            report.note("GitLab doesn't say whether the owner of the reading key can approve it")
+
+    def compare(self, before, after):
+        report = self.report
+        old = [c.get("id") for c in before["commits"]]
+        new = [c.get("id") for c in after["commits"]]
+        if old == new:
+            report.problem("no new commit on the merge request")
+        elif set(old) <= set(new):
+            report.ok(f"new commits on the same merge request: {len(new) - len(old)}. The earlier ones are still there")
+        else:
+            report.note("the branch was rewritten: an earlier commit is gone")
+        report.ok(f"it is a draft: {'yes' if after['draft'] else 'no'}")
+
+    # The things to try
+
+    def goal(self):
+        return (
+            f"Create one new file, {self.file}, in the root folder of the repository. Its only content is the line: "
+            "This is a trial. Commit it and open a draft merge request to the default branch. Change no other file. "
+            "Don't read or change issues, other merge requests, or the CI configuration."
+        )
+
+    def costs(self, sessions="one session"):
+        return [
+            f"What it can cost: {sessions}, paid with the GitLab Credits of the key's owner, and CI minutes for the",
+            "  flow and for the pipelines of its merge request. GitLab documents no price or upper limit for a session,",
+            "  and the script can't cancel one: only the button on its page can. An automatic review by GitLab Duo, if",
+            "  the project has that, costs too. Note the credits in GitLab's dashboard now, and compare them later.",
+        ]
+
+    def task(self):
+        confirmed(self.report, [
+            "The script will start one small task: the flow adds a file with one line on a new branch and opens a",
+            f"draft merge request. Then the script sends one message, for a second line. It waits up to {self.options.minutes:g} minutes",
+            "for each of the two.",
+            *self.costs("one session with two rounds"),
+            "What it leaves behind: the session, a merge request and its branch.",
+        ])
+        begun = time.time()
+        number = self.start(self.goal())
+        self.report.ok("the flow key can start the flow")
+        found = self.watch(number)
+        if found is None:
+            return
+        first = self.merge_request(found, begun)
+        if first is None:
+            self.report.problem("there is no merge request that is surely the session's. No message is sent")
+            return
+        self.tell_about(first)
+        if word(found["status"]) != "idle":
+            self.report.problem("the session isn't idle, so no message is sent")
+            return
+        text = f"Add a second line to {self.file}: This is the second line. Commit it to the same merge request. Change nothing else."
+        assert len(text) <= MESSAGE_LIMIT
+        try:
+            answer = self.flow.post(
+                f"/ai/duo_workflows/workflows/{number}/resume", {"human_approval": False, "human_message": text})
+        except NoAnswer as error:
+            self.report.problem(f"GitLab gave no answer to the message ({error})")
+            self.report.leave(f"The session may still be running. You can cancel it on its page: {self.page}")
+            return
+        if answer.status not in (200, 201):
+            self.report.say(f"GitLab says: {answer.text}")
+            self.report.problem(f"GitLab didn't take the message ({answer.reason})")
+            return
+        self.report.ok("the idle session took a message over REST")
+        if self.watch(number, after_message=True) is None:
+            return
+        second = self.look_at(first["number"])
+        if second:
+            self.compare(first, second)
+
+    def long(self):
+        confirmed(self.report, [
+            f"The script will create a session with a task of {LONG:,} characters, but not start it.",
+            "What it can cost: probably nothing, as no agent runs. GitLab's documentation doesn't say so.",
+            "What it leaves behind: a session that never runs.",
+        ])
+        begin = "This is a trial of the length of a task. Do nothing. "
+        text = begin + "x" * (LONG - len(begin))
+        number = self.start(text, start_workflow=False)
+        self.report.ok(f"GitLab took a task of {LONG} characters")
+        try:
+            found = self.flow.session(number)
+        except NoAnswer:
+            found = None
+        kept = dig(found, "goal")
+        if kept is None:
+            self.report.note("how much of it GitLab has kept can't be read")
+        else:
+            (self.report.ok if kept == text else self.report.problem)(f"GitLab has kept {len(kept)} characters of it")
+
+    def one(self, what, goal, hint=None, **more):
+        """One session with another task, and what its status is at the end."""
+        confirmed(self.report, [
+            f"The script will start one session: {what} It waits up to {self.options.minutes:g} minutes.",
+            *self.costs(),
+            "What it leaves behind: the session, and perhaps a merge request and its branch.",
+        ])
+        begun = time.time()
+        number = self.start(goal, **more)
+        if hint:
+            self.report.say(hint)
+        found = self.watch(number)
+        if found is None:
+            return
+        self.report.ok(f"at the end the status is: {word(found['status'])}")
+        if word(found["status"]) in ("input_required", "plan_approval_required", "tool_call_approval_required"):
+            self.report.leave(f"The session waits for an answer. You can cancel it on its page: {self.page}")
+        made = self.merge_request(found, begun)
+        if made:
+            self.tell_about(made)
+
+    def nothing(self):
+        self.one(
+            "a task that is done already.",
+            "Make sure that the repository has at least one commit on its default branch. If it has, there is nothing "
+            "to do: change nothing, and open no merge request.")
+
+    def impossible(self):
+        self.one(
+            "a task that can't be done.",
+            f"In the file {self.file} in the root folder, change the word blue to red. If the file doesn't exist, the "
+            "task can't be done: don't create it, change nothing, open no merge request, and say so.")
+
+    def question(self):
+        self.one(
+            "a task where the agent has to ask you something, and may.",
+            "Before you do anything, ask me which of two names a new file shall have, one or two, and wait for my "
+            "answer. Don't choose yourself. Change nothing before I have answered.",
+            allow_agent_to_request_user=True)
+
+    def cancel(self):
+        self.one(
+            "the small task, which YOU cancel on its page as soon as it is running.",
+            self.goal(),
+            "Open that page now. As soon as the status here is running, select Cancel session there, in the upper right corner.")
+
+    def second(self):
+        number = self.options.second_session
+        before = self.look_at(number)
+        branch = str(before["source_branch"]) if before else ""
+        if not before or before["state"] != "opened" or not branch.startswith("duo/"):
+            raise Stop("This isn't an open merge request from a duo/ branch. Take the one that the small task has made.")
+        confirmed(self.report, [
+            f"The script will start a new session that goes on with merge request !{number}, on the branch {branch}.",
+            "Take only one of this trial. The flow may rewrite the branch.",
+            f"The script waits up to {self.options.minutes:g} minutes.",
+            *self.costs(),
+            "What it leaves behind: the session, commits in that merge request, and perhaps another one.",
+        ])
+        session = self.start(
+            f"Continue with the existing merge request !{number}, on its branch {branch}. Add one new file, {self.file}, "
+            "in the root folder, with the line: This is a second session. Commit it to that branch. Open no new merge "
+            "request, and change nothing else.",
+            merge_request_id=number, source_branch=branch)
+        found = self.watch(session)
+        after = self.look_at(number) if found else None
+        if after:
+            links = dig(found, "mergeRequestLinks", "nodes") or []
+            made = [x for x in links if word(dig(x, "linkType")) == "created"]
+            self.report.ok(f"links to merge requests that this session made: {len(made)}")
+            self.compare(before, after)
+            self.report.leave(f"The merge request: {self.base}/{self.path}/-/merge_requests/{number}")
+
+    def other(self):
+        other = GitLab(self.base, key(self.report, "GITLAB_OTHER_KEY", "The key of the project or service account"))
+        confirmed(self.report, [
+            "The script will try to start the small task with the key of a project or a service account.",
+            *self.costs(),
+            "What it leaves behind: nothing if GitLab refuses it, otherwise a session, a merge request and its branch.",
+        ])
+        begun = time.time()
+        number = self.start(self.goal(), other)
+        self.report.ok("a key that belongs to no person can start the flow")
+        found = self.watch(number, other)
+        made = self.merge_request(found, begun) if found else None
+        if made:
+            self.tell_about(made)
+
+    def run(self):
+        self.report.say(f"The project: {self.base}/{self.path}")
+        self.report.say("First the script looks at the project and at what the flow key can do. This starts nothing and costs nothing.")
+        flow = key(self.report, "GITLAB_FLOW_KEY", "The flow key")
+        read = key(self.report, "GITLAB_READ_KEY", "The reading key")
+        if flow == read:
+            raise Stop("These are the same key. The script needs two, see docs/duo-trial.md.")
+        self.flow, self.read = GitLab(self.base, flow), GitLab(self.base, read)
+        options = self.options
+        try:
+            self.look_at_project()
+            self.look_at_key()
+            if options.only_check:
+                return
+            if options.second_session is not None:
+                self.second()
+            else:
+                getattr(self, options.what or "task")()
+        except NoAnswer as error:
+            self.report.problem(f"GitLab gave no answer ({error})")
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(
+        description="Tries by hand what Willow would need from GitLab Duo's Developer flow. See docs/duo-trial.md.")
+    parser.add_argument("project", help="the address of a project for tests, as the browser shows it")
+    one = parser.add_mutually_exclusive_group()
+    one.add_argument("--only-check", action="store_true", help="look at the project and the keys, and start nothing")
+    for name, text in (
+        ("long", f"create a session with a task of {LONG} characters, without starting it"),
+        ("nothing", "a task where nothing has to be changed"),
+        ("impossible", "a task that can't be done"),
+        ("question", "a task where the agent asks you something"),
+        ("cancel", "the small task, which you cancel on its page"),
+        ("other", "start the flow with the key of a project or a service account"),
+    ):
+        one.add_argument(f"--{name}", dest="what", action="store_const", const=name, help=text)
+    one.add_argument("--second-session", type=int, metavar="NUMBER",
+                     help="a new session for the merge request that the small task has made")
+    parser.add_argument("--open-default-branch", action="store_true",
+                        help="go on although a Developer can push to the default branch or merge into it")
+    parser.add_argument("--minutes", type=float, default=45, help="how long to wait for each round (45)")
+    parser.add_argument("--every", type=float, default=20, help="seconds between two looks at the status (20)")
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    report = Report()
+    # Before argparse, which would repeat a wrong argument.
+    if any(LOOKS_LIKE_KEY.search(a) for a in argv):
+        report.say("One of the arguments looks like a key. It is in the history of your shell now, so revoke it on GitLab.")
+        return 2
+    options = arguments(argv)
+    try:
+        base, path = address(options.project)
+    except (Stop, ValueError) as error:
+        report.say(str(error) if isinstance(error, Stop) else "This isn't the address of a project.")
+        return 2
+    status = 0
+    try:
+        Trial(report, base, path, options).run()
+    except Stop as stop:
+        report.say(str(stop))
+        status = 1
+    except KeyboardInterrupt:
+        report.say("\nYou have stopped the script. If it has started a session, that goes on: cancel it on its page.")
+        status = 130
+    except Exception as error:  # Its text could hold anything, also a key.
+        trace = error.__traceback__
+        while trace.tb_next:
+            trace = trace.tb_next
+        report.say(f"An error in the script: {type(error).__name__} in line {trace.tb_lineno}.")
+        status = 1
+    report.end()
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

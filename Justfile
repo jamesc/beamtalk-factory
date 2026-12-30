@@ -51,6 +51,10 @@ check-permissions: build
 check-mcp-servers: build
     python3 scripts/check_mcp_servers.py
 
+# Test the script that tries GitLab Duo's Developer flow, with a stand-in for GitLab
+check-duo-trial:
+    python3 scripts/check_duo_trial.py
+
 # See that live pages work in a real browser. Needs Playwright
 check-live:
     cd live/example && beamtalk build && node browser.js
