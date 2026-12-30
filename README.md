@@ -456,7 +456,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
   with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
   with the exit check `issue` or `commits` format 24, with [a draft at first](docs/definition.md#a-draft-at-first) format 25, and with
-  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 30. Files of tasks that can [skip a stage](docs/definition.md#skipping-a-stage) have format 32. All
+  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 30. Files of tasks that can [skip a stage](docs/definition.md#skipping-a-stage) have format 33. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
@@ -465,7 +465,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [Willow asked whether to merge](#let-willow-merge), and what came of it, is in records of format 28, and that it merged
   [without your yes](#let-willow-merge) in records of format 31. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9]|3[0-2])' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9]|3[0-3])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task stops and needs you: look at the file, then
@@ -2371,7 +2371,52 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **Commands** such as `/merge` in a commit message are only text in the merge request: the service puts a `\` in front.
 - **The service merges only if you [let it](#let-willow-merge)**, and it never sets a merge request to merge by itself. If you do that, the task notices the merge.
 
-Issues on GitLab can't start tasks and aren't written to.
+- **Work items** can be [what a task is about](#a-task-about-a-work-item-on-gitlab). Nothing is written to them, and a label on one starts no task.
+
+#### A task about a work item on GitLab
+
+```bash
+willow start "#58"                      # if the definition has one repository
+willow start "group/project#58"
+willow start "https://gitlab.com/group/project/-/issues/58"
+```
+
+The service reads the title, the description and the comments, and each agent of the task gets them as text. No agent gets a login or a
+key for that. Your text can say more, such as `#58, but only the export`, and name up to five work items. The page of the task has the
+title with a link.
+
+**In your permissions file** the project needs an entry under `issues`, beside `linear` if you have that:
+
+```yaml
+issues:
+  gitlab.com:group/project: {}         # with the token of the same project under `push`
+  gitlab.example.com:group/other:      # a server of your own, with its entry in `codeForges`
+    token: GITLAB_READ_TOKEN           # the variable with a token for this
+    confidential: true                 # optional: agents get confidential ones and internal comments too
+```
+
+The file is read when the service starts, so restart the service after a change.
+
+- **The token** of `push` is enough. One that is for reading alone needs the scope `read_api` and has to see the project's work items and members.
+- **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
+- **Comments count** if their author has the role Developer or a higher one in the project. Others are left out, as are those of bots that `bots` of the
+  project under `push` doesn't list, and imported ones. If the title or the description is by somebody else, or may have been changed by them, agents are told
+  that with the name. If the work item was imported or cloned, GitLab doesn't say who wrote it, and agents are told that somebody unknown did.
+- **Confidential** work items aren't read without `confidential: true`, and internal comments are left out.
+- **It is read again** before each stage and each try. The full log keeps what the agents got.
+- **At most** 500 comments are read, the newest ones, and 20 people are looked up for each work item. Agents get 60,000 characters of it, the beginning and the end.
+- **If the text says nothing but the name**, and the entry is missing, there is no task, and the message has the line to add. If GitLab
+  refuses to show the work item later, the task needs you: correct the cause and try again.
+- **`#58` in a longer text** counts only if the project has an entry. Otherwise it is only text, as before.
+- **A definition without stages** gets no work items.
+
+To see what an agent would get, without a service or a task, run this in Willow's folder. It only reads:
+
+```bash
+bash scripts/try_git_lab_item.sh <permissions file> 'gitlab.com:group/project#58' GITLAB_TOKEN
+```
+
+It asks for the token of that variable. Leave out the name if the variable is set. This was built from GitLab's documentation and tested with a stand-in, not with a real token.
 
 #### An example on gitlab.com
 
