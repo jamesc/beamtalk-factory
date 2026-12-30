@@ -157,3 +157,5 @@ An agent that hadn't seen this document tried to break the rules. Its findings a
 2. **A passkey as an option,** later, and no condition for proposals? With it `willow start` and `willow approve` print a link. Suggestion: yes.
 3. **May Willow create issues in Linear with its own key?** Suggestion: yes, only from a confirmed proposal and only in the team in your permissions.
 4. **Is `docs/decisions.md` the right place for decisions?** Suggestion: yes. Changes to it always ask you.
+5. **May a small task be merged without any look by a person?** With BT-7461 and BT-7475 together it can, also one that a label started. The first draft of this design suggested no: at least the plan or the merge.
+   The answer passed on from the owner is yes, for small tasks, and rule 5 is written for that. The owner still has to confirm it here.
