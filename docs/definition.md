@@ -435,15 +435,18 @@ stage a way leaves out.
 |---|---|---|
 | `label: S` | when the stage has ended | the labels of the task's issue in Linear, with those that the stage proposes |
 | `changes: ["desktop/**"]` | when the stage has ended, and before each push | the files that the plan names, later those in the commits. One that fits is enough. The stage needs `checkAs: plan` |
-| `files: 5`, `lines: 100` | before each push | the commits of the task in Willow's own copy of the repository. Added and deleted lines count, tests too |
+| `files: 5`, `lines: 100` | before each push | the commits of the task in Willow's own copy of the repository, of all repositories together. Added and deleted lines count, tests too |
 
 - **All of it has to be true.** For "either this or that", write two ways.
 - **It also works the other way round:** two ways with `onlyIf` lead to a stage, and the last one, without `onlyIf`, skips it.
 - **If the stage turns out to be needed,** nothing is pushed: the change is larger than allowed, or it has files that would have led to the stage. The result of the stage
   that pushes is then `was-needed`, and its way says where the task goes. Let it lead to the skipped stage. Once the task has been there, the limits no longer count.
 - **A stage with `approvals` is only skipped if the operator allows it,** with [`withoutApproval`](../README.md#push-without-an-approval) in the permissions file. The smaller
-  numbers count. Without that line the way is closed, and the task goes to the stage. If your answer leads past the stage (`onlyAfter`), that is your approval, and no permission is needed.
-- **`willow check` refuses** a way that leaves out a stage with an approval and doesn't say so with `skips`.
+  numbers count. Without that line the way is closed, and the task goes to the stage.
+- **`willow check` refuses** a way that leaves out a stage with an approval before the push and doesn't say so with `skips`. It looks only at results with `onlyIf` or `skips` on one of their
+  ways. For all others the agent picks the result, as before: if one of them leads past an approval, nobody is asked and no limit counts.
+- **Your approval for a skipped stage** is a plain yes to a question in `onlyAfter`: *yes*, *approved* or a button that begins with *Yes*. The question says so. With other words, or if the stage needs
+  two people, the operator's limits count.
 - **What was skipped is recorded** in the full log before the task goes on: which stage, by which condition, the labels, the limits, and who decided. The task's page shows the stage as *skipped*, with the
   reason, and `willow status <task>` says it too. Each push adds the size that Willow measured.
 - **If one of the ways has `updateIssue`,** the others with the same result need the same one.

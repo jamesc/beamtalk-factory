@@ -9,17 +9,19 @@ typed Object subclass: WayRules
 
   /// `{field, why}` for each. `written` is the blueprint as it is in the file.
   class problemsIn: scope :: Scope at: written :: SpecNode -> List(Tuple(String, String)) =>
-    (self stagesIn: scope at: written) ++ (self commentsIn: scope at: written)
+    (self stagesIn: scope at: written inside: false) ++ (self commentsIn: scope at: written)
 
-  class stagesIn: scope :: Scope at: written :: SpecNode -> List(Tuple(String, String)) =>
+  class stagesIn: scope :: Scope
+      at: written :: SpecNode
+      inside: isInside :: Boolean -> List(Tuple(String, String)) =>
     scope stages flatMap: [:s :: Stage |
       here := FactoryCheck stage: s name in: written
       inner := s scope match: [
-        found :: Scope -> self stagesIn: found at: here;
+        found :: Scope -> self stagesIn: found at: here inside: true;
         _ -> #()
       ]
       (self updatesOf: s at: here) ++ (self signsOf: s at: here) ++ (self findingsOf: s at: here)
-        ++ (self conditionsOf: s in: scope at: here) ++ inner
+        ++ (self conditionsOf: s in: scope at: here inside: isInside) ++ inner
     ]
 
   /// Whether the stage in `here` has its results on its ways, and not in a table.
@@ -139,13 +141,14 @@ typed Object subclass: WayRules
   /// result has no condition, and that one of them has `skips`. `scope` is the one that `s` is in.
   class conditionsOf: s :: Stage
       in: scope :: Scope
-      at: here :: SpecNode -> List(Tuple(String, String)) =>
+      at: here :: SpecNode
+      inside: isInside :: Boolean -> List(Tuple(String, String)) =>
     all := self verdictsOf: s |> select: [:v :: StageVerdict | ChooseWay isFor: v]
     all flatMap: [:v :: StageVerdict |
       ways := ChooseWay waysOf: v
       whys := (ways flatMap: [:way :: StageVerdict |
         (self conditionOf: way at: s) ++ (self skipOf: way in: scope)
-          ++ (self hiddenIn: way among: ways at: s in: scope)
+          ++ (self hiddenIn: way among: ways at: s in: scope inside: isInside)
       ]
       )
       whys unique collect: [:why :: String | {"{here field}.to", "the result `{v name}`: {why}"}]
@@ -192,39 +195,64 @@ typed Object subclass: WayRules
       ]
       ifFalse: [#()]
 
-  /// Stages with an approval that can be avoided on `way`, but not on another one with the same
-  /// result, and that it doesn't name.
+  /// Stages with an approval that the work would come to before the push, that `way` can avoid, and
+  /// that it doesn't name. Another way with the same result can do so too: then each has to say it.
   class hiddenIn: way :: StageVerdict
       among: ways :: List(StageVerdict)
       at: s :: Stage
-      in: scope :: Scope -> List(String) =>
+      in: scope :: Scope
+      inside: isInside :: Boolean -> List(String) =>
+    pushing := (scope stages select: [:x :: Stage | self doesPush: x])
+      collect: [:x :: Stage | x name]
+    // What comes after a scope inside another one may push.
+    goals := isInside ifTrue: [pushing add: "end"] ifFalse: [pushing]
+    named := ways collect: [:w :: StageVerdict | w skips]
     asking := scope stages select: [:x :: Stage |
-      x name =/= way skips and: [x name =/= s name and: [(Approvals neededIn: x) > 0]]
-    ]
-    hidden := asking select: [:x :: Stage |
-      (self canEndFrom: way stage without: x name in: scope) and: [
-        ways anySatisfy: [:other :: StageVerdict |
-          (self canEndFrom: other stage without: x name in: scope) not
+      x name =/= way skips and: [
+        x name =/= s name and: [
+          (pushing includes: x name) not and: [
+            (Approvals neededIn: x) > 0 and: [
+              (named includes: x name)
+                or: [self canGetFrom: s name to: #(x name) without: pushing in: scope]
+            ]
+          ]
         ]
       ]
+    ]
+    hidden := asking select: [:x :: Stage |
+      self canGetFrom: (way stage ifNil: ["end"]) to: goals without: #(x name) in: scope
     ]
     hidden collect: [:x :: Stage |
       "its way to `{way stage}` also leaves out `{x name}`, which has an approval. A way can leave out one such stage, the one in `skips`"
     ]
 
-  /// Whether the work can get from the stage `from` to the end of `scope` and never come to `name`.
-  class canEndFrom: from :: String | Nil without: name :: String in: scope :: Scope -> Boolean =>
-    start := from ifNil: [^true]
-    start =:= "end" ifTrue: [^true]
-    start =:= name ifTrue: [^false]
+  /// Whether `s`, or a stage in it, pushes. `ResultRules` wants this result there.
+  class doesPush: s :: Stage -> Boolean =>
+    own := self verdictsOf: s |> anySatisfy: [:v :: StageVerdict | v name =:= "pushed"]
+    own or: [
+      s scope match: [
+        inner :: Scope -> inner stages anySatisfy: [:x :: Stage | self doesPush: x];
+        _ -> false
+      ]
+    ]
+
+  /// Whether the work can get from the stage `from` to one of `goals` and never come to one of
+  /// `closed` before.
+  class canGetFrom: from :: String
+      to: goals :: List(String)
+      without: closed :: List(String)
+      in: scope :: Scope -> Boolean =>
+    (goals includes: from) ifTrue: [^true]
+    (closed includes: from) ifTrue: [^false]
     seen :: List(String) := #()
-    open :: List(String) := #(start)
+    open :: List(String) := #(from)
     [open isNotEmpty] whileTrue: [
       seen := seen ++ open
       next := (scope stages select: [:x :: Stage | open includes: x name])
         flatMap: [:x :: Stage | StageWays after: x]
-      (next includes: "end") ifTrue: [^true]
-      open := next unique reject: [:each :: String | each =:= name or: [seen includes: each]]
+      (next anySatisfy: [:each :: String | goals includes: each]) ifTrue: [^true]
+      open := next unique
+        reject: [:each :: String | (closed includes: each) or: [seen includes: each]]
     ]
     false
 
