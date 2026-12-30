@@ -1391,6 +1391,9 @@ says so and goes on.
   take 10 minutes again. A failed command is a red verdict. If git finds a conflict or can't do it, the verdict is the one without `updateBranch`, until
   the host sees nothing to merge any more. Whatever is cut off is done again: the same two commits give the same merge. While a person is asked,
   or if each push asks, nothing is merged.
+- *The host's own rules.* `host-approvals` and `host-rules` ask the host what it still wants before a merge (`CodeForge wantsOf:token:`, `HostWants`), and only then.
+  What isn't known, such as a rule that a later GitHub or GitLab adds, counts as a rule that is missing. Only people can fulfil these, so none goes to an agent. Several entries
+  in `exitChecks` are looked at in their order in one wait: one counts once those before it hold, and after each push it begins with the first again.
 - *A draft at first.* With `draft: true` on the stage that pushes, the watch marks the pull request as ready (`CodeForge markReady:`) once `pipeline` and
   `no-conflict` hold and only later conditions are left. It is written down (`PullRequestReady`) and done once. A draft after that is a person's, and waits for them.
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
