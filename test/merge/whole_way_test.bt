@@ -1,0 +1,179 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// One task from its first push to a green `main` on GitLab: with the service's own `GitLab`, a
+/// `GitLabProject` in place of the server, and the real git.
+///
+/// The merge request is a draft until its pipeline has passed. GitLab Duo then finds something, the
+/// agent mends it, and Duo approves. A person approves on GitLab and says yes in Willow, which
+/// merges, and waits for the pipeline of `main`.
+MergeTaskCase subclass: WholeWayTest
+  field: project = nil
+  field: server = nil
+
+  class person => "FACTORY_TEST_WAY_OF_ANN"
+
+  class robot => "FACTORY_TEST_WAY_OF_THE_PROJECT"
+
+  setUp =>
+    ready := super setUp
+    System setEnv: self class person value: GitLabProject personToken
+    System setEnv: self class robot value: GitLabProject projectToken
+    made := GitLabProject spawnWith: #{#site => ready site ++ "/app.git", #needed => 1}
+    review := "          - \{waitFor: review, from: [GitLabDuo], timeout: 2h, otherwise: code}"
+    host := "          - \{waitFor: [host-approvals, host-rules], otherwise: code"
+    ready withProject: made
+      |> withServer: (GitLabProject serve: made)
+      |> withMore: "}\n{review}\n{host}"
+
+  tearDown =>
+    self.server stop
+    self.project stop
+    super tearDown
+
+  yaml =>
+    before := super yaml
+      replaceAll: "    name: app\n"
+      with: "    name: app\n    codeForge: gitlab.example.com\n"
+      |> replaceAll: "      prompt: Push it.\n"
+         with: "      prompt: Push it.\n      x-willow:\n        draft: true\n"
+      |> replaceAll: "\{stage: end, when: It is merged." with: "\{stage: main, when: It is merged."
+    before
+      ++ (FactoryTreeFixture lines: #(
+        "    main:", "      worker: watcher", "      prompt: Wait.",
+        "      x-willow: \{exitChecks: [\{waitFor: main-pipeline}]}", "      to: end"
+      )
+      )
+
+  tweak: s =>
+    FactoryTreeFixture
+      write: s root
+      file: "workers/watcher/worker.md"
+      text: "---\ndescription: d\nharness:\n  type: factory-wait\n---\nWaits.\n"
+    made := super tweak: s
+    // `super` wrote one for a repository on GitHub.
+    FactoryTreeFixture
+      write: s root
+      file: "workers/pusher/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "harness:", "  type: factory-push", "requiredRepos:",
+        "  - owner: acme", "    name: app", "    codeForge: gitlab.example.com", "---", "Pushes."
+      )
+      )
+    lab := SiteGitLab new: #{
+      #host => "gitlab.example.com",
+      #url => "http://127.0.0.1:{self.server port}/gitlab",
+      #site => self.site ++ "/app.git"
+    }
+    push := PushPermission new: (#{#ask => false} merge: self.allowed)
+    permissions := made permissions withPushes: #{"gitlab.example.com:acme/app" => push}
+      |> withCodeForges: #{"gitlab.example.com" => lab url}
+    made withForge: lab
+      |> withPermissions: permissions
+      |> withPullSettleMs: 0
+      |> withMainSettleMs: 200
+
+  /// The requests that wrote something, as `{account, what}`.
+  written =>
+    self.project log collect: [:entry |
+      {login, asked, _, _} := entry
+      {login, asked replaceAll: GitLabProject at with: ""}
+    ]
+
+  /// The accounts that asked for a review by Duo, in turn.
+  asking =>
+    self.project log select: [:entry |
+      {_, asked, given, _} := entry
+      (asked endsWith: "/notes")
+        and: [(given at: "body" ifAbsent: [""]) =:= "/request_review @GitLabDuo"]
+    ]
+      |> collect: [:entry |
+        {login, _, _, _} := entry
+        login
+      ]
+
+  /// The orders to merge.
+  sent =>
+    self.project log select: [:entry |
+      {_, asked, _, _} := entry
+      asked endsWith: "/merge"
+    ]
+      |> collect: [:entry |
+        {login, _, given, _} := entry
+        {login, given at: "sha"}
+      ]
+
+  duo: state =>
+    self.fx until: [(self.project reviewers at: "GitLabDuo" ifAbsent: [""]) =:= state]
+
+  /// All of it. `opener` is the account that pushes and merges.
+  walkAs: opener =>
+    project := self.project
+    before := project mainHead
+    self.fx := self start
+    id := self.fx start: "Do it"
+    // A draft, until its pipeline has passed.
+    self awaitSaid: "checks have no result yet" of: id
+    self assert: project isDraft
+    self assert: self asking equals: #()
+    project pipelineOf: "head" is: "success"
+    // Duo is asked, and finds something.
+    self duo: "review_started"
+    self deny: project isDraft
+    first := project head
+    project thread: "This name says nothing." by: "GitLabDuo"
+    project review: "GitLabDuo" is: "reviewed"
+    self.fx until: [project head =/= first]
+    #(mend) := self mending
+    self assert: (mend includesSubstring: "This name says nothing.")
+    second := project head
+    // The second review is good. The thread is dealt with, and a person approves.
+    project pipelineOf: "head" is: "success"
+    self duo: "review_started"
+    project review: "GitLabDuo" is: "approved"
+    self.fx until: [project openThreads isEmpty]
+    project want: 2
+    self awaitSaid: "1 of 2 approvals" of: id
+    self assert: (self.fx statusOf: id) needsYou
+    project review: "bob" is: "approved"
+    open := self askedAt: "approval" of: id
+    self assert: (open prompt includesSubstring: second)
+    self assert: self sent equals: #()
+    self answer: "yes" to: open of: id
+    // It is merged once, as it was approved, and `main` decides about the end.
+    self awaitSaid: "Waiting for the pipeline of main" of: id
+    self assert: self sent equals: #({opener, second})
+    self deny: project mainHead =:= before
+    self deny: (self.fx kinds: id) last =:= #TaskCompleted
+    project pipelineOf: "main" is: "success"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self shipped: id) equals: #("merged")
+
+  testWithTheTokenOfAPerson =>
+    self.allowed := self.allowed merge: #{
+      #token => self class person,
+      #bots => #("GitLabDuo"),
+      #requestReview => #allow,
+      #resolve => true
+    }
+    self walkAs: "ann"
+    self assert: self asking equals: #("ann", "ann")
+
+  /// GitLab begins no review for the account of a project's token, so a person's asks for it, and
+  /// does nothing else.
+  testWithTheTokenOfAProject =>
+    self.allowed := self.allowed merge: #{
+      #token => self class robot,
+      #bots => #("GitLabDuo"),
+      #requestReview => #allow,
+      #requestReviewWith => self class person,
+      #resolve => true
+    }
+    self walkAs: "project_1_bot_2f"
+    self assert: self asking equals: #("ann", "ann")
+    byAnn := self written select: [:pair |
+      {login, _} := pair
+      login =:= "ann"
+    ]
+    self assert: byAnn size equals: 2
