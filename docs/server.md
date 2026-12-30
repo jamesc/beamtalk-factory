@@ -209,6 +209,10 @@ takes the newest factory and the newest definition from `main`:
 3. It updates the tools: those that Beamtalk's `just ci-changed` needs, Claude Code and Codex.
 4. It takes the new definition, last, since that can need the newer factory. If the factory refuses it, the one before stays.
 
+**If you use a definition of your own** and its stages have `result: verdicts:`, that is the older form. It goes on working, and `update` takes it as it is.
+[The README shows the same stages in both forms](../README.md#older-form). Change it only after an `update` of the factory, as an older one refuses the new keys.
+Beamtalk's own definition needs nothing from you: `update` brings the new one.
+
 If the definition's example for the permissions has changed, it says so. Yours are never touched. If yours lack the two
 lines `keys` and `reads`, add them: `sudo willow-server check` shows them, ready to copy.
 
