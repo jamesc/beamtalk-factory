@@ -12,6 +12,7 @@
 ///
 /// **Who is heard.** Only what people wrote who may write to the repository, and bots that the
 /// operator lists. All else counts as if it weren't there, but the verdict says how much it was.
+/// The review of such a bot is waited for while it is under way, up to `reviewMs` after the push.
 ///
 /// **What an agent had already.** An open thread or a review is handed to an agent once. After
 /// that a person has to resolve it or to add something, or the service does, if the operator allows
@@ -31,6 +32,8 @@ typed Value subclass: PullVisit
   field: since :: Integer = 0
   /// How long to wait for a first check, before it counts as having none.
   field: settleMs :: Integer = 600000
+  /// How long to wait for the review of a bot.
+  field: reviewMs :: Integer = 1800000
   field: seen :: SeenAnswers = SeenAnswers new
   /// The commits that are known to have only added to the task's.
   field: added :: List(String) = #()
@@ -161,7 +164,14 @@ typed Value subclass: PullVisit
     talk := (self isFor: "review")
       ifTrue: [(self.push forge talkAt: self.pull url token: token) unwrap]
       ifFalse: [PullTalk new]
-    {heard, leftOut} := self heardIn: talk token: token
+    {heard, leftOut, advice} := self heardIn: talk token: token
+    late := self lateIn: talk
+    (late isNotEmpty and: [Time nowMs - self.since < self.reviewMs]) ifTrue: [
+      ^self waiting: "the review of {late join: ", "} is not finished yet"
+        |> withIsRunning: true
+        |> withLeftOut: leftOut
+        |> withAdvice: advice
+    ]
     threads := heard threads select: [:t :: PullThread | self isNew: (self keyOf: t)]
       |> take: PullVisit maxThreads
     reviews := heard reviews select: [:r :: PullComment | self isNew: (self keyOfReview: r)]
@@ -171,15 +181,16 @@ typed Value subclass: PullVisit
       (left isNil and: [found isBehind and: [(self isFor: "no-conflict") and: [self updates]]])
         ifTrue: [^self behind: found]
       (left isNil and: [self isForAll and: [found holds isNotEmpty]])
-        ifTrue: [^self waiting: (self holdsOf: found) |> withLeftOut: leftOut]
+        ifTrue: [^self waiting: (self holdsOf: found) |> withLeftOut: leftOut |> withAdvice: advice]
       left isNil ifTrue: [
         ^PullVerdict new: #{
           #result => #green,
-          #why => "{self.pull url} is green{self whatWasSeen}",
-          #leftOut => leftOut
+          #why => "{self.pull url} is green{self whatWasSeen}{self withoutReviewOf: late}",
+          #leftOut => leftOut,
+          #advice => advice
         }
       ]
-      ^self waiting: left what |> withTurn: left |> withLeftOut: leftOut
+      ^self waiting: left what |> withTurn: left |> withLeftOut: leftOut |> withAdvice: advice
     ]
     keys := (threads collect: [:t :: PullThread | self keyOf: t])
       ++ (reviews collect: [:r :: PullComment | self keyOfReview: r])
@@ -208,6 +219,7 @@ typed Value subclass: PullVisit
         #threads => (threads collect: [:t :: PullThread | self quoted: t]),
         #reviews => (reviews collect: [:r :: PullComment | self quotedComment: r]),
         #leftOut => leftOut,
+        #advice => advice,
         #handed => given
       }
 
@@ -280,20 +292,54 @@ typed Value subclass: PullVisit
 
   // --- Comments ---
 
-  /// `talk` with only what counts, and how many comments were left out.
-  heardIn: talk :: PullTalk token: token :: String -> Tuple(PullTalk, Integer) =>
+  /// `talk` with only what counts, how many comments were left out, and what the operator can do to
+  /// have those of the bots among them.
+  heardIn: talk :: PullTalk token: token :: String -> Tuple(PullTalk, Integer, String) =>
     said := (talk threads flatMap: [:t :: PullThread | t comments]) ++ talk reviews
     authors := (said collect: [:c :: PullComment | c author]) unique
     allowed := authors select: [:login | self isHeard: login token: token]
     heard := [:c :: PullComment | allowed includes: c author]
     threads := talk threads collect: [:t :: PullThread | t withComments: (t comments select: heard)]
       |> reject: [:t :: PullThread | t comments isEmpty]
-    {PullTalk threads: threads reviews: (talk reviews select: heard), (said reject: heard) size}
+    bots := authors select: [:login |
+      (PullComment new: #{#author => login}) isByBot and: [(allowed includes: login) not]
+    ]
+    {
+      talk withThreads: threads |> withReviews: (talk reviews select: heard),
+      (said reject: heard) size,
+      self adviceFor: bots
+    }
+
+  /// The entry with which the operator can add `bots`. No more than a few, and none whose name
+  /// could be anything but a login.
+  adviceFor: bots :: List(String) -> String =>
+    names := bots
+      select: [:login :: String | login matchesRegex: "^[A-Za-z0-9][A-Za-z0-9_.-]*\\[bot\\]\\z"]
+      |> take: 3
+    names isEmpty ifTrue: [^""]
+    all := (self.push permission bots ++ names) collect: [:login :: String | """{login}"""]
+    "To pass on what {names join: ", "} writes, put `bots: [{all join: ", "}]` into the entry of {self.push repository} under `push` in the permissions file, and restart the service"
+
+  /// Those that the operator lists whose review is under way. People take the time that they need.
+  lateIn: talk :: PullTalk -> List(String) =>
+    talk asked select: [:login :: String | self isListed: login]
+      |> collect: [:login :: String | PushOffer plain: login]
+
+  withoutReviewOf: late :: List(String) -> String =>
+    late isEmpty ifTrue: [^""]
+    " (without the review of {late join: ", "}, which did not come within {CheckStep timeText: self.reviewMs})"
+
+  /// On GitLab a name belongs to one account, bot or not, however it is written. On GitHub a person
+  /// can have the name of a bot.
+  isListed: login :: String -> Boolean =>
+    self.push forge terms isGitLab ifFalse: [^self.push permission bots includes: login]
+    bare := [:name :: String | (name replaceAll: "[bot]" with: "") lowercase]
+    self.push permission bots
+      anySatisfy: [:listed :: String | (bare value: listed) =:= (bare value: login)]
 
   isHeard: login :: String token: token :: String -> Boolean =>
     login isEmpty ifTrue: [^false]
-    (PullComment new: #{#author => login}) isByBot
-      ifTrue: [^self.push permission bots includes: login]
+    (PullComment new: #{#author => login}) isByBot ifTrue: [^self isListed: login]
     (self.push forge canWrite: login in: self.push repository token: token) unwrap
 
   /// What an agent gets of a thread is new if its last comment is.
