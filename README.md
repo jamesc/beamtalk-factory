@@ -291,7 +291,7 @@ for a few seconds.
 |---|---|---|
 | `FACTORY_ROOT` | the factory definition: the directory that has `factory.yaml` directly in it | none: required |
 | `FACTORY_LIST` | for [several repositories in one Willow](docs/factories.md): the file that names them, in place of `FACTORY_ROOT` and `FACTORY_PERMISSIONS` | none: one factory |
-| `FACTORY_DATA` | full log, working copies and what the definition [imports](#skills-from-other-repositories) | `.factory` |
+| `FACTORY_DATA` | full log, working copies, the service's own log and what the definition [imports](#skills-from-other-repositories) | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | tries or resumes in a row without a finished step before a task stops and needs you | 3 |
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it stops and needs you, in case it is looping; a retry allows as many again | 50 |
