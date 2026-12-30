@@ -440,7 +440,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   those of tasks that wait for their pull request format 5. Files of tasks with
   [entry checks](#checks-before-a-stage-begins) have format 10, and those of tasks whose stages have a
   `result` format 12. Files of tasks whose stages wait for a part of the pull request only have format 16, those with
-  [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, and with `startTask` format 19. All
+  [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
+  and with `updateBranch` format 20. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
@@ -1635,6 +1636,8 @@ agent gets the failed checks with the end of their logs, the open threads with f
 reviews. What it commits is pushed to the same pull request, with your question before the push if you have
 that, and then the task waits again.
 
+- **If only the target branch has moved on**, Willow can merge it into the pull request without an agent. That takes
+  [`updateBranch`](docs/definition.md#when-the-main-branch-has-moved-on) in the definition.
 - **After three times in a row** without green the task stops and needs you, and also if nothing came of it within `timeout`.
   `willow retry` looks again first.
 - **If you merge it**, the stage is over. If you close it, the task stops and needs you. The service never merges.

@@ -17,6 +17,11 @@
 /// that a person has to resolve it or to add something, or the service does, if the operator allows
 /// it and there is a newer commit.
 ///
+/// **A target branch that has moved on.** If the host reports a conflict, git may still merge the
+/// two, as it sees more than some hosts. So the service tries that first, if the definition has
+/// `updateBranch`. If the host only wants an up-to-date branch, it waits until all else is green:
+/// each merge begins the pipeline anew.
+///
 /// **What it writes.** Nothing, except what `PushPermission rerun` and `resolve` allow, and that
 /// only with `mayWrite`.
 typed Value subclass: PullVisit
@@ -37,6 +42,10 @@ typed Value subclass: PullVisit
   field: next :: String = ""
   /// Which of `PullRequestCheck conditions` count.
   field: waitFor :: List(String) = PullRequestCheck conditions
+  /// Whether the service may merge the target branch by itself, and the last such merge that it
+  /// could not do, or nil. That counts until the host sees nothing to merge any more.
+  field: mayUpdate :: Boolean = false
+  field: refused :: PullUpdate | Nil = nil
 
   /// So many logs, threads and reviews an agent gets at once, and so much of each comment.
   class maxLogs -> Integer => 5
@@ -84,7 +93,42 @@ typed Value subclass: PullVisit
       ]
       here := self withAdded: (self.added add: found commit)
     ]
-    {here judgeOpen: found isOurs: isOurs token: token, here}
+    isUpToDate := found conflict =:= #no and: [found isBehind not]
+    {
+      here judgeOpen: found isOurs: isOurs token: token,
+      isUpToDate ifTrue: [here withRefused: nil] ifFalse: [here]
+    }
+
+  /// Whether the service is to merge the target branch now.
+  updates -> Boolean =>
+    self.mayWrite and: [self.mayUpdate and: [self.refused isNil]]
+
+  behind: found :: PullLook -> PullVerdict =>
+    isInConflict := found conflict =:= #yes
+    base := PushOffer plain: found base
+    what := isInConflict
+      ifTrue: ["is in conflict with {base}"]
+      ifFalse: ["has to be up to date with {base} before it is merged"]
+    PullVerdict new: #{
+      #result => #behind,
+      #why => "{self.pull url} {what}",
+      #update => (PullUpdate new: #{
+        #url => self.pull url,
+        #base => found base,
+        #isInConflict => isInConflict
+      }
+      )
+    }
+
+  /// What the host still wants, and why the service can't do its part of that.
+  holdsOf: found :: PullLook -> String =>
+    self.refused match: [
+      update :: PullUpdate ->
+        found isBehind
+          ifTrue: ["{found holds}. The service can't merge {update base} into it: {update why}"]
+          ifFalse: [found holds];
+      _ -> found holds
+    ]
 
   isFor: condition :: String -> Boolean => self.waitFor includes: condition
 
@@ -95,6 +139,7 @@ typed Value subclass: PullVisit
     hasPipeline := self isFor: "pipeline"
     checks := hasPipeline ifTrue: [found checks] ifFalse: [#()]
     isInTheWay := (self isFor: "no-conflict") or: [hasPipeline and: [checks isEmpty]]
+    (isInTheWay and: [found conflict =:= #yes and: [self updates]]) ifTrue: [^self behind: found]
     (isInTheWay and: [found conflict =:= #yes]) ifTrue: [
       ^self
         red: "is in conflict with {PushOffer plain: found base}"
@@ -123,8 +168,10 @@ typed Value subclass: PullVisit
       |> take: PullVisit maxThreads
     (failed isEmpty and: [threads isEmpty and: [reviews isEmpty]]) ifTrue: [
       left := self leftOf: heard at: found commit token: token
+      (left isNil and: [found isBehind and: [(self isFor: "no-conflict") and: [self updates]]])
+        ifTrue: [^self behind: found]
       (left isNil and: [self isForAll and: [found holds isNotEmpty]])
-        ifTrue: [^self waiting: found holds |> withLeftOut: leftOut]
+        ifTrue: [^self waiting: (self holdsOf: found) |> withLeftOut: leftOut]
       left isNil ifTrue: [
         ^PullVerdict new: #{
           #result => #green,

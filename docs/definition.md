@@ -117,6 +117,7 @@ blueprint:
           - waitFor: [pipeline, review, no-conflict]
             otherwise: build
             timeout: 72h
+            updateBranch: just build
 ```
 
 `publisher` has the harness `factory-push`. What it may push to, and whether you are asked before, is in the
@@ -186,6 +187,22 @@ What isn't named isn't looked at, and no agent hears of it. If the pull request 
 
 If something is wrong, the task goes to `otherwise`, and the agent there gets what was found. After the third time in a row, or when `timeout` is over, the
 task needs you.
+
+#### When the main branch has moved on
+
+`updateBranch` is a command. With it, Willow merges the main branch into the pull request itself, runs the command on that and pushes it, and the pipeline
+does the rest. No agent starts. Without `updateBranch` an agent does the merge, and all checks of its stage run again.
+
+- **When:** at once if the host reports a conflict and git can still merge the two. If the host only wants an up-to-date branch before a merge, once all
+  else in `waitFor` is right. It isn't done just because main has moved on.
+- **Which command:** a short one, such as the build. Write `updateBranch: {run: just build, in: app, timeout: 10m}` if it needs more, as in `exitChecks`. It
+  runs with the rights of the agent of the stage in `otherwise`, so it has to be among that agent's `commands` in the permissions file.
+- **If there is a real conflict, or the command fails,** the task goes to `otherwise` as before. After a failed command the agent gets its
+  output, and its working copy has the merge.
+- **If you are asked before each push** (`ask: true` in the permissions file), Willow doesn't do it, as it would be a push without your yes.
+- It takes git 2.38 or newer on the service's machine. With an older one the agent does the merge.
+
+You can press the host's own button for this at any time. The task then takes over that commit.
 
 ### Approvals
 
