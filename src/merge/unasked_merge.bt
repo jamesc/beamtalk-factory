@@ -1,0 +1,172 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// UnaskedMerge — decides whether the service may merge a pull request though no person has said
+/// yes to that. See "Without a yes" in `docs/merging.md`.
+///
+/// Both sides have to want it: the operator with `withoutApproval` under `merge` in the
+/// permissions file, and the definition by having no approval between the push and the merge.
+///
+/// It looks at everything once more and for the commit that is merged, whatever the definition
+/// waits for. What it can't be sure of is a reason to ask a person, never one to merge.
+typed Value subclass: UnaskedMerge
+  field: step :: MergeStep
+  /// The pull request as the job has just seen it, with checks that are over and have passed.
+  field: now :: MergeQuestion
+
+  /// A review that has begun is waited for so long before a person is asked, in milliseconds.
+  class patienceMs -> Integer => 1800000
+
+  /// Longer than any task. A review that doesn't come must not count as one that is over.
+  class never -> Integer => 1000000000000
+
+  /// Whether `step` can do without a yes at all.
+  class isFor: step :: MergeStep -> Boolean =>
+    permission := step push permission merge
+    permission notNil
+      and: [permission withoutApproval and: [step approved isNil and: [step trust why isEmpty]]]
+
+  /// The grounds in the data of a `MergeDecided`, as one text.
+  class groundsIn: data :: Dictionary -> String =>
+    (data at: "grounds" ifAbsent: [#()]) match: [
+      all :: List -> all join: "; ";
+      _ -> ""
+    ]
+
+  /// `{#merge, grounds}`, or what `MergeTaskJob run:` answers: `{#ask, question}` or
+  /// `{#waits, why, isForPerson}`.
+  outcome: token :: String -> Tuple =>
+    self.now commit =:= self.step pull commit ifFalse: [
+      ^self ask: "commit {self short} was not pushed by this task, and no agent has reviewed it"
+    ]
+    reviewers := self.step trust reviewers
+    reviewers isEmpty ifTrue: [
+      ^self ask: "no stage of the task has reviewed commit {self short} with nothing left to fix"
+    ]
+    early := self pullProblem
+    early isNil ifFalse: [^early]
+    {held, main} := self mainProblem: token
+    held isNil ifFalse: [^held]
+    {problem, files} := self filesProblem: token
+    problem isNil ifFalse: [^self ask: problem]
+    // The host says who wants changes, and not who has reviewed this commit and found it good. So
+    // a review that is expected and never came would look like a good one.
+    // TODO(BT-7516): ask only if that review isn't there.
+    isExpected := self.step trust awaitsReview or: [self.step push permission bots isNotEmpty]
+    isExpected ifTrue: [
+      ^self ask: "a review on {self.step push forge terms title} is expected, and Willow can't tell yet whether it came"
+    ]
+    // The two before took a while, and somebody may have objected meanwhile.
+    late := self pullProblem
+    late isNil ifFalse: [^late]
+    title := self.step push forge terms title
+    {
+      #merge,
+      #(
+        "its checks have passed, no review thread is open, and the rules of {title} are met",
+        "stage {(reviewers collect: [:n :: String | "`{n}`"]) join: ", "} found nothing to fix in this commit, and the foreman accepted that",
+        files,
+        main
+      )
+    }
+
+  short -> String => self.now commit take: 12
+
+  ask: why :: String -> Tuple => {#ask, self.now asked: why}
+
+  /// What is wrong with the pull request itself, or nil. It looks at all that a definition can wait
+  /// for, and writes nothing.
+  pullProblem -> Tuple | Nil =>
+    visit := PullVisit new: #{
+      #push => self.step push,
+      #pull => self.step pull,
+      #since => self.step sight since,
+      #settleMs => self.step settleMs,
+      #reviewMs => UnaskedMerge never,
+      #seen => self.step sight answers,
+      #mayWrite => false,
+      #handsOver => false,
+      #waitFor => PullRequestCheck all
+    }
+    {verdict, _} := visit look
+    url := self.now url
+    result := verdict result
+    result =:= #green ifTrue: [
+      seen := verdict seen at: url ifAbsent: [#{}]
+      isSame := (seen at: "commit" ifAbsent: [""]) =:= self.now commit
+        and: [(seen at: "base" ifAbsent: [""]) =:= self.now base]
+      isSame ifFalse: [^{#waits, "{url} was changed just now", false}]
+      ^verdict leftOut =:= 0
+        ifTrue: [nil]
+        ifFalse: [self ask: "there are comments that nobody has dealt with: {verdict line}"]
+    ]
+    result =:= #red ifTrue: [^self ask: verdict why]
+    result =:= #waiting ifFalse: [^{#waits, verdict why, false}]
+    verdict turn isNil ifFalse: [^{#waits, verdict line, true}]
+    self waitFor: verdict why
+
+  /// For a while. Then a person is asked.
+  waitFor: why :: String -> Tuple =>
+    isLate := Time nowMs - self.step sight since > self patience
+    isLate ifTrue: [self ask: why] ifFalse: [{#waits, why, false}]
+
+  patience -> Integer => UnaskedMerge patienceMs max: self.step settleMs
+
+  /// `{why, ground}`, one of which is nil or "". The list counts as it is now, for all that the
+  /// pull request brings into the target branch.
+  filesProblem: token :: String -> Tuple(String | Nil, String) =>
+    push := self.step push
+    clone := push cloneFor: token
+    looked := [clone changesAt: self.now commit] ensure: [clone remove]
+    {branch, files} := looked match: [
+      Result ok: found -> found;
+      Result error: e -> [
+        (e kind =:= #argument_error or: [PushRefusal isMendable: e]) ifFalse: [e signal]
+        ^{"its files can't be looked at: {e hint ifNil: [e message]}", ""}
+      ] value
+    ]
+    branch =:= self.now base ifFalse: [
+      ^{
+        "it goes to {PushOffer plain: self.now base}, not to the default branch {PushOffer plain: branch}",
+        ""
+      }
+    ]
+    named := files select: [:f :: PushedFile | push permission needsPerson: f path]
+    open := (named reject: [:f :: PushedFile | self.step trust allows: f])
+      collect: [:f :: PushedFile | f path]
+      |> unique
+      |> sort
+    open isEmpty ifFalse: [
+      shown := (open take: 10) collect: [:path :: String | PushOffer plain: path]
+      more := open size > 10 ifTrue: [" and {open size - 10} more"] ifFalse: [""]
+      ^{
+        "it changes files that 'askFor' names in the operator's permissions, and nobody has said yes to them as they are now: {shown join: ", "}{more}",
+        ""
+      }
+    ]
+    {
+      nil,
+      named isEmpty
+        ifTrue: ["it changes no file that 'askFor' names"]
+        ifFalse: ["a person has said yes to its files that 'askFor' names"]
+    }
+
+  /// `{outcome, ground}` as above. A branch that is red gets nothing more before it is green again
+  /// or a person says yes.
+  mainProblem: token :: String -> Tuple(Tuple | Nil, String) =>
+    push := self.step push
+    base := PushOffer plain: self.now base
+    {look, _} := (push forge
+      mainNow: self.now base
+      in: push repository
+      token: token
+      seen: SeenAnswers new
+    ) unwrap
+    at := look commit take: 12
+    look state matchExhaustive: [
+      #passed -> {nil, "the last pipeline of {base} has passed, at {at}"};
+      #none -> {nil, "none of the last commits of {base} has a pipeline"};
+      #running -> {self waitFor: "no pipeline of {base} has said yet that all is well there", ""};
+      #cancelled -> {self ask: "no pipeline of {base} has ended lately", ""};
+      #failed -> {self ask: "{base} is red: its last pipeline failed at {at}", ""}
+    ]

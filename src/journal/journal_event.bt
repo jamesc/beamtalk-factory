@@ -9,12 +9,12 @@ type JournalKind =
   | #unknown | #TaskCreated | #StageEntered | #RunEntered | #RunStarted | #RunTurnCompleted
   | #TurnCut | #CheckStarted | #CheckEnded | #EntryChecksSkipped | #ResultChecked | #IssuesRead
   | #IssueNoted | #ImagesChosen | #PullRequestAwaited | #PullRequestUpdated | #PullRequestReady
-  | #PullRequestChecked | #StageCompleted | #TransitionChosen | #GateOpened | #GateAnswered
-  | #InstructionGiven | #InstructionPassedOn | #InstructionHandedOver | #InstructionRead
-  | #QuestionAsked | #QuestionPassedOn | #QuestionAnswered | #StopAsked | #StopEnded | #WentBack
-  | #TokensAllowed | #DependencyFound | #TaskStarted | #MissionCreated | #MissionTaskStarted
-  | #MissionTaskEnded | #MissionStepAsked | #MissionAsked | #MissionAnswered | #MissionPaused
-  | #MissionResumed | #MissionCancelling | EndKind
+  | #MergeDecided | #PullRequestChecked | #StageCompleted | #TransitionChosen | #GateOpened
+  | #GateAnswered | #InstructionGiven | #InstructionPassedOn | #InstructionHandedOver
+  | #InstructionRead | #QuestionAsked | #QuestionPassedOn | #QuestionAnswered | #StopAsked
+  | #StopEnded | #WentBack | #TokensAllowed | #DependencyFound | #TaskStarted | #MissionCreated
+  | #MissionTaskStarted | #MissionTaskEnded | #MissionStepAsked | #MissionAsked | #MissionAnswered
+  | #MissionPaused | #MissionResumed | #MissionCancelling | EndKind
 
 /// One record in a task's journal.
 ///
@@ -127,9 +127,14 @@ typed Value subclass: JournalEvent
   /// - 29: tasks whose blueprint has stages that share a conversation, see `BlueprintCodec
   ///   hasSession:`. An older build would begin a new one each time.
   ///
+  /// - 30: the start of a stage in which the service waits for the pull request. An older build
+  ///   would look for an agent there.
+  ///
+  /// - 31: the decision to merge without a person's yes, and on what grounds; see `UnaskedMerge`.
+  ///
   /// A file has the format of its first record. Only records that need a newer one have that,
-  /// so a file can have some of format 6 to 15, and of 19 to 28, among others.
-  class currentVersion -> Integer => 29
+  /// so a file can have some of format 6 to 15, 23, 26 to 28, 30 and 31 among others.
+  class currentVersion -> Integer => 31
 
   /// Required `data` keys for each event kind.
   class schema -> Dictionary(JournalKind, List(String)) =>
@@ -150,6 +155,7 @@ typed Value subclass: JournalEvent
       #PullRequestAwaited => #("stage", "pullRequests"),
       #PullRequestUpdated => #("stage", "pullRequest", "commit", "base", "run"),
       #PullRequestReady => #("stage", "pullRequest"),
+      #MergeDecided => #("stage", "url", "commit", "base", "grounds"),
       #PullRequestChecked => #("stage", "result", "why"),
       #StageCompleted => #("stage", "outputs"),
       #TransitionChosen => #("from", "to", "reason"),
@@ -221,6 +227,12 @@ typed Value subclass: JournalEvent
       attempt: attempt :: Integer
       mode: mode :: StageMode | #service -> JournalEvent =>
     self kind: #StageEntered data: #{"stage" => stage, "attempt" => attempt, "mode" => mode}
+
+  /// The service itself waits for the pull request in it.
+  class waitEntered: stage :: String attempt: attempt :: Integer -> JournalEvent =>
+    self
+      kind: #StageEntered
+      data: #{"stage" => stage, "attempt" => attempt, "mode" => #service, "waits" => true}
 
   /// An agent of the worker that drives a scope is about to start with a new
   /// session. `scope` names the session it stands for; see `SendTurn`.
@@ -316,11 +328,12 @@ typed Value subclass: JournalEvent
     base := self pullRequestAwaited: stage urls: urls
     base withData: (base data at: "main" put: true)
 
-  /// While it waits, the service has merged the target branch `base` into that of `url` and pushed
-  /// that as `commit`, after the command `run` has passed on it.
+  /// While it waits, the service has merged the target branch `base` into that of `url`, whose last
+  /// commit was `head`, and pushed that as `commit`, after the command `run` has passed on it.
   class pullRequestUpdated: stage :: String
       url: url :: String
       commit: commit :: String
+      onto: head :: String
       base: base :: String
       run: command :: String -> JournalEvent =>
     self
@@ -329,6 +342,7 @@ typed Value subclass: JournalEvent
         "stage" => stage,
         "pullRequest" => url,
         "commit" => commit,
+        "head" => head,
         "base" => base,
         "run" => command
       }
@@ -336,6 +350,13 @@ typed Value subclass: JournalEvent
   /// While it waits, the service has marked `url` as ready, which was a draft until then.
   class pullRequestReady: stage :: String url: url :: String -> JournalEvent =>
     self kind: #PullRequestReady data: #{"stage" => stage, "pullRequest" => url}
+
+  /// The service is about to merge though nobody has said yes to that, on these `grounds`. See
+  /// `UnaskedMerge`.
+  class mergeDecided: stage :: String
+      of: merge :: MergeQuestion
+      on: grounds :: List(String) -> JournalEvent =>
+    self kind: #MergeDecided data: (merge data merge: #{"stage" => stage, "grounds" => grounds})
 
   /// What came of it; see `PullVerdict`, whose other fields are in `more`.
   class pullRequestChecked: stage :: String
@@ -561,6 +582,14 @@ typed Value subclass: JournalEvent
       ifTrue: [self taskCancelled: "cancelled with its mission"]
       ifFalse: [(self taskCancelled: "cancelled by a person") by: asker]
 
+  /// The same if an order to merge may have been carried out, but the host didn't say so.
+  class taskCancelledBy: asker :: Asker | Nil unsureOf: urls :: String -> JournalEvent =>
+    known := self taskCancelledBy: asker
+    known withData: (known data
+      at: "reason"
+      put: "{known data at: "reason"}. It isn't known whether {urls} is merged. Look there"
+    )
+
   /// An unstamped event of `kind`; raises `argument_error` if `data` does not
   /// fit the kind.
   ///
@@ -602,6 +631,7 @@ typed Value subclass: JournalEvent
       #InstructionHandedOver -> 23;
       #InstructionRead -> 23;
       #PullRequestReady -> 25;
+      #MergeDecided -> 31;
       #GateOpened -> (data includesKey: "ownMerge") ifTrue: [28] ifFalse: [1];
       #StageCompleted -> (self hasMerge: data) ifTrue: [28] ifFalse: [1];
       _ -> self versionFor: data
@@ -615,6 +645,7 @@ typed Value subclass: JournalEvent
 
   /// The oldest format that has what is in `data`.
   class versionFor: data :: Dictionary(String, JsonValue) -> Integer =>
+    (data includesKey: "waits") ifTrue: [^30]
     blueprint := data at: "blueprint" ifAbsent: [^1]
     (BlueprintCodec hasSession: blueprint) ifTrue: [^29]
     (BlueprintCodec hasDraft: blueprint) ifTrue: [^25]

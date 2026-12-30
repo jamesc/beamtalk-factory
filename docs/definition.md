@@ -327,6 +327,34 @@ pipeline fails.
 - GitHub has no drafts in private repositories of some plans. There the pull request is ready from the beginning.
 - A stage has to wait for the pull request with `waitFor`, or nobody would mark it.
 
+#### A stage that only waits
+
+The wait can be a stage of its own, whose worker has the harness `factory-wait`. Willow waits there itself: no agent works and no slot is taken. So the
+work goes back as often as needed before the next stage looks at it, and a reviewer sees only what is green.
+
+```yaml
+    ready:
+      worker: watcher
+      prompt: Wait until the pull request is ready.
+      x-willow:
+        exitChecks:
+          - waitFor: [pipeline, no-conflict]
+            otherwise: build
+      to:
+        - stage: verify
+          when: The pull request is green.
+        - stage: build
+          when: Something has to be fixed.
+```
+
+- **The way on:** nobody chooses it. Each entry needs an `otherwise`, and `to` needs exactly one other way, for when all is green.
+- **A failed check** sends the work back 10 minutes after it was first seen, or sooner if all checks are over. So two failures that come close together cost one round.
+  The agent also hears which checks had no result yet. In a stage with an agent, Willow waits until all checks are over.
+  If the service restarts meanwhile, the 10 minutes begin again.
+- **The third time in a row** without green the task waits for you, as in any other stage.
+- **An instruction** that you give meanwhile goes to the next agent.
+- The stage has no gates, approvals, results or other checks.
+
 #### When the main branch has moved on
 
 `updateBranch` is a command. With it, Willow merges the main branch into the pull request itself, runs the command on that and pushes it, and the pipeline
@@ -437,6 +465,10 @@ Without this you merge yourself, and Willow notices it. To have Willow do it aft
 - **The rules of GitHub or GitLab hold.** If an approval or a check is missing there, Willow says which and waits. It never uses a right to pass them by.
 - **With a conflict** the result is `not-merged`, and so it is if you say no. After what the agent changes you are asked again.
 - **You can still merge yourself** at any time. Willow never merges twice.
+
+**Without your yes:** leave out the approval between the push and the merge, and have the operator allow it with [`withoutApproval`](../README.md#let-willow-merge). Both are needed. If
+one is missing, Willow asks. It also asks if anything isn't as it should be, and says what: see the list there. So give the definition a stage with `checkAs: findings` between the push and
+the merge, leave `review` out of `waitFor`, as Willow can't tell yet whether a review came and so asks, and let the stage after the merge [wait for the main branch](#after-the-merge) with `waitFor: main-pipeline`.
 - **A merge queue or a merge train** isn't used. Willow asks you to put the pull request there, and goes on once it is merged.
 - **A task with several pull requests** leaves the merges to you.
 

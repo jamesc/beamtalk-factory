@@ -9,6 +9,8 @@
 ///
 /// The token never gets into this actor's state or a message.
 typed Actor subclass: MergeTaskJob
+  /// Who says as the last thing whether the order may go out, or nil in a test of the job alone.
+  state: task :: Task | Nil = nil
 
   /// Answers `{outcome, sight}`, the second for the `MergeStep` of the next try. The outcome is one
   /// of
@@ -17,7 +19,8 @@ typed Actor subclass: MergeTaskJob
   /// - `{#ask, question}`: a person has to say yes to what it has now;
   /// - `{#returned, why}`: it is in conflict, so an agent has to change something first;
   /// - `{#held, why, action}`: a person has to do something before it makes sense to ask again;
-  /// - `{#waits, why, isForPerson}`: it can't be merged now. Ask again later.
+  /// - `{#waits, why, isForPerson}`: it can't be merged now. Ask again later;
+  /// - `{#stopped}`: a person wants the task to stop, so nothing was merged.
   ///
   /// The `hint` of an error says why nobody could say anything.
   run: steps :: List(MergeStep) -> Tuple =>
@@ -71,12 +74,13 @@ typed Actor subclass: MergeTaskJob
     token := (SecretResolver resolve: step push permission token) unwrap
     url := step pull url
     look state =:= #merged ifTrue: [
-      self tidy: step token: token
+      step onlyLooks ifFalse: [self tidy: step token: token]
       ^{#merged, url}
     ]
     look state =:= #closed ifTrue: [
       ^{#waits, "{url} was closed without being merged. Open it again, or cancel the task", true}
     ]
+    step onlyLooks ifTrue: [^{#stopped}]
     permission := step push permission merge
     permission isNil ifTrue: [
       ^{
@@ -88,12 +92,45 @@ typed Actor subclass: MergeTaskJob
     now := MergeQuestion new: #{#url => url, #commit => look commit, #base => look base}
     (look commit isEmpty or: [look base isEmpty])
       ifTrue: [^{#waits, "{step push forge terms title} doesn't show {url} fully yet", false}]
-    asked := step approved
-    (now isSameAs: asked) ifFalse: [^self ask: now for: step look: look]
-    order := (self orderOf: step) ifNil: [^self ask: now for: step look: look]
+    (UnaskedMerge isFor: step) ifTrue: [^self unasked: now for: step look: look token: token]
+    (now isSameAs: step approved) ifFalse: [^self ask: now for: step look: look]
     // The host stops only for the checks that it requires.
     unready := self unready: now look: look
     unready isNil ifFalse: [^unready]
+    self merge: step as: now on: nil token: token
+
+  /// Without a yes. What stands in the way is asked about, or waited for.
+  unasked: now :: MergeQuestion
+      for: step :: MergeStep
+      look: look :: PullLook
+      token: token :: String -> Tuple =>
+    unready := self unsettled: now for: step look: look
+    unready isNil ifFalse: [^unready]
+    (look checks anySatisfy: [:c :: PullCheck | c hasSucceeded]) ifFalse: [
+      ^self
+        ask: (now asked: "no check of commit {now commit take: 12} has run and succeeded")
+        for: step
+    ]
+    found := (UnaskedMerge step: step now: now) outcome: token
+    found match: [
+      {#merge, grounds} -> self merge: step as: now on: grounds token: token;
+      {#ask, question} -> self ask: question for: step;
+      _ -> found
+    ]
+
+  /// Gives the order for `now`. `grounds` are for a merge without a yes, or nil.
+  merge: step :: MergeStep
+      as: now :: MergeQuestion
+      on: grounds :: List(String) | Nil
+      token: token :: String -> Tuple =>
+    url := now url
+    order := (self orderOf: (step withApproved: now))
+      ifNil: [^{#waits, "Willow may not merge in {step push place}", true}]
+    may := self.task match: [
+      t :: Task -> t mayMerge: now on: grounds;
+      _ -> true
+    ]
+    may ifFalse: [^{#stopped}]
     answer := (step push forge merge: order token: token) unwrap
     answer state matchExhaustive: [
       #merged -> {#merged, url};
@@ -101,7 +138,7 @@ typed Actor subclass: MergeTaskJob
       // The next look sees what it has now, with the checks of that.
       #changed -> {#waits, "{url} was changed just now", false};
       #conflict ->
-        {#returned, "{url} is in conflict with {PushOffer plain: look base}, so it was not merged"};
+        {#returned, "{url} is in conflict with {PushOffer plain: now base}, so it was not merged"};
       #waits -> {#waits, answer why, answer isForPerson}
     ]
 
@@ -129,14 +166,26 @@ typed Actor subclass: MergeTaskJob
   /// its checks have not passed. The checks and the review of the definition were for the commit
   /// before.
   ask: now :: MergeQuestion for: step :: MergeStep look: look :: PullLook -> Tuple =>
-    why := self reasonFor: now in: step
+    question := now asked: (self reasonFor: now in: step)
+    step people > 1 ifTrue: [^self ask: question for: step]
+    unready := self unsettled: now for: step look: look
+    unready isNil ifFalse: [^unready]
+    self ask: question for: step
+
+  /// One person's yes doesn't stand for that of several.
+  ask: question :: MergeQuestion for: step :: MergeStep -> Tuple =>
     step people > 1 ifTrue: [
+      why := question reason ifNil: ["nobody has said yes to the merge of {question url}"]
       ^{
         #held,
-        "{why ifNil: ["nobody has said yes to the merge of {now url}"]}. Willow asks one person about that, and the definition wants the approval of {step people}",
+        "{why}. Willow asks one person about that, and the definition wants the approval of {step people}",
         "send it back to the stage with the approval, or merge it yourself and try again, or cancel the task"
       }
     ]
+    {#ask, question}
+
+  /// As `unready:look:`, also if there is no check yet.
+  unsettled: now :: MergeQuestion for: step :: MergeStep look: look :: PullLook -> Tuple | Nil =>
     unready := self unready: now look: look
     unready isNil ifFalse: [^unready]
     // Right after a push there may be none only since none has begun.
@@ -147,7 +196,7 @@ typed Actor subclass: MergeTaskJob
         false
       }
     ]
-    {#ask, now asked: why}
+    nil
 
   /// Why the commit of `now` can't be merged as its checks stand, or nil.
   unready: now :: MergeQuestion look: look :: PullLook -> Tuple | Nil =>
