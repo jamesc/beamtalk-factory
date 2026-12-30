@@ -42,7 +42,7 @@ the code, and if it turns out wrong the task needs you.
       to: verify                  # no publish stage: the flow pushes and opens the merge request
       x-willow:
         checkAs: commits
-        timeLimit: 45m            # for one round
+        timeout: 45m              # for one round
         exitChecks:
           - run: just test
 ```
