@@ -140,7 +140,7 @@ also reads issues, comments and code itself, so anyone who can write there can t
 
 - the session that Willow started lists the merge request as *created* by it;
 - project and target branch are the task's, its author is the owner of the person's token, and no other task has it;
-- each new commit has that author and that committer and came while a round was running, or Willow pushed it itself.
+- each new commit has that author and that committer and came while a round was running. The one exception is a commit with which Willow brought the branch up to date with the target branch between two rounds: its journal has that commit's id.
 
 Otherwise nothing is marked as ready and the task needs you. Somebody who may push to the branch and fakes both names during a round isn't noticed. So **Willow always asks before it merges such a task**.
 
