@@ -2364,7 +2364,7 @@ willow start "https://gitlab.com/group/project/-/issues/58"
 
 The service reads the title, the description and the comments, and each agent of the task gets them as text. No agent gets a login or a
 key for that. Your text can say more, such as `#58, but only the export`, and name up to five work items. The page of the task has the
-title with a link.
+title with a link, and a new merge request of the task has a line such as `Work item: group/project#58`. Merging doesn't close the work item.
 
 **In your permissions file** the project needs an entry under `issues`, beside `linear` if you have that:
 
@@ -2376,7 +2376,7 @@ issues:
     confidential: true                 # optional: agents get confidential ones and internal comments too
 ```
 
-The file is read when the service starts, so restart the service after a change.
+The file is read when the service starts, so restart the service after a change. `willow check` says whether the token can read there.
 
 - **The token** of `push` is enough. One that is for reading alone needs the scope `read_api` and has to see the project's work items and members.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.

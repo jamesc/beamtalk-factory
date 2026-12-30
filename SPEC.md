@@ -755,7 +755,7 @@ format of the journal stays. A task whose blueprint lacks it and whose worker is
   `acme/shelf-2#12` is not the Linear issue SHELF-2.
 - *Which project.* Only an entry of the operator under `issues` lets the service read, with the token that it names (`ItemsSection`). The token goes to the address of
   that host only, and to no agent.
-- *When.* Before each stage and each try, also for a stage without a result form, by `IssueReader` in a process of its own.
+- *When.* Before each stage and each try of an agent, also for a stage without a result form. Before a stage that the service does itself nothing is read, and what was read last stays known. It is done by `IssueReader` in a process of its own.
 - *Whose text.* GitLab lets anybody write in a public project. `GitLabItem` asks for the role of each author, leaves out comments of those below Developer and of bots that
   aren't listed, and warns if such a person wrote the title or the description, or changed them, which GitLab's own notes say. The warning stands outside the quoted text,
   where nobody else can write it.
