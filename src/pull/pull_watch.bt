@@ -4,7 +4,8 @@
 /// PullWatch — waits until something has to be done about the pull requests of one task, in a
 /// process of its own. Its task needs no run slot meanwhile, and never waits for the network.
 ///
-/// It asks at once, and then the more rarely the longer nothing has changed. If the code
+/// It asks at once, and then the more rarely the longer nothing has changed; if it is known when a
+/// pipeline should be done, shortly after that. A person can have it look at once. If the code
 /// host wants a pause, it waits at least that long. It ends with its one answer or with its task.
 /// All that it knows it can find out again, so nothing is lost if the service dies.
 ///
@@ -23,6 +24,11 @@ typed Server subclass: PullWatch
   state: failures :: Integer = 0
   /// Which of several entries with `waitFor` the last look was about.
   state: criterion :: Integer = 0
+  /// What brings the next look, or nil if none is to come.
+  state: timer :: Timer | Nil = nil
+  /// Nobody can have it look before that: the code host wants a pause, or the look would be too
+  /// soon to count.
+  state: notBefore :: Integer = 0
 
   /// Answers a `PullVerdict` that is not `#waiting`, or `{#expired, why}` if there was none in
   /// time. Until then `owner` hears with `pullSaid:` what it waits for.
@@ -43,7 +49,17 @@ typed Server subclass: PullWatch
     ]
     nil
 
+  /// Looks now instead of later. Not if the code host wants a pause. One that waits since an
+  /// earlier build does it from its next look on.
+  lookNow -> Nil =>
+    timer := (self hasField: #timer) ifTrue: [self.timer] ifFalse: [nil]
+    (timer isNil or: [Time nowMs < self.notBefore]) ifTrue: [^nil]
+    // If it is too late for that, the look is on its way.
+    timer cancel ifTrue: [self look]
+    nil
+
   look -> Nil =>
+    self.timer := nil
     step := self.step
     step isNil ifTrue: [^nil]
     ([Result ok: (self lookAt: step)] on: Error do: [:e | Result error: e]) match: [
@@ -53,15 +69,28 @@ typed Server subclass: PullWatch
         // Each time, since the places can change while the words don't. After a look that failed
         // the last one still counts.
         verdict result =:= #waiting ifTrue: [self.task pullTurn: verdict turn!]
+        least := verdict needsPause ifTrue: [self stepLeastMs] ifFalse: [0]
+        self.notBefore := Time nowMs + least
         verdict result =:= #waiting
           ifTrue: [
-            self wait: verdict line saying: verdict status running: verdict isRunning atLeast: 0
+            self
+              wait: verdict line
+              saying: verdict status
+              running: verdict isRunning
+              due: verdict due
+              atLeast: least
           ]
           ifFalse: [self end: verdict]
       ] value;
       Result error: e -> self failed: e
     ]
     nil
+
+  stepLeastMs -> Integer =>
+    self.step match: [
+      s :: PullStep -> s leastMs;
+      _ -> 0
+    ]
 
   lookAt: step :: PullStep -> PullVerdict =>
     {verdict, after} := step look
@@ -83,13 +112,15 @@ typed Server subclass: PullWatch
     pause := (HostPause in: e) ifNil: [0]
     why := e hint ifNil: [e message]
     line := "{step urls} can't be looked at: {why take: 500}"
-    self wait: line saying: line running: false atLeast: (more max: pause)
+    self.notBefore := Time nowMs + pause
+    self wait: line saying: line running: false due: nil atLeast: (more max: pause)
 
   /// How soon it looks again goes by `why` alone. Else each job that ends would have it ask the
   /// more often.
   wait: why :: String
       saying: text :: String
       running: isRunning :: Boolean
+      due: due :: Integer | Nil
       atLeast: least :: Integer -> Nil =>
     step := self.step ifNil: [^nil]
     now := Time nowMs
@@ -107,12 +138,12 @@ typed Server subclass: PullWatch
       self.said := text
       self.task pullSaid: text!
     ]
-    wanted := (step pauseAfter: now - self.changed running: isRunning) max: least
+    wanted := (step pauseAfter: now - self.changed running: isRunning due: due at: now) max: least
     // A last look when the time is over.
-    due := (step dueAfter: now) ifNil: [deadline]
-    pause := wanted min: ((due min: deadline) - now max: 1)
-    self.task pullLooksAt: now + pause!
-    Timer send: #look to: self after: pause
+    next := (step dueAfter: now) ifNil: [deadline]
+    pause := wanted min: ((next min: deadline) - now max: 1)
+    self.task pullLooksAt: now + pause after: now!
+    self.timer := Timer send: #look to: self after: pause
     nil
 
   end: answer :: Object -> Nil =>
