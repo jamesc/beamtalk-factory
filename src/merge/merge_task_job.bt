@@ -50,11 +50,89 @@ typed Actor subclass: MergeTaskJob
     steps size > 1 ifTrue: [^{self lookAt: steps, sight}]
     {look, now} := self lookOf: steps first
     step := steps first withSight: now
+    train := self trainOf: step look: look
+    held := self on: train for: step look: look
+    held isNil ifFalse: [^held]
     (self isToUpdate: step look: look) ifTrue: [
       update := MergeUpdate step: step look: look
       ^update outcome: [self mayPush]
     ]
-    {self carryOut: step look: look, now}
+    outcome := self carryOut: step look: look
+    outcome match: [
+      {#boarded} -> {self isOnTrain: look, now withBoarded: look commit};
+      _ -> {outcome, now}
+    ]
+
+  // --- The merge train ---
+
+  /// Without the operator's setting a train is left to people, and nobody asks about it.
+  trainOf: step :: MergeStep look: look :: PullLook -> TrainLook =>
+    isOpen := look state =:= #open and: [look commit isNotEmpty]
+    mayUse := step push permission merge match: [
+      m :: MergePermission -> m mergeTrain;
+      _ -> false
+    ]
+    (isOpen and: [mayUse]) ifFalse: [^TrainLook new]
+    token := (SecretResolver resolve: step push permission token) unwrap
+    (step push forge trainAt: step pull url of: look commit token: token) unwrap
+
+  /// What the train makes of this try, or nil if it goes on as without one. The checks of a commit
+  /// on a train are those of the train, so this comes before them.
+  on: train :: TrainLook
+      for: step :: MergeStep
+      look: look :: PullLook -> Tuple(Tuple, MergeSight) | Nil =>
+    sight := step sight
+    train state matchExhaustive: [
+      #none -> nil;
+      #on -> [
+        outcome := step onlyLooks
+          ifTrue: [{#held, "{step pull url} is on the merge train", ""}]
+          ifFalse: [self isOnTrain: look]
+        {outcome, sight withBoarded: look commit}
+      ] value;
+      #off -> self off: train for: step look: look;
+      // The host doesn't say what became of it.
+      #free ->
+        sight boarded =:= look commit
+          ifTrue: [self off: (train withMark: "unknown") for: step look: look]
+          ifFalse: [nil]
+    ]
+
+  isOnTrain: look :: PullLook -> Tuple =>
+    {
+      #waits,
+      "it is on the merge train of {PushOffer plain: look base}, and is merged from there. If it isn't to be merged, take it off on the code host",
+      false
+    }
+
+  /// A yes from before the pull request was taken off doesn't put it on the train again: a person
+  /// has to know why it came off. `nil` if they do.
+  off: train :: TrainLook
+      for: step :: MergeStep
+      look: look :: PullLook -> Tuple(Tuple, MergeSight) | Nil =>
+    step onlyLooks ifTrue: [^nil]
+    now := MergeQuestion new: #{
+      #url => step pull url,
+      #commit => look commit,
+      #base => look base,
+      #train => train mark
+    }
+    known := step approved match: [
+      yes :: MergeQuestion -> (now isSameAs: yes) ifTrue: [yes train] ifFalse: [""];
+      _ -> ""
+    ]
+    (train state =:= #off and: [known =:= train mark]) ifTrue: [^nil]
+    cause := train why isEmpty ifTrue: [""] ifFalse: [": {PushOffer plain: train why}"]
+    why := "it was taken off the merge train of {PushOffer plain: look base} without being merged{cause}"
+    unready := self unready: now look: look
+    unready match: [
+      {#waits, more, isForPerson} -> {{#waits, "{why}. Now {more}", isForPerson}, step sight};
+      _ ->
+        {
+          self ask: (now asked: "{why}. With a yes, Willow puts it on the train again") for: step,
+          step sight withBoarded: ""
+        }
+    ]
 
   /// A yes is for one pull request, so a person merges if the task has several.
   lookAt: steps :: List(MergeStep) -> Tuple =>
@@ -156,6 +234,7 @@ typed Actor subclass: MergeTaskJob
       #closed -> {#waits, "{url} was closed without being merged", true};
       // The next look sees what it has now, with the checks of that.
       #changed -> {#waits, "{url} was changed just now", false};
+      #boarded -> {#boarded};
       #conflict ->
         {#returned, "{url} is in conflict with {PushOffer plain: now base}, so it was not merged"};
       #waits -> {#waits, answer why, answer isForPerson}

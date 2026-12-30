@@ -649,7 +649,7 @@ Without this you merge yourself, and Willow notices it. To have Willow do it aft
 **Without your yes:** leave out the approval between the push and the merge, and have the operator allow it with [`withoutApproval`](../README.md#let-willow-merge). Both are needed. If
 one is missing, Willow asks. It also asks if anything isn't as it should be, and says what: see the list there. So give the definition a stage with `checkAs: findings` between the push and
 the merge, leave `review` out of `waitFor`, as Willow can't tell yet whether a review came and so asks, and let the stage after the merge [wait for the main branch](#after-the-merge) with `waitFor: main-pipeline`.
-- **A merge queue or a merge train** isn't used. Willow asks you to put the pull request there, and goes on once it is merged.
+- **A merge train** on GitLab is used if the operator allows it with [`mergeTrain`](../README.md#let-willow-merge). Else, and with a merge queue on GitHub, you put the pull request there, and Willow goes on once it is merged.
 - **A task with several pull requests** leaves the merges to you.
 
 What could go wrong, and what stops it, is in [Merging by Willow](merging.md).

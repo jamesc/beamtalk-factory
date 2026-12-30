@@ -1,0 +1,86 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabTrain — how it stands with a merge request and the merge train of its target branch.
+/// Only reads.
+///
+/// GitLab keeps nothing of a merge request that it has taken off a train but a note of its own
+/// under the merge request. Only one that is newer than the last push counts: one before it was
+/// about another commit. Nobody can write such a note, as GitLab marks its own.
+typed Value subclass: GitLabTrain
+  field: reader :: ForgeReader
+  /// The path of the project in the API, and that of the merge request, whose number is `number`.
+  field: project :: String
+  field: path :: String
+  field: number :: String
+  /// The last commit of its branch.
+  field: commit :: String
+
+  /// How GitLab's note about it begins.
+  class removed -> String => "removed this merge request from the merge train"
+
+  /// Whether the project whose settings are `project` has merge trains. GitLab leaves the field out
+  /// where its licence has none.
+  class isIn: project :: JsonValue -> Boolean =>
+    (ForgeJson at: #("merge_trains_enabled") in: project) =:= true
+
+  look -> TrainLook =>
+    {project, _} := (self.reader read: self.project seen: SeenAnswers new) unwrap
+    (GitLabTrain isIn: project) ifFalse: [^TrainLook state: #none]
+    // Before the notes: if it leaves the train in between, the next look sees why.
+    self isOn ifTrue: [^TrainLook state: #on]
+    self removal match: [
+      nil -> TrainLook state: #free;
+      note -> [
+        text := ForgeJson text: "body" in: note
+        TrainLook new: #{
+          #state => #off,
+          #why => (self reasonIn: text),
+          #mark => "{ForgeJson at: #("id") in: note}"
+        }
+      ] value
+    ]
+
+  /// GitLab answers 404 for one that is on no train. It keeps the place of one that is merged,
+  /// which can be so since the look at the merge request a moment ago.
+  isOn -> Boolean =>
+    place := "{self.project}/merge_trains/merge_requests/{self.number}"
+    (self.reader read: place seen: SeenAnswers new) match: [
+      Result ok: _ -> true;
+      Result error: e -> (ForgeApi is: 404 in: e) ifTrue: [false] ifFalse: [e signal]
+    ]
+
+  /// GitLab's last note since the last push that it was taken off, or nil.
+  removal -> JsonValue =>
+    all := [:what :: String |
+      {found, _} := self.reader all: "" at: "{self.path}/{what}" with: "" seen: SeenAnswers new
+      found
+    ]
+    pushed := self pushedIn: (all value: "versions")
+    notes :: List(JsonValue) := (all value: "discussions")
+      flatMap: [:d :: JsonValue | ForgeJson listAt: #("notes") in: d]
+    notes select: [:n :: JsonValue |
+      isOwn := (ForgeJson at: #("system") in: n) =:= true
+      isOwn and: [
+        ((ForgeJson text: "body" in: n) startsWith: GitLabTrain removed)
+          and: [(ForgeJson text: "created_at" in: n) >= pushed]
+      ]
+    ]
+      |> inject: nil
+         into: [:last :n :: JsonValue |
+           (ForgeJson text: "created_at" in: n) >= (ForgeJson text: "created_at" in: last)
+             ifTrue: [n]
+             ifFalse: [last]
+         ]
+
+  /// When `commit` was pushed. If GitLab doesn't know that yet, "", and every note counts: that
+  /// leads to a question, and never to a merge.
+  pushedIn: versions :: List(JsonValue) -> String =>
+    versions select: [:v :: JsonValue | (ForgeJson text: "head_commit_sha" in: v) =:= self.commit]
+      |> inject: ""
+         into: [:last :: String :v :: JsonValue | last max: (ForgeJson text: "created_at" in: v)]
+
+  /// GitLab names the cause after "because", and none if a person has taken it off.
+  reasonIn: body :: String -> String =>
+    rest := (body drop: GitLabTrain removed size) trim
+    (rest startsWith: "because ") ifTrue: [(rest drop: 8) take: 300] ifFalse: [""]
