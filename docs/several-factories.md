@@ -12,7 +12,7 @@ A **factory** here is one definition (`factory.yaml` and what is beside it) with
 permissions file for each factory:
 
 ```yaml
-# /etc/factory/factories.yaml
+# /etc/willow/factories.yaml
 factories:
   beamtalk:
     definition: jamesc/beamtalk@main           # repository and branch
@@ -52,7 +52,7 @@ On 2026-12-29 the owner said yes to this design as recommended, beginning with t
 1. **Until containers are ready, only repositories that are trusted alike go on one list.** `docs/server.md` says so once there is a list. A
    repository that is trusted less gets a server of its own.
 2. **The server may take a new definition from a protected `main` by itself**, for each repository where the operator allows it with
-   `follow: true`. Everywhere else it takes `factory-server update`, as today.
+   `follow: true`. Everywhere else it takes `willow-server update`, as today.
 3. **The factory is found from the issue:** by its team, project or label in Linear, and by its repository on GitHub and GitLab. If it is
    unclear, Willow doesn't guess.
 4. **A change to the common base reaches each repository through a pull request of its own.** Each repository names a commit of the base, so
@@ -77,7 +77,7 @@ On one machine, main at `31a5d13`, two definitions, a stand-in for the agent pro
 | Memory | About 370 MB for each service that does nothing. |
 
 Not tried, but read in the code: the token limits, `FACTORY_MAX_RUNS` and `FACTORY_MAX_CHECKS` hold for each service alone. So two services
-run two checks at once, and each check may keep all cores busy. On a server a second one can't be set up: `server/factory-server` has fixed users,
+run two checks at once, and each check may keep all cores busy. On a server a second one can't be set up: `server/willow-server` has fixed users,
 folders, port and unit names.
 
 So today it takes a copy of Willow, a port and `--data` for each repository, on a laptop only.
@@ -86,13 +86,13 @@ So today it takes a copy of Willow, a port and `--data` for each repository, on 
 
 ### The list
 
-`FACTORY_LIST` names the file. On the server it is `/etc/factory/factories.yaml`. **Without it, `FACTORY_ROOT` and `FACTORY_PERMISSIONS`
+`FACTORY_LIST` names the file. On the server it is `/etc/willow/factories.yaml`. **Without it, `FACTORY_ROOT` and `FACTORY_PERMISSIONS`
 mean what they mean now: one factory, without a name.** Both at once is an error at the start.
 
 | Key | Meaning |
 |---|---|
 | the name | `[a-z0-9-]`. It is on pages, in commands and in the log. A new name is a new factory |
-| `definition` | `[host:]owner/repository[@branch]`, the form that the spec has for `source` of an import; or a folder, beginning with `/` or `./`. Only `factory-server` fetches. A service that you start yourself takes folders only |
+| `definition` | `[host:]owner/repository[@branch]`, the form that the spec has for `source` of an import; or a folder, beginning with `/` or `./`. Only `willow-server` fetches. A service that you start yourself takes folders only |
 | `path` | the folder with `factory.yaml` in that repository. It is needed, and can't be a link or the root: a push that changes it always asks |
 | `follow` | `true`: the server takes new commits of the branch by itself; without it, only with `update` |
 | `permissions` | a file, or a list of files. In a list each top-level key of a later file replaces the whole key of an earlier one, as in the spec's `extends` of settings |
@@ -111,7 +111,7 @@ The file has the form of today, with two new keys. Workers are named without a f
 in one repository would have them in each.
 
 ```yaml
-# /etc/factory/shelf.yaml
+# /etc/willow/shelf.yaml
 keys: {LINEAR_API_KEY: SHELF_LINEAR_READ}     # what the definition calls it: the variable it is in
 reads: [acme/factory-base]                    # repositories besides those below `push`
 push:
@@ -141,7 +141,7 @@ push:
 
 | Way | What speaks against it |
 |---|---|
-| A. By hand, with `factory-server update`, as today | Somebody has to log in after each merge. With ten repositories that is the main chore |
+| A. By hand, with `willow-server update`, as today | Somebody has to log in after each merge. With ten repositories that is the main chore |
 | **B. The server follows the branch** | Whoever can merge there decides what the factory does, within the permissions |
 | C. As B, and a person says yes to each new commit in the inbox | The merge was that yes already. One more question for each change |
 
@@ -149,8 +149,8 @@ push:
 is that a definition is used minutes after the merge, with its setup commands, its MCP programs and its stages, up to taking out the question
 about the plan. It can't widen the permissions, as those aren't in the repository.
 
-- A timer runs `factory-server definitions` every five minutes. It fetches each branch, and puts a new commit into
-  `/opt/factory/definitions/<name>/<commit>`: only the folder `path`, without git, owned by root. The service only reads there. So an agent can't change
+- A timer runs `willow-server definitions` every five minutes. It fetches each branch, and puts a new commit into
+  `/opt/willow/definitions/<name>/<commit>`: only the folder `path`, without git, owned by root. The service only reads there. So an agent can't change
   the copy, and a working copy never counts as a definition, also when a task works on the repository that the definition is from.
 - **The bases that a definition imports lie beside it, in the same way.** Willow's own cache for imports is in the data folder, where agents can write.
   That is a risk for skills and plugins already, and would be a large one for stages.
@@ -165,7 +165,7 @@ about the plan. It can't widen the permissions, as those aren't in the repositor
   used, so `9f8e7d6` still counts", and why. It goes away with the next good commit.
 - A branch that was rewritten (the new commit doesn't have the old one behind it) isn't taken by itself. It needs `update`. For that the fetch needs the history without
   the files (`--filter=tree:0`; tried). With `--depth 1`, as today, each merge would look rewritten.
-- `factory-server back --factory shelf` goes back one commit and **stays there** until `update --factory shelf`.
+- `willow-server back --factory shelf` goes back one commit and **stays there** until `update --factory shelf`.
 - **You say that the branch is protected, by writing `follow: true`.** `willow check` shows what GitHub or GitLab tells it about that. It can't know who holds
   which token, so it can only warn.
 - The tools script (`scripts/setup-cloud.sh`) runs partly as root, so it stays with `update`, by hand, and for the one factory that `server.conf` names. Others get what
@@ -279,7 +279,7 @@ issues:
 | It can't be used | Go on with the one before | Start with the one before. Today, with a folder, none starts; that stays for folders |
 | The first one can't be used, so there is none before | There are none | None starts in this factory. The others don't notice |
 | It is taken off the list | After the restart: *Stuck*, "shelf isn't on the list. Put it back, or cancel the task." Nothing of it runs, no agent, no push, no look at its pull request | None |
-| Its permissions file is wrong | The service doesn't start and names file and key, as today. `factory-server` tries it before a restart | |
+| Its permissions file is wrong | The service doesn't start and names file and key, as today. `willow-server` tries it before a restart | |
 | The name changes | Stay, if `formerly` has the old name. Otherwise as if taken off | Have the new name |
 
 Taken off is strict on purpose: without an entry there are no permissions, and a task without permissions must do nothing.
@@ -349,7 +349,7 @@ A list of allowed setup commands and MCP programs in the permissions wouldn't ch
 |---|---|
 | **A. Containers, steps 7 to 9 of [containers.md](containers.md)** | Not done; step 7 alone is an L. An agent then sees its own working copy and its own keys. Setup commands, checks and MCP programs have to go in there too |
 | B. A user of the system for each factory, in one service | Needs a helper with root to start agents, and all that for something that A makes unnecessary |
-| C. A second Willow on the same server, with its own user, port and folders | Two inboxes and two limits. `factory-server` can't do it today: an M |
+| C. A second Willow on the same server, with its own user, port and folders | Two inboxes and two limits. `willow-server` can't do it today: an M |
 | D. A server of its own | Costs a server. Works today |
 
 **A. Until then D, or C if you have such a repository now.** If containers never come, a list is right only for repositories that you trust alike. Two things stay with containers too:
@@ -424,7 +424,7 @@ That says that they can be loaded. No task was run with them. `your-model` stand
 Its definition, [`factory/`](https://github.com/jamesc/beamtalk/tree/main/factory) in its repository, **stays as it is**. Its permissions get two lines:
 
 ```yaml
-# /etc/factory/beamtalk.yaml, added to what is there
+# /etc/willow/beamtalk.yaml, added to what is there
 keys: [LINEAR_API_KEY]
 reads: []
 ```
@@ -672,7 +672,7 @@ secrets: [INDEX_TOKEN]   # its tests read a private index
 **The permissions**: what both have in common, and a file for each.
 
 ```yaml
-# /etc/factory/packages.yaml
+# /etc/willow/packages.yaml
 default: {level: read}
 workers:
   "@base/coder":
@@ -692,14 +692,14 @@ issues:
 ```
 
 ```yaml
-# /etc/factory/shelf.yaml
+# /etc/willow/shelf.yaml
 keys: []
 push:
   acme/shelf: {token: SHELF_TOKEN, ask: false, askFor: [.github/, Justfile]}
 ```
 
 ```yaml
-# /etc/factory/crate.yaml
+# /etc/willow/crate.yaml
 keys: {INDEX_TOKEN: CRATE_INDEX_TOKEN}
 push:
   acme/crate: {token: CRATE_TOKEN, ask: false, askFor: [.github/, Justfile]}
@@ -832,7 +832,7 @@ blueprint:
 Its `workers` are those of the base above. The permissions:
 
 ```yaml
-# /etc/factory/depot.yaml
+# /etc/willow/depot.yaml
 keys: []
 reads: []
 default: {level: read}
@@ -856,7 +856,7 @@ issues:
 ### The whole list
 
 ```yaml
-# /etc/factory/factories.yaml
+# /etc/willow/factories.yaml
 factories:
   beamtalk:
     definition: jamesc/beamtalk@main
@@ -890,7 +890,7 @@ olderTasks: beamtalk
 
 **A laptop:** nothing to do. Without `FACTORY_LIST` all is as before, and no record gets a new form.
 
-**The server:** nothing to do either. `factory-server update` keeps one factory from `server.conf`. `sudo factory-server factories add shelf acme/shelf` makes
+**The server:** nothing to do either. `willow-server update` keeps one factory from `server.conf`. `sudo willow-server factories add shelf acme/shelf` makes
 the list: it writes the present factory into it as `beamtalk`, with its permissions file where it is and `olderTasks: beamtalk`, and takes `FACTORY_ROOT` out of `factory.env`. Then comes the
 new one, with a permissions file to fill in. It asks for its keys, checks all, and restarts. It takes everything back if the service doesn't start.
 
@@ -899,9 +899,9 @@ missing and there are such tasks, the service doesn't start and shows the line. 
 
 **Going back to an older build** gets harder in two places:
 
-- **Once `keys` or `reads` is in a permissions file** (step 1): a build before that refuses the file. Take the lines out first. `factory-server back` says so.
+- **Once `keys` or `reads` is in a permissions file** (step 1): a build before that refuses the file. Take the lines out first. `willow-server back` says so.
 - **Once there is a list:** tasks of a named factory have a newer format, so an older build doesn't start at all while such a file is in the journal, finished tasks included. That is wanted,
-  as it would run them in the wrong factory. To go back, enter `factory-server factories off`: it needs all tasks since then to be over, moves their logs aside, and
+  as it would run them in the wrong factory. To go back, enter `willow-server factories off`: it needs all tasks since then to be over, moves their logs aside, and
   restores `factory.env`. `back` refuses until then.
 - The backup and the clean-up of old versions know one definition and one permissions file today. Both must know the list before `factories add` is there.
 
@@ -919,7 +919,7 @@ Counted in `src` without comments:
 | the name `#factory_automations` | 4 | 3 | one actor and one file for each factory |
 | what finds a run of an automation by its name | 3 places | 3 | compare the factory too |
 | the pause without a sign-in | 1 class | 1 | by agent program and key |
-| `server/factory-server` | 1444 | 1 | one repository, one folder, one permissions file; also in the backup and the clean-up |
+| `server/willow-server` | 1444 | 1 | one repository, one folder, one permissions file; also in the backup and the clean-up |
 
 What needs nothing: the lock, the working copies, the token budget, the limits for runs and checks. They are one for all. `FactoryStore` can already exist several times.
 

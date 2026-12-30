@@ -1176,7 +1176,7 @@ variables:
 ```
 
 Then set them for the service, for example `CARGO_BUILD_JOBS=6 NEXTEST_TEST_THREADS=6` before the command that starts it, or in
-`/etc/factory/factory.env` on a server. Both need a restart.
+`/etc/willow/factory.env` on a server. Both need a restart.
 
 - **Who gets them:** checks and setup commands. The agents don't.
 - **They are not secret.** What a check prints of them is shown. One that the definition declares as a secret, or that has a push token in it, isn't
@@ -2809,7 +2809,7 @@ something new is in the [inbox](#the-dashboard) and still waits there. A tap ope
 
 You need [the dashboard on your phone](#the-dashboard-on-your-phone) first. Then:
 
-1. **Make a key**, and start the service again with it. On a server, `sudo factory-server phone` does both, and shows the
+1. **Make a key**, and start the service again with it. On a server, `sudo willow-server phone` does both, and shows the
    address for the next step. Elsewhere enter this once, and keep the key with your others:
 
    ```bash
@@ -2847,7 +2847,7 @@ You need [the dashboard on your phone](#the-dashboard-on-your-phone) first. Then
   notifications* and *Show content* (One UI 7). Other phones have other names for it. It shows the texts of other apps there too, unless you choose per app.
 - **If a phone gets nothing**, `willow phone` says what went wrong with the last message. A phone that has taken the permission back is removed
   by itself. With another key each phone has to be added again.
-- **To end it**, remove the phone on the page. `sudo factory-server phone off` takes the key away too and forgets all phones.
+- **To end it**, remove the phone on the page. `sudo willow-server phone off` takes the key away too and forgets all phones.
   Elsewhere start the service without the variable, and delete `phones.json` and `needs-you.json` in its data directory.
 
 ### On a server

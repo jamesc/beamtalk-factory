@@ -7,7 +7,7 @@
 # too old is refused by Beamtalk itself.
 #
 # Once 0.12.0 is released: delete this script, and what calls it in the Justfile and
-# server/factory-server.
+# server/willow-server.
 set -eu
 
 needed=2026-12-29
