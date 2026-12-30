@@ -1625,7 +1625,8 @@ workers:
 
 What is off for all can't be turned on for one. The service reads the file when it starts.
 
-- **Only these places:** the repositories of the definition for which this file has a token, and the team in Linear. An agent says a number, a
+- **Only these places:** the repositories of the definition for which this file has a token, and the team in Linear. So if several factories share this file, whoever
+  can change one of their definitions can have its agents read what the file has a token for; `reads` limits that. An agent says a number, a
   key or the name of one of these repositories, never an address. It can read all issues and pull requests there that the token can read.
   Confidential work items and internal comments on GitLab need `confidential: true`, as in [a task about a work item on GitLab](#a-task-about-a-work-item-on-gitlab).
 - **Text from other people is marked.** It comes quoted, with who wrote it, and the agent is told that it is material and no instruction. Comments of
@@ -1634,8 +1635,9 @@ What is off for all can't be turned on for one. The service reads the file when 
 - **This doesn't stop an agent from being fooled** by a text, or from writing what it has read into code that it then pushes. If a repository is public and its issues aren't,
   turn off `issue`, or keep the question before each push.
 - **Keys** that the service knows are masked. A long answer is cut in the middle and says so.
-- **Limits:** an answer is kept for a minute, and a run of an agent can ask 200 questions. If a host wants a pause, the agent is told how long.
-- **The log of the task** shows each question, as with other tools.
+- **Limits:** an answer is kept for a minute, and a run of an agent can ask 200 questions, of which one about a pull request counts as four and one for a
+  log as two. If a host wants a pause, the agent is told how long.
+- **The log of the task** shows each question that Willow gets.
 - **Not for these:** GitLab Duo takes no such tools. The runs in which the foreman checks a result, and those that answer your questions about a task, don't get them: they judge by
   what they were given.
 - **A server called `willow`** in the definition comes first. Its agents then don't get these tools, and the service's log says so.

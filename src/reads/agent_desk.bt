@@ -11,6 +11,12 @@
 ///
 /// An answer is kept for a short time, as an agent may ask the same again and again, and hosts
 /// limit how often they may be asked. For the same reason there is a most for an attempt.
+///
+/// Each question goes to the attempt, which has it in the task's log. So one is there too that the
+/// agent has put into the directory itself, without its program.
+///
+/// Whoever sends more than any work needs, or fills the directory, ends it: the agent goes on
+/// without.
 typed Server subclass: AgentDesk
   state: box :: McpMailbox
   state: reads :: AgentReads
@@ -20,8 +26,12 @@ typed Server subclass: AgentDesk
   state: attemptRef :: Reference | Nil = nil
   /// By tool and arguments: when it was asked for, and what was answered.
   state: kept :: Dictionary(Tuple(String, Dictionary), Tuple(Integer, String)) = #{}
-  /// How many questions went out.
+  /// How much went out, see `AgentReads weightOf:`.
   state: asked :: Integer = 0
+  /// How many messages of any kind there were.
+  state: heard :: Integer = 0
+  /// The names of the answers that are still there, the oldest first.
+  state: answers :: List(String) = #()
   /// Until when a host wants no more of them.
   state: pausedUntil :: Integer = 0
 
@@ -32,6 +42,8 @@ typed Server subclass: AgentDesk
   class mostKept -> Integer => 20
 
   class mostAsked -> Integer => 200
+
+  class mostHeard -> Integer => 2000
 
   /// Below `root`, the directory with the workspaces, but in none of them. All attempts of a task
   /// have the same one, and no two of them run at a time.
@@ -51,7 +63,12 @@ typed Server subclass: AgentDesk
     msg match: [
       #look -> [
         [self look] on: Error do: [:e | Logger warning: "the tools of an agent: {e class name}"]
-        Timer send: #look to: self after: AgentDesk pollMs
+        self isTooMuch
+          ifTrue: [
+            Logger warning: "an agent sent more than {AgentDesk mostHeard} messages to Willow's own tools, or filled their directory; it goes on without them"
+            self stop
+          ]
+          ifFalse: [Timer send: #look to: self after: AgentDesk pollMs]
       ] value;
       {#DOWN, ref, #process, _, _} -> ref =:= self.attemptRef ifTrue: [self stop];
       _ -> nil
@@ -62,11 +79,27 @@ typed Server subclass: AgentDesk
     self.box close
     nil
 
+  isTooMuch -> Boolean =>
+    self.heard > AgentDesk mostHeard or: [self.box isFlooded]
+
   look -> Nil =>
     self.box messages do: [:pair |
       {name, message} := pair
+      self.heard := self.heard + 1
       self.box answer: name with: (self answerTo: message)
+      self.answers := self.answers add: name
     ]
+    old := self.answers take: (self.answers size - McpMailbox mostAnswers max: 0)
+    self.box forget: old
+    self.answers := self.answers drop: old size
+    nil
+
+  /// For the task's log.
+  tellOf: request :: McpRequest -> Nil =>
+    tool := AgentReads fullName: request tool
+    what := StepReader askedBy: tool in: request arguments
+    self.attempt send: {#asked, "willow-{self.heard}", tool, what}
+    nil
 
   answerTo: message :: Result(String, String) -> String =>
     server := self.reads asServer
@@ -83,6 +116,7 @@ typed Server subclass: AgentDesk
     ]
 
   call: request :: McpRequest -> Result(String, String) =>
+    self tellOf: request
     now := Time nowMs
     key := {request tool, request arguments}
     fresh := self.kept select: [:pair |
@@ -96,18 +130,20 @@ typed Server subclass: AgentDesk
       _ -> nil
     ]
     now < self.pausedUntil ifTrue: [^Result error: (self pauseFrom: now)]
-    self.asked >= AgentDesk mostAsked ifTrue: [
-      ^Result error: "that was the last of {AgentDesk mostAsked} questions that one run of an agent has; go on without"
+    weight := AgentReads weightOf: request tool
+    self.asked + weight > AgentDesk mostAsked ifTrue: [
+      ^Result
+        error: "one run of an agent can ask only so much, and this was all of it; go on without"
     ]
-    self.asked := self.asked + 1
-    found := self.reads call: request tool with: request arguments
+    self.asked := self.asked + weight
+    found := self.reads call: request tool with: request arguments masking: #(self runner)
     found isOk ifTrue: [
-      text := self mask: found unwrap
+      text := found unwrap
       self keep: text for: key at: now
       ^Result ok: text
     ]
     self heed: found error at: now
-    Result error: (self mask: found error)
+    found
 
   keep: text :: String for: key :: Tuple(String, Dictionary) at: now :: Integer -> Nil =>
     self.kept size < AgentDesk mostKept ifTrue: [self.kept := self.kept at: key put: {now, text}]
@@ -122,5 +158,6 @@ typed Server subclass: AgentDesk
   pauseFrom: now :: Integer -> String =>
     HostPause tell: "the host wants no more questions for now" for: self.pausedUntil - now
 
-  mask: text :: String -> String =>
-    (LocalRunner new: #{#root => self.box path, #secrets => self.masked}) mask: text
+  /// It only masks.
+  runner -> LocalRunner =>
+    LocalRunner new: #{#root => self.box path, #secrets => self.masked}

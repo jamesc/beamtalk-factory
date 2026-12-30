@@ -522,12 +522,15 @@ which none does the work of another:
 - `McpServer` (`src/mcp`) only speaks the protocol: which message wants what, and how an answer looks. It has no connection and calls no tool, so
   `willow mcp` ([docs/conversation.md](docs/conversation.md)) can use it as it is.
 - `McpMailbox` carries the messages as files. The agent's program starts a shell with a short script, which puts each line into `in` and waits for the file of the same name in
-  `out`. So there is no port, address or key that another program could use, and it works in a container without network. The directory is `workspaces/.desk/<workspace>/<n>`, outside of the
+  `out`. So there is no port, address or key, and it works in a container without network. Without containers a program with the same user can find the directory and ask as well, also the
+  agent of another task. It gets the same answers as this agent, never more, and the question is in this agent's log. The directory is `workspaces/.desk/<workspace>/<n>`, outside of the
   workspace. The agent can write in `in` what it likes, so a file is first moved to where no agent writes, and read only if it is a plain file of at most 64 KB.
 - `AgentReads` (`src/reads`) decides what may be answered, and reads it. It is made from the definition and the permissions when a run starts (`Task withReads:`). A tool takes a number,
   a key or one of the names in `places`, which are the repositories of the definition for which the operator has given a token. `job_log` takes only a job that the host lists for the
   last commit of the pull request and that has failed. It goes by `IssueTracker`, `CodeForge`, `GitLabItem`, `GitLabPull` and `GitHubPull`, so the rule of whose words count is the one of the stages.
-- `AgentDesk` brings them together, one process per attempt. It ends with the attempt, keeps answers for a minute and passes on 200 questions. It is no part of `mcpServers` of the
+- `AgentDesk` brings them together, one process per attempt. It ends with the attempt, keeps answers for a minute and passes on 200 questions, weighted by `AgentReads weightOf:`. It tells
+  the attempt of each question, and the log has them from there, not from the agent's program: so one that an agent put into `in` itself is there too. Only the last 50 answers stay in `out`. More than
+  2,000 messages or 1,000 files in `in` end it. It is no part of `mcpServers` of the
   `RunSpec`, so an agent whose program didn't start it works on without: that is no missing server.
 
 Each tool is allowed by its whole name. A definition with a server that could be taken for `willow` gets none of this, as the leave would go to that server. The foreman's checks and the answers about a
