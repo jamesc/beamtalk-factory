@@ -10,7 +10,8 @@
 /// The token never gets into this actor's state or a message.
 typed Actor subclass: MergeTaskJob
 
-  /// Answers
+  /// Answers `{outcome, sight}`, the second for the `MergeStep` of the next try. The outcome is one
+  /// of
   ///
   /// - `{#merged, url}`: it is merged, by the service or by a person;
   /// - `{#ask, question}`: a person has to say yes to what it has now;
@@ -32,19 +33,25 @@ typed Actor subclass: MergeTaskJob
     {#none}
 
   /// No token is used for a repository that it isn't for, not even to look.
-  outcomeOf: steps :: List(MergeStep) -> Tuple =>
+  outcomeOf: steps :: List(MergeStep) -> Tuple(Tuple, MergeSight) =>
+    sight := steps first sight
     steps do: [:step :: MergeStep |
       step misplaced match: [
         why :: String ->
-          ^{#held, why, "put the definition right, then try again, or cancel the task"};
+          ^{{#held, why, "put the definition right, then try again, or cancel the task"}, sight};
         _ -> nil
       ]
     ]
-    steps size =:= 1 ifTrue: [self carryOut: steps first] ifFalse: [self lookAt: steps]
+    steps size > 1 ifTrue: [^{self lookAt: steps, sight}]
+    {look, now} := self lookOf: steps first
+    {self carryOut: (steps first withSight: now) look: look, now}
 
   /// A yes is for one pull request, so a person merges if the task has several.
   lookAt: steps :: List(MergeStep) -> Tuple =>
-    open := steps reject: [:step :: MergeStep | (self lookOf: step) state =:= #merged]
+    open := steps reject: [:step :: MergeStep |
+      {look, _} := self lookOf: step
+      look state =:= #merged
+    ]
     all := (steps collect: [:s :: MergeStep | s pull url]) join: ", "
     open isEmpty ifTrue: [^{#merged, all}]
     urls := (open collect: [:s :: MergeStep | s pull url]) join: ", "
@@ -54,15 +61,15 @@ typed Actor subclass: MergeTaskJob
       true
     }
 
-  lookOf: step :: MergeStep -> PullLook =>
+  lookOf: step :: MergeStep -> Tuple(PullLook, MergeSight) =>
     token := (SecretResolver resolve: step push permission token) unwrap
-    {look, _} := (step push forge lookAt: step pull url token: token seen: SeenAnswers new) unwrap
-    look
+    before := step sight
+    {look, seen} := (step push forge lookAt: step pull url token: token seen: before answers) unwrap
+    {look, before at: look commit |> withAnswers: seen}
 
-  carryOut: step :: MergeStep -> Tuple =>
+  carryOut: step :: MergeStep look: look :: PullLook -> Tuple =>
     token := (SecretResolver resolve: step push permission token) unwrap
     url := step pull url
-    look := self lookOf: step
     look state =:= #merged ifTrue: [
       self tidy: step token: token
       ^{#merged, url}
@@ -84,6 +91,9 @@ typed Actor subclass: MergeTaskJob
     asked := step approved
     (now isSameAs: asked) ifFalse: [^self ask: now for: step look: look]
     order := (self orderOf: step) ifNil: [^self ask: now for: step look: look]
+    // The host stops only for the checks that it requires.
+    unready := self unready: now look: look
+    unready isNil ifFalse: [^unready]
     answer := (step push forge merge: order token: token) unwrap
     answer state matchExhaustive: [
       #merged -> {#merged, url};
@@ -127,6 +137,20 @@ typed Actor subclass: MergeTaskJob
         "send it back to the stage with the approval, or merge it yourself and try again, or cancel the task"
       }
     ]
+    unready := self unready: now look: look
+    unready isNil ifFalse: [^unready]
+    // Right after a push there may be none only since none has begun.
+    (look checks isEmpty and: [(step sight isSettledAfter: step settleMs) not]) ifTrue: [
+      ^{
+        #waits,
+        "no check of commit {now commit take: 12} of {now url} has begun yet. If there is none, Willow asks you in {CheckStep timeText: step settleMs} at the latest",
+        false
+      }
+    ]
+    {#ask, now asked: why}
+
+  /// Why the commit of `now` can't be merged as its checks stand, or nil.
+  unready: now :: MergeQuestion look: look :: PullLook -> Tuple | Nil =>
     failed := look checks select: [:c :: PullCheck | c hasFailed]
     open := look checks reject: [:c :: PullCheck | c hasResult]
     named := [:all :: List(PullCheck) |
@@ -146,7 +170,7 @@ typed Actor subclass: MergeTaskJob
         false
       }
     ]
-    {#ask, now asked: why}
+    nil
 
   /// Why there is a question, or nil if it is the first about what the task has pushed.
   reasonFor: now :: MergeQuestion in: step :: MergeStep -> String | Nil =>
