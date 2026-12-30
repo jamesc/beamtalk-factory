@@ -1317,6 +1317,13 @@ reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked
   before the command starts. So `PushJob` can say of each check whether it passed on just the commit it pushes. It
   tells this and doesn't refuse the push: commits of a later stage are not covered by the checks of this one, and
   whether that matters is up to the blueprint and to whoever answers the question.
+- *Not twice on the same commit.* When a check passes with a clean clone, `CheckEnded` also has `basis` and `passedAt`.
+  `basis` is the digest that `CheckBasis` makes of everything else that the check may look at: the command, the version of the definition, the refs and the
+  settings of the clone, the variables, and the programs on the `PATH` or the image. It is made before and after the command, and
+  is recorded only if both are the same and the command fetched nothing. The walk keeps the passes (`EarlierPasses`) until a
+  person has a hand in the task. If the check is due again, `CheckJob` takes the workspace and looks at the clone as always. With the same commit,
+  a clean clone and the same `basis` it records `CheckEnded` with `passed`, `ms` 0 and *passed on this commit before* in `why`, and
+  the `passedAt` of the real run, after which a pass counts for 24 hours. If anything can't be told, the check runs.
 
 **Entry checks.** `x-willow: entryChecks` is a list of the same form, run by the same `CheckJob` with the same
 permissions once the stage was entered, before its first turn, or before the first of its own stages. The walk is at
