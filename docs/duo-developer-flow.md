@@ -5,8 +5,8 @@ Facts with a number are from GitLab's documentation, read on 2026-12-30 ([source
 
 ## The recommendation
 
-**Build it over GitLab's REST interface, with a key of its own that can only start, read and continue Duo sessions.** Starting a flow that way is officially supported since GitLab 19.5 [1]; the trial used
-MCP, which isn't needed. Willow then fetches the branch into the task's clone, so the later stages check the code as they do today. First do the small trial [below](#to-be-decided): it settles whether such a key is enough.
+**Build it over GitLab's REST interface, and start with an ordinary personal token.** Starting a flow that way is officially supported since GitLab 19.5 [1]; the trial used MCP, which isn't needed. If Willow has a person's token
+already, no further key is needed; beside a project's token it needs one of a person. Willow then fetches the branch into the task's clone, so the later stages check the code as they do today. First do the small trial [below](#to-be-decided).
 
 This section and the next are what you need for the decision. The rest is the detail behind them.
 
@@ -15,20 +15,20 @@ This section and the next are what you need for the decision. The rest is the de
 | | Recommendation |
 |---|---|
 | 1. Whose account? | Your own: a flow acts for whoever starts it, and the merge request is then yours. Turn Duo's flows on only in the projects that need them. A second account is safer, see [Sign-in](#sign-in) |
-| 2. Which key? | A, the fine-grained token, 90 days. If the trial shows that it isn't enough, decide again; don't fall back to B |
+| 2. Which key? | One ordinary token first, with the scope `api`. The narrow one (A) later, if somebody wants it. Both ways of [setting Willow up](#sign-in), with a person's or a project's token, work |
 | 3. Is it all right that code is on GitLab before Willow has checked it? | Yes, if the settings under *Trust* are in place. If not, don't build this |
 | 4. Merge without asking? | No, always ask |
 | 5. May the flow ask questions? | Not in the first version |
 | 6. Limits | 5 rounds, 45 minutes, one session at a time |
 
-**The trial by hand, in a project for tests, with a key of kind A:**
+**The trial by hand, in a project for tests, with a personal token (kind B):**
 
-1. Is the key enough to start the flow, read its status and merge request, and send a message when it is `idle`? This decides question 2.
+1. Does it work over REST: start the flow, read its status and merge request, and send a message when it is `idle`?
 2. Does it take a goal of 20,000 characters?
 3. What is the status when nothing has to be changed, when the task can't be done, when the flow has a question, and when you cancel it?
 4. Does a new session for an existing merge request continue on the same branch, and does it rewrite the branch?
 5. Can you approve the merge request, and what did a round cost by the dashboard?
-6. If you like: does a project's token work too (way D)?
+6. If you like: is a narrow token (A) enough, and does a project's token work too (D)?
 
 All of this is **unknown** until then.
 
@@ -48,7 +48,7 @@ All of this is **unknown** until then.
 
 - **Fits:** writing the code, and fixing it after a review or a failed pipeline, by leading back to `build`.
 - **Doesn't fit:** triage, plan, review, merge; several repositories; GitHub; a project where people you don't trust can write to issues.
-- **The operator has to allow it** in the permissions file, for each repository, under `push`: `developerFlow: allow` and `developerFlowWith: GITLAB_FLOW_KEY`. The names are proposals.
+- **The operator has to allow it** in the permissions file, for each repository, under `push`: `developerFlow: allow`. The name is a proposal.
 
 ## What Willow does
 
@@ -86,19 +86,24 @@ A flow always acts for a person: it can do what both that person and GitLab's se
 | **C. Sign-in in the browser (OAuth), for MCP** | 2 hours; Willow renews it, and must store a new renewal key each time [10] | every MCP tool in that person's name, merging included: it isn't limited by action [11] |
 | **D. Token of a project, group or service account** | up to a year | least, but probably not possible: MCP refuses project and group tokens [11], and automations need a human [4]. For REST it is unknown |
 
-**Take A.** The account decides what a leaked key can reach:
+**Take B at first, on your own account:** it is one key, perhaps one that Willow has already, and nothing about it is unknown except what the trial tries. It is also the one that does most if it leaks. A is the way to reduce that later; a second account that is a Developer in only this project
+reduces it too, but needs a seat, Duo access and credits.
 
-| | Your own account | A second normal account, Developer in this project only |
+**Willow works with a person's or with a project's token,** as it does today when it asks for reviews:
+
+| | A person's token as `token` | A project's token as `token` |
 |---|---|---|
-| A leaked key reaches | the projects where you have access and a flow is turned on [7] | this project |
-| Author of the merge request | you | the second account |
-| Your approval of the merge request | not possible by default, as you are its author [12]. A project setting changes that | possible |
-| Costs | your credits | a seat, Duo access and credits |
+| Pushing, opening, merging | this token | this token |
+| Asking GitLab Duo for a review, and the flow | this token | a person's token beside it, `personToken: GITLAB_PERSON_TOKEN`: one for both. `requestReviewWith` still works and is used if `personToken` isn't there |
+| Merge request opened by Willow itself | in the person's name | in the name of the project's bot |
+| Merge request opened by the flow | in the person's name | in the person's name [7] |
+| May that person approve the flow's merge request? | by default not, as its author [12] | the same. One opened by Willow they may |
+| `willow check` says | "one key, of a person", and whose | "a project's key", and whose key is beside it; or that the flow needs one and has none |
 
-I recommend your own account: the flow then works for you, and the merge request is yours. Turn flows on only where you need them. For safety alone, the second account is better.
+So the author of a merge request alone doesn't show whether it is the task's. Willow asks GitLab whose the person's token is, expects that name on a flow's merge request, and goes by the session that it started; see [Trust](#trust).
 
-The key is in an environment variable of its own, which only the service gets: no agent, check or setup command. Let it expire after 90 days; `willow check` warns before. If it is refused, the task needs you, and no
-other key stands in.
+Only the service gets these keys: no agent, check or setup command. As the README says about the review key, a program of the same user on Linux can still look them up. Let a person's token expire after 90 days; `willow check` warns before. If it is refused,
+the task needs you, and no other key stands in.
 
 ## Which checks still hold
 
@@ -134,8 +139,8 @@ also reads issues, comments and code itself, so anyone who can write there can t
 **How Willow knows its own.** Commits have GitLab's service account as author and the person as committer; the merge request is in the person's name [7]. Names in commits can be faked, so all of this has to be true:
 
 - the session that Willow started lists the merge request as *created* by it;
-- project and target branch are the task's, its author is the key's account, and no other task has it;
-- each new commit has that author and that committer, and came while a round was running.
+- project and target branch are the task's, its author is the owner of the person's token, and no other task has it;
+- each new commit has that author and that committer and came while a round was running, or Willow pushed it itself.
 
 Otherwise nothing is marked as ready and the task needs you. Somebody who may push to the branch and fakes both names during a round isn't noticed. So **Willow always asks before it merges such a task**.
 
@@ -158,8 +163,8 @@ Each is one pull request.
 
 | | What | Size |
 |---|---|---|
-| 1 | A script that you run for the trial, and a line in `willow check`: is the key accepted, when does it end | S |
-| 2 | Start, status and message as calls to GitLab, with the stand-in server. No stage uses them yet | M |
+| 1 | A script that you run for the trial | S |
+| 2 | Start, status and message as calls to GitLab, with the stand-in server; `personToken`, and the lines in `willow check`. No stage uses the flow yet | M |
 | 3 | The stage: start, wait, recognise, fetch, check, mark as ready; restart, time limit, cancel; its line on the page. **From here on you can use it** | L |
 | 4 | Sending findings back, limit on rounds, rewritten branch | M |
 | 5 | Showing the flow's questions and answering them in Willow | M |
