@@ -28,8 +28,12 @@
 /// about only if an entry names them. An up-to-date branch comes before both, since a push can take
 /// an approval away.
 ///
-/// **What it writes.** Nothing, except what `PushPermission rerun` and `resolve` allow, and that
-/// only with `mayWrite`.
+/// **A draft.** One that the definition wants as a draft at first is marked ready once its pipeline
+/// has passed and there is no conflict, before the review and all that comes after it. If somebody
+/// makes it a draft again, it waits for them.
+///
+/// **What it writes.** Only that mark, and what `PushPermission rerun` and `resolve` allow, and
+/// that only with `mayWrite`.
 typed Value subclass: PullVisit
   field: push :: PushStep
   field: pull :: PushedPull
@@ -51,8 +55,10 @@ typed Value subclass: PullVisit
   /// Which of `PullRequestCheck all` count, and if the stage has several entries, those.
   field: waitFor :: List(String) = PullRequestCheck conditions
   field: criteria :: List(PullCriterion) = #()
-  /// Whether it looks for one of several entries.
+  /// Whether it looks for one of several entries, and whether a draft can still wait for another
+  /// one of them.
   field: isPart :: Boolean = false
+  field: isTooSoon :: Boolean = false
   /// Whether the service may merge the target branch by itself, and the last such merge that it
   /// could not do, or nil. That counts until the host sees nothing to merge any more.
   field: mayUpdate :: Boolean = false
@@ -105,10 +111,52 @@ typed Value subclass: PullVisit
       here := self withAdded: (self.added add: found commit)
     ]
     isUpToDate := found conflict =:= #no and: [found isBehind not]
-    {
-      here judgeAll: found isOurs: isOurs token: token,
-      isUpToDate ifTrue: [here withRefused: nil] ifFalse: [here]
-    }
+    after := isUpToDate ifTrue: [here withRefused: nil] ifFalse: [here]
+    verdict := here judgeAll: found isOurs: isOurs token: token
+    verdict result =:= #draft ifFalse: [^{verdict, after}]
+    after markReady: verdict token: token
+
+  /// What only the host refuses is for a person: they can do it there.
+  markReady: verdict :: PullVerdict token: token :: String -> Tuple(PullVerdict, PullVisit) =>
+    (self.push forge markReady: self.pull url token: token) match: [
+      Result ok: _ ->
+        {
+          self number: (self waiting: "marked as ready just now") as: verdict criterion,
+          self withPull: (self.pull withIsDraft: false |> withReadyAt: Time nowMs)
+        };
+      Result error: e -> [
+        // All else may go away by itself.
+        e kind =:= #argument_error ifFalse: [e signal]
+        turn := PullTurn
+          what: "mark the {self.push forge terms pull} as ready on {self title}"
+          places: #(self.pull url)
+        why := self waiting: "Willow can't mark it as ready: {e hint ifNil: [e message]}"
+          |> withTurn: turn
+        {self number: why as: verdict criterion, self}
+      ] value
+    ]
+
+  /// What a draft has to do with it, or nil. What is asked for here comes before the review.
+  draftOf: found :: PullLook -> PullVerdict | Nil =>
+    (found isDraft and: [self.mayWrite and: [self.isTooSoon not]]) ifFalse: [^nil]
+    self.pull isDraft ifTrue: [^PullVerdict new: #{#result => #draft}]
+    self.pull readyAt isNil ifTrue: [^nil]
+    turn := PullTurn
+      what: "mark the {self.push forge terms pull} as ready on {self title} again"
+      places: #(self.pull url)
+    self waiting: "somebody made it a draft again" |> withTurn: turn
+
+  /// When a review could begin.
+  reviewSince -> Integer => self.since max: (self.pull readyAt ifNil: [0])
+
+  /// Whether a bot that the operator lists may still begin, as it does soon after the mark is
+  /// gone.
+  mayBegin: talk :: PullTalk -> Boolean =>
+    ready := self.pull readyAt ifNil: [^false]
+    (self.push permission bots isEmpty or: [Time nowMs - ready >= self.settleMs]) ifTrue: [^false]
+    said := (talk threads flatMap: [:t :: PullThread | t comments]) ++ talk reviews
+    names := talk asked ++ (said collect: [:c :: PullComment | c author])
+    (names anySatisfy: [:login :: String | self isListed: login]) not
 
   /// Whether the service is to merge the target branch now.
   updates -> Boolean =>
@@ -160,7 +208,11 @@ typed Value subclass: PullVisit
       do: [:n |
         one := self.criteria at: n
         (one isForHost and: [self isToUpdate: found]) ifTrue: [^self behind: found at: updating]
+        // Before the first that is about more than the pipeline and conflicts, or at the end.
+        isLater := one waitFor
+          anySatisfy: [:c :: String | #("pipeline", "no-conflict") includes: c |> not]
         here := self withIsPart: true
+          |> withIsTooSoon: (isLater not and: [n < self.criteria size])
           |> withWaitFor: one waitFor
           |> withNext: one next
           |> withMayUpdate: (self.mayUpdate and: [one hasUpdate])
@@ -215,12 +267,16 @@ typed Value subclass: PullVisit
     failed := checks select: [:c :: PullCheck | c hasFailed]
     again := self startedAgain: failed token: token
     again isEmpty ifFalse: [^self waiting: "{self namesOf: again} never began and is run again"]
+    draft := failed isEmpty ifTrue: [self draftOf: found] ifFalse: [nil]
+    draft isNil ifFalse: [^draft]
     talk := (self isFor: "review")
       ifTrue: [(self.push forge talkAt: self.pull url token: token) unwrap]
       ifFalse: [PullTalk new]
     {heard, leftOut, advice} := self heardIn: talk token: token
-    late := self lateIn: talk
-    (late isNotEmpty and: [Time nowMs - self.since < self.reviewMs]) ifTrue: [
+    late := self lateIn: talk at: found
+    ((self isFor: "review") and: [self mayBegin: talk])
+      ifTrue: [^self waiting: "it is ready since a moment ago, and its review may still begin"]
+    (late isNotEmpty and: [Time nowMs - self reviewSince < self.reviewMs]) ifTrue: [
       ^self waiting: "the review of {late join: ", "} is not finished yet"
         |> withIsRunning: true
         |> withLeftOut: leftOut
@@ -413,8 +469,10 @@ typed Value subclass: PullVisit
     "To pass on the comments of {names join: ", "}, put `bots: [{listed join: ", "}]` into the entry of {self.push repository} under `push` in the permissions file, and restart the service{more}"
 
   /// Those that the operator lists whose review is under way. People take the time that they need.
-  lateIn: talk :: PullTalk -> List(String) =>
-    talk asked select: [:login :: String | self isListed: login]
+  /// A workflow that writes a review isn't asked for one, so there its checks say it.
+  lateIn: talk :: PullTalk at: found :: PullLook -> List(String) =>
+    (self isFor: "review") ifFalse: [^#()]
+    (talk asked ++ found underWay) unique select: [:login :: String | self isListed: login]
       |> collect: [:login :: String | PushOffer plain: login]
 
   withoutReviewOf: late :: List(String) -> String =>
