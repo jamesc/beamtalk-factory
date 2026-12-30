@@ -218,6 +218,7 @@ sudo willow-server back
 
 goes back to what ran before, first the definition and then the factory. Once more goes forward again. The tools stay as they are. Three states are kept.
 If the older factory is from before `keys` and `reads` in the permissions, take these two out of `/etc/willow/permissions.yaml` first.
+If it is from before `keys` with a colon (`LINEAR_API_KEY: APP_LINEAR_READ`), write `keys` as a list first, and give the variables the names in it.
 If a task has records that the older factory doesn't know, that one doesn't start, and the newer one runs on: see "Going back to an older build" under
 [Running](../README.md#running). To stay on a version, put `FACTORY_REF=<commit>` or `DEFINITION_REF=<commit>` in `/etc/willow/server.conf`.
 
