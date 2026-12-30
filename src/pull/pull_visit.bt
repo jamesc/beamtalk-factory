@@ -55,6 +55,10 @@ typed Value subclass: PullVisit
   /// Which of `PullRequestCheck all` count, and if the stage has several entries, those.
   field: waitFor :: List(String) = PullRequestCheck conditions
   field: criteria :: List(PullCriterion) = #()
+  /// Who has to have reviewed the last commit, by the names in the definition, and how long that
+  /// may take; see `NamedReviews`. With several entries these are in their `PullCriterion`.
+  field: reviewers :: List(String) = #()
+  field: limitMs :: Integer = PullWait defaultTimeoutMs
   /// Whether it looks for one of several entries, and whether a draft can still wait for another
   /// one of them.
   field: isPart :: Boolean = false
@@ -144,7 +148,11 @@ typed Value subclass: PullVisit
     judged := here judgeAll: found isOurs: isOurs token: token
     seen := #{} at: url put: #{"commit" => found commit, "base" => found base}
     verdict := judged result =:= #green ifTrue: [judged withSeen: seen] ifFalse: [judged]
-    verdict result =:= #draft ifFalse: [^{verdict, after}]
+    waited := verdict review match: [
+      w :: ReviewWait -> after withPull: (after pull withReview: w);
+      _ -> after
+    ]
+    verdict result =:= #draft ifFalse: [^{verdict, waited}]
     after markReady: verdict token: token
 
   /// With the time at which a check of this commit was first seen failed.
@@ -194,12 +202,111 @@ typed Value subclass: PullVisit
 
   /// Whether a bot that the operator lists may still begin, as it does soon after the mark is
   /// gone.
-  mayBegin: talk :: PullTalk -> Boolean =>
-    ready := self.pull readyAt ifNil: [^false]
-    (self.push permission bots isEmpty or: [Time nowMs - ready >= self.settleMs]) ifTrue: [^false]
+  mayBegin: talk :: PullTalk after: over :: List(HostReview) -> Boolean =>
+    self isFresh ifFalse: [^false]
     said := (talk threads flatMap: [:t :: PullThread | t comments]) ++ talk reviews
     names := talk asked ++ (said collect: [:c :: PullComment | c author])
-    (names anySatisfy: [:login :: String | self isListed: login]) not
+    (names anySatisfy: [:login :: String | self isListed: login]) ifTrue: [^false]
+    // One that found nothing may have ended before anybody looked.
+    (over anySatisfy: [:r :: HostReview | r isOver and: [self isListed: r author]]) not
+
+  /// Whether it is ready since a moment ago, and a listed bot may be about to begin.
+  isFresh -> Boolean =>
+    self.pull readyAt match: [
+      ready :: Integer ->
+        self.push permission bots isNotEmpty and: [Time nowMs - ready < self.settleMs];
+      _ -> false
+    ]
+
+  reviewsOf: commit :: String token: token :: String -> Result(List(HostReview), Exception) =>
+    self.push forge reviewsAt: self.pull url of: commit token: token
+
+  // --- Those that the definition names ---
+
+  /// How it stands with them. The time runs from the first look for this commit.
+  namedReviewsOf: commit :: String token: token :: String -> NamedReviews =>
+    now := Time nowMs
+    wait := self.pull review match: [
+      w :: ReviewWait ->
+        w commit =:= commit ifTrue: [w] ifFalse: [ReviewWait commit: commit since: now];
+      _ -> ReviewWait commit: commit since: now
+    ]
+    NamedReviews new: #{
+      #push => self.push,
+      #url => self.pull url,
+      #names => self.reviewers,
+      #found => (self reviewsOf: commit token: token) unwrap,
+      #wait => wait,
+      #limitMs => self.limitMs,
+      #graceMs => (self.settleMs min: NamedReviews mostGraceMs),
+      #now => now
+    }
+
+  /// Whom nobody hears: what they find wouldn't reach an agent, so their review can't count.
+  unheardIn: named :: NamedReviews token: token :: String -> List(String) =>
+    named names reject: [:name :: String |
+      (named reviewOf: name) match: [
+        r :: HostReview -> self isHeard: r author token: token;
+        _ ->
+          (named isBot: name)
+            ifTrue: [named isListed: name]
+            ifFalse: [self isHeard: name token: token]
+      ]
+    ]
+
+  unheard: names :: List(String) in: named :: NamedReviews -> PullVerdict =>
+    all := names join: ", "
+    turn := PullTurn
+      what: "let the reviews of {all} count: put a bot into `bots` in the entry of {self.push repository} under `push` in the permissions file and restart the service, or give a person the right to write to the repository"
+      places: #(self.pull url)
+    self waiting: "the review of {all} is waited for, but {all} may not write to the repository, or is a bot that the operator has not listed, so nothing they say counts"
+      |> withTurn: turn
+      |> withReview: named wait
+
+  /// Waits for `names`, after it has asked for what it may ask for.
+  await: names :: List(String) in: named :: NamedReviews token: token :: String -> PullVerdict =>
+    asked := self.mayWrite ifTrue: [self askIn: named token: token] ifFalse: [named]
+    self waiting: (asked waitingFor: names)
+      |> withTurn: (asked turnFor: names)
+      |> withIsRunning: (names anySatisfy: [:name :: String | asked isBot: name])
+      |> withReview: asked wait
+
+  /// One that the host refuses counts as asked, so nobody tries it at each look.
+  askIn: named :: NamedReviews token: token :: String -> NamedReviews =>
+    wait := named wait
+    named toAsk do: [:name :: String |
+      (self.push forge askReview: name at: self.pull url token: token) match: [
+        Result ok: _ -> wait := wait asked: name at: named now;
+        Result error: e -> [
+          // All else may go away by itself.
+          e kind =:= #argument_error ifFalse: [e signal]
+          wait := wait asked: name at: named now
+            |> refused: name because: ((e hint ifNil: [e message]) take: 300)
+        ] value
+      ]
+    ]
+    named withWait: wait
+
+  /// What to do if some of `named` are not good though nothing is left to mend: to wait, or after
+  /// the time limit to go on as with something wrong. Nil if all are good.
+  lacking: named :: NamedReviews token: token :: String -> PullVerdict | Nil =>
+    open := named open
+    open isEmpty ifTrue: [^nil]
+    (self.mayWrite and: [named isLate]) ifFalse: [^self await: open in: named token: token]
+    self red: "has {named lateFor: open}" with: #{#notes => #(named note)}
+
+  /// What to add for a person who reads that it is green. Not being able to say it is no reason to
+  /// wait.
+  whoReviewed: commit :: String token: token :: String -> String =>
+    (self isFor: "review") ifFalse: [^""]
+    self.reviewers isEmpty ifFalse: [^" (reviewed by {self.reviewers join: ", "})"]
+    (self reviewsOf: commit token: token) match: [
+      Result ok: all ->
+        (all anySatisfy: [:r :: HostReview | r isOver])
+          ifTrue: [""]
+          ifFalse: [" (nobody has reviewed this commit)"];
+      Result error: _ -> ""
+    ]
 
   /// Whether the service is to merge the target branch now.
   updates -> Boolean =>
@@ -250,13 +357,17 @@ typed Value subclass: PullVisit
       to: self.criteria size
       do: [:n |
         one := self.criteria at: n
-        (one isForHost and: [self isToUpdate: found]) ifTrue: [^self behind: found at: updating]
+        // A push begins the reviews anew as well, so it comes before those.
+        isFirst := one isForHost or: [one reviewers isNotEmpty]
+        (isFirst and: [self isToUpdate: found]) ifTrue: [^self behind: found at: updating]
         // Before the first that is about more than the pipeline and conflicts, or at the end.
         isLater := one waitFor
           anySatisfy: [:c :: String | #("pipeline", "no-conflict") includes: c |> not]
         here := self withIsPart: true
           |> withIsTooSoon: (isLater not and: [n < self.criteria size])
           |> withWaitFor: one waitFor
+          |> withReviewers: one reviewers
+          |> withLimitMs: one timeoutMs
           |> withNext: one next
           |> withMayUpdate: (self.mayUpdate and: [one hasUpdate])
         verdict := here judgeOpen: found isOurs: isOurs token: token
@@ -265,7 +376,11 @@ typed Value subclass: PullVisit
         advice isEmpty ifTrue: [advice := verdict advice]
       ]
     (self isToUpdate: found) ifTrue: [^self behind: found at: updating]
-    self green: "" |> withLeftOut: leftOut |> withAdvice: advice
+    // The same words as with one entry.
+    who := (self isFor: "review")
+      ifTrue: [self whoReviewed: found commit token: token]
+      ifFalse: [""]
+    self green: who |> withLeftOut: leftOut |> withAdvice: advice
 
   number: verdict :: PullVerdict as: n :: Integer -> PullVerdict =>
     update := verdict update match: [
@@ -312,12 +427,36 @@ typed Value subclass: PullVisit
     again isEmpty ifFalse: [^self waiting: "{self namesOf: again} never began and is run again"]
     draft := failed isEmpty ifTrue: [self draftOf: found] ifFalse: [nil]
     draft isNil ifFalse: [^draft]
+    // Who has reviewed it is read before what they wrote: a review that ends in between would else
+    // look as if it had found nothing.
+    named := ((self isFor: "review") and: [self.reviewers isNotEmpty])
+      ifTrue: [self namedReviewsOf: found commit token: token]
+      ifFalse: [nil]
+    over := ((self isFor: "review") and: [named isNil and: [self isFresh]])
+      ifTrue: [(self reviewsOf: found commit token: token) valueOr: #()]
+      ifFalse: [#()]
     talk := (self isFor: "review")
       ifTrue: [(self.push forge talkAt: self.pull url token: token) unwrap]
       ifFalse: [PullTalk new]
     {heard, leftOut, advice} := self heardIn: talk token: token
-    late := self lateIn: talk at: found
-    ((self isFor: "review") and: [self mayBegin: talk])
+    late := named isNil ifTrue: [self lateIn: talk at: found] ifFalse: [#()]
+    gap := ""
+    named isNil ifFalse: [
+      here := named underWay: found underWay
+      named := here
+      unheard := self unheardIn: here token: token
+      unheard isEmpty
+        ifFalse: [^self unheard: unheard in: here |> withLeftOut: leftOut |> withAdvice: advice]
+      missing := here missing
+      isLate := self.mayWrite and: [here isLate]
+      // With a failed check nobody has to wait for a review, as there will be another commit.
+      (missing isEmpty or: [isLate or: [failed isNotEmpty]]) ifFalse: [
+        ^self await: missing in: here token: token |> withLeftOut: leftOut |> withAdvice: advice
+      ]
+      (missing isNotEmpty and: [isLate and: [failed isEmpty]])
+        ifTrue: [gap := here lateFor: missing]
+    ]
+    ((self isFor: "review") and: [named isNil and: [self mayBegin: talk after: over]])
       ifTrue: [^self waiting: "it is ready since a moment ago, and its review may still begin"]
     (late isNotEmpty and: [Time nowMs - self reviewSince < self.reviewMs]) ifTrue: [
       ^self waiting: "the review of {late join: ", "} is not finished yet"
@@ -329,14 +468,22 @@ typed Value subclass: PullVisit
       |> take: PullVisit maxThreads
     reviews := heard reviews select: [:r :: PullComment | self isNew: (self keyOfReview: r)]
       |> take: PullVisit maxThreads
-    (failed isEmpty and: [threads isEmpty and: [reviews isEmpty]]) ifTrue: [
+    (failed isEmpty and: [threads isEmpty and: [reviews isEmpty and: [gap isEmpty]]]) ifTrue: [
       left := self leftOf: heard at: found commit token: token
       (left isNil and: [self.isPart not and: [self isToUpdate: found]])
         ifTrue: [^self behind: found]
+      lacking := (left isNil and: [named notNil])
+        ifTrue: [self lacking: named token: token]
+        ifFalse: [nil]
+      lacking isNil ifFalse: [^lacking withLeftOut: leftOut |> withAdvice: advice]
       still := left isNil ifTrue: [self hostWants: found token: token] ifFalse: [nil]
       still isNil ifFalse: [^still withLeftOut: leftOut |> withAdvice: advice]
       left isNil ifTrue: [
-        ^self green: (self withoutReviewOf: late) |> withLeftOut: leftOut |> withAdvice: advice
+        // Of several entries only the last word has it.
+        who := (self.isPart or: [late isNotEmpty])
+          ifTrue: [self withoutReviewOf: late]
+          ifFalse: [self whoReviewed: found commit token: token]
+        ^self green: who |> withLeftOut: leftOut |> withAdvice: advice
       ]
       ^self waiting: left what |> withTurn: left |> withLeftOut: leftOut |> withAdvice: advice
     ]
@@ -358,14 +505,15 @@ typed Value subclass: PullVisit
       threads isEmpty ifTrue: [""] ifFalse: [self count: threads size of: "open review thread"],
       reviews isEmpty
         ifTrue: [""]
-        ifFalse: ["{self count: reviews size of: "review"} asking for changes"]
+        ifFalse: ["{self count: reviews size of: "review"} asking for changes"],
+      gap
     )
       reject: [:p | p isEmpty]
     self
       red: "has {parts join: ", "}"
       with: #{
-        #notes => (isOurs ifTrue: [#()] ifFalse: [self notesFor: found isOurs: isOurs token: token]
-        ),
+        #notes => (isOurs ifTrue: [#()] ifFalse: [self notesFor: found isOurs: isOurs token: token])
+          ++ ((gap isEmpty or: [named isNil]) ifTrue: [#()] ifFalse: [#(named note)]),
         #failed => (self logsOf: failed token: token),
         #threads => (threads collect: [:t :: PullThread | self quoted: t]),
         #reviews => (reviews collect: [:r :: PullComment | self quotedComment: r]),

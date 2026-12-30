@@ -456,7 +456,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
   with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
   with the exit check `issue` or `commits` format 24, with [a draft at first](docs/definition.md#a-draft-at-first) format 25, and with
-  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 30. Files of tasks that can [skip a stage](docs/definition.md#skipping-a-stage) have format 33. The way from an approval back to [one part of its stage](docs/definition.md#approvals) is in a record of format 34. All
+  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 30. Files of tasks that can [skip a stage](docs/definition.md#skipping-a-stage) have format 33. The way from an approval back to [one part of its stage](docs/definition.md#approvals) is in a record of format 34. Files of tasks that [wait for the review of somebody named](docs/definition.md#a-review-that-has-to-come) have format 35. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
@@ -1768,6 +1768,8 @@ that, and then the task waits again.
 - **Whose comments count.** Those of people who may write to the repository, and of the bots that you list. Others
   reach no agent and don't hold anything up; `status` says how many were left out, and for bots the line for your permissions file. A comment is quoted to
   the agent as data. It can't change what the agent may do or where is pushed.
+- **A review that has to come**, by GitLab Duo, another bot or a person: name them in the definition, see [A review that has to come](docs/definition.md#a-review-that-has-to-come).
+  Without that, a pull request that nobody has reviewed is green too, and the task's page says *nobody has reviewed this commit*.
 - **The review of a bot that you list** is waited for while it is under way, so that the agent gets all of it at once: from the time the bot is asked for a review
   until it has written one, but at most 30 minutes after the push. Then the task goes on, and its page says that the review didn't come. A person's review isn't waited for.
   On GitHub it is also under way while a check of that bot's app runs, required or not. For a review by GitHub Actions (`github-actions[bot]`) these are all jobs of Actions.
@@ -1791,9 +1793,13 @@ push:
     bots: ["github-actions[bot]"]  # whose review comments an agent gets; none by default
     resolve: false                 # true: resolve a thread once a newer commit is pushed
     rerun: false                   # true: run a job again, once, if none of its own steps began
+    requestReview: off             # allow: ask a bot for a review that the definition waits for
 ```
 
-Without the last two the service only reads. **A fine-grained token** needs, besides what the push needs, read
+**`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
+the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
+
+Without the last three the service only reads. **A fine-grained token** needs, besides what the push needs, read
 access to `Actions` and `Commit statuses`, and write access to `Actions` for `rerun`. GitHub has no
 permission for such a token to read the checks of other apps than its own Actions in a private repository. If one of
 those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
@@ -2048,8 +2054,8 @@ Willow merges only if all of this holds for the very commit, and asks you otherw
 - **The review by an agent:** at least one stage with `checkAs: findings` has looked at this commit, found nothing to fix, and the foreman accepted that.
 - **The files:** you have said yes to those under [`askFor`](#ask-only-for-some-files) as they are now, before a push, or to their names in the plan if nobody but the task has changed the branch.
 - **The main branch** isn't red. If it becomes red after a merge, no other task is merged there without your yes until it is green again.
-- **A review on GitHub or GitLab** isn't expected. If the definition has `waitFor: review`, or you list `bots`, Willow asks you even if that review is there, as it can't tell yet whether it came.
-  Without both, reviews that ask for changes and open threads still count.
+- **The reviews on GitHub or GitLab** that are expected are there, for this commit, and good: by everybody whom the definition names in [`from`](docs/definition.md#a-review-that-has-to-come). If it names nobody,
+  by each of your `bots`, and with `waitFor: review` by at least one person or bot. Without all of these, reviews that ask for changes and open threads still count.
 
 If you have answered a question of the task with something else than a yes since the push, Willow asks before the merge. `willow stop` holds the task until Willow gives the order to merge. The page of the task says which commit
 Willow merged and why it could.
@@ -2403,7 +2409,9 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **Whose comments count**: those of members with the role Developer or higher, also through a group. Every other account
   that GitLab calls a bot is left out, unless `bots` lists it, with `[bot]` after its user name:
   `"project_123_bot_0a1b[bot]"`. You can leave the `[bot]` out here.
-- **Reviews by GitLab Duo** come from the account `GitLabDuo`. To pass them on to the agent, write `bots: ["GitLabDuo"]`. A push starts its next review by itself.
+- **Reviews by GitLab Duo** come from the account `GitLabDuo`. To pass them on to the agent, write `bots: ["GitLabDuo"]`. A push starts its next review by itself, if the project has that.
+  To have a task wait for its review, write `from: [GitLabDuo]` in the [definition](docs/definition.md#a-review-that-has-to-come). GitLab begins no review if an access token of a project or group, or a service account, asks for one, and doesn't
+  review its merge requests by itself. So with `requestReview: allow` the token has to be a person's. With such a token write `ask`: then the task tells you when to ask, which a comment with `/request_review @GitLabDuo` does.
 - **`workflows`** is about the CI configuration: `.gitlab-ci.yml`, or the file that the project has set instead, and all files
   of the project that it includes, also for child pipelines. If the service can't tell which those are, for example because
   a name has a variable in it or the configuration is in another project, every YAML file counts, and it says why.

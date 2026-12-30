@@ -514,6 +514,123 @@ GitHubServerCase subclass: GitHubPullTest
     self assert: (bodies first includesSubstring: "resolveReviewThread")
     self assert: (bodies last includesSubstring: "Done.")
 
+  // --- Who has reviewed ---
+
+  /// A review as GraphQL has it. `reply` is whether it only answers in a thread.
+  review: state by: login type: type of: commit reply: reply =>
+    #{
+      "state" => state,
+      "body" => (reply ifTrue: [""] ifFalse: ["Seen."]),
+      "submittedAt" => "2026-12-30T15:53:54Z",
+      "commit" => #{"oid" => commit},
+      "author" => #{"__typename" => type, "login" => login},
+      "comments" => #{
+        "nodes" => (reply ifTrue: [#(#{"replyTo" => #{"id" => "c0"}})] ifFalse: [#()])
+      }
+    }
+
+  /// `login: state` of each for the commit "c2".
+  reviewed: reviews asked: logins =>
+    asked := logins
+      collect: [:login | #{"requestedReviewer" => #{"__typename" => "User", "login" => login}}]
+    whole := #{"reviews" => #{"nodes" => reviews}, "reviewRequests" => #{"nodes" => asked}}
+    {result, _} := self
+      with: #{"POST /graphql" => #{"data" => #{"repository" => #{"pullRequest" => whole}}}}
+      ask: [:hub | hub reviewsAt: self class url of: "c2" token: self class token]
+    (self assertOk: result) collect: [:r | "{r author}: {r state asString}"]
+
+  by: login says: states =>
+    states collect: [:pair |
+      {state, commit} := pair
+      self review: state by: login type: "User" of: commit reply: false
+    ]
+
+  testOnlyAReviewOfThisCommitCounts =>
+    #(
+      {#({"APPROVED", "c2"}), "good"},
+      {#({"APPROVED", "c1"}), "old"},
+      {#({"APPROVED", "c2"}, {"CHANGES_REQUESTED", "c2"}), "changes"},
+      {#({"CHANGES_REQUESTED", "c2"}, {"APPROVED", "c2"}), "good"},
+      {#({"CHANGES_REQUESTED", "c2"}, {"COMMENTED", "c2"}), "changes"},
+      {#({"APPROVED", "c2"}, {"APPROVED", "c1"}), "good"},
+      {#({"DISMISSED", "c2"}), "old"},
+      // The approval was taken back by what was dismissed.
+      {#({"APPROVED", "c2"}, {"DISMISSED", "c2"}), "old"},
+      {#({"DISMISSED", "c2"}, {"APPROVED", "c2"}), "good"},
+      {#({"COMMENTED", "c2"}), "said"}
+    )
+      do: [:pair |
+        {states, now} := pair
+        self
+          assert: (self reviewed: (self by: "ann" says: states) asked: #())
+          equals: #("ann: {now}")
+      ]
+
+  /// Copilot never approves. An answer in a thread is no review of the commit.
+  testTheReviewOfABotThatOnlyComments =>
+    copilot := "copilot-pull-request-reviewer"
+    of := [:login :reply | self review: "COMMENTED" by: login type: "Bot" of: "c2" reply: reply]
+    said := [:login :reply | self reviewed: #(of value: login value: reply) asked: #()]
+    self assert: (said value: copilot value: false) equals: #("{copilot}[bot]: good")
+    self assert: (said value: copilot value: true) equals: #("{copilot}[bot]: old")
+    // It can be a list of faults, and in a workflow anything can write it.
+    #("helper", "github-actions")
+      do: [:login | self assert: (said value: login value: false) equals: #("{login}[bot]: said")]
+
+  testABotThatCouldNotReviewHasNotReviewed =>
+    copilot := "copilot-pull-request-reviewer"
+    one := self review: "COMMENTED" by: copilot type: "Bot" of: "c2" reply: false
+    #(
+      "Copilot encountered an error and was unable to review this pull request.",
+      "Copilot wasn't able to review any files in this pull request."
+    )
+      do: [:body |
+        self
+          assert: (self reviewed: #(one at: "body" put: body) asked: #())
+          equals: #("{copilot}[bot]: failed")
+      ]
+
+  /// The same commit brings other changes into another branch.
+  testAReviewFromBeforeTheTargetBranchWasChangedIsOld =>
+    says := [:moved |
+      whole := #{
+        "reviews" => #{"nodes" => (self by: "ann" says: #({"APPROVED", "c2"}))},
+        "reviewRequests" => #{"nodes" => #()},
+        "timelineItems" => #{"nodes" => #(#{"createdAt" => moved})}
+      }
+      {result, _} := self
+        with: #{"POST /graphql" => #{"data" => #{"repository" => #{"pullRequest" => whole}}}}
+        ask: [:hub | hub reviewsAt: self class url of: "c2" token: self class token]
+      (self assertOk: result) collect: [:r | r state]
+    ]
+    self assert: (says value: "2026-12-30T15:00:00Z") equals: #(#good)
+    self assert: (says value: "2026-12-30T16:00:00Z") equals: #()
+
+  /// A person can have the name of a bot.
+  testAPersonIsNoBot =>
+    fake := self review: "APPROVED" by: "helper" type: "User" of: "c2" reply: false
+    self assert: (self reviewed: #(fake) asked: #()) equals: #("helper: good")
+
+  testWhoeverIsAskedAgainHasNotAnswered =>
+    self
+      assert: (self reviewed: (self by: "ann" says: #({"APPROVED", "c2"})) asked: #("ann"))
+      equals: #("ann: asked")
+
+  testAskingCopilot =>
+    path := "POST /repos/acme/app/pulls/7/copilot-code-review"
+    ask := [:login :answer |
+      {result, _} := self
+        with: #{(path) => answer}
+        ask: [:hub | hub askReview: login at: self class url token: self class token]
+      result
+    ]
+    copilot := "copilot-pull-request-reviewer[bot]"
+    self assertOk: (ask value: copilot value: {201, #(), ""})
+    self assertOk: (ask value: copilot value: {409, #(), "\{}"})
+    self assert: (ask value: copilot value: {422, #(), "\{}"}) isError
+    other := ask value: "helper[bot]" value: {201, #(), ""}
+    self assert: (self failureOf: other) kind equals: #argument_error
+
   testWhoCanWrite =>
     at := [:login | "GET /repos/acme/app/collaborators/{login}/permission"]
     pages := #{
