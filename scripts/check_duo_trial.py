@@ -13,6 +13,7 @@ import os
 import pty
 import re
 import select
+import signal
 import subprocess
 import sys
 import threading
@@ -104,7 +105,7 @@ class StandIn:
             foreign = {"iid": "9", "webUrl": f"{self.url}/secret-group/another/-/merge_requests/9"}
             links = [{**x, "mergeRequest": {"own": own, "foreign": foreign}[x["mergeRequest"]] if self.sees_link else None}
                      for x in self.links]
-            node = {"status": status, "goal": self.goal, "failureCategory": "SOME_CATEGORY",
+            node = {"status": status, "goal": self.goal, "failureCategory": "USER_FIXABLE",
                     "mergeRequestLinks": {"nodes": links}}
             return 200, {"data": {"duoWorkflowWorkflows": {"nodes": [node] if status else []}}}
         return DENIED
@@ -173,6 +174,32 @@ class StandIn:
 def environment(**more):
     kept = {n: v for n, v in os.environ.items() if not n.startswith("GITLAB_")}
     return {**kept, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1", **more}
+
+
+class GuardTest(unittest.TestCase):
+    """With an ordinary token GitLab would refuse nothing. So the script does."""
+
+    def test_what_may_be_sent(self):
+        sys.path.insert(0, os.path.dirname(SCRIPT))
+        sys.dont_write_bytecode = True
+        import try_duo_flow as trial
+        flows = "/api/v4/ai/duo_workflows/workflows"
+        asked = {"query": trial.SESSIONS % "", "variables": {}}
+        client = trial.GitLab("https://gitlab.example", TOKEN)
+        for good in (("GET", "/api/v4/user", None), ("POST", flows, {}), ("POST", flows + "/7/resume", {}),
+                     ("POST", "/api/graphql", asked)):
+            self.assertTrue(client.may_send(*good), good)
+        branches, merge = "/api/v4/projects/5/repository/branches", "/api/v4/projects/5/merge_requests/0/merge"
+        bad = [("PUT", "/api/v4/projects/5/merge_requests/3/merge", {}), ("DELETE", "/api/v4/projects/5", None),
+               ("POST", "/api/v4/projects/5/merge_requests/3/approve", {}), ("POST", flows + "/7/restart", {}),
+               ("POST", flows + "/7/resume/../../x", {}), ("POST", flows + "\n", {}), ("GET", "/api/v4/user", {}),
+               ("POST", "/api/graphql", {"query": "mutation { mergeRequestAccept }"})]
+        for wrong in [*bad, ("POST", branches, {}), ("PUT", merge, {})]:
+            self.assertFalse(client.may_send(*wrong), wrong)
+        narrow = trial.GitLab("https://gitlab.example", NARROW, probes=True)
+        for wrong in bad:
+            self.assertFalse(narrow.may_send(*wrong), wrong)
+        self.assertTrue(narrow.may_send("PUT", merge, {}))
 
 
 class TrialTest(unittest.TestCase):
@@ -292,7 +319,13 @@ class TrialTest(unittest.TestCase):
             code, _, pasted = self.run_script(gitlab, "--narrow")
         self.assertEqual(code, 1)
         self.assertRegex(pasted, "problem: .*Duo Workflow: Read")
-        self.assertRegex(pasted, "problem: .*Duo Workflow: Resume")
+        self.assertNotRegex(pasted, "ok: .*the narrow key can't")
+        with StandIn() as gitlab:
+            gitlab.is_narrow = True
+            gitlab.allowed = {"POST /ai/duo_workflows/workflows/0/resume": DENIED, "GET /user": (403, {"error": "firewall"})}
+            _, _, pasted2 = self.run_script(gitlab, "--narrow", says="")
+        self.assertRegex(pasted2, "problem: .*Duo Workflow: Resume")
+        self.assertRegex(pasted2, "note: .*read who you are .403., but not for a missing right")
         self.assertRegex(pasted, "problem: .*didn't start the session .403 insufficient_granular_scope")
 
     def test_a_public_project(self):
@@ -309,7 +342,71 @@ class TrialTest(unittest.TestCase):
             code, out, pasted = self.run_script(gitlab)
         self.assertEqual((code, len(gitlab.starts)), (1, 1), out)
         self.assertIn("nobody knows if a session began", pasted)
-        self.assertIn("A session may have begun all the same", out)
+        self.assertIn("A session may have begun and be RUNNING", out)
+
+    def test_a_start_whose_answer_is_not_clear(self):
+        for answer in ((200, {"id": 7001}), (202, {}), (302, {}), (408, {}), (500, {}), (201, {}), (201, {"id": True}),
+                       (201, {"id": -5}), (201, {"id": "7001"}), (201, [])):
+            with StandIn() as gitlab:
+                gitlab.start = answer
+                code, out, pasted = self.run_script(gitlab)
+            self.assertEqual((code, len(gitlab.starts)), (1, 1), out)
+            self.assertIn("A session may have begun and be RUNNING", out, answer)
+            self.assertNotIn("No session was started", out)
+            self.assertNotIn("An error in the script", out)
+
+    def test_a_session_that_is_left_open_is_named(self):
+        for status in ("INPUT_REQUIRED", "TOOL_CALL_APPROVAL_REQUIRED", "PAUSED"):
+            for option in ([], ["--narrow"], ["--other"], ["--second-session", "35"], ["--nothing"]):
+                with StandIn() as gitlab:
+                    gitlab.statuses = ["RUNNING", status]
+                    _, out, _ = self.run_script(gitlab, *option)
+                self.assertRegex(out, r"The session (waits for an answer|is paused)\. You can cancel it on its page", out)
+        with StandIn() as gitlab:
+            gitlab.resume = (502, {})
+            _, out, pasted = self.run_script(gitlab)
+        self.assertIn("nobody knows if it was taken", pasted)
+        self.assertIn("The session may still be RUNNING", out)
+        with StandIn() as gitlab:
+            _, out, _ = self.run_script(gitlab)
+        self.assertNotIn("RUNNING", out)
+
+    def test_answers_of_the_wrong_kind_are_not_ok(self):
+        for path, answer, wrong in (
+            ("/user", (200, {"id": 5}), "belongs to a person"),
+            ("/user", (200, {"id": 5, "bot": "true"}), "belongs to a person"),
+            ("/user", (403, {"error": "petra_secret"}), "belongs to a person"),
+            ("/ai/duo_workflows/workflows/agent_privileges", (200, "hello"), "can read about sessions"),
+            ("/projects/5/merge_requests/35/commits", (200, 5), "new commits"),
+            ("/projects/5/merge_requests/35/commits", (200, [{"id": "c1"}]), "its author is"),
+            ("/projects/5/merge_requests/35/diffs", (200, [{"new_path": {}}]), "only the one"),
+            ("/projects/5/merge_requests/35/diffs", (200, 5), "files changed"),
+            ("/projects/5/merge_requests/35/approvals", (200, {"user_can_approve": 1}), "can approve it"),
+        ):
+            with StandIn() as gitlab:
+                gitlab.allowed = {f"GET {path}": answer}
+                _, out, pasted = self.run_script(gitlab)
+            self.assertNotRegex(pasted, f"ok: .*{wrong}", path)
+            self.assertNotIn("An error in the script", out)
+
+    def test_ctrl_c_names_the_session(self):
+        with StandIn() as gitlab:
+            gitlab.statuses = ["RUNNING"]
+            child = subprocess.Popen(
+                [sys.executable, SCRIPT, f"{gitlab.url}/{PATH}", "--every", "0.02"], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=environment(GITLAB_TOKEN=TOKEN))
+            child.stdin.write("yes\n")
+            child.stdin.flush()
+            out = ""
+            while "status after" not in out:
+                part = child.stdout.readline()
+                self.assertTrue(part, out)
+                out += part
+            child.send_signal(signal.SIGINT)
+            out += child.communicate(timeout=30)[0]
+        self.assertEqual(child.returncode, 130, out)
+        self.assertNotIn("Traceback", out)
+        self.assertIn("The session may still be RUNNING", out)
 
     def test_what_gitlab_says_is_not_pasted_and_shows_no_key(self):
         for told in ({"message": f"No, Petra, not with {TOKEN} in secret-group\x1b[2J"}, {"error": f"secret {TOKEN}"}):
@@ -330,24 +427,25 @@ class TrialTest(unittest.TestCase):
             self.assertIn(f"at the end the status is: {status.lower()}", pasted)
             self.assertIs(gitlab.starts[0][3]["allow_agent_to_request_user"], option == "--question")
         with StandIn() as gitlab:
-            gitlab.statuses = ["RUNNING", "Secret-Status 1", "NEW_ONE", 502, "FAILED"]
-            _, _, pasted = self.run_script(gitlab, "--nothing")
+            gitlab.statuses = ["RUNNING", "secretproject", "RUNNING", "NEW_ONE", *[502] * 8, "FAILED"]
+            _, out, pasted = self.run_script(gitlab, "--nothing")
         self.assertIn("(something else)", pasted)
-        self.assertIn("new_one", pasted)
+        self.assertNotIn("new_one", pasted)
+        self.assertIn("NEW_ONE", out)
         self.assertIn("isn't in GitLab's documentation", pasted)
-        self.assertIn("some_category", pasted)
+        self.assertIn("user_fixable", pasted)
 
     def test_a_status_that_cannot_be_read_and_a_session_that_does_not_end(self):
         with StandIn() as gitlab:
-            gitlab.statuses = [None]
+            gitlab.statuses = ["RUNNING", None]
             _, out, pasted = self.run_script(gitlab)
         self.assertIn("the status can't be read with this key", pasted)
-        self.assertIn("The session may still be running", out)
+        self.assertIn("The session may still be RUNNING", out)
         with StandIn() as gitlab:
             gitlab.statuses = ["RUNNING"]
             _, out, pasted = self.run_script(gitlab, "--minutes", "0.01")
         self.assertIn("The script stops waiting", pasted)
-        self.assertIn("The session may still be running", out)
+        self.assertIn("The session may still be RUNNING", out)
 
     def test_an_older_gitlab_without_the_experimental_field(self):
         with StandIn() as gitlab:
@@ -406,8 +504,26 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertFalse([s for s in gitlab.seen if s[1] == "/elsewhere"])
 
+    def test_a_name_that_only_looks_like_a_key(self):
+        with StandIn() as gitlab:
+            code, out, _ = self.run_script(gitlab, address=f"{gitlab.url}/my-group/global-settings-test")
+            self.assertNotIn("looks like a key", out)
+            self.assertEqual(code, 1)
+
+    def test_capital_letters_in_the_address(self):
+        typed = "Secret-Group/secret-project"
+        with StandIn() as gitlab:
+            gitlab.allowed = {"GET /projects/" + urllib.parse.quote(typed, safe=""):
+                              (200, {"id": 5, "default_branch": "main", "visibility": "private"})}
+            code, out, pasted = self.run_script(gitlab, address=f"{gitlab.url}/{typed}")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("problem:", pasted)
+
     def test_addresses_and_arguments(self):
         with StandIn() as gitlab:
+            for wrong in (["--every", "-1"], ["--every", "nan"], ["--minutes", "nan"], ["--minutes", "inf"]):
+                code, out, _ = self.run_script(gitlab, *wrong)
+                self.assertEqual(code, 2, out)
             for wrong in ("gitlab.com/a/b", "http://gitlab.com/a/b", "https://petra:planted-pw@gitlab.com/a/b",
                           "https://gitlab.com/a", "https://[x/a/b", "file:///a/b"):
                 code, out, _ = self.run_script(gitlab, address=wrong)
@@ -442,6 +558,7 @@ class TrialTest(unittest.TestCase):
             seen, waiting = b"", [(b"GITLAB_TOKEN; ", TOKEN), (b"GITLAB_NARROW_KEY; ", NARROW)]
             while True:
                 if not select.select([terminal], [], [], 30)[0]:
+                    os.kill(child, signal.SIGKILL)
                     break
                 try:
                     part = os.read(terminal, 4096)
