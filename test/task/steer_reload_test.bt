@@ -1,0 +1,131 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a person tells a task at the moment at which only some classes of a new build are loaded.
+/// `:sync` replaces them one after the other. The instruction then waits for the end of the step,
+/// as in the build before.
+///
+/// Serial, because it reloads classes the other tests are using.
+NodeTestCase subclass: SteerReloadTest
+  field: holder = nil
+
+  class serial -> Boolean => true
+
+  /// Each class that has to know of it, with what it didn't have before.
+  class parts =>
+    #(
+      {"journal@journal_event", "instructionHandedOver:stage:runId:"},
+      {"blueprint@instruction", "withHandover:"},
+      {"blueprint@blueprint_prompt", "meanwhile:"},
+      {"blueprint@task_talk", "InstructionRead"},
+      {"blueprint@worker_walk", "InstructionRead"},
+      {"blueprint@worker_walk", "InstructionHandedOver"},
+      {"run@run_event_sink", "readIn:"},
+      {"run@run_turn", "withMore:"},
+      {"run@session_entry", "withIsMeanwhile:"}
+    )
+
+  setUpOnce =>
+    base := (File absolutePath: "target/bt-test-tmp/code-" ++ (Uuid v4) asString) unwrap
+    parts := SteerReloadTest parts
+    (1 to: parts size) asList collect: [:n |
+      {module, name} := parts at: n
+      ReloadFixture older: "bt@factory@{module}" before: name in: "{base}/{n}"
+    ]
+
+  tearDownOnce => self suiteFixture do: [:code | File deleteAll: code dir]
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  /// The current code comes back also after a failure.
+  tearDown =>
+    self suiteFixture do: [:code | code loadCurrent]
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  slot: name of: actor =>
+    Erlang maps get: name with: (Erlang sys get_state: actor)
+
+  tellWith: n =>
+    code := self suiteFixture at: n
+    turns := #({#emits, #(#{}), #held})
+    fx := TaskFixture
+      sessions: #(#{#turns => turns, #steers => true}, #{#turns => #(#ok), #resumes => true})
+      tweak: [:s | s]
+      writer: nil
+    self.holder keep: fx
+    fx loaded
+    id := fx start: "p"
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+    actor := (fx taskFor: id) pid
+    fx until: [(self slot: #takes of: actor) notNil]
+    // As a task that didn't listen when the agent said so.
+    Erlang sys replace_state: actor with: [:state | Erlang maps put: #takes with: nil with: state]
+    run := (self slot: #run of: actor) pid
+    attempt := (self slot: #attempt of: run) pid
+    code loadOlder
+    said := Instruction text: "Small." who: "ann" through: "a test" event: 0 passed: #()
+    fx dispatcher tell: id given: said
+    fx until: [(fx kinds: id) includes: #InstructionGiven]
+    // It asks whether the agent takes one, and the answer goes the same way back.
+    #(actor, run, attempt, run, actor) do: [:each | Erlang sys get_state: each]
+    self assert: (fx taskFor: id) pid equals: actor
+    code loadCurrent
+    fx director releaseStep
+    fx awaitClosed: id
+    self
+      assert: fx director steered
+      equals: #()
+    self
+      assert: (fx director prompts collect: [:p | p includesSubstring: "> Small."])
+      equals: #(false, true)
+    self
+      assert: (fx kinds: id)
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #InstructionGiven, #RunTurnCompleted, #RunStarted,
+        #InstructionPassedOn, #RunTurnCompleted, #StageCompleted, #TaskCompleted
+      )
+    fx close
+    self.holder keep: nil
+
+  testAnOlderRecord => self tellWith: 1
+
+  testAnOlderInstruction => self tellWith: 2
+
+  testAnOlderPrompt => self tellWith: 3
+
+  testAnOlderTalk => self tellWith: 4
+
+  testAnOlderWalkThatDoesNotKnowThatItWasRead => self tellWith: 5
+
+  testAnOlderWalkThatDoesNotKnowThatItWasHandedOver => self tellWith: 6
+
+  testAnOlderSinkOfEvents => self tellWith: 7
+
+  testAnOlderTurn => self tellWith: 8
+
+  /// Only the mark is missing in the log then, and not what was read.
+  testAnOlderSessionEntry =>
+    code := self suiteFixture at: 9
+    fx := TaskFixture
+      sessions: #(#{#turns => #({#reads, 1, #ok}), #steers => true})
+      tweak: [:s | s]
+      writer: nil
+    self.holder keep: fx
+    fx loaded
+    code loadOlder
+    id := fx start: "p"
+    fx until: [(fx taskFor: id) notNil and: [(self slot: #takes of: (fx taskFor: id) pid) notNil]]
+    said := Instruction text: "Small." who: "ann" through: "a test" event: 0 passed: #()
+    fx dispatcher tell: id given: said
+    fx awaitClosed: id
+    run := (((fx journal events: id) select: [:e | e kind =:= #RunStarted]) first data) at: "runId"
+    log := SessionLog run: run task: id in: (File parentDirectory: fx settings journalDir)
+    self waitUntil: [log isThere and: [log entries last kind =:= #ends]] timeout: 5000
+    kept := log entries select: [:e | e kind =:= #prompt]
+    self assert: (kept collect: [:e | e isMeanwhile]) equals: #(false, false)
+    self assert: ((kept last lines join: "\n") includesSubstring: "> Small.")

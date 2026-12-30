@@ -1,0 +1,147 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a service starts with if `FACTORY_LIST` names a file, and when it doesn't start.
+NodeTestCase subclass: FactoryListStartTest
+  field: base :: String = ""
+
+  /// One test sets a variable of the service.
+  class serial -> Boolean => true
+
+  setUp =>
+    base := (File absolutePath: "target/bt-test-tmp/start-" ++ (Uuid v4) asString) unwrap
+    self.base := TruePath of: base
+    #("shelf", "crate") do: [:name |
+      self
+        write: "src/{name}/factory/factory.yaml"
+        text: "name: {name}\n"
+      self
+        write: "etc/{name}.yaml"
+        text: "push:\n  acme/{name}:\n    token: {name uppercase}_TOKEN\n    ask: true\n"
+    ]
+    self write: "etc/factories.yaml" text: self list
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    nil
+
+  write: path text: text =>
+    file := "{self.base}/{path}"
+    File mkdirAll: (TruePath parentOf: file)
+    File writeAll: file contents: text
+    File setMode: file mode: 8r600
+
+  list =>
+    entries := #("shelf", "crate") collect: [:name |
+      "  {name}:\n    definition: {self.base}/src/{name}\n    path: factory\n    permissions: {name}.yaml\n"
+    ]
+    "factories:\n{entries join: ""}"
+
+  given: more =>
+    #{"FACTORY_LIST" => "{self.base}/etc/factories.yaml", "FACTORY_DATA" => "{self.base}/data"}
+      merge: more
+
+  from: more => FactorySettings from: (self given: more)
+
+  testEachFactoryHasItsOwn =>
+    s := (self from: #{"FACTORY_MAX_RUNS" => "2"}) unwrap
+    self assert: s maxRuns equals: 2
+    self assert: s factories names equals: #("crate", "shelf")
+    self assert: (s permissions pushTo: "acme/shelf") equals: nil
+    shelf := s of: "shelf"
+    self assert: shelf root equals: "{self.base}/src/shelf/factory"
+    self assert: (shelf permissions pushTo: "acme/shelf") token equals: "SHELF_TOKEN"
+    self assert: (shelf permissions pushTo: "acme/crate") equals: nil
+    self assert: shelf permissionsPath equals: "{self.base}/etc/shelf.yaml"
+
+  testNotBothWays =>
+    problems := (self from: #{"FACTORY_ROOT" => "/srv/f", "FACTORY_PERMISSIONS" => "/srv/p.yaml"}
+    ) error
+    self
+      assert: problems size
+      equals: 2
+    self
+      assert: problems first
+      equals: "FACTORY_ROOT and FACTORY_LIST are both set. The list has the definition and the permissions of each factory, so take FACTORY_ROOT away"
+
+  testAProblemOfTheListNamesTheVariable =>
+    self write: "etc/factories.yaml" text: self list ++ "follow: true\n"
+    problems := (self from: #{}) error
+    self assert: (problems allSatisfy: [:p | p startsWith: "FACTORY_LIST: "])
+    self assert: ((problems join: " ") includesSubstring: "follow")
+
+  problem =>
+    EarlierWork problemOf: (self from: #{}) unwrap factories in: "{self.base}/data"
+
+  /// Nobody but the operator knows whose they are, and a guess would give a task the rights of
+  /// another repository.
+  testTasksFromBeforeTheListNeedAFactory =>
+    self assert: self problem equals: nil
+    self write: "data/journal/a.jsonl" text: "\{""v"":21,""data"":\{""factory"":""crate""}}\n"
+    self write: "data/journal/b.jsonl" text: "no record\n"
+    self assert: self problem equals: nil
+    self write: "data/journal/c.jsonl" text: "\{""data"":\{},""v"":20}\n\{""v"":21,""id"":2}\n"
+    self
+      assert: self problem
+      equals: "{self.base}/data has tasks or automations from before the list, and nothing says for which factory they are. Add this line to {self.base}/etc/factories.yaml, at the left edge, or the name of the factory that they belong to: crate, shelf:\nolderTasks: crate"
+    self write: "etc/factories.yaml" text: self list ++ "olderTasks: shelf\n"
+    self assert: self problem equals: nil
+
+  /// The tasks of one repository would get the rights of another.
+  testTheyCanNotBeGivenToAnotherFactory =>
+    self write: "data/automations/older.txt" text: "shelf"
+    self write: "etc/factories.yaml" text: self list ++ "olderTasks: shelf\n"
+    self assert: self problem equals: nil
+    self write: "etc/factories.yaml" text: self list ++ "olderTasks: crate\n"
+    self
+      assert: self problem
+      equals: "{self.base}/etc/factories.yaml says that the tasks from before the list belong to crate, but they belong to shelf. Write `olderTasks: shelf` there. If shelf has a new name, write that name, and `formerly: shelf` with it"
+    renamed := (self list replaceAll: "  shelf:\n" with: "  box:\n    formerly: shelf\n")
+    self write: "etc/factories.yaml" text: renamed ++ "olderTasks: box\n"
+    self assert: self problem equals: nil
+
+  testMissionsAndSwitchesFromBeforeCountToo =>
+    #("missions/M1.jsonl", "automations.json") do: [:file |
+      self write: "data/{file}" text: "\{""v"":1}\n"
+      self deny: self problem isNil
+      File delete: "{self.base}/data/{file}"
+    ]
+    self assert: self problem equals: nil
+
+  testWithoutAListNothingIsLookedFor =>
+    self write: "data/automations.json" text: "\{}"
+    self assert: (EarlierWork problemOf: nil in: "{self.base}/data") equals: nil
+
+  testEachHasAStoreAndAutomations =>
+    s := (self from: #{"FACTORY_DASHBOARD_PORT" => "off"}) unwrap
+    names := (s all collect: [:own | own storeName])
+      ++ (s all collect: [:own | own automationsName])
+    self
+      assert: names
+      equals: #(
+        #factory_store_crate, #factory_store_shelf, #factory_automations_crate,
+        #factory_automations_shelf
+      )
+
+  /// A person with a list has no `FACTORY_PERMISSIONS` to look for.
+  testWhatIsToBeCorrected =>
+    self assert: AgentPermissions file equals: "the file that FACTORY_PERMISSIONS names"
+    root := "{self.base}/src/shelf"
+    self assert: ((DefinitionRoot problemOf: root)
+      endsWith: "/factory has one, so set FACTORY_ROOT to that"
+    )
+    System setEnv: "FACTORY_LIST" value: "/somewhere.yaml"
+    {file, why} := [{AgentPermissions file, DefinitionRoot problemOf: root}]
+      ensure: [System unsetEnv: "FACTORY_LIST"]
+    self assert: file equals: "the permissions file of this factory"
+    self assert: (why endsWith: "/factory has one, so correct 'path' of this factory in the list")
+
+  testSetupShowsTheListInPlaceOfOneDefinition =>
+    s := (self from: #{}) unwrap
+    names := (SettingsConfig of: (s of: "shelf")) collect: [:row | row at: "name"]
+    self assert: names first equals: "FACTORY_LIST"
+    #("FACTORY_ROOT", "FACTORY_PERMISSIONS") do: [:name | self deny: (names includes: name)]
+    none := (FactorySettings from: #{"FACTORY_ROOT" => "/srv/f"}) unwrap
+    self
+      deny: (((SettingsConfig of: none) collect: [:row | row at: "name"]) includes: "FACTORY_LIST")

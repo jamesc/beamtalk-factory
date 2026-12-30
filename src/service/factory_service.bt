@@ -118,14 +118,49 @@ typed Object subclass: FactoryService
   class settingNotes -> List(String) =>
     self unlessGone: [
       settings := self dispatcher settings
-      settings isNil ifTrue: [#()] ifFalse: [DataPlace notesOn: settings]
+      settings isNil ifTrue: [^#()]
+      list := settings factories
+      shared := list isNil ifTrue: [#()] ifFalse: [list warnings]
+      (DataPlace notesOn: settings) ++ shared
     ]
 
   class definitionNotes -> List(String) =>
-    self unlessGone: [
-      factory := (ServicePart of: (FactoryStore named: #factory_store)) current
-      factory isNil ifTrue: [#()] ifFalse: [WorkerPlugins notesOn: factory]
+    self forEach: [:own :: FactorySettings |
+      self unlessGone: [
+        factory := (ServicePart of: (FactoryStore named: own storeName)) current
+        factory isNil ifTrue: [#()] ifFalse: [WorkerPlugins notesOn: factory]
+      ]
     ]
+
+  /// What `block` says of each factory, with its name in front if there are several.
+  class forEach: block :: Block(FactorySettings, List(String)) -> List(String) =>
+    self allSettings flatMap: [:own :: FactorySettings |
+      lines := block value: own
+      name := own factory
+      name isNil ifTrue: [lines] ifFalse: [lines collect: [:line | "factory {name}: {line}"]]
+    ]
+
+  /// Those of each factory. Without an answer there is nothing to say of any.
+  class allSettings -> List(FactorySettings) =>
+    (Dispatcher named: #factory_dispatcher) match: [
+      Result ok: found -> [found settings all] on: ConcurrencyError do: [:_ | #()];
+      Result error: _ -> #()
+    ]
+
+  /// What is wrong with the factory `name`.
+  class problemsOf: name :: String -> List(String) =>
+    self allSettings flatMap: [:own :: FactorySettings |
+      own factory =:= name
+        ifTrue: [(self problemsWith: own) ++ (self automationProblemsOf: own)]
+        ifFalse: [#()]
+    ]
+
+  /// What is wrong with its definition, and what its agents still need.
+  class problemsWith: own :: FactorySettings -> List(String) =>
+    needs := self
+      missingNeeds: [:factory :: Factory :settings | MissingNeeds in: factory settings: settings]
+      for: own
+    (self definitionProblemsOf: own) ++ needs
 
   /// What `block` answers, or nothing if a part of the service is gone or doesn't answer. That
   /// there is no dispatcher is a `#resource_error`; see `dispatcher`.
@@ -139,18 +174,24 @@ typed Object subclass: FactoryService
       ]
 
   class partProblems -> List(String) =>
-    self definitionProblems
-      ++ (self
-        missingNeeds: [:factory :: Factory :settings | MissingNeeds in: factory settings: settings]
-      ) ++ self partsBesides
+    (self forEach: [:own :: FactorySettings | self problemsWith: own]) ++ self partsBesides
 
   /// For the page of the configuration, which shows for itself what is wrong with the definition
   /// and which variables aren't set.
-  class otherProblems -> List(String) =>
-    (self missingNeeds: [:factory :: Factory :settings |
-      MissingNeeds programsIn: factory settings: settings
+  /// Of all factories, or for the page of the one called `name`.
+  class otherProblemsOf: name :: String | Nil -> List(String) =>
+    needs := self allSettings flatMap: [:own :: FactorySettings |
+      (name isNil or: [own factory =:= name])
+        ifTrue: [
+          self
+            missingNeeds: [:factory :: Factory :settings |
+              MissingNeeds programsIn: factory settings: settings
+            ]
+            for: own
+        ]
+        ifFalse: [#()]
     ]
-    ) ++ self partsBesides
+    needs ++ self partsBesides
 
   class partsBesides -> List(String) =>
     self dispatcher permissionProblems ++ self journalProblems ++ self missionProblems
@@ -158,10 +199,11 @@ typed Object subclass: FactoryService
       ++ self pageProblems ++ ServerAdvice notices
 
   /// Looked up here, so that no actor waits for it. If it fails, `status` still says the rest.
-  class missingNeeds: look :: Block(Factory, FactorySettings, List(String)) -> List(String) =>
+  class missingNeeds: look :: Block(Factory, FactorySettings, List(String))
+      for: own :: FactorySettings -> List(String) =>
     [
-      factory := (ServicePart of: (FactoryStore named: #factory_store)) current
-      factory isNil ifTrue: [#()] ifFalse: [look value: factory value: self dispatcher settings]
+      factory := (ServicePart of: (FactoryStore named: own storeName)) current
+      factory isNil ifTrue: [#()] ifFalse: [look value: factory value: own]
     ]
       on: Error
       do: [:e |
@@ -213,9 +255,11 @@ typed Object subclass: FactoryService
   /// the first time.
   class isStarting -> Boolean =>
     (Dispatcher named: #factory_dispatcher) isError ifTrue: [^FactorySettings fromEnvironment isOk]
-    [(ServicePart of: (FactoryStore named: #factory_store)) isLoading]
-      on: ConcurrencyError
-      do: [:_ | true]
+    [
+      self dispatcher settings all anySatisfy: [:own :: FactorySettings |
+        (ServicePart of: (FactoryStore named: own storeName)) isLoading
+      ]
+    ] on: ConcurrencyError do: [:_ | true]
 
   /// Whether there is a service to ask. It may have given up after too many
   /// crashes, which leaves the node up.
@@ -233,7 +277,7 @@ typed Object subclass: FactoryService
     ]
 
   class whyNotRunning -> List(String) =>
-    FactorySettings fromEnvironment match: [
+    FactorySettings forStart match: [
       Result ok: _ ->
         #(
           "the service is not running here, or is still starting; start it with `beamtalk run .`, and give `beamtalk run` the option --connect to reach it; if it was running before, its log says why it stopped"
@@ -241,8 +285,8 @@ typed Object subclass: FactoryService
       Result error: problems -> problems
     ]
 
-  class definitionProblems -> List(String) =>
-    (FactoryStore named: #factory_store) match: [
+  class definitionProblemsOf: own :: FactorySettings -> List(String) =>
+    (FactoryStore named: own storeName) match: [
       Result ok: store -> [
         loaded := store current notNil
         found := store problems collect: [:p |
@@ -300,8 +344,11 @@ typed Object subclass: FactoryService
     ]
 
   class automationProblems -> List(String) =>
+    self forEach: [:own :: FactorySettings | self automationProblemsOf: own]
+
+  class automationProblemsOf: own :: FactorySettings -> List(String) =>
     // As for the missions.
-    (Automations named: #factory_automations) match: [
+    (Automations named: own automationsName) match: [
       Result ok: found ->
         [found problems] on: ConcurrencyError do: [:_ | #("automations: restarting")];
       Result error: _ -> #()

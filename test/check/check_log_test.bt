@@ -1,0 +1,123 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The file with all that a failed check has printed.
+CheckJobCase subclass: CheckLogTest
+
+  folder => "{self workspace}/.factory-checks"
+
+  files =>
+    (File listDirectory: self folder) match: [
+      Result ok: names -> names;
+      Result error: _ -> #()
+    ]
+
+  numbers: count =>
+    "i=1; while [ $i -le {count} ]; do echo line $i; i=$((i+1)); done"
+
+  testAFailedCheckLeavesAllThatItPrinted =>
+    self committed: "ci" does: "{self numbers: 3000}; exit 3"
+    result := self resultOf: (self step: "./ci")
+    self assert: result exitStatus equals: 3
+    self assert: (result output includesSubstring: "line 1\n") equals: false
+    lines := (self logOf: result) trim lines
+    self assert: {lines size, lines first, lines last} equals: {3000, "line 1", "line 3000"}
+    // Beside the clone, where no commit can have it, and through the journal.
+    self assert: (result log startsWith: self folder ++ "/ci-")
+    self assert: result clean
+    self assert: (CheckResult from: (result eventIn: "build")) log equals: result log
+
+  testItIsReplacedAndGoesOnceTheCheckPasses =>
+    self committed: "ci" does: "cat ../word; test ! -e ../bad"
+    File writeAll: self workspace ++ "/word" contents: "first\n"
+    File writeAll: self workspace ++ "/bad" contents: ""
+    first := self resultOf: (self step: "./ci")
+    File writeAll: self workspace ++ "/word" contents: "second\n"
+    second := self resultOf: (self step: "./ci")
+    self assert: second log equals: first log
+    self assert: (self logOf: second) equals: "second\n"
+    self assert: self files size equals: 1
+    File delete: self workspace ++ "/bad"
+    passed := self resultOf: (self step: "./ci")
+    self assert: passed log equals: nil
+    self assert: self files equals: #()
+
+  testTwoChecksHaveAFileEach =>
+    self committed: "ci" does: "echo $1; exit 1"
+    one := self resultOf: (self step: "./ci --a")
+    two := self resultOf: (self step: "./ci -a")
+    self assert: {self logOf: one, self logOf: two} equals: {"--a\n", "-a\n"}
+
+  /// Whole ones, those over two lines and what is only shaped like a key, wherever a part ends.
+  testNoSecretIsInIt =>
+    System setEnv: "CHECK_LOG_SECRET" value: "hunter2-hunter3\nQx7wZulu-9kPlm"
+    // More than two parts, with the secret at every place of a line.
+    print := "i=0; while [ $i -lt 9000 ]; do printf '%0*d %s\\n' $((i % 70 + 1)) 7 ""$CHECK_LOG_SECRET""; i=$((i+1)); done"
+    self committed: "ci" does: "{print}; echo API_TOKEN=abcdefgh1234; exit 1"
+    result := self resultOf: (self step: "./ci" spec: #{} secrets: #("CHECK_LOG_SECRET"))
+    text := self logOf: result
+    self assert: text size > 60000
+    #("hunter2", "hunter3", "Qx7w", "9kPlm", "abcdefgh1234")
+      do: [:part | self deny: (text includesSubstring: part)]
+    self assert: (text includesSubstring: "API_TOKEN=***")
+
+  testOnlyTheEndOfAHugeOutputIsKept =>
+    out := self.tmpDir ++ "/out"
+    File mkdirAll: out
+    OS run: "yes 'a line of some length' 2>/dev/null | head -n 31000 > '{out}/a.log'; echo last >> '{out}/a.log'"
+    runner := LocalRunner new: #{#root => out, #keptBytes => 300000}
+    self assert: (runner keep: out ++ "/a.log" cutOff: false)
+    text := (File readAll: out ++ "/a.kept") unwrap
+    self assert: (text size between: 299000 and: 300100)
+    lines := text trim lines
+    self assert: lines first equals: CheckLog cutNote
+    self assert: (lines at: 2) equals: "a line of some length"
+    self assert: lines last equals: "last"
+
+  testALineWithoutAnEndIsLeftOut =>
+    self
+      committed: "ci"
+      does: "echo one; head -c 600000 /dev/zero | tr '\\0' x; echo; echo two; exit 1"
+    lines := (self logOf: (self resultOf: (self step: "./ci"))) trim lines
+    self assert: lines first equals: "one"
+    self assert: (lines count: [:l | l =:= CheckLog longLine]) equals: 1
+    self assert: lines last equals: "two"
+
+  testAnOutputThatIsNoTextIsNoProblem =>
+    self committed: "ci" does: "printf 'a\\377\\000b\\n'; exit 1"
+    self assert: (self logOf: (self resultOf: (self step: "./ci"))) trim lines size equals: 1
+    self committed: "ci" does: "echo one; head -c 900000 /dev/urandom; echo; echo two; exit 1"
+    text := self logOf: (self resultOf: (self step: "./ci"))
+    self assert: (text includesSubstring: "(output that is not text)")
+    self assert: text size < 1000
+
+  /// An agent can put one there.
+  testNoLinkIsFollowed =>
+    other := self.tmpDir ++ "/other"
+    File mkdirAll: other
+    File writeAll: other ++ "/mine" contents: "mine"
+    self assert: (OS run: "ln -s '{other}' '{self folder}' && echo ok") trim equals: "ok"
+    self committed: "ci" does: "echo no; exit 1"
+    result := self resultOf: (self step: "./ci")
+    self assert: (self logOf: result) equals: "no\n"
+    self deny: (File isSymlink: self folder)
+    self assert: (File listDirectory: other) unwrap equals: #("mine")
+    // The same for the file.
+    File delete: result log
+    OS run: "ln -s '{other}/mine' '{result log}'"
+    self assert: (self logOf: (self resultOf: (self step: "./ci"))) equals: "no\n"
+    self assert: (File readAll: other ++ "/mine") unwrap equals: "mine"
+
+  testNothingIsPutIntoACheckout =>
+    File mkdirAll: self folder ++ "/.git"
+    self committed: "ci" does: "echo no; exit 1"
+    result := self resultOf: (self step: "./ci")
+    self assert: result hasFailed
+    self assert: result log equals: nil
+    self assert: self files equals: #(".git")
+
+  testItsNameHasNoSecret =>
+    runner := LocalRunner new: #{#root => "/w"}
+    log := CheckLog of: (self step: "just ci TOKEN=abc123") by: runner
+    self deny: (log path includesSubstring: "abc123")
+    self assert: (log path includesSubstring: "/.factory-checks/just-ci-TOKEN-")

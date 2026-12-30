@@ -1,6 +1,6 @@
 # Several factories in one Willow
 
-A design for BT-7444, which also says how issues on GitHub and GitLab (BT-7446) fit in. Nothing of it is built. The code was read at `31a5d13`; what was tried says so.
+A design for BT-7444, which also says how issues on GitHub and GitLab (BT-7446) fit in. Steps 1 and 2 are built; [factories.md](factories.md) says how to use them. The code was read at `31a5d13`; what was tried says so.
 
 A **factory** here is one definition (`factory.yaml` and what is beside it) with the repositories that it works on.
 
@@ -926,7 +926,7 @@ What needs nothing: the lock, the working copies, the token budget, the limits f
 | # | Step | Size | What you have then |
 |---|---|---|---|
 | 1, done | `keys` as a list of names, and `reads`, checked when a definition loads; `willow check` shows the lines to add. See [What the definition may use](../README.md#what-the-definition-may-use) | S | One factory whose definition can't name a key or repository that you didn't give it |
-| 2 | The list with folders; a store, settings and automations for each; `factory` in the task; `--factory`; the long form of `keys`; masks over all; waiting for a task of another factory; the pause by key; the name on pages and in commands. A label in two factories is refused, a mission has one factory | L | Two repositories in one Willow, one inbox, one limit |
+| 2, done | The list with folders; a store, settings and automations for each; `factory` in the task; `--factory`; the long form of `keys`; masks over all; waiting for a task of another factory; the pause by key; the name on pages and in commands. A label in two factories is refused, a mission has one factory | L | Two repositories in one Willow, one inbox, one limit |
 | 3 | The factory from the issue, the label or your folder; `trackers` | M | `willow start BT-1234`, and `willow start acme/shelf#12` starts in the right factory. Reading and writing issues there comes with BT-7446 |
 | 4 | The server: `factories add` and `off`, a check without the service, the timer, a token to fetch with, `back` for each, backup | L | It runs by itself with several repositories |
 | 5 | `ofs`: `extends` for settings and workers. Willow: fetch them, beside the definition on the server | M | A common base for agents |

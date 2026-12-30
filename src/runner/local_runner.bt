@@ -83,6 +83,9 @@ Value subclass: LocalRunner
   field: label :: String | Nil = nil
   /// What finds parts of the secrets, if it was made before: that takes long for many.
   field: parts :: SecretParts | Nil = nil
+  /// How many bytes of the end of an output are kept in `keptPath:`, masked, if the command did not
+  /// succeed.
+  field: keptBytes :: Integer = 0
 
   /// Builds a runner for the spec's `os`, rejecting anything but Linux.
   class root: root :: String
@@ -746,6 +749,9 @@ Value subclass: LocalRunner
 
   logPath: key :: String -> String => self.root ++ "/.out/" ++ key ++ ".log"
 
+  /// Where the output goes of which `keptBytes` are kept. Whoever wants it takes it from there.
+  keptPath: key :: String -> String => self.root ++ "/.out/" ++ key ++ ".kept"
+
   /// Creates `root/.out` (0700) and an empty log (0600); answers its absolute path.
   prepareLog: key :: String -> Result(String, Exception) =>
     dir := self.root ++ "/.out"
@@ -827,8 +833,91 @@ Value subclass: LocalRunner
     output := self readTail: outFile cutOff: abortedFor notNil
     note := last isNil ifTrue: [nil] ifFalse: [last note]
     note isNil ifFalse: [output := "{output}\n{note}"]
+    (self.keptBytes > 0 and: [code =/= 0 or: [abortedFor notNil]])
+      ifTrue: [looking keep: outFile cutOff: abortedFor notNil]
     overLimit ifTrue: [File writeAll: outFile contents: ""]
     ProcessOutcome exitCode: code output: output abortedFor: abortedFor isTimedOut: isTimedOut
+
+  // --- The whole output ---
+
+  /// Writes all of `outFile` beside it, masked as in the log on the page of the task, or its end if
+  /// it is longer than `keptBytes`. Answers whether that worked: if not, it is no matter
+  /// of the command.
+  keep: outFile :: String cutOff: cutOff :: Boolean -> Boolean =>
+    path := (outFile take: outFile size - 4) ++ ".kept"
+    [
+      size := self sizeOf: outFile
+      size > 0 ifTrue: [
+        (File writeAll: path contents: "") unwrap
+        (File setMode: path mode: 8r600) unwrap
+        (File
+          open: path
+          mode: #append
+          do: [:file | self write: outFile size: size cutOff: cutOff to: file]
+        ) unwrap
+      ]
+      true
+    ]
+      on: Error
+      do: [:e |
+        File delete: path
+        // Its message could have a part of the output in it.
+        Logger warning: "the whole output of a check can't be kept: {e class name} {e kind}"
+        false
+      ]
+
+  /// Part by part, each up to a line end after which no secret goes on. Answers how many bytes of
+  /// `outFile` that were.
+  write: outFile :: String
+      size: size :: Integer
+      cutOff: cutOff :: Boolean
+      to: file :: FileHandle -> Integer =>
+    secrets := self secretStrings collect: [:value | Binary fromIolist: value]
+    masks := self secretParts
+    place := (size - self.keptBytes) max: 0
+    hasGap := place > 0
+    // Whether the last part was in a line that is left out.
+    isInLine := false
+    hasGap ifTrue: [(file write: CheckLog cutNote ++ "\n") unwrap]
+    [place < size] whileTrue: [
+      count := CheckLog partBytes min: size - place
+      raw := self readBytes: outFile from: place size: count
+      raw isEmpty ifTrue: [self error: "the output can't be read"]
+      isLast := place + raw size >= size
+      // A test that hangs may stand in the last line, without its end.
+      isWhole := isLast and: [cutOff not or: [(self endsInSecret: raw secrets: secrets) not]]
+      whole := isWhole ifTrue: [raw] ifFalse: [self linesOf: raw secrets: secrets]
+      whole isEmpty
+        ifTrue: [
+          // One line that is longer than a part, or the last one, which was cut off.
+          place := place + raw size
+          hasGap := true
+          (isLast or: [isInLine]) ifFalse: [(file write: CheckLog longLine ++ "\n") unwrap]
+          isInLine := true
+        ]
+        ifFalse: [
+          place := place + whole size
+          isInLine := false
+          (isLast and: [cutOff]) ifTrue: [place := size]
+          // Each byte that is no text takes a step.
+          isText := (self isBinary: whole allowed: self invalidByteLimit) not
+          isText ifFalse: [whole := Binary fromIolist: "\n(output that is not text)\n"]
+          text := hasGap
+            ifTrue: [
+              self
+                dropFirstLine: (self lossyText: (self dropSecretRemainder: whole secrets: secrets))
+            ]
+            ifFalse: [self lossyText: whole]
+          nl := String fromCodePoint: 10
+          bare := (text endsWith: nl) ifTrue: [text take: text size - 1] ifFalse: [text]
+          lines := masks
+            hide: (ShownOutput shown: bare by: self)
+            isCut: (hasGap or: [isLast and: [cutOff]])
+          hasGap := false
+          lines isEmpty ifFalse: [(file write: (lines join: "\n") ++ "\n") unwrap]
+        ]
+    ]
+    size min: self.keptBytes
 
   // --- For the watcher ---
 

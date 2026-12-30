@@ -45,6 +45,9 @@ them, so that you find one from the other.
 | approval | the question at the end of a stage whether the task may go on; it is always asked. Other *questions* are asked only in some cases | `approvals`, `gate` without a condition |
 | passed on this commit before | a check that didn't run again, since nothing has changed since it passed | `CheckEnded` with that in `why` |
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
+| approvals on GitHub or GitLab, such as *1 of 2 approvals are there* | what the host wants before a merge, by its own rules; not the *approval* that Willow asks for | `waitFor: host-approvals` |
+| the rules of GitHub or GitLab | what else the host wants before a merge | `waitFor: host-rules` |
+| draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | merge the main branch into the pull request | what Willow does itself if main has moved on and there is no conflict | `updateBranch` |
 | time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
 | pipeline of the main branch, *green* or *not green* | what runs on it after a merge, on GitHub and GitLab | `waitFor: main-pipeline` |
@@ -57,6 +60,7 @@ them, so that you find one from the other.
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
 | the service | the program that runs the tasks | `factory` |
+| factory | what works for one repository: a definition with its permissions, by the name on the list. Only where a service has several | `factory`, `factories.yaml` |
 | you | whoever looks at the page. Somebody else has the part of the login before the `@`, or all of it if two would look the same; *someone* if nobody signed in | `who` |
 | triage: look | a part, always with the stage that it is in | `look` |
 | message | what Willow sends to a phone. Not *notification* | `phones` |
@@ -124,6 +128,13 @@ log is *the log on the page*; *full log* is only what is recorded of the task, a
 While checks run, it says which one and what comes after them: *Entry checks, 2 of 3: `just build` is running, for 1 min. The coder starts
 after them.* An agent's answer to the service is shown as what it means: *Goes on with build*, *Nothing more to do here*, *Asks you first*, *Accepts
 the result*, *Sends it back*, *Leaves it to you* and *Result: done*, with the reason below it. The JSON is only in the full log.
+
+## An instruction
+
+Below each one is how it stands. *Handed to the agent, which hasn't read it yet*, then *Read by the agent of build at 12:03*. If it came too
+late, *The step ended before the agent read this. An agent gets it with the next step*. *Given to: build, verify* if it came with a prompt. While
+Codex or GitLab Duo works it is *Waits until the current step is over, as Codex can't read an instruction in the middle of one*. *Handed*
+and the name of the program only stand there while an agent works, and not while a check runs.
 
 ## The full log
 

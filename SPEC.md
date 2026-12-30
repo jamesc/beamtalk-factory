@@ -249,9 +249,15 @@ variables of the service (`FactorySettings`):
 | Tailscale logins that may use it there (`FACTORY_REMOTE_LOGINS`) | none |
 | Its port, for `tailscale serve` (`FACTORY_REMOTE_PORT`) | 8631 |
 | File that says what agents may do (`FACTORY_PERMISSIONS`) | none: `edit` for all |
+| For several factories, the file that names them, in place of `FACTORY_ROOT` and `FACTORY_PERMISSIONS` (`FACTORY_LIST`) | none: one factory |
 
 `FACTORY_ROOT` names the definition and `FACTORY_DATA` the data directory. The service doesn't start
 if there is no `factory.yaml` directly in the first.
+
+**Several factories.** With `FACTORY_LIST` one service works for several definitions, each with its own permissions, store and
+automations; journal, slots, checks and token limits are one for all. `TaskCreated` and `MissionCreated` record the `factory`, in format 21, and a task or mission
+only ever gets the settings and the definition of that one. What has no `factory` in its records belongs to `olderTasks` of the list. See
+[docs/factories.md](docs/factories.md), and [docs/several-factories.md](docs/several-factories.md) for the design.
 
 **Task.** A task is one piece of work entering the factory. Its actor holds
 the blueprint position and is the only writer of that task's journal. With no
@@ -320,6 +326,8 @@ ResultChecked     stage, attempt, verdict, by (service or foreman), decision (ac
 PullRequestAwaited  stage, the pull requests; its time is when the time limit begins
 PullRequestUpdated  stage, the pull request, commit, base, run: while it waits, the service has merged
                   the target branch into it, run that command and pushed the commit
+PullRequestReady  stage, the pull request: while it waits, the service has marked it as ready, which
+                  was a draft until then
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
 StageCompleted    stage, outputs
@@ -334,6 +342,8 @@ GateAnswered      gate, answer, who, through (the command line, the dashboard, .
                   the service wrote it since the pull request is merged
 InstructionGiven  text, who, through: what a person told the foreman
 InstructionPassedOn  stage, run id, the instructions that its next turn has; before each time it is sent
+InstructionHandedOver  stage, run id, the instructions that its agent is given while it works; before that
+InstructionRead   stage, run id, those of them that it has read in that turn
 QuestionAsked     text, who, through: what a person asked about the task
 QuestionPassedOn  question, run id; before each time that it is sent to an agent
 QuestionAnswered  question, result (answered or failed), text, usage, backend
@@ -354,7 +364,7 @@ own, since older builds take a kind that they don't know for damage. So the next
 cancel a task, the record names the first whose name is known. If the service itself was the first, because
 the mission was cancelled, it names nobody, and `reason` says so.
 
-Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, those of more tokens format 13, and those of a turn that was ended for its tokens format 14, and those of what its issues are about format 15, in a file of any format, so that an
+Records of what a person told a task have format 6, those of questions format 7, those of a stop format 8, those of going back format 9, those of images format 11, those of more tokens format 13, and those of a turn that was ended for its tokens format 14, and those of what its issues are about format 15, and those of an instruction that reached an agent at work format 23, in a file of any format, so that an
 older build refuses the file instead of cutting it there.
 A task that was held because an agent had not all its MCP servers has the reason in its next event in
 the same way, as `serversMissing`.
@@ -393,11 +403,18 @@ at a gate. It is only recorded; what follows is up to the walk, which computes i
 - Every prompt of a stage's work has all instructions so far, quoted, with who gave them. Prompts that choose the
   way or sum up a scope don't, and an open question stays open. So no text can stand in for an answer or open the way past
   a gate.
-- If one comes while the agent of a stage works, that agent gets one more turn in its session (`#heeding`), before the exit checks.
+- If one comes while the agent of a stage works, and it hasn't read it in that turn, that agent gets one more turn in its session (`#heeding`), before the exit checks.
   Not so in a stage that holds others or that the service does itself: there the next stage gets it. A task that waits
   for its pull request stops waiting for that turn, and waits anew after it.
 - `InstructionPassedOn` is on disk before the turn is sent, and again before each time it is sent again, also by a `Run`
   that tries a failed turn once more. There the record may come just after.
+- **While the agent works.** If the agent program takes messages during a turn (Claude Code does, Codex and GitLab Duo
+  don't), the instruction goes into the turn under way, if that does the work of a stage. `InstructionHandedOver` is on disk before
+  it is sent, and `InstructionRead` once the agent program says that the model has got it. Only then it counts as passed on. The program ends
+  no turn with a message that it has and that isn't read. So if there is no `InstructionRead` before the
+  `RunTurnCompleted`, the agent hasn't seen it, it still waits, and the one more turn of above follows. It is never both.
+- If an attempt fails, or the service ends, nobody knows how much the session still has of what was handed over. Then it goes along with the prompt that is
+  sent again, read or not, with an `InstructionPassedOn` as for any other. The limits of the turn stay as they are, also if the agent goes on for an instruction after its answer; if one is reached then, the turn failed and is sent again.
 - Nothing that an agent writes is ever read as an instruction, and none changes a permission.
 
 **What a person asks about a task** (`QuestionAsked`) is no part of its work. The walk only keeps it (`TaskTalk`), its
@@ -1411,6 +1428,8 @@ says so and goes on.
 - *The host's own rules.* `host-approvals` and `host-rules` ask the host what it still wants before a merge (`CodeForge wantsOf:token:`, `HostWants`), and only then.
   What isn't known, such as a rule that a later GitHub or GitLab adds, counts as a rule that is missing. Only people can fulfil these, so none goes to an agent. Several entries
   in `exitChecks` are looked at in their order in one wait: one counts once those before it hold, and after each push it begins with the first again.
+- *A draft at first.* With `draft: true` on the stage that pushes, the watch marks the pull request as ready (`CodeForge markReady:`) once `pipeline` and
+  `no-conflict` hold and only later conditions are left. It is written down (`PullRequestReady`) and done once. A draft after that is a person's, and waits for them.
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
   reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions

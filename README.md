@@ -290,6 +290,7 @@ for a few seconds.
 | Variable | Meaning | Default |
 |---|---|---|
 | `FACTORY_ROOT` | the factory definition: the directory that has `factory.yaml` directly in it | none: required |
+| `FACTORY_LIST` | for [several repositories in one Willow](docs/factories.md): the file that names them, in place of `FACTORY_ROOT` and `FACTORY_PERMISSIONS` | none: one factory |
 | `FACTORY_DATA` | full log, working copies and what the definition [imports](#skills-from-other-repositories) | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | tries or resumes in a row without a finished step before a task stops and needs you | 3 |
@@ -454,9 +455,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   `result` format 12. Files of tasks whose stages wait for a part of the pull request only have format 16, those with
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
   with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
-  and with the exit check `issue` or `commits` format 24. All
+  with the exit check `issue` or `commits` format 24, and with [a draft at first](docs/definition.md#a-draft-at-first) format 25. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
-  records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
+  records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. What the issues of a task are about is in records of format 15. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
@@ -657,7 +658,7 @@ willow answer 1 "yes, but only the first one"
 willow cancel 1                     # stop it for good; it stays to look at
 willow retry 1                      # stuck: try again; paused: continue
 willow seen 1                       # a failed task: take it off the inbox
-willow tell 1 "keep the old column"       # its agents get this from their next step on
+willow tell 1 "keep the old column"       # its agents get this, also while they work
 willow ask 1 "what is left to do?"        # an agent of its own answers from the task's full log
 willow stop 1                       # pause it after its current stage; with --now at once
 willow back 1 build "the dates are wrong"   # a stuck or paused task: do this stage again
@@ -686,6 +687,7 @@ willow image build                  # the image for agents in containers, see be
   one that runs. If several are left it lists them and does nothing. It talks to the
   dashboard's port, so it can't reach a service with `FACTORY_DASHBOARD_PORT=off`;
   there the longer form above still works.
+- **With [several repositories in one Willow](docs/factories.md)**, `--factory <name>` says which one is meant, and `willow factories` lists them.
 - **A text that an open task has already** starts nothing until you say yes.
 - **`cancel`** can't be undone, so at a terminal it shows the task and asks first.
 - **`remove`** can't be undone either. It always asks, so in a script it needs `--yes`; see
@@ -853,20 +855,24 @@ willow tell 18 "Keep the old column."
 ```
 
 It is recorded at once, word for word, with who said it and through what. The command says from when it counts, and
-the task's page whether it still waits or which stages' agents have it:
+the task's page whether it still waits, whether the agent at work has read it, or which stages' agents have it:
 
-- **The next step that does a stage's work gets it, and so does every one after that.** A step that is under
-  way isn't cut off. When it is over, the same agent gets one more turn for what you said, before the
-  stage's checks and what comes after. A stage that holds other stages, or that pushes, has no
+- **An agent at work reads it between two of its tool calls,** if its agent program can do that. Claude Code can. It goes
+  on with its step, and you wait for nothing.
+- **Codex and GitLab Duo take nothing while they work.** Then, and also if the step ends before the agent has read it,
+  the same agent gets one more turn for what you said, before the
+  stage's checks and what comes after. It gets it in one of the two ways and never in both.
+- **Every later step that does a stage's work gets it too.** No step is cut off for it. A stage that holds other stages, or that pushes, has no
   agent for that; there the next stage gets it. If no stage follows, no agent does.
-- **All that waits goes along in one step**, so ten instructions while an agent works are one more step and not ten. That step
+- **All that waits goes along in one step**, so ten instructions while Codex works are one more step and not ten. That step
   has the time limit of any other, and takes no place of its own in `FACTORY_MAX_RUNS`.
 - **It is no answer at a gate**, whatever it says. The question stays open, also the one before a push. The agent that
   chooses how the work continues doesn't get it either, so "skip the review" doesn't change the way.
 - **It gives no permission.** What an agent may do is only in your permissions file.
 - **A stuck or paused task stays stuck or paused** until you continue it.
-- **Each time that an agent gets it is in the full log**, before it is sent. After a crash in the middle of a step that step is
-  sent again, and then there are two such records.
+- **Each time that an agent gets it is in the full log**, before it is sent, and for one that reaches an agent at work also when that
+  has read it. After a crash in the middle of a step that step is
+  sent again with all that you said, and then there are two such records.
 
 One instruction can have 32 KiB, and all of a task 64 KiB. The full log keeps them unmasked, so don't put a
 secret in one. As with answers at a gate, a program that runs under your account can send one too.
@@ -1107,7 +1113,7 @@ service runs itself once the stage's agent is done:
 
 All of them have to end with exit status 0, in their order, before the stage's gates are
 asked and the task continues. If one doesn't, the stage's agent gets the command, the exit
-status and the end of the output, in the same session, and then all checks run again.
+status, the end of the output and the path of a file with all of it, in the same session, and then all checks run again.
 After 3 failures in a row the task stops and needs you, and `status` says so:
 
 ```text
@@ -1151,7 +1157,13 @@ shows that this machine is the cause.
 
   What Willow can't see is a change on the network, in files that git ignores, and in tools that a starter picks, such as those of
   `rustup`. *Try again* on a stuck task runs all checks for real.
-- **A check that could not run** is not a failed one: the command wasn't found, it took too long,
+- **A check that takes longer than its `timeout`** is stopped, and that is a failure like any other: the agent gets
+  what was printed until then and the limit that was reached. An agent can't change the limit, as it is set in the definition.
+- **The whole output of a failed check** is in `.factory-checks` in the task's working copy, a file for each check. It is beside the
+  repositories and in none of them, so it is in no commit, and an agent can read it at every level. The next run of the check
+  replaces it, and it is deleted once the check passes or you delete the task. Secrets and what is shaped like a key are masked as in
+  [the log on the page](#the-log-on-the-page-of-a-task). Of more than 10 MB only the end is kept.
+- **A check that could not run** is not a failed one: the command wasn't found, it printed more than 100 MB,
   or the task has no such repository any more. The task stops and needs you at once, and `status` says why.
   When a check ends, however it ends, all processes that it started are ended too. (On macOS
   only those of its process group.)
@@ -1689,6 +1701,8 @@ agent gets the failed checks with the end of their logs, the open threads with f
 reviews. What it commits is pushed to the same pull request, with your question before the push if you have
 that, and then the task waits again.
 
+- **Several waits in turn**, such as first the pipeline, then the review, then the approvals, each with its own way and time limit, and a pull request that
+  is a draft until the pipeline has passed: see [What the pull request has to have](docs/definition.md#what-the-pull-request-has-to-have).
 - **If only the target branch has moved on**, Willow can merge it into the pull request without an agent. That takes
   [`updateBranch`](docs/definition.md#when-the-main-branch-has-moved-on) in the definition.
 - **After three times in a row** without green the task stops and needs you, and also if nothing came of it within `timeout`.
@@ -1699,6 +1713,7 @@ that, and then the task waits again.
   the agent as data. It can't change what the agent may do or where is pushed.
 - **The review of a bot that you list** is waited for while it is under way, so that the agent gets all of it at once: from the time the bot is asked for a review
   until it has written one, but at most 30 minutes after the push. Then the task goes on, and its page says that the review didn't come. A person's review isn't waited for.
+  On GitHub it is also under way while a check of that bot's app runs, required or not. For a review by GitHub Actions (`github-actions[bot]`) these are all jobs of Actions.
 - **A thread goes to an agent once.** After that you resolve it, or write something more in it, which sends
   it back once more. The agent can't answer there; what it says is in the stage's output. A review that asks for
   changes has to be dismissed or replaced by its author.
@@ -2259,6 +2274,7 @@ namespace gets nothing from the groups that you are in. If you have such a group
   count. All has to be well in two looks in a row, a minute or more apart, so that a pipeline that starts late isn't missed.
 - **A job that may fail** doesn't count. Nor does one that waits for somebody to start it, with all that comes after it. If the project
   wants a pipeline to succeed before a merge, it isn't green without that; without any pipeline, else, after 10 minutes.
+- **A draft** is one by its title here: with [`draft: true`](docs/definition.md#a-draft-at-first) the service puts `Draft:` in front, and takes it away to mark the merge request as ready.
 - **What else GitLab wants** before a merge, such as an approval, a security policy or an external status check, is waited for
   once all the rest is well. `status` names it, and says if a person has to do it. It never goes to the coder.
 - **Limits of gitlab.com.** A look takes about 6 requests and 3 more for each person who has commented, at most once a minute. The free
@@ -2732,6 +2748,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
 | `POST /api/definition` | `{"folder": "/srv/app/factory"}` checks a definition in [another folder](#check-a-changed-definition): `ok`, `folder`, `problems` (at most 50) and `more`. `"definitionCheck": true` of the service says that it knows this |
 | `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said`, `setups` and `changed`. `"review": true` of the service says that it knows this |
+| `GET /api/factories` | with [several repositories in one Willow](docs/factories.md): `factories`, each with `name`, `repository`, `worksOn`, `directory`, `state` and `problems`. Then every address takes `?factory=<name>`: a list is of that one only, and what starts something needs it. Without it that is refused with 400, the `code` `which_factory`, and the names in `factories`. Each task, question, mission and automation has its `factory`. `factories` of the service has the names |
 | `GET /api/config` | what the page *Setup* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `POST /api/check` | `{}` [looks for all that tasks need](#all-that-is-missing-at-once), which starts programs and can take 45 seconds; `ok`, `items` (each with `group`, `name`, `use`, `says`, `detail` and a `state`, which is `ok`, `missing` or `unknown`) and `steps`, what to do about it |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
@@ -2739,7 +2756,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks?open=true` | all open tasks, oldest first; with `&task=3` the one with that number, or with that part of an id |
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=3` | the same, but if no open task has it also one that is over |
-| `GET /api/tasks/<task>` | runs, stages, `stagePaths` (for each stage in another one its name with the outermost, such as `"look": "triage: look"`; `stage` is always the plain name), newest records, `instructions`, what it was told and which stages have it, and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
+| `GET /api/tasks/<task>` | runs, stages, `stagePaths` (for each stage in another one its name with the outermost, such as `"look": "triage: look"`; `stage` is always the plain name), newest records, `instructions`, what it was told and which stages have it (`passedOn`), with `readAt` if an agent read it in the middle of a step, and while it `waits` a `handover` of `handed` (the agent has not read it yet; that counts only while the `status` is `running`) or `missed` (the step was over first); and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
 | `GET /api/tasks/<task>/sessions` | the agents that worked on it, each with the `name` of its log, its stage and whether it `hasLog` |
 | `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
