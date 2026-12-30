@@ -291,7 +291,7 @@ for a few seconds.
 |---|---|---|
 | `FACTORY_ROOT` | the factory definition: the directory that has `factory.yaml` directly in it | none: required |
 | `FACTORY_LIST` | for [several repositories in one Willow](docs/factories.md): the file that names them, in place of `FACTORY_ROOT` and `FACTORY_PERMISSIONS` | none: one factory |
-| `FACTORY_DATA` | full log, working copies and what the definition [imports](#skills-from-other-repositories) | `.factory` |
+| `FACTORY_DATA` | full log, working copies, the service's own log and what the definition [imports](#skills-from-other-repositories) | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | tries or resumes in a row without a finished step before a task stops and needs you | 3 |
 | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it stops and needs you, in case it is looping; a retry allows as many again | 50 |
@@ -456,12 +456,13 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
   with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
   with the exit check `issue` or `commits` format 24, with [a draft at first](docs/definition.md#a-draft-at-first) format 25, and with
-  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 28. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 29. All
+  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 30. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. What the issues of a task are about is in records of format 15. That a check failed again without a
-  new commit is in records of format 26, and so can be the first failure after you tried again. A failed entry check is in a record of format 27. An older build doesn't start with one of those in the journal directory, and says
+  new commit is in records of format 26, and so can be the first failure after you tried again. A failed entry check is in a record of format 27. That
+  [Willow asked whether to merge](#let-willow-merge), and what came of it, is in records of format 28. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
   the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
@@ -1724,7 +1725,7 @@ that, and then the task waits again.
   [`updateBranch`](docs/definition.md#when-the-main-branch-has-moved-on) in the definition.
 - **After three times in a row** without green the task stops and needs you, and also if nothing came of it within `timeout`.
   `willow retry` looks again first.
-- **If you merge it**, the stage is over. If you close it, the task stops and needs you. The service never merges.
+- **If you merge it**, the stage is over. If you close it, the task stops and needs you. The service merges only if you [let it](#let-willow-merge), and after your yes.
 - **Whose comments count.** Those of people who may write to the repository, and of the bots that you list. Others
   reach no agent and don't hold anything up; `status` says how many were left out, and for bots the line for your permissions file. A comment is quoted to
   the agent as data. It can't change what the agent may do or where is pushed.
@@ -1864,7 +1865,7 @@ allow itself anything. The file is read once, when the service starts.
 - **Only what was shown is pushed.** If the agent's branch has moved since, or anything
   else of it has changed, it asks again.
 - **Where to:** the branch `factory/<task>`, new or moved forward. Never with force, no
-  tags, and it never merges. The pull request goes to the default branch. One
+  tags. The pull request goes to the default branch. One
   that is open already is used again, and so is one that had this very commit and was merged.
   If somebody closed that one, the task stops and needs you.
 - **Title and text of the pull request** are the message of the task's first commit: its first line
@@ -1953,6 +1954,32 @@ No level is a sure protection: it wasn't tested whether the sandbox of Codex at 
 `edit` hides the environment of other programs. Give the token the one repository only,
 and let it end after some days. A container for the service protects the rest of your
 machine, but not the token, which is in there too.
+
+#### Let Willow merge
+
+With this entry Willow merges the pull request of a task after your yes, if the definition has [a stage for it](docs/definition.md#willow-merges). Without it you
+merge yourself. No definition can switch it on.
+
+```yaml
+push:
+  acme/app:
+    token: APP_TOKEN
+    ask: false
+    merge:
+      method: squash        # or merge, or rebase
+      deleteBranch: true    # the default is false: the branch of the task stays
+```
+
+- **Your yes counts for one commit and one target branch.** With another one Willow asks again.
+- **The message** of a squash or a merge commit is the title and the text of the pull request, with its number. Marks such as `[skip ci]` lose their brackets.
+- **Protect the main branch** on GitHub or GitLab. Then these rules hold for Willow too: if they aren't met, it says so and waits.
+- **On GitHub** the token needs nothing more than for a push. Take one of an account that is no administrator of the repository and can't bypass its rules:
+  GitHub may not tell an administrator what is missing.
+- **On GitLab** the role of the token has to be one that the protected branch lets merge, under Settings, Repository, Protected branches. By default that is Maintainer,
+  while a push needs only Developer. Whether commits are rebased is a setting of the project there. `method: rebase` works only if the project has that.
+- **`willow check`** says whether the token may merge, before a task gets that far.
+
+What could go wrong, and what stops it, is in [Merging by Willow](docs/merging.md).
 
 #### Keys in what is pushed
 
@@ -2306,7 +2333,7 @@ namespace gets nothing from the groups that you are in. If you have such a group
   of the project that it includes, also for child pipelines. If the service can't tell which those are, for example because
   a name has a variable in it or the configuration is in another project, every YAML file counts, and it says why.
 - **Commands** such as `/merge` in a commit message are only text in the merge request: the service puts a `\` in front.
-- **The service never merges**, and it doesn't set a merge request to merge by itself. If you do that, the task notices the merge.
+- **The service merges only if you [let it](#let-willow-merge)**, and it never sets a merge request to merge by itself. If you do that, the task notices the merge.
 
 Issues on GitLab can't start tasks and aren't written to.
 
