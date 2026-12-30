@@ -301,7 +301,8 @@ review above leads to it, with `stage: main` in place of `stage: end` where the 
 - **`asSoonAs: main-pipeline`** on a way takes back the stage's open question once a pipeline on main has passed.
 - **`startTask`** on a way with a `result` starts a new task when the work goes that way. It goes through all stages, on a branch of its own.
   It gets the text, what the stage has found, your answer, and the addresses of the pull request and of the issue. If main is red, the
-  entry checks of the new task may fail, as it is there to fix that; its agents get what they printed.
+  entry checks of the new task may fail, as it is there to fix that; the agent gets what they printed. That goes for the first
+  stage with entry checks. Later ones run on what the task has changed.
   Without `onlyAfter` nobody is asked first, and the new task may start another one in the same way.
 
 Tasks that wait for this one start at its merge, and not only when main has passed.
