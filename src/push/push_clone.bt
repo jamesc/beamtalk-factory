@@ -254,8 +254,8 @@ typed Value subclass: PushClone
     (self isInPull: commit) ifTrue: [#added] ifFalse: [#replaced]
 
   /// `{base, files}`: the default branch, and what the commits of the branch up to `commit` change,
-  /// see `changesTo:`. `commit` has to be the last one of the branch at the remote. The agent's
-  /// clone isn't looked at.
+  /// see `changesFrom:to:merged:`. `commit` has to be the last one of the branch at the remote. The
+  /// agent's clone isn't looked at.
   changesAt: commit :: String -> Result(Tuple(String, List(PushedFile)), Exception) =>
     Result tryDo: [
       self check: commit
@@ -264,19 +264,23 @@ typed Value subclass: PushClone
       self pullTip =:= commit
         ifFalse: [self raise: #resource_error because: "the branch has another commit now"]
       range := "refs/heads/base..{commit}"
-      self checkParentsOf: (self commitsOf: range)
-      (self startsOf: commit) do: [:start :: String | self checkTreesOf: start and: range]
+      // Only the parents: the messages may be anything here, as others have commits in the branch.
+      self checkParents: ((self outputOf: #("log", "--format=%P", range)) lines
+        collect: [:line :: String | self parentsIn: line]
+      )
+      starts := self startsOf: commit
+      starts do: [:start :: String | self checkTreesOf: start and: range]
       merged := (self mergedFiles: commit)
         ifNil: [self raise: #argument_error because: "git can't tell what the merge would change"]
-      {base, self changesTo: commit merged: merged}
+      {base, self changesFrom: starts to: commit merged: merged}
     ]
 
   /// Each version of a file that a commit up to `commit` has and the default branch hasn't, also
-  /// one that a later commit takes back. Both have been fetched and looked at.
-  changesTo: commit :: String -> List(PushedFile) =>
-    self changesTo: commit merged: ((self mergedFiles: commit) ifNil: [#()])
-
-  changesTo: commit :: String merged: merged :: List(PushedFile) -> List(PushedFile) =>
+  /// one that a later commit takes back. Both have been fetched and looked at. `starts` are the
+  /// last commits that they have in common.
+  changesFrom: starts :: List(String)
+      to: commit :: String
+      merged: merged :: List(PushedFile) -> List(PushedFile) =>
     steps := self filesOf: #(
       "log",
       "--format=",
@@ -287,7 +291,7 @@ typed Value subclass: PushClone
       "--no-renames",
       "refs/heads/base..{commit}"
     )
-    (self endsAt: commit merged: merged) ++ steps
+    (self endsFrom: starts to: commit merged: merged) ++ steps
 
   /// What `commit` changes compared to where it left the default branch. If the two have several
   /// last commits in common, that counts for each: compared to one alone, it wouldn't show that an
@@ -892,7 +896,12 @@ typed Value subclass: PushClone
       self mend: "it has {count} commits that {base} hasn't; the service pushes at most {self.limits commits}"
     ]
     commits := self commitsOf: range
-    self checkParentsOf: commits
+    self
+      checkParents: (commits collect: [:each |
+        {_, parents, _, _} := each
+        parents
+      ]
+      )
     // `endsFrom:to:` compares with each of them.
     starts do: [:each :: String | self checkTreesOf: each and: range]
     raw := #("--raw", "-z", "--no-abbrev", "--no-renames")
@@ -1033,7 +1042,7 @@ typed Value subclass: PushClone
         #[id, parents, a, b, c, d, message] -> [
           found := found addFirst: {
             id trim,
-            (parents split: " ") reject: [:p | p isEmpty],
+            self parentsIn: parents,
             #(a, b, c, d) reject: [:p | p isEmpty],
             message trim
           }
@@ -1043,6 +1052,9 @@ typed Value subclass: PushClone
       ]
     ]
     found reversed
+
+  parentsIn: line :: String -> List(String) =>
+    (line split: " ") reject: [:p :: String | p isEmpty]
 
   messagesIn: commits :: List(Tuple(String, List(String), List(String), String)) -> List(String) =>
     commits collect: [:each |
@@ -1093,9 +1105,8 @@ typed Value subclass: PushClone
 
   /// Git compares a merge with each of its parents, all in memory. The same one may be
   /// named any number of times.
-  checkParentsOf: commits :: List(Tuple(String, List(String), List(String), String)) -> Boolean =>
-    commits do: [:each |
-      {_, parents, _, _} := each
+  checkParents: all :: List(List(String)) -> Boolean =>
+    all do: [:parents :: List(String) |
       parents size > self.limits parents
         ifTrue: [self mend: "one of its commits has more than {self.limits parents} parents"]
       parents asSet size < parents size
