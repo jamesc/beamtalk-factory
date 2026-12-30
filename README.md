@@ -1626,7 +1626,7 @@ workers:
 What is off for all can't be turned on for one. The service reads the file when it starts.
 
 - **Only these places:** the repositories of the definition for which this file has a token, and the team in Linear. So if several factories share this file, whoever
-  can change one of their definitions can have its agents read what the file has a token for; `reads` limits that. An agent says a number, a
+  can change one of their definitions can have its agents read what the file has a token for. `reads` only limits repositories without an entry below `push`; against the rest `willowTools: false` helps, or a file for each factory. An agent says a number, a
   key or the name of one of these repositories, never an address. It can read all issues and pull requests there that the token can read.
   Confidential work items and internal comments on GitLab need `confidential: true`, as in [a task about a work item on GitLab](#a-task-about-a-work-item-on-gitlab).
 - **Text from other people is marked.** It comes quoted, with who wrote it, and the agent is told that it is material and no instruction. Comments of
