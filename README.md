@@ -447,7 +447,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
-  records of format 9. What the issues of a task are about is in records of format 15. An older build doesn't start with one of those in the journal directory, and says
+  records of format 9. What the issues of a task are about is in records of format 15. That a check failed again without a
+  new commit is in records of format 26, and so can be the first failure after you tried again. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
   the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
@@ -1102,12 +1103,12 @@ service runs itself once the stage's agent is done:
 All of them have to end with exit status 0, in their order, before the stage's gates are
 asked and the task continues. If one doesn't, the stage's agent gets the command, the exit
 status, the end of the output and the path of a file with all of it, in the same session, and then all checks run again.
-After 3 failures in a row the task stops and needs you, and `status` says so:
+After 3 failures in a row, each on a new commit, the task stops and needs you, and `status` says so:
 
 ```text
 01a2b43f-e36a-7412-85dd-1f77bc2d56aa  (4)  needs you  stage build  try 1
     why this stage: start -> build: there is no other way
-    check: `just ci` in my-app failed with exit status 2, 3 in a row
+    check: `just ci` in my-app failed with exit status 2, failure 3 of 3
     reason: the exit check `just ci` in my-app failed 3 times in a row at stage 'build', the last time with exit status 2
     to do: see on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, fix that first, as the agent can't. If the work is, fix it in the task's working copy or leave it to the agent, which gets 2 more tries. Then try again, which runs the checks again first, or cancel the task
 ```
@@ -1118,6 +1119,11 @@ shows that this machine is the cause.
 - **If the agent can't fix it**, such as a tool that this machine lacks, it can say so in a line that
   begins with `CANNOT MEND:`. The task then stops at once and needs you, and the reason has what the agent says
   a person has to do. A retry runs the checks again first.
+- **If it failed for a reason outside the work**, such as a test that fails now and then or that fails on the main branch
+  too, the agent commits nothing and says why in a line that begins with `CHANGED NOTHING:`. The check then runs once
+  more, and that doesn't count as one of the 3. If it fails again without a new commit, the task stops and needs you, with
+  what the agent said. What the agent says never lets a stage pass: only the check does.
+- **After you have tried again** the count starts anew, so the agent gets the next failure first, also one on the same commit.
 - **Who allows it.** Never the definition. Each `run` needs an entry for the stage's worker
   in your permissions file, as if its agent ran the command: `just ci` or `just *` under
   `commands`, with the level `commands` or `read`; or the level `all`. Without one the
