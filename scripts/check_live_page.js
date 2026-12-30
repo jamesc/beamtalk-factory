@@ -101,7 +101,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   check("it goes back to the newest line and follows", (await toEnd()) < 2 && !(await page.isVisible("text='To the newest'")));
   await page.evaluate(() => scrollTo(0, 300));
   const moved = await page.evaluate(() => {
-    const seen = [...document.querySelectorAll("nav, h1, h2, summary, button, main p, .text, .history li, aside")];
+    const seen = [...document.querySelectorAll("nav, h1, h2, summary, button, main p, .text, .md, .history li, aside")];
     const places = () => seen.map((e) => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(); });
     // The log scrolls, and has buttons, only with the switch.
     document.querySelector(".log").remove();

@@ -438,6 +438,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   - <a id="agents-0-6"></a>The service was started by a build with `agents = "0.2.0"` in its `beamtalk.toml`, and the new one
     has 0.6.0. A class got another name with that, and `:sync` needs over a minute until all have the new one.
     A task that works in that time can fail, so don't use `:sync` here.
+  - <a id="agents-0-7"></a>The service was started by a build with `agents = "0.6.0"`, and the new one has 0.7.0. `:sync` wasn't tried
+    with it while agents work, and one that works at that moment could fail its step.
   - `:sync` refuses, and its error says that a restart is needed.
 
   To restart, enter `beamtalk workspace stop` between steps, then `beamtalk run .`
@@ -1794,10 +1796,16 @@ push:
     resolve: false                 # true: resolve a thread once a newer commit is pushed
     rerun: false                   # true: run a job again, once, if none of its own steps began
     requestReview: off             # allow: ask a bot for a review that the definition waits for
+    # requestReviewWith: REVIEW_TOKEN  # ask with this key and not with `token`
 ```
 
 **`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
+
+**`requestReviewWith`** names a variable with a second key, for asking for these reviews and nothing else. Willow uses it only on the pull request that the task itself opened, and only for a
+bot that is in `from` and in `bots`. All else stays with `token`. No agent, check or setup command gets it. If it isn't set or the host refuses it, the task needs you and says why; `token` doesn't
+stand in. Without this line Willow asks with `token`. On GitLab you need it if `token` belongs to a project or a group, see [below](#a-key-for-asking-for-reviews-on-gitlab). On GitHub you don't: there a
+[bot can ask Copilot too](https://docs.github.com/en/copilot/concepts/agents/code-review), and the review is billed to the organization then. With the key of a person it is billed for that person.
 
 Without the last three the service only reads. **A fine-grained token** needs, besides what the push needs, read
 access to `Actions` and `Commit statuses`, and write access to `Actions` for `rerun`. GitHub has no
@@ -2409,9 +2417,9 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **Whose comments count**: those of members with the role Developer or higher, also through a group. Every other account
   that GitLab calls a bot is left out, unless `bots` lists it, with `[bot]` after its user name:
   `"project_123_bot_0a1b[bot]"`. You can leave the `[bot]` out here.
-- **Reviews by GitLab Duo** come from the account `GitLabDuo`. To pass them on to the agent, write `bots: ["GitLabDuo"]`. A push starts its next review by itself, if the project has that.
+- **Reviews by GitLab Duo** come from the account `GitLabDuo`. To pass them on to the agent, write `bots: ["GitLabDuo"]`. If a person opened the merge request, a push can start the next review by itself (*Start a new review on push* in the project). For one that a bot opened, as with a project access token, don't count on that.
   To have a task wait for its review, write `from: [GitLabDuo]` in the [definition](docs/definition.md#a-review-that-has-to-come). [Only a person can ask for one](https://docs.gitlab.com/user/duo_agent_platform/flows/foundational_flows/code_review/): GitLab begins no review if an access token of a project or group, or a service account, does, and doesn't
-  review its merge requests by itself. So with `requestReview: allow` the token has to be a person's. With such a token write `ask`: then the task tells you when to ask, which a comment with `/request_review @GitLabDuo` does. `willow check` says before the first task if the token can't ask.
+  review its merge requests by itself. So either give Willow [a key of a person for that](#a-key-for-asking-for-reviews-on-gitlab), or write `requestReview: ask`: then the task tells you when to ask, which a comment with `/request_review @GitLabDuo` does. `willow check` says before the first task if Willow can't ask.
 - **`workflows`** is about the CI configuration: `.gitlab-ci.yml`, or the file that the project has set instead, and all files
   of the project that it includes, also for child pipelines. If the service can't tell which those are, for example because
   a name has a variable in it or the configuration is in another project, every YAML file counts, and it says why.
@@ -2419,6 +2427,34 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **The service merges only if you [let it](#let-willow-merge)**, and it never sets a merge request to merge by itself. If you do that, the task notices the merge.
 
 - **Work items** can be [what a task is about](#a-task-about-a-work-item-on-gitlab). Nothing is written to them, and a label on one starts no task.
+
+#### A key for asking for reviews on GitLab
+
+GitLab begins a review by GitLab Duo only if a person asks. So Willow can push with the token of a project and ask for the review with a token of yours:
+
+```yaml
+push:
+  gitlab.com:my-group/app:
+    token: GITLAB_TOKEN                     # a project access token: pushes, opens, reads, resolves, merges
+    bots: [GitLabDuo]
+    requestReview: allow
+    requestReviewWith: GITLAB_REVIEW_TOKEN  # a personal access token, only for asking for reviews
+```
+
+1. **Make the token** under *your* user settings, Access tokens. You need the role Developer in the project. A legacy token needs the scope `api`; `read_api` can't write the comment that asks.
+2. **Give it an early end.** With the scope `api` it can do all that you can, in every project of yours. Willow writes nothing else with it, but whoever gets hold of it could.
+3. **Set the variable** where the service gets its others, add the line to the permissions file and restart the service. `:sync` doesn't read that file again.
+4. **Who else can get at it:** Willow gives the key to no agent, check or setup command. But their programs run as the same user as the service, and on Linux such a program can look up the variables that the service was started
+   with. So can it with the token for pushes, but a key of yours reaches more than one of a project. Before you use it for a project whose code you don't trust, make a second account that is a Developer in this project
+   only, or a fine-grained token, see below.
+5. **`willow check`** says whose key it is, whether that is a person, and whether they may ask in this project.
+
+- **What it does with it:** it asks GitLab whose key it is, and writes the comment `/request_review @GitLabDuo` on the task's merge request, once the pipeline of a commit has passed. The comment
+  carries your name. For each commit it asks at most twice, and not while a review is under way or if one of the commit is there.
+- **Who pays:** GitLab [bills the review to the person who asks](https://docs.gitlab.com/user/duo_agent_platform/flows/foundational_flows/code_review/), so to you.
+- **A fine-grained token** can do less: it has only [the rights that you give it](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens/), in the projects that you choose. By
+  [GitLab's list](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/) these requests need *Work Item: Create* for the comment and *User: Read*, and `willow check` also *Personal Access Token: Read* and
+  *Member: Read*. The list doesn't say whether the command in the comment needs more, and nobody has tried it with Willow yet.
 
 #### A task about a work item on GitLab
 
@@ -2614,6 +2650,28 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 
 **When you update a service** to the first version with automations, restart it once before the first automation gets into the
 definition: an earlier version refuses a definition that has one, and `:sync` alone doesn't change that.
+
+### A web project whose changes are tried out
+<a id="web-project"></a>
+
+`examples/web-project` takes a task from triage to the merge, and asks you only if something is open:
+
+- **`triage`** reproduces a bug and hands over the command, the commit and the output. If it can't, it asks you.
+- **`plan`** builds on that and doesn't try it again on the same commit.
+- **`build`** writes a test that fails first, and Willow runs `npm test`.
+- **`verify`** has two parts: `review` reads the change, `try` starts the program and tries it in a browser. Both answer [each point of the task with evidence](docs/definition.md#each-point-of-the-task-with-evidence). What
+  has to be fixed goes back to `build`.
+- **`ship`** merges. Willow asks you if a point is open, if a changed test has not run, or if a job failed that did not fail on the target branch.
+
+To use it for your project:
+
+1. **Copy `factory` and `permissions.yaml`,** and put your repository in place of `acme/shop` in both, and in the workers and the runner. The names of the folders `src`, `public`, `test` and `e2e` and of the job `e2e` stand in `factory.yaml`.
+2. **Copy `tools/try-page`** into a folder on the `PATH` of the service, outside of what agents can write. It needs Playwright: `npm install -g playwright && npx playwright install chromium`. It copies the last commit into a temporary folder,
+   starts it with `npm start` on a free port, does the steps, and puts pictures beside the repository. So a tester with the level `read` can use it.
+3. **Try it from your repository:** `try-page "open /" "picture start"`. `try-page help` lists the steps. If the program starts in another way, set `TRY_START` for the service.
+4. **Run `willow check`** with these files.
+
+If the agents run in [containers](docs/containers.md), the tool and its browser have to be in the image. A worker with the level `read` can't keep the pictures there.
 
 ### A weekly proposal for the factory itself
 <a id="weekly-review"></a>

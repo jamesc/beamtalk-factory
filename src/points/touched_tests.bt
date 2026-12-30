@@ -1,0 +1,122 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TouchedTests — which tests a task has changed that nothing has run, by what the service has seen
+/// itself: the files in the commits, its own checks and the jobs of the pipeline.
+///
+/// `tests` at the top of the definition says what runs which files. Without it there is nothing to
+/// go by, and nothing is said. A file whose name is that of a test and that no entry covers counts
+/// as one that nobody runs.
+///
+/// ## Examples
+/// ```beamtalk
+/// TouchedTests isTest: "src/list.test.js" // => true
+/// TouchedTests isTest: "src/list.js" // => false
+/// ```
+typed Value subclass: TouchedTests
+  /// The entries, each with `files`, and `run` or `job`.
+  field: entries :: List(Dictionary) = #()
+  /// The commit on which each command passed last.
+  field: passed :: Dictionary(String, String) = #{}
+  /// The commit that was pushed last to each pull request.
+  field: pushed :: Dictionary(String, String) = #{}
+
+  /// How many files a text names.
+  class most -> Integer => 10
+
+  /// Whether a file is a test by its name alone.
+  class isTest: path :: String -> Boolean =>
+    name := (path split: "/") last
+    (name matchesRegex: "(?i).*[._-](test|tests|spec|cy|e2e)\\.[a-z0-9]+$") or: [
+      (name matchesRegex: "(?i)test_.*\\.[a-z0-9]+$")
+        or: [name matchesRegex: ".*[a-z0-9]Tests?\\.[a-z]+$"]
+    ]
+
+  /// An entry as the journal has it.
+  class recordOf: t :: TestRun -> Dictionary =>
+    t run match: [
+      run :: String -> #{"files" => t files, "run" => run};
+      _ -> #{"files" => t files, "job" => t job}
+    ]
+
+  /// With the entries in the data of a `TaskCreated`.
+  class in: data :: Dictionary -> TouchedTests =>
+    found := (ForgeJson listAt: #("tests") in: data) flatMap: [:e :: JsonValue |
+      e match: [
+        d :: Dictionary -> #(d);
+        _ -> #()
+      ]
+    ]
+    self new: #{#entries => found}
+
+  isAsked -> Boolean => self.entries isNotEmpty
+
+  /// The last word about a command counts, and only what it said of a commit.
+  checked: result :: CheckResult -> TouchedTests =>
+    self isAsked ifFalse: [^self]
+    isFine := result hasPassed and: [result clean]
+    result commit match: [
+      commit :: String ->
+        isFine
+          ifTrue: [self withPassed: (self.passed at: result run put: commit)]
+          ifFalse: [self withPassed: (self.passed removeKey: result run)];
+      _ -> self
+    ]
+
+  pushed: commit :: String to: url :: String -> TouchedTests =>
+    self withPushed: (self.pushed at: url put: commit)
+
+  hasPassed: command :: String -> Boolean =>
+    (self.passed at: command ifAbsent: [nil]) match: [
+      commit :: String -> self.pushed values asList includes: commit;
+      _ -> false
+    ]
+
+  /// What a person has to know, or "". `files` are those that the task changes, or nil if they
+  /// aren't known, and `jobs` those of the pipeline as `PullVerdict jobs` has them.
+  problemIn: files :: List(String) | Nil jobs: jobs :: List(Dictionary) -> String =>
+    self isAsked ifFalse: [^""]
+    files match: [
+      all :: List -> self among: all jobs: jobs;
+      _ -> "It isn't known which files the task changes, so not whether its tests have run"
+    ]
+
+  among: files :: List(String) jobs: jobs :: List(Dictionary) -> String =>
+    lines :: List(String) := #()
+    files do: [:path :: String |
+      covering := self.entries select: [:e :: Dictionary | self does: e cover: path]
+      hasRun := covering anySatisfy: [:e :: Dictionary | self hasRun: e jobs: jobs]
+      isOne := covering isNotEmpty or: [TouchedTests isTest: path]
+      (isOne and: [hasRun not]) ifTrue: [
+        why := covering isEmpty
+          ifTrue: ["no entry in `tests` says what runs it"]
+          ifFalse: [(covering collect: [:e :: Dictionary | self whyNot: e]) join: "; "]
+        lines := lines add: "- {PushOffer plain: path}: {why}"
+      ]
+    ]
+    lines isEmpty ifTrue: [^""]
+    left := lines size - TouchedTests most
+    more := left > 0 ifTrue: ["\n- and {left} more"] ifFalse: [""]
+    "Tests that the task changed and nothing has run:\n{(lines take: TouchedTests most) join: "\n"}{more}"
+
+  does: entry :: Dictionary cover: path :: String -> Boolean =>
+    (ForgeJson listAt: #("files") in: entry)
+      anySatisfy: [:p :: JsonValue | PathPattern does: "{p}" cover: path]
+
+  hasRun: entry :: Dictionary jobs: jobs :: List(Dictionary) -> Boolean =>
+    entry match: [
+      #{"run" => run :: String} -> self hasPassed: run;
+      #{"job" => job :: String} ->
+        jobs anySatisfy: [:j :: Dictionary |
+          (j at: "name" ifAbsent: [nil]) =:= job
+            and: [(j at: "result" ifAbsent: [nil]) =:= "passed"]
+        ];
+      _ -> false
+    ]
+
+  whyNot: entry :: Dictionary -> String =>
+    entry match: [
+      #{"run" => run :: String} -> "`{run}` has not passed on the commit that was pushed";
+      #{"job" => job :: String} -> "Willow has seen no job `{job}` that passed";
+      _ -> ""
+    ]
