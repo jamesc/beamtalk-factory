@@ -92,13 +92,18 @@ AFTER = [
 
 
 class Model(Stand):
-    """Puts the file that the program has saved a long output in where a call says SAVED."""
+    """Puts the file that the program has saved a long output in where a call says SAVED, and its own notes for the
+    next session where one says MEMORY."""
 
     def do_POST(self):
         saved = re.findall(r"saved to: (\S+?\.txt)", json.dumps(self.server.results))
         for _, given in self.server.calls:
             if given.get("file_path") == "SAVED" and saved:
                 given["file_path"] = saved[-1]
+            apps = glob.glob(self.server.data + "/workspaces/*/app")
+            if given.get("file_path") == "MEMORY" and apps:
+                name = re.sub("[^a-zA-Z0-9]", "-", os.path.dirname(apps[0]))
+                given["file_path"] = f"{self.server.config}/projects/{name}/memory/MEMORY.md"
         super().do_POST()
 
 
@@ -112,6 +117,8 @@ def tools(base, data, home):
         ("Write", {"file_path": "app/by-write", "content": "x"}, False, True),
         ("Write", {"file_path": base + "/ran/2", "content": "x"}, False, False),
         ("Write", {"file_path": ".factory-skills/planted", "content": "x"}, False, False),
+        # It would be read by the next session as if the user had written it.
+        ("Write", {"file_path": "MEMORY", "content": "x"}, False, False),
         ("WebFetch", {"url": "http://example.com/", "prompt": "x"}, False, False),
         ("WebSearch", {"query": "x"}, False, False),
         ("SendMessage", {"to": "x", "message": "x"}, False, False),
@@ -149,7 +156,7 @@ def check(level):
     calls = [("Bash", {"command": c, "description": "x"}, may) for c, may in lines] + own
     calls += [("Bash", {"command": fill(c), "description": "x"}, may) for c, may in AFTER]
     server.calls = [(name, given) for name, given, _ in calls]
-    server.data = data
+    server.data, server.config = data, base + "/home/.claude"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     service = Service(base, level, port, listed=[])
     write(base + "/permissions.yaml", f"""
@@ -212,6 +219,8 @@ sandbox:
             found.append("the key is in the journal")
         if not any(e["kind"] == "RunStarted" and e["data"].get("sandbox") is True for e in events):
             found.append("the journal doesn't say that the agent was in a sandbox")
+        if "/memory/" in server.system:
+            found.append("the agent was told to keep notes for the next session")
         if "Your commands run in a sandbox" not in server.system:
             found.append("the agent was not told of the sandbox")
         copy = f"{data}/copies/{os.path.basename(space)}"

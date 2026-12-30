@@ -330,13 +330,13 @@ merge question say *nobody has reviewed this commit* then. With `from` you name 
 - **When a review began doesn't matter,** nor who asked for it. If one is under way, Willow waits for it and asks for no second one.
 - **If something is found,** Willow waits until all of those named have answered. Then the task goes to `otherwise`, and the agent gets everything together.
 - **If no review comes,** Willow asks a bot for it, 2 minutes after the wait began at the latest, and once more after half of `timeout`. That takes `requestReview: allow` in the
-  [permissions file](../README.md#waiting-until-the-pull-request-is-green), since a review can cost credits. After `timeout` the task goes to `otherwise`, with *no good review*. That is never taken for a
+  [permissions file](../README.md#waiting-until-the-pull-request-is-green), since a review can cost credits. With `requestReviewWith` there it asks with a key of its own. On GitLab that has to be [a person's](../README.md#a-key-for-asking-for-reviews-on-gitlab). After `timeout` the task goes to `otherwise`, with *no good review*. That is never taken for a
   good one. The third time in a row the task needs you. Without `otherwise` it needs you at once, also if something is found: it never goes on without the reviews.
 - **`timeout`** counts from the moment when the task waits for the reviews of a commit, 24 hours if there is none.
 - **People** are not asked by Willow. The task needs you then, and says who has to review.
 - **Whose review counts:** a bot has to be in [`bots`](../README.md#waiting-until-the-pull-request-is-green) of the permissions file, and a person needs the right to write to the repository. Otherwise the task
   says so and waits.
-- **`willow check`** says for each of them whether their review counts, who asks for it, and if Willow can't ask with the key that it has.
+- **`willow check`** says for each of them whether their review counts, who asks for it, and if Willow can't ask with the key that it has. A `requestReviewWith` gets a line of its own.
 - **Open threads:** the agent doesn't resolve any. Without `resolve: true` in the permissions file a person has to resolve each thread, also one that is dealt with.
 - **What Willow can't see:** on GitLab, that somebody opened the merge request before a push and approves it after that push. On GitHub, that a program looked at the commit before and sent its review without
   naming the commit: GitHub then takes the last one. And whether an approval by `github-actions[bot]` is one: code of the pull request can send it when a workflow runs that code with the right to write to pull
