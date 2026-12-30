@@ -57,7 +57,7 @@ does. In its place:
 6. **No review on the host is expected.** GitHub and GitLab say who asks for changes, and Willow can't tell yet whether somebody has reviewed the commit at all. So it asks if the definition has
    `waitFor: review`, or if you list `bots`: a review that never came must not count as a good one. Reviews and threads that are there count in any case, by rule 2.
 7. **A task that has [skipped a stage](definition.md#skipping-a-stage) is measured once more.** Willow asks if the change is larger than the operator and the definition allow without that stage, or has files that would
-   have led to it. With `aPersonMerges: true` next to the numbers it always asks if the stage had an approval that nobody gave.
+   have led to it. With `aPersonMerges: true` next to the numbers it always asks if the stage had an approval that nobody gave. This ends once the task comes to that stage after all: then its approval counts, and if you send the task back past that yourself, you have decided it.
 8. **Before the order it is written down** which commit is merged and why. A wish to stop that comes before the order holds.
 
 What isn't certain is a reason to ask, and so is something that doesn't end within 30 minutes. A fault that may go away is tried again.
