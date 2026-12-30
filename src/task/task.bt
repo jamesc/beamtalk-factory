@@ -201,6 +201,8 @@ typed Server subclass: Task
   state: pullCall :: PendingCall | Nil = nil
   /// What the `MergeWatch` said last.
   state: mergeNote :: String | Nil = nil
+  /// How the pull requests stand, as it has told. Read them with `pullStands`.
+  state: pullStands :: List(PullStand) = #()
   /// Whether the time for it was over, so that a retry gives it anew.
   /// It needs no event: after a restart the task looks and finds that out again, before it is held
   /// and can be retried.
@@ -465,7 +467,7 @@ typed Server subclass: Task
       action: self heldAction
       stage: self stage
       route: (self.walk isNil ifTrue: [nil] ifFalse: [self.walk lastRoute])
-      gate: self openedGate
+      gate: self shownGate
       refused: self allRefused lines
       number: self number
       after: self after
@@ -2611,6 +2613,7 @@ typed Server subclass: Task
     step := found unwrap withChecks: self checked
       |> withTitles: titles
       |> withPlan: plan
+      |> withItems: self itemsHere
       |> withPlanned: (PushStep planned: planned in: self definitionNow)
       |> withRules: (rules isNil ifTrue: [nil] ifFalse: [rules withPoints: points])
       |> withIsDraft: self isDraftNow
@@ -2624,6 +2627,13 @@ typed Server subclass: Task
     self releaseSlot
     job := PushJob spawn
     self begin: #push job: job call: ((self ask: job then: #pushEnded:) run: step question: asked)
+
+  /// The work items that the task's text names.
+  itemsHere -> List(String) =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk items;
+      _ -> #()
+    ]
 
   /// Whether the stage opens its pull request as a draft.
   isDraftNow -> Boolean =>
@@ -3516,7 +3526,7 @@ typed Server subclass: Task
   awaitGate: x :: AwaitGate -> Nil =>
     self endRun ifFalse: [^nil]
     self releaseSlot
-    x pulls isEmpty ifTrue: [^nil]
+    x pulls isEmpty ifTrue: [^self showStandAt: x]
     x isMain ifTrue: [^self awaitMainAtGate: x]
     urls := x pulls collect: [:p :: PushedPull | p url]
     made := self stepToLook: x
@@ -3527,6 +3537,21 @@ typed Server subclass: Task
       knowsClosed: x saysClosed
       looking: made
       isGreen: x isGreen
+      settings: self.settings
+      owner: self
+    made isError ifTrue: [self stepLater]
+    nil
+
+  /// Has somebody look how the pull requests stand that Willow merges after the answer.
+  showStandAt: x :: AwaitGate -> Nil =>
+    x shows isEmpty ifTrue: [^nil]
+    urls := x shows collect: [:p :: PushedPull | p url]
+    made := self stepToLook: x
+    watch := MergeWatch spawn
+    self.pullWatch := watch
+    self.pullCall := (self ask: watch then: #watchEnded:)
+      tell: urls
+      looking: made
       settings: self.settings
       owner: self
     made isError ifTrue: [self stepLater]
@@ -3550,7 +3575,7 @@ typed Server subclass: Task
     PullStep
       of: (AwaitPull new: #{
         #stage => x stage,
-        #pulls => x pulls,
+        #pulls => (x pulls isEmpty ifTrue: [x shows] ifFalse: [x pulls]),
         #isMain => x isMain,
         #handed => x handed,
         #next => "you are asked again",
@@ -3617,6 +3642,29 @@ typed Server subclass: Task
     self.pullCall isNil ifFalse: [self.mergeNote := text]
     nil
 
+  pullStands -> List(PullStand) =>
+    (self hasField: #pullStands) ifTrue: [self.pullStands] ifFalse: [#()]
+
+  pullStands: stands :: List(PullStand) -> Nil =>
+    self.pullCall isNil ifFalse: [self.pullStands := stands]
+    nil
+
+  /// What was seen before stays, and says why there is nothing newer.
+  noNewStands: why :: String -> Nil =>
+    last := self pullStands
+    known := last isEmpty
+      ifTrue: [self pullUrls unique collect: [:url :: String | PullStand new: #{#url => url}]]
+      ifFalse: [last]
+    self pullStands: (known collect: [:s :: PullStand | s withWhy: (why take: 500)])
+
+  /// The open question, with how the pull requests stand if it is about their merge.
+  shownGate -> OpenedGate | Nil =>
+    self openedGate match: [
+      open :: OpenedGate ->
+        open isAboutMerge ifTrue: [open withStands: self pullStands] ifFalse: [open];
+      _ -> nil
+    ]
+
   /// What a yes to the open question merges now that the pull request is as `found` says.
   mergeAnew: found :: PullVerdict -> MergeQuestion | Nil =>
     self.walk match: [
@@ -3649,12 +3697,14 @@ typed Server subclass: Task
       ^nil
     ]
     answer match: [
-      Result ok: {#merged, urls} ->
+      Result ok: {#merged, urls} -> [
+        self.pullStands := #()
         self write: (JournalEvent
           gateMerged: open name
           urls: urls
           through: (self.settings forges hostsOf: (urls split: ", "))
-        );
+        )
+      ] value;
       Result ok: {#changed, found :: PullVerdict} ->
         self write: ((found askedAnew: open) merging: (self mergeAnew: found));
       // Only a green one answers the question.
@@ -3768,6 +3818,7 @@ typed Server subclass: Task
     self.pullWatch := nil
     self.pullCall := nil
     self.mergeNote := nil
+    self.pullStands := #()
     call isNil ifFalse: [call cancel]
     watch isNil ifFalse: [watch kill]
     nil
