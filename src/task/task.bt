@@ -250,7 +250,8 @@ typed Server subclass: Task
   state: mergeOrdered :: Boolean = false
   state: mergeWaiter :: ReplyTo | Nil = nil
   /// What the last look before a cancel says of a merge that may have been ordered: `#open` before
-  /// it, then `#known` or `#unknown`. Read it with `lastMergeLook`.
+  /// it, or `#lost` if the answer to the order never came, then `#known` or `#unknown`. Read it
+  /// with `lastMergeLook`.
   state: lastMergeLook :: Symbol = #open
   /// Why it needs a person, or nil. Read it with `held`.
   state: held :: TaskHold | Nil = nil
@@ -2762,25 +2763,26 @@ typed Server subclass: Task
   /// out. So before a cancel is written down, the service looks once how the pull request stands.
   /// Answers whether that is under way.
   looksForMerge -> Boolean =>
-    self lastMergeLook =:= #open ifFalse: [^false]
+    isLost := self lastMergeLook =:= #lost
+    (isLost or: [self lastMergeLook =:= #open]) ifFalse: [^false]
     work := self work
     (work notNil and: [work kind =:= #merge]) ifTrue: [^true]
-    walk := self mayBeMerged ifNil: [^false]
-    (self tryMerge: walk onlyLooks: true) isNil ifTrue: [^true]
+    walk := self blueprintWalk ifNil: [^false]
+    hasLeave := walk mergeYes notNil or: [walk mergeDecided notNil]
+    mayBe := walk place =:= #working and: [hasLeave and: [walk pull pulls isNotEmpty]]
+    (isLost or: [mayBe]) ifFalse: [^false]
+    (self hasNewCode or: [self.position isOld]) ifFalse: [
+      isAtIt := self mergesNext: walk
+      (isAtIt or: [isLost]) ifFalse: [^false]
+      (isAtIt and: [(self tryMerge: walk onlyLooks: true) isNil]) ifTrue: [^true]
+    ]
     self.lastMergeLook := #unknown
     false
 
-  /// The walk if its stage merges and an order may be out for it, or nil.
-  mayBeMerged -> BlueprintWalk | Nil =>
-    walk := self blueprintWalk ifNil: [^nil]
-    (walk mergeYes isNil and: [walk mergeDecided isNil]) ifTrue: [^nil]
-    (walk pull pulls isEmpty or: [self hasNewCode or: [self.position isOld]]) ifTrue: [^nil]
+  mergesNext: walk :: BlueprintWalk -> Boolean =>
     walk next match: [
-      x :: SendTurn ->
-        (x child and: [MergeStep isOwn: x worker in: self definitionNow])
-          ifTrue: [walk]
-          ifFalse: [nil];
-      _ -> nil
+      x :: SendTurn -> x child and: [MergeStep isOwn: x worker in: self definitionNow];
+      _ -> false
     ]
 
   /// While the task is being cancelled, only whether it was merged counts.
@@ -2792,9 +2794,12 @@ typed Server subclass: Task
         self.lastMergeLook := #known
         ^self merged: "{urls} is merged." in: stage
       ] value;
-      Result ok: _ -> self.lastMergeLook := #known;
-      // The answer to the order itself was lost, so it looks once more.
-      Result error: _ -> wasOrdered ifFalse: [self.lastMergeLook := #unknown]
+      // Nobody has looked then.
+      Result ok: {#held, _, _} -> self.lastMergeLook := #unknown;
+      // The host may still be at it if the answer to the order was lost.
+      Result ok: _ ->
+        self.lastMergeLook := self lastMergeLook =:= #lost ifTrue: [#unknown] ifFalse: [#known];
+      Result error: _ -> self.lastMergeLook := wasOrdered ifTrue: [#lost] ifFalse: [#unknown]
     ]
     self pump
 
