@@ -12,7 +12,7 @@ All names, tasks and addresses in them are made up.
 
 ## 2-service-stopped
 
-The pages after 30 seconds without the service: `list` (new: the notice, instead of the browser's error page), `question` and `task`, on a computer.
+The pages after 30 seconds without the service, each on a computer and a phone: `list` (the notice, instead of the browser's error page), `question` (the notice has its own space at the top) and `task`.
 
 ## 3-home-phone-words
 
