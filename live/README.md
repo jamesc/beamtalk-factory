@@ -31,6 +31,7 @@ A program needs a `LiveHost`, which says who gets in and which page an address h
 - **An error of the host** is a refusal, with no more than the class of the error in the log.
 - **The headers of the request:** a connection keeps only those that the host names in `loginHeaders`, to ask it again who it is.
 - **An error in this package** closes the connection without a crash report, which would show what was typed last.
+- **A server that is stopped:** the open page stays, with the class `phx-error` on its element, and loads itself again once the server answers.
 - **The end:** a page ends with its connection, also with one that is killed.
 
 What it can't do for you: escape what you put into a part (`LiveDoor escaped:`), check what a message asks for, and keep other sites from showing your page in a frame, where they could lead a click to it: send `frame-ancestors 'none'` in its `content-security-policy`.

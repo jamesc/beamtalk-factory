@@ -4,7 +4,8 @@
 |---|---|---|
 | `phoenix-1.8.19.min.js` | npm package `phoenix` 1.8.19, `priv/static/phoenix.min.js` | MIT, `phoenix.LICENSE.md` |
 | `phoenix_live_view-1.2.18.min.js` | npm package `phoenix_live_view` 1.2.18, `priv/static/phoenix_live_view.min.js` | MIT, `phoenix_live_view.LICENSE.md` |
-| `start-6.js` | this repository | Apache-2.0 |
+| `again-1.js` | this repository: loads a page again only once the server answers | Apache-2.0 |
+| `start-7.js` | this repository | Apache-2.0 |
 
 The first two are unchanged. `SHA256SUMS` has their checksums, as has `LiveAssets`, which sends no other file.
 

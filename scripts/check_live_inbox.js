@@ -178,7 +178,8 @@ const journal = async (page, id) => (await page.request.get(`http://127.0.0.1:${
   check("and nothing of it is kept", (await page.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith("draft:answer:t-3")).length)) === 0);
   check("the answer has arrived", (await journal(page, "t-3")).includes("Go on"));
 
-  const wrong = errors.filter((e) => !/WebSocket|ERR_CONNECTION_REFUSED|ERR_INTERNET_DISCONNECTED|ERR_FAILED|Could not connect|can.t establish|status of 409|offline/i.test(e));
+  // What the browsers say of a request that the service, killed above, didn't answer.
+  const wrong = errors.filter((e) => !/WebSocket|ERR_CONNECTION_REFUSED|ERR_INTERNET_DISCONNECTED|ERR_FAILED|Could not connect|Connection terminated unexpectedly|can.t establish|status of 409|offline/i.test(e));
   check("no errors in the browser", wrong.length === 0, wrong.join("\n"));
   await browser.close();
 })().catch((e) => { failed++; console.log("FAIL", e.message); }).finally(() => {
