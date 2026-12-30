@@ -1560,7 +1560,8 @@ Code.
 
 ### Waiting until the pull request is green
 
-A stage after the push can wait for the pull request. For merge requests see also [With GitLab](#with-gitlab).
+A stage after the push can wait for the pull request. For merge requests see also [With GitLab](#with-gitlab). Another one can wait for
+[main's pipeline after the merge](docs/definition.md#after-the-merge).
 
 ```yaml
     verify:
