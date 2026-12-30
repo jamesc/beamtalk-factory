@@ -1,6 +1,6 @@
 # An agent assesses a plan, and a good one needs no person
 
-**Status:** a design, 2026-12-30, that the owner has agreed to. Nothing of it is built. It is an issue of its own, after point 4 of [one-conversation.md](one-conversation.md).
+**Status:** a design, 2026-12-30, that the owner has agreed to. Nothing of it is built. It is an issue of its own, BT-7487, after point 4 of [one-conversation.md](one-conversation.md).
 
 **What it does:** each plan gets an assessment. If it is good enough and no fixed rule applies, Willow accepts the plan, and nobody is asked. It begins by only showing the assessment beside your question.
 A small fix has no plan, so nothing is assessed there.
@@ -104,5 +104,5 @@ assessor, nobody was asked". The bar of stages shows it at `plan`. It is in the 
 
 ## Decided by the owner
 
-- An issue of its own, after point 4 of BT-7475.
+- An issue of its own, BT-7487, after point 4 of BT-7475.
 - At first the assessment is only shown. It may accept plans after about 30, and only on the owner's word.
