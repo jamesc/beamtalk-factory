@@ -60,7 +60,9 @@ does. In its place:
    counts only if it is at it or asks for changes. Reviews and threads that are there count in any case, by rule 2.
 7. **A task that has [skipped a stage](definition.md#skipping-a-stage) is measured once more.** Willow asks if the change is larger than the operator and the definition allow without that stage, or has files that would
    have led to it. With `aPersonMerges: true` next to the numbers it always asks if the stage had an approval that nobody gave. This ends once the task comes to that stage after all: then its approval counts, and if you send the task back past that yourself, you have decided it.
-8. **Before the order it is written down** which commit is merged and why. A wish to stop that comes before the order holds.
+8. **Each point of the task is met, and each changed test has run,** if the definition has [`answersPoints` or `tests`](definition.md#each-point-of-the-task-with-evidence). Willow asks if nobody could tell whether a point is met, if
+   nothing has run a test that the task changed, or if a job failed that is allowed to and that passed on the target branch. A point that you have let the plan leave out doesn't count.
+9. **Before the order it is written down** which commit is merged and why. A wish to stop that comes before the order holds.
 
 What isn't certain is a reason to ask, and so is something that doesn't end within 30 minutes. A fault that may go away is tried again.
 

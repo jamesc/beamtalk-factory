@@ -438,6 +438,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   - <a id="agents-0-6"></a>The service was started by a build with `agents = "0.2.0"` in its `beamtalk.toml`, and the new one
     has 0.6.0. A class got another name with that, and `:sync` needs over a minute until all have the new one.
     A task that works in that time can fail, so don't use `:sync` here.
+  - <a id="agents-0-7"></a>The service was started by a build with `agents = "0.6.0"`, and the new one has 0.7.0. `:sync` wasn't tried
+    with it while agents work, and one that works at that moment could fail its step.
   - `:sync` refuses, and its error says that a restart is needed.
 
   To restart, enter `beamtalk workspace stop` between steps, then `beamtalk run .`
@@ -2615,6 +2617,28 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 
 **When you update a service** to the first version with automations, restart it once before the first automation gets into the
 definition: an earlier version refuses a definition that has one, and `:sync` alone doesn't change that.
+
+### A web project whose changes are tried out
+<a id="web-project"></a>
+
+`examples/web-project` takes a task from triage to the merge, and asks you only if something is open:
+
+- **`triage`** reproduces a bug and hands over the command, the commit and the output. If it can't, it asks you.
+- **`plan`** builds on that and doesn't try it again on the same commit.
+- **`build`** writes a test that fails first, and Willow runs `npm test`.
+- **`verify`** has two parts: `review` reads the change, `try` starts the program and tries it in a browser. Both answer [each point of the task with evidence](docs/definition.md#each-point-of-the-task-with-evidence). What
+  has to be fixed goes back to `build`.
+- **`ship`** merges. Willow asks you if a point is open, if a changed test has not run, or if a job failed that did not fail on the target branch.
+
+To use it for your project:
+
+1. **Copy `factory` and `permissions.yaml`,** and put your repository in place of `acme/shop` in both, and in the workers and the runner. The names of the folders `src`, `public`, `test` and `e2e` and of the job `e2e` stand in `factory.yaml`.
+2. **Copy `tools/try-page`** into a folder on the `PATH` of the service, outside of what agents can write. It needs Playwright: `npm install -g playwright && npx playwright install chromium`. It copies the last commit into a temporary folder,
+   starts it with `npm start` on a free port, does the steps, and puts pictures beside the repository. So a tester with the level `read` can use it.
+3. **Try it from your repository:** `try-page "open /" "picture start"`. `try-page help` lists the steps. If the program starts in another way, set `TRY_START` for the service.
+4. **Run `willow check`** with these files.
+
+If the agents run in [containers](docs/containers.md), the tool and its browser have to be in the image. A worker with the level `read` can't keep the pictures there.
 
 ### A weekly proposal for the factory itself
 <a id="weekly-review"></a>

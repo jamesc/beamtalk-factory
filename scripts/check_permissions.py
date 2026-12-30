@@ -628,7 +628,7 @@ def check(level):
         for (name, given, may), result in zip(calls + agent_calls, server.results + server.agent_results):
             # Refused by the service, or by a rule of the level.
             was_denied = any(words in text_of(result) for words in
-                             ("Denied by policy", "Permission to use Bash with command"))
+                             ("is not allowed", "is refused on purpose", "Permission to use Bash with command"))
             denied += was_denied
             # A tool that the level takes away.
             was_denied |= "No such tool available" in text_of(result)
