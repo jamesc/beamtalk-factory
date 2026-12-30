@@ -2418,10 +2418,11 @@ namespace gets nothing from the groups that you are in. If you have such a group
 willow start "#58"                      # if the definition has one repository
 willow start "group/project#58"
 willow start "https://gitlab.com/group/project/-/issues/58"
+willow start "Answer the open threads of !35"    # a merge request, see below
 ```
 
 The service reads the title, the description and the comments, and each agent of the task gets them as text. No agent gets a login or a
-key for that. Your text can say more, such as `#58, but only the export`, and name up to five work items. The page of the task has the
+key for that. Your text can say more, such as `#58, but only the export`, and name up to five work items and merge requests. The page of the task has the
 title with a link, and a new merge request of the task has a line such as `Work item: group/project#58`. Merging doesn't close the work item.
 
 **In your permissions file** the project needs an entry under `issues`, beside `linear` if you have that:
@@ -2448,6 +2449,16 @@ The file is read when the service starts, so restart the service after a change.
   refuses to show the work item later, the task needs you: correct the cause and try again.
 - **`#58` in a longer text** counts only if the project has an entry. Otherwise it is only text, as before.
 - **A definition without stages** gets no work items.
+
+**A merge request** that the text names, as `!35`, `group/project!35` or by its address, is read in the same way, with the same entry under `issues`:
+
+- **Agents get** its title, description, state, branches, last commit, the names of the changed files (300 at most) and the open threads. Resolved threads and
+  comments outside of threads are left out.
+- **Threads count** as in a review of the task's own merge request: from people who have the role Developer or a higher one, and from bots that `bots` under `push` lists.
+- **Its commits** are fetched when the task's working copy is made, if that has a clone of the project. Agents find them as `refs/merge-requests/35`. They are not checked
+  out, and commits that come later are not fetched. If git can't fetch them, the task goes on without, and the service's log says why.
+- **From a fork:** agents are told that people who may not write to the project can have written the commits.
+- **It is only read.** The task pushes to a branch of its own and opens its own merge request.
 
 To see what an agent would get, without a service or a task, run this in Willow's folder. It only reads:
 
