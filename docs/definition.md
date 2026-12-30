@@ -175,9 +175,10 @@ need. Whether it is the *right* size or priority no check can tell; ask that wit
 
 - **It looks before anything is written.** The issue counts as it would be with what the agent proposes. So put the check on the
   stage whose way has `updateIssue: status-and-labels`.
-- **If something is missing**, the agent is told what, such as *it has no label of the group Item Size. There are S, M, L, XL*, and proposes again. The
+- **If something is missing**, the agent is told what, such as *no size label: S, M, L or XL*, and proposes again. The
   third time in a row the task needs you.
-- **If only a person can change it**, the task needs you at once: for example, there is no assignee and the permissions name none.
+- **If only a person can change it**, the task needs you at once, and says what to do: *ENG-7 is assigned to nobody. Assign it in Linear, then try
+  again.* With an `assignee` in the permissions, Willow assigns it itself.
 - **A task without an issue** passes, and its page says so. So does an issue that is closed, or proposed as a duplicate.
 
 It needs the same [permission](../README.md#writing-to-the-tasks-issue) as writing to the issue. There you also say what a name such
