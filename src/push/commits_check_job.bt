@@ -1,0 +1,82 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// CommitsCheckJob — runs the exit check `commits` of a stage, in a process of its own so that the
+/// task never waits for git. It ends after its one answer, and changes nothing.
+///
+/// It looks at what the push would: a clone of the service's own (`PushClone`), since an agent can
+/// write anything into its own. Only commits count that are neither in the default branch nor
+/// pushed already. What is pushed isn't rewritten, so nobody is asked to change it.
+///
+/// No token gets into this actor's state or a message.
+typed Actor subclass: CommitsCheckJob
+
+  /// Answers `{#done, result}` with a `CheckResult`. An error is that the commits could not be
+  /// read.
+  run: pushes :: List(PushStep) rule: rule :: TitleRule -> Tuple =>
+    waiter := self deferReply
+    outcome := [Result ok: (self resultOf: pushes rule: rule)] on: Error do: [:e | Result error: e]
+    outcome match: [
+      Result ok: result -> waiter reply: {#done, result};
+      Result error: e -> [
+        problem :: Error := e
+        waiter replyError: problem
+      ] value
+    ]
+    self stop
+    {#none}
+
+  result: result :: #passed | #failed
+      why: why :: String | Nil
+      output: output :: String -> CheckResult =>
+    CheckResult new: #{#run => CommitsCheck key, #result => result, #why => why, #output => output}
+
+  resultOf: pushes :: List(PushStep) rule: rule :: TitleRule -> CheckResult =>
+    rule isEmpty ifTrue: [^self result: #passed why: "passed: the task has no issue" output: ""]
+    begun := Time monotonic: #millisecond
+    count := 0
+    wrong :: List(String) := #()
+    pushes do: [:push :: PushStep |
+      {seen, lines} := self look: push rule: rule
+      count := count + seen
+      wrong := wrong ++ lines
+    ]
+    ms := (Time monotonic: #millisecond) - begun
+    wrong isEmpty ifTrue: [
+      why := count =:= 0 ifTrue: ["passed: there is no new commit"] ifFalse: [nil]
+      ^(self result: #passed why: why output: "") withMs: ms
+    ]
+    more := wrong size =:= 1 ifTrue: [""] ifFalse: [", and {wrong size - 1} more"]
+    lines := wrong collect: [:line :: String | "- {line}"]
+    (self result: #failed why: "{wrong first}{more}" output: (CheckResult endOf: (lines join: "\n"))
+    ) withMs: ms
+
+  /// How many commits are new in the clone of `push`, and a line for each whose title is wrong.
+  look: push :: PushStep rule: rule :: TitleRule -> Tuple(Integer, List(String)) =>
+    token := (SecretResolver resolve: push permission token) unwrap
+    mask := push maskWith: token
+    clone := push cloneFor: token
+    [
+      [
+        commit := clone take unwrap
+        new := (clone unpushed: commit) unwrap
+        lines :: List(String) := #()
+        new do: [:each :: Tuple(String, String) |
+          {id, message} := each
+          problem := rule problemIn: message
+          problem isNil ifFalse: [
+            title := message lines isEmpty ifTrue: [""] ifFalse: [message lines first]
+            shown := PullText cut: (PushOffer plain: title) to: PushOffer titleLimit
+            lines := lines
+              add: (mask mask: "commit {id take: 10} in {push directory}, `{shown}`: {problem}")
+          ]
+        ]
+        {new size, lines}
+      ]
+        on: Error
+        do: [:e |
+          (PushRefusal isNothing: e) ifTrue: [^{0, #()}]
+          (PushRefusal isMendable: e) ifFalse: [e signal]
+          ^{0, #(mask mask: "in {push directory}: {e hint ifNil: [e message]}")}
+        ]
+    ] ensure: [clone remove]
