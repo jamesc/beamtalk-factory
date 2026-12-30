@@ -168,12 +168,12 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   check("so do links, and the way back", true);
 
   // All that the agent did, on a page of its own that follows it.
-  await page.click("text='Open the log of foreman'");
+  await page.click("text='Open the session of foreman'");
   await page.waitForSelector("[data-phx-main].phx-connected");
   await page.waitForSelector("#log li");
   const first = await now(page);
   await page.waitForTimeout(3000);
-  check("the log of the agent goes on", (await now(page)) !== first, `${first}, ${await now(page)}`);
+  check("the session of the agent goes on", (await now(page)) !== first, `${first}, ${await now(page)}`);
   check("and shows its newest entry", (await toEnd()) < 2, `${await toEnd()} px above it`);
   check("what a program printed is no HTML there", (await log.innerText()).includes("<b>ok</b>"));
   await log.locator("details").first().evaluate((e) => { e.open = true; });
@@ -191,10 +191,10 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   const wide = await small.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   check("it fits a phone", wide <= 0, `${wide} px too wide`);
   await picture(small, "phone");
-  await small.click("text='Open the log of foreman'");
+  await small.click("text='Open the session of foreman'");
   await small.waitForSelector("[data-phx-main].phx-connected");
   const broad = await small.evaluate(() => document.documentElement.scrollWidth - innerWidth);
-  check("so does the log of the agent", broad <= 0, `${broad} px too wide`);
+  check("so does the session of the agent", broad <= 0, `${broad} px too wide`);
   // Something between the browser and the service doesn't let the connection through.
   const cut = await browser.newPage();
   await cut.routeWebSocket(/live/, (socket) => socket.close());

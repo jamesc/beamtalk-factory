@@ -124,7 +124,7 @@ const journal = async (page, id) => (await page.request.get(`http://127.0.0.1:${
   // Another device answers.
   was = await places(page);
   await answer(other, "t-1", "The other device");
-  await page.locator("#pane-top .note", { hasText: "Doesn't need you any more" }).waitFor();
+  await page.locator("#pane-top .note", { hasText: "No longer needs you" }).waitFor();
   stays("a question that is answered elsewhere moves nothing", was, await places(page));
   check("and its words stay", (await task(page)) === "t-1" && (await typed(page)).endsWith("Please."));
   await picture(page, "answered-elsewhere");
@@ -166,7 +166,7 @@ const journal = async (page, id) => (await page.request.get(`http://127.0.0.1:${
   await page.click("text='Send'");
   await page.waitForURL("**/inbox?*sent=*");
   await connected(page);
-  check("after the last answer all is clear", await page.isVisible("text='All clear'"));
+  check("after the last answer nothing needs a person", await page.locator("h2", { hasText: "Nothing needs you" }).isVisible());
   check("and nothing of it is kept", (await page.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith("draft:answer:t-3")).length)) === 0);
   check("the answer has arrived", (await journal(page, "t-3")).includes("Go on"));
 
