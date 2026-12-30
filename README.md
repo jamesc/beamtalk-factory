@@ -1507,16 +1507,19 @@ only what the agents need.
   tool of a server that the worker doesn't have is a problem in `status`.
 - **Reading git.** With Claude Code, `git status`, `git log`, `git diff`, `git show` and `git blame` work at
   every level in the clones of the task, without being listed. The agent first changes to the clone with a `cd` in
-  a call of its own, and is told so. Not allowed that way: options that write a file or start a program, such as `--output`
-  and `--ext-diff`, files outside of the working copy, any other repository in it, and `git -C <repository> ...`, which you
-  can list. `readGit: false` next to `level` takes all this away, except for what you list. With Codex it changes nothing: its
+  a call of its own, and is told so. Others that only read, such as `git branch -a` or `git ls-files`, work too, as Claude Code
+  decides. Not allowed that way: options that write a file or start a program, such as `--output`
+  and `--ext-diff`, files outside of the working copy, also by `--ignore-revs-file`, what asks the code host, such as
+  `git ls-remote`, any other repository in the working copy, and `git -C <repository> ...`. You can list what an agent needs of these, but not `--output`. `readGit: false` next to `level` takes all this away, except for what you list. With Codex it changes nothing: its
   sandbox lets git read anyway.
 - **A repository's own settings can name programs that git starts**, even for `git status`. So the service looks into each clone
   before an agent starts. If the clone's `.git/config` has a setting that isn't known to be harmless, such as
   `core.fsmonitor`, a `textconv`, a filter, an `include` or a `core.hooksPath` of its own, reading git needs an entry there as before.
-  The same goes for a clone with the hook `post-index-change` or with a submodule that is checked out. The service's log
+  The same goes for a clone with the hook `post-index-change`, with a submodule that is checked out, with a link in its `.git`, such as
+  from `.git/hooks` into the clone, or for one that is itself a link. The service's log
   says which clone and why. What a clone brings with it can't do this: its `.git/config` isn't part of a commit. It takes a
-  setup command, such as one that installs husky, or an agent that may run programs. The settings in your own `~/.gitconfig` hold as they do for you.
+  setup command, such as one that installs husky, or an agent that may run programs. If a listed command sets up such hooks while
+  the agent works, the same agent's git runs them: the service looks only before the start. The settings in your own `~/.gitconfig` hold as they do for you.
 - **Git and logins.** Below `all`, an agent doesn't get your ssh agent (`SSH_AUTH_SOCK`), as
   that opens every repository you can reach, and git ignores a bare repository that
   lies in a checkout, as its settings could run programs. The agent can't change a

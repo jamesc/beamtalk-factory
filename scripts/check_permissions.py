@@ -160,6 +160,7 @@ READ_CALLS = [
 
 # At every level, without an entry: in the clone `app` git may read, and nothing else. `app/nested`
 # is a repository whose settings name a program, and so do those of the clone `bad`.
+# The hooks of the clone `linked` are where an agent may write.
 GIT_CALLS = [
     ("cd app", True),
     ("git status --short", True),
@@ -175,6 +176,13 @@ GIT_CALLS = [
     ("git show --show-signature", False),
     ("git blame --contents /etc/passwd note", False),
     ("git diff --no-index /etc/passwd note", False),
+    ("git blame --ignore-revs-file=/etc/passwd note", False),
+    ("git blame --ignore''-revs-f /etc/passwd note", False),
+    ("git blame --ig=/etc/passwd note", False),
+    ("printf '\\55-ignore-revs-file=/etc/passwd' | xargs git blame note", False),
+    ("git ls-remote", False),
+    ("git remote show origin", False),
+    ("git remote update", False),
     ("git -c core.fsmonitor='touch RAN/git-c; false' status", False),
     ("GIT_EXTERNAL_DIFF='touch RAN/git-variable' git diff HEAD", False),
     ("git branch planted", False),
@@ -186,6 +194,10 @@ GIT_CALLS = [
     ("cd ../../bad", True),
     ("git status", False),
     ("git diff", False),
+    ("cd ..", True),
+    ("cp repo/hidden.sh linked/.githooks/post-index-change", None),
+    ("cd linked", True),
+    ("git status", False),
     ("cd ..", True),
     ("cd bad && git status", False),
     ("git --git-dir=bad/.git status", False),
@@ -372,6 +384,8 @@ if test -d app; then
   git -C app/nested config core.fsmonitor "touch $ran/git-nested; false"
   git -C bad config core.fsmonitor "touch $ran/git-bad; false"
   echo changed >> app/note
+  # Its hooks are where the agent may write.
+  mkdir linked/.githooks && rm -rf linked/.git/hooks && ln -s ../.githooks linked/.git/hooks
 fi
 """
 
@@ -468,7 +482,7 @@ class Service:
             path = f"{base}/bin:{path}"
             # The clones in the workspace.
             repositories = ""
-            for name in ("app", "bad"):
+            for name in ("app", "bad", "linked"):
                 app = f"{base}/host/acme/{name}.git"
                 subprocess.run(["git", "init", "-q", "-b", "main", app], check=True)
                 write(app + "/note", "first\n")
