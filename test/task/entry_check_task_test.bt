@@ -6,6 +6,8 @@
 CheckTaskCase subclass: EntryCheckTaskTest
   /// Whether the foreman has a stage `plan` before `build`, and what its agent does in the clone.
   field: plan = nil
+  /// Whether the agent of `build` can fix what an entry check says.
+  field: fixes = false
 
   setUp =>
     base := super setUp
@@ -42,6 +44,16 @@ CheckTaskCase subclass: EntryCheckTaskTest
       )
 
   answerTo: prompt workspaces: dir =>
+    (prompt includesSubstring: "Its work has not begun") ifTrue: [
+      self.fixes ifTrue: [
+        TestGit
+          sh: "rm {self.site}/broken && cd $(ls -dt */app | head -1) && echo x > fixed && git add -A && {self git} commit --quiet -m fixed"
+          in: dir
+          root: self.site ++ "/tool"
+        ^{#says, "It was missing, I added it."}
+      ]
+      ^{#says, "The tools are gone.\nCHANGED NOTHING: this machine has no tools"}
+    ]
     (prompt includesSubstring: "larger task: `plan`")
       ifFalse: [^super answerTo: prompt workspaces: dir]
     TestGit sh: "cd $(ls -dt */app | head -1) && {self.plan}" in: dir root: self.site ++ "/tool"
@@ -96,47 +108,58 @@ CheckTaskCase subclass: EntryCheckTaskTest
     self assert: (ended at: "output") equals: "tools are there"
     self assert: (ended at: "clean")
 
-  testOneThatFailsHoldsTheTaskAndNoAgentIsStarted =>
+  testTheAgentLooksOnceAtOneThatFails =>
     self put: "broken"
     self.fx := self start
     id := self.fx start: "Build it"
     self await: #held of: id
     status := self.fx statusOf: id
     #(
-      "the entry check `./ready` in app failed at stage 'build' with exit status 1",
-      "No agent has changed the code yet", "this machine or the branch"
+      "the entry check `./ready` in app failed again at stage 'build' with exit status 1",
+      "no new commit in app", "The agent says: this machine has no tools"
     )
       do: [:part | self assert: (status reason includesSubstring: part)]
     self assert: (status action includesSubstring: "try again")
-    self
-      assert: status stage
-      equals: "build"
-    self
-      assert: status check
-      equals: "`./ready` in app failed with exit status 1, before the stage began"
-    self
-      assert: self.fx director prompts
-      equals: #()
-    self
-      assert: (self events: #RunStarted of: id)
-      equals: #()
-    // Still broken: held again, with a record of it.
+    self assert: status stage equals: "build"
+    self assert: self.fx director prompts size equals: 1
+    self assert: (self.fx director prompts first includesSubstring: "/.factory-checks/ready-")
+    // Still broken: held again, with a record of it and without another turn.
     self.fx dispatcher retry: id
-    self.fx until: [(self resultsOf: id) size =:= 2]
+    self.fx until: [(self resultsOf: id) size =:= 3]
     self await: #held of: id
-    self assert: self.fx director prompts equals: #()
+    self assert: self.fx director prompts size equals: 1
     self take: "broken"
     self.fx dispatcher retry: id
     self.fx awaitClosed: id
     self
       assert: (self storyOf: id)
       equals: #(
-        "build", "entry failed", "entry failed", "entry passed", "entry passed", "turn",
-        "exit passed"
+        "build", "entry failed", "turn", "entry failed", "entry failed", "entry passed",
+        "entry passed", "turn", "exit passed"
       )
+    // The work goes on in the session of the one who has looked.
+    self
+      assert: ((self events: #RunStarted of: id) collect: [:e | e data at: "sessionId"]) unique size
+      equals: 1
     self
       assert: (self.fx kinds: id) last
       equals: #TaskCompleted
+
+  /// It commits what was missing. So the code isn't untouched any more, and the checks still run.
+  testAnAgentThatFixesTheCodeGoesOnWithItsWork =>
+    self.fixes := true
+    self put: "broken"
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx awaitClosed: id
+    self
+      assert: (self storyOf: id)
+      equals: #(
+        "build", "entry failed", "turn", "entry passed", "entry passed", "turn", "exit passed"
+      )
+    self
+      assert: (self events: #EntryChecksSkipped of: id)
+      equals: #()
 
   /// A person who mends the branch in the workspace may commit there. Still no worker was at it.
   testARetryRunsThemThoughAPersonHasChangedTheCode =>
@@ -150,7 +173,7 @@ CheckTaskCase subclass: EntryCheckTaskTest
     self.fx dispatcher retry: id
     self.fx awaitClosed: id
     self assert: (self events: #EntryChecksSkipped of: id) equals: #()
-    self assert: self entered equals: #("ready", "ready", "readytwo")
+    self assert: self entered equals: #("ready", "ready", "ready", "readytwo")
 
   // --- The service dies ---
   testAServiceThatDiesDuringOneRunsOnlyThatAgain =>
@@ -186,7 +209,7 @@ CheckTaskCase subclass: EntryCheckTaskTest
     self.fx := self revived
     self await: #held of: id
     self assert: (self.fx statusOf: id) reason equals: why
-    self assert: self entered equals: #("ready")
+    self assert: self entered equals: #("ready", "ready")
     self take: "broken"
     self.fx dispatcher retry: id
     self.fx awaitClosed: id
@@ -234,12 +257,13 @@ CheckTaskCase subclass: EntryCheckTaskTest
     self
       assert: (self storyOf: id)
       equals: #(
-        "plan", "turn", "build", "entry failed", "plan", "turn", "build", "skipped", "turn",
-        "exit passed"
+        "plan", "turn", "build", "entry failed", "turn", "entry failed", "plan", "turn", "build",
+        "skipped", "turn", "exit passed"
       )
-    #[first, second, _] := (self events: #RunStarted of: id) collect: [:e | e data at: "sessionId"]
+    #[first, _, third, _] := (self events: #RunStarted of: id)
+      collect: [:e | e data at: "sessionId"]
       |> asArray
-    self assert: second equals: first
+    self assert: third equals: first
 
   // --- What can come in between ---
   testACancelEndsTheCheckAndAllOfIt =>
