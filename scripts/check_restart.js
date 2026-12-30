@@ -31,7 +31,7 @@ const tell = (command, answer) => { service.stdin.write(`${command}\n`); return 
 (async () => {
   await until("ready");
   const browser = await playwright[name].launch();
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: pictures ? 2 : 1 });
   // The notice of a page that has a connection, and that of one that loads itself again.
   const pages = [["the task", "/tasks/t-1", ".offline"], ["the question", "/inbox?q=t-1%3A", ".offline"], ["the list", "/issues", "#not-connected"]];
   const open = [];
@@ -45,6 +45,14 @@ const tell = (command, answer) => { service.stdin.write(`${command}\n`); return 
     await page.evaluate(() => { window.mark = 1; });
     open.push({ what, page, notice, heading: await page.innerText("h1 >> nth=0"), address: page.url() });
   }
+  // The words that the notice lies on.
+  const under = (notice) => {
+    const at = document.querySelector(notice).getBoundingClientRect();
+    return [...document.querySelectorAll("nav *, main *")]
+      .filter((e) => !e.closest(notice) && [...e.childNodes].some((n) => n.nodeType === 3 && n.data.trim()) && e.checkVisibility())
+      .filter((e) => { const r = e.getBoundingClientRect(); return r.width > 1 && r.height > 1 && r.top < at.bottom && r.bottom > at.top && r.left < at.right && r.right > at.left; })
+      .map((e) => e.textContent.trim().slice(0, 40));
+  };
   const isSame = (page) => page.evaluate(() => window.mark === 1).catch(() => false);
   const question = open[1].page;
   await question.fill("textarea[name=words]", "Yes, but keep the old one.");
@@ -55,7 +63,14 @@ const tell = (command, answer) => { service.stdin.write(`${command}\n`); return 
   for (const { what, page, notice, heading, address } of open) {
     check(`after ${downMs / 1000} s without the service ${what} is still there`, (await isSame(page)) && page.url() === address && (await page.innerText("h1 >> nth=0")) === heading, page.url());
     check("and says that it is not connected", await page.locator(notice).isVisible());
-    if (pictures) await page.screenshot({ path: `${pictures}/${what.split(" ").pop()}.png` });
+    for (const [size, width] of [["computer", 1280], ["phone", 390]]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.evaluate(() => scrollTo(0, 0));
+      const hidden = await page.evaluate(under, notice);
+      check(`and hides nothing on a ${size}`, hidden.length === 0, hidden.join(", "));
+      if (pictures) await page.screenshot({ path: `${pictures}/${what.split(" ").pop()}-${size}.png` });
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
   }
 
   // As a proxy answers while the service starts.
