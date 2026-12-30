@@ -59,7 +59,7 @@ try, so it still knows why it did something:
 
 - **The word** can be any. All stages with the same one share one conversation.
 - **One worker:** they need the same `worker`. `willow check` refuses another one, as an agent that may do more would then go on with text by others that the
-  first one has read. The conversation is also of no use to `foreman`, who decides anew each time.
+  first one has read. `foreman`, and a stage whose results are checked with `checkAs: findings`, can't have a `session`.
 - **What the agent may do** is worked out anew at each try. It takes only what it remembers with it, no permission.
 - **A new conversation begins** if the last one had more than 200,000 tokens, if the worker has another agent program now, and if that program can't resume it.
   Nothing else is lost then: each prompt says all that the agent needs. The page of the task says which of them it was.
