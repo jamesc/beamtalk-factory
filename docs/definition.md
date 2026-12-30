@@ -408,6 +408,9 @@ does the rest. No agent starts. Without `updateBranch` an agent does the merge, 
 
 You can press the host's own button for this at any time. The task then takes over that commit.
 
+Main can move on once more while a person is asked, or right before [Willow merges](#willow-merges). What happens then is up to the operator: see `updateBranch` in
+[Let Willow merge](../README.md#let-willow-merge).
+
 ### Approvals
 
 One line has the task wait for your yes at the end of a stage:

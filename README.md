@@ -2045,6 +2045,7 @@ push:
       method: squash        # or merge, or rebase
       deleteBranch: true    # the default is false: the branch of the task stays
       withoutApproval: true # the default is false: see below
+      updateBranch: true    # the default is false: see "If main has moved on"
 ```
 
 - **Your yes counts for one commit and one target branch.** With another one Willow asks again.
@@ -2055,6 +2056,12 @@ push:
 - **On GitLab** the role of the token has to be one that the protected branch lets merge, under Settings, Repository, Protected branches. By default that is Maintainer,
   while a push needs only Developer. Whether commits are rebased is a setting of the project there. `method: rebase` works only if the project has that.
 - **`willow check`** says whether the token may merge, before a task gets that far.
+
+- **If main has moved on** by the time of the merge, and GitHub or GitLab wants an up-to-date branch: with `updateBranch: true` Willow merges the main branch into the pull request and pushes that,
+  if git can do it without a conflict. The checks run again, and if you had said yes, Willow asks you anew, as your yes was for the commit before. It does so up to three times.
+  Without the line, if `ask: true` has you asked before each push, or if somebody else has added a commit, the task needs you: bring the branch up to date on GitHub or GitLab.
+  On GitLab that is so in projects that merge by *fast-forward* or with a *semi-linear history*. Use `method: squash` in one with fast-forward merges, or the merge of main
+  shows up in the history of main. A push can take approvals on GitHub or GitLab away, and they have to be given again.
 
 **Without your yes.** With `withoutApproval: true` Willow also merges if nobody has said yes. The definition has to want that too: no stage from the push to the
 merge has an [approval](docs/definition.md#approvals). An approval of the plan doesn't matter here. Leave the line out, and Willow asks before each merge, whatever a definition says.

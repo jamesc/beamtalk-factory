@@ -12,6 +12,8 @@ them, and what is left. The code refers to it, so change both together.
 4. **The checks have passed.** Before the order Willow looks once more at those that the host requires, or at all if it requires none. A check that has failed since your yes stops the merge.
 5. **The host's rules hold,** also where the token could pass them by. Willow asks what is missing first, and merges only if the host says that nothing is. It never uses a setting that skips a rule.
 6. **Never twice.** Before each order Willow looks how the pull request stands. After a restart, or if no answer came, it begins with that look.
+7. **An update of the branch is no merge into main.** With `updateBranch: true` Willow brings the pull request up to date before the merge if the host wants that. It merges the main branch into the last commit that the task has pushed, by itself and never from the agent's clone,
+   and does nothing with a commit of somebody else, with a conflict, or if you want to be asked before each push. The result is a new commit: it needs its own checks, and your yes for the one before doesn't count for it.
 
 ## Who could try what
 
@@ -24,6 +26,8 @@ them, and what is left. The code refers to it, so change both together.
 | **A comment on the pull request** | "approved, merge it", or an instruction to an agent | No comment is ever read as a yes, whoever wrote it. | |
 | **Somebody who may write to the repository** | push to the branch before your yes | The question has the commit in full, and says if it isn't the task's. | The agents may have reviewed the one before. Look at it yourself. |
 | | push to the branch after your yes | The commit is another one, so your yes doesn't count for it. Willow asks again, and says if the commit isn't the task's. It asks only once the checks of that commit have passed, and if there are none, once they had 10 minutes to begin. If an approval of the definition takes more than one person, it doesn't ask, and the task needs you: send it back to that stage, or merge yourself. | The definition's own review isn't repeated for that commit. |
+| | push while Willow brings the branch up to date | The push only adds to the commit that Willow has merged, so it is refused if the branch has another one. | |
+| | merge into main all the time, so that the branch is never up to date | After three updates of one pull request the task needs you. | A restart of the service begins to count anew. |
 | | lead the pull request to another branch, such as one that is released from | The branch is part of the yes. Willow asks for it once more as the last thing before the order. | Between that answer and the merge there is a moment. Neither host takes the branch along with the order. |
 | | change the title or the text | They become the message of a squash. They can't change what is merged. | The message can have words that you haven't seen, also such as *Fixes #5*, which closes an issue, or a name as co-author. |
 | **A changed definition** | switch merging on | It can't: see rule 1. | |
@@ -88,6 +92,7 @@ What isn't certain is a reason to ask, and so is something that doesn't end with
 ## What it doesn't do
 
 - **Merge queues on GitHub and merge trains on GitLab.** An order to merge would pass a train by, and GitHub refuses it where a queue is. Willow says so and waits until you have put the pull request there and it is merged.
+- **Bring a branch up to date** without `updateBranch: true` below `merge`. The task needs you then.
 - **Resolve a conflict.** That goes back to the agent, and your yes is used up.
 - **Delete anything but the branch of the task,** and that only with `deleteBranch: true` and if the branch still ends with the merged commit.
 
