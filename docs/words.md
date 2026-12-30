@@ -89,10 +89,16 @@ them, so that you find one from the other.
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
 
-A stage that is still to come says nothing. The others say *now*, *needs you*, *stopped here* or *skipped*.
+A stage that is still to come says nothing. The others say *now*, *needs you*, *stopped here*, *skipped*, *not needed* or *not reached*.
 
 *Skipped* is a stage that the task has left out, by a way of the definition that says so. The reason stands below it. If the task
 comes to the stage after all, it is a stage like any other. In the JSON it is in `skipped`.
+
+*Not needed* is a stage that a finished task never came to. If Willow knows why, the reason stands below it: *Not needed: the main
+branch's pipeline passed*. *Not reached* is the same for a task that failed or was cancelled. In the JSON both are in `neverReached`.
+
+A stage that only trouble leads to, such as `main-is-red`, is not in the bar until the task goes there. Trouble is the `otherwise` of a
+check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-needed` and `not-merged`.
 
 ## Buttons
 
