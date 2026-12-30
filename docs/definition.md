@@ -176,7 +176,7 @@ for it. The exit checks come after that.
 
 ### What the pull request has to have
 
-`waitFor` names one or more of these. All three together are what the pages call *green*.
+`waitFor` names one or more of these. The first three together are what the pages call *green*.
 
 | `waitFor` | What has to be so |
 |---|---|
