@@ -14,18 +14,29 @@ The factory's definition in `factory/` in the form that beamtalk-willow reads si
 
 **Before you merge**
 
-1. **Update beamtalk-willow first,** to a build with #302. An older one refuses this definition and goes on with the last good one.
+1. **Update beamtalk-willow first,** to a build with jamesc/beamtalk-willow#302. If you pull this first, for example on a Mac: an older Willow says in `willow status` what it can't read, and starts no new task. Open tasks go on until it is restarted, and then they wait. Update Willow, or go back to the commit before, and they go on. On a server that takes both with `update` this doesn't come up.
 2. **Permissions:** nothing has to be added to a file that works with today's definition. If it has `keys`, `LINEAR_API_KEY` has to be in it, as today.
 
 **A task that is open during the switch**
 
-- It keeps the stages that it began with. One that is in `build` goes on there, pushes, asks for the merge and ends after it; it doesn't wait for the pipeline of `main`.
+- It keeps the stages that it began with, and doesn't wait for the pipeline of `main`.
+- One that is in `build` goes on there, pushes, asks for the merge and ends after it.
+- One that waits for the merge goes on waiting, and ends once it is merged. For a moment after the start `willow status` may say that `publisher` doesn't push any more; that is wrong, and goes away.
 - The limit of 5 million tokens applies to it at once, unless it was started with a limit of its own. If it has used more already, it waits for you.
 - `factory/workers/clerk` stays for these tasks. It can go once none of them is open.
 
-**Tested** with stand-in agents and a stand-in for GitHub: all stages from the task to the green `main`; a failed pipeline, a mistake found in the review and a change wanted at the merge, which each go back to `build`; a dropped pull request; a red `main` with a new task that fixes it, with "It isn't ours", and with `main` green again before the answer; and a task in `build` while the definition was changed. `willow check` accepts it with today's example of the permissions and with the new one.
+**Tested** with stand-in agents and a stand-in for GitHub, on Willow's `main` or on the last commit of jamesc/beamtalk-willow#302 before its merge:
 
-**Not tested:** real agents, the real GitHub, a write to an issue in Linear, and the new task for a revert, which is started the same way as the one for a fix.
+- all stages from the task to the green `main`
+- a question of the triager, whose answer reaches the planner
+- a failed pipeline, a mistake found in the review and a change wanted at the merge: each goes back to `build`
+- a dropped pull request
+- a red `main`: with a new task that fixes it, with one that reverts it, with "It isn't ours", and with `main` green again before the answer
+- the change of the definition with a task in `build` and one that waits for the merge
+- an older Willow with the new definition
+- `willow check --definition factory`, with today's example of the permissions and with the new one
+
+**Not tested:** real agents, the real GitHub, and a write to an issue in Linear.
 
 ## Changelog
 

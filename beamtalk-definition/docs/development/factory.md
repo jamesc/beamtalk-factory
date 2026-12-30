@@ -259,6 +259,8 @@ In this order, as a new definition can need a newer factory:
 
 - Update the factory first. The old definition goes on with it.
 - Then pull this one. Your permissions work as they are.
+- **If you pull this one first,** Willow says in `willow status` what it can't read, and starts no new task. Open ones go on,
+  until you restart it: then they wait. Update the factory, or check out the commit before in the clone, and all goes on.
 - The example of the permissions has two new lists, `keys` and `reads`: the keys that the definition may name, and the repositories
   that it may have fetched. A file without them works as before, and the definition may name any. If you add them, restart the service.
 - **Open tasks keep the stages that they began with**, also one that waits for your answer. They need the worker `clerk`, which
@@ -286,7 +288,7 @@ and the `export` lines of step 5 again. Open tasks go on.
 - **See open pull requests** that the issue doesn't link to.
 - **Start by itself.** You start each task.
 
-The new stages were only tried with a stand-in for the agents, without GitHub and Linear. So stay close to the first tasks, and look in
+The new stages were only tried with stand-ins for the agents and for GitHub, and without Linear. So stay close to the first tasks, and look in
 `willow status` for what was refused or not written.
 
 ## Change it
