@@ -320,6 +320,8 @@ ResultChecked     stage, attempt, verdict, by (service or foreman), decision (ac
 PullRequestAwaited  stage, the pull requests; its time is when the time limit begins
 PullRequestUpdated  stage, the pull request, commit, base, run: while it waits, the service has merged
                   the target branch into it, run that command and pushed the commit
+PullRequestReady  stage, the pull request: while it waits, the service has marked it as ready, which
+                  was a draft until then
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
 StageCompleted    stage, outputs
@@ -1411,6 +1413,8 @@ says so and goes on.
 - *The host's own rules.* `host-approvals` and `host-rules` ask the host what it still wants before a merge (`CodeForge wantsOf:token:`, `HostWants`), and only then.
   What isn't known, such as a rule that a later GitHub or GitLab adds, counts as a rule that is missing. Only people can fulfil these, so none goes to an agent. Several entries
   in `exitChecks` are looked at in their order in one wait: one counts once those before it hold, and after each push it begins with the first again.
+- *A draft at first.* With `draft: true` on the stage that pushes, the watch marks the pull request as ready (`CodeForge markReady:`) once `pipeline` and
+  `no-conflict` hold and only later conditions are left. It is written down (`PullRequestReady`) and done once. A draft after that is a person's, and waits for them.
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
   reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions
