@@ -129,6 +129,13 @@ While checks run, it says which one and what comes after them: *Entry checks, 2 
 after them.* An agent's answer to the service is shown as what it means: *Goes on with build*, *Nothing more to do here*, *Asks you first*, *Accepts
 the result*, *Sends it back*, *Leaves it to you* and *Result: done*, with the reason below it. The JSON is only in the full log.
 
+## An instruction
+
+Below each one is how it stands. *Handed to the agent, which hasn't read it yet*, then *Read by the agent of build at 12:03*. If it came too
+late, *The step ended before the agent read this. An agent gets it with the next step*. *Given to: build, verify* if it came with a prompt. While
+Codex or GitLab Duo works it is *Waits until the current step is over, as Codex can't read an instruction in the middle of one*. *Handed*
+and the name of the program only stand there while an agent works, and not while a check runs.
+
 ## The full log
 
 Above the entries are the tables *Agents* and *Tokens*. An agent has the stage that it began in, with the try, such as *plan, try 1*. One that worked
