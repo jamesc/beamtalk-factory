@@ -268,7 +268,7 @@ for it. The exit checks come after that.
 | `waitFor` | What has to be so |
 |---|---|
 | `pipeline` | the required checks have passed, or all of them if none is required |
-| `review` | no review asks for changes, and no thread is open |
+| `review` | no review asks for changes, and no thread is open; with [`from`](#a-review-that-has-to-come) also: everybody named there has reviewed the last commit and found it good |
 | `no-conflict` | the branch is not in conflict with its target |
 | `host-approvals` | the approvals are there that GitHub or GitLab wants before a merge |
 | `host-rules` | nothing else is in the way that GitHub or GitLab names, such as a locked file or a wrong title |
@@ -301,9 +301,46 @@ A stage can have several entries with `waitFor`, each with its own `otherwise` a
 - **Approvals are counted by the host,** by its own rules: who may approve, and whether a push takes an approval away. The author often may not. On GitHub the
   number is only shown if a ruleset has it; with the older branch protection it says *an approval is missing*. These are not the
   [`approvals`](#approvals) of the definition, which Willow asks for itself.
-- **`timeout`** of an entry is added to those of the entries before it, 24 hours each if there is none. Time that one didn't need is left for the next.
+- **`timeout`** of an entry is added to those of the entries before it, 24 hours each if there is none. Time that one didn't need is left for the next. With `from` it begins anew, see below.
 - Each condition can be in one entry only, and one entry can have `updateBranch`. If the host only wants an up-to-date branch, Willow merges before the first
-  entry with `host-approvals` or `host-rules`.
+  entry with `host-approvals`, `host-rules` or `from`.
+
+#### A review that has to come
+
+`waitFor: review` alone is also right if nobody has reviewed the pull request: it only looks whether somebody asks for something. The task's page and the
+merge question say *nobody has reviewed this commit* then. With `from` you name who has to have reviewed:
+
+```yaml
+        exitChecks:
+          - waitFor: [pipeline, no-conflict]
+            otherwise: build
+          - waitFor: review
+            from: [GitLabDuo]
+            otherwise: build
+            timeout: 2h
+```
+
+`from` has one login or a list of them, of bots or people. On GitHub the login of a bot ends in `[bot]`, such as `"copilot-pull-request-reviewer[bot]"`.
+
+- **It is right** once each of them has reviewed **the last commit** and asks for nothing, and no thread is open. After every push all of them have to review again, also after
+  Willow has merged the main branch into the pull request. So Willow does that before this entry, if it may.
+- **What counts as good:** an approval, and nothing else, since a comment can also be a list of faults or say that there was no review. The one exception is Copilot on GitHub, which never approves:
+  its review counts if its text says that it has reviewed, and what it asks for is in its threads. On GitLab the approval has to be newer than the last push: GitLab doesn't say which commit a review was for.
+  GitLab Duo approves if it finds nothing. An approval that was dismissed, taken back or reset counts no more, and on GitHub neither does one from before the target branch was changed.
+- **When a review began doesn't matter,** nor who asked for it. If one is under way, Willow waits for it and asks for no second one.
+- **If something is found,** Willow waits until all of those named have answered. Then the task goes to `otherwise`, and the agent gets everything together.
+- **If no review comes,** Willow asks a bot for it, 2 minutes after the wait began at the latest, and once more after half of `timeout`. That takes `requestReview: allow` in the
+  [permissions file](../README.md#waiting-until-the-pull-request-is-green), since a review can cost credits. After `timeout` the task goes to `otherwise`, with *no good review*. That is never taken for a
+  good one. The third time in a row the task needs you. Without `otherwise` it needs you at once, also if something is found: it never goes on without the reviews.
+- **`timeout`** counts from the moment when the task waits for the reviews of a commit, 24 hours if there is none.
+- **People** are not asked by Willow. The task needs you then, and says who has to review.
+- **Whose review counts:** a bot has to be in [`bots`](../README.md#waiting-until-the-pull-request-is-green) of the permissions file, and a person needs the right to write to the repository. Otherwise the task
+  says so and waits.
+- **`willow check`** says for each of them whether their review counts, who asks for it, and if Willow can't ask with the key that it has.
+- **Open threads:** the agent doesn't resolve any. Without `resolve: true` in the permissions file a person has to resolve each thread, also one that is dealt with.
+- **What Willow can't see:** on GitLab, that somebody opened the merge request before a push and approves it after that push. On GitHub, that a program looked at the commit before and sent its review without
+  naming the commit: GitHub then takes the last one. And whether an approval by `github-actions[bot]` is one: code of the pull request can send it when a workflow runs that code with the right to write to pull
+  requests. So don't name that bot. A [merge without your yes](merging.md) never goes by its review.
 
 #### A draft at first
 
@@ -319,8 +356,8 @@ pipeline fails.
 
 - **When it becomes ready:** Willow marks it as ready once `pipeline` and `no-conflict` are right and nothing but the review and what comes after it is left. With one entry for all, that is in the
   middle of it; with several, right before the first one that has something else in it. So put these two into the first entry. Later pushes don't make it a draft again.
-- **The review** has to begin by itself then, as review bots and GitLab Duo do if they are set up for that. Willow asks nobody for one. If the permissions file lists
-  [`bots`](../README.md#waiting-until-the-pull-request-is-green), it waits up to 10 minutes for one of them to begin.
+- **The review** has to begin by itself then, as review bots and GitLab Duo do if they are set up for that. Willow asks for one only with [`from`](#a-review-that-has-to-come). Without `from`, if the permissions file lists
+  [`bots`](../README.md#waiting-until-the-pull-request-is-green), it waits up to 10 minutes for one of them to begin, unless one has reviewed the commit already.
   If a workflow of GitHub Actions writes the review, list `github-actions[bot]`.
 - **If you mark it as ready earlier,** that counts. If you make it a draft again afterwards, the task waits until you mark it as ready, and needs you.
 - **The token** needs no more than for opening the pull request. If the host refuses it, the task says so, and you can mark the pull request as ready yourself.

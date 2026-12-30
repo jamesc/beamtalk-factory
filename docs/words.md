@@ -28,7 +28,7 @@ them, so that you find one from the other.
 |---|---|---|
 | task | one piece of work, from its text to its end | `task`; the page is `/issues` |
 | Linear issue | the entry in Linear that a task is about | `issue` |
-| work item | an issue on GitLab, as GitLab calls it, written `group/project#58`. *Issue* alone is one in Linear or on GitHub | `items`, `issue` |
+| work item | an issue on GitLab, as GitLab calls it, written `#58`, see *Links*. *Issue* alone is one in Linear or on GitHub | `items`, `issue` |
 | merge request | what GitLab calls a pull request, written `group/project!35` | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
@@ -51,6 +51,9 @@ them, so that you find one from the other.
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
 | approvals on GitHub or GitLab, such as *1 of 2 approvals are there* | what the host wants before a merge, by its own rules; not the *approval* that Willow asks for | `waitFor: host-approvals` |
 | the rules of GitHub or GitLab | what else the host wants before a merge | `waitFor: host-rules` |
+| *nobody has reviewed this commit* | the pull request is green, and there is no review at all | `waitFor: review` without `from` |
+| *no good review of commit … by …* | a review that the definition names has not come, or doesn't approve. Never *late* or *skipped* | `from`, `ReviewAwaited` |
+| ask for a review | what Willow or you do so that a bot begins one | `requestReview` |
 | draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | Willow merges | what Willow does with the pull request after your yes, if the permissions file lets it. Always say of which commit | `factory-merge`, `merge` |
 | merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |
@@ -134,7 +137,7 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Send a test to all | to each phone that gets messages | `willow phone test` |
 | Remove | the phone gets no messages any more | |
 | Show 1 new question, Show 1 new task, Show what needs you, Show changes | puts what is new in its place, on Home and in the inbox | |
-| Show the next one | leaves a question that no longer needs you | |
+| Show the next one, Close | leaves a question that no longer needs you | |
 | Show all | the whole of a text that is cut | |
 
 Three dots say that a page follows, on which nothing has happened yet.
@@ -213,4 +216,14 @@ JSON stay; `InboxItem factWords` has what the pages show for them. A new one goe
 The question of a merge has the heading *Merge "Low stock badge"?* and shows how the pull request stands: *Pipeline*, *Reviews*, *Open threads*,
 *Conflicts*, *Approvals*, and when Willow *Last checked* it. What Willow can't see it says so, such as who has reviewed the last commit.
 
+A question that was settled elsewhere has the heading *No longer needs you* in its place, and why below it: *Task 12 was cancelled in the
+terminal*, *Task 12 was answered by ann: yes*. While its task is being cancelled the heading is *Being cancelled*. It has no buttons but *Show the
+next one*, or *Close* if there is none.
+
 Above the next question, *What you wrote for it* has the words for one that is gone.
+
+## Links
+
+A link to another site has the sign ↗ and opens in a new tab. In what an agent wrote it has no sign, but a screen reader says so. One to a page of
+Willow stays in the same tab. A work item is `#58` and a merge request `!35`, and the whole path stands where the pointer rests; if a task names items of several projects,
+it is `group/project#58`.
