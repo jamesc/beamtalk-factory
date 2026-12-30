@@ -342,8 +342,10 @@ Without this you merge yourself, and Willow notices it. To have Willow do it aft
 **The operator has to allow it** with [`merge` in the permissions file](../README.md#let-willow-merge). Without that the stage waits until you have merged.
 
 - **Your yes is for one commit.** The question of the approval ends with a line such as *With a yes, Willow merges https://github.com/acme/app/pull/7 with commit
-  1f0c… into main.* If the branch gets another commit after your yes, or the pull request another target branch, Willow asks again.
-- **Only `yes`, `approved` or the button merges.** After any other words that agree, and without an approval before, the stage `ship` asks by itself, as at a question named `merge`.
+  1f0c… into main.* If the branch gets another commit after your yes, or the pull request another target branch, Willow asks again, once the checks of that commit
+  have passed. After an approval of several people it doesn't ask one of them. The task needs you then, and you can send it back to the stage with the approval.
+- **Only `yes`, `approved` or the button *Yes, go on.* merges.** After any other words, buttons of your own included, and without an approval before, the stage
+  `ship` asks by itself, as at a question named `merge`.
 - **The rules of GitHub or GitLab hold.** If an approval or a check is missing there, Willow says which and waits. It never uses a right to pass them by.
 - **With a conflict** the result is `not-merged`, and so it is if you say no. After what the agent changes you are asked again.
 - **You can still merge yourself** at any time. Willow never merges twice.

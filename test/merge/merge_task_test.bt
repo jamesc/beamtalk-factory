@@ -5,6 +5,9 @@
 ResultTaskCase subclass: MergeTaskTest
   /// Whether `verify` ends with an approval.
   field: hasApproval = true
+  /// How many people have to say yes to it.
+  field: count = 1
+  field: extra = #()
 
   setUp =>
     ready := super setUp withAllowed: #{#merge => MergePermission new}
@@ -13,7 +16,7 @@ ResultTaskCase subclass: MergeTaskTest
 
   /// `ship` merges after `verify`.
   yaml =>
-    approval := self.hasApproval ifTrue: [#("        approvals: 1")] ifFalse: [#()]
+    approval := self.hasApproval ifTrue: [#("        approvals: {self.count}")] ifFalse: [#()]
     TaskFixture factoryYaml
       ++ (FactoryTreeFixture lines: #(
         "blueprint:", "  worker: foreman", "  start: \{to: code}", "  stages:", "    code:",
@@ -29,7 +32,7 @@ ResultTaskCase subclass: MergeTaskTest
         "        - \{stage: code, when: There is one., x-willow: \{result: mend, returnsFindings: true}}",
         "      x-willow:", "        checkAs: findings", "        exitChecks:",
         "          - \{waitFor: [pipeline, no-conflict], otherwise: code}"
-      ) ++ approval
+      ) ++ approval ++ self.extra
         ++ #(
           "    ship:", "      worker: merger", "      prompt: Merge it.", "      to:",
           "        - \{stage: end, when: It is merged., x-willow: \{result: merged}}",
@@ -42,7 +45,11 @@ ResultTaskCase subclass: MergeTaskTest
       write: s root
       file: "workers/merger/worker.md"
       text: "---\ndescription: d\nharness:\n  type: factory-merge\n---\nMerges.\n"
-    super tweak: s
+    made := super tweak: s
+    made withRemote: (RemoteAccess new: #{
+      #login => (TailscaleLogin new: #{#allowed => #("ann", "bob")})
+    }
+    )
 
   mending =>
     (self.fx director prompts select: [:p | p includesSubstring: "larger task: `code`"]) rest
@@ -55,8 +62,10 @@ ResultTaskCase subclass: MergeTaskTest
     ]
     (self.fx statusOf: id) gate
 
-  answer: text to: open of: id =>
-    given := GateAnswer gate: open name answer: text who: "ann" through: "a test"
+  answer: text to: open of: id => self answer: text by: "ann" to: open of: id
+
+  answer: text by: who to: open of: id =>
+    given := GateAnswer gate: open name answer: text who: who through: "a test"
     self.fx dispatcher answer: id given: given opened: open event
 
   merges => (self.book orders) collect: [:o | o commit]
@@ -71,7 +80,7 @@ ResultTaskCase subclass: MergeTaskTest
     id := self.fx start: "Do it"
     open := self askedAt: "approval" of: id
     head := self pushedHead
-    self assert: (open prompt endsWith: "With a yes, Willow merges https://github.com/acme/app/pull/7 with commit {head take: 12} into main."
+    self assert: (open prompt endsWith: "With a yes, Willow merges https://github.com/acme/app/pull/7 with commit {head} into main."
     )
     self assert: self merges equals: #()
     self answer: "yes" to: open of: id
@@ -93,10 +102,51 @@ ResultTaskCase subclass: MergeTaskTest
     self assert: self merges equals: #()
     self assert: (again reason includesSubstring: "your yes was for commit {before take: 12}")
     after := self pushedHead
-    self assert: (again prompt includesSubstring: (after take: 12))
+    self assert: (again prompt includesSubstring: after)
     self answer: "yes" to: again of: id
     self.fx awaitClosed: id
     self assert: self merges equals: #(after)
+
+  /// The checks of the definition were for the commit before.
+  testAnotherCommitWithFailedChecksIsNotAskedAbout =>
+    self.fx := self start
+    id := self.fx start: "Do it"
+    open := self askedAt: "approval" of: id
+    self others: "b.txt" text: "two" on: "factory/{id}"
+    self.book checks: #(self failed: "ci") of: self pushedHead
+    self answer: "yes" to: open of: id
+    self awaitSaid: "has failed checks: ci" of: id
+    self assert: (self.fx statusOf: id) needsYou
+    self assert: self merges equals: #()
+
+  /// Else one of them and whoever can push could do it alone.
+  testAnotherCommitAfterTheYesOfTwoPeopleIsNotLeftToOne =>
+    self.count := 2
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self answer: "yes" by: "ann" to: (self askedAt: "approval" of: id) of: id
+    self.fx until: [(self events: #GateAnswered of: id) size =:= 1]
+    self others: "b.txt" text: "two" on: "factory/{id}"
+    self answer: "yes" by: "bob" to: (self askedAt: "approval" of: id) of: id
+    self.fx until: [(self.fx phaseOf: id) =:= #held]
+    said := (self.fx statusOf: id) reason
+    self assert: (said includesSubstring: "the definition wants the approval of 2")
+    self assert: self merges equals: #()
+
+  /// The definition has words of its own for the yes, which may say something else.
+  testAButtonOfTheDefinitionMergesNothing =>
+    self.hasApproval := false
+    self.extra := #(
+      "      gates:", "        ok:", "          prompt: May it go on?", "          outputs: Any.",
+      "          x-willow: \{approvals: 1, buttons: ['Yes, but do not merge it yet']}"
+    )
+    self.fx := self start
+    id := self.fx start: "Do it"
+    open := self askedAt: "ok" of: id
+    self deny: (open prompt includesSubstring: "Willow merges")
+    self answer: "Yes, but do not merge it yet" to: open of: id
+    self askedAt: "merge" of: id
+    self assert: self merges equals: #()
 
   /// The answer to the order is lost, and so is the service. The merge isn't done twice.
   testALostAnswerIsNoSecondMerge =>

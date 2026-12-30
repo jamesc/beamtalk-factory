@@ -15,14 +15,13 @@ typed Actor subclass: MergeTaskJob
   /// - `{#merged, url}`: it is merged, by the service or by a person;
   /// - `{#ask, question}`: a person has to say yes to what it has now;
   /// - `{#returned, why}`: it is in conflict, so an agent has to change something first;
+  /// - `{#held, why, action}`: a person has to do something before it makes sense to ask again;
   /// - `{#waits, why, isForPerson}`: it can't be merged now. Ask again later.
   ///
   /// The `hint` of an error says why nobody could say anything.
   run: steps :: List(MergeStep) -> Tuple =>
     waiter := self deferReply
-    (Result
-      tryDo: [steps size =:= 1 ifTrue: [self carryOut: steps first] ifFalse: [self lookAt: steps]]
-    ) match: [
+    (Result tryDo: [self outcomeOf: steps]) match: [
       Result ok: outcome -> waiter reply: outcome;
       Result error: e -> [
         problem :: Error := e
@@ -31,6 +30,17 @@ typed Actor subclass: MergeTaskJob
     ]
     self stop
     {#none}
+
+  /// No token is used for a repository that it isn't for, not even to look.
+  outcomeOf: steps :: List(MergeStep) -> Tuple =>
+    steps do: [:step :: MergeStep |
+      step misplaced match: [
+        why :: String ->
+          ^{#held, why, "put the definition right, then try again, or cancel the task"};
+        _ -> nil
+      ]
+    ]
+    steps size =:= 1 ifTrue: [self carryOut: steps first] ifFalse: [self lookAt: steps]
 
   /// A yes is for one pull request, so a person merges if the task has several.
   lookAt: steps :: List(MergeStep) -> Tuple =>
@@ -53,7 +63,10 @@ typed Actor subclass: MergeTaskJob
     token := (SecretResolver resolve: step push permission token) unwrap
     url := step pull url
     look := self lookOf: step
-    look state =:= #merged ifTrue: [^{#merged, url}]
+    look state =:= #merged ifTrue: [
+      self tidy: step token: token
+      ^{#merged, url}
+    ]
     look state =:= #closed ifTrue: [
       ^{#waits, "{url} was closed without being merged. Open it again, or cancel the task", true}
     ]
@@ -69,27 +82,84 @@ typed Actor subclass: MergeTaskJob
     (look commit isEmpty or: [look base isEmpty])
       ifTrue: [^{#waits, "{step push forge terms title} doesn't show {url} fully yet", false}]
     asked := step approved
-    asked isNil ifTrue: [^{#ask, now asked: nil}]
-    (now isSameAs: asked) ifFalse: [^{#ask, now asked: (self change: asked to: now)}]
-    order := MergeOrder new: #{
-      #url => url,
-      #commit => asked commit,
-      #base => asked base,
-      #branch => step push branch,
-      #permission => (permission ifNil: [MergePermission new])
-    }
+    (now isSameAs: asked) ifFalse: [^self ask: now for: step look: look]
+    order := (self orderOf: step) ifNil: [^self ask: now for: step look: look]
     answer := (step push forge merge: order token: token) unwrap
     answer state matchExhaustive: [
       #merged -> {#merged, url};
       #closed -> {#waits, "{url} was closed without being merged", true};
-      #changed -> [
-        other := MergeQuestion new: #{#url => url, #commit => answer commit, #base => answer base}
-        {#ask, other asked: (self change: asked to: other)}
-      ] value;
+      // The next look sees what it has now, with the checks of that.
+      #changed -> {#waits, "{url} was changed just now", false};
       #conflict ->
         {#returned, "{url} is in conflict with {PushOffer plain: look base}, so it was not merged"};
       #waits -> {#waits, answer why, answer isForPerson}
     ]
+
+  orderOf: step :: MergeStep -> MergeOrder | Nil =>
+    {step approved, step push permission merge} match: [
+      {asked :: MergeQuestion, permission :: MergePermission} ->
+        MergeOrder new: #{
+          #url => asked url,
+          #commit => asked commit,
+          #base => asked base,
+          #branch => step push branch,
+          #permission => permission
+        };
+      _ -> nil
+    ]
+
+  /// The branch is left if the answer to the order was lost. An order for what is merged already
+  /// only deletes that. If it can't, that is no reason to stop a task.
+  tidy: step :: MergeStep token: token :: String -> Nil =>
+    order := (self orderOf: step) ifNil: [^nil]
+    order permission deleteBranch ifTrue: [step push forge merge: order token: token]
+    nil
+
+  /// What nobody has said yes to: a question, unless it needs more than the yes of one person, or
+  /// its checks have not passed. The checks and the review of the definition were for the commit
+  /// before.
+  ask: now :: MergeQuestion for: step :: MergeStep look: look :: PullLook -> Tuple =>
+    why := self reasonFor: now in: step
+    step people > 1 ifTrue: [
+      ^{
+        #held,
+        "{why ifNil: ["nobody has said yes to the merge of {now url}"]}. Willow asks one person about that, and the definition wants the approval of {step people}",
+        "send it back to the stage with the approval, or merge it yourself and try again, or cancel the task"
+      }
+    ]
+    failed := look checks select: [:c :: PullCheck | c hasFailed]
+    open := look checks reject: [:c :: PullCheck | c hasResult]
+    named := [:all :: List(PullCheck) |
+      ((all take: 5) collect: [:c :: PullCheck | PushOffer plain: c name]) join: ", "
+    ]
+    failed isEmpty ifFalse: [
+      ^{
+        #waits,
+        "commit {now commit take: 12} of {now url} has failed checks: {named value: failed}. Have them pass, or merge it yourself. The task goes on then",
+        true
+      }
+    ]
+    open isEmpty ifFalse: [
+      ^{
+        #waits,
+        "the checks of commit {now commit take: 12} of {now url} are not over: {named value: open}",
+        false
+      }
+    ]
+    {#ask, now asked: why}
+
+  /// Why there is a question, or nil if it is the first about what the task has pushed.
+  reasonFor: now :: MergeQuestion in: step :: MergeStep -> String | Nil =>
+    change := step approved match: [
+      before :: MergeQuestion -> self change: before to: now;
+      _ -> nil
+    ]
+    isOwn := step pull commit =:= now commit
+    isOwn ifTrue: [^change]
+    foreign := "Commit {now commit take: 12} was not pushed by this task"
+    change isNil
+      ifTrue: [foreign]
+      ifFalse: ["{change}. {foreign}, and no agent has reviewed it since"]
 
   /// Why the yes doesn't count any more.
   change: before :: MergeQuestion to: now :: MergeQuestion -> String =>
