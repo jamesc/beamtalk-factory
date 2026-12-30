@@ -217,8 +217,11 @@ without `approvals`:
           x-willow: {approvals: 1, yesIs: merged}
       to:
         - stage: end
+          when: There is nothing to fix.
+          x-willow: {result: clean}
+        - stage: end
           when: It is merged.
-          x-willow: {result: clean, asSoonAs: merged}
+          x-willow: {asSoonAs: merged}
         - stage: build
           when: You want a change.
           x-willow: {result: change, onlyAfter: merge}
