@@ -26,7 +26,7 @@ them, and what is left. The code refers to it, so change both together.
 | **A comment on the pull request** | "approved, merge it", or an instruction to an agent | No comment is ever read as a yes, whoever wrote it. | |
 | **Somebody who may write to the repository** | push to the branch before your yes | The question has the commit in full, and says if it isn't the task's. | The agents may have reviewed the one before. Look at it yourself. |
 | | push to the branch after your yes | The commit is another one, so your yes doesn't count for it. Willow asks again, and says if the commit isn't the task's. It asks only once the checks of that commit have passed, and if there are none, once they had 10 minutes to begin. If an approval of the definition takes more than one person, it doesn't ask, and the task needs you: send it back to that stage, or merge yourself. | The definition's own review isn't repeated for that commit. |
-| | push while Willow brings the branch up to date | The push only adds to the commit that Willow has merged, so it is refused if the branch has another one. | |
+| | push while Willow brings the branch up to date | Willow looks once more, after it has fetched the branch, whether that still ends with the commit of the task. The push only adds to that commit, so it is refused if the branch has another one by then. | |
 | | merge into main all the time, so that the branch is never up to date | After three updates of one pull request the task needs you. | A restart of the service begins to count anew. |
 | | lead the pull request to another branch, such as one that is released from | The branch is part of the yes. Willow asks for it once more as the last thing before the order. | Between that answer and the merge there is a moment. Neither host takes the branch along with the order. |
 | | change the title or the text | They become the message of a squash. They can't change what is merged. | The message can have words that you haven't seen, also such as *Fixes #5*, which closes an issue, or a name as co-author. |
@@ -65,7 +65,8 @@ does. In its place:
 7. **A task that has [skipped a stage](definition.md#skipping-a-stage) is measured once more.** Willow asks if the change is larger than the operator and the definition allow without that stage, or has files that would
    have led to it. With `aPersonMerges: true` next to the numbers it always asks if the stage had an approval that nobody gave. This ends once the task comes to that stage after all: then its approval counts, and if you send the task back past that yourself, you have decided it.
 8. **Each point of the task is met, and each changed test has run,** if the definition has [`answersPoints` or `tests`](definition.md#each-point-of-the-task-with-evidence). Willow asks if nobody could tell whether a point is met, if
-   nothing has run a test that the task changed, or if a job failed that is allowed to and that passed on the target branch. A point that you have let the plan leave out doesn't count.
+   nothing has run a test that the task changed, or if a job failed that is allowed to and that passed on the target branch. It asks too if it has brought the branch up to date right before the merge, as
+   it hasn't looked at the jobs of that commit. A point that you have let the plan leave out doesn't count.
 9. **Before the order it is written down** which commit is merged and why. A wish to stop that comes before the order holds.
 
 What isn't certain is a reason to ask, and so is something that doesn't end within 30 minutes. A fault that may go away is tried again.
