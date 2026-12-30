@@ -1586,8 +1586,8 @@ sandbox:                     # may be left out
 Restart the service after a change. `sandbox: true` below `default` is for each worker that doesn't say otherwise. `forAll: true` below
 `sandbox:` is for every worker that has no `sandbox: false` and not the level `all`.
 
-**It needs** Linux with `bwrap` (the package `bubblewrap`) and `socat`, or a Mac, and Claude Code 2.1.345 or later. On Ubuntu 24.04
-the system has to allow `bwrap` too. **If the sandbox can't start, no agent of that worker starts without it.** The task waits for you, and says why.
+**It needs** Linux with `bwrap` (the package `bubblewrap`) and `socat`, or a Mac, and Claude Code 2.1.345 or later. Ubuntu 24.04 also needs
+a profile, see [Commands in a sandbox](docs/server.md#commands-in-a-sandbox) in the guide. **If the sandbox can't start, no agent of that worker starts without it.** The task waits for you, and says why.
 It has been tried on Linux, and not yet with Willow on a Mac.
 
 | | What a command can do |
