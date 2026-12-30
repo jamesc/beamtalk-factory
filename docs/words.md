@@ -59,6 +59,7 @@ them, so that you find one from the other.
 | working copy | the files that the agents of a task work on | `workspace` |
 | full log, entry | all that was recorded of a task, and one line of it | `journal`, record |
 | session | what one agent did in one try of a stage, kept on disk until the task is deleted. Not a *log*: that is only the full log | `sessions` |
+| conversation | what an agent remembers of its earlier tries. It can go on over several *sessions* | `session` on a stage, `resume` |
 | token limit; tokens | what may be used; what was used | `budget` |
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
