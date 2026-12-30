@@ -1961,6 +1961,8 @@ issues:
   linear:
     token: LINEAR_WRITE_KEY     # the variable that holds the key
     team: ENG                   # only issues of this team
+    setPriority: true           # optional: it may set the priority that an agent proposes
+    assignee: ann@acme.example  # optional: who gets an issue that nobody has
 ```
 
 Create the key in Linear's settings, under *Security & access*, for this one team, with the permissions to read
@@ -1977,8 +1979,13 @@ shows only with the first task.
 - **What you change stays.** The agent says which status and labels it has seen. If they are others when the service comes to write,
   yours stay and the task says so. On a closed issue nothing is changed at all.
 - **Status and labels** by their names in Linear. The service only sets a status of the kinds backlog, unstarted and
-  started: it finishes and cancels nothing that way. It creates no labels. Title, description, assignee
+  started: it finishes and cancels nothing that way. It creates no labels. Title, description
   and everything else it can't change at all.
+- **The priority** only with `setPriority: true`, and only on an issue that has none. An agent proposes it. If it would change
+  one that is set, it says so in its message, and the priority stays.
+- **The assignee** only if `assignee` names a person, by mail address or by name as in Linear, and only on an issue that nobody has. An
+  agent can't propose one. A duplicate gets neither a priority nor an assignee.
+- **What Linear didn't take** is said. After a change the service reads the issue again and compares.
 - **A duplicate** is marked, and so closed, only after your yes at the gate: `yes`, `approved` or an answer that the gate
   lists and that begins with yes. The question says which issue is meant. After `ok` or `yes, but …` it asks for a clear answer.
 - **One comment for each task** has the plan word for word, and what people answered at the gates after it. If the task is planned again,

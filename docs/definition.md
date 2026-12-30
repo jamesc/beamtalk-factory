@@ -150,7 +150,8 @@ task needs you. If one stage of an agent has results, each stage that the same t
           x-willow: {result: is-duplicate, onlyAfter: maybe-duplicate, updateIssue: close-as-duplicate}
 ```
 
-- **`status-and-labels`** sets what the agent of the stage proposes. Willow tells it in which form.
+- **`status-and-labels`** sets what the agent of the stage proposes. Willow tells it in which form. If the operator allows it, a priority and an assignee
+  are set too, on an issue that has none.
 - **`close-as-duplicate`** needs `onlyAfter` with one question, and your yes there: *yes*, *approved*, or a button that begins with *Yes*.
 - **`add-comment`** writes what the stage hands on as a comment, with your answers. A new one replaces the old. An earlier stage has to
   have a way with one of the other two, as its proposal says which issue the task is about.
