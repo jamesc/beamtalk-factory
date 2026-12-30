@@ -325,7 +325,7 @@ merge question say *nobody has reviewed this commit* then. With `from` you name 
 - **It is right** once each of them has reviewed **the last commit** and asks for nothing, and no thread is open. After every push all of them have to review again, also after
   Willow has merged the main branch into the pull request. So Willow does that before this entry, if it may.
 - **What counts as good:** an approval, and nothing else, since a comment can also be a list of faults or say that there was no review. The one exception is Copilot on GitHub, which never approves:
-  its review counts, unless it says that it could not review, and what it asks for is in its threads. On GitLab the approval has to be newer than the last push: GitLab doesn't say which commit a review was for.
+  its review counts if its text says that it has reviewed, and what it asks for is in its threads. On GitLab the approval has to be newer than the last push: GitLab doesn't say which commit a review was for.
   GitLab Duo approves if it finds nothing. An approval that was dismissed, taken back or reset counts no more, and on GitHub neither does one from before the target branch was changed.
 - **When a review began doesn't matter,** nor who asked for it. If one is under way, Willow waits for it and asks for no second one.
 - **If something is found,** Willow waits until all of those named have answered. Then the task goes to `otherwise`, and the agent gets everything together.
