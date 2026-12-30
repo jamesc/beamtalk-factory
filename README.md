@@ -1953,12 +1953,12 @@ merge has an [approval](docs/definition.md#approvals). An approval of the plan d
 
 Willow merges only if all of this holds for the very commit, and asks you otherwise, with the reason:
 
-- **The pull request:** its checks have passed and there is at least one, its reviews are over, no thread is open, there is no conflict, and nothing is missing that GitHub or GitLab wants.
+- **The pull request:** its checks have passed and at least one has really run, its reviews are over, no thread is open, there is no conflict, and nothing is missing that GitHub or GitLab wants.
 - **The review by an agent:** at least one stage with `checkAs: findings` has looked at this commit, found nothing to fix, and the foreman accepted that.
-- **The files:** you have said yes to those under [`askFor`](#ask-only-for-some-files), before a push or with the plan.
+- **The files:** you have said yes to those under [`askFor`](#ask-only-for-some-files) as they are now, before a push, or to their names in the plan if nobody but the task has changed the branch.
 - **The main branch** isn't red. If it becomes red after a merge, no other task is merged there without your yes until it is green again.
 
-If you have said no to a merge of a task, Willow always asks about that task. `willow stop` holds the task until Willow gives the order to merge. The page of the task says which commit
+If you have answered a question of the task with something else than a yes since the push, Willow asks before the merge. `willow stop` holds the task until Willow gives the order to merge. The page of the task says which commit
 Willow merged and why it could.
 
 What could go wrong, and what stops it, is in [Merging by Willow](docs/merging.md).
