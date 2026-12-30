@@ -245,6 +245,14 @@ typed Server subclass: Task
   state: mergeFailures :: Integer = 0
   /// What the last try at the merge has seen. Read it with `mergeSight`.
   state: mergeSight :: MergeSight = MergeSight new
+  /// Whether the order to merge may be out, and who waits for the word that it may go. Read both
+  /// with `hasField:`.
+  state: mergeOrdered :: Boolean = false
+  state: mergeWaiter :: ReplyTo | Nil = nil
+  /// What the last look before a cancel says of a merge that may have been ordered: `#open` before
+  /// it, or `#lost` if the answer to the order never came, then `#known` or `#unknown`. Read it
+  /// with `lastMergeLook`.
+  state: lastMergeLook :: Symbol = #open
   /// Why it needs a person, or nil. Read it with `held`.
   state: held :: TaskHold | Nil = nil
   /// For how long it was held since the last event, for the journal, in milliseconds.
@@ -561,7 +569,8 @@ typed Server subclass: Task
     self.canceller isNil ifTrue: [self.canceller := asker]
     self.cancelling := true
     self unhold
-    self stopRun
+    // An order that is out is waited for, so that the journal has what came of it.
+    self isMergeOrdered ifFalse: [self stopRun]
     self stopQuestion
     self pump
 
@@ -869,6 +878,8 @@ typed Server subclass: Task
     stage := self stage
     stage isNil ifTrue: [^"before its first stage"]
     after := self talk stopsNow ifTrue: ["in"] ifFalse: ["after"]
+    self isMergeOrdered
+      ifTrue: [^"after stage '{stage}'. Willow has already sent the order to merge"]
     self openedGate isNil
       ifTrue: ["{after} stage '{stage}'"]
       ifFalse: ["{after} stage '{stage}', once its question is answered"]
@@ -1550,6 +1561,7 @@ typed Server subclass: Task
   /// check go with its job; see `CheckGuard`.
   stopWork -> Nil =>
     work := self work
+    self isMergeOrdered ifTrue: [self.mergeOrdered := false]
     self.work := nil
     self.checkEntered := false
     self.activity := nil
@@ -1859,6 +1871,7 @@ typed Server subclass: Task
     event kind =:= #InstructionHandedOver ifTrue: [self handedOver: event]
     event kind =:= #QuestionAsked ifTrue: [self asked: event]
     (#(#StopAsked, #StopEnded) includes: event kind) ifTrue: [self stopRecorded: event]
+    event kind =:= #MergeDecided ifTrue: [self mergeDecided]
     event kind =:= #QuestionPassedOn ifTrue: [self sendQuestion]
     event kind =:= #WentBack ifTrue: [self wentBack]
     event kind =:= #TokensAllowed ifTrue: [self allowed: event]
@@ -2000,6 +2013,12 @@ typed Server subclass: Task
     self.position isClosed ifTrue: [^self over]
     self.cancelling ifTrue: [
       self.position lastEventId =:= 0 ifTrue: [^self over]
+      // It may be merged at this moment. What came of it is written down first.
+      (self isMergeOrdered or: [self looksForMerge]) ifTrue: [^nil]
+      self lastMergeLook =:= #unknown ifTrue: [
+        ^self
+          write: (JournalEvent taskCancelledBy: self.canceller unsureOf: (self pullUrls join: ", "))
+      ]
       ^self write: (JournalEvent taskCancelledBy: self.canceller)
     ]
     (self isWorking or: [self.pullCall notNil]) ifTrue: [^nil]
@@ -2713,6 +2732,15 @@ typed Server subclass: Task
   mergeIn: stage :: String -> Nil =>
     self.leaving isNil ifFalse: [^nil]
     walk := self blueprintWalk ifNil: [^nil]
+    // A stop holds before the merge, not after it.
+    self talk stop isNil ifFalse: [
+      hold := self talk holdAfter: stage
+      ^self
+        holdFor: "Willow has not merged, as {self talk stop who} wanted the task to stop"
+        action: hold action
+        cause: hold cause
+        kind: #stop
+    ]
     pulls := walk pull pulls
     pulls isEmpty
       ifTrue: [^self merged: "Nothing was pushed, so there was nothing to merge." in: stage]
@@ -2725,6 +2753,15 @@ typed Server subclass: Task
         outputs: #{"text" => text, "merge" => "not-merged"}
       )
     ]
+    (self tryMerge: walk onlyLooks: false) match: [
+      why :: String -> self waitFor: why;
+      _ -> nil
+    ]
+    nil
+
+  /// Starts the job for the pull requests of `walk`. Answers nil, or why there is none.
+  tryMerge: walk :: BlueprintWalk onlyLooks: onlyLooks :: Boolean -> String | Nil =>
+    pulls := walk pull pulls
     (self pushStepOf: pulls last worker) match: [
       Result ok: push -> [
         people := Approvals mostIn: walk blueprint
@@ -2734,19 +2771,118 @@ typed Server subclass: Task
             #pull => p,
             #approved => walk mergeYes,
             #people => people,
+            #trust => (walk mergeTrust: p),
             #sight => self mergeSight,
-            #settleMs => self.settings pullSettleMs
+            #settleMs => self.settings pullSettleMs,
+            #onlyLooks => onlyLooks
           }
         ]
         self mergeTurn isNil ifTrue: [self.waitingFor := nil]
         self releaseSlot
-        job := MergeTaskJob spawn
+        job := MergeTaskJob spawnWith: #{#task => self}
         self begin: #merge job: job call: ((self ask: job then: #mergeTried:) run: steps)
+        nil
       ] value;
-      Result error: why -> self waitFor: why;
-      _ -> self waitFor: "agent '{pulls last worker}' of the definition doesn't push any more"
+      Result error: why -> why;
+      _ -> "agent '{pulls last worker}' of the definition doesn't push any more"
     ]
+
+  lastMergeLook -> Symbol =>
+    (self hasField: #lastMergeLook) ifTrue: [self.lastMergeLook] ifFalse: [#open]
+
+  /// An order whose answer was lost, also by an earlier start of the service, may have been carried
+  /// out. So before a cancel is written down, the service looks once how the pull request stands.
+  /// Answers whether that is under way.
+  looksForMerge -> Boolean =>
+    isLost := self lastMergeLook =:= #lost
+    (isLost or: [self lastMergeLook =:= #open]) ifFalse: [^false]
+    work := self work
+    (work notNil and: [work kind =:= #merge]) ifTrue: [^true]
+    walk := self blueprintWalk ifNil: [^false]
+    hasLeave := walk mergeYes notNil or: [walk mergeDecided notNil]
+    mayBe := walk place =:= #working and: [hasLeave and: [walk pull pulls isNotEmpty]]
+    (isLost or: [mayBe]) ifFalse: [^false]
+    (self hasNewCode or: [self.position isOld]) ifFalse: [
+      isAtIt := self mergesNext: walk
+      (isAtIt or: [isLost]) ifFalse: [^false]
+      (isAtIt and: [(self tryMerge: walk onlyLooks: true) isNil]) ifTrue: [^true]
+    ]
+    self.lastMergeLook := #unknown
+    false
+
+  mergesNext: walk :: BlueprintWalk -> Boolean =>
+    walk next match: [
+      x :: SendTurn -> x child and: [MergeStep isOwn: x worker in: self definitionNow];
+      _ -> false
+    ]
+
+  /// While the task is being cancelled, only whether it was merged counts.
+  mergeSeen: outcome :: Result(Dynamic, Exception)
+      ordered: wasOrdered :: Boolean
+      in: stage :: String -> Nil =>
+    outcome match: [
+      Result ok: {#merged, urls} -> [
+        self.lastMergeLook := #known
+        ^self merged: "{urls} is merged." in: stage
+      ] value;
+      // Nobody has looked then.
+      Result ok: {#held, _, _} -> self.lastMergeLook := #unknown;
+      // The host may still be at it if the answer to the order was lost.
+      Result ok: _ ->
+        self.lastMergeLook := self lastMergeLook =:= #lost ifTrue: [#unknown] ifFalse: [#known];
+      Result error: _ -> self.lastMergeLook := wasOrdered ifTrue: [#lost] ifFalse: [#unknown]
+    ]
+    self pump
+
+  /// The last thing that `MergeTaskJob` asks before its order. A person's wish to stop that has
+  /// come by then holds; one that comes later is told that the order is out. A merge without a yes
+  /// is on disk before it is ordered, with its `grounds`.
+  mayMerge: what :: MergeQuestion on: grounds :: List(String) | Nil -> Boolean =>
+    self mayOrder ifFalse: [^false]
+    (grounds isNil or: [self trusts: what]) ifFalse: [^false]
+    walk := self blueprintWalk
+    isDecided := walk notNil
+      and: [(what isSameAs: walk mergeDecided) and: [walk mergeGrounds =:= grounds]]
+    (grounds isNil or: [isDecided]) ifTrue: [
+      self.mergeOrdered := true
+      ^true
+    ]
+    self.mergeWaiter := self deferReply
+    self write: (JournalEvent mergeDecided: (self stage ifNil: [""]) of: what on: grounds)
+    false
+
+  mayOrder -> Boolean =>
+    work := self work
+    isAtIt := work notNil and: [work kind =:= #merge]
+    wantsStop := self.cancelling
+      or: [self isHeld or: [self talk stop notNil or: [self isWriting: #StopAsked]]]
+    isAtIt and: [wantsStop not]
+
+  /// Whether `what` can still be merged without a yes. A person may have told the task something
+  /// while its job looked.
+  trusts: what :: MergeQuestion -> Boolean =>
+    walk := self blueprintWalk ifNil: [^false]
+    (self isWriting: #InstructionGiven) ifTrue: [^false]
+    pull := walk pull pulls
+      detect: [:p :: PushedPull | p url =:= what url and: [p commit =:= what commit]]
+      ifNone: [nil]
+    pull isNil ifTrue: [^false]
+    trust := walk mergeTrust: pull
+    trust why isEmpty and: [trust reviewers isNotEmpty]
+
+  /// The decision is on disk, or never will be.
+  mergeDecided -> Nil =>
+    waiter := (self hasField: #mergeWaiter) ifTrue: [self.mergeWaiter] ifFalse: [nil]
+    waiter isNil ifTrue: [^nil]
+    self.mergeWaiter := nil
+    decided := self blueprintWalk isNil ifTrue: [nil] ifFalse: [self blueprintWalk mergeDecided]
+    may := self mayOrder and: [decided notNil and: [self trusts: decided]]
+    self.mergeOrdered := may
+    waiter reply: may
     nil
+
+  isMergeOrdered -> Boolean =>
+    (self hasField: #mergeOrdered) ifTrue: [self.mergeOrdered] ifFalse: [false]
 
   merged: text :: String in: stage :: String -> Nil =>
     self write: (JournalEvent stageCompleted: stage outputs: #{"text" => text, "merge" => "merged"})
@@ -2754,6 +2890,9 @@ typed Server subclass: Task
   mergeTried: answer :: Result(Dynamic, Exception) -> Nil =>
     self.work := nil
     self.mergeTurn := nil
+    wasOrdered := self isMergeOrdered
+    self.mergeOrdered := false
+    self.mergeWaiter := nil
     stage := self stage ifNil: [""]
     answer isOk ifTrue: [self.mergeFailures := 0]
     outcome := answer match: [
@@ -2763,6 +2902,7 @@ typed Server subclass: Task
       ] value;
       _ -> answer
     ]
+    self.cancelling ifTrue: [^self mergeSeen: outcome ordered: wasOrdered in: stage]
     outcome match: [
       Result ok: {#merged, urls} -> self merged: "{urls} is merged." in: stage;
       Result ok: {#ask, question} -> self write: (question eventIn: stage);
@@ -2771,6 +2911,7 @@ typed Server subclass: Task
           stageCompleted: stage
           outputs: #{"text" => "{why}.", "merge" => "not-merged"}
         );
+      Result ok: {#stopped} -> self pump;
       Result ok: {#held, why, action} -> self holdFor: "{why}" action: "{action}";
       Result ok: {#waits, why, isForPerson} -> [
         isForPerson =:= true

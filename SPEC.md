@@ -332,6 +332,8 @@ PullRequestUpdated  stage, the pull request, commit, base, run: while it waits, 
                   the target branch into it, run that command and pushed the commit
 PullRequestReady  stage, the pull request: while it waits, the service has marked it as ready, which
                   was a draft until then
+MergeDecided      stage, the pull request, commit, base, grounds: the service is about to merge
+                  though nobody has said yes to it
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
 StageCompleted    stage, outputs
@@ -1458,7 +1460,10 @@ says so and goes on.
 - *Merging.* A stage whose worker has the harness `factory-merge` merges with a `MergeTaskJob`, if the push entry of the operator's permissions has `merge`; else it
   waits for a person's merge. It takes a `MergeQuestion` with a literal yes: that of the approval right before it, or its own at the gate `merge`. The `MergeOrder`
   has the commit and the target branch of that question. `GitHubMerge` and `GitLabMerge` look first and then order, so a repeated order does nothing. The stage ends with
-  `merge` in its outputs, `merged` or `not-merged`. What could go wrong is in [docs/merging.md](docs/merging.md).
+  `merge` in its outputs, `merged` or `not-merged`. With `withoutApproval` in the permissions and no approval in the blueprint between push and merge (`MergeTrust`), no yes
+  is needed if `UnaskedMerge` finds everything right for that commit: it looks at the pull request with all conditions, at the review (`ReviewedCommits`, computed by the walk), at the
+  files under `askFor` as the host has them, and at the main branch (`CodeForge mainNow:`). Else it asks, as it does if a review on the host is expected. Right before each order the job asks the task (`Task mayMerge:on:`), which says no if a
+  person wants it to stop, and writes `MergeDecided` first if there was no yes. What could go wrong is in [docs/merging.md](docs/merging.md).
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
   reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions
@@ -1615,8 +1620,8 @@ on 2026-12-23, 9 to 11, 13 and 14 on 2026-12-26):
     2026-12-26). The other kinds of components stay in phase 6.
 13. **Exit and entry checks.** The service runs them, not an agent, and only what the operator's
     permissions file allows.
-14. **Waiting for a green pull request.** With the factory's own journal, not with Exdura. It never merges by itself: only after a person's
-    yes to that very commit, and only if the operator's permissions file allows it. See [docs/merging.md](docs/merging.md).
+14. **Waiting for a green pull request.** With the factory's own journal, not with Exdura. It merges only if the operator's
+    permissions file allows it, and only after a person's yes to that very commit, unless the file and the blueprint both do without. See [docs/merging.md](docs/merging.md).
 
 Also a consideration of the owner's, with no work planned: the factory may one day use
 the GitLab Duo CLI as an agent backend and GitLab flows to run a blueprint. So
