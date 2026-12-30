@@ -37,6 +37,8 @@ typed Value subclass: FactoryCommand
       "  status --all             also the finished tasks, the newest first",
       "  check                    what tasks need of this machine, and what is missing",
       "  check --definition <dir> whether the service could use the definition there",
+      "  factories                what the service works for, if that is several, and",
+      "                           what is wrong with each",
       "  budget                   the tokens that all tasks used, and their limit",
       "  review [<task> ...]      what finished tasks have in common: the last ten,",
       "                           those of --since, or these. It runs no agent",
@@ -74,6 +76,9 @@ typed Value subclass: FactoryCommand
       "which only one task has. <mission> is such as M1; approve, answer, watch,",
       "remove and open take one too.", "",
       "  --json             JSON instead of text; nothing is asked",
+      "  --factory <name>   with several factories: which one is meant. start, mission",
+      "                     start, automation run, off and on need it; what shows a",
+      "                     list shows only its own",
       "  --after <tasks>    start: only after these, such as 12,13, are done",
       "                     and their pull requests are merged",
       "  --without <tasks>  retry: continue without these tasks it starts after",
@@ -132,8 +137,22 @@ typed Value subclass: FactoryCommand
     ]
     self command match: [
       Result ok: code -> code;
-      Result error: failure -> self fail: failure
+      Result error: failure -> self fail: (self whichFactory: failure)
     ]
+
+  /// The service has several factories and nobody has said which one is meant. So that is what to
+  /// enter.
+  whichFactory: failure :: CommandFailure -> CommandFailure =>
+    failure code =:= "which_factory" ifFalse: [^failure]
+    names :: List(String) := failure body at: "factories" ifAbsent: [#()]
+    // The text of a task can be long.
+    words := self.line words first =:= "start"
+      ifTrue: ["start"]
+      ifFalse: [self.line words join: " "]
+    lines := names collect: [:name :: String | "\n  willow {words} --factory {name}"]
+    failure
+      withText: "the service has several factories. Say which one is meant, with:{lines join: ""}"
+      |> withExitCode: 2
 
   fail: failure :: CommandFailure -> Integer =>
     self.line json
@@ -162,6 +181,7 @@ typed Value subclass: FactoryCommand
           on: rest first
           do: [:_ :t | self done: t text: ((TaskText linesOf: t whole: true) join: "\n")];
       "check" when: [count =:= 0] -> self asking: [:c | self check: c];
+      "factories" when: [count =:= 0] -> self asking: [:c | self factories: c];
       "budget" when: [count =:= 0] -> self asking: [:c | self budget: c];
       "review" when: [isReview] -> self asking: [:c | self review: rest with: c];
       "watch" when: [count =:= 0] -> self asking: [:c | self watcher watch: nil with: c];
@@ -213,8 +233,31 @@ typed Value subclass: FactoryCommand
   asking: block :: Block(ServiceClient, Result(Integer, CommandFailure))
       -> Result(Integer, CommandFailure) =>
     self.finder find match: [
-      Result ok: client -> block value: client;
+      Result ok: client -> [
+        refusal := self refusalOfFactory: client
+        refusal isNil
+          ifTrue: [block value: (client withFactory: self.line factory)]
+          ifFalse: [self refuse: refusal]
+      ] value;
       Result error: failure -> self refuse: failure
+    ]
+
+  /// A service that doesn't know `?factory=` would leave it out, and take the only factory it has.
+  refusalOfFactory: client :: ServiceClient -> CommandFailure | Nil =>
+    name := self.line factory
+    name isNil ifTrue: [^nil]
+    (client get: "/api/service") match: [
+      Result ok: service -> (service at: "factories" ifAbsent: [nil]) match: [
+        names :: List ->
+          (names includes: name)
+            ifTrue: [nil]
+            ifFalse: [
+              CommandFailure refused: "there is no factory '{name}'; there are {names join: ", "}"
+            ];
+        _ ->
+          CommandFailure refused: "nothing was done: this service works for one factory only, so leave out --factory"
+      ];
+      Result error: failure -> failure
     ]
 
   on: part :: String
@@ -319,6 +362,26 @@ typed Value subclass: FactoryCommand
       Result ok: answer -> [
         self done: answer text: ((CheckText definition: answer) join: "\n")
         Result ok: ((answer at: "ok" ifAbsent: [false]) =:= true ifTrue: [0] ifFalse: [1])
+      ] value;
+      Result error: failure -> self refuse: failure
+    ]
+
+  /// What the service works for. The exit code is 1 if something is wrong with one.
+  factories: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    (client get: "/api/service") match: [
+      Result ok: service ->
+        (service includesKey: "factories") ifFalse: [
+          ^self
+            done: #{"factories" => #()}
+            text: "this service works for one factory; `willow check` says what is missing"
+        ];
+      Result error: failure -> ^self refuse: failure
+    ]
+    (client get: "/api/factories") match: [
+      Result ok: answer -> [
+        all :: List(Dictionary) := answer at: "factories"
+        self done: answer text: ((all flatMap: [:f | FactoryText linesOf: f]) join: "\n")
+        Result ok: ((all allSatisfy: [:f | FactoryText isFine: f]) ifTrue: [0] ifFalse: [1])
       ] value;
       Result error: failure -> self refuse: failure
     ]
