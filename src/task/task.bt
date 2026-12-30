@@ -70,6 +70,10 @@ type JournalStep = #none | #load | #refold | #append | #reload | #compare | #los
 /// what came of it, is in the journal. If the watch, this actor or the node dies, it is asked
 /// again.
 ///
+/// If the target branch has moved on, the service may merge it in between (`PullUpdate`): an
+/// `UpdateJob` merges, a `CheckJob` runs the command that the definition names, and another
+/// `UpdateJob` pushes. Only the last is in the journal; what was cut off is done again.
+///
 /// **Instructions.** A person can tell a task something at any time before its end, also while
 /// it is held (`tell:for:`). That is recorded at once and changes nothing else: it is no
 /// answer at a gate and lets no held task go on. The walk says which turns get it. Before such a
@@ -201,6 +205,10 @@ typed Server subclass: Task
   /// It needs no event: after a restart the task looks and finds that out again, before it is held
   /// and can be retried.
   state: pullExpired :: Boolean = false
+  /// The merge of the target branch that the service is to do meanwhile, or nil, and the failures
+  /// in a row. Read them with `pullUpdate` and `updateFailures`.
+  state: pullUpdate :: PullUpdate | Nil = nil
+  state: updateFailures :: Integer = 0
   /// That an exit or entry check starts is on disk, and nothing came of it yet.
   state: checkEntered :: Boolean = false
   /// Failures in a row to run one at all, that may go away.
@@ -294,6 +302,9 @@ typed Server subclass: Task
   state: tokenWait :: Tuple(String, Integer | Nil) | Nil = nil
 
   class maxReasonBytes -> Integer => 8192
+
+  /// How often it looks again if the code host wants a merge that is there already.
+  class maxLateLooks -> Integer => 10
 
   /// Version 1 had two slots for each kind of work; see `StageWork`.
   class migrateFromV1: old :: Dictionary -> Dictionary =>
@@ -469,7 +480,17 @@ typed Server subclass: Task
       walk :: BlueprintWalk ->
         (self isAtGate and: [self mergeNote notNil])
           ifTrue: [self mergeNote]
-          ifFalse: [walk checkLine];
+          ifFalse: [self updateLine ifNil: [walk checkLine]];
+      _ -> nil
+    ]
+
+  /// What the service does about the target branch now, or nil.
+  updateLine -> String | Nil =>
+    self pullUpdate match: [
+      update :: PullUpdate ->
+        (self work isNil or: [update step =:= #refused])
+          ifTrue: [nil]
+          ifFalse: [update line: self updateCommand];
       _ -> nil
     ]
 
@@ -1442,8 +1463,13 @@ typed Server subclass: Task
       #look -> self lookEnded: answer;
       #issues -> self issuesAnswered: answer;
       #result -> self resultChecked: answer;
-      #check -> self checkEnded: answer;
-      #start -> self taskStarted: answer
+      // One after a merge of the service's own is a `#check` too.
+      #check ->
+        (self pullUpdate notNil and: [self pullUpdate step =:= #check])
+          ifTrue: [self updateChecked: answer]
+          ifFalse: [self checkEnded: answer];
+      #start -> self taskStarted: answer;
+      #update -> self updateEnded: answer
     ]
 
   /// What has reached a server already, such as a push or a comment, stays. The programs of a
@@ -2809,6 +2835,11 @@ typed Server subclass: Task
   /// Waits without an agent and without a slot, for as long as it takes.
   awaitPull: x :: AwaitPull -> Nil =>
     self endRun ifFalse: [^nil]
+    refused := (self updateIn: x) match: [
+      update :: PullUpdate ->
+        update step =:= #refused ifTrue: [update] ifFalse: [^self carryOn: update in: x];
+      _ -> nil
+    ]
     self releaseSlot
     since := x since
     (since isNil or: [self.pullExpired]) ifTrue: [
@@ -2820,7 +2851,7 @@ typed Server subclass: Task
       )
     ]
     made := PullStep
-      of: x
+      of: (x withRefused: refused)
       since: (since ifNil: [0])
       settings: self.settings
       stepOf: [:worker :: String | self askingStepOf: worker]
@@ -2832,6 +2863,164 @@ typed Server subclass: Task
     watch := PullWatch spawn
     self.pullWatch := watch
     self.pullCall := (self ask: watch then: #watchEnded:) run: step owner: self
+    nil
+
+  // --- A merge of the target branch by the service ---
+
+  /// An earlier build had no such field, as with the next.
+  pullUpdate -> PullUpdate | Nil =>
+    (self hasField: #pullUpdate) ifTrue: [self.pullUpdate] ifFalse: [nil]
+
+  updateFailures -> Integer =>
+    (self hasField: #updateFailures) ifTrue: [self.updateFailures] ifFalse: [0]
+
+  /// The one that was found out in this wait. An agent may have worked since an earlier one.
+  updateIn: x :: AwaitPull -> PullUpdate | Nil =>
+    update := self pullUpdate
+    update isNil ifTrue: [^nil]
+    update since =:= x since ifTrue: [^update]
+    self.pullUpdate := nil
+    nil
+
+  carryOn: update :: PullUpdate in: x :: AwaitPull -> Nil =>
+    check := x update
+    // The definition of a task doesn't change, so this is only for the checker.
+    check isNil ifTrue: [^self forgetUpdate]
+    update step =:= #check ifTrue: [^self checkUpdateBy: check]
+    self releaseSlot
+    pull := x pulls detect: [:p :: PushedPull | p url =:= update url] ifNone: [nil]
+    pull isNil ifTrue: [^self forgetUpdate]
+    (self pushStepOf: pull worker) match: [
+      Result ok: step -> [
+        self.waitingFor := nil
+        job := UpdateJob spawn
+        work := BranchUpdate step: step pull: pull base: update base
+        self
+          begin: #update
+          job: job
+          call: ((self ask: job then: #updateEnded:) run: work merge: update merge)
+      ] value;
+      Result error: why -> self waitFor: why;
+      _ -> self waitFor: "agent '{pull worker}' of the definition doesn't push any more"
+    ]
+    nil
+
+  /// It looks at the pull request anew.
+  forgetUpdate -> Nil =>
+    self.pullUpdate := nil
+    self pump
+
+  /// The command after the merge, as an exit check runs.
+  checkUpdateBy: x :: RunCheck -> Nil =>
+    made := self checkStepFor: x
+    made isError ifTrue: [^self waitFor: made error]
+    step := made unwrap
+    (self holdForNeeds: (RunNeeds missingForCheck: step)) ifTrue: [^nil]
+    (self hasContainersFor: x worker) ifFalse: [^nil]
+    self.waitingFor := nil
+    (self hasSlotFor: CheckStep slotName) ifFalse: [^nil]
+    job := CheckJob spawn
+    self.imagesReady := #{}
+    self begin: #check job: job call: ((self ask: job then: #updateChecked:) run: step owner: self)
+
+  updateEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
+    update := self pullUpdate
+    update isNil ifTrue: [^self pump]
+    answer match: [
+      Result ok: {#ready, merge :: BranchMerge} -> [
+        self.updateFailures := 0
+        self.pullUpdate := update ready: merge
+        self pump
+      ] value;
+      Result ok: {#pushed, _} -> [
+        self.updateFailures := 0
+        self.pullUpdate := nil
+        self write: (update eventIn: (self stage ifNil: [""]) by: self updateCommand)
+      ] value;
+      // The host works that out some time after a push. An agent could do nothing about it.
+      Result ok: {#current, why} -> [
+        self.updateFailures := self updateFailures + 1
+        self updateFailures > Task maxLateLooks
+          ifTrue: [
+            self.updateFailures := 0
+            self.pullUpdate := update refused: "{why}"
+            self pump
+          ]
+          ifFalse: [
+            self.pullUpdate := nil
+            self
+              waitFor: "the code host doesn't show yet that {update base} is merged into {update url}"
+              thenAfter: self.settings mergeCheckMs
+          ]
+      ] value;
+      // Somebody was faster, so it is a new one.
+      Result ok: {#changed, _} -> self forgetUpdate;
+      Result ok: {_, why} -> [
+        self.pullUpdate := update refused: "{why}"
+        self pump
+      ] value;
+      Result error: e -> [
+        self.updateFailures := self updateFailures + 1
+        why := "{update base} could not be merged into the {self pullWord} by the service: {e hint ifNil: [e message]}"
+          take: 1000
+        self failed: e because: why times: self updateFailures
+      ] value;
+      _ -> self forgetUpdate
+    ]
+    nil
+
+  updateCommand -> String =>
+    walk := self.walk
+    walk isNil ifTrue: [^""]
+    walk next match: [
+      x :: AwaitPull -> x update match: [
+        run :: RunCheck -> run check run;
+        _ -> ""
+      ];
+      _ -> ""
+    ]
+
+  updateChecked: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
+    self.activity := nil
+    update := self pullUpdate
+    update isNil ifTrue: [^self pump]
+    answer match: [
+      Result ok: {#done, result :: CheckResult} -> [
+        self.checkFailures := 0
+        self.busyRuns := 0
+        self updateChecked: update result: result
+      ] value;
+      Result ok: {#busy, why} -> [
+        self.busyRuns := self.busyRuns + 1
+        self
+          waitFor: "{why}"
+          thenAfter: (self.settings backoff intervalForAttempt: self.busyRuns - 1)
+      ] value;
+      Result error: e ->
+        self checkFailed: e of: "the check of the merge with {update base} could not be run";
+      _ -> nil
+    ]
+    nil
+
+  updateChecked: update :: PullUpdate result: result :: CheckResult -> Nil =>
+    result result matchExhaustive: [
+      #passed -> [
+        self.pullUpdate := update withStep: #push
+        self pump
+      ] value;
+      #failed -> [
+        self.pullUpdate := nil
+        self write: ((update failed: result) eventIn: (self stage ifNil: [""]))
+      ] value;
+      #notRun ->
+        self
+          holdFor: ("{result label} could not run on the merge with {update base}: {result why ifNil: [""]}"
+            take: 1000
+          )
+          action: "fix the cause, then try again or cancel the task"
+    ]
     nil
 
   /// Waits for an answer without an agent and without a slot, and looks for the merge if the gate
@@ -3024,13 +3213,24 @@ typed Server subclass: Task
           holdFor: "the {ForgeTerms pullIn: why} was not green in time: {why}"
           action: "look at the {ForgeTerms pullIn: why}, then try again, which gives it as much time again, or cancel the task"
       ] value;
-      Result ok: verdict :: PullVerdict -> self write: (verdict eventIn: (self stage ifNil: [""]));
+      Result ok: verdict :: PullVerdict -> verdict update match: [
+        update :: PullUpdate -> self beginUpdate: update;
+        _ -> self write: (verdict eventIn: (self stage ifNil: [""]))
+      ];
       Result error: e ->
         self
           waitFor: ("the {self pullWord} can't be watched: {e hint ifNil: [e message]}" take: 1000);
       _ -> nil
     ]
     nil
+
+  beginUpdate: update :: PullUpdate -> Nil =>
+    since := self.walk match: [
+      walk :: BlueprintWalk -> walk pull since;
+      _ -> nil
+    ]
+    self.pullUpdate := update withSince: (since ifNil: [0])
+    self pump
 
   /// The agent of the stage has to go on first, since a person has said something. After that
   /// the wait begins anew.
