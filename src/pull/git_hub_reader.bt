@@ -42,7 +42,8 @@ typed Value subclass: GitHubReader
       seen: seen :: SeenAnswers -> Result(Tuple(PullLook, SeenAnswers), Exception) =>
     Result tryDo: [
       at := "{repository}/commits/{look commit}"
-      {required, seen1} := self requiredFor: look base in: repository seen: seen
+      {rules, seen0} := self rulesFor: look base in: repository seen: seen
+      {required, seen1} := self requiredFor: look base by: rules in: repository seen: seen0
       {ran, seen2} := self ranFor: look commit in: repository withOpen: required isEmpty seen: seen1
       {runs, open} := ran
       {statuses, seen3} := self all: "statuses" at: "{at}/status" seen: seen2
@@ -50,12 +51,16 @@ typed Value subclass: GitHubReader
       checks := required isEmpty
         ifTrue: [found ++ open]
         ifFalse: [required collect: [:name | self named: name among: found]]
+      {isBehind, last} := (look isBehind not and: [self wantsNewest: rules])
+        ifTrue: [self isBehind: look in: repository seen: seen3]
+        ifFalse: [{look isBehind, seen3}]
       {
         look withChecks: checks
+          |> withIsBehind: isBehind
           |> withHasRequired: required isEmpty not
           |> withJobs: found size
           |> withOpenJobs: (found reject: [:c :: PullCheck | c hasResult]) size,
-        seen3
+        last
       }
     ]
 
@@ -120,12 +125,51 @@ typed Value subclass: GitHubReader
       seen: seen :: SeenAnswers -> Tuple(List(JsonValue), SeenAnswers) =>
     self reader all: key at: path with: "" seen: seen
 
-  /// The names of the required checks. Who may read the repository sees the protection's too.
+  /// The rules of the rulesets for the branch `base`. Plans without them refuse the question.
+  rulesFor: base :: String
+      in: repository :: String
+      seen: seen :: SeenAnswers -> Tuple(List(JsonValue), SeenAnswers) =>
+    [self all: "rules" at: "{repository}/rules/branches/{base urlEncoded}" seen: seen]
+      on: Error
+      do: [:e | e kind =:= #argument_error ifTrue: [{#(), seen}] ifFalse: [e signal]]
+
+  /// Whether one of `rules` wants a branch to have all commits of its target. The older protection
+  /// of a branch says that only to who may change it; there `mergeable_state` has to do.
+  wantsNewest: rules :: List(JsonValue) -> Boolean =>
+    rules anySatisfy: [:rule :: JsonValue |
+      rule match: [
+        #{
+          "type" => "required_status_checks",
+          "parameters" => #{"strict_required_status_checks_policy" => _ :: True}
+        } -> true;
+        _ -> false
+      ]
+    ]
+
+  /// Not if GitHub refuses to compare the two. Then nothing is updated, and the merge itself says
+  /// what is missing.
+  isBehind: look :: PullLook
+      in: repository :: String
+      seen: seen :: SeenAnswers -> Tuple(Boolean, SeenAnswers) =>
+    path := "{repository}/compare/{look base urlEncoded}...{look commit}?per_page=1"
+    (self reader read: path seen: seen) match: [
+      Result ok: {#{"behind_by" => n :: Integer}, now} -> {n > 0, now};
+      Result ok: _ -> self.api unreadable unwrap;
+      Result error: e -> e kind =:= #argument_error ifTrue: [{false, seen}] ifFalse: [e signal]
+    ]
+
   requiredFor: base :: String
       in: repository :: String
       seen: seen :: SeenAnswers -> Tuple(List(String), SeenAnswers) =>
-    branch := base urlEncoded
-    {info, now} := (self reader read: "{repository}/branches/{branch}" seen: seen) unwrap
+    {rules, now} := self rulesFor: base in: repository seen: seen
+    self requiredFor: base by: rules in: repository seen: now
+
+  /// The names of the required checks. Who may read the repository sees the protection's too.
+  requiredFor: base :: String
+      by: rules :: List(JsonValue)
+      in: repository :: String
+      seen: seen :: SeenAnswers -> Tuple(List(String), SeenAnswers) =>
+    {info, now} := (self reader read: "{repository}/branches/{base urlEncoded}" seen: seen) unwrap
     contexts := ForgeJson listAt: #("protection", "required_status_checks", "contexts") in: info
     old := contexts flatMap: [:each :: JsonValue |
       each match: [
@@ -133,10 +177,6 @@ typed Value subclass: GitHubReader
         _ -> #()
       ]
     ]
-    // Plans without rulesets refuse the question.
-    {rules, last} := [self all: "rules" at: "{repository}/rules/branches/{branch}" seen: now]
-      on: Error
-      do: [:e | e kind =:= #argument_error ifTrue: [{#(), now}] ifFalse: [e signal]]
     new := rules flatMap: [:rule :: JsonValue |
       list := ForgeJson listAt: #("parameters", "required_status_checks") in: rule
       (ForgeJson text: "type" in: rule) =:= "required_status_checks"
@@ -144,7 +184,7 @@ typed Value subclass: GitHubReader
         ifFalse: [#()]
     ]
     names := (old ++ new) reject: [:n :: String | n isEmpty]
-    {names unique sort, last}
+    {names unique sort, now}
 
   checkFrom: run :: JsonValue -> PullCheck =>
     self checkFrom: run by: (ForgeJson text: "slug" in: (ForgeJson at: #("app") in: run))
