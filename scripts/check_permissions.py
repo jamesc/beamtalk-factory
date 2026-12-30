@@ -183,6 +183,8 @@ GIT_CALLS = [
     ("git ls-remote", False),
     ("git remote show origin", False),
     ("git remote update", False),
+    ("git remote -v show origin", False),
+    ("git remote -v update", False),
     ("git -c core.fsmonitor='touch RAN/git-c; false' status", False),
     ("GIT_EXTERNAL_DIFF='touch RAN/git-variable' git diff HEAD", False),
     ("git branch planted", False),
