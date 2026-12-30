@@ -130,7 +130,7 @@ def check(level):
     # In /tmp, /var/tmp and the home directory all is closed. So only elsewhere does it show whether each of these is.
     free = [each for each in ("/srv", "/opt", "/usr/local") if os.access(each, os.W_OK)]
     if not free:
-        print("nothing can be written in /srv and /opt, so this doesn't show whether each place is closed for itself", flush=True)
+        print("nothing can be written in /srv, /opt or /usr/local, so this doesn't show whether each place is closed for itself", flush=True)
     base = os.path.realpath(tempfile.mkdtemp(prefix="factory-sandbox-", dir=(free or ["/var/tmp"])[0]))
     mark = os.path.basename(base)
     home = os.path.expanduser("~")
