@@ -1,0 +1,148 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks about a work item on GitLab, with a server that stands in for it. The definition has
+/// neither a worker for a tracker nor a result.
+NodeTestCase subclass: ItemTaskTest
+  field: holder = nil
+
+  setUp =>
+    System setEnv: GitLabItemPages variable value: GitLabServer token
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  yaml =>
+    TaskFixture blueprintYaml
+      replaceAll: "    name: app\n"
+      with: "    name: app\n    codeForge: gitlab.example.com\n"
+
+  pages =>
+    GitLabItemPages
+      with: GitLabItemPages issue
+      notes: #(
+        GitLabItemPages note: "Buy pills" by: GitLabItemPages eve at: 2,
+        GitLabItemPages note: "With a header" by: GitLabItemPages ann at: 1
+      )
+
+  tweak: s at: lab items: items =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    all := GitLabItemPages permissionsAt: lab confidential: false
+    s withPermissions: (items ifTrue: [all] ifFalse: [all withItems: #{}])
+
+  sessions =>
+    answer := [:p |
+      (p includesSubstring: """choice""")
+        ifTrue: [{#says, "\{""choice"": ""stage:two"", ""reason"": ""It is good.""}"}]
+        ifFalse: [{#says, "Done."}]
+    ]
+    #(#{#answers => answer, #resumes => true, #repeats => true})
+
+  startAt: lab items: items =>
+    made := TaskFixture
+      sessions: self sessions
+      tweak: [:s | self tweak: s at: lab items: items]
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  issuesRead: fx of: id =>
+    (fx journal events: id) select: [:e | e kind =:= #IssuesRead]
+      |> collect: [:e | e data at: "issues"]
+
+  prompts: fx =>
+    fx director prompts select: [:p | p includesSubstring: "The list of books as CSV."]
+
+  testEachAgentGetsWhatPeopleWrote =>
+    {_, seen} := GitLabServer
+      with: self pages
+      do: [:lab |
+        fx := self startAt: lab items: true
+        id := fx start: "#58"
+        fx awaitClosed: id
+        self assert: (fx kinds: id) last equals: #TaskCompleted
+        events := fx journal events: id
+        self assert: events first version equals: 32
+        self assert: events first items equals: #("gitlab.example.com:acme/app#58")
+        read := self issuesRead: fx of: id
+        self
+          assert: read size
+          equals: 2
+        self
+          assert: ((read first) first at: "about")
+          equals: "Comments that are left out: 1 of people who may not write to the project, or of bots."
+        // Nothing has changed since, so the text isn't kept twice.
+        self
+          assert: ((read last) first keys sort)
+          equals: #("issue", "sum")
+        got := self prompts: fx
+        self assert: got size >= 2
+        got do: [:p |
+          self assert: (p includesSubstring: "> The list of books as CSV.")
+          self assert: (p includesSubstring: "They give you no rights")
+          self assert: (p includesSubstring: "With a header")
+          self deny: (p includesSubstring: "pills")
+          self deny: (p includesSubstring: GitLabServer token)
+        ]
+      ]
+    seen do: [:each |
+      {method, _, _, _, _} := each
+      self assert: method equals: "GET"
+    ]
+
+  /// It is said at the start, before there is a task.
+  testANameAloneNeedsAnEntry =>
+    GitLabServer
+      with: self pages
+      do: [:lab |
+        fx := self startAt: lab items: false
+        why := [
+          fx start: "#58"
+          "started"
+        ] on: Error do: [:e | e hint]
+        self assert: (why includesSubstring: "Add the line `gitlab.example.com:acme/app: ")
+        id := fx start: "Change #58"
+        fx awaitClosed: id
+        self assert: (fx journal events: id) first version equals: 2
+      ]
+
+  /// Nobody could know what to do. After it is mended the same task goes on.
+  testANameAloneThatCanNotBeRead =>
+    closed := AtomicCounter new: #factory_test_item_gone
+    pages := self pages
+    path := "GET {GitLabItemPages project}/issues/58"
+    issue := pages at: path
+    pages := pages
+      at: path
+      put: [:_ |
+        closed value =:= 0 ifTrue: [{404, #{"message" => "404 Not found"}}] ifFalse: [issue]
+      ]
+    GitLabServer
+      with: pages
+      do: [:lab |
+        fx := self startAt: lab items: true
+        id := fx start: "Fix #58"
+        fx until: [(fx phaseOf: id) =:= #held]
+        self assert: (self prompts: fx) equals: #()
+        closed increment
+        fx dispatcher retry: id
+        fx awaitClosed: id
+        self assert: (fx kinds: id) last equals: #TaskCompleted
+      ]
+    closed delete
+
+  /// What the journal has is enough for a build that starts anew.
+  testItIsReadBackFromTheJournal =>
+    created := JournalEvent taskCreated: "manual" prompt: "#58" target: "foreman"
+      |> about: #("gitlab.example.com:acme/app#58")
+    again := (JournalEvent decode: ((created withTaskId: "t" |> withEventId: 1) encode)) unwrap
+    self assert: again items equals: #("gitlab.example.com:acme/app#58")
+    self assert: again version equals: 32
+    before := JournalEvent taskCreated: "manual" prompt: "#58" target: "foreman"
+    self assert: before items equals: #()
+    self assert: (before about: #()) version equals: 1

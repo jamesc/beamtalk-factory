@@ -319,7 +319,8 @@ CheckEnded        stage, command, directory, result (passed, failed or notRun), 
 ImagesChosen        images: the ids of the images that its containers have, by name
 EntryChecksSkipped  stage, why: a worker had changed the code before
 IssuesRead        stage, attempt, issues: name, checksum, and the text if it is new, or why it
-                  could not be read, with its address
+                  could not be read, with its address; of a work item on GitLab also `about`,
+                  what the service says of who wrote it
 IssueNoted        issues: name, title, address and the beginning of the description, for people; read
                   soon after the task was created if no stage has read them by then
 ResultChecked     stage, attempt, verdict, by (service or foreman), decision (accept, back, owner,
@@ -745,7 +746,20 @@ comment gets into the text of a new pull request only if it is plainly one of `h
 **Older tasks and journals.** The blueprint of a new task has `issueWrite` at its stages, which an older build ignores, so the
 format of the journal stays. A task whose blueprint lacks it and whose worker is one of the service now completes the stage without writing, and says so.
 
-**GitLab's issues** are not built, only its [merge requests](#pushing-finished-work). The protocol was compared with what they have:
+**GitLab's work items** can be read, but not written.
+
+- *Which ones.* `NamedItems` looks once, when the task starts, at which work items its text names (`HostItem`), and `TaskCreated` keeps their
+  whole names in `items` (format 32). A definition or permissions that change later don't change that. `IssueProposal namesIn:` leaves them out, so
+  `acme/shelf-2#12` is not the Linear issue SHELF-2.
+- *Which project.* Only an entry of the operator under `issues` lets the service read, with the token that it names (`ItemsSection`). The token goes to the address of
+  that host only, and to no agent.
+- *When.* Before each stage and each try, also for a stage without a result form, by `IssueReader` in a process of its own.
+- *Whose text.* GitLab lets anybody write in a public project. `GitLabItem` asks for the role of each author, leaves out comments of those below Developer and of bots that
+  aren't listed, and warns if such a person wrote the title or the description, or changed them, which GitLab's own notes say. The warning stands outside the quoted text,
+  where nobody else can write it.
+- *Confidential* ones and internal notes need `confidential: true`.
+
+Writing to them isn't built. The protocol was compared with what they have:
 
 - *Status*: open and closed only, in the free edition. `TrackedIssue open` would have the one status "open", so something like "In
   Progress" has to be a label, which the operator would have to name.

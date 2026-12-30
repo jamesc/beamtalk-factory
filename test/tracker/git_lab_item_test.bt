@@ -1,0 +1,194 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Work items that the service reads, from a server that stands in for GitLab.
+NodeTestCase subclass: GitLabItemTest
+
+  setUp =>
+    System setEnv: GitLabItemPages variable value: GitLabServer token
+    self
+
+  pages => GitLabItemPages
+
+  sourceWith: permissions =>
+    ItemSource new: #{
+      #permissions => permissions,
+      #forges => (CodeForges with: GitHub new permissions: permissions),
+      #root => "/tmp"
+    }
+
+  read: pages confidential: confidential =>
+    {found, _} := GitLabServer
+      with: pages
+      do: [:lab |
+        permissions := GitLabItemPages permissionsAt: lab confidential: confidential
+        found := (self sourceWith: permissions) textOf: "gitlab.example.com:acme/app#58"
+        {found, lab url}
+      ]
+    found
+
+  read: pages =>
+    {found, _} := self read: pages confidential: false
+    found unwrap
+
+  why: pages =>
+    {found, _} := self read: pages confidential: false
+    self assert: found error kind equals: #argument_error
+    found error hint
+
+  testItsTextAndTheCommentsOfThoseWhoMayWrite =>
+    notes := #(
+      self pages note: "Buy pills" by: self pages eve at: 4,
+      self pages note: "Me too" by: self pages gus at: 3,
+      self pages note: "With a header" by: self pages ann at: 2,
+      self pages mark: "added ~bug label" by: self pages eve at: 1
+    )
+    {found, url} := self read: (self pages with: self pages issue notes: notes) confidential: false
+    text := found unwrap
+    self
+      assert: text key
+      equals: "gitlab.example.com:acme/app#58"
+    // Not the address by which the server calls itself.
+    self
+      assert: text url
+      equals: "{url}/acme/app/-/issues/58"
+    self
+      assert: text title
+      equals: "Export as CSV"
+    self
+      assert: text status
+      equals: "open"
+    self
+      assert: text description
+      equals: "The list of books as CSV."
+    self
+      assert: (text comments collect: [:c :: IssueComment | {c author, c text}])
+      equals: #({"ann", "With a header"})
+    self
+      assert: text warning
+      equals: ""
+    self
+      assert: text leftOut
+      equals: "Comments that are left out: 2 of people who may not write to the project, or of bots."
+    self deny: (text view includesSubstring: "pills")
+
+  /// They stand in another order there.
+  testCommentsAreInTheOrderInWhichTheyWereWritten =>
+    notes := #(
+      self pages note: "Second" by: self pages ann at: 2,
+      self pages note: "First" by: self pages ann at: 1
+    )
+    text := self read: (self pages with: self pages issue notes: notes)
+    self assert: (text comments collect: [:c :: IssueComment | c text]) equals: #("First", "Second")
+
+  testATextOfAStrangerIsMarked =>
+    issue := self pages issue at: "author" put: self pages eve
+    text := self read: (self pages with: issue notes: #())
+    self assert: (text warning includesSubstring: "is by eve, who may not write to the project")
+    self deny: text isPartial
+
+  /// Its author may write, but somebody else has changed it since.
+  testATextThatAStrangerHasChangedIsMarked =>
+    #("changed the description", "changed title from **A** to **B**") do: [:body |
+      notes := #(self pages mark: body by: self pages gus at: 2)
+      text := self read: (self pages with: self pages issue notes: notes)
+      self assert: (text warning includesSubstring: "is by gus, ")
+    ]
+
+  testABotCountsOnlyIfTheOperatorListsIt =>
+    notes := #(self pages note: "From a bot" by: self pages bot at: 1)
+    pages := self pages with: self pages issue notes: notes
+    self assert: (self read: pages) comments equals: #()
+    {found, _} := GitLabServer
+      with: pages
+      do: [:lab |
+        push := PushPermission new: #{#token => "A", #bots => #("helper")}
+        permissions := (GitLabItemPages permissionsAt: lab confidential: false) withPushes: #{
+          "gitlab.example.com:acme/app" => push
+        }
+        (self sourceWith: permissions) textOf: "gitlab.example.com:acme/app#58"
+      ]
+    self assert: found unwrap comments size equals: 1
+
+  testWhatIsConfidentialStaysThere =>
+    secret := self pages issue at: "confidential" put: true
+    pages := self pages with: secret notes: #()
+    self assert: ((self why: pages) includesSubstring: "is confidential")
+    self deny: ((self why: pages) includesSubstring: "CSV")
+    {found, _} := self read: pages confidential: true
+    self assert: found unwrap title equals: "Export as CSV"
+
+  testInternalComments =>
+    inner := (self pages note: "The password is in the drawer" by: self pages ann at: 1)
+      at: "internal"
+      put: true
+    pages := self pages with: self pages issue notes: #(inner)
+    text := self read: pages
+    self assert: text comments equals: #()
+    self assert: text leftOut equals: "Comments that are left out: 1 internal."
+    {found, _} := self read: pages confidential: true
+    self assert: found unwrap comments size equals: 1
+
+  testOneWithTooManyComments =>
+    notes := (1 to: 600) asList collect: [:n | self pages note: "No. {n}" by: self pages ann at: 1]
+    text := self read: (self pages with: self pages issue notes: notes)
+    self assert: text comments size equals: 500
+    self assert: text isPartial
+    self assert: (text warning includesSubstring: "too many comments")
+
+  testWhatIsNotThere =>
+    self
+      assert: (self why: #{})
+      equals: "gitlab.example.com has no work item acme/app#58 that this key can read"
+
+  testAProjectWithoutAnEntryIsNotAsked =>
+    {why, seen} := GitLabServer
+      with: #{}
+      do: [:lab |
+        source := self sourceWith: (GitLabItemPages permissionsAt: lab confidential: false)
+        (source textOf: "gitlab.example.com:acme/other#58") error hint
+      ]
+    self assert: seen equals: #()
+    self assert: (why includesSubstring: "`gitlab.example.com:acme/other: \{token: ")
+
+  /// It is only read.
+  testNothingIsWritten =>
+    {_, seen} := GitLabServer
+      with: (self pages with: self pages issue notes: #())
+      do: [:lab |
+        permissions := GitLabItemPages permissionsAt: lab confidential: false
+        (self sourceWith: permissions) textOf: "gitlab.example.com:acme/app#58"
+      ]
+    self assert: seen isNotEmpty
+    seen do: [:each |
+      {method, _, _, _, _} := each
+      self assert: method equals: "GET"
+    ]
+
+  testWhetherTheKeyCanRead =>
+    pages := #{
+      "GET {self pages project}/issues" => #(),
+      "GET {self pages project}/members/all" => #()
+    }
+    {fine, _} := GitLabServer
+      with: pages
+      do: [:lab | (lab whyNoItemsOf: "acme/app" token: GitLabServer token) unwrap]
+    self assert: fine equals: nil
+    {why, _} := GitLabServer
+      with: #{}
+      do: [:lab | (lab whyNoItemsOf: "acme/app" token: GitLabServer token) unwrap]
+    self assert: (why startsWith: "there is no project acme/app")
+
+  /// What `scripts/try_git_lab_item.sh` prints.
+  testATrial =>
+    path := File tempDirectory ++ "/factory-trial-{(Uuid v4) asString}.yaml"
+    GitLabServer
+      with: (self pages with: self pages issue notes: #())
+      do: [:lab |
+        text := "codeForges:\n  gitlab.example.com: \{type: gitlab, url: '{lab url}'}\nissues:\n  gitlab.example.com:acme/app: \{token: {self pages variable}}\n"
+        (File writeAll: path contents: text) unwrap
+        shown := ItemTrial show: "{lab url}/acme/app/-/issues/58" by: path
+        self assert: (shown includesSubstring: "> The list of books as CSV.")
+        self assert: ((ItemTrial show: "ENG-7" by: path) includesSubstring: "names no work item")
+      ]
+    File delete: path
