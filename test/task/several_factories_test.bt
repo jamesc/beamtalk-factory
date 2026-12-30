@@ -1,0 +1,229 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Tasks of one service that works for the factories `crate` and `shelf`.
+NodeTestCase subclass: SeveralFactoriesTest
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  /// Its definition is that of `TaskFixture`, with its own name in it.
+  entry: name in: base =>
+    root := "{base}/{name}"
+    text := TaskFixture factoryYaml replaceAll: "name: f" with: "name: {name}"
+    FactoryTreeFixture write: root file: "factory.yaml" text: text
+    TaskFixture write: "stub" in: root
+    FactoryEntry new: #{
+      #name => name,
+      #root => root,
+      #permissions => (AgentPermissions default: AgentPermission all workers: #{}) withKeys: #(
+        "{name uppercase}_KEY"
+      )
+    }
+
+  /// `names` are on the list, and what is from before it belongs to `older`.
+  settingsIn: base director: director names: names older: older =>
+    list := FactoryList new: #{
+      #entries => (names collect: [:name | self entry: name in: base]),
+      #olderTasks => older
+    }
+    (TaskFixture settingsIn: base director: director) withFactories: list
+      |> withPermissions: AgentPermissions withoutFile
+
+  storeOf: own =>
+    FactoryStore spawnWith: #{
+      #root => own root,
+      #registry => own registry,
+      #permissions => own permissions,
+      #pollMs => 20
+    }
+
+  /// The parts for these factories on `base`, where an earlier service may have left something.
+  on: base sessions: sessions names: names older: older =>
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    settings := self settingsIn: base director: director names: names older: older
+    journal := Journal spawnWith: #{#dataDir => settings journalDir}
+    pool := TaskSupervisor spawn
+    stores := settings all
+      inject: #{}
+      into: [:acc :own | acc at: own factory put: (self storeOf: own)]
+    parts := #{#settings => settings, #journal => journal, #stores => stores, #pool => pool}
+    made := TaskFixture new: #{
+      #base => base,
+      #director => director,
+      #settings => settings,
+      #journal => journal,
+      #store => stores values asList first,
+      #pool => pool,
+      #moreStores => stores values asList rest,
+      #dispatcher => Dispatcher spawnWith: parts
+    }
+    self.holder keep: made
+    stores values asList do: [:store | made until: [store current notNil]]
+    made
+
+  both: sessions =>
+    self on: TaskFixture newBase sessions: sessions names: #("crate", "shelf") older: nil
+
+  one => #{#turns => #(#ok)}
+
+  start: prompt for: name in: fx =>
+    (fx dispatcher begin: prompt after: #() tokens: nil by: nil in: name) taskId
+
+  start: prompt for: name after: others in: fx =>
+    (fx dispatcher begin: prompt after: others tokens: nil by: nil in: name) taskId
+
+  testEachTaskHasItsOwnFactory =>
+    fx := self both: #(self one, self one)
+    crate := self start: "Do it" for: "crate" in: fx
+    fx awaitClosed: crate
+    shelf := self start: "Do it" for: "shelf" in: fx
+    fx awaitClosed: shelf
+    self assert: (fx journal task: crate) factory equals: "crate"
+    self assert: (fx journal task: shelf) factory equals: "shelf"
+    self assert: (fx kinds: shelf) last equals: #TaskCompleted
+
+  /// So that an older build refuses the file, which works for one factory only.
+  testTheRecordHasAFormatOfItsOwn =>
+    fx := self both: #(self one)
+    id := self start: "Do it" for: "shelf" in: fx
+    self assert: (fx journal events: id) first version equals: 21
+
+  testTheSettingsAreThoseOfTheFactory =>
+    fx := self both: #(#{#turns => #(#quiet)})
+    id := self start: "Do it" for: "shelf" in: fx
+    fx director awaitPrompt: 1
+    settings := fx dispatcher settingsOf: id creating: nil
+    self assert: settings factory equals: "shelf"
+    self assert: settings root equals: "{fx base}/shelf"
+    self assert: settings permissions keys equals: #("SHELF_KEY")
+    // The workspace has what the definition of the factory says.
+    self assert: (fx dispatcher storeOf: settings) current name equals: "shelf"
+
+  testWithSeveralItHasToBeSaidWhichOneIsMeant =>
+    fx := self both: #(self one)
+    self should: [fx dispatcher start: "Do it"] raise: #argument_error
+    self should: [self start: "Do it" for: "rack" in: fx] raise: #argument_error
+    self assert: fx journal tasks equals: #()
+
+  /// The same text for another factory is another task.
+  testOnlyATaskOfTheSameFactoryIsTheSame =>
+    fx := self both: #(#{#turns => #(#quiet)}, #{#turns => #(#quiet)})
+    begin := [:name | fx dispatcher beginNew: "Do it" after: #() tokens: nil by: nil in: name]
+    {first, crate} := begin value: "crate"
+    {second, _} := begin value: "shelf"
+    {third, same} := begin value: "crate"
+    self assert: {first, second, third} equals: {#started, #started, #open}
+    self assert: same taskId equals: crate taskId
+
+  testABrokenDefinitionStopsOnlyItsOwnFactory =>
+    fx := self both: #(self one)
+    FactoryTreeFixture write: "{fx base}/crate" file: "factory.yaml" text: "name: [\n"
+    self should: [self start: "Do it" for: "crate" in: fx] raise: #resource_error
+    id := self start: "Do it" for: "shelf" in: fx
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+
+  testAfterARestartATaskGoesOnInItsFactory =>
+    fx := self both: #(#{#turns => #(#quiet)})
+    id := self start: "Do it" for: "shelf" in: fx
+    fx director awaitPrompt: 1
+    fx die
+    again := self on: fx base sessions: #(self one) names: #("crate", "shelf") older: nil
+    again awaitClosed: id
+    self assert: (again journal task: id) factory equals: "shelf"
+
+  /// The task waits for a person, and nobody works on it with the keys of another factory.
+  testATaskWhoseFactoryIsGoneNeedsAPerson =>
+    fx := self both: #(#{#turns => #(#quiet)})
+    id := self start: "Do it" for: "shelf" in: fx
+    fx director awaitPrompt: 1
+    fx die
+    again := self on: fx base sessions: #(self one) names: #("crate") older: "crate"
+    again until: [(again phaseOf: id) =:= #held]
+    status := again statusOf: id
+    self
+      assert: status reason
+      equals: "it belongs to the factory shelf, which isn't on the list"
+    self
+      assert: status action
+      equals: "put shelf back on the list and start the service again, or cancel the task"
+    self should: [again dispatcher retry: id] raise: #resource_error
+    self assert: again director spawns equals: 0
+    self assert: (again dispatcher cancel: id) equals: #TaskCancelled
+
+  /// The same without any list, as after going back to one factory.
+  testATaskOfAFactoryNeedsAPersonWithoutAListToo =>
+    fx := self both: #(#{#turns => #(#quiet)})
+    id := self start: "Do it" for: "shelf" in: fx
+    fx director awaitPrompt: 1
+    fx die
+    again := fx revivedWith: #(self one) tweak: [:s | s]
+    self.holder keep: again
+    again until: [(again phaseOf: id) =:= #held]
+    self assert: again director spawns equals: 0
+    self assert: (again dispatcher cancel: id) equals: #TaskCancelled
+
+  /// One from before the list belongs to the factory that the list says.
+  testAnOlderTaskGoesOnInTheFactoryOfOlderTasks =>
+    fx := TaskFixture sessions: #(#{#turns => #(#quiet)})
+    self.holder keep: fx
+    fx loaded
+    id := fx start: "Do it"
+    fx director awaitPrompt: 1
+    fx die
+    again := self on: fx base sessions: #(self one) names: #("crate", "shelf") older: "shelf"
+    again until: [(again taskFor: id) notNil or: [again journal isClosed: id]]
+    again awaitClosed: id
+    self assert: (again journal task: id) factory equals: nil
+    self assert: (again kinds: id) last equals: #TaskCompleted
+
+  testATaskCanWaitForOneOfAnotherFactory =>
+    fx := self both: #(self one, self one)
+    first := self start: "Do it" for: "crate" in: fx
+    second := self start: "Then this" for: "shelf" after: #(first) in: fx
+    fx awaitClosed: second
+    self assert: (fx kinds: second) last equals: #TaskCompleted
+
+  testWhoWaitsForATaskOfAFactoryThatIsGoneNeedsAPerson =>
+    fx := self both: #(#{#turns => #(#quiet)})
+    first := self start: "Do it" for: "shelf" in: fx
+    second := self start: "Then this" for: "crate" after: #(first) in: fx
+    fx director awaitPrompt: 1
+    fx die
+    again := self on: fx base sessions: #(self one) names: #("crate") older: "crate"
+    again until: [(again phaseOf: second) =:= #held]
+    status := again statusOf: second
+    self assert: (status reason includesSubstring: "the factory shelf, which isn't on the list")
+    self assert: (status action startsWith: "put the factory back on the list")
+    self assert: (again dispatcher retry: second without: #(first)) equals: true
+    again awaitClosed: second
+    self assert: (again kinds: second) last equals: #TaskCompleted
+
+  /// The key of no factory is shown, whichever has the task.
+  testTheChangesOfATaskHideTheKeysOfAll =>
+    fx := self both: #()
+    self
+      assert: fx dispatcher workspacesSpec otherSecretNames sort
+      equals: #("CRATE_KEY", "SHELF_KEY")
+
+  /// A journal that is busy says nothing about the task: that it can't be started then is no crash.
+  testAJournalThatDoesNotAnswerCostsNoTry =>
+    fx := self both: #(#{#turns => #(#quiet)})
+    id := self start: "Do it" for: "shelf" in: fx
+    fx director awaitPrompt: 1
+    fx journal stop
+    // Known since the start, so nobody has to be asked.
+    self assert: (fx dispatcher settingsOf: id creating: nil) factory equals: "shelf"
+    #(1, 2, 3, 4, 5, 6) do: [:_ | fx dispatcher relaunch: "unknown"]
+    entry := fx dispatcher entry: "unknown"
+    self assert: entry crashes equals: 0
+    self assert: entry startedAt equals: nil
