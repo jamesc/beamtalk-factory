@@ -187,20 +187,9 @@ typed Server subclass: Dispatcher
   /// The settings of the factory `name`, for which somebody wants something new. With several it
   /// has to be said which one is meant.
   settingsNamed: name :: String | Nil selector: selector :: Symbol -> FactorySettings =>
-    list := self.settings factories
-    list isNil ifTrue: [
-      name isNil ifTrue: [^self.settings]
-      self
-        refuse: selector
-        because: "there is no factory '{name take: 60}': the service works for one only, which has no name"
-    ]
-    names := list names join: ", "
-    name isNil ifTrue: [self refuse: selector because: "say for which factory: {names}"]
-    known := (list named: name) isNil ifTrue: [nil] ifFalse: [self.settings of: name]
-    known isNil ifTrue: [
-      self refuse: selector because: "there is no factory '{name take: 60}'; there are {names}"
-    ]
-    known
+    why := self.settings whyNoFactory: name
+    why isNil ifFalse: [self refuse: selector because: why]
+    (self.settings of: name) ifNil: [self.settings]
 
   /// The name that the factory has now which records call `recorded`. Nil without a list, or if it
   /// isn't on it.
@@ -293,7 +282,8 @@ typed Server subclass: Dispatcher
     said slot =:= #wanted ifTrue: [self.queue := (self.queue add: id) sort]
     number := said number
     (number notNil and: [number > self.adoptedNumber]) ifTrue: [self.adoptedNumber := number]
-    said isSignedOut ifTrue: [self.pauses := self.pauses signedOut: id of: said harness]
+    said isSignedOut
+      ifTrue: [self.pauses := self.pauses signedOut: id of: (self loginOf: id for: said harness)]
     said
 
   /// The tests of a sign-in that an earlier dispatcher had started. One that
@@ -305,8 +295,9 @@ typed Server subclass: Dispatcher
     waiting := retries reject: [:said | self.running includes: said taskId]
     granted ++ waiting do: [:said |
       {id, harness} := {said taskId, said harness}
-      paused := self.pauses signedOut: id of: harness
-      self.pauses := paused wants: id harness: harness retried: true
+      login := self loginOf: id for: harness
+      paused := self.pauses signedOut: id of: login
+      self.pauses := paused wants: id harness: login retried: true
       said signInRetry =:= #works ifTrue: [self signInWorks: id of: harness]
     ]
     nil
@@ -1322,14 +1313,14 @@ typed Server subclass: Dispatcher
       hint: why
     err
 
-  /// One line for each harness that gets no agent now, and what to do.
+  /// One line for each login with which no agent is started now, and what to do.
   signInProblems -> List(String) =>
     self.pauses harnesses collect: [:harness |
       waiting := self.queue count: [:id | self isBlocked: id by: harness]
       test := self.pauses testOf: harness
       next := test isNil
         ifTrue: [
-          "{AgentSignIn stepFor: harness}, then try again with one of the stuck tasks; the others follow"
+          "{AgentSignIn stepFor: (harness split: " ") first}, then try again with one of the stuck tasks; the others follow"
         ]
         ifFalse: ["task {test} is trying it now"]
       "nobody is signed in to {harness}, so no agent is started for it ({waiting} waiting): {next}"
@@ -1342,7 +1333,8 @@ typed Server subclass: Dispatcher
   /// the task to go on.
   wantSlot: id :: String harness: harness :: String retried: retried :: Boolean -> Nil =>
     self keep: id as: ((self entry: id) withHarness: harness)
-    self pausesNow: (self.pauses wants: id harness: harness retried: retried)
+    self
+      pausesNow: (self.pauses wants: id harness: (self loginOf: id for: harness) retried: retried)
     ((self isBlocked: id) or: [self waitsForCheck: id])
       ifTrue: [self.running := self.running reject: [:r | r =:= id]]
     ((self.queue includes: id) or: [self.running includes: id])
@@ -1381,30 +1373,45 @@ typed Server subclass: Dispatcher
     (self entry: id) harness =:= CheckStep slotName
 
   isBlocked: id :: String -> Boolean =>
-    self.pauses blocks: id harness: (self entry: id) harness
+    self.pauses blocks: id harness: (self loginOf: id for: (self entry: id) harness)
 
-  isBlocked: id :: String by: harness :: String -> Boolean =>
-    (self entry: id) harness =:= harness and: [self isBlocked: id]
+  isBlocked: id :: String by: login :: String -> Boolean =>
+    (self loginOf: id for: (self entry: id) harness) =:= login and: [self isBlocked: id]
+
+  /// With what an agent of `harness` signs in for the task `id`. The pauses go by that, so one
+  /// wrong key stops only the factories that use it.
+  loginOf: id :: String for: harness :: String -> String =>
+    self.settings factories isNil ifTrue: [^harness]
+    own := self.settings of: (self entry: id) factory
+    own isNil ifTrue: [harness] ifFalse: [own loginFor: harness]
 
   /// The task is about to be held, since nobody is signed in to `harness`.
   signedOut: id :: String of: harness :: String -> Nil =>
-    (self.pauses isPaused: harness)
-      ifFalse: [Logger warning: "nobody is signed in to {harness}: no new agent is started for it"]
-    self pausesNow: (self.pauses signedOut: id of: harness)
+    login := self loginOf: id for: harness
+    (self.pauses isPaused: login)
+      ifFalse: [Logger warning: "nobody is signed in to {login}: no new agent is started for it"]
+    self pausesNow: (self.pauses signedOut: id of: login)
 
   /// The model has answered the task's agent.
   signInWorks: id :: String of: harness :: String -> Nil =>
-    (self.pauses testOf: harness) =:= id ifFalse: [^nil]
-    self pausesNow: (self.pauses over: harness)
+    login := self loginOf: id for: harness
+    (self.pauses testOf: login) =:= id ifFalse: [^nil]
+    self pausesNow: (self.pauses over: login)
     self dispense
 
   /// Lets those go on that were waiting for a pause which is over.
   pausesNow: next :: SignInPauses -> Nil =>
     ended := self.pauses harnesses reject: [:harness | next isPaused: harness]
     self.pauses := next
-    ended do: [:harness |
-      Logger info: "agents are started for {harness} again"
-      self tellAll: [:task :: Task | task goOnAfterSignIn: harness!]
+    ended do: [:login |
+      Logger info: "agents are started for {login} again"
+      // A task looks itself whether it is held for that harness.
+      harness := (login split: " ") first
+      self idsUp do: [:id |
+        task := self actorOf: id
+        (task notNil and: [(self loginOf: id for: harness) =:= login])
+          ifTrue: [task goOnAfterSignIn: harness!]
+      ]
     ]
     nil
 
