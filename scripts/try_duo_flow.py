@@ -46,6 +46,8 @@ ERRORS = REFUSALS + ("invalid_token", "repository_empty", "branch_deleted", "ses
 # With these GitLab says that it has done nothing. After any other answer nobody knows.
 REFUSED = (400, 401, 403, 404, 405, 409, 422, 429)
 KEY_SHAPE = re.compile(r"[A-Za-z0-9_.\-]{16,512}\Z")
+# How GitLab's tokens begin, by its documentation of December 2026. Only a second net: the keys that
+# the script reads are masked whatever they look like.
 LOOKS_LIKE_KEY = re.compile(
     r"\bgl(?:pat|oas|dt|rtr?|cbt|ptt|ft|imt|agent|wt|soat|ffct)-[A-Za-z0-9_.\-]{8,}")
 SESSIONS = """query($id: AiDuoWorkflowsWorkflowID!) { duoWorkflowWorkflows(workflowId: $id) { nodes {
@@ -898,6 +900,11 @@ def arguments(argv):
     return parser.parse_args(argv)
 
 
+def no_more_ctrl_c():
+    """A second one would lose the list of what may still be running."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
 def main(argv):
     report = Report()
     # Before argparse, which would repeat a wrong argument.
@@ -914,20 +921,21 @@ def main(argv):
     try:
         Trial(report, base, path, options).run()
     except Stop as stop:
+        no_more_ctrl_c()
         report.say(str(stop))
         status = 1
     except KeyboardInterrupt:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        no_more_ctrl_c()
         report.say("\nYou have stopped the script. If it has started a session, that goes on: cancel it on its page.")
         status = 130
     except Exception as error:  # Its text could hold anything, also a key.
+        no_more_ctrl_c()
         trace = error.__traceback__
         while trace.tb_next:
             trace = trace.tb_next
         report.say(f"An error in the script: {type(error).__name__} in line {trace.tb_lineno}.")
         status = 1
-    # A second Ctrl-C would lose the list of what may still be running.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    no_more_ctrl_c()
     report.end()
     return status
 
