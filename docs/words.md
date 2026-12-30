@@ -16,6 +16,11 @@ them, so that you find one from the other.
 4. What is quoted from the definition looks quoted, and says *for the agent*.
 5. An error says what happened, and what to do now.
 6. Short words and short sentences. A label has at most three words where that is possible.
+7. Say what happened, what will happen, or what to do. If a sentence does none of these, take it out. No sentence sums up the one
+   before.
+8. Name the thing, such as *the stage* or *the key*, where *it* or *that* could be two things.
+9. Common words, as other developer tools use them: *fix*, not *mend* or *see to*; *continues automatically*, not *goes on by itself*;
+   *is not a pull request*, not *is no pull request*; *invalid*, *unknown*, *not found*, *rate limit*. Never *that stays so* or *decides nothing*.
 
 ## Things
 
@@ -31,8 +36,9 @@ them, so that you find one from the other.
 | step | what an agent does between two messages to it | `turn` |
 | try | one attempt at a stage | `attempt`, `round` |
 | question | what a task asks you | `gate` |
-| approval | the question at the end of a stage whether the task may go on; it is always asked | `approvals` |
-| check before starting, check before moving on | a command that has to pass | `entryChecks`, `exitChecks` |
+| entry check | a command that has to pass before the agent of a stage starts | `entryChecks` |
+| exit check | a command that has to pass when the work of a stage is done | `exitChecks` |
+| approval | the question at the end of a stage whether the task may go on; it is always asked. Other *questions* are asked only in some cases | `approvals`, `gate` without a condition |
 | passed on this commit before | a check that didn't run again, since nothing has changed since it passed | `CheckEnded` with that in `why` |
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
 | time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
@@ -40,7 +46,7 @@ them, so that you find one from the other.
 | result | how a stage ended | `verdict` |
 | working copy | the files that the agents of a task work on | `workspace` |
 | full log, entry | all that was recorded of a task, and one line of it | `journal`, record |
-| agent's log | what one agent did in one try of a stage, kept on disk until the task is deleted | `sessions` |
+| session | what one agent did in one try of a stage, kept on disk until the task is deleted. Not a *log*: that is only the full log | `sessions` |
 | token limit; tokens | what may be used; what was used | `budget` |
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
@@ -62,7 +68,7 @@ them, so that you find one from the other.
 | Waiting for your answer | it asks something | `gate` |
 | Stuck | it can't go on by itself | `held` |
 | Paused | you asked for it | `held`, with `stop` as `reached` |
-| Open review comments | an agent got the review comments of its pull request, and only you can resolve them on GitHub. It goes on by itself after that | `waiting`, with `pullTurn` |
+| Open review comments | an agent got the review comments of its pull request, and only you can resolve them on GitHub. The task then continues automatically | `waiting`, with `pullTurn` |
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it; *In progress* for the group | an agent or a check is running | `running` |
 | Waiting, and why | *Waiting for a free slot*, *Waiting for another check*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
@@ -97,7 +103,7 @@ A stage that is still to come says nothing. The others say *now*, *needs you* or
 | Send a test to all | to each phone that gets messages | `willow phone test` |
 | Remove | the phone gets no messages any more | |
 | Show 1 new question, Show 1 new task, Show what needs you, Show changes | puts what is new in its place, on Home and in the inbox | |
-| Show the next one | leaves a question that doesn't need you any more | |
+| Show the next one | leaves a question that no longer needs you | |
 | Show all | the whole of a text that is cut | |
 
 Three dots say that a page follows, on which nothing has happened yet.
@@ -107,9 +113,9 @@ Three dots say that a page follows, on which nothing has happened yet.
 *Right now* is the heading while an agent or a check is running, and *What was done last* between two of them. Above the log is *3 of 5 to-dos*,
 with *Now:* and the one under way, and *silent for 2 min* if nothing was heard of the agent. The buttons of the log are *To the newest*, *Larger* and *Smaller*. Where something isn't there it
 says why: *Older lines are gone*, *Lines are left out here*, and *a line is left out here: it may have a part of a secret in it*. This
-log is *the log on the page*; *full log* is only what is recorded of the task, and *the agent's log* what is kept of one agent.
+log is *the log on the page*; *full log* is only what is recorded of the task, and *the session* what is kept of one agent.
 
-While checks run, it says which one and what comes after them: *Checks before starting, 2 of 3: `just build` is running, for 1 min. The coder starts
+While checks run, it says which one and what comes after them: *Entry checks, 2 of 3: `just build` is running, for 1 min. The coder starts
 after them.* An agent's answer to the service is shown as what it means: *Goes on with build*, *Nothing more to do here*, *Asks you first*, *Accepts
 the result*, *Sends it back*, *Leaves it to you* and *Result: done*, with the reason below it. The JSON is only in the full log.
 
@@ -122,8 +128,9 @@ and `(several stages)`. The last column of *Tokens* is the *total*.
 
 ## The Setup page
 
-One stage or part is *selected*. Its panel has, in the order in which it happens, *Checks before starting*, *Instructions*, *Input*,
-*Parts*, *Output*, *Checks before moving on*, *Waits for*, *Asks you*, and *Results* or *Next*. A stage with parts is *led by* an agent.
+One stage or part is *selected*. Its panel has, in this order, *Entry checks*, *Instructions*, *Input*,
+*Parts*, *Output*, *Questions*, *Exit checks*, *Waits for*, *Approval*, and *Results* or *Next*. Beside a label stands when its part
+happens, or who does it. *Questions* says so too if they are asked after the exit checks. A stage with parts is *led by* an agent.
 A box says *problem* if the permissions don't allow what its stage does. On a phone, *all* selects the stage around the parts.
 
 ## Commands that an agent was not allowed to run
@@ -142,7 +149,7 @@ is as in the JSON.
 ## Home
 
 The heading is *1 thing needs you*, *Nothing needs you* or *No tasks yet*. A question that was answered elsewhere
-while you look at it, here or in the inbox, says *Doesn't need you any more*. What the first task needs has the words of `willow check`.
+while you look at it, here or in the inbox, says *No longer needs you*. What the first task needs has the words of `willow check`.
 
 ## The inbox
 
