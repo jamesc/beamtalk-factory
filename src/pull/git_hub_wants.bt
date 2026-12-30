@@ -1,0 +1,94 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubWants — what GitHub still wants before it lets a pull request be merged; see `HostWants`.
+///
+/// `reviewDecision` says whether the approvals are enough, whoever may give them. How many it takes
+/// is only in rulesets that the token can read, not in the older protection of a branch.
+///
+/// GitHub doesn't say which rule blocks a merge, only that one does. If that is an approval, it is
+/// not said twice.
+typed Value subclass: GitHubWants
+  field: api :: ForgeApi
+  field: token :: String
+
+  class question -> String =>
+    "query($owner: String!, $name: String!, $number: Int!) \{ repository(owner: $owner, name: $name) \{ pullRequest(number: $number) \{ isDraft isInMergeQueue reviewDecision mergeStateStatus baseRefName latestOpinionatedReviews(first: 100, writersOnly: true) \{ nodes \{ state } } } } }"
+
+  of: repository :: String number: number :: Integer -> HostWants =>
+    #(owner, name) := repository split: "/"
+    values := #{"owner" => owner, "name" => name, "number" => number}
+    data := (self.api query: GitHubWants question with: values token: self.token) unwrap
+    pull := ForgeJson at: #("repository", "pullRequest") in: data
+    base := ForgeJson text: "baseRefName" in: pull
+    base isEmpty ifTrue: [self.api unreadable unwrap]
+    asker := GitHubReader api: self.api token: self.token
+    {rules, _} := asker rulesFor: base in: "/repos/{repository}" seen: SeenAnswers new
+    needed := self neededBy: rules
+    given := ((ForgeJson listAt: #("latestOpinionatedReviews", "nodes") in: pull)
+      select: [:r :: JsonValue | (ForgeJson text: "state" in: r) =:= "APPROVED"]
+    ) size
+    decision := ForgeJson text: "reviewDecision" in: pull
+    lacks := decision =:= "REVIEW_REQUIRED" or: [
+      needed match: [
+        n :: Integer -> decision =/= "APPROVED" and: [given < n];
+        _ -> false
+      ]
+    ]
+    HostWants new: #{
+      #lacksApproval => lacks,
+      #needed => needed,
+      #given => given,
+      #rules => (self rulesIn: pull decision: decision lacksApproval: lacks)
+    }
+
+  /// The most that a ruleset wants, or nil if none says it.
+  neededBy: rules :: List(JsonValue) -> Integer | Nil =>
+    counts := rules flatMap: [:rule :: JsonValue |
+      rule match: [
+        #{
+          "type" => "pull_request",
+          "parameters" => #{"required_approving_review_count" => n :: Integer}
+        } -> #(n);
+        _ -> #()
+      ]
+    ]
+    counts isEmpty ifTrue: [^nil]
+    most := 0
+    counts do: [:n :: Integer | n > most ifTrue: [most := n]]
+    most
+
+  rulesIn: pull :: JsonValue
+      decision: decision :: String
+      lacksApproval: lacks :: Boolean -> List(HostRule) =>
+    isDraft := (ForgeJson at: #("isDraft") in: pull) =:= true
+    isQueued := (ForgeJson at: #("isInMergeQueue") in: pull) =:= true
+    asks := decision =:= "CHANGES_REQUESTED"
+    found :: List(HostRule) := #()
+    isDraft ifTrue: [found := found add: (HostRule what: "it is a draft" isForPerson: true)]
+    asks ifTrue: [
+      found := found add: (HostRule what: "a reviewer has asked for changes" isForPerson: true)
+    ]
+    isQueued
+      ifTrue: [found := found add: (HostRule what: "it is in the merge queue" isForPerson: false)]
+    (ForgeJson text: "mergeStateStatus" in: pull) match: [
+      "BEHIND" ->
+        found := found
+          add: (HostRule what: "its branch lacks commits of the target branch" isForPerson: true);
+      "DIRTY" ->
+        found := found
+          add: (HostRule what: "it is in conflict with its target branch" isForPerson: true);
+      "UNKNOWN" ->
+        found := found
+          add: (HostRule what: "GitHub still works out whether it can be merged" isForPerson: false
+          );
+      "BLOCKED" ->
+        (lacks or: [found isNotEmpty]) ifFalse: [
+          found := found add: (HostRule
+            what: "a rule of the repository blocks the merge, and GitHub doesn't say which one"
+            isForPerson: true
+          )
+        ];
+      _ -> nil
+    ]
+    found
