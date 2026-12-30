@@ -38,7 +38,7 @@ NodeTestCase subclass: TrackerTaskTest
   answerTo: prompt =>
     has := [:text | prompt includesSubstring: text]
     (has value: "larger task: `look`") ifTrue: [
-      json := "\{""issue"": ""ENG-7"", ""seenStatus"": ""Backlog"", ""status"": ""In Progress"", ""seenLabels"": [""old""], ""addLabels"": [""bug""]}"
+      json := "\{""issue"": ""ENG-7"", ""seenStatus"": ""Backlog"", ""status"": ""In Progress"", ""seenLabels"": [""old""], ""addLabels"": [""bug""], ""priority"": ""High""}"
       ^{#says, "Seen.\n```issue\n{json}\n```"}
     ]
     (has value: "larger task: `plan`") ifTrue: [^{#says, "Do it with planted-5512, @ann."}]
@@ -47,13 +47,19 @@ NodeTestCase subclass: TrackerTaskTest
   sessions =>
     #(#{#answers => [:prompt | self answerTo: prompt], #resumes => true, #repeats => true})
 
+  entry =>
+    TrackerPermission new: #{
+      #token => "FACTORY_TEST_TRACKER_KEY",
+      #team => "ENG",
+      #setsPriority => true,
+      #assignee => "ann@acme.example"
+    }
+
   tweak: s =>
     FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
     TaskFixture write: "stub" of: "helper" in: s root
     TaskFixture write: "factory-tracker" of: "clerk" in: s root
-    entry := self.isAllowed
-      ifTrue: [TrackerPermission token: "FACTORY_TEST_TRACKER_KEY" team: "ENG"]
-      ifFalse: [nil]
+    entry := self.isAllowed ifTrue: [self entry] ifFalse: [nil]
     s withTracker: (FakeTracker book: self.book)
       |> withTrackerWaits: #(1)
       |> withPermissions: (s permissions withTracker: entry)
@@ -111,7 +117,7 @@ NodeTestCase subclass: TrackerTaskTest
 
   /// The service dies after the comment was written and before the journal has it.
   testAfterARestartThereIsStillOneComment =>
-    self.book faults: #(nil, nil, nil, #hangs)
+    self.book faults: #(nil, nil, nil, nil, nil, #hangs)
     fx := self start
     id := self answered: fx
     fx until: [self.book writes includes: "comment"]
@@ -123,8 +129,26 @@ NodeTestCase subclass: TrackerTaskTest
     note := (self outputs: again of: id) at: "note"
     self assert: (note includesKey: "comment")
 
+  /// The service dies after the issue was changed and before it was read again.
+  testAfterARestartBetweenWritingAndReading =>
+    // Looking at the issue, asking for the person, the change, and reading again.
+    self.book faults: #(nil, nil, #hangs)
+    fx := self start
+    id := self answered: fx
+    fx until: [self.book writes includes: "change"]
+    fx die
+    again := fx revivedWith: self sessions tweak: [:s | self tweak: s]
+    self.holder keep: again
+    again loaded awaitClosed: id
+    self assert: self.book writes equals: #("change", "comment")
+    now := self.book issue: "m"
+    self assert: {now priority, now assignee} equals: {"High", "Ann"}
+    record := (self outputs: again of: id) at: "record"
+    self assert: ((record at: "issue") at: "failed") equals: #()
+    self assert: ((record at: "text") includesSubstring: "the priority is High already")
+
   testAWriterThatIsKilledIsStartedAgain =>
-    self.book faults: #(nil, nil, nil, #hangs)
+    self.book faults: #(nil, nil, nil, nil, nil, #hangs)
     fx := self start
     id := self answered: fx
     fx until: [self.book writes includes: "comment"]
@@ -141,11 +165,18 @@ NodeTestCase subclass: TrackerTaskTest
     fx until: [(fx phaseOf: id) =:= #gate]
     OlderShape
       in: (fx taskFor: id)
-      without: #{#Task => #(#work, #trackerFailures), #BlueprintWalk => #(#misread, #comment)}
+      without: #{
+        #Task => #(#work, #trackerFailures),
+        #BlueprintWalk => #(#misread, #comment),
+        #TrackerPermission => #(#setsPriority, #assignee)
+      }
     self assert: (fx phaseOf: id) equals: #gate
     self answer: "no" to: id in: fx
     fx awaitClosed: id
     self assert: self.book writes equals: #("change", "comment")
+    // The permissions of that build allowed neither.
+    now := self.book issue: "m"
+    self assert: {now priority, now assignee} equals: {nil, nil}
 
   /// A task whose own blueprint is from before doesn't say what the worker writes, who was an
   /// agent then. So nothing is written, and the task goes on.

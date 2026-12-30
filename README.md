@@ -431,7 +431,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   with the same variables. Open tasks continue. One that was stuck in between needs a
   retry.
 - **Going back to an older build.** One from before [`keys` and `reads`](#what-the-definition-may-use) doesn't start with these
-  in the permissions file: take them out first. Files of tasks with a blueprint have format 2.
+  in the permissions file: take them out first. One from before `keys` with a colon needs them as a list. Files of tasks with a blueprint have format 2.
   A build from before blueprints doesn't start with one in the full log
   directory: finish or cancel those tasks, and move their files away first. Files of
   tasks that wait or have waited for others have format 3, and the same goes for those
@@ -1243,7 +1243,10 @@ goes on working:
       worker: planner
       prompt: Find out what has to change and how to test it. Change nothing.
       gates:
-        decide: {when: Only the owner can decide something., prompt: The plan needs a decision from you.}
+        decide:
+          when: Only the owner can decide something.
+          prompt: The plan needs a decision from you.
+          outputs: The decision, or that the owner doesn't want it.
       to:
         - {stage: end, when: The owner doesn't want it.}
         - {stage: build, when: The plan can be carried out as it is.}
@@ -1269,6 +1272,39 @@ goes on working:
               checks:                               # what `exitChecks` would have
                 - {run: just ci, in: my-app}
 ```
+
+<a id="older-form"></a>
+**If your definition has this form,** you don't have to do anything. To change it to the newer one, update Willow first, as an older one refuses the new keys. Then
+rewrite one stage after the other: a stage can't mix both forms, but the stages of a definition can differ. `willow check --definition <folder>` says what is wrong,
+without using it. Open tasks keep the stages that they began with. The two stages above in the newer form:
+
+```yaml
+    plan:
+      worker: planner
+      prompt: Find out what has to change and how to test it. Change nothing.
+      gates:
+        decide:
+          when: Only the owner can decide something.
+          prompt: The plan needs a decision from you.
+          outputs: The decision, or that the owner doesn't want it.
+      to:
+        - {stage: build, when: The plan can be carried out as it is., x-willow: {result: ready}}
+        - {stage: end, when: The owner doesn't want it., x-willow: {result: dropped, onlyAfter: decide}}
+      x-willow:
+        checkAs: plan
+        foremanAlsoChecks: Does the plan name the tests?
+    build:
+      worker: coder
+      prompt: Carry out the plan and commit it.
+      to:
+        - {stage: push, when: The plan is carried out and committed., x-willow: {result: done}}
+      x-willow:
+        checkAs: commits
+        exitChecks:
+          - {run: just ci, in: my-app}
+```
+
+The verdict `undecided` is gone: each question with `when` is one that the agent can ask. [The table of the older names](docs/definition.md#the-older-form) has the rest.
 
 - **What the agent gets:** the form of its answer, and the issue as the tracker has it now, if the definition has a stage that
   [writes to the issue](#writing-to-the-tasks-issue) and the text of the task names one. An answer that can't be read goes back to it
@@ -1463,8 +1499,11 @@ has them. Look through them before you add them. The file is read when the servi
 
 - **`keys`** is for each name of a variable in the definition: under `secrets`, for the login of an agent program, for a runner or a webhook, as
   `${NAME}` in `mcpServers`, and in `allowedEnvVars` of a hook in a skill or a plugin. That includes `CLAUDE_CODE_OAUTH_TOKEN`, which Claude Code has
-  without a word in the definition: list it only if the definition names it. Names are compared exactly. In `mcpServers`, write
+  without a word in the definition: in a list, name it only if the definition does. Names are compared exactly. In `mcpServers`, write
   `${NAME}` or `${NAME:-default}`: with other `$` or braces around it the definition is refused, as a second name could come out of it.
+- **A key can be in a variable of another name.** Write `keys: {LINEAR_API_KEY: APP_LINEAR_READ}`: the definition and its agents say
+  `LINEAR_API_KEY`, and the service takes it from `APP_LINEAR_READ`, written in capital letters. What the variable `LINEAR_API_KEY` has, they don't get. Keys that keep their name
+  stand there twice, as in `NPM_TOKEN: NPM_TOKEN`. With `CLAUDE_CODE_OAUTH_TOKEN: APP_CLAUDE` all agents of Claude Code sign in with `APP_CLAUDE`, and none starts while that isn't set.
 - **`reads`** is for the repositories of tasks, and for those that [skills](#skills-from-other-repositories) and [plugins](#plugins-for-claude-code) come
   from. One on GitHub is `<owner>/<name>`, any other `<host>:<path>`. What isn't listed isn't fetched, and isn't used from an earlier time either.
 - **With any other name the definition is refused.** `status` says which name it is and where it stands. No new task starts, and
@@ -1473,7 +1512,8 @@ has them. Look through them before you add them. The file is read when the servi
 - **The tokens for pushing and for issues** can't be named by a definition, with or without the list, and can't be in `keys`.
 - **It holds what is named, and is no wall.** A program that the definition starts, or that an agent may run, can still read
   the environment of the service and use its git login.
-- **An older build** doesn't know the two lists and doesn't start with them. Take them out before you go back.
+- **An older build** doesn't know the two lists and doesn't start with them. Take them out before you go back. One that knows them may still not know
+  `keys` with a colon, and then doesn't start either.
 
 #### Only reading
 
@@ -1968,6 +2008,8 @@ issues:
   linear:
     token: LINEAR_WRITE_KEY     # the variable that holds the key
     team: ENG                   # only issues of this team
+    setPriority: true           # optional: it may set the priority that an agent proposes
+    assignee: ann@acme.example  # optional: who gets an issue that nobody has
 ```
 
 Create the key in Linear's settings, under *Security & access*, for this one team, with the permissions to read
@@ -1984,8 +2026,13 @@ shows only with the first task.
 - **What you change stays.** The agent says which status and labels it has seen. If they are others when the service comes to write,
   yours stay and the task says so. On a closed issue nothing is changed at all.
 - **Status and labels** by their names in Linear. The service only sets a status of the kinds backlog, unstarted and
-  started: it finishes and cancels nothing that way. It creates no labels. Title, description, assignee
+  started: it finishes and cancels nothing that way. It creates no labels. Title, description
   and everything else it can't change at all.
+- **The priority** only with `setPriority: true`, and only on an issue that has none. An agent proposes it. If it would change
+  one that is set, it says so in its message, and the priority stays.
+- **The assignee** only if `assignee` names a person, by mail address or by name as in Linear, and only on an issue that nobody has. An
+  agent can't propose one. A duplicate gets neither a priority nor an assignee.
+- **What Linear didn't take** is said. After a change the service reads the issue again and compares.
 - **A duplicate** is marked, and so closed, only after your yes at the gate: `yes`, `approved` or an answer that the gate
   lists and that begins with yes. The question says which issue is meant. After `ok` or `yes, but …` it asks for a clear answer.
 - **One comment for each task** has the plan word for word, and what people answered at the gates after it. If the task is planned again,
@@ -2680,7 +2727,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
-| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
+| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"now": true}` [ends what runs](#pausing-at-once) and pauses it there. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
 | `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a stuck or paused task back](#going-back-to-a-stage) to one of the stages in its `backTo` |

@@ -209,6 +209,10 @@ takes the newest factory and the newest definition from `main`:
 3. It updates the tools: those that Beamtalk's `just ci-changed` needs, Claude Code and Codex.
 4. It takes the new definition, last, since that can need the newer factory. If the factory refuses it, the one before stays.
 
+**If you use a definition of your own** and its stages have `result: verdicts:`, that is the older form. It goes on working, and `update` takes it as it is.
+[The README shows the same stages in both forms](../README.md#older-form). Change it only after an `update` of the factory, as an older one refuses the new keys.
+Beamtalk's own definition needs nothing from you: `update` brings the new one.
+
 If the definition's example for the permissions has changed, it says so. Yours are never touched. If yours lack the two
 lines `keys` and `reads`, add them: `sudo willow-server check` shows them, ready to copy.
 
@@ -218,6 +222,7 @@ sudo willow-server back
 
 goes back to what ran before, first the definition and then the factory. Once more goes forward again. The tools stay as they are. Three states are kept.
 If the older factory is from before `keys` and `reads` in the permissions, take these two out of `/etc/willow/permissions.yaml` first.
+If it is from before `keys` with a colon (`LINEAR_API_KEY: APP_LINEAR_READ`), write `keys` as a list first, and give the variables the names in it.
 If a task has records that the older factory doesn't know, that one doesn't start, and the newer one runs on: see "Going back to an older build" under
 [Running](../README.md#running). To stay on a version, put `FACTORY_REF=<commit>` or `DEFINITION_REF=<commit>` in `/etc/willow/server.conf`.
 

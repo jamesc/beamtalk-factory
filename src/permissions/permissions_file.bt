@@ -41,7 +41,7 @@
 ///   weekly-review:
 ///     tokens: 3M
 /// variables: [CARGO_BUILD_JOBS]
-/// keys: [LINEAR_API_KEY]
+/// keys: {LINEAR_API_KEY: APP_LINEAR_READ}
 /// reads: [acme/skills]
 /// ```
 ///
@@ -50,7 +50,8 @@
 /// are, see `CodeForgesSection`. Neither is `issues` about agents, by which it writes to those of
 /// one team, see `TrackerPermission`. `automations` names those that may start tasks, see
 /// `AutomationsSection`. `variables` names those of the service that its checks and setup commands
-/// get. `keys` names those that the definition may name, and `reads` the repositories that it may
+/// get. `keys` names those that the definition may name, each with the variable that it is in, or
+/// only the names if that is the same, and `reads` the repositories that it may
 /// have fetched besides those of `push`; `[]` is for none, and without the key any may be, see
 /// `DefinitionNeeds`. Every key may be left out. Whatever is not understood is a
 /// problem, and none is passed over: a key that is ignored could be one that was meant to narrow
@@ -75,6 +76,12 @@ typed Object subclass: PermissionsFile
   class read: path :: String
       outside: forbidden :: Dictionary(String, String)
       unfinished: unfinished :: Boolean -> Result(AgentPermissions, List(String)) =>
+    (self textOf: path outside: forbidden)
+      andThen: [:text :: String | self parse: text unfinished: unfinished]
+
+  /// The file as it is, or why it can't be trusted or read.
+  class textOf: path :: String
+      outside: forbidden :: Dictionary(String, String) -> Result(String, List(String)) =>
     inside := forbidden keys sort select: [:what | TruePath is: path in: (forbidden at: what)]
     inside isEmpty ifFalse: [
       ^Result error: (inside collect: [:what |
@@ -90,9 +97,14 @@ typed Object subclass: PermissionsFile
       )
     ]
     (File readAll: path) match: [
-      Result ok: text -> self parse: text unfinished: unfinished;
+      Result ok: text -> Result ok: text;
       Result error: e -> Result error: #(self whyUnreadable: (TruePath of: path) kind: e kind)
     ]
+
+  /// The keys of the file, not looked at yet.
+  class mapIn: path :: String
+      outside: forbidden :: Dictionary(String, String) -> Result(Dictionary, List(String)) =>
+    (self textOf: path outside: forbidden) andThen: [:text :: String | self mapOf: text]
 
   class whyUnreadable: path :: String kind: kind :: Symbol -> String =>
     (File isDirectory: path) ifTrue: [^"{path} is a directory; name the file in it"]
@@ -141,9 +153,12 @@ typed Object subclass: PermissionsFile
 
   class parse: text :: String
       unfinished: unfinished :: Boolean -> Result(AgentPermissions, List(String)) =>
+    (self mapOf: text) andThen: [:map :: Dictionary | self from: map unfinished: unfinished]
+
+  class mapOf: text :: String -> Result(Dictionary, List(String)) =>
     // An empty file is most likely one that was not finished.
     (YamlFile parse: text path: "permissions" lineOffset: 0 allowEmpty: false) match: [
-      Result ok: map -> self from: map unfinished: unfinished;
+      Result ok: map -> Result ok: map;
       Result error: errors -> Result error: (errors collect: [:e :: LoadError | self lineFor: e])
     ]
 
@@ -254,8 +269,13 @@ typed Object subclass: PermissionsFile
         add: "'variables' names a token of 'push' or 'issues', which only the service may have"
     ]
     keys :: List(String) | Nil := nil
+    keyVariables := KeyVariables new
     (self keysIn: map without: tokens) match: [
-      Result ok: found -> keys := found;
+      Result ok: nil -> nil;
+      Result ok: found :: Dictionary -> [
+        keys := found keys asList sort
+        keyVariables := KeyVariables of: found
+      ] value;
       Result error: found -> problems := problems ++ found
     ]
     reads :: List(String) | Nil := nil
@@ -267,6 +287,7 @@ typed Object subclass: PermissionsFile
     Result ok: (AgentPermissions new: #{
       #variables => variables,
       #keys => keys,
+      #keyVariables => keyVariables,
       #reads => reads,
       #default => default,
       #workers => workers,
@@ -288,26 +309,52 @@ typed Object subclass: PermissionsFile
       _ -> nil
     ]
 
-  /// What a definition may name, or nil if the file doesn't say. A key without a value is a
-  /// problem, as it may have been meant for none.
+  /// What a definition may name, each with the variable that it is in, or nil if the file doesn't
+  /// say. A key without a value is a problem, as it may have been meant for none.
   class keysIn: map :: Dictionary
-      without: tokens :: List(String) -> Result(List(String) | Nil, List(String)) =>
+      without: tokens :: List(String) -> Result(Dictionary(String, String) | Nil, List(String)) =>
     (map includesKey: "keys") ifFalse: [^Result ok: nil]
-    names := self variablesIn: #{"variables" => (map at: "keys")}
-    names isNil ifTrue: [
-      ^Result error: #(
-        "'keys' must be a list of names of variables, such as LINEAR_API_KEY, without their values, or [] for none"
-      )
+    given := map at: "keys"
+    found := given match: [
+      d :: Dictionary -> [
+        (self areKeys: d) ifFalse: [
+          ^Result error: #(
+            "'keys' with a colon must have the name of a variable on both sides, the right one in capital letters, such as LINEAR_API_KEY: APP_LINEAR_READ, without its value"
+          )
+        ]
+        d
+      ] value;
+      _ -> [
+        names := self variablesIn: #{"variables" => given}
+        names isNil ifTrue: [
+          ^Result error: #(
+            "'keys' must be a list of names of variables, such as LINEAR_API_KEY, without their values, or [] for none"
+          )
+        ]
+        names inject: #{} into: [:acc :name | acc at: name put: name]
+      ] value
     ]
-    (names anySatisfy: [:name | tokens includes: name]) ifTrue: [
+    all := found keys asList ++ found values asList
+    (all anySatisfy: [:name | tokens includes: name]) ifTrue: [
       ^Result error: #(
         "'keys' names a token of 'push' or 'issues', which only the service may have"
       )
     ]
-    (names includes: PhoneKey variable) ifTrue: [
+    (all includes: PhoneKey variable) ifTrue: [
       ^Result error: #("'keys' names {PhoneKey variable}, which only the service may have")
     ]
-    Result ok: names unique
+    Result ok: found
+
+  /// On the right somebody may have written the key itself, which is in capital letters rarely.
+  class areKeys: found :: Dictionary -> Boolean =>
+    found keys asList allSatisfy: [:name :: Object |
+      (self isVariable: name) and: [
+        (found at: name) match: [
+          s :: String -> (s matchesRegex: "^[A-Z][A-Z0-9_]*\\z") and: [(Redaction isToken: s) not];
+          _ -> false
+        ]
+      ]
+    ]
 
   /// The repositories that a definition may have fetched, or nil if the file doesn't say.
   class readsIn: map :: Dictionary -> Result(List(String) | Nil, List(String)) =>
@@ -422,7 +469,10 @@ typed Object subclass: PermissionsFile
       _ -> ^Result error: #("'linear' of 'issues' must be a map with the keys 'token' and 'team'")
     ]
     place := "issues 'linear'"
-    problems := self strangeKeysIn: entry known: #("token", "team") at: place
+    problems := self
+      strangeKeysIn: entry
+      known: #("token", "team", "setPriority", "assignee")
+      at: place
     token := (entry at: "token" ifAbsent: [nil]) match: [
       s :: String -> (SecretResolver isName: s) ifTrue: [s] ifFalse: [""];
       _ -> ""
@@ -436,9 +486,35 @@ typed Object subclass: PermissionsFile
       problems := problems
         add: "the 'team' of {place} must be the key of a team, such as ENG for the issue ENG-7"
     ]
-    problems isEmpty
-      ifTrue: [Result ok: (TrackerPermission token: token team: team uppercase)]
-      ifFalse: [Result error: problems]
+    sets := (entry at: "setPriority" ifAbsent: [false]) match: [
+      b :: Boolean -> b;
+      _ -> nil
+    ]
+    sets isNil
+      ifTrue: [problems := problems add: "the 'setPriority' of {place} must be true or false"]
+    given := entry at: "assignee" ifAbsent: [nil]
+    assignee := given match: [
+      s :: String -> s trim;
+      _ -> nil
+    ]
+    ((entry includesKey: "assignee") and: [assignee isNil or: [(self isPerson: assignee) not]])
+      ifTrue: [
+        problems := problems
+          add: "the 'assignee' of {place} must be the mail address or the name of one person there"
+      ]
+    (problems isNotEmpty or: [sets isNil]) ifTrue: [^Result error: problems]
+    Result ok: (TrackerPermission new: #{
+      #token => token,
+      #team => team uppercase,
+      #setsPriority => sets,
+      #assignee => assignee
+    }
+    )
+
+  /// One line without anything that no name has.
+  class isPerson: text :: String -> Boolean =>
+    text isNotEmpty
+      and: [text size <= 200 and: [(text matchesRegex: "[\\p\{C}\\p\{Zl}\\p\{Zp}]") not]]
 
   /// `token` is "" if what is there is no name. That is most likely the token itself, so it isn't
   /// quoted.
