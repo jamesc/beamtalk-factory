@@ -1,0 +1,103 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// RefusalNotes — what the agents of one task were not allowed, from its journal, and which of it
+/// their stage needed.
+///
+/// No record says that an agent needed something. So this goes by what it says at the end of its
+/// turn: a sentence that names the command and that it isn't allowed. Agents are refused many
+/// things and go on without them, so all others count for nothing.
+///
+/// ## Examples
+/// ```beamtalk
+/// RefusalNotes new needed    // => #()
+/// ```
+typed Value subclass: RefusalNotes
+  field: refusals :: List(Refusal) = #()
+  /// How many of them are from before the stage of now. Whether that is done isn't known yet.
+  field: settled :: Integer = 0
+  /// Refused calls that the journal only counted.
+  field: uncounted :: Integer = 0
+  /// The permission level of each run, by its id, if that was recorded.
+  field: levels :: Dictionary(String, String) = #{}
+
+  /// Of the last visit of each stage.
+  needed -> List(Refusal) => self.refusals select: [:r :: Refusal | r needed]
+
+  neededIn: stage :: String -> List(Refusal) =>
+    self needed select: [:r :: Refusal | r stage =:= stage]
+
+  /// Those of the stage of now, or of the last one if none has begun since.
+  current -> List(Refusal) => self.refusals drop: self.settled
+
+  /// `state` is that of the task after `event`.
+  applying: event :: JournalEvent to: state :: TaskState -> RefusalNotes =>
+    event kind match: [
+      #RunStarted -> event level match: [
+        level :: String ->
+          self withLevels: (self.levels at: (self textAt: "runId" in: event) put: level);
+        _ -> self
+      ];
+      #RunTurnCompleted -> self turn: event in: state;
+      #StageEntered -> self entered: (self textAt: "stage" in: event);
+      #StageCompleted -> self settledAs: true;
+      #TaskCompleted -> self settledAs: true;
+      _ -> self
+    ]
+
+  textAt: key :: String in: event :: JournalEvent -> String =>
+    (event data at: key ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+
+  /// On another visit it may be allowed what it needs.
+  entered: stage :: String -> RefusalNotes =>
+    all := self.refusals collect: [:r :: Refusal |
+      (r needed and: [r stage =:= stage]) ifTrue: [r withNeeded: false] ifFalse: [r]
+    ]
+    self withRefusals: all |> withSettled: all size
+
+  turn: event :: JournalEvent in: state :: TaskState -> RefusalNotes =>
+    calls := RefusedCalls fromJson: (event data at: "refused" ifAbsent: [nil])
+    runId := self textAt: "runId" in: event
+    found := state runs at: runId ifAbsent: [nil]
+    run := found ifNil: [RecordedRun new]
+    named := self textAt: "stage" in: event
+    // A task without a blueprint doesn't say.
+    stage := named isEmpty ifTrue: [state stage ifNil: [""]] ifFalse: [named]
+    more := calls counted collect: [:each |
+      {tool, what, times} := each
+      Refusal new: #{
+        #tool => tool,
+        #what => what,
+        #times => times,
+        #stage => stage,
+        #worker => run worker,
+        #backend => run backend,
+        #level => (self.levels at: runId ifAbsent: [nil]),
+        #workspace => (run workspace ifNil: [""]),
+        #record => event eventId
+      }
+    ]
+    all := self.refusals ++ more
+    all isEmpty ifTrue: [^self withUncounted: self.uncounted + calls others]
+    said := Refusal complaintsIn: (self textAt: "text" in: event)
+    marked := said isEmpty
+      ifTrue: [all]
+      ifFalse: [
+        (all take: self.settled)
+          ++ ((all drop: self.settled) collect: [:r :: Refusal |
+            (r stage =:= stage and: [r isNamedInOne: said])
+              ifTrue: [r withNeeded: true]
+              ifFalse: [r]
+          ]
+          )
+      ]
+    self withRefusals: marked |> withUncounted: self.uncounted + calls others
+
+  /// The stage in which the last ones were refused is over.
+  settledAs: isDone :: Boolean -> RefusalNotes =>
+    old := self.refusals take: self.settled
+    new := self current collect: [:r :: Refusal | r withWentOn: isDone]
+    self withRefusals: old ++ new |> withSettled: self.refusals size
