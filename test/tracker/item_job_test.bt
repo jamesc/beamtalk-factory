@@ -1,0 +1,258 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What an `ItemJob` writes to a server that stands in for GitLab, and what it says of it.
+NodeTestCase subclass: ItemJobTest
+  field: book = nil
+
+  setUp =>
+    System setEnv: GitLabItemPages variable value: GitLabServer token
+    self.book := ItemBook spawn
+    self
+
+  tearDown =>
+    self.book stop
+    self
+
+  task => "0199aaaa-0000-7000-8000-000000000001"
+
+  stepAt: lab =>
+    values := #{"A_KEY" => "planted-5512"}
+    ItemStep new: #{
+      #lab => lab,
+      #path => "acme/app",
+      #permission => (ItemPermission new: #{#token => GitLabItemPages variable}),
+      #task => self task,
+      #mask => (LocalRunner new: #{#root => "/tmp", #secrets => (SecretEnv from: values)}),
+      #places => #({"/srv/willow/work/t1", "."}, {"/srv/willow", "(a directory of the service)"}),
+      #waits => #(1, 1)
+    }
+
+  /// Runs each of `orders`, and answers `{item, outputs}` of each.
+  run: orders =>
+    {all, _} := GitLabServer
+      with: (ItemBook pagesOf: self.book)
+      do: [:lab |
+        orders collect: [:order |
+          job := ItemJob spawn
+          {#written, item, outputs} := job run: (self stepAt: lab) order: order
+          {item, outputs at: "issue"}
+        ]
+      ]
+    all
+
+  create: more =>
+    WriteItem new: (#{
+      #stage => "triage",
+      #what => #create,
+      #project => "gitlab.example.com:acme/app",
+      #title => "Export as CSV",
+      #text => "The list of books as CSV."
+    } merge: more
+    )
+
+  plan: text => self plan: text decisions: #()
+
+  plan: text decisions: all =>
+    WriteItem new: #{
+      #stage => "plan",
+      #what => #plan,
+      #project => "gitlab.example.com:acme/app",
+      #item => "gitlab.example.com:acme/app#58",
+      #text => text,
+      #decisions => all
+    }
+
+  said: key of: answer =>
+    {_, issue} := answer
+    issue at: key
+
+  testAWorkItemIsCreatedOnce =>
+    #(first, again) := self run: #(self create: #{}, self create: #{})
+    {name, issue} := first
+    self assert: name equals: "gitlab.example.com:acme/app#59"
+    self assert: ((issue at: "url") endsWith: "/acme/app/-/issues/59")
+    self assert: (issue at: "written") equals: #("created the work item")
+    {same, _} := again
+    self assert: same equals: name
+    self assert: self.book writes equals: #("create")
+    item := self.book items at: 59
+    self assert: (item at: "title") equals: "Export as CSV"
+    self assert: ((item at: "description") startsWith: "The list of books as CSV.")
+
+  /// GitLab has created it, and nobody hears of it. The job looks before it tries again.
+  testALostAnswerMakesNoSecondOne =>
+    self.book faults: #(#lost)
+    #(answer) := self run: #(self create: #{})
+    {name, issue} := answer
+    self assert: name equals: "gitlab.example.com:acme/app#59"
+    self assert: (issue at: "failed") equals: #()
+    self assert: self.book writes equals: #("create")
+
+  testAServerThatIsDownForAWhile =>
+    self.book faults: #(#down, #down)
+    #(answer) := self run: #(self create: #{})
+    {name, _} := answer
+    self assert: name equals: "gitlab.example.com:acme/app#59"
+    self.book faults: #(#down, #down, #down)
+    #(other) := self run: #(self plan: "Plan A")
+    self assert: (self said: "written" of: other) equals: #()
+    self assert: ((self said: "unsure" of: other) first startsWith: "whether the plan was saved: ")
+
+  testAKeyThatMayNotCreate =>
+    self.book faults: #(#refused)
+    #(answer) := self run: #(self create: #{})
+    {name, issue} := answer
+    self assert: name equals: nil
+    self assert: ((issue at: "failed") first startsWith: "no work item was created: ")
+    self deny: ((issue at: "failed") first includesSubstring: GitLabServer token)
+
+  testOneThatAsksForTheSameIsTaken =>
+    #(answer) := self run: #(self create: #{#same => "#58"})
+    {name, issue} := answer
+    self assert: name equals: "gitlab.example.com:acme/app#58"
+    self assert: (issue at: "written") equals: #("takes this work item, as it asks for the same")
+    self assert: self.book writes equals: #()
+
+  /// One of another project, one that isn't there, one that is closed, and words.
+  testWhatCanNotBeTaken =>
+    self.book close: 58
+    #("gitlab.example.com:acme/other#58", "#77", "#58", "the one of last week", "!58") do: [:same |
+      own := ItemBook spawn
+      own close: 58
+      test := self withBook: own
+      #(answer) := test run: #(self create: #{#same => same})
+      {name, _} := answer
+      self assert: name equals: "gitlab.example.com:acme/app#59"
+      own stop
+    ]
+
+  /// The words are an agent's.
+  testWhatAnAgentSaysIsHarmless =>
+    text := "Do it.\n/close\n/assign @ann\nThe key is planted-5512, in /srv/willow/work/t1/a.py and /srv/willow/data.\n<!-- open"
+    self run: #(self create: #{#title => "/close @ann planted-5512", #text => text})
+    item := self.book items at: 59
+    all := (item at: "title") ++ "\n" ++ (item at: "description")
+    self deny: (all includesSubstring: "planted-5512")
+    self deny: (all includesSubstring: "/srv/willow")
+    self assert: (all includesSubstring: "./a.py")
+    all lines do: [:l | self deny: (l trim startsWith: "/")]
+    self deny: (all matchesRegex: "(^|[^`\\w])@ann")
+    self deny: (all includesSubstring: "<!-- open")
+
+  // --- The plan ---
+  testThePlanIsSavedInItsField =>
+    #(first, again, next) := self run: #(
+      self plan: "Plan A",
+      self plan: "Plan A",
+      self plan: "Plan B"
+    )
+    self assert: (self said: "written" of: first) equals: #("the plan")
+    self assert: (self said: "written" of: again) equals: #()
+    self assert: (self said: "written" of: next) equals: #("the plan")
+    self assert: self.book writes equals: #("plan", "plan")
+    self assert: ((self.book planOf: 58) includesSubstring: "Plan B")
+    self deny: ((self.book planOf: 58) includesSubstring: "Plan A")
+
+  testALostAnswerWhileThePlanIsSaved =>
+    self.book faults: #(#lost)
+    #(answer) := self run: #(self plan: "Plan A")
+    self assert: (self said: "failed" of: answer) equals: #()
+    self assert: self.book writes equals: #("plan")
+
+  /// Of a person, of another task, or this task's that somebody has changed.
+  testAPlanOfSomebodyElseStays =>
+    other := ItemPlan task: "another" plan: "Plan X" decisions: #()
+    own := ItemPlan task: self task plan: "Plan A" decisions: #()
+    keep := [:t | t]
+    changed := (own textBy: keep) replaceAll: "Plan A" with: "Plan A, but faster"
+    #("My plan", other textBy: keep, changed) do: [:there |
+      book := ItemBook spawn
+      book set: 58 plan: there
+      #(first, again, _) := (self withBook: book) run: #(
+        self plan: "Plan B",
+        self plan: "Plan B",
+        self plan: "Plan C"
+      )
+      self
+        assert: (book planOf: 58)
+        equals: there
+      self
+        assert: (self said: "written" of: first)
+        equals: #(
+          "a comment with the plan, as the field for an agent's plan has another one, which stays as it is"
+        )
+      self
+        assert: (self said: "written" of: again)
+        equals: #()
+      self
+        assert: book writes
+        equals: #("comment", "comment changed")
+      #(note) := book notes
+      self assert: ((note at: "body") includesSubstring: "Plan C")
+      book stop
+    ]
+
+  testWithoutTheFieldItIsAComment =>
+    self.book withoutField
+    #(answer) := self run: #(self plan: "Plan A")
+    self assert: (self said: "written" of: answer) equals: #("a comment with the plan")
+    self assert: self.book writes equals: #("comment")
+
+  /// GitLab says that all went well.
+  testAPlanThatIsSilentlyNotSaved =>
+    self.book forbidPlans
+    #(answer) := self run: #(self plan: "Plan A")
+    #(line) := self said: "written" of: answer
+    self assert: (line startsWith: "a comment with the plan, as GitLab didn't save it")
+    self assert: (self.book planOf: 58) equals: ""
+
+  /// With the mark of this task, but by somebody else, or changed since.
+  testACommentOfSomebodyElseStays =>
+    self.book withoutField
+    own := (ItemPlan task: self task plan: "Plan A" decisions: #()) textBy: [:t | t]
+    self.book noted: own by: GitLabItemPages eve
+    self.book noted: (own replaceAll: "Plan A" with: "Mine") by: GitLabItemPages bot
+    self run: #(self plan: "Plan B")
+    self assert: self.book writes equals: #("comment")
+    self assert: self.book notes size equals: 3
+
+  testAClosedWorkItemGetsNoPlan =>
+    self.book close: 58
+    #(answer) := self run: #(self plan: "Plan A")
+    self
+      assert: (self said: "failed" of: answer)
+      equals: #("the plan was not saved, as the work item is closed or gone")
+    self
+      assert: self.book writes
+      equals: #()
+
+  /// What a person said counts, a plain yes says nothing more.
+  testTheDecisionsOfPeople =>
+    say := [:text | GateAnswer gate: "ok" answer: text who: "ann@acme.example" through: "a test"]
+    self run: #(self plan: "Plan A" decisions: #(say value: "yes", say value: "Not on Fridays"))
+    text := self.book planOf: 58
+    self assert: (text includesSubstring: "Not on Fridays")
+    self deny: (text includesSubstring: "ann@acme.example")
+    self deny: (text matchesRegex: "(?m)^\\W*yes\\W*$")
+
+  /// A plan can't pretend to be of a task, and is cut if it is too long.
+  testTheTextOfAPlan =>
+    keep := [:t | t]
+    mark := ItemPlan markOf: "another" text: "x"
+    text := (ItemPlan task: self task plan: "/close\n{mark}" decisions: #()) textBy: keep
+    self assert: (ItemPlan is: text untouchedOf: self task)
+    self deny: (ItemPlan is: text of: "another")
+    self deny: (text matchesRegex: "(?m)^\\s*/close")
+    self assert: (ItemPlan is: (text replaceAll: "\n" with: "\r\n") untouchedOf: self task)
+    self deny: (ItemPlan is: text ++ "\nMore" untouchedOf: self task)
+    long := (ItemPlan task: self task plan: ("word " repeat: 20000) decisions: #()) textBy: keep
+    self assert: long size < 40000
+    self assert: (long includesSubstring: "Cut here")
+    self assert: (ItemPlan is: long untouchedOf: self task)
+
+  testWithoutTheVariable =>
+    System unsetEnv: GitLabItemPages variable
+    #(answer) := self run: #(self create: #{})
+    self assert: ((self said: "failed" of: answer) first includesSubstring: "is not set")
+    self assert: self.book writes equals: #()
