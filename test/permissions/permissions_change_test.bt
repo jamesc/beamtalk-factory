@@ -1,0 +1,126 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What is said of a permissions file that was changed while the service runs.
+TestCase subclass: PermissionsChangeTest
+  field: base :: String = ""
+
+  setUp =>
+    base := (File absolutePath: "target/bt-test-tmp/changed-" ++ (Uuid v4) asString) unwrap
+    self.base := TruePath of: base
+    self write: "tree/factory.yaml" text: "name: shop\n"
+    self write: "permissions.yaml" text: self plain
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    nil
+
+  plain => "default:\n  level: read\npush:\n  acme/app:\n    token: APP_TOKEN\n    ask: false\n"
+
+  write: path text: text =>
+    file := "{self.base}/{path}"
+    File mkdirAll: (TruePath parentOf: file)
+    File writeAll: file contents: text
+    File setMode: file mode: 8r600
+
+  settings =>
+    (FactorySettings from: #{
+      "FACTORY_ROOT" => "{self.base}/tree",
+      "FACTORY_DATA" => "{self.base}/data",
+      "FACTORY_PERMISSIONS" => "{self.base}/permissions.yaml"
+    }
+    ) unwrap
+
+  testTheSameIsNoChange =>
+    settings := self settings
+    self assert: (PermissionsChange in: settings) equals: #()
+    // Nor is a comment, or another order.
+    self
+      write: "permissions.yaml"
+      text: "# mine\npush:\n  acme/app: \{ask: false, token: APP_TOKEN}\ndefault: \{level: read}\n"
+    self assert: (PermissionsChange in: settings) equals: #()
+
+  testAChangeIsSaidUntilItIsTakenBack =>
+    settings := self settings
+    self write: "permissions.yaml" text: "{self plain}    resolve: true\n"
+    #(change) := PermissionsChange in: settings
+    self deny: change isInvalid
+    self assert: change path equals: "{self.base}/permissions.yaml"
+    self assert: (change says matchesRegex: "^was changed at \\d\\d:\\d\\d\\z")
+    self assert: (change text startsWith: "{self.base}/permissions.yaml was changed at ")
+    self assert: (change text includesSubstring: "still goes by the earlier version. Restart the")
+    self write: "permissions.yaml" text: self plain
+    self assert: (PermissionsChange in: settings) equals: #()
+
+  /// The most usual changes are another word for the same key.
+  testAnotherValueOfAKeyIsAChange =>
+    settings := self settings
+    #({"level: read", "level: edit"}, {"token: APP_TOKEN", "token: OTHER_TOKEN"}) do: [:each |
+      {old, new} := each
+      self write: "permissions.yaml" text: (self plain replaceAll: old with: new)
+      #(change) := PermissionsChange in: settings
+      self deny: change isInvalid
+    ]
+
+  /// The service would not start with it, so that has to be said before somebody stops it.
+  testAnInvalidOneIsNamedWithItsProblems =>
+    settings := self settings
+    self write: "permissions.yaml" text: "default:\n  level: most\n"
+    #(change) := PermissionsChange in: settings
+    self
+      assert: change problems
+      equals: #("the 'level' of 'default' must be read, edit, commands or all")
+    self assert: (change text includesSubstring: "Correct the file first, then restart")
+    // What the service goes by is as before.
+    self assert: settings permissions default level equals: #read
+
+  testOneThatIsGone =>
+    settings := self settings
+    File deleteAll: "{self.base}/permissions.yaml"
+    #(change) := PermissionsChange in: settings
+    self assert: change isInvalid
+    self assert: change says equals: "was changed after the service started"
+
+  testWithoutAFileThereIsNothingToSay =>
+    settings := FactorySettings new: #{#root => "/none", #data => "/none/data"}
+    self assert: (PermissionsChange in: settings) equals: #()
+
+  /// After a `:sync` the service has values without the fields that are new since.
+  testAValueOfAnEarlierBuildIsNoChange =>
+    now := self settings permissions
+    older := OlderShape
+      strip: now
+      added: #{
+        #AgentPermission => #(#offline, #commandMinutes),
+        #PushPermission => #(#merge),
+        #AgentPermissions => #(#automations)
+      }
+    self deny: older =:= now
+    self assert: (PermissionsChange is: older sameAs: now)
+    self assert: (PermissionsChange is: now sameAs: older)
+    self deny: (PermissionsChange is: older sameAs: (now withVariables: #("A")))
+
+  testTheFilesOfAList =>
+    self write: "src/one/factory/factory.yaml" text: "name: shop\n"
+    self write: "src/two/factory/factory.yaml" text: "name: other\n"
+    self write: "etc/a.yaml" text: self plain
+    self write: "etc/b.yaml" text: "default:\n  level: read\n"
+    list := "factories:\n  one:\n    definition: {self.base}/src/one\n    path: factory\n    permissions: a.yaml\n  two:\n    definition: {self.base}/src/two\n    path: factory\n    permissions: b.yaml\n"
+    self write: "etc/list.yaml" text: list
+    settings := (FactorySettings from: #{
+      "FACTORY_LIST" => "{self.base}/etc/list.yaml",
+      "FACTORY_DATA" => "{self.base}/data"
+    }
+    ) unwrap
+    self assert: (PermissionsChange in: settings) equals: #()
+    self write: "etc/b.yaml" text: "default:\n  level: edit\n"
+    #(change) := PermissionsChange in: settings
+    self assert: change path equals: "{self.base}/etc/b.yaml"
+    // The page of one factory says it too.
+    one :: FactorySettings := settings of: "one"
+    self assert: (PermissionsChange in: one) equals: #(change)
+    self write: "etc/b.yaml" text: "default:\n  level: read\n"
+    self write: "etc/list.yaml" text: "{list}olderTasks: one\n"
+    #(ofList) := PermissionsChange in: settings
+    self assert: ofList path equals: "{self.base}/etc/list.yaml"
