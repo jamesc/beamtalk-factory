@@ -1,0 +1,118 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `AgentDesk` between the program that an agent starts and what `AgentReads` answers.
+NodeTestCase subclass: AgentDeskTest
+  field: tmpDir :: String = ""
+
+  setUp =>
+    System setEnv: GitLabItemPages variable value: GitLabServer token
+    self.tmpDir := (File absolutePath: "target/bt-test-tmp/desk-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.tmpDir
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  box =>
+    McpMailbox path: (AgentDesk directoryIn: self.tmpDir key: "t-1") ++ "/7"
+
+  /// `block` with an open desk for an agent that is there as long as the block runs. Answers
+  /// `{what the block did, what the host was asked}`.
+  desk: more with: block =>
+    GitLabServer
+      with: ReadPages base
+      do: [:lab |
+        agent := RunStubOwner spawn
+        desk := AgentDesk spawnWith: #{
+          #box => self box,
+          #reads => (ReadPages reads: lab with: more),
+          #masked => (SecretEnv from: #{"OTHER" => "quotes"}),
+          #attempt => agent pid
+        }
+        self assert: desk open
+        [block value: desk] ensure: [
+          agent stop
+          self waitUntil: [desk isAlive not] timeout: 10000
+        ]
+      ]
+
+  /// What an agent's program gets for `messages`, sent one after the other.
+  say: messages =>
+    lines := (messages collect: [:m | Json generate: m]) join: "\n"
+    File writeAll: self.tmpDir ++ "/lines" contents: lines ++ "\n"
+    server := self box asServer
+    words := #(server at: "command") ++ (server at: "args")
+    File
+      writeAll: self.tmpDir ++ "/run.sh"
+      contents: ((words collect: [:w | TreeRemoval quoted: w]) join: " ") ++ " <{self.tmpDir}/lines"
+    (OS run: "sh {self.tmpDir}/run.sh" timeout: 30000) lines reject: [:l | l isEmpty]
+      |> collect: [:l | (Json parse: l) unwrap]
+
+  ask: id method: method with: params =>
+    #{"jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params}
+
+  call: id tool: tool with: arguments =>
+    self ask: id method: "tools/call" with: #{"name" => tool, "arguments" => arguments}
+
+  textIn: answer =>
+    #(only) := (answer at: "result") at: "content"
+    only at: "text"
+
+  testAWholeConversation =>
+    {answers, _} := self
+      desk: #{}
+      with: [:_ |
+        self say: #(
+          self ask: 1 method: "initialize" with: #{"protocolVersion" => "2025-06-18"},
+          #{"jsonrpc" => "2.0", "method" => "notifications/initialized"},
+          self ask: 2 method: "tools/list" with: #{},
+          self call: 3 tool: "issue" with: #{},
+          self call: 4 tool: "pull_request" with: #{},
+          self call: 5 tool: "job_log" with: #{"job" => "12"}
+        )
+      ]
+    self assert: (answers collect: [:a | a at: "id"]) equals: #(1, 2, 3, 4, 5)
+    #(_, listed, issue, pull, log) := answers
+    names := ((listed at: "result") at: "tools") collect: [:t | t at: "name"]
+    self assert: names equals: AgentReads names
+    self assert: ((self textIn: issue) includesSubstring: "The list of books as CSV.")
+    // What the run knows of is masked too.
+    self assert: ((self textIn: pull) includesSubstring: "Why no ***?")
+    self assert: ((log at: "result") at: "isError")
+
+  testTheSameQuestionIsNotPassedOnTwice =>
+    {answers, seen} := self
+      desk: #{}
+      with: [:_ |
+        self say: #(self call: 1 tool: "issue" with: #{}, self call: 2 tool: "issue" with: #{})
+      ]
+    #(_, second) := answers
+    self assert: ((self textIn: second) includesSubstring: "This answer is ")
+    looks := seen select: [:each |
+      {_, target, _, _, _} := each
+      target endsWith: "/issues/58"
+    ]
+    self assert: looks size equals: 1
+
+  /// A program that was started again, or an agent without the script, gets its answer too.
+  testWhatIsNoMessage =>
+    {answers, _} := self
+      desk: #{}
+      with: [:desk |
+        File writeAll: "{self box in}/1-1-1" contents: "PLANTED"
+        self waitUntil: [File exists: "{self box out}/1-1-1"] timeout: 10000
+        self assert: desk isAlive
+        self say: #(self ask: 1 method: "ping" with: #{})
+      ]
+    self assert: answers size equals: 1
+
+  testTheDirectoryGoesWithTheAgent =>
+    self desk: #{} with: [:_ | self assert: (File isDirectory: self box in)]
+    self deny: (File exists: self box path)
+
+  testWhatAnEarlierOneLeftIsDeleted =>
+    old := (AgentDesk directoryIn: self.tmpDir key: "t-1") ++ "/6"
+    File mkdirAll: old
+    self desk: #{} with: [:_ | self deny: (File exists: old)]
