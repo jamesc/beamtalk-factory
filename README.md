@@ -438,6 +438,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   - <a id="agents-0-6"></a>The service was started by a build with `agents = "0.2.0"` in its `beamtalk.toml`, and the new one
     has 0.6.0. A class got another name with that, and `:sync` needs over a minute until all have the new one.
     A task that works in that time can fail, so don't use `:sync` here.
+  - <a id="agents-0-7"></a>The service was started by a build with `agents = "0.6.0"`, and the new one has 0.7.0. `:sync` wasn't tried
+    with it while agents work, and one that works at that moment could fail its step.
   - `:sync` refuses, and its error says that a restart is needed.
 
   To restart, enter `beamtalk workspace stop` between steps, then `beamtalk run .`
