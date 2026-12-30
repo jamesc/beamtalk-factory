@@ -1371,7 +1371,9 @@ says so and goes on.
   and where is pushed come from the blueprint and the operator's file.
 - *A thread is handed over once.* It is new again if somebody who counts adds to it. If it is still open after
   that, the service waits for a person, or resolves it itself, with one fixed sentence, if the operator allows that and a newer
-  commit is there. The agent has no way to answer in a thread.
+  commit is there. The agent has no way to answer in a thread. While only a person can go on, the status has a `PullTurn`:
+  what is to be done, and the address of each thread. The task is `#waiting` all the same, as the watch sees it when that is
+  done, but Home, the inbox and the phones count it among what needs a person.
 - *What it writes.* Nothing, unless the push entry says `resolve` or `rerun`. The second runs a job again of which none
   of the repository's own steps began, once.
 - *Commits of others that only add to the task's.* `CloneForward` moves the clone forward before the push, and the stage ends as pushed with the last of them. No check of the task has run on that
