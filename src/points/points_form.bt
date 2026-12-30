@@ -1,0 +1,250 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What an agent says about the points of its task.
+///
+/// - `#list`: what they are. It finds out what is asked for.
+/// - `#leave`: which of them can't be met. It makes the plan.
+/// - `#answer`: how it stands with each. It looks at the work.
+type PointsKind = #list | #leave | #answer
+
+/// PointsForm — the part of `ResultForm` that is about the points of the task: what the agent is
+/// told, and what is wrong with what it says. That none is missing is seen here, and by no agent.
+typed Value subclass: PointsForm
+  field: kind :: PointsKind
+  /// The points, numbered from 1 in this order. None yet for `#list`.
+  field: texts :: List(String) = #()
+  /// The numbers of those that need an answer: nobody has seen yet that they are met.
+  field: needed :: List(Integer) = #()
+  /// What was said about the others.
+  field: known :: List(PointAnswer) = #()
+  /// Whether a person is asked before the plan is carried out.
+  field: hasApproval :: Boolean = false
+
+  /// More than these are no points any more.
+  class most -> Integer => 40
+
+  class maxText -> Integer => 1000
+
+  /// What the object has besides, as an example.
+  shape -> String =>
+    self.kind matchExhaustive: [
+      #list -> ", ""points"": [""...""]";
+      #leave -> ", ""cannotMeet"": [\{""point"": 1, ""why"": ""...""}]";
+      #answer ->
+        ", ""points"": [\{""point"": 1, ""is"": ""met"", ""evidence"": [\{""kind"": ""command"", ""what"": ""..."", ""saw"": ""...""}], ""why"": """"}]"
+    ]
+
+  rules -> String =>
+    self.kind matchExhaustive: [
+      #list ->
+        "`points` are how to tell that the task is done: one text for each thing that has to be so, in an order that stays. Each has to be something that somebody can look at or try, such as a command and what it prints, or what a page shows after a click. Take what the task itself says, and leave none out. Add what must go on working only if the task is about it. Whoever checks the work answers each of them.";
+      #leave ->
+        "{self listed}\n\n`cannotMeet` has those of them that this plan can't meet, each with its number and why, and is empty if there are none. Try a command that a point names on the code as it is before you count on it. {self leaveRule}";
+      #answer -> self answerRules
+    ]
+
+  leaveRule -> String =>
+    self.hasApproval
+      ifTrue: ["The owner sees them when they approve the plan."]
+      ifFalse: ["Only the owner can say that a point may be left, so ask in `questions` then."]
+
+  listed -> String =>
+    lines := (1 to: self.texts size) collect: [:i :: Integer | "{i}. {self.texts at: i}"]
+    "The points of the task, by number:\n{lines join: "\n"}"
+
+  answerRules -> String =>
+    numbers := (self.needed collect: [:n :: Integer | "{n}"]) join: ", "
+    due := self.needed isEmpty
+      ifTrue: ["`points` needs no entry, as each was seen to be met. Add one if you see that it isn't so."]
+      ifFalse: ["`points` needs one entry for each of these: {numbers}."]
+    before := self.known isEmpty
+      ifTrue: [#()]
+      ifFalse: [
+        #(
+          "What was said about the others before:\n{(self.known collect: [:a :: PointAnswer | a line]) join: "\n"}"
+        )
+      ]
+    rules := #(
+      "- `is` is `met`, `not-met` or `cannot-tell`.",
+      "- `met` and `not-met` need `evidence`: at least one thing that you have looked at or run yourself for the commit that is checked out. `kind` is one of {(PointEvidence kinds collect: [:k :: String | "`{k}`"]) join: ", "}. `what` is the command, the name of the test or of the job, or the path. `saw` is what it showed: the lines of the output that say it, or what is to be seen.",
+      "- That the code looks right is no evidence for how it behaves. If you only read, a point about what happens when it runs is `cannot-tell`.",
+      "- `not-met` also needs `why`: what is missing. It goes back to be fixed, so it needn't be among `findings` too.",
+      "- `cannot-tell` needs `why`: what you tried, and what stands in the way. It isn't fixed by anybody, so don't use it for a point that you could look at."
+    ) join: "\n"
+    (#(self listed, due) ++ before ++ #(rules)) join: "\n\n"
+
+  // --- What the agent said ---
+
+  /// What is wrong with it. `isNeeded` says whether the task goes on with that result, and `asks`
+  /// whether it asks the owner something.
+  problemsIn: d :: Dictionary(String, Dynamic)
+      isNeeded: isNeeded :: Boolean
+      asks: asks :: Boolean -> List(String) =>
+    self.kind matchExhaustive: [
+      #list -> self listProblems: (d at: "points" ifAbsent: [nil]) isNeeded: isNeeded;
+      #leave -> self leaveProblems: (d at: "cannotMeet" ifAbsent: [nil]) asks: asks;
+      #answer -> self answerProblems: (d at: "points" ifAbsent: [nil])
+    ]
+
+  listProblems: given :: JsonValue isNeeded: isNeeded :: Boolean -> List(String) =>
+    list := self listOf: given
+    good := list notNil and: [
+      list size <= PointsForm most
+        and: [list allSatisfy: [:t :: JsonValue | self isText: t upTo: PointsForm maxText]]
+    ]
+    (given notNil and: [good not]) ifTrue: [
+      ^#(
+        "`points` has to be a list of at most {PointsForm most} texts, each of at most {PointsForm maxText} characters"
+      )
+    ]
+    (isNeeded and: [list isNil or: [list isEmpty]])
+      ifTrue: [#("`points` has to say how to tell that the task is done, with at least one entry")]
+      ifFalse: [#()]
+
+  leaveProblems: given :: JsonValue asks: asks :: Boolean -> List(String) =>
+    given isNil ifTrue: [^#()]
+    list := self listOf: given
+    good := list notNil and: [
+      list allSatisfy: [:p :: JsonValue |
+        (self isNumber: (self in: p at: "point"))
+          and: [self isText: (self in: p at: "why") upTo: ResultForm maxText]
+      ]
+    ]
+    good ifFalse: [
+      ^#(
+        "`cannotMeet` has to be a list, each entry with `point`, a number from 1 to {self.texts size}, and the text `why`"
+      )
+    ]
+    twice := self twiceIn: list
+    twice isEmpty ifFalse: [^#("`cannotMeet` has a point twice: {twice join: ", "}")]
+    (list isNotEmpty and: [self.hasApproval not and: [asks not]])
+      ifTrue: [
+        #(
+          "only the owner can say that a point may be left, so what is in `cannotMeet` needs a verdict that asks them"
+        )
+      ]
+      ifFalse: [#()]
+
+  answerProblems: given :: JsonValue -> List(String) =>
+    list := given isNil ifTrue: [#()] ifFalse: [self listOf: given]
+    (list isNil
+      or: [(list allSatisfy: [:p :: JsonValue | self isNumber: (self in: p at: "point")]) not]
+    )
+      ifTrue: [
+        ^#(
+          "`points` has to be a list, each entry with `point`, a number from 1 to {self.texts size}"
+        )
+      ]
+    numbers := list collect: [:p :: Dictionary | p at: "point"]
+    missing := self.needed reject: [:n :: Integer | numbers includes: n]
+    lacks := missing isEmpty
+      ifTrue: [#()]
+      ifFalse: [
+        names := missing
+          collect: [:n :: Integer | "{n} ({Excerpt line: (self.texts at: n) |> take: 200})"]
+        #("`points` says nothing about {names join: ", "}")
+      ]
+    twice := self twiceIn: list
+    doubles := twice isEmpty
+      ifTrue: [#()]
+      ifFalse: [#("`points` has a point twice: {twice join: ", "}")]
+    lacks ++ doubles ++ (list flatMap: [:p :: Dictionary | self problemsOf: p])
+
+  problemsOf: p :: Dictionary -> List(String) =>
+    name := "the point {p at: "point"}"
+    state := (PointAnswer words) at: "{(p at: "is" ifAbsent: [nil]) ifNil: [""]}" ifAbsent: [nil]
+    state isNil ifTrue: [^#("`is` of {name} has to be `met`, `not-met` or `cannot-tell`")]
+    given := p at: "evidence" ifAbsent: [nil]
+    seen := given isNil ifTrue: [#()] ifFalse: [self listOf: given]
+    good := seen notNil and: [seen allSatisfy: [:e :: JsonValue | self isEvidence: e]]
+    good ifFalse: [
+      ^#(
+        "`evidence` of {name} has to be a list, each entry with `kind` as one of {PointEvidence kinds join: ", "}, and the texts `what` (one line) and `saw`"
+      )
+    ]
+    hasWhy := self isText: (p at: "why" ifAbsent: [nil]) upTo: ResultForm maxText
+    lacks := (state =/= #unclear and: [seen isEmpty])
+      ifTrue: [#("{name} needs `evidence`, what you looked at or ran; or it is `cannot-tell`")]
+      ifFalse: [#()]
+    silent := (state =/= #met and: [hasWhy not]) ifTrue: [#("{name} needs `why`")] ifFalse: [#()]
+    lacks ++ silent
+
+  isEvidence: e :: JsonValue -> Boolean =>
+    kind := self in: e at: "kind"
+    what := self in: e at: "what"
+    saw := self in: e at: "saw"
+    isKnown := kind match: [
+      k :: String -> PointEvidence kinds includes: k;
+      _ -> false
+    ]
+    isLine := what match: [
+      s :: String ->
+        (self isText: s upTo: 1000)
+          and: [(s matchesRegex: "[\\p\{Cc}\\p\{Cf}\\p\{Zl}\\p\{Zp}]") not];
+      _ -> false
+    ]
+    // Whoever reads it has to know what a command showed; a file or a picture is there to look at.
+    needsSaw := (PointEvidence paths includes: kind) not
+    hasSaw := self isText: saw upTo: ResultForm maxText
+    isKnown and: [isLine and: [hasSaw or: [saw isNil and: [needsSaw not]]]]
+
+  twiceIn: list :: List -> List(String) =>
+    numbers := list collect: [:p :: Dictionary | p at: "point"]
+    numbers unique sort select: [:n :: Integer | (numbers select: [:m | m =:= n]) size > 1]
+      |> collect: [:n :: Integer | "{n}"]
+
+  /// The points in an object of the kind `#list` that has no problems.
+  textsIn: d :: Dictionary(String, Dynamic) -> List(String) =>
+    self.kind =:= #list ifFalse: [^#()]
+    ((self listOf: (d at: "points" ifAbsent: [nil])) ifNil: [#()]) collect: [:t :: String | t trim]
+
+  /// What an object without problems says of single points.
+  answersIn: d :: Dictionary(String, Dynamic) -> List(PointAnswer) =>
+    key := self.kind matchExhaustive: [
+      #list -> ^#();
+      #leave -> "cannotMeet";
+      #answer -> "points"
+    ]
+    list := (self listOf: (d at: key ifAbsent: [nil])) ifNil: [#()]
+    all := list collect: [:p :: Dictionary |
+      number :: Integer := p at: "point"
+      seen := (self listOf: (p at: "evidence" ifAbsent: [nil])) ifNil: [#()]
+      PointAnswer new: #{
+        #number => number,
+        #text => self.texts at: number,
+        #state => self.kind =:= #leave
+          ifTrue: [#left]
+          ifFalse: [(PointAnswer words) at: "{p at: "is"}"],
+        #evidence => self.kind =:= #leave
+          ifTrue: [#()]
+          ifFalse: [seen collect: [:e :: Dictionary | PointEvidence from: e]],
+        #why => "{(p at: "why" ifAbsent: [nil]) ifNil: [""]}"
+      }
+    ]
+    all sort: [:a :: PointAnswer :b :: PointAnswer | a number <= b number]
+
+  // --- Values from outside ---
+  listOf: given :: JsonValue -> List | Nil =>
+    given match: [
+      l :: List -> l size <= ResultForm maxEntries ifTrue: [l] ifFalse: [nil];
+      _ -> nil
+    ]
+
+  in: given :: JsonValue at: key :: String -> JsonValue =>
+    given match: [
+      d :: Dictionary -> d at: key ifAbsent: [nil];
+      _ -> nil
+    ]
+
+  isNumber: given :: JsonValue -> Boolean =>
+    given match: [
+      n :: Integer -> n between: 1 and: self.texts size;
+      _ -> false
+    ]
+
+  isText: given :: JsonValue upTo: most :: Integer -> Boolean =>
+    given match: [
+      s :: String -> s trim isNotEmpty and: [s size <= most];
+      _ -> false
+    ]

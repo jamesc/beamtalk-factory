@@ -1,0 +1,277 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The points of a task on its way: listed by `triage`, left out by `plan`, answered by the parts
+/// `review` and `try` of `verify`, each of which can send the work back to `build`.
+TestCase subclass: PointsWalkTest
+
+  verdict: name to: target => self verdict: name to: target with: #{}
+
+  verdict: name to: target with: more =>
+    #{"name" => name, "stage" => target, "gate" => nil, "when" => "It is {name}."} merge: more
+
+  leaf: name by: worker to: to gives: kind verdicts: verdicts with: more =>
+    GraphFixture
+      leaf: name
+      worker: worker
+      to: (to collect: [:t | #(t, "It leads there.")])
+      with: (#{"result" => #{"gives" => kind, "verdicts" => verdicts}} merge: more)
+
+  back => #{"returnsFindings" => true}
+
+  waits =>
+    #{
+      "pullRequestCheck" => #{
+        "otherwise" => "build",
+        "timeoutMs" => nil,
+        "waitFor" => #("pipeline")
+      }
+    }
+
+  /// `more` is what `review` and `try` have besides.
+  graph: more =>
+    looks := GraphFixture
+      scope: "reviewer"
+      start: "review"
+      stages: #(
+        self
+          leaf: "review"
+          by: "reviewer"
+          to: #("try", "end")
+          gives: "findings"
+          verdicts: #(
+            self verdict: "clean" to: "try",
+            self verdict: "needs-changes" to: "end" with: self back
+          )
+          with: more,
+        self
+          leaf: "try"
+          by: "tester"
+          to: #("end")
+          gives: "findings"
+          verdicts: #(
+            self verdict: "works" to: "end",
+            self verdict: "needs-changes" to: "end" with: self back
+          )
+          with: more
+      )
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "triage"
+      stages: #(
+        self
+          leaf: "triage"
+          by: "triager"
+          to: #("plan")
+          gives: "task"
+          verdicts: #(self verdict: "clear" to: "plan")
+          with: #{},
+        self
+          leaf: "plan"
+          by: "planner"
+          to: #("build")
+          gives: "plan"
+          verdicts: #(self verdict: "ready" to: "build")
+          with: #{"gates" => #((GraphFixture gate: "approve" when: nil) at: "approvals" put: 1)},
+        self
+          leaf: "build"
+          by: "coder"
+          to: #("open")
+          gives: "commits"
+          verdicts: #(self verdict: "done" to: "open")
+          with: #{},
+        GraphFixture
+          leaf: "open"
+          worker: "pusher"
+          to: "verify"
+          with: #{
+            "result" => #{"gives" => nil, "verdicts" => #(self verdict: "pushed" to: "verify")}
+          },
+        GraphFixture
+          nested: "verify"
+          scope: looks
+          to: #(#("ship", "It works."), #("build", "There is a mistake."))
+          with: #{
+            "outputs" => nil,
+            "result" => #{
+              "gives" => nil,
+              "verdicts" => #(
+                self verdict: "works" to: "ship" with: self waits,
+                self verdict: "needs-changes" to: "build" with: self waits
+              )
+            }
+          },
+        GraphFixture leaf: "ship" worker: "merger" to: "end"
+      )
+    )
+
+  asking => self graph: #{"answersPoints" => true}
+
+  say: object => "Text.\n\n```json\n{Json generate: object}\n```"
+
+  answers: verdict with: states =>
+    points := (1 to: states size) asList collect: [:i |
+      #{
+        "point" => i,
+        "is" => (states at: i),
+        "why" => "why {i}",
+        "evidence" => #(#{"kind" => "command", "what" => "npm test", "saw" => "seen {i}"})
+      }
+    ]
+    self say: #{"verdict" => verdict, "findings" => #(), "points" => points}
+
+  task =>
+    self say: #{"verdict" => "clear", "task" => "Sort.", "points" => #("Sorted", "Grey", "Fast")}
+
+  plan: left =>
+    self say: #{
+      "verdict" => "ready",
+      "files" => #{"change" => #("a.js"), "new" => #()},
+      "cannotMeet" => left
+    }
+
+  play: walk script: script => WalkPlayer play: walk script: script
+
+  /// `asking` after `triage`, `plan` with an approval, `build` and a push.
+  built: left =>
+    #[_, _, walk, prompts] := self
+      play: self asking
+      script: #{
+        "stage triage" => #(self task),
+        "stage plan" => #(self plan: left),
+        "gate approve" => #("yes"),
+        "stage build" => #(self say: #{"verdict" => "done"})
+      }
+    #[self pushed: walk commit: "k1", prompts]
+
+  pushed: walk commit: commit =>
+    walk applying: (JournalEvent
+      stageCompleted: "open"
+      outputs: #{"text" => "Pushed.", "commit" => commit, "pullRequest" => "u"}
+    )
+
+  testThePointsAreInThePromptsAndTheFormOfLaterStages =>
+    #[walk, prompts] := self built: #()
+    self assert: walk taskPoints texts equals: #("Sorted", "Grey", "Fast")
+    // Those of `triage`, `plan` and `build`.
+    self
+      assert: ((prompts at: 1) includesSubstring: "`points` are how to tell that the task is done")
+    self assert: ((prompts at: 2) includesSubstring: "2. Grey")
+    self assert: ((prompts at: 2) includesSubstring: "`cannotMeet`")
+    self assert: ((prompts at: 3) includesSubstring: "# The points of the task")
+    #[_, _, _, looks] := self
+      play: walk
+      script: #{
+        "stage review" => #(self answers: "clean" with: #("met", "cannot-tell", "cannot-tell"))
+      }
+    self assert: (looks first includesSubstring: "one entry for each of these: 1, 2, 3.")
+
+  testEachPartCanSendTheWorkBackAndTheWaitStaysAtTheWhole =>
+    #[walk, _] := self built: #()
+    #[log, _, back, prompts] := self
+      play: walk
+      script: #{
+        "stage review" => #(self answers: "clean" with: #("met", "cannot-tell", "cannot-tell")),
+        "stage try" => #(self answers: "needs-changes" with: #("met", "not-met", "met")),
+        "pull verify" => #("green"),
+        "stage build" => #(self say: #{"verdict" => "done"})
+      }
+    // Only what `review` could not tell needs an answer from `try`.
+    self assert: ((prompts at: 2) includesSubstring: "one entry for each of these: 2, 3.")
+    self assert: ((prompts at: 2) includesSubstring: "1. met: Sorted")
+    self assert: (log includes: "begin to wait in verify")
+    self assert: (log includes: "verify -> build")
+    self assert: ((prompts at: 3) includesSubstring: "Point 2 of the task is not met: Grey")
+    // What was seen was about other commits.
+    self assert: back taskPoints open equals: #(1, 2, 3)
+
+  testARedPipelineLeadsFromTheWholeStageToBuild =>
+    #[walk, _] := self built: #()
+    #[log, _, _, prompts] := self
+      play: walk
+      script: #{
+        "stage review" => #(self answers: "clean" with: #("met", "met", "met")),
+        "stage try" => #(self answers: "works" with: #()),
+        "pull verify" => #("red"),
+        "stage build" => #(self say: #{"verdict" => "done"})
+      }
+    self assert: (log includes: "verify -> build")
+    self assert: (prompts last includesSubstring: "> log of ci")
+
+  testAMissingPointGoesBackToTheAgentThatLeftItOut =>
+    #[walk, _] := self built: #()
+    #[log, _, _, prompts] := self
+      play: walk
+      script: #{
+        "stage review" => #(
+          self answers: "clean" with: #("met", "met"),
+          self answers: "clean" with: #("met", "met", "met")
+        ),
+        "stage try" => #()
+      }
+    self assert: ((prompts at: 2) includesSubstring: "`points` says nothing about 3 (Fast)")
+    self assert: (log includes: "review -> try")
+
+  trust: walk => (walk mergeTrust: walk pull pulls last) why
+
+  testAPointThatCannotBeToldAsksAPersonBeforeTheMerge =>
+    #[walk, _] := self built: #()
+    script := #{
+      "stage review" => #(self answers: "clean" with: #("met", "met", "cannot-tell")),
+      "pull verify" => #("green"),
+      "stage ship" => #()
+    }
+    #[log, _, open, _] := self
+      play: walk
+      script: (script
+        at: "stage try"
+        put: #(self answers: "works" with: #("met", "met", "cannot-tell"))
+      )
+    self assert: (log includes: "verify -> ship")
+    self assert: ((self trust: open) startsWith: "point 3. can't be told: Fast (why 3")
+    question := open aboutPoints: (MergeQuestion url: "u" commit: "k1" base: "main") asked: "x"
+    self
+      assert: (question reason startsWith: "x\n\nPoints of the task that nobody has seen to be met")
+    #[_, _, done, _] := self
+      play: walk
+      script: (script at: "stage try" put: #(self answers: "works" with: #("met", "met", "met")))
+    self assert: done taskPoints open equals: #()
+    self assert: (self trust: done) equals: ""
+
+  /// The approval of the plan shows it, and the yes settles it.
+  testAPointThatAPersonHasAgreedToLeave =>
+    left := #(#{"point" => 3, "why" => "There is nothing to measure with."})
+    #[_, events, asked, _] := self
+      play: self asking
+      script: #{"stage triage" => #(self task), "stage plan" => #(self plan: left)}
+    opened := events select: [:e | e kind =:= #GateOpened]
+    self assert: ((opened last data at: "prompt") includesSubstring: "Points of the task that the plan can't meet:\n3. Fast (There is nothing to measure with.)"
+    )
+    self assert: asked taskPoints open equals: #(1, 2, 3)
+    #[walk, prompts] := self built: left
+    self assert: walk taskPoints open equals: #(1, 2)
+    self assert: (prompts last includesSubstring: "3. Fast (left out, as a person has agreed:")
+
+  /// Nothing is asked for where no stage answers them.
+  testADefinitionInUseStaysAsItIs =>
+    #[_, events, walk, prompts] := self
+      play: (self graph: #{})
+      script: #{
+        "stage triage" => #(self say: #{"verdict" => "clear", "task" => "Sort."}),
+        "stage plan" => #()
+      }
+    self deny: (prompts anySatisfy: [:p | p includesSubstring: "oints"])
+    ended := events detect: [:e | e kind =:= #StageCompleted]
+    self
+      assert: ((ended data at: "outputs") keys) sort
+      equals: #("text", "verdict")
+    self
+      assert: (walk aboutPoints: (MergeQuestion url: "u" commit: "k" base: "b")) reason
+      equals: nil
+
+  testABlueprintKeepsItInANewFormat =>
+    data := BlueprintCodec encode: self asking blueprint
+    self assert: (BlueprintCodec hasPoints: data)
+    self assert: ((BlueprintCodec decode: data) unwrap) equals: self asking blueprint
+    self deny: (BlueprintCodec hasPoints: (BlueprintCodec encode: (self graph: #{}) blueprint))
+    self assert: (JournalEvent versionFor: #{"blueprint" => data}) equals: 36

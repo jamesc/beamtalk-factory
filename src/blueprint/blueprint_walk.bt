@@ -77,6 +77,9 @@ type WalkPlace =
 /// restart. What was left out stays in `skipped` until the task comes to that stage after all: each
 /// push is held against it.
 ///
+/// **The points of the task.** If a stage has `answersPoints`, the stage that finds out what is
+/// asked for lists them, and `taskPoints` has how it stands with each. See `TaskPoints`.
+///
 /// **The pull request.** If the stage waits for that, it comes after the commands; see
 /// `PullWait`. If it is not green, the stage is completed all the same, and the work goes on at the
 /// stage that the check names, past gates and without a question. If it names none, the scope's
@@ -152,6 +155,8 @@ typed Value subclass: BlueprintWalk
   /// The names of the points that the service has found in finished tasks, see `LookBack`. Nil if
   /// no stage has looked for any.
   field: points :: List(String) | Nil = nil
+  /// The points of the task, and what was seen of each.
+  field: taskPoints :: TaskPoints = TaskPoints new
   field: completed :: List(String) = #()
   field: arrivals :: Dictionary(String, StageArrival) = #{}
   field: lastRoute :: String | Nil = nil
@@ -722,7 +727,7 @@ typed Value subclass: BlueprintWalk
       ifFalse: [
         (MergeTrust asksFrom: pull stage to: self stageName in: scope)
           ifTrue: ["the definition has an approval before the merge"]
-          ifFalse: [""]
+          ifFalse: [self asksPoints ifTrue: [self pointsNow mergeProblem] ifFalse: [""]]
       ]
     MergeTrust new: #{
       #why => why,
@@ -778,6 +783,7 @@ typed Value subclass: BlueprintWalk
       |> found: needed
       |> withOutputs: (self.outputs at: name put: text)
       |> withPoints: points
+      |> withTaskPoints: (self pointsAfter: name outputs: outputs)
       // A yes is for one try. If that ends without a merge, it counts for no later one.
       |> withMerge: (isMerge ifTrue: [nil] ifFalse: [self merge])
       |> withMergeYes: (isMerge ifTrue: [nil] ifFalse: [self mergeYes])
@@ -786,6 +792,39 @@ typed Value subclass: BlueprintWalk
       |> withoutQuestion
       // Only a nested scope has any now: those of its last gates.
       |> withAnswers: self.answers
+
+  /// Only the stage of an agent says something about them.
+  pointsAfter: name :: String outputs: outputs :: Dictionary -> TaskPoints =>
+    self asksPoints ifFalse: [^self taskPoints]
+    (ResultWays formOf: (self stageAt: name)) match: [
+      form :: ResultForm -> self pointsNow after: form gives outputs: outputs;
+      _ -> self taskPoints
+    ]
+
+  /// Whether anybody answers the points of the task.
+  asksPoints -> Boolean => TaskPoints areIn: self.blueprint
+
+  pointsNow -> TaskPoints => self taskPoints withRequest: self.request
+
+  /// What the form of the agent of `s` has about them, or nil.
+  pointsFormFor: s :: Stage -> PointsForm | Nil =>
+    self asksPoints ifFalse: [^nil]
+    (ResultWays formOf: s) match: [
+      form :: ResultForm ->
+        self pointsNow formFor: s gives: form gives hasApproval: (self isApprovedAfter: s);
+      _ -> nil
+    ]
+
+  /// Whether a person approves what `s` has made, there or once a stage around it is over.
+  isApprovedAfter: s :: Stage -> Boolean =>
+    scope := (self.blueprint scopeOf: s name) ifNil: [self.blueprint]
+    holders := (self graph scopesAround: scope) flatMap: [:each :: Scope |
+      (self graph holderOf: each) match: [
+        holder :: Stage -> #(holder);
+        _ -> #()
+      ]
+    ]
+    (holders add: s) anySatisfy: [:each :: Stage | (Approvals gateOf: each) notNil]
 
   moved: to :: String reason: reason :: String -> BlueprintWalk =>
     from := self origin
@@ -903,6 +942,7 @@ typed Value subclass: BlueprintWalk
     merge := (isYes and: [self merge notNil]) ifTrue: [self merge withAnswer: answer] ifFalse: [nil]
     said withoutQuestion
       |> withPlace: #done
+      |> withTaskPoints: self taskPoints settled
       |> withMergeRefused: refused
       |> withMergeYes: merge
       |> withPassed: at
@@ -1510,7 +1550,12 @@ typed Value subclass: BlueprintWalk
       #decided => self decided,
       #choice => self choiceOfVerdict,
       #push => self push,
-      #gatePassed => self gatePassed
+      #gatePassed => self gatePassed,
+      #points => ((self graph stageNamed: self stageName) match: [
+        s :: Stage -> self pointsFormFor: s;
+        _ -> nil
+      ]
+      )
     }
 
   /// The form in which the agent of the stage ends, or nil if it ends with any text.
@@ -1521,7 +1566,7 @@ typed Value subclass: BlueprintWalk
 
   /// `prompt` for a turn of `s`, with the form at its end, as the object is the end of the answer.
   withForm: prompt :: String of: s :: Stage -> String =>
-    form := ResultWays formOf: s
+    form := ResultWays formOf: s points: (self pointsFormFor: s)
     form isNil ifTrue: [^prompt]
     both := (self taskIssue writerFor: s name) isNil
       ifTrue: [""]
@@ -1626,7 +1671,9 @@ typed Value subclass: BlueprintWalk
     ]
     looks := isWork ifTrue: [self looksBack] ifFalse: [#()]
     wanted := kind =:= #text ifTrue: [BlueprintPrompt wantedOf: s] ifFalse: [#()]
-    wanted ++ looks ++ plans ++ reviews ++ why ++ failed ++ answers
+    // A worker who lists them has them in what it hands over.
+    points := kind =:= #task ifTrue: [#()] ifFalse: [self pointFacts]
+    wanted ++ points ++ looks ++ plans ++ reviews ++ why ++ failed ++ answers
       ++ (BlueprintPrompt instructions: self talk instructions)
 
   /// The latest output of each completed stage whose result is of `kind`.
@@ -1720,7 +1767,18 @@ typed Value subclass: BlueprintWalk
     ]
     outputs :: Dictionary := #{"text" => text}
     verdict isNil ifFalse: [outputs := outputs at: "verdict" put: verdict]
+    said isNil ifFalse: [outputs := outputs merge: (self pointsIn: said)]
     CompleteStage stage: s name outputs: outputs
+
+  /// What the claim of an agent says about the points of the task, as `StageCompleted` has it.
+  pointsIn: said :: StageClaim -> Dictionary =>
+    form := (self outcome) points ifNil: [^#{}]
+    records := said answers collect: [:a :: PointAnswer | a asRecord]
+    form kind matchExhaustive: [
+      #list -> #{"points" => said points};
+      #leave -> #{"cannotMeet" => records};
+      #answer -> #{"answers" => records}
+    ]
 
   /// The gate of the stage at which a person has just answered, or nil.
   gatePassed -> String | Nil =>
@@ -2093,6 +2151,7 @@ typed Value subclass: BlueprintWalk
       gate prompt,
       asked,
       view,
+      self pointsAt: gate,
       self passedBefore: gate,
       self plannedAt: gate,
       self skippedAt: gate,
@@ -2117,6 +2176,21 @@ typed Value subclass: BlueprintWalk
       said :: StageClaim -> (said change ++ said added) unique;
       _ -> #()
     ]
+
+  /// What the person has to know of the points of the task, or "": those that the plan leaves, and
+  /// at an approval once the work was looked at, those that nobody has seen to be met.
+  pointsAt: gate :: GateSpec -> String =>
+    self asksPoints ifFalse: [^""]
+    points := self pointsNow
+    (points leftText isEmpty and: [gate approvals notNil and: [self pull pulls isNotEmpty]])
+      ifTrue: [points questionText]
+      ifFalse: [points leftText]
+
+  /// The question of the service itself whether to merge, with the same.
+  aboutPoints: question :: MergeQuestion -> MergeQuestion =>
+    self asksPoints ifFalse: [^question]
+    why := question reason isNil ifTrue: [#()] ifFalse: [#(question reason)]
+    question withReason: ((why add: self pointsNow questionText) join: "\n\n")
 
   /// What a yes to the plan is also about, or "".
   plannedAt: gate :: GateSpec -> String =>
@@ -2535,10 +2609,18 @@ typed Value subclass: BlueprintWalk
           ++ before
       ]
     failed := self brokenAt =:= s name ifTrue: [self broken] ifFalse: [#()]
-    all ++ self issueFacts ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name))
+    // One who answers them, or says which of them a plan leaves, has them in the form.
+    points := (self pointsFormFor: s) isNil ifTrue: [self pointFacts] ifFalse: [#()]
+    all ++ points ++ self issueFacts ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name))
       ++ (self reviewFacts: s name) ++ self pullFacts
       ++ (failed collect: [:c :: CheckResult | BlueprintPrompt broken: c])
       ++ (BlueprintPrompt instructions: self talk instructions)
+
+  /// The points of the task by number, once they are known, and those that are left.
+  pointFacts -> List(String) =>
+    points := self taskPoints
+    (self asksPoints and: [points texts isNotEmpty]) ifFalse: [^#()]
+    #(BlueprintPrompt points: points)
 
   /// Why the result of `name` was refused, if its agent has not answered to that yet. Only that of
   /// the current stage is known.
