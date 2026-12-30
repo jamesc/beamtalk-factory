@@ -62,10 +62,21 @@
     read: (name) => JSON.parse(sessionStorage.getItem(name) || "null"),
     write: (name, value) => (value ? sessionStorage.setItem(name, JSON.stringify(value)) : sessionStorage.removeItem(name)),
   };
+  // What was typed for the question `key`, or "".
+  const wordsFor = (key) => {
+    const name = Object.keys(sessionStorage).find((n) => n.startsWith(`draft:answer:${key}:`));
+    return (name && Object.values(words.read(name)?.fields || {}).join("\n").trim()) || "";
+  };
   const sending = sessionStorage.getItem("sending");
   if (sending && /(^|; )sent=1/.test(document.cookie)) words.write(sending, null);
   sessionStorage.removeItem("sending");
   document.cookie = "sent=; Max-Age=0; Path=/; SameSite=Strict";
+
+  // Whether the page still has a question that was settled elsewhere, with words for it.
+  const hasSettledWords = () => {
+    const at = document.getElementById("at");
+    return Boolean(at?.dataset.settled && wordsFor(at.dataset.at));
+  };
 
   // Tells the page "show" when a person looks at it anew: when the tab comes back to the front, and
   // when nobody has touched the page for a minute, unless a field has the cursor. `typing` says that
@@ -75,7 +86,7 @@
       let last = Date.now();
       const show = () => {
         last = Date.now();
-        const typing = [...document.querySelectorAll("[phx-hook=Draft]")].some((e) => e.hasWords);
+        const typing = [...document.querySelectorAll("[phx-hook=Draft]")].some((e) => e.hasWords) || hasSettledWords();
         this.pushEvent("show", { typing: typing ? "yes" : "" });
       };
       this.touched = () => { last = Date.now(); };
@@ -123,9 +134,7 @@
   // Shows the words that were typed for a question that is gone. Its id has the key of that.
   const Kept = {
     mounted() {
-      const start = `draft:answer:${this.el.id.replace(/^kept:/, "")}:`;
-      const name = Object.keys(sessionStorage).find((n) => n.startsWith(start));
-      const text = name && Object.values(words.read(name)?.fields || {}).join("\n").trim();
+      const text = wordsFor(this.el.id.replace(/^kept:/, ""));
       if (!text) return;
       this.el.querySelector("textarea").value = text;
       this.el.hidden = false;
@@ -133,11 +142,45 @@
   };
 
   // Keeps in the address which question is on the page, so that the same one is there after a lost
-  // connection or a restart of the server, whatever is new by then.
+  // connection or a restart of the server, whatever is new by then. The title says how many wait.
+  // From a question that was settled elsewhere it goes on to the next one, once the page has said
+  // so for a moment and the pointer rests, and not while there are words for it. Right after
+  // another question has come a click on it does nothing, as it was meant for what was there.
   const At = {
-    mounted() { this.updated(); },
+    mounted() {
+      this.moved = this.came = 0;
+      this.move = () => { this.moved = Date.now(); };
+      this.guard = (event) => {
+        if (Date.now() - this.came > 700 || !event.target.closest("#pane-text")) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      };
+      for (const kind of ["pointermove", "pointerdown", "keydown"]) addEventListener(kind, this.move, { capture: true, passive: true });
+      addEventListener("click", this.guard, true);
+      this.shown = this.el.dataset.at;
+      this.updated();
+    },
+    destroyed() {
+      clearInterval(this.timer);
+      for (const kind of ["pointermove", "pointerdown", "keydown"]) removeEventListener(kind, this.move, { capture: true });
+      removeEventListener("click", this.guard, true);
+    },
+    goOn() {
+      const since = Date.now();
+      clearInterval(this.timer);
+      this.timer = setInterval(() => {
+        if (Date.now() - Math.max(since, this.moved) < 1500 || hasSettledWords()) return;
+        clearInterval(this.timer);
+        this.timer = null;
+        this.pushEvent("show", { typing: "" });
+      }, 250);
+    },
     updated() {
-      const { at, gone } = this.el.dataset;
+      const { at, gone, settled, title } = this.el.dataset;
+      if (title) document.title = title;
+      if (at !== this.shown) this.came = Date.now();
+      this.shown = at;
+      if (!settled) { clearInterval(this.timer); this.timer = null; } else if (!this.timer) this.goOn();
       const url = new URL(location.href);
       const set = (name, value) => (value ? url.searchParams.set(name, value) : url.searchParams.delete(name));
       const isChosen = url.searchParams.has("q");

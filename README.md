@@ -2786,7 +2786,8 @@ belongs to the question that its page showed. If that doesn't need one any more,
 and the page gives you back what you wrote.
 
 The inbox updates without reloading too, and the question that you are at stays there. A new one waits behind the same button as on
-Home. One that is answered on another device meanwhile says *No longer needs you*, and *Show the next one* leaves it. What
+Home. One that is answered on another device meanwhile says *No longer needs you* and why, without
+its buttons, and after a moment the next one shows. If you had written something for it, it stays until you press *Show the next one*. What
 you type is kept in this tab of your browser until it is sent, also when the connection is lost or the service restarts. If its question is gone by
 then, your words are above the next one, never in its field.
 
