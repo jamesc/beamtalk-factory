@@ -1,0 +1,208 @@
+#!/usr/bin/env node
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Starts the last commit of the repository in a copy, does steps in a browser, and says what each
+// came to. The repository itself isn't changed. Pictures go into a folder beside it.
+//
+// Put it into a folder on the PATH of the service, outside of what agents can write. It needs
+// Playwright: `npm install -g playwright && npx playwright install chromium`.
+"use strict";
+const { execFileSync, spawn } = require("child_process");
+const fs = require("fs");
+const net = require("net");
+const os = require("os");
+const path = require("path");
+
+const help = `try-page "<step>" ...
+
+The program is started with \`npm start\` (another command: TRY_START), and has to listen on $PORT.
+
+  open /path              go to that page
+  click <selector>        a selector of Playwright, such as text=Save or #save
+  hover <selector>
+  focus <selector>
+  press <key>             such as Tab or Enter
+  fill <selector> = <text>
+  size 390x844            the size of the window
+  see <text>              the page has to show it
+  not <text>              the page must not show it
+  is <selector> <state>   visible, hidden, enabled, disabled, checked or focused
+  style <selector> <name> print a computed style, such as background-color
+  text <selector>         print its text
+  picture <name>
+
+It ends with 1 if a step fails. The steps after that aren't done.`;
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+function freePort() {
+  return new Promise((done, fail) => {
+    const server = net.createServer().on("error", fail);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => done(port));
+    });
+  });
+}
+
+/** Ends the group of `pid`, after 3 seconds without a question. */
+async function stop(pid) {
+  const send = (signal) => {
+    try { return process.kill(-pid, signal); } catch { return false; /* it has ended */ }
+  };
+  send("SIGTERM");
+  for (let i = 0; i < 30 && send(0); i += 1) await sleep(100);
+  send("SIGKILL");
+}
+
+/** Playwright of the operator, not of the repository. */
+function browserType() {
+  const root = execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim();
+  return require(require.resolve("playwright", { paths: [root] })).chromium;
+}
+
+async function until(what, test) {
+  const end = Date.now() + 5000;
+  for (;;) {
+    if (await test()) return;
+    if (Date.now() > end) throw new Error(what);
+    await sleep(100);
+  }
+}
+
+async function step(page, base, pictures, line) {
+  const [, verb, rest] = /^(\S+)\s*([\s\S]*)$/.exec(line) || [];
+  const has = async () => (await page.locator("body").innerText()).includes(rest);
+  switch (verb) {
+    case "open": {
+      const answer = await page.goto(base + (rest || "/"));
+      if (!answer.ok()) throw new Error(`the page answered with ${answer.status()}`);
+      return `${answer.status()}`;
+    }
+    case "click": await page.locator(rest).click(); return "";
+    case "hover": await page.locator(rest).hover(); return "";
+    case "focus": await page.locator(rest).focus(); return "";
+    case "press": await page.keyboard.press(rest); return "";
+    case "fill": {
+      const at = rest.indexOf(" = ");
+      if (at < 0) throw new Error("write it as: fill <selector> = <text>");
+      await page.locator(rest.slice(0, at)).fill(rest.slice(at + 3));
+      return "";
+    }
+    case "size": {
+      const [width, height] = rest.split("x").map(Number);
+      if (!(width > 0 && height > 0)) throw new Error("write it as: size 390x844");
+      await page.setViewportSize({ width, height });
+      return "";
+    }
+    case "see": await until("the page doesn't show it", has); return "";
+    case "not": await until("the page shows it", async () => !(await has())); return "";
+    case "is": {
+      const at = rest.lastIndexOf(" ");
+      const item = page.locator(rest.slice(0, at));
+      const state = rest.slice(at + 1);
+      const tests = {
+        visible: () => item.isVisible(),
+        hidden: () => item.isHidden(),
+        enabled: () => item.isEnabled(),
+        disabled: () => item.isDisabled(),
+        checked: () => item.isChecked(),
+        focused: () => item.evaluate((e) => e === document.activeElement),
+      };
+      if (!Object.hasOwn(tests, state)) throw new Error(`unknown state: ${state}`);
+      await until(`it is not ${state}`, tests[state]);
+      return "";
+    }
+    case "style": {
+      const at = rest.lastIndexOf(" ");
+      return page.locator(rest.slice(0, at)).evaluate(
+        (e, name) => getComputedStyle(e).getPropertyValue(name), rest.slice(at + 1));
+    }
+    case "text": return page.locator(rest).innerText();
+    case "picture": {
+      if (!/^[\w-]+$/.test(rest)) throw new Error("a name has only letters, digits, - and _");
+      fs.mkdirSync(pictures, { recursive: true });
+      const file = path.join(pictures, `${rest}.png`);
+      await page.screenshot({ path: file, fullPage: true });
+      return file;
+    }
+    default: throw new Error(`unknown step: ${verb}`);
+  }
+}
+
+async function main(steps) {
+  if (steps.length === 0 || steps[0] === "help") {
+    console.log(help);
+    return 0;
+  }
+  const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+  const root = git("rev-parse", "--show-toplevel");
+  const commit = git("rev-parse", "HEAD");
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), "try-page-"));
+  let server;
+  let browser;
+  let output = "";
+  let failed = false;
+  try {
+    const tar = path.join(copy, "commit.tar");
+    const files = path.join(copy, "files");
+    fs.mkdirSync(files);
+    git("-C", root, "archive", "--output", tar, commit);
+    execFileSync("tar", ["-xf", tar, "-C", files]);
+    const modules = path.join(root, "node_modules");
+    if (fs.existsSync(modules)) fs.symlinkSync(modules, path.join(files, "node_modules"));
+
+    const port = await freePort();
+    const base = `http://127.0.0.1:${port}`;
+    // A group of its own, so that all of it can be stopped.
+    server = spawn("sh", ["-c", process.env.TRY_START || "npm start"], {
+      cwd: files, detached: true, env: { ...process.env, PORT: `${port}` },
+    });
+    const keep = (data) => { output = (output + data).slice(-4000); };
+    server.stdout.on("data", keep);
+    server.stderr.on("data", keep);
+    server.on("error", (e) => keep(e.message));
+    const end = Date.now() + 60000;
+    while (!(await fetch(base).then(() => true, () => false))) {
+      if (server.pid === undefined || server.exitCode !== null || Date.now() > end) {
+        throw new Error(`the program doesn't answer on port ${port}`);
+      }
+      await sleep(200);
+    }
+
+    console.log(`commit ${commit}`);
+    browser = await browserType().launch();
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    page.on("pageerror", (e) => console.log(`  error of the page: ${e.message}`));
+    page.on("console", (m) => {
+      if (m.type() === "error") console.log(`  error in the console: ${m.text()}`);
+    });
+    const pictures = path.join(path.dirname(root), "pictures", commit.slice(0, 8));
+    for (const line of steps) {
+      try {
+        const said = await step(page, base, pictures, line);
+        console.log(`ok      ${line}${said ? `: ${said}` : ""}`);
+      } catch (e) {
+        console.log(`FAILED  ${line}: ${e.message.split("\n")[0]}`);
+        failed = true;
+        break;
+      }
+    }
+  } catch (e) {
+    console.log(`FAILED  ${e.message.split("\n")[0]}`);
+    failed = true;
+  } finally {
+    if (browser) await browser.close();
+    if (server && server.pid) await stop(server.pid);
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
+  if (failed && output) console.log(`\nThe last output of the program:\n${output}`);
+  return failed ? 1 : 0;
+}
+
+main(process.argv.slice(2)).then((status) => process.exit(status), (e) => {
+  console.log(`FAILED  ${e.message.split("\n")[0]}`);
+  process.exit(1);
+});

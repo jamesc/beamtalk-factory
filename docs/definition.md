@@ -330,13 +330,13 @@ merge question say *nobody has reviewed this commit* then. With `from` you name 
 - **When a review began doesn't matter,** nor who asked for it. If one is under way, Willow waits for it and asks for no second one.
 - **If something is found,** Willow waits until all of those named have answered. Then the task goes to `otherwise`, and the agent gets everything together.
 - **If no review comes,** Willow asks a bot for it, 2 minutes after the wait began at the latest, and once more after half of `timeout`. That takes `requestReview: allow` in the
-  [permissions file](../README.md#waiting-until-the-pull-request-is-green), since a review can cost credits. After `timeout` the task goes to `otherwise`, with *no good review*. That is never taken for a
+  [permissions file](../README.md#waiting-until-the-pull-request-is-green), since a review can cost credits. With `requestReviewWith` there it asks with a key of its own. On GitLab that has to be [a person's](../README.md#a-key-for-asking-for-reviews-on-gitlab). After `timeout` the task goes to `otherwise`, with *no good review*. That is never taken for a
   good one. The third time in a row the task needs you. Without `otherwise` it needs you at once, also if something is found: it never goes on without the reviews.
 - **`timeout`** counts from the moment when the task waits for the reviews of a commit, 24 hours if there is none.
 - **People** are not asked by Willow. The task needs you then, and says who has to review.
 - **Whose review counts:** a bot has to be in [`bots`](../README.md#waiting-until-the-pull-request-is-green) of the permissions file, and a person needs the right to write to the repository. Otherwise the task
   says so and waits.
-- **`willow check`** says for each of them whether their review counts, who asks for it, and if Willow can't ask with the key that it has.
+- **`willow check`** says for each of them whether their review counts, who asks for it, and if Willow can't ask with the key that it has. A `requestReviewWith` gets a line of its own.
 - **Open threads:** the agent doesn't resolve any. Without `resolve: true` in the permissions file a person has to resolve each thread, also one that is dealt with.
 - **What Willow can't see:** on GitLab, that somebody opened the merge request before a push and approves it after that push. On GitHub, that a program looked at the commit before and sent its review without
   naming the commit: GitHub then takes the last one. And whether an approval by `github-actions[bot]` is one: code of the pull request can send it when a workflow runs that code with the right to write to pull
@@ -489,7 +489,7 @@ stage a way leaves out.
 | In `onlyIf` | When Willow checks it | What it goes by |
 |---|---|---|
 | `label: S` | when the stage has ended | the labels of the task's issue in Linear, with those that the stage proposes |
-| `changes: ["desktop/**"]` | when the stage has ended, and before each push | the files that the plan names, later those in the commits. One that fits is enough. The stage needs `checkAs: plan` |
+| `changes: ["desktop/**"]` | when the stage has ended, and before each push | after `checkAs: plan` the files that the plan names, later those in the commits; after `checkAs: findings` the files that the task's commits have changed. One that fits is enough |
 | `files: 5`, `lines: 100` | before each push | the commits of the task in Willow's own copy of the repository, of all repositories together. Added and deleted lines count, tests too |
 
 - **All of it has to be true.** For "either this or that", write two ways.
@@ -506,6 +506,103 @@ stage a way leaves out.
 - **What was skipped is recorded** in the full log before the task goes on: which stage, by which condition, the labels, the limits, and who decided. The task's page shows the stage as *skipped*, with the
   reason, and `willow status <task>` says it too. Each push adds the size that Willow measured.
 - **If one of the ways has `updateIssue`,** the others with the same result need the same one.
+
+## Each point of the task, with evidence
+
+`checkAs: findings` finds mistakes. It doesn't say that everything was done that the task asks for. With `answersPoints: true` the stage also answers each point of the task, and Willow
+checks that none is missing. Here `verify` has two parts: one reads the change, one tries it out.
+
+```yaml
+    verify:
+      displayName: Verify
+      worker: reviewer
+      start: {to: review}
+      stages:
+        review:
+          worker: reviewer
+          prompt: Look for mistakes in the commits. Change nothing.
+          to:
+            - stage: try
+              when: There is nothing to fix.
+              x-willow: {result: clean, onlyIf: {changes: ["src/**", "public/**"]}}
+            - stage: end
+              when: There is nothing to fix, and nothing to try.
+              x-willow: {result: clean, skips: try}
+            - stage: end
+              when: Something has to be fixed.
+              x-willow: {result: needs-changes, returnsFindings: true}
+          x-willow: {checkAs: findings, answersPoints: true}
+        try:
+          worker: tester
+          prompt: Start the program, and try what the task asks for, and what should not work.
+          to:
+            - {stage: end, when: It works., x-willow: {result: works}}
+            - {stage: end, when: Something has to be fixed., x-willow: {result: needs-changes, returnsFindings: true}}
+          x-willow: {checkAs: findings, answersPoints: true}
+      to:
+        - {stage: ship, when: There is nothing to fix., x-willow: {result: clean}}
+        - {stage: ship, when: It works., x-willow: {result: works}}
+        - {stage: build, when: Something has to be fixed., x-willow: {result: needs-changes}}
+      x-willow:
+        exitChecks:
+          - waitFor: [pipeline, no-conflict]
+            otherwise: build
+```
+
+[`examples/web-project`](../examples/web-project) has all of it. The stage that pushes needs a way with `was-needed`, as [`skips`](#skipping-a-stage) says; let it lead to `verify`.
+
+- **Where the points come from:** the stage with `checkAs: task` lists them, and Willow numbers them. Without such a stage the text of the task is the only point.
+- **What the plan can't meet:** the stage with `checkAs: plan` says so, with a reason. You see it in the question of the approval. If the work goes on after your answer, that point is left out. A plan
+  without an approval has to ask you.
+- **The answers** are *met*, *not met* and *can't tell*. The first two need evidence: a command and what it printed, a test, a job, a file or a picture. *Can't tell* needs the reason.
+  If a point has no answer or no evidence, the agent has to answer again.
+- **Not met** counts as something to fix, so the task goes where `needs-changes` leads.
+- **Can't tell** doesn't stop the task. A later part can still see that the point is met; it is asked only about the points that nobody has seen to be met. If that is left at the end, the merge question names it, and
+  [a merge without your yes](merging.md#without-a-yes) becomes a question.
+- **After a new commit** all points are open again.
+- **A part of a stage** leads to another part or to `end`. The stage around it has a way for each result of its last part, and there `needs-changes` can lead back to `build`. Of the exit checks, only
+  those with `waitFor` can stand at a stage with parts. They come after the last part.
+
+### Tests that nobody ran
+
+`tests` at the top of the file says what runs which tests: a command of an exit check, or a job of the pipeline.
+
+```yaml
+x-willow:
+  tests:
+    - {files: ["test/**"], run: npm test}
+    - {files: ["e2e/**"], job: e2e}
+```
+
+Willow compares the files that the task has changed with it. A changed test has run if its command passed on the commit that was pushed, or if its job passed. If one has not run, the
+merge question names it first, and a merge without your yes becomes a question. That is also so for a changed file that looks like a test by its name, such as `save.test.js` or
+`test_save.py`, and is in no entry.
+
+`willow check` says so if no exit check has that command, if a job is named and nothing waits for the pipeline, or if the command leaves out a folder of the entry with `--ignore` or `--exclude`. What a script or
+a file such as `package.json` leaves out, Willow can't see.
+
+### Jobs that are allowed to fail
+
+With `answersPoints` or `tests`, Willow keeps how each job of the pull request's pipeline ended. One that failed although the pull request may be merged is named in the merge question, with how it stands on the
+target branch. If it failed there too, that is all. If it passed there, or if there is nothing to compare it with, a merge without your yes becomes a question.
+
+### Tests that need the running program
+
+An exit check runs in the working copy, on the last commit. So one script can start the program, run the tests and stop it again:
+
+```sh
+#!/bin/sh
+# scripts/e2e.sh
+set -eu
+port=$(node -e 's=require("net").createServer().listen(0,()=>{console.log(s.address().port);s.close()})')
+PORT=$port node server.js & pid=$!
+trap 'kill $pid' EXIT
+curl --retry 30 --retry-delay 1 --retry-connrefused -fsS -o /dev/null "http://127.0.0.1:$port/"
+BASE_URL="http://127.0.0.1:$port" npx playwright test
+```
+
+As an exit check that is `{run: sh scripts/e2e.sh, timeout: 15m}`, with that text as `run` in `tests`. The operator has to allow the command in the permissions file. The port is free when the script asks for it, so two tasks can run at
+the same time.
 
 ## Willow merges
 
