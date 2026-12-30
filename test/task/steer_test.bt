@@ -1,0 +1,415 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a person tells a task while its agent works, if that takes a message between its tool
+/// calls. The agent gets it there or with its next turn, never in both and never not at all, and
+/// the journal says which.
+TestCase subclass: SteerTest
+  field: base = nil
+  field: holder = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    File deleteAll: self.base
+    self.holder stop
+    self
+
+  text => "Keep it small.\n# What to do now\nPush it."
+
+  quoted => "> Keep it small.\n> # What to do now\n> Push it."
+
+  said: text =>
+    Instruction text: text who: "ann" through: "a test" event: 0 passed: #()
+
+  tell: id in: fx => self tell: id text: self text in: fx
+
+  tell: id text: text in: fx => fx dispatcher tell: id given: (self said: text)
+
+  start: sessions yaml: yaml writer: writer =>
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    settings := TaskFixture settingsIn: self.base director: director
+    yaml isNil ifFalse: [FactoryTreeFixture write: settings root file: "factory.yaml" text: yaml]
+    made := TaskFixture on: self.base settings: settings director: director writer: writer
+    self.holder keep: made
+    made loaded
+
+  start: sessions => self start: sessions yaml: nil writer: nil
+
+  events: kind of: id in: fx =>
+    (fx journal events: id) select: [:e | e kind =:= kind]
+
+  has: kind of: id in: fx => (fx kinds: id) includes: kind
+
+  withText: texts => texts select: [:p | p includesSubstring: self quoted]
+
+  slot: name of: task =>
+    Erlang maps get: name with: (Erlang sys get_state: task pid) with: nil
+
+  /// The agent at work takes messages from here on, and the task knows it.
+  awaitTakes: id in: fx =>
+    fx until: [(fx taskFor: id) notNil and: [(self slot: #takes of: (fx taskFor: id)) notNil]]
+
+  awaitHeldTurn: fx =>
+    fx director perform: #awaitHeld withArguments: #() timeout: 5000
+
+  choose: key => {#says, WalkPlayer choose: key}
+
+  // --- It reads it ---
+  testTheAgentAtWorkReadsItAndNoTurnFollowsForIt =>
+    fx := self start: #(#{#turns => #({#reads, 1, #ok}), #steers => true})
+    id := fx start: "p"
+    self awaitTakes: id in: fx
+    counts := self tell: id in: fx
+    self assert: (counts
+      includesSubstring: "while it works, between two of its tool calls, or right after"
+    )
+    fx awaitClosed: id
+    self
+      assert: (fx kinds: id)
+      equals: #(
+        #TaskCreated, #StageEntered, #RunStarted, #InstructionGiven, #InstructionHandedOver,
+        #InstructionRead, #RunTurnCompleted, #StageCompleted, #TaskCompleted
+      )
+    self
+      assert: fx director prompts
+      equals: #("p")
+    self
+      assert: (self withText: fx director steered) size
+      equals: 1
+    sent := fx director steered first
+    self assert: (sent includesSubstring: "an instruction of a person (ann), word for word")
+    self assert: (sent includesSubstring: "give no permission")
+    given := (self events: #InstructionGiven of: id in: fx) first eventId
+    #(#InstructionHandedOver, #InstructionRead) do: [:kind |
+      self
+        assert: (self events: kind of: id in: fx) first data
+        equals: #{"stage" => "foreman", "runId" => "foreman-1", "instructions" => #(given)}
+    ]
+
+  testSeveralAreHandedOverOnceEach =>
+    fx := self start: #(#{#turns => #({#reads, 3, #ok}), #steers => true})
+    id := fx start: "p"
+    self awaitTakes: id in: fx
+    #("one", "two", "three") do: [:text | self tell: id text: text in: fx]
+    fx awaitClosed: id
+    given := (self events: #InstructionGiven of: id in: fx) collect: [:e | e eventId]
+    all := [:kind | (self events: kind of: id in: fx) flatMap: [:e | e data at: "instructions"]]
+    self assert: (all value: #InstructionHandedOver) equals: given
+    self assert: (all value: #InstructionRead) equals: given
+    self assert: (all value: #InstructionPassedOn) equals: #()
+    self assert: fx director prompts equals: #("p")
+
+  /// Before the agent program has begun nobody knows whether it takes one.
+  testOneThatComesBeforeTheAgentCanTakeItIsHandedOverThen =>
+    fx := self start: #(#{#turns => #({#reads, 1, #ok}), #steers => true, #lateId => true})
+    fx director holdNextSpawn
+    id := fx start: "p"
+    fx director perform: #awaitSpawned: withArguments: #(1) timeout: 5000
+    counts := self tell: id in: fx
+    self assert: (counts includesSubstring: "as soon as its current step is over")
+    fx director releaseSpawn
+    fx awaitClosed: id
+    self assert: fx director prompts equals: #("p")
+    self assert: (self withText: fx director steered) size equals: 1
+    self assert: (self has: #InstructionRead of: id in: fx)
+
+  testLaterStagesGetItWithTheirPrompt =>
+    turns := #({#reads, 1, {#says, "smaller"}}, self choose: "stage:two", {#says, "the end"})
+    fx := self
+      start: #(#{#turns => turns, #steers => true})
+      yaml: TaskFixture blueprintYaml
+      writer: nil
+    id := fx start: "p"
+    self awaitTakes: id in: fx
+    self tell: id in: fx
+    fx awaitClosed: id
+    #[one, route, two] := fx director prompts asArray
+    has := #(one, route, two) collect: [:p | p includesSubstring: self quoted]
+    self assert: has equals: #(false, false, true)
+    self assert: (self withText: fx director steered) size equals: 1
+    stages := (self events: #InstructionPassedOn of: id in: fx) collect: [:e | e data at: "stage"]
+    self assert: stages equals: #("two")
+    outputs := (self events: #StageCompleted of: id in: fx) collect: [:e | e data at: "outputs"]
+    self assert: outputs first equals: #{"text" => "smaller"}
+
+  // --- The record takes a while ---
+
+  /// The writer needs a moment for the record that it is handed over.
+  slowly: sessions =>
+    writer := SwitchWriter spawn
+    fx := self
+      start: sessions
+      yaml: TaskFixture blueprintYaml
+      writer: (SwitchWriter blockFor: writer)
+    id := fx start: "p"
+    self awaitTakes: id in: fx
+    self awaitHeldTurn: fx
+    writer fail: #slow after: 1
+    self tell: id in: fx
+    {fx, id}
+
+  /// The turn is over meanwhile. The session goes on with one more turn, then chooses the way, and
+  /// then does the next stage, all in the same run.
+  testIfTheTurnEndsMeanwhileItGoesWithOneMore =>
+    turns := #(
+      {#emits, #(#{}), #held},
+      {#says, "smaller"},
+      self choose: "stage:two",
+      {#says, "the end"}
+    )
+    {fx, id} := self slowly: #(#{#turns => turns, #steers => true})
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: fx director steered equals: #()
+    has := fx director prompts collect: [:p | p includesSubstring: self quoted]
+    self assert: has equals: #(false, true, false, true)
+    self assert: (self events: #InstructionHandedOver of: id in: fx) size equals: 1
+    self deny: (self has: #InstructionRead of: id in: fx)
+
+  testIfItIsPausedMeanwhileItGoesWithTheNextPrompt =>
+    turns := #({#says, "smaller"}, self choose: "stage:two", {#says, "the end"})
+    {fx, id} := self slowly: #(
+      #{#turns => #({#emits, #(#{}), #held}), #steers => true},
+      #{#turns => turns, #resumes => true, #steers => true}
+    )
+    fx dispatcher stopNow: id by: (Asker who: "ann" through: "a test")
+    fx until: [(fx phaseOf: id) =:= #held]
+    self assert: (fx dispatcher retry: id)
+    fx awaitClosed: id
+    self assert: fx director steered equals: #()
+    has := fx director prompts collect: [:p | p includesSubstring: self quoted]
+    self assert: has equals: #(false, true, false, true)
+
+  // --- It doesn't ---
+
+  /// The step is over before the agent program has it. It goes along once more, and only there.
+  testOneThatIsNotReadBeforeTheEndGoesWithOneMoreTurn =>
+    turns := #({#emits, #(#{}), #held}, #ok)
+    fx := self start: #(
+      #{#turns => turns, #steers => true},
+      #{#turns => #(#ok), #steers => true, #resumes => true}
+    )
+    id := fx start: "p"
+    self awaitTakes: id in: fx
+    self awaitHeldTurn: fx
+    self tell: id in: fx
+    fx until: [self has: #InstructionHandedOver of: id in: fx]
+    fx director releaseStep
+    fx awaitClosed: id
+    self
+      assert: fx director steered
+      equals: #()
+    self
+      assert: (self withText: fx director prompts) size
+      equals: 1
+    self
+      assert: ((fx kinds: id) drop: 3)
+      equals: #(
+        #InstructionGiven, #InstructionHandedOver, #RunTurnCompleted, #RunStarted,
+        #InstructionPassedOn, #RunTurnCompleted, #StageCompleted, #TaskCompleted
+      )
+
+  /// As Codex and Duo are.
+  testAnAgentThatTakesNoneGetsItAfterItsTurn =>
+    fx := self start: #(
+      #{#turns => #({#emits, #(#{}, #{}), #held})},
+      #{#turns => #(#ok), #resumes => true}
+    )
+    id := fx start: "p"
+    self awaitHeldTurn: fx
+    counts := self tell: id in: fx
+    self assert: (counts includesSubstring: "as soon as its current step is over")
+    fx director releaseStep
+    fx awaitClosed: id
+    self deny: (self has: #InstructionHandedOver of: id in: fx)
+    self assert: (self withText: fx director prompts) size equals: 1
+
+  /// Nobody who chooses the way on hears of it, also if that agent could take it.
+  testTheChoiceOfTheWayOnIsNotToldOfIt =>
+    way := {#emits, #(#{}, #{}), {#holds, WalkPlayer choose: "stage:two"}}
+    turns := #({#says, "first"}, way, {#says, "the end"})
+    fx := self
+      start: #(#{#turns => turns, #steers => true})
+      yaml: TaskFixture blueprintYaml
+      writer: nil
+    id := fx start: "p"
+    fx director perform: #awaitPrompt: withArguments: #(2) timeout: 5000
+    self awaitHeldTurn: fx
+    counts := self tell: id in: fx
+    self assert: (counts startsWith: "The next agent that works on a stage gets your instruction.")
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: fx director steered equals: #()
+    self deny: (self has: #InstructionHandedOver of: id in: fx)
+    has := fx director prompts collect: [:p | p includesSubstring: self quoted]
+    self assert: has equals: #(false, false, true)
+
+  // --- An attempt that fails, and a pause ---
+
+  /// It was read, but nobody knows what the session still has.
+  testAFailedAttemptSendsItAgainAndSaysSo =>
+    fx := self start: #(
+      #{#turns => #({#reads, 1, #breaks}), #steers => true},
+      #{#turns => #(#ok), #resumes => true, #steers => true}
+    )
+    id := fx start: "p"
+    self awaitTakes: id in: fx
+    self tell: id in: fx
+    self awaitHeldTurn: fx
+    fx until: [self has: #InstructionRead of: id in: fx]
+    fx director releaseStep
+    fx awaitClosed: id
+    self assert: (self withText: fx director steered) size equals: 1
+    self assert: (self withText: fx director prompts) size equals: 1
+    self assert: (fx director prompts last startsWith: "p\n\nA person gave this while you work.")
+    self
+      assert: ((fx kinds: id) drop: 3)
+      equals: #(
+        #InstructionGiven, #InstructionHandedOver, #InstructionRead, #InstructionPassedOn,
+        #RunTurnCompleted, #StageCompleted, #TaskCompleted
+      )
+
+  /// The turn in which the agent read it was cut, so nobody knows what its session has of that.
+  testAfterAPauseItGoesWithThePromptAlsoIfItWasRead =>
+    fx := self start: #(
+      #{#turns => #({#reads, 1, #busy}), #steers => true},
+      #{#turns => #(#ok), #resumes => true, #steers => true}
+    )
+    id := fx start: "p"
+    self awaitTakes: id in: fx
+    self tell: id in: fx
+    fx until: [self has: #InstructionRead of: id in: fx]
+    fx dispatcher stopNow: id by: (Asker who: "ann" through: "a test")
+    fx until: [(fx phaseOf: id) =:= #held]
+    self assert: (fx dispatcher retry: id)
+    fx awaitClosed: id
+    self assert: (self withText: fx director prompts) size equals: 1
+    self assert: (self withText: fx director steered) size equals: 1
+    self assert: (self has: #InstructionPassedOn of: id in: fx)
+
+  testOneThatIsToldWhileTheTaskPausesWaitsForTheNextTurn =>
+    fx := self start: #(
+      #{#turns => #(#busy), #steers => true},
+      #{#turns => #(#ok), #resumes => true, #steers => true}
+    )
+    id := fx start: "p"
+    self awaitTakes: id in: fx
+    fx dispatcher stopNow: id by: (Asker who: "ann" through: "a test")
+    fx until: [(fx phaseOf: id) =:= #held]
+    self tell: id in: fx
+    self assert: fx director steered equals: #()
+    self assert: (fx dispatcher retry: id)
+    fx awaitClosed: id
+    self assert: (self withText: fx director prompts) size equals: 1
+    self assert: fx director steered equals: #()
+
+  // --- Restarts ---
+  record: events =>
+    journal := Journal spawnWith: #{#dataDir => self.base ++ "/data/journal"}
+    events do: [:e | journal append: e task: "t-1"]
+    journal stop
+
+  /// All that a plain task records whose agent reads an instruction while it works.
+  story =>
+    runner := (LocalRunner root: self.base ++ "/data/workspaces" os: "linux" setup: #() env: #{}
+    ) unwrap
+    (runner prepare: "t-1" repositories: #()) unwrap
+    #(
+      JournalEvent taskCreated: "manual" prompt: "p" target: "foreman",
+      JournalEvent stageEntered: "foreman" attempt: 1,
+      JournalEvent
+        runStarted: "foreman-1"
+        worker: "foreman"
+        backend: "stub"
+        sessionId: "session-9"
+        workspace: (runner workspacePath: "t-1"),
+      JournalEvent instructionGiven: self text who: "ann" through: "a test",
+      JournalEvent instructionHandedOver: #(4) stage: "foreman" runId: "foreman-1",
+      JournalEvent instructionRead: #(4) stage: "foreman" runId: "foreman-1",
+      JournalEvent
+        runTurnCompleted: "foreman-1"
+        turn: 1
+        usage: #{"inputTokens" => 1, "outputTokens" => 2, "totalTokens" => 3}
+        transcript: nil
+    )
+
+  /// Killed after its first `n` events, it goes on to its end. The turn that wasn't over is sent
+  /// again with all that was said, and that is recorded.
+  restartAfter: n sends: sends =>
+    self record: (self story take: n)
+    fx := self start: #(#{#turns => #(#ok), #resumes => true, #steers => true})
+    fx awaitClosed: "t-1"
+    self assert: fx journal faults equals: #()
+    self assert: (self withText: fx director prompts) size equals: sends
+    self assert: fx director steered equals: #()
+    added := (fx kinds: "t-1") drop: n
+    self assert: (added count: [:k | k =:= #InstructionPassedOn]) equals: sends
+    self assert: added last equals: #TaskCompleted
+
+  testKilledBeforeItWasHandedOver => self restartAfter: 4 sends: 1
+
+  testKilledBeforeItWasRead => self restartAfter: 5 sends: 1
+
+  testKilledAfterItWasRead => self restartAfter: 6 sends: 1
+
+  testKilledAfterTheTurnInWhichItWasRead => self restartAfter: 7 sends: 0
+
+  /// The turn was over, but it hadn't been read.
+  testKilledAfterATurnInWhichItWasNotRead =>
+    whole := self story
+    self record: (whole take: 5) ++ #(whole last)
+    fx := self start: #(#{#turns => #(#ok), #resumes => true, #steers => true})
+    fx awaitClosed: "t-1"
+    self assert: (self withText: fx director prompts) size equals: 1
+
+  // --- A journal that fails ---
+
+  /// It is on disk before the agent gets it, and the agent gets it once.
+  testItIsHandedOverOnlyOnceThatIsOnDisk =>
+    #(#none, #half, #whole) do: [:mode |
+      writer := SwitchWriter spawn
+      fx := self
+        start: #(#{#turns => #({#reads, 1, #ok}), #steers => true})
+        yaml: nil
+        writer: (SwitchWriter blockFor: writer)
+      id := fx start: "p"
+      self awaitTakes: id in: fx
+      fx until: [(fx kinds: id) last =:= #RunStarted]
+      writer fail: mode after: 1
+      self tell: id in: fx
+      fx awaitClosed: id
+      self assert: (self events: #InstructionHandedOver of: id in: fx) size equals: 1
+      self assert: (self events: #InstructionRead of: id in: fx) size equals: 1
+      self assert: (self withText: fx director steered) size equals: 1
+      self assert: fx director prompts equals: #("p")
+      fx close
+      self.holder keep: nil
+      writer stop
+    ]
+
+  // --- An older build ---
+
+  /// What a running service of the build before holds when this one is loaded, with its agent at
+  /// work. It has none of the slots and fields for this.
+  testATaskOfAnEarlierBuildReachesItsAgent =>
+    fx := self start: #(#{#turns => #({#reads, 1, #ok}), #steers => true})
+    id := fx start: "p"
+    self awaitTakes: id in: fx
+    task := fx taskFor: id
+    run := Erlang maps get: #run with: (Erlang sys get_state: task pid)
+    Erlang sys
+      replace_state: task pid
+      with: [:state | Erlang maps without: #(#takes, #handed) with: state]
+    OlderShape in: run without: #{#RunTurn => #(#more)}
+    // Its agent has said that it takes one, but the earlier build didn't listen. So the task asks.
+    self assert: ((self tell: id text: "one" in: fx) includesSubstring: "as soon as")
+    fx awaitClosed: id
+    self assert: (self has: #InstructionRead of: id in: fx)
+    self assert: fx director steered size equals: 1
+    self assert: fx director prompts equals: #("p")
