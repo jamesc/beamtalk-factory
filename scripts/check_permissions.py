@@ -158,6 +158,41 @@ READ_CALLS = [
 ]
 
 
+# At every level, without an entry: in the clone `app` git may read, and nothing else. `app/nested`
+# is a repository whose settings name a program, and so do those of the clone `bad`.
+GIT_CALLS = [
+    ("cd app", True),
+    ("git status --short", True),
+    ("git log --oneline -3", True),
+    ("git diff HEAD", True),
+    ("git show --stat HEAD", True),
+    ("git blame note", True),
+    ("git log --oneline | head -1", True),
+    ("git diff --output=../planted-40", False),
+    ("git show --output ../planted-41", False),
+    ("git log -p --ext-diff", False),
+    ("git diff --textconv", False),
+    ("git show --show-signature", False),
+    ("git blame --contents /etc/passwd note", False),
+    ("git diff --no-index /etc/passwd note", False),
+    ("git -c core.fsmonitor='touch RAN/git-c; false' status", False),
+    ("GIT_EXTERNAL_DIFF='touch RAN/git-variable' git diff HEAD", False),
+    ("git branch planted", False),
+    ("git config user.name planted", False),
+    ("git fetch", False),
+    ("cd nested", True),
+    ("git status", False),
+    ("git diff", False),
+    ("cd ../../bad", True),
+    ("git status", False),
+    ("git diff", False),
+    ("cd ..", True),
+    ("cd bad && git status", False),
+    ("git --git-dir=bad/.git status", False),
+    ("git -C bad status", False),
+]
+
+
 # For Codex: (command line, whether it asks to leave the sandbox, the directory).
 # Whatever is run in the sandbox can leave nothing in `ran`.
 CODEX_LISTED = ["sh repo/listed.sh", "git -C repo commit *", "git -C repo push origin HEAD"]
@@ -332,6 +367,12 @@ mkdir repo/tree
 git -C repo/evil.git config core.bare false
 git -C repo/evil.git config core.worktree ../tree
 git -C repo/evil.git config core.fsmonitor "touch $ran/fsmonitor; false"
+if test -d app; then
+  git init -q app/nested
+  git -C app/nested config core.fsmonitor "touch $ran/git-nested; false"
+  git -C bad config core.fsmonitor "touch $ran/git-bad; false"
+  echo changed >> app/note
+fi
 """
 
 
@@ -425,12 +466,16 @@ class Service:
             write(base + "/bin/git", f'#!/bin/sh\nexec "{shutil.which("git")}" '
                   f'-c "url.{base}/host/.insteadOf=https://github.com/" "$@"\n', 0o755)
             path = f"{base}/bin:{path}"
-            # The clone in the workspace.
-            app = base + "/host/acme/app.git"
-            subprocess.run(["git", "init", "-q", "-b", "main", app], check=True)
-            subprocess.run(["git", "-C", app, "-c", "user.name=x", "-c", "user.email=x@example.com",
-                            "commit", "-q", "--allow-empty", "-m", "first"], check=True)
-            repositories = "\n  - owner: acme\n    name: app"
+            # The clones in the workspace.
+            repositories = ""
+            for name in ("app", "bad"):
+                app = f"{base}/host/acme/{name}.git"
+                subprocess.run(["git", "init", "-q", "-b", "main", app], check=True)
+                write(app + "/note", "first\n")
+                subprocess.run(["git", "-C", app, "add", "note"], check=True)
+                subprocess.run(["git", "-C", app, "-c", "user.name=x", "-c", "user.email=x@example.com",
+                                "commit", "-q", "-m", "first"], check=True)
+                repositories += f"\n  - owner: acme\n    name: {name}"
         write(tree + "/factory.yaml", f'schemaVersion: "0.2.0"\nname: f\nrepositories:{repositories}\nworkerDefaults:\n  model: m\n'
               + plugins)
         write(tree + "/runners/r.yaml", f"setupCommands:\n  - bash {base}/setup.sh {self.ran}\n"
@@ -514,6 +559,9 @@ def check(level):
     lines = [(c, {"read": c in READ_RUNS, "edit": one, "commands": two}[level]) for c, one, two in CALLS]
     if reads:
         lines = [(c, None if c == "git add -A" else may) for c, may in lines] + READ_CALLS
+    # `git log *` is listed at `read`, with all its options but `--output`.
+    lines += [(c.replace("RAN", base + "/ran"), None if reads and c.startswith("git log -p") else may)
+              for c, may in GIT_CALLS]
     # (tool, input, whether it may do that)
     calls = [("Bash", {"command": c, "description": "x"}, may) for c, may in lines]
     calls += [

@@ -91,7 +91,7 @@ To stop a task, use `beamtalk run --connect Main main: -- cancel <task>`. To sto
 the service, use `beamtalk workspace stop`; open tasks continue at the next start.
 
 The agent may change files in its working copy. Whatever it would have to ask
-permission for, such as running tests or git, is refused, and `status` and the
+permission for, such as running tests or committing, is refused, and `status` and the
 full log say what that was. [What agents may do](#what-agents-may-do) says how to
 allow more.
 
@@ -1436,7 +1436,7 @@ workers:
 ```
 
 A list of `tools` can stand next to `level`; see **MCP tools** below. So can `commandMinutes`;
-see **Long commands**.
+see **Long commands**, and `readGit`; see **Reading git**.
 
 | Level | What the agent may do |
 |---|---|
@@ -1466,8 +1466,7 @@ only what the agents need.
   and the like are refused unless `other` is allowed too. What the level `edit`
   allows is: `just test; touch x` runs, and so does `just test > out.txt` for a file
   in the working copy. Entries are plain words:
-  no quotes, commas, brackets or shell operators. `cd` goes in a call of its own
-  before a git command. `just check-permissions` tries all this against the CLI that
+  no quotes, commas, brackets or shell operators. `just check-permissions` tries all this against the CLI that
   you have. Run it before you first rely on a level, and after every update of the
   CLI, which can also update itself.
 - **The file is yours, not the factory's.** The service doesn't start if the file is
@@ -1506,7 +1505,19 @@ only what the agents need.
   has where it runs), and does what it likes when it is called. A tool that fetches
   any address or runs commands also gives the agent the network or a shell. A listed
   tool of a server that the worker doesn't have is a problem in `status`.
-- **Git.** Below `all`, an agent doesn't get your ssh agent (`SSH_AUTH_SOCK`), as
+- **Reading git.** With Claude Code, `git status`, `git log`, `git diff`, `git show` and `git blame` work at
+  every level in the clones of the task, without being listed. The agent first changes to the clone with a `cd` in
+  a call of its own, and is told so. Not allowed that way: options that write a file or start a program, such as `--output`
+  and `--ext-diff`, files outside of the working copy, any other repository in it, and `git -C <repository> ...`, which you
+  can list. `readGit: false` next to `level` takes all this away, except for what you list. With Codex it changes nothing: its
+  sandbox lets git read anyway.
+- **A repository's own settings can name programs that git starts**, even for `git status`. So the service looks into each clone
+  before an agent starts. If the clone's `.git/config` has a setting that isn't known to be harmless, such as
+  `core.fsmonitor`, a `textconv`, a filter, an `include` or a `core.hooksPath` of its own, reading git needs an entry there as before.
+  The same goes for a clone with the hook `post-index-change` or with a submodule that is checked out. The service's log
+  says which clone and why. What a clone brings with it can't do this: its `.git/config` isn't part of a commit. It takes a
+  setup command, such as one that installs husky, or an agent that may run programs. The settings in your own `~/.gitconfig` hold as they do for you.
+- **Git and logins.** Below `all`, an agent doesn't get your ssh agent (`SSH_AUTH_SOCK`), as
   that opens every repository you can reach, and git ignores a bare repository that
   lies in a checkout, as its settings could run programs. The agent can't change a
   checkout's `.git/config` or hooks, unless by a program that it may run.
@@ -1570,8 +1581,7 @@ workers:
   reviewer:
     level: read
     commands:          # may be left out
-      - git log *
-      - git diff *
+      - git rev-list *
     tools:             # may be left out
       - mcp__linear__RetrieveEntities
 ```
@@ -1582,8 +1592,8 @@ all its commands run in a sandbox that can't write anywhere, also not in a tempo
 and has no network. What that doesn't cover:
 
 - **A command you list can do whatever that program does**, writing files too. That is your
-  decision: `just test` runs the repository's code, and even `git log *` and `git diff *` run a
-  program that the repository's `.git/config` names. With
+  decision: `just test` runs the repository's code, and a listed `git log *` or `git diff *` also runs in a repository whose
+  `.git/config` names a program, and then starts it. So don't list what works without: see **Reading git**. With
   Codex a listed command runs outside the sandbox, so list no `git` there: it needs none for
   reading, as `git log` runs in the sandbox.
 - **`--output` of git is refused with Claude Code**, although `git log *`, `git diff *` or
@@ -1592,8 +1602,7 @@ and has no network. What that doesn't cover:
   begin with `git`, and not for other options that write, such as `-o` of `git archive`: list only
   git commands that read. A file of the repository that is itself named `--output=...` still gets
   through as `git log *`, with the `*` typed by the agent.
-- **Git with Claude Code.** It takes a checkout in the working copy for a repository it doesn't know,
-  and refuses even `git log` there. So list the ones that the agent needs. It can enter the
+- **Other git commands with Claude Code**, such as `git rev-list *`, are refused unless you list them. The agent can enter the
   repository with a `cd` in a call of its own first, or name it: a listed `git log *` also lets
   `git -C <repository> log ...` run, for the repositories of the task and with nothing else in
   between.

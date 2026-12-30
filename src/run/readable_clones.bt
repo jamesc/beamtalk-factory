@@ -1,0 +1,117 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ReadableClones — in which clones of a workspace git can read without starting a program that the
+/// clone names itself.
+///
+/// `git status`, `log`, `diff`, `show` and `blame` start programs that a repository's own settings
+/// name: `core.fsmonitor`, `diff.<name>.textconv`, a filter, a hook. An agent that may only read
+/// must not get a way to run one, whoever wrote it there. So Claude Code is told to trust a clone
+/// only if none of this is in it:
+///
+/// - **A setting that isn't known to be harmless.** `plain` and `patterns` have those that are. An
+///   `include` isn't among them, nor is what makes git fetch while it reads.
+/// - **The hook `post-index-change`**, the only one that these five commands run, or a directory of
+///   hooks elsewhere.
+/// - **A submodule that is checked out**, as it has settings of its own.
+/// - **A `.git` that isn't an ordinary directory**, as its settings are elsewhere.
+///
+/// It looks before each start of an agent. The agent can't change these files afterwards, unless
+/// by a program that it may run; that one could do all of this itself. What the service's user has
+/// set for all repositories isn't looked at: these programs are the user's own.
+///
+/// ## Examples
+/// <!-- btskip: needs a workspace -->
+/// ```beamtalk
+/// ReadableClones why: "/data/workspaces/t-1/app"    // => nil if git can read there
+/// ```
+typed Object subclass: ReadableClones
+
+  /// Settings that name neither a program nor a file, in small letters as git prints them.
+  class plain -> List(String) =>
+    #(
+      "commit.gpgsign", "core.abbrev", "core.autocrlf", "core.bare", "core.checkstat", "core.eol",
+      "core.filemode", "core.ignorecase", "core.logallrefupdates", "core.longpaths",
+      "core.precomposeunicode", "core.quotepath", "core.repositoryformatversion", "core.safecrlf",
+      "core.symlinks", "core.trustctime", "extensions.objectformat", "extensions.refstorage",
+      "fetch.prune", "index.version", "lfs.repositoryformatversion", "merge.conflictstyle",
+      "pull.ff", "pull.rebase", "push.autosetupremote", "push.default", "push.gpgsign",
+      "status.showuntrackedfiles", "submodule.active", "tag.forcesignannotated", "tag.gpgsign",
+      "user.email", "user.name"
+    )
+
+  /// The same for those with a name of their own in the middle.
+  class patterns -> List(String) =>
+    #(
+      "^advice\\.[a-z]+\\z", "^branch\\..*\\.(description|merge|pushremote|rebase|remote)\\z",
+      "^gc\\.[a-z]+\\z", "^remote\\..*\\.(fetch|prune|pushurl|tagopt|url)\\z",
+      "^submodule\\..*\\.(active|branch|url)\\z"
+    )
+
+  /// Those among `names`, directories in the workspace `path`, each with its whole path.
+  class in: path :: String named: names :: List(String) -> List(String) =>
+    names flatMap: [:name :: String |
+      clone := TruePath of: "{path}/{name}"
+      why := self why: clone
+      why isNil
+        ifTrue: [#(clone)]
+        ifFalse: [
+          Logger info: "agents need a permission to read git in {clone}: {why}"
+          #()
+        ]
+    ]
+
+  /// Why git isn't sure to start nothing in `clone`, or nil.
+  class why: clone :: String -> String | Nil =>
+    git := "{clone}/.git"
+    (self is: git a: #directory) ifFalse: [^"its .git is not an ordinary directory"]
+    (File exists: "{git}/commondir") ifTrue: [^"its settings are elsewhere"]
+    (self is: "{git}/config" a: #file) ifFalse: [^"its settings are not an ordinary file"]
+    settings := (self settingsIn: git) ifNil: [^"its settings can't be read"]
+    strange := settings reject: [:each :: Tuple(String, String) | self isPlain: each in: clone]
+    strange isEmpty ifFalse: [
+      {name, _} := strange first
+      ^"it has the setting {name}"
+    ]
+    (File entryType: "{git}/hooks/post-index-change") isOk
+      ifTrue: [^"it has the hook post-index-change"]
+    // Only now: before, this too could have started something.
+    self whySubmodulesIn: clone
+
+  class is: path :: String a: kind :: Symbol -> Boolean =>
+    ((File entryType: path) valueOr: #none) =:= kind
+
+  class run: script :: String on: path :: String -> ProcessOutcome =>
+    runner := LocalRunner new: #{#root => path, #timeoutMs => 60000}
+    runner run: "/bin/sh" args: #("-c", script, "sh", path) in: "/"
+
+  /// Each with its value, or nil if not all of them can be had. `LocalRunner` gives back only the
+  /// end of a long output; then the first line isn't there.
+  class settingsIn: git :: String -> List(Tuple(String, String)) | Nil =>
+    out := self
+      run: "set -e\ngit config --file ""$1/config"" --no-includes --null --list > /dev/null\necho all\ngit config --file ""$1/config"" --no-includes --null --list | tr '\\n\\000' '\\001\\n'"
+      on: git
+    lines := out output split: "\n"
+    (out succeeded and: [lines first =:= "all"]) ifFalse: [^nil]
+    mark := String fromCodePoint: 1
+    lines rest reject: [:line :: String | line isEmpty]
+      |> collect: [:line :: String |
+        parts := line split: mark
+        {parts first, parts rest join: mark}
+      ]
+
+  class isPlain: setting :: Tuple(String, String) in: clone :: String -> Boolean =>
+    {name, value} := setting
+    // `LocalRunner` sets it for a user who has hooks for all repositories.
+    name =:= "core.hookspath" ifTrue: [^#(".git/hooks", "{clone}/.git/hooks") includes: value]
+    (self plain includes: name)
+      or: [self patterns anySatisfy: [:p :: String | name matchesRegex: p]]
+
+  /// One that isn't checked out is an empty directory. A name that git has to quote is taken for
+  /// one that is.
+  class whySubmodulesIn: clone :: String -> String | Nil =>
+    out := self
+      run: "set -e; list=$(git --git-dir=""$1/.git"" -c core.quotePath=true ls-files --stage)\nprintf '%s\\n' ""$list"" | sed -n 's/^160000 [0-9a-f]* [0-3]\t//p' | while IFS= read -r name; do\n  case $name in \\""*) echo found;; esac\n  if test -e ""$1/$name/.git"" || test -L ""$1/$name/.git""; then echo found; fi\ndone"
+      on: clone
+    out succeeded ifFalse: [^"git can't list its files"]
+    out output trim isEmpty ifTrue: [nil] ifFalse: ["it has a submodule that is checked out"]
