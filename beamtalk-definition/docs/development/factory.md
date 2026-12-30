@@ -108,6 +108,9 @@ If you delete the comment, the task doesn't write it again.
 
 - **Workspaces are never deleted.** Each task has a full clone with a full build of its own. Delete
   those of finished tasks by hand, in `workspaces` in the data directory.
+- **A task may use 5 million tokens** (`tokens` in `factory.yaml`). Then it stops and waits for you; `willow retry <task> --tokens 2M`
+  gives it 2 million more. `FACTORY_TASK_TOKENS` can lower the limit for all tasks, and `--tokens`
+  with `willow start` sets any other for that one.
 - **Two tasks at a time** are enough to begin with (`FACTORY_MAX_RUNS=2`): each may be running a build
   and the whole test suite.
 
