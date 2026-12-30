@@ -456,7 +456,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
   with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
   with the exit check `issue` or `commits` format 24, with [a draft at first](docs/definition.md#a-draft-at-first) format 25, and with
-  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 30. Files of tasks that can [skip a stage](docs/definition.md#skipping-a-stage) have format 33. The way from an approval back to [one part of its stage](docs/definition.md#approvals) is in a record of format 34. Files of tasks that [wait for the review of somebody named](docs/definition.md#a-review-that-has-to-come) have format 35. All
+  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 30. Files of tasks that can [skip a stage](docs/definition.md#skipping-a-stage) have format 33. The way from an approval back to [one part of its stage](docs/definition.md#approvals) is in a record of format 34. Files of tasks that [wait for the review of somebody named](docs/definition.md#a-review-that-has-to-come) have format 36. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
@@ -2426,10 +2426,11 @@ namespace gets nothing from the groups that you are in. If you have such a group
 willow start "#58"                      # if the definition has one repository
 willow start "group/project#58"
 willow start "https://gitlab.com/group/project/-/issues/58"
+willow start "Answer the open threads of !35"    # a merge request, see below
 ```
 
 The service reads the title, the description and the comments, and each agent of the task gets them as text. No agent gets a login or a
-key for that. Your text can say more, such as `#58, but only the export`, and name up to five work items. The page of the task has the
+key for that. Your text can say more, such as `#58, but only the export`, and name up to five work items and merge requests. The page of the task has the
 title with a link, and a new merge request of the task has a line such as `Work item: group/project#58`. Merging doesn't close the work item.
 
 **In your permissions file** the project needs an entry under `issues`, beside `linear` if you have that:
@@ -2456,6 +2457,16 @@ The file is read when the service starts, so restart the service after a change.
   refuses to show the work item later, the task needs you: correct the cause and try again.
 - **`#58` in a longer text** counts only if the project has an entry. Otherwise it is only text, as before.
 - **A definition without stages** gets no work items.
+
+**A merge request** that the text names, as `!35`, `group/project!35` or by its address, is read in the same way, with the same entry under `issues`:
+
+- **Agents get** its title, description, state, branches, last commit, the names of the changed files (300 at most) and the open threads. Resolved threads and
+  comments outside of threads are left out.
+- **Threads count** as in a review of the task's own merge request: from people who have the role Developer or a higher one, and from bots that `bots` under `push` lists.
+- **Its commits** are fetched when the task's working copy is made, if that has a clone of the project. Agents find them as `refs/merge-requests/35`. They are not checked
+  out, and commits that come later are not fetched. If git can't fetch them, the task goes on without, and the service's log says why.
+- **From a fork:** agents are told that people who may not write to the project can have written the commits.
+- **It is only read.** The task pushes to a branch of its own and opens its own merge request.
 
 To see what an agent would get, without a service or a task, run this in Willow's folder. It only reads:
 

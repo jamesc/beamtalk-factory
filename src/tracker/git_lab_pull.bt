@@ -1,0 +1,231 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabPull — reads one merge request of a project on GitLab for the agents of a task that names
+/// it: its title, its description, its state, the files that it changes and its open threads. It
+/// only reads, for which a token with the scope `read_api` is enough.
+///
+/// Whose words count is as with a review of the task's own merge request: people who may write to
+/// the project, and bots that the operator lists. Threads of others are left out, and
+/// `IssueText warning` says if the title, the description or the commits can be by such a person.
+typed Value subclass: GitLabPull
+  field: writers :: GitLabWriters
+  field: item :: HostItem
+  /// Whether agents may get internal comments.
+  field: confidential :: Boolean = false
+
+  /// So many pages of 100 discussions and of 100 files are read.
+  class maxPages -> Integer => 5
+
+  /// So many files are named at most.
+  class maxFiles -> Integer => 300
+
+  /// The path in the API, without `/projects/`, as `GitLabTalk` has it.
+  place -> String =>
+    "{self.item path urlEncoded}/merge_requests/{self.item number}"
+
+  path -> String => "/projects/{self place}"
+
+  text -> Result(IssueText, Exception) =>
+    [Result ok: (self textFrom: self pull)] on: Error do: [:e | Result error: e]
+
+  pull -> JsonValue =>
+    reader := self.writers reader
+    (reader read: self path seen: SeenAnswers new) match: [
+      Result ok: pair -> [
+        {answer, _} := pair
+        (ForgeJson at: #("iid") in: answer) =:= self.item number
+          ifTrue: [answer]
+          ifFalse: [reader api unreadable unwrap]
+      ] value;
+      Result error: e ->
+        (ForgeApi is: 404 in: e)
+          ifFalse: [e signal]
+          ifTrue: [
+            (FactoryError
+              kind: #argument_error
+              class: #GitLabPull
+              selector: #text
+              hint: "{self.item host} has no merge request {self.item label} that this key can read"
+            ) signal
+          ]
+    ]
+
+  textFrom: found :: JsonValue -> IssueText =>
+    who := self.writers
+    talk := GitLabTalk reader: who reader place: self place
+    {all, isPartial} := self listAt: "discussions" page: 1
+    // The newest first, as only so many people are asked about.
+    open := (all select: [:d :: JsonValue | talk isOpen: d]) reversed
+    notes := all flatMap: [:d :: JsonValue | ForgeJson listAt: #("notes") in: d]
+    changes := notes select: [:n :: JsonValue | who canChangeText: n]
+    author := ForgeJson at: #("author") in: found
+    authors := (#(author) ++ (changes collect: [:n :: JsonValue | who authorOf: n])) unique
+    said := open flatMap: [:d :: JsonValue | talk notesOf: d]
+    shown := said select: [:n :: JsonValue | self isShown: n]
+    people := authors ++ (shown collect: [:n :: JsonValue | who authorOf: n])
+    heard := who heardAmong: people
+    kept := [:d :: JsonValue |
+      (talk notesOf: d) select: [:n :: JsonValue |
+        (self isShown: n) and: [heard includes: (who numberOf: (who authorOf: n))]
+      ]
+    ]
+    known := authors reject: [:w :: JsonValue |
+      (who numberOf: w) isNotEmpty and: [heard includes: (who numberOf: w)]
+    ]
+    strangers := (who isImported: found) ifTrue: [known add: #{}] ifFalse: [known]
+    threads := open reversed
+      flatMap: [:d :: JsonValue | self thread: d with: (kept value: d) by: talk]
+    count := open inject: 0 into: [:sum :: Integer :d :: JsonValue | sum + (kept value: d) size]
+    state := ForgeJson text: "state" in: found
+    IssueText new: #{
+      #key => self.item name,
+      // As the service reaches the server, which can call itself by another address.
+      #url => "{who lab url}/{self.item path}/-/merge_requests/{self.item number}",
+      #title => (ForgeJson text: "title" in: found),
+      #status => (self statusOf: found),
+      #isClosed => (#("closed", "merged") includes: state),
+      #description => (ForgeJson text: "description" in: found),
+      #isIndented => true,
+      #facts => #(self stateOf: found) ++ #(self files)
+        ++ (self talkOf: threads partial: isPartial),
+      #warning => (self warningOf: strangers partial: isPartial fork: (self isFromElsewhere: found)
+      ),
+      #leftOut => (self
+        leftOut: shown size - count
+        internal: said size - shown size
+        unasked: (who unaskedAmong: people)
+      )
+    }
+
+  /// The pages of a list from `page` on, and whether there are more than are read.
+  listAt: name :: String page: page :: Integer -> Tuple(List(JsonValue), Boolean) =>
+    reader := self.writers reader
+    answer := reader api page: "{self path}/{name}?per_page=100&page={page}" token: reader token
+    isTooLarge := answer match: [
+      Result ok: _ -> false;
+      Result error: e -> ForgeApi isTooLarge: e
+    ]
+    // Else somebody could stop each task about this merge request with long comments.
+    {here, hasMore} := isTooLarge ifTrue: [{#(), true}] ifFalse: [answer unwrap]
+    (hasMore and: [page < GitLabPull maxPages]) ifFalse: [^{here, hasMore}]
+    {rest, isPartial} := self listAt: name page: page + 1
+    {here ++ rest, isPartial or: [isTooLarge]}
+
+  isShown: note :: JsonValue -> Boolean =>
+    self.confidential or: [(self.writers isInternal: note) not]
+
+  // --- What it is ---
+  statusOf: found :: JsonValue -> String =>
+    (ForgeJson text: "state" in: found) match: [
+      "opened" ->
+        (ForgeJson at: #("draft") in: found) =:= true ifTrue: ["open, a draft"] ifFalse: ["open"];
+      "locked" -> "being merged";
+      "merged" -> "merged";
+      "closed" -> "closed without a merge";
+      _ -> self.writers reader api unreadable unwrap
+    ]
+
+  /// Whoever pushes chooses the name of a branch, so it stands on a line of its own, indented.
+  stateOf: found :: JsonValue -> String =>
+    names := #("source_branch", "target_branch", "sha")
+      collect: [:key :: String | self quoted: (ForgeJson text: key in: found)]
+    "State: {self statusOf: found}. Its branch, the branch that it goes to and its last commit:\n{names join: "\n"}"
+
+  /// On one line, whatever is in it.
+  quoted: text :: String -> String => "  {PushOffer plain: text}"
+
+  isFromElsewhere: found :: JsonValue -> Boolean =>
+    (ForgeJson at: #("source_project_id") in: found) =/= (ForgeJson
+      at: #("target_project_id")
+      in: found
+    )
+
+  // --- The files ---
+  files -> String =>
+    asked := [{true, (self listAt: "diffs" page: 1)}]
+      on: Error
+      do: [:e |
+        // Such as a server that is too old for the question.
+        e kind =:= #argument_error ifFalse: [e signal]
+        {false, {#(), true}}
+      ]
+    {isKnown, pages} := asked
+    {all, isPartial} := pages
+    isKnown ifFalse: [^"Changed files: GitLab didn't say which they are."]
+    lines := (all take: GitLabPull maxFiles) collect: [:f :: JsonValue | self lineOf: f]
+    count := isPartial ifTrue: ["more than {all size}"] ifFalse: ["{all size}"]
+    isCut := isPartial or: [all size > GitLabPull maxFiles]
+    end := isCut ifTrue: ["\n(The others are not shown.)"] ifFalse: [""]
+    lines isEmpty ifTrue: [^"Changed files: {count}."]
+    "Changed files ({count}):\n{lines join: "\n"}{end}"
+
+  lineOf: file :: JsonValue -> String =>
+    now := ForgeJson text: "new_path" in: file
+    before := ForgeJson text: "old_path" in: file
+    has := [:key :: String | (ForgeJson at: #(key) in: file) =:= true]
+    (has value: "new_file") ifTrue: [^self quoted: "new: {now}"]
+    (has value: "deleted_file") ifTrue: [^self quoted: "deleted: {before}"]
+    (has value: "renamed_file") ifTrue: [^self quoted: "renamed: {before} -> {now}"]
+    self quoted: "changed: {now}"
+
+  // --- The open threads ---
+
+  /// `notes` are those of `discussion` that count. Nothing if there are none.
+  thread: discussion :: JsonValue
+      with: notes :: List(JsonValue)
+      by: talk :: GitLabTalk -> List(String) =>
+    notes isEmpty ifTrue: [^#()]
+    whole := talk threadFrom: discussion by: #{}
+    place := whole path isEmpty
+      ifTrue: ["Thread about all of it:"]
+      ifFalse: [
+        line := whole line isNil ifTrue: [""] ifFalse: [", line {whole line}"]
+        "Thread about this place:\n{self quoted: "{whole path}{line}"}"
+      ]
+    #(place)
+      ++ (notes collect: [:n :: JsonValue |
+        (IssueComment new: #{
+          #author => (ForgeJson text: "username" in: (self.writers authorOf: n)),
+          #at => (ForgeJson text: "created_at" in: n),
+          #text => (ForgeJson text: "body" in: n)
+        }
+        ) indented
+      ]
+      )
+
+  talkOf: threads :: List(String) partial: isPartial :: Boolean -> List(String) =>
+    more := isPartial
+      ifTrue: [#("(There are more comments than the service reads. Threads can be missing.)")]
+      ifFalse: [#()]
+    head := threads isEmpty
+      ifTrue: ["Open threads: none that count."]
+      ifFalse: ["The open threads, the oldest first. Resolved ones and comments outside of threads are not shown."]
+    #(head) ++ threads ++ more
+
+  // --- Whose words they are ---
+  warningOf: strangers :: List(JsonValue)
+      partial: isPartial :: Boolean
+      fork: isFork :: Boolean -> String =>
+    text := self.writers warningOf: strangers partial: isPartial
+    isFork ifFalse: [^text]
+    code := "Its commits come from another project, a fork, so their authors may not be allowed to write to this one. {IssueText anybody}"
+    text isEmpty ifTrue: [code] ifFalse: ["{text} {code}"]
+
+  leftOut: count :: Integer internal: internal :: Integer unasked: unasked :: Integer -> String =>
+    others := unasked > 0
+      ifTrue: [
+        ", or of the {unasked} people beyond the first {GitLabWriters maxPeople}, whose role was not looked up"
+      ]
+      ifFalse: [""]
+    parts := (count > 0
+      ifTrue: [
+        #(
+          "{count} of people who may not write to the project, or of bots that the operator hasn't listed{others}"
+        )
+      ]
+      ifFalse: [#()]
+    ) ++ (internal > 0 ifTrue: [#("{internal} internal")] ifFalse: [#()])
+    parts isEmpty
+      ifTrue: [""]
+      ifFalse: ["Comments in open threads that are left out: {parts join: ", "}."]
