@@ -336,6 +336,7 @@ merge question say *nobody has reviewed this commit* then. With `from` you name 
 - **People** are not asked by Willow. The task needs you then, and says who has to review.
 - **Whose review counts:** a bot has to be in [`bots`](../README.md#waiting-until-the-pull-request-is-green) of the permissions file, and a person needs the right to write to the repository. Otherwise the task
   says so and waits.
+- **`willow check`** says for each of them whether their review counts, who asks for it, and if Willow can't ask with the key that it has.
 - **Open threads:** the agent doesn't resolve any. Without `resolve: true` in the permissions file a person has to resolve each thread, also one that is dealt with.
 - **What Willow can't see:** on GitLab, that somebody opened the merge request before a push and approves it after that push. On GitHub, that a program looked at the commit before and sent its review without
   naming the commit: GitHub then takes the last one. And whether an approval by `github-actions[bot]` is one: code of the pull request can send it when a workflow runs that code with the right to write to pull
