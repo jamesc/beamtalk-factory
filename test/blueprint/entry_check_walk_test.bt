@@ -95,35 +95,197 @@ TestCase subclass: EntryCheckWalkTest
     self assert: walk checkedIn equals: #("build")
 
   // --- One that fails ---
-  testAFailureHoldsTheTaskAtOnceAndNoAgentIsAsked =>
-    #[log, events, walk, prompts] := self
+  failing: texts saying: said =>
+    self
       play: (self leafs: #("a", "b"))
-      script: #{"look build" => #("untouched"), "check a" => #("passed"), "check b" => #("failed")}
-    self assert: prompts isEmpty
-    hold := log last
+      script: #{
+        "look build" => #("untouched"),
+        "check a" => texts,
+        "check b" => #("passed"),
+        "entry build" => said,
+        "stage build" => #("built")
+      }
+
+  testAFailureGoesToTheStagesAgentAndThenAllRunAgain =>
+    #[log, events, walk, prompts] := self
+      failing: #("failed on c1", "passed")
+      saying: #("The import was missing, I added it.")
+    self
+      assert: ((log drop: 2) take: 6)
+      equals: #(
+        "look for build", "entry check `a` (1 of 2) of build for coder",
+        "entry build by coder in build-1", "entry check `a` (1 of 2) of build for coder",
+        "entry check `b` (2 of 2) of build for coder", "stage build by coder in build-1"
+      )
     #(
-      "hold: the entry check `b` in app failed at stage 'build' with exit status 2",
-      "before any agent began there", "No agent has changed the code yet",
-      "this machine or the branch that the task started from"
+      "Its work has not begun", "# The check `a` failed", "before the work of the stage",
+      "Its exit status was 2", "> said by a", "Don't begin with the work of the stage",
+      "begins with `CANNOT MEND:`", "begins with `CHANGED NOTHING:`"
     )
-      do: [:part | self assert: (hold includesSubstring: part)]
+      do: [:part | self assert: (prompts first includesSubstring: part)]
+    // Neither the work nor the exit checks have anything of it.
+    self deny: ((prompts at: 2) includesSubstring: "The check `a` failed")
+    self assert: walk failures equals: #{}
+    self assert: walk tries equals: #{}
+    ended := events detect: [:e | e kind =:= #CheckEnded]
+    self assert: ended version equals: 27
+    self assert: walk place equals: #worked
+
+  /// Its work is done by others, so whoever leads it looks.
+  testOnAStageWithStagesWhoeverLeadsItLooks =>
+    #[log, _, _, _] := self
+      play: self nested
+      script: #{
+        "look build" => #("untouched"),
+        "check a" => #("failed on c1", "passed"),
+        "entry build" => #("Fixed."),
+        "stage code" => #("x")
+      }
     self
-      assert: walk checkLine
-      equals: "`b` in app failed with exit status 2, before the stage began"
+      assert: ((log drop: 4) take: 3)
+      equals: #(
+        "entry build by coder in build/1", "entry check `a` of build for coder", "start -> code"
+      )
+
+  testTheSameFailureOnTheSameCommitIsForAPerson =>
+    #[log, _, walk, prompts] := self
+      failing: #("failed on c1", "failed on c1")
+      saying: #("CHANGED NOTHING: main is broken")
     self
-      assert: walk failures
-      equals: #{}
+      assert: prompts size
+      equals: 1
+    self
+      assert: log last
+      equals: "hold: the entry check `a` in app failed again at stage 'build' with exit status 2, before the work began, and there is no new commit in app since it failed before. The agent says: main is broken"
     self
       assert: walk next cause
       equals: #entryCheckFailed
-    // The retry begins with the first one, without another look: nobody was at work since.
+    self
+      assert: walk checkLine
+      equals: "`a` in app failed again without a new commit with exit status 2, failure 1 of 3, before the stage began. The agent says: main is broken"
+
+  /// A person tries again, and the machine is as it was: no turn is spent on that.
+  testTheAgentGetsTheSameFailureOnlyOnce =>
+    #[_, _, held, _] := self failing: #("failed on c1", "failed on c1") saying: #("main is broken")
+    begun := held applying: (JournalEvent checkStarted: "build" run: "a" directory: "app") onEntry
+    self assert: begun next class equals: RunCheck
+    self assert: begun next known
+    #[log, _, again, prompts] := self
+      play: begun
+      script: #{"check a" => #("failed on c1"), "entry build" => #("x")}
+    self assert: prompts equals: #()
+    self assert: (log last endsWith: "The agent says: main is broken")
+    // On another commit, such as after a merge of the main branch, it is another failure.
+    more := again applying: (JournalEvent checkStarted: "build" run: "a" directory: "app") onEntry
+    #[_, _, _, asked] := self
+      play: more
+      script: #{"check a" => #("failed on c2"), "entry build" => #("x")}
+    self assert: asked size equals: 1
+
+  testAnAgentThatCanNotFixItHoldsTheTaskAtOnce =>
+    #[log, _, held, _] := self
+      failing: #("failed on c1")
+      saying: #("**CANNOT MEND:** install `just`")
+    self
+      assert: log last
+      equals: "hold: an entry check failed at stage 'build' before its work began, and the agent says that it can't fix the cause: install `just`"
+    self
+      assert: held next cause
+      equals: #agentGaveUp
+    // The person has not done it.
+    begun := held applying: (JournalEvent checkStarted: "build" run: "a" directory: "app") onEntry
+    #[still, _, _, prompts] := self
+      play: begun
+      script: #{"check a" => #("failed on c1"), "entry build" => #("x")}
+    self assert: prompts equals: #()
+    self assert: (still last endsWith: "The agent says: install `just`")
+
+  /// Then they are its to pass, as exit checks are.
+  testWithNewCodeItIsHeldAfterThreeFailures =>
+    #[log, _, _, prompts] := self
+      failing: #("failed on c1", "failed on c2", "failed on c3")
+      saying: #("1", "2", "3")
+    self assert: prompts size equals: 2
+    self assert: (log last includesSubstring: "failed 3 times in a row at stage 'build' before the work began, the last time with exit status 2"
+    )
+
+  /// The agent may have changed the code, so another look would leave them out.
+  testANewAttemptAfterItsTurnStillHasThem =>
+    #[_, _, walk, _] := self failing: #("failed on c1") saying: #("Fixed.")
+    self assert: walk place equals: #entering
+    again := walk applying: (JournalEvent stageEntered: "build" attempt: 2 mode: #child)
+    self assert: again next check run equals: "a"
+    self assert: again next known
+
+  /// Such as after a restart before its agent had started: it has still to look.
+  testANewAttemptBeforeItsTurnStillHasTheTurn =>
+    failed := CheckResult new: #{
+      #run => "a",
+      #directory => "app",
+      #result => #failed,
+      #exitStatus => 2,
+      #commit => "c1",
+      #clean => true,
+      #entry => true
+    }
+    start := self walkAfter: 0
+    walk := start applying: (start eventFor: failed)
+    self assert: walk next purpose equals: #entry
+    again := walk applying: (JournalEvent stageEntered: "build" attempt: 2 mode: #child)
+    self assert: again next purpose equals: #entry
+    self assert: again next session equals: "build-2"
+
+  /// Otherwise the work after it would begin with an agent that doesn't know what it found.
+  testItsTurnIsPartOfTheConversationOfTheStage =>
+    stage := GraphFixture
+      leaf: "build"
+      worker: "coder"
+      to: "end"
+      with: #{"entryChecks" => (self checks: #("a")), "session" => "author"}
+    graph := GraphFixture scope: "foreman" start: "build" stages: #(stage)
+    failed := CheckResult new: #{
+      #run => "a",
+      #directory => "app",
+      #result => #failed,
+      #exitStatus => 2,
+      #commit => "c1",
+      #clean => true,
+      #entry => true
+    }
+    #[_, _, start, _] := self
+      play: (GraphFixture walk: graph)
+      script: #{"look build" => #("untouched")}
+    walk := start applying: (start eventFor: failed)
+    self assert: walk next purpose equals: #entry
+    self assert: walk next conversation equals: "author"
+
+  /// Such a record holds the task, as it did then.
+  testAFailureThatAnEarlierBuildRecordedHoldsTheTask =>
+    failed := CheckResult new: #{
+      #run => "a",
+      #directory => "app",
+      #result => #failed,
+      #exitStatus => 2,
+      #entry => true
+    }
+    walk := (self walkAfter: 0) applying: (failed eventIn: "build")
+    #(
+      "the entry check `a` in app failed at stage 'build' with exit status 2",
+      "before any agent began there", "No agent has changed the code yet",
+      "this machine or the branch that the task started from"
+    )
+      do: [:part | self assert: (walk next reason includesSubstring: part)]
+    self
+      assert: walk checkLine
+      equals: "`a` in app failed with exit status 2, before the stage began"
+    self
+      assert: walk next cause
+      equals: #entryCheckFailed
     again := walk next otherwise
     self assert: again check run equals: "a"
-    self assert: again entry
     self assert: again known
     begun := walk applying: (JournalEvent checkStarted: "build" run: "a" directory: "app") onEntry
     self assert: begun next equals: again
-    self assert: (events collect: [:e | e kind]) last equals: #CheckEnded
 
   testOneThatCouldNotRunSaysWhy =>
     #[log, _, walk, _] := self
