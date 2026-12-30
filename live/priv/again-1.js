@@ -31,11 +31,19 @@
   // when the server no longer knows the page. `live` is its LiveSocket.
   const guard = (live) => {
     const { reloadWithJitter, redirect } = live;
-    let isWaiting = false;
-    const after = (address, go) => {
+    // Of several that come while the server doesn't answer, the last one counts.
+    let next = null;
+    const after = async (address, go) => {
+      const isWaiting = next !== null;
+      next = { address, go };
       if (isWaiting) return;
-      isWaiting = true;
-      answered(address).then(() => { isWaiting = false; go(); });
+      let last;
+      do {
+        last = next;
+        await answered(last.address);
+      } while (last !== next);
+      next = null;
+      last.go();
     };
     live.reloadWithJitter = (...all) => {
       live.disconnect();
