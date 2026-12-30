@@ -208,8 +208,12 @@ typed Value subclass: BlueprintWalk
   /// stage that was.
   field: issues :: List(KnownIssue) = #()
   field: issuesFor :: Tuple(String, Integer) | Nil = nil
-  /// The work items of a code host that the text of the task names, by their whole names.
+  /// The work items and merge requests of a code host that the text of the task names, by their
+  /// whole names.
   field: items :: List(String) = #()
+  /// The files that the task changes, as they were at the last look at the commits that are there,
+  /// or nil if nobody has looked or they aren't known.
+  field: changedFiles :: List(String) | Nil = nil
   /// How it stands with the result of the stage that is under way.
   field: review :: ResultReview = ResultReview new
   /// By stage, what was checked out when the foreman looked at it last: a commit for each clone.
@@ -361,6 +365,21 @@ typed Value subclass: BlueprintWalk
     (SkippedStage in: event) match: [
       left :: SkippedStage -> here withSkipped: ((self without: left stage) add: left);
       _ -> here
+    ]
+
+  /// Without those that a look at the change has left out: there are new commits, so that is looked
+  /// at anew.
+  skippedBeforeWork -> List(SkippedStage) =>
+    self skipped reject: [:s :: SkippedStage | self isReviewer: s from]
+
+  /// Whether the stage `name` looks at the work of others.
+  isReviewer: name :: String -> Boolean =>
+    (self graph stageNamed: name) match: [
+      s :: Stage -> (ResultWays formOf: s) match: [
+        form :: ResultForm -> form gives =:= #findings;
+        _ -> false
+      ];
+      _ -> false
     ]
 
   without: name :: String -> List(SkippedStage) =>
@@ -666,7 +685,10 @@ typed Value subclass: BlueprintWalk
     seen := hasLooked
       ifTrue: [self seen at: self stageName put: (before merge: found commits)]
       ifFalse: [self seen]
-    self withReview: next |> withSeen: seen |> placedBy: next
+    files := (self outcome isReview and: [found commits isNotEmpty])
+      ifTrue: [found files]
+      ifFalse: [self changedFiles]
+    self withReview: next |> withSeen: seen |> withChangedFiles: files |> placedBy: next
 
   /// The worker goes on if it has to.
   placedBy: review :: ResultReview -> BlueprintWalk =>
@@ -765,6 +787,10 @@ typed Value subclass: BlueprintWalk
       _ -> self comment
     ]
     isMerge := (MergeStep resultOf: outputs) notNil
+    isWork := (ResultWays formOf: (self stageAt: name)) match: [
+      form :: ResultForm -> form gives =:= #commits;
+      _ -> false
+    ]
     self withStage: name
       |> withVerdict: (self outcome verdictOf: (self stageAt: name) in: outputs)
       |> withPull: pull
@@ -777,6 +803,8 @@ typed Value subclass: BlueprintWalk
       |> withPlace: #done
       |> withHasStarted: false
       |> withWayTaken: nil
+      |> withChangedFiles: (isWork ifTrue: [nil] ifFalse: [self changedFiles])
+      |> withSkipped: (isWork ifTrue: [self skippedBeforeWork] ifFalse: [self skipped])
       // What a yes to the plan was also about has been pushed, so a later change is asked about.
       |> withPlanned: (pushed ifTrue: [#()] ifFalse: [self planned])
       |> measured: (outputs at: "size" ifAbsent: [nil])
@@ -1642,8 +1670,26 @@ typed Value subclass: BlueprintWalk
       #accepted => self accepted,
       #facts => (self factsForCheck: s back: again),
       #isBack => again,
+      #keepsFiles => (form gives =:= #findings and: [self goesByFiles]),
       #objections => self review objections
     }
+
+  /// Whether a stage that looks at the change decides something by its files.
+  goesByFiles -> Boolean =>
+    self.blueprint allStages anySatisfy: [:s :: Stage |
+      s result match: [
+        r :: StageResult -> r gives =:= "findings" and: [
+          r verdicts flatMap: [:v :: StageVerdict | ChooseWay waysOf: v]
+            |> anySatisfy: [:v :: StageVerdict |
+              v onlyIf match: [
+                c :: WayCondition -> c changes isNotEmpty;
+                _ -> false
+              ]
+            ]
+        ];
+        _ -> false
+      ]
+    ]
 
   /// What the foreman gets from the journal: decisions and instructions of people always, the plan
   /// where it is what the work goes by, and all that a stage was sent back for.
@@ -1985,7 +2031,11 @@ typed Value subclass: BlueprintWalk
         ifFalse: [#()]
       ),
       #proposed => added,
-      #planned => self namedInPlan,
+      #planned => (self isReviewer: self stageName)
+        ifTrue: [self changedFiles ifNil: [#()]]
+        ifFalse: [self namedInPlan],
+      #isChange => self isReviewer: self stageName,
+      #isKnown => (self isReviewer: self stageName) not or: [self changedFiles notNil],
       #approvals => counts,
       #who => (yes isEmpty ifTrue: [nil] ifFalse: [yes last who]),
       #said => (self outputs at: self stageName ifAbsent: [""])
@@ -1993,7 +2043,12 @@ typed Value subclass: BlueprintWalk
 
   /// The first work item of a code host that the text of the task names, or nil.
   itemNamed -> String | Nil =>
-    self.items isEmpty ifTrue: [nil] ifFalse: [self.items first]
+    self.items
+      detect: [:name :: String |
+        item := HostItem named: name
+        item notNil and: [item isPull not]
+      ]
+      ifNone: [nil]
 
   /// The issue that the task is about, with its address if the service has read it, or nil.
   issueNamed -> String | Nil =>

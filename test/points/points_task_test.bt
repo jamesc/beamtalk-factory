@@ -1,0 +1,143 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks whose `verify` consists of `review` and `try`, with the real git. `code` changes
+/// `a.txt`, and `try` is only for changes that fit `this`.
+ResultTaskCase subclass: PointsTaskTest
+  field: this = "a.txt"
+
+  point: is =>
+    #{
+      "point" => 1,
+      "is" => is,
+      "why" => "It says 2.",
+      "evidence" => #(#{"kind" => "file", "what" => "a.txt", "saw" => "a number"})
+    }
+
+  looked: verdict with: points =>
+    self said: "Seen." with: #{"verdict" => verdict, "findings" => #(), "points" => points}
+
+  setUp =>
+    me := super setUp
+    me let: "review" say: #(me looked: "clean" with: #(me point: "met"));
+      let: "try" say: #(me looked: "works" with: #());
+      let: "check-review" say: #(me accept);
+      let: "check-try" say: #(me accept)
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:",
+        "  worker: foreman",
+        "  start: \{to: code}",
+        "  stages:",
+        "    code:",
+        "      worker: helper",
+        "      prompt: Do it and commit it.",
+        "      to:",
+        "        - \{stage: open, when: It is done., x-willow: \{result: done}}",
+        "      x-willow: \{checkAs: commits}",
+        "    open:",
+        "      worker: pusher",
+        "      prompt: Push it.",
+        "      to:",
+        "        - \{stage: verify, when: It was pushed., x-willow: \{result: pushed}}",
+        "        - \{stage: end, when: No., x-willow: \{result: declined}}",
+        "        - \{stage: code, when: It was not pushed., x-willow: \{result: not-pushed}}",
+        "        - \{stage: verify, when: It has to be tried., x-willow: \{result: was-needed}}",
+        "    verify:",
+        "      worker: reviewer",
+        "      start: \{to: review}",
+        "      stages:",
+        "        review:",
+        "          worker: reviewer",
+        "          prompt: Read it.",
+        "          x-willow: \{checkAs: findings, answersPoints: true}",
+        "          to:",
+        "            - \{stage: try, when: It is right., x-willow: \{result: clean, onlyIf: \{changes: ['{self.this}']}}}",
+        "            - \{stage: end, when: It is right., x-willow: \{result: clean, skips: try}}",
+        "            - \{stage: end, when: No., x-willow: \{result: needs-changes, returnsFindings: true}}",
+        "        try:",
+        "          worker: reviewer",
+        "          prompt: Try it.",
+        "          x-willow: \{checkAs: findings, answersPoints: true}",
+        "          to:",
+        "            - \{stage: end, when: It works., x-willow: \{result: works}}",
+        "            - \{stage: end, when: No., x-willow: \{result: needs-changes, returnsFindings: true}}",
+        "      to:",
+        "        - \{stage: end, when: It is right., x-willow: \{result: clean}}",
+        "        - \{stage: end, when: It works., x-willow: \{result: works}}",
+        "        - \{stage: code, when: No., x-willow: \{result: needs-changes}}"
+      )
+      )
+
+  answerTo: prompt workspaces: dir =>
+    has := [:text | prompt includesSubstring: text]
+    #("review", "try") do: [:stage |
+      (has value: "The stage `{stage}` says that it is done")
+        ifTrue: [^{#says, self sayOf: "check-{stage}"}]
+      (has value: "larger task: `{stage}`") ifTrue: [^{#says, self sayOf: stage}]
+    ]
+    super answerTo: prompt workspaces: dir
+
+  entered: id =>
+    (self events: #StageEntered of: id) collect: [:e | e data at: "stage"]
+
+  done: text =>
+    self.fx := self start
+    id := self.fx start: text
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    #[self, id]
+
+  /// `try` finds that the point isn't met, `code` mends it, and then both look again.
+  testTheWorkGoesBackFromAPart =>
+    self
+      let: "try"
+      say: #(
+        self looked: "needs-changes" with: #(self point: "not-met"),
+        self looked: "works" with: #()
+      )
+    #[me, id] := self done: "Count in a.txt"
+    self
+      assert: (me entered: id)
+      equals: #(
+        "code", "open", "verify", "review", "try", "code", "open", "verify", "review", "try"
+      )
+    created := (me fx journal events: id) first
+    self assert: created version equals: 36
+    // The only point is the text of the task.
+    look := me fx director prompts detect: [:p | p includesSubstring: "larger task: `review`"]
+    self assert: (look includesSubstring: "1. All that the task asks for: Count in a.txt")
+    // The foreman gets the answers to check, and what they stand on.
+    asked := me fx director prompts
+      detect: [:p | p includesSubstring: "The stage `review` says that it is done"]
+    self assert: (asked includesSubstring: "1. met: All that the task asks for")
+    seen := (me events: #ResultChecked of: id) detect: [:e | (e data at: "stage") =:= "review"]
+    self assert: (seen data at: "files") equals: #("a.txt")
+
+  /// The commits change nothing that has to be tried, and the journal says why.
+  testATaskThatChangesNoBehaviourSkipsTry =>
+    self.this := "src/**"
+    #[me, id] := self done: "Count in a.txt"
+    self assert: (me entered: id) equals: #("code", "open", "verify", "review")
+    way := (me events: #WayChosen of: id) first data
+    self assert: (way at: "to") equals: "end"
+    self assert: ((way at: "skipped") at: "stage") equals: "try"
+    closed := (way at: "closed") first
+    self assert: (closed at: "why") equals: "the task changes no file that fits src/**"
+    story := (me fx journal events: id) inject: TaskStory new into: [:s :e | s applying: e]
+    self assert: story skipped first statusText equals: "try: no file fits `src/**`"
+
+  /// A file that is named as evidence has to be there.
+  testEvidenceThatIsNotThereIsSentBack =>
+    odd := (self point: "met")
+      at: "evidence"
+      put: #(#{"kind" => "file", "what" => "b.txt", "saw" => "a number"})
+    self
+      let: "review"
+      say: #(self looked: "clean" with: #(odd), self looked: "clean" with: #(self point: "met"))
+    #[me, id] := self done: "Count in a.txt"
+    self assert: ((me checks: id) take: 2) equals: #("code foreman accept", "review service back")
+    back := (me events: #ResultChecked of: id) detect: [:e | (e data at: "by") =:= "service"]
+    self assert: ((back data at: "reason") includesSubstring: "b.txt")

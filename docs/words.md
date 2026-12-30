@@ -29,6 +29,7 @@ them, so that you find one from the other.
 | task | one piece of work, from its text to its end | `task`; the page is `/issues` |
 | Linear issue | the entry in Linear that a task is about | `issue` |
 | work item | an issue on GitLab, as GitLab calls it, written `group/project#58`. *Issue* alone is one in Linear or on GitHub | `items`, `issue` |
+| merge request | what GitLab calls a pull request, written `group/project!35` | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
 | assignee | the person whom an issue is assigned to, or *nobody* | `assignee` |
