@@ -19,8 +19,8 @@ n-  a stage of another worker, and one with stages of its own
 g-  waits at a gate until a person answers
 c-  its routing turn never ends, so a person has to cancel it in that turn
 h-  is held after three bad choices, and goes on once a person retries it
-x-  its first stage has an entry check, which passes, and an exit check, which fails twice,
-    each time on a new commit, and then passes
+x-  its first stage has an entry check, which passes once the agent has looked at its failure,
+    and an exit check, which fails twice, each time on a new commit, and then passes
 """
 
 import glob
@@ -90,12 +90,12 @@ sleep 1
 echo looked
 [ $(grep -c '"purpose":"stage"' "../../../journal/$key.jsonl") -ge 3 ]
 """
-# Passes unless the agent has been asked before it.
+# Passes once the agent has looked at it, unless that has been asked for its work before.
 READY = """#!/bin/sh
 key=$(basename "$(dirname "$PWD")")
 sleep 1
 echo looked
-! grep -q " stage-one:.* $key$" 'LOG'
+grep -q '"purpose":"entry"' "../../../journal/$key.jsonl" && ! grep -q " stage-one:.* $key$" 'LOG'
 """
 OVER = ("TaskCompleted", "TaskFailed", "TaskCancelled")
 
@@ -123,7 +123,8 @@ WHOLE = {
     "g": ["TaskCreated"] + ONE + ["GateOpened", "GateAnswered"] + turn("route-one") + TWO,
     "c": ["TaskCreated"] + ONE + ["TaskCancelled"],
     "h": ["TaskCreated"] + ONE + turn("route-one") + 3 * turn("again-one") + TWO,
-    "x": (["TaskCreated"] + enter("one") + ["CheckEnded passed"] + 2 * (turn("stage-one") + ["CheckEnded failed"]) + turn("stage-one")
+    "x": (["TaskCreated"] + enter("one") + ["CheckEnded failed"] + turn("entry-one") + ["CheckEnded passed"]
+          + 2 * (turn("stage-one") + ["CheckEnded failed"]) + turn("stage-one")
           + ["CheckEnded passed", "StageCompleted one"] + TWO),
 }
 

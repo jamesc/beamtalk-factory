@@ -13,7 +13,8 @@
 # journal has by then, such as `route-one:1`, and answers so that the task takes
 # the way that scripts/kill_rounds.py expects. A question that comes back after a
 # bad answer is `again-one`. In a task whose id begins with x- each turn of the stage `one` leaves a
-# commit, as that of an agent does that fixes something.
+# commit, as that of an agent does that fixes something. `entry-one` is the turn about its failed
+# entry check.
 # Milliseconds; `date` of macOS has none.
 now() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }
 sid=session-$$-$(now)
@@ -57,6 +58,7 @@ while read -r line; do
   case "$line" in
     *'Your last answer was not accepted'*'Choose exactly one'*) asked=again-one ;;
     *'Choose exactly one'*) asked=route-one ;;
+    *'one stage of a larger task: `one`. Its work has not begun'*) asked=entry-one ;;
     *'one stage of a larger task: `one`'*) asked=stage-one ;;
     *'one stage of a larger task: `two`'*) asked=stage-two ;;
     *'one stage of a larger task: `three`'*) asked=stage-three ;;
@@ -84,7 +86,7 @@ while read -r line; do
   esac
   pause
   echo '{"type":"assistant","text":"working"}'
-  case "$key:$asked" in x-*:stage-one) commit "$turns" ;; esac
+  case "$key:$asked" in x-*:entry-one | x-*:stage-one) commit "$turns" ;; esac
   pause
   note done
   echo '{"type":"result","subtype":"success","result":"'"$said"'","usage":{"input_tokens":5,"output_tokens":6}}'
