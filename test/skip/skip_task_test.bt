@@ -1,0 +1,243 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks that leave `plan` out, with the real git. `code` changes one line of one file, which
+/// counts as two: one is deleted and one is added.
+ResultTaskCase subclass: SkipTaskTest
+  /// The most lines on the way that skips the plan, and what the operator allows.
+  field: lines = 5
+  field: free = nil
+  /// Where the work goes if the plan is needed after all.
+  field: back = "plan"
+  /// Whether a person is asked first, whose answer leads past the plan.
+  field: asks = false
+
+  setUp =>
+    me := super setUp
+    me := me withFree: (SizeLimit files: 5 lines: 100)
+    me let: "look" say: #(me said: "Seen." with: #{"verdict" => "small", "task" => "One line."});
+      let: "plan" say: #(
+        me
+          said: "Change a.txt."
+          with: #{"verdict" => "ready", "files" => #{"change" => #("a.txt"), "new" => #()}}
+      );
+      let: "check-look" say: #(me accept);
+      let: "check-plan" say: #(me accept)
+
+  yaml =>
+    self asks ifFalse: [^self plainYaml]
+    way := "\{result: small, onlyIf: \{files: 1, lines: {self.lines}}, skips: plan}"
+    self plainYaml
+      replaceAll: "      prompt: Look at it."
+      with: "      prompt: Look at it.\n      gates:\n        big:\n          when: Is it small?\n          prompt: Is it small?\n          outputs: yes, or what else."
+      |> replaceAll: way with: "\{result: small, onlyAfter: big, skips: plan}"
+      |> replaceAll: "        - \{stage: plan, when: It is small., x-willow: \{result: small}}\n"
+         with: ""
+
+  plainYaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:",
+        "  worker: foreman",
+        "  start: \{to: look}",
+        "  stages:",
+        "    look:",
+        "      worker: helper",
+        "      prompt: Look at it.",
+        "      to:",
+        "        - stage: code",
+        "          when: It is small.",
+        "          x-willow: \{result: small, onlyIf: \{files: 1, lines: {self.lines}}, skips: plan}",
+        "        - \{stage: plan, when: It is small., x-willow: \{result: small}}",
+        "      x-willow: \{checkAs: task}",
+        "    plan:",
+        "      worker: helper",
+        "      prompt: Plan it.",
+        "      to:",
+        "        - \{stage: code, when: It can be done., x-willow: \{result: ready}}",
+        "      x-willow: \{checkAs: plan, approvals: 1}",
+        "    code:",
+        "      worker: helper",
+        "      prompt: Do it and commit it.",
+        "      to:",
+        "        - \{stage: open, when: It is done., x-willow: \{result: done}}",
+        "      x-willow: \{checkAs: commits}",
+        "    open:",
+        "      worker: pusher",
+        "      prompt: Push it.",
+        "      to:",
+        "        - \{stage: end, when: It was pushed., x-willow: \{result: pushed}}",
+        "        - \{stage: end, when: No., x-willow: \{result: declined}}",
+        "        - \{stage: code, when: It was not pushed., x-willow: \{result: not-pushed}}",
+        "        - \{stage: {self.back}, when: It needs a plan., x-willow: \{result: was-needed}}"
+      )
+      )
+
+  tweak: s =>
+    made := super tweak: s
+    push := (made permissions pushTo: "acme/app") withWithoutApproval: self.free
+    made withPermissions: (made permissions withPushes: #{"acme/app" => push})
+
+  answerTo: prompt workspaces: dir =>
+    has := [:text | prompt includesSubstring: text]
+    #("look", "plan") do: [:stage |
+      (has value: "The stage `{stage}` says that it is done")
+        ifTrue: [^{#says, self sayOf: "check-{stage}"}]
+      (has value: "larger task: `{stage}`") ifTrue: [^{#says, self sayOf: stage}]
+    ]
+    super answerTo: prompt workspaces: dir
+
+  entered: id =>
+    (self events: #StageEntered of: id) collect: [:e | e data at: "stage"]
+
+  chosen: id => (self events: #WayChosen of: id) collect: [:e | e data]
+
+  approve: id =>
+    self.fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "approval" answer: "yes" who: "ann" through: "a test")
+      opened: nil
+
+  story: id =>
+    (self.fx journal events: id) inject: TaskStory new into: [:s :e | s applying: e]
+
+  testASmallTaskIsPushedWithoutAPlan =>
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self entered: id) equals: #("look", "code", "open")
+    way := (self chosen: id) first
+    self assert: (way at: "way") equals: 1
+    self assert: (way at: "to") equals: "code"
+    left := way at: "skipped"
+    self assert: (left at: "stage") equals: "plan"
+    self assert: (left at: "approvals") equals: 1
+    self assert: (left at: "by") equals: "rule"
+    self assert: (left at: "allowed") equals: #{"files" => 5, "lines" => 100}
+    // The record is there before the task goes on.
+    kinds := self.fx kinds: id
+    choice := kinds indexOf: #WayChosen
+    self assert: (kinds at: choice + 1) equals: #TransitionChosen
+    shown := (self story: id) skipped first
+    self assert: shown statusText equals: "plan: at most 1 file and 5 lines; 1 file, 2 lines pushed"
+    work := self.fx director prompts detect: [:p | p includesSubstring: "larger task: `code`"]
+    self assert: (work includesSubstring: "# The stage `plan` was skipped")
+    self assert: (work includesSubstring: "at most 1 file and 5 lines, tests included")
+
+  /// It measures 2 lines, and the plan with its approval comes after all. Then the size doesn't
+  /// matter any more.
+  testAChangeThatGotTooLargeIsNotPushedAndGoesToThePlan =>
+    self.lines := 1
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self await: #gate of: id
+    self assert: (self entered: id) equals: #("look", "code", "open", "plan")
+    self assert: self pushedHead equals: ""
+    shown := (self story: id) skipped first
+    self
+      assert: shown needed
+      equals: "2 lines, 1 is allowed"
+    self
+      assert: shown statusText
+      equals: "plan: at most 1 file and 1 line; needed after all: 2 lines, 1 is allowed"
+    self approve: id
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self entered: id) equals: #("look", "code", "open", "plan", "code", "open")
+    self assert: self pushedHead isNotEmpty
+    self assert: (self chosen: id) size equals: 1
+
+  /// A definition that never sends it to the plan doesn't keep the agents busy for ever.
+  testATaskThatStaysTooLargeNeedsAPerson =>
+    self.lines := 1
+    self.back := "code"
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self await: #held of: id
+    pushes := (self entered: id) select: [:name | name =:= "open"]
+    self assert: pushes size equals: PushRefusal maxReturns + 1
+    self assert: ((self.fx statusOf: id) reason includesSubstring: "2 lines, 1 is allowed")
+    self assert: self pushedHead equals: ""
+
+  /// The operator's number counts, if it is the smaller one.
+  testTheOperatorsLimitCounts =>
+    self.free := SizeLimit files: 5 lines: 1
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self await: #gate of: id
+    self assert: (self entered: id) last equals: "plan"
+    self assert: self pushedHead equals: ""
+
+  /// Without a word of the operator nobody's approval is left out.
+  testWithoutThePermissionTheTaskGoesToThePlan =>
+    self.free := nil
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self await: #gate of: id
+    self assert: (self entered: id) equals: #("look", "plan")
+    way := (self chosen: id) first
+    self assert: (way at: "to") equals: "plan"
+    self assert: (way includesKey: "skipped") equals: false
+    why := ((way at: "closed") first) at: "why"
+    self assert: (why includesSubstring: "`withoutApproval`")
+    self assert: (self story: id) skipped equals: #()
+
+  /// Ann is asked, and says `text`.
+  answered: text =>
+    self.asks := true
+    self.free := nil
+    asked := #{"question" => "Is it small?", "suggest" => "yes"}
+    self
+      let: "look"
+      say: #(
+        self said: "Seen." with: #{"verdict" => "big", "task" => "One.", "questions" => #(asked)}
+      )
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self await: #gate of: id
+    prompt := ((self events: #GateOpened of: id) last data) at: "prompt"
+    self assert: (prompt includesSubstring: "past the stage `plan`, which has an approval")
+    self.fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "big" answer: text who: "ann" through: "a test")
+      opened: nil
+    #[self, id]
+
+  /// A plain yes is the approval, so the operator's word isn't needed.
+  testAPersonsYesLeadsPastThePlan =>
+    #[me, id] := self answered: "yes"
+    me fx awaitClosed: id
+    self assert: (me entered: id) equals: #("look", "code", "open")
+    left := (me chosen: id) first at: "skipped"
+    self assert: (left at: "by") equals: "person"
+    self assert: (left at: "who") equals: "ann"
+    self assert: me pushedHead isNotEmpty
+
+  /// The agent may read a no as `small`. The push still needs the
+  /// plan then, without the operator's word.
+  testOtherWordsAreNoApproval =>
+    #[me, id] := self answered: "No, plan it first."
+    me fx until: [(me entered: id) includes: "plan"]
+    left := (me chosen: id) first at: "skipped"
+    self assert: (left at: "by") equals: "agent"
+    self assert: (me entered: id) equals: #("look", "code", "open", "plan")
+    self assert: me pushedHead equals: ""
+
+  /// The service stops while the coder works, and the permission is gone when it is back: the
+  /// record stays, and the push is refused.
+  testAfterARestartTheRecordHoldsAndThePermissionIsReadAgain =>
+    self let: "code" say: #("commit slowly.")
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx until: [(self entered: id) includes: "code"]
+    self.fx die
+    self let: "code" say: #("commit Did it.")
+    self.free := nil
+    self.fx := self revived
+    self await: #gate of: id
+    self assert: (self chosen: id) size equals: 1
+    self assert: (self entered: id) last equals: "plan"
+    self assert: self pushedHead equals: ""
+    shown := (self story: id) skipped first
+    self assert: (shown needed includesSubstring: "don't allow a push without an approval")

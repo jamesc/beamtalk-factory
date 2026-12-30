@@ -1,0 +1,122 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ChooseWay — a decision: find out which of the ways of `result` the work goes, and record it
+/// before it goes there, with the stage that the way leaves out. The first way whose `onlyIf` holds
+/// is the one, and the last has none.
+///
+/// Only the task knows what the operator allows, so it carries that in. All else is here.
+typed Value subclass: ChooseWay
+  field: stage :: String
+  field: result :: StageVerdict
+  /// The labels of the issue, also those that the stage proposes, and these alone.
+  field: labels :: List(String) = #()
+  field: proposed :: List(String) = #()
+  /// The files that the plan names.
+  field: planned :: List(String) = #()
+  /// How many approvals go with each stage that one of the ways leaves out.
+  field: approvals :: Dictionary(String, Integer) = #{}
+  /// The person whose yes led to the result, or nil.
+  field: who :: String | Nil = nil
+  /// What the agent of the stage said.
+  field: said :: String = ""
+
+  /// Whether the way of `v` has to be found out, or leaves out a stage.
+  class isFor: v :: StageVerdict -> Boolean =>
+    v conditional isNotEmpty or: [v skips notNil]
+
+  /// All ways of `v`, the one without a condition last.
+  class waysOf: v :: StageVerdict -> List(StageVerdict) => v conditional add: v
+
+  ways -> List(StageVerdict) => ChooseWay waysOf: self.result
+
+  approvalsOf: v :: StageVerdict -> Integer =>
+    v skips match: [
+      name :: String -> self.approvals at: name ifAbsent: [0];
+      _ -> 0
+    ]
+
+  /// Whether what the operator allows matters.
+  needsPermission -> Boolean =>
+    self ways anySatisfy: [:v :: StageVerdict | (self approvalsOf: v) > 0]
+
+  conditionOf: v :: StageVerdict -> WayCondition =>
+    v onlyIf ifNil: [WayCondition new]
+
+  /// Why the way of `v` is closed, or nil. `allowed` is what the operator allows without an
+  /// approval, or nil. How large the change gets is only known once there is one.
+  closedBecause: v :: StageVerdict allowed: allowed :: SizeLimit | Nil -> String | Nil =>
+    v onlyIf isNil ifTrue: [^nil]
+    ((self approvalsOf: v) > 0 and: [allowed isNil])
+      ifTrue: [^"the operator's permissions have no `withoutApproval` for the repository"]
+    c := self conditionOf: v
+    (self labelProblem: c) ifNil: [self changesProblem: c]
+
+  labelProblem: c :: WayCondition -> String | Nil =>
+    c label match: [
+      name :: String ->
+        (self hasLabel: name) ifTrue: [nil] ifFalse: ["the issue doesn't have the label {name}"];
+      _ -> nil
+    ]
+
+  hasLabel: name :: String -> Boolean =>
+    self.labels anySatisfy: [:l :: String | l trim lowercase =:= name trim lowercase]
+
+  changesProblem: c :: WayCondition -> String | Nil =>
+    fits := self.planned anySatisfy: [:path :: String |
+      c changes anySatisfy: [:pattern :: String | PathPattern does: pattern cover: path]
+    ]
+    (c changes isEmpty or: [fits])
+      ifTrue: [nil]
+      ifFalse: ["the plan names no file that fits {c changes join: ", "}"]
+
+  /// The record of it. `way` counts from 1.
+  eventAllowing: allowed :: SizeLimit | Nil -> JournalEvent =>
+    ways := self ways
+    reasons := ways collect: [:v :: StageVerdict | self closedBecause: v allowed: allowed]
+    number := (1 to: ways size) detect: [:n :: Integer | (reasons at: n) isNil] ifNone: [ways size]
+    taken := ways at: number
+    closed := (1 to: number - 1) asList
+      collect: [:n :: Integer | #{"to" => (ways at: n) stage, "why" => (reasons at: n)}]
+    data :: Dictionary := #{
+      "stage" => self.stage,
+      "result" => self.result name,
+      "way" => number,
+      "to" => taken stage,
+      "closed" => closed
+    }
+    left := self leftOutBy: taken after: (ways take: number - 1) allowed: allowed
+    left isNil ifFalse: [data := data at: "skipped" put: left asRecord]
+    JournalEvent kind: #WayChosen data: data
+
+  leftOutBy: taken :: StageVerdict
+      after: closed :: List(StageVerdict)
+      allowed: allowed :: SizeLimit | Nil -> SkippedStage | Nil =>
+    name := taken skips ifNil: [^nil]
+    count := self approvalsOf: taken
+    // Only the files stood against these, and nobody knows them for sure before there are commits.
+    byFiles := closed select: [:v :: StageVerdict |
+      v skips =/= name and: [(self labelProblem: (self conditionOf: v)) isNil]
+    ]
+    isRule := self.result conditional isNotEmpty
+    SkippedStage new: #{
+      #stage => name,
+      #approvals => count,
+      #from => self.stage,
+      #to => (taken stage ifNil: [""]),
+      #result => self.result name,
+      #condition => (self conditionOf: taken),
+      #labels => self.labels,
+      #proposed => self.proposed,
+      #planned => self.planned,
+      #allowed => (count =:= 0 ifTrue: [nil] ifFalse: [allowed]),
+      #unless => (byFiles flatMap: [:v :: StageVerdict | (self conditionOf: v) changes])
+        |> withoutDuplicatesBy: [:p :: String | p],
+      #by => (isRule
+        ifTrue: ["rule"]
+        // One person can't give up what two would have to approve.
+        ifFalse: [(self.who isNil or: [count > 1]) ifTrue: ["agent"] ifFalse: ["person"]]
+      ),
+      #who => (self.who ifNil: [""]),
+      #said => (self.said trim take: 1000)
+    }

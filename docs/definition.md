@@ -166,7 +166,7 @@ task needs you. If one stage of an agent has results, each stage that the same t
   is open meanwhile.
 - **`returnsFindings: true`** marks the result that hands back mistakes. A stage with `checkAs: findings` has exactly one result with it, and
   exactly one other that the agent can give without asking you. If the foreman finds that a mistake is none, Willow changes the one into the other.
-- **A stage that pushes** has the results `pushed`, `declined` and `not-pushed`. Willow picks them.
+- **A stage that pushes** has the results `pushed`, `declined` and `not-pushed`. Willow picks them. If a stage can be [skipped](#skipping-a-stage), it also has `was-needed`.
 - **A stage that merges** has the results `merged` and `not-merged`. Willow picks these too.
 - **A stage with stages of its own** takes over the result of its last one. Its ways say where each leads. If it has only one way,
   such as `to: end`, each leads there.
@@ -421,12 +421,51 @@ without `approvals`:
 - **A stage of the service,** such as one that pushes, can't do its work again. So `approvals` there needs a gate with a way for each answer.
 - **To have Willow merge after your yes,** see [Willow merges](#willow-merges).
 
-**With `checkAs: plan`** the question lists the files that the plan names. After your yes a push doesn't ask again about those that the
-operator's permissions have under [`askFor`](../README.md#ask-only-for-some-files).
+**With `checkAs: plan`** the question lists the files that the plan names. After your yes the next push doesn't ask again about those that the
+operator's permissions have under [`askFor`](../README.md#ask-only-for-some-files). A push after that one asks.
 
 The [permissions](../README.md#pushing-finished-work) can have you asked before a push as well. They can't take an approval away.
 
 Other tools don't know `approvals` and go on without asking. They do know a gate.
+
+### Skipping a stage
+
+With `onlyIf` on a way, Willow looks whether the way is open. Here a small fix goes to `build` without a plan:
+
+```yaml
+    triage:
+      to:
+        - stage: build
+          when: It is a small fix, and nobody has to decide anything.
+          x-willow: {result: small, onlyIf: {label: S, files: 5, lines: 100}, skips: plan}
+        - stage: plan
+          when: It is a small fix, and nobody has to decide anything.
+          x-willow: {result: small}
+```
+
+The agent only says `small`. Willow takes the first way with that result whose `onlyIf` is true. The last one has no `onlyIf`, so there always is a way. `skips` says which
+stage a way leaves out.
+
+| In `onlyIf` | When Willow checks it | What it goes by |
+|---|---|---|
+| `label: S` | when the stage has ended | the labels of the task's issue in Linear, with those that the stage proposes |
+| `changes: ["desktop/**"]` | when the stage has ended, and before each push | the files that the plan names, later those in the commits. One that fits is enough. The stage needs `checkAs: plan` |
+| `files: 5`, `lines: 100` | before each push | the commits of the task in Willow's own copy of the repository, of all repositories together. Added and deleted lines count, tests too |
+
+- **All of it has to be true.** For "either this or that", write two ways.
+- **It also works the other way round:** two ways with `onlyIf` lead to a stage, and the last one, without `onlyIf`, skips it.
+- **If the stage turns out to be needed,** nothing is pushed: the change is larger than allowed, or it has files that would have led to the stage. The result of the stage
+  that pushes is then `was-needed`, and its way says where the task goes. Let it lead to the skipped stage. Once the task has been there, the limits no longer count, also if you send it back from there before you have said yes.
+- **A stage with `approvals` is only skipped if the operator allows it,** with [`withoutApproval`](../README.md#push-without-an-approval) in the permissions file. The smaller
+  numbers count. Without that line a way with `onlyIf` is closed, and the task goes to the stage. A last way that skips it is open all the same, but then nothing is pushed: the result is `was-needed`.
+- **Before [a merge without your yes](../README.md#let-willow-merge)** Willow measures the change once more, and asks you if the stage is needed after all.
+- **`willow check` refuses** a way that leaves out a stage with an approval before the push and doesn't say so with `skips`. It looks only at results with `onlyIf` or `skips` on one of their
+  ways. For all others the agent picks the result, as before: if one of them leads past an approval, nobody is asked and no limit counts.
+- **Your approval for a skipped stage** is a plain yes to a question in `onlyAfter`: *yes*, *approved* or a button that begins with *Yes*. The question says so. With other words, or if the stage needs
+  two people, the operator's limits count.
+- **What was skipped is recorded** in the full log before the task goes on: which stage, by which condition, the labels, the limits, and who decided. The task's page shows the stage as *skipped*, with the
+  reason, and `willow status <task>` says it too. Each push adds the size that Willow measured.
+- **If one of the ways has `updateIssue`,** the others with the same result need the same one.
 
 ## Willow merges
 

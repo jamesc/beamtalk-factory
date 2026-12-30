@@ -337,6 +337,8 @@ MergeDecided      stage, the pull request, commit, base, grounds: the service is
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
 StageCompleted    stage, outputs
+WayChosen         stage, result, the number of the way, to, and why each way before it was closed; if it skips
+                  a stage, `skipped` with that and the condition, the labels, the limits and who decided
 TransitionChosen  from, to, reason
 GateOpened        stage, gate, prompt; the agent's reason if it had a choice; before a
                   push also the commit, the repository and the branch
@@ -576,6 +578,9 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    question, on top of the pull request's text, and with `[allows more]` and `[fewer checks]` at the start of its title. Back to the agent go commits that take a definition away, that leave one which
    doesn't load, and that touch what belongs to the automation alone (`OwnParts`): its file, the stages that only it leads to, and the workers that only these have. If an open pull request gets such
    a change, the service always asks, since the text above doesn't change any more. A stage that looked back also gives the names of its points, and the text then needs a line `Willow-Proposal:` with one of them.
+   If the task has skipped a stage (`skips`, see `ChooseWay` and `SkippedStage`), the job measures the change in the service's own clone (`ChangeSize`, against where the branch left the
+   default branch) before it asks. A change over the limits of the definition or of the entry's `withoutApproval`, one with files that would have led to the stage, or an entry without
+   `withoutApproval` any more gives the result `was-needed`, and nothing is pushed. The first of these doesn't count as a return; each one after it does, until the task comes to that stage.
 3. **Ask**, unless the entry says `ask: false`. Then it asks only if a commit to be pushed changes a path that the entry's `askFor`
    names (`PathPattern`), and the question names those files first. For an open pull request that means what is new to it: the files of
    the new commits, and those that the pull request changes in another way than before (`PushClone pathsOf:newTo:`), since git lists

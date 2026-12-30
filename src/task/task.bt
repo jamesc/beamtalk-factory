@@ -2331,6 +2331,7 @@ typed Server subclass: Task
       x :: CheckClaim -> self checkClaim: x;
       x :: ReadIssues -> self readIssues: x;
       x :: StartTask -> self startTask: x;
+      x :: ChooseWay -> self chooseWay: x;
       x :: HoldTask -> self hold: x
     ]
     nil
@@ -2533,6 +2534,36 @@ typed Server subclass: Task
   lookFailures -> Integer =>
     (self hasField: #lookFailures) ifTrue: [self.lookFailures] ifFalse: [0]
 
+  // --- Ways with a condition ---
+
+  /// The way is recorded with what holds now, and the walk goes by the record.
+  chooseWay: x :: ChooseWay -> Nil =>
+    x needsPermission ifFalse: [^self write: (x eventAllowing: nil)]
+    current := self definitionNow
+    current isNil ifTrue: [^self waitFor: "no definition has loaded from {self.settings root}"]
+    self.waitingFor := nil
+    self write: (x eventAllowing: (self withoutApprovalIn: current))
+
+  /// How large a change may be that nobody has approved, in any repository that `factory` pushes
+  /// to, or nil if it may not be pushed at all.
+  withoutApprovalIn: factory :: Factory -> SizeLimit | Nil =>
+    names := factory workers select: [:w :: Worker | PushStep isHarness: w settings harness]
+      |> flatMap: [:w :: Worker | WorkerRun specsOf: w in: factory]
+      |> collect: [:r :: RepositorySpec | RepositoryName of: r]
+      |> unique
+    names isEmpty ifTrue: [^nil]
+    names
+      inject: SizeLimit new
+      into: [:least :: SizeLimit :name :: String |
+        (self.settings permissions pushTo: name) match: [
+          push :: PushPermission -> push withoutApproval match: [
+            limit :: SizeLimit -> least least: limit;
+            _ -> ^nil
+          ];
+          _ -> ^nil
+        ]
+      ]
+
   // --- Starting another task ---
   startTask: x :: StartTask -> Nil =>
     self.leaving isNil ifFalse: [^nil]
@@ -2601,9 +2632,9 @@ typed Server subclass: Task
   push: x :: SendTurn by: found :: Result(PushStep, String) -> Nil =>
     self.leaving isNil ifFalse: [^nil]
     found isError ifTrue: [^self waitFor: found error]
-    {plan, points, planned} := self.walk match: [
-      walk :: BlueprintWalk -> {walk comment, walk points, walk planned};
-      _ -> {nil, nil, #()}
+    {plan, points, planned, skipped} := self.walk match: [
+      walk :: BlueprintWalk -> {walk comment, walk points, walk planned, walk skipped};
+      _ -> {nil, nil, #(), #()}
     ]
     rules := PushRules for: self automation in: self.settings permissions
     titles := self.walk match: [
@@ -2615,6 +2646,7 @@ typed Server subclass: Task
       |> withPlan: plan
       |> withItems: self itemsHere
       |> withPlanned: (PushStep planned: planned in: self definitionNow)
+      |> withSkipped: skipped
       |> withRules: (rules isNil ifTrue: [nil] ifFalse: [rules withPoints: points])
       |> withIsDraft: self isDraftNow
     asked := x push
@@ -2672,12 +2704,15 @@ typed Server subclass: Task
     ]
     nil
 
-  /// The blueprint can send the work back, but not for ever.
+  /// The blueprint can send the work back, but not for ever. A stage that is needed after all may
+  /// always be said once, however often the work went back before.
   pushReturned: outputs :: Dictionary in: stage :: String -> Nil =>
-    before := self.walk match: [
-      walk :: BlueprintWalk -> walk returned;
-      _ -> 0
+    {before, isKnown} := self.walk match: [
+      walk :: BlueprintWalk -> {walk returned, walk hasFoundNeeded};
+      _ -> {0, false}
     ]
+    ((outputs includesKey: "needed") and: [isKnown not])
+      ifTrue: [^self write: (JournalEvent stageCompleted: stage outputs: outputs)]
     before < PushRefusal maxReturns
       ifTrue: [self write: (JournalEvent stageCompleted: stage outputs: outputs)]
       ifFalse: [
@@ -2777,7 +2812,7 @@ typed Server subclass: Task
         people := Approvals mostIn: walk blueprint
         steps := pulls collect: [:p :: PushedPull |
           MergeStep new: #{
-            #push => push,
+            #push => (push withSkipped: walk skipped),
             #pull => p,
             #approved => walk mergeYes,
             #people => people,
