@@ -1,0 +1,219 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a `MergeOrder` does on GitHub, with a server that stands in for its API.
+GitHubServerCase subclass: GitHubMergeTest
+
+  class path => "/repos/acme/app/pulls/7"
+
+  class sha => "a" repeat: 40
+
+  table => #factoryGitHubMergeSeen
+
+  order: method deletes: deletes =>
+    MergeOrder new: #{
+      #url => self class url,
+      #commit => self class sha,
+      #base => "main",
+      #branch => "factory/task",
+      #permission => (MergePermission new: #{#method => method, #deleteBranch => deletes})
+    }
+
+  pull => self pull: #{}
+
+  pull: other =>
+    #{
+      "html_url" => self class url,
+      "state" => "open",
+      "merged" => false,
+      "mergeable" => true,
+      "title" => "Add b [skip ci]",
+      "body" => "Because of a.\n\nFixes #3",
+      "head" => #{
+        "sha" => self class sha,
+        "ref" => "factory/task",
+        "repo" => #{"full_name" => "acme/app"}
+      },
+      "base" => #{"ref" => "main"}
+    } merge: other
+
+  merged =>
+    self pull: #{
+      "state" => "closed",
+      "merged_at" => "2026-12-30T00:00:00Z",
+      "merge_commit_sha" => "m1"
+    }
+
+  wants: more =>
+    pull := #{
+      "baseRefName" => "main",
+      "mergeStateStatus" => "CLEAN",
+      "isMergeQueueEnabled" => false
+    } merge: more
+    #{"data" => #{"repository" => #{"pullRequest" => pull}}}
+
+  pages =>
+    #{
+      "GET {self class path}" => self pull,
+      "POST /graphql" => (self wants: #{}),
+      "GET /repos/acme/app/rules/branches/main?per_page=100&page=1" => #(),
+      "PUT {self class path}/merge" => #{"merged" => true, "sha" => "m1"}
+    }
+
+  /// `{answer, what was asked for to change something}`.
+  carryOut: order with: pages =>
+    {result, seen} := self with: pages ask: [:hub | hub merge: order token: self class token]
+    changes := seen reject: [:s |
+      {what, _, _} := s
+      (what startsWith: "GET ") or: [what =:= "POST /graphql"]
+    ]
+    {result, changes}
+
+  answerOf: pages =>
+    {result, changes} := self carryOut: (self order: #squash deletes: true) with: pages
+    {self assertOk: result, changes size}
+
+  testItMergesTheCommitThatThePersonSaw =>
+    {result, changes} := self carryOut: (self order: #squash deletes: false) with: self pages
+    self assert: (self assertOk: result) state equals: #merged
+    {what, _, body} := changes first
+    self
+      assert: what
+      equals: "PUT {self class path}/merge"
+    self
+      assert: (Json parse: body) unwrap
+      equals: #{
+        "sha" => self class sha,
+        "merge_method" => "squash",
+        "commit_title" => "Add b (skip ci) (#7)",
+        "commit_message" => "Because of a.\n\nFixes #3"
+      }
+
+  /// The commits keep their messages then.
+  testARebaseHasNoMessage =>
+    {_, changes} := self carryOut: (self order: #rebase deletes: false) with: self pages
+    {_, _, body} := changes first
+    self
+      assert: (Json parse: body) unwrap
+      equals: #{"sha" => self class sha, "merge_method" => "rebase"}
+
+  testWhatHasChangedIsNotMerged =>
+    other := self pull: #{"head" => #{"sha" => "b2", "ref" => "factory/task"}}
+    {answer, count} := self answerOf: (self pages at: "GET {self class path}" put: other)
+    self assert: answer state equals: #changed
+    self assert: answer commit equals: "b2"
+    self assert: count equals: 0
+    moved := self pull: #{"base" => #{"ref" => "release"}}
+    {there, none} := self answerOf: (self pages at: "GET {self class path}" put: moved)
+    self assert: there state equals: #changed
+    self assert: there base equals: "release"
+    self assert: none equals: 0
+
+  testWhatIsOverIsNotMergedAgain =>
+    {done, count} := self answerOf: (self pages at: "GET {self class path}" put: self merged)
+    self assert: done state equals: #merged
+    self assert: count equals: 0
+    closed := self pull: #{"state" => "closed"}
+    {answer, none} := self answerOf: (self pages at: "GET {self class path}" put: closed)
+    self assert: answer state equals: #closed
+    self assert: none equals: 0
+
+  testTheRulesOfTheHostHold =>
+    held := [:more | self answerOf: (self pages at: "POST /graphql" put: (self wants: more))]
+    {approval, a} := held value: #{
+      "reviewDecision" => "REVIEW_REQUIRED",
+      "mergeStateStatus" => "BLOCKED"
+    }
+    self assert: approval state equals: #waits
+    self assert: approval isForPerson
+    self assert: approval why equals: "an approval is missing"
+    {blocked, b} := held value: #{"mergeStateStatus" => "BLOCKED", "viewerCanMergeAsAdmin" => true}
+    self assert: blocked state equals: #waits
+    {strange, c} := held value: #{"mergeStateStatus" => "SOMETHING_NEW"}
+    self assert: strange state equals: #waits
+    self assert: a + b + c equals: 0
+
+  testAMergeQueueIsLeftToAPerson =>
+    has := self wants: #{"isMergeQueueEnabled" => true}
+    {answer, count} := self answerOf: (self pages at: "POST /graphql" put: has)
+    self assert: answer state equals: #waits
+    self assert: (answer why includesSubstring: "Add the pull request to the queue")
+    self assert: count equals: 0
+
+  /// It is no "no" if GitHub doesn't say it.
+  testWithoutAnAnswerAboutTheQueueNothingIsMerged =>
+    unknown := self pages at: "POST /graphql" put: (self wants: #{"isMergeQueueEnabled" => nil})
+    {result, changes} := self carryOut: (self order: #squash deletes: false) with: unknown
+    self assert: result isError
+    self assert: changes equals: #()
+
+  /// `pages`, but the pull request becomes `then` after the first look.
+  answerOnce: then with: pages =>
+    asked := AtomicCounter new: #factoryGitHubMergeLater
+    turn := [:_headers :_body |
+      asked increment
+      {200, #(), (asked value =:= 1 ifTrue: [self pull] ifFalse: [then])}
+    ]
+    [self answerOf: (pages at: "GET {self class path}" put: turn)] ensure: [asked delete]
+
+  testWhatChangesAfterTheFirstLookIsNotMerged =>
+    moved := self pull: #{"base" => #{"ref" => "release"}}
+    {answer, count} := self answerOnce: moved with: self pages
+    self assert: answer state equals: #changed
+    self assert: answer base equals: "release"
+    self assert: count equals: 0
+
+  testAConflict =>
+    conflict := self pull: #{"mergeable" => false}
+    {answer, count} := self answerOf: (self pages at: "GET {self class path}" put: conflict)
+    self assert: answer state equals: #conflict
+    self assert: count equals: 0
+
+  /// A person merged between the look and the order.
+  testARefusalIsLookedAtOnceMore =>
+    asked := AtomicCounter new: #factoryGitHubMergeAsked
+    turn := [:_headers :_body |
+      asked increment
+      {200, #(), (asked value < 3 ifTrue: [self pull] ifFalse: [self merged])}
+    ]
+    refusal := {409, #(), #{"message" => "Head branch was modified"}}
+    pages := self pages at: "GET {self class path}" put: turn
+      |> at: "PUT {self class path}/merge" put: refusal
+    {answer, _} := [self answerOf: pages] ensure: [asked delete]
+    self assert: answer state equals: #merged
+    {said, _} := self answerOf: (self pages at: "PUT {self class path}/merge" put: refusal)
+    self assert: said state equals: #waits
+    self assert: (said why includesSubstring: "Head branch was modified")
+
+  /// Without an answer nobody knows, so it is an error and no answer.
+  testNoAnswerIsAnError =>
+    pages := self pages at: "PUT {self class path}/merge" put: {502, #(), #{}}
+    {result, _} := self carryOut: (self order: #squash deletes: false) with: pages
+    self assert: result isError
+    self assert: result error kind equals: #resource_error
+
+  testTheBranchIsDeletedIfItHasNothingNew =>
+    ref := "/repos/acme/app/git/ref/heads/factory/task"
+    here := #{"object" => #{"sha" => self class sha}}
+    {_, both} := self answerOf: (self pages at: "GET {ref}" put: here)
+    self assert: both equals: 2
+    {_, one} := self answerOf: (self pages at: "GET {ref}" put: #{"object" => #{"sha" => "b2"}})
+    self assert: one equals: 1
+
+  /// What `willow check` asks.
+  testWhatIsKnownBeforeTheFirstMerge =>
+    asked := [:about |
+      {result, _} := self
+        with: #{"GET /repos/acme/app" => about}
+        ask: [:hub | hub mayMergeIn: "acme/app" by: MergePermission new token: self class token]
+      self assertOk: result
+    ]
+    self
+      assert: (asked value: #{"allow_squash_merge" => true, "permissions" => #{"admin" => false}})
+      equals: {true, ""}
+    {may, why} := asked value: #{"allow_squash_merge" => false}
+    self deny: may
+    self assert: (why includesSubstring: "`method: squash`")
+    {may, note} := asked value: #{"permissions" => #{"admin" => true}}
+    self assert: may
+    self assert: (note includesSubstring: "an administrator")
