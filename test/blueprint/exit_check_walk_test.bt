@@ -138,7 +138,7 @@ TestCase subclass: ExitCheckWalkTest
     hold := walk next
     self assert: (hold action includesSubstring: "runs the checks again first")
     self assert: hold otherwise class equals: RunCheck
-    self assert: walk checkLine equals: "`a` in app failed with exit status 2, 3 in a row"
+    self assert: walk checkLine equals: "`a` in app failed with exit status 2, failure 3 of 3"
 
   givingUp: said =>
     #{
@@ -192,7 +192,7 @@ TestCase subclass: ExitCheckWalkTest
     self assert: (of value: "* CANNOT MEND: b") equals: nil
     self assert: (of value: "CANNOT MEND:") equals: "it doesn't say what has to be done"
 
-  /// A person may have mended it; if not, the agent gets as many tries again.
+  /// A person may have mended it; if not, the agent gets it as often again.
   testAfterARetryTheChecksRunFirst =>
     #[_, _, held, _] := self play: (self leafs: #("a")) script: self failing
     begun := held applying: (JournalEvent checkStarted: "build" run: "a" directory: "app")
@@ -200,8 +200,121 @@ TestCase subclass: ExitCheckWalkTest
     #[log, _, walk, _] := self play: begun script: self failing
     self assert: (log count: [:l | l startsWith: "check"]) equals: 3
     self assert: (log count: [:l | l startsWith: "stage build"]) equals: 2
-    self assert: (log last includesSubstring: "failed 6 times in a row")
+    self assert: (log last includesSubstring: "failed 3 times in a row")
     self assert: walk blocked hasFailed
+
+  // --- What counts as a try ---
+
+  /// What the agent said, and the checks and turns that came after `texts`.
+  after: texts saying: said =>
+    self
+      play: (self leafs: #("a", "b"))
+      script: #{
+        "stage build" => #("built", said, "3", "4", "5"),
+        "check a" => texts,
+        "check b" => #("passed"),
+        "stage note" => #("noted"),
+        "check spell" => #("passed")
+      }
+
+  countsIn: events =>
+    events select: [:e | e kind =:= #CheckEnded and: [(e data at: "result") =:= "failed"]]
+      |> collect: [:e | {e data at: "failure", e data at: "code" ifAbsent: ["new"], e version}]
+
+  testACheckThatFailedByChanceRunsOnceMoreAndDoesNotCount =>
+    #[log, events, _, prompts] := self
+      after: #("failed on c1", "passed")
+      saying: "Looked.\n**CHANGED NOTHING:** it fails now and then"
+    self assert: log last equals: "finish"
+    self assert: (self countsIn: events) equals: #({1, "new", 1})
+    self assert: (prompts last includesSubstring: "begins with `CHANGED NOTHING:`") equals: false
+    self assert: ((prompts at: 2) includesSubstring: "begins with `CHANGED NOTHING:`")
+
+  /// The words alone let nothing pass, and nothing goes round for ever.
+  testTheSameFailureOnTheSameCommitIsForAPerson =>
+    #[log, events, walk, _] := self
+      after: #("failed on c1", "failed on c1")
+      saying: "CHANGED NOTHING: it fails on main too"
+    self
+      assert: (log count: [:l | l startsWith: "stage build"])
+      equals: 2
+    self
+      assert: (self countsIn: events)
+      equals: #({1, "new", 1}, {1, "again", 26})
+    self
+      assert: log last
+      equals: "hold: the exit check `a` in app failed again at stage 'build' with exit status 2, and there is no new commit in app since it failed before. The agent says: it fails on main too"
+    self
+      assert: walk next cause
+      equals: #exitCheckFailed
+    self
+      assert: walk checkLine
+      equals: "`a` in app failed again without a new commit with exit status 2, failure 1 of 3. The agent says: it fails on main too"
+
+  testWithoutTheLineTheHoldHasTheLastMessage =>
+    #[log, _, _, _] := self after: #("failed on c1", "failed on c1") saying: "I see\nno cause"
+    self assert: (log last endsWith: "The agent's last message: I see no cause")
+
+  /// The agent has not seen that one fail.
+  testAnotherCheckOnTheSameCommitGoesToTheAgentAndDoesNotCount =>
+    #[log, events, _, _] := self
+      play: (self leafs: #("a", "b"))
+      script: #{
+        "stage build" => #("built", "CHANGED NOTHING: chance", "CHANGED NOTHING: chance"),
+        "check a" => #("failed on c1", "passed", "failed on c1"),
+        "check b" => #("failed on c1")
+      }
+    self assert: (self countsIn: events) equals: #({1, "new", 1}, {1, "same", 26}, {1, "again", 26})
+    self assert: (log last startsWith: "hold: the exit check `a` in app failed again")
+
+  testANewCommitCountsWhateverTheAgentSays =>
+    #[log, events, walk, _] := self
+      after: #("failed on c1", "failed on c2", "failed on c3")
+      saying: "CHANGED NOTHING: chance"
+    self assert: (self countsIn: events) equals: #({1, "new", 1}, {2, "new", 1}, {3, "new", 1})
+    self assert: (log last includesSubstring: "failed 3 times in a row")
+    self assert: (walk checkLine includesSubstring: "The agent says") equals: false
+
+  testAfterARetryTheAgentLooksOnceMoreAtTheSameCommit =>
+    script := #("failed on c1", "failed on c1")
+    #[_, _, held, _] := self after: script saying: "CHANGED NOTHING: chance"
+    begun := held applying: (JournalEvent checkStarted: "build" run: "a" directory: "app")
+    #[log, events, _, _] := self
+      play: begun
+      script: #{"stage build" => #("CHANGED NOTHING: x"), "check a" => script}
+    self assert: (self countsIn: events) equals: #({1, "new", 26}, {1, "again", 26})
+    self assert: (log count: [:l | l startsWith: "stage build"]) equals: 1
+
+  testWhatTheAgentSaysStandsThereWhileTheCheckRunsAgain =>
+    #[_, _, walk, _] := self after: #("failed on c1") saying: "CHANGED NOTHING: chance"
+    self assert: walk checkLine equals: "`a` (1 of 2), after failure 1 of 3. The agent says: chance"
+
+  /// A record of an earlier build doesn't say which failure it is.
+  testFailuresThatAnEarlierBuildCountedAreCountedOn =>
+    leafs := self leafs: #("a")
+    #[_, _, walk0, _] := self play: leafs script: #{}
+    #[_, _, walk, _] := self play: leafs script: #{"stage build" => #("built")}
+    failed := CheckResult new: #{
+      #run => "a",
+      #directory => "app",
+      #result => #failed,
+      #exitStatus => 2,
+      #commit => "c1",
+      #clean => true
+    }
+    said := WalkPlayer eventFor: walk0 next text: "x"
+    // Four without a new commit, and a retry after the third.
+    now := #(1, 2, 3, 4)
+      inject: walk
+      into: [:w :n |
+        ended := w applying: (failed eventIn: "build")
+        self assert: ended blocked notNil equals: n =:= 3
+        n =:= 3
+          ifTrue: [ended applying: (JournalEvent checkStarted: "build" run: "a" directory: "app")]
+          ifFalse: [ended applying: said]
+      ]
+    next := now eventFor: (failed withCommit: "c2")
+    self assert: (self countsIn: #(next)) equals: #({2, "new", 1})
 
   testACheckThatDidNotRunIsNoFailure =>
     #[log, _, walk, _] := self
