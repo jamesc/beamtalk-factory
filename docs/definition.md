@@ -216,6 +216,27 @@ A stage can have several entries with `waitFor`, each with its own `otherwise` a
 - Each condition can be in one entry only, and one entry can have `updateBranch`. If the host only wants an up-to-date branch, Willow merges before the first
   entry with `host-approvals` or `host-rules`.
 
+#### A draft at first
+
+`draft: true` on the stage that pushes has it open the pull request as a draft. Reviewers and review bots leave a draft alone, so they don't look at work whose
+pipeline fails.
+
+```yaml
+    publish:
+      worker: publisher
+      prompt: Push the commits of the working copy.
+      x-willow: {draft: true}
+```
+
+- **When it becomes ready:** Willow marks it as ready once `pipeline` and `no-conflict` are right and nothing but the review and what comes after it is left. With one entry for all, that is in the
+  middle of it; with several, right before the first one that has something else in it. So put these two into the first entry. Later pushes don't make it a draft again.
+- **The review** has to begin by itself then, as review bots and GitLab Duo do if they are set up for that. Willow asks nobody for one. If the permissions file lists
+  [`bots`](../README.md#waiting-until-the-pull-request-is-green), it waits up to 10 minutes for one of them to begin.
+- **If you mark it as ready earlier,** that counts. If you make it a draft again afterwards, the task waits until you mark it as ready, and needs you.
+- **The token** needs no more than for opening the pull request. If the host refuses it, the task says so, and you can mark the pull request as ready yourself.
+- GitHub has no drafts in private repositories of some plans. There the pull request is ready from the beginning.
+- A stage has to wait for the pull request with `waitFor`, or nobody would mark it.
+
 #### When the main branch has moved on
 
 `updateBranch` is a command. With it, Willow merges the main branch into the pull request itself, runs the command on that and pushes it, and the pipeline

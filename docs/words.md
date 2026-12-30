@@ -41,6 +41,9 @@ them, so that you find one from the other.
 | approval | the question at the end of a stage whether the task may go on; it is always asked. Other *questions* are asked only in some cases | `approvals`, `gate` without a condition |
 | passed on this commit before | a check that didn't run again, since nothing has changed since it passed | `CheckEnded` with that in `why` |
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
+| approvals on GitHub or GitLab, such as *1 of 2 approvals are there* | what the host wants before a merge, by its own rules; not the *approval* that Willow asks for | `waitFor: host-approvals` |
+| the rules of GitHub or GitLab | what else the host wants before a merge | `waitFor: host-rules` |
+| draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | merge the main branch into the pull request | what Willow does itself if main has moved on and there is no conflict | `updateBranch` |
 | time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
 | pipeline of the main branch, *green* or *not green* | what runs on it after a merge, on GitHub and GitLab | `waitFor: main-pipeline` |

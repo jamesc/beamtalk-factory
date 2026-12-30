@@ -53,15 +53,22 @@ typed Value subclass: GitHub
       orOpen: [self open: offer token: token]
 
   open: offer :: PushOffer token: token :: String -> Result(String, Exception) =>
-    fields := #{
+    fields :: Dictionary := #{
       "title" => offer fullTitle,
       "body" => offer fullBody,
       "head" => offer branch,
       "base" => offer base
     }
     path := "/repos/{offer repository}/pulls"
-    (self ask: #post path: path body: (Json generate: fields) token: token) match: [
-      Result ok: made -> self addressIn: made;
+    post := [:all :: Dictionary |
+      self ask: #post path: path body: (Json generate: all) token: token
+    ]
+    first := post value: (offer isDraft ifTrue: [fields at: "draft" put: true] ifFalse: [fields])
+    // GitHub has no drafts in private repositories of some plans. Then it is ready at once.
+    isRefused := offer isDraft and: [first isError and: [first error kind =:= #argument_error]]
+    made := isRefused ifTrue: [post value: fields] ifFalse: [first]
+    made match: [
+      Result ok: found -> self addressIn: found;
       Result error: e -> Result error: e
     ]
 
@@ -150,7 +157,8 @@ typed Value subclass: GitHub
           _ -> #unknown
         ]
         ),
-        #isBehind => (ForgeJson text: "mergeable_state" in: pull) =:= "behind"
+        #isBehind => (ForgeJson text: "mergeable_state" in: pull) =:= "behind",
+        #isDraft => (ForgeJson at: #("draft") in: pull) =:= true
       }
       found state =:= #open
         ifTrue: [(asker checksOf: look in: base seen: now) unwrap]
@@ -193,6 +201,27 @@ typed Value subclass: GitHub
       ifTrue: [^self failed: #argument_error because: "{url} is not a pull request on GitHub"]
     wants := GitHubWants api: (ForgeApi gitHub: self.api) token: token
     Result tryDo: [wants of: repository number: (url split: "/") last asInteger]
+
+  markReady: url :: String token: token :: String -> Result(Boolean, Exception) =>
+    repository := self repositoryOf: url
+    repository isNil
+      ifTrue: [^self failed: #argument_error because: "{url} is not a pull request on GitHub"]
+    path := "/repos/{repository}/pulls/{(url split: "/") last}"
+    pull := (self ask: #get path: path body: "" token: token) match: [
+      Result error: e -> ^Result error: e;
+      Result ok: found -> found
+    ]
+    (ForgeJson at: #("draft") in: pull) =:= true ifFalse: [^Result ok: true]
+    id := ForgeJson text: "node_id" in: pull
+    id isEmpty ifTrue: [^self failed: #resource_error because: "GitHub's answer could not be read"]
+    ((ForgeApi gitHub: self.api)
+      query: "mutation($id: ID!) \{ markPullRequestReadyForReview(input: \{pullRequestId: $id}) \{ pullRequest \{ isDraft } } }"
+      with: #{"id" => id}
+      token: token
+    ) match: [
+      Result ok: _ -> Result ok: true;
+      Result error: e -> Result error: e
+    ]
 
   canWrite: login :: String
       in: repository :: String

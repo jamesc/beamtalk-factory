@@ -441,7 +441,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [entry checks](#checks-before-a-stage-begins) have format 10, and those of tasks whose stages have a
   `result` format 12. Files of tasks whose stages wait for a part of the pull request only have format 16, those with
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
-  with `updateBranch` format 20, and with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 21. All
+  with `updateBranch` format 20, and with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 21, and with [a draft at first](docs/definition.md#a-draft-at-first) format 22. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
@@ -1636,6 +1636,8 @@ agent gets the failed checks with the end of their logs, the open threads with f
 reviews. What it commits is pushed to the same pull request, with your question before the push if you have
 that, and then the task waits again.
 
+- **Several waits in turn**, such as first the pipeline, then the review, then the approvals, each with its own way and time limit, and a pull request that
+  is a draft until the pipeline has passed: see [What the pull request has to have](docs/definition.md#what-the-pull-request-has-to-have).
 - **If only the target branch has moved on**, Willow can merge it into the pull request without an agent. That takes
   [`updateBranch`](docs/definition.md#when-the-main-branch-has-moved-on) in the definition.
 - **After three times in a row** without green the task stops and needs you, and also if nothing came of it within `timeout`.
@@ -2192,6 +2194,7 @@ namespace gets nothing from the groups that you are in. If you have such a group
   count. All has to be well in two looks in a row, a minute or more apart, so that a pipeline that starts late isn't missed.
 - **A job that may fail** doesn't count. Nor does one that waits for somebody to start it, with all that comes after it. If the project
   wants a pipeline to succeed before a merge, it isn't green without that; without any pipeline, else, after 10 minutes.
+- **A draft** is one by its title here: with [`draft: true`](docs/definition.md#a-draft-at-first) the service puts `Draft:` in front, and takes it away to mark the merge request as ready.
 - **What else GitLab wants** before a merge, such as an approval, a security policy or an external status check, is waited for
   once all the rest is well. `status` names it, and says if a person has to do it. It never goes to the coder.
 - **Limits of gitlab.com.** A look takes about 6 requests and 3 more for each person who has commented, at most once a minute. The free
