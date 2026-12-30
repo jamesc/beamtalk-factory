@@ -1242,7 +1242,10 @@ goes on working:
       worker: planner
       prompt: Find out what has to change and how to test it. Change nothing.
       gates:
-        decide: {when: Only the owner can decide something., prompt: The plan needs a decision from you.}
+        decide:
+          when: Only the owner can decide something.
+          prompt: The plan needs a decision from you.
+          outputs: The decision, or that the owner doesn't want it.
       to:
         - {stage: end, when: The owner doesn't want it.}
         - {stage: build, when: The plan can be carried out as it is.}
@@ -1268,6 +1271,39 @@ goes on working:
               checks:                               # what `exitChecks` would have
                 - {run: just ci, in: my-app}
 ```
+
+<a id="older-form"></a>
+**If your definition has this form,** you don't have to do anything. To change it to the newer one, update Willow first, as an older one refuses the new keys. Then
+rewrite one stage after the other: a stage can't mix both forms, but the stages of a definition can differ. `willow check --definition <folder>` says what is wrong,
+without using it. Open tasks keep the stages that they began with. The two stages above in the newer form:
+
+```yaml
+    plan:
+      worker: planner
+      prompt: Find out what has to change and how to test it. Change nothing.
+      gates:
+        decide:
+          when: Only the owner can decide something.
+          prompt: The plan needs a decision from you.
+          outputs: The decision, or that the owner doesn't want it.
+      to:
+        - {stage: build, when: The plan can be carried out as it is., x-willow: {result: ready}}
+        - {stage: end, when: The owner doesn't want it., x-willow: {result: dropped, onlyAfter: decide}}
+      x-willow:
+        checkAs: plan
+        foremanAlsoChecks: Does the plan name the tests?
+    build:
+      worker: coder
+      prompt: Carry out the plan and commit it.
+      to:
+        - {stage: push, when: The plan is carried out and committed., x-willow: {result: done}}
+      x-willow:
+        checkAs: commits
+        exitChecks:
+          - {run: just ci, in: my-app}
+```
+
+The verdict `undecided` is gone: each question with `when` is one that the agent can ask. [The table of the older names](docs/definition.md#the-older-form) has the rest.
 
 - **What the agent gets:** the form of its answer, and the issue as the tracker has it now, if the definition has a stage that
   [writes to the issue](#writing-to-the-tasks-issue) and the text of the task names one. An answer that can't be read goes back to it
@@ -2682,7 +2718,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
-| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
+| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"now": true}` [ends what runs](#pausing-at-once) and pauses it there. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
 | `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a stuck or paused task back](#going-back-to-a-stage) to one of the stages in its `backTo` |
