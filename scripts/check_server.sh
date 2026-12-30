@@ -763,7 +763,9 @@ moved_3() {
   check "one table in the firewall" [ "$(nft list tables | grep -c 'factory\|willow')" = 1 ]
   check "nothing is left of the move" not ls /var/lib/willow-server/moving /run/willow-move /etc/systemd/system/willow.service.d/names.conf
   check "the timers run" [ "$(systemctl is-active willow-nightly.timer willow-watch.timer | sort -u)" = active ]
-  check "the old command says the new name" grep -q "called willow-server now" <(rm -f /var/lib/willow-server/said-new-name; factory-server help 2>&1)
+  rm -f /var/lib/willow-server/said-new-name
+  factory-server help >/tmp/help 2>&1 # to its end, as it notes then that it has said it
+  check "the old command says the new name" grep -q "called willow-server now" /tmp/help
   check "once" not grep -q "called willow-server now" <(factory-server help 2>&1)
   check "systemctl restart factory" sh -c 'systemctl restart factory && systemctl is-active willow'
   check "an agent can't reach the neighbour" not reach 127.0.0.1:8630
