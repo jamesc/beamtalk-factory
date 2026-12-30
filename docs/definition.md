@@ -235,6 +235,9 @@ without `approvals`:
   both again. If `FACTORY_REMOTE_LOGINS` names too few people, no task starts, and `willow check` says so.
 - **A stage of the service,** such as one that pushes, can't do its work again. So `approvals` there needs a gate with a way for each answer.
 
+**With `checkAs: plan`** the question lists the files that the plan names. After your yes a push doesn't ask again about those that the
+operator's permissions have under [`askFor`](../README.md#ask-only-for-some-files).
+
 The [permissions](../README.md#pushing-finished-work) can have you asked before a push as well. They can't take an approval away.
 
 Other tools don't know `approvals` and go on without asking. They do know a gate.
