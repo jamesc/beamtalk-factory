@@ -262,14 +262,17 @@ typed Value subclass: PushClone
       range := "refs/heads/base..{commit}"
       self checkParentsIn: range
       (self startsOf: commit) do: [:start :: String | self checkTreesOf: start and: range]
-      (self mergedFiles: commit)
+      merged := (self mergedFiles: commit)
         ifNil: [self raise: #argument_error because: "git can't tell what the merge would change"]
-      {base, self changesTo: commit}
+      {base, self changesTo: commit merged: merged}
     ]
 
   /// Each version of a file that a commit up to `commit` has and the default branch hasn't, also
   /// one that a later commit takes back. Both have been fetched and looked at.
   changesTo: commit :: String -> List(PushedFile) =>
+    self changesTo: commit merged: ((self mergedFiles: commit) ifNil: [#()])
+
+  changesTo: commit :: String merged: merged :: List(PushedFile) -> List(PushedFile) =>
     steps := self filesOf: #(
       "log",
       "--format=",
@@ -280,7 +283,7 @@ typed Value subclass: PushClone
       "--no-renames",
       "refs/heads/base..{commit}"
     )
-    (self endsAt: commit) ++ steps
+    (self endsAt: commit merged: merged) ++ steps
 
   /// What `commit` changes compared to where it left the default branch. If the two have several
   /// last commits in common, that counts for each: compared to one alone, it wouldn't show that an
@@ -289,11 +292,14 @@ typed Value subclass: PushClone
   /// It also has the files that only the merge changes: if the default branch has renamed one by
   /// now, the change goes to its new name.
   endsAt: commit :: String -> List(PushedFile) =>
+    self endsAt: commit merged: ((self mergedFiles: commit) ifNil: [#()])
+
+  endsAt: commit :: String merged: merged :: List(PushedFile) -> List(PushedFile) =>
     all := (self startsOf: commit) flatMap: [:start :: String |
       self filesOf: #("diff", "--raw", "-z", "--no-abbrev", "--no-renames", start, commit)
     ]
     seen :: Dictionary(String, PushedFile) := #{}
-    (all ++ ((self mergedFiles: commit) ifNil: [#()]))
+    (all ++ merged)
       do: [:f :: PushedFile | (seen includesKey: f path) ifFalse: [seen := seen at: f path put: f]]
     seen keys sort collect: [:path :: String | seen at: path]
 
@@ -310,11 +316,12 @@ typed Value subclass: PushClone
 
   /// The last commits that `commit` and the default branch have in common.
   startsOf: commit :: String -> List(String) =>
-    (self
-      git: #("--git-dir", self clone, "merge-base", "--all", "refs/heads/base", commit)
-      or: "git can't read what was fetched"
-    ) lines
-      reject: [:line :: String | line isEmpty]
+    found := self run: #("--git-dir", self clone, "merge-base", "--all", "refs/heads/base", commit)
+    found exitCode =:= 1 ifTrue: [
+      self mend: "its commit has no history in common with the default branch of {self.repository}"
+    ]
+    found succeeded ifFalse: [self no: "git can't read what was fetched" by: found]
+    found output lines reject: [:line :: String | line isEmpty]
 
   /// What the branch has more than `commit`, which `take` has answered; nil if it has nothing more,
   /// or doesn't only add to that.
@@ -728,7 +735,7 @@ typed Value subclass: PushClone
     start succeeded ifFalse: [self no: "git can't read what was fetched" by: start]
     from := start output trim
     known := self withFlows: (self flowsAt: #(from, "refs/heads/base"))
-    offer := known offer: commit base: base from: from
+    offer := known offer: commit base: base
     // Only now, so that `push:` never takes a commit that was refused.
     self
       git: #("--git-dir", self clone, "update-ref", "refs/heads/offered", commit)
@@ -876,7 +883,7 @@ typed Value subclass: PushClone
     )
     base
 
-  offer: commit :: String base: base :: String from: start :: String -> PushOffer =>
+  offer: commit :: String base: base :: String -> PushOffer =>
     range := "refs/heads/base..{commit}"
     count := (self
       git: #("--git-dir", self clone, "rev-list", "--count", range)
@@ -889,7 +896,8 @@ typed Value subclass: PushClone
       self mend: "it has {count} commits that {base} hasn't; the service pushes at most {self.limits commits}"
     ]
     self checkParentsIn: range
-    self checkTreesOf: start and: range
+    // `endsAt:` compares with each of them.
+    (self startsOf: commit) do: [:each :: String | self checkTreesOf: each and: range]
     raw := #("--raw", "-z", "--no-abbrev", "--no-renames")
     final := self endsAt: commit
     // `-c` lists what a merge has that none of its parents has.
