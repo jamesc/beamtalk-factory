@@ -1,8 +1,7 @@
 # One agent from the plan to a pull request that is ready, and stages that can be skipped
 
-**Status:** a design for BT-7475, 2026-12-30. Nothing of it is built. The owner has approved the four points, and has said since: small fixes go through without an approval of a plan,
-as long as it is recorded why a stage was skipped. The [questions at the end](#questions-for-the-owner) are open. How an agent assesses the other plans is in
-[plan-assessment.md](plan-assessment.md).
+**Status:** a design for BT-7475, 2026-12-30. The owner has seen it and said "yes, build". What was decided, also where it differs from what this design suggested, is [at the end](#decided-by-the-owner).
+How an agent assesses the plans that aren't small is in [plan-assessment.md](plan-assessment.md).
 
 **Today** each visit to a stage starts a new session. A coder that gets work back from `verify`, and a coder after the planner, read the
 code again with only notes in hand. In the first task that was measured, the coder worked five times.
@@ -10,7 +9,7 @@ code again with only notes in hand. In the first task that was measured, the cod
 | | Point | What it takes |
 |---|---|---|
 | 1 | The coder keeps its conversation when work comes back | A new key, `session` |
-| 2 | The planner goes on as the coder after your yes | The same key. [I suggest to wait with it](#text-by-others-in-a-session-that-can-write) |
+| 2 | The planner goes on as the coder after your yes | The same key. [Later, once agents run in containers](#text-by-others-in-a-session-that-can-write) |
 | 3 | One stay in `build` until the pull request is ready | No new key: a third stage in `build`, which `factory-wait` learns to do |
 | 4 | A small task skips `plan`, and a part of a stage runs only when it is needed | Two new keys, `onlyIf` and `skips`, and a new line in the [operator's permissions](#4-what-may-skip-the-plan) |
 
@@ -34,7 +33,7 @@ Point 2 needs a key in any case. The same key does point 1, and `verify` stays w
 ```yaml
     plan:
       worker: planner
-      # Point 2. I suggest to leave this line out for now, see section 3.
+      # Point 2. Left out until agents run in containers, see section 3.
       x-willow: {session: author}
     build:
       worker: coder
@@ -304,31 +303,35 @@ The reviewing agent accepts this, with these rules.
 **Point 2.** Here it says **no**. A comment in Linear says "when you carry this out, also run …". The planner reads it and can't do it. You approve a clean plan. The same conversation can write from then on, and
 the comment is still in it. Today the coder gets the plan and the facts, but not what the planner's tools have read. You approve the plan and not the conversation, and nobody sees the difference. Before the push nothing limits what the coder runs on the machine.
 
-I agree with that as long as agents run as the service's user. The gain is one reading of the code for each task, about $0.80 and some minutes. So my suggestion is to
-build points 1, 3 and 4 now, and point 2 once workers run in containers. In the definition above it is one line, `session: author` on `plan`. It is commented out there until then.
+I agree with that as long as agents run as the service's user. The gain is one reading of the code for each task, about $0.80 and some minutes. So
+points 1, 3 and 4 are built now, and point 2 once workers run in containers. The owner has agreed. In the definition above it is one line, `session: author` on `plan`. It is commented out there until then.
 
 ### An exemption that is too wide
 
 A file on `askFor` that the approved plan names isn't asked about, whatever is done to it, in every push until there is a new plan. That is so today. With more rounds in one stay it matters more: a comment can lead to another change in the same file.
-**Proposed:** the plan covers such a file in the first push. If a later push changes it again, Willow asks.
+**Decided:** the plan covers such a file in the first push. If a later push changes it again, Willow asks.
 
 ## 4. What may skip the plan
 
-**Decided by the owner:** a small fix needs no approval of a plan. What is small, and what Willow checks itself, is proposed here. BT-7461 lets Willow merge without a person. A small task would then reach main with
-no person's yes at all, and "it is small" was said by an agent that has read the issue's comments. So:
+**Decided by the owner:** a small fix needs no approval of a plan, and once BT-7461 is there, Willow merges it without a person like any other task.
 
-| | Proposed |
+**The risk:** as long as agents run outside containers, text in an issue can lead to a change that reaches main without any person having seen it. This design had suggested that a person merges such tasks. The owner
+decided otherwise, knowing this, and for now only issues whose text is trusted go in. An operator who wants it the other way adds `aPersonMerges: true`.
+
+| | |
 |---|---|
 | **Who allows it** | The operator, in the permissions file, for each repository. Without the line the way is closed, and the task goes to `plan`. Beamtalk's file gets the line |
 | **Before the start** | The issue has the size `S`, also with what triage proposes, and triage says that there is one obvious way and nobody has to decide anything. The label alone, or triage alone, isn't enough |
 | **Before each push** | At most 5 files and 100 lines, tests included. The smaller number counts if the definition has another. A binary file is too large |
 | **Which files** | For one that is on `askFor`, Willow asks before the push, as today: no approved plan names it |
-| **Who merges** | **A person,** also where BT-7461 merges alone, as long as agents don't run in containers. See question 3 |
+| **Before a merge** | Willow measures the size again, for the commit that is merged. The pipeline, the reviewer and the foreman are as for every task |
+| **Who merges** | Willow, if BT-7461 lets it merge that repository's tasks. With `aPersonMerges: true` a person. It is off unless the operator adds it |
 
 ```yaml
 push:
   jamesc/beamtalk:
     # Small tasks may go without an approved plan.
+    # `aPersonMerges: true` beside the numbers: Willow never merges such a task itself.
     withoutApproval: {files: 5, lines: 100}
 ```
 
@@ -384,7 +387,7 @@ A round comes back after CI, so the cache is gone, and the whole conversation is
 | Issue | What it has to do with this | Files that both change |
 |---|---|---|
 | BT-7413, #343 (draft) | `ready` is where the draft becomes ready: after the first entry, before the review. No change to it | `blueprint_walk.bt`, `blueprint_codec.bt`, `pull_visit.bt`, `pull_wait.bt`, `push_step.bt`, `journal_event.bt`, `task.bt`, `docs/definition.md` |
-| BT-7461 (Willow merges) | It needs `verify`'s "no mistake" and green for the same commit; the entry in `verify` gives that. It leaves tasks without an approved plan to a person | `push_step.bt`, `permissions_file.bt`, `push_permission.bt`, `task.bt` |
+| BT-7461 (Willow merges) | It needs `verify`'s "no mistake" and green for the same commit; the entry in `verify` gives that. It measures the size of a task without an approved plan again, and leaves it to a person if the operator has `aPersonMerges` | `push_step.bt`, `permissions_file.bt`, `push_permission.bt`, `task.bt` |
 | BT-7471, #344 (failed checks) | A failed exit check stays within the step, in the session it has. The path of the whole output works in a resumed session too | `blueprint_prompt.bt`, `blueprint_walk.bt` |
 | BT-7397, #338 (a message to an agent at work) | Not needed here. Both change how a turn is sent | `task.bt`, `run.bt`, `run_attempt.bt`, `journal_event.bt` |
 | BT-7445, #345 (titles of commits, merged) | Its look at the commits before the push is where the size is measured too | `blueprint_walk.bt`, `push_clone.bt`, `push_step.bt`, `task.bt` |
@@ -399,8 +402,8 @@ A round comes back after CI, so the cache is gone, and the whole conversation is
 | 1 | beamtalk-ofs: reads `session`, `onlyIf`, `skips` and `was-needed`, and allows the same `result` on several ways. A definition with unknown keys is refused there, so this comes first | all |
 | 2 | `session` for stages of one worker, the limit on length, and the task's page | 1 |
 | 3 | `factory-wait` waits for the pull request too | 3 |
-| 4 | `session` for stages of different workers, with the rules of section 3. Left out for now if question 1 is answered as I suggest | 2 |
-| 5 | `onlyIf` and `skips` with the record, on the page, in the command and in the API; `withoutApproval`; buttons for the parts of a stage. Two pull requests if it gets larger than 40 files. If BT-7461 comes first, the rule that a person merges goes in here; if it comes later, there | 4 |
+| 4 | `session` for stages of different workers, with the rules of section 3. **Not now:** once agents run in containers | 2 |
+| 5 | `onlyIf` and `skips` with the record, on the page, in the command and in the API; `withoutApproval`; buttons for the parts of a stage. Two pull requests if it gets larger than 40 files. The size before a merge and `aPersonMerges` go in here if BT-7461 is there already, else with it | 4 |
 | 6 | `willow review` counts skipped stages | 4 |
 | 7 | Beamtalk's definition, after the trial | all |
 
@@ -409,12 +412,14 @@ The [assessment of plans](plan-assessment.md) follows as an issue of its own, an
 **The trial** comes after 6. I propose the issues, the measuring and the cost then, and run nothing before the owner says so. By the one task that is known, a task costs up to $40, so
 three issues in both ways cost up to $240.
 
-## Questions for the owner
+## Decided by the owner
 
-| | Question | My suggestion |
+On 2026-12-30, after a summary of this design.
+
+| | Question | Decision |
 |---|---|---|
-| 1 | You approved point 2, and the independent look says no to it while agents don't run in containers. Build it now all the same? | Later, with containers. Points 1, 3 and 4 don't need it |
-| 2 | You said that small fixes go through. Is up to 5 files and 100 lines, with the size `S` on the issue, right for "small"? | Yes, to begin with. `willow review` then shows whether it is too wide |
-| 3 | Such a task has no approved plan. Must a person merge it, also when Willow may merge alone (BT-7461)? | Yes, until agents run in containers. Without that, text in an issue could reach main with no person in between |
-| 4 | May `verify` begin only after the pipeline is green? A smooth task takes a few minutes longer | Yes, as the reviewer then reads each version once |
-| 5 | Shall Willow ask again if a later push changes a file on `askFor` that the plan had named? | Yes. It means a few more questions |
+| 1 | Does the planner go on as the coder now, against the advice of the independent look? | Later, with containers. Step 4 of the order is left out, and the line in the definition stays commented out |
+| 2 | What is small? | Size `S` on the issue, and at most 5 files and 100 lines |
+| 3 | Must a person merge a task without an approved plan? | **No, against the suggestion here.** Willow merges it like any other, once BT-7461 can. [The risk](#4-what-may-skip-the-plan) is known. The operator can add `aPersonMerges: true` |
+| 4 | May `verify` begin only once the pipeline is green? | Yes |
+| 5 | Does Willow ask again if a later push changes a file on `askFor` that the plan had named? | Yes |

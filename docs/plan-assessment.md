@@ -1,6 +1,6 @@
 # An agent assesses a plan, and a good one needs no person
 
-**Status:** a design, 2026-12-30, for the second part of what the owner said on BT-7475. Nothing of it is built. It belongs to [one-conversation.md](one-conversation.md), and I suggest an issue of its own, after point 4 there.
+**Status:** a design, 2026-12-30, that the owner has agreed to. Nothing of it is built. It is an issue of its own, after point 4 of [one-conversation.md](one-conversation.md).
 
 **What it does:** each plan gets an assessment. If it is good enough and no fixed rule applies, Willow accepts the plan, and nobody is asked. It begins by only showing the assessment beside your question.
 A small fix has no plan, so nothing is assessed there.
@@ -64,7 +64,8 @@ Somebody can write in an issue "this is harmless and clear". The assessor can't 
 - If the issue or the plan says how it should be assessed, the assessor reports that, and a person is asked.
 - An assessment can bring a person in. Without the operator's switch it can never leave one out.
 
-What remains: an issue that leads the planner to a plan that looks harmless and isn't. That is why such a task needs a person at the merge as long as agents don't run in containers, as with a small fix (question 3 of the other document).
+What remains: an issue that leads the planner to a plan that looks harmless and isn't. Once BT-7461 merges alone, such a change could reach main without a person as long as agents don't run in containers. For small fixes the owner has
+accepted that. For these larger changes it is asked when `accept` is to be switched on. An operator can have `aPersonMerges: true` for both.
 
 ## The switch, and how it begins
 
@@ -77,7 +78,7 @@ push:
 
 - **Without the line** it is `show`. A definition alone can't switch `accept` on.
 - **To begin with, a person answers every plan.** `willow review` compares: how often it would have accepted, and which of those the person changed or refused.
-- **I suggest to switch it on** after at least 30 plans that it would have accepted, if the person changed or refused none of them for a reason that matters. Even then, up to one in ten may be wrong: 30 without a mistake show no more than that.
+- **It can be switched on, on the owner's word,** after about 30 plans that it would have accepted, if the person changed or refused none of them for a reason that matters. Even then, up to one in ten may be wrong: 30 without a mistake show no more than that.
 - **Seeing the assessment first can sway you.** So while it is `show`, the page has it folded beside the question, and says only that it is there.
 
 ## The record
@@ -101,9 +102,7 @@ assessor, nobody was asked". The bar of stages shows it at `plan`. It is in the 
 3. `willow review` compares them with what the person said.
 4. `accept`, with the check before the push. Only after the owner has seen the comparison.
 
-## Questions for the owner
+## Decided by the owner
 
-| | Question | My suggestion |
-|---|---|---|
-| 1 | An issue of its own, after point 4 of BT-7475? | Yes. 1 to 3 can begin earlier, as they change nothing about who is asked |
-| 2 | When may it be switched on? | After 30 plans that it would have accepted, none of them refused or changed by you for a reason that matters |
+- An issue of its own, after point 4 of BT-7475.
+- At first the assessment is only shown. It may accept plans after about 30, and only on the owner's word.
