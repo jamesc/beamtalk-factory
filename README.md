@@ -2381,7 +2381,8 @@ The file is read when the service starts, so restart the service after a change.
 - **The token** of `push` is enough. One that is for reading alone needs the scope `read_api` and has to see the project's work items and members.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Comments count** if their author has the role Developer or a higher one in the project. Others are left out, as are those of bots that `bots` of the
-  project under `push` doesn't list. If the title or the description is by somebody else, or was changed by them, agents are told that with the name.
+  project under `push` doesn't list, and imported ones. If the title or the description is by somebody else, or may have been changed by them, agents are told
+  that with the name. If the work item was imported or cloned, GitLab doesn't say who wrote it, and agents are told that somebody unknown did.
 - **Confidential** work items aren't read without `confidential: true`, and internal comments are left out.
 - **It is read again** before each stage and each try. The full log keeps what the agents got.
 - **At most** 500 comments are read, the newest ones, and 20 people are looked up for each work item. Agents get 60,000 characters of it, the beginning and the end.

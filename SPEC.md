@@ -759,6 +759,9 @@ format of the journal stays. A task whose blueprint lacks it and whose worker is
 - *Whose text.* GitLab lets anybody write in a public project. `GitLabItem` asks for the role of each author, leaves out comments of those below Developer and of bots that
   aren't listed, and warns if such a person wrote the title or the description, or changed them, which GitLab's own notes say. The warning stands outside the quoted text,
   where nobody else can write it.
+- *Where a text ends.* What people wrote is indented, and the lines of the service aren't, such as who wrote a comment (`IssueText isIndented`). So a description can't hold a forged comment.
+- *What GitLab notes.* Any note by somebody who may not write counts as a possible change of the text, unless it is one of `GitLabItem harmless`: with a ticked checkbox GitLab notes only that.
+- *Pages.* GitLab takes out of a page what the token may not see, so the header `x-next-page` says whether there is more, not the size. A page of more than 10 MB is left out, and agents are told that comments are missing.
 - *Confidential* ones and internal notes need `confidential: true`.
 
 Writing to them isn't built. The protocol was compared with what they have:

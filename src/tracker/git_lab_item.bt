@@ -6,7 +6,8 @@
 ///
 /// Anybody can write in a public project. So comments of those who may not write to the project are
 /// left out, as are those of bots that the operator doesn't list, and `IssueText warning` says
-/// if the title or the description are by such a person.
+/// if the title or the description are by such a person. What was imported or cloned stands under
+/// the name of who did that, so it counts as written by somebody unknown.
 typed Value subclass: GitLabItem
   field: lab :: GitLab
   field: item :: HostItem
@@ -18,6 +19,15 @@ typed Value subclass: GitLabItem
 
   /// So many pages of 100 comments are read, the newest first.
   class maxPages -> Integer => 5
+
+  /// Anybody can write long comments, so a page with more than that isn't read.
+  class mostBytes -> Integer => 10000000
+
+  /// What GitLab notes about anything but the title and the description, without its marks at the
+  /// beginning. Any other note can be about a change of these: with a checkbox that somebody ticks,
+  /// they can change the rest of the description, and GitLab notes only the checkbox.
+  class harmless -> String =>
+    "(?i)^(mentioned in|closed|reopened|assigned to|unassigned|(added|removed|set|deleted|created|made) |(cloned|moved) to|marked this |(un)?locked|changed (milestone|due date|start date|time estimate|iteration|weight|(the )?severity|(the )?health status|status)\\b)"
 
   /// So many people are asked about at most. Each is a request.
   class maxPeople -> Integer => 20
@@ -58,17 +68,21 @@ typed Value subclass: GitLabItem
     (ForgeJson at: #("iid") in: found) =:= self.item number
       ifFalse: [self.reader api unreadable unwrap]
     {notes, isPartial} := self notesFrom: 1
-    changes := notes select: [:n :: JsonValue | self changesText: n]
+    changes := notes select: [:n :: JsonValue | self canChangeText: n]
     said := notes reject: [:n :: JsonValue | (ForgeJson at: #("system") in: n) =:= true]
     open := said select: [:n :: JsonValue | self.confidential or: [(self isInternal: n) not]]
+    own := open reject: [:n :: JsonValue | self isImported: n]
     author := ForgeJson at: #("author") in: found
     writers := (#(author) ++ (changes collect: [:n :: JsonValue | self authorOf: n])) unique
-    people := writers ++ (open collect: [:n :: JsonValue | self authorOf: n])
+    people := writers ++ (own collect: [:n :: JsonValue | self authorOf: n])
     heard := self heardAmong: people
-    kept := open select: [:n :: JsonValue | heard includes: (self numberOf: (self authorOf: n))]
-    strangers := writers reject: [:w :: JsonValue |
+    kept := own select: [:n :: JsonValue | heard includes: (self numberOf: (self authorOf: n))]
+    known := writers reject: [:w :: JsonValue |
       (self numberOf: w) isNotEmpty and: [heard includes: (self numberOf: w)]
     ]
+    isCopy := (self isImported: found) or: [notes anySatisfy: [:n :: JsonValue | self isClone: n]]
+    // Somebody without a name.
+    strangers := isCopy ifTrue: [known add: #{}] ifFalse: [known]
     IssueText new: #{
       #key => self.item name,
       // As the service reaches the server, which can call itself by another address.
@@ -80,13 +94,15 @@ typed Value subclass: GitLabItem
       ),
       #isClosed => (ForgeJson text: "state" in: found) =:= "closed",
       #description => (ForgeJson text: "description" in: found),
+      #isIndented => true,
       #comments => ((kept collect: [:n :: JsonValue | self commentFrom: n])
         sort: [:a :: IssueComment :b :: IssueComment | a at <= b at]
       ),
       #isPartial => isPartial,
       #warning => (self warningOf: strangers partial: isPartial),
       #leftOut => (self
-        leftOut: open size - kept size
+        leftOut: own size - kept size
+        imported: open size - own size
         internal: said size - open size
         unasked: (self unaskedAmong: people)
       )
@@ -97,21 +113,32 @@ typed Value subclass: GitLabItem
   /// From `page` on, and whether there are more than are read.
   notesFrom: page :: Integer -> Tuple(List(JsonValue), Boolean) =>
     query := "{self path}/notes?sort=desc&order_by=created_at&per_page=100&page={page}"
-    {answer, _} := (self.reader read: query seen: SeenAnswers new) unwrap
-    here := answer match: [
-      l :: List -> l;
-      _ -> self.reader api unreadable unwrap
+    answer := self.reader api page: query token: self.reader token
+    // Else somebody could stop each task about this work item with long comments.
+    isTooLarge := answer match: [
+      Result ok: _ -> false;
+      Result error: e -> ForgeApi isTooLarge: e
     ]
-    here size < 100 ifTrue: [^{here, false}]
-    page >= GitLabItem maxPages ifTrue: [^{here, true}]
+    {here, hasMore} := isTooLarge ifTrue: [{#(), true}] ifFalse: [answer unwrap]
+    (hasMore and: [page < GitLabItem maxPages]) ifFalse: [^{here, hasMore}]
     {rest, isPartial} := self notesFrom: page + 1
-    {here ++ rest, isPartial}
+    {here ++ rest, isPartial or: [isTooLarge]}
 
-  /// Whether GitLab notes there that somebody has changed the title or the description.
-  changesText: note :: JsonValue -> Boolean =>
-    (ForgeJson at: #("system") in: note) =:= true and: [
-      (ForgeJson text: "body" in: note) matchesRegex: "(?i)^changed (the description|(the )?title)"
-    ]
+  /// Whether GitLab notes there something that can have changed the title or the description.
+  canChangeText: note :: JsonValue -> Boolean =>
+    (ForgeJson at: #("system") in: note) =:= true
+      and: [((self markIn: note) matchesRegex: GitLabItem harmless) not]
+
+  isClone: note :: JsonValue -> Boolean =>
+    (ForgeJson at: #("system") in: note) =:= true
+      and: [(self markIn: note) lowercase startsWith: "cloned from"]
+
+  /// Newer servers write HTML, such as `<p>changed title from <code>`.
+  markIn: note :: JsonValue -> String =>
+    (ForgeJson text: "body" in: note) replaceRegex: "\\A(\\s|<[^>]\{0,200}>)+" with: ""
+
+  isImported: record :: JsonValue -> Boolean =>
+    (ForgeJson at: #("imported") in: record) =:= true
 
   /// Older servers call it `confidential`.
   isInternal: note :: JsonValue -> Boolean =>
@@ -174,13 +201,16 @@ typed Value subclass: GitLabItem
     ]
       |> unique
     names isNotEmpty ifTrue: [
-      ^"The title or the description, or a part of them, is by {(names take: 5) join: ", "}, who may not write to the project or is a bot that the operator hasn't listed. {IssueText anybody}"
+      ^"The title or the description, or a part of them, is by {(names take: 5) join: ", "}, who may not write to the project, isn't known, or is a bot that the operator hasn't listed. {IssueText anybody}"
     ]
     isPartial
       ifTrue: ["There are too many comments to see whether somebody who may not write to the project has changed the title or the description."]
       ifFalse: [""]
 
-  leftOut: count :: Integer internal: internal :: Integer unasked: unasked :: Integer -> String =>
+  leftOut: count :: Integer
+      imported: imported :: Integer
+      internal: internal :: Integer
+      unasked: unasked :: Integer -> String =>
     others := unasked > 0
       ifTrue: [
         ", or of the {unasked} people beyond the first {GitLabItem maxPeople}, whose role was not looked up"
@@ -189,5 +219,6 @@ typed Value subclass: GitLabItem
     parts := (count > 0
       ifTrue: [#("{count} of people who may not write to the project, or of bots{others}")]
       ifFalse: [#()]
-    ) ++ (internal > 0 ifTrue: [#("{internal} internal")] ifFalse: [#()])
+    ) ++ (imported > 0 ifTrue: [#("{imported} imported")] ifFalse: [#()])
+      ++ (internal > 0 ifTrue: [#("{internal} internal")] ifFalse: [#()])
     parts isEmpty ifTrue: [""] ifFalse: ["Comments that are left out: {parts join: ", "}."]
