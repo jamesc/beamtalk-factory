@@ -122,25 +122,28 @@ const journal = async (page, id) => (await page.request.get(`http://127.0.0.1:${
   check("an answer that didn't arrive is still there", (await typed(page)).endsWith("Please."));
 
   // Another device answers.
-  was = await places(page);
+  const settled = (p) => p.locator("#pane-text h2", { hasText: "No longer needs you" });
+  const kept = (p) => p.inputValue(".kept textarea");
   await answer(other, "t-1", "The other device");
-  await page.locator("#pane-top .note", { hasText: "No longer needs you" }).waitFor();
-  stays("a question that is answered elsewhere moves nothing", was, await places(page));
-  check("and its words stay", (await task(page)) === "t-1" && (await typed(page)).endsWith("Please."));
+  await settled(page).waitFor();
+  await settled(small).waitFor();
+  check("a question that is answered elsewhere has no form any more", (await page.locator("#pane-text form").count()) === 0);
+  check("it says who answered it", (await page.innerText("#pane-text")).includes("was answered on another page: The other device"), await page.innerText("#pane-text"));
+  check("the title doesn't count it", (await page.title()) === "Inbox (2) - Willow", await page.title());
+  // Longer than the script waits before it goes on.
+  await page.waitForTimeout(2500);
+  check("and its words stay", (await settled(page).isVisible()) && (await kept(page)).endsWith("Please."));
   await picture(page, "answered-elsewhere");
   await picture(small, "answered-elsewhere-phone");
   await back(page);
   await page.waitForSelector(".row[href*='t-1%3A']", { state: "detached" });
-  check("also when one comes back to the tab", (await task(page)) === "t-1" && (await typed(page)).endsWith("Please."));
-  await small.tap("text='Send'");
-  await small.waitForSelector(".alert");
-  const said = await small.innerText(".alert");
-  check("the second device is told that nothing was sent", said.includes("so nothing was sent"));
-  check("and has its words back", (await small.inputValue(".alert textarea")) === "From the phone");
-  await picture(small, "too-late-phone");
-  check("they are not in the field for another question", !(await small.isVisible(field)) || (await typed(small)) === "");
-  await news(page).click();
-  await page.waitForFunction(() => !document.querySelector("[name=key]").value.startsWith("t-1:"));
+  check("also when one comes back to the tab", (await settled(page).isVisible()) && (await kept(page)).endsWith("Please."));
+  check("the other device has its words too", (await kept(small)) === "From the phone");
+  await small.tap("text='Show the next one'");
+  await small.waitForSelector(field);
+  check("they are not in the field for another question", (await typed(small)) === "" && (await kept(small)) === "From the phone");
+  await page.click("text='Show the next one'");
+  await page.waitForFunction(() => !document.querySelector("[name=key]")?.value.startsWith("t-1:"));
   check("the next question has an empty field", (await task(page)) === "t-2" && (await typed(page)) === "");
   await picture(page, "next-question");
   check("the words for the one before are above it", (await page.inputValue(".kept textarea")).endsWith("Please."));
@@ -151,14 +154,19 @@ const journal = async (page, id) => (await page.request.get(`http://127.0.0.1:${
   const log = await journal(page, "t-1");
   check("the task got one answer", log.includes("The other device") && !log.includes("From the phone") && !log.includes("Please."));
 
+  // Nothing is typed for the second one yet: it goes on by itself.
+  const idle = await open(browser, {}, `${url}?q=t-2:6:gate`);
   // Answered while this one had no connection.
   await page.fill(field, "For the second");
   await page.goto("about:blank");
   await answer(other, "t-2", "Fine");
+  await settled(idle).waitFor();
+  await idle.waitForFunction(() => document.querySelector("[name=key]")?.value.startsWith("t-3:"), null, { timeout: 8000 });
+  check("without words for it the next question comes by itself", (await idle.innerText("#pane-notices")).includes("was answered"));
   await page.goBack();
   await connected(page);
   await page.locator(".kept textarea").waitFor();
-  await page.waitForFunction(() => document.querySelector("[name=key]").value.startsWith("t-3:"));
+  await page.waitForFunction(() => document.querySelector("[name=key]")?.value.startsWith("t-3:"));
   check("what was typed before a question went is there, and not for the next one", (await page.inputValue(".kept textarea")) === "For the second" && (await typed(page)) === "", `${page.url()}: ${await page.inputValue(".kept textarea")} / ${await typed(page)}`);
 
   // One that arrives.
