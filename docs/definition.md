@@ -414,7 +414,9 @@ without `approvals`:
 
 - **`onlyAfter`** gives an answer a way of its own. As soon as one way has it for this gate, Willow no longer sends the stage back to
   work or drops the task by itself.
-- **`yesIs: merged`:** only the merge is the yes, and typing *yes* does nothing.
+- **`yesIs: merged`:** only the merge is the yes, and typing *yes* does nothing. The main button of the page is *Merge #7 on GitHub*. The question also
+  shows the pipeline, reviews, open threads, conflicts and approvals, read again every 15 minutes.
+- **An answer that ends the task,** such as one of a way to `end` without a merge, is a small button below and asks once more.
 - **`approvals: 2`** needs two different people. Willow knows them by their Tailscale login, so a yes from the command line of the
   server doesn't count. Only *yes*, *approved* or the button counts, not other words that agree. One wish for a change stops it, and the next version needs
   both again. If `FACTORY_REMOTE_LOGINS` names too few people, no task starts, and `willow check` says so.
@@ -501,6 +503,7 @@ Without this you merge yourself, and Willow notices it. To have Willow do it aft
   have passed. After an approval of several people it doesn't ask one of them. The task needs you then, and you can send it back to the stage with the approval.
 - **Only `yes`, `approved` or the button *Yes, go on.* merges.** After any other words, buttons of your own included, and without an approval before, the stage
   `ship` asks by itself, as at a question named `merge`.
+- **On the page this button reads *Merge #7*,** with the first 8 characters of the commit and the target branch beside it. *The question in full* has the whole commit.
 - **The rules of GitHub or GitLab hold.** If an approval or a check is missing there, Willow says which and waits. It never uses a right to pass them by.
 - **With a conflict** the result is `not-merged`, and so it is if you say no. After what the agent changes you are asked again.
 - **You can still merge yourself** at any time. Willow never merges twice.

@@ -117,6 +117,11 @@ comes to the stage after all, it is a stage like any other. In the JSON it is in
 | Delete the task … | removes what is kept of a finished one | `willow remove` |
 | Have it fixed | sends the work back with what is wrong with the pull request | |
 | Open pull request #7 | shows it on GitHub | |
+| Merge #7 on GitHub | leads there, and you merge it. *Approve and merge #7 on GitHub* if an approval is missing there | |
+| Merge #7 | is your yes, and Willow merges. *Agree to merge #7* if other people have to say yes too | `willow answer` |
+| Something has to change | opens the field for what has to change, at the question of a merge | `willow answer` |
+| Don't merge … | the answer of the definition that ends the task without a merge. With several of these, each has its own words | `willow answer` |
+| Yes, send this answer | sends an answer that ends the task, after you were asked once more | `willow answer` |
 | Refresh | loads the page again | |
 | Send messages to this phone | adds the phone that you hold | |
 | Send a test to all | to each phone that gets messages | `willow phone test` |
@@ -126,6 +131,9 @@ comes to the stage after all, it is a stage like any other. In the JSON it is in
 | Show all | the whole of a text that is cut | |
 
 Three dots say that a page follows, on which nothing has happened yet.
+
+The large button is what should happen next. One that ends the task or throws work away is never that: it stands below the others, has
+three dots and asks once more.
 
 ## What goes on right now
 
@@ -186,4 +194,8 @@ while you look at it, here or in the inbox, says *No longer needs you*. What the
 
 The kinds are *Approve push*, *Question*, *Open review comments*, *Limit reached*, *Stuck*, *Paused* and *Failed*. The names of the facts in the
 JSON stay; `InboxItem factWords` has what the pages show for them. A new one goes in both.
+
+The question of a merge has the heading *Merge "Low stock badge"?* and shows how the pull request stands: *Pipeline*, *Reviews*, *Open threads*,
+*Conflicts*, *Approvals*, and when Willow *Last checked* it. What Willow can't see it says so, such as who has reviewed the last commit.
+
 Above the next question, *What you wrote for it* has the words for one that is gone.
