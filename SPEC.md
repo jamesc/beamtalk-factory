@@ -668,6 +668,10 @@ which names there are (`priorities`; empty for one without that field). The assi
 which is refused with it. The service looks the person up right before it writes, and one that isn't there or isn't clear hinders nothing else. The setting
 is one name now and can become a list of rules under the same key.
 
+**Labels, priority and assignee mean the same for each tracker.** How a tracker keeps them is a setting of the operator, not of the
+definition: `labels` under the tracker's entry has a `LabelRule` for a name, which is a group, a prefix or a list. A tracker that
+says that it has no priorities can keep them as labels, under the name `priority`. `PlainTracker` in the tests is such a one.
+
 **What the tracker took.** `IssueChange` works out what to write, without writing. After a change the job reads the issue again, and only what
 is there then counts as written; the rest is said with what the tracker has instead. If that reading fails, also after the waits below, the
 outputs say that it isn't certain, and nothing is written twice. A job that dies between writing and reading starts over: it finds everything as
