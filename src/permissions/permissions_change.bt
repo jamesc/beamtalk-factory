@@ -1,0 +1,149 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PermissionsChange — a permissions file, or the list of factories, that says something else now
+/// than when the service read it, which it does only at the start.
+///
+/// It compares what the files allow with what the service goes by. So a comment is no change, and
+/// neither is a file that was changed and changed back.
+///
+/// **Why the service doesn't take the new file while it runs:** the tokens in it are masked in all
+/// that is written, its variables are given to programs, and a push is judged by it more than once.
+/// Each of these would have to change at the same moment, or a task would go by half of the old
+/// file and half of the new one.
+///
+/// ## Examples
+/// <!-- btskip: needs a running service -->
+/// ```beamtalk
+/// PermissionsChange in: FactoryService dispatcher settings    // => #() if nothing has changed
+/// ```
+typed Value subclass: PermissionsChange
+  /// The files, with commas between them.
+  field: path :: String = ""
+  /// When one of them was changed last, or nil if that isn't known, or was before the start.
+  field: at :: Integer | Nil = nil
+  /// Why the service would not start with them. None if it would.
+  field: problems :: List(String) = #()
+
+  /// Those of a service with `settings`, as it was started.
+  class in: settings :: FactorySettings -> List(PermissionsChange) =>
+    list := settings factories
+    list isNil ifFalse: [^self listChanged: list data: settings data]
+    path := settings permissionsPath
+    path isNil ifTrue: [^#()]
+    now := FactorySettings
+      permissionsIn: path
+      root: settings root
+      data: settings data
+      unfinished: (System getEnv: FactorySettings unfinished default: "") =:= "yes"
+    now match: [
+      Result error: found -> #(self of: #(path) problems: found);
+      Result ok: read -> [
+        // The service has worked out the rest of what the file says of containers.
+        whole := (FactorySettings completed: read for: settings maxRuns) valueOr: read
+        (self is: whole sameAs: settings permissions)
+          ifTrue: [#()]
+          ifFalse: [#(self of: #(path) problems: #())]
+      ] value
+    ]
+
+  class listChanged: list :: FactoryList data: data :: String -> List(PermissionsChange) =>
+    list path isEmpty ifTrue: [^#()]
+    all := #(list path) ++ (list entries flatMap: [:e :: FactoryEntry | e permissionsPaths]) unique
+    (FactoryListFile read: list path data: data) match: [
+      Result error: found -> #(self of: all problems: found);
+      Result ok: now -> [
+        files := (list entries flatMap: [:e :: FactoryEntry |
+          other := now named: e name
+          same := other notNil and: [self is: other permissions sameAs: e permissions]
+          (same or: [other isNil]) ifTrue: [#()] ifFalse: [e permissionsPaths]
+        ]
+        ) unique
+        files isEmpty ifFalse: [^#(self of: files problems: #())]
+        (self is: now sameAs: list) ifTrue: [#()] ifFalse: [#(self of: #(list path) problems: #())]
+      ] value
+    ]
+
+  class of: paths :: List(String) problems: problems :: List(String) -> PermissionsChange =>
+    times := paths flatMap: [:each :: String |
+      (File lastModified: (TruePath of: each)) match: [
+        Result ok: written :: DateTime -> #(written asTimestamp * 1000);
+        Result error: _ -> #()
+      ]
+    ]
+    started := Time nowMs - System uptime asMilliseconds
+    // A file is said to be of a whole second.
+    later := times select: [:ms :: Integer | ms + 1000 > started]
+    self new: #{
+      #path => (paths join: ", "),
+      #at => (later isEmpty ifTrue: [nil] ifFalse: [later sort last]),
+      #problems => problems
+    }
+
+  /// Whether two things say the same, whichever build made them. A value of an earlier build lacks
+  /// the fields that are new since, so `=:=` would tell it from one with their defaults.
+  class is: one :: Object sameAs: other :: Object -> Boolean =>
+    one =:= other ifTrue: [^true]
+    one match: [
+      a :: Dictionary -> other match: [
+        b :: Dictionary ->
+          a size =:= b size and: [
+            a keys asList allSatisfy: [:key |
+              (b includesKey: key) and: [self is: (a at: key) sameAs: (b at: key)]
+            ]
+          ];
+        _ -> false
+      ];
+      a :: List -> other match: [
+        b :: List ->
+          a size =:= b size
+            and: [(1 to: a size) allSatisfy: [:n | self is: (a at: n) sameAs: (b at: n)]];
+        _ -> false
+      ];
+      _ -> self isValue: one sameAs: other
+    ]
+
+  class isValue: one :: Dynamic sameAs: other :: Dynamic -> Boolean =>
+    one class =:= other class ifFalse: [^false]
+    names :: List(Symbol) := (one fieldNames asList ++ other fieldNames asList) unique
+    names isNotEmpty and: [
+      names
+        allSatisfy: [:name :: Symbol | self is: (one perform: name) sameAs: (other perform: name)]
+    ]
+
+  class restart -> String =>
+    ServerAdvice
+      terminal: "`beamtalk workspace stop`, then `beamtalk run .`"
+      server: "`{ServerAdvice restart}`"
+
+  isInvalid -> Boolean => self.problems isNotEmpty
+
+  /// Such as `was changed at 15:36`.
+  says -> String =>
+    at := self.at
+    at isNil ifTrue: [^"was changed after the service started"]
+    parts := LocalTime localOf: at
+    day := LocalTime dateIn: parts
+    today := LocalTime dateOf: Time nowMs
+    clock := LocalTime clockIn: parts
+    day =:= today ifTrue: ["was changed at {clock}"] ifFalse: ["was changed on {day} at {clock}"]
+
+  /// What it means that the service hasn't read it.
+  effect -> String =>
+    self isInvalid
+      ifTrue: ["The new version is invalid. The service still goes by the earlier one, and would not start with this one."]
+      ifFalse: ["The service reads it only at the start, and still goes by the earlier version."]
+
+  /// What to do, without the restart.
+  correction -> String | Nil =>
+    self isInvalid ifTrue: ["correct {self.path}"] ifFalse: [nil]
+
+  todo -> String =>
+    self isInvalid
+      ifTrue: ["Correct the file first, then restart the service: {PermissionsChange restart}"]
+      ifFalse: ["Restart the service: {PermissionsChange restart}"]
+
+  /// All in one, for `willow status`.
+  text -> String =>
+    why := self isInvalid ifTrue: [" {self.problems join: "; "}."] ifFalse: [""]
+    "{self.path} {self says}. {self effect}{why} {self todo}"

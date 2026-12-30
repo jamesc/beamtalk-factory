@@ -160,6 +160,11 @@ One line with how many, *9 commands not allowed*, that opens to the list. Only i
 failed for it, the box that says so has it under *Not allowed*, with the line that would allow it. Say *not allowed*, and
 neither *refused* nor *denied*.
 
+## A changed permissions file
+
+It *was changed at 15:36*, and the service *still goes by the earlier version*. One that the service wouldn't start with is *invalid*. Then comes what to do:
+*Restart the service*, or *Correct the file first*.
+
 ## The command line
 
 `willow` has the states of the table above in small letters. Its lines begin with *why this stage*, *starts after*,
