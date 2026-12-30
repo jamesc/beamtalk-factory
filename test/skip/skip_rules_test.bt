@@ -1,0 +1,138 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a definition with `onlyIf` and `skips` needs, and that it survives the journal.
+TestCase subclass: SkipRulesTest
+  field: root = nil
+
+  setUp =>
+    self.root := FactoryTreeFixture
+      create: (File absolutePath: "target/bt-test-tmp/skips-" ++ (Uuid v4) asString) unwrap
+    #({"helper", "claude-code"}, {"pusher", PushStep harness}) do: [:pair |
+      {name, harness} := pair
+      TaskFixture write: harness of: name in: self.root
+    ]
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    self
+
+  /// `look`, with these ways, then `plan` with an approval, `code` and `open`.
+  yaml: ways =>
+    lines := ways collect: [:way |
+      {to, more} := way
+      "        - \{stage: {to}, when: It is so., x-willow: \{result: small{more}}}"
+    ]
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: look}", "  stages:", "    look:",
+        "      worker: helper", "      prompt: Look at it.", "      x-willow: \{checkAs: task}",
+        "      to:"
+      ) ++ lines
+        ++ #(
+          "    plan:", "      worker: helper", "      prompt: Plan it.", "      to:",
+          "        - \{stage: code, when: It can be done., x-willow: \{result: ready}}",
+          "      x-willow: \{checkAs: plan, approvals: 1}", "    code:", "      worker: helper",
+          "      prompt: Do it.", "      to:",
+          "        - \{stage: open, when: It is done., x-willow: \{result: done}}",
+          "      x-willow: \{checkAs: commits}", "    open:", "      worker: pusher",
+          "      prompt: Push it.", "      to:",
+          "        - \{stage: end, when: It was pushed., x-willow: \{result: pushed}}",
+          "        - \{stage: end, when: No., x-willow: \{result: declined}}",
+          "        - \{stage: code, when: Not yet., x-willow: \{result: not-pushed}}",
+          "        - \{stage: plan, when: It needs a plan., x-willow: \{result: was-needed}}"
+        )
+      )
+
+  factory: text =>
+    FactoryTreeFixture write: self.root file: "factory.yaml" text: text
+    FactoryResolver resolve: (FactoryLoader read: self.root)
+
+  /// The whys, or those of the parts themselves.
+  problems: text =>
+    (self factory: text) match: [
+      Result error: why -> #("{why}");
+      Result ok: made -> [
+        factory :: Dynamic := made
+        written := FactoryCheck blueprintIn: (FactoryLoader read: self.root)
+        all := (ResultRules problemsIn: factory at: written)
+          ++ (WayRules problemsIn: factory blueprint at: written)
+        all collect: [:p | p at: 2]
+      ] value
+    ]
+
+  small => ", onlyIf: \{label: S, files: 5, lines: 100}, skips: plan"
+
+  good => self yaml: #({"code", self small}, {"plan", ""})
+
+  testAWayPastThePlanIsRight =>
+    self assert: (self problems: self good) equals: #()
+
+  testTheWaySurvivesTheJournalInTheNewFormat =>
+    blueprint :: Dynamic := (self factory: self good) unwrap blueprint
+    data := BlueprintCodec encode: blueprint
+    event := JournalEvent taskCreated: "manual" prompt: "p" target: "w" blueprint: data
+    self assert: event version equals: 28
+    back := (JournalEvent decode: (event stamped: 1 task: "t" at: 1) encode) unwrap
+    read :: Dynamic := (BlueprintCodec decode: (back data at: "blueprint")) unwrap
+    self assert: (BlueprintCodec encode: read) equals: data
+    way := (read stage: "look") result verdicts first
+    self assert: way stage equals: "plan"
+    first := way conditional first
+    self assert: first stage equals: "code"
+    self assert: first skips equals: "plan"
+    self assert: first onlyIf label equals: "S"
+
+  /// Each is a definition that would leave something out unseen, or could never be carried out.
+  testWhatIsRefused =>
+    label := ", onlyIf: \{label: S}"
+    #(
+      {#({"code", label}, {"plan", ""}), "say with `skips: <stage>` on one of the ways"},
+      {#({"code", ", skips: plan"}), "an agent alone can't leave that out"},
+      {
+        #({"code", label ++ ", skips: nowhere"}, {"plan", ""}),
+        "must be another stage beside this one"
+      },
+      {
+        #({"plan", label ++ ", skips: plan"}, {"code", ""}),
+        "this way leads to that stage, so it doesn't skip it"
+      },
+      {
+        #({"code", ", onlyIf: \{changes: [a.txt]}, skips: plan"}, {"plan", ""}),
+        "so the stage needs `checkAs: plan`"
+      },
+      {
+        #({"code", ", onlyIf: \{files: 5}"}, {"plan", ", skips: code"}),
+        "`files` and `lines` need `skips`"
+      },
+      {
+        #({"code", label ++ ", skips: open"}, {"plan", ""}),
+        "also leaves out `plan`, which has an approval"
+      }
+    )
+      do: [:row |
+        {ways, why} := row
+        found := (self problems: (self yaml: ways)) join: "\n"
+        // The whole text shows in a failure.
+        said := (found includesSubstring: why) ifTrue: [why] ifFalse: [found]
+        self assert: said equals: why
+      ]
+
+  /// Otherwise the push would find out that the plan is needed, and not know where to go.
+  testAPushNeedsAWayForIt =>
+    lines := self good split: "\n"
+    without := (lines reject: [:l | l includesSubstring: "was-needed"]) join: "\n"
+    self assert: (((self problems: without) join: "\n") includesSubstring: "was-needed")
+    // And only then.
+    plain := (self yaml: #({"plan", ""})) split: "\n"
+      |> reject: [:l | l includesSubstring: "was-needed"]
+      |> join: "\n"
+    self assert: (self problems: plain) equals: #()
+
+  /// The last way of a result has no condition, so that there always is one.
+  testTheLastWayHasNoCondition =>
+    found := self problems: (self yaml: #({"code", self small}))
+    self assert: ((found join: "\n") includesSubstring: "`small` leads nowhere")
+    turned := self problems: (self yaml: #({"plan", ""}, {"code", self small}))
+    self assert: ((turned join: "\n") includesSubstring: "Write that one last")

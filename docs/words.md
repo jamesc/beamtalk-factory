@@ -87,7 +87,10 @@ them, so that you find one from the other.
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
 
-A stage that is still to come says nothing. The others say *now*, *needs you* or *stopped here*.
+A stage that is still to come says nothing. The others say *now*, *needs you*, *stopped here* or *skipped*.
+
+*Skipped* is a stage that the task has left out, by a way of the definition that says so. The reason stands below it. If the task
+comes to the stage after all, it is a stage like any other. In the JSON it is in `skipped`.
 
 ## Buttons
 

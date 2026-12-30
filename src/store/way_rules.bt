@@ -1,8 +1,8 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// WayRules — what a definition can say with the results on its ways, and this service can't do
-/// yet. It is refused, as a stage would go on without it otherwise.
+/// WayRules — what a definition can say with the results on its ways, and this service can't do.
+/// It is refused, as a stage would go on without it otherwise.
 ///
 /// See `ResultRules` for what has to hold in both forms of `x-willow`.
 typed Object subclass: WayRules
@@ -19,7 +19,7 @@ typed Object subclass: WayRules
         _ -> #()
       ]
       (self updatesOf: s at: here) ++ (self signsOf: s at: here) ++ (self findingsOf: s at: here)
-        ++ (self conditionsOf: s at: here) ++ inner
+        ++ (self conditionsOf: s in: scope at: here) ++ inner
     ]
 
   /// Whether the stage in `here` has its results on its ways, and not in a table.
@@ -133,17 +133,112 @@ typed Object subclass: WayRules
       }
     )
 
-  /// Not built yet (BT-7475).
-  class conditionsOf: s :: Stage at: here :: SpecNode -> List(Tuple(String, String)) =>
-    has := self verdictsOf: s
-      |> anySatisfy: [:v :: StageVerdict | v conditional isNotEmpty or: [v skips notNil]]
-    has ifFalse: [^#()]
-    #(
-      {
-        "{here field}.to",
-        "this version of Willow can't do `onlyIf` and `skips` yet; leave them out"
-      }
-    )
+  // --- Ways with a condition ---
+
+  /// What `ChooseWay` and `SkippedStage` need. `FactoryResolver` has seen that the last way of a
+  /// result has no condition, and that one of them has `skips`. `scope` is the one that `s` is in.
+  class conditionsOf: s :: Stage
+      in: scope :: Scope
+      at: here :: SpecNode -> List(Tuple(String, String)) =>
+    all := self verdictsOf: s |> select: [:v :: StageVerdict | ChooseWay isFor: v]
+    all flatMap: [:v :: StageVerdict |
+      ways := ChooseWay waysOf: v
+      whys := (ways flatMap: [:way :: StageVerdict |
+        (self conditionOf: way at: s) ++ (self skipOf: way in: scope)
+          ++ (self hiddenIn: way among: ways at: s in: scope)
+      ]
+      )
+      whys unique collect: [:why :: String | {"{here field}.to", "the result `{v name}`: {why}"}]
+    ]
+
+  class conditionOf: way :: StageVerdict at: s :: Stage -> List(String) =>
+    c := way onlyIf ifNil: [^#()]
+    size := ((c files notNil or: [c lines notNil]) and: [way skips isNil])
+      ifTrue: [
+        #(
+          "how large a change is shows only before the push, so `files` and `lines` need `skips` beside `onlyIf`"
+        )
+      ]
+      ifFalse: [#()]
+    isPlan := s scope isNil and: [
+      s result match: [
+        r :: StageResult -> r gives =:= "plan";
+        _ -> false
+      ]
+    ]
+    paths := (c changes isEmpty or: [isPlan])
+      ifTrue: [#()]
+      ifFalse: [
+        #("`changes` goes by the files that a plan names, so the stage needs `checkAs: plan`")
+      ]
+    odd := c changes flatMap: [:pattern :: String |
+      (PathPattern problemWith: pattern) match: [
+        why :: String -> #("the pattern `{pattern}` in `changes` can't be used: {why}");
+        _ -> #()
+      ]
+    ]
+    size ++ paths ++ odd
+
+  class skipOf: way :: StageVerdict in: scope :: Scope -> List(String) =>
+    name := way skips ifNil: [^#()]
+    // That it is another stage beside this one has been looked at with the definition itself.
+    left := (scope stage: name) ifNil: [^#()]
+    isFree := way onlyIf isNil and: [way onlyAfter isEmpty]
+    (isFree and: [(Approvals neededIn: left) > 0])
+      ifTrue: [
+        #(
+          "`{name}` has an approval, and an agent alone can't leave that out. Give the way `onlyIf`, or `onlyAfter` with a question to a person"
+        )
+      ]
+      ifFalse: [#()]
+
+  /// Stages with an approval that can be avoided on `way`, but not on another one with the same
+  /// result, and that it doesn't name.
+  class hiddenIn: way :: StageVerdict
+      among: ways :: List(StageVerdict)
+      at: s :: Stage
+      in: scope :: Scope -> List(String) =>
+    asking := scope stages select: [:x :: Stage |
+      x name =/= way skips and: [x name =/= s name and: [(Approvals neededIn: x) > 0]]
+    ]
+    hidden := asking select: [:x :: Stage |
+      (self canEndFrom: way stage without: x name in: scope) and: [
+        ways anySatisfy: [:other :: StageVerdict |
+          (self canEndFrom: other stage without: x name in: scope) not
+        ]
+      ]
+    ]
+    hidden collect: [:x :: Stage |
+      "its way to `{way stage}` also leaves out `{x name}`, which has an approval. A way can leave out one such stage, the one in `skips`"
+    ]
+
+  /// Whether the work can get from the stage `from` to the end of `scope` and never come to `name`.
+  class canEndFrom: from :: String | Nil without: name :: String in: scope :: Scope -> Boolean =>
+    start := from ifNil: [^true]
+    start =:= "end" ifTrue: [^true]
+    start =:= name ifTrue: [^false]
+    seen :: List(String) := #()
+    open :: List(String) := #(start)
+    [open isNotEmpty] whileTrue: [
+      seen := seen ++ open
+      next := (scope stages select: [:x :: Stage | open includes: x name])
+        flatMap: [:x :: Stage | StageWays after: x]
+      (next includes: "end") ifTrue: [^true]
+      open := next unique reject: [:each :: String | each =:= name or: [seen includes: each]]
+    ]
+    false
+
+  /// Whether a way in `scope`, or in a stage of it, leaves out a stage.
+  class hasSkips: scope :: Scope | Nil -> Boolean =>
+    scope match: [
+      found :: Scope ->
+        found allStages anySatisfy: [:s :: Stage |
+          self verdictsOf: s
+            |> flatMap: [:v :: StageVerdict | ChooseWay waysOf: v]
+            |> anySatisfy: [:v :: StageVerdict | v skips notNil]
+        ];
+      _ -> false
+    ]
 
   class verdictsOf: s :: Stage -> List(StageVerdict) =>
     s result match: [

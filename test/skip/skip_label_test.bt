@@ -1,0 +1,122 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks whose issue has a label that leaves `plan` out, or doesn't, with a `FakeTracker`.
+/// The way writes to the issue too.
+NodeTestCase subclass: SkipLabelTest
+  field: holder = nil
+  field: book = nil
+  /// What the agent proposes for the issue beside its status.
+  field: adds = #()
+  field: removes = #()
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_SKIPS_KEY" value: "planted-5521"
+    self.holder := Holder spawn
+    self.book := TrackerBook spawn
+    self.book set: FakeTracker issue
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.book stop
+    self
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: look}", "  stages:", "    look:",
+        "      worker: helper", "      prompt: Look at it.", "      to:", "        - stage: do",
+        "          when: It is small.",
+        "          x-willow: \{result: small, updateIssue: status-and-labels, onlyIf: \{label: S}, skips: plan}",
+        "        - stage: plan", "          when: It is small.",
+        "          x-willow: \{result: small, updateIssue: status-and-labels}",
+        "      x-willow: \{checkAs: task}", "    plan:", "      worker: helper",
+        "      prompt: Plan it.", "      to:",
+        "        - \{stage: do, when: It is said., x-willow: \{result: ready}}",
+        "      x-willow: \{checkAs: text}", "    do:", "      worker: helper",
+        "      prompt: Do it.", "      to:",
+        "        - \{stage: end, when: It is said., x-willow: \{result: ready}}",
+        "      x-willow: \{checkAs: text}"
+      )
+      )
+
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "says that it is done") ifTrue: [
+      ^{#says, "\{""points"": [\{""what"": ""It"", ""holds"": ""yes""}], ""decision"": ""accept""}"}
+    ]
+    (has value: "larger task: `look`")
+      ifFalse: [^{#says, "Did it.\n```json\n\{""verdict"": ""ready""}\n```"}]
+    issue := Json generate: #{
+      "issue" => "ENG-7",
+      "seenStatus" => "Backlog",
+      "status" => "In Progress",
+      "seenLabels" => #("old"),
+      "addLabels" => self.adds,
+      "removeLabels" => self.removes
+    }
+    {
+      #says,
+      "Seen.\n```issue\n{issue}\n```\n```json\n\{""verdict"": ""small"", ""task"": ""One line.""}\n```"
+    }
+
+  tweak: s =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    TaskFixture write: "claude-code" in: s root; write: "stub" of: "helper" in: s root
+    entry := TrackerPermission token: "FACTORY_TEST_SKIPS_KEY" team: "ENG"
+    s withTracker: (FakeTracker book: self.book)
+      |> withTrackerWaits: #(1)
+      |> withRegistry: (s registry register: "claude-code" class: RunStubBackend)
+      |> withPermissions: (s permissions withTracker: entry)
+
+  /// The issue has `labels`. Answers the ways taken and the stages entered, once it is over.
+  runWith: labels =>
+    text := self.book text
+    self.book text: (text withLabels: labels)
+    sessions := #(#{#answers => [:p | self answerTo: p], #resumes => true, #repeats => true})
+    fx := TaskFixture sessions: sessions tweak: [:s | self tweak: s] writer: nil
+    self.holder keep: fx
+    fx loaded
+    id := fx start: "Fix ENG-7"
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+    events := fx journal events: id
+    of := [:kind | (events select: [:e | e kind =:= kind]) collect: [:e | e data]]
+    {of value: #WayChosen, (of value: #StageEntered) collect: [:d | d at: "stage"]}
+
+  testALabelOfTheIssueLeavesTheStageOut =>
+    {ways, stages} := self runWith: #("old", "S")
+    self assert: stages first equals: "look"
+    self assert: stages last equals: "do"
+    self deny: (stages includes: "plan")
+    left := ways first at: "skipped"
+    self assert: (left at: "stage") equals: "plan"
+    self assert: (left at: "labels") equals: #("old", "S")
+    self assert: (left at: "proposed") equals: #()
+    // The issue is written to on this way as on the other one.
+    self assert: self.book writes equals: #("change")
+
+  /// The record says that nobody but the agent has given the label.
+  testALabelThatTheStageProposesCountsAndIsNamed =>
+    self.adds := #("S")
+    {ways, stages} := self runWith: #("old")
+    self deny: (stages includes: "plan")
+    self assert: ((ways first at: "skipped") at: "proposed") equals: #("S")
+
+  testWithoutTheLabelTheStageStays =>
+    {ways, stages} := self runWith: #("old")
+    self assert: (stages includes: "plan")
+    self
+      assert: (((ways first at: "closed") first) at: "why")
+      equals: "the issue doesn't have the label S"
+    self
+      assert: self.book writes
+      equals: #("change")
+
+  testALabelThatTheStageTakesAwayDoesNotCount =>
+    self.removes := #("S")
+    {_, stages} := self runWith: #("old", "S")
+    self assert: (stages includes: "plan")

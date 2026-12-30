@@ -1898,7 +1898,7 @@ push:
 - **The question says which files are the reason.** Every other push goes by itself. After your yes the same commit isn't asked about again.
 - **A file that you have approved with the plan is no reason.** If the stage that gives the plan has [`approvals`](docs/definition.md#approvals), the question there lists the
   files that the plan names. After *yes*, *approved* or the button, a push
-  doesn't ask about these, until the task has a new plan. Upper and lower case differ here, as they can be two files. Other words don't count for that. Nor does a file after the 50th that the plan names, or a plan in a factory with several repositories.
+  doesn't ask about these. This counts for the next push only: a later one that changes such a file asks. Upper and lower case differ here, as they can be two files. Other words don't count for that. Nor does a file after the 50th that the plan names, or a plan in a factory with several repositories.
 - **Each commit that would be pushed counts**, not only what they come to: a file that a later commit takes back is a reason too. So are one
   that is deleted or moved away, and one that a merge sets back to an older version. If a pull request is open, only what is new to it counts.
   If the service can't tell what is new, all commits do.
@@ -1907,6 +1907,22 @@ push:
   Upper and lower case are the same.
 - **`workflows` comes first.** Without `workflows: true` a change below `.github/workflows` is refused, whatever this list has.
 - **It is no complete guard.** CI runs the branch's own scripts, and what those call can lie anywhere, so no list has all of it. And it goes by names only: it doesn't look into the files. The search for the service's keys is another check. Both run on every push, with or without a question.
+
+<a id="push-without-an-approval"></a>**Push without an approval.** A definition can let small tasks [skip a stage](docs/definition.md#skipping-a-stage) that has an approval, such as the one with the
+plan. This counts only if you allow it here:
+
+```yaml
+push:
+  jamesc/beamtalk-yaml:
+    token: GH_TOKEN
+    withoutApproval: {files: 5, lines: 100}
+```
+
+- **Off unless it is there.** Both numbers are needed. If the definition has smaller ones, those count.
+- **The service measures it before each push:** all commits of the task against the default branch, with added and deleted lines, tests too. A file that isn't text counts as too large.
+  If it is more, or you have taken the line out meanwhile, nothing is pushed, and the task goes to the stage that was skipped.
+- **`askFor` still asks,** as no approved plan names the file.
+- **Nobody has read the task before the push.** The label that opens the way can be one that an agent proposes, after reading text by others. So use this only for issues whose text you trust.
 
 **What this doesn't protect from.** A pushed branch can run code in the repository's CI,
 with whatever that CI may do. The question shows names and messages, not what is in the
