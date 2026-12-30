@@ -318,6 +318,8 @@ ResultChecked     stage, attempt, verdict, by (service or foreman), decision (ac
                   points, the findings it doubts or misses, the evidence with size and checksum,
                   worker, model and usage
 PullRequestAwaited  stage, the pull requests; its time is when the time limit begins
+PullRequestUpdated  stage, the pull request, commit, base, run: while it waits, the service has merged
+                  the target branch into it, run that command and pushed the commit
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
 StageCompleted    stage, outputs
@@ -1392,6 +1394,13 @@ says so and goes on.
 - *When it stops.* Each third time in a row without green holds the task; a retry looks again and allows two more.
   So does the time limit, `timeout` or 24 hours, counted from the event in the journal; a retry gives it anew.
   Merged by a person is as good as green. Closed holds the task.
+- *The target branch has moved on.* With `updateBranch` in the definition the verdict is `#behind` if the host reports a conflict, or if it wants an
+  up-to-date branch and all else is green. It ends the watch and is never in the journal. The task keeps a `PullUpdate`
+  in memory: an `UpdateJob` merges (`BranchUpdate`), a `CheckJob` runs the command in the agent's clone, as the worker of the stage in `otherwise`, and
+  another `UpdateJob` pushes. Only then `PullRequestUpdated` is written, and the walk waits on for that commit. The time limit stays, but a first check may
+  take 10 minutes again. A failed command is a red verdict. If git finds a conflict or can't do it, the verdict is the one without `updateBranch`, until
+  the host sees nothing to merge any more. Whatever is cut off is done again: the same two commits give the same merge. While a person is asked,
+  or if each push asks, nothing is merged.
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
   reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions
