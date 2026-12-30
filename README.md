@@ -1689,6 +1689,7 @@ that, and then the task waits again.
   the agent as data. It can't change what the agent may do or where is pushed.
 - **The review of a bot that you list** is waited for while it is under way, so that the agent gets all of it at once: from the time the bot is asked for a review
   until it has written one, but at most 30 minutes after the push. Then the task goes on, and its page says that the review didn't come. A person's review isn't waited for.
+  On GitHub it is also under way while a check of that bot's app runs, required or not. For a review by GitHub Actions (`github-actions[bot]`) these are all jobs of Actions.
 - **A thread goes to an agent once.** After that you resolve it, or write something more in it, which sends
   it back once more. The agent can't answer there; what it says is in the stage's output. A review that asks for
   changes has to be dismissed or replaced by its author.

@@ -257,6 +257,7 @@ pipeline fails.
   middle of it; with several, right before the first one that has something else in it. So put these two into the first entry. Later pushes don't make it a draft again.
 - **The review** has to begin by itself then, as review bots and GitLab Duo do if they are set up for that. Willow asks nobody for one. If the permissions file lists
   [`bots`](../README.md#waiting-until-the-pull-request-is-green), it waits up to 10 minutes for one of them to begin.
+  If a workflow of GitHub Actions writes the review, list `github-actions[bot]`.
 - **If you mark it as ready earlier,** that counts. If you make it a draft again afterwards, the task waits until you mark it as ready, and needs you.
 - **The token** needs no more than for opening the pull request. If the host refuses it, the task says so, and you can mark the pull request as ready yourself.
 - GitHub has no drafts in private repositories of some plans. There the pull request is ready from the beginning.
