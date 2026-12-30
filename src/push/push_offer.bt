@@ -23,6 +23,9 @@ typed Value subclass: PushOffer
   /// How many commits are not in `base` yet, and their messages, the oldest first.
   field: commits :: Integer
   field: messages :: List(String)
+  /// How many of `commits` have a change that `base` has under another id. They are in `messages`,
+  /// as they are published, but not in the text of a pull request.
+  field: known :: Integer = 0
   /// Of a new pull request; see `withTextFrom:`. nil in an offer of an earlier build.
   field: title :: String | Nil = nil
   field: body :: String | Nil = nil
@@ -50,6 +53,11 @@ typed Value subclass: PushOffer
   field: terms :: ForgeTerms = ForgeTerms gitHub
   /// See `FlowFiles why`.
   field: flowsWhy :: String = ""
+  /// What the service itself says about a change of the definition, or "". It stands above the
+  /// text.
+  field: seen :: String = ""
+  /// What the service puts before the title of a new pull request, such as `[fewer checks]`.
+  field: marks :: List(String) = #()
 
   /// How many names a question shows of each list, and how much of the messages.
   class shownNames -> Integer => 200
@@ -75,18 +83,33 @@ typed Value subclass: PushOffer
   aboutFlows -> String =>
     self flowsWhy isEmpty ifTrue: [""] ifFalse: [". Every YAML file counts here: {self flowsWhy}"]
 
+  /// With what the service says about the change of a definition. The title and the text stay those
+  /// of the agent; see `fullTitle` and `fullBody`.
+  withChange: change :: DefinitionChange -> PushOffer =>
+    self withSeen: (self terms safe: change text) |> withMarks: change marks
+
   /// The repository as the permissions and the pages name it.
   place -> String => self terms nameOf: self.repository
 
+  /// The title that a new pull request gets.
+  fullTitle -> String =>
+    PullText cut: ((self marks add: self title) join: " ") to: PushOffer titleLimit
+
   /// The text that a new pull request gets.
   fullBody -> String =>
-    self plan isEmpty ifTrue: [^self body]
-    self body isEmpty ifTrue: [self planLine] ifFalse: ["{self body}\n\n{self planLine}"]
+    above := self seen isEmpty ifTrue: [#()] ifFalse: [#("{self seen}\n\n---")]
+    below := self plan isEmpty ifTrue: [#()] ifFalse: [#(self planLine)]
+    (above ++ #(self body) ++ below) reject: [:part :: String | part isEmpty] |> join: "\n\n"
 
   planLine -> String => "The plan: {self plan}"
 
+  /// Without those that `base` has under another id, unless there is nothing else.
+  ownCommits -> Integer =>
+    self known < self.commits ifTrue: [self.commits - self known] ifFalse: [self.commits]
+
   /// With the title and text that `described` give, the messages of its commits without
-  /// those of merges. If all are merges, they have to do.
+  /// those of merges and those that `base` has under another id. If there are no others, they have
+  /// to do.
   withTextFrom: described :: List(String) -> PushOffer =>
     own := described isEmpty ifTrue: [self.messages] ifFalse: [described]
     title := own isEmpty
@@ -116,10 +139,11 @@ typed Value subclass: PushOffer
   facts -> Dictionary(String, String) =>
     #{
       "base" => self.base,
-      "commits" => self.commits printString,
+      "commits" => self ownCommits printString,
       "newCommits" => self newCommits printString,
       "files" => self.files size printString,
-      "title" => self title,
+      // An open pull request keeps its title, so the marks don't get there; `unusual` has them.
+      "title" => (self pull isEmpty ifTrue: [self fullTitle] ifFalse: [self title]),
       "pull" => self pull,
       "unusual" => (self unusual join: "\n")
     }
@@ -143,8 +167,9 @@ typed Value subclass: PushOffer
           "Files with other contents in earlier ones of these commits, which are published too: {self earlier size}"
         )
       ]
-    ((self aboutAskedFor ++ self aboutWorkflows ++ self aboutPlaceholders) ++ more ++ rest)
-      ++ passing ++ other
+    ((self aboutAskedFor ++ self aboutMarks ++ self aboutWorkflows ++ self aboutPlaceholders)
+      ++ more ++ rest
+    ) ++ passing ++ other
 
   /// The paths of those by which the code host runs something, without control characters.
   workflows -> List(String) =>
@@ -168,6 +193,14 @@ typed Value subclass: PushOffer
     more := paths size > 5 ifTrue: [" and {paths size - 5} more"] ifFalse: [""]
     #("You are asked because it changes what 'askFor' names: {shown join: ", "}{more}")
 
+  /// Without the list, which `question` has.
+  aboutMarks -> List(String) =>
+    self marks isEmpty
+      ifTrue: [#()]
+      ifFalse: [
+        #("It changes what the definition of a factory runs or checks: {self marks join: " "}")
+      ]
+
   /// Those in the messages, as a file is named with its own.
   aboutPlaceholders -> List(String) =>
     names := KeyPlaceholder namesIn: (self.messages join: "\n")
@@ -175,7 +208,7 @@ typed Value subclass: PushOffer
       ifTrue: [#()]
       ifFalse: [
         #(
-          "The commit messages have the placeholder for {KeyPlaceholder some: names} in them, as a container gets it in place of the key. It opens nothing."
+          "The commit messages contain the placeholder for {KeyPlaceholder some: names}, which a container gets in place of the key. The key itself is not in them."
         )
       ]
 
@@ -184,7 +217,7 @@ typed Value subclass: PushOffer
 
   asks -> String =>
     push := "Shall the service push commit {self.commit} to the branch {self.branch} of {self place}"
-    how := "Answer 'yes' to push it. With any other answer nothing is pushed, and the task goes on with what you said."
+    how := "Answer 'yes' to push. Any other answer goes to the agents, and nothing is pushed."
     self pull isEmpty ifTrue: [^"{push} and open a {self terms pull} into {self.base}? {how}"]
     added := self newCommits =:= 0
       ifTrue: ["the new commits"]
@@ -199,13 +232,14 @@ typed Value subclass: PushOffer
           "You are asked because it changes files that 'askFor' names in the operator's permissions ({self.askedFor size}):\n{self names: self.askedFor}"
         )
       ]
-    parts := (#(self asks) ++ reason ++ self checks) ++ self aboutWorkflows
+    change := self seen isEmpty ifTrue: [#()] ifFalse: [#(self seen)]
+    parts := (#(self asks) ++ reason ++ change ++ self checks) ++ self aboutWorkflows
       ++ self aboutPlaceholders
     self newCommits =:= 0 ifFalse: [
       parts := parts add: "Files that the new commits change ({self newFiles size}):\n{self names: self newFiles}"
       parts := parts add: "The messages of the new commits, which are published too:\n{self shown: self newMessages}"
     ]
-    parts := parts add: "It is {self counted: self.commits} ahead of {self.base}. Changed files ({self.files size}):\n{self some: self.files}"
+    parts := parts add: "It is {self counted: self ownCommits} ahead of {self.base}. Changed files ({self.files size}):\n{self some: self.files}"
     self.passing isEmpty ifFalse: [
       parts := parts add: "Files that only earlier ones of these commits have or change, which are published too ({self.passing size}):\n{self some: self.passing}"
     ]
@@ -214,8 +248,14 @@ typed Value subclass: PushOffer
     ]
     self pull isEmpty ifTrue: [
       parts := parts add: "The {self terms pull}'s title, as the agent wrote it:\n  {self title}"
+      self marks isEmpty
+        ifFalse: [parts := parts add: "The service puts this before it: {self marks join: " "}"]
       self body isEmpty
         ifFalse: [parts := parts add: "And its text:\n{self indented: self body lines}"]
+      self seen isEmpty ifFalse: [
+        parts := parts
+          add: "The service puts what it found in the change, as shown above, before that text."
+      ]
       self plan isEmpty ifFalse: [
         parts := parts add: "The service adds the address of the plan:\n  {self planLine}"
       ]

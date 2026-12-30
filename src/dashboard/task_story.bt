@@ -19,6 +19,8 @@ typed Value subclass: TaskStory
   field: stages :: List(StageNote) = #()
   /// The one that was entered last.
   field: current :: String | Nil = nil
+  /// When the last stage was entered, or nil.
+  field: enteredAt :: Integer | Nil = nil
   /// The stages that hold others, and how often each was entered.
   field: holders :: List(StageNote) = #()
   /// Where the task is: as `current`, or a stage that holds others while none of those is under
@@ -55,6 +57,8 @@ typed Value subclass: TaskStory
   /// The address of the pull request that was pushed last, and the branch it is from.
   field: pullRequest :: String | Nil = nil
   field: branch :: String | Nil = nil
+  /// Whether the last that was heard of its pull requests is that they were merged.
+  field: isMerged :: Boolean = false
 
   /// By stage, what it has written to the issue last, and what it could not.
   field: issue :: Dictionary(String, Dictionary) = #{}
@@ -82,7 +86,12 @@ typed Value subclass: TaskStory
     d := event data
     event kind match: [
       #TaskCreated -> self created: d;
-      #StageEntered -> self entered: (d at: "stage");
+      #StageEntered ->
+        self entered: (d at: "stage")
+          |> withEnteredAt: event timestamp
+          |> cameTo: (d at: "stage")
+             at: event timestamp
+             service: (d at: "mode" ifAbsent: [nil]) =:= "service";
       #IssuesRead -> self withIssues: (IssueNote allIn: event before: self.issues);
       #IssueNoted -> self withIssues: (IssueNote allIn: event before: self.issues);
       #RunTurnCompleted -> self claimedIn: d;
@@ -92,8 +101,12 @@ typed Value subclass: TaskStory
           |> wrote: (d at: "outputs") by: (d at: "stage");
       #TransitionChosen -> self movedBy: d |> leftFor: (d at: "to");
       #WentBack -> self withMoved: true |> sentBack: (self sentBy: d);
-      #PullRequestChecked ->
-        self withFault: ((d at: "result") =:= "red" ifTrue: [self faultIn: d] ifFalse: [nil]);
+      #PullRequestChecked -> self
+        withFault: ((d at: "result") =:= "red" ifTrue: [self faultIn: d] ifFalse: [nil])
+        // Later news of the main branch doesn't take that back.
+        |> withIsMerged: ((d at: "result") =:= "merged"
+          or: [self.isMerged and: [(d at: "main" ifAbsent: [false]) =:= true]]
+        );
       #GateOpened -> self withAsked: event eventId
         |> withAskedAt: event timestamp
         |> withPush: ((d at: "push" ifAbsent: [nil]) match: [
@@ -103,13 +116,15 @@ typed Value subclass: TaskStory
         );
       #CheckEnded -> [
         base := self withLastCheck: (self shortened: (CheckResult from: event))
+        // For the question whether to push, on which commit it was is said apart.
+        came := (d at: "result") =:= "passed" ifTrue: ["passed"] ifFalse: [self resultIn: d]
         // An entry check says nothing about the work, so nothing for the question whether to push.
         event isOnEntry
           ifTrue: [base]
           ifFalse: [
             base withChecks: (self.checks
               at: (self checkIn: d)
-              put: {self resultIn: d, "{(d at: "commit" ifAbsent: [nil]) ifNil: [""]}"}
+              put: {came, "{(d at: "commit" ifAbsent: [nil]) ifNil: [""]}"}
             )
               |> withFault: ((d at: "result") =:= "failed"
                 ifTrue: ["{d at: "run"} failed"]
@@ -117,8 +132,14 @@ typed Value subclass: TaskStory
               )
           ]
       ] value;
-      #GateAnswered ->
-        self withAnswered: self.asked |> withAnswer: (self start: "{d at: "answer"}");
+      #GateAnswered -> event isStillOpen
+        ifTrue: [self]
+        ifFalse: [
+          self withAnswered: self.asked
+            |> withAnswer: (self start: "{d at: "answer"}")
+            // It stays merged, whatever a person is asked after that.
+            |> withIsMerged: (self.isMerged or: [(d at: "merged" ifAbsent: [false]) =:= true])
+        ];
       _ -> self
     ]
 
@@ -165,13 +186,26 @@ typed Value subclass: TaskStory
 
   resultIn: d :: Dictionary -> String =>
     "{d at: "result"}" match: [
-      "passed" -> "passed";
-      "failed" -> "failed with exit status {d at: "exitStatus" ifAbsent: ["?"]}";
-      _ -> [
-        why := "{(d at: "why" ifAbsent: [nil]) ifNil: [""]}"
-        "could not run: {Excerpt of: why to: StoryLine size}"
-      ] value
+      // It has a reason only if it didn't run again.
+      "passed" -> "{(d at: "why" ifAbsent: [nil]) ifNil: ["passed"]}";
+      "failed" -> (self isOwn: d)
+        // What it says stands below, if it was more than a reason.
+        ifTrue: [
+          "{d at: "output" ifAbsent: [""]}" isEmpty
+            ifTrue: ["failed: {self whyIn: d}"]
+            ifFalse: ["failed"]
+        ]
+        ifFalse: ["failed with exit status {d at: "exitStatus" ifAbsent: ["?"]}"];
+      _ -> "{(self isOwn: d) ifTrue: ["needs you"] ifFalse: ["could not run"]}: {self whyIn: d}"
     ]
+
+  /// Whether it is a check that the service makes itself, in no clone.
+  isOwn: d :: Dictionary -> Boolean =>
+    ("{d at: "directory" ifAbsent: ["?"]}" isEmpty)
+      and: [CheckText names includes: "{d at: "run" ifAbsent: [""]}"]
+
+  whyIn: d :: Dictionary -> String =>
+    Excerpt of: "{(d at: "why" ifAbsent: [nil]) ifNil: [""]}" to: StoryLine size
 
   /// How each exit check ended last, a line for each, for the question whether to push
   /// `commit`. One that ran before the last change says less, so that is named.
@@ -199,7 +233,7 @@ typed Value subclass: TaskStory
     s := self noteOf: name
     (s isNil or: [s visits =:= 0]) ifTrue: [^nil]
     around := s around isEmpty ifTrue: [""] ifFalse: [self labelOf: s around first]
-    StoryStage new: #{#name => s label, #around => around, #visit => s visits}
+    StoryStage new: #{#name => s label, #around => around, #visit => s visits, #key => name}
 
   placeNow -> StoryStage | Nil => self placeNamed: (self.place ifNil: [""])
 
@@ -208,10 +242,17 @@ typed Value subclass: TaskStory
     s := self noteOf: name
     (s isNil or: [s worker isEmpty]) ifTrue: [name] ifFalse: [s worker]
 
-  /// What the agent of the stage `name` hands over with `message`.
+  /// The same, or nil if the service does it itself or the work is that of the stages in it.
+  agentOf: name :: String -> String | Nil =>
+    s := self.stages detect: [:each :: StageNote | each name =:= name] ifNone: [nil]
+    (s isNil or: [s isService or: [s worker isEmpty]]) ifTrue: [nil] ifFalse: [s worker]
+
+  /// What the agent of the stage `name` hands over with `message`. An answer that isn't in the
+  /// form of the stage is shown as what it means too.
   resultOf: name :: String in: message :: String -> String =>
     s := self noteOf: name
-    s isNil ifTrue: [message] ifFalse: [s resultIn: message]
+    said := s isNil ifTrue: [message] ifFalse: [s resultIn: message]
+    said =:= message ifTrue: [AnswerText of: message labels: self labels] ifFalse: [said]
 
   /// Whether its agent has to say in a given form that it is done, so that this is checked.
   givesResult: name :: String -> Boolean =>
@@ -233,6 +274,42 @@ typed Value subclass: TaskStory
 
   noteOf: name :: String -> StageNote | Nil =>
     self.stages ++ self.holders detect: [:each :: StageNote | each name =:= name] ifNone: [nil]
+
+  /// What people call each stage, with the outermost one that it is in, by its name.
+  labels -> Dictionary(String, String) =>
+    self.stages ++ self.holders
+      inject: #{}
+      into: [:all :s :: StageNote |
+        path := s around isEmpty
+          ifTrue: [s label]
+          ifFalse: ["{self labelOf: s around first}: {s label}"]
+        all at: s name put: path
+      ]
+
+  /// The stages `names` as they are written in a table, in the order in which the task came to
+  /// them. One that it didn't come to yet is last.
+  pathsInOrder: names :: List(String) -> List(String) =>
+    number := 0
+    dated := names collect: [:n :: String |
+      number := number + 1
+      s := self noteOf: n
+      at := s isNil ifTrue: [0] ifFalse: [s firstAt]
+      // As there is no time that late.
+      {at =:= 0 ifTrue: [253402300799999] ifFalse: [at], number, self pathOf: n}
+    ]
+    inOrder := dated sort: [:a :b |
+      {one, first, _} := a
+      {other, second, _} := b
+      one < other or: [one =:= other and: [first <= second]]
+    ]
+    inOrder collect: [:each |
+      {_, _, path} := each
+      path
+    ]
+
+  /// What tokens were used for, for a person: a line of `TaskSpend stages`.
+  spentOn: line :: String -> String =>
+    (TaskSpend wordsFor: line) ifNil: [self pathOf: line]
 
   /// `name` with the outermost stage that it is in, such as `triage: look`.
   pathOf: name :: String -> String =>
@@ -277,13 +354,15 @@ typed Value subclass: TaskStory
       "url" => (first value: "url"),
       "comment" => (first value: "comment"),
       "written" => (get value: "written") flatten,
-      "failed" => (get value: "failed") flatten
+      "failed" => (get value: "failed") flatten,
+      "unsure" => (get value: "unsure") flatten
     }
 
   /// What the service itself has recorded of a push.
   pushed: outputs :: Object -> TaskStory =>
     outputs match: [
       #{"pullRequest" => url :: String} -> self withPullRequest: url
+        |> withIsMerged: false
         |> withBranch: ((self.push at: "branch" ifAbsent: [nil]) match: [
           name :: String -> name;
           _ -> self.branch
@@ -331,6 +410,18 @@ typed Value subclass: TaskStory
       |> withPlace: name
       |> withIsLeaving: false
       |> withMoved: false
+
+  /// With the time of the first visit of the stage `name`, also if it holds others.
+  cameTo: name :: String at: time :: Integer service: isService :: Boolean -> TaskStory =>
+    note := [:s :: StageNote |
+      s name =:= name
+        ifTrue: [
+          s withIsService: isService
+            |> withFirstAt: (s firstAt =:= 0 ifTrue: [time] ifFalse: [s firstAt])
+        ]
+        ifFalse: [s]
+    ]
+    self withStages: (self.stages collect: note) |> withHolders: (self.holders collect: note)
 
   /// The way to the first one in it is chosen next, so that one counts as entered anew too.
   enteredHolder: name :: String -> TaskStory =>

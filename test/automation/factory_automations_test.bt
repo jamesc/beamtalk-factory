@@ -1,0 +1,372 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Automations and missions of the factories `crate` and `shelf`, whose definitions both have the
+/// automation `ready`. Only a person or a label starts it.
+SeveralFactoriesCase subclass: FactoryAutomationsTest
+  field: more = nil
+  field: book = nil
+  field: clock = nil
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_TRACKER_KEY" value: "planted-5512"
+    self.holder := Holder spawn
+    self.more := Holder spawn
+    self.more keep: #()
+    self.book := TrackerBook spawn
+    self.clock := SetClock spawn
+    self.clock setTo: 1798500000000
+    self
+
+  tearDown =>
+    self.more held do: [:each | [each stop] on: Error do: [:_ | nil]]
+    self.more stop
+    self.book stop
+    self.clock stop
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  prepare: root =>
+    FactoryTreeFixture
+      write: root
+      file: "automations/ready/automation.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "triggers:", "  - provider: linear", "    event: issue_labeled", "    filter:",
+        "      labels:", "        in: [factory-ready]", "---", "Do what it says."
+      )
+      )
+    FactoryTreeFixture
+      write: root
+      file: "automations/nightly/automation.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "triggers:", "  - provider: schedule", "    event: cron_fired", "    schedule:",
+        "      cron: ""0 0 1 1 *""", "---", "Tidy up."
+      )
+      )
+
+  tweak: settings => settings withTracker: (FakeTracker book: self.book)
+
+  permissionsOf: name =>
+    labels := LabelPermission new: #{#team => "ENG"}
+    (super permissionsOf: name) withAutomations: #{
+      "ready" => (AutomationPermission new: #{#tokens => 5000, #labels => labels}),
+      "nightly" => (AutomationPermission new: #{#tokens => 5000})
+    }
+      |> withTracker: (TrackerPermission token: "FACTORY_TEST_TRACKER_KEY" team: "ENG")
+
+  automationsOf: name in: fx =>
+    own := fx settings of: name
+    stores := #{"crate" => fx store}
+    made := Automations spawnWith: #{
+      #settings => own,
+      #journal => fx journal,
+      #store => (name =:= "crate" ifTrue: [fx store] ifFalse: [fx moreStores first]),
+      #dispatcher => fx dispatcher,
+      #earlier => (name =:= "crate" ifTrue: [#{}] ifFalse: [stores]),
+      #clock => self.clock,
+      #tickMs => 3600000
+    }
+    self.more add: made
+    made
+
+  person => Asker who: "ann" through: "a test"
+
+  quiet => #{#turns => #(#quiet), #repeats => true}
+
+  view: name of: automations => automations views detect: [:v | v name =:= name]
+
+  /// Each is of its own factory, and one that is open holds up only its own.
+  testBothFactoriesCanRunAnAutomationOfTheSameName =>
+    fx := self both: #(self quiet)
+    crate := self automationsOf: "crate" in: fx
+    shelf := self automationsOf: "shelf" in: fx
+    first := crate run: "nightly" by: self person
+    second := shelf run: "nightly" by: self person
+    self deny: first =:= second
+    self assert: (fx journal task: first) factory equals: "crate"
+    self assert: (fx journal task: second) factory equals: "shelf"
+    self should: [crate run: "nightly" by: self person] raise: #argument_error
+    self assert: (self view: "nightly" of: shelf) open equals: "#2"
+
+  /// The same moment in both is no reason to take one for the other.
+  testARunIsFoundInItsOwnFactoryOnly =>
+    fx := self both: #(self quiet)
+    key := AutomationKey name: "nightly" cause: #schedule at: 1798500000000
+    first := fx dispatcher startRun: key by: nil in: "crate"
+    second := fx dispatcher startRun: key by: nil in: "shelf"
+    self deny: first =:= second
+    self assert: (fx dispatcher startRun: key by: nil in: "crate") equals: first
+
+  testALabelStartsATaskInOneFactoryOnly =>
+    fx := self both: #(self quiet)
+    crate := self automationsOf: "crate" in: fx
+    shelf := self automationsOf: "shelf" in: fx
+    #(shelf, crate) do: [:each | self lookAgain: each in: fx]
+    self
+      assert: (self view: "ready" of: shelf) trouble
+      equals: "it starts nothing: the factory crate waits for the label factory-ready too, and a label can be in one factory only"
+    self
+      assert: (self view: "ready" of: crate) trouble
+      equals: nil
+    self.book label: "ENG-7" with: "factory-ready" at: 1798500060000 by: #{}
+    self.clock setTo: 1798500120000
+    #(shelf, crate) do: [:each | self lookAgain: each in: fx]
+    fx until: [fx journal tasks size >= 1]
+    #(state) := fx journal tasks
+    self assert: state factory equals: "crate"
+    self assert: state automation issue equals: "ENG-7"
+
+  /// Two tasks would do the same work and open two pull requests.
+  testAnIssueThatAnotherFactoryWorksOnIsNotDoneTwice =>
+    fx := self both: #(self quiet)
+    crate := self automationsOf: "crate" in: fx
+    self lookAgain: crate in: fx
+    self start: "Fix ENG-7" for: "shelf" in: fx
+    self.book label: "ENG-7" with: "factory-ready" at: 1798500060000 by: #{}
+    self.clock setTo: 1798500120000
+    self lookAgain: crate in: fx
+    self lookAgain: crate in: fx
+    self
+      assert: fx journal tasks size
+      equals: 1
+    self
+      assert: (self view: "ready" of: crate) record skipped
+      equals: #("ENG-7: #1 works on it already")
+
+  /// The definition of `crate` alone can't stop an automation of `shelf`.
+  testALabelThatTheOperatorDoesNotAllowThereHindersNoOther =>
+    fx := self both: #(self quiet)
+    list := fx settings factories
+    entries := list entries collect: [:e |
+      e name =:= "crate"
+        ifTrue: [e withPermissions: (e permissions withAutomations: #{})]
+        ifFalse: [e]
+    ]
+    settings := fx settings withFactories: (list withEntries: entries)
+    shelf := Automations spawnWith: #{
+      #settings => (settings of: "shelf"),
+      #journal => fx journal,
+      #store => fx moreStores first,
+      #dispatcher => fx dispatcher,
+      #earlier => #{"crate" => fx store},
+      #clock => self.clock,
+      #tickMs => 3600000
+    }
+    self.more add: shelf
+    self lookAgain: shelf in: fx
+    self assert: (self view: "ready" of: shelf) trouble equals: nil
+
+  /// What a label of `factory` does is known by its store, which has a name in a service.
+  stepOf: name in: fx =>
+    own := fx settings of: name
+    found := TrackerStep made: "clerk" in: fx store current task: "t-1" settings: own
+    found unwrap withWaits: #(1)
+
+  changesBy: step =>
+    order := IssueOrder new: #{
+      #issue => "ENG-7",
+      #proposal => (IssueProposal new: #{
+        #issue => "ENG-7",
+        #seenStatus => "Backlog",
+        #seenLabels => #("Old"),
+        #addLabels => #("factory-ready")
+      }
+      )
+    }
+    {#told, outputs} := TrackerJob spawn run: step order: order
+    outputs printString
+
+  /// With the key of the service it would count as a wish of a person.
+  testNoAgentSetsALabelThatStartsAnotherFactory =>
+    fx := self both: #(self quiet)
+    self.book set: FakeTracker issue
+    step := (self stepOf: "crate" in: fx) withStarters: #{}
+    // No store has that name now, so nobody can say which labels count.
+    self
+      assert: (step startersNow match: [
+        Result ok: _ -> "";
+        Result error: why -> why
+      ]
+      )
+      equals: "the definition of the factory shelf can't be read now, so it isn't known which labels start a task there; no label is changed"
+    self assert: ((self changesBy: step) includesSubstring: "no label is changed")
+    name := (fx settings of: "shelf") storeName
+    Erlang erlang register: name with: fx moreStores first pid
+    said := [self changesBy: step] ensure: [Erlang erlang unregister: name]
+    self assert: (said includesSubstring: "the label 'factory-ready' starts tasks of the automation 'ready' of the factory 'shelf', so only a person sets or removes it"
+    )
+    self deny: (said includesSubstring: "added")
+
+  lookAgain: automations in: fx =>
+    automations look
+    fx until: [automations isAsking not]
+
+  testEachHasAFileOfItsOwn =>
+    fx := self both: #(self quiet)
+    crate := self automationsOf: "crate" in: fx
+    shelf := self automationsOf: "shelf" in: fx
+    crate switchOff: "nightly" by: self person
+    self assert: (self view: "nightly" of: crate) state equals: #off
+    self assert: (self view: "nightly" of: shelf) state equals: #on
+    self assert: (File isFile: "{fx settings data}/automations/crate.json")
+
+  /// What was off before the list stays off, in the factory that it belongs to.
+  testTheFactoryOfOlderTasksKeepsTheFileFromBefore =>
+    fx := self on: TaskFixture newBase sessions: #() names: #("crate", "shelf") older: "shelf"
+    data := fx settings data
+    self assert: (fx settings of: "shelf") automationsFile equals: "{data}/automations.json"
+    self assert: (fx settings of: "crate") automationsFile equals: "{data}/automations/crate.json"
+
+  testAFactoryWithANewNameKeepsWhatWasOff =>
+    fx := self both: #(self quiet)
+    old := self automationsOf: "crate" in: fx
+    old switchOff: "nightly" by: self person
+    old stop
+    list := fx settings factories
+    entries := list entries collect: [:e |
+      e name =:= "crate" ifTrue: [e withName: "box" |> withFormerly: "crate"] ifFalse: [e]
+    ]
+    settings := fx settings withFactories: (list withEntries: entries)
+    new := Automations spawnWith: #{
+      #settings => (settings of: "box"),
+      #journal => fx journal,
+      #store => fx store,
+      #dispatcher => fx dispatcher,
+      #clock => self.clock,
+      #tickMs => 3600000
+    }
+    self.more add: new
+    self assert: (self view: "nightly" of: new) state equals: #off
+
+  automationsWith: settings in: fx =>
+    new := Automations spawnWith: #{
+      #settings => settings,
+      #journal => fx journal,
+      #store => fx store,
+      #dispatcher => fx dispatcher,
+      #earlier => #{"crate" => fx store},
+      #clock => self.clock,
+      #tickMs => 3600000
+    }
+    self.more add: new
+    new
+
+  /// The one factory makes the folder for the note whose file it is.
+  testAListOfOneGoesOnWithTheFileFromBefore =>
+    base := TaskFixture newBase
+    File mkdirAll: "{base}/data"
+    fx := self on: base sessions: #() names: #("crate") older: "crate"
+    crate := self automationsOf: "crate" in: fx
+    crate switchOff: "nightly" by: self person
+    self assert: (self view: "nightly" of: crate) state equals: #off
+    self assert: crate problems equals: #()
+    self assert: (File isFile: "{fx settings data}/automations.json")
+
+  /// `shelf` has the file from before the list. It gets another name, and `olderTasks` is given
+  /// to `crate` at the same time.
+  testWhatWasOffStaysWithItsFactory =>
+    fx := self on: TaskFixture newBase sessions: #() names: #("crate", "shelf") older: "shelf"
+    old := self automationsOf: "shelf" in: fx
+    old switchOff: "nightly" by: self person
+    old stop
+    list := fx settings factories
+    entries := list entries collect: [:e |
+      e name =:= "shelf" ifTrue: [e withName: "box" |> withFormerly: "shelf"] ifFalse: [e]
+    ]
+    changed := list withEntries: entries |> withOlderTasks: "crate"
+    settings := fx settings withFactories: changed
+    box := self automationsWith: (settings of: "box") in: fx
+    self assert: (self view: "nightly" of: box) state equals: #off
+    // It would take over what is off in another factory.
+    crate := self automationsWith: (settings of: "crate") in: fx
+    crate look
+    self assert: (crate problems first startsWith: "automations: {fx settings data}/automations.json says which automations of the factory shelf are off"
+    )
+    // With the new name there all is as before.
+    right := fx settings withFactories: (changed withOlderTasks: "box")
+    again := self automationsWith: (right of: "box") in: fx
+    self assert: (self view: "nightly" of: again) state equals: #off
+    self assert: again problems equals: #()
+
+  /// A look back is at the tasks of its own factory.
+  testTheFinishedTasksOfOneFactory =>
+    fx := self both: #(#{#turns => #(#ok), #repeats => true})
+    ids := #("crate", "shelf") collect: [:name | self start: "Do it" for: name in: fx]
+    ids do: [:id | fx awaitClosed: id]
+    dir := fx settings journalDir
+    of := [:own |
+      (FinishedTasks in: dir for: own) collect: [:pair |
+        {_, id} := pair
+        id
+      ]
+    ]
+    #[crate, shelf] := ids asArray
+    self assert: (of value: (fx settings of: "crate")) equals: #(crate)
+    self assert: (of value: (fx settings of: "shelf")) equals: #(shelf)
+    self assert: (of value: nil) sort equals: ids sort
+
+  // --- Missions ---
+  missionsOf: fx =>
+    journal := Journal spawnWith: #{#dataDir => fx settings missionsDir}
+    missions := Missions spawnWith: #{
+      #settings => fx settings,
+      #journal => journal,
+      #taskJournal => fx journal,
+      #dispatcher => fx dispatcher,
+      #tickMs => 40
+    }
+    {missions, journal}
+
+  /// The task is only held, so it hasn't failed.
+  testAMissionWaitsWhileItsFactoryIsNotOnTheList =>
+    fx := self both: #(self quiet)
+    {missions, journal} := self missionsOf: fx
+    plan := (PlanReader read: "mission: m\ngoal: g\nwaves:\n  - name: one\n    tasks:\n      a:\n        text: Do it.\n"
+    ) unwrap
+    {#started, id} := missions begin: plan unlessOpen: true by: "ann" through: "a test" in: "shelf"
+    fx until: [fx journal tasks size =:= 1]
+    fx director awaitPrompt: 1
+    missions stop
+    journal stop
+    fx die
+    again := self on: fx base sessions: #(self quiet) names: #("crate") older: nil
+    {later, kept} := self missionsOf: again
+    self.more add: later
+    self.more add: kept
+    again until: [
+      (later newsOfTasks values asList join: " ") includesSubstring: "is no longer worked on"
+    ]
+    kinds := (kept events: id) collect: [:e | e kind]
+    self deny: (kinds includes: #MissionTaskEnded)
+
+  /// All its tasks are of its factory.
+  testAMissionHasOneFactory =>
+    fx := self both: #(#{#turns => #(#ok), #repeats => true})
+    journal := Journal spawnWith: #{#dataDir => fx settings missionsDir}
+    missions := Missions spawnWith: #{
+      #settings => fx settings,
+      #journal => journal,
+      #taskJournal => fx journal,
+      #dispatcher => fx dispatcher,
+      #tickMs => 40
+    }
+    self.more add: missions
+    self.more add: journal
+    plan := (PlanReader read: "mission: m\ngoal: g\nwaves:\n  - name: one\n    tasks:\n      a:\n        text: Do it.\n"
+    ) unwrap
+    begin := [:name | missions begin: plan unlessOpen: true by: "ann" through: "a test" in: name]
+    self should: [begin value: nil] raise: #argument_error
+    self should: [begin value: "rack"] raise: #argument_error
+    {#started, id} := begin value: "shelf"
+    // One of the same name in another factory is another one.
+    {#started, other} := begin value: "crate"
+    self deny: id =:= other
+    self assert: (begin value: "shelf") equals: {#open, id}
+    fx until: [fx journal tasks size =:= 2]
+    fx journal tasks do: [:t |
+      wanted := t mission mission =:= id ifTrue: ["shelf"] ifFalse: ["crate"]
+      self assert: t factory equals: wanted
+    ]
+    self assert: (journal events: id) first version equals: 21

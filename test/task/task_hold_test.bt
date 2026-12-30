@@ -1,0 +1,114 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What holds a task, by itself and in a task whose shape is that before `shapeVersion` 4.
+NodeTestCase subclass: TaskHoldTest
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    held := self.holder held
+    held isNil ifFalse: [held close]
+    self.holder stop
+    self
+
+  // --- By itself ---
+  slots: more =>
+    #{#heldFor => "why", #heldAction => "do it", #heldCause => #other} merge: more
+
+  testEachFlagIsAKind =>
+    #(
+      {#{}, #other},
+      {#{#atStop => true}, #stop},
+      {#{#atBudget => true}, #tokens},
+      {#{#signedOut => true}, #signIn},
+      {#{#lacksNeeds => true}, #needs},
+      {#{#lacksNeeds => true, #lacksContainers => true}, #containers}
+    )
+      do: [:each |
+        {flags, kind} := each
+        self assert: (TaskHold fromSlots: (self slots: flags)) kind equals: kind
+      ]
+
+  testATaskThatIsNotHeldHasNone =>
+    self assert: (TaskHold fromSlots: #{}) equals: nil
+    self assert: (TaskHold fromSlots: #{#heldFor => nil, #atStop => false}) equals: nil
+
+  testAStillEarlierBuildLeftOnlyTheSentence =>
+    old := #{#heldFor => "the agent is not signed in (x)", #heldAction => "sign in"}
+    hold := TaskHold fromSlots: old
+    self assert: hold cause equals: #notSignedIn
+    self assert: hold since equals: nil
+    self assert: hold text equals: "the agent is not signed in (x); sign in"
+
+  testAShapeThatWasPutTogetherAlreadyKeepsWhatItHas =>
+    now := TaskHold new: #{#reason => "new", #action => "a"}
+    self
+      assert: (Task migrateFromV3: (self slots: #{#held => now, #heldAt => 1}))
+      equals: #{#held => now}
+    self
+      assert: (Task migrateFromV3: #{#held => nil, #heldFor => "old"})
+      equals: #{#held => nil}
+
+  // --- In a task ---
+
+  /// One that is held since nobody is signed in.
+  held =>
+    fx := TaskFixture sessions: #(
+      #{#turns => #("not signed in")},
+      #{#turns => #(#ok), #resumes => true}
+    )
+    self.holder keep: fx
+    fx loaded
+    id := fx start: "p"
+    fx until: [(fx phaseOf: id) =:= #held]
+    {fx, id, fx taskFor: id}
+
+  hold: task => Erlang maps get: #held map: (EarlierTask stateOf: task)
+
+  /// `change` is what the `:sync` does before the person's retry.
+  heldTaskGoesOnAfter: change =>
+    {fx, id, task} := self held
+    before := self hold: task
+    self assert: before kind equals: #signIn
+    EarlierTask make: task held: [:slots | slots]
+    change value: task
+    self assert: (fx statusOf: id) reason equals: before reason
+    self assert: (fx statusOf: id) cause equals: #notSignedIn
+    self assert: (self hold: task) equals: before
+    self assert: task handover isSignedOut
+    self assert: (fx dispatcher retry: id)
+    EarlierTask migrate: task
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted
+
+  testItIsHeldForTheSameAfterTheMigration =>
+    self heldTaskGoesOnAfter: [:task | EarlierTask migrate: task]
+
+  testItIsHeldForTheSameBeforeTheMigration =>
+    self heldTaskGoesOnAfter: [:_ | nil]
+
+  testACancelEndsATaskThatAnEarlierBuildHeld =>
+    {fx, id, task} := self held
+    EarlierTask make: task held: [:slots | slots]
+    EarlierTask migrate: task
+    self assert: (fx dispatcher cancel: id) equals: #TaskCancelled
+
+  /// It was held because a person wanted it to stop. Then a record of it is lost, and only that
+  /// counts from then on.
+  testANewHoldReplacesTheOneBefore =>
+    {_, _, task} := self held
+    Erlang sys
+      replace_state: task pid
+      with: [:state |
+        held := Erlang maps get: #held map: state
+        Erlang maps put: #held value: (held withKind: #stop |> withSince: 5) map1: state
+      ]
+    self assert: task status isAtStop
+    task holdFor: "a record is lost" action: "look at it"
+    self assert: task status reason equals: "a record is lost"
+    self deny: task status isAtStop
+    self assert: (self hold: task) since equals: 5

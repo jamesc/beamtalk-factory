@@ -9,7 +9,9 @@
 ///   edit a moment ago counts. It answers the new task's id once `TaskCreated` is
 ///   on disk.
 /// - **Slots.** At most `maxRuns` tasks run an agent at a time; the others
-///   queue, the oldest first. A task that waits or is held has no slot.
+///   queue, the oldest first. A task that waits or is held has no slot. Of those that have
+///   one, at most `maxChecks` have it for a check, as a check can keep all cores busy. One that
+///   has to wait for that gives its slot to others meanwhile.
 /// - **Crashes.** A task whose actor crashes is started again after a backoff
 ///   and goes on from its journal. After `maxCrashes` crashes in a row it is
 ///   held: `retry:` starts it again.
@@ -43,6 +45,9 @@ typed Server subclass: Dispatcher
   late state: journal :: Journal
   late state: store :: FactoryStore
   late state: pool :: TaskSupervisor
+  /// The stores of the factories on the list, by name; empty if there is no list, and then `store`
+  /// is the only one. Read it with `storeOf:`.
+  state: stores :: Dictionary(String, FactoryStore) = #{}
   /// What is kept of each task, by its id. Read it with `entries` or `entry:`, change it with
   /// `keep:as:` and `forget:`.
   state: open :: Dictionary(String, OpenTask) = #{}
@@ -66,7 +71,7 @@ typed Server subclass: Dispatcher
   /// What a `MergeJob` is asked now, and for which awaited task.
   state: mergeCall :: PendingCall | Nil = nil
   state: mergeFor :: String = ""
-  /// A `#lookAtAwaited` is on its way.
+  /// Whether `lookAgainAtAwaited` is on its way.
   state: isLookingAgain :: Boolean = false
 
   /// Who wants to know about the tasks of missions; nil until it has asked.
@@ -143,7 +148,7 @@ typed Server subclass: Dispatcher
 
   begin -> Nil =>
     (self hasField: #journal) ifFalse: [self.journal := (Journal named: #factory_journal) unwrap]
-    (self hasField: #store) ifFalse: [self.store := (FactoryStore named: #factory_store) unwrap]
+    self findStores
     (self hasField: #pool) ifFalse: [self.pool := (TaskSupervisor named: #factory_tasks) unwrap]
     adopted := self.pool children flatMap: [:task |
       said := self adopt: task
@@ -152,11 +157,73 @@ typed Server subclass: Dispatcher
     self adoptSignInRetries: adopted
     self recover
 
+  findStores -> Nil =>
+    self.settings factories isNil ifTrue: [
+      (self hasField: #store) ifFalse: [self.store := (FactoryStore named: #factory_store) unwrap]
+      ^nil
+    ]
+    self.settings all do: [:own :: FactorySettings |
+      name := own factory ifNil: [""]
+      (self.stores includesKey: name) ifFalse: [
+        self.stores := self.stores at: name put: (FactoryStore named: own storeName) unwrap
+      ]
+    ]
+    nil
+
+  // --- The factories ---
+
+  /// The one with the definition of the factory that `settings` are for.
+  storeOf: settings :: FactorySettings -> FactoryStore =>
+    name := settings factory
+    name isNil ifTrue: [self.store] ifFalse: [self.stores at: name]
+
+  /// The same for an actor. One whose factory isn't on the list has to get some store, and uses
+  /// none; see `Task definitionNow`.
+  storeFor: settings :: FactorySettings -> FactoryStore =>
+    (settings factory isNil and: [settings factories notNil])
+      ifTrue: [self.stores values asList first]
+      ifFalse: [self storeOf: settings]
+
+  /// The settings of the factory `name`, for which somebody wants something new. With several it
+  /// has to be said which one is meant.
+  settingsNamed: name :: String | Nil selector: selector :: Symbol -> FactorySettings =>
+    why := self.settings whyNoFactory: name
+    why isNil ifFalse: [self refuse: selector because: why]
+    (self.settings of: name) ifNil: [self.settings]
+
+  /// The name that the factory has now which records call `recorded`. Nil without a list, or if it
+  /// isn't on it.
+  factoryNow: recorded :: String | Nil -> String | Nil =>
+    own := self.settings of: recorded
+    own isNil ifTrue: [nil] ifFalse: [own factory]
+
+  /// As the records have it. Nil also if nobody knows the task.
+  recordedFactoryOf: id :: String -> String | Nil =>
+    state := self.journal task: id
+    state isNil ifTrue: [(self entry: id) factory] ifFalse: [state factory]
+
+  /// The settings for the actor of the task `id`, whose first event is `created` if it is new. For
+  /// one whose factory isn't on the list they are those of the service, which allow nothing, and
+  /// the task then says that it can't go on; see `Task isOfAbsentFactory`. Nil while nobody can say
+  /// whose it is.
+  settingsOf: id :: String creating: created :: JournalEvent | Nil -> FactorySettings | Nil =>
+    self.settings factories isNil ifTrue: [^self.settings]
+    known := created isNil ifTrue: [(self entry: id) factory] ifFalse: [created factory]
+    known isNil ifFalse: [
+      self keep: id as: ((self entry: id) withFactory: known)
+      ^(self.settings of: known) ifNil: [self.settings]
+    ]
+    state := [self.journal task: id] on: ConcurrencyError do: [:_ | nil]
+    state isNil ifTrue: [^nil]
+    recorded :: TaskState := state
+    self keep: id as: ((self entry: id) withFactory: recorded factory)
+    (self.settings of: recorded factory) ifNil: [self.settings]
+
   /// Starts every open task that has no actor. Tries again while the journal
   /// doesn't answer.
   recover -> Nil =>
     open := (self hasField: #journal)
-      ifTrue: [[self.journal openTasks] on: Error do: [:_ | nil]]
+      ifTrue: [[self.journal openTasks] on: ConcurrencyError do: [:_ | nil]]
       ifFalse: [nil]
     open isNil ifTrue: [
       self.recoverFailures := self.recoverFailures + 1
@@ -168,7 +235,13 @@ typed Server subclass: Dispatcher
     ]
     self.recoverFailures := 0
     self sweepPushes
-    open do: [:state :: TaskState | self relaunch: state taskId]
+    open do: [:state :: TaskState |
+      // So the journal needn't be asked again if the actor of the task ends.
+      state factory isNil ifFalse: [
+        self keep: state taskId as: ((self entry: state taskId) withFactory: state factory)
+      ]
+      self relaunch: state taskId
+    ]
     self dispense
 
   /// A task deletes what it had for its push after its last event, and the service may
@@ -176,26 +249,31 @@ typed Server subclass: Dispatcher
   sweepPushes -> Nil =>
     dir := self.settings pushDir
     ((File listDirectory: dir) valueOr: #()) do: [:name :: String |
-      ([self.journal isClosed: name] on: Error do: [:_ | false])
+      ([self.journal isClosed: name] on: ConcurrencyError do: [:_ | false])
         ifTrue: [File deleteAll: "{dir}/{name}"]
     ]
     nil
 
   /// Takes over a task started by an earlier dispatcher. Answers what it said, or nil.
   adopt: task :: Task -> TaskHandover | Nil =>
-    said := [task handover] on: Error do: [:_ | nil]
-    said isNil ifTrue: [
-      // It is ending, or hangs. No task may have two actors: `kill` answers once
-      // the old one is gone, so `recover` can start another.
-      [task kill] on: Error do: [:_ | nil]
-      ^nil
-    ]
+    said := [task handover]
+      on: Error
+      do: [:e |
+        // It is ending, hangs, or has a fault, which must not keep the other tasks waiting. No task
+        // may have two actors: `kill` answers once the old one is gone, so `recover` can start
+        // another.
+        Logger warning: "a task can't be taken over, so its actor is started again: {e message}"
+        task kill
+        ^nil
+      ]
     id := said taskId
     self
       keep: id
       as: ((self entry: id) withHarness: said harness
         |> withKey: said mission
         |> withAutomation: said automation
+        |> withOrigin: said origin
+        |> withFactory: said factory
         |> withNewAfter: said awaited
       )
     self watch: task as: id
@@ -204,7 +282,8 @@ typed Server subclass: Dispatcher
     said slot =:= #wanted ifTrue: [self.queue := (self.queue add: id) sort]
     number := said number
     (number notNil and: [number > self.adoptedNumber]) ifTrue: [self.adoptedNumber := number]
-    said isSignedOut ifTrue: [self.pauses := self.pauses signedOut: id of: said harness]
+    said isSignedOut
+      ifTrue: [self.pauses := self.pauses signedOut: id of: (self loginOf: id for: said harness)]
     said
 
   /// The tests of a sign-in that an earlier dispatcher had started. One that
@@ -216,8 +295,9 @@ typed Server subclass: Dispatcher
     waiting := retries reject: [:said | self.running includes: said taskId]
     granted ++ waiting do: [:said |
       {id, harness} := {said taskId, said harness}
-      paused := self.pauses signedOut: id of: harness
-      self.pauses := paused wants: id harness: harness retried: true
+      login := self loginOf: id for: harness
+      paused := self.pauses signedOut: id of: login
+      self.pauses := paused wants: id harness: login retried: true
       said signInRetry =:= #works ifTrue: [self signInWorks: id of: harness]
     ]
     nil
@@ -256,8 +336,21 @@ typed Server subclass: Dispatcher
       after: after :: List(String)
       tokens: tokens :: Integer | Nil
       by: asker :: Asker | Nil -> StartedTask =>
+    self begin: prompt after: after tokens: tokens by: asker in: nil
+
+  /// For the factory `factory`; nil is right only if the service works for one without a name.
+  begin: prompt :: String
+      after: after :: List(String)
+      tokens: tokens :: Integer | Nil
+      by: asker :: Asker | Nil
+      in: factory :: String | Nil -> StartedTask =>
+    self settingsNamed: factory selector: #start:
     wish := self wish: prompt described: true
-    self want: (wish withAfter: (self tasksNamed: after) |> withTokens: tokens |> withAsker: asker)
+    self want: (wish withAfter: (self tasksNamed: after)
+      |> withTokens: tokens
+      |> withAsker: asker
+      |> withFactory: factory
+    )
     StartedTask taskId: "" definition: ""
 
   /// As `start:`, unless an open task has the same text. Answers `{#started, id}`,
@@ -285,41 +378,81 @@ typed Server subclass: Dispatcher
       after: after :: List(String)
       tokens: tokens :: Integer | Nil
       by: asker :: Asker | Nil -> Tuple(Symbol, StartedTask) =>
+    self beginNew: prompt after: after tokens: tokens by: asker in: nil
+
+  /// `factory` as for `begin:after:tokens:by:in:`. A task of another factory isn't the same one.
+  beginNew: prompt :: String
+      after: after :: List(String)
+      tokens: tokens :: Integer | Nil
+      by: asker :: Asker | Nil
+      in: factory :: String | Nil -> Tuple(Symbol, StartedTask) =>
+    self settingsNamed: factory selector: #start:
     wish := self wish: prompt described: true
     self want: (wish withUnlessOpen: true
       |> withAfter: (self tasksNamed: after)
       |> withTokens: tokens
       |> withAsker: asker
+      |> withFactory: factory
     )
     {#started, StartedTask taskId: "" definition: ""}
 
   /// Starts the task `key` of a mission and answers its id once it is recorded. If
   /// there is one with this key, open or over, it is that one.
   startFor: key :: MissionKey prompt: prompt :: String -> String =>
-    self want: ((self wish: prompt described: false) withMission: key)
+    self startFor: key prompt: prompt in: nil
+
+  /// `factory` is that of the mission.
+  startFor: key :: MissionKey prompt: prompt :: String in: factory :: String | Nil -> String =>
+    self settingsNamed: factory selector: #start:
+    self want: (self wish: prompt described: false |> withMission: key |> withFactory: factory)
     ""
 
   /// Starts the run `key` of an automation and answers its id once it is recorded. If there is a
   /// task with this key, open or over, it is that one. `asker` is who asked for it, or nil if no
   /// person did.
   startRun: key :: AutomationKey by: asker :: Asker | Nil -> String =>
-    look := PendingCall send: #lookNow to: self.store
+    self startRun: key by: asker in: nil
+
+  /// `factory` is the one whose definition has the automation.
+  startRun: key :: AutomationKey by: asker :: Asker | Nil in: factory :: String | Nil -> String =>
+    self settingsNamed: factory selector: #startRun:by:
     self want: (WantedStart new: #{
       #prompt => "",
       #starter => self deferReply,
       #described => false,
-      #look => look,
       #automation => key,
+      #factory => factory,
       #asker => asker
     }
     )
     ""
 
+  /// Starts the task that the task in `origin` wants, and answers its id once it is recorded. If
+  /// there is one with this origin, open or over, it is that one. `asker` is the person who caused
+  /// it, or nil. The new one is for the same factory.
+  startFrom: origin :: TaskOrigin prompt: prompt :: String by: asker :: Asker | Nil -> String =>
+    factory := self factoryNow: (self recordedFactoryOf: origin task)
+    self settingsNamed: factory selector: #start:
+    wish := self wish: prompt described: false
+    self want: (wish withOrigin: origin |> withAsker: asker |> withFactory: factory)
+    ""
+
   /// As `taskWith:`.
-  taskOfRun: key :: AutomationKey -> String | Nil =>
+  taskFrom: origin :: TaskOrigin -> String | Nil =>
     self
-      taskWhere: [:state :: TaskState | key isSame: state automation]
-      orStarting: [:one :: OpenTask | key isSame: one automation]
+      taskWhere: [:state :: TaskState | origin isSame: state origin]
+      orStarting: [:one :: OpenTask | origin isSame: one origin]
+      named: "that {origin name} starts"
+
+  /// As `taskWith:`. Two factories can have an automation of the same name.
+  taskOfRun: key :: AutomationKey in: factory :: String | Nil -> String | Nil =>
+    self
+      taskWhere: [:state :: TaskState |
+        (key isSame: state automation) and: [(self factoryNow: state factory) =:= factory]
+      ]
+      orStarting: [:one :: OpenTask |
+        (key isSame: one automation) and: [(self factoryNow: one factory) =:= factory]
+      ]
       named: "of the automation {key name}"
 
   /// The id of the task with `key`, or nil. Raises `#resource_error` if there is one
@@ -334,7 +467,7 @@ typed Server subclass: Dispatcher
       orStarting: isStarting :: Block(OpenTask, Boolean)
       named: name :: String -> String | Nil =>
     recorded := [self.journal tasks]
-      on: Error
+      on: ConcurrencyError
       do: [:_ |
         (self unavailable: "the full log doesn't answer; try again in a moment" selector: #start:
         ) signal
@@ -359,7 +492,7 @@ typed Server subclass: Dispatcher
   tasksNamed: names :: List(String) -> List(Dependency) =>
     names isEmpty ifTrue: [^#()]
     all := [self.journal tasks]
-      on: Error
+      on: ConcurrencyError
       do: [:_ |
         (self unavailable: "the full log doesn't answer; try again in a moment" selector: #start:
         ) signal
@@ -392,33 +525,32 @@ typed Server subclass: Dispatcher
   /// The caller gets its answer later: first the store looks at the definition.
   wish: prompt :: String described: described :: Boolean -> WantedStart =>
     prompt trim isEmpty ifTrue: [self refuse: #start: because: "the prompt is empty"]
-    look := PendingCall send: #lookNow to: self.store
-    WantedStart new: #{
-      #prompt => prompt,
-      #starter => self deferReply,
-      #described => described,
-      #look => look
-    }
+    WantedStart new: #{#prompt => prompt, #starter => self deferReply, #described => described}
 
   want: wanted :: WantedStart -> Nil =>
     self.starts := self.starts add: wanted
+    store := self storeOf: (self settingsNamed: wanted factory selector: #start:)
+    (self ask: store then: #looked:for: withArguments: #(wanted)) lookNow
     nil
 
-  /// The id of the open task that asks for the same as `prompt`, or nil.
-  openWith: prompt :: String -> String | Nil =>
+  /// The id of the open task of `factory` that asks for the same as `prompt`, or nil.
+  openWith: prompt :: String in: factory :: String | Nil -> String | Nil =>
     // One that was just started may not be recorded yet, and one that is over may
     // still have its actor. This comes first: one that is recorded meanwhile is then in the
     // other list, and otherwise it would be in none.
-    ids := [
+    all := [
       starting := self idsUp select: [:id | (self.journal task: id) isNil]
       recorded := self.journal openTasks collect: [:state :: TaskState | state taskId]
       (recorded ++ starting) unique sort
     ]
-      on: Error
+      on: ConcurrencyError
       do: [:_ |
         (self unavailable: "the full log doesn't answer; try again in a moment" selector: #start:
         ) signal
       ]
+    ids := factory isNil
+      ifTrue: [all]
+      ifFalse: [all select: [:id | (self factoryNow: (self recordedFactoryOf: id)) =:= factory]]
     known :: Dictionary(String, String) := #{}
     ids do: [:id |
       entry := self entry: id
@@ -429,43 +561,62 @@ typed Server subclass: Dispatcher
     ]
     ids detect: [:id | (known at: id ifAbsent: [nil]) =:= prompt trim] ifNone: [nil]
 
+  /// Nil if it can't be read, as with a damaged full log.
   promptOf: id :: String -> String | Nil =>
-    [((self.journal events: id) first data at: "prompt") trim] on: Error do: [:_ | nil]
-
-  /// Whether `msg` is what the store says for one of the wanted tasks.
-  takeLook: msg :: Object -> Boolean =>
-    self.starts do: [:wanted |
-      answer := wanted look answerIn: msg
-      answer isNil ifFalse: [
-        self.starts := self.starts reject: [:w | w =:= wanted]
-        [self start: wanted looked: answer] on: Error do: [:e | wanted starter replyError: e]
-        ^true
+    events := [self.journal events: id]
+      on: Error
+      do: [:e |
+        isUnread := (e isKindOf: ConcurrencyError)
+          or: [#(#not_found, #resource_error) includes: e kind]
+        isUnread ifTrue: [^nil]
+        e signal
       ]
+    events isEmpty ifTrue: [^nil]
+    events first data match: [
+      #{"prompt" => text :: String} -> text trim;
+      _ -> nil
     ]
-    false
 
-  start: wanted :: WantedStart looked: look :: Result(Object, Exception) -> Nil =>
+  /// What the store says for `wanted`.
+  looked: answer :: Result(List(LoadError | ValidationError), Exception)
+      for: wanted :: WantedStart -> Nil =>
+    self.starts := self.starts reject: [:w | w =:= wanted]
+    [self start: wanted looked: answer] on: Error do: [:e | wanted starter replyError: e]
+    nil
+
+  start: wanted :: WantedStart
+      looked: look :: Result(List(LoadError | ValidationError), Exception) -> Nil =>
     key := wanted mission
     run := wanted automation
+    origin := wanted origin
+    settings := self settingsNamed: wanted factory selector: #start:
+    store := self storeOf: settings
     there := key isNil
       ifFalse: [self taskWith: key]
-      ifTrue: [run isNil ifTrue: [nil] ifFalse: [self taskOfRun: run]]
+      ifTrue: [
+        run isNil
+          ifTrue: [origin isNil ifTrue: [nil] ifFalse: [self taskFrom: origin]]
+          ifFalse: [self taskOfRun: run in: wanted factory]
+      ]
     there isNil ifFalse: [
       wanted starter reply: there
       ^nil
     ]
     look match: [
-      Result ok: problems -> problems isEmpty ifFalse: [(self refused: problems) signal];
+      Result ok: problems ->
+        problems isEmpty ifFalse: [(self refused: problems in: settings) signal];
       Result error: e -> (self unavailable: (self whyNoLook: e) selector: #start:) signal
     ]
-    factory := self.store current
+    factory := store current
     // Only if the store was restarted since it answered.
     factory isNil ifTrue: [
       ^(self unavailable: "the definition is being loaded again; try again" selector: #start:
       ) signal
     ]
-    run isNil ifFalse: [^self startRunOf: wanted key: run in: factory]
-    same := wanted unlessOpen ifTrue: [self openWith: wanted prompt] ifFalse: [nil]
+    run isNil ifFalse: [^self startRunOf: wanted key: run in: factory by: settings]
+    same := wanted unlessOpen
+      ifTrue: [self openWith: wanted prompt in: wanted factory]
+      ifFalse: [nil]
     same isNil ifFalse: [
       found := wanted described ifTrue: [StartedTask taskId: same definition: ""] ifFalse: [same]
       wanted starter reply: {#open, found}
@@ -473,31 +624,38 @@ typed Server subclass: Dispatcher
     ]
     blueprint := factory blueprint
     created := self
-      created: "manual"
+      created: (origin isNil ifTrue: ["manual"] ifFalse: [origin name])
       prompt: wanted prompt
       target: factory foreman
       blueprint: blueprint
-    self launch: created for: wanted in: factory
+      by: settings
+    self launch: created for: wanted in: factory by: settings
 
   created: source :: String
       prompt: prompt :: String
       target: target :: String
-      blueprint: blueprint :: Scope | Nil -> JournalEvent =>
+      blueprint: blueprint :: Scope | Nil
+      by: settings :: FactorySettings -> JournalEvent =>
     blueprint isNil ifTrue: [^JournalEvent taskCreated: source prompt: prompt target: target]
+    why := Approvals tooFewFor: blueprint in: settings
+    why isNil ifFalse: [self refuse: #start: because: why]
     JournalEvent
       taskCreated: source
       prompt: prompt
       target: target
-      blueprint: (BlueprintCodec encode: blueprint)
+      blueprint: (BlueprintCodec encodeNew: blueprint)
 
   /// The definition says what the task is told and where it begins, and the operator whether it
   /// may. Both are looked at here, as the last place before there is a task.
-  startRunOf: wanted :: WantedStart key: key :: AutomationKey in: factory :: Factory -> Nil =>
+  startRunOf: wanted :: WantedStart
+      key: key :: AutomationKey
+      in: factory :: Factory
+      by: settings :: FactorySettings -> Nil =>
     name := key name
     automation := factory automation: name
     automation isNil
       ifTrue: [self refuse: #startRun:by: because: "the definition has no automation '{name}'"]
-    allowed := self.settings permissions automation: name
+    allowed := settings permissions automation: name
     allowed isNil ifTrue: [
       self
         refuse: #startRun:by:
@@ -513,10 +671,12 @@ typed Server subclass: Dispatcher
       prompt: prompt
       target: begin worker
       blueprint: begin blueprint
+      by: settings
     self
       launch: (created forAutomation: key)
       for: (wanted withPrompt: prompt |> withTokens: allowed tokens)
       in: factory
+      by: settings
 
   /// The name of the issue is all that the task is told of it. What people wrote there is read as
   /// for any other task, as material.
@@ -540,14 +700,19 @@ typed Server subclass: Dispatcher
       ]
     nil
 
-  launch: created :: JournalEvent for: wanted :: WantedStart in: factory :: Factory -> Nil =>
+  launch: created :: JournalEvent
+      for: wanted :: WantedStart
+      in: factory :: Factory
+      by: settings :: FactorySettings -> Nil =>
     key := wanted mission
     recorded := created by: wanted asker
       |> numbered: self nextNumber
       |> after: wanted after
       |> for: key
+      |> startedBy: wanted origin
       |> limitedTo: wanted tokens
-      |> from: self.store version
+      |> from: (self storeOf: settings) version
+      |> ofFactory: settings factory
     id := self nextId
     said := wanted described ifTrue: [StartedTask id: id from: factory] ifFalse: [id]
     answer := wanted unlessOpen ifTrue: [{#started, said}] ifFalse: [said]
@@ -563,6 +728,8 @@ typed Server subclass: Dispatcher
           |> withNewAfter: ids
           |> withKey: key
           |> withAutomation: wanted automation
+          |> withOrigin: wanted origin
+          |> withFactory: settings factory
         )
     ]
     started ifFalse: [
@@ -571,10 +738,10 @@ typed Server subclass: Dispatcher
     ]
     nil
 
-  refused: problems :: List(LoadError | ValidationError) -> Error =>
+  refused: problems :: List(LoadError | ValidationError) in: settings :: FactorySettings -> Error =>
     why := (problems collect: [:p | FactoryStore textFor: p]) join: "; "
-    root := self.settings root
-    what := self.store current isNil
+    root := settings root
+    what := (self storeOf: settings) current isNil
       ifTrue: ["no definition has loaded from {root}"]
       ifFalse: ["the definition in {root} was changed, and can't be used"]
     self unavailable: "{what} ({why}); correct it, then try again" selector: #start:
@@ -591,7 +758,23 @@ typed Server subclass: Dispatcher
 
   /// For `TaskChanges`: where the workspaces are, and the names of all secrets in the definition
   /// and of the tokens for pushes. Their values are read by who asks, so that no task waits.
+  ///
+  /// With several factories they are those of all.
   workspacesSpec -> RunSpec =>
+    RunSpec new: (#{
+      #runId => "",
+      #worker => "",
+      #harnessType => "",
+      #root => self.settings workspacesDir,
+      #workspaceKey => "",
+      #otherSecretNames => self secretNames
+    } merge: self.settings runOptions
+    )
+
+  secretNames -> List(String) =>
+    list := self.settings factories
+    // What a definition on the list names as a secret is among its keys, or it isn't used.
+    list isNil ifFalse: [^list secretNames]
     factory := self.store current
     factory isNil ifTrue: [
       (self
@@ -599,15 +782,7 @@ typed Server subclass: Dispatcher
         selector: #workspacesSpec
       ) signal
     ]
-    RunSpec new: (#{
-      #runId => "",
-      #worker => "",
-      #harnessType => "",
-      #root => self.settings workspacesDir,
-      #workspaceKey => "",
-      #otherSecretNames => (WorkerRun secretsToMaskIn: factory settings: self.settings)
-    } merge: self.settings runOptions
-    )
+    WorkerRun secretsToMaskIn: factory settings: self.settings
 
   whyNoLook: e :: Exception -> String =>
     e kind =:= #resource_error
@@ -619,7 +794,7 @@ typed Server subclass: Dispatcher
   /// that are not in there yet.
   nextId -> String =>
     last := self.lastId ifNil: [
-      recorded := [self.journal taskIds] on: Error do: [:_ | nil]
+      recorded := [self.journal taskIds] on: ConcurrencyError do: [:_ | nil]
       recorded isNil ifTrue: [
         (self unavailable: "the full log doesn't answer; try again in a moment" selector: #start:
         ) signal
@@ -637,9 +812,11 @@ typed Server subclass: Dispatcher
       recorded := [self.journal lastNumber]
         on: Error
         do: [:e |
-          why := e kind =:= #resource_error
-            ifTrue: [e hint ifNil: [e message]]
-            ifFalse: ["the full log doesn't answer; try again in a moment"]
+          isGone := e isKindOf: ConcurrencyError
+          (isGone or: [e kind =:= #resource_error]) ifFalse: [e signal]
+          why := isGone
+            ifTrue: ["the full log doesn't answer; try again in a moment"]
+            ifFalse: [e hint ifNil: [e message]]
           (self unavailable: why selector: #start:) signal
         ]
       recorded max: self.adoptedNumber
@@ -666,7 +843,7 @@ typed Server subclass: Dispatcher
         |> withCancelWaiters: (entry cancelWaiters add: waiter)
         |> withCanceller: (entry canceller ifNil: [asker])
       )
-    Timer send: {#cancelOverdue, id, waiter} to: self after: self.cancelNoticeMs
+    (self after: self.cancelNoticeMs) cancelOverdue: id for: waiter
     task := self actorOf: id
     // One that has crashed has no actor; `watch:as:` tells the new one.
     task isNil ifTrue: [self startAgain: id by: #()] ifFalse: [self tellCancel: id to: task]
@@ -824,6 +1001,14 @@ typed Server subclass: Dispatcher
     task stopFor: waiter by: asker!
     ""
 
+  /// The same, but ends what runs, so that it is held at once.
+  stopNow: id :: String by: asker :: Asker -> String =>
+    self checkOpen: id selector: #stopNow:
+    task := self tasks: id for: #stopNow:
+    waiter := self deferReply
+    task stopFor: waiter by: asker now: true!
+    ""
+
   /// Takes that back, also if the task is held for it already. False if there was nothing to
   /// take back.
   withdrawStop: id :: String by: asker :: Asker -> Boolean =>
@@ -870,7 +1055,10 @@ typed Server subclass: Dispatcher
     ]
       on: Error
       do: [:e |
-        e kind =:= #not_found ifTrue: [e signal]
+        // That there is no such task isn't among them, nor is a fault.
+        isReason := (e isKindOf: ConcurrencyError)
+          or: [#(#argument_error, #resource_error) includes: e kind]
+        isReason ifFalse: [e signal]
         e hint ifNil: [e message]
       ]
     {why, TaskFiles task: id settings: self.settings}
@@ -881,37 +1069,30 @@ typed Server subclass: Dispatcher
   remove: id :: String by: asker :: Asker | Nil -> Boolean =>
     removal := (self entry: id) removal ifNil: [
       self checkRemovable: id
-      call := PendingCall
-        send: #remove:
-        to: RemovalJob spawn
-        withArguments: #(TaskFiles task: id settings: self.settings)
+      call := (self ask: RemovalJob spawn then: #removed:task: withArguments: #(id))
+        remove: (TaskFiles task: id settings: self.settings)
       RemovalUnderWay new: #{#call => call, #asker => asker}
     ]
     waiting := removal withWaiters: (removal waiters add: self deferReply)
     self keep: id as: ((self entry: id) withRemoval: waiting)
     true
 
-  /// Whether `msg` is what a `RemovalJob` says.
-  takeRemoval: msg :: Object -> Boolean =>
-    self entries keys asList do: [:id |
-      entry := self entry: id
-      removal := entry removal
-      answer := removal isNil ifTrue: [nil] ifFalse: [removal call answerIn: msg]
-      (removal isNil or: [answer isNil]) ifFalse: [
-        self keep: id as: (entry withRemoval: nil)
-        [
-          self finish: id removal: removal answer: answer
-          removal waiters do: [:waiter | waiter reply: true]
-        ] on: Error do: [:e | removal waiters do: [:waiter | waiter replyError: e]]
-        ^true
-      ]
-    ]
-    false
+  /// What the `RemovalJob` of the task `id` says.
+  removed: answer :: Result(String | Nil, Exception) task: id :: String -> Nil =>
+    entry := self entry: id
+    removal := entry removal
+    removal isNil ifTrue: [^nil]
+    self keep: id as: (entry withRemoval: nil)
+    [
+      self finish: id removal: removal answer: answer
+      removal waiters do: [:waiter | waiter reply: true]
+    ] on: Error do: [:e | removal waiters do: [:waiter | waiter replyError: e]]
+    nil
 
   /// The files are deleted, or not all of them. Only then does the journal forget the task.
   finish: id :: String
       removal: removal :: RemovalUnderWay
-      answer: answer :: Result(Object, Exception) -> Nil =>
+      answer: answer :: Result(String | Nil, Exception) -> Nil =>
     why := answer match: [
       Result ok: said -> said;
       Result error: e -> e hint ifNil: [e message]
@@ -981,11 +1162,12 @@ typed Server subclass: Dispatcher
   /// Also true for one whose file can't be read, as that doesn't say that it is over.
   isMissionOpen: id :: String -> Boolean =>
     [
-      journal := self.missionJournal ifNil: [(Journal named: #factory_mission_journal) unwrap]
+      journal := self.missionJournal
+        ifNil: [ServicePart of: (Journal named: #factory_mission_journal)]
       state :: TaskState | Nil := journal task: id
       state isNil ifTrue: [journal taskIds includes: id] ifFalse: [state isOpen]
     ]
-      on: Error
+      on: ConcurrencyError
       do: [:_ |
         (self
           unavailable: "it is not known whether the mission {id} still needs it, since the full log of the missions doesn't answer; try again in a moment"
@@ -1012,13 +1194,44 @@ typed Server subclass: Dispatcher
 
   /// What the permissions say about workers that the definition doesn't have.
   permissionProblems -> List(String) =>
-    factory := [self.store current] on: Error do: [:_ | nil]
-    factory isNil ifTrue: [^#()]
-    known := factory workers collect: [:w :: Worker | w name]
-    permissions := self.settings permissions
-    unknown := (permissions unknownAmong: known) collect: [:name |
-      "FACTORY_PERMISSIONS: the definition has no agent '{name}'. If the name is misspelt, the agent that is meant has the default level"
+    self.settings all flatMap: [:own :: FactorySettings |
+      found := self permissionProblemsOf: own
+      name := own factory
+      name isNil ifTrue: [found] ifFalse: [found collect: [:line | "factory {name}: {line}"]]
     ]
+
+  /// The definition of `settings`, or nil if there is none now.
+  definitionOf: settings :: FactorySettings -> Factory | Nil =>
+    [(self storeOf: settings) current] on: ConcurrencyError do: [:_ | nil]
+
+  /// The factories whose permissions are, in part, from the same file. What one of them needs is
+  /// no mistake in the others.
+  sharingWith: settings :: FactorySettings -> List(FactorySettings) =>
+    list := self.settings factories
+    name := settings factory
+    (list isNil or: [name isNil]) ifTrue: [^#(settings)]
+    own := list named: name
+    paths := own isNil ifTrue: [#()] ifFalse: [own permissionsPaths]
+    self.settings all select: [:other :: FactorySettings |
+      entry := list named: (other factory ifNil: [""])
+      entry notNil and: [entry permissionsPaths anySatisfy: [:path | paths includes: path]]
+    ]
+
+  permissionProblemsOf: settings :: FactorySettings -> List(String) =>
+    factory := self definitionOf: settings
+    factory isNil ifTrue: [^#()]
+    loaded := (self sharingWith: settings)
+      collect: [:own :: FactorySettings | self definitionOf: own]
+    permissions := settings permissions
+    // Until all of them have loaded nobody knows whether another one has the agent.
+    unknown := (loaded includes: nil)
+      ifTrue: [#()]
+      ifFalse: [
+        known := loaded flatMap: [:one :: Factory | one workers collect: [:w :: Worker | w name]]
+        (permissions unknownAmong: known) collect: [:name |
+          "FACTORY_PERMISSIONS: the definition has no agent '{name}'. If the name is misspelt, the agent that is meant has the default level"
+        ]
+      ]
     servers := factory workers
       inject: #{}
       into: [:acc :w :: Worker | acc at: w name put: w settings mcpServers keys asList]
@@ -1048,8 +1261,10 @@ typed Server subclass: Dispatcher
       isAtStop: false
       backTo: #()
       activity: nil
+      log: nil
       pullSince: nil
       pullNext: nil
+      pullTurn: nil
       budget: nil
       isAtBudget: false
       tokensFrom: nil
@@ -1060,7 +1275,14 @@ typed Server subclass: Dispatcher
         |> withAction: ServerAdvice lookInTheLog
         |> withCause: #other
     ]
-    blank
+    ((self.queue includes: id) and: [self waitsForCheck: id])
+      ifTrue: [blank withReason: self checksAreBusy]
+      ifFalse: [blank]
+
+  checksAreBusy -> String =>
+    most := self.settings maxChecks
+    what := most =:= 1 ifTrue: ["1 check runs"] ifFalse: ["{most} checks run"]
+    "{what} at the same time at most (FACTORY_MAX_CHECKS)"
 
   checkOpen: id :: String selector: selector :: Symbol -> Nil =>
     state := self.journal task: id
@@ -1091,14 +1313,14 @@ typed Server subclass: Dispatcher
       hint: why
     err
 
-  /// One line for each harness that gets no agent now, and what to do.
+  /// One line for each login with which no agent is started now, and what to do.
   signInProblems -> List(String) =>
     self.pauses harnesses collect: [:harness |
       waiting := self.queue count: [:id | self isBlocked: id by: harness]
       test := self.pauses testOf: harness
       next := test isNil
         ifTrue: [
-          "{AgentSignIn stepFor: harness}, then try again with one of the stuck tasks; the others follow"
+          "{AgentSignIn stepFor: (harness split: " ") first}, then try again with one of the stuck tasks; the others follow"
         ]
         ifFalse: ["task {test} is trying it now"]
       "nobody is signed in to {harness}, so no agent is started for it ({waiting} waiting): {next}"
@@ -1111,8 +1333,10 @@ typed Server subclass: Dispatcher
   /// the task to go on.
   wantSlot: id :: String harness: harness :: String retried: retried :: Boolean -> Nil =>
     self keep: id as: ((self entry: id) withHarness: harness)
-    self pausesNow: (self.pauses wants: id harness: harness retried: retried)
-    (self isBlocked: id) ifTrue: [self.running := self.running reject: [:r | r =:= id]]
+    self
+      pausesNow: (self.pauses wants: id harness: (self loginOf: id for: harness) retried: retried)
+    ((self isBlocked: id) or: [self waitsForCheck: id])
+      ifTrue: [self.running := self.running reject: [:r | r =:= id]]
     ((self.queue includes: id) or: [self.running includes: id])
       ifFalse: [self.queue := (self.queue add: id) sort]
     (self.running includes: id) ifTrue: [self grant: id]
@@ -1125,39 +1349,69 @@ typed Server subclass: Dispatcher
     self dispense
 
   dispense -> Nil =>
-    free := self.settings maxRuns - self.running size
-    free <= 0 ifTrue: [^nil]
-    ready := (self.queue reject: [:id | self isBlocked: id]) take: free
+    ready := #()
+    self.queue do: [:id |
+      isFree := self.running size < self.settings maxRuns
+      (isFree and: [((self isBlocked: id) or: [self waitsForCheck: id]) not]) ifTrue: [
+        ready := ready add: id
+        self.running := self.running add: id
+      ]
+    ]
+    ready isEmpty ifTrue: [^nil]
     self.queue := self.queue reject: [:id | ready includes: id]
-    self.running := self.running ++ ready
     ready do: [:id | self grant: id]
     nil
 
-  isBlocked: id :: String -> Boolean =>
-    self.pauses blocks: id harness: (self entry: id) harness
+  /// Whether the next thing that the task `id` does is a check, and as many as may are running.
+  waitsForCheck: id :: String -> Boolean =>
+    (self isForCheck: id) and: [
+      others := self.running select: [:r | r =/= id and: [self isForCheck: r]]
+      others size >= self.settings maxChecks
+    ]
 
-  isBlocked: id :: String by: harness :: String -> Boolean =>
-    (self entry: id) harness =:= harness and: [self isBlocked: id]
+  isForCheck: id :: String -> Boolean =>
+    (self entry: id) harness =:= CheckStep slotName
+
+  isBlocked: id :: String -> Boolean =>
+    self.pauses blocks: id harness: (self loginOf: id for: (self entry: id) harness)
+
+  isBlocked: id :: String by: login :: String -> Boolean =>
+    (self loginOf: id for: (self entry: id) harness) =:= login and: [self isBlocked: id]
+
+  /// With what an agent of `harness` signs in for the task `id`. The pauses go by that, so one
+  /// wrong key stops only the factories that use it.
+  loginOf: id :: String for: harness :: String -> String =>
+    self.settings factories isNil ifTrue: [^harness]
+    own := self.settings of: (self entry: id) factory
+    own isNil ifTrue: [harness] ifFalse: [own loginFor: harness]
 
   /// The task is about to be held, since nobody is signed in to `harness`.
   signedOut: id :: String of: harness :: String -> Nil =>
-    (self.pauses isPaused: harness)
-      ifFalse: [Logger warning: "nobody is signed in to {harness}: no new agent is started for it"]
-    self pausesNow: (self.pauses signedOut: id of: harness)
+    login := self loginOf: id for: harness
+    (self.pauses isPaused: login)
+      ifFalse: [Logger warning: "nobody is signed in to {login}: no new agent is started for it"]
+    self pausesNow: (self.pauses signedOut: id of: login)
 
   /// The model has answered the task's agent.
   signInWorks: id :: String of: harness :: String -> Nil =>
-    (self.pauses testOf: harness) =:= id ifFalse: [^nil]
-    self pausesNow: (self.pauses over: harness)
+    login := self loginOf: id for: harness
+    (self.pauses testOf: login) =:= id ifFalse: [^nil]
+    self pausesNow: (self.pauses over: login)
     self dispense
 
   /// Lets those go on that were waiting for a pause which is over.
   pausesNow: next :: SignInPauses -> Nil =>
     ended := self.pauses harnesses reject: [:harness | next isPaused: harness]
     self.pauses := next
-    ended do: [:harness |
-      Logger info: "agents are started for {harness} again"
-      self tellAll: [:task :: Task | task goOnAfterSignIn: harness!]
+    ended do: [:login |
+      Logger info: "agents are started for {login} again"
+      // A task looks itself whether it is held for that harness.
+      harness := (login split: " ") first
+      self idsUp do: [:id |
+        task := self actorOf: id
+        (task notNil and: [(self loginOf: id for: harness) =:= login])
+          ifTrue: [task goOnAfterSignIn: harness!]
+      ]
     ]
     nil
 
@@ -1204,12 +1458,16 @@ typed Server subclass: Dispatcher
     self askAboutMerge
     (self.awaited isEmpty or: [self.isLookingAgain]) ifTrue: [^nil]
     self.isLookingAgain := true
-    Timer send: #lookAtAwaited to: self after: self.awaited gapMs
+    (self after: self.awaited gapMs) lookAgainAtAwaited
     nil
+
+  lookAgainAtAwaited -> Nil =>
+    self.isLookingAgain := false
+    self lookAtAwaited
 
   lookAt: id :: String -> Nil =>
     // Without an answer it is looked at again soon.
-    state :: TaskState | Nil := [self.journal task: id] on: Error do: [:_ | ^nil]
+    state :: TaskState | Nil := [self.journal task: id] on: ConcurrencyError do: [:_ | ^nil]
     state isNil ifTrue: [
       ^self found: (DependencyFinding new: #{
         #taskId => id,
@@ -1218,17 +1476,29 @@ typed Server subclass: Dispatcher
       }
       )
     ]
-    state isClosed ifTrue: [^self readClosed: state]
+    (state isClosed or: [state isAfterMerge]) ifTrue: [^self readEnded: state]
+    (self.settings of: state factory) isNil ifTrue: [^self found: (self absent: state)]
     self found: (DependencyFinding new: #{
       #taskId => id,
       #how => "{self nameOf: state} has not finished yet"
     }
     )
 
+  /// Its factory isn't on the list, so nobody works on it or asks after its pull requests.
+  absent: state :: TaskState -> DependencyFinding =>
+    {why, _} := FactorySettings whyNotFor: state factory
+    DependencyFinding new: #{
+      #taskId => state taskId,
+      #state => #failed,
+      #isAbsent => true,
+      #how => "{self nameOf: state} is no longer worked on: {why}"
+    }
+
   nameOf: state :: TaskState -> String =>
     (Dependency new: #{#taskId => state taskId, #number => state number}) name
 
-  readClosed: state :: TaskState -> Nil =>
+  /// Its work has ended: it is over, or only sees how the main branch does with it.
+  readEnded: state :: TaskState -> Nil =>
     id := state taskId
     events := [self.journal events: id]
       on: Error
@@ -1241,10 +1511,16 @@ typed Server subclass: Dispatcher
         )
       ]
     name := self nameOf: state
-    (DependencyFinding of: state name: name events: events forges: self.settings forges) match: [
+    own := self.settings of: state factory
+    forges := (own ifNil: [self.settings]) forges
+    (DependencyFinding of: state name: name events: events forges: forges) match: [
       urls :: List ->
-        self.awaited := self.awaited withPulls: (self.awaited pulls at: id put: urls)
-          |> withNames: (self.awaited names at: id put: name);
+        own isNil
+          ifTrue: [self found: (self absent: state)]
+          ifFalse: [
+            self.awaited := self.awaited withPulls: (self.awaited pulls at: id put: urls)
+              |> withNames: (self.awaited names at: id put: name)
+          ];
       found :: DependencyFinding -> self found: found
     ]
     nil
@@ -1267,23 +1543,23 @@ typed Server subclass: Dispatcher
     id := self.awaited dueAt: self now
     id isNil ifTrue: [^nil]
     self.awaited := self.awaited withNextAsk: self now + self.awaited gapMs
+    // With the tokens of its own factory. If the journal doesn't answer, it is asked again.
+    own := [self.settings of: (self recordedFactoryOf: id)] on: ConcurrencyError do: [:_ | nil]
+    own isNil ifTrue: [^nil]
     self.mergeFor := id
-    self.mergeCall := PendingCall
-      send: #look:forges:permissions:
-      to: MergeJob spawn
-      withArguments: #(self.awaited pulls at: id, self.settings forges, self.settings permissions)
+    self.mergeCall := (self ask: MergeJob spawn then: #merged:)
+      look: (self.awaited pulls at: id)
+      forges: own forges
+      permissions: own permissions
     nil
 
-  /// Whether `msg` is what the code host said.
-  takeMerge: msg :: Object -> Boolean =>
-    call := self.mergeCall
-    answer := call isNil ifTrue: [nil] ifFalse: [call answerIn: msg]
-    answer isNil ifTrue: [^false]
+  /// What the code host says about the task `mergeFor`.
+  merged: answer :: Result(List(PullAnswer), Exception) -> Nil =>
     self.mergeCall := nil
     id := self.mergeFor
     urls := self.awaited pulls at: id ifAbsent: [nil]
     // Nobody waits for it any more.
-    urls isNil ifTrue: [^true]
+    urls isNil ifTrue: [^nil]
     answers := answer match: [
       Result ok: list -> list;
       Result error: e ->
@@ -1295,7 +1571,6 @@ typed Server subclass: Dispatcher
     found := DependencyFinding task: id name: name answers: answers
     self.awaited := self.awaited asked: id at: self now isSure: found isSure
     self found: found
-    true
 
   // --- The actors ---
 
@@ -1306,12 +1581,17 @@ typed Server subclass: Dispatcher
 
   /// Whether the task has an actor now.
   launch: id :: String with: extra :: Dictionary -> Boolean =>
+    own := self settingsOf: id creating: (extra at: #creating ifAbsent: [nil])
+    own isNil ifTrue: [
+      Logger warning: "task {id}: its actor can't be started, as the full log doesn't say yet to which factory it belongs"
+      ^false
+    ]
     args := extra merge: #{
       #taskId => id,
       #journal => self.journal,
-      #store => self.store,
+      #store => (self storeFor: own),
       #dispatcher => self handle,
-      #settings => self.settings
+      #settings => own
     }
     started := [self.pool startChild: args] on: Error do: [:e | Result error: e]
     started match: [
@@ -1319,34 +1599,57 @@ typed Server subclass: Dispatcher
         self watch: task as: id
         true
       ] value;
-      Result error: _ -> false
+      Result error: e -> [
+        Logger warning: "task {id}: its actor can't be started: {e message}"
+        false
+      ] value
     ]
 
   watch: task :: Task as: id :: String -> Nil =>
     self keep: id as: ((self entry: id) withActor: task |> withStartedAt: self now)
-    ref := [task monitor] on: Error do: [:_ | nil]
-    ref isNil ifTrue: [^self crashed: id]
-    self.monitors := self.monitors at: ref put: id
+    // Of one that is gone already, the monitor says so.
+    self.monitors := self.monitors at: task monitor put: id
     (self entry: id) isCancelled ifTrue: [self tellCancel: id to: task]
     nil
 
   handleInfo: msg :: Object -> Nil =>
     // First, as the death of the store is a #DOWN too.
-    (self takeLook: msg) ifTrue: [^nil]
-    (self takeMerge: msg) ifTrue: [^nil]
-    (self takeRemoval: msg) ifTrue: [^nil]
+    (self isEarlierAnswer: msg) ifTrue: [^nil]
     msg match: [
       {#DOWN, ref, #process, _, reason} -> self down: ref reason: reason;
+      // These three timers come here only if an earlier build set them.
       {#relaunch, id} -> self relaunch: id;
       {#cancelOverdue, id, waiter} -> self cancelOverdue: id for: waiter;
       #recover -> self recover;
-      #lookAtAwaited -> [
-        self.isLookingAgain := false
-        self lookAtAwaited
-      ] value;
+      #lookAtAwaited -> self lookAgainAtAwaited;
       _ -> nil
     ]
     nil
+
+  /// Whether `msg` answers what an earlier build has asked; if so, passes it on.
+  isEarlierAnswer: msg :: Object -> Boolean =>
+    self.starts do: [:wanted |
+      answer := wanted look isNil ifTrue: [nil] ifFalse: [wanted look answerIn: msg]
+      answer isNil ifFalse: [
+        self looked: answer for: wanted
+        ^true
+      ]
+    ]
+    asked := self.mergeCall
+    merged := asked isNil ifTrue: [nil] ifFalse: [asked answerIn: msg]
+    merged isNil ifFalse: [
+      self merged: merged
+      ^true
+    ]
+    self entries keys asList do: [:id |
+      removal := (self entry: id) removal
+      answer := removal isNil ifTrue: [nil] ifFalse: [removal call answerIn: msg]
+      answer isNil ifFalse: [
+        self removed: answer task: id
+        ^true
+      ]
+    ]
+    false
 
   down: ref :: Reference reason: reason :: Object -> Nil =>
     id := self.monitors at: ref ifAbsent: [nil]
@@ -1368,7 +1671,7 @@ typed Server subclass: Dispatcher
   /// actor does, since a second answer would stay in the caller's mailbox.
   tell: waiters :: List(ReplyTo) howItEnded: id :: String -> Nil =>
     waiters isEmpty ifTrue: [^nil]
-    state := [self.journal task: id] on: Error do: [:_ | nil]
+    state := [self.journal task: id] on: ConcurrencyError do: [:_ | nil]
     how := state isNil ifTrue: [nil] ifFalse: [state terminalKind]
     err := self
       unavailable: "task {id} has ended, but its full log doesn't say how"
@@ -1385,7 +1688,7 @@ typed Server subclass: Dispatcher
     count > Dispatcher maxCrashes
       ifTrue: [^self hold: id because: "its actor crashed {count} times in a row"]
     Logger warning: "task {id}: its actor crashed; starting it again"
-    Timer send: {#relaunch, id} to: self after: (self.settings backoff intervalForAttempt: count)
+    (self after: (self.settings backoff intervalForAttempt: count)) relaunch: id
     nil
 
   /// Leaves the task alone until a person acts, and says so to those who are
@@ -1399,7 +1702,24 @@ typed Server subclass: Dispatcher
     self keep: id as: entry withoutCancel
     nil
 
-  relaunch: id :: String -> Nil =>
+  /// Whether the journal has to say for which factory the task is, and doesn't answer.
+  isFactoryUnknown: id :: String -> Boolean =>
+    (self.settings factories isNil or: [(self entry: id) factory notNil]) ifTrue: [^false]
+    [
+      self.journal task: id
+      false
+    ] on: ConcurrencyError do: [:_ | true]
+
+  relaunch: id :: String -> Nil => self relaunch: id asked: 0
+
+  /// `asked` is how often the journal didn't answer already.
+  relaunch: id :: String asked: asked :: Integer -> Nil =>
     ((self entry: id) isUp or: [self.broken includes: id]) ifTrue: [^nil]
+    // No actor has crashed then, so it isn't counted as that.
+    (self isFactoryUnknown: id) ifTrue: [
+      wait := self.settings backoff intervalForAttempt: asked + 1
+      (self after: wait) relaunch: id asked: asked + 1
+      ^nil
+    ]
     (self launch: id with: #{}) ifFalse: [self crashed: id]
     nil

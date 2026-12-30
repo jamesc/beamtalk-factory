@@ -1,0 +1,160 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `updateIssue` on the ways of a stage, in whole tasks with a `FakeTracker`.
+NodeTestCase subclass: IssueStepsTest
+  field: holder = nil
+  field: book = nil
+  /// Whether the service hears nothing after its first write.
+  field: hangs = false
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_STEPS_KEY" value: "planted-4417"
+    self.holder := Holder spawn
+    self.book := TrackerBook spawn
+    self.book set: FakeTracker issue
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.book stop
+    self
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: look}", "  stages:", "    look:",
+        "      worker: helper", "      prompt: Look at it.", "      gates:", "        same:",
+        "          when: Another issue asks for the same.", "          prompt: Is it one?",
+        "          outputs: yes or no",
+        "          x-willow: \{buttons: ['Yes, it is a duplicate.']}", "      to:",
+        "        - stage: plan", "          when: It is clear.",
+        "          x-willow: \{result: clear, updateIssue: status-and-labels}",
+        "        - stage: end", "          when: A person said yes to the duplicate.",
+        "          x-willow: \{result: is-duplicate, onlyAfter: same, updateIssue: close-as-duplicate}",
+        "      x-willow: \{checkAs: task}", "    plan:", "      worker: helper",
+        "      prompt: Plan it.", "      to:", "        - stage: end",
+        "          when: It can be done.",
+        "          x-willow: \{result: ready, updateIssue: add-comment}",
+        "      x-willow: \{checkAs: plan}"
+      )
+      )
+
+  answerTo: prompt as: verdict =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "says that it is done") ifTrue: [
+      // Next come a look at the issue and the write.
+      (self.hangs and: [self.book writes isEmpty]) ifTrue: [self.book faults: #(nil, #hangs)]
+      ^{#says, "\{""points"": [\{""what"": ""It"", ""holds"": ""yes""}], ""decision"": ""accept""}"}
+    ]
+    (has value: "Decide how the work goes on") ifTrue: [
+      key := (has value: "answered: no") ifTrue: ["clear"] ifFalse: ["is-duplicate"]
+      ^{#says, WalkPlayer choose: "verdict:{key}"}
+    ]
+    (has value: "larger task: `look`") ifTrue: [
+      other := verdict =:= "same" ifTrue: ["""ENG-3"""] ifFalse: ["null"]
+      json := "\{""issue"": ""ENG-7"", ""seenStatus"": ""Backlog"", ""status"": ""In Progress"", ""seenLabels"": [""old""], ""duplicateOf"": {other}}"
+      asks := verdict =:= "same"
+        ifTrue: [", ""questions"": [\{""question"": ""Is it?"", ""suggest"": ""Yes.""}]"]
+        ifFalse: [""]
+      said := "\{""verdict"": ""{verdict}"", ""task"": ""An export.""{asks}}"
+      ^{#says, "Seen.\n```issue\n{json}\n```\n```json\n{said}\n```"}
+    ]
+    {
+      #says,
+      "Step 1.\n```json\n\{""verdict"": ""ready"", ""files"": \{""change"": [], ""new"": []}}\n```"
+    }
+
+  tweak: s =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    TaskFixture write: "claude-code" in: s root; write: "stub" of: "helper" in: s root
+    entry := TrackerPermission token: "FACTORY_TEST_STEPS_KEY" team: "ENG"
+    s withTracker: (FakeTracker book: self.book)
+      |> withTrackerWaits: #(1)
+      |> withRegistry: (s registry register: "claude-code" class: RunStubBackend)
+      |> withPermissions: (s permissions withTracker: entry)
+
+  sessions: verdict =>
+    #(#{#answers => [:p | self answerTo: p as: verdict], #resumes => true, #repeats => true})
+
+  /// The agent of the first stage ends with `verdict`.
+  startWith: verdict =>
+    made := TaskFixture sessions: (self sessions: verdict) tweak: [:s | self tweak: s] writer: nil
+    self.holder keep: made
+    made loaded
+
+  entered: fx of: id =>
+    (fx journal events: id) select: [:e | e kind =:= #StageEntered]
+      |> collect: [:e | {e data at: "stage", e data at: "mode"}]
+
+  /// No agent of the definition writes there, and none is asked which way to go.
+  testTheServiceWritesOnTheWay =>
+    fx := self startWith: "clear"
+    id := fx start: "Fix ENG-7"
+    fx awaitClosed: id
+    self
+      assert: (fx kinds: id) last
+      equals: #TaskCompleted
+    self
+      assert: (self entered: fx of: id)
+      equals: #(
+        {"look", "child"},
+        {"look-issue", "service"},
+        {"plan", "child"},
+        {"plan-issue", "service"}
+      )
+    self
+      assert: self.book writes
+      equals: #("change", "comment")
+    self assert: (self.book comments values asList first text includesSubstring: "Step 1.")
+    // The next agent hears why the work came to it, as if nothing were between.
+    plan := fx director prompts detect: [:p | p includesSubstring: "larger task: `plan`"]
+    self assert: (plan includesSubstring: "# Why the work came from `look` to `plan`")
+    self assert: (plan includesSubstring: "the verdict `clear`")
+
+  answer: text to: id in: fx =>
+    fx until: [(fx phaseOf: id) =:= #gate]
+    fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "same" answer: text who: "ann" through: "a test")
+      opened: nil
+
+  testAYesClosesTheDuplicate =>
+    fx := self startWith: "same"
+    id := fx start: "Fix ENG-7"
+    self answer: "Yes, it is a duplicate." to: id in: fx
+    fx awaitClosed: id
+    self assert: (self entered: fx of: id) equals: #({"look", "child"}, {"look-issue-2", "service"})
+    self assert: self.book writes equals: #("duplicate of ENG-3")
+
+  /// The service dies after it has written, and before the journal has it.
+  testAfterARestartItIsWrittenOnce =>
+    self.hangs := true
+    fx := self startWith: "clear"
+    id := fx start: "Fix ENG-7"
+    fx until: [self.book writes includes: "change"]
+    fx die
+    again := fx revivedWith: (self sessions: "clear") tweak: [:s | self tweak: s]
+    self.holder keep: again
+    again loaded awaitClosed: id
+    self assert: self.book writes equals: #("change", "comment")
+
+  /// The page of a task says it if the definition has changed since. These stages are no change.
+  testTheDefinitionIsTheSameAsThatOfTheTask =>
+    fx := self startWith: "clear"
+    id := fx start: "Fix ENG-7"
+    fx awaitClosed: id
+    recorded := (fx journal events: id) first data at: "blueprint"
+    scope := fx store current blueprint
+    own := (BlueprintCodec decode: recorded) unwrap
+    self
+      assert: (BlueprintCodec encode: own)
+      equals: (BlueprintCodec encode: (IssueSteps into: scope))
+    self
+      assert: (IssueSteps into: own)
+      equals: own
+    self
+      assert: (scope stages collect: [:s | s name])
+      equals: #("look", "plan")

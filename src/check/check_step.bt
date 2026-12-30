@@ -11,9 +11,9 @@
 /// in it means anything but itself.
 ///
 /// Its environment is that of a runner's setup commands with the `secrets` of the
-/// stage's worker, and nothing else: no secret of another worker, not the one that its
-/// agent signs in with, and never a token that the service pushes with. All of those are
-/// masked in the output.
+/// stage's worker and the `variables` that the operator's `PermissionsFile` names, and nothing
+/// else: no secret of another worker, not the one that its agent signs in with, and never a
+/// token that the service pushes with. All of those are masked in the output.
 ///
 /// Whether the service may run it only the operator's `PermissionsFile` says, as for the
 /// commands of the worker's agent. `problemsIn:at:permissions:` is what `FactoryCheck` refuses
@@ -28,6 +28,10 @@ typed Value subclass: CheckStep
   /// The same run with the names of all its secrets, for the runner's setup commands; nil for an
   /// exit check, whose workspace is there.
   field: setup :: RunSpec | Nil = nil
+  /// What has passed in this task, so that it needn't run again. Nothing for an entry check.
+  field: passes :: EarlierPasses = (EarlierPasses new)
+  /// The `FactoryStore version` that it comes from. Without one it always runs.
+  field: definition :: String | Nil = nil
 
   /// The variable that marks each process of a check, however far it went from its parent.
   class markName -> String => "FACTORY_CHECK"
@@ -40,13 +44,14 @@ typed Value subclass: CheckStep
       secrets: secrets :: List(String) -> CheckStep =>
     tokens := spec pushTokenNames
     own := secrets reject: [:name | tokens includes: name]
-    others := (spec secretNames ++ spec setupSecretNames) ++ spec otherSecretNames
+    keys := spec keyVariables
+    others := (keys reservedBy: spec secretNames ++ spec setupSecretNames) ++ spec otherSecretNames
     fields := #{
       #command => command,
       #directory => directory,
       #spec => (spec withSecretNames: own
         |> withSetupSecretNames: #()
-        |> withOtherSecretNames: (others unique reject: [:name | own includes: name])
+        |> withOtherSecretNames: (others unique reject: [:name | (keys allOf: own) includes: name])
       )
     }
     self new: fields
@@ -54,11 +59,11 @@ typed Value subclass: CheckStep
   /// A log of a build is long, and only its end is kept.
   class outputLimitBytes -> Integer => 100000000
 
-  /// A time such as `60m` for people.
+  /// A time such as `60 min` for people.
   class timeText: ms :: Integer -> String =>
-    ms % 3600000 =:= 0 ifTrue: [^"{ms div: 3600000}h"]
-    ms % 60000 =:= 0 ifTrue: [^"{ms div: 60000}m"]
-    ms % 1000 =:= 0 ifTrue: ["{ms div: 1000}s"] ifFalse: ["{ms} ms"]
+    ms % 3600000 =:= 0 ifTrue: [^"{ms div: 3600000} h"]
+    ms % 60000 =:= 0 ifTrue: [^"{ms div: 60000} min"]
+    ms % 1000 =:= 0 ifTrue: ["{ms div: 1000} s"] ifFalse: ["{ms} ms"]
 
   /// What a run slot is asked for with, where a run has its harness.
   class slotName -> String => "exit check"
@@ -147,7 +152,10 @@ typed Value subclass: CheckStep
       key := BeamtalkExtension keyIn: here
       inner := s scope
       leader := inner isNil ifTrue: [s worker] ifFalse: [inner worker]
-      lists := #({"entryChecks", BlueprintCodec entryChecksOf: s}) ++ (ResultWays checksOf: s)
+      after := (WayRules isOnWays: s at: here)
+        ifTrue: [#({"exitChecks", BeamtalkExtension commandsIn: here})]
+        ifFalse: [ResultWays checksOf: s]
+      lists := #({"entryChecks", BlueprintCodec entryChecksOf: s}) ++ after
       own := lists flatMap: [:each :: Tuple(String, List(ExitCheck)) |
         {name, checks} := each
         (1 to: checks size) asList flatMap: [:n :: Integer |
@@ -157,9 +165,17 @@ typed Value subclass: CheckStep
             in: factory
             permissions: permissions
             repositories: repositories
-          why isNil ifTrue: [#()] ifFalse: [#({"{here field}.{key}.{name}[{n - 1}].run", why})]
+          part := (checks at: n) isCommand ifTrue: ["run"] ifFalse: [(checks at: n) run]
+          why isNil ifTrue: [#()] ifFalse: [#({"{here field}.{key}.{name}[{n - 1}].{part}", why})]
         ]
       ]
+      updates := self
+        updateProblemsOf: s
+        in: scope
+        factory: factory
+        permissions: permissions
+        repositories: repositories
+      placed := updates collect: [:why :: String | {"{here field}.{key}.exitChecks", why}]
       below := inner isNil
         ifTrue: [#()]
         ifFalse: [
@@ -170,8 +186,34 @@ typed Value subclass: CheckStep
             permissions: permissions
             repositories: repositories
         ]
-      own ++ below
+      own ++ placed ++ below
     ]
+
+  /// Why the command after a merge of the service's own can't run. It runs as the agent of the
+  /// stage in `otherwise`.
+  class updateProblemsOf: s :: Stage
+      in: scope :: Scope
+      factory: factory :: Factory
+      permissions: permissions :: AgentPermissions
+      repositories: repositories :: List(String) -> List(String) =>
+    all := (BlueprintCodec pullChecksOf: s) flatMap: [:p :: PullRequestCheck |
+      fixes := scope stages detect: [:other :: Stage | other name =:= p otherwise] ifNone: [nil]
+      {p updateBranch, fixes} match: [
+        {check :: ExitCheck, stage :: Stage} -> [
+          why := self
+            problemWith: check
+            of: (RunCheck workerOf: stage)
+            in: factory
+            permissions: permissions
+            repositories: repositories
+          why isNil
+            ifTrue: [#()]
+            ifFalse: [#("`updateBranch` runs as the agent of the stage '{stage name}': {why}")]
+        ] value;
+        _ -> #()
+      ]
+    ]
+    all unique
 
   class problemWith: check :: ExitCheck
       of: worker :: String
@@ -180,13 +222,37 @@ typed Value subclass: CheckStep
       repositories: repositories :: List(String) -> String | Nil =>
     found := factory worker: worker
     (found notNil and: [ServiceWorker isHarness: found settings harness]) ifTrue: [
-      ^"its worker '{worker}' is no agent, so nobody could mend what the check finds; put it on a stage of an agent, such as the one before the push"
+      ^"its worker '{worker}' is not an agent, so nobody could fix what the check finds; put it on a stage of an agent, such as the one before the push"
     ]
+    check isCommand ifFalse: [^self problemWithOwn: check in: factory permissions: permissions]
     self
       problemWith: check
       worker: worker
       permission: (permissions for: worker)
       repositories: repositories
+
+  /// Why the service can't make a check itself, or nil.
+  class problemWithOwn: check :: ExitCheck
+      in: factory :: Factory
+      permissions: permissions :: AgentPermissions -> String | Nil =>
+    check commits isNil ifFalse: [
+      pushes := factory blueprint match: [
+        scope :: Scope -> scope allStages anySatisfy: [:s :: Stage |
+          (factory worker: s worker) match: [
+            w :: Worker -> PushStep isHarness: w settings harness;
+            _ -> false
+          ]
+        ];
+        _ -> false
+      ]
+      ^pushes
+        ifTrue: [nil]
+        ifFalse: [
+          "the check `commits` looks at the commits that a later stage pushes, and no stage does. Add one whose worker has the harness {PushStep harness}, or take the check out"
+        ]
+    ]
+    permissions tracker isNil ifFalse: [^nil]
+    "the check `issue` needs the operator's permission to read the issue: in {AgentPermissions file} add an entry 'linear' under 'issues', with the 'token' and the 'team', and start the service again"
 
   /// That of the checks of `task`, whose workspace is in `root`, a path without links.
   class markOf: task :: String in: root :: String -> String =>
@@ -226,5 +292,7 @@ typed Value subclass: CheckStep
       #timeoutMs => self.timeoutMs,
       #outputLimitBytes => CheckStep outputLimitBytes,
       #programs => self.spec programs,
+      #nice => self.spec nice,
+      #passed => self.spec passedVariables,
       #label => self mark
     }

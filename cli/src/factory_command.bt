@@ -36,6 +36,7 @@ typed Value subclass: FactoryCommand
       "  status <task>            one task, with the commands that weren't allowed",
       "  status --all             also the finished tasks, the newest first",
       "  check                    what tasks need of this machine, and what is missing",
+      "  check --definition <dir> whether the service could use the definition there",
       "  budget                   the tokens that all tasks used, and their limit",
       "  review [<task> ...]      what finished tasks have in common: the last ten,",
       "                           those of --since, or these. It runs no agent",
@@ -64,6 +65,8 @@ typed Value subclass: FactoryCommand
       "  automation run <name>    start a run now",
       "  automation off <name>    start none by itself",
       "  automation on <name>     start by itself again",
+      "  phone                    which phones get messages, and how to add one",
+      "  phone test               send a test to them now",
       "  image build [<name>]     build the image for agents in containers, if it",
       "                           is out of date. Nothing uses it yet",
       "  image show               the images, and why one is out of date", "",
@@ -79,6 +82,7 @@ typed Value subclass: FactoryCommand
       "                     image build: also if it is up to date",
       "  --from <repo>      image build: whose scripts/setup-cloud.sh makes the image,",
       "                     such as acme/app; needed only for the first of a name",
+      "  --now              stop: end what runs, and pause at once",
       "  --withdraw         stop: take that back",
       "  --tasks <n>        mission resume: how many tasks it may start in all",
       "  --tokens <n>       start: how many tokens the task may use, such as 3M;",
@@ -185,6 +189,7 @@ typed Value subclass: FactoryCommand
       "remove" when: [isOver] -> (RemoveCommand command: self) removeOver;
       "automation" -> (AutomationCommand command: self) run: rest;
       "image" -> (ImageCommand command: self) run: rest;
+      "phone" -> (PhoneCommand command: self) run: rest;
       "mission" when: [count =:= 2] -> self mission: rest first with: rest last;
       "open" when: [count =:= 0] -> self asking: [:c | self open: (c url: "/")];
       "open" when: [count =:= 1] ->
@@ -255,7 +260,8 @@ typed Value subclass: FactoryCommand
       do: block :: Block(ServiceClient, Dictionary, Result(Integer, CommandFailure))
       -> Result(Integer, CommandFailure) =>
     (self isPart: part) ifFalse: [
-      ^self refuse: (CommandFailure usage: "'{part}' is no number or part of an id of a task")
+      ^self
+        refuse: (CommandFailure usage: "'{part}' is not the number of a task or a part of its id")
     ]
     self asking: [:client :: ServiceClient |
       (find value: client) match: [
@@ -300,8 +306,27 @@ typed Value subclass: FactoryCommand
     self.screen say: (self.line json ifTrue: [Json generate: answer] ifFalse: [text])
     Result ok: 0
 
+  /// Checks the definition in `folder`, which the service doesn't use. The exit code is 1 if it
+  /// couldn't.
+  check: folder :: String with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    refusal := self
+      refusalOf: client
+      without: "definitionCheck"
+      why: "it can't check another definition"
+    refusal isNil ifFalse: [^self refuse: refusal]
+    whole := (File absolutePath: folder) valueOr: folder
+    (client post: "/api/definition" body: #{"folder" => whole}) match: [
+      Result ok: answer -> [
+        self done: answer text: ((CheckText definition: answer) join: "\n")
+        Result ok: ((answer at: "ok" ifAbsent: [false]) =:= true ifTrue: [0] ifFalse: [1])
+      ] value;
+      Result error: failure -> self refuse: failure
+    ]
+
   /// The exit code is 1 unless all is there.
   check: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    folder := self.line definition
+    folder isNil ifFalse: [^self check: folder with: client]
     refusal := self refusalOf: client without: "check" why: "there is no such list"
     refusal isNil ifFalse: [^self refuse: refusal]
     (client post: "/api/check" body: #{}) match: [
@@ -317,8 +342,9 @@ typed Value subclass: FactoryCommand
     parts := names flatMap: [:name :: String | CommandLine tasksIn: name]
     wrong := parts reject: [:part :: String | self isPart: part]
     wrong isEmpty ifFalse: [
-      ^self
-        refuse: (CommandFailure usage: "'{wrong first}' is no number or part of an id of a task")
+      ^self refuse: (CommandFailure
+        usage: "'{wrong first}' is not the number of a task or a part of its id"
+      )
     ]
     refusal := self refusalOf: client without: "review" why: "there is no review"
     refusal isNil ifFalse: [^self refuse: refusal]
@@ -486,8 +512,7 @@ typed Value subclass: FactoryCommand
     (service at: "automations" ifAbsent: [false]) =:= true ifFalse: [^{#(), #()}]
     (client get: "/api/automations") match: [
       Result ok: said -> {said at: "automations", #()};
-      Result error: failure ->
-        {#(), #("how it stands with the automations isn't known: {failure text}")}
+      Result error: failure -> {#(), #("the status of the automations isn't known: {failure text}")}
     ]
 
   /// The task that was over last, if it has failed. Else a person who looks for it would
@@ -556,8 +581,7 @@ typed Value subclass: FactoryCommand
       // The question marks of the service's `GateQuestion`. No word excepts it here, as only yes
       // or no is asked.
       (typed trim matchesRegex: "[?？؟][\\s!]*\\z") ifTrue: [
-        self.screen
-          say: "Nothing is decided, and the question above stays open. An agent answers yours."
+        self.screen say: "The question above is still open. An agent answers yours."
         ^(self ask: task text: typed trim with: client) andThen: [:_ | Result ok: 1]
       ]
       (self isYes: typed) ifFalse: [^self refuse: (CommandFailure refused: "nothing was answered")]
@@ -633,13 +657,21 @@ typed Value subclass: FactoryCommand
       Result error: failure -> self refuse: failure
     ]
 
-  /// Has it held once its stage is over, or takes that back.
+  /// Has it held once its stage is over, or at once, or takes that back.
   stop: task :: Dictionary with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
     name := TaskText nameOf: task
-    refusal := self refusalOf: client without: "stop" why: "a task can't be paused after a stage"
-    refusal isNil ifFalse: [^self refuse: refusal]
     withdraw := self.line withdraw
-    (client post: "/api/tasks/{task at: "id"}/stop" body: #{"withdraw" => withdraw}) match: [
+    now := self.line now
+    (withdraw and: [now])
+      ifTrue: [^self refuse: (CommandFailure refused: "use either --now or --withdraw, not both")]
+    // One that can pause at once can also do so after the stage.
+    refusal := now
+      ifTrue: [self refusalOf: client without: "stopNow" why: "a task can't be paused at once"]
+      ifFalse: [self refusalOf: client without: "stop" why: "a task can't be paused after a stage"]
+    refusal isNil ifFalse: [^self refuse: refusal]
+    plain := #{"withdraw" => withdraw}
+    body := now ifTrue: [plain at: "now" put: true] ifFalse: [plain]
+    (client post: "/api/tasks/{task at: "id"}/stop" body: body) match: [
       Result ok: answer -> [
         text := withdraw
           ifTrue: [
@@ -718,7 +750,10 @@ typed Value subclass: FactoryCommand
     (client post: "/api/tasks/{task at: "id"}/tell" body: #{"text" => text}) match: [
       Result ok: answer -> [
         counts := "{answer at: "counts" ifAbsent: [""]}"
-        lines := PlainText wrap: counts head: "task {TaskText nameOf: task} is told. " indent: 2
+        lines := PlainText
+          wrap: counts
+          head: "task {TaskText nameOf: task} has your instruction. "
+          indent: 2
         self done: answer text: (lines join: "\n")
       ] value;
       Result error: failure -> self refuse: failure

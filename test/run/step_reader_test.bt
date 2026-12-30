@@ -27,7 +27,166 @@ TestCase subclass: StepReaderTest
     result := #{"type" => "tool_result", "tool_use_id" => "t1", "content" => "PLANTED"}
     self
       assert: (self in: #{"type" => "user", "message" => #{"content" => #(result)}})
+      equals: #({#got, "t1", "PLANTED"}, {#ended, "t1"})
+
+  /// The event of a tool that ended with `content`, of which the harness says `result`.
+  ended: content result: result =>
+    block := #{"type" => "tool_result", "tool_use_id" => "t1", "content" => content}
+    message := #{"content" => #(block)}
+    self in: #{"type" => "user", "message" => message, "tool_use_result" => result}
+
+  testWhatACommandPrinted =>
+    self
+      assert: (self ended: "one\ntwo" result: #{"stdout" => "one\ntwo", "stderr" => ""})
+      equals: #({#got, "t1", "one\ntwo"}, {#ended, "t1"})
+    parts := #(#{"type" => "text", "text" => "one"}, #{"type" => "text", "text" => "two"})
+    self
+      assert: (self ended: parts result: "Error: Exit code 1")
+      equals: #({#got, "t1", "one\ntwo"}, {#ended, "t1"})
+    self
+      assert: (self ended: " \n" result: #{"stdout" => "", "stderr" => ""})
       equals: #({#ended, "t1"})
+
+  /// Of a file only how much of it.
+  testAFileIsCounted =>
+    patch := #(#{"lines" => #(" a", "+b", "+c", "-d")}, #{"lines" => #("-e", 7)})
+    #(
+      {#{"type" => "text", "file" => #{"numLines" => 214, "content" => "PLANTED"}}, "214 lines"},
+      {#{"type" => "text", "file" => #{"numLines" => 1}}, "1 line"},
+      {#{"type" => "create", "content" => "PLANTED\nb\n", "structuredPatch" => #()}, "2 lines"},
+      {#{"structuredPatch" => patch, "oldString" => "PLANTED"}, "+2 −2"}
+    )
+      do: [:pair |
+        {result, count} := pair
+        // The lines of a change are only for the log that is kept; see below.
+        notes := (self ended: "PLANTED" result: result) reject: [:n | (n at: 1) =:= #changed]
+        self assert: notes equals: #({#counted, "t1", count}, {#ended, "t1"})
+      ]
+    self
+      assert: (self ended: "PLANTED" result: #{"filenames" => #("PLANTED")})
+      equals: #({#ended, "t1"})
+
+  testWhatACommandOfCodexPrinted =>
+    done := [:more |
+      self
+        item: "item/completed"
+        with: (#{"type" => "commandExecution", "id" => "c1", "command" => "x"} merge: more)
+    ]
+    self
+      assert: (done value: #{"aggregatedOutput" => "one\n", "exitCode" => 0})
+      equals: #({#got, "c1", "one\n"}, {#ended, "c1"})
+    self
+      assert: (done value: #{"aggregatedOutput" => "one\n", "exitCode" => 2})
+      equals: #({#got, "c1", "Exit code 2\none\n"}, {#ended, "c1"})
+    self
+      assert: (done value: #{"aggregatedOutput" => nil})
+      equals: #({#ended, "c1"})
+    changes := #(#{"path" => "a", "diff" => "--- a\n+++ a\n@@ -1 +1 @@\n-PLANTED\n+PLANTED\n+b"})
+    self
+      assert: (self
+        item: "item/completed"
+        with: #{"type" => "fileChange", "id" => "c2", "changes" => changes}
+      )
+      equals: #(
+        {#counted, "c2", "+2 −1"},
+        {#changed, "c2", #("@ a", "@@ -1 +1 @@", "-PLANTED", "+PLANTED", "+b"), false},
+        {#ended, "c2"}
+      )
+
+  changed: result =>
+    (self ended: "x" result: result) select: [:n | (n at: 1) =:= #changed]
+
+  testTheLinesOfAChange =>
+    patch := #(
+      #{"oldStart" => 3, "newStart" => 4, "lines" => #(" a", "+b", "-c", 7)},
+      #{"lines" => #("-e")}
+    )
+    self
+      assert: (self changed: #{"structuredPatch" => patch})
+      equals: #({#changed, "t1", #("@@ -3 +4 @@", " a", "+b", "-c", "@@", "-e"), false})
+    self
+      assert: (self changed: #{
+        "type" => "create",
+        "content" => "a\n\nb\n",
+        "structuredPatch" => #()
+      }
+      )
+      equals: #({#changed, "t1", #("+a", "+", "+b"), false})
+    // A file that was read, and an answer without a change.
+    self
+      assert: (self changed: #{"file" => #{"numLines" => 1, "content" => "x"}})
+      equals: #()
+    self
+      assert: (self changed: #{"structuredPatch" => #()})
+      equals: #()
+
+  /// Only whole lines, the first ones.
+  testALongChangeIsCut =>
+    long := "" padRight: 10000 with: "x"
+    #[note] := (self changed: #{
+      "structuredPatch" => #(
+        #{"lines" => #("+" ++ long, "+b", "+" ++ long, "+" ++ long, "+" ++ long)}
+      )
+    }
+    ) asArray
+    {_, _, lines, isCut} := note
+    self assert: lines size equals: 5
+    self assert: isCut
+
+  linesOfCodex: change =>
+    notes := self
+      item: "item/completed"
+      with: #{"type" => "fileChange", "id" => "c", "changes" => #(change)}
+    notes flatMap: [:n |
+      n match: [
+        {#changed, _, lines, _} -> lines;
+        _ -> #()
+      ]
+    ]
+
+  testAChangeOfCodex =>
+    // Of a new file and one that is gone it sends the text.
+    self
+      assert: (self linesOfCodex: #{
+        "path" => "a",
+        "kind" => #{"type" => "add"},
+        "diff" => "one\n--- two\n"
+      }
+      )
+      equals: #("@ a", "+one", "+--- two")
+    self
+      assert: (self linesOfCodex: #{"path" => "a", "kind" => "delete", "diff" => "one\n"})
+      equals: #("@ a", "-one")
+    // A line that only looks like the name of a file stays.
+    self
+      assert: (self linesOfCodex: #{
+        "path" => "a.sql",
+        "kind" => #{"type" => "update"},
+        "diff" => "--- a.sql\n+++ a.sql\n@@ -1 +1 @@\n--- old\n+-- new\n"
+      }
+      )
+      equals: #("@ a.sql", "@@ -1 +1 @@", "--- old", "+-- new")
+    self
+      assert: (self linesOfCodex: #{"path" => "a", "diff" => ""})
+      equals: #()
+
+  /// Its first signs must not be taken for those of a change.
+  testANewFileThatLooksLikeADiff =>
+    self
+      assert: (self linesOfCodex: #{
+        "path" => "a.yml",
+        "kind" => #{"type" => "add"},
+        "diff" => "--- # x\nkey\n@@ a\n"
+      }
+      )
+      equals: #("@ a.yml", "+--- # x", "+key", "+@@ a")
+    self
+      assert: (self linesOfCodex: #{"path" => "a", "diff" => "@@ -1 +1 @@\nkey\n+b\n"})
+      equals: #("@ a", "@@ -1 +1 @@", " key", "+b")
+    // Without a place in the file nobody knows what it is.
+    self
+      assert: (self linesOfCodex: #{"path" => "a", "diff" => "key\n"})
+      equals: #()
 
   /// Only the field that says what it is about.
   testTheTextOfAnEditAndWhatIsSearchedForStayOut =>
@@ -172,6 +331,33 @@ TestCase subclass: StepReaderTest
       raw := #{"method" => method, "params" => #{"itemId" => "c1", "delta" => "PLANTED"}}
       self assert: (self in: raw) equals: #()
     ]
+
+  /// As Duo 10.11.0 sends it.
+  testDuo =>
+    update := [:d | self in: #{"method" => "session/update", "params" => #{"update" => d}}]
+    call := #{
+      "sessionUpdate" => "tool_call",
+      "toolCallId" => "t",
+      "title" => "Read a",
+      "kind" => "read"
+    }
+    self
+      assert: (update value: call)
+      equals: #({#began, "t", "read", "Read a"})
+    self
+      assert: (update value: ((call removeKey: "kind") at: "status" put: "failed"))
+      equals: #({#began, "t", "other", "Read a"}, {#ended, "t"})
+    more := #{"sessionUpdate" => "tool_call_update", "toolCallId" => "t", "rawOutput" => "PLANTED"}
+    self assert: (update value: more) equals: #()
+    self assert: (update value: (more at: "status" put: "completed")) equals: #({#ended, "t"})
+    says := #{
+      "sessionUpdate" => "agent_message_chunk",
+      "messageId" => "m",
+      "content" => #{"type" => "text", "text" => "Hel"}
+    }
+    self assert: (update value: says) equals: #({#piece, "m", "Hel"})
+    thinks := says at: "sessionUpdate" put: "agent_thought_chunk"
+    self assert: (update value: thinks) equals: #()
 
   testATextThatIsTooLongIsNotCutButLeftOut =>
     long := "" padRight: 40000 with: "x"

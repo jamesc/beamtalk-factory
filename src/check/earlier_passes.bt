@@ -1,0 +1,62 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// EarlierPasses — the exit checks that have passed in a task, so that none runs twice
+/// on the same commit.
+///
+/// It is computed from the events of the task, as part of its `BlueprintWalk`. Only a pass whose
+/// `CheckBasis` is known is kept. All are forgotten once a person had a hand in the task: it was
+/// held, or somebody tried again, sent it back or gave it more tokens. A person may have changed
+/// what no digest shows.
+///
+/// ## Examples
+/// ```beamtalk
+/// EarlierPasses new all size // => 0
+/// ```
+typed Value subclass: EarlierPasses
+  field: all :: List(CheckResult) = #()
+
+  /// How long a pass counts, from when the check really ran.
+  class maxAgeMs -> Integer => 86400000
+
+  /// How many are kept of each check, so that one that runs often doesn't push out another.
+  class most -> Integer => 20
+
+  applying: event :: JournalEvent -> EarlierPasses =>
+    base := (self isByAPerson: event) ifTrue: [EarlierPasses new] ifFalse: [self]
+    (event kind =:= #CheckEnded and: [event isOnEntry not]) ifFalse: [^base]
+    base noted: (CheckResult from: event)
+
+  /// The last word about a check on a commit counts: if it failed there later, it has not passed.
+  noted: result :: CheckResult -> EarlierPasses =>
+    others := self.all
+      reject: [:p :: CheckResult | (p isLike: result) and: [p commit =:= result commit]]
+    isUsable := result hasPassed and: [result clean and: [result basis notNil]]
+    kept := isUsable ifTrue: [others add: result] ifFalse: [others]
+    same := kept select: [:p :: CheckResult | p isLike: result]
+    same size <= EarlierPasses most ifTrue: [^self withAll: kept]
+    oldest := same first
+    self withAll: (kept reject: [:p :: CheckResult | p =:= oldest])
+
+  isByAPerson: event :: JournalEvent -> Boolean =>
+    event held > 0 or: [
+      (event data includesKey: "retried")
+        or: [#(#WentBack, #StopEnded, #TokensAllowed) includes: event kind]
+    ]
+
+  /// The pass of `step` on `commit` that still counts at `now`, or nil.
+  of: step :: CheckStep
+      on: commit :: String | Nil
+      basis: basis :: String | Nil
+      at: now :: Integer -> CheckResult | Nil =>
+    (commit isNil or: [basis isNil]) ifTrue: [^nil]
+    self.all
+      detect: [:p :: CheckResult |
+        age := now - (p passedAt ifNil: [0])
+        isSame := p run =:= step command and: [p directory =:= step directory]
+        isSame and: [
+          (p commit =:= commit and: [p basis =:= basis])
+            and: [age >= 0 and: [age < EarlierPasses maxAgeMs]]
+        ]
+      ]
+      ifNone: [nil]

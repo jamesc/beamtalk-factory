@@ -4,13 +4,17 @@
 # Standard Beamtalk project targets.
 # See: https://beamtalk.dev/docs/tooling
 
+# Say so if Beamtalk is a build of 0.12.0 that is too old. Goes once 0.12.0 is released
+_beamtalk:
+    @scripts/check_beamtalk.sh
+
 # Build the project
-build:
+build: _beamtalk
     beamtalk build
     cd live && beamtalk build
 
 # Run the test suite
-test:
+test: _beamtalk
     beamtalk test
     cd live && beamtalk test
 
@@ -19,7 +23,7 @@ kill-rounds rounds="6" tasks="24": build
     python3 scripts/kill_rounds.py {{rounds}} {{tasks}}
 
 # Build the command as cli/willow
-build-cli:
+build-cli: _beamtalk
     cd cli && beamtalk build --escript --entry "FactoryCommand main:" -o willow
 
 # Install the command for this user, as `willow` and as `factory`
@@ -36,8 +40,8 @@ check-containers: build build-cli
     scripts/check_containers.sh cli/willow
 
 # Set up a server in a container with systemd, and do to it what happens to one. Needs docker
-check-server:
-    scripts/check_server.sh
+check-server *args:
+    scripts/check_server.sh {{args}}
 
 # Try to get past the permissions of an agent, with the real CLIs
 check-permissions: build
@@ -55,6 +59,18 @@ check-live:
 check-live-page: build
     node scripts/check_live_page.js
 
+# The same for the home page, with made-up tasks
+check-home-page: build
+    node scripts/check_home_page.js
+
+# See that a phone can be added and gets a message, with stand-ins for Tailscale and the push service
+check-phone-page: build
+    node scripts/check_phone_page.js
+
+# Open the inbox in a browser, with a stand-in for the agent. Needs Playwright.
+check-live-inbox: build
+    node scripts/check_live_inbox.js
+
 # Check formatting
 fmt:
     beamtalk fmt-check
@@ -66,7 +82,7 @@ fmt-fix:
     cd live && beamtalk fmt
 
 # Lint source files
-lint:
+lint: _beamtalk
     beamtalk lint --warnings-as-errors
     cd live && beamtalk lint --warnings-as-errors
 
@@ -90,5 +106,5 @@ publish:
     git push origin --tags
 
 # Run the application
-run:
+run: _beamtalk
     beamtalk run

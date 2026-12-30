@@ -1,0 +1,166 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// SessionLivePage — the newest part of an agent's log, which grows while the agent works.
+///
+/// It reads only what is new in the file, and sends only the entries that changed.
+///
+/// ## Examples
+/// <!-- btskip: needs a running dashboard -->
+/// ```beamtalk
+/// page := SessionLivePage spawnWith: #{#app => app, #id => "t-1", #name => "5f0c…"}
+/// page parts size // => 4
+/// ```
+typed DashboardLivePage subclass: SessionLivePage
+  state: id :: String = ""
+  state: name :: String = ""
+  state: seen :: List(String | List(String)) = #("", "", "", #())
+  state: items :: SessionItems = SessionItems new
+  /// The first item that is shown, the first one of the newest part, and the HTML of each that is
+  /// shown.
+  state: first :: Integer = 1
+  state: newest :: Integer = 1
+  state: drawn :: Dictionary(Integer, String) = #{}
+  /// Up to where the file has been read.
+  state: offset :: Integer = 0
+  state: headAt :: Integer = 0
+  state: run :: String = ""
+  state: navigation :: String = ""
+  state: head :: String = ""
+  /// What the page calls the people and the stages of the task.
+  state: words :: PageWords = PageWords new
+  /// How often the top is still read after the run is over.
+  state: left :: Integer = 2
+
+  /// Milliseconds after which what is above the log is drawn anew.
+  class headMs -> Integer => 5000
+
+  class secretState -> List(Symbol) =>
+    #(#typed, #shownParts, #shownShell, #asked, #seen, #items, #drawn, #navigation, #head)
+
+  class show: view :: TaskView
+      run: run :: RunSummary
+      in: context :: DashboardContext
+      title: title :: String -> HTTPResponse =>
+    name := SessionLinks nameOf: run
+    page := SessionLivePage spawnWith: #{
+      #app => context app,
+      #id => view id,
+      #name => name,
+      #login => context login
+    }
+    frame := PageFrame new: #{#refresh => "/tasks/{view id}/sessions/{name}", #isLive => true}
+    DashboardReply
+      live: (frame page: title body: (LiveDoor element: page token: context token))
+      in: context
+
+  initialize -> Nil => self read
+
+  /// The last entries may come a moment after the journal says that the run is over, so it looks a
+  /// few times more.
+  goesOn -> Boolean => self.left > 0
+
+  read -> Nil =>
+    context := self context
+    now := Time nowMs
+    now - self.headAt >= SessionLivePage headMs ifTrue: [
+      self readHead: context
+      self.headAt := now
+    ]
+    self.run isEmpty ifTrue: [^nil]
+    log := SessionLinks logOf: self.run task: self.id in: context
+    // It was deleted or cut, so it begins anew.
+    log size < self.offset ifTrue: [self startAgain]
+    {entries, next} := log entriesFrom: self.offset
+    self.offset := next
+    entries isEmpty ifFalse: [self add: entries]
+    self.seen := #(
+      self.navigation,
+      self.head,
+      SessionPage waysIn: self.items at: self path,
+      self shown
+    )
+    nil
+
+  /// A page that an earlier build made has no such slot.
+  wordsNow -> PageWords =>
+    (self hasField: #words) ifTrue: [self.words] ifFalse: [PageWords new]
+
+  path -> String => "/tasks/{self.id}/sessions/{self.name}"
+
+  readHead: context :: DashboardContext -> Nil =>
+    self.navigation := (PageFrame of: (Inbox of: context) at: #issues) navigation
+    view := DashboardData task: context id: self.id
+    view isNil ifTrue: [^self gone]
+    links := SessionLinks of: view
+    run := links named: self.name
+    run isNil ifTrue: [^self gone]
+    self.run := run runId
+    self.words := PageWords of: view digest story in: context
+    isNow := SessionPage isNow: run of: links in: view
+    // The same agent may get a later stage too.
+    self.left := view isOpen ifTrue: [2] ifFalse: [self.left - 1]
+    self.head := SessionPage head: run of: view by: links now: isNow
+    nil
+
+  startAgain -> Nil =>
+    self.items := SessionItems new
+    self.drawn := #{}
+    self.first := 1
+    self.newest := 1
+    self.offset := 0
+    nil
+
+  gone -> Nil =>
+    self.run := ""
+    self.left := 0
+    text := "<p class=""problem"">This task no longer exists.</p>"
+    self.seen := #(self.navigation, text, "", #())
+    nil
+
+  /// Two parts are shown, so that what one reads doesn't go away when a new one begins.
+  add: entries :: List(SessionEntry) -> Nil =>
+    items := self.items adding: entries
+    self.items := items
+    starts := items partsFrom: self.newest
+    before := starts size > 1 ifTrue: [starts at: starts size - 1] ifFalse: [self.first]
+    drawn := before =:= self.first
+      ifTrue: [self.drawn]
+      ifFalse: [(self.first to: before - 1) inject: self.drawn into: [:all :n | all removeKey: n]]
+    self.first := before
+    self.newest := starts last
+    changed := items touched asList select: [:n :: Integer | n >= before]
+    // What was the last one that was not allowed has a next one now.
+    allMarked := items notAllowed
+    marked := allMarked select: [:n :: Integer | n >= before]
+    (changed ++ marked) unique do: [:n :: Integer |
+      drawn := drawn
+        at: n
+        put: (SessionPage
+          item: (items items at: n)
+          among: allMarked
+          at: self path
+          for: self wordsNow
+        )
+    ]
+    self.drawn := drawn
+    nil
+
+  shown -> List(String) =>
+    count := self.items count
+    count =:= 0 ifTrue: [^#("<li class=""gone"">There are no entries yet.</li>")]
+    items := (self.first to: count) asList collect: [:n :: Integer | self.drawn at: n]
+    self.first =:= 1 ifTrue: [^items]
+    way := Html link: "{self path}?at={self.first - 1}#e-{self.first - 1}" label: "Earlier entries"
+    #("<li id=""earlier"" class=""gone"">{way}</li>") ++ items
+
+  shell -> List(String) =>
+    #(
+      "",
+      "<main id=""main"" class=""issuepage sessionpage""><p class=""offline"" role=""status"">Not connected. What you see may be out of date.</p><div id=""piece-1"" class=""piece"">",
+      "</div><div id=""piece-2"" class=""piece"">",
+      "</div><div class=""log session"" id=""log"" phx-hook=""Log""><ol tabindex=""0"" aria-label=""What was said and done"">",
+      "</ol><p id=""log-acts"" phx-update=""ignore""><button type=""button"" class=""newest"" hidden>To the newest</button></p></div></main>"
+    )
+
+  parts -> List(String | List(String)) => self.seen

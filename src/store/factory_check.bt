@@ -21,6 +21,9 @@ type FactoryResult = Result(Factory, List(LoadError | ValidationError))
 /// needs an entry in the operator's permissions; see `PushStep`. Without those it is
 /// refused. So is every definition that names a token of those entries as a secret.
 ///
+/// If the permissions say which keys and repositories a definition may name, any other is a
+/// problem too; see `DefinitionNeeds`.
+///
 /// An exit check of a stage is refused as well if the permissions of the stage's worker
 /// don't have its command; see `CheckStep`.
 ///
@@ -76,8 +79,9 @@ typed Object subclass: FactoryCheck
       missing := LoadError path: "factory.yaml" line: nil kind: #missing_file message: why
       ^ExaminedTree new: #{#result => (Result error: #(missing))}
     ]
-    tree := imports addTo: (FactoryLoader read: root)
-    {written, result} := (FactoryResolver resolve: tree) match: [
+    allowed := imports withPermissions: permissions
+    tree := allowed addTo: (FactoryLoader read: root)
+    {written, needs, result} := (FactoryResolver resolve: tree) match: [
       Result ok: factory -> [
         supported := self
           support: factory
@@ -85,16 +89,29 @@ typed Object subclass: FactoryCheck
           registry: registry
           providers: providers
           permissions: permissions
-        plugged := (WorkerPlugins answers: imports permissions: permissions) in: factory from: tree
+        plugged := (WorkerPlugins answers: allowed permissions: permissions) in: factory from: tree
         // All that is wrong at once; and a plugin is fetched while the rest is corrected.
-        errors := (self errorsOf: supported) ++ (self errorsOf: plugged)
-        {factory, errors isEmpty ifTrue: [plugged] ifFalse: [Result error: errors]}
+        named := DefinitionNeeds in: tree of: factory
+        found := plugged match: [
+          Result ok: whole -> named withPluginsOf: whole;
+          Result error: _ -> named
+        ]
+        errors := (self errorsOf: supported) ++ (found problemsWith: permissions)
+          ++ (self errorsOf: plugged)
+        {factory, found, errors isEmpty ifTrue: [plugged] ifFalse: [Result error: errors]}
       ] value;
-      Result error: errors -> {nil, Result error: errors}
+      Result error: errors -> [
+        // While only imports are missing, the keys can be looked at already.
+        others := (errors allSatisfy: [:e | e rule =:= #not_fetched])
+          ifTrue: [(DefinitionNeeds in: tree of: nil) problemsWith: permissions]
+          ifFalse: [#()]
+        {nil, nil, Result error: errors ++ others}
+      ] value
     ]
     ExaminedTree new: #{
       #result => result,
       #resolved => written,
+      #needs => needs,
       #format => (self formatOf: tree),
       #imports => (SkillImports neededBy: tree),
       #extension => (written isNil ifTrue: [nil] ifFalse: [ExtensionUse in: tree of: written])
@@ -103,9 +120,7 @@ typed Object subclass: FactoryCheck
   class formatOf: tree :: FactoryTree -> String | Nil =>
     main := tree at: "factory.yaml"
     main isNil ifTrue: [^nil]
-    data :: Dynamic := main data
-    written := [data at: "schemaVersion" ifAbsent: [nil]] on: Error do: [:_ | nil]
-    written match: [
+    (main data at: "schemaVersion" ifAbsent: [nil]) match: [
       text :: String -> text;
       _ -> nil
     ]
@@ -126,11 +141,13 @@ typed Object subclass: FactoryCheck
       harnessesOf: factory
       tree: tree
       registry: registry
-    ) ++ (self automationsOf: factory tree: tree providers: providers)
+    ) ++ (self duosOf: factory permissions: permissions)
+      ++ (self automationsOf: factory tree: tree providers: providers)
       ++ (self secretsOf: tree tokens: permissions tokenNames)
       ++ (self
         asOne: (self pushesOf: factory permissions: permissions)
           ++ (self checksOf: factory at: blueprint permissions: permissions)
+          ++ (self updatesOf: factory permissions: permissions)
         permissions: permissions
       ) ++ (self pullChecksOf: factory at: blueprint) ++ (self writesOf: factory at: blueprint)
       ++ (self resultsOf: factory at: blueprint)
@@ -172,6 +189,28 @@ typed Object subclass: FactoryCheck
     ]
     (workers ++ automations) unique
 
+  /// What a worker with Duo asks for and can't have. Its plugins are refused by `WorkerPlugins`.
+  class duosOf: factory :: Factory
+      permissions: permissions :: AgentPermissions -> List(ValidationError) =>
+    factory workers flatMap: [:w |
+      harness := w settings harness
+      (harness isNil or: [(DuoRules isFor: harness type) not])
+        ifTrue: [#()]
+        ifFalse: [
+          level := DuoRules objectionTo: (permissions for: w name) worker: w name
+          problems := DuoRules problemsIn: w settings harness: harness
+          ofLevel := level isNil ifTrue: [#()] ifFalse: [#({"harness.type", level})]
+          ofBox := permissions containers isNil
+            ifTrue: [#()]
+            ifFalse: [#({"harness.type", DuoRules notInContainers})]
+          all := problems ++ ofLevel ++ ofBox
+          all collect: [:problem |
+            {field, why} := problem
+            ValidationError path: w path field: field rule: #unsupported message: why
+          ]
+        ]
+    ]
+
   /// `files` are those the harness may be written in, nearest first; when none
   /// writes a type it comes from `workerDefaults`.
   class harness: harness :: Harness | Nil
@@ -200,11 +239,11 @@ typed Object subclass: FactoryCheck
   /// The message holds names from the definition and from no other file.
   class pushesOf: factory :: Factory
       permissions: permissions :: AgentPermissions -> List(ValidationError) =>
-    found := (PushStep
-      problemsIn: factory
-      permissions: permissions
-      forges: (CodeForges with: GitHub new permissions: permissions)
-    ) ++ (TrackerStep problemsIn: factory permissions: permissions)
+    forges := CodeForges with: GitHub new permissions: permissions
+    found := (PushStep problemsIn: factory permissions: permissions forges: forges)
+      ++ (TrackerStep problemsIn: factory permissions: permissions)
+      ++ (LookStep problemsIn: factory permissions: permissions forges: forges)
+      ++ (WaitStep problemsIn: factory)
     found collect: [:pair |
       {worker, why} := pair
       ValidationError path: worker path field: "harness.type" rule: #unsupported message: why
@@ -245,9 +284,17 @@ typed Object subclass: FactoryCheck
       collect: [:w :: Worker | w name]
     self writesIn: blueprint at: written writers: writers
 
-  /// See `ResultRules`.
+  /// See `ResultRules` and `WayRules`.
   class resultsOf: factory :: Factory at: written :: SpecNode -> List(ValidationError) =>
-    (ResultRules problemsIn: factory at: written) collect: [:pair |
+    blueprint := factory blueprint
+    ways := blueprint isNil
+      ifTrue: [#()]
+      ifFalse: [
+        (WayRules problemsIn: blueprint at: written)
+          ++ (ApprovalRules problemsIn: factory at: written)
+          ++ (WaitStep problemsIn: factory at: written)
+      ]
+    (ResultRules problemsIn: factory at: written) ++ ways collect: [:pair |
       {field, why} := pair
       ValidationError path: "factory.yaml" field: field rule: #unsupported message: why
     ]
@@ -283,7 +330,7 @@ typed Object subclass: FactoryCheck
               path: "factory.yaml"
               field: (self own: "exitChecks" of: here)
               rule: #unsupported
-              message: "its worker '{s worker}' is no agent; put the check on a stage of one"
+              message: "its worker '{s worker}' is not an agent; put the check on a stage of one"
           )
         ]
         ifFalse: [#()]
@@ -296,11 +343,17 @@ typed Object subclass: FactoryCheck
   class mergesIn: scope :: Scope at: written :: SpecNode -> List(ValidationError) =>
     scope stages flatMap: [:s :: Stage |
       here := self stage: s name in: written
-      waiting := s gates select: [:g :: GateSpec | g whenMerged notNil]
+      waiting := s gates select: [:g :: GateSpec |
+        g whenMerged notNil or: [(BlueprintCodec whenMainGreenOf: s) notNil]
+      ]
       own := waiting collect: [:g :: GateSpec |
+        asked := (here child: "gates") child: g name
         ValidationError
           path: "factory.yaml"
-          field: (self own: "whenMerged" of: ((here child: "gates") child: g name))
+          field: (s asSoonAs isEmpty
+            ifTrue: [self own: "whenMerged" of: asked]
+            ifFalse: ["{here field}.to"]
+          )
           rule: #unsupported
           message: "no stage has a worker with the harness {PushStep harness}, so there would be no pull request that can be merged"
       ]
@@ -315,7 +368,7 @@ typed Object subclass: FactoryCheck
     scope stages flatMap: [:s :: Stage |
       here := self stage: s name in: written
       why := (pushers includes: s worker)
-        ifTrue: ["its worker '{s worker}' is no agent; put the check on a stage after the push"]
+        ifTrue: ["its worker '{s worker}' is not an agent; put the check on a stage after the push"]
         ifFalse: [
           pushes
             ifTrue: [""]
@@ -323,7 +376,8 @@ typed Object subclass: FactoryCheck
               "no stage has a worker with the harness {PushStep harness}, so there would be no pull request to wait for"
             ]
         ]
-      own := (s pullRequestCheck isNil or: [why isEmpty])
+      waits := s pullRequestCheck notNil or: [s mainPipelineCheck notNil]
+      own := (waits not or: [why isEmpty])
         ifTrue: [#()]
         ifFalse: [
           #(
@@ -340,6 +394,21 @@ typed Object subclass: FactoryCheck
           ifTrue: [#()]
           ifFalse: [self pullChecksIn: inner at: here pushers: pushers pushes: pushes]
         )
+    ]
+
+  /// Whether the service may do each `updateIssue`. That is one problem, however many there are.
+  class updatesOf: factory :: Factory
+      permissions: permissions :: AgentPermissions -> List(ValidationError) =>
+    (TrackerStep updateProblemIn: factory permissions: permissions) match: [
+      why :: String ->
+        #(
+          ValidationError
+            path: "factory.yaml"
+            field: "blueprint.stages"
+            rule: #unsupported
+            message: why
+        );
+      _ -> #()
     ]
 
   /// The commands that the service would run itself; see `CheckStep`.
@@ -367,10 +436,10 @@ typed Object subclass: FactoryCheck
 
   /// Variables that programs rely on, which a secret must not be named after:
   /// also the one that the runner sets, and those that name a file which a shell
-  /// runs first.
+  /// runs first. The key for messages to phones is for the service alone.
   class reservedNames -> List(String) =>
     LocalRunner passedEnvNames
-      ++ #("LOGNAME", "SHELL", "PWD", "GIT_TERMINAL_PROMPT", "ENV", "BASH_ENV")
+      ++ #("LOGNAME", "SHELL", "PWD", "GIT_TERMINAL_PROMPT", "ENV", "BASH_ENV", PhoneKey variable)
 
   /// Looks at the files as written, so an error names the place. A secret is
   /// named in a list `secrets` or a field `secretName`, at any depth.

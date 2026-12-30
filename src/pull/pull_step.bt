@@ -6,10 +6,12 @@
 /// Each was pushed by a stage of the service's own, whose `PushStep` says with which token and what
 /// else the operator allows. So nothing is asked or written that the permissions no longer allow.
 typed Value subclass: PullStep
-  field: visits :: List(PullVisit)
+  field: visits :: List(PullVisit | MainVisit)
   /// When the wait began, and when it ends without an answer, in milliseconds.
   field: since :: Integer
   field: deadline :: Integer
+  /// The same for each of several entries with `waitFor`; see `PullCriterion`.
+  field: ends :: List(Integer) = #()
   /// The shortest and the longest time between two questions.
   field: leastMs :: Integer = 60000
   field: mostMs :: Integer = 900000
@@ -20,17 +22,31 @@ typed Value subclass: PullStep
       since: since :: Integer
       settings: settings :: FactorySettings
       stepOf: stepOf :: Block -> Result(PullStep, String) =>
-    visits :: List(PullVisit) := #()
+    visits :: List(PullVisit | MainVisit) := #()
+    isMain := x isMain
     x pulls do: [:pull :: PushedPull |
       (stepOf value: pull worker) match: [
-        Result ok: push ->
-          visits := visits add: (PullVisit new: #{
+        Result ok: push when: [isMain] ->
+          visits := visits add: (MainVisit new: #{
+            #push => push,
+            #pull => pull,
+            #since => since,
+            #settleMs => settings mainSettleMs
+          }
+          );
+        Result ok: push -> visits := visits
+          add: (PullVisit new: #{
             #push => push,
             #pull => pull,
             #handed => x handed,
-            #since => since,
+            // Then a first check has to begin once more.
+            #since => (x updatedAt ifNil: [since]),
             #settleMs => settings pullSettleMs,
-            #next => x next
+            #next => x next,
+            #waitFor => x waitFor,
+            #criteria => x criteria,
+            #mayUpdate => (x update notNil and: [push asks not]),
+            #refused => (self refusedIn: x of: pull)
           }
           );
         Result error: why -> ^Result error: why;
@@ -39,24 +55,51 @@ typed Value subclass: PullStep
       ]
     ]
     least := settings mergeCheckMs
+    ends := x criteria collect: [:c :: PullCriterion | since + c untilMs]
     Result ok: (PullStep new: #{
+      #ends => ends,
       #visits => visits,
       #since => since,
-      #deadline => since + x timeoutMs,
+      #deadline => (ends isEmpty ifTrue: [since + x timeoutMs] ifFalse: [ends last]),
       #leastMs => least,
       #mostMs => least * 15
     }
     )
 
+  class refusedIn: x :: AwaitPull of: pull :: PushedPull -> PullUpdate | Nil =>
+    x refused match: [
+      update :: PullUpdate -> update url =:= pull url ifTrue: [update] ifFalse: [nil];
+      _ -> nil
+    ]
+
+  /// Longer than anybody waits.
+  class tenYearsMs -> Integer => 10 * 365 * 86400000
+
   /// That only looks. `handsOver` as in `PullVisit`.
   reading: handsOver :: Boolean -> PullStep =>
-    self withVisits: (self.visits
-      collect: [:v :: PullVisit | v withMayWrite: false |> withHandsOver: handsOver]
-    )
+    self
+      withVisits: (self.visits collect: [:v |
+        v match: [
+          p :: PullVisit -> p withMayWrite: false |> withHandsOver: handsOver;
+          _ -> v
+        ]
+      ]
+      )
+
+  /// That waits until the main branch is green again, however long that takes.
+  untilGreen -> PullStep =>
+    self withDeadline: self.since + PullStep tenYearsMs
+      |> withVisits: (self.visits collect: [:v |
+        v match: [
+          m :: MainVisit -> m withNewest: true;
+          _ -> v
+        ]
+      ]
+      )
 
   /// What a look at all of them finds, and itself with what it knows for the next one.
   look -> Tuple(PullVerdict, PullStep) =>
-    looks := self.visits collect: [:v :: PullVisit | v look]
+    looks := self.visits collect: [:v | v look]
     after := looks collect: [:pair |
       {_, visit} := pair
       visit
@@ -67,8 +110,13 @@ typed Value subclass: PullStep
     ]
     {PullVerdict of: verdicts, self withVisits: after}
 
-  urls -> String =>
-    (self.visits collect: [:v :: PullVisit | v pull url]) join: ", "
+  /// Until when it waits for what the entry with this number is about; 0 if there is only one.
+  deadlineOf: criterion :: Integer -> Integer =>
+    (criterion between: 1 and: self.ends size)
+      ifTrue: [self.ends at: criterion]
+      ifFalse: [self.deadline]
+
+  urls -> String => (self.visits collect: [:v | v pull url]) join: ", "
 
   /// How long to wait if nothing has changed for `quiet` ms: the longer, the more. If checks run,
   /// a person waits for them, and it is never long. What GitHub has said already and still holds

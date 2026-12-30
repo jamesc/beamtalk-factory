@@ -18,6 +18,19 @@ typed Object subclass: BlueprintCodec
   class hasExitChecks: data :: JsonValue -> Boolean =>
     self has: "exitChecks" in: data
 
+  /// Whether it has one that the service makes itself, such as `issue`. It looks wherever a check
+  /// can stand, also where a definition can't have such a one.
+  class hasOwnChecks: data :: JsonValue -> Boolean =>
+    #("issue", "commits") anySatisfy: [:key |
+      self
+        has: key
+        in: data
+        through: #(
+          "stages", "scope", "entryChecks", "exitChecks", "result", "verdicts", "checks",
+          "pullRequestCheck", "updateBranch", "steps"
+        )
+    ]
+
   /// The same for the checks on entering.
   class hasEntryChecks: data :: JsonValue -> Boolean =>
     self has: "entryChecks" in: data
@@ -29,20 +42,88 @@ typed Object subclass: BlueprintCodec
   /// The same for the form in which a stage says that it is done.
   class hasResult: data :: JsonValue -> Boolean => self has: "result" in: data
 
+  /// Whether it has something that a build which reads results only in a table takes for something
+  /// else: a way that several answers open, findings that a result with a name of its own gives
+  /// back, or a text.
+  class needsWays: data :: JsonValue -> Boolean =>
+    data match: [
+      d :: Dictionary ->
+        (d includesKey: "onlyAfter") or: [
+          (d includesKey: "returnsFindings") or: [
+            (d includesKey: "waitFor") or: [
+              (d at: "gives" ifAbsent: [nil]) =:= "text" or: [
+                #("stages", "scope", "result", "verdicts", "pullRequestCheck")
+                  anySatisfy: [:key | self needsWays: (d at: key ifAbsent: [nil])]
+              ]
+            ]
+          ]
+        ];
+      l :: List -> l anySatisfy: [:each :: JsonValue | self needsWays: each];
+      _ -> false
+    ]
+
+  /// Whether a person has to approve something. An older build would go on without that.
+  class hasApprovals: data :: JsonValue -> Boolean =>
+    self has: "approvals" in: data
+
+  /// Whether it goes on after the merge: the service waits for the main branch, or takes back a
+  /// question once that is green.
+  class hasMain: data :: JsonValue -> Boolean =>
+    (self has: "mainPipelineCheck" in: data) or: [self has: "whenMainGreen" in: data]
+
+  /// Whether a way of it starts another task.
+  class startsTasks: data :: JsonValue -> Boolean =>
+    self has: "startTask" in: data through: #("stages", "scope", "result", "verdicts")
+
+  /// Whether the service merges the target branch of the pull request by itself. An older build
+  /// would leave that to an agent, and doesn't know the record of it.
+  class updatesBranch: data :: JsonValue -> Boolean =>
+    self
+      has: "updateBranch"
+      in: data
+      through: #("stages", "scope", "pullRequestCheck", "result", "verdicts")
+
+  /// Whether a stage waits for things at the pull request in turn, or for what only the host's own
+  /// rules say.
+  class hasCriteria: data :: JsonValue -> Boolean =>
+    data match: [
+      d :: Dictionary -> [
+        waits := (d at: "waitFor" ifAbsent: [nil]) match: [
+          l :: List -> l;
+          _ -> #()
+        ]
+        (d includesKey: "steps") or: [
+          (#("host-approvals", "host-rules") anySatisfy: [:c | waits includes: c]) or: [
+            #("stages", "scope", "pullRequestCheck", "result", "verdicts")
+              anySatisfy: [:key | self hasCriteria: (d at: key ifAbsent: [nil])]
+          ]
+        ]
+      ] value;
+      l :: List -> l anySatisfy: [:each :: JsonValue | self hasCriteria: each];
+      _ -> false
+    ]
+
+  /// `scope` as a new task gets it: what the service does by itself is in it as stages and gates.
+  class encodeNew: scope :: Scope -> Dictionary =>
+    self encode: (IssueSteps into: (Approvals into: scope))
+
   class has: key :: String in: data :: JsonValue -> Boolean =>
+    self has: key in: data through: #("stages", "scope", "gates")
+
+  class has: key :: String in: data :: JsonValue through: inside :: List(String) -> Boolean =>
     data match: [
       d :: Dictionary ->
         (d includesKey: key) or: [
-          (self has: key in: (d at: "stages" ifAbsent: [nil]))
-            or: [self has: key in: (d at: "scope" ifAbsent: [nil])]
+          inside
+            anySatisfy: [:inner | self has: key in: (d at: inner ifAbsent: [nil]) through: inside]
         ];
-      l :: List -> l anySatisfy: [:each :: JsonValue | self has: key in: each];
+      l :: List -> l anySatisfy: [:each :: JsonValue | self has: key in: each through: inside];
       _ -> false
     ]
 
   class encodeStage: s :: Stage -> Dictionary =>
     inner := s scope
-    base := #{
+    base :: Dictionary := #{
       "name" => s name,
       "displayName" => s displayName,
       "description" => s description,
@@ -65,21 +146,35 @@ typed Object subclass: BlueprintCodec
         at: "issueWrite"
         put: #{"proposal" => write proposal, "duplicate" => write duplicate, "plan" => write plan}
     ]
+    main := s mainPipelineCheck
+    main isNil ifFalse: [
+      base := base
+        at: "mainPipelineCheck"
+        put: #{"otherwise" => main otherwise, "timeoutMs" => main timeoutMs}
+    ]
+    green := self whenMainGreenOf: s
+    green isNil ifFalse: [base := base at: "whenMainGreen" put: green]
+    s approvals isNil ifFalse: [base := base at: "approvals" put: s approvals]
     entry := self entryChecksOf: s
     entry isEmpty ifFalse: [base := base at: "entryChecks" put: (self encodeChecks: entry)]
     s exitChecks isEmpty ifTrue: [^base]
     base at: "exitChecks" put: (self encodeChecks: s exitChecks)
 
+  /// Where the work goes without an answer once the main branch is green again, or nil. That it was
+  /// merged stands at the gates, see `whenMergedOf:`.
+  class whenMainGreenOf: s :: Stage -> String | Nil =>
+    s asSoonAs at: MainPipelineCheck condition ifAbsent: [nil]
+
   class encodeResult: r :: StageResult -> Dictionary =>
     #{
       "gives" => r gives,
       "ask" => r ask,
-      "verdicts" => (r verdicts collect: [:v :: StageVerdict | self encodeVerdict: v])
+      "verdicts" => (r verdicts collect: [:v :: StageVerdict | self encodeVerdict: v of: r])
     }
 
-  class encodeVerdict: v :: StageVerdict -> Dictionary =>
+  class encodeVerdict: v :: StageVerdict of: r :: StageResult -> Dictionary =>
     pull := v pullRequestCheck
-    #{
+    base :: Dictionary := #{
       "name" => v name,
       "stage" => v stage,
       "gate" => v gate,
@@ -88,16 +183,64 @@ typed Object subclass: BlueprintCodec
       "checks" => (self encodeChecks: v checks),
       "pullRequestCheck" => (pull isNil ifTrue: [nil] ifFalse: [self encodePullCheck: pull])
     }
+    // What only the newer form can say, see `needsWays:`.
+    v onlyAfter size > 1 ifTrue: [base := base at: "onlyAfter" put: v onlyAfter]
+    v startTask isNil ifFalse: [base := base at: "startTask" put: v startTask]
+    returns := r gives =:= "findings" and: [ResultWays returnsFindings: v among: r verdicts]
+    byName := self returnsByName: v name of: r gives
+    returns =:= byName ifFalse: [base := base at: "returnsFindings" put: returns]
+    base
 
   class encodePullCheck: pull :: PullRequestCheck -> Dictionary =>
     base :: Dictionary := #{"otherwise" => pull otherwise, "timeoutMs" => pull timeoutMs}
+    // An older build would wait for all of them.
+    pull waitFor sort =:= PullRequestCheck conditions sort
+      ifFalse: [base := base at: "waitFor" put: pull waitFor]
+    pull updateBranch match: [
+      update :: ExitCheck -> base := base at: "updateBranch" put: (self encodeCheck: update);
+      _ -> nil
+    ]
+    pull steps isEmpty ifFalse: [
+      base := base
+        at: "steps"
+        put: (pull steps collect: [:s :: PullRequestCheck | self encodePullCheck: s])
+    ]
     way := pull whenMerged
     way isNil ifTrue: [base] ifFalse: [base at: "whenMerged" put: way]
 
   class encodeChecks: checks :: List(ExitCheck) -> List(Dictionary) =>
-    checks collect: [:c :: ExitCheck | #{"run" => c run, "in" => c in, "timeoutMs" => c timeoutMs}]
+    checks collect: [:c :: ExitCheck | self encodeCheck: c]
+
+  class encodeCheck: c :: ExitCheck -> Dictionary =>
+    base :: Dictionary := #{"run" => c run, "in" => c in, "timeoutMs" => c timeoutMs}
+    issue := c issue
+    commits := c commits
+    issue isNil ifFalse: [
+      base := base
+        at: "issue"
+        put: #{"labels" => issue labels, "priority" => issue priority, "assignee" => issue assignee}
+    ]
+    commits isNil ifFalse: [
+      base := base
+        at: "commits"
+        put: #{"rules" => commits rules, "types" => commits types, "scopes" => commits scopes}
+    ]
+    base
 
   class entryChecksOf: s :: Stage -> List(ExitCheck) => s entryChecks
+
+  /// How the stage waits for the pull request, for all of its results or for some.
+  class pullChecksOf: s :: Stage -> List(PullRequestCheck) =>
+    ofResults := s result match: [
+      r :: StageResult -> r verdicts collect: [:v :: StageVerdict | v pullRequestCheck];
+      _ -> #()
+    ]
+    (#(s pullRequestCheck) ++ ofResults) flatMap: [:each |
+      each match: [
+        p :: PullRequestCheck -> #(p);
+        _ -> #()
+      ]
+    ]
 
   /// The form in which `s` says that it is done, or nil if its way on is chosen from its text.
   class resultOf: s :: Stage -> StageResult | Nil => s result
@@ -117,7 +260,11 @@ typed Object subclass: BlueprintCodec
     answers := self answersOf: g
     answers isEmpty ifFalse: [base := base at: "answers" put: answers]
     way := self whenMergedOf: g
-    way isNil ifTrue: [base] ifFalse: [base at: "whenMerged" put: way]
+    way isNil ifFalse: [base := base at: "whenMerged" put: way]
+    count := g approvals
+    count isNil ifTrue: [^base]
+    base := base at: "approvals" put: count
+    g yesIs isNil ifTrue: [base] ifFalse: [base at: "yesIs" put: g yesIs]
 
   /// The answers that `g` names.
   class answersOf: g :: GateSpec -> List(String) => g answers
@@ -166,12 +313,22 @@ typed Object subclass: BlueprintCodec
       #prompt => prompt,
       #scope => (inner isNil ifTrue: [nil] ifFalse: [self scopeFrom: inner]),
       #gates => gates,
+      #approvals => (self countIn: d),
       #to => ways,
       #entryChecks => (self checksFrom: "entryChecks" in: d),
       #exitChecks => (self checksFrom: "exitChecks" in: d),
       #pullRequestCheck => ((d includesKey: "pullRequestCheck")
         ifTrue: [self pullCheckFrom: (d at: "pullRequestCheck")]
         ifFalse: [nil]
+      ),
+      #mainPipelineCheck => ((d includesKey: "mainPipelineCheck")
+        ifTrue: [self mainCheckFrom: (d at: "mainPipelineCheck")]
+        ifFalse: [nil]
+      ),
+      #asSoonAs => ((self optional: "whenMainGreen" in: d) match: [
+        way :: String -> #{MainPipelineCheck condition => way};
+        _ -> #{}
+      ]
       ),
       #issueWrite => ((d includesKey: "issueWrite")
         ifTrue: [self issueWriteFrom: (d at: "issueWrite")]
@@ -193,7 +350,9 @@ typed Object subclass: BlueprintCodec
       ways: ways :: List(String)
       gates: gates :: List(String) -> StageResult =>
     d := self map: data
-    verdicts := (self list: "verdicts" in: d) collect: [:v :: JsonValue | self verdictFrom: v]
+    gives := self optional: "gives" in: d
+    verdicts := (self list: "verdicts" in: d)
+      collect: [:v :: JsonValue | self verdictFrom: v of: gives]
     verdicts isEmpty ifTrue: [self fail: "a result has no verdict"]
     verdicts do: [:v :: StageVerdict |
       leads := {v stage, v gate} match: [
@@ -201,34 +360,69 @@ typed Object subclass: BlueprintCodec
         {nil, gate :: String} -> gates includes: gate;
         _ -> false
       ]
-      after := v after
-      (leads and: [after isNil or: [gates includes: after]])
+      (leads and: [v onlyAfter allSatisfy: [:g :: String | gates includes: g]])
         ifFalse: [self fail: "a verdict leads nowhere"]
     ]
-    StageResult
-      gives: (self optional: "gives" in: d)
-      verdicts: verdicts
-      ask: (self optional: "ask" in: d)
+    StageResult gives: gives verdicts: verdicts ask: (self optional: "ask" in: d)
 
-  class verdictFrom: data :: JsonValue -> StageVerdict =>
+  class verdictFrom: data :: JsonValue of: gives :: String | Nil -> StageVerdict =>
     d := self map: data
+    name := self text: "name" in: d
+    after := self optional: "after" in: d
+    several := (d includesKey: "onlyAfter")
+      ifTrue: [self textsIn: d at: "onlyAfter"]
+      ifFalse: [after isNil ifTrue: [#()] ifFalse: [#(after)]]
     pull := d at: "pullRequestCheck" ifAbsent: [nil]
     StageVerdict new: #{
-      #name => (self text: "name" in: d),
+      #name => name,
       #stage => (self optional: "stage" in: d),
       #gate => (self optional: "gate" in: d),
       #when => (self optional: "when" in: d),
-      #after => (self optional: "after" in: d),
+      #after => after,
+      #onlyAfter => several,
+      #startTask => (self optional: "startTask" in: d),
+      #returnsFindings => ((d at: "returnsFindings" ifAbsent: [self returnsByName: name of: gives]
+      ) =:= true
+      ),
       #checks => (self checksFrom: "checks" in: d),
       #pullRequestCheck => (pull isNil ifTrue: [nil] ifFalse: [self pullCheckFrom: pull])
     }
 
+  /// As it is where nothing else says it.
+  class returnsByName: name :: String of: gives :: String | Nil -> Boolean =>
+    gives =:= "findings" and: [name =:= ResultWays mending]
+
   class pullCheckFrom: data :: JsonValue -> PullRequestCheck =>
     d := self map: data
-    PullRequestCheck
+    base := PullRequestCheck
       otherwise: (self optional: "otherwise" in: d)
       timeoutMs: (self limitIn: d)
       whenMerged: (self optional: "whenMerged" in: d)
+    own := (d includesKey: "updateBranch")
+      ifTrue: [base withUpdateBranch: (self checkFrom: (d at: "updateBranch"))]
+      ifFalse: [base]
+    check := (d includesKey: "steps")
+      ifTrue: [own withSteps: (self stepsFrom: (self list: "steps" in: d))]
+      ifFalse: [own]
+    (d includesKey: "waitFor") ifFalse: [^check]
+    waits := self list: "waitFor" in: d
+    known := PullRequestCheck all select: [:c :: String | waits includes: c]
+    (waits isEmpty or: [known size < waits size])
+      ifTrue: [self fail: "what a stage waits for is empty, unknown or there twice"]
+    check withWaitFor: known
+
+  /// Each condition is in one of them only, and one may have the update.
+  class stepsFrom: all :: List(JsonValue) -> List(PullRequestCheck) =>
+    steps := all collect: [:s :: JsonValue | self pullCheckFrom: s]
+    waits := steps flatMap: [:s :: PullRequestCheck | s waitFor]
+    updates := steps select: [:s :: PullRequestCheck | s updateBranch notNil]
+    (waits unique size < waits size or: [updates size > 1])
+      ifTrue: [self fail: "two steps wait for the same or both update the branch"]
+    steps
+
+  class mainCheckFrom: data :: JsonValue -> MainPipelineCheck =>
+    d := self map: data
+    MainPipelineCheck otherwise: (self optional: "otherwise" in: d) timeoutMs: (self limitIn: d)
 
   class issueWriteFrom: data :: JsonValue -> IssueWrite =>
     d := self map: data
@@ -243,6 +437,22 @@ typed Object subclass: BlueprintCodec
 
   class checkFrom: data :: JsonValue -> ExitCheck =>
     d := self map: data
+    (d includesKey: "issue") ifTrue: [
+      i := self map: (d at: "issue")
+      ^ExitCheck issue: (IssueCheck
+        labels: (self textsIn: i at: "labels")
+        priority: (self isTrue: "priority" in: i)
+        assignee: (self isTrue: "assignee" in: i)
+      )
+    ]
+    (d includesKey: "commits") ifTrue: [
+      c := self map: (d at: "commits")
+      ^ExitCheck commits: (CommitsCheck
+        rules: (self textsIn: c at: "rules")
+        types: (self optionalTexts: "types" in: c)
+        scopes: (self optionalTexts: "scopes" in: c)
+      )
+    ]
     ExitCheck
       run: (self text: "run" in: d)
       in: (self optional: "in" in: d)
@@ -257,20 +467,33 @@ typed Object subclass: BlueprintCodec
 
   class gateFrom: data :: JsonValue -> GateSpec =>
     d := self map: data
-    GateSpec
-      name: (self text: "name" in: d)
-      when: (self optional: "when" in: d)
-      prompt: (self text: "prompt" in: d)
-      outputs: (self text: "outputs" in: d)
-      answers: (self answersIn: d)
-      whenMerged: (self optional: "whenMerged" in: d)
+    GateSpec new: #{
+      #name => (self text: "name" in: d),
+      #when => (self optional: "when" in: d),
+      #prompt => (self text: "prompt" in: d),
+      #outputs => (self text: "outputs" in: d),
+      #answers => (self answersIn: d),
+      #whenMerged => (self optional: "whenMerged" in: d),
+      #approvals => (self countIn: d),
+      #yesIs => (self optional: "yesIs" in: d)
+    }
+
+  /// How many people have to approve, or nil.
+  class countIn: d :: Dictionary -> Integer | Nil =>
+    (d at: "approvals" ifAbsent: [nil]) match: [
+      n :: Integer when: [n >= 1] -> n;
+      nil -> nil;
+      _ -> self fail: "'approvals' is not a whole number of at least 1"
+    ]
 
   class answersIn: d :: Dictionary -> List(String) =>
-    (d includesKey: "answers") ifFalse: [^#()]
-    (self list: "answers" in: d) collect: [:a :: JsonValue |
-      a match: [
+    (d includesKey: "answers") ifTrue: [self textsIn: d at: "answers"] ifFalse: [#()]
+
+  class textsIn: d :: Dictionary at: key :: String -> List(String) =>
+    (self list: key in: d) collect: [:each :: JsonValue |
+      each match: [
         s :: String -> s;
-        _ -> self fail: "an answer of a gate is not text"
+        _ -> self fail: "an entry of '{key}' is not text"
       ]
     ]
 
@@ -281,6 +504,12 @@ typed Object subclass: BlueprintCodec
     ]
     edges isEmpty ifTrue: [self fail: "'{key}' has no edge"]
     edges
+
+  class isTrue: key :: String in: map :: Dictionary -> Boolean =>
+    (map at: key ifAbsent: [false]) match: [
+      b :: Boolean -> b;
+      _ -> self fail: "'{key}' is neither true nor false"
+    ]
 
   class map: value :: JsonValue -> Dictionary =>
     value match: [
@@ -296,6 +525,9 @@ typed Object subclass: BlueprintCodec
 
   class optional: key :: String in: d :: Dictionary -> String | Nil =>
     (d at: key ifAbsent: [nil]) isNil ifTrue: [nil] ifFalse: [self text: key in: d]
+
+  class optionalTexts: key :: String in: d :: Dictionary -> List(String) | Nil =>
+    (d at: key ifAbsent: [nil]) isNil ifTrue: [nil] ifFalse: [self textsIn: d at: key]
 
   class list: key :: String in: d :: Dictionary -> List =>
     (d at: key ifAbsent: [nil]) match: [

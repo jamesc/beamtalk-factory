@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// Runs exit checks for real, in a workspace made by hand.
-NodeTestCase subclass: CheckJobTest
-  field: tmpDir :: String = ""
-  field: owner = nil
+CheckJobCase subclass: CheckJobTest
 
   class testTimeouts =>
     #{
@@ -12,34 +10,6 @@ NodeTestCase subclass: CheckJobTest
       #testACancelEndsWhatLeftTheGroup => 60000,
       #testADeadTaskEndsItsCheck => 60000
     }
-
-  setUp =>
-    self.tmpDir := (File absolutePath: "target/bt-test-tmp/check-" ++ (Uuid v4) asString) unwrap
-    File mkdirAll: self clone
-    self script: "ok" does: "echo fine"
-    File writeAll: self clone ++ "/.gitignore" contents: "/ignored\n"
-    git := TestGit
-      sh: "git init --quiet && git config user.email t@example.com && git config user.name t && git add . && git commit --quiet -m one"
-      in: self clone
-      root: self.tmpDir ++ "/git"
-    self assert: git succeeded
-    self.owner := Holder spawn
-    self
-
-  tearDown =>
-    [self.owner kill] on: Error do: [:_ | nil]
-    CheckProcesses end: (self step: "x") mark
-    File deleteAll: self.tmpDir
-    self
-
-  workspace => self.tmpDir ++ "/ws/t-1"
-
-  clone => self workspace ++ "/app"
-
-  script: name does: body =>
-    path := "{self clone}/{name}"
-    File writeAll: path contents: "#!/bin/sh\n{body}\n"
-    (File setMode: path mode: 8r755) unwrap
 
   /// Not even if the check itself, which an agent may have written, sets them.
   testNoProgramThatTheCloneNamesIsRun =>
@@ -58,47 +28,6 @@ NodeTestCase subclass: CheckJobTest
     ) succeeded
     self assert: (File exists: ran ++ "-ran")
 
-  /// As `script:does:`, and committed.
-  committed: name does: body =>
-    self script: name does: body
-    self assert: (TestGit
-      sh: "git add . && git commit --quiet -m more"
-      in: self clone
-      root: self.tmpDir ++ "/git"
-    ) succeeded
-
-  spec: more =>
-    RunSpec new: (#{
-      #runId => "",
-      #worker => "coder",
-      #harnessType => "x",
-      #root => self.tmpDir ++ "/ws",
-      #workspaceKey => "t-1",
-      #leaseTimeoutMs => 300
-    } merge: more
-    )
-
-  step: command => self step: command spec: #{} secrets: #()
-
-  step: command spec: more secrets: secrets =>
-    CheckStep command: command in: "app" spec: (self spec: more) secrets: secrets
-
-  /// What the job answers, from a process that is not killed with it.
-  outcomeOf: step => CheckJob spawn run: step owner: self.owner
-
-  resultOf: step =>
-    (self outcomeOf: step) match: [
-      {#done, result} -> result;
-      other -> self fail: other printString
-    ]
-
-  waitFor: condition =>
-    200 timesRepeat: [condition value ifFalse: [Timer sleep: 50]]
-    self assert: condition value
-
-  head =>
-    (TestGit sh: "git rev-parse HEAD" in: self clone root: self.tmpDir ++ "/git") output trim
-
   /// The command, and what is ended before and after it. Git is the service's own.
   testACheckRunsWhereTheWorkerDoes =>
     noted := NotedPrograms file: self.tmpDir ++ "/noted"
@@ -106,11 +35,100 @@ NodeTestCase subclass: CheckJobTest
     self assert: result hasPassed
     self assert: noted lines equals: #("stop", "start with a label: ./ok ", "stop")
 
+  testACheckHasTheLowPriorityOfItsRun =>
+    self committed: "prio" does: "nice"
+    result := self resultOf: (self step: "./prio" spec: #{#nice => 7} secrets: #())
+    own := (OS run: "nice") trim asInteger
+    self assert: result output trim equals: "{(own + 7) min: 19}"
+
   /// It says which task a process belongs to, and a check could print it.
   testTheLabelIsMasked =>
     self committed: "env" does: "env | grep FACTORY_CHECK"
     result := self resultOf: (self step: "./env")
     self assert: result output equals: "FACTORY_CHECK=***"
+
+  // --- What has passed before ---
+  testWhatPassedOnThisCommitDoesNotRunAgain =>
+    step := self noting: ""
+    first := self resultOf: step
+    self assert: first basis notNil
+    self assert: first why equals: nil
+    passes := self after: first
+    second := self resultOf: (step withPasses: passes)
+    self assert: self runs equals: 1
+    self assert: second hasPassed
+    self assert: second why equals: "passed on this commit before"
+    self assert: second clean
+    self assert: second commit equals: first commit
+    self assert: second ms equals: 0
+    // The age is that of the real run.
+    self assert: second passedAt equals: first passedAt
+    // Through the journal, and once more.
+    event := second eventIn: "build"
+    again := EarlierPasses new applying: event
+    self assert: (self resultOf: (step withPasses: again)) basis equals: first basis
+    self assert: self runs equals: 1
+
+  runsAgain: step for: why =>
+    before := self runs
+    result := self resultOf: step
+    self assert: {why, self runs} equals: {why, before + 1}
+    self assert: result why equals: nil
+
+  /// Each of these could make another run find something else.
+  testWhateverMayMatterMakesItRunAgain =>
+    step := self noting: ""
+    first := self resultOf: step
+    passes := self after: first
+    known := step withPasses: passes
+    self runsAgain: (known withDefinition: "v2") for: "a newer definition"
+    self runsAgain: (known withDefinition: nil) for: "an unknown definition"
+    self runsAgain: (known withTimeoutMs: 5000) for: "another time limit"
+    self runsAgain: (known withCommand: "./ci --all") for: "another command"
+    old := first withPassedAt: Time nowMs - EarlierPasses maxAgeMs
+    self runsAgain: (step withPasses: (self after: old)) for: "it is long ago"
+    self git: "git update-ref refs/remotes/origin/main HEAD"
+    self runsAgain: known for: "another base"
+    self git: "git update-ref -d refs/remotes/origin/main"
+    self git: "echo x > new"
+    self runsAgain: known for: "a new file"
+    self git: "rm new"
+    self git: "git update-index --assume-unchanged ok"
+    self runsAgain: known for: "a file that git doesn't look at"
+    self git: "git update-index --no-assume-unchanged ok"
+    // All is as it was.
+    self assert: (self resultOf: known) why equals: "passed on this commit before"
+    self git: "git commit --quiet --allow-empty -m other"
+    self runsAgain: known for: "another commit"
+
+  /// In a container the image says what the tools are.
+  testTheToolsOfAContainerAreThoseOfItsImage =>
+    programs := ContainerPrograms data: "/d" box: nil podman: Podman new diskEvery: 20
+    spec := self spec: #{#programs => programs}
+    self assert: (CheckBasis toolsOf: spec) equals: nil
+    boxed := programs withBox: (ContainerBox new: #{
+      #root => "/w",
+      #key => "t-1",
+      #mark => "m",
+      #image => "sha256:1"
+    }
+    )
+    self assert: (CheckBasis toolsOf: (spec withPrograms: boxed)) equals: "sha256:1"
+
+  /// What it compared with was that of the moment.
+  testACheckThatFetchesAlwaysRuns =>
+    first := self resultOf: (self noting: "; git fetch --quiet . HEAD")
+    self assert: first hasPassed
+    self assert: first clean
+    self assert: first basis equals: nil
+
+  testOnlyACleanPassIsKept =>
+    failed := self resultOf: (self noting: "; exit 1")
+    self assert: failed basis equals: nil
+    self assert: (self after: failed) all size equals: 0
+    messy := self resultOf: (self noting: "; echo x >> ok")
+    self assert: messy hasPassed
+    self assert: messy basis equals: nil
 
   // --- What came of it ---
   testACheckThatPasses =>
@@ -233,7 +251,7 @@ NodeTestCase subclass: CheckJobTest
     step := (self step: "./slow") withTimeoutMs: 1000
     result := self resultOf: step
     self assert: result result equals: #notRun
-    self assert: result why equals: "it took longer than 1s and was stopped"
+    self assert: result why equals: "it took longer than 1 s and was stopped"
     self assert: result output equals: "begun"
     self assert: result exitStatus equals: nil
     self assert: (CheckProcesses with: step mark) equals: #()
@@ -347,7 +365,7 @@ NodeTestCase subclass: CheckJobTest
   testTimesForPeople =>
     self
       assert: (#(7200000, 5400000, 45000, 1500) collect: [:ms | CheckStep timeText: ms])
-      equals: #("2h", "90m", "45s", "1500 ms")
+      equals: #("2 h", "90 min", "45 s", "1500 ms")
 
   // --- Looking on ---
 

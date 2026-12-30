@@ -6,7 +6,8 @@
 /// `result` is one of:
 ///
 /// - `#passed`: the command ended with status 0.
-/// - `#failed`: it ended with another one.
+/// - `#failed`: it ended with another one. For a check of the service's own, `why` says what is
+///   wrong, and `output` the same for the agent.
 /// - `#notRun`: it could not run to its end, for the reason in `why`. That says
 ///   nothing about the work, so it is no failure.
 ///
@@ -14,6 +15,9 @@
 /// checked out, or nil if nobody knows. `clean` says that the check was about that
 /// commit and nothing else: there were no other changes before, none in the files of
 /// the commit after, and the commit is still the same.
+///
+/// One that passed on this commit before didn't run again, see `EarlierPasses`. It is `#passed`
+/// with `earlierText` in `why`, and has the `passedAt` of the real run.
 typed Value subclass: CheckResult
   /// The command, and the directory of the clone it ran in.
   field: run :: String = ""
@@ -22,10 +26,16 @@ typed Value subclass: CheckResult
   field: exitStatus :: Integer | Nil = nil
   field: why :: String | Nil = nil
   field: output :: String = ""
+  /// What a person has to do before it can pass, for a check of the service's own that says it.
+  field: todo :: String | Nil = nil
   field: ms :: Integer = 0
   field: commit :: String | Nil = nil
   field: clean :: Boolean = false
   field: entry :: Boolean = false
+  /// What it stood on when it passed, or nil if that can't be told, see `CheckBasis`.
+  field: basis :: String | Nil = nil
+  /// With `basis`, when it really ran, in milliseconds.
+  field: passedAt :: Integer | Nil = nil
 
   /// How much of the output is kept.
   class outputLimit -> Integer => 10000
@@ -38,6 +48,9 @@ typed Value subclass: CheckResult
       ifFalse: ["[... earlier output omitted]\n" ++ (text drop: text size - limit)]
 
   class notRun: why :: String -> CheckResult => self new: #{#why => why}
+
+  /// What a person reads in place of `passed` if it didn't run again.
+  class earlierText -> String => "passed on this commit before"
 
   /// The one in a `CheckEnded`.
   class from: event :: JournalEvent -> CheckResult =>
@@ -54,36 +67,71 @@ typed Value subclass: CheckResult
       #exitStatus => (d at: "exitStatus" ifAbsent: [nil]),
       #why => (d at: "why" ifAbsent: [nil]),
       #output => ((d at: "output" ifAbsent: [nil]) ifNil: [""]),
+      #todo => ((d at: "todo" ifAbsent: [nil]) match: [
+        s :: String -> s;
+        _ -> nil
+      ]
+      ),
       #ms => ((d at: "ms" ifAbsent: [nil]) ifNil: [0]),
       #commit => (d at: "commit" ifAbsent: [nil]),
       #clean => ((d at: "clean" ifAbsent: [false]) =:= true),
-      #entry => event isOnEntry
+      #entry => event isOnEntry,
+      #basis => ((d at: "basis" ifAbsent: [nil]) match: [
+        s :: String -> s;
+        _ -> nil
+      ]
+      ),
+      #passedAt => ((d at: "passedAt" ifAbsent: [nil]) match: [
+        n :: Integer -> n;
+        _ -> nil
+      ]
+      )
     }
 
   /// The event that records it for `stage`.
   eventIn: stage :: String -> JournalEvent =>
+    more := #{
+      "exitStatus" => self.exitStatus,
+      "why" => self.why,
+      "ms" => self.ms,
+      "commit" => self.commit,
+      "clean" => self.clean,
+      "output" => self.output
+    }
+    // Not required keys: older builds read the record all the same.
+    stood := self.basis isNil
+      ifTrue: [#{}]
+      ifFalse: [#{"basis" => self.basis, "passedAt" => self.passedAt}]
+    asked := self.todo isNil ifTrue: [#{}] ifFalse: [#{"todo" => self.todo}]
     event := JournalEvent
       checkEnded: stage
       run: self.run
       directory: self.directory
       result: self.result
-      more: #{
-        "exitStatus" => self.exitStatus,
-        "why" => self.why,
-        "ms" => self.ms,
-        "commit" => self.commit,
-        "clean" => self.clean,
-        "output" => self.output
-      }
+      more: (more merge: stood |> merge: asked)
     self isOnEntry ifTrue: [event onEntry] ifFalse: [event]
 
   isOnEntry -> Boolean => self.entry
 
   hasPassed -> Boolean => self.result =:= #passed
 
+  /// This one in place of another run of the same.
+  again -> CheckResult =>
+    self withMs: 0 |> withOutput: "" |> withWhy: CheckResult earlierText
+
   hasFailed -> Boolean => self.result =:= #failed
 
-  label -> String => "`{self.run}` in {self.directory}"
+  /// Whether it was a command. The checks that the service makes itself run in no clone.
+  isCommand -> Boolean => self.directory isNotEmpty
+
+  label -> String =>
+    self isCommand ifTrue: ["`{self.run}` in {self.directory}"] ifFalse: ["`{self.run}`"]
+
+  /// After "failed".
+  how -> String =>
+    self isCommand
+      ifTrue: [" with exit status {self.exitStatus}"]
+      ifFalse: [": {self.why ifNil: ["no reason is known"]}"]
 
   /// Whether another one is of the same check.
   isLike: other :: CheckResult -> Boolean =>

@@ -10,9 +10,11 @@
 /// | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 /// | `FACTORY_MAX_ATTEMPTS` | attempts or resumes in a row without a completed turn before a task is held | 3 |
 /// | `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it is held as a possible loop | 50 |
+/// | `FACTORY_MAX_CHECKS` | exit and entry checks at the same time, of all tasks | 1 |
+/// | `FACTORY_NICE` | how low the priority of setup commands, checks and their git is: 0, the usual one, to 19 | 15 |
 /// | `FACTORY_DEFAULT_HARNESS` | harness of a worker with a `model` and no `harness` | `claude-code` |
 /// | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
-/// | `FACTORY_LIVE_PAGES` | `yes` for a page of a task that changes by itself; see `TaskLivePage` | `no` |
+/// | `FACTORY_LIVE_PAGES` | `no` if pages must reload to update; see `DashboardLivePage` | `yes` |
 /// | `FACTORY_PERMISSIONS` | file that says what the agents may do; see `PermissionsFile` | none: `edit` for all |
 ///
 /// `RemoteAccess` has the settings for a dashboard that other devices can use.
@@ -31,19 +33,29 @@ typed Value subclass: FactorySettings
   field: maxRuns :: Integer = 4
   field: maxAttempts :: Integer = 3
   field: maxStages :: Integer = 50
+  /// How many checks run at the same time; each may keep all cores busy.
+  field: maxChecks :: Integer = 1
+  /// How low the priority of setup commands and checks is; see `ProgramStart`.
+  field: nice :: Integer = 15
   field: defaultHarness :: String = "claude-code"
   /// The port of the dashboard, or nil for none.
   field: dashboardPort :: Integer | Nil = nil
-  /// Whether the page of a task changes by itself, a trial.
-  field: livePages :: Boolean = false
+  /// Whether Home, the inbox and the task pages update without reloading.
+  field: livePages :: Boolean = true
   /// How other devices reach the dashboard, or nil if they don't.
   field: remote :: RemoteAccess | Nil = nil
   /// Where the `ServiceEntry` is, or nil for none.
   field: servicesDir :: String | Nil = nil
   /// What the agents may do. Read once, so a change counts from the next start.
   field: permissions :: AgentPermissions = AgentPermissions new
-  /// The file they are from, or nil for none.
+  /// The file they are from, or nil for none. Of a factory on a list all of its files, with
+  /// commas between them.
   field: permissionsPath :: String | Nil = nil
+  /// The factories that the service works for, or nil if it is one without a name.
+  field: factories :: FactoryList | Nil = nil
+  /// For which of them these settings are. Nil without a list, and in the settings of the service
+  /// itself, which then allow nothing.
+  field: factory :: String | Nil = nil
   field: registry :: BackendRegistry = BackendRegistry standard
   /// How many tokens a task may use for which nobody has said another number, or nil for any.
   field: taskTokens :: Integer | Nil = nil
@@ -61,6 +73,8 @@ typed Value subclass: FactorySettings
   field: mergeCheckMs :: Integer = 60000
   /// How long a pull request may have no check at all before it counts as having none.
   field: pullSettleMs :: Integer = 600000
+  /// The same for the first pipeline of the main branch after a merge.
+  field: mainSettleMs :: Integer = 900000
   /// `RunSpec` fields set for every run, such as `#backendConfig` or a limit.
   field: runOptions :: Dictionary = #{}
   /// How long to wait before the journal, a crashed task or a missing
@@ -76,7 +90,7 @@ typed Value subclass: FactorySettings
       "FACTORY_ROOT", "FACTORY_DATA", "FACTORY_MAX_RUNS", "FACTORY_MAX_ATTEMPTS",
       "FACTORY_MAX_STAGES", "FACTORY_DEFAULT_HARNESS", "FACTORY_DASHBOARD_PORT",
       "FACTORY_LIVE_PAGES", "FACTORY_PERMISSIONS", "FACTORY_TASK_TOKENS", "FACTORY_DAY_TOKENS",
-      "FACTORY_WEEK_TOKENS"
+      "FACTORY_WEEK_TOKENS", "FACTORY_NICE", "FACTORY_MAX_CHECKS"
     ) ++ RemoteAccess variables
 
   /// For those who build the containers. With the value `yes` the permissions file may have the
@@ -86,7 +100,12 @@ typed Value subclass: FactorySettings
 
   /// The settings that are numbers, with their defaults.
   class numbers -> Dictionary(String, Integer) =>
-    #{"FACTORY_MAX_RUNS" => 4, "FACTORY_MAX_ATTEMPTS" => 3, "FACTORY_MAX_STAGES" => 50}
+    #{
+      "FACTORY_MAX_RUNS" => 4,
+      "FACTORY_MAX_ATTEMPTS" => 3,
+      "FACTORY_MAX_STAGES" => 50,
+      "FACTORY_MAX_CHECKS" => 1
+    }
 
   /// The settings, or every problem with them, each naming its variable. One is that
   /// `FACTORY_ROOT` has no `factory.yaml`, which only this looks for.
@@ -121,7 +140,9 @@ typed Value subclass: FactorySettings
       problems := problems
         add: "FACTORY_ROOT is not set: it names the directory that holds factory.yaml"
     ]
-    names := #("FACTORY_MAX_RUNS", "FACTORY_MAX_ATTEMPTS", "FACTORY_MAX_STAGES")
+    names := #(
+      "FACTORY_MAX_RUNS", "FACTORY_MAX_ATTEMPTS", "FACTORY_MAX_STAGES", "FACTORY_MAX_CHECKS"
+    )
     numbers := names collect: [:name |
       text := (set at: name ifAbsent: [(self numbers at: name) asString]) trim
       ((text matchesRegex: "^[1-9][0-9]*$") and: [text size < 7])
@@ -131,7 +152,14 @@ typed Value subclass: FactorySettings
           1
         ]
     ]
-    #(runs, attempts, stages) := numbers
+    #(runs, attempts, stages, checks) := numbers
+    niceText := (set at: "FACTORY_NICE" ifAbsent: ["15"]) trim
+    nice := ((niceText matchesRegex: "^[0-9]\{1,2}\\z") and: [niceText asInteger <= 19])
+      ifTrue: [niceText asInteger]
+      ifFalse: [
+        problems := problems add: "FACTORY_NICE must be a whole number from 0 to 19"
+        0
+      ]
     harness := (set at: "FACTORY_DEFAULT_HARNESS" ifAbsent: ["claude-code"]) trim
     (registry includesType: harness) ifFalse: [
       known := registry types join: ", "
@@ -145,7 +173,7 @@ typed Value subclass: FactorySettings
         ifTrue: [port := portText asInteger]
         ifFalse: [problems := problems add: "FACTORY_DASHBOARD_PORT must be a port number or off"]
     ]
-    live := (set at: "FACTORY_LIVE_PAGES" ifAbsent: ["no"]) trim
+    live := (set at: "FACTORY_LIVE_PAGES" ifAbsent: ["yes"]) trim
     (#("yes", "no") includes: live)
       ifFalse: [problems := problems add: "FACTORY_LIVE_PAGES must be yes or no"]
     data := set at: "FACTORY_DATA" ifAbsent: [".factory"]
@@ -180,6 +208,8 @@ typed Value subclass: FactorySettings
       #maxRuns => runs,
       #maxAttempts => attempts,
       #maxStages => stages,
+      #maxChecks => checks,
+      #nice => nice,
       #defaultHarness => harness,
       #dashboardPort => port,
       #livePages => live =:= "yes",
@@ -217,11 +247,131 @@ typed Value subclass: FactorySettings
       map: [:whole | permissions withContainers: whole]
       |> mapError: [:why | #(why)]
 
+  /// What a person is told of a task or mission that the service doesn't work for: why, and what
+  /// to do.
+  class whyNotFor: recorded :: String | Nil -> Tuple(String, String) =>
+    recorded isNil
+      ifTrue: [
+        {
+          "it is from before the list of factories, and the list doesn't say to which of them it belongs",
+          "add `olderTasks` with the name of that factory to the list and start the service again, or cancel the task"
+        }
+      ]
+      ifFalse: [
+        {
+          "it belongs to the factory {recorded}, which isn't on the list",
+          "put {recorded} back on the list and start the service again, or cancel the task"
+        }
+      ]
+
+  automationsName -> Symbol =>
+    name := self factory
+    name isNil ifTrue: [^#factory_automations]
+    // As `storeName`.
+    Erlang erlang binary_to_atom: "factory_automations_{name}"
+
+  /// The variables with the tokens of the service, for every factory. No agent gets one, whichever
+  /// factory it works for.
+  tokenNames -> List(String) =>
+    list := self factories
+    list isNil ifTrue: [self permissions tokenNames] ifFalse: [list tokenNames]
+
+  /// The variables with the keys and tokens of the other factories. They are masked here too, and
+  /// searched for in what goes out.
+  foreignNames -> List(String) =>
+    list := self factories
+    list isNil ifTrue: [^#()]
+    name := self factory
+    name isNil ifTrue: [list secretNames] ifFalse: [list foreignTo: name]
+
+  /// The variables with the keys and tokens of all factories on the list, also of this one: its
+  /// operator can have listed a key that no definition names any more.
+  listedNames -> List(String) =>
+    list := self factories
+    list isNil ifTrue: [#()] ifFalse: [list secretNames]
+
+  /// The name of this factory for what each has of its own beside the others. Nil for the one that
+  /// has what is from before the list.
+  ownFactory -> String | Nil =>
+    list := self factories
+    name := self factory
+    (list isNil or: [name isNil]) ifTrue: [^nil]
+    older := list of: nil
+    (older notNil and: [older name =:= name]) ifTrue: [nil] ifFalse: [name]
+
+  /// With what the program of `harness` signs in here: the login of this machine, which all share,
+  /// or the keys that this factory has for it. It is the name of the harness, with their variables
+  /// behind it. If nobody is signed in, that is so for all with the same.
+  loginFor: harness :: String -> String =>
+    self factory isNil ifTrue: [^harness]
+    permissions := self permissions
+    own := (permissions keys ifNil: [#()])
+      select: [:key :: String | (AgentSignIn keysOf: harness) includes: key]
+    // In the variable of that name is the login that all share.
+    variables := (permissions keyVariables allOf: own)
+      reject: [:v :: String | v =:= RunSpec claudeToken]
+    variables isEmpty ifTrue: [harness] ifFalse: ["{harness} ({variables sort join: ", "})"]
+
   /// Settings that an earlier build made have none, but the variable they are from is still the
   /// same.
   permissionsPath -> String | Nil =>
     path := self.permissionsPath
     path ifNil: [System getEnv: "FACTORY_PERMISSIONS"]
+
+  // --- Several factories ---
+
+  /// These settings for the factory that records call `recorded`, or nil if the service doesn't
+  /// work for it. Records without a name are from before there was a list.
+  of: recorded :: String | Nil -> FactorySettings | Nil =>
+    list := self factories
+    list isNil ifTrue: [^recorded isNil ifTrue: [self] ifFalse: [nil]]
+    entry := list of: recorded
+    entry isNil ifTrue: [^nil]
+    paths := entry permissionsPaths
+    self withFactory: entry name
+      |> withRoot: entry root
+      |> withPermissions: entry permissions
+      |> withPermissionsPath: (paths isEmpty ifTrue: [nil] ifFalse: [paths join: ", "])
+
+  /// Why nothing new can be started for the factory `name`, or nil. With several it has to be said
+  /// which one is meant.
+  whyNoFactory: name :: String | Nil -> String | Nil =>
+    list := self factories
+    list isNil ifTrue: [
+      ^name isNil
+        ifTrue: [nil]
+        ifFalse: [
+          "there is no factory '{name take: 60}': the service works for one only, which has no name"
+        ]
+    ]
+    names := list names join: ", "
+    name isNil ifTrue: [^"say for which factory: {names}"]
+    (list named: name) isNil
+      ifTrue: ["there is no factory '{name take: 60}'; there are {names}"]
+      ifFalse: [nil]
+
+  /// Whether these are the settings for what records call `recorded`.
+  isFor: recorded :: String | Nil -> Boolean =>
+    list := self factories
+    list isNil ifTrue: [^recorded isNil]
+    entry := list of: recorded
+    entry notNil and: [entry name =:= self factory]
+
+  /// The settings for each factory.
+  all -> List(FactorySettings) =>
+    list := self factories
+    list isNil ifTrue: [^#(self)]
+    list names flatMap: [:name :: String |
+      own := self of: name
+      own isNil ifTrue: [#()] ifFalse: [#(own)]
+    ]
+
+  /// The name under which the store of this factory is registered.
+  storeName -> Symbol =>
+    name := self factory
+    name isNil ifTrue: [^#factory_store]
+    // One for each name on the list, so there can't be many.
+    Erlang erlang binary_to_atom: "factory_store_{name}"
 
   /// Whether there is a limit for all tasks together.
   limitsTheFactory -> Boolean =>
@@ -246,7 +396,39 @@ typed Value subclass: FactorySettings
   missionsDir -> String => self.data ++ "/missions"
 
   /// When automations last ran, and which are off; see `AutomationRecord`.
-  automationsFile -> String => self.data ++ "/automations.json"
+  ///
+  /// Each factory on the list has a file of its own. The one that what is from before the list
+  /// belongs to keeps that file.
+  automationsFile -> String =>
+    name := self ownFactory
+    name isNil ifTrue: [self olderAutomationsFile] ifFalse: [self automationsFileOf: name]
+
+  automationsFileOf: name :: String -> String =>
+    "{self.data}/automations/{name}.json"
+
+  /// Where that file was while the factory had another name, or nil.
+  formerAutomationsFile -> String | Nil =>
+    before := self formerName
+    before isNil ifTrue: [nil] ifFalse: [self automationsFileOf: before]
+
+  /// The name that this factory had before, or nil.
+  formerName -> String | Nil =>
+    list := self factories
+    name := self factory
+    (list isNil or: [name isNil]) ifTrue: [^nil]
+    entry := list named: name
+    entry isNil ifTrue: [nil] ifFalse: [entry formerly]
+
+  /// The file from before the list, and the one that says which factory has gone on with it.
+  olderAutomationsFile -> String => self.data ++ "/automations.json"
+
+  olderOwnerFile -> String => self.data ++ "/automations/older.txt"
+
+  /// Which phones get messages; see `Phones`.
+  phonesFile -> String => self.data ++ "/phones.json"
+
+  /// What they were sent a message for; see `NeedsYou`.
+  needsYouFile -> String => self.data ++ "/needs-you.json"
 
   /// One directory per task lives here. The service deletes none by itself: a finished
   /// task's work stays until a person removes the task; see `TaskFiles`.

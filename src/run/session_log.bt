@@ -1,0 +1,109 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// SessionLog — where the log of an agent's run is on disk, and what is in it.
+///
+/// Each run has a file of its own, `<data>/sessions/<task>/<name>.jsonl`, with a `SessionEntry` in
+/// each line. `SessionWriter` writes it. Only the service's user can read it, and it goes with the
+/// task, see `TaskFiles`.
+///
+/// An agent can write in the data directory. So what is there is never taken for more than text to
+/// show, no link is followed, and a line that can't be read is left out.
+///
+/// ## Examples
+/// ```beamtalk
+/// SessionLog directoryIn: "/data" task: "t-1" // => "/data/sessions/t-1"
+/// ```
+typed Value subclass: SessionLog
+  /// Without links in it.
+  field: data :: String
+  field: task :: String
+  field: run :: String
+  /// The most bytes of this run, and of all of its task.
+  field: runLimit :: Integer = 10000000
+  field: taskLimit :: Integer = 50000000
+
+  class run: run :: String task: task :: String in: data :: String -> SessionLog =>
+    Journal checkTaskId: task
+    self new: #{#data => (TruePath of: data), #task => task, #run => run}
+
+  class directoryIn: root :: String task: task :: String -> String =>
+    "{root}/sessions/{task}"
+
+  /// The id of a run has names of the definition in it, so the file gets another one.
+  class nameOf: run :: String -> String =>
+    sum := Erlang crypto hash: #sha256 with: (Binary fromIolist: run)
+    (sum asHex lowercase) take: 32
+
+  directory -> String => SessionLog directoryIn: self.data task: self.task
+
+  name -> String => SessionLog nameOf: self.run
+
+  path -> String => "{self directory}/{self name}.jsonl"
+
+  /// Whether `path` is where its name says, and a file if it is there.
+  isInPlace -> Boolean =>
+    dir := self directory
+    (TruePath of: dir) =:= dir and: [
+      (File info: self path) match: [
+        Result ok: info -> info type =:= #file;
+        Result error: _ -> true
+      ]
+    ]
+
+  isThere -> Boolean => (File info: self path) isOk and: [self isInPlace]
+
+  /// How many bytes all runs of the task have.
+  taskSize -> Integer =>
+    files := (File listDirectory: self directory) valueOr: #()
+    files
+      inject: 0
+      into: [:sum :: Integer :name :: Object |
+        (File info: "{self directory}/{name}") match: [
+          Result ok: info -> sum + info size;
+          Result error: _ -> sum
+        ]
+      ]
+
+  /// How large the file is, or 0 if there is none that may be read.
+  size -> Integer =>
+    self isInPlace ifFalse: [^0]
+    (File info: self path) match: [
+      Result ok: info -> info size;
+      Result error: _ -> 0
+    ]
+
+  /// All entries, the oldest first. Nil if there is no such log.
+  entries -> List(SessionEntry) | Nil =>
+    // More was never written by the service.
+    (self isThere and: [self size <= (self.runLimit * 2)]) ifFalse: [^nil]
+    {found, _} := self entriesFrom: 0
+    found
+
+  /// The entries that begin at the byte `start` or later, and where to go on. A line without its
+  /// end is still being written, so it comes the next time.
+  entriesFrom: start :: Integer -> Tuple(List(SessionEntry), Integer) =>
+    size := self size
+    // The service never wrote more than that.
+    (size <= start or: [size > (self.runLimit * 2)]) ifTrue: [^{#(), start}]
+    bytes := [
+      File
+        open: self path
+        mode: #read
+        do: [:handle :: FileHandle |
+          (handle seek: start) unwrap
+          (handle read: size - start) unwrap
+        ]
+    ] on: Error do: [:_ | ^{#(), start}]
+    found := bytes match: [
+      Result ok: b -> b;
+      Result error: _ -> ^{#(), start}
+    ]
+    // Each is a JSON text, so a line end is never in one.
+    parts := Erlang binary split: found with: (Binary fromIolist: "\n") options: #(#global)
+    rest := parts last
+    entries := (parts take: parts size - 1) flatMap: [:line :: Binary |
+      entry := SessionEntry in: line asStringUnchecked
+      entry isNil ifTrue: [#()] ifFalse: [#(entry)]
+    ]
+    {entries, size - rest size}

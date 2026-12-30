@@ -15,13 +15,14 @@ with any other trigger, such as a label in Linear, is refused at load.
 From nothing to one finished task on your own Mac (or Linux), with Claude Code as
 the agent. It uses your Claude account.
 
-**1. Install** Erlang/OTP 28 or 29 and Beamtalk 0.10.0 or later, which exists for
-Macs and for Linux on x86-64. You also need git and
+**1. Install** Erlang/OTP 28 or 29 and Beamtalk, which exists for
+Macs and for Linux on x86-64. Until Beamtalk 0.12.0 is released, it has to be
+[the nightly build](#building). You also need git and
 [Claude Code](https://claude.com/claude-code).
 
 ```bash
 brew install erlang
-curl -fsSL https://beamtalk.dev/install.sh | sh
+curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --nightly
 export PATH="$HOME/.beamtalk/bin:$PATH"
 beamtalk doctor     # checks the installation
 claude              # sign in once, then leave it with /exit
@@ -113,7 +114,7 @@ blueprint:
       to: check
     check:
       worker: foreman
-      prompt: Look for mistakes in the work so far. Don't mend them.
+      prompt: Look for mistakes in the work so far. Don't fix them.
       outputs: The mistakes, or that there are none.
       to:
         - stage: write
@@ -202,7 +203,7 @@ older question is refused.
 `answers`. The rule there:
 
 - **A text that ends with a question mark is a question**, also after `yes`. Spaces and exclamation marks
-  behind it don't matter. It decides nothing: the gate stays open, and an agent answers as with
+  behind it don't matter. The gate stays open, and an agent answers as with
   [`willow ask`](#asking-about-a-task). You are told so, and what does decide.
 - **To send such a text to the agents**, begin it with `no,`, `no:`, `no.` or `revise:`, as in
   `no, because where are the tests?`. `willow revise` does that by itself. An answer that the gate lists
@@ -211,13 +212,24 @@ older question is refused.
 
 ## Building
 
-Needs Beamtalk 0.10.0 or later; `beamtalk --version` shows yours. A nightly build of
-0.10.0 from before 22 December 2026 won't do, though `min-beamtalk` in `beamtalk.toml`
-can't tell: with one of those, no git or setup command starts.
+Until Beamtalk 0.12.0 is released, this needs a nightly build of it, of 29 December 2026 or later.
+`beamtalk --version` shows yours and its day. To get it, [stop the service](#running) if it runs, then:
+
+- **If you install Beamtalk:** `curl -fsSL https://beamtalk.dev/install.sh | sh -s -- --nightly`
+- **If you build it from its repository:** `git pull && just dist` there. `just build` isn't enough: it
+  leaves the `beamtalk` in `dist/bin` as it was.
 
 ```bash
 just build
 ```
+
+Beamtalk 0.11.0 and older refuse to build or run this, and say why. A build of 0.12.0 from before that day is
+refused by `just build`, but not by `beamtalk run .`: there you see errors of the compiler, such as
+"Map pattern value must be a variable".
+
+**For contributors:** CI takes the newest nightly each time, and also tests main with it once a day. If a check is red that your change
+has nothing to do with, look for the issue "The daily run with Beamtalk's nightly failed". Fix it here in a pull request of its own
+if the change in Beamtalk was meant, else report it there; other pull requests wait until main is green.
 
 ## Testing
 
@@ -253,7 +265,7 @@ the repository that has the definition in `factory/`. A definition that doesn't 
 says what is wrong, and it continues once that is fixed. `status` also names, all at once and
 before the first task, each variable that isn't set and each program that isn't on the service's
 `PATH`: the secrets of the workers that a stage names, the token for a push, the agents' own
-programs, and those of the checks before starting and before moving on. It can't see what such a program needs in turn, such as
+programs, and those of the entry and exit checks. It can't see what such a program needs in turn, such as
 a Python module, or whether you are signed in; [`willow check`](#all-that-is-missing-at-once) can. You can start tasks all the same: one that comes to
 a stage for which something is missing [stops there](#when-something-is-missing). After an edit that is
 refused, open tasks continue with the last good definition, but no new task starts.
@@ -269,17 +281,20 @@ for a few seconds.
 | `FACTORY_DATA` | full log, working copies and what the definition [imports](#skills-from-other-repositories) | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | tries or resumes in a row without a finished step before a task stops and needs you | 3 |
-| `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it stops and needs you, as it may be going in circles; a retry allows as many again | 50 |
+| `FACTORY_MAX_STAGES` | stages of a blueprint that a task enters before it stops and needs you, in case it is looping; a retry allows as many again | 50 |
+| `FACTORY_MAX_CHECKS` | [checks](#checks-that-a-stage-has-to-pass) at the same time, of all tasks together | 1 |
+| `FACTORY_NICE` | the `nice` value of [checks and setup commands](#the-priority-of-checks): 0 is the normal priority, 19 the lowest | 15 |
 | `FACTORY_TASK_TOKENS` | [tokens that a task may use](#a-token-limit-for-a-task) before it stops and needs you, such as `3M` or `500k` | none: no limit |
 | `FACTORY_DAY_TOKENS` | [tokens that all tasks together may use](#a-token-limit-for-all-tasks) in 24 hours before no new step begins, such as `20M` | none: no limit |
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
-| `FACTORY_LIVE_PAGES` | `yes` for a page of a task that changes by itself, without loading again; a [trial](live/README.md) | `no` |
+| `FACTORY_LIVE_PAGES` | Home, the inbox and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds. If a page says that its scripts didn't load, `willow status` says why | `yes` |
 | `FACTORY_REMOTE_URL` | the address of the dashboard [on your phone](#the-dashboard-on-your-phone), `https://<machine>.<tailnet>.ts.net` | none: only this machine |
 | `FACTORY_REMOTE_LOGINS` | the Tailscale logins that may use it there, with commas between them | none |
 | `FACTORY_REMOTE_PORT` | port on 127.0.0.1 that `tailscale serve` passes requests on to | 8631 |
-| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do) and [where the service may push](#pushing-finished-work) and [write to issues](#writing-to-the-tasks-issue) | none: `edit` for all, no pushes, nothing written to issues |
+| `FACTORY_PHONE_KEY` | the key that signs [messages to your phone](#messages-to-your-phone) | none: no messages |
+| `FACTORY_PERMISSIONS` | file that says [what agents may do](#what-agents-may-do), [where the service may push](#pushing-finished-work), [write to issues](#writing-to-the-tasks-issue), and [which keys and repositories](#what-the-definition-may-use) the definition may use | none: `edit` for all, no pushes, nothing written to issues, any key and repository |
 | `FACTORY_SERVER` | the directory of the script that looks after a server: `status` names its warnings, and says what to enter there | none |
 
 Commands go to that service with `--connect`. One that is sent while the service
@@ -307,7 +322,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   itself fails when no service is running, which is also so once it has given up
   after more than 10 crashes in a minute. `beamtalk run .` starts it again.
   A `#silent` task has an actor that didn't answer within 2.5 seconds, so what it does isn't known;
-  the others are shown as they are, and continue. Look in the log if it stays so.
+  the others are shown as they are, and continue. Look in the log if that doesn't change.
 - <a id="when-something-is-missing"></a>**When something is missing.** If a secret of the
   worker isn't set, or the program of its agent or of a check isn't on the service's `PATH`, the
   task stops and needs you before that stage or check, and `status` names all that is missing for it. What was finished stays, and nothing
@@ -386,9 +401,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   restart.
 - <a id="from-x-beamtalk-to-x-willow"></a>**From `x-beamtalk` to `x-willow`.** Both keys mean the same, but at one place
   only one of them can stand. **Update a running factory before its definition changes over.** One from before `x-willow` doesn't refuse
-  the new key: it ignores it without a word, and with it all checks before starting and before moving on, the wait for the
+  the new key: it ignores it without a word, and with it all entry and exit checks, the wait for the
   pull request and what is written to the issue. So load the new build first, then enter `willow check`. It has to have a line such as
-  `x-beamtalk, 1 entry check, 3 exit checks` below that of the definition; without such a line the factory is still the old one. Then
+  `x-beamtalk, 1 entry check, 2 exit checks, pull request green at 1 stage` below that of the definition; without such a line the factory is still the old one. Then
   change the key, and look again: now it says `x-willow`, with the same numbers. The log has the same line at the start and
   after each change of the definition. Go back to an older build only after the definition has the old key again.
 - **When a new build needs a restart.** After a `git pull`, `:sync` is enough, except
@@ -404,27 +419,36 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
     such a definition and says that it needs one.
   - It is the same for a definition with [plugins](#plugins-for-claude-code). One that named
     some while an older build ignored them gets them when you next change a file of it.
-  - A setting changed: the variables and the permissions file are read at the start.
+  - It needs a newer Beamtalk than the one that the service was started with. `:sync` says so and loads
+    nothing. Stop the service before you [install the newer one](#building).
+  - A setting or its default changed: the variables and the permissions file are read at the start.
+  - <a id="agents-0-6"></a>The service was started by a build with `agents = "0.2.0"` in its `beamtalk.toml`, and the new one
+    has 0.6.0. A class got another name with that, and `:sync` needs over a minute until all have the new one.
+    A task that works in that time can fail, so don't use `:sync` here.
   - `:sync` refuses, and its error says that a restart is needed.
 
   To restart, enter `beamtalk workspace stop` between steps, then `beamtalk run .`
   with the same variables. Open tasks continue. One that was stuck in between needs a
   retry.
-- **Going back to an older build.** Files of tasks with a blueprint have format 2.
+- **Going back to an older build.** One from before [`keys` and `reads`](#what-the-definition-may-use) doesn't start with these
+  in the permissions file: take them out first. One from before `keys` with a colon needs them as a list. Files of tasks with a blueprint have format 2.
   A build from before blueprints doesn't start with one in the full log
   directory: finish or cancel those tasks, and move their files away first. Files of
   tasks that wait or have waited for others have format 3, and the same goes for those
   and a build from before `--after`, which would otherwise start them at once. Files of
-  tasks with checks before moving on have format 4, as an older build would leave the checks out, and
+  tasks with exit checks have format 4, as an older build would leave the checks out, and
   those of tasks that wait for their pull request format 5. Files of tasks with
-  [checks before starting](#checks-before-a-stage-begins) have format 10, and those of tasks whose stages have a
-  `result` format 12. All
+  [entry checks](#checks-before-a-stage-begins) have format 10, and those of tasks whose stages have a
+  `result` format 12. Files of tasks whose stages wait for a part of the pull request only have format 16, those with
+  [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
+  with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
+  and with the exit check `issue` or `commits` format 24. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. What the issues of a task are about is in records of format 15. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|1[0-5])' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task stops and needs you: look at the file, then
@@ -454,6 +478,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   even if it is no secret, such as the settings for another API provider. The one exception: Claude
   Code also gets `CLAUDE_CODE_OAUTH_TOKEN`, the key that `claude setup-token` makes for a machine
   without a browser, unless the definition declares it for another worker. It is masked like a secret.
+  Duo gets fewer of them, and `GITLAB_HOST` and the like; see [GitLab Duo](#gitlab-duo).
 - **MCP servers.** `${NAME}` in one of a worker's `mcpServers` stands for the value of a variable
   in the agent's environment. If a server isn't there when the agent starts, because it
   can't be reached or refuses the key, the task stops and needs you at its first step, and `status`
@@ -479,7 +504,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   submodules and other repositories that they make. For that `GIT_TEMPLATE_DIR` names a
   template of the factory, so `git init --template` still works, but
   `init.templateDir` has no effect.
-- **Nothing is deleted by itself.** The full log and the working copy of a task stay after it
+- **Nothing is deleted by itself.** The full log, the sessions of the agents and the working copy of a task stay after it
   is over, whatever the outcome, until you [delete the task](#deleting-finished-tasks).
 
 ### Skills from other repositories
@@ -511,6 +536,7 @@ rules for the file.
 - **If a name occurs twice**, a worker's own skill is used before one of the factory's
   `skills/`, and that before an imported one. Two imports with a skill of the same name are
   refused; leave it out of one of them with `exclude`.
+- **Which repositories** a definition may import from, you can say with [`reads`](#what-the-definition-may-use) in your permissions.
 - **Read what you import.** A skill tells your agents what to do. The service takes only
   files from the repository and runs nothing in it, but an agent may run a script that comes
   with a skill, as far as its [permissions](#what-agents-may-do) allow. Those are not widened
@@ -603,9 +629,10 @@ willow start "Fix the login page"
 willow start "Use it in the CLI" --after 12,13    # once those two are merged
 willow start "Try the new parser" --tokens 3M     # with a token limit of its own
 willow status                       # how many things need you, problems, and every open task
-willow status 1                     # all about one task, also what its agents weren't allowed to do
+willow status 1                     # all about one task, also which commands weren't allowed
 willow status --all                 # also the finished tasks, 25 at a time
 willow check                        # what tasks need of this machine, and what is missing
+willow check --definition factory   # whether the service could use the definition in that folder
 willow budget                       # the tokens that all tasks used, and their limit
 willow budget --more 10M            # so many more at once, for all of them
 willow review                       # what the last ten finished tasks have in common
@@ -620,7 +647,7 @@ willow retry 1                      # stuck: try again; paused: continue
 willow seen 1                       # a failed task: take it off the inbox
 willow tell 1 "keep the old column"       # its agents get this from their next step on
 willow ask 1 "what is left to do?"        # an agent of its own answers from the task's full log
-willow stop 1                       # pause it after its current stage
+willow stop 1                       # pause it after its current stage; with --now at once
 willow back 1 build "the dates are wrong"   # a stuck or paused task: do this stage again
 willow retry 14 --without 12        # continue without task 12
 willow retry 14 --tokens 2M         # add 2 million tokens
@@ -629,6 +656,8 @@ willow remove 1                     # delete a finished task and its files for g
 willow remove --over 7d             # and all that finished 7 days ago or earlier
 willow automation                   # what starts by a schedule, when next, and how it stands
 willow automation run weekly-review # now; `off` and `on` stop its schedule and go back to it
+willow phone                        # which phones get messages, and how to add one
+willow phone test                   # send a test to them now
 willow image build                  # the image for agents in containers, see below
 ```
 
@@ -637,8 +666,8 @@ willow image build                  # the image for agents in containers, see be
 | Command | What it does | On the pages |
 |---|---|---|
 | `willow retry` | Lets a task that needs you go ahead. A stuck one tries again what went wrong, a paused one continues with the next stage, and with `--tokens` one at its token limit gets more. | *Try again*, *Continue*, *Add tokens* |
-| `willow stop` | Pauses a task after its current stage. Nothing is cut off, and `willow retry` continues it. To end a task for good, use `willow cancel`. | *Pause after this stage* |
-| `willow remove` | Deletes a finished task with its full log and its working copy, for good. An open one has to be cancelled first. | *Delete* |
+| `willow stop` | Pauses a task after its current stage. Nothing is cut off, and `willow retry` continues it. With `--now` it [ends what runs](#pausing-at-once). To end a task for good, use `willow cancel`. | *Pause after this stage* |
+| `willow remove` | Deletes a finished task with its full log, the sessions of its agents and its working copy, for good. An open one has to be cancelled first. | *Delete* |
 
 - **Which service it uses.** The one whose data directory `--data` or
   `FACTORY_DATA` names; else the one whose project folder you are in; else the only
@@ -673,15 +702,15 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
 12  14:05:09 edits `src/login.bt`
 12  14:05:31 runs `just test`
 12  14:07:02 says: All tests pass. I'll commit it.
-12  runs the check before moving on `just ci`, stage build
+12  runs the exit check `just ci`, stage build
 12  | Compiling 42 files
-12  check before moving on `just ci` failed with exit status 1
+12  exit check `just ci` failed with exit status 1
 12  | error: src/login.bt:12 is broken
 ```
 
 - **Shown of a step:** the tool and the one thing it is about, such as the file, the first line of
-  the command, or the address without its query. Never shown: what a tool answered, the text of an edit, and
-  what a tool that the factory doesn't know was given.
+  the command, or the address without its query. Never shown: the text of an edit, what a file has in it, and what a
+  tool that the factory doesn't know was given or answered. What a command printed is shown only in [the log on the page](#the-log-on-the-page-of-a-task).
 - **The agent's to-do list** is above its steps if it keeps one: up to 20 entries, with what is done
   and what is under way. Codex tells its plan by itself. Claude Code has tools for such a list, but by default
   only with older models. A worker can [ask for one](#a-to-do-list-from-claude-code).
@@ -689,10 +718,62 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
   check. A line of output shows once it is complete, since half a secret can't be recognized. What
   looks like a password in a command, such as `TOKEN=...` or `--password ...`, is left out as well. A secret that nobody
   declared may still be seen in what an agent says or a check prints.
-- **It isn't kept:** not in the full log and not on the disk. There are at most the last 8 steps and
-  the last 20 lines of output, each cut to a fixed length. After a restart of the service it begins anew.
+- **It isn't in the full log.** What the agents do is [kept in their sessions](#what-is-kept-of-an-agents-work); this is only a look. There are at most the last 8 steps and
+  the last 20 lines of output, each cut to a fixed length; the log on the page has more. After a restart of the service it begins anew.
 - **It is a look and no record.** An agent or check that says a lot isn't slowed down;
   you then see only some of it.
+
+### The log on the page of a task
+
+Under *Right now* the page of an open task has a log in
+the order in which things happened: what the agent says, each command after a `$`, and what it read or changed with the
+number of lines. What is running is its last line, with for how long; if nothing was heard of the agent for a minute, *silent for 2 min* stands above it. Its to-do list is one line above, *3 of 5 to-dos*, that opens to all of it. A check scrolls there in the same way. A
+line with the stage and the agent begins the next part. When a stage has ended, its log stays until the next one has more to show.
+
+- **What a command printed is shown too:** its last 5 lines, and with a click up to 200 lines or 8 kB. That can be anything that a program
+  prints. Everybody who may open the page sees it, also with one of the [logins for a phone](#the-dashboard-on-your-phone).
+  What is in a file, and what other tools answer, is not shown, only how many lines it was.
+- **Claude Code gives the output of a command only once the command has ended,** and Codex is read in the same way. Until then the last line says for how long it has been
+  running. A check shows its lines as they come.
+- **Secrets** that the definition declares are masked, and so is what is shaped like a key. *A line is left out here* stands where a line may have a part of a
+  secret in it, for example because the output was cut off in the middle of one. Now and then that hits a harmless line. A secret that nobody declared and that looks like nothing
+  special can still be seen.
+- **This log is only in memory:** 500 entries or 256 kB for each task, then the oldest go, and the log says so. It is gone when the task ends or the service restarts.
+  What an agent did is [kept on the disk too](#what-is-kept-of-an-agents-work).
+- **It scrolls** and follows the newest line. If you scroll up it stops, and what you read stays where it is; *To the newest*
+  goes on. What is running then stands above the log. *Larger* gives it most of the window. With `FACTORY_LIVE_PAGES=no`, or without JavaScript, the page shows the last 15 entries
+  and reloads every 10 seconds.
+
+### What is kept of an agent's work
+
+For each try of a stage the service writes down what its agent did, the *session*, in the same form for Claude Code and Codex, also if it works in a container.
+Each session has a page. To open it, click a stage in the bar, *Open the session of …* on the page of the task (also below a result in *What happened*),
+or the agent in the full log. If one agent did several stages in one session, they are on one page, and each stage links to its prompt.
+
+- **On the page** you see messages with their headings, lists, tables and code, each command with the first and last lines of its output, a change in colour, the calls that were
+  not allowed with a way from one to the next, and the result at the end. *Search* finds a text. The time beside an entry is a link to it, to send to somebody.
+- **A long session is shown in parts** of at most 200 entries. While the agent works, the page starts with the newest part. New entries are
+  added as they come. With `FACTORY_LIVE_PAGES=no` the page reloads every 10 seconds.
+- **An agent that ran before Willow recorded sessions has none.** The page says so and shows its messages from the full log.
+- **Output is shown as it was printed.** Rows of a table and lines of more than 160 characters scroll sideways. Output that is mostly not text is one line that opens to the raw content.
+- **For programs** the same is at `GET /api/tasks/<task>/sessions` of [the dashboard](#the-dashboard).
+
+What is kept:
+
+- **What is in it:** the prompts it was given, what it said, each command with all its lines and what it printed, the lines of a file that it
+  changed, the commands it was not allowed to run, where a step ended, and why the agent program ended if it failed.
+  Of a file that was only read there is the name and the number of lines, and of any other tool only its name.
+- **Where:** in `sessions/<task>` in the data directory, a file for each. Only the user that the service runs as can read them (0700 and 0600).
+  An agent that works outside of a container runs as that user, so it can read and change them like all else there.
+- **It stays until you [delete the task](#deleting-finished-tasks).** `willow remove` deletes it with the task, and nothing else does.
+- **There can be private text in it.** The same is masked as in the log on the page, before anything is written: the secrets that the definition
+  declares, and what is shaped like a key. Any other private text, such as the data of a customer in a file that was changed or in what a
+  command printed, is in it as it was. If that must not stay, delete the task.
+- **Limits:** 10 MB for one try and 50 MB for one task. Then the log ends and says so; the agent goes on. Of one output the last 32 kB are kept, and of
+  one change or prompt the first 32 kB. If the agent does more than can be written down, or the disk is full, the task goes on
+  too, and the log says that some entries are missing.
+- **Not in it:** questions that you [ask about a task](#asking-about-a-task), and tasks from before this version. A task that is open during the
+  update has it from the next try on.
 
 ### All that is missing, at once
 
@@ -701,12 +782,12 @@ service, each with whether it is there, and then what to enter for the rest:
 
 ```text
 definition   demo, 4 stages, 4 workers                        ok
-             x-willow, 0 checks before starting, 1 check before moving on  ok
+             x-willow, 0 entry checks, 1 exit check  ok
 permissions  /srv/permissions.yaml                            ok
 keys         DEMO_PUSH_TOKEN  to push to acme/app             not set
              LINEAR_KEY  worker 'coder'                       ok
 programs     claude  worker 'coder'                           ok
-             just  check before moving on from stage 'build'  ok
+             just  exit check of stage 'build'  ok
 sign-in      claude  worker 'coder'                           signed in
 needs        python3 -m pip show PyYAML  worker 'coder'       failed
                WARNING: Package(s) not found: PyYAML
@@ -720,10 +801,13 @@ needs        python3 -m pip show PyYAML  worker 'coder'       failed
 The service does the looking, since its environment is the one that counts. So it has to run; it does so with
 keys missing too. Only names of keys are shown, never a value. The exit code is 0 if all is there, else 1.
 
+- <a id="check-a-changed-definition"></a>**A definition that you have changed** but not taken into use: `willow check --definition <folder>` says whether the service could use it, with its agent programs, your permissions and the
+  imports that it has, and lists all problems. It only reads, starts nothing of it, and the service goes on with its own. The exit code is 0 if it could, else 1. So it can also be a check of a stage
+  whose agent changes a definition. In a container there is no way to the service, so it can't be one there.
 - **The second line** says which key the definition uses for [what Willow adds to the spec](#from-x-beamtalk-to-x-willow), and how many checks were
   found under it, those that wait for a pull request included.
 - **Signed in** is what the agent's own program says (`claude auth status`, `codex login status`), with
-  the keys of the worker. It doesn't try whether that login still works.
+  the keys of the worker. It doesn't try whether that login still works. GitLab Duo can't be asked, so it is *not known* there.
 - **Push** asks GitHub the first question of a `git push`, with the token, for each repository that a
   worker with `factory-push` can push to. Nothing is pushed. Whether the token may also open pull requests can't be asked that way.
   GitLab is asked the same, and also whether the token has the scope that a merge request needs.
@@ -739,12 +823,12 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
       - run: just check-tools
   ```
 
-  Each `run` needs an entry for that worker in your [permissions file](#what-agents-may-do), as a check before moving on
+  Each `run` needs an entry for that worker in your [permissions file](#what-agents-may-do), as an exit check
   does. Without one it isn't run, and the list says which entry to add; the definition is not refused
   for it. It is words with one space between them and no quotes, as no shell reads it: put what needs
   more into a script or a recipe. It runs in the directory of the definition, without any secret, for
   30 seconds at most. **An older factory refuses `needs`,** and the definition with it, or [ignores all of `x-willow`](#from-x-beamtalk-to-x-willow), so take the new version first.
-- **What it doesn't do:** it installs nothing, changes nothing, and doesn't run the checks before starting and before moving on themselves.
+- **What it doesn't do:** it installs nothing, changes nothing, and doesn't run the entry and exit checks themselves.
   It looks only when you ask. No task waits for a command under `needs`.
 
 ### Telling a task something
@@ -768,7 +852,7 @@ the task's page whether it still waits or which stages' agents have it:
 - **It is no answer at a gate**, whatever it says. The question stays open, also the one before a push. The agent that
   chooses how the work continues doesn't get it either, so "skip the review" doesn't change the way.
 - **It gives no permission.** What an agent may do is only in your permissions file.
-- **A stuck or paused task stays so** until you let it continue.
+- **A stuck or paused task stays stuck or paused** until you continue it.
 - **Each time that an agent gets it is in the full log**, before it is sent. After a crash in the middle of a step that step is
   sent again, and then there are two such records.
 
@@ -788,7 +872,7 @@ An agent that is started only for this reads the task's full log and answers, us
 waits for the answer, and ends with exit code 1 if there is none. The answer also shows on the task's page.
 
 - **Nothing about the task changes.** The agents at work don't hear of it and aren't slowed down, an open question stays
-  open, and a stuck or paused task stays so. To change something, [tell the task](#telling-a-task-something).
+  open, and a stuck or paused task doesn't continue. To change something, [tell the task](#telling-a-task-something).
 - **At a gate that asks for a decision** a question may also come as the answer, on each way that an answer
   can: it is then asked like this, and the gate stays open. `willow answer` shows the hint and what the agent says, and ends
   with exit code 1, since nothing was decided. You can type one where `willow approve` asks `[y/N]` too.
@@ -818,6 +902,22 @@ continues. *Pause after this stage* on its [page](#the-dashboard) and the JSON A
 - **It counts once.** After that the task runs to its end, unless you say it again. `willow stop 18 --withdraw` takes it back.
 - **A stage with stages in it** has several places to stop: the next one counts.
 - The full log has who wanted it and who let it continue, and it holds after a restart too.
+
+#### Pausing at once
+
+`willow stop 18 --now` ends the check that is running, or the agent's turn, and pauses the task there. The other tasks go on.
+
+- **`willow retry 18` or *Continue*** lets it continue. A check that was ended runs again from its start, and an agent goes on in
+  its session. It doesn't count as a failed attempt.
+- **What the check started ends too.** Some processes get up to 2.5 seconds for it. What the check had written to the working
+  copy stays.
+- **A push that has begun** comes to its end first, and so does a change of an issue.
+- **With an open question** the task pauses once that is answered: nothing runs until then.
+- **A stuck task** is refused, since nothing of it runs.
+
+`beamtalk workspace stop` ends the running checks of all tasks too, within about 3 seconds, and the next start runs them again. A
+process that a check has put into a session of its own (`setsid`) goes on after that. On Linux the service ends it when
+the check runs again; on macOS you have to end it yourself.
 
 ### A token limit for a task
 
@@ -908,14 +1008,14 @@ takes all that ended in that time, up to 500, `--since 2026-12-21` or `--since 2
 
 Worth a look: what at least 2 of these tasks have in common
   1. The check `just ci-changed` sent work back in 3 tasks (42 ENG-287, 44
-     ENG-301, 46 ENG-315). 2.3M tokens were used after that
+     ENG-301, 46 ENG-315). The tries after that used 2.3M tokens
        3 times: "error: unused variable `path`"
        1 time: "2 tests failed: export_test, csv_test"
   2. The review found something (verify), which sent work back in 2 tasks (44
-     ENG-301, 46 ENG-315). 1.1M tokens were used after that
+     ENG-301, 46 ENG-315). The tries after that used 1.1M tokens
        2 times: "The export drops the last line"
   3. The foreman's check after code sent work back in 2 tasks (43 ENG-294, 44
-     ENG-301). 1M tokens were used after that
+     ENG-301). The tries after that used 1M tokens
        2 times: "Point 3 of the plan is missing"
   4. 6 tasks waited for you, 34 h in all. 31 h of it was for "push"
   5. coder was not allowed `just fmt` in 5 tasks (41 ENG-280, 42 ENG-287, 44
@@ -933,6 +1033,7 @@ version of the definition each task began. The titles of the tasks are at the en
 - **"The answer was always yes"** stands there only if no answer to that question was ever another one. It is a fact and no advice.
 - **For a program,** `willow review --json` has all of it. With each point come its `records`: the tasks, and the numbers of the lines in their full logs that say it.
   `until` is the time up to which it looked, so `--since` with that number gives those that ended after it. Names in it stay as they are as long as `version` does.
+- **"Changed"** is there once a pull request of [the weekly proposal](#weekly-review) is merged: how many tasks had its point before and since. It is no verdict, as the tasks differ and other changes fall into that time.
 - **"Not allowed" is no advice.** With each it says which line of the [permissions file](#what-agents-may-do) would allow it, or that it is refused on purpose.
   "Stage done anyway" means that the agent found another way. That something is refused often is no reason to allow it.
 - **Older tasks count too,** for all that they recorded. Not recorded before this version: with which version of the definition a task began, which level its agents
@@ -950,7 +1051,7 @@ Issues page one for all of them, 25 at a time. A page that says what will be los
 
 ```text
 $ willow remove --over 7d
-delete M1, task 1, task 2: with full log and working copy, 412 MB
+delete M1, task 1, task 2: with full log, the sessions of its agents and working copy, 412 MB
 the service has not pushed these changes in the working copies; they will be lost:
   task 2, app: 3 files changed, 40 insertions(+), 2 deletions(-)
 left as they are:
@@ -958,8 +1059,8 @@ left as they are:
 Delete 2 tasks and 1 mission for good? [y/N]
 ```
 
-- **What goes:** the full log of the task with what was set aside of it (`.corrupt`) and its mark `.unseen`, its
-  working copy, and the clone that the service pushed from. What was pushed stays on the host.
+- **What goes:** the full log of the task with what was set aside of it (`.corrupt`) and its mark `.unseen`, the
+  [sessions of its agents](#what-is-kept-of-an-agents-work), its working copy, and the clone that the service pushed from. What was pushed stays on the host.
   Of a mission only its own record goes. Its tasks stay, and are deleted as tasks.
 - **What is refused:** a task that is not over, or stops and needs you: cancel it first. One that an open
   task still waits for. One of a mission that is not over. One in whose working copy a program
@@ -1001,7 +1102,7 @@ After 3 failures in a row the task stops and needs you, and `status` says so:
 01a2b43f-e36a-7412-85dd-1f77bc2d56aa  (4)  needs you  stage build  try 1
     why this stage: start -> build: there is no other way
     check: `just ci` in my-app failed with exit status 2, 3 in a row
-    reason: the check `just ci` in my-app before moving on from stage 'build' failed 3 times in a row, the last time with exit status 2
+    reason: the exit check `just ci` in my-app failed 3 times in a row at stage 'build', the last time with exit status 2
     to do: see on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, fix that first, as the agent can't. If the work is, fix it in the task's working copy or leave it to the agent, which gets 2 more tries. Then try again, which runs the checks again first, or cancel the task
 ```
 
@@ -1022,7 +1123,22 @@ shows that this machine is the cause.
 - **No shell reads the command.** It is words with one space between them. Put pipes, quotes and
   variables into a script or a recipe, and name that.
 - **The environment** is that of a runner's setup commands with the `secrets` of the stage's worker. The
-  token that the service pushes with isn't in it.
+  token that the service pushes with isn't in it. For other variables of the service see [Fewer cores](#fewer-cores-for-a-check).
+- **One check at a time.** Many checks keep all cores busy, so a second task waits until the check of the first has ended. Its page and
+  `status` say *waiting for another check*, and an agent can use its slot meanwhile. `FACTORY_MAX_CHECKS` allows more. Commands that an agent
+  runs itself don't count.
+- **No check runs twice on the same commit** if nothing else has changed that it could look at. When a task comes back to a stage and a
+  check has passed on just this commit, it says *passed on this commit before* and the task goes on at once. The check does run again if
+  - there are changes or new files that are not in the commit;
+  - a branch or tag in the working copy has moved, such as `origin/main`, which `just ci-changed` compares with;
+  - the definition, the time limit, the variables or the file with the secrets have changed;
+  - a program in a directory of the `PATH` was added, removed or updated;
+  - the check itself fetched something with git;
+  - you tried again, sent the task back or gave it more tokens, or it was paused or stuck in between;
+  - the check ran more than 24 hours ago.
+
+  What Willow can't see is a change on the network, in files that git ignores, and in tools that a starter picks, such as those of
+  `rustup`. *Try again* on a stuck task runs all checks for real.
 - **A check that could not run** is not a failed one: the command wasn't found, it took too long,
   or the task has no such repository any more. The task stops and needs you at once, and `status` says why.
   When a check ends, however it ends, all processes that it started are ended too. (On macOS
@@ -1036,9 +1152,46 @@ shows that this machine is the cause.
   or new files in the clone that are not in the commit.
 - **Other runtimes** of the Open Factory Spec ignore `x-willow`, and so run no checks.
 
+### The priority of checks
+
+Checks, setup commands and the clone of a task run with `nice -n 15`, and so does all that they start. If all cores are
+busy, other programs come first. If nothing else wants the cores, the checks use them all, as before. The service and the
+dashboard keep their priority, and so do the agents with the commands that they run themselves. To lower
+those too, put `nice -n 15` before the command that starts the service. The dashboard gets the low priority with them.
+
+`FACTORY_NICE` sets another value, from 0 to 19. It is added to that of the service, and the system stops at 19. While a check runs, this
+lists what has a low priority, on macOS and on Linux:
+
+```bash
+ps -A -o nice,pid,command | awk '$1 >= 15'
+```
+
+- **A check takes longer** while other programs are busy, and its time limit stays the same.
+- **It limits neither memory nor how many processes run.**
+- **On macOS** it is the same `nice`. Willow doesn't use `taskpolicy -b`: that can keep a check on the efficiency cores, where it takes
+  much longer.
+
+### Fewer cores for a check
+
+Build tools have settings of their own for how many cores they use, such as `CARGO_BUILD_JOBS` and `NEXTEST_TEST_THREADS`. A check gets no
+variable of the service unless you name it in the [permissions file](#what-agents-may-do):
+
+```yaml
+variables:
+  - CARGO_BUILD_JOBS
+  - NEXTEST_TEST_THREADS
+```
+
+Then set them for the service, for example `CARGO_BUILD_JOBS=6 NEXTEST_TEST_THREADS=6` before the command that starts it, or in
+`/etc/willow/factory.env` on a server. Both need a restart.
+
+- **Who gets them:** checks and setup commands. The agents don't.
+- **They are not secret.** What a check prints of them is shown. One that the definition declares as a secret, or that has a push token in it, isn't
+  passed on.
+
 ### Checks before a stage begins
 
-An agent that finds a broken build looks for the cause in its own work. `entryChecks` beside `exitChecks` are
+An agent that finds a broken build looks for the cause in its own work. The entry checks, `entryChecks` beside `exitChecks`, are
 run before the first step of the stage's agent, on code that no worker has changed:
 
 ```yaml
@@ -1058,11 +1211,11 @@ live output and the slot are the same too. Different is what follows from them:
 
   ```text
       check: `just build` in my-app failed with exit status 1, before the stage began
-      reason: the check `just build` in my-app before starting stage 'build' failed with exit status 1, before any agent began there. No agent has changed the code yet, so the cause is this machine or the branch that the task started from
+      reason: the entry check `just build` in my-app failed at stage 'build' with exit status 1, before any agent began there. No agent has changed the code yet, so the cause is this machine or the branch that the task started from
   ```
 
   The inbox and the page of the task have the last lines that it printed. Fix the machine. If it was the branch, fix
-  that and merge it in the task's working copy. Then retry the task: all checks before starting run again, and the agent
+  that and merge it in the task's working copy. Then retry the task: all entry checks run again, and the agent
   starts once they pass.
 - **They pass once for each task.** If the task comes back to the stage, or if its agent is started again, they don't
   run again. After a restart of the service only the one that was interrupted is repeated.
@@ -1071,7 +1224,7 @@ live output and the slot are the same too. Different is what follows from them:
   file, unless git ignores it. What the runner's setup commands did doesn't count.
   So put them on the first stage that works on the code. An earlier one that only reads is no problem.
 - **On a stage with stages of its own** they run before the first of those.
-- **The working copy** is prepared before the first of them, so what goes wrong there shows as *the check before starting could not be run*.
+- **The working copy** is prepared before the first of them, so what goes wrong there shows as *the entry check could not be run*.
 - They can't wait for a pull request, and a stage that [pushes](#pushing-finished-work) can't have any, as it has no agent.
 - A task that was started before the definition had them continues without them.
 
@@ -1081,20 +1234,26 @@ live output and the slot are the same too. Different is what follows from them:
 
 Without more, a stage ends when its agent stops, and the blueprint's worker (the foreman) reads the last message and
 chooses the way on. With `x-willow: result` a stage of an agent ends with a **verdict** from a short list, and
-nothing continues before the service and then the foreman have checked it:
+nothing continues before the service and then the foreman have checked it.
+
+**[Writing `factory.yaml`](docs/definition.md) shows the newer form,** in which each way in `to` has the name of its result. This is the older one, which
+goes on working:
 
 ```yaml
     plan:
       worker: planner
       prompt: Find out what has to change and how to test it. Change nothing.
       gates:
-        decide: {when: Only the owner can decide something., prompt: The plan needs a decision from you.}
+        decide:
+          when: Only the owner can decide something.
+          prompt: The plan needs a decision from you.
+          outputs: The decision, or that the owner doesn't want it.
       to:
         - {stage: end, when: The owner doesn't want it.}
         - {stage: build, when: The plan can be carried out as it is.}
       x-willow:
         result:
-          gives: plan                               # task, plan, commits or findings
+          gives: plan                               # task, plan, commits, findings or text
           verdicts:
             ready: "stage:build"                    # a way of this stage, or `end`
             undecided: "gate:decide"                # asks you
@@ -1115,6 +1274,39 @@ nothing continues before the service and then the foreman have checked it:
                 - {run: just ci, in: my-app}
 ```
 
+<a id="older-form"></a>
+**If your definition has this form,** you don't have to do anything. To change it to the newer one, update Willow first, as an older one refuses the new keys. Then
+rewrite one stage after the other: a stage can't mix both forms, but the stages of a definition can differ. `willow check --definition <folder>` says what is wrong,
+without using it. Open tasks keep the stages that they began with. The two stages above in the newer form:
+
+```yaml
+    plan:
+      worker: planner
+      prompt: Find out what has to change and how to test it. Change nothing.
+      gates:
+        decide:
+          when: Only the owner can decide something.
+          prompt: The plan needs a decision from you.
+          outputs: The decision, or that the owner doesn't want it.
+      to:
+        - {stage: build, when: The plan can be carried out as it is., x-willow: {result: ready}}
+        - {stage: end, when: The owner doesn't want it., x-willow: {result: dropped, onlyAfter: decide}}
+      x-willow:
+        checkAs: plan
+        foremanAlsoChecks: Does the plan name the tests?
+    build:
+      worker: coder
+      prompt: Carry out the plan and commit it.
+      to:
+        - {stage: push, when: The plan is carried out and committed., x-willow: {result: done}}
+      x-willow:
+        checkAs: commits
+        exitChecks:
+          - {run: just ci, in: my-app}
+```
+
+The verdict `undecided` is gone: each question with `when` is one that the agent can ask. [The table of the older names](docs/definition.md#the-older-form) has the rest.
+
 - **What the agent gets:** the form of its answer, and the issue as the tracker has it now, if the definition has a stage that
   [writes to the issue](#writing-to-the-tasks-issue) and the text of the task names one. An answer that can't be read goes back to it
   in its session. After three in a row the task stops and needs you.
@@ -1122,14 +1314,18 @@ nothing continues before the service and then the foreman have checked it:
 - **The service looks first:** the files that a plan names are there, the work is committed and nothing is left over, the commit that is said
   to have done it already is in the default branch, the issue called the same is open. What is wrong goes back to the agent.
 - **Then the foreman.** It gets the issue, the plan and the changes from the service, not from the agent, and what the agent says as
-  a quote. It says `accept`, `back` or `owner`. With `back` the agent gets the reason and continues. After two of those in a row, or with
+  a quote. It says `accept`, `back` or `owner`. If the agent has asked you nothing, the foreman is also told when the definition wants
+  you asked at this stage, and says `back` if that holds. With `back` the agent gets the reason and continues. After two of those in a row, or with
   `owner`, you are asked, and see both views. Answer *As the worker says*, *As the foreman says*, or in your own words. An objection to a reviewer's
   findings is a question to you at once.
 - **Then the checks of the verdict,** as in [`exitChecks`](#checks-that-a-stage-has-to-pass), and with the same entries in your permissions.
+- **The foreman isn't asked about the same commits again.** If work comes back to a stage with `gives: commits` and its agent adds none, what the foreman
+  accepted before still counts. The page says *Accepted* by the service, and why. After two such rounds in a row the foreman looks again.
+  It also does if it had refused the work, if the issue has changed, if the agent asks something, and once you have said anything but yes to a push.
 - **The foreman only reads** when it checks, whatever your permissions give it: no tools for the network, no key but the one it
   signs in with, none of its own instructions. Its agent program has to be `claude-code` or `codex`.
-- **All or none.** If one stage of an agent has `result`, each needs it. The foreman checks no stage of its own, so it may only
-  do one that something else ends: a gate that always opens, such as after a last summary for you, or the check before moving on `pullRequest: green`. A stage that pushes needs the results `pushed`, `declined`
+- **All or none.** If one stage of an agent has `result`, each needs it that the same task can come to. So the stages that only [an automation](#automations) leads to can have it while the others don't, or the other way round. The foreman checks no stage of its own, so it may only
+  do one that something else ends: a gate that always opens, such as after a last summary for you, or the exit check `pullRequest: green`. A stage that pushes needs the results `pushed`, `declined`
   and `refused`, and a stage with stages says where theirs lead: `verdicts: {pushed: "stage:verify", declined: end}`.
 - **What it costs:** one more run for each result of an agent, which takes a place of `FACTORY_MAX_RUNS`. In a trial with Sonnet one was about 29,000 tokens and 11 s for
   a small change, and 67,000 tokens and 9 s for a large one. It replaces the step that chooses the way.
@@ -1244,7 +1440,8 @@ only what the agents need.
 - **What isn't covered.** The setup commands and the `mcpServers` of a definition run
   as programs of your user, whatever the level is. So only run a definition that you
   trust: a definition can't raise what its agents may do, but it can run programs
-  itself.
+  itself. Such a program can also read more than you list under
+  [`keys` and `reads`](#what-the-definition-may-use).
 - **MCP tools.** Below `all`, an agent can only use the tools of its worker's own
   `mcpServers` that you list under `tools`, with the level `read`, `edit` or `commands`:
 
@@ -1280,11 +1477,44 @@ only what the agents need.
   [Pushing finished work](#pushing-finished-work). Never list `git push *`: with
   `--receive-pack=<program>` it runs any program.
 - **Other agent programs** than `claude-code` and `codex` need the level `all`; with another
-  one the worker's tasks wait, and `status` says why.
+  one the worker's tasks wait, and `status` says why. [GitLab Duo](#gitlab-duo) is different: it can only have `read`.
 - **`all` as root** is refused by Claude Code itself: use another user.
 - **What was refused** is in the full log with the end of the step, as the tool with
   its command or path, and in `status` and on the dashboard. Secrets that the
   definition declares are masked there.
+  A task's page has it as one line, such as *9 commands not allowed*, that opens to the list. If the task is stuck, the page shows the
+  command and the line that would allow it, but only if the agent's own words name it or say that something isn't allowed: no record tells why.
+
+#### What the definition may use
+
+A definition can name a key, that is a variable of the service, and a repository to fetch. If others can change
+the definition too, say which ones it may have, in the same file:
+
+```yaml
+keys: [LINEAR_API_KEY]      # names of variables, never their values; [] for none
+reads: [acme/skills]        # besides the repositories below `push`; [] for none
+```
+
+`willow check` and the Setup page show the two lines for the definition that you have now, ready to copy, until the file
+has them. Look through them before you add them. The file is read when the service starts.
+
+- **`keys`** is for each name of a variable in the definition: under `secrets`, for the login of an agent program, for a runner or a webhook, as
+  `${NAME}` in `mcpServers`, and in `allowedEnvVars` of a hook in a skill or a plugin. That includes `CLAUDE_CODE_OAUTH_TOKEN`, which Claude Code has
+  without a word in the definition: in a list, name it only if the definition does. Names are compared exactly. In `mcpServers`, write
+  `${NAME}` or `${NAME:-default}`: with other `$` or braces around it the definition is refused, as a second name could come out of it.
+- **A key can be in a variable of another name.** Write `keys: {LINEAR_API_KEY: APP_LINEAR_READ}`: the definition and its agents say
+  `LINEAR_API_KEY`, and the service takes it from `APP_LINEAR_READ`, written in capital letters. What the variable `LINEAR_API_KEY` has, they don't get. Keys that keep their name
+  stand there twice, as in `NPM_TOKEN: NPM_TOKEN`. With `CLAUDE_CODE_OAUTH_TOKEN: APP_CLAUDE` all agents of Claude Code sign in with `APP_CLAUDE`, and none starts while that isn't set.
+- **`reads`** is for the repositories of tasks, and for those that [skills](#skills-from-other-repositories) and [plugins](#plugins-for-claude-code) come
+  from. One on GitHub is `<owner>/<name>`, any other `<host>:<path>`. What isn't listed isn't fetched, and isn't used from an earlier time either.
+- **With any other name the definition is refused.** `status` says which name it is and where it stands. No new task starts, and
+  open tasks go on with the last good definition, as with any mistake in it.
+- **Without `keys` the definition may name any key, and without `reads` any repository** that the service's user can read, as before there were these lists.
+- **The tokens for pushing and for issues** can't be named by a definition, with or without the list, and can't be in `keys`.
+- **It holds what is named, and is no wall.** A program that the definition starts, or that an agent may run, can still read
+  the environment of the service and use its git login.
+- **An older build** doesn't know the two lists and doesn't start with them. Take them out before you go back. One that knows them may still not know
+  `keys` with a colon, and then doesn't start either.
 
 #### Only reading
 
@@ -1372,9 +1602,47 @@ Code.
   agents write in `/tmp`. With `read` they can't write there either.
 - **Checked** with Codex 0.180.0 on Linux, by `just check-permissions`.
 
+#### GitLab Duo
+
+A worker can be an agent of GitLab Duo's own program (`duo`), if it only reads, such as a reviewer:
+
+```yaml
+---
+description: Reviews the change.
+harness:
+  type: duo
+---
+```
+
+It needs the level `read` in the file with your permissions, in an entry of its own with nothing listed:
+
+```yaml
+workers:
+  reviewer:
+    level: read
+```
+
+- **It only reads.** Duo runs in its plan mode and in its own sandbox, and whatever it asks leave for is refused. With a GitLab before 19.2 the
+  plan mode still has a tool that runs git; it asks first, and so is refused.
+- **What it can't have is refused** when the definition is read, with the reason: any other level, listed commands or tools,
+  `reasoningLevel`, MCP servers, secrets and plugins. Skills aren't passed on; the log says so. It can't check results or
+  answer questions about a task, and can't run in a container yet.
+- **It doesn't see the diff by itself**, as it may not run git. Let the agent before it say in its result what it changed.
+- **To install:** `duo` 10.11.0 or later, and on Linux also `bwrap` and `socat` for its sandbox. `willow check` says what is missing.
+- **To sign in:** run `glab auth login` in a terminal of this machine, as the user of the service. Never put a token into the definition for it. `willow check` says
+  *not known* about this, since Duo can't be asked. If nobody is signed in, the task stops with that step.
+- **If it can't be held to reading**, such as when Duo is too old or a file lets programs out of its sandbox, the task needs you and says why. It isn't
+  tried again by itself.
+- **Tokens aren't known**, as Duo doesn't say what it used. The task's page and `willow status` say *not known (Duo)*, or *at least* for a sum with other agents, with the reason. So Duo never fills a
+  [token limit](#a-token-limit-for-a-task); only the time for a step (60 minutes) ends it.
+- **After a step that didn't end as it should** Duo can't go on with its session. The stage then starts again from its beginning.
+- **While it works** the task's page shows its steps by what kind they are (`read`, `search`) and the title that Duo gives them. What it says comes a whole message at a time.
+- **Checked** with a stand-in for Duo; no task has run yet with a real one that is signed in.
+
 ### Waiting until the pull request is green
 
-A stage after the push can wait for the pull request. For merge requests see also [With GitLab](#with-gitlab).
+A stage after the push can wait for the pull request. For merge requests see also [With GitLab](#with-gitlab). Another one can wait for
+[main's pipeline after the merge](docs/definition.md#after-the-merge).
 
 ```yaml
     verify:
@@ -1382,7 +1650,7 @@ A stage after the push can wait for the pull request. For merge requests see als
       prompt: Look for mistakes in the commits.
       to:
         - stage: build
-          when: Something has to be mended.
+          when: Something has to be fixed.
         - stage: end
           when: It is good.
       x-willow:
@@ -1409,15 +1677,22 @@ agent gets the failed checks with the end of their logs, the open threads with f
 reviews. What it commits is pushed to the same pull request, with your question before the push if you have
 that, and then the task waits again.
 
+- **If only the target branch has moved on**, Willow can merge it into the pull request without an agent. That takes
+  [`updateBranch`](docs/definition.md#when-the-main-branch-has-moved-on) in the definition.
 - **After three times in a row** without green the task stops and needs you, and also if nothing came of it within `timeout`.
   `willow retry` looks again first.
 - **If you merge it**, the stage is over. If you close it, the task stops and needs you. The service never merges.
 - **Whose comments count.** Those of people who may write to the repository, and of the bots that you list. Others
-  reach no agent and don't hold anything up; `status` says how many were left out. A comment is quoted to
+  reach no agent and don't hold anything up; `status` says how many were left out, and for bots the line for your permissions file. A comment is quoted to
   the agent as data. It can't change what the agent may do or where is pushed.
+- **The review of a bot that you list** is waited for while it is under way, so that the agent gets all of it at once: from the time the bot is asked for a review
+  until it has written one, but at most 30 minutes after the push. Then the task goes on, and its page says that the review didn't come. A person's review isn't waited for.
 - **A thread goes to an agent once.** After that you resolve it, or write something more in it, which sends
   it back once more. The agent can't answer there; what it says is in the stage's output. A review that asks for
   changes has to be dismissed or replaced by its author.
+- **If only that is left**, no agent is asked again. The task needs you then: Home, the inbox, the task's page and `status` say
+  how many review comments are still open, with a link to each. The service looks again at most 15 minutes after you have
+  resolved them, and the task goes on. With `resolve: true`, below, the service resolves them itself after a new commit.
 - **If you commit to the branch yourself**, the agent merges that. Nothing is ever overwritten. If you rewrite the
   branch so that the task's commit is gone, the task stops and needs you.
 - **How soon it notices.** It asks after a minute, and less often the longer nothing changes, at most 15 minutes
@@ -1439,6 +1714,10 @@ access to `Actions` and `Commit statuses`, and write access to `Actions` for `re
 permission for such a token to read the checks of other apps than its own Actions in a private repository. If one of
 those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
 GitHub refuses a question, `status` says so. None of this has been tried with a real token yet.
+
+If others only added commits to the branch and the task has none of its own since, the service takes theirs into the clone at the next push. No
+agent runs for that, and the task goes on with the pull request as it is. The service leaves it to an agent if the task has new commits or
+something that isn't committed, and in a repository with submodules, Git LFS or other filters.
 
 An agent needs `git fetch *` and `git merge *` among its `commands` to take in commits of others and to solve
 conflicts. The service puts those commits next to the clone, so neither needs the network.
@@ -1524,7 +1803,7 @@ allow itself anything. The file is read once, when the service starts.
   only an earlier one has, or that have other contents in one: GitHub gets every commit,
   so what a later commit took out again is still published. Only `yes` or `approved` (which is what
   `willow approve` sends) pushes. After something like `ok` or `yes please` it asks
-  for a clear answer. A question, such as `Did everything complete?`, is answered and decides nothing; see
+  for a clear answer. A question, such as `Did everything complete?`, is answered, and the task keeps waiting; see
   [the rule](#with-a-blueprint). With any other answer, such as `no, because …`, that commit is not pushed, and the
   blueprint continues from that stage with what you said.
 - **A later push of the same task** only adds commits to the pull request that is open.
@@ -1546,7 +1825,8 @@ allow itself anything. The file is read once, when the service starts.
   If somebody closed that one, the task stops and needs you.
 - **Title and text of the pull request** are the message of the task's first commit: its first line
   and all the rest. If there are more commits, a part `Further commits` follows, with the
-  first line and the text of each. Merges are left out. Lines like `Co-Authored-By: …` of all
+  first line and the text of each. Merges are left out, and so are commits whose change the default branch has
+  already, such as a fix that you took over from it. Lines like `Co-Authored-By: …` of all
   commits come at the end. The text has at most 4000 characters. If that is too few, it leaves
   out first the texts of the further commits, then their first lines, the latest first, and then the
   `Co-Authored-By` lines. Only after that it cuts the end of the first commit's text, but keeps a line like
@@ -1602,6 +1882,9 @@ push:
 ```
 
 - **The question says which files are the reason.** Every other push goes by itself. After your yes the same commit isn't asked about again.
+- **A file that you have approved with the plan is no reason.** If the stage that gives the plan has [`approvals`](docs/definition.md#approvals), the question there lists the
+  files that the plan names. After *yes*, *approved* or the button, a push
+  doesn't ask about these, until the task has a new plan. Upper and lower case differ here, as they can be two files. Other words don't count for that. Nor does a file after the 50th that the plan names, or a plan in a factory with several repositories.
 - **Each commit that would be pushed counts**, not only what they come to: a file that a later commit takes back is a reason too. So are one
   that is deleted or moved away, and one that a merge sets back to an older version. If a pull request is open, only what is new to it counts.
   If the service can't tell what is new, all commits do.
@@ -1674,6 +1957,9 @@ If the text of a task names an issue in Linear, such as `ENG-7` or its address, 
 date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
 can write there. Again it takes two things.
 
+In [the newer form of a definition](docs/definition.md#changing-the-issue-in-linear) one line on a way does it, `updateIssue`, with the same permission and
+without a worker or a stage for it. What follows is the older form.
+
 **In the factory definition**, a worker with the agent program `factory-tracker`, and a stage for each time it writes. No agent
 is started for that worker.
 
@@ -1721,6 +2007,12 @@ issues:
   linear:
     token: LINEAR_WRITE_KEY     # the variable that holds the key
     team: ENG                   # only issues of this team
+    setPriority: true           # optional: it may set the priority that an agent proposes
+    assignee: ann@acme.example  # optional: who gets an issue that nobody has
+    labels:                     # optional: what the names in the check `issue` stand for
+      size: {group: Item Size}          # the labels of this group
+      area: {prefix: "area: "}          # those that begin with this
+      type: {oneOf: [Bug, Feature]}     # these
 ```
 
 Create the key in Linear's settings, under *Security & access*, for this one team, with the permissions to read
@@ -1737,8 +2029,16 @@ shows only with the first task.
 - **What you change stays.** The agent says which status and labels it has seen. If they are others when the service comes to write,
   yours stay and the task says so. On a closed issue nothing is changed at all.
 - **Status and labels** by their names in Linear. The service only sets a status of the kinds backlog, unstarted and
-  started: it finishes and cancels nothing that way. It creates no labels. Title, description, assignee
+  started: it finishes and cancels nothing that way. It creates no labels. Title, description
   and everything else it can't change at all.
+- **The priority** only with `setPriority: true`, and only on an issue that has none. An agent proposes it. If it would change
+  one that is set, it says so in its message, and the priority stays.
+- **The assignee** only if `assignee` names a person, by mail address or by name as in Linear, and only on an issue that nobody has. An
+  agent can't propose one. A duplicate gets neither a priority nor an assignee.
+- **What `labels` is for:** the exit check [`issue`](docs/definition.md#checking-the-issue) can want one label for `size`. How your tracker
+  keeps the sizes stands here, so the definition fits any tracker. A name without an entry is the group with that name. For a tracker without a field for priorities,
+  `priority` can have such an entry too; the priority is then a label.
+- **What Linear didn't take** is said. After a change the service reads the issue again and compares.
 - **A duplicate** is marked, and so closed, only after your yes at the gate: `yes`, `approved` or an answer that the gate
   lists and that begins with yes. The question says which issue is meant. After `ok` or `yes, but …` it asks for a clear answer.
 - **One comment for each task** has the plan word for word, and what people answered at the gates after it. If the task is planned again,
@@ -1781,7 +2081,7 @@ With pull requests in several repositories, all have to be merged.
 - **A stuck one** asks you: `willow retry 14 --without 12` lets it continue without task 12,
   and `willow cancel 14` ends it. If you reopen the pull request, `willow retry 14`
   looks again: it then waits for the merge, or continues if it is merged already. Without
-  the retry nobody asks. A failed or cancelled task stays so, and then `retry` alone
+  the retry nobody asks. A failed or cancelled task stays as it is, and then `retry` alone
   doesn't help.
 - **`--without`** also works while a task only waits, for example for a repository that is
   gone.
@@ -1955,7 +2255,8 @@ namespace gets nothing from the groups that you are in. If you have such a group
   changes has to approve or review again.
 - **Whose comments count**: those of members with the role Developer or higher, also through a group. Every other account
   that GitLab calls a bot is left out, unless `bots` lists it, with `[bot]` after its user name:
-  `"project_123_bot_0a1b[bot]"`.
+  `"project_123_bot_0a1b[bot]"`. You can leave the `[bot]` out here.
+- **Reviews by GitLab Duo** come from the account `GitLabDuo`. To pass them on to the agent, write `bots: ["GitLabDuo"]`. A push starts its next review by itself.
 - **`workflows`** is about the CI configuration: `.gitlab-ci.yml`, or the file that the project has set instead, and all files
   of the project that it includes, also for child pipelines. If the service can't tell which those are, for example because
   a name has a variable in it or the configuration is in another project, every YAML file counts, and it says why.
@@ -2052,7 +2353,6 @@ An automation of the definition starts a task by itself, say every Monday mornin
 
 ```markdown
 ---
-description: Looks back at the week.
 stage: plan              # where in the blueprint it begins; leave it out to begin at the start
 triggers:
   - provider: schedule
@@ -2069,6 +2369,8 @@ Look at the tasks that have ended since last Monday. What went wrong more than o
 automations:
   weekly-review:
     tokens: 3M           # the most that one run may use; or {} without `tokens`
+    paths: [factory/]    # the only files that its tasks may push; without this, all
+    ask: true            # whether you are asked before each push of its tasks
 ```
 
 Until that entry is there nothing starts. `willow check` and `willow status` say which automations wait for it.
@@ -2079,6 +2381,9 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 - **A run is an ordinary task**, with a number, a page and a full log, and its page says what started it. All that holds for tasks holds
   for it: the permissions of its agents, the token limits, `FACTORY_MAX_RUNS`, and the questions before a push. Without a token
   limit anywhere, `status` says "no token limit".
+- **What it may push.** With `paths` its tasks can only push changes to these files, and no symbolic links or submodules. Any other file in one of the commits
+  sends the work back to the agent. The paths are written as in [`askFor`](#ask-only-for-some-files), but upper and lower case differ.
+  `ask` counts for the tasks of this automation, in place of `ask` and `askFor` of the repository. An entry for the repository under `push` is still needed.
 - **Where it begins.** With neither `stage` nor `worker` like a task that you start. With `stage` the blueprint begins there and
   continues as always, so also to the push at its end. With `worker` that agent does all of it alone, without the blueprint.
 - **One at a time.** If a run is still open when the next is due, that one is left out, and `status` says so.
@@ -2098,6 +2403,22 @@ Until that entry is there nothing starts. `willow check` and `willow status` say
 
 **When you update a service** to the first version with automations, restart it once before the first automation gets into the
 definition: an earlier version refuses a definition that has one, and `:sync` alone doesn't change that.
+
+### A weekly proposal for the factory itself
+<a id="weekly-review"></a>
+
+`examples/weekly-review` has an automation that looks at the finished tasks once a week, and proposes one change to the definition that would have helped. You decide: it is a pull request like any other.
+[docs/review.md](docs/review.md) says how it works and why so.
+
+- **`look-back`** has a worker with the harness `factory-review`, so the service itself does it and no agent runs. If fewer than 5 tasks have ended since the last look, or fewer than 3 have
+  anything in common, the task ends there and has used no tokens. What an earlier pull request was about is left out too. This works for repositories on github.com.
+- **`propose`** has an agent that changes one thing in the definition, or nothing. It has no network and no secrets. What it reads comes from the full logs of your tasks, so don't let it push without a question at first (`ask: true`).
+- **The push** compares the definition before and after. What then runs on your machine, and which checks are gone, is on top of the text of the pull request, written by the service. The title begins with
+  `[allows more]` or `[fewer checks]` if there is any. The service sends back a change to the automation itself, to its stages or to its agents.
+- **Your permissions file** is changed by nobody but you. If a line there would help, the text of the pull request has it, with what it risks.
+
+To use it, copy the automation, the last three stages and the workers `looker` and `improver` into your definition, and the entries of `permissions.yaml` into your permissions file. The names of the repository are in the
+workers `looker` and `publisher`, and in the checks. The new entries count after a restart, and have to be there before the definition is. Then try it once with `willow automation run weekly-review`.
 
 ### Tasks by a label in Linear
 <a id="labels"></a>
@@ -2247,7 +2568,16 @@ M1  running  2 of 4 done  New config format
 
 ### The dashboard
 
-While the service runs, <http://127.0.0.1:8630/> opens on the **Inbox**: one list of
+While the service runs, <http://127.0.0.1:8630/> opens on **Home**: what needs you, with the question
+that waits longest and a button to where you answer it, the tasks in progress and what is done in each right now, the last five
+that ended and how, the tokens and the automations. As long as there is no task it
+shows what the first one needs and what of that is missing, in the words of `willow check`, and a field to start it.
+
+Home updates without reloading. What it says is always up to date, but nothing moves
+while you look at it: new questions and tasks wait behind a button at the top, such as *Show 1 new question*. They also
+show when you come back to the page, and when you haven't touched it for a minute.
+
+The **Inbox** (<http://127.0.0.1:8630/inbox>) is one list of
 all that needs you, the longest wait first. That is a push to approve, a question of
 the blueprint, a task that is stuck or paused or has reached its token limit, a question of a [mission](#missions-a-plan-of-many-tasks) or one that
 is at its limit, a task that failed, or something that is wrong with the service. The first of them is beside the list, or below it on a phone, with
@@ -2262,6 +2592,11 @@ a decision is asked for, the page of the task shows what an agent answers, and t
 question shows, with a line that says what was sent for which task. An answer
 belongs to the question that its page showed. If that doesn't need one any more, nothing is sent,
 and the page gives you back what you wrote.
+
+The inbox updates without reloading too, and the question that you are at stays there. A new one waits behind the same button as on
+Home. One that is answered on another device meanwhile says *No longer needs you*, and *Show the next one* leaves it. What
+you type is kept in this tab of your browser until it is sent, also when the connection is lost or the service restarts. If its question is gone by
+then, your words are above the next one, never in its field.
 
 - **A task that failed** stays there until you say *Dismiss* or *Start as a new task*. The second starts a new
   task with the same text, from the first stage. The one that failed stays as it is, with its
@@ -2286,16 +2621,19 @@ a worker that writes to the tracker has no titles.
 
 **Setup** (<http://127.0.0.1:8630/config>) shows what the service does with a task, who does
 it, and what they may do. Nothing can be changed there: the definition stays in its repository.
-Each stage and each agent is one line, which opens on a click. What has a problem is open from the start. It shows
+Each stage has a box, with a small one in it for each of its parts. A click on one shows all of it below, and its address,
+such as `/config?stage=build/code`, leads there again. Each agent is one line, which opens on a click. An agent with a problem is open
+from the start, and a stage with one says *problem* in its box. The page shows
 
 - **what is wrong**, at the top: where, and what to do. That is a definition that can't be used, a
   secret that isn't set, and all else that `status` says;
 - **the definition**: whether the files as they are now are in use, and since when. If the changed
   files can't be used, the page says so and shows the version that open tasks continue with. If there is
   none, it shows as much of the files as can be read;
-- **the stages** of a task: who does each, and in the box of each its *Instructions*,
-  *Input* and *Output*, the *Checks before starting* (`entryChecks`) and *before moving on* (`exitChecks`), the *Results* that its agent
-  can give, each with where it leads, and what it *Asks you*. A stage without results has *Then*, the ways on. A text with a line at its side is
+- **the stages** of a task: who does each, its *Instructions*, *Input* and *Output*, the *Entry checks* (`entryChecks`, before the agent starts)
+  and *Exit checks* (`exitChecks`, when its work is done) with what follows if one fails, the *Questions* that it may ask you, what it *Waits for*, the *Approval* that it always asks for, and what comes *Next*. A stage whose agent gives
+  *Results* has those in place of *Next*, each with where it leads. A stage with parts shows their order, and each way that doesn't lead
+  to the next part. The repository of a check is named if the definition has more than one. A text with a line at its side is
   quoted from the definition, and most of those are written for the agent;
 - **the agents**: agent program, model, MCP servers, skills, plugins, instructions, and what each may do
   by the permissions file;
@@ -2321,12 +2659,14 @@ split into those: its name is above its part of the bar, and theirs are below it
 and what is still to come is hollow. Stages deeper than that aren't shown, but the one under way is named, as in
 `middle: two`. In lists, in the inbox and on a phone there are only the stages of the blueprint itself, and the
 one under way is named with them: `triage: look`. Below that is its question, if it has one, with the way
-to the inbox, what goes on [right now](#the-command-willow), and what has happened. On the left is the stage, once for as long as the task is in it; if it comes back, that is a
+to the inbox, what goes on [right now](#the-log-on-the-page-of-a-task), and what has happened. On the left is the stage, once for as long as the task is in it; if it comes back, that is a
 new block (`2nd time`). Then comes who: the agent of the stage by its name, the foreman (the agent that checks results and picks the next stage), the service, you or
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
-found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, and its
-tokens. Below a check that did not pass are the last lines that it printed, and a link to all that the
+found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, its
+tokens, and the *Time in each stage*, by the clock: the total, and the longest of checks, waiting for you,
+waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
+`willow status <task>` and the JSON (`times`, `time`) have it too. If an older build didn't record how long a task was stuck, it says *unknown*. Below a check that did not pass are the last lines that it printed, and a link to all that the
 full log has of it, the last 10,000 characters. All of the page comes from the full log and costs no step of an agent. *Full log and
 tokens* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage, what the foreman used to check results as `(checks)`, and answers to questions about the
@@ -2335,7 +2675,7 @@ Claude Code also says what its steps cost, by its own estimate, and that is show
 The factory has no prices of its own, and no limit is about money.
 
 **The box of a task that is stuck or paused** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the check
-if it is stuck for one. *Your turn: probably something on this machine* stands there only if a program said something that hardly has another
+if it is stuck for one. *Your turn: probably a problem on this machine* stands there only if a program said something that hardly has another
 cause, in the last 20 lines of a failed check:
 
 - the exit status is 126 or 127, or a shell says `command not found`;
@@ -2343,7 +2683,7 @@ cause, in the last 20 lines of a failed check:
 - nobody is signed in, to the agent, `gh` or `git`;
 - GitHub answers with status 403. This and a missing sign-in are also seen in why a push failed.
 
-*Your turn: something on this machine*, without "probably", stands there if the factory itself found that [something is missing](#when-something-is-missing).
+*Your turn: a problem on this machine*, without "probably", stands there if the factory itself found that [something is missing](#when-something-is-missing).
 
 Without such a sign it says that the check failed, and shows the lines. The factory doesn't guess, and asks no agent.
 The Inbox and `willow status` say the same.
@@ -2376,9 +2716,10 @@ The same data is JSON, and programs can do there what the command line can:
 
 | Request | What it does |
 |---|---|
-| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can delete what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
+| `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"stopNow": true` that they can be stopped at once, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can delete what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
-| `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said` and `setups`. `"review": true` of the service says that it knows this |
+| `POST /api/definition` | `{"folder": "/srv/app/factory"}` checks a definition in [another folder](#check-a-changed-definition): `ok`, `folder`, `problems` (at most 50) and `more`. `"definitionCheck": true` of the service says that it knows this |
+| `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said`, `setups` and `changed`. `"review": true` of the service says that it knows this |
 | `GET /api/config` | what the page *Setup* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `POST /api/check` | `{}` [looks for all that tasks need](#all-that-is-missing-at-once), which starts programs and can take 45 seconds; `ok`, `items` (each with `group`, `name`, `use`, `says`, `detail` and a `state`, which is `ok`, `missing` or `unknown`) and `steps`, what to do about it |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
@@ -2387,15 +2728,20 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=3` | the same, but if no open task has it also one that is over |
 | `GET /api/tasks/<task>` | runs, stages, `stagePaths` (for each stage in another one its name with the outermost, such as `"look": "triage: look"`; `stage` is always the plain name), newest records, `instructions`, what it was told and which stages have it, and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
+| `GET /api/tasks/<task>/sessions` | the agents that worked on it, each with the `name` of its log, its stage and whether it `hasLog` |
+| `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
-| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
+| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
-| `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
+| `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"now": true}` [ends what runs](#pausing-at-once) and pauses it there. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
 | `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a stuck or paused task back](#going-back-to-a-stage) to one of the stages in its `backTo` |
 | `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
 | `GET /api/automations` | the automations of the definition, each with `state`, `next`, `last` and a `text` |
 | `POST /api/automations/weekly-review/run` | starts a run now and answers its `id`; also `off` and `on` |
+| `GET /api/phones` | which phones get [messages](#messages-to-your-phone): `phones`, each with `id`, `name`, `login`, `addedAt`, `acceptedAt` and `problem`, then `ready`, `problem` and the `address` at which one is added. `"phones": true` of the service says that it knows this |
+| `POST /api/phones` | what the button of that page sends; only with a login |
+| `POST /api/phones/test` | `{}` sends a test to all of them. For each phone the answer has `accepted` and the `problem` if there is one. At most one every 10 seconds, 10 an hour and 20 a day |
 | `GET /api/missions` | all missions, newest first; with `?open=true` the open ones, oldest first |
 | `GET /api/missions/M1` | one with its tasks, limits and `questions`; with `?after=9` also its records after number 9 |
 | `POST /api/missions` | `{"plan": "<the file>"}` starts one; with `"ifNotOpen": true` only if no open one has the same name (409 and its `id` otherwise); with `"dryRun": true` it only says what the plan is |
@@ -2428,10 +2774,10 @@ A task with a [token limit](#a-token-limit-for-a-task) has `budget`, else that i
 `incomplete`, all of it as `text`, whether the task has stopped for it (`held`), and what the tokens went to, as lines, in `byStage` and `byRound`.
 In the inbox, `notes` has a line for each task that is near its token limit and still continues, and one for the token limit for all tasks if that is near. Used up, that is an item.
 
-A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
+A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. If only you can do what is left there, `pullTurn` has `what` that is and `places`, a list with the address of each open review comment. Else they are null.
 
 Each open task has `activity`: what goes on right now, or null. It is what [`willow watch`](#the-command-willow) shows, with the
-same limits. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
+same limits. The [log](#the-log-on-the-page-of-a-task) is only on the page. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
 `endedAt` or null), `todos` (`text`, and `state`, which is `pending`, `running` or `done`), `said` and `saidAt`; or `check`, with `command`, `directory`, `startedAt`,
 `timeoutMs`, `output` and `outputAt`. Times are in milliseconds.
 
@@ -2545,7 +2891,7 @@ lets in the logins that you name, on a second port, and nobody else.
 `FACTORY_REMOTE_` variables. The first alone already ends the access from other devices.
 
 - **Every request needs a login that is on the list**, the JSON API and the pages for errors
-  included. It is checked once a request has arrived in full, so what is no valid HTTP gets a short
+  included. It is checked once a request has arrived in full, so what is not valid HTTP gets a short
   error of the web server instead, which says nothing about the factory. Devices with a tag have none, nor does what comes through Funnel, so they are
   refused. A login that isn't plain ASCII can't be used.
 - **The full log has the login** as `who`, with an answer, a start, a cancel and the commands
@@ -2564,6 +2910,55 @@ lets in the logins that you name, on a second port, and nobody else.
   login, and the factory can't tell. Don't put another proxy in front of this port either.
 - **Never point `tailscale serve` or Funnel at the first port**, 8630. The factory refuses requests with
   the headers that these add, but that port has no login.
+
+### Messages to your phone
+
+Willow can send a message to your phone, also while its page is closed. It is a web push message, so you need no further
+app or account. It says *Willow needs you*, two minutes after
+something new is in the [inbox](#the-dashboard) and still waits there. A tap opens the inbox. Without a phone nothing is sent.
+
+You need [the dashboard on your phone](#the-dashboard-on-your-phone) first. Then:
+
+1. **Make a key**, and start the service again with it. On a server, `sudo willow-server phone` does both, and shows the
+   address for the next step. Elsewhere enter this once, and keep the key with your others:
+
+   ```bash
+   export FACTORY_PHONE_KEY=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
+   ```
+
+2. **Add the phone.** With Tailscale connected, open your address with `/phone` at its end in Chrome, tap *Send messages to
+   this phone*, and allow it. On an iPhone, add that page to the home screen in Safari first, and open it from there.
+3. **Try it**, on this machine or with the button of the page:
+
+   ```bash
+   willow phone test
+   ```
+
+   The phone shows *Willow can reach this phone*. That is the whole message. A tap opens the page, which says that the test
+   arrived and when it was sent.
+
+- **One message for all that waits.** What you answer within the two minutes isn't sent, nor is a task that you paused yourself. What was waiting
+  already when you added the first phone isn't new. There are no reminders yet, and no quiet hours: use *Do Not Disturb* of the phone.
+- **A restart sends nothing twice**: `needs-you.json` in the data directory says what there was a message for. If no push service takes a message, Willow tries again
+  every ten minutes, as long as something new waits.
+- **A phone that is off** or has no connection gets the message afterwards, for up to three days. It may be answered by then.
+- **What it can't say** is that the service or the server is down.
+- **What others see.** The message goes through Google (Chrome), Mozilla (Firefox) or Apple (Safari). It is encrypted, so they learn only
+  when your phone gets one. It never says what it is about, as it stands on the lock screen. The phone needs Tailscale to open the page, not
+  to get the message.
+- **Only these three are ever called**, whatever a browser gives as its address, and Willow follows no redirect.
+- **A phone is added and removed only with a login**, on that page. Five can be there at once.
+- **The key is for the service alone.** A definition that names it as a secret is refused. As with every key of the service, an agent
+  that runs as the same user could find it, and send you a false message. In Safari a tap on such a one could open any
+  site; Chrome opens only pages of Willow.
+- **If the lock screen says only that there is something**, such as *New notification*, Android hides the text there. You see it once the
+  phone is unlocked. To see it on the lock screen too, open *Settings*, *Notifications*, *Notifications on lock screen*, and turn on *Show sensitive
+  content*. On a Samsung phone, open *Settings*, *Notifications*, then *Hide content while locked* and *Show always* (One UI 8), or *Lock screen
+  notifications* and *Show content* (One UI 7). Other phones have other names for it. It shows the texts of other apps there too, unless you choose per app.
+- **If a phone gets nothing**, `willow phone` says what went wrong with the last message. A phone that has taken the permission back is removed
+  by itself. With another key each phone has to be added again.
+- **To end it**, remove the phone on the page. `sudo willow-server phone off` takes the key away too and forgets all phones.
+  Elsewhere start the service without the variable, and delete `phones.json` and `needs-you.json` in its data directory.
 
 ### On a server
 

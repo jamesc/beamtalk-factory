@@ -49,6 +49,8 @@ typed Value subclass: PushClone
   field: flowSource :: FlowSource = FlowSource gitHub
   /// Those of the commits that are offered; see `flowsAt:`.
   field: flows :: FlowFiles = FlowFiles gitHub
+  /// How the title of a new pull request has to look, if the definition says so.
+  field: titles :: TitleRule | Nil = nil
 
   /// `remote` may have a login in it.
   class root: root :: String
@@ -88,6 +90,19 @@ typed Value subclass: PushClone
   class newsNameFor: directory :: String -> String =>
     "{directory}-pull-request.bundle"
 
+  /// Whether `text`, what `git version` says, is of a git that merges without a working copy: 2.38
+  /// or newer.
+  ///
+  /// ## Examples
+  /// ```beamtalk
+  /// PushClone mergesAlone: "git version 2.34.1" // => false
+  /// PushClone mergesAlone: "git version 2.39.5 (Apple Git-154)" // => true
+  /// ```
+  class mergesAlone: text :: String -> Boolean =>
+    #(major, minor) := #("^\\D*(\\d+)\\..*$", "^\\D*\\d+\\.(\\d+).*$")
+      collect: [:form :: String | (text trim replaceRegex: form with: "\\1") asInteger ifNil: [0]]
+    major > 2 or: [major =:= 2 and: [minor >= 38]]
+
   /// Copies what the clone has now, and answers the commit that is checked out. This
   /// begins everything anew.
   take -> Result(String, Exception) =>
@@ -116,6 +131,17 @@ typed Value subclass: PushClone
       OwnerOnly directory: self.dir
       said := self remoteGit: #("ls-remote", "--", self.remote, "refs/heads/{self.branch}")
       (said split: "\t") first
+    ]
+
+  /// `{id, message}` of each commit up to `commit`, which `take` has answered, that is neither in
+  /// the default branch nor in the task's own at the remote, the oldest first. Without merges, and
+  /// without those whose change the default branch has under another id.
+  ///
+  /// Only for reading: nothing here is checked as for a push, and `push:` can't follow.
+  unpushed: commit :: String -> Result(List(Tuple(String, String)), Exception) =>
+    Result tryDo: [
+      self check: commit
+      self unpushedOf: commit
     ]
 
   /// Pushes `commit`, which `offer:` has fetched. Doing it again is no error.
@@ -159,6 +185,58 @@ typed Value subclass: PushClone
     ]
     true
 
+  // --- Definitions of a factory ---
+
+  /// Where the commits up to `commit` leave the default branch.
+  startOf: commit :: String -> String =>
+    self
+      git: #("--git-dir", self clone, "merge-base", "refs/heads/base", commit)
+      or: "git can't read what was fetched"
+
+  /// The directories above one of `files` that have a `factory.yaml` at `commit`; "" is the root.
+  definitionsAbove: files :: List(PushedFile) at: commit :: String -> List(String) =>
+    names := files flatMap: [:f :: PushedFile |
+      parts := f path split: "/"
+      (1 to: parts size) asList
+        collect: [:n :: Integer | ((parts take: n - 1) add: "factory.yaml") join: "/"]
+    ]
+    wanted := names unique
+    // Each is an argument of the command.
+    wanted size > self.limits files
+      ifTrue: [self mend: "its commits change files in too many directories"]
+    found := wanted isEmpty
+      ifTrue: [#()]
+      ifFalse: [
+        // As they are written, whatever special characters they have.
+        self partsOf: #(
+          "--literal-pathspecs", "ls-tree", "-z", "--name-only", "--full-tree", commit, "--"
+        ) ++ wanted
+      ]
+    found collect: [:path :: String |
+      parts := path split: "/"
+      (parts take: parts size - 1) join: "/"
+    ]
+
+  /// Writes the files that `directory` has at `commit`, as a clone would have them, and answers
+  /// where they are.
+  write: directory :: String of: commit :: String -> String =>
+    place := "{self.dir}/tree-{(Uuid v4) asString}"
+    self
+      git: #("--git-dir", self clone, "read-tree", "{commit}:{directory}")
+      or: "git can't read the definition"
+    (File mkdirAll: place) unwrap
+    [
+      self
+        git: #("--git-dir", self clone, "--work-tree", place, "checkout-index", "--all", "--quiet")
+        or: "git can't write the definition"
+    ]
+      on: Error
+      do: [:e |
+        File deleteAll: place
+        e signal
+      ]
+    place
+
   // --- What others did on the remote ---
 
   /// What became of `commit`, which was pushed: `#none` if it is still the last one of the
@@ -169,6 +247,44 @@ typed Value subclass: PushClone
     self fetchPull
     tip := self git: #("--git-dir", self clone, "rev-parse", "refs/heads/pull") or: "git can't read"
     tip =:= commit ifTrue: [^#none]
+    (self isInPull: commit) ifTrue: [#added] ifFalse: [#replaced]
+
+  /// What the branch has more than `commit`, which `take` has answered; nil if it has nothing more,
+  /// or doesn't only add to that.
+  aheadOf: commit :: String -> CloneAhead | Nil =>
+    self check: commit
+    tip := self pushedCommit unwrap
+    (tip isEmpty or: [tip =:= commit]) ifTrue: [^nil]
+    // Almost always the clone has it, as the task pushed it. Then nothing has to be fetched.
+    has := self run: #("--git-dir", self view, "cat-file", "-e", tip ++ "^\{commit}")
+    has succeeded ifTrue: [^nil]
+    base := self fetchPull
+    (self isInPull: commit) ifFalse: [^nil]
+    // Somebody may have pushed more since.
+    self ahead: self pullTip over: commit base: base
+
+  /// What `tip` has more than `commit`, which is one of those behind it. Both are in `clone.git`,
+  /// and so is the default branch `base`.
+  ahead: tip :: String over: commit :: String base: base :: String -> CloneAhead =>
+    baseTip := self tipOf: "refs/heads/base"
+    self given: "{tip}\n{baseTip}\n^{commit}\n"
+    made := self
+      sh: "prefix=$1; shift; ""$@"" ""$prefix"" <in"
+      with: #("{self.dir}/news", "env") ++ (self settings: "none")
+        ++ #("--git-dir", self clone, "pack-objects", "--quiet", "--revs")
+    name := made output trim
+    (made succeeded and: [AgentClone isCommit: name])
+      ifFalse: [self no: "the commits of others can't be packed" by: made]
+    CloneAhead tip: tip base: base baseTip: baseTip pack: "{self.dir}/news-{name}"
+
+  /// The last commit of the pull request's branch, as `fetchPull` fetched it.
+  pullTip -> String => self tipOf: "refs/heads/pull"
+
+  tipOf: ref :: String -> String =>
+    self git: #("--git-dir", self clone, "rev-parse", ref) or: "git can't read"
+
+  /// Whether what `fetchPull` fetched has `commit` in it.
+  isInPull: commit :: String -> Boolean =>
     known := self run: #(
       "--git-dir",
       self clone,
@@ -178,7 +294,117 @@ typed Value subclass: PushClone
       "refs/heads/pull"
     )
     known abortedFor isNil ifFalse: [self no: "git can't read what was fetched" by: known]
-    known succeeded ifTrue: [#added] ifFalse: [#replaced]
+    known succeeded
+
+  // --- Merging the target branch ---
+  mergesAlone -> Boolean =>
+    PushClone mergesAlone: (self run: #("version")) output
+
+  /// Two empty repositories, for a `fetchPull` without a `take`.
+  prepareToFetch -> Boolean =>
+    self check
+    self made
+
+  /// Merges the default branch into that of the pull request, as `fetchPull` fetched them. Nil if
+  /// that takes somebody. `own` is a commit of the task, whose author and committer the merge gets.
+  ///
+  /// It writes no files, so nothing of the repository can run: a filter or a merge driver would
+  /// have to be in git's settings, which are the service's.
+  mergeBy: own :: String -> BranchMerge | Nil =>
+    self check: own
+    head := self pullTip
+    tip := self tipOf: "refs/heads/base"
+    commit := self merge: tip into: head by: own
+    commit isNil ifTrue: [nil] ifFalse: [BranchMerge head: head tip: tip by: own commit: commit]
+
+  /// The merge that `commit`, which `take` has answered, is, if the service has made it for the
+  /// last commit of the pull request; or nil.
+  mergeIn: commit :: String by: own :: String -> BranchMerge | Nil =>
+    said := self run: #("--git-dir", self view, "rev-list", "--parents", "-n", "1", commit)
+    said succeeded ifFalse: [^nil]
+    (said output trim split: " ") match: [
+      #(_, head, tip) -> [
+        found := BranchMerge head: head tip: tip by: own commit: commit
+        (head =:= self pullTip and: [self remake: found]) ifTrue: [found] ifFalse: [nil]
+      ] value;
+      _ -> nil
+    ]
+
+  /// Makes `merge` once more, for `push:`. False if something else comes of it, or if the default
+  /// branch doesn't have what was merged. So it doesn't matter who says what is in it.
+  remake: merge :: BranchMerge -> Boolean =>
+    self check: merge tip
+    self check: merge head
+    self check: merge by
+    known := self run: #(
+      "--git-dir",
+      self clone,
+      "merge-base",
+      "--is-ancestor",
+      merge tip,
+      "refs/heads/base"
+    )
+    known succeeded ifFalse: [^false]
+    (self merge: merge tip into: merge head by: merge by) =:= merge commit ifFalse: [^false]
+    self
+      git: #("--git-dir", self clone, "update-ref", "refs/heads/offered", merge commit)
+      or: "git can't write"
+    true
+
+  /// The same commit each time: it has the author and the committer of `own`, and the later of the
+  /// two dates.
+  merge: tip :: String into: head :: String by: own :: String -> String | Nil =>
+    // Git has this since 2.38. It ends with 1 on a conflict. The attributes, such as `-merge` for
+    // a file that no program may merge, are read from the commit, by git since 2.41.
+    merged := self
+      run: #("--git-dir", self clone, "merge-tree", "--write-tree", "--no-messages", head, tip)
+      with: #("GIT_ATTR_SOURCE={head}")
+    merged abortedFor isNil ifFalse: [self no: "git can't merge" by: merged]
+    merged exitCode =:= 1 ifTrue: [^nil]
+    tree := merged output trim
+    (merged succeeded and: [AgentClone isCommit: tree])
+      ifFalse: [self no: "git can't merge the branches; that takes git 2.38 or newer" by: merged]
+    #[author, email, committer, committerEmail] := self
+      linesOf: "%an%n%ae%n%cn%n%ce"
+      of: #(own)
+      size: 4
+    dates := (self linesOf: "%ct" of: #(head, tip) size: 2) asList
+      collect: [:each :: String | each asInteger]
+    #(first, second) := dates
+    date := "{first max: second} +0000"
+    people := #(
+      "GIT_AUTHOR_NAME={author}",
+      "GIT_AUTHOR_EMAIL={email}",
+      "GIT_AUTHOR_DATE={date}",
+      "GIT_COMMITTER_NAME={committer}",
+      "GIT_COMMITTER_EMAIL={committerEmail}",
+      "GIT_COMMITTER_DATE={date}"
+    )
+    made := self
+      run: #(
+        "--git-dir",
+        self clone,
+        "commit-tree",
+        tree,
+        "-p",
+        head,
+        "-p",
+        tip,
+        "-m",
+        "Merge the target branch into {self.branch}"
+      )
+      with: people
+    (made succeeded and: [AgentClone isCommit: made output trim])
+      ifFalse: [self no: "git can't write the merge" by: made]
+    made output trim
+
+  linesOf: format :: String of: commits :: List(String) size: size :: Integer -> Array(String) =>
+    said := self
+      git: #("--git-dir", self clone, "show", "--no-patch", "--format={format}") ++ commits
+      or: "git can't read what was fetched"
+    lines := said split: "\n"
+    lines size =:= size ifFalse: [self no: "git can't read what was fetched"]
+    lines asArray
 
   /// Answers the name of the default branch.
   fetchPull -> String =>
@@ -208,7 +434,7 @@ typed Value subclass: PushClone
 
   offer: commit :: String conflict: conflict :: Boolean others: others :: Boolean -> List(String) =>
     base := self fetchPull
-    file := self pack: commit
+    file := self pack: #("refs/heads/base", "refs/heads/pull") without: commit
     // What the clone calls the default branch has to move with it. Otherwise whoever compares the
     // work with that takes the commits that came in with a merge for the task's.
     moves := "refs/heads/base:refs/remotes/origin/{base}"
@@ -225,6 +451,32 @@ typed Value subclass: PushClone
     (others and: [self lacksBase: commit]) ifFalse: [^taken]
     taken add: "Their commits may have {base} in them. So run `git fetch ../{file} {moves}` after the merge, for all that compares your work with it."
 
+  /// The same for the default branch alone, after the merge. After a squash `commit` isn't in it,
+  /// and if its own branch is gone, the host may not give it any more. Then the whole branch is in
+  /// the file.
+  handOverBase: commit :: String -> List(String) =>
+    self check: commit
+    self made
+    base := self fetchBase
+    known := (self hasCommit: commit) or: [
+      self network: #("--git-dir", self clone, "fetch", "--quiet", "--", self.remote, commit)
+      self hasCommit: commit
+    ]
+    // As after a merge that only moved the branch to `commit`. Git packs no empty file.
+    (self lacksBase: commit) ifFalse: [
+      ^#(
+        "{base} has no commit that your clone lacks: it contains {commit}, the last one of this task, and nothing after it."
+      )
+    ]
+    file := self pack: #("refs/heads/base") without: (known ifTrue: [commit] ifFalse: [nil])
+    #(
+      "{base} as it is now is in a file next to your clone. Run `git fetch ../{file} refs/heads/base:refs/remotes/origin/{base}` in the clone, and look at it as `origin/{base}`."
+    )
+
+  hasCommit: commit :: String -> Boolean =>
+    found := self run: #("--git-dir", self clone, "cat-file", "-e", commit ++ "^\{commit}")
+    found succeeded
+
   /// Whether the default branch has commits that `commit` lacks. Only then it is in the file.
   lacksBase: commit :: String -> Boolean =>
     known := self run: #(
@@ -237,20 +489,12 @@ typed Value subclass: PushClone
     )
     known succeeded not
 
-  pack: commit :: String -> String =>
+  /// All of `refs` if `commit` is nil.
+  pack: refs :: List(String) without: commit :: String | Nil -> String =>
+    known := commit isNil ifTrue: [#()] ifFalse: [#("^{commit}")]
     file := self.dir ++ "/news.bundle"
     self
-      git: #(
-        "--git-dir",
-        self clone,
-        "bundle",
-        "create",
-        "--quiet",
-        file,
-        "refs/heads/base",
-        "refs/heads/pull",
-        "^" ++ commit
-      )
+      git: #("--git-dir", self clone, "bundle", "create", "--quiet", file) ++ refs ++ known
       or: "the commits of others can't be packed"
     name := PushClone newsNameFor: self.source name
     // Replaces whatever has this name, and never follows a link.
@@ -277,17 +521,17 @@ typed Value subclass: PushClone
   /// These become arguments of git, so nothing else may be in them.
   check: commit :: String -> Boolean =>
     self check
-    (AgentClone isCommit: commit) ifFalse: [self no: "this is no commit"]
+    (AgentClone isCommit: commit) ifFalse: [self no: "this is not a commit"]
     true
 
   check -> Boolean =>
     (self.repository matchesRegex: "^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*/[A-Za-z0-9_.-]+\\z"
     )
-      ifFalse: [self no: "'{self.repository}' is no name of a repository"]
+      ifFalse: [self no: "'{self.repository}' is not the name of a repository"]
     ((self.branch matchesRegex: "^factory/[A-Za-z0-9_][A-Za-z0-9_.-]*\\z")
       and: [(self.branch includesSubstring: "..") not]
     )
-      ifFalse: [self no: "'{self.branch}' is no branch for a task"]
+      ifFalse: [self no: "'{self.branch}' is not a branch for a task"]
     true
 
   /// `tar` takes links and pipes for what they are, and never reads through them. On a
@@ -389,17 +633,8 @@ typed Value subclass: PushClone
     self
       git: #("--git-dir", self clone, "update-ref", "-d", "refs/heads/offered")
       or: "git can't write"
-    base := self defaultBranch
+    base := self fetchBase
     base =:= self.branch ifTrue: [self no: "{base} is the default branch of {self.repository}"]
-    self remoteGit: #(
-      "--git-dir",
-      self clone,
-      "fetch",
-      "--quiet",
-      "--",
-      self.remote,
-      "+refs/heads/{base}:refs/heads/base"
-    )
     incomplete := "its commit can't be read from the clone; it may be incomplete"
     self
       git: #("--git-dir", self view, "update-ref", "refs/heads/offered", commit)
@@ -510,7 +745,7 @@ typed Value subclass: PushClone
   /// shortened. Its full id, or nil if the branch doesn't have it.
   writeLanded: commit :: String to: path :: String -> Result(String | Nil, Exception) =>
     Result tryDo: [
-      (commit matchesRegex: "^[0-9a-f]\{7,40}\\z") ifFalse: [self no: "this is no commit"]
+      (commit matchesRegex: "^[0-9a-f]\{7,40}\\z") ifFalse: [self no: "this is not a commit"]
       self check
       self made
       self fetchBase
@@ -599,8 +834,9 @@ typed Value subclass: PushClone
     gone := (touched inject: #{} into: [:acc :f :: PushedFile | acc at: f path put: true]) keys
       reject: [:path | paths includesKey: path]
     messages := self messagesOf: #(range)
+    known := self knownTo: "refs/heads/base" upTo: commit
     // Git goes by the parents, whatever a message says.
-    described := self messagesOf: #("--no-merges", range)
+    described := self messagesOf: #("--no-merges", range) without: known
     self checkSecretsIn: range and: notes keys ++ messages ++ (self peopleOf: range)
     named := [:path :: String |
       PushedFile new: #{
@@ -616,6 +852,7 @@ typed Value subclass: PushClone
       #base => base,
       #commit => commit,
       #commits => count,
+      #known => known size,
       #messages => messages,
       #terms => self terms,
       #flowsWhy => self flows why,
@@ -623,7 +860,8 @@ typed Value subclass: PushClone
       #passing => (gone collect: named),
       #earlier => ((self earlierOf: touched than: final) collect: named)
     }
-    offer withTextFrom: described
+    rule := self titles
+    offer withTextFrom: (rule isNil ifTrue: [described] ifFalse: [rule sorted: described])
 
   /// The paths of `final` where one of the commits puts something else.
   earlierOf: touched :: List(PushedFile) than: final :: List(PushedFile) -> List(String) =>
@@ -641,7 +879,7 @@ typed Value subclass: PushClone
   offered: offer :: PushOffer addingTo: pull :: FoundPull -> PushOffer =>
     open := offer withPull: (PushOffer plain: pull url)
     (AgentClone isCommit: pull commit) ifFalse: [^open]
-    known := self run: #(
+    isBuiltOn := self run: #(
       "--git-dir",
       self clone,
       "merge-base",
@@ -649,18 +887,24 @@ typed Value subclass: PushClone
       pull commit,
       offer commit
     )
-    known abortedFor isNil ifFalse: [self no: "git can't read what was fetched" by: known]
-    known succeeded ifFalse: [^open]
+    isBuiltOn abortedFor isNil ifFalse: [self no: "git can't read what was fetched" by: isBuiltOn]
+    isBuiltOn succeeded ifFalse: [^open]
     // Those of the default branch are no news either, if it was merged into the branch.
     range := #(offer commit, "^refs/heads/base", "^" ++ pull commit)
-    count := (self
-      git: #("--git-dir", self clone, "rev-list", "--count") ++ range
+    new := (self
+      git: #("--git-dir", self clone, "rev-list") ++ range
       or: "git can't read what was fetched"
-    ) asInteger
+    ) lines
+      reject: [:line :: String | line isEmpty]
+    known := offer known =:= 0
+      ifTrue: [#()]
+      ifFalse: [self knownTo: "refs/heads/base" upTo: offer commit]
+    own := new reject: [:each :: String | known includes: each]
     touched := self filesOf: #(
       "log", "--format=", "-c", "--raw", "-z", "--no-abbrev", "--no-renames"
     ) ++ range
-    open withNewCommits: count
+    // 0 would say that it isn't known.
+    open withNewCommits: (own isEmpty ifTrue: [new size] ifFalse: [own size])
       |> withNewMessages: (self messagesOf: range)
       |> withNewFiles: (touched collect: [:f :: PushedFile | f path]) unique sort
 
@@ -694,6 +938,57 @@ typed Value subclass: PushClone
     (self partsOf: #("log", "--reverse", "--topo-order", "--format=%B%x00") ++ range)
       |> collect: [:m :: String | m trim]
       |> reject: [:m :: String | m isEmpty]
+
+  /// The same without those of the commits `known`.
+  messagesOf: range :: List(String) without: known :: List(String) -> List(String) =>
+    known isEmpty ifTrue: [^self messagesOf: range]
+    all := self partsOf: #("log", "--reverse", "--topo-order", "--format=%H %B%x00") ++ range
+    (all collect: [:part :: String | part trim])
+      |> reject: [:part :: String | known includes: (part take: 40)]
+      |> collect: [:part :: String | (part drop: 40) trim]
+      |> reject: [:m :: String | m isEmpty]
+
+  unpushedOf: commit :: String -> List(Tuple(String, String)) =>
+    // The objects that were taken count as there, so only what they lack comes from the remote. To
+    // fetch all took half a minute with a repository of 240 MB.
+    (File writeAll: self clone ++ "/objects/info/alternates" contents: self view ++ "/objects\n"
+    ) unwrap
+    self
+      git: #("--git-dir", self clone, "update-ref", "refs/heads/taken", commit)
+      or: "its commit can't be read from the clone; it may be incomplete"
+    pushed := self pushedCommit unwrap isEmpty
+      ifTrue: [
+        self fetchBase
+        #()
+      ]
+      ifFalse: [
+        self fetchPull
+        #("^refs/heads/pull")
+      ]
+    range := #("--no-merges", commit, "^refs/heads/base") ++ pushed
+    known := self knownTo: "refs/heads/base" upTo: commit
+    all := self partsOf: #("log", "--reverse", "--topo-order", "--format=%H %B%x00") ++ range
+    (all collect: [:part :: String | part trim])
+      |> reject: [:part :: String | part isEmpty or: [known includes: (part take: 40)]]
+      |> collect: [:part :: String | {part take: 40, (part drop: 40) trim}]
+
+  /// Those of the commits up to `commit` that `base` lacks, but whose change it has under another
+  /// id, as after a cherry-pick.
+  ///
+  /// Git looks for the same change only among what `base` has more than a commit. So once `base`
+  /// was merged, that has to be asked for what was there before the merge, too: for each own parent
+  /// of one. If git can't say it, nobody has to be kept from pushing.
+  knownTo: base :: String upTo: commit :: String -> List(String) =>
+    script := "base=$1; tip=$2; shift 2; merged=$(""$@"" rev-list --merges --parents ""$base..$tip"" | cut -d ' ' -f 2-) && own=$(""$@"" rev-list ""$base..$tip"") || exit 1; for t in ""$tip"" $(echo ""$merged"" | tr ' ' '\n' | sort -u); do case ""$own"" in *""$t""*) ""$@"" rev-list --cherry-mark --right-only --no-merges ""$base...$t"" || exit 1;; esac; done >known && grep '^=' known | sort -u | cut -c 2-"
+    done := self
+      sh: script
+      with: #(base, commit, "env") ++ (self settings: "none") ++ #("--git-dir", self clone)
+    File delete: self.dir ++ "/known"
+    done succeeded ifFalse: [
+      Logger warning: "push: git can't look for changes that {base} has: {self said: done}"
+      ^#()
+    ]
+    done output lines select: [:line :: String | AgentClone isCommit: line]
 
   /// Git compares a merge with each of its parents, all in memory. The same one may be
   /// named any number of times.
@@ -912,7 +1207,7 @@ typed Value subclass: PushClone
     outcome succeeded ifFalse: [self no: "git can't read what was fetched" by: outcome]
     (File readAll: self.dir ++ "/out") match: [
       Result ok: text -> text;
-      Result error: _ -> self mend: "the names of its files or its commit messages are no UTF-8"
+      Result error: _ -> self mend: "the names of its files or its commit messages are not UTF-8"
     ]
 
   sh: script :: String with: args :: List(String) -> ProcessOutcome =>
@@ -926,6 +1221,10 @@ typed Value subclass: PushClone
 
   run: args :: List(String) -> ProcessOutcome =>
     self.runner run: "env" args: (self settings: "file") ++ args in: self.dir
+
+  /// The same with `more` in its environment.
+  run: args :: List(String) with: more :: List(String) -> ProcessOutcome =>
+    self.runner run: "env" args: more ++ (self settings: "none") ++ args in: self.dir
 
   remoteGit: args :: List(String) -> String =>
     outcome := self network: args

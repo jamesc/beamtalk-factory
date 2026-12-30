@@ -11,6 +11,7 @@ of the built project with `beamtalk run .` and the stand-in for the claude CLI
 terminal would.
 """
 
+import glob
 import json
 import os
 import pty
@@ -21,7 +22,7 @@ import sys
 import tempfile
 import time
 
-from kill_rounds import PROJECT, Service, read, write
+from kill_rounds import PROJECT, WORKSPACES, Service, read, write
 
 failures = []
 
@@ -121,6 +122,15 @@ def check_all(factory, service, base):
     check("check lists what tasks need", code in (0, 1) and answer.get("ok") == (code == 0)
           and {"definition", "permissions"} <= groups, (code, answer))
 
+    code, answer = factory.json("phone")
+    check("phone says which phones get messages", code == 0 and answer.get("phones") == [] and answer.get("ready") is False,
+          (code, answer))
+    code, out, err = factory("phone", "test")
+    check("phone test says what has to be set up", code == 1 and "willow-server remote" in err, (code, out, err))
+
+    code, out, err = factory("check", "--definition", service.copy)
+    check("check says what is wrong in another folder", code == 1 and "factory.yaml" in out, (code, out, err))
+
     told = open(base + "/told", "w+")
     watch = subprocess.Popen([factory.path, "watch"], cwd=service.copy, stdin=subprocess.DEVNULL,
                              stdout=told, stderr=subprocess.STDOUT, start_new_session=True)
@@ -178,7 +188,7 @@ def check_all(factory, service, base):
     code, out, err = factory("tell", "g-111111", "approved")
     told = [e["data"]["text"] for e in service.events("g-111111") if e["kind"] == "InstructionGiven"]
     check("what a task is told is recorded, and is no answer at a gate",
-          code == 0 and "is told" in out and told == ["approved"]
+          code == 0 and "has your instruction" in out and told == ["approved"]
           and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out, err, told))
 
     code, out, err = factory("ask", "g-111111", "approved?")
@@ -189,6 +199,8 @@ def check_all(factory, service, base):
           and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out, err, asked))
 
     code, out, err = factory("stop", "g-111111")
+    codeN, outN, errN = factory("stop", "g-111111", "--now")
+    check("a stop at once is recorded too", codeN == 0 and "pauses in stage" in outN, (codeN, outN, errN))
     code2, out2, err2 = factory("stop", "g-111111", "--withdraw")
     check("a stop after the stage is recorded, and can be taken back",
           code == 0 and "once its question is answered" in out and code2 == 0 and "won't pause" in out2,
@@ -200,8 +212,8 @@ def check_all(factory, service, base):
     code, out, err = factory("approve", "g-111111")
     check("approve needs the question or a terminal", code == 2 and "--question" in err, (code, out, err))
     code, out = factory.typing("Is it done?", "approve", "g-111111")
-    check("a question typed at the prompt is answered and decides nothing",
-          code == 1 and "Nothing is decided" in out and "turn " in out
+    check("a question typed at the prompt is answered, and the gate stays open",
+          code == 1 and "question above is still open" in out and "turn " in out
           and factory.await_status("g-111111", "gate").get("status") == "gate", (code, out))
     code, out, err = factory("answer", "g-111111", "yes", "--question", "1")
     check("an answer to another question is refused", code == 1, (code, out, err))
@@ -273,8 +285,10 @@ def check_review(factory, started):
     code, out, err = factory("review", "--since", "1d")
     check("review --since", code == 0 and " finished tasks, " in out, (code, out, err))
     code, later = factory.json("review", "--since", str(answer["until"]))
-    check("review goes on from the time of the last one", code == 0 and later["tasks"] == [],
-          (code, later))
+    # A task that still ran at the first look may have ended since, and belongs here then.
+    check("review goes on from the time of the last one",
+          code == 0 and all(t["id"] != started and t["endedAt"] >= answer["until"] for t in later["tasks"]),
+          (code, answer["until"], later))
     code, out, err = factory("review", "--since", "soon")
     check("review --since needs a time", code == 2, (code, out, err))
 
@@ -282,7 +296,7 @@ def check_review(factory, started):
 def check_removal(factory, service, started, waiting):
     def there(task):
         return [os.path.exists(f"{service.data}/{path}")
-                for path in (f"journal/{task}.jsonl", f"workspaces/{task}")]
+                for path in (f"journal/{task}.jsonl", f"sessions/{task}", f"workspaces/{task}")]
 
     def number(task):
         return service.events(task)[0]["data"].get("number") or 0
@@ -293,10 +307,10 @@ def check_removal(factory, service, started, waiting):
     code, out, err = factory("remove", started)
     check("remove needs --yes or a terminal", code == 2 and "--yes" in err and there(started)[0], (code, out, err))
     code, out = factory.typing("n", "remove", started)
-    check("remove says what goes and asks", code == 1 and "full log and working copy" in out and all(there(started)),
+    check("remove says what goes and asks", code == 1 and "full log, the sessions of its agents and working copy" in out and all(there(started)),
           (code, out))
     code, out = factory.typing("y", "remove", started)
-    check("remove deletes the task", code == 0 and "is deleted" in out and there(started) == [False, False],
+    check("remove deletes the task", code == 0 and "is deleted" in out and not any(there(started)),
           (code, out, there(started)))
     code, answer = factory.json("remove", "--over", "1d", "--yes")
     check("remove --over leaves what is younger", code == 0 and answer.get("removed") == [], (code, answer))
@@ -311,7 +325,7 @@ def check_removal(factory, service, started, waiting):
         time.sleep(0.5)
     check("remove --over deletes what is over",
           code == 0 and {waiting, "c-333333"} <= removed
-          and there(waiting) == there("c-333333") == [False, False] and all(there(t)[0] for t in held),
+          and not any(there(waiting) + there("c-333333")) and all(there(t)[0] for t in held),
           (code, answer))
     code, answer = factory.json("start", "after the removal")
     new = number(answer["id"]) if code == 0 else None
@@ -350,26 +364,55 @@ class MissionCheck:
         write(base + "/bin/claude", held)
 
     def restart(self):
-        self.service.kill(self.pid)
+        try:
+            self.service.kill(self.pid)
+        except ProcessLookupError:
+            self.tell_why(*self.show())
+            sys.exit("the service had ended before it was killed; above is what it said")
         self.up()
 
     def up(self):
         self.pid = self.service.start()
         end = time.time() + 40
-        while self.factory("status")[0] != 0 and time.time() < end:
+        while self.factory("status")[0] != 0:
+            if time.time() > end:
+                self.tell_why(*self.show())
+                sys.exit("the service did not answer within 40 seconds; above is what it said")
             time.sleep(0.2)
 
     def show(self):
-        return self.factory.json("mission", "show", "M1")[1]
+        """The exit code of `mission show`, and the mission."""
+        return self.factory.json("mission", "show", "M1")
 
     def until(self, wanted, seconds=90):
-        """The mission once `wanted` holds, or as it was last seen."""
+        """The mission once `wanted` holds, or as it was last seen. Ends all if it wasn't even shown."""
         end = time.time() + seconds
-        seen = self.show()
+        code, seen = self.show()
         while not (seen.get("id") and wanted(seen)) and time.time() < end:
             time.sleep(0.3)
-            seen = self.show()
+            code, seen = self.show()
+        if not (seen.get("id") and wanted(seen)):
+            self.tell_why(code, seen)
+            if not seen.get("id"):
+                sys.exit("`willow mission show M1` did not show the mission; above is what it said last, and what the service said")
         return seen
+
+    def tell_why(self, code, seen):
+        """Prints what is known of a service that doesn't get where it should, before all of it is removed."""
+        now = self.service.pid()
+        print(f"      the last answer of `mission show`, with exit code {code}: {seen}")
+        print(f"      the service was started as process {self.pid}, "
+              + (f"and process {now} is running" if now else "and is not running"))
+        logs = [self.service.base + "/out"]
+        for meta in glob.glob(WORKSPACES + "/*/metadata.json"):
+            if f'"{self.service.copy}"' in read(meta):
+                logs += [os.path.dirname(meta) + "/" + name for name in ["startup.log", "workspace.log"]]
+        for path in filter(os.path.exists, logs):
+            print(f"      the end of {path}:")
+            with open(path, errors="replace") as log:
+                # Each question of the command leaves lines of the level `info`.
+                lines = [line for line in log if '"level":"info"' not in line]
+            print("".join(f"        {line}" for line in lines[-40:]), flush=True)
 
     def created(self):
         """Mission, name and try of every task in the journal of the tasks."""
@@ -457,7 +500,7 @@ class MissionCheck:
             before = self.created()
             self.restart()
             time.sleep(2)
-            seen = self.show()
+            seen = self.until(lambda _: True, 0)
             check(f"it asks '{wanted}' once, and starts nothing without an answer",
                   len(asked) == 1 and seen["questions"] == asked and self.created() == before,
                   (asked, seen))

@@ -24,14 +24,24 @@ typed Object subclass: TaskText
     (self stateOf: task) match: [
       "gate" -> "waiting for your answer";
       "held" -> self heldWord: task;
+      "waiting" ->
+        (task at: "pullTurn" ifAbsent: [nil]) isNil
+          ifTrue: ["waiting"]
+          ifFalse: ["open review comments"];
       "running" -> "working on it";
-      "queued" -> "waiting for a free slot";
+      "queued" -> self queuedWord: task;
       "silent" -> "no status";
       "open" -> "no status";
       "cancelling" -> "being cancelled";
       "completed" -> "done";
       other -> other
     ]
+
+  /// The service gives a reason only if it isn't the number of agents.
+  class queuedWord: task :: Dictionary -> String =>
+    (task at: "reason" ifAbsent: [nil]) isNil
+      ifTrue: ["waiting for a free slot"]
+      ifFalse: ["waiting for another check"]
 
   /// Whether a held task is stuck, was paused by a person, or has used its tokens.
   class heldWord: task :: Dictionary -> String =>
@@ -90,7 +100,7 @@ typed Object subclass: TaskText
   class linesOf: task :: Dictionary -> List(String) =>
     self linesOf: task whole: false
 
-  /// With `whole` also each command that wasn't allowed, else only how many.
+  /// With `whole` also the start of each command that wasn't allowed, else only how many.
   class linesOf: task :: Dictionary whole: whole :: Boolean -> List(String) =>
     fields := #(
       {"why this stage: ", task at: "route" ifAbsent: [nil]},
@@ -111,20 +121,33 @@ typed Object subclass: TaskText
     ]
     commands :: List(String) := task at: "refused" ifAbsent: [#()]
     refused := whole
-      ifTrue: [commands flatMap: [:line :: String | self field: "not allowed: " text: line]]
+      ifTrue: [self listOf: commands]
       ifFalse: [self field: "not allowed: " text: (self countOf: commands of: task)]
-    #(self headOf: task) ++ (self aboutOf: task) ++ below ++ (self whyOf: task)
+    times := whole ifTrue: [self timesOf: task] ifFalse: [#()]
+    #(self headOf: task) ++ (self aboutOf: task) ++ below ++ times ++ (self whyOf: task)
       ++ (self spentOf: task) ++ (self issueOf: task) ++ refused ++ (self gateOf: task)
+
+  /// How many commands weren't allowed, and each in one line. How often stays in sight.
+  class listOf: commands :: List(String) -> List(String) =>
+    commands isEmpty ifTrue: [^#()]
+    items := commands collect: [:line :: String |
+      often := line replaceRegex: "(?s)^.*?( \\(\\d+ times\\))?\\z" with: "\\1"
+      what := line take: line size - often size
+      "      {PlainText cut: what to: PlainText width - 6 - often size}{often}"
+    ]
+    (self field: "not allowed: " text: "{self numberOf: commands}, whole with --json") ++ items
 
   /// Such as `12 commands; willow status 41 lists them`, or nil for none.
   class countOf: commands :: List(String) of: task :: Dictionary -> String | Nil =>
     commands isEmpty ifTrue: [^nil]
+    "{self numberOf: commands}; `willow status {self nameOf: task}` lists them"
+
+  class numberOf: commands :: List(String) -> String =>
     // The last line may only say how many others there were.
     isPartial := commands last matchesRegex: "^and \\d+ more\\z"
-    count := isPartial
+    isPartial
       ifTrue: ["more than {commands size - 1} commands"]
       ifFalse: [commands size =:= 1 ifTrue: ["1 command"] ifFalse: ["{commands size} commands"]]
-    "{count}; `willow status {self nameOf: task}` shows all"
 
   /// What the task is about, if the service has read that in the issue: its title, and below words
   /// of its own the issues that they name. A service of an older build doesn't say that.
@@ -143,7 +166,24 @@ typed Object subclass: TaskText
       #{"limit" => n :: Integer} -> n;
       _ -> nil
     ]
-    TokenText line: (task at: "usage" ifAbsent: [nil]) limit: limit
+    line := TokenText line: (task at: "usage" ifAbsent: [nil]) limit: limit
+    line isNil ifTrue: [^nil]
+    // Only if an agent of GitLab Duo worked on it, which doesn't say what it uses.
+    (task at: "usageNote" ifAbsent: [nil]) match: [
+      why :: String ->
+        "{line replaceFirst: "unknown" with: "not known (Duo)"}. {PlainText line: why}";
+      _ -> line
+    ]
+
+  /// How long each stage took, and all of them. A service of an older build doesn't say that.
+  class timesOf: task :: Dictionary(String, Object) -> List(String) =>
+    stages :: List(Dictionary(String, Object)) := (task at: "times" ifAbsent: [nil]) ifNil: [#()]
+    stages isEmpty ifTrue: [^#()]
+    lines := stages flatMap: [:t :: Dictionary(String, Object) |
+      self field: "time per stage: " text: "{t at: "path"} {t at: "text"}"
+    ]
+    all :: Dictionary(String, Object) := task at: "time"
+    lines ++ (self field: "time in all: " text: "{all at: "text"}")
 
   /// What the tokens were spent on, if the task is held since they are used up.
   class spentOf: task :: Dictionary -> List(String) =>
@@ -175,6 +215,14 @@ typed Object subclass: TaskText
           ifTrue: ["within a minute"]
           ifFalse: ["in {(time - now + 59999) div: 60000} min"];
       _ -> nil
+    ]
+
+  /// Where the review comments are that wait for a person, none if none does. A service of an older
+  /// build doesn't say that.
+  class placesOf: task :: Dictionary -> List(String) =>
+    (task at: "pullTurn" ifAbsent: [nil]) match: [
+      #{"places" => places :: List} -> places;
+      _ -> #()
     ]
 
   /// The stage `name` with the outermost one that it is in, such as `triage: look`. A service of an
@@ -251,7 +299,8 @@ typed Object subclass: TaskText
   class whyOf: task :: Dictionary -> List(String) =>
     reason := self field: "reason: " text: (task at: "reason" ifAbsent: [nil])
     held := self explainedIn: task
-    held isNil ifTrue: [^reason ++ (self todoOf: task)]
+    places := (self placesOf: task) flatMap: [:p :: String | self field: "open: " text: p]
+    held isNil ifTrue: [^reason ++ places ++ (self todoOf: task)]
     // Without a `why` the reason is all that is known.
     what := (held at: "why" ifAbsent: [nil]) isNil
       ifTrue: [#()]
@@ -304,9 +353,12 @@ typed Object subclass: TaskText
     asked := self questionOf: task
     asked isEmpty ifTrue: [^#()]
     name := self nameOf: task
-    asked
-      ++ (self field: "to do: " text: "willow approve {name}, or revise or answer {name} ""<text>"""
-      )
+    gate :: Dynamic := task at: "gate"
+    // A service of an earlier build doesn't say it.
+    toDo := (gate at: "isMerge" ifAbsent: [false]) =:= true
+      ifTrue: ["merge the pull request, or willow answer {name} ""<what has to change>"""]
+      ifFalse: ["willow approve {name}, or revise or answer {name} ""<text>"""]
+    asked ++ (self field: "to do: " text: toDo)
 
   /// The question that the task waits with, if any.
   class questionOf: task :: Dictionary -> List(String) =>
@@ -325,22 +377,29 @@ typed Object subclass: TaskText
     url := self pullRequestOf: data
     // Whole, however wide the terminal is, so that it can be opened.
     url isNil ifFalse: [^"{self nameOf: task}  has a pull request: {PlainText line: url}"]
+    isOfMain := (data at: "main" ifAbsent: [false]) =:= true
     what := (record at: "kind" ifAbsent: [""]) match: [
       "TaskCreated" -> "is new: {get value: "prompt"}";
       "StageEntered" -> "starts stage {stage}, try {get value: "attempt"}";
       "RunTurnCompleted" -> "has done step {get value: "turn"} of {get value: "runId"}";
       "CheckStarted" -> "runs the {self checkIn: data} `{get value: "run"}`, stage {stage}";
       "CheckEnded" -> self checkEnded: data;
-      "EntryChecksSkipped" ->
-        "leaves out the checks before starting stage {stage}: {get value: "why"}";
+      "EntryChecksSkipped" -> "leaves out the entry checks of stage {stage}: {get value: "why"}";
       "ResultChecked" ->
         "has the result of stage {stage} checked by the {get value: "by"}, {get value: "decision"}: {get value: "reason"}";
       "IssueNoted" -> "is about {self issuesIn: data}";
       "ImagesChosen" -> "has an image for its containers";
-      "PullRequestAwaited" -> "is waiting until its pull request is green";
+      "PullRequestAwaited" ->
+        isOfMain
+          ifTrue: ["is waiting for the pipeline of the main branch"]
+          ifFalse: ["is waiting until its pull request is green"];
+      "PullRequestUpdated" ->
+        "has merged {get value: "base"} into its pull request, commit {get value: "commit"}";
       "PullRequestChecked" ->
-        "has looked at its pull request, {get value: "result"}: {get value: "why"}";
+        "has looked at {isOfMain ifTrue: ["the main branch"] ifFalse: ["its pull request"]}, {get value: "result"}: {get value: "why"}";
       "StageCompleted" -> "has done stage {stage}{self wroteIn: data}";
+      "TaskStarted" ->
+        "has started task {(data at: "number" ifAbsent: [nil]) ifNil: [get value: "task"]}";
       "TransitionChosen" ->
         "goes from {get value: "from"} to {get value: "to"}: {get value: "reason"}";
       "GateOpened" -> [
@@ -353,11 +412,17 @@ typed Object subclass: TaskText
       "InstructionPassedOn" -> "has passed what it was told on to stage {stage}";
       "QuestionAsked" -> "was asked by {get value: "who"}: {get value: "text"}";
       "QuestionAnswered" -> "has an answer to that: {get value: "text"}";
-      "StopAsked" -> "will pause after this stage, as {get value: "who"} wants";
+      "StopAsked" ->
+        (data includesKey: "now")
+          ifTrue: ["pauses at once, as {get value: "who"} wants"]
+          ifFalse: ["will pause after this stage, as {get value: "who"} wants"];
       "StopEnded" -> "won't pause: {get value: "who"} took that back";
       "WentBack" ->
         "goes back to stage {get value: "to"}, as {get value: "who"} wants: {get value: "reason"}";
-      "TurnCut" -> "had a step cut off, as it went far over the token limit";
+      "TurnCut" ->
+        (data includesKey: "paused")
+          ifTrue: ["had a step cut off, to pause it"]
+          ifFalse: ["had a step cut off, as it went far over the token limit"];
       "TokensAllowed" -> "gets {get value: "more"} more tokens from {get value: "who"}";
       "DependencyFound" -> "has news of a task it starts after: {get value: "how"}";
       "TaskCompleted" -> "is done";
@@ -374,16 +439,25 @@ typed Object subclass: TaskText
     ) join: "; "
 
   class checkIn: data :: Dictionary -> String =>
-    (data at: "entry" ifAbsent: [false]) =:= true
-      ifTrue: ["check before starting"]
-      ifFalse: ["check before moving on"]
+    (data at: "entry" ifAbsent: [false]) =:= true ifTrue: ["entry check"] ifFalse: ["exit check"]
 
   class checkEnded: data :: Dictionary -> String =>
     head := "{self checkIn: data} `{data at: "run" ifAbsent: [""]}`"
+    // One that the service makes itself runs in no clone.
+    isOwn := (data at: "directory" ifAbsent: [nil]) =:= ""
     (data at: "result" ifAbsent: [""]) match: [
-      "passed" -> "{head} passed";
-      "failed" -> "{head} failed with exit status {data at: "exitStatus" ifAbsent: [""]}";
-      _ -> "{head} could not run: {data at: "why" ifAbsent: [""]}"
+      // It has a reason only if it didn't run again.
+      "passed" -> "{head} {(data at: "why" ifAbsent: [nil]) ifNil: ["passed"]}";
+      "failed" -> isOwn
+        // What it says comes below, if it was more than a reason.
+        ifTrue: [
+          "{data at: "output" ifAbsent: [""]}" isEmpty
+            ifTrue: ["{head} failed: {data at: "why" ifAbsent: [""]}"]
+            ifFalse: ["{head} failed"]
+        ]
+        ifFalse: ["{head} failed with exit status {data at: "exitStatus" ifAbsent: [""]}"];
+      _ ->
+        "{head} {isOwn ifTrue: ["needs you"] ifFalse: ["could not run"]}: {data at: "why" ifAbsent: [""]}"
     ]
 
   /// The last lines that a check printed which did not pass, as the error stands there.
@@ -407,7 +481,10 @@ typed Object subclass: TaskText
       #{"written" => written :: List, "failed" => failed :: List} -> [
         key := (note at: "key" ifAbsent: [nil]) ifNil: ["the issue"]
         no := failed flatMap: [:line :: String | self field: "not written to {key}: " text: line]
-        no ++ (written flatMap: [:line :: String | self field: "written to {key}: " text: line])
+        maybe := self unsureIn: note
+          |> flatMap: [:line :: String | self field: "not certain for {key}: " text: line]
+        no ++ maybe
+          ++ (written flatMap: [:line :: String | self field: "written to {key}: " text: line])
       ] value;
       _ -> #()
     ]
@@ -428,10 +505,16 @@ typed Object subclass: TaskText
         yes := written isEmpty
           ifTrue: [""]
           ifFalse: [". Written to the issue: {written join: "; "}"]
-        no ++ yes
+        unsure := self unsureIn: note
+        maybe := unsure isEmpty ifTrue: [""] ifFalse: [". Not certain: {unsure join: "; "}"]
+        no ++ maybe ++ yes
       ] value;
       _ -> ""
     ]
+
+  /// What isn't certain about a write. A service of an earlier build doesn't say.
+  class unsureIn: note :: Dictionary -> List(String) =>
+    note at: "unsure" ifAbsent: [#()]
 
   /// The address that a stage has as its output after a push.
   class pullRequestOf: data :: Dictionary -> String | Nil =>

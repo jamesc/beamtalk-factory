@@ -71,7 +71,14 @@ NodeTestCase subclass: GitLabVisitTest
     }
 
   /// The verdict of two looks in a row at these pages.
-  visit: pages =>
+  visit: pages => self visit: pages for: PullRequestCheck conditions
+
+  /// The same, where the stage waits for `conditions` only.
+  visit: pages for: conditions =>
+    self visit: pages for: conditions bots: #() reviewMs: 0
+
+  visit: pages for: conditions bots: bots reviewMs: ms =>
+    permission := PushPermission token: self class tokenName ask: true workflows: false
     {verdict, _} := GitLabServer
       with: pages
       do: [:lab |
@@ -79,7 +86,7 @@ NodeTestCase subclass: GitLabVisitTest
           #worker => "pusher",
           #repository => "acme/app",
           #directory => "app",
-          #permission => (PushPermission token: self class tokenName ask: true workflows: false),
+          #permission => (permission withBots: bots),
           #forge => lab,
           #task => "task",
           #workspacesDir => "/none",
@@ -93,13 +100,99 @@ NodeTestCase subclass: GitLabVisitTest
             url: "{lab url}/acme/app/-/merge_requests/7"
             commit: self head
           ),
-          #settleMs => 0
+          #settleMs => 0,
+          #since => Time nowMs,
+          #reviewMs => ms,
+          #handsOver => false,
+          #waitFor => conditions
         }
         {_, after} := visit look
         {found, _} := after look
         found
       ]
     verdict
+
+  /// With a review that Duo has begun, and a comment of its last one.
+  withDuo =>
+    mr := "{self class project}/merge_requests/7"
+    duo := self user: 9 named: "GitLabDuo"
+    said := #{
+      "id" => 31,
+      "body" => "Too long",
+      "resolvable" => true,
+      "resolved" => false,
+      "created_at" => "2026-01-01T10:00:00.000Z",
+      "author" => duo
+    }
+    passed := self mr: #{
+      "head_pipeline" => #{"id" => 40, "sha" => self head, "status" => "success"}
+    }
+    self pages merge: #{
+      "GET {mr}" => passed,
+      "GET {self class project}/pipelines/40/jobs" => #(),
+      "GET {mr}/discussions" => #(
+        #{"id" => "ab13", "individual_note" => false, "notes" => #(said)}
+      ),
+      "GET {mr}/reviewers" => #(#{"user" => duo, "state" => "reviewed"}),
+      "GET {mr}/versions" => #(#{"id" => 1, "created_at" => "2026-01-02T10:00:00.000Z"}),
+      "GET /users/9" => duo
+    }
+
+  testTheReviewOfDuoIsWaitedForIfItIsListed =>
+    all := PullRequestCheck conditions
+    #("GitLabDuo", "GitLabDuo[bot]") do: [:name |
+      verdict := self visit: self withDuo for: all bots: #(name) reviewMs: 60000
+      self assert: verdict result equals: #waiting
+      self assert: (verdict why endsWith: "the review of GitLabDuo is not finished yet")
+    ]
+    // After that time what is there counts.
+    verdict := self visit: self withDuo for: all bots: #("GitLabDuo") reviewMs: 0
+    self assert: verdict result equals: #red
+    self assert: (verdict why endsWith: "has 1 open review thread")
+
+  testWithoutTheEntryTheStatusHasItReadyToCopy =>
+    verdict := self
+      visit: self withDuo
+      for: PullRequestCheck conditions
+      bots: #("a_bot")
+      reviewMs: 60000
+    self assert: verdict result equals: #green
+    self assert: (verdict line includesSubstring: "1 comment was left out")
+    self assert: (verdict line
+      includesSubstring: "put `bots: [""a_bot"", ""GitLabDuo[bot]""]` into the entry of"
+    )
+
+  /// Of a pull request that nobody is asked about here.
+  quietVisit =>
+    step := PushStep new: #{
+      #worker => "pusher",
+      #repository => "acme/app",
+      #directory => "app",
+      #permission => (PushPermission new: #{#token => "NOBODY_HAS_THIS"}),
+      #forge => GitHub new,
+      #task => "t",
+      #workspacesDir => "/none",
+      #pushDir => "/none"
+    }
+    pull := PushedPull new: #{#stage => "publish", #url => "https://github.com/acme/app/pull/7"}
+    PullVisit new: #{#push => step, #pull => pull}
+
+  testTheEntryNamesAFewBotsAndHowManyMoreThereAre =>
+    advice := self quietVisit adviceFor: #("a[bot]", "b[bot]", "c[bot]", "d[bot]")
+    self assert: (advice includesSubstring: "the comments of a[bot], b[bot], c[bot], put")
+    self assert: (advice endsWith: ". Bots besides these that are left out: 1")
+
+  /// The way back is that of the entry with the update, not of the one that was looked at.
+  testABranchThatIsBehindIsForTheEntryWithTheUpdateWhereverItStands =>
+    host := PullCriterion new: #{#waitFor => #("host-rules"), #untilMs => 1000}
+    own := PullCriterion new: #{#waitFor => #("no-conflict"), #untilMs => 1000, #hasUpdate => true}
+    found := PullLook new: #{#base => "main", #conflict => #no, #isBehind => true}
+    #({#(host, own), 2}, {#(own, host), 1}) do: [:pair |
+      {criteria, number} := pair
+      visit := self quietVisit withCriteria: criteria |> withMayUpdate: true
+      verdict := visit judgeAll: found isOurs: true token: "t"
+      self assert: {verdict result, verdict criterion} equals: {#behind, number}
+    ]
 
   testWhatIsWrongReachesTheAgent =>
     verdict := self visit: self pages
@@ -140,12 +233,38 @@ NodeTestCase subclass: GitLabVisitTest
   testWhatOnlyAPersonCanDoIsSaidAndWaitedFor =>
     verdict := self visit: (self fine: #{"detailed_merge_status" => "not_approved"})
     self assert: verdict result equals: #waiting
-    self assert: (verdict why endsWith: ": an approval is missing, which a person has to see to")
+    self assert: (verdict why endsWith: ": an approval is missing, which only a person can resolve")
     // What an agent can mend goes first.
     broken := self pages
       at: "GET {self class project}/merge_requests/7"
       put: (self mr: #{"detailed_merge_status" => "not_approved"})
     self assert: (self visit: broken) result equals: #red
+
+  /// With a failed job, an open thread and a conflict.
+  testOnlyWhatTheStageWaitsForCounts =>
+    path := "GET {self class project}/merge_requests/7"
+    all := self pages at: path put: (self mr: #{"has_conflicts" => true})
+    why := [:conditions | (self visit: all for: conditions) why]
+    self assert: ((why value: #("pipeline")) endsWith: "has 1 failed check: `test`")
+    self assert: ((why value: #("review")) endsWith: "has 1 open review thread")
+    self assert: ((why value: #("no-conflict")) endsWith: "is in conflict with main")
+    waits := self fine: #{"detailed_merge_status" => "not_approved", "has_conflicts" => true}
+    green := self visit: waits for: #("pipeline", "review")
+    self assert: green result equals: #green
+    self assert: (green why endsWith: "is green (only its pipeline and its review looked at)")
+
+  /// The host begins none then, and that must not pass for a project without checks.
+  testAConflictWithoutAPipelineIsNoPassedPipeline =>
+    path := "GET {self class project}/merge_requests/7"
+    // Nothing has to pass here before a merge.
+    base := self pages at: "GET {self class project}" put: #{}
+    at := [:conflict |
+      base at: path put: (self mr: #{"head_pipeline" => nil, "has_conflicts" => conflict})
+    ]
+    self assert: (self visit: (at value: false) for: #("pipeline")) result equals: #green
+    found := self visit: (at value: true) for: #("pipeline")
+    self assert: found result equals: #red
+    self assert: (found why endsWith: "is in conflict with main")
 
   testUntilItsPipelineIsThereItWaits =>
     project := self class project

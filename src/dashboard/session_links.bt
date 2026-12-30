@@ -1,0 +1,169 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// SessionLinks — the pages with the sessions of a task's agents: which run has which, and which
+/// one belongs to a stage or to a result.
+///
+/// A run is one session of an agent. It can go on in a later stage, after others came in between,
+/// so a page can have the work of several stages. A link from a stage leads to the prompt for it.
+///
+/// Each run has a page, also if its session was not recorded, as with one from before Willow did
+/// that.
+///
+/// ## Examples
+/// ```beamtalk
+/// SessionLinks new ofStage: "code" // => ""
+/// ```
+typed Value subclass: SessionLinks
+  field: task :: String = ""
+  field: story :: TaskStory = TaskStory new
+  /// The one that began first is the first.
+  field: runs :: List(RunSummary) = #()
+  /// The run that the task has now, or had last, and the stage that the task is in; or empty.
+  field: runId :: String = ""
+  field: stage :: String = ""
+  /// The stage whose checks run now, or empty.
+  field: checked :: String = ""
+
+  class of: view :: TaskView -> SessionLinks =>
+    state := view digest state
+    self new: #{
+      #task => view id,
+      #story => view digest story,
+      #runs => view digest runs,
+      #runId => (state runId ifNil: [""]),
+      #stage => (state stage ifNil: [""]),
+      #checked => (view activity match: [
+        _ :: CheckActivity -> view digest story place ifNil: [""];
+        _ -> ""
+      ]
+      )
+    }
+
+  class logOf: run :: String task: id :: String in: context :: DashboardContext -> SessionLog =>
+    // The journal is a directory of the data directory.
+    SessionLog run: run task: id in: (File parentDirectory: context journalDir)
+
+  class nameOf: run :: RunSummary -> String => SessionLog nameOf: run runId
+
+  pathOf: run :: RunSummary -> String =>
+    "/tasks/{self.task}/sessions/{SessionLinks nameOf: run}"
+
+  /// The page at the prompt of the turn that ended at `time`, if the run has more than that turn.
+  pathOf: run :: RunSummary at: time :: Integer -> String =>
+    run worked size > 1 ifTrue: ["{self pathOf: run}?time={time}"] ifFalse: [self pathOf: run]
+
+  /// The run whose log has the name `name`, or nil.
+  named: name :: String -> RunSummary | Nil =>
+    self.runs detect: [:r :: RunSummary | (SessionLinks nameOf: r) =:= name] ifNone: [nil]
+
+  /// The one that works now, or the last one that did. Nil if there is none.
+  current -> RunSummary | Nil =>
+    now := self.runs detect: [:r :: RunSummary | r runId =:= self.runId] ifNone: [nil]
+    now ifNil: [self.runs isEmpty ifTrue: [nil] ifFalse: [self.runs last]]
+
+  /// The last session of the agent that does the work of the stage. The foreman looks at what a
+  /// stage has done too; that is another session.
+  ofStage: stage :: String -> String =>
+    worker := self.story workerOf: stage
+    now := self current
+    (now notNil and: [stage =:= self.stage and: [now worker =:= worker]])
+      ifTrue: [^self pathOf: now]
+    self last: (self worksWhere: [:s :: String | s =:= stage] by: worker)
+
+  /// Where the bar of stages leads for the stage `name`, and what is there; or two empty texts.
+  /// While checks run, that is what they print, as an agent has begun nothing yet or has ended.
+  wayTo: name :: String -> Tuple(String, String) =>
+    isChecked := name isNotEmpty and: [name =:= self.checked]
+    isChecked ifTrue: [^{"#right-now", "Show the checks that run now"}]
+    log := self ofStage: name
+    log isEmpty ifFalse: [^{log, "Open the agent's session"}]
+    note := self.story noteOf: name
+    place := self.story placeNamed: name
+    (note isNil or: [note isService not or: [place isNil]]) ifTrue: [^{"", ""}]
+    isTold := self.story lines anySatisfy: [:l :: StoryLine | l stage =:= place]
+    isTold
+      ifTrue: [{"#{place anchor}", "The service does this stage. Show what it did"}]
+      ifFalse: [{"", ""}]
+
+  /// That of the agent who gave the result in `line`, or empty if it is none.
+  ofLine: line :: StoryLine -> String =>
+    place := line stage
+    (line isResult and: [place notNil]) ifFalse: [^""]
+    works := self worksWhere: [:s :: String | self is: s in: place] by: line who
+    self
+      last: (works select: [:each |
+        {_, time} := each
+        time <= line at
+      ]
+      )
+
+  /// Each time that `worker` worked on a stage for which `fits` is true: the run and when that
+  /// ended. Of a run with no turn that has ended it is when it began.
+  worksWhere: fits :: Block(String, Boolean)
+      by: worker :: String -> List(Tuple(RunSummary, Integer)) =>
+    self.runs select: [:r :: RunSummary | r worker =:= worker]
+      |> flatMap: [:r :: RunSummary |
+        all := r worked isEmpty ifTrue: [#({r stage, r startedAt})] ifFalse: [r worked]
+        all flatMap: [:each |
+          {stage, time} := each
+          (fits value: stage) ifTrue: [#({r, time})] ifFalse: [#()]
+        ]
+      ]
+
+  last: works :: List(Tuple(RunSummary, Integer)) -> String =>
+    works isEmpty ifTrue: [^""]
+    {run, time} := works
+      inject: works first
+      into: [:best :each |
+        {_, most} := best
+        {_, time} := each
+        time >= most ifTrue: [each] ifFalse: [best]
+      ]
+    self pathOf: run at: time
+
+  is: stage :: String in: place :: StoryStage -> Boolean =>
+    known := self.story placeNamed: stage
+    known notNil and: [known name =:= place name and: [known around =:= place around]]
+
+  /// Those of the same agent that began in the same stage, `run` included.
+  alike: run :: RunSummary -> List(RunSummary) =>
+    self.runs select: [:r :: RunSummary | r stage =:= run stage and: [r worker =:= run worker]]
+
+  /// The stages that `run` was for, and which one it is of those `alike:`, such as
+  /// `build, verify, 2nd time`.
+  whereOf: run :: RunSummary -> String =>
+    said := self workOf: run
+    alike := self alike: run
+    before := alike takeWhile: [:r :: RunSummary | r runId =/= run runId]
+    alike size > 1 ifTrue: ["{said}, {StageStrip nth: before size + 1}"] ifFalse: [said]
+
+  /// The stage in which `run` began, and which try at it that was.
+  tryOf: run :: RunSummary -> String =>
+    place := run stage isEmpty
+      ifTrue: ["before the first stage"]
+      ifFalse: [self.story pathOf: run stage]
+    before := (self alike: run) takeWhile: [:r :: RunSummary | r runId =/= run runId]
+    // An earlier build didn't note it, so those of the same agent are counted.
+    number := run attempt > 0 ifTrue: [run attempt] ifFalse: [before size + 1]
+    "{place}, try {number}"
+
+  /// The same, and also the other stages that it was for, as the foreman has several.
+  stagesOf: run :: RunSummary -> String =>
+    began := run stage isEmpty ifTrue: [""] ifFalse: [self.story pathOf: run stage]
+    others := (self worksOf: run) reject: [:path :: String | path =:= began]
+    others isEmpty
+      ifTrue: [self tryOf: run]
+      ifFalse: ["{self tryOf: run}, also {others join: ", "}"]
+
+  /// The stages that `run` was for.
+  workOf: run :: RunSummary -> String => (self worksOf: run) join: ", "
+
+  worksOf: run :: RunSummary -> List(String) =>
+    // While the agent of another run has a stage, or its checks run, this one doesn't work on it.
+    isNow := run runId =:= self.runId
+      and: [self.stage isNotEmpty and: [(self.story workerOf: self.stage) =:= run worker]]
+    isMore := isNow and: [(run stages includes: self.stage) not]
+    stages := isMore ifTrue: [run stages add: self.stage] ifFalse: [run stages]
+    names := stages reject: [:s :: String | s isEmpty]
+    self.story pathsInOrder: names

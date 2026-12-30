@@ -1,0 +1,141 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LookJob — does one `LookStep` in a process of its own, so that its task never waits for the
+/// disk. It ends after its one answer.
+///
+/// It only reads, so doing it all again after a crash does no harm.
+///
+/// **The last look** is that of the last task of the same automation that was completed and had
+/// something to look at. If that task was cancelled, or its files were removed, the next one looks
+/// at the same tasks again.
+typed Actor subclass: LookJob
+
+  /// Answers `{#looked, outputs}`.
+  run: step :: LookStep -> Tuple =>
+    waiter := self deferReply
+    (Result tryDo: [self outputsOf: step]) match: [
+      Result ok: outputs -> waiter reply: {#looked, outputs};
+      Result error: e -> [
+        problem :: Error := e
+        waiter replyError: problem
+      ] value
+    ]
+    self stop
+    {#none}
+
+  outputsOf: step :: LookStep -> Dictionary =>
+    dir := step journalDir
+    // Before it looks, so that the next one misses none.
+    now := Time nowMs
+    finished := FinishedTasks in: dir for: step settings
+    since := self lastLookOf: step among: finished
+    ordinary := finished reject: [:pair |
+      {_, id} := pair
+      EarlierLooks isOwnWork: id in: dir
+    ]
+    fresh := since isNil
+      ifTrue: [ordinary]
+      ifFalse: [
+        ordinary select: [:pair |
+          {at, _} := pair
+          at >= since
+        ]
+      ]
+    fresh size < LookBack leastNew ifTrue: [^LookBack tooFew: fresh size since: since]
+    memory := self memoryOf: step among: ordinary
+    memory isFull ifTrue: [^LookBack full: memory open]
+    chosen := ordinary take: ((LookBack usual max: fresh size) min: step most)
+    redaction := step redaction
+    ids := chosen collect: [:pair |
+      {_, id} := pair
+      id
+    ]
+    review := self reviewOf: ids in: dir by: redaction
+    points := ReviewPoint in: review
+    look := LookBack new: #{
+      #review => review,
+      #points => (memory leaves: points),
+      #leftOut => (memory leavesOut: points),
+      #declined => (memory declined
+        collect: [:text :: String | Excerpt plain: (redaction text: text)]
+      ),
+      #unread => memory unread,
+      #fresh => fresh size,
+      #beyond => (0 max: fresh size - chosen size),
+      #since => since
+    }
+    whole := look withEntries: (self entries: look places of: review in: dir by: redaction)
+    whole outputs
+      at: "looked"
+      put: #{
+        "until" => now,
+        "tasks" => ids,
+        "beyond" => look beyond,
+        "points" => (look shown collect: [:p :: ReviewPoint | p name]),
+        // For `ProposalEffect`, so that a review needs no token and no network.
+        "merged" => (memory merged collect: [:p :: EarlierProposal |
+          #{
+            "point" => p point,
+            "url" => p url,
+            "title" => (Excerpt plain: (redaction text: p title)),
+            "at" => p mergedAt
+          }
+        ]
+        )
+      }
+
+  /// What was proposed before. If the host doesn't answer, there is no look: it would propose the
+  /// same twice.
+  memoryOf: step :: LookStep among: ordinary :: List(Tuple(Integer, String)) -> ProposalMemory =>
+    token := (SecretResolver resolve: step permission token) unwrap
+    found := (step forge proposalsIn: step repository token: token) unwrap
+    merged := found select: [:p :: EarlierProposal | p state =:= #merged]
+    merged isEmpty ifTrue: [^ProposalMemory new: #{#proposals => found}]
+    dir := step journalDir
+    starts := TaskStarts of: ordinary in: dir
+    after :: Dictionary(String, List(String)) := #{}
+    merged do: [:p :: EarlierProposal |
+      names := (starts since: p mergedAt) collect: [:id :: String | EarlierLooks nameOf: id in: dir]
+      after := after at: p url put: names
+    ]
+    ProposalMemory new: #{#proposals => found, #after => after}
+
+  /// Until when the last run of the same automation has looked.
+  lastLookOf: step :: LookStep among: finished :: List(Tuple(Integer, String)) -> Integer | Nil =>
+    step automation isEmpty ifTrue: [^nil]
+    (EarlierLooks last: step automation among: finished in: step journalDir) match: [
+      #{"until" => at :: Integer} -> at;
+      _ -> nil
+    ]
+
+  reviewOf: ids :: List(String) in: dir :: String by: redaction :: Redaction -> Review =>
+    words := ReviewWords new: #{#redaction => redaction}
+    Review new: #{
+      #tasks => (ids sort collect: [:id :: String |
+        TaskReview of: id in: dir words: words |> withName: (EarlierLooks nameOf: id in: dir)
+      ]
+      )
+    }
+
+  /// What is shown of each of `places`.
+  entries: places :: List(Tuple(String, Integer))
+      of: review :: Review
+      in: dir :: String
+      by: redaction :: Redaction -> Dictionary(Tuple(String, Integer), String) =>
+    all :: Dictionary(Tuple(String, Integer), String) := #{}
+    review tasks do: [:task :: TaskReview |
+      wanted := places select: [:place |
+        {name, _} := place
+        name =:= task name
+      ]
+      wanted isEmpty ifFalse: [
+        events := EarlierLooks eventsOf: task id in: dir
+        wanted do: [:place |
+          {_, n} := place
+          event := events detect: [:e :: JournalEvent | e eventId =:= n] ifNone: [nil]
+          event isNil ifFalse: [all := all at: place put: (EntryText of: event by: redaction)]
+        ]
+      ]
+    ]
+    all

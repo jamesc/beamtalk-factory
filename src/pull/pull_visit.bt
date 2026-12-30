@@ -5,12 +5,28 @@
 ///
 /// It looks at the last commit there is, also if that is not the task's.
 ///
+/// **What it looks at** is in `waitFor`. That it was merged, closed or rewritten is always seen.
+/// What else the host wants before a merge counts only if it looks at everything, since the host
+/// doesn't say to which part that belongs. A conflict without any check counts for the pipeline as
+/// well: the host begins none then, and that must not pass for a pull request that has no checks.
+///
 /// **Who is heard.** Only what people wrote who may write to the repository, and bots that the
 /// operator lists. All else counts as if it weren't there, but the verdict says how much it was.
+/// The review of such a bot is waited for while it is under way, up to `reviewMs` after the push.
 ///
 /// **What an agent had already.** An open thread or a review is handed to an agent once. After
 /// that a person has to resolve it or to add something, or the service does, if the operator allows
 /// it and there is a newer commit.
+///
+/// **A target branch that has moved on.** If the host reports a conflict, git may still merge the
+/// two, as it sees more than some hosts. So the service tries that first, if the definition has
+/// `updateBranch`. If the host only wants an up-to-date branch, it waits until all else is green:
+/// each merge begins the pipeline anew.
+///
+/// **Several entries with `waitFor`** are looked at in turn, see `PullCriterion`: what is wrong
+/// with the first one that isn't right yet is the answer. Approvals and the host's rules are asked
+/// about only if an entry names them. An up-to-date branch comes before both, since a push can take
+/// an approval away.
 ///
 /// **What it writes.** Nothing, except what `PushPermission rerun` and `resolve` allow, and that
 /// only with `mayWrite`.
@@ -21,6 +37,8 @@ typed Value subclass: PullVisit
   field: since :: Integer = 0
   /// How long to wait for a first check, before it counts as having none.
   field: settleMs :: Integer = 600000
+  /// How long to wait for the review of a bot.
+  field: reviewMs :: Integer = 1800000
   field: seen :: SeenAnswers = SeenAnswers new
   /// The commits that are known to have only added to the task's.
   field: added :: List(String) = #()
@@ -30,6 +48,15 @@ typed Value subclass: PullVisit
   field: handsOver :: Boolean = true
   /// What comes next if it is not green; see `AwaitPull`.
   field: next :: String = ""
+  /// Which of `PullRequestCheck all` count, and if the stage has several entries, those.
+  field: waitFor :: List(String) = PullRequestCheck conditions
+  field: criteria :: List(PullCriterion) = #()
+  /// Whether it looks for one of several entries.
+  field: isPart :: Boolean = false
+  /// Whether the service may merge the target branch by itself, and the last such merge that it
+  /// could not do, or nil. That counts until the host sees nothing to merge any more.
+  field: mayUpdate :: Boolean = false
+  field: refused :: PullUpdate | Nil = nil
 
   /// So many logs, threads and reviews an agent gets at once, and so much of each comment.
   class maxLogs -> Integer => 5
@@ -37,6 +64,9 @@ typed Value subclass: PullVisit
   class maxThreads -> Integer => 20
 
   class commentSize -> Integer => 4000
+
+  /// How many places a person gets of what is still open.
+  class maxPlaces -> Integer => 20
 
   /// What it found, and itself with what it knows for the next time.
   look -> Tuple(PullVerdict, PullVisit) =>
@@ -74,47 +104,142 @@ typed Value subclass: PullVisit
       ]
       here := self withAdded: (self.added add: found commit)
     ]
-    {here judgeOpen: found isOurs: isOurs token: token, here}
+    isUpToDate := found conflict =:= #no and: [found isBehind not]
+    {
+      here judgeAll: found isOurs: isOurs token: token,
+      isUpToDate ifTrue: [here withRefused: nil] ifFalse: [here]
+    }
+
+  /// Whether the service is to merge the target branch now.
+  updates -> Boolean =>
+    self.mayWrite and: [self.mayUpdate and: [self.refused isNil]]
+
+  behind: found :: PullLook -> PullVerdict =>
+    isInConflict := found conflict =:= #yes
+    base := PushOffer plain: found base
+    what := isInConflict
+      ifTrue: ["is in conflict with {base}"]
+      ifFalse: ["has to be up to date with {base} before it is merged"]
+    PullVerdict new: #{
+      #result => #behind,
+      #why => "{self.pull url} {what}",
+      #update => (PullUpdate new: #{
+        #url => self.pull url,
+        #base => found base,
+        #isInConflict => isInConflict
+      }
+      )
+    }
+
+  /// What the host still wants, and why the service can't do its part of that.
+  holdsOf: found :: PullLook -> String =>
+    self.refused match: [
+      update :: PullUpdate ->
+        found isBehind
+          ifTrue: ["{found holds}. The service can't merge {update base} into it: {update why}"]
+          ifFalse: [found holds];
+      _ -> found holds
+    ]
+
+  isFor: condition :: String -> Boolean => self.waitFor includes: condition
+
+  isForAll -> Boolean =>
+    PullRequestCheck conditions allSatisfy: [:c :: String | self isFor: c]
+
+  /// The first entry that isn't right yet, or that all are.
+  judgeAll: found :: PullLook isOurs: isOurs :: Boolean token: token :: String -> PullVerdict =>
+    self.criteria isEmpty ifTrue: [^self judgeOpen: found isOurs: isOurs token: token]
+    leftOut := 0
+    advice := ""
+    // The entry that has it, wherever it stands: what comes of it goes by its `otherwise`.
+    updating := (1 to: self.criteria size)
+      detect: [:n | (self.criteria at: n) hasUpdate]
+      ifNone: [0]
+    1
+      to: self.criteria size
+      do: [:n |
+        one := self.criteria at: n
+        (one isForHost and: [self isToUpdate: found]) ifTrue: [^self behind: found at: updating]
+        here := self withIsPart: true
+          |> withWaitFor: one waitFor
+          |> withNext: one next
+          |> withMayUpdate: (self.mayUpdate and: [one hasUpdate])
+        verdict := here judgeOpen: found isOurs: isOurs token: token
+        verdict result =:= #green ifFalse: [^self number: verdict as: n]
+        leftOut := leftOut + verdict leftOut
+        advice isEmpty ifTrue: [advice := verdict advice]
+      ]
+    (self isToUpdate: found) ifTrue: [^self behind: found at: updating]
+    self green: "" |> withLeftOut: leftOut |> withAdvice: advice
+
+  number: verdict :: PullVerdict as: n :: Integer -> PullVerdict =>
+    update := verdict update match: [
+      u :: PullUpdate -> u withCriterion: n;
+      _ -> nil
+    ]
+    verdict withCriterion: n |> withUpdate: update
+
+  /// Whether an up-to-date branch is all that the service has to do.
+  isToUpdate: found :: PullLook -> Boolean =>
+    found isBehind and: [(self isFor: "no-conflict") and: [self updates]]
+
+  behind: found :: PullLook at: n :: Integer -> PullVerdict =>
+    self number: (self behind: found) as: n
+
+  green: more :: String -> PullVerdict =>
+    PullVerdict new: #{
+      #result => #green,
+      #why => "{self.pull url} is green{self whatWasSeen}{more}"
+    }
 
   judgeOpen: found :: PullLook isOurs: isOurs :: Boolean token: token :: String -> PullVerdict =>
-    found conflict =:= #yes ifTrue: [
+    hasPipeline := self isFor: "pipeline"
+    checks := hasPipeline ifTrue: [found checks] ifFalse: [#()]
+    isInTheWay := (self isFor: "no-conflict") or: [hasPipeline and: [checks isEmpty]]
+    (isInTheWay and: [found conflict =:= #yes and: [self updates]]) ifTrue: [^self behind: found]
+    (isInTheWay and: [found conflict =:= #yes]) ifTrue: [
       ^self
         red: "is in conflict with {PushOffer plain: found base}"
         with: #{#notes => (self notesFor: found isOurs: isOurs token: token)}
     ]
-    found conflict =:= #unknown
+    (isInTheWay and: [found conflict =:= #unknown])
       ifTrue: [^self waiting: "whether it is in conflict with its target branch is not known yet"]
-    checks := found checks
     open := checks reject: [:c :: PullCheck | c hasResult]
     open isEmpty ifFalse: [
       why := "{self.pull url}: {open size} of {checks size} checks have no result yet: {self namesOf: open}"
       runs := found openJobs > 0 or: [open anySatisfy: [:c :: PullCheck | c state =:= #running]]
       ^PullVerdict waiting: why |> withNow: "{why}{self progressOf: found}" |> withIsRunning: runs
     ]
-    (checks isEmpty and: [Time nowMs - self.since < self.settleMs])
+    (hasPipeline and: [checks isEmpty and: [Time nowMs - self.since < self.settleMs]])
       ifTrue: [^self waiting: "no check has begun yet"]
     failed := checks select: [:c :: PullCheck | c hasFailed]
     again := self startedAgain: failed token: token
     again isEmpty ifFalse: [^self waiting: "{self namesOf: again} never began and is run again"]
-    talk := (self.push forge talkAt: self.pull url token: token) unwrap
-    {heard, leftOut} := self heardIn: talk token: token
+    talk := (self isFor: "review")
+      ifTrue: [(self.push forge talkAt: self.pull url token: token) unwrap]
+      ifFalse: [PullTalk new]
+    {heard, leftOut, advice} := self heardIn: talk token: token
+    late := self lateIn: talk
+    (late isNotEmpty and: [Time nowMs - self.since < self.reviewMs]) ifTrue: [
+      ^self waiting: "the review of {late join: ", "} is not finished yet"
+        |> withIsRunning: true
+        |> withLeftOut: leftOut
+        |> withAdvice: advice
+    ]
     threads := heard threads select: [:t :: PullThread | self isNew: (self keyOf: t)]
       |> take: PullVisit maxThreads
     reviews := heard reviews select: [:r :: PullComment | self isNew: (self keyOfReview: r)]
       |> take: PullVisit maxThreads
     (failed isEmpty and: [threads isEmpty and: [reviews isEmpty]]) ifTrue: [
       left := self leftOf: heard at: found commit token: token
-      (left isEmpty and: [found holds isNotEmpty])
-        ifTrue: [^self waiting: found holds |> withLeftOut: leftOut]
-      left isEmpty ifTrue: [
-        ^PullVerdict new: #{
-          #result => #green,
-          #why => "{self.pull url} is green",
-          #leftOut => leftOut
-        }
+      (left isNil and: [self.isPart not and: [self isToUpdate: found]])
+        ifTrue: [^self behind: found]
+      still := left isNil ifTrue: [self hostWants: found token: token] ifFalse: [nil]
+      still isNil ifFalse: [^still withLeftOut: leftOut |> withAdvice: advice]
+      left isNil ifTrue: [
+        ^self green: (self withoutReviewOf: late) |> withLeftOut: leftOut |> withAdvice: advice
       ]
-      ^self waiting: "{left join: " and "}: an agent has had this already, so a person has to resolve or dismiss it, or add a comment"
-        |> withLeftOut: leftOut
+      ^self waiting: left what |> withTurn: left |> withLeftOut: leftOut |> withAdvice: advice
     ]
     keys := (threads collect: [:t :: PullThread | self keyOf: t])
       ++ (reviews collect: [:r :: PullComment | self keyOfReview: r])
@@ -143,8 +268,43 @@ typed Value subclass: PullVisit
         #threads => (threads collect: [:t :: PullThread | self quoted: t]),
         #reviews => (reviews collect: [:r :: PullComment | self quotedComment: r]),
         #leftOut => leftOut,
+        #advice => advice,
         #handed => given
       }
+
+  /// What is still missing by the rules of the host, or nil. If no entry names them, that counts
+  /// for one with all of `PullRequestCheck conditions`, as far as the look has it.
+  hostWants: found :: PullLook token: token :: String -> PullVerdict | Nil =>
+    wantsApprovals := self isFor: "host-approvals"
+    wantsRules := self isFor: "host-rules"
+    (wantsApprovals or: [wantsRules]) ifFalse: [
+      (self.isPart not and: [self isForAll and: [found holds isNotEmpty]]) ifFalse: [^nil]
+      ^self waiting: (self holdsOf: found)
+    ]
+    wants := (self.push forge wantsOf: self.pull url token: token) unwrap
+    word := self.push forge terms pull
+    (wantsApprovals and: [wants lacksApproval]) ifTrue: [
+      turn := PullTurn
+        what: "somebody still has to approve the {word} on {self title}"
+        places: #(self.pull url)
+      ^self waiting: wants approvals |> withTurn: turn
+    ]
+    (wantsRules and: [wants rules isNotEmpty]) ifFalse: [^nil]
+    text := self.refused match: [
+      update :: PullUpdate ->
+        found isBehind
+          ifTrue: ["{wants text}. The service can't merge {update base} into it: {update why}"]
+          ifFalse: [wants text];
+      _ -> wants text
+    ]
+    turn := wants isForPerson
+      ifFalse: [nil]
+      ifTrue: [
+        PullTurn
+          what: "{self title} still wants something before the merge that only a person can do"
+          places: #(self.pull url)
+      ]
+    self waiting: text |> withTurn: turn
 
   /// How far the checks are, as sentences after another one. The required ones alone may look as
   /// if nothing went on, since one of them often comes after all the others.
@@ -163,6 +323,19 @@ typed Value subclass: PullVisit
 
   next -> String =>
     self.next isEmpty ifTrue: ["the work goes on with that"] ifFalse: [self.next]
+
+  /// What a person has to know if not everything was looked at.
+  whatWasSeen -> String =>
+    self isForAll ifTrue: [^""]
+    words := #{
+      "pipeline" => "its pipeline",
+      "review" => "its review",
+      "no-conflict" => "conflicts",
+      "host-approvals" => "its approvals",
+      "host-rules" => "the rules of {self title}"
+    }
+    seen := PullRequestCheck all select: [:c :: String | self isFor: c]
+    " (only {(seen collect: [:c :: String | words at: c]) join: " and "} looked at)"
 
   waiting: why :: String -> PullVerdict =>
     PullVerdict waiting: "{self.pull url}: {why}"
@@ -208,20 +381,57 @@ typed Value subclass: PullVisit
 
   // --- Comments ---
 
-  /// `talk` with only what counts, and how many comments were left out.
-  heardIn: talk :: PullTalk token: token :: String -> Tuple(PullTalk, Integer) =>
+  /// `talk` with only what counts, how many comments were left out, and what the operator can do to
+  /// have those of the bots among them.
+  heardIn: talk :: PullTalk token: token :: String -> Tuple(PullTalk, Integer, String) =>
     said := (talk threads flatMap: [:t :: PullThread | t comments]) ++ talk reviews
     authors := (said collect: [:c :: PullComment | c author]) unique
     allowed := authors select: [:login | self isHeard: login token: token]
     heard := [:c :: PullComment | allowed includes: c author]
     threads := talk threads collect: [:t :: PullThread | t withComments: (t comments select: heard)]
       |> reject: [:t :: PullThread | t comments isEmpty]
-    {PullTalk threads: threads reviews: (talk reviews select: heard), (said reject: heard) size}
+    bots := authors select: [:login |
+      (PullComment new: #{#author => login}) isByBot and: [(allowed includes: login) not]
+    ]
+    {
+      talk withThreads: threads |> withReviews: (talk reviews select: heard),
+      (said reject: heard) size,
+      self adviceFor: bots
+    }
+
+  /// The entry with which the operator can add `bots`. No more than a few, and none whose name
+  /// could be anything but a login.
+  adviceFor: bots :: List(String) -> String =>
+    all := bots
+      select: [:login :: String | login matchesRegex: "^[A-Za-z0-9][A-Za-z0-9_.-]*\\[bot\\]\\z"]
+    all isEmpty ifTrue: [^""]
+    names := all take: 3
+    more := all size > 3
+      ifTrue: [". Bots besides these that are left out: {all size - 3}"]
+      ifFalse: [""]
+    listed := (self.push permission bots ++ names) collect: [:login :: String | """{login}"""]
+    "To pass on the comments of {names join: ", "}, put `bots: [{listed join: ", "}]` into the entry of {self.push repository} under `push` in the permissions file, and restart the service{more}"
+
+  /// Those that the operator lists whose review is under way. People take the time that they need.
+  lateIn: talk :: PullTalk -> List(String) =>
+    talk asked select: [:login :: String | self isListed: login]
+      |> collect: [:login :: String | PushOffer plain: login]
+
+  withoutReviewOf: late :: List(String) -> String =>
+    late isEmpty ifTrue: [^""]
+    " (without the review of {late join: ", "}, which did not come within {CheckStep timeText: self.reviewMs})"
+
+  /// On GitLab a name belongs to one account, bot or not, however it is written. On GitHub a person
+  /// can have the name of a bot.
+  isListed: login :: String -> Boolean =>
+    self.push forge terms isGitLab ifFalse: [^self.push permission bots includes: login]
+    bare := [:name :: String | (name replaceAll: "[bot]" with: "") lowercase]
+    self.push permission bots
+      anySatisfy: [:listed :: String | (bare value: listed) =:= (bare value: login)]
 
   isHeard: login :: String token: token :: String -> Boolean =>
     login isEmpty ifTrue: [^false]
-    (PullComment new: #{#author => login}) isByBot
-      ifTrue: [^self.push permission bots includes: login]
+    (PullComment new: #{#author => login}) isByBot ifTrue: [^self isListed: login]
     (self.push forge canWrite: login in: self.push repository token: token) unwrap
 
   /// What an agent gets of a thread is new if its last comment is.
@@ -240,31 +450,73 @@ typed Value subclass: PullVisit
     {name, _} := key
     ((self.handed at: name ifAbsent: [""]) endsWith: " {commit}") not
 
-  /// What still stands in the way of green, although agents had all of it.
-  leftOf: heard :: PullTalk at: commit :: String token: token :: String -> List(String) =>
+  /// What still stands in the way of green, although agents had all of it, or nil.
+  leftOf: heard :: PullTalk at: commit :: String token: token :: String -> PullTurn | Nil =>
     open := heard threads reject: [:t :: PullThread |
       isDone := self.mayWrite
         and: [self.push permission resolve and: [self isAnswered: (self keyOf: t) at: commit]]
       isDone and: [
         (self.push forge
           resolve: t
-          saying: "The task was given this thread and has pushed {commit} since, so the service resolves it. Reopen it if it is not dealt with."
+          saying: "The task was given this thread and has pushed {commit} since, so the service resolves it. Reopen it if something is still missing."
           token: token
         ) unwrap
       ]
     ]
-    #(
-      open isEmpty ifTrue: [""] ifFalse: [self count: open size of: "open review thread"],
-      heard reviews isEmpty
-        ifTrue: [""]
-        ifFalse: ["{self count: heard reviews size of: "review"} asking for changes"]
+    (open isEmpty and: [heard reviews isEmpty]) ifTrue: [^nil]
+    answered := (open select: [:t :: PullThread | self isAnswered: (self keyOf: t) at: commit]) size
+    parts := #(
+      self aboutAnswered: answered,
+      self aboutUnanswered: open size - answered,
+      self aboutReviews: heard reviews size
     )
-      reject: [:p | p isEmpty]
+      reject: [:p :: String | p isEmpty]
+    url := self.pull url
+    places := (open take: PullVisit maxPlaces) collect: [:t :: PullThread |
+      at := t anchor isEmpty ifTrue: [url] ifFalse: ["{url}#{t anchor}"]
+      t place isEmpty ifTrue: [at] ifFalse: ["{t place}: {at}"]
+    ]
+    rest := (heard reviews isEmpty and: [open size <= PullVisit maxPlaces])
+      ifTrue: [#()]
+      ifFalse: [#(url)]
+    PullTurn what: (parts join: "; ") places: places ++ rest
+
+  /// Of threads with a newer commit than the one that an agent got them for.
+  aboutAnswered: n :: Integer -> String =>
+    n =:= 0 ifTrue: [^""]
+    {were, are, them} := self wordsFor: n
+    // While a person is asked to merge, the permission changes nothing.
+    more := self.mayWrite
+      ifTrue: [
+        self.push permission resolve
+          ifTrue: [""]
+          ifFalse: [", or allow it with `resolve: true` in your permissions file"]
+      ]
+      ifFalse: [", as the service resolves none while you are asked to merge"]
+    "{self count: n of: "review comment"} {were} dealt with and {are} still open; resolve {them} on {self title}{more}"
+
+  aboutUnanswered: n :: Integer -> String =>
+    n =:= 0 ifTrue: [^""]
+    {were, are, them} := self wordsFor: n
+    "{self count: n of: "review comment"} {were} given to the agent, which pushed nothing after that, and {are} still open; resolve {them} on {self title}, or write there what is missing"
+
+  aboutReviews: n :: Integer -> String =>
+    n match: [
+      0 -> "";
+      1 ->
+        "1 review still asks for changes, after an agent got it; its author has to approve or dismiss it on {self title}";
+      _ ->
+        "{n} reviews still ask for changes, after an agent got them; their authors have to approve or dismiss them on {self title}"
+    ]
+
+  wordsFor: n :: Integer -> Tuple(String, String, String) =>
+    n =:= 1 ifTrue: [{"was", "is", "it"}] ifFalse: [{"were", "are", "them"}]
+
+  title -> String => self.push forge terms title
 
   quoted: t :: PullThread -> Dictionary(String, JsonValue) =>
-    line := t line isNil ifTrue: [""] ifFalse: [", line {t line}"]
     #{
-      "place" => "{PushOffer plain: t path}{line}",
+      "place" => t place,
       "comments" => (t comments collect: [:c :: PullComment | self quotedComment: c])
     }
 

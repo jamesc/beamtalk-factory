@@ -1,0 +1,430 @@
+# Writing `factory.yaml`
+
+A definition says which stages a task goes through, and what has to be true before it goes on. It is the
+file `factory.yaml`, with a directory `workers` beside it that has a `worker.md` for each agent. The format is the Open Factory
+Spec. Whatever only Willow knows stands under `x-willow`, and other tools ignore it.
+
+`willow check` says what is wrong in a definition, and where.
+
+## The smallest one
+
+One agent, one command. The task is over once `just test` has passed. If it fails, the agent gets the output and goes on.
+
+```yaml
+schemaVersion: "0.2.0"
+name: smallest
+repositories:
+  - {owner: acme, name: shelf}
+workerDefaults:
+  harness: {type: claude-code, model: sonnet}
+blueprint:
+  worker: foreman
+  start: {to: work}
+  stages:
+    work:
+      worker: foreman
+      prompt: Do what the task says, with tests, and commit it.
+      x-willow:
+        exitChecks: [just test]
+      to: end
+```
+
+The commit stays in the working copy of the task, as nothing here pushes it.
+
+## The parts of a stage
+
+This is also their order in time. A stage has only those that it needs.
+
+| Part | Key | What happens |
+|---|---|---|
+| Entry checks | `entryChecks` | Commands that have to pass before the agent begins. |
+| Work | `worker`, `prompt` | The agent does what the prompt says. `outputs` says what it hands on. |
+| Questions | `gates` with `when` | The agent asks you if it finds that the `when` is so. |
+| Exit checks | `exitChecks` | What has to pass before the task moves on. |
+| Approval | `approvals` | You are always asked, after everything else, whether the task may go on. |
+
+`to` says where the task goes next. `end` ends it.
+
+## With a pull request and a review
+
+The foreman reads each result before it counts, so it does no stage itself. Willow pushes, not an agent.
+
+```yaml
+schemaVersion: "0.2.0"
+name: reviewed
+repositories:
+  - {owner: acme, name: shelf}
+workerDefaults:
+  harness: {type: claude-code, model: sonnet}
+blueprint:
+  worker: foreman
+  start: {to: build}
+  stages:
+    build:
+      worker: coder
+      prompt: Do what the task says, with tests, and commit it. Don't push.
+      gates:
+        unclear:
+          when: The task can be read in two ways.
+          prompt: What is meant?
+          outputs: The answer, or that the task is dropped.
+          x-willow:
+            buttons: [Drop the task.]
+      to:
+        - stage: open
+          when: It is done and committed.
+          x-willow: {result: done}
+        - stage: end
+          when: You drop the task.
+          x-willow: {result: dropped, onlyAfter: unclear}
+      x-willow:
+        checkAs: commits
+        foremanAlsoChecks: Is there a test for each thing that changed?
+        entryChecks: [just build]
+        exitChecks:
+          - {run: just test, timeout: 20m}
+
+    open:
+      worker: publisher
+      prompt: Push the branch, and open the pull request if there is none yet.
+      to:
+        - stage: review
+          when: It was pushed.
+          x-willow: {result: pushed}
+        - stage: end
+          when: You want no pull request.
+          x-willow: {result: declined}
+        - stage: build
+          when: It was not pushed, as something has to change first.
+          x-willow: {result: not-pushed}
+
+    review:
+      worker: reviewer
+      prompt: Look for mistakes in the commits of the pull request. Change nothing.
+      to:
+        - stage: end
+          when: There is no mistake that has to be fixed.
+          x-willow: {result: good}
+        - stage: build
+          when: There is a mistake that has to be fixed.
+          x-willow: {result: needs-changes, returnsFindings: true}
+        - stage: end
+          when: The pull request is merged.
+          x-willow: {asSoonAs: merged}
+      x-willow:
+        checkAs: findings
+        exitChecks:
+          - waitFor: [pipeline, review, no-conflict]
+            otherwise: build
+            timeout: 72h
+            updateBranch: just build
+```
+
+`publisher` has the harness `factory-push`. What it may push to, and whether you are asked before, is in the
+[permissions](../README.md#pushing-finished-work), as are the commands that a check may run.
+
+### Results
+
+A result is the name of a way in `to`. The agent picks one of them, or asks one of the questions. It can always say `stuck`, and then the
+task needs you. If one stage of an agent has results, each stage that the same task can come to needs them.
+
+- **`onlyAfter`** closes a way until you have answered that question. With a list, an answer to any of them opens it.
+- **`asSoonAs: merged`** is a way that Willow takes itself, once the pull request is merged. The stage needs a check that waits for the pull request, or a question that
+  is open meanwhile.
+- **`returnsFindings: true`** marks the result that hands back mistakes. A stage with `checkAs: findings` has exactly one result with it, and
+  exactly one other that the agent can give without asking you. If the foreman finds that a mistake is none, Willow changes the one into the other.
+- **A stage that pushes** has the results `pushed`, `declined` and `not-pushed`. Willow picks them.
+- **A stage with stages of its own** takes over the result of its last one. Its ways say where each leads. If it has only one way,
+  such as `to: end`, each leads there.
+
+### Changing the issue in Linear
+
+`updateIssue` on a way with a `result` says what Willow changes on the task's issue before the work goes on:
+
+```yaml
+      to:
+        - stage: plan
+          when: The work can be planned.
+          x-willow: {result: clear, updateIssue: status-and-labels}
+        - stage: end
+          when: You say yes to the duplicate.
+          x-willow: {result: is-duplicate, onlyAfter: maybe-duplicate, updateIssue: close-as-duplicate}
+```
+
+- **`status-and-labels`** sets what the agent of the stage proposes. Willow tells it in which form. If the operator allows it, a priority and an assignee
+  are set too, on an issue that has none.
+- **`close-as-duplicate`** needs `onlyAfter` with one question, and your yes there: *yes*, *approved*, or a button that begins with *Yes*.
+- **`add-comment`** writes what the stage hands on as a comment, with your answers. A new one replaces the old. An earlier stage has to
+  have a way with one of the other two, as its proposal says which issue the task is about.
+
+Willow does this itself, as a short stage such as `plan-issue` on the task's page. If Linear can't be changed, that page says so, and the task goes on. It needs the
+same [permission](../README.md#writing-to-the-tasks-issue) as a stage that writes to the issue. No agent can be named `willow` then.
+
+### Checking the issue
+
+The exit check `issue` looks whether the task's issue is complete:
+
+```yaml
+      x-willow:
+        exitChecks:
+          - issue: {labels: [type, size, area], priority: set, assignee: set}
+```
+
+`labels` wants exactly one label for each name. `priority: set` and `assignee: set` want that there is one. Leave out what you don't
+need. Whether it is the *right* size or priority no check can tell; ask that with `foremanAlsoChecks`.
+
+- **It looks before anything is written.** The issue counts as it would be with what the agent proposes. So put the check on the
+  stage whose way has `updateIssue: status-and-labels`.
+- **If something is missing**, the agent is told what, such as *no size label: S, M, L or XL*, and proposes again. The
+  third time in a row the task needs you.
+- **If only a person can change it**, the task needs you at once, and says what to do: *ENG-7 is assigned to nobody. Assign it in Linear, then try
+  again.* With an `assignee` in the permissions, Willow assigns it itself.
+- **A task without an issue** passes, and its page says so. So does an issue that is closed, or proposed as a duplicate.
+
+It needs the same [permission](../README.md#writing-to-the-tasks-issue) as writing to the issue. There you also say what a name such
+as `size` stands for in your tracker. No model is asked, and it takes about a second.
+
+### Checking the titles of the commits
+
+The exit check `commits` looks at the first line of each commit that the task made. There are two rules, and none unless you name one:
+
+| You write | A title looks like this |
+|---|---|
+| `commits: issue-number` | `ENG-7: Read empty files` |
+| `commits: conventional` | `fix(parser): read empty files`, by [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) |
+| `commits: [conventional, issue-number]` | `fix(parser): read empty files (ENG-7)` |
+
+Both rules want to stand first in the title, so with both the number goes to the end. The types can then be read by the tools that make a changelog, and
+trackers find the number there too.
+
+```yaml
+      x-willow:
+        checkAs: commits
+        exitChecks:
+          - {commits: conventional, types: [feat, fix], scopes: [parser, cli]}
+          - {run: just test, timeout: 20m}
+```
+
+- **`types` and `scopes`** are what a title may have. Without `types` it is one of feat, fix, build, chore, ci, docs, perf, refactor, revert,
+  style and test; without `scopes` any scope is right. A title never needs a scope. `!` before the colon, or a paragraph that begins with `BREAKING CHANGE: `, marks a change that breaks something.
+- **The agent is told the rule** before it begins, also at a stage without the check whose result is commits. A wrong title goes back to it, with the commit and what is wrong.
+- **Only new commits of the task count**, not merges and not what comes from the target branch. What is pushed already is not rewritten.
+- **The title of the pull request** is that of the first commit that fits the rule. An open pull request keeps its title.
+- **A task without an issue** needs no number.
+
+Put it before the slow checks. It needs a stage that pushes, takes a few seconds, and asks no model.
+
+### What is looked at before a result counts
+
+`checkAs` says what Willow looks at. Then the foreman compares the result with the task, and `foremanAlsoChecks` is one more question
+for it. The exit checks come after that.
+
+| `checkAs` | Willow looks whether |
+|---|---|
+| `task` | the commit or pull request that is said to have it already is there, and the issue that is said to be the same is open |
+| `plan` | the files that the plan changes or deletes are there, and those that it adds aren't yet |
+| `commits` | there is a new commit, and nothing is left uncommitted |
+| `findings` | the files with mistakes are there, and the result fits the mistakes |
+| `text` | nothing |
+
+### What the pull request has to have
+
+`waitFor` names one or more of these. The first three together are what the pages call *green*.
+
+| `waitFor` | What has to be so |
+|---|---|
+| `pipeline` | the required checks have passed, or all of them if none is required |
+| `review` | no review asks for changes, and no thread is open |
+| `no-conflict` | the branch is not in conflict with its target |
+| `host-approvals` | the approvals are there that GitHub or GitLab wants before a merge |
+| `host-rules` | nothing else is in the way that GitHub or GitLab names, such as a locked file or a wrong title |
+
+What isn't named isn't looked at, and no agent hears of it. If the pull request has no check at all because of a conflict, that counts as a failed
+`pipeline`. An entry with the first three and neither of the last two also waits for what else GitLab wants before a merge, such as an approval.
+
+If something is wrong, the task goes to `otherwise`, and the agent there gets what was found. After the third time in a row, or when `timeout` is over, the
+task needs you.
+
+#### One after the other
+
+A stage can have several entries with `waitFor`, each with its own `otherwise` and `timeout`:
+
+```yaml
+        exitChecks:
+          - waitFor: [pipeline, no-conflict]
+            otherwise: build
+            updateBranch: just build
+          - waitFor: review
+            otherwise: build
+            timeout: 12h
+          - waitFor: [host-approvals, host-rules]
+            timeout: 72h
+```
+
+- **The order** is that of the file. An entry is looked at once those before it are right, so here nobody is asked for an approval before the
+  review is through. After each push it begins with the first one again.
+- **What is missing** is on the task's page and in `willow status`. A missing approval shows with its number, such as *1 of 2 approvals are there*, and the task needs you.
+- **Approvals are counted by the host,** by its own rules: who may approve, and whether a push takes an approval away. The author often may not. On GitHub the
+  number is only shown if a ruleset has it; with the older branch protection it says *an approval is missing*. These are not the
+  [`approvals`](#approvals) of the definition, which Willow asks for itself.
+- **`timeout`** of an entry is added to those of the entries before it, 24 hours each if there is none. Time that one didn't need is left for the next.
+- Each condition can be in one entry only, and one entry can have `updateBranch`. If the host only wants an up-to-date branch, Willow merges before the first
+  entry with `host-approvals` or `host-rules`.
+
+#### When the main branch has moved on
+
+`updateBranch` is a command. With it, Willow merges the main branch into the pull request itself, runs the command on that and pushes it, and the pipeline
+does the rest. No agent starts. Without `updateBranch` an agent does the merge, and all checks of its stage run again.
+
+- **When:** at once if the host reports a conflict and git can still merge the two. If the host only wants an up-to-date branch before a merge, once all
+  else in `waitFor` is right. It isn't done just because main has moved on.
+- **Which command:** a short one, such as the build. Write `updateBranch: {run: just build, in: app, timeout: 10m}` if it needs more, as in `exitChecks`. It
+  runs with the rights of the agent of the stage in `otherwise`, so it has to be among that agent's `commands` in the permissions file.
+- **If there is a real conflict, or the command fails,** the task goes to `otherwise` as before. After a failed command the agent gets its
+  output, and its working copy has the merge.
+- **If you are asked before each push** (`ask: true` in the permissions file), Willow doesn't do it, as it would be a push without your yes.
+- It takes git 2.38 or newer on the service's machine. With an older one the agent does the merge.
+
+You can press the host's own button for this at any time. The task then takes over that commit.
+
+### Approvals
+
+One line has the task wait for your yes at the end of a stage:
+
+```yaml
+    plan:
+      worker: planner
+      prompt: Plan the work.
+      x-willow: {approvals: 1}
+      to: build
+```
+
+Without it nobody is asked. Willow shows what the stage hands on, and the commands that passed. What you can say:
+
+- **Yes:** the task goes where the result of the stage leads.
+- **What has to change:** the stage does its work again with your words, and then you are asked again.
+- **Drop the task:** it ends.
+
+You aren't asked about the result with `returnsFindings`, nor about one that ends the task while another would go on.
+
+**With words, buttons or ways of your own** it is a gate without `when`. On a stage with results that is an approval of one person, also
+without `approvals`:
+
+```yaml
+      gates:
+        merge:
+          prompt: Merge the pull request, or say what has to change.
+          outputs: The merge, or what has to change.
+          x-willow: {approvals: 1, yesIs: merged}
+      to:
+        - stage: end
+          when: There is nothing to fix.
+          x-willow: {result: clean}
+        - stage: end
+          when: It is merged.
+          x-willow: {asSoonAs: merged}
+        - stage: build
+          when: You want a change.
+          x-willow: {result: change, onlyAfter: merge}
+```
+
+- **`onlyAfter`** gives an answer a way of its own. As soon as one way has it for this gate, Willow no longer sends the stage back to
+  work or drops the task by itself.
+- **`yesIs: merged`:** only the merge is the yes, and typing *yes* does nothing.
+- **`approvals: 2`** needs two different people. Willow knows them by their Tailscale login, so a yes from the command line of the
+  server doesn't count. Only *yes*, *approved* or the button counts, not other words that agree. One wish for a change stops it, and the next version needs
+  both again. If `FACTORY_REMOTE_LOGINS` names too few people, no task starts, and `willow check` says so.
+- **A stage of the service,** such as one that pushes, can't do its work again. So `approvals` there needs a gate with a way for each answer.
+
+**With `checkAs: plan`** the question lists the files that the plan names. After your yes a push doesn't ask again about those that the
+operator's permissions have under [`askFor`](../README.md#ask-only-for-some-files).
+
+The [permissions](../README.md#pushing-finished-work) can have you asked before a push as well. They can't take an approval away.
+
+Other tools don't know `approvals` and go on without asking. They do know a gate.
+
+## After the merge
+
+Is main still good with the change in it? A stage of its own waits for main's pipeline. No agent works there and no slot is taken. The
+review above leads to it, with `stage: main` in place of `stage: end` where the pull request is merged:
+
+```yaml
+    main:
+      worker: watcher
+      prompt: Wait until main's pipeline has passed with this change in it.
+      x-willow:
+        exitChecks:
+          - waitFor: main-pipeline
+            otherwise: main-is-red
+            timeout: 12h
+      to:
+        - stage: end
+          when: Main's pipeline has passed.
+        - stage: main-is-red
+          when: Main's pipeline has failed.
+
+    main-is-red:
+      worker: reviewer
+      prompt: Find out whether this change broke main's pipeline. Change nothing.
+      gates:
+        what-now:
+          when: Main's pipeline has failed.
+          prompt: Main's pipeline has failed with this change in it. What shall happen?
+          outputs: Whether it is to be fixed.
+          x-willow:
+            buttons: [Start a task that fixes it., It isn't ours.]
+      to:
+        - stage: end
+          when: You want a fix.
+          x-willow: {result: fix, onlyAfter: what-now, startTask: Fix what broke main.}
+        - stage: end
+          when: You don't.
+          x-willow: {result: not-ours, onlyAfter: what-now}
+        - stage: end
+          when: Main's pipeline has passed after all.
+          x-willow: {asSoonAs: main-pipeline}
+      x-willow:
+        checkAs: text
+```
+
+`watcher` has the harness `factory-wait`: Willow itself waits, with the token that the worker who pushes has.
+
+- **What counts:** the first run on main that ends and has the merge in it, also if a later merge started it. A cancelled run doesn't count.
+  On GitHub the checks count that a merge needs, if they run on main as well, and otherwise all.
+- **A check that a merge needs and that has not begun on the main branch** is waited for too, for 15 minutes from the first look at that commit. After that it is taken
+  for one that only pull requests have. GitHub only.
+- **If none begins within 15 minutes,** as after a change of the docs, there is nothing to wait for and the task goes on.
+- **If it fails,** the stage in `otherwise` gets the logs of the failed jobs, the merges since main was last green, and main as it is now. Without
+  `otherwise` no agent looks at it, and the task waits for you.
+- **A forced push** that takes the merge off the branch counts as a failure as well.
+- **`timeout`** is 12 hours if you leave it out. After that the task waits for you.
+- **`asSoonAs: main-pipeline`** on a way takes back the stage's open question once a pipeline on main has passed.
+- **`startTask`** on a way with a `result` starts a new task when the work goes that way. It goes through all stages, on a branch of its own.
+  It gets the text, what the stage has found, your answer, and the addresses of the pull request and of the issue. If main is red, the
+  entry checks of the new task may fail, as it is there to fix that; the agent gets what they printed. That goes for the first
+  stage with entry checks. Later ones run on what the task has changed.
+  Without `onlyAfter` nobody is asked first, and the new task may start another one in the same way.
+
+Tasks that wait for this one start at its merge, and not only when main has passed.
+
+## The older form
+
+The table `x-willow: result:` with `verdicts` goes on working, and so do its keys. One stage can't mix both forms, but the stages of
+one definition can differ.
+
+| Older | Now |
+|---|---|
+| `result: verdicts:` on the stage | `result` on each way in `to` |
+| `after` | `onlyAfter` |
+| a verdict that leads to `gate:<name>` | nothing: each question with `when` is one |
+| `gives`, `ask` | `checkAs`, `foremanAlsoChecks` |
+| `checks` of a verdict | `exitChecks` of the stage |
+| `pullRequest: green` | `waitFor: [pipeline, review, no-conflict]` |
+| `whenMerged` | `asSoonAs: merged` on the way |
+| `answers` | `buttons` |
+| `issue` on a stage of its own | `updateIssue` on the way |
+| the verdicts `clean` and `mend` | names of your own, and `returnsFindings: true` |
+| the verdict `refused` of a push | `not-pushed` |
+
+**Update the running factory before its definition.** An older one refuses the new keys. It also refuses a task that began with some of
+them, so finish such tasks before you go back.

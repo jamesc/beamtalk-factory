@@ -1,0 +1,118 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Against a server that stands in for the push services.
+TestCase subclass: PhoneSenderTest
+
+  url => "https://machine.tailnet.ts.net"
+
+  /// `{outcome, why}` for a message to `browser`, and the requests that came, each as
+  /// `{method and path, headers, body}`.
+  send: message to: phone with: key answered: status =>
+    service := StandInPush named: #factoryPhoneSender answering: status
+    [
+      said := service sender send: message to: phone with: key at: self url
+      {said, service requests}
+    ] ensure: [service close]
+
+  key => (PhoneKey from: PhoneKey make) unwrap
+
+  json: bytes => (Json parse: bytes asString unwrap) unwrap
+
+  testThePhoneCanReadItAndItsPushServiceKnowsWhoSends =>
+    key := self key
+    browser := StandInPhone at: "https://fcm.googleapis.com/fcm/send/abc:d-e"
+    phone := browser phone withSigner: key publicText
+    {said, requests} := self
+      send: (PhoneMessage testAt: 1700000000000)
+      to: phone
+      with: key
+      answered: 201
+    self assert: said equals: {#accepted, ""}
+    #(request) := requests
+    {line, headers, body} := request
+    self assert: line equals: "POST /fcm/send/abc:d-e"
+    names := #("content-encoding", "content-type", "ttl", "topic", "urgency", "content-length")
+    self
+      assert: (names collect: [:n | headers at: n])
+      equals: #("aes128gcm", "application/octet-stream", "300", "test", "high", "{body size}")
+    self assert: body size < 4097
+    self assert: ((headers at: "authorization") startsWith: "vapid t=")
+    #[_, claims, _] := ((headers at: "authorization") split: ".") asArray
+    aud := (self json: (WebText bytesOf: claims)) at: "aud"
+    self
+      assert: aud
+      equals: "https://fcm.googleapis.com"
+    self
+      assert: (Json parse: (browser open: body)) unwrap
+      equals: #{
+        "web_push" => 8030,
+        "notification" => #{
+          "title" => "Willow can reach this phone",
+          "body" => "This was a test. There is nothing to do.",
+          "tag" => "test",
+          "navigate" => "{self url}/phone?test=1700000000000"
+        }
+      }
+
+  testWhatThePushServiceSays =>
+    key := self key
+    phone := StandInPhone make phone withSigner: key publicText
+    #(
+      {200, #accepted},
+      {202, #accepted},
+      {404, #gone},
+      {410, #gone},
+      {401, #refused},
+      {403, #refused},
+      {400, #failed},
+      {413, #failed},
+      {429, #failed},
+      {500, #failed},
+      // Never followed: it could lead anywhere.
+      {302, #failed},
+      {307, #failed}
+    )
+      do: [:row |
+        {status, wanted} := row
+        {said, requests} := self
+          send: (PhoneMessage testAt: 1700000000000)
+          to: phone
+          with: key
+          answered: status
+        {outcome, why} := said
+        self assert: {status, outcome} equals: row
+        self assert: requests size equals: 1
+        self deny: (why includesSubstring: "googleapis")
+        self assert: wanted equals: outcome
+      ]
+
+  testNothingIsSentWithAnotherKeyOrToAnotherAddress =>
+    key := self key
+    phone := StandInPhone make phone
+    old := phone withSigner: self key publicText
+    other := phone withSigner: key publicText |> withAddress: "https://example.com/a"
+    #(old, other) do: [:each |
+      {said, requests} := self
+        send: (PhoneMessage testAt: 1700000000000)
+        to: each
+        with: key
+        answered: 201
+      {outcome, _} := said
+      self assert: outcome equals: #refused
+      self assert: requests equals: #()
+    ]
+
+  testAPushServiceThatIsNotThere =>
+    key := self key
+    phone := StandInPhone make phone withSigner: key publicText
+    service := StandInPush named: #factoryPhoneSender answering: 201
+    sender := service sender
+    service close
+    {outcome, why} := sender
+      send: (PhoneMessage testAt: 1700000000000)
+      to: phone
+      with: key
+      at: self url
+    self assert: outcome equals: #failed
+    self assert: why equals: "its push service couldn't be reached"

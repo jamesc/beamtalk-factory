@@ -56,15 +56,22 @@ TestCase subclass: TaskLivePageTest
         "script-src 'self'; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port};",
         "default-src 'none'",
         "frame-ancestors 'none'",
-        "<script src=""/live/start-1.js"">",
+        "<script src=""/live/start-4.js"">",
         "<noscript><meta http-equiv=""refresh""",
+        "<p class=""unscripted"" role=""status"">This page doesn't update by itself",
         "Mend the &lt;login&gt;",
         "phx-submit=""stop"""
       )
-    #("phoenix-1.8.19.min.js", "phoenix_live_view-1.2.18.min.js", "start-1.js") do: [:name |
+    #("phoenix-1.8.19.min.js", "phoenix_live_view-1.2.18.min.js", "start-4.js") do: [:name |
       self assert: (RawHttp statusOf: (self get: "/live/{name}" from: self.app)) equals: 200
     ]
     self assert: (RawHttp statusOf: (self get: "/live/other.js" from: self.app)) equals: 404
+
+  /// A server starts the service in a folder without them, where agents can write.
+  testTheScriptsAreFoundFromAnyFolder =>
+    directory := LiveAssets directory
+    self assert: (directory startsWith: "/")
+    self assert: directory equals: (File absolutePath: "_build/deps/live/priv") unwrap
 
   testWithoutTheSwitchAllIsAsBefore =>
     app := self dashboard: #{}
@@ -76,7 +83,7 @@ TestCase subclass: TaskLivePageTest
         do: [:part | self deny: (answer includesSubstring: part)]
       own := #("Host: 127.0.0.1:{app port}", "Origin: http://127.0.0.1:{app port}")
       self assert: (self connect: own to: app) equals: 404
-      self assert: (RawHttp statusOf: (self get: "/live/start-1.js" from: app)) equals: 404
+      self assert: (RawHttp statusOf: (self get: "/live/start-4.js" from: app)) equals: 404
     ] ensure: [app stop]
 
   testATaskThatIsOverHasNoConnection =>
@@ -100,6 +107,33 @@ TestCase subclass: TaskLivePageTest
     )
       do: [:headers | self assert: (self connect: headers to: self.app) equals: 403]
 
+  /// The server closes at the head of such a message, and doesn't wait for the rest.
+  testAMessageThatWouldBeTooLongIsNotRead =>
+    port := self.app port
+    socket := (Erlang gen_tcp
+      connect: {127, 0, 0, 1}
+      with: port
+      with: #(#binary, {#packet, #raw}, {#active, #false})
+    ) unwrap
+    lines := #(
+      "GET /live/websocket?vsn=2.0.0 HTTP/1.1",
+      "Host: 127.0.0.1:{port}",
+      "Origin: http://127.0.0.1:{port}",
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      "Sec-WebSocket-Version: 13",
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+      "",
+      ""
+    )
+    Erlang gen_tcp send: socket with: (lines join: "\r\n")
+    size := LiveLimits new messageBytes + 1
+    Erlang gen_tcp send: socket with: <<129:8, 255:8, size:64, 0:32>>
+    got := <<>>
+    [(Erlang binary match: got with: <<136:8, 2:8, 1009:16>>) =:= #nomatch]
+      whileTrue: [got := got concat: (Erlang gen_tcp recv: socket with: 0 with: 5000) unwrap]
+    Erlang gen_tcp close: socket
+
   testFromAnotherDeviceItNeedsALoginThatIsAllowed =>
     url := "https://machine.tailnet.ts.net"
     remote := RemoteAccess from: #{
@@ -111,9 +145,24 @@ TestCase subclass: TaskLivePageTest
       here := #("Host: machine.tailnet.ts.net", "Origin: {url}")
       ann := "Tailscale-User-Login: ann@example.com"
       self assert: (self connect: here ++ #(ann) to: app) equals: 101
+      // What a connection keeps is enough to be asked again.
+      request := HTTPRequest new: #{
+        #method => "GET",
+        #headers => #(
+          #("host", "machine.tailnet.ts.net"),
+          #("tailscale-user-login", "ann@example.com"),
+          #("cookie", "id=1")
+        )
+      }
+      kept := app live kept: request
+      self assert: kept headers equals: (request headers take: 2)
+      self assert: (app live admit: kept) unwrap equals: "ann@example.com"
       self assert: (self connect: here to: app) equals: 403
       eve := #("Tailscale-User-Login: eve@example.com")
       self assert: (self connect: here ++ eve to: app) equals: 403
+      // Refused before there is a connection, so `loginHeaders` needn't name this spelling.
+      other := #("Tailscale_User_Login: ann@example.com")
+      self assert: (self connect: here ++ other to: app) equals: 403
       page := self send: "GET /tasks/t-1" headers: #(here first, ann) to: app
       self assert: (page includesSubstring: "connect-src 'self' wss://machine.tailnet.ts.net;")
     ] ensure: [app stop]
@@ -148,26 +197,30 @@ TestCase subclass: TaskLivePageTest
   /// Else each open page would do all of its work each second, for nothing.
   testOnlyWhatTheAgentDoesIsDrawnEachSecond =>
     does := [:said |
-      activity := AgentActivity new: #{#said => said, #saidAt => Time nowMs}
-      status := TaskStatus new: #{#taskId => "t-1", #phase => #running, #activity => activity}
+      entry := LogEntry new: #{#kind => #says, #text => said}
+      status := TaskStatus new: #{
+        #taskId => "t-1",
+        #phase => #running,
+        #activity => AgentActivity new,
+        #log => (LiveLog new with: #(entry) from: "r" called: "build: coder")
+      }
       self.fx dispatcher report: #(status)
     ]
     does value: "One moment."
     page := self page
-    self has: page html all: #("One moment.")
+    self has: page html all: #("One moment.", "id=""log"" phx-hook=""Log""")
     drawn := page drawnAt
-    others := page parts reject: [:part | "{part}" includesSubstring: "Right now"]
+    isNow := [:part |
+      ("{part}" includesSubstring: "Right now") or: ["{part}" includesSubstring: "log-1"]
+    ]
+    others := page parts reject: isNow
     Timer sleep: 5
     does value: "I look at it."
     page look
     self has: page html all: #("I look at it.")
     self deny: (page html includesSubstring: "One moment.")
-    self
-      assert: page drawnAt
-      equals: drawn
-    self
-      assert: (page parts reject: [:part | "{part}" includesSubstring: "Right now"])
-      equals: others
+    self assert: page drawnAt equals: drawn
+    self assert: (page parts reject: isNow) equals: others
     self.fx
       write: "t-1"
       events: #((JournalEvent stageCompleted: "foreman" outputs: #{"text" => "Now"}))
@@ -197,7 +250,7 @@ TestCase subclass: TaskLivePageTest
     page := self page
     (File delete: "{self.fx journalDir}/t-1.jsonl") unwrap
     page look
-    self has: page html all: #("This task is not there any more")
+    self has: page html all: #("This task no longer exists")
     page stop
 
   /// As while the service restarts it.
@@ -210,9 +263,9 @@ TestCase subclass: TaskLivePageTest
     page stop
     self.app := self dashboard: #{}
 
-  testOnlyTasksHaveALivePage =>
+  testOfTheAddressesOfTasksOnlyTheirPageIsLive =>
     host := DashboardHost app: self.app
-    #("/", "/tasks", "/tasks/none", "/tasks/t-1/journal", "/tasks/../t-1", "tasks/t-1")
+    #("/tasks", "/tasks/none", "/tasks/t-1/journal", "/tasks/../t-1", "tasks/t-1")
       do: [:path | self assert: (host pageAt: path for: "") equals: nil]
     page := host pageAt: "/tasks/t-1" for: ""
     self assert: page isAlive

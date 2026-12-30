@@ -1,0 +1,169 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose pull request needs the target branch merged in, which the service does itself.
+PullTaskCase subclass: UpdateTaskTest
+
+  /// With `command` as what checks such a merge.
+  checkedBy: command =>
+    #(
+      "          - waitFor: [pipeline, review, no-conflict]",
+      "            otherwise: implement",
+      "            updateBranch: {command}"
+    )
+
+  /// A task that waits for the pipeline of its first commit, while main has got `file` and the host
+  /// reports `what` for that commit.
+  waiting: what others: file =>
+    self.book set: #script to: #(#(self running: "ci"), #(self passed: "ci"))
+    id := self.fx start: "Do it"
+    self awaitSaid: "1 of 1 checks have no result yet" of: id
+    self others: file text: "theirs" on: "main"
+    self.book set: #outdated to: {what, self pushedHead}
+    id
+
+  updates: id => self events: #PullRequestUpdated of: id
+
+  parentsOf: commit =>
+    (self sh: "git rev-list --parents -n 1 {commit}" in: self.site ++ "/app.git") split: " "
+
+  testAMergeWithoutAConflictNeedsNoAgent =>
+    self.pullLines := self checkedBy: "test -f b.txt"
+    self.fx := self start
+    id := self waiting: #conflict others: "b.txt"
+    first := self pushedHead
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: self mending equals: #()
+    self assert: (self results: id) equals: #("green")
+    // The wait and its time limit are the same.
+    self assert: (self events: #PullRequestAwaited of: id) size equals: 1
+    #[event] := (self updates: id) asArray
+    head := self pushedHead
+    self assert: (event data at: "commit") equals: head
+    self assert: (event data at: "base") equals: "main"
+    self assert: (event data at: "run") equals: "test -f b.txt"
+    main := self sh: "git rev-parse main" in: self.site ++ "/app.git"
+    self
+      assert: (self parentsOf: head)
+      equals: #(head, first, main)
+    self
+      assert: (self.fx journal events: id) first version
+      equals: 20
+    // The agent's clone has it, for whatever comes next.
+    self
+      assert: (self sh: "cd $(ls -dt */app | head -1) && git rev-parse HEAD" in: self workspaces)
+      equals: head
+
+  testAnUpToDateBranchIsMadeOnlyWhenAllElseIsGreen =>
+    self.pullLines := self checkedBy: "test -f b.txt"
+    self.fx := self start
+    id := self waiting: #behind others: "b.txt"
+    first := self pushedHead
+    looks := self.book looks
+    self.fx until: [self.book looks > (looks + 3)]
+    self assert: self pushedHead equals: first
+    self.book checks: #(self passed: "ci") of: first
+    self.fx awaitClosed: id
+    self assert: (self updates: id) size equals: 1
+    self assert: (self parentsOf: self pushedHead) size equals: 3
+    self assert: self mending equals: #()
+
+  testARealConflictGoesToTheAgent =>
+    self.pullLines := self checkedBy: "ls"
+    self.fx := self start
+    id := self waiting: #conflict others: "a.txt"
+    self.fx awaitClosed: id
+    self assert: (self updates: id) equals: #()
+    self assert: (self results: id) equals: #("red", "green")
+    self assert: (self mending first includesSubstring: "is in conflict with main")
+
+  testAFailedCheckGoesToTheAgentWithItsOutput =>
+    self.pullLines := self checkedBy: "ls no-such-file"
+    self.fx := self start
+    id := self waiting: #conflict others: "b.txt"
+    first := self pushedHead
+    self.fx awaitClosed: id
+    self assert: (self updates: id) equals: #()
+    self assert: (self results: id) equals: #("red", "green")
+    asked := self mending first
+    self assert: (asked includesSubstring: "The service has merged main into your branch")
+    self assert: (asked includesSubstring: "into its branch: `ls no-such-file` in app")
+    self assert: (asked includesSubstring: "> ls: ")
+    // The agent's commit is on top of the merge.
+    merge := self sh: "git rev-parse {self pushedHead}^" in: self.site ++ "/app.git"
+    #[_, before, _] := (self parentsOf: merge) asArray
+    self assert: before equals: first
+
+  testWithoutTheEntryTheAgentGetsItAsBefore =>
+    self.fx := self start
+    id := self waiting: #conflict others: "b.txt"
+    self.fx awaitClosed: id
+    self assert: (self updates: id) equals: #()
+    self assert: (self results: id) equals: #("red", "green")
+
+  /// The host works that out some time after a push.
+  testAConflictThatTheHostStillReportsGoesToNobody =>
+    self.pullLines := self checkedBy: "ls"
+    self.fx := self start
+    id := self waiting: #conflict others: "b.txt"
+    first := self pushedHead
+    self.book set: #script to: #(#(self running: "ci"))
+    self.fx until: [self pushedHead =/= first]
+    self.book set: #outdated to: {#conflict, self pushedHead}
+    self awaitSaid: "doesn't show yet that main is merged into" of: id
+    self.book set: #outdated to: nil
+    self.book checks: #(self passed: "ci") of: self pushedHead
+    self.fx awaitClosed: id
+    self assert: (self updates: id) size equals: 1
+    self assert: self mending equals: #()
+
+  /// It would be a push without the question.
+  testNobodyMergesWhereAPersonIsAskedBeforeEachPush =>
+    pull := PushedPull new: #{#stage => "publish", #worker => "pusher", #url => "u", #commit => "c"}
+    run := RunCheck new: #{
+      #stage => "verify",
+      #worker => "helper",
+      #check => (ExitCheck run: "ls" in: nil timeoutMs: nil)
+    }
+    wait := AwaitPull new: #{#stage => "verify", #pulls => #(pull), #update => run}
+    settings := FactorySettings new: #{#root => "/none", #data => "/none"}
+    may := [:asks :of |
+      push := PushStep new: #{
+        #worker => "pusher",
+        #repository => "acme/app",
+        #directory => "app",
+        #permission => (PushPermission new: #{#token => "T", #ask => asks}),
+        #forge => GitHub new,
+        #task => "task",
+        #workspacesDir => "/none",
+        #pushDir => "/none"
+      }
+      step := PullStep of: of since: 5 settings: settings stepOf: [:_ | Result ok: push]
+      #[visit] := step unwrap visits asArray
+      {visit mayUpdate, visit since}
+    ]
+    self assert: (may value: false value: wait) equals: {true, 5}
+    self assert: (may value: true value: wait) equals: {false, 5}
+    self assert: (may value: false value: (wait withUpdate: nil)) equals: {false, 5}
+    // The checks of the merge begin anew, so one of them is waited for from then on.
+    self assert: (may value: false value: (wait withUpdatedAt: 9)) equals: {true, 9}
+
+  /// What was merged and not pushed yet is done again.
+  testItGoesOnAfterARestart =>
+    self.pullLines := self checkedBy: "sleep 2"
+    self.fx := self start
+    id := self waiting: #conflict others: "b.txt"
+    first := self pushedHead
+    self.fx until: [
+      status := self.fx statusOf: id
+      status phase =:= #running
+        and: [status check notNil and: [status check startsWith: "`sleep 2` checks main"]]
+    ]
+    self.fx die
+    self assert: self pushedHead equals: first
+    self.fx := self revived
+    self.fx awaitClosed: id
+    self assert: (self updates: id) size equals: 1
+    self assert: (self parentsOf: self pushedHead) size equals: 3
+    self assert: self mending equals: #()

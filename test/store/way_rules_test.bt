@@ -1,0 +1,271 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Definitions with their results on the ways: those of docs/definition.md, and what is refused.
+TestCase subclass: WayRulesTest
+  field: root = nil
+
+  setUp =>
+    self.root := FactoryTreeFixture
+      create: (File absolutePath: "target/bt-test-tmp/ways-" ++ (Uuid v4) asString) unwrap
+    #(
+      {"coder", "claude-code"},
+      {"reviewer", "claude-code"},
+      {"publisher", PushStep harness},
+      {"watcher", WaitStep harness}
+    )
+      do: [:pair |
+        {name, harness} := pair
+        TaskFixture write: harness of: name in: self.root
+      ]
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    self
+
+  /// The definitions in the guide.
+  examples =>
+    text := (File readAll: "docs/definition.md") unwrap
+    blocks := (text split: "```yaml\n") rest collect: [:part | (part split: "```") first]
+    blocks select: [:block | block startsWith: "schemaVersion:"]
+
+  tree: yaml =>
+    FactoryTreeFixture write: self.root file: "factory.yaml" text: yaml
+    FactoryLoader read: self.root
+
+  /// Without its type, as each of these definitions has one.
+  blueprint: yaml -> Dynamic =>
+    (FactoryResolver resolve: (self tree: yaml)) unwrap blueprint
+
+  /// Without the operator's permissions, which other tests are about.
+  problems: yaml =>
+    tree := self tree: yaml
+    factory := (FactoryResolver resolve: tree) unwrap
+    written := FactoryCheck blueprintIn: tree
+    scope :: Dynamic := factory blueprint
+    (ResultRules problemsIn: factory at: written) ++ (WayRules problemsIn: scope at: written)
+
+  reviewed => self examples at: 2
+
+  /// `reviewed` with `new` in place of `old`.
+  put: new for: old =>
+    self assert: (self reviewed includesSubstring: old)
+    self problems: (self reviewed replaceAll: old with: new)
+
+  testTheExamplesOfTheGuideAreRight =>
+    self assert: self examples size equals: 2
+    self examples do: [:yaml | self assert: (self problems: yaml) equals: #()]
+
+  /// The README shows the same two stages in the older form and in the newer one.
+  testTheStagesOfTheReadmeAreRightInBothForms =>
+    both := ((File readAll: "README.md") unwrap split: "```yaml\n") rest
+      collect: [:part | (part split: "```") first]
+      |> select: [:part | part startsWith: "    plan:\n      worker: planner\n"]
+    self
+      assert: (both collect: [:part | part includesSubstring: "verdicts:"])
+      equals: #(true, false)
+    head := (self reviewed split: "    build:\n") first replaceAll: "to: build" with: "to: plan"
+      |> replaceAll: "name: shelf" with: "name: my-app"
+    push := FactoryTreeFixture lines: #(
+      "    push:", "      worker: publisher", "      prompt: Push the branch.", "      to:",
+      "        - \{stage: end, when: It was pushed., x-willow: \{result: pushed}}",
+      "        - \{stage: end, when: No., x-willow: \{result: declined}}",
+      "        - \{stage: build, when: It was not pushed., x-willow: \{result: not-pushed}}"
+    )
+    TaskFixture write: "claude-code" of: "planner" in: self.root
+    both do: [:part | self assert: (self problems: head ++ part ++ push) equals: #()]
+
+  /// The guide says how its stages for the time after the merge go together with the review.
+  testTheStagesAfterTheMergeAreRight =>
+    parts := ((File readAll: "docs/definition.md") unwrap split: "```yaml\n") rest
+      collect: [:part | (part split: "```") first]
+    after := parts detect: [:part | part startsWith: "    main:"]
+    merged := "        - stage: end\n          when: The pull request is merged."
+    self assert: (self reviewed includesSubstring: merged)
+    yaml := (self reviewed replaceAll: merged with: (merged replaceAll: "end" with: "main")) ++ "\n"
+      ++ after
+    self assert: (self problems: yaml) equals: #()
+    tree := self tree: yaml
+    factory := (FactoryResolver resolve: tree) unwrap
+    written := FactoryCheck blueprintIn: tree
+    self assert: (WaitStep problemsIn: factory) equals: #()
+    self assert: (WaitStep problemsIn: factory at: written) equals: #()
+    self assert: (FactoryCheck pullChecksOf: factory at: written) equals: #()
+    // The question goes away by itself.
+    scope := self blueprint: yaml
+    self assert: (BlueprintCodec whenMainGreenOf: (scope stage: "main-is-red")) equals: "end"
+    // So that a review of a new definition shows it if this changes.
+    facts := (DefinitionFacts new: #{#factory => factory}) powers
+    name := "the task that is started with the result `fix` of the stage `main-is-red`"
+    self assert: (facts at: name) equals: "Fix what broke main."
+
+  /// So that a review of a new definition shows it if a stage waits for less.
+  testWhatAStageWaitsForIsAFact =>
+    waiting := [:yaml |
+      factory := (FactoryResolver resolve: (self tree: yaml)) unwrap
+      checks := (DefinitionFacts new: #{#factory => factory}) checks
+      (checks keys
+        select: [:name | name includesSubstring: "the wait for the checks of the pull request"]
+      )
+        collect: [:name | checks at: name]
+        |> unique
+    ]
+    merge := ", and after a merge of the target branch `just build` "
+    self assert: (waiting value: self reviewed) equals: #("no-conflict, pipeline, review" ++ merge)
+    all := "waitFor: [pipeline, review, no-conflict]"
+    self assert: (self reviewed includesSubstring: all)
+    fewer := self reviewed replaceAll: all with: "waitFor: [pipeline]"
+    self assert: (waiting value: fewer) equals: #("pipeline" ++ merge)
+
+  /// Both read the same, so all that comes later does the same.
+  testTheOldFormAndTheNewOneGiveTheSameResult =>
+    scope := (self blueprint: self reviewed)
+    build := (scope stage: "build") result
+    self assert: (build verdicts collect: [:v | v name]) equals: #("done", "dropped", "unclear")
+    self assert: (build verdicts collect: [:v | v checks size]) equals: #(1, 0, 0)
+    form := ResultWays formOf: (scope stage: "review")
+    self assert: form gives equals: #findings
+    returns := form verdicts select: [:v | v returnsFindings]
+    self assert: (returns collect: [:v | v name]) equals: #("needs-changes")
+
+  testEachCheckIsCountedOnce =>
+    tree := self tree: self reviewed
+    use := ExtensionUse in: tree of: (FactoryResolver resolve: tree) unwrap
+    self
+      assert: use text
+      equals: "x-willow, 1 entry check, 1 exit check, pull request green at 1 stage"
+
+  /// Of `reviewed`, with `more` on the way with the result `done`.
+  updating: more => self put: "\{result: done, {more}}" for: "\{result: done}"
+
+  testWhatAnUpdateOfTheIssueNeeds =>
+    self assert: (self updating: "updateIssue: status-and-labels") equals: #()
+    alone := self updating: "updateIssue: add-comment"
+    self assert: (alone collect: [:p | p at: 1]) equals: #("blueprint.stages")
+    self assert: ((alone first at: 2) includesSubstring: "which issue the task is about")
+    // The service itself hands on nothing that could go there.
+    pushed := self put: "\{result: pushed, updateIssue: status-and-labels}" for: "\{result: pushed}"
+    self assert: (pushed collect: [:p | p at: 1]) equals: #("blueprint.stages.open.to")
+
+  testAnUpdateOfTheIssueNeedsThePermission =>
+    yaml := self reviewed
+      replaceAll: "\{result: done}"
+      with: "\{result: done, updateIssue: status-and-labels}"
+    factory := (FactoryResolver resolve: (self tree: yaml)) unwrap
+    why := TrackerStep updateProblemIn: factory permissions: AgentPermissions new
+    self assert: (why includesSubstring: "an entry 'linear' under 'issues'")
+    entry := TrackerPermission token: "KEY" team: "ENG"
+    allowed := AgentPermissions new withTracker: entry
+    self assert: (TrackerStep updateProblemIn: factory permissions: allowed) equals: nil
+
+  /// Otherwise the service couldn't tell which result stays if the foreman takes a mistake away.
+  testAReviewHasOneResultOfEachKind =>
+    more := "        - stage: end\n          when: It is too large.\n          x-willow: \{result: too-large}\n"
+    place := "        - stage: end\n          when: The pull request is merged.\n"
+    found := self put: more ++ place for: place
+    self assert: (found collect: [:p | p at: 1]) equals: #("blueprint.stages.review.to")
+    self assert: ((found first at: 2) includesSubstring: "here `good`, `too-large`")
+
+  testAMergeIsOnlySeenWhileSomethingWaits =>
+    checks := (self reviewed split: "        checkAs: findings\n") last
+    found := self put: "" for: checks
+    self assert: (found collect: [:p | p at: 1]) equals: #("blueprint.stages.review.to")
+    self assert: ((found first at: 2) includesSubstring: "`asSoonAs: merged`")
+
+  testAPushSaysNotPushed =>
+    found := self put: "refused" for: "not-pushed"
+    self assert: (found collect: [:p | p at: 1]) equals: #("blueprint.stages.open.to")
+    self assert: ((found first at: 2) includesSubstring: "pushed, declined, not-pushed")
+    open := (self blueprint: self reviewed) stage: "open"
+    returned := #{"text" => "A secret is in it.", "returned" => true}
+    self assert: (ResultWays ofPush: returned asked: nil at: open) equals: "not-pushed"
+
+  /// The place is one that the stage has.
+  testAProblemNamesTheKeysOfTheNewForm =>
+    all := self reviewed
+    lines := (all split: "        checkAs: commits\n") last
+    own := (lines split: "\n    open:") first
+    found := self put: "" for: "      x-willow:\n        checkAs: commits\n{own}"
+    self
+      assert: (found collect: [:p | p at: 1])
+      equals: #("blueprint.stages.build.x-willow.checkAs")
+
+  // --- In a running task ---
+
+  /// It survives the journal, and an older build refuses it instead of reading it wrongly.
+  testABlueprintWithFreeNamesNeedsTheNewestFormat =>
+    // That key needs a newer one still.
+    older := self reviewed replaceAll: "            updateBranch: just build\n" with: ""
+    scope := (self blueprint: older)
+    data := BlueprintCodec encode: scope
+    event := JournalEvent taskCreated: "manual" prompt: "p" target: "w" blueprint: data
+    self assert: event version equals: 16
+    back := (JournalEvent decode: (event stamped: 1 task: "t" at: 1) encode) unwrap
+    read := (BlueprintCodec decode: (back data at: "blueprint")) unwrap
+    marked := (read stage: "review") result verdicts select: [:v | v returnsFindings]
+    self assert: (marked collect: [:v | v name]) equals: #("needs-changes")
+    self assert: (BlueprintCodec encode: read) equals: data
+
+  /// It survives the journal, and so does what a look has to count.
+  testAStageCanWaitForSomeOfIt =>
+    yaml := self reviewed
+      replaceAll: "[pipeline, review, no-conflict]"
+      with: "[pipeline, no-conflict]"
+    self assert: (self problems: yaml) equals: #()
+    data := BlueprintCodec encode: (self blueprint: yaml)
+    self assert: (BlueprintCodec needsWays: data)
+    stage :: Dynamic := (BlueprintCodec decode: data) unwrap stage: "review"
+    good := stage result verdicts detect: [:v | v name =:= "good"] ifNone: [nil]
+    self assert: good pullRequestCheck waitFor equals: #("pipeline", "no-conflict")
+
+  say: name with: more =>
+    "```json\n{Json generate: (#{"verdict" => name} merge: more)}\n```"
+
+  /// Through all stages, with mistakes found at the first review, and a merge at the second.
+  testATaskGoesThroughAllStages =>
+    data := BlueprintCodec encode: (self blueprint: self reviewed)
+    finding := #{"must" => true, "where" => "a.py:3", "what" => "It is empty."}
+    code := self say: "done" with: #{"summary" => "Did it."}
+    #[log, _, walk, _] := WalkPlayer
+      play: (GraphFixture walk: data)
+      script: #{
+        "look build" => #("untouched"),
+        "stage build" => #(code),
+        "check just build" => #("passed"),
+        "check just test" => #("passed")
+      }
+    self assert: log last equals: "stage open by publisher in open-1"
+    pushed := walk applying: (JournalEvent
+      stageCompleted: "open"
+      outputs: #{"text" => "Pushed.", "commit" => "c1", "pullRequest" => "u"}
+    )
+    #[later, _, _, _] := WalkPlayer
+      play: pushed
+      script: #{
+        "stage review" => #(self say: "needs-changes" with: #{"findings" => #(finding)}),
+        "pull review" => #("green")
+      }
+    self assert: (later includes: "review -> build")
+    #[merged, _, _, _] := WalkPlayer
+      play: pushed
+      script: #{
+        "stage review" => #(self say: "good" with: #{"findings" => #()}),
+        "pull review" => #("merged")
+      }
+    self assert: (merged includes: "review -> end")
+    self assert: merged last equals: "finish"
+
+  /// An answer at either question opens the way.
+  testAWayAfterSeveralQuestions =>
+    second := "        big:\n          when: It is too large.\n          prompt: Split it?\n          outputs: Yes or no.\n"
+    yaml := self reviewed
+      |> replaceAll: "      gates:\n" with: "      gates:\n{second}"
+      |> replaceAll: "onlyAfter: unclear" with: "onlyAfter: [unclear, big]"
+    self assert: (self problems: yaml) equals: #()
+    data := BlueprintCodec encode: (self blueprint: yaml)
+    stage :: Dynamic := (BlueprintCodec decode: data) unwrap stage: "build"
+    names := [:gate | (ResultWays of: stage behind: gate) collect: [:v | v name]]
+    self assert: (names value: nil) equals: #("done")
+    self assert: (names value: "unclear") equals: #("done", "dropped")
+    self assert: (names value: "big") equals: #("done", "dropped")

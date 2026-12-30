@@ -26,11 +26,10 @@ typed Value subclass: ConfigData
   field: automations :: List(AutomationView) | Nil = nil
 
   class of: context :: DashboardContext -> ConfigData =>
-    report := [(self storeOf: context) unwrap report] on: Error do: [:_ | nil]
-    settings := [(DashboardData dispatcherOf: context) settings] on: Error do: [:_ | nil]
-    problems := [FactoryService isRunning ifTrue: [FactoryService otherProblems] ifFalse: [#()]]
-      on: Error
-      do: [:_ | #()]
+    report := [(ServicePart of: (self storeOf: context)) report] on: ConcurrencyError do: [:_ | nil]
+    settings := [(DashboardData dispatcherOf: context) settings] on: ConcurrencyError do: [:_ | nil]
+    problems := FactoryService
+      unlessGone: [FactoryService isRunning ifTrue: [FactoryService otherProblems] ifFalse: [#()]]
     self new: #{
       #report => report,
       #settings => settings,
@@ -78,6 +77,7 @@ typed Value subclass: ConfigData
       "pushes" => self pushes,
       "issues" => self issues,
       "secrets" => self secrets,
+      "limits" => self limits,
       "imports" => self imports,
       "settings" => (SettingsConfig of: self.settings),
       "service" => self service
@@ -207,22 +207,30 @@ typed Value subclass: ConfigData
     entry := self permissions tracker
     entry isNil
       ifTrue: [nil]
-      ifFalse: [#{"team" => entry team, "token" => (WorkerConfig secret: entry token)}]
+      ifFalse: [
+        #{
+          "team" => entry team,
+          "token" => (WorkerConfig secret: entry token),
+          "setsPriority" => entry setsPriority,
+          "assignee" => entry assignee
+        }
+      ]
 
   /// Each secret once, with who gets it, those of the service last.
   secrets -> List(Dictionary) =>
     factory := self factory
     workers := factory isNil ifTrue: [#()] ifFalse: [factory workers]
-    given := workers flatMap: [:w :: Worker | WorkerConfig namesOf: w]
+    given := workers flatMap: [:w :: Worker | WorkerConfig namesOf: w by: self settings]
     declared := factory isNil ifTrue: [#()] ifFalse: [WorkerRun secretsDeclaredIn: factory]
     entries := self permissions pushes
     writer := self permissions tracker
     ofService := self permissions tokenNames
     own := (given ++ declared) unique sort reject: [:name :: String | ofService includes: name]
     own ++ ofService collect: [:name :: String |
-      getters := workers select: [:w :: Worker | (WorkerConfig namesOf: w) includes: name]
+      getters := workers
+        select: [:w :: Worker | (WorkerConfig namesOf: w by: self settings) includes: name]
       places := entries keys asList select: [:key :: String | (entries at: key) token =:= name]
-      (WorkerConfig secret: name) merge: #{
+      (WorkerConfig key: name by: self permissions) merge: #{
         "workers" => (getters collect: [:w :: Worker | w name]),
         "pushes" => places sort,
         "issues" => (writer isNil
@@ -230,6 +238,30 @@ typed Value subclass: ConfigData
           ifFalse: [writer token =:= name ifTrue: [writer team] ifFalse: [nil]]
         )
       }
+    ]
+
+  /// Which keys and repositories the definition may name, nil for any, and the lines for the
+  /// permissions file if it doesn't say.
+  limits -> Dictionary =>
+    report := self.report
+    needs := report isNil ifTrue: [nil] ifFalse: [report needs]
+    settings := self.settings
+    #{
+      "keys" => self keysAllowed,
+      "reads" => self permissions reads,
+      "file" => (settings isNil ifTrue: [nil] ifFalse: [settings permissionsPath]),
+      "add" => (needs isNil ifTrue: [#()] ifFalse: [needs linesFor: self permissions])
+    }
+
+  /// Nil for any. One in a variable of another name has that with it.
+  keysAllowed -> List(String) | Nil =>
+    all := self permissions keyVariables
+    self permissions keys match: [
+      names :: List ->
+        names collect: [:name :: String |
+          (all renames: name) ifTrue: ["{name} (in {all of: name})"] ifFalse: [name]
+        ];
+      _ -> nil
     ]
 
   service -> Dictionary =>
@@ -279,6 +311,7 @@ typed Value subclass: ConfigData
     workers :: List(String) := secret at: "workers"
     pushes :: List(String) := secret at: "pushes"
     name :: String | Nil := secret at: "name"
+    variable :: String | Nil := secret at: "variable" ifAbsent: [nil]
     agents := workers isEmpty
       ifTrue: [#()]
       ifFalse: [#("No agent starts as {workers join: ", "} without it.")]
@@ -296,15 +329,16 @@ typed Value subclass: ConfigData
         #{
           "kind" => "secret",
           "title" => "A key has no usable name",
-          "text" => "What stands there isn't shown, as it may be the value itself. {who}",
+          "text" => "The entry isn't shown, as it may be the key itself. {who}",
           "todo" => "Write the name of a variable in its place, and set that variable. If it was a real key, make a new one: files are easily shared."
         }
       ]
       ifFalse: [
         #{
           "kind" => "secret",
-          "title" => "{name} is not set",
-          "text" => who,
+          "title" => "{variable ifNil: [name]} is not set",
+          "text" => (variable isNil ifTrue: [who] ifFalse: ["The definition calls it {name}. {who}"]
+          ),
           "todo" => "Set the variable where you start the service, and start it again."
         }
       ]
@@ -325,7 +359,7 @@ typed Value subclass: ConfigData
       ++ (workers flatMap: [:w :: Worker | w settings mcpServers values asList])
     ) unique
     names := ((all flatMap: [:f :: Factory | WorkerRun secretsDeclaredIn: f])
-      ++ self permissions tokenNames
+      ++ self permissions tokenNames ++ self permissions keyVariables variables
       ++ (servers flatMap: [:s :: McpServerSpec | Redaction referencesOf: s])
     ) unique
     values := names collect: [:name :: String |
@@ -353,7 +387,8 @@ typed Value subclass: ConfigData
           {_, checks} := each
           checks
         ]
-        (BlueprintCodec entryChecksOf: s) ++ later collect: [:c :: ExitCheck | c run]
+        (BlueprintCodec entryChecksOf: s) ++ later select: [:c :: ExitCheck | c isCommand]
+          |> collect: [:c :: ExitCheck | c run]
       ]
       )
 

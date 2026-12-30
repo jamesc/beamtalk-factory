@@ -1,0 +1,237 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// IssueChange — what the service would write to an issue for an `IssueProposal`: only what differs
+/// from how the issue is now, what the operator allows, and what no person has decided otherwise.
+///
+/// Making one only reads. `on:` is the issue as it would be then, and `writtenOn:` compares that
+/// with what the tracker has afterwards.
+typed Value subclass: IssueChange
+  field: status :: TrackedStatus | Nil = nil
+  field: add :: List(TrackedLabel) = #()
+  field: remove :: List(TrackedLabel) = #()
+  /// Its name in the tracker.
+  field: priority :: String | Nil = nil
+  field: assignee :: TrackedPerson | Nil = nil
+  /// What stays as it is, and what can't be written, in sentences for a `TrackerReport`.
+  field: left :: List(String) = #()
+  field: failed :: List(String) = #()
+
+  /// What `p` comes to on `issue`. A name that the tracker doesn't have hinders no other. Raises if
+  /// the tracker can't be asked.
+  class of: p :: IssueProposal
+      on: issue :: TrackedIssue
+      by: step :: TrackerStep
+      token: token :: String -> IssueChange =>
+    labels := (self new statusOf: p on: issue) labelsOf: p on: issue by: step token: token
+    // A duplicate is closed, or a person says that it is none and the task goes on.
+    p duplicateOf isNil ifFalse: [
+      ^labels leaving: "the status, the priority and the assignee stay, as the proposal names {p duplicateOf} as the original of this issue"
+    ]
+    first := labels priorityOf: p on: issue by: step token: token
+    first assigneeOn: issue by: step token: token
+
+  isNothing -> Boolean =>
+    self.status isNil and: [
+      self.add isEmpty
+        and: [self.remove isEmpty and: [self.priority isNil and: [self.assignee isNil]]]
+    ]
+
+  leaving: line :: String -> IssueChange => self withLeft: (self.left add: line)
+
+  without: line :: String -> IssueChange =>
+    self withFailed: (self.failed add: line)
+
+  // --- What is to be written ---
+  statusOf: p :: IssueProposal on: issue :: TrackedIssue -> IssueChange =>
+    wanted := p status
+    // A duplicate gets its status with that.
+    (wanted isNil or: [p duplicateOf notNil]) ifTrue: [^self]
+    status := issue statusNamed: wanted
+    status isNil ifTrue: [
+      names := (issue open collect: [:s :: TrackedStatus | s name]) join: ", "
+      ^self without: "there is no status '{wanted}' that the service could set; there are {names}"
+    ]
+    now := issue status name
+    status id =:= issue status id ifTrue: [^self leaving: "the status is {now} already"]
+    seen := p seenStatus ifNil: [now]
+    seen lowercase =:= now lowercase ifTrue: [^self withStatus: status]
+    self without: "the status is {now} now and was {seen} when an agent looked. Someone has changed it, so it stays"
+
+  labelsOf: p :: IssueProposal
+      on: issue :: TrackedIssue
+      by: step :: TrackerStep
+      token: token :: String -> IssueChange =>
+    here := self
+    missing := p addLabels reject: [:name | issue has: name]
+    gone := issue labels
+      select: [:l :: TrackedLabel | p removeLabels anySatisfy: [:name | l isNamed: name]]
+    (missing isEmpty and: [gone isEmpty]) ifTrue: [^here]
+    // Those of any factory, asked for only now.
+    starters := step startersNow match: [
+      Result ok: all -> all;
+      Result error: why -> ^self without: why
+    ]
+    (missing ++ (gone collect: [:l :: TrackedLabel | l name])) do: [:name :: String |
+      starter := starters at: name lowercase ifAbsent: [nil]
+      starter isNil ifFalse: [here := here without: (self whyNotStarter: name of: starter)]
+    ]
+    missing := missing reject: [:name :: String | starters includesKey: name lowercase]
+    gone := gone reject: [:l :: TrackedLabel | starters includesKey: l name lowercase]
+    (missing isEmpty and: [gone isEmpty]) ifTrue: [^here]
+    (self hasOtherLabels: issue than: p) ifTrue: [
+      has := self listOf: (issue labels collect: [:l :: TrackedLabel | l name])
+      ^here without: "the labels are {has} now and were {self listOf: p seenLabels} when an agent looked. Someone has changed them, so they stay"
+    ]
+    found := (step tracker labels: missing for: issue token: token) unwrap
+    missing do: [:name |
+      (found anySatisfy: [:l :: TrackedLabel | l isNamed: name])
+        ifFalse: [here := here without: "there is no label '{name}'"]
+    ]
+    rule := self priorityRuleOf: step
+    rule isNil ifTrue: [^here withAdd: found |> withRemove: gone]
+    isPriority := [:l :: TrackedLabel | rule has: l]
+    (found ++ gone select: isPriority) do: [:l :: TrackedLabel |
+      here := here without: "the label '{l name}' is a priority. The service sets one only from `priority`, on an issue that has none"
+    ]
+    here withAdd: (found reject: isPriority) |> withRemove: (gone reject: isPriority)
+
+  /// `automation` is as `startersNow` names it.
+  whyNotStarter: label :: String of: automation :: String -> String =>
+    "the label '{label}' starts tasks of the automation {automation}, so only a person sets or removes it"
+
+  /// Which labels are the priorities, on a tracker without a field for them; else nil.
+  priorityRuleOf: step :: TrackerStep -> LabelRule | Nil =>
+    step tracker priorities isEmpty
+      ifTrue: [step permission labels at: "priority" ifAbsent: [nil]]
+      ifFalse: [nil]
+
+  /// Whether the issue has other labels than the agent of `p` saw.
+  hasOtherLabels: issue :: TrackedIssue than: p :: IssueProposal -> Boolean =>
+    now := (issue labels collect: [:l :: TrackedLabel | l name lowercase]) asSet
+    now =/= (p seenLabels collect: [:name :: String | name lowercase]) asSet
+
+  listOf: names :: List(String) -> String =>
+    names isEmpty ifTrue: ["none"] ifFalse: [names join: ", "]
+
+  /// Only on an issue that has none: one that is set, a person may have set.
+  priorityOf: p :: IssueProposal
+      on: issue :: TrackedIssue
+      by: step :: TrackerStep
+      token: token :: String -> IssueChange =>
+    wanted := p priority ifNil: [^self]
+    names := step tracker priorities
+    rule := self priorityRuleOf: step
+    now := rule isNil ifTrue: [issue priority] ifFalse: [self priorityBy: rule of: issue]
+    now isNil ifFalse: [
+      ^now lowercase =:= wanted lowercase
+        ifTrue: [self leaving: "the priority is {now} already"]
+        ifFalse: [
+          self leaving: "the priority is {now} and stays, as only a person changes one that is set. An agent proposes {wanted}"
+        ]
+    ]
+    step permission setsPriority ifFalse: [
+      ^self without: "the priority {wanted} is not set, as the operator's permissions don't have `setPriority: true` under `issues`"
+    ]
+    rule isNil ifFalse: [^self priority: wanted asLabelBy: rule on: issue by: step token: token]
+    names isEmpty ifTrue: [^self without: "{step tracker title} has no priorities"]
+    known := names
+      detect: [:name :: String | name lowercase =:= wanted lowercase]
+      ifNone: [^self without: "there is no priority '{wanted}'; there are {names join: ", "}"]
+    self withPriority: known
+
+  /// For a tracker that has labels for them: what stands behind the prefix, or the whole name.
+  priorityBy: rule :: LabelRule of: issue :: TrackedIssue -> String | Nil =>
+    has := issue labels ++ self.add select: [:l :: TrackedLabel | rule has: l]
+    has isEmpty ifTrue: [^nil]
+    // More than one is for a person to put right; `IssueGaps` says so.
+    names := has collect: [:l :: TrackedLabel | l name drop: (rule prefix ifNil: [""]) size]
+    names join: ", "
+
+  priority: wanted :: String
+      asLabelBy: rule :: LabelRule
+      on: issue :: TrackedIssue
+      by: step :: TrackerStep
+      token: token :: String -> IssueChange =>
+    name := rule labelFor: wanted
+    starters := step startersNow match: [
+      Result ok: all -> all;
+      Result error: why -> ^self without: why
+    ]
+    starter := starters at: name lowercase ifAbsent: [nil]
+    starter isNil ifFalse: [^self without: (self whyNotStarter: name of: starter)]
+    found := (step tracker labels: #(name) for: issue token: token) unwrap
+      select: [:l :: TrackedLabel | rule has: l]
+    found isEmpty
+      ifTrue: [self without: "there is no label '{name}' for the priority {wanted}"]
+      ifFalse: [self withAdd: self.add ++ found]
+
+  /// The one that the operator names, if the issue has none. No agent has a say in it.
+  assigneeOn: issue :: TrackedIssue by: step :: TrackerStep token: token :: String -> IssueChange =>
+    wanted := step permission assignee ifNil: [^self]
+    now := issue assignee
+    now isNil ifFalse: [^self leaving: "the issue is assigned to {now} already"]
+    (step tracker person: wanted token: token) match: [
+      Result ok: person -> self withAssignee: person;
+      Result error: e :: Exception ->
+        // One that is not there hinders nothing else. An outage is tried again with all of it.
+        e kind =:= #resource_error
+          ifTrue: [e signal]
+          ifFalse: [self without: "the issue is assigned to nobody: {e hint ifNil: [e message]}"]
+    ]
+
+  // --- What it comes to ---
+
+  /// `issue` as it would be with this.
+  on: issue :: TrackedIssue -> TrackedIssue =>
+    gone := self.remove collect: [:l :: TrackedLabel | l id]
+    kept := issue labels reject: [:l :: TrackedLabel | gone includes: l id]
+    person := self.assignee
+    issue withStatus: (self.status ifNil: [issue status])
+      |> withLabels: kept ++ self.add
+      |> withPriority: (self.priority ifNil: [issue priority])
+      |> withAssignee: (person isNil ifTrue: [issue assignee] ifFalse: [person name])
+
+  /// One pair for each thing that this writes to `before`: how the report names it, and why it
+  /// isn't there in `after`, the issue as the tracker had it when it was read again, or nil.
+  writtenOn: before :: TrackedIssue
+      as: after :: TrackedIssue -> List(Tuple(String, String | Nil)) =>
+    all :: List(Tuple(String, String | Nil)) := #()
+    status := self.status
+    status isNil ifFalse: [
+      why := status id =:= after status id
+        ifTrue: [nil]
+        ifFalse: ["the status {status name} was written, but it is {after status name} now"]
+      all := all add: {"the status: {before status name} -> {status name}", why}
+    ]
+    self.add do: [:l :: TrackedLabel |
+      why := (after has: l name)
+        ifTrue: [nil]
+        ifFalse: ["the label '{l name}' was added, but the issue doesn't have it now"]
+      all := all add: {"the label '{l name}' added", why}
+    ]
+    self.remove do: [:l :: TrackedLabel |
+      why := (after has: l name)
+        ifTrue: ["the label '{l name}' was removed, but the issue still has it"]
+        ifFalse: [nil]
+      all := all add: {"the label '{l name}' removed", why}
+    ]
+    priority := self.priority
+    priority isNil ifFalse: [
+      now := after priority
+      why := now =:= priority
+        ifTrue: [nil]
+        ifFalse: ["the priority {priority} was written, but it is {now ifNil: ["none"]} now"]
+      all := all add: {"the priority: none -> {priority}", why}
+    ]
+    person := self.assignee
+    person isNil ifFalse: [
+      now := after assignee
+      why := now =:= person name
+        ifTrue: [nil]
+        ifFalse: [
+          "{person name} was written as the assignee, but it is {now ifNil: ["nobody"]} now"
+        ]
+      all := all add: {"the assignee: nobody -> {person name}", why}
+    ]
+    all

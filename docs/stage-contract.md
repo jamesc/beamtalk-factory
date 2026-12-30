@@ -15,7 +15,8 @@ and the README says [how to use them](../README.md#a-result-for-each-stage-check
   the evidence from the service: the issue, the changes, what was found so far. It answers `accept`, `back` or `owner`, and can be
   stricter than the facts, never milder.
 - **A definition can't leave the check out for one stage.** As soon as one stage has the new field `result`, each stage of an agent
-  needs it. A definition without any works as today, so without the check, and `willow check` says so.
+  needs it that the same task can come to. A definition without any works as today, so without the check, and `willow check` says so. Only the stages of an
+  automation with a `stage` of its own can differ from the rest, if neither leads to the other.
 - **The verdict that has passed its checks decides the way on.** So the check mostly *replaces* turns: a smooth task has 9 turns today that
   only choose a way or sum up. It would have 4 checks, and one choice after your answer at `ship`.
 
@@ -43,8 +44,9 @@ the accepted results of earlier stages, quoted.
 | `doneBy`: a commit or a pull request | `gives: task`, if the verdict leads straight to `end` | the commit is in the default branch, or the pull request is open or merged |
 | `duplicateOf` | `gives: task`, if it is one | that issue exists and is open |
 | the text before the object, and `files`: those to change and those that are new | `gives: plan` | there is text; the files to change exist, the new ones don't |
-| nothing | `gives: commits` | the service reads them: there is one on the branch, nothing is uncommitted |
+| nothing | `gives: commits` | the service reads them: there is one on the branch, or none with the verdict `nothing`; nothing is uncommitted |
 | `findings`, each with `must`, `where`, `what` | `gives: findings` | the verdict is `clean` or `mend`; `mend` has a finding with `must: true`, `clean` has none. A file in `where` exists |
+| the text before the object | `gives: text` | there is text. What it says only the foreman checks |
 
 The line in `where` isn't checked, as models are often off by one or two. `where` may be empty if something is missing altogether.
 The object is read from the whole message, before the journal cuts that, so no agent has to repeat itself for a limit of ours. The journal keeps the
@@ -269,6 +271,8 @@ verify:
 
 - **`checks`** has entries of the form that `exitChecks` has today. Facts and foreman aren't listed, as they are always there. `mend` also waits
   for the pull request, as today, so that the coder gets the findings and the faults of CI together, and you are asked about one push and not two.
+- **`nothing`** is a verdict with a meaning of its own in a stage that gives commits: there must be no new commit, and the text says why. Write it only where
+  changing nothing is a good end, such as `nothing: end`. Checks belong to `done` then, and not to the whole stage.
 - **`whenMerged`** is the word that BT-7269 has for a gate. If you merge while a `mend` waits, the task ends, and its page and `willow status` name the
   findings that were accepted and not mended.
 - **`open`:** if you answer the question about a push in your own words, the foreman says which of the three verdicts that is.

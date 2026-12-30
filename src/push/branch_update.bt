@@ -1,0 +1,104 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// BranchUpdate — brings the branch of a pull request up to date with the branch that it goes to,
+/// without an agent.
+///
+/// The service makes the merge commit itself, in a repository of its own, from the two branches as
+/// the code host has them. The agent's clone only gets the result, so that a check can run there
+/// and the next work goes on from it. Nothing from that clone is pushed.
+///
+/// `prepare` and `push:` are apart, since a command has to pass in between. If the service ends
+/// there, the clone has the commit already, and `prepare` answers the same one again.
+///
+/// Whether that may happen without a question is up to the caller: see `PushStep asks`.
+typed Value subclass: BranchUpdate
+  field: step :: PushStep
+  field: pull :: PushedPull
+  /// The branch that the pull request goes to, as the host says.
+  field: base :: String
+
+  /// Merges, and takes the merge into the agent's clone. Answers
+  ///
+  /// - `{#ready, merge}` with a `BranchMerge`, which the clone has checked out;
+  /// - `{#conflict, why}` if git can't merge the two without somebody;
+  /// - `{#current, why}` if there is nothing to merge: the host may know that only a little later;
+  /// - `{#no, why}` if the clone can't take it.
+  ///
+  /// An error is as in `PushClone`. Nothing is pushed.
+  prepare -> Result(Tuple, Exception) =>
+    self with: [:clone :: PushClone |
+      commit := clone take unwrap
+      name := clone fetchPull
+      name =:= self.base
+        ifTrue: [self prepare: clone from: commit]
+        ifFalse: [
+          {
+            #no,
+            "it goes to {PushOffer plain: self.base}, and the service merges only the default branch {name}"
+          }
+        ]
+    ]
+
+  prepare: clone :: PushClone from: commit :: String -> Tuple =>
+    (clone isInPull: self.pull commit)
+      ifFalse: [^{#no, "the commit of the task is no longer in the branch"}]
+    known := clone mergeIn: commit by: self.pull commit
+    known isNil ifFalse: [^{#ready, known}]
+    (clone lacksBase: clone pullTip)
+      ifFalse: [^{#current, "the branch has all of {self.base} already"}]
+    (clone isInPull: commit) ifFalse: [^{#no, "the working copy has commits that are not pushed"}]
+    clone mergesAlone ifFalse: [^{#no, "that takes git 2.38 or newer on the service's machine"}]
+    made := clone mergeBy: self.pull commit
+    made isNil ifTrue: [^{#conflict, "the branch is in conflict with {self.base}"}]
+    ahead := clone ahead: made commit over: commit base: self.base
+    why := CloneForward forward: self.step from: commit to: ahead
+    why isNil ifTrue: [{#ready, made}] ifFalse: [{#no, "the working copy can't take it: {why}"}]
+
+  /// Pushes `merge`, which `prepare` has answered. Answers `{#pushed, commit}`, or
+  /// `{#changed, why}` if somebody has changed the branch since. Doing it again is no error.
+  push: merge :: BranchMerge -> Result(Tuple, Exception) =>
+    self with: [:clone :: PushClone |
+      clone prepareToFetch
+      clone fetchPull
+      head := clone pullTip
+      head =:= merge commit
+        ifTrue: [{#pushed, merge commit}]
+        ifFalse: [
+          head =:= merge head
+            ifTrue: [self push: merge from: clone]
+            ifFalse: [{#changed, "somebody has pushed to the branch meanwhile"}]
+        ]
+    ]
+
+  push: merge :: BranchMerge from: clone :: PushClone -> Tuple =>
+    (clone remake: merge)
+      ifFalse: [^{#changed, "{self.base} no longer has the commit that was merged"}]
+    (clone push: merge commit) match: [
+      Result ok: commit -> {#pushed, commit};
+      Result error: e ->
+        (PushRefusal isMendable: e)
+          ifTrue: [{#changed, "{e hint ifNil: [e message]}"}]
+          ifFalse: [e signal]
+    ]
+
+  /// `block` gets an empty `PushClone`, which is gone afterwards. No error has a secret in it.
+  with: block :: Block(PushClone, Tuple) -> Result(Tuple, Exception) =>
+    [
+      token := (SecretResolver resolve: self.step permission token) unwrap
+      mask := self.step maskWith: token
+      CloneForward settle: self.step
+      clone := self.step cloneFor: token
+      [
+        [Result ok: (block value: clone)]
+          on: Error
+          do: [:e |
+            Result error: (self failed: e because: (mask mask: (e hint ifNil: [e message])))
+          ]
+      ]
+        ensure: [clone remove]
+    ] on: Error do: [:e | Result error: e]
+
+  failed: e :: Exception because: why :: String -> Exception =>
+    kind :: ExceptionKind := e kind
+    FactoryError kind: kind class: #BranchUpdate selector: #prepare hint: why

@@ -42,8 +42,8 @@ typed Value subclass: TaskHistory
 
   class checkWord: kind :: #entry | #exit -> String =>
     kind matchExhaustive: [
-      #entry -> "Checks before starting";
-      #exit -> "Checks before moving on"
+      #entry -> "Entry checks";
+      #exit -> "Exit checks"
     ]
 
   /// `before` and `after` are the story without and with `event`.
@@ -100,6 +100,12 @@ typed Value subclass: TaskHistory
     over := all size - TaskHistory most max: 0
     self withLines: (all drop: over) |> withHidden: self.hidden + over
 
+  /// With the way to the log of the agent at each result.
+  withLogsBy: links :: SessionLinks -> TaskHistory =>
+    self withLines: (self.lines
+      collect: [:l :: StoryLine | l isResult ifTrue: [l withLog: (links ofLine: l)] ifFalse: [l]]
+    )
+
   // --- Results ---
 
   /// A turn that chose the way, or summed up a stage with stages, gives no result.
@@ -115,7 +121,7 @@ typed Value subclass: TaskHistory
     self tellingResultOf: stage in: story
       |> add: (self tellChecked: event data at: event timestamp) in: (story placeNamed: stage)
 
-  /// A check before moving on is a check of the result, if the agent of `stage` gives one.
+  /// An exit check is a check of the result, if the agent of `stage` gives one.
   tellingBeforeCheck: isOnEntry :: Boolean
       of: stage :: String
       in: story :: TaskStory -> TaskHistory =>
@@ -179,7 +185,7 @@ typed Value subclass: TaskHistory
     (story isKnown: stage) ifFalse: [^self]
     outputs := event data at: "outputs" ifAbsent: [nil]
     line := self tellCompleted: outputs of: stage at: event timestamp in: story
-    self.told =:= stage ifFalse: [^self add: line in: place]
+    self.told =:= stage ifFalse: [^self add: (line withIsResult: true) in: place]
     number := 0
     last := self.lines
       inject: 0
@@ -200,7 +206,7 @@ typed Value subclass: TaskHistory
       at: at :: Integer
       in: story :: TaskStory -> StoryLine =>
     text := outputs match: [
-      #{"text" => said :: String} -> said;
+      #{"text" => said :: String} -> AnswerText of: said labels: story labels;
       _ -> ""
     ]
     outputs match: [
@@ -261,18 +267,35 @@ typed Value subclass: TaskHistory
       ifTrue: [Excerpt of: "{d at: "run"}" to: StoryLine size]
       ifFalse: [story checkIn: d]
     last := self.lines isEmpty ifTrue: [nil] ifFalse: [self.lines last]
-    isNext := last notNil
+    // What a check of the service's own asks of a person is a whole sentence, with its own line.
+    isAsking := (d at: "result") =:= "notRun" and: [story isOwn: d]
+    isNext := (isAsking not and: [last notNil])
       and: [last kind =:= kind and: [last stage =:= place and: [last record isEmpty]]]
-    checks := (isNext ifTrue: [last checks] ifFalse: [#()]) add: "{command} {story resultIn: d}"
-    line := self
+    said := isAsking ifTrue: [story whyIn: d] ifFalse: ["{command} {story resultIn: d}"]
+    checks := (isNext ifTrue: [last checks] ifFalse: [#()]) add: said
+    whole := self
       checksLine: kind
       checks: checks
       running: false
       at: event timestamp
       in: place
       of: story
+    line := isAsking ifTrue: [whole withWhat: "Exit check: {said}"] ifFalse: [whole]
     kept := isNext ifTrue: [self.lines take: self.lines size - 1] ifFalse: [self.lines]
     self keeping: (kept add: (isPassed ifTrue: [line] ifFalse: [self output: event of: line]))
+
+  /// Whether nothing has happened in the visit `place` since its entry checks.
+  endsWithEntry: place :: StoryStage | Nil -> Boolean =>
+    self.lines isEmpty ifTrue: [^false]
+    last := self.lines last
+    last kind =:= #entry and: [last stage =:= place]
+
+  /// How many entry checks have passed in the visit `place`, the last thing that has happened.
+  passedOnEntry: place :: StoryStage | Nil -> Integer =>
+    self.lines isEmpty ifTrue: [^0]
+    last := self.lines last
+    isHere := last kind =:= #entry and: [last stage =:= place and: [last record isEmpty]]
+    isHere ifTrue: [last checks size] ifFalse: [0]
 
   checksLine: kind :: #entry | #exit
       checks: checks :: List(String)
@@ -420,6 +443,7 @@ typed Value subclass: TaskHistory
     start := [:key :: String | Excerpt of: (get value: key) to: StoryLine size]
     person := self personOf: (get value: "who")
     service := TaskHistory service
+    isOfMain := self isOfMain: d
     event kind match: [
       // The same question again, since something has happened to the pull request.
       #GateOpened -> (d includesKey: "closed")
@@ -434,25 +458,51 @@ typed Value subclass: TaskHistory
           ]
           {service, "Asks: {Inbox askOf: push else: (get value: "prompt")}"}
         ];
+      #GateAnswered when: [isOfMain] -> {service, "The main branch is green again"};
       #GateAnswered -> (d at: "merged" ifAbsent: [false]) =:= true
         ifTrue: [
           urls := get value: "answer"
           {self forgeIn: urls, "The {ForgeTerms pullIn: urls} was merged"}
         ]
         ifFalse: [{person, "Answered: {start value: "answer"}"}];
+      #TaskStarted ->
+        {service, "Started task {(d at: "number" ifAbsent: [nil]) ifNil: [d at: "task"]}"};
       #InstructionGiven -> {person, "Told it: {start value: "text"}"};
       #QuestionAsked -> {person, "Asked: {start value: "text"}"};
-      #StopAsked -> {person, "Asked it to pause after this stage"};
+      #StopAsked ->
+        {
+          person,
+          (event data includesKey: "now")
+            ifTrue: ["Asked it to pause at once"]
+            ifFalse: ["Asked it to pause after this stage"]
+        };
       #StopEnded -> {person, "Let it continue"};
       #WentBack ->
         {person, "Sent it back to {before labelOf: (get value: "to")}: {start value: "reason"}"};
-      #TurnCut -> {service, "Ended the agent's work, as it went far over the token limit"};
+      #TurnCut ->
+        {
+          service,
+          (d includesKey: "paused")
+            ifTrue: ["Ended the agent's work, to pause the task"]
+            ifFalse: ["Ended the agent's work, as it went far over the token limit"]
+        };
       #TokensAllowed -> {person, "Added {TokenCount short: (d at: "more")} tokens"};
       #DependencyFound -> {service, "Waited for another task: {start value: "how"}"};
       #EntryChecksSkipped ->
         {service, "{TaskHistory checkWord: #entry}: left out, {start value: "why"}"};
       #ImagesChosen -> {service, "Uses the container image {self imagesIn: d}"};
-      #PullRequestAwaited -> {service, "Waits until the pull request is green"};
+      #PullRequestAwaited ->
+        {
+          service,
+          (self isOfMain: d)
+            ifTrue: ["Waits for the pipeline of the main branch"]
+            ifFalse: ["Waits until the pull request is green"]
+        };
+      #PullRequestUpdated ->
+        {
+          service,
+          "Merged {d at: "base"} into the branch, checked it with `{d at: "run"}` and pushed it"
+        };
       #PullRequestChecked -> self pullIn: d after: after;
       #TaskCompleted -> {service, "Done"};
       #TaskFailed -> {service, "Failed: {start value: "reason"}"};
@@ -468,9 +518,19 @@ typed Value subclass: TaskHistory
     images :: Dictionary := d at: "images"
     (images keys sort collect: [:name | "{name} ({"{images at: name}" take: 12})"]) join: ", "
 
+  /// Whether it is about the main branch after the merge, and not about the pull request.
+  isOfMain: d :: Dictionary -> Boolean =>
+    (d at: "main" ifAbsent: [false]) =:= true
+
   /// What the service found out about the pull request.
-  pullIn: d :: Dictionary after: after :: TaskStory -> Tuple(String, String) =>
+  pullIn: d :: Dictionary(String, Dynamic) after: after :: TaskStory -> Tuple(String, String) =>
     why := "{d at: "why"}"
+    (self isOfMain: d) ifTrue: [
+      said := (d at: "result") =:= "red"
+        ifTrue: ["The main branch is not green: {after fault ifNil: [why]}"]
+        ifFalse: ["Waited for the main branch: {why}"]
+      ^{self forgeIn: why, Excerpt of: said to: StoryLine size}
+    ]
     pull := "The {ForgeTerms pullIn: why}"
     what := "{d at: "result"}" match: [
       "green" -> "{pull} is green";

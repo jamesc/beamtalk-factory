@@ -8,10 +8,20 @@
 ///
 /// The author of a note comes without a mark for bots, so each is looked up. The login of a bot
 /// gets the `[bot]` that `PullComment` goes by; no name on GitLab can have it.
+///
+/// **GitLab Duo.** Its reviews come from the account `duoLogin`, which is a bot here whatever
+/// GitLab says. A push starts its next review by itself, and what GitLab says of the reviewer is
+/// still about the last one then. So its review is under way until it has written something, if
+/// only that it approves, since the last push.
 typed Value subclass: GitLabTalk
   field: reader :: ForgeReader
   /// The path of the merge request in the API, without `/projects/`.
   field: place :: String
+
+  class duoLogin -> String => "GitLabDuo"
+
+  class isDuo: login :: String -> Boolean =>
+    login lowercase =:= self duoLogin lowercase
 
   path -> String => "/projects/{self.place}"
 
@@ -28,6 +38,40 @@ typed Value subclass: GitLabTalk
     PullTalk
       threads: (open collect: [:d :: JsonValue | self threadFrom: d by: logins])
       reviews: (asking collect: [:u :: JsonValue | self reviewOf: u among: found by: logins])
+      asked: (self askedOf: reviewers among: found)
+
+  // --- Reviews that are under way ---
+  askedOf: reviewers :: List(JsonValue) among: found :: List(JsonValue) -> List(String) =>
+    reviewers flatMap: [:r :: JsonValue |
+      user := ForgeJson at: #("user") in: r
+      login := ForgeJson text: "username" in: user
+      state := ForgeJson text: "state" in: r
+      isOpen := (#("unreviewed", "review_started") includes: state) or: [
+        (GitLabTalk isDuo: login)
+          and: [state =/= "review_failed" and: [(self hasSpoken: user among: found) not]]
+      ]
+      (isOpen and: [login isNotEmpty]) ifTrue: [#(login)] ifFalse: [#()]
+    ]
+
+  /// Whether `user` has written anything since the last push. Both times are GitLab's, in one form.
+  hasSpoken: user :: JsonValue among: found :: List(JsonValue) -> Boolean =>
+    id := self numberIn: user
+    pushed := self lastPush
+    all := found flatMap: [:d :: JsonValue | ForgeJson listAt: #("notes") in: d]
+    all anySatisfy: [:n :: JsonValue |
+      (self numberIn: (ForgeJson at: #("author") in: n)) =:= id
+        and: [(ForgeJson text: "created_at" in: n) >= pushed]
+    ]
+
+  /// When the last commits came, or "" if GitLab has none yet.
+  lastPush -> String =>
+    {versions, _} := self.reader all: "" at: "{self path}/versions" with: "" seen: SeenAnswers new
+    versions
+      inject: ""
+      into: [:last :: String :v :: JsonValue |
+        at := ForgeJson text: "created_at" in: v
+        at > last ifTrue: [at] ifFalse: [last]
+      ]
 
   /// What people and bots wrote in a discussion.
   notesOf: discussion :: JsonValue -> List(JsonValue) =>
@@ -53,6 +97,7 @@ typed Value subclass: GitLabTalk
       #id => "{self.place}/discussions/{ForgeJson text: "id" in: d}",
       #path => (path isEmpty ifTrue: [ForgeJson text: "old_path" in: position] ifFalse: [path]),
       #line => (self lineIn: position),
+      #anchor => "note_{self numberIn: notes first}",
       #comments => (notes collect: [:n :: JsonValue | self commentFrom: n by: logins])
     }
 
@@ -123,7 +168,7 @@ typed Value subclass: GitLabTalk
         {user, _} := pair
         login := ForgeJson text: "username" in: user
         isBot := (ForgeJson at: #("bot") in: user) =:= true
-          or: [login matchesRegex: "^(project|group)_[0-9]+_bot"]
+          or: [(login matchesRegex: "^(project|group)_[0-9]+_bot") or: [GitLabTalk isDuo: login]]
         (isBot and: [login isNotEmpty]) ifTrue: ["{login}[bot]"] ifFalse: [login]
       ] value;
       Result error: e -> e kind =:= #argument_error ifTrue: [""] ifFalse: [e signal]

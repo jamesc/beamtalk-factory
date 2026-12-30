@@ -1,0 +1,106 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Approvals in whole tasks.
+NodeTestCase subclass: ApprovalTaskTest
+  field: holder = nil
+  /// How many people have to say yes, and who may use the dashboard.
+  field: count = 1
+  field: logins = #("ann@example.com", "bob@example.com")
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:",
+        "  worker: foreman",
+        "  start: \{to: plan}",
+        "  stages:",
+        "    plan:",
+        "      worker: foreman",
+        "      prompt: Plan it.",
+        "      x-willow: \{approvals: {self.count}}",
+        "      to: work",
+        "    work:",
+        "      worker: foreman",
+        "      prompt: Do the work.",
+        "      to: end"
+      )
+      )
+
+  answerTo: prompt =>
+    (prompt includesSubstring: "Decide how the work goes on")
+      ifTrue: [^{#says, WalkPlayer choose: "again"}]
+    {#says, "Done."}
+
+  start =>
+    made := TaskFixture
+      sessions: #(#{#answers => [:p | self answerTo: p], #resumes => true, #repeats => true})
+      tweak: [:s |
+        FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+        s withRemote: (self remoteFor: self.logins)
+      ]
+      writer: nil
+    self.holder keep: made
+    made loaded
+
+  remoteFor: names =>
+    RemoteAccess new: #{#login => (TailscaleLogin new: #{#allowed => names})}
+
+  say: text by: who to: id in: fx =>
+    fx until: [(fx phaseOf: id) =:= #gate]
+    fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "approval" answer: text who: who through: "a test")
+      opened: nil
+
+  stages: fx of: id =>
+    (fx journal events: id) select: [:e | e kind =:= #StageEntered]
+      |> collect: [:e | e data at: "stage"]
+
+  testTheTaskWaitsForTheYes =>
+    fx := self start
+    id := fx start: "Do it"
+    self say: "Use CSV." by: "ann" to: id in: fx
+    fx until: [(self stages: fx of: id) size =:= 2]
+    self say: "Yes, go on." by: "ann" to: id in: fx
+    fx awaitClosed: id
+    self assert: (self stages: fx of: id) equals: #("plan", "plan", "work")
+
+  testTwoPeopleHaveToSayYes =>
+    self.count := 2
+    fx := self start
+    id := fx start: "Do it"
+    self say: "yes" by: "ann@example.com" to: id in: fx
+    self
+      should: [self say: "Yes, go on." by: "ann@example.com" to: id in: fx]
+      raise: #argument_error
+    self assert: (fx phaseOf: id) equals: #gate
+    self assert: ((fx statusOf: id) gate prompt includesSubstring: "Yes so far: ann@example.com.")
+    // It is in the journal, so a restart doesn't lose it.
+    fx die
+    again := fx
+      revivedWith: #(#{#answers => [:p | self answerTo: p], #resumes => true, #repeats => true})
+      tweak: [:s | s withRemote: (self remoteFor: self.logins)]
+    self.holder keep: again
+    again loaded
+    again until: [(again phaseOf: id) =:= #gate]
+    self
+      assert: ((again statusOf: id) gate prompt includesSubstring: "Yes so far: ann@example.com.")
+    self say: "Yes, go on." by: "bob@example.com" to: id in: again
+    again awaitClosed: id
+    self assert: (self stages: again of: id) equals: #("plan", "work")
+
+  testATaskThatNobodyCouldApproveIsNotStarted =>
+    self.count := 3
+    fx := self start
+    self should: [fx start: "Do it"] raise: #argument_error

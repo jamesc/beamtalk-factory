@@ -1,0 +1,144 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Those who wait for a task, by themselves and in a task whose shape is that before
+/// `shapeVersion` 3.
+NodeTestCase subclass: WaitingPeopleTest
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    held := self.holder held
+    held isNil ifFalse: [held close]
+    self.holder stop
+    self
+
+  /// Somebody who has asked for something: how to answer them, and the call by which they hear it.
+  person =>
+    desk := EarlierJob spawn
+    call := PendingCall send: #work to: desk
+    slot := [Erlang maps get: #waiter map: (Erlang sys get_state: desk pid)]
+    self waitUntil: [slot value notNil]
+    {slot value, call}
+
+  /// What they heard, or nil. These calls are made by the test, so that is in its mailbox.
+  heardBy: person =>
+    {_, call} := person
+    {_, all} := Erlang erlang process_info: Erlang erlang self with: #messages
+    found := all collect: [:msg | call answerIn: msg]
+    found detect: [:answer | answer notNil] ifNone: [nil]
+
+  /// Waits for the answer: what was said, or the hint of the error.
+  said: person =>
+    self waitUntil: [(self heardBy: person) notNil]
+    (self heardBy: person) match: [
+      Result ok: said -> said;
+      Result error: e -> {e selector, e hint}
+    ]
+
+  waiter: person =>
+    {waiter, _} := person
+    waiter
+
+  instruction: text =>
+    Instruction new: #{#text => text, #who => "ann", #through => "a test"}
+
+  // --- By themselves ---
+  testEachHearsOnlyWhatTheyAskedFor =>
+    #[a, b, c] := #[self person, self person, self person]
+    all := (WaitingPeople new add: (self waiter: a) for: #stop)
+      add: (self waiter: b)
+      for: #tell
+      with: "x"
+    all := all add: (self waiter: c) for: #tell with: "y"
+    all := all tell: #tell said: 1 where: [:given | given =:= "y"]
+    self assert: (self said: c) equals: 1
+    self assert: (all for: #tell) equals: #("x")
+    all := all tell: #tell by: [:given | "{given}!"]
+    self assert: (self said: b) equals: "x!"
+    self assert: (all who: #stop) equals: #(self waiter: a)
+    all := all turn: #stop into: #retry |> refuse: #retry because: "no"
+    self assert: (self said: a) equals: {#retry:, "no"}
+    self assert: all all equals: #()
+
+  testThoseWhoAreLeftOutHearNothing =>
+    a := self person
+    all := WaitingPeople new add: (self waiter: a) for: #answer
+    self assert: (all without: #answer) equals: WaitingPeople new
+    self assert: (self heardBy: a) equals: nil
+
+  testAStillEarlierShapeHasNotAllOfTheSlots =>
+    self assert: (WaitingPeople fromSlots: #{}) equals: WaitingPeople new
+
+  testAShapeThatWasPutTogetherAlreadyKeepsWhatItHas =>
+    now := WaitingPeople new add: (self waiter: self person) for: #stop
+    old := #{#waiting => now, #retriers => #(self waiter: self person), #raiser => nil}
+    self assert: (Task migrateFromV2: old) equals: #{#waiting => now}
+
+  // --- In a task ---
+
+  /// One that is held, and somebody for each wish.
+  held =>
+    fx := TaskFixture sessions: #(
+      #{#turns => #("not signed in")},
+      #{#turns => #(#ok), #resumes => true}
+    )
+    self.holder keep: fx
+    fx loaded
+    id := fx start: "p"
+    fx until: [(fx phaseOf: id) =:= #held]
+    {fx, id, fx taskFor: id}
+
+  everybody =>
+    wishes := #(#retry, #answer, #tell, #ask, #stop, #goBack, #tokens)
+    wishes inject: #{} into: [:acc :wish | acc at: wish put: self person]
+
+  slotsOf: people =>
+    one := [:wish | self waiter: (people at: wish)]
+    #{
+      #retriers => #(one value: #retry),
+      #answerers => #(one value: #answer),
+      #tellers => #({self instruction: "x", one value: #tell}),
+      #askers => #({Question new: #{#text => "y"}, one value: #ask}),
+      #stoppers => #(one value: #stop),
+      #returner => (one value: #goBack),
+      #raiser => (one value: #tokens)
+    }
+
+  waitingIn: task => Erlang maps get: #waiting map: (EarlierTask stateOf: task)
+
+  testEverybodyIsStillThereAfterTheMigration =>
+    {fx, id, task} := self held
+    people := self everybody
+    EarlierTask make: task waiting: (self slotsOf: people)
+    EarlierTask migrate: task
+    waiting := self waitingIn: task
+    self assert: waiting all size equals: 7
+    people keysAndValuesDo: [:wish :person |
+      self assert: (waiting who: wish) equals: #(self waiter: person)
+    ]
+    self assert: ((waiting for: #tell) collect: [:each | each text]) equals: #("x")
+    self assert: ((waiting for: #ask) collect: [:each | each text]) equals: #("y")
+    fx dispatcher cancel: id
+    #({#tell, #tell:}, {#ask, #ask:}, {#stop, #stop:}, {#goBack, #goBack:}) do: [:pair |
+      {wish, named} := pair
+      {selector, why} := self said: (people at: wish)
+      self assert: selector equals: named
+      self assert: (why includesSubstring: "has finished")
+    ]
+    {_, why} := self said: (people at: #retry)
+    self assert: (why includesSubstring: "is being cancelled")
+
+  testAMessageBeforeTheMigrationFindsThemToo =>
+    {fx, id, task} := self held
+    person := self person
+    EarlierTask make: task waiting: #{#retriers => #(self waiter: person)}
+    self assert: (fx dispatcher retry: id)
+    self assert: (self said: person)
+    EarlierTask migrate: task
+    self assert: (self waitingIn: task) equals: WaitingPeople new
+    fx awaitClosed: id
+    self assert: (fx kinds: id) last equals: #TaskCompleted

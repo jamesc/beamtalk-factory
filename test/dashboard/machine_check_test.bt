@@ -71,6 +71,17 @@ NodeTestCase subclass: MachineCheckTest
     self assert: unknown isOk
     self assert: (unknown detail includesSubstring: "could not be reached")
 
+  testScriptsThatABrowserWouldNotGetAreMissing =>
+    item := PageScripts item: "start-4.js: it can't be read"
+    self assert: item state equals: #missing
+    self assert: (item detail includesSubstring: "start-4.js: it can't be read")
+    self assert: (item todo includesSubstring: "beamtalk build")
+    self assert: (PageScripts item: nil) isOk
+    settings := FactorySettings new: #{#root => "r", #data => "d"}
+    self assert: (PageScripts problems: settings) equals: #()
+    self assert: (PageScripts items: settings) size equals: 1
+    self assert: (PageScripts items: (settings withLivePages: false)) equals: #()
+
   /// The answer of `POST /api/check`.
   check: lines allowing: commands forge: forge =>
     ConfigFixture
@@ -121,7 +132,7 @@ NodeTestCase subclass: MachineCheckTest
       equals: {"ok", "ok"}
     self
       assert: (self
-        stateOf: "x-willow, 0 checks before starting, 2 checks before moving on"
+        stateOf: "x-willow, 0 entry checks, 1 exit check, pull request green at 1 stage"
         in: answer
         group: "definition"
       )
@@ -206,7 +217,31 @@ NodeTestCase subclass: MachineCheckTest
         allowing: #("git --version")
         forge: (FakeForge book: HostBook spawn path: "/nowhere")
       self assert: (self stateOf: "acme/app" in: answer group: "push") equals: {"ok", "may push"}
+      // The stage `check` waits for a green pull request.
+      detail := (self item: "acme/app" in: answer group: "push") at: "detail"
+      self assert: (detail includesSubstring: "You resolve each on GitHub")
+      self assert: (detail includesSubstring: "`resolve: true`")
     ] ensure: [System unsetEnv: "CHECK_TEST_PUSH"]
+
+  /// Only if a stage waits for the review.
+  testWithoutAWaitForTheReviewNothingIsSaidOfIt =>
+    gate := ConfigFixture lines: #(
+      "          x-willow:", "            answers: [approved, ""no: <too dear>""]",
+      "            whenMerged: end"
+    )
+    ask := [:line |
+      files := ConfigFixture plain
+      // The newer form of the check doesn't go with the older one of the gate.
+      yaml := (files at: "factory.yaml") replaceFirst: gate with: ""
+        |> replaceFirst: "- pullRequest: green" with: line
+      ConfigFixture
+        with: (files at: "factory.yaml" put: yaml)
+        permissions: ConfigFixture permissions
+        do: [:config | MachineCheck waitsForReview: config store current]
+    ]
+    self assert: (ask value: "- pullRequest: green")
+    self assert: (ask value: "- waitFor: [pipeline, review]")
+    self deny: (ask value: "- waitFor: pipeline")
 
   /// The team is asked for, and nothing is written.
   testTheKeyOfTheIssueTracker =>
@@ -236,8 +271,31 @@ NodeTestCase subclass: MachineCheckTest
         book stop
       ]
 
+  /// A name that Linear doesn't know shows before a task needs it.
+  testThePersonWhomIssuesAreAssignedTo =>
+    System setEnv: "CHECK_TEST_ISSUES" value: "planted-token-4417"
+    book := TrackerBook spawn
+    book set: FakeTracker issue
+    [
+      ask := [:who |
+        self askTracker: (FakeTracker book: book) team: "ENG" more: "    assignee: {who}\n"
+      ]
+      item := self item: "Linear, team ENG" in: (ask value: "ann@acme.example") group: "issues"
+      self assert: (item at: "says") equals: "can be read"
+      self assert: ((item at: "detail") startsWith: "it assigns an issue that nobody has to Ann; ")
+      self
+        assert: (self stateOf: "Linear, team ENG" in: (ask value: "Bo") group: "issues")
+        equals: {"missing", "can't assign issues"}
+    ]
+      ensure: [
+        System unsetEnv: "CHECK_TEST_ISSUES"
+        book stop
+      ]
+
+  askTracker: tracker team: team => self askTracker: tracker team: team more: ""
+
   /// With a stage more, whose worker is the service.
-  askTracker: tracker team: team =>
+  askTracker: tracker team: team more: lines =>
     files := self files: #("    - run: git --version")
     note := ConfigFixture lines: #(
       "        note:", "          worker: clerk", "          prompt: Write the plan.",
@@ -247,7 +305,7 @@ NodeTestCase subclass: MachineCheckTest
     main := (files at: "factory.yaml") replaceFirst: "to: open" with: "to: note"
       |> replaceFirst: "        open:\n" with: note
     clerk := "---\ndescription: Writes.\nharness:\n  type: factory-tracker\n---\nWrite.\n"
-    more := "issues:\n  linear:\n    token: CHECK_TEST_ISSUES\n    team: {team}\n"
+    more := "issues:\n  linear:\n    token: CHECK_TEST_ISSUES\n    team: {team}\n{lines}"
     ConfigFixture
       with: (files at: "factory.yaml" put: main |> at: "workers/clerk/worker.md" put: clerk)
       permissions: (self permissions: #("git --version")) ++ more
@@ -270,6 +328,23 @@ NodeTestCase subclass: MachineCheckTest
             equals: {"ok", "3M tokens"}
         ]
       ]
+
+  testWhoNoTokenLimitHoldsIsNamed =>
+    files := self files: #("    - run: git --version")
+    path := "workers/coder/worker.md"
+    duo := (files at: path) replaceRegex: "type: [a-z-]+" with: "type: duo"
+    #({files, false}, {files at: path put: duo, true}) do: [:pair |
+      {each, isNamed} := pair
+      ConfigFixture
+        with: each
+        permissions: (self permissions: #("git --version"))
+        do: [:config |
+          answer := self askWith: config settings store: config store
+          detail := "{(self item: "one task" in: answer group: "budget") at: "detail" ifAbsent: [""]}"
+          said := detail includesSubstring: "coder"
+          self assert: said equals: isNamed
+        ]
+    ]
 
   /// Without an answer about the permissions, they aren't "ok".
   testPermissionsThatAreNotKnown =>

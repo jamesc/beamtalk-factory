@@ -1,0 +1,138 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// EarlierTask — gives a running `Task` the state that it had with the code before `shapeVersion`
+/// 2: two slots for each kind of work, and helpers that were asked with `PendingCall send:to:`. It
+/// also has the slots that versions 3 and 4 put together: one for each thing that people wait for,
+/// and what holds it.
+Object subclass: EarlierTask
+
+  /// This is no message to the task. `TaskFixture taskFor:` sends one, which puts the slots of
+  /// before together already, so a test asks for the task only once.
+  class stateOf: task => Erlang sys get_state: task pid
+
+  class has: name in: task => Erlang maps is_key: name map: (self stateOf: task)
+
+  /// What the task does, or nil.
+  class workOf: task => Erlang maps get: #work map: (self stateOf: task)
+
+  /// It does nothing.
+  class make: task => self make: task with: [:_ :_ | #{}]
+
+  /// It has asked a helper for work of that kind. Answers the helper.
+  class make: task doing: kind =>
+    {job, call} := StageWork slots at: kind
+    self make: task asking: job by: call
+
+  /// It has a helper in the slot `job`, and what it asked that in the slot `call`. What was there
+  /// is ended.
+  class make: task asking: job by: call =>
+    self
+      make: task
+      with: [:helper :state |
+        self
+          end: (Erlang maps get: job map: state default: nil)
+          asked: (Erlang maps get: call map: state default: nil)
+        asked := PendingCall send: #work to: helper
+        (#{} at: job put: helper) at: call put: asked
+      ]
+
+  /// Its slots have what `asking` makes of a helper and the state. That runs in the task's own
+  /// process, as only that can ask for it. What the task did before is ended.
+  class make: task with: asking =>
+    helper := EarlierJob spawn
+    Erlang sys
+      replace_state: task pid
+      with: [:state |
+        work := Erlang maps get: #work map: state default: nil
+        work isNil ifFalse: [self end: work job asked: work call]
+        blank := StageWork slotNames inject: #{} into: [:acc :name | acc at: name put: nil]
+        old := Erlang maps merge: blank with: (asking value: helper value: state)
+        bare := Erlang maps without: #(#work, #waiting, #held, #__shape_version__) map1: state
+        parts := self nobodyWaits merge: (self holdIn: state)
+        Erlang maps merge: (Erlang maps merge: bare with: parts) with: old
+      ]
+    (self has: #work in: task) ifTrue: [self error: "the task has got a message already"]
+    helper
+
+  /// The slots that version 2 had for people.
+  class nobodyWaits =>
+    #{
+      #retriers => #(),
+      #answerers => #(),
+      #tellers => #(),
+      #askers => #(),
+      #stoppers => #(),
+      #returner => nil,
+      #raiser => nil
+    }
+
+  /// The slots that version 3 had for what holds it.
+  class holdIn: state =>
+    hold := Erlang maps get: #held map: state
+    none := #{
+      #heldFor => nil,
+      #heldAction => nil,
+      #heldCause => nil,
+      #heldAt => nil,
+      #atStop => false,
+      #atBudget => false,
+      #signedOut => false,
+      #lacksNeeds => false,
+      #lacksContainers => false
+    }
+    hold isNil ifTrue: [^none]
+    none merge: #{
+      #heldFor => hold reason,
+      #heldAction => hold action,
+      #heldCause => hold cause,
+      #heldAt => hold since,
+      #atStop => hold kind =:= #stop,
+      #atBudget => hold kind =:= #tokens,
+      #signedOut => hold kind =:= #signIn,
+      #lacksNeeds => hold isForNeeds,
+      #lacksContainers => hold kind =:= #containers
+    }
+
+  /// It has the shape of version 3, and `block` changes the slots for what holds it.
+  class make: task held: block =>
+    Erlang sys
+      replace_state: task pid
+      with: [:state |
+        bare := Erlang maps without: #(#held) map1: state
+        old := (block value: (self holdIn: state)) at: #__shape_version__ put: 3
+        Erlang maps merge: bare with: old
+      ]
+    (self has: #held in: task) ifTrue: [self error: "the task has got a message already"]
+    nil
+
+  /// It has the shape of version 2, and `people` in those slots.
+  class make: task waiting: people =>
+    Erlang sys
+      replace_state: task pid
+      with: [:state |
+        bare := Erlang maps without: #(#waiting, #held) map1: state
+        old := self nobodyWaits merge: people |> merge: (self holdIn: state)
+        Erlang maps merge: bare with: (old at: #__shape_version__ put: 2)
+      ]
+    (self has: #waiting in: task) ifTrue: [self error: "the task has got a message already"]
+    nil
+
+  class end: job asked: call =>
+    call isNil ifFalse: [call cancel]
+    job isNil ifFalse: [job kill]
+    nil
+
+  /// What a `:sync` does with a running actor once its new code is loaded.
+  class migrate: task =>
+    module := Erlang erlang binary_to_existing_atom: "bt@factory@task@task"
+    done := Erlang beamtalk_hot_reload
+      trigger_code_change: module
+      with: #(task pid)
+      with: #{#module => module}
+    done =:= {#ok, 1, #()} ifFalse: [self error: "not migrated: {done printString}"]
+    names := StageWork slotNames ++ WaitingPeople slotNames ++ TaskHold slotNames
+    left := names select: [:name | self has: name in: task]
+    there := #(#work, #waiting, #held) allSatisfy: [:name | self has: name in: task]
+    (left isEmpty and: [there]) ifFalse: [self error: "the shape is still that of before"]
+    nil

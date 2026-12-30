@@ -218,7 +218,8 @@ they are: a `StatusJob`, a process of its own for each question, asks them all a
 doesn't answer in time is `#silent` in that status.
 
 **Secrets.** `SecretResolver` is no process, only functions that turn a name into
-its value from the service's environment. An attempt calls them just before it
+its value from the service's environment. A key can be in a variable that is called otherwise than in the definition: `KeyVariables`,
+from `keys` in the permissions, says which. Agents get it by the name in the definition; masks, checks and messages go by the variable. An attempt calls them just before it
 uses the values, so a task and its journal hold names only. `MissingNeeds` looks beforehand which
 of them aren't set, and which programs aren't on the `PATH`; `status` names them all, but a task
 can be started all the same. Just before a run or a check, the task asks the same for that one alone (`RunNeeds`).
@@ -237,11 +238,13 @@ variables of the service (`FactorySettings`):
 | Agent runs at the same time (`FACTORY_MAX_RUNS`) | 4 |
 | Attempts or resumes in a row without a completed turn before a task is held (`FACTORY_MAX_ATTEMPTS`) | 3 |
 | Stages a task enters before it is held as a possible loop (`FACTORY_MAX_STAGES`) | 50 |
+| Entry and exit checks at the same time, over all tasks (`FACTORY_MAX_CHECKS`) | 1 |
+| How far checks, setup commands and git stand back for other programs, 0 to 19 (`FACTORY_NICE`) | 15 |
 | Tokens that a task may use before it is held (`FACTORY_TASK_TOKENS`) | none: no limit |
 | Tokens that all tasks together may use in 24 hours (`FACTORY_DAY_TOKENS`), and in 7 days (`FACTORY_WEEK_TOKENS`) | none: no limit |
 | Harness of a worker with a `model` and no `harness` (`FACTORY_DEFAULT_HARNESS`) | `claude-code` |
 | Port of the dashboard, or `off` (`FACTORY_DASHBOARD_PORT`) | 8630 |
-| Whether the page of a task changes by itself, `yes` or `no` (`FACTORY_LIVE_PAGES`) | `no` |
+| Whether the home page, the inbox and the task pages update without reloading, `yes` or `no` (`FACTORY_LIVE_PAGES`) | `yes` |
 | Public address of the dashboard for other devices (`FACTORY_REMOTE_URL`) | none: off |
 | Tailscale logins that may use it there (`FACTORY_REMOTE_LOGINS`) | none |
 | Its port, for `tailscale serve` (`FACTORY_REMOTE_PORT`) | 8631 |
@@ -315,6 +318,8 @@ ResultChecked     stage, attempt, verdict, by (service or foreman), decision (ac
                   points, the findings it doubts or misses, the evidence with size and checksum,
                   worker, model and usage
 PullRequestAwaited  stage, the pull requests; its time is when the time limit begins
+PullRequestUpdated  stage, the pull request, commit, base, run: while it waits, the service has merged
+                  the target branch into it, run that command and pushed the commit
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
 StageCompleted    stage, outputs
@@ -332,10 +337,10 @@ InstructionPassedOn  stage, run id, the instructions that its next turn has; bef
 QuestionAsked     text, who, through: what a person asked about the task
 QuestionPassedOn  question, run id; before each time that it is sent to an agent
 QuestionAnswered  question, result (answered or failed), text, usage, backend
-StopAsked         stage, who, through: a person wants the task held once that stage is over
+StopAsked         stage, who, through: a person wants the task held once that stage is over, or with `now` at once
 StopEnded         how (withdrawn or went on), who, through
 WentBack          from, to, reason, who, through: a person sent the held task back to a stage
-TurnCut           runId, usage, stage, purpose: a turn was ended since it went far over the budget; usage is the least it used
+TurnCut           runId, usage, stage, purpose: a turn was ended since it went far over the budget, or with `paused` since a person paused the task at once; usage is the least it used
 TokensAllowed     limit, more, who, through: a person gave the task more tokens, so its budget is limit in all
 TaskCompleted     outcome
 TaskFailed        reason
@@ -412,6 +417,9 @@ turn, and never waits for that.
 stage or end the task, and nowhere else, so gates and routing come first and nothing is cut off. A retry of that hold
 writes `StopEnded` and allows nothing else; a retry of any other hold leaves the wish as it is. Both survive a crash,
 since the hold follows from the events.
+
+With `now` the walk answers that hold wherever it is, except while a question is open. The task then ends the turn or
+the check under way, and a retry begins it again. A push or a change of an issue that has begun comes to its end first.
 
 **Going back** (`WentBack`) is a transition that a person chose. It is possible only while the task is held and no question
 is open, to a stage that was entered, in the scope that the task is in or one around it (`backStages`). The stage is
@@ -529,6 +537,14 @@ secret, and a run doesn't start if one of its secrets has the value of such a to
    What an agent can mend (`PushRefusal`) becomes the stage's output, so that the
    blueprint can send the work back; after two returns in a row, and for anything else,
    the task is held.
+   So does a file outside the `paths` of the automation that started the task, in any of the commits, and there also a link or a
+   submodule (`PushRules`). That automation's `ask` counts in place of the entry's `ask` and `askFor`.
+   If the task came from such an automation and changes a definition in the repository (a directory with a `factory.yaml` above a changed file),
+   `PushedDefinition` loads it as it was where the commits leave the default branch and as it is now, both written from the service's own clone, and compares what they
+   resolve to. What runs on the machine or who can reach what, which checks are gone and where the work goes on now (`DefinitionChange`) is said by the service: first in the
+   question, on top of the pull request's text, and with `[allows more]` and `[fewer checks]` at the start of its title. Back to the agent go commits that take a definition away, that leave one which
+   doesn't load, and that touch what belongs to the automation alone (`OwnParts`): its file, the stages that only it leads to, and the workers that only these have. If an open pull request gets such
+   a change, the service always asks, since the text above doesn't change any more. A stage that looked back also gives the names of its points, and the text then needs a line `Willow-Proposal:` with one of them.
 3. **Ask**, unless the entry says `ask: false`. Then it asks only if a commit to be pushed changes a path that the entry's `askFor`
    names (`PathPattern`), and the question names those files first. For an open pull request that means what is new to it: the files of
    the new commits, and those that the pull request changes in another way than before (`PushClone pathsOf:newTo:`), since git lists
@@ -620,7 +636,8 @@ title, the description and the comments (`IssueText`), without the comment that 
 ````
 ```issue
 {"issue": "ENG-7", "seenStatus": "Backlog", "status": "In Progress",
- "seenLabels": ["old"], "addLabels": ["bug"], "removeLabels": [], "duplicateOf": null}
+ "seenLabels": ["old"], "addLabels": ["bug"], "removeLabels": [],
+ "priority": "High", "duplicateOf": null}
 ```
 ````
 
@@ -633,7 +650,8 @@ wrong proposal goes back to the same session with the reason, before the checks 
 stage and needs no event of its own; the third wrong one in a row holds the task. Whether Linear has the status and the labels is only
 known later, and then it is said and hinders nothing else.
 
-**What can be written:** status, labels, a relation "duplicate", and one comment for each task. **What never:** title, description, assignee, a new
+**What can be written:** status, labels, a relation "duplicate", one comment for each task, and if the operator allows it a priority and
+an assignee. **What never:** title, description, a new
 issue or label, or any other issue, apart from the relation, which Linear also shows at the original. The protocol has no
 operation for them. The service sets only a status of an open kind, and changes nothing at all on a closed issue. A
 duplicate needs a clear yes at the gate, in the same visit of the stage; the question names both issues as the service has read them, not as an agent tells it.
@@ -643,6 +661,36 @@ right before it writes. If the status is neither the one seen nor the one wanted
 not as wanted already, all labels are left. Linear's tools for agents show a label of a group as `Issue Type › Feature` and its API
 as `Feature`, so only the last part of a label counts. The outputs say so. What an agent says it has seen can be wrong; then too little is written
 and never too much. Linear has no change under a condition, so a person's change in the moment between reading and writing is overwritten.
+
+**Priority and assignee.** Both are off until the permissions file has `setPriority: true` or `assignee: <person>`. Both are only
+written to an issue that has none, so nothing that a person set is changed. The priority is a name in the proposal, and the tracker says
+which names there are (`priorities`; empty for one without that field). The assignee never comes from an agent: `assignee` is no key of a proposal,
+which is refused with it. The service looks the person up right before it writes, and one that isn't there or isn't clear hinders nothing else. The setting
+is one name now and can become a list of rules under the same key.
+
+**The check `issue`.** `x-willow: exitChecks: [{issue: {labels, priority, assignee}}]` is a check without a command, a repository or a
+workspace. The walk hands an `IssueOrder` with the proposal of the turn that just ended to the task, and an `IssueCheckJob` reads the issue and works out with
+`IssueChange` what it would be after the write. It writes nothing and asks no model. `IssueGaps` divides what is missing in two: what another proposal could
+mend is a failed check, which goes back to the session of the agent; if there is only what a person or the permissions can mend, the check is
+`notRun` and holds the task at once. Three failures in a row hold it as with a command. A tracker that can't be reached is asked again as before a
+stage; then the task is held. No issue, an issue of another team and a proposed duplicate pass, with the reason in `why`. The result is a `CheckEnded` with `issue` as
+`run` and an empty `directory`. After a restart a check that has no result starts again.
+
+**The check `commits`.** It is made by the service like `issue`, in a `CommitsCheckJob`. The commits are read from a clone of the service's own, as for a
+push: those that neither the default branch nor the task's branch at the remote has, without merges and without changes that the default branch has under another
+id. A `TitleRule` has the rules of the definition and the names that count as the task's issue: what a proposal names, else each that the text of the task
+has, of the operator's team if there is one. The walk makes it anew each time, and it goes into the prompt of a stage that has the check, is inside of one that has it, or
+gives commits. `PushStep` gets it too, so that the text of a new pull request begins with the first commit whose title is right. A definition with the check but no
+stage that pushes is refused.
+
+**Labels, priority and assignee mean the same for each tracker.** How a tracker keeps them is a setting of the operator, not of the
+check: `labels` under the tracker's entry has a `LabelRule` for a name, which is a group, a prefix or a list. A tracker that
+says that it has no priorities can keep them as labels, under the name `priority`. `PlainTracker` in the tests is such a one.
+
+**What the tracker took.** `IssueChange` works out what to write, without writing. After a change the job reads the issue again, and only what
+is there then counts as written; the rest is said with what the tracker has instead. If that reading fails, also after the waits below, the
+outputs say that it isn't certain, and nothing is written twice. A job that dies between writing and reading starts over: it finds everything as
+it should be and has nothing to write.
 
 **The key.** `issues: linear: {token, team}` in the operator's permissions file names the variable and the one team. The
 rules are those of the token for pushing: only the service gets it, a definition that names it as a secret is
@@ -694,6 +742,8 @@ user anyway, so this matters in full only once workers run in
 | Shows the changes (`WorkspaceDiff`) | With git settings, an index and a filter for Git LFS of its own. It goes into the clone once, asks the system where it is, and stays there. A clone, a `.git` or a store of objects that is a link is refused |
 | Asks what is checked out and changed, for checks (`CloneView`) | With a git directory of its own, and copies of the clone's `HEAD`, refs and index. Of its settings only those count that are words or numbers, such as `core.fileMode`. Submodules are looked at in the same way, one by one |
 | Copies commits for a push (`PushClone`) | Only ordinary files, up to a size, and git reads only the copy |
+| Takes commits of others into the clone (`CloneForward`) | Only before a push, if they only add to its commit and all is committed. Git runs with a directory and settings of the service's own, the task's `WorkspaceLease` is held, and the branch moves last. A note in the push directory says that it has begun, so a later push puts the files back if the service was cut off |
+| Merges the target branch into a pull request's branch (`BranchUpdate`) | The service makes the merge commit itself, from the two branches as the host has them, with `git merge-tree` (git 2.38 or newer), which writes no files. A conflict changes nothing. The agent's clone gets the commit through `CloneForward`. Before the push the service makes the same commit once more and compares the two, so nothing that an agent wrote meanwhile goes out with it |
 | Leaves commits of others for the agent | It moves the finished file into the workspace, which replaces a link and doesn't follow it |
 | Writes skills and plugins (`WorkspaceSkills`) | While it holds the `WorkspaceLease` and nothing works in the workspace. Its own folders are deleted first; a link above them is refused |
 | Makes the directory for Codex's temporary files | Then too. A link or file in its place is deleted, since Codex may write there from its sandbox |
@@ -921,8 +971,9 @@ attempt, like the skills.
 
 ### Dashboard, JSON API and the command `willow`
 
-The dashboard listens on 127.0.0.1. It opens on the inbox, where a person answers all that
-waits for them. Its other pages list the tasks and missions, show the stages of a task or
+The dashboard listens on 127.0.0.1. It opens on a home page (`HomeData`), which says what
+needs a person, what is in progress and what has ended. In the inbox a person answers all that
+waits for them. The other pages list the tasks and missions, show the stages of a task or
 the waves of a mission with what has happened, runs, tokens and journals, and start a task.
 The JSON API does the same, and starts and cancels missions. **There is no login on this
 port:** every program and user on the machine can use it. Requests of other web pages are
@@ -1048,16 +1099,57 @@ the JSON API, on the task's page (`LiveBox`), in `willow status` and `willow wat
   With `x-willow: toDoList: true` in the worker, its agents get that, and the prompt of a stage's work asks for the list
   (`ToDoList`). The turns that choose the way on don't ask.
 - *What is left out.* A step has the tool and one field of its input, which `StepReader` names for each
-  tool it knows; for any other only the tool. So no result of a tool, no text of an edit and no unknown input is
-  ever passed on.
+  tool it knows; for any other only the tool. No unknown input is ever passed on. Of the result of a tool
+  only a number of lines is, with two exceptions: what a command printed, and the lines of a change, which only the agent's log gets.
+- *The log* (`LiveLog`) is only on the page of a task. It has what the steps, the output of commands and that of checks were, in their order.
+  **This is more than was promised before,** when no result of a tool was ever shown. Now the output of a command
+  (`Bash`, Codex's `commandExecution`) can be seen by everybody who may open the page, a login for a phone included.
+  Declared secrets and what is shaped like a key are masked in it. It is kept in the memory of the task's actor only, not in
+  the journal, and is not in the JSON API. What is kept on the disk is the agent's log, see below. The limits are 500 entries and 256 kB for a task, and of one output
+  the last 200 lines or 8 kB. The oldest 100 entries go at once, so that a page mostly only gets more.
 - *Masking* happens in the attempt and in the runner, before anything is told, and before anything is cut. Output counts
   only up to its last complete line, less a line that a declared secret of several lines may go on after. If a secret
   could be split over two texts of an agent, the second is withheld. What an agent says and an entry of its list are
   withheld as well if they begin or end with 4 or more characters of a secret's end or start, or are a part of one,
   since the rest may come later.
+- *Parts of secrets in an output* (`SecretParts`). A program, a limit or the harness can cut a secret in two, and masking finds only whole
+  ones. So a line is left out, with a note in its place, if it has 8 characters in a row of a secret (12 if they are only small letters), or if it begins or ends
+  with 6 of a secret's end or start. Four are enough in the first and last 3 lines and beside a mark such as `[12 lines truncated]`, where text is
+  likely missing; of small letters it takes two more. In a JSON text what has a harmless name such as `type` or `host` doesn't count, and
+  in an address the host and plain words (`SecretValues`), as they stand in many an output; what is secret in one, such as its password, is found whole from 6 characters on, or 9 small letters, as only
+  the whole value is masked. What only looks like such a text counts as a whole. Not found are shorter
+  parts, a part turned into another form such as Base64, a plain word in the path of a declared address, and a secret that nobody declared and that has no known shape.
 - *What it costs.* An attempt tells its task at most twice a second and a check once, each time all there is, so nothing
-  piles up. An attempt whose mailbox is long gets no notes at all. They are plain messages, which an
-  actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader.
+  piles up. An attempt whose mailbox is long gets no notes, only up to ten times the word that some are missing. They are plain messages, which an
+  actor of an earlier build ignores; a cast it doesn't know would end it. Nothing waits for a reader. A log of 500 entries takes about 5 ms to
+  draw; a new entry is then about 1.5 kB for the browser with all that changes beside it, and 5 kB when the oldest go. Masking an output takes at most about 0.1 s with the usual few secrets; with dozens of whole key files an attempt or a check needs some seconds once to get ready, and an attempt some seconds for an output full of short lines and marks. The agent goes on meanwhile.
+
+**The agent's log** (`SessionLog`). Each run of a stage has a file `<FACTORY_DATA>/sessions/<task>/<name>.jsonl`, where the name
+is made from the id of the run. The service writes it itself and reads none of the files that the agent programs keep. It is no journal: nothing
+is decided by it, and a task goes on the same without it.
+
+- *What is in it.* A `SessionEntry` in each line: a prompt, what the agent said, a step, its result (output or change), a call that was not allowed,
+  the end of a turn, why an attempt failed or that the service stopped it, or that something is missing. A result has the key of its step. A
+  second attempt of the same run goes on in the same file, with the prompt again. An entry of a kind that a build doesn't know is left out.
+- *Protection.* The directories have the rights 0700 and the files 0600. No link is followed, neither to write nor to read nor to delete, and a directory that was deleted isn't made again by a writer that is still at it. An agent outside of a container
+  runs as the same user and can read and change the files, as with all in the data directory; so what is read from there is
+  text to show and never an instruction or a fact. `TaskFiles` has the directory of the task among its paths, so it is removed with the task and counts in the size that a removal shows.
+- *Masking* is that of the log on the page, by the same code (`AgentMask`, `ShownOutput`, `SecretParts`), and happens in the attempt before the writer gets
+  anything. A change is masked without the signs in front of its lines, as a secret of several lines is found only then; if one is found, the change is left out.
+  What is not found is the same too: parts of fewer than 8 characters in the middle of an output (12 small letters), a part or a whole in another form such as Base64, a plain word in the path
+  of a declared address, and a secret that nobody declared and that has no known shape. That weighs more here, as it stays on the disk until the task is removed.
+- *Writing* (`SessionWriter`) is done by a process of its own, one for each attempt, which ends once the attempt has ended and all is written. The attempt only sends to it and never waits.
+  If 500 messages are waiting, it sends no more until there are fewer. What could not be written is lost, and the next entry that can be written comes after one that says so, or that one comes when the attempt ends; if the disk is still full then, nothing says it. The files aren't synced, so if the
+  machine stops the last entries can be missing. A line that was cut off then is left out.
+- *Limits.* 10 MB for a run and 50 MB for a task. The last entry then says that the log ends. An output is cut to its last 32 kB and 2000 lines, a line to 4000 characters, a prompt and a
+  change to their first 32 kB and 2000 lines; the entry says that. A message of more than 32 kB is not kept, only that there was one.
+- *The page* (`SessionPage`, `/tasks/<task>/sessions/<name>`) has the same readers as the full log. All text goes through `Html` or `Markdown`, which makes
+  the only tags there are; code and links are taken out of a text before anything else is looked for, so no tag can cross another. Links go to http and https only,
+  without a referrer, and a picture is only a link. `SessionItems` puts a step and its results together and gives each item a number that stays. A part has at most
+  200 items or about 400 kB. With 5,000 entries (2.5 MB) the page takes about 0.3 s.
+  A table with more than 5,000 cells is shown as it was written, since a few kB of text can ask for millions of cells.
+  A run can do several stages and be resumed after other runs, so `SessionLinks` goes by the stage and time of each turn, not by where the run began. `SessionLivePage` reads only the bytes that are new, once a second, and holds the log in memory while the
+  page is open. The JSON API gives the entries as they are in the file.
 
 `ServiceEntry` keeps a file for each running service in `~/.factory/services`, which
 only the service's user can read. It has the port, the data directory and an id
@@ -1088,9 +1180,9 @@ the JSON (`ReviewText`).
 - **Way back.** A failed check, a result that the service or the foreman refused, a red pull request, `WentBack`, or a transition to an
   earlier stage. A transition that follows one of the first only says where that led. If a person answered just before it, it is theirs.
   All tokens until the next way back count for it, as `TaskRounds` has it for the page of a task.
-- **Time.** A record is written when something is over, so the time before it belongs to that: a turn to the agents, `CheckEnded` and `ResultChecked` to the
-  checks, `PullRequestChecked` to the pull request, and all while a question is open to the person. The rest is starting agents, waiting for a
-  free slot, pushing, and a service that didn't run.
+- **Time.** A record is written when something is over, so the time before it belongs to that: a turn and a look of the foreman to the agents, `CheckEnded` to the
+  checks for as long as the command ran, `PullRequestChecked` to the pull request, and all while a question is open to the person. The rest is starting agents, waiting for a
+  free slot or for the turn of a check, pushing, and a service that didn't run. `StageTimes` has the same for each stage of a task (`SpentTime` decides for both), and the page counts up to now.
 - **Refused calls** stand together if agent, stage and shape are the same: the program and its command, the folder, or the host. `RefusalReason` goes by the rules of
   `HarnessPermission`. In a line of several commands nobody knows which one was refused, so it names no entry for it.
 - **Records.** Each point has the numbers of its events in the journals (`ReviewRecords`), so that a program can read them there.
@@ -1098,6 +1190,25 @@ the JSON (`ReviewText`).
 - **Common** is only what at least two tasks have, the ways back with the most tokens first.
 
 It takes about 7 ms for a task of 150 kB, so 2 seconds for 300 of them. More than 500 are left out, the oldest first.
+
+**For an agent that proposes a change.** A worker with `harness.type: factory-review` stands for the service, as with `factory-push`. Its stage
+looks back at the finished tasks and has to have a `result` with two verdicts: `found`, and `quiet`, from which no agent has to start. An
+automation can begin there with `stage:`, and nothing else in the blueprint has to lead there. See [docs/review.md](docs/review.md).
+
+- **What it takes.** The tasks that ended since the last look, and at least the last ten. Fewer than 5 new ones are too few. Tasks of automations are left out, but for those that a
+  label started: these are about an issue. Of more than 500 new ones the oldest are left out, and no later look takes them in. The last look is that of the last completed task of the same automation, whose outputs have `looked: {until, tasks}`; nothing else keeps it.
+- **What it hands over.** The points that at least 3 tasks have in common (`ReviewPoint`), the ways back with the most tokens first, each with a name such as `back/check/just ci` and up
+  to 4 entries of the full logs behind it. That is the text of the stage, up to 32,000 characters. The next agent gets it if its stage declares `inputs`, and the foreman with the work that goes by it. It isn't a file in the
+  workspace: that is made anew when the first agent starts, and an agent could change it.
+- **What others wrote.** Each line of an entry begins with `| `. Keys and what the service knows as a secret are masked before anything is cut, and control characters are replaced.
+- **What was proposed before** stands in the pull requests and nowhere else: `CodeForge proposalsIn:token:` finds those with a line `Willow-Proposal: <name of the point>` whose branch `factory/…` is in the
+  repository itself, among the newest 5000. The worker names that repository in `requiredRepos`, and the token is that of its entry under `push`. `ProposalMemory` leaves out a point with an open or a closed one. After a merge it
+  is out until 5 tasks have ended that began with a definition which no task had before, and then only those tasks count. With 2 open ones the stage is `quiet`. Of a closed one the next agent gets the comments of people who may
+  write to the repository; if the token may not read these, only that it was closed, and the result of the stage says so with what the token needs. This is there for github.com only.
+- **At most 500 tasks** are looked at, the last ones. `looked.until` counts for all, so the older ones are never looked at. The result says how many (`looked.beyond`).
+- **Whether it helped.** `looked` also has the merged ones (`merged: [{point, url, title, at}]`). `GET /api/review` without `tasks` takes them from the last look of any automation and counts for each how often its point came up before and
+  since (`ProposalEffect`, `changed` in the answer). It gives no verdict: `enough` is false with fewer than 5 tasks on a side, and `others` says how many further versions of the definition fall into that time.
+- `LookJob` does it in a process of its own and only reads, so after a crash it is done again. If it fails, the task waits and tries again, and is held at last. It never goes on without having looked.
 
 ### Blueprint execution
 
@@ -1196,12 +1307,18 @@ factory's, only reads (`AgentPermission readOffline`, so without the tools for t
 shows it what the service saw, then the claim. Everything that others wrote is quoted. It is told which commands haven't run yet, and why the work came back
 before. `ForemanAnswer` reads its answer, which has to name what it looked for. If the service dies meanwhile, the look is made again.
 
+*Not twice about the same commits* (`AcceptedWork`). The walk keeps what the foreman accepted last in each stage that gives commits: the verdict, the commits, and the checksum of the
+issue. The service looks at each result all the same. If it finds nothing wrong and those three are as they were, it records a `ResultChecked` by
+`service` with `accept`, and the foreman isn't started. That holds for two rounds in a row. It is forgotten if the foreman refuses the stage's work, and whenever
+a person gives an instruction, sends the task back or answers a question, other than with yes to a push.
+
 *What can still get past it.* A cause, a doubt or a finding that sounds right and isn't. A text in the work that talks to the foreman: it is quoted, but a model
 reads it. A file that the foreman opens itself comes from the workspace, where the agent could write; what the service shows it does not. The program of the
 harness needs the network, and so does the foreman's; and the sandbox of Codex can read all files of the service's user. So the check lowers the number of
 wrong results that go on, and it replaces neither the commands nor a person's look at the pull request.
 
 If a person's answer at a gate has led to a verdict with checks, they run then. `stuck` holds the task only once the look has accepted it.
+With the verdict `nothing` a stage with `gives: commits` must have no new commit; the foreman then asks whether the reason holds.
 
 **Named answers.** A gate can have `x-willow: answers`, a list of short texts. The dashboard
 has a button for each, which sends the text word for word. They limit nothing: a person
@@ -1228,14 +1345,22 @@ reached `end` and summed up its `outputs`. All have to exit 0. No agent is asked
   that covers the command, at `commands` or `read`, or `all`. `edit` allows none. It is asked at load, where
   the definition is refused, and again before each run.
 - *How it runs.* `CheckJob` starts the program without a shell, in the clone, under the same lease as an
-  agent's run, so never beside one. It has the environment of setup commands with the worker's own `secrets`;
-  those of others and the push tokens are not in it but are masked in the output. Every process has a mark in
+  agent's run, so never beside one. At most `FACTORY_MAX_CHECKS` run at once; a task that waits for that has no run
+  slot. It has the environment of setup commands, which includes the `variables` of the permissions file, with the
+  worker's own `secrets`; those of others and the push tokens are not in it but are masked in the output. Every process has a mark in
   its environment, by which all are found and ended, also those left by a service that was killed. macOS has no
   such list, so there only the process group is ended.
 - *What it says about a commit.* The commit and whether `git status` was empty, untracked files included, are read
   before the command starts. So `PushJob` can say of each check whether it passed on just the commit it pushes. It
   tells this and doesn't refuse the push: commits of a later stage are not covered by the checks of this one, and
   whether that matters is up to the blueprint and to whoever answers the question.
+- *Not twice on the same commit.* When a check passes with a clean clone, `CheckEnded` also has `basis` and `passedAt`.
+  `basis` is the digest that `CheckBasis` makes of everything else that the check may look at: the command, the version of the definition, the refs and the
+  settings of the clone, the variables, and the programs on the `PATH` or the image. It is made before and after the command, and
+  is recorded only if both are the same and the command fetched nothing. The walk keeps the passes (`EarlierPasses`) until a
+  person has a hand in the task. If the check is due again, `CheckJob` takes the workspace and looks at the clone as always. With the same commit,
+  a clean clone and the same `basis` it records `CheckEnded` with `passed`, `ms` 0 and *passed on this commit before* in `why`, and
+  the `passedAt` of the real run, after which a pass counts for 24 hours. If anything can't be told, the check runs.
 
 **Entry checks.** `x-willow: entryChecks` is a list of the same form, run by the same `CheckJob` with the same
 permissions once the stage was entered, before its first turn, or before the first of its own stages. The walk is at
@@ -1276,15 +1401,29 @@ says so and goes on.
 - *When it stops.* Each third time in a row without green holds the task; a retry looks again and allows two more.
   So does the time limit, `timeout` or 24 hours, counted from the event in the journal; a retry gives it anew.
   Merged by a person is as good as green. Closed holds the task.
+- *The target branch has moved on.* With `updateBranch` in the definition the verdict is `#behind` if the host reports a conflict, or if it wants an
+  up-to-date branch and all else is green. It ends the watch and is never in the journal. The task keeps a `PullUpdate`
+  in memory: an `UpdateJob` merges (`BranchUpdate`), a `CheckJob` runs the command in the agent's clone, as the worker of the stage in `otherwise`, and
+  another `UpdateJob` pushes. Only then `PullRequestUpdated` is written, and the walk waits on for that commit. The time limit stays, but a first check may
+  take 10 minutes again. A failed command is a red verdict. If git finds a conflict or can't do it, the verdict is the one without `updateBranch`, until
+  the host sees nothing to merge any more. Whatever is cut off is done again: the same two commits give the same merge. While a person is asked,
+  or if each push asks, nothing is merged.
+- *The host's own rules.* `host-approvals` and `host-rules` ask the host what it still wants before a merge (`CodeForge wantsOf:token:`, `HostWants`), and only then.
+  What isn't known, such as a rule that a later GitHub or GitLab adds, counts as a rule that is missing. Only people can fulfil these, so none goes to an agent. Several entries
+  in `exitChecks` are looked at in their order in one wait: one counts once those before it hold, and after each push it begins with the first again.
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
   reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions
   and where is pushed come from the blueprint and the operator's file.
 - *A thread is handed over once.* It is new again if somebody who counts adds to it. If it is still open after
   that, the service waits for a person, or resolves it itself, with one fixed sentence, if the operator allows that and a newer
-  commit is there. The agent has no way to answer in a thread.
+  commit is there. The agent has no way to answer in a thread. While only a person can go on, the status has a `PullTurn`:
+  what is to be done, and the address of each thread. The task is `#waiting` all the same, as the watch sees it when that is
+  done, but Home, the inbox and the phones count it among what needs a person.
 - *What it writes.* Nothing, unless the push entry says `resolve` or `rerun`. The second runs a job again of which none
   of the repository's own steps began, once.
+- *Commits of others that only add to the task's.* `CloneForward` moves the clone forward before the push, and the stage ends as pushed with the last of them. No check of the task has run on that
+  commit, which its text says; the pull request's own checks have to. In doubt it changes nothing.
 - *Commits of others.* The branch is never forced. If it has commits that the task doesn't, or is in
   conflict, `PushClone` packs what the agent's clone lacks into a bundle next to it, as an agent has no
   access to the host. The prompt has the two git commands. A push that is refused for that reason gives the same. If the

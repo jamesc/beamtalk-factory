@@ -44,6 +44,9 @@ typed Value subclass: RunSpec
   /// Those of them that the service pushes with. No secret of the run may have the value of
   /// one, under whatever name.
   field: pushTokenNames :: List(String) = #()
+  /// Where the keys are that aren't in the variable of the same name. `otherSecretNames` and
+  /// `pushTokenNames` are names of variables already.
+  field: keyVariables :: KeyVariables = KeyVariables new
   field: dotEnvPath :: String | Nil = nil
   field: backendConfig :: Dictionary = #{}
   /// What the agent may do. Whoever makes the spec has to see to it that the
@@ -75,8 +78,18 @@ typed Value subclass: RunSpec
   )
   /// Where the worker's programs run.
   field: programs :: Programs = LocalPrograms new
+  /// The priority of git, the setup commands and the checks, see `ProgramStart`. Not of the agent.
+  field: nice :: Integer = 0
+  /// The service's variables that git, the setup commands and the checks get, but not the agent.
+  field: variableNames :: List(String) = #()
   /// The recorded session to pick up, or nil for a new one.
   field: resume :: RunResume | Nil = nil
+  /// Where what the agent says and does is kept, or nil if it isn't.
+  field: sessionLog :: SessionLog | Nil = nil
+
+  /// The factory whose agent it is, or nil if there is only one, or if that has what is from
+  /// before the others.
+  field: factory :: String | Nil = nil
 
   class secretFields -> List(Symbol) =>
     #(#backendConfig, #mcpServers, #repositories)
@@ -97,14 +110,18 @@ typed Value subclass: RunSpec
   class claudeToken -> String => "CLAUDE_CODE_OAUTH_TOKEN"
 
   /// Two spellings of one directory must give one workspace.
-  absoluteRoot -> String => RealPath of: self.root
+  absoluteRoot -> String => TruePath of: self.root
 
-  /// `backendConfig` with what follows from `permission`.
+  /// `backendConfig` with what follows from `permission`. `DuoBackend` has a limit for a step of
+  /// its own, which is to be the same.
   permittedConfig -> Dictionary =>
-    HarnessPermission
+    config := HarnessPermission
       config: self.backendConfig
       harness: self.harnessType
       permission: self permission
+    (DuoRules isFor: self.harnessType)
+      ifTrue: [config at: "turnTimeoutMs" put: self.turnTimeoutMs]
+      ifFalse: [config]
 
   /// The values of `secretNames` and `setupSecretNames`, or one error naming those missing
   /// or one with a token for pushes in it.
@@ -116,7 +133,7 @@ typed Value subclass: RunSpec
 
   secretValuesWith: file :: Dictionary -> Result(Dictionary, Exception) =>
     names := (self.secretNames ++ self setupSecretNames) unique
-    found := SecretResolver resolveAll: names overlay: file
+    found := self keyVariables resolveAll: names overlay: file
     found isError ifTrue: [^found]
     (self tokenAmong: found unwrap with: file) match: [
       nil -> found;
@@ -133,7 +150,7 @@ typed Value subclass: RunSpec
   secretWithToken -> String | Nil =>
     file := self dotEnv valueOr: #{}
     names := (self.secretNames ++ self setupSecretNames) unique
-    found := SecretResolver resolveAll: names overlay: file
+    found := self keyVariables resolveAll: names overlay: file
     found isError ifTrue: [^nil]
     (self tokenAmong: found unwrap with: file) match: [
       nil -> nil;
@@ -151,21 +168,26 @@ typed Value subclass: RunSpec
         same isEmpty ifFalse: [^{same first, token}]
       ]
     ]
+    PhoneKey toMask keysAndValuesDo: [:own :: String :value :: String |
+      same := values keys sort select: [:name | (values at: name) includesSubstring: value]
+      same isEmpty ifFalse: [^{same first, own}]
+    ]
     nil
 
   dotEnv -> Result(Dictionary, Exception) =>
     path := self dotEnvPath
     path isNil ifTrue: [Result ok: #{}] ifFalse: [DotEnv read: path]
 
-  /// The values of `otherSecretNames` and of `claudeToken` that are set. This run doesn't need
-  /// them, so one that isn't is no error, but not to know them is: they are masked.
+  /// The values of `otherSecretNames`, of `claudeToken` and of the service's own key that are set.
+  /// This run doesn't need them, so one that isn't is no error, but not to know them is: they are
+  /// masked.
   otherSecretValues -> Result(Dictionary, Exception) =>
-    known := self.secretNames ++ self setupSecretNames
+    known := self keyVariables allOf: self.secretNames ++ self setupSecretNames
     path := self.dotEnvPath
     file := path isNil ifTrue: [Result ok: #{}] ifFalse: [DotEnv read: path]
     file isError ifTrue: [^file]
     fromFile := file unwrap
-    values := #{}
+    values := PhoneKey toMask
     (self otherSecretNames add: RunSpec claudeToken) do: [:name |
       (known includes: name) ifFalse: [
         (SecretResolver resolve: name overlay: fromFile) match: [
@@ -176,24 +198,61 @@ typed Value subclass: RunSpec
     ]
     Result ok: values
 
+  /// What the folder of Codex is called. It has what the agents said, so an agent of the same name
+  /// in another factory has one of its own.
+  codexName -> String =>
+    factory := self factory
+    factory isNil ifTrue: [self worker] ifFalse: ["{self worker}@{factory}"]
+
   /// The whole environment of an agent: `gitEnvIn:key:` of the runner, those of `agentEnvNames`
   /// that are set, unless the definition declares one as a secret of somebody else, the worker's
   /// own secrets; and changed as `permission` asks for. Claude Code also gets `claudeToken` on the
-  /// same condition. With `toDoList` also what turns the tools for that on.
+  /// same condition. With `toDoList` also what turns the tools for that on. Duo only gets those of
+  /// `DuoRules variables`.
   agentEnv: values :: Dictionary(String, String) -> Dictionary(String, String) =>
-    foreign := self setupSecretNames ++ self otherSecretNames
+    foreign := (self keyVariables reservedBy: self setupSecretNames) ++ self otherSecretNames
+    (DuoRules isFor: self.harnessType)
+      ifTrue: [^self serviceVariables: DuoRules variables without: foreign]
     root := self absoluteRoot
     key := (LocalRunner new: #{#root => root}) workspaceKey: self.workspaceKey
     env := LocalRunner gitEnvIn: root key: key
     signIn := self.harnessType =:= "claude-code" ifTrue: [#(RunSpec claudeToken)] ifFalse: [#()]
-    RunSpec agentEnvNames ++ signIn do: [:name |
-      value := System getEnv: name
-      (value isNil or: [foreign includes: name]) ifFalse: [env := env at: name put: value]
-    ]
+    env := env merge: (self serviceVariables: RunSpec agentEnvNames ++ signIn without: foreign)
     own := HarnessPermission
       env: (env merge: (self agentValues: values))
       permission: self permission
     self toDoList ifTrue: [own merge: ToDoList env] ifFalse: [own]
+
+  /// Those of `names` that the service has, but for `foreign`.
+  serviceVariables: names :: List(String)
+      without: foreign :: List(String) -> Dictionary(String, String) =>
+    found :: Dictionary(String, String) := #{}
+    names do: [:name |
+      value := TaskEnvironment valueOf: name
+      (value isNil or: [foreign includes: name]) ifFalse: [found := found at: name put: value]
+    ]
+    found
+
+  /// Those of `variableNames` that are set, unless somebody has declared one as a secret, or it has
+  /// a token for pushes in it.
+  passedVariables -> Dictionary(String, String) =>
+    secret := (self keyVariables reservedBy: self.secretNames ++ self setupSecretNames)
+      ++ self otherSecretNames ++ self pushTokenNames ++ #(RunSpec claudeToken)
+    found := #{}
+    self variableNames do: [:name |
+      value := TaskEnvironment valueOf: name
+      (value isNil or: [secret includes: name]) ifFalse: [found := found at: name put: value]
+    ]
+    found isEmpty ifTrue: [^found]
+    file := self dotEnv valueOr: #{}
+    found keys asList do: [:name |
+      one :: Dictionary(String, String) := #{}
+      (self tokenAmong: (one at: name put: (found at: name)) with: file) isNil ifFalse: [
+        Logger warning: "the variable {name} has a token for pushes in it, so checks don't get it"
+        found := found removeKey: name
+      ]
+    ]
+    found
 
   /// Those of `values` that the agent may have.
   agentValues: values :: Dictionary(String, String) -> Dictionary(String, String) =>
@@ -204,7 +263,12 @@ typed Value subclass: RunSpec
   /// workspace path that still means the same after a restart elsewhere.
   runnerWith: values :: Dictionary(String, String) -> Result(LocalRunner, Exception) =>
     (LocalRunner root: self absoluteRoot os: self.os setup: self.setupCommands env: values)
-      map: [:runner | runner withTimeoutMs: self.setupTimeoutMs |> withPrograms: self programs]
+      map: [:runner |
+        runner withTimeoutMs: self.setupTimeoutMs
+          |> withPrograms: self programs
+          |> withNice: self nice
+          |> withPassed: self passedVariables
+      ]
 
   optionsWith: values :: Dictionary(String, String) -> SessionOptions =>
     env := self agentEnv: values

@@ -1,0 +1,102 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// CheckBasis — tells whether a check would find the same as an earlier run of it did.
+///
+/// It is a digest of all that the service can see and that a check may look at besides the files of
+/// the commit. If the commit and this are the same, the check needn't run again. In it are:
+///
+/// | What | Why |
+/// |---|---|
+/// | The command, its directory and time limit | |
+/// | The version of the definition | a newer one may mean something else by the same words |
+/// | The names of the secrets, and when the file with them was last written | their values are never recorded, not even as a digest |
+/// | The variables that the operator passes on | |
+/// | All branches, tags and other refs of the clone, the branch that is checked out, and the clone's settings | a check can compare with `origin/main` |
+/// | The programs in the directories of the `PATH`: name, size and time of each, through links | tools get updated |
+/// | In containers their image, instead of those programs | |
+///
+/// It is nil if something of that can't be told, if the index marks a file as not to be looked at,
+/// or if the `PATH` has a relative directory. Then the check runs.
+///
+/// **Not seen** is what is elsewhere: the network, files that git ignores, and a tool behind a
+/// starter that stays the same, as rustup has them. So a pass counts for `EarlierPasses maxAgeMs`
+/// only, and never after a person tried again.
+typed Object subclass: CheckBasis
+
+  /// That of `step` for the clone in `view`. Asked before `CloneView changes`, which marks the
+  /// submodules in the index of the view.
+  class of: step :: CheckStep in: view :: CloneView -> String | Nil =>
+    definition := step definition
+    definition isNil ifTrue: [^nil]
+    spec := step spec
+    tools := self toolsOf: spec
+    tools isNil ifTrue: [^nil]
+    passed := spec passedVariables
+    own := view withRunner: (view runner withPassed: passed)
+    seen := own sh: (self scriptWithPath: spec programs runsHere)
+    digest := seen output trim
+    (seen succeeded and: [AgentClone isCommit: digest]) ifFalse: [^nil]
+    parts := #(
+      step command,
+      step directory,
+      step timeoutMs,
+      definition,
+      spec worker,
+      (spec secretNames sort collect: [:name :: String | spec keyVariables textOf: name]),
+      self stampOf: spec dotEnvPath,
+      passed keys sort collect: [:name | {name, passed at: name}],
+      tools,
+      digest
+    )
+    (Digest sha256: ((parts collect: [:p | p printString]) join: "\n")) asHex
+
+  /// What the programs run in, or nil if nobody can say. "" on this machine.
+  class toolsOf: spec :: RunSpec -> String | Nil =>
+    spec programs match: [
+      c :: ContainerPrograms -> [
+        box := c box
+        box isNil ifTrue: [nil] ifFalse: [box image]
+      ] value;
+      _ -> spec programs runsHere ifTrue: [""] ifFalse: [nil]
+    ]
+
+  class stampOf: path :: String | Nil -> String =>
+    path isNil ifTrue: [^""]
+    (File lastModified: path) match: [
+      Result ok: at -> at asString;
+      Result error: _ -> "none"
+    ]
+
+  /// Prints the digest of the refs, the settings and, with `isHere`, the programs.
+  class scriptWithPath: isHere :: Boolean -> String =>
+    lines := #(
+      CloneView commonScript,
+      CloneView environment,
+      "cd ""$out""",
+      "g() \{ git --git-dir ""$out/git"" ""$@""; }",
+      "g ls-files -v > files",
+      "if grep -q '^[a-zS]' files; then exit 3; fi",
+      "g for-each-ref --format='%(objectname) %(refname) %(symref)' > basis",
+      "g symbolic-ref --quiet HEAD >> basis || echo detached >> basis",
+      "if test -e git/theirs/config; then cat git/theirs/config >> basis; fi"
+    )
+    path := #(
+      "set -f; IFS=:",
+      "for dir in $PATH; do",
+      "  case ""$dir"" in /*) ;; *) exit 3;; esac",
+      "  echo ""$dir"" >> basis",
+      // A link that leads nowhere makes it fail, and says nothing.
+      "  ls -lnLi ""$dir"" >> basis 2> /dev/null || true",
+      "done"
+    )
+    all := isHere ifTrue: [lines ++ path] ifFalse: [lines]
+    all add: "g hash-object --no-filters basis" |> join: "\n"
+
+  /// Whether something was fetched into the clone since `start`, in seconds since 1970. Then what
+  /// the check compared with was that of the moment, and another run may get something newer.
+  class hasFetchedIn: clone :: String since: start :: Integer -> Boolean =>
+    (File lastModified: "{clone}/.git/FETCH_HEAD") match: [
+      Result ok: at :: DateTime -> at asTimestamp >= start;
+      Result error: _ -> false
+    ]

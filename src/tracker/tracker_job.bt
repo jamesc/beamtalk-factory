@@ -28,7 +28,7 @@ typed Actor subclass: TrackerJob
     issue := order issue ifNil: [^TrackerReport nothing: "the task has no issue"]
     (IssueProposal teamOf: issue) =:= team ifFalse: [
       ^TrackerReport
-        nothing: "{issue} is no issue of the team {team}, the only one that the operator allows"
+        nothing: "{issue} is not an issue of the team {team}, the only one that the operator allows"
     ]
     report := TrackerReport tracker: step tracker title issue: issue
     token := (SecretResolver resolve: step permission token) match: [
@@ -99,14 +99,14 @@ typed Actor subclass: TrackerJob
       ifTrue: [^here leaving: "it is marked as a duplicate of {other} already"]
     here without: "the issue is closed ({issue status name}), so nothing is changed there"
 
-  // --- Status, labels, duplicate ---
+  // --- Status, labels, priority, assignee, duplicate ---
   change: issue :: TrackedIssue
       as: order :: IssueOrder
       by: step :: TrackerStep
       token: token :: String
       report: report :: TrackerReport -> TrackerReport =>
     p := order proposal ifNil: [^report]
-    now := self labelsOf: issue as: p by: step token: token report: report
+    now := self write: p to: issue by: step token: token report: report
     other := p duplicateOf
     (other notNil and: [order isDuplicate])
       ifTrue: [self mark: issue duplicateOf: other by: step token: token report: now]
@@ -118,71 +118,53 @@ typed Actor subclass: TrackerJob
           ]
       ]
 
-  /// The status and the labels in one go. A name that the tracker doesn't have hinders no other.
-  labelsOf: issue :: TrackedIssue
-      as: p :: IssueProposal
+  /// The status, the labels, the priority and the assignee in one go.
+  write: p :: IssueProposal
+      to: issue :: TrackedIssue
+      by: step :: TrackerStep
+      token: token :: String
+      report: report :: TrackerReport -> TrackerReport =>
+    change := IssueChange of: p on: issue by: step token: token
+    here := report withLeft: report left ++ change left
+      |> withFailed: report failed ++ change failed
+    change isNothing ifTrue: [^here]
+    (step tracker change: issue by: change token: token) unwrap
+    self lookAgain: issue after: change by: step token: token report: here
+
+  /// A tracker can say yes and leave something out, so only what it has afterwards counts as
+  /// written. If that can't be read, it isn't written again for that, but said.
+  lookAgain: issue :: TrackedIssue
+      after: change :: IssueChange
       by: step :: TrackerStep
       token: token :: String
       report: report :: TrackerReport -> TrackerReport =>
     here := report
-    // A duplicate gets its status with that.
-    status := p duplicateOf isNil ifTrue: [issue statusNamed: (p status ifNil: [""])] ifFalse: [nil]
-    why := p duplicateOf isNil ifTrue: [self whyNoStatus: issue as: p] ifFalse: [nil]
-    why isNil ifFalse: [here := here without: why]
-    (status notNil and: [status id =:= issue status id])
-      ifTrue: [here := here leaving: "the status is {issue status name} already"]
-    next := (why isNil and: [status notNil and: [status id =/= issue status id]])
-      ifTrue: [status]
-      ifFalse: [nil]
-    starters := step starters
-    missing := p addLabels reject: [:name | issue has: name]
-    gone := issue labels
-      select: [:l :: TrackedLabel | p removeLabels anySatisfy: [:name | l isNamed: name]]
-    (missing ++ (gone collect: [:l :: TrackedLabel | l name])) do: [:name :: String |
-      starter := starters at: name lowercase ifAbsent: [nil]
-      starter isNil ifFalse: [
-        here := here without: "the label '{name}' starts tasks of the automation '{starter}', so only a person sets or removes it"
-      ]
+    found := self read: issue by: step token: token
+    now := found match: [
+      Result ok: after -> after;
+      Result error: e :: Exception -> [
+        here := here unsure: "whether {step tracker title} has all that was written, as it can't be read again: {e hint ifNil: [e message]}"
+        change on: issue
+      ] value
     ]
-    missing := missing reject: [:name :: String | starters includesKey: name lowercase]
-    gone := gone reject: [:l :: TrackedLabel | starters includesKey: l name lowercase]
-    ((missing isNotEmpty or: [gone isNotEmpty]) and: [self hasOtherLabels: issue than: p]) ifTrue: [
-      has := self listOf: (issue labels collect: [:l :: TrackedLabel | l name])
-      here := here without: "the labels are {has} now and were {self listOf: p seenLabels} when an agent looked. Someone has changed them, so they stay"
-      missing := #()
-      gone := #()
+    (change writtenOn: issue as: now) do: [:each |
+      {line, why} := each
+      here := why isNil ifTrue: [here with: line] ifFalse: [here without: why]
     ]
-    known := (step tracker labels: missing for: issue token: token) unwrap
-    missing do: [:name |
-      (known anySatisfy: [:l :: TrackedLabel | l isNamed: name])
-        ifFalse: [here := here without: "there is no label '{name}'"]
-    ]
-    (next isNil and: [known isEmpty and: [gone isEmpty]]) ifTrue: [^here]
-    (step tracker change: issue status: next add: known remove: gone token: token) unwrap
-    next isNil ifFalse: [here := here with: "the status: {issue status name} -> {next name}"]
-    known do: [:l :: TrackedLabel | here := here with: "the label '{l name}' added"]
-    gone do: [:l :: TrackedLabel | here := here with: "the label '{l name}' removed"]
     here
 
-  /// Why the status that `p` wants can't be set, or nil.
-  whyNoStatus: issue :: TrackedIssue as: p :: IssueProposal -> String | Nil =>
-    wanted := p status ifNil: [^nil]
-    (issue statusNamed: wanted) isNil ifTrue: [
-      names := (issue open collect: [:s :: TrackedStatus | s name]) join: ", "
-      ^"there is no status '{wanted}' that the service could set; there are {names}"
+  /// Tried again while the tracker is away.
+  read: issue :: TrackedIssue
+      by: step :: TrackerStep
+      token: token :: String -> Result(TrackedIssue, Exception) =>
+    ask := [step tracker issue: issue key mark: (PlanComment markOf: step task) token: token]
+    found := ask value
+    step waits do: [:ms |
+      (found isError and: [found error kind =:= #resource_error]) ifFalse: [^found]
+      Timer sleep: ms
+      found := ask value
     ]
-    now := issue status name
-    seen := p seenStatus ifNil: [now]
-    (#(seen lowercase, wanted lowercase) includes: now lowercase) ifTrue: [^nil]
-    "the status is {now} now and was {seen} when an agent looked. Someone has changed it, so it stays"
-
-  /// Whether the issue has other labels than the agent of `p` saw.
-  hasOtherLabels: issue :: TrackedIssue than: p :: IssueProposal -> Boolean =>
-    now := (issue labels collect: [:l :: TrackedLabel | l name lowercase]) asSet
-    now =/= (p seenLabels collect: [:name :: String | name lowercase]) asSet
-
-  listOf: names :: List(String) -> String =>
-    names isEmpty ifTrue: ["none"] ifFalse: [names join: ", "]
+    found
 
   mark: issue :: TrackedIssue
       duplicateOf: other :: String

@@ -25,8 +25,20 @@ typed Value subclass: MachineCheck
 
   class of: context :: DashboardContext -> MachineCheck =>
     config := ConfigData of: context
-    strange := [(DashboardData dispatcherOf: context) permissionProblems] on: Error do: [:_ | nil]
+    strange := self strangeIn: context
     self config: config strange: strange budget: (BudgetApi budgetOf: context)
+
+  /// Only what the service knows without asking anybody: the definition, the permissions, and
+  /// whether each key is set and each program is there. No command runs for it and nothing is sent,
+  /// so a page may show it.
+  class known: context :: DashboardContext -> MachineCheck =>
+    config := ConfigData of: context
+    made := self new: #{#config => config}
+    made withItems: (made known: (self strangeIn: context))
+
+  /// What is odd in the operator's permissions, or nil if that isn't known.
+  class strangeIn: context :: DashboardContext -> List(String) | Nil =>
+    [(DashboardData dispatcherOf: context) permissionProblems] on: ConcurrencyError do: [:_ | nil]
 
   /// `strange` is what is odd in the operator's permissions, or nil if that isn't known.
   class config: config :: ConfigData
@@ -46,13 +58,42 @@ typed Value subclass: MachineCheck
       Result error: why -> item withDetail: "whether there is a newer one isn't known: {why}"
     ]
 
+  class stepToInstall: program :: String -> String =>
+    ServerAdvice
+      terminal: "install {program}, or start the service from a terminal that finds it"
+      server: "install {program} where all users find it, such as /usr/local/bin"
+
+  /// Whether a stage goes on only once no review comment is open.
+  class waitsForReview: factory :: Factory -> Boolean =>
+    blueprint := factory blueprint
+    blueprint notNil and: [
+      blueprint allStages anySatisfy: [:s :: Stage |
+        verdicts := s result match: [
+          r :: StageResult -> r verdicts;
+          _ -> #()
+        ]
+        checks := #(s pullRequestCheck)
+          ++ (verdicts collect: [:v :: StageVerdict | v pullRequestCheck])
+        checks anySatisfy: [:c |
+          c match: [
+            p :: PullRequestCheck -> p waitFor includes: "review";
+            _ -> false
+          ]
+        ]
+      ]
+    ]
+
+  class aboutResolve: forge :: CodeForge -> String =>
+    "a stage waits until no review comment is open. You resolve each on {forge terms title} once an agent has dealt with it. With `resolve: true` in {AgentPermissions file} the service does that"
+
   isOk -> Boolean => self.items allSatisfy: [:i :: MachineItem | i isOk]
 
   asJson -> Dictionary =>
     self.config redaction maskAll: #{
       "ok" => self isOk,
       "items" => (self.items collect: [:i :: MachineItem | i asJson]),
-      "steps" => self steps
+      "steps" => self steps,
+      "limits" => self.config limits
     }
 
   /// What a person can enter for what is missing, in the order in which it is best done.
@@ -88,6 +129,13 @@ typed Value subclass: MachineCheck
     todos unique ++ export ++ restart
 
   // --- The list ---
+  known: strange :: List(String) | Nil -> List(MachineItem) =>
+    settings := self.config settings
+    factory := self.config factory
+    first := self definition ++ (self permissions: strange)
+    (settings isNil or: [factory isNil]) ifTrue: [^first]
+    first ++ (self keysOf: factory with: settings) ++ (self programsOf: factory with: settings)
+
   look: strange :: List(String) | Nil -> List(MachineItem) =>
     settings := self.config settings
     factory := self.config factory
@@ -100,7 +148,7 @@ typed Value subclass: MachineCheck
       ++ (self trackerOf: factory with: settings) ++ (self needsOf: factory with: settings)
       ++ (self containersOf: settings)
     known ++ (self refusedAmong: agents) ++ (MachineLook all: asked)
-      ++ (self budgets: settings of: factory)
+      ++ (PageScripts items: settings) ++ (self budgets: settings of: factory)
 
   /// What tasks may use and have used. Nothing here is missing: without a limit any number is
   /// fine, and after it the tasks go on by themselves.
@@ -108,6 +156,7 @@ typed Value subclass: MachineCheck
     limit := Task lowerOf: settings taskTokens and: factory tokens
     task := MachineItem in: "budget" name: "one task" use: ""
       |> withSays: (limit isNil ifTrue: ["no limit"] ifFalse: ["{TokenCount short: limit} tokens"])
+      |> withDetail: (self silentIn: factory with: settings)
     self.budget match: [
       Result error: why ->
         #(
@@ -124,6 +173,15 @@ typed Value subclass: MachineCheck
             |> withSays: (budget textOver: FactoryBudget weekHours)
         )
     ]
+
+  /// The workers that no token limit holds, or nil.
+  silentIn: factory :: Factory with: settings :: FactorySettings -> String | Nil =>
+    silent := (MissingNeeds workersOf: factory) select: [:w :: Worker |
+      BackendUsage isSilent: (WorkerRun harnessOf: w settings settings: settings) type
+    ]
+    silent isEmpty ifTrue: [^nil]
+    names := self workersIn: (silent collect: [:w :: Worker | w name])
+    "GitLab Duo doesn't say how many tokens it uses, so {names} can't fill a limit. If other agents use one up, its next step waits too"
 
   definition -> List(MachineItem) =>
     report := self.config report
@@ -166,7 +224,7 @@ typed Value subclass: MachineCheck
     #(
       item
         unknown: "not known"
-        because: "an earlier build read the definition; it is read again within seconds"
+        because: "an earlier build read the definition; the service reads it again within seconds"
     )
 
   nameOf: factory :: Factory -> String =>
@@ -236,10 +294,7 @@ typed Value subclass: MachineCheck
       item := MachineItem in: "programs" name: name use: (uses join: ", ")
       (MissingNeeds isThere: name)
         ifTrue: [item]
-        ifFalse: [
-          item missing: "not found"
-            |> withTodo: "install {name}, or start the service from a terminal that finds it"
-        ]
+        ifFalse: [item missing: "not found" |> withTodo: (MachineCheck stepToInstall: name)]
     ]
 
   // --- The agents ---
@@ -313,9 +368,17 @@ typed Value subclass: MachineCheck
       #yes -> item withSays: "signed in";
       #no -> item missing: "not signed in" |> withTodo: (AgentSignIn stepFor: q spec harnessType);
       #unknown ->
-        item
-          unknown: "not known"
-          because: "`{q name} {q words join: " "}` gave no answer that the factory understands"
+        (AgentSignIn canAsk: q spec harnessType)
+          ifTrue: [
+            item
+              unknown: "not known"
+              because: "`{q name} {q words join: " "}` gave an unexpected answer"
+          ]
+          ifFalse: [
+            item
+              unknown: "not known"
+              because: "GitLab Duo can't be asked. If nobody is signed in, {AgentSignIn stepFor: q spec harnessType}"
+          ]
     ]
 
   // --- The code host ---
@@ -324,6 +387,7 @@ typed Value subclass: MachineCheck
     pushers := (MissingNeeds workersOf: factory)
       select: [:w :: Worker | PushStep isHarness: w settings harness]
     specs := pushers flatMap: [:w :: Worker | WorkerRun specsOf: w in: factory]
+    waits := MachineCheck waitsForReview: factory
     names :: List(String) := #()
     specs flatMap: [:r :: RepositorySpec |
       name := RepositoryName of: r
@@ -336,6 +400,9 @@ typed Value subclass: MachineCheck
         ifTrue: [#()]
         ifFalse: [
           item := MachineItem in: "push" name: name use: "with {entry token}"
+          note := (waits and: [entry resolve not])
+            ifTrue: [MachineCheck aboutResolve: forge]
+            ifFalse: [nil]
           #(
             {
               item,
@@ -346,19 +413,22 @@ typed Value subclass: MachineCheck
                   variable: entry token
                   token: token
                   forge: forge
+                  note: note
               ]
             }
           )
         ]
     ]
 
+  /// `note` is for one that may push.
   push: item :: MachineItem
       at: path :: String
       variable: variable :: String
       token: token :: String
-      forge: forge :: CodeForge -> MachineItem =>
+      forge: forge :: CodeForge
+      note: note :: String | Nil -> MachineItem =>
     (forge whyNoPushTo: path token: token) match: [
-      Result ok: nil -> item withSays: "may push";
+      Result ok: nil -> item withSays: "may push" |> withDetail: note;
       Result ok: why ->
         item missing: "may not push"
           |> withDetail: why
@@ -372,10 +442,13 @@ typed Value subclass: MachineCheck
   trackerOf: factory :: Factory
       with: settings :: FactorySettings -> List(Tuple(MachineItem, Block(MachineItem))) =>
     entry := settings permissions tracker
-    writes := (MissingNeeds workersOf: factory)
-      anySatisfy: [:w :: Worker | TrackerStep isHarness: w settings harness]
+    writes := (IssueSteps isIn: factory blueprint) or: [
+      (MissingNeeds workersOf: factory)
+        anySatisfy: [:w :: Worker | TrackerStep isHarness: w settings harness]
+    ]
     reads := (MissingNeeds labelTokenIn: factory by: settings permissions) isNotEmpty
-    (entry isNil or: [(writes or: [reads]) not]) ifTrue: [^#()]
+    looks := reads or: [TrackerStep checksIssuesIn: factory]
+    (entry isNil or: [(writes or: [looks]) not]) ifTrue: [^#()]
     token := (SecretResolver resolve: entry token) valueOr: ""
     token isEmpty ifTrue: [^#()]
     tracker := settings tracker
@@ -385,6 +458,30 @@ typed Value subclass: MachineCheck
       use: "with {entry token}"
     #({item, [self tracker: tracker item: item entry: entry token: token]})
 
+  /// Whether the person whom the service assigns issues to is there.
+  person: tracker :: IssueTracker
+      item: item :: MachineItem
+      entry: entry :: TrackerPermission
+      token: token :: String
+      detail: detail :: String -> MachineItem =>
+    fine := item withSays: "can be read"
+    who := entry assignee ifNil: [^fine withDetail: detail]
+    (tracker person: who token: token) match: [
+      Result ok: person ->
+        fine withDetail: "it assigns an issue that nobody has to {person name}; {detail}";
+      Result error: e -> [
+        why := e hint ifNil: [e message]
+        e kind =:= #resource_error
+          ifTrue: [item unknown: "not known" because: why]
+          ifFalse: [
+            item missing: "can't assign issues"
+              |> withDetail: why
+              |> withTodo: "correct 'assignee' under 'issues' in {AgentPermissions file}"
+              |> withRestarts: true
+          ]
+      ] value
+    ]
+
   /// It only reads. Whether the token may write as well, nothing can tell but a write.
   tracker: tracker :: IssueTracker
       item: item :: MachineItem
@@ -393,8 +490,8 @@ typed Value subclass: MachineCheck
     (tracker statusesOf: entry team token: token) match: [
       Result ok: found -> [
         names := (found collect: [:s :: TrackedStatus | s name]) join: ", "
-        item withSays: "can be read"
-          |> withDetail: "the service can set the status to {names}; whether the key may write shows only when a task does"
+        detail := "the service can set the status to {names}; whether the key may write shows only when a task does"
+        self person: tracker item: item entry: entry token: token detail: detail
       ] value;
       Result error: e -> [
         why := e hint ifNil: [e message]
@@ -456,7 +553,7 @@ typed Value subclass: MachineCheck
     ]
     (need isAllowedBy: settings permissions) ifFalse: [
       ^item missing: "not allowed"
-        |> withDetail: "the service may not run it, so it isn't known whether all is there"
+        |> withDetail: "the service may not run it, so it isn't known whether anything is missing"
         |> withTodo: "add `{need command}` to the 'commands' of worker '{need workers first}' (level 'commands' or 'read') in {settings permissionsPath ifNil: [AgentPermissions file]}"
         |> withRestarts: true
     ]
@@ -469,4 +566,4 @@ typed Value subclass: MachineCheck
       ifFalse: [said last trim take: 300]
     item missing: "failed"
       |> withDetail: (stopped ifNil: [last])
-      |> withTodo: (need fix ifNil: ["see to what `{need command}` says"])
+      |> withTodo: (need fix ifNil: ["fix what `{need command}` reports"])

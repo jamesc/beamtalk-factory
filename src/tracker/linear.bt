@@ -15,12 +15,19 @@ typed Value subclass: Linear
 
   // --- Reading ---
   class issueQuery -> String =>
-    "query Issue($id: String!, $mark: ID!) \{ issue(id: $id) \{ id identifier url state \{ id name type }\n      team \{ states(first: 100) \{ nodes \{ id name type } } }\n      labels(first: 100) \{ nodes \{ id name } }\n      relations(first: 100) \{ nodes \{ type relatedIssue \{ identifier } } }\n      comments(first: 1, filter: \{ id: \{ eq: $mark } }) \{ nodes \{ id url body } } } }"
+    "query Issue($id: String!, $mark: ID!) \{ issue(id: $id) \{ id identifier url priority assignee \{ name } state \{ id name type }\n      team \{ states(first: 100) \{ nodes \{ id name type } } }\n      labels(first: 100) \{ nodes \{ id name parent \{ name } } }\n      relations(first: 100) \{ nodes \{ type relatedIssue \{ identifier } } }\n      comments(first: 1, filter: \{ id: \{ eq: $mark } }) \{ nodes \{ id url body } } } }"
+
+  /// Two are enough to see that a name isn't clear.
+  class personQuery -> String =>
+    "query Person($who: String!) \{ users(first: 2, filter: \{ active: \{ eq: true }\n      or: [\{ email: \{ eqIgnoreCase: $who } }, \{ name: \{ eqIgnoreCase: $who } }, \{ displayName: \{ eqIgnoreCase: $who } }] }) \{\n        nodes \{ id name } } }"
+
+  /// Linear has them as the numbers from 1 on, and 0 for none.
+  class priorities -> List(String) => #("Urgent", "High", "Medium", "Low")
 
   /// Those of the issue's team and of the whole workspace. A label that holds others can't be
   /// given.
   class labelsQuery -> String =>
-    "query Labels($id: String!, $filter: IssueLabelFilter!) \{ issue(id: $id) \{ team \{ key } }\n      issueLabels(first: 250, filter: $filter) \{ nodes \{ id name team \{ key } } } }"
+    "query Labels($id: String!, $filter: IssueLabelFilter!) \{ issue(id: $id) \{ team \{ key } }\n      issueLabels(first: 250, filter: $filter) \{ nodes \{ id name parent \{ name } team \{ key } } } }"
 
   class teamQuery -> String =>
     "query Team($key: String!) \{ teams(first: 1, filter: \{ key: \{ eq: $key } }) \{ nodes \{\n      key states(first: 100) \{ nodes \{ id name type } } } } }"
@@ -46,6 +53,8 @@ typed Value subclass: Linear
   mostLabelled -> Integer => Linear mostLabelled
 
   title -> String => "Linear"
+
+  priorities -> List(String) => Linear priorities
 
   statusesOf: team :: String token: token :: String -> Result(List(TrackedStatus), Exception) =>
     answer := self ask: Linear teamQuery with: #{"key" => team} token: token
@@ -108,6 +117,8 @@ typed Value subclass: Linear
         #isClosed => (Linear closedKinds includes: (self kindOf: state)),
         #open => (self openIn: states),
         #labels => ((self nodes: "labels" in: d) collect: [:l :: Dictionary | self labelFrom: l]),
+        #priority => (self priorityIn: d),
+        #assignee => (self assigneeIn: d),
         #duplicateOf => (relations
           collect: [:r :: Dictionary | (r at: "relatedIssue") at: "identifier"]
         ),
@@ -115,6 +126,43 @@ typed Value subclass: Linear
       }
       )
     ] on: Error do: [:_ | self unreadable]
+
+  /// A number that Linear adds later is one that is set all the same.
+  priorityIn: d :: Dictionary(String, Dynamic) -> String | Nil =>
+    (d at: "priority") match: [
+      n :: Number -> [
+        n == 0 ifTrue: [^nil]
+        names := Linear priorities
+        (1 to: names size) do: [:i | n == i ifTrue: [^names at: i]]
+        "{n}"
+      ] value;
+      _ -> self unreadable unwrap
+    ]
+
+  assigneeIn: d :: Dictionary(String, Dynamic) -> String | Nil =>
+    (d at: "assignee") match: [
+      _ :: Nil -> nil;
+      person -> self nameOf: person
+    ]
+
+  person: who :: String token: token :: String -> Result(TrackedPerson, Exception) =>
+    (self ask: Linear personQuery with: #{"who" => who} token: token) match: [
+      Result error: e -> Result error: e;
+      Result ok: data -> [
+        (self in: data at: #("users", "nodes")) match: [
+          #(one) -> Result ok: (TrackedPerson id: (self idOf: one) name: (self nameOf: one));
+          #() ->
+            self
+              failed: #argument_error
+              because: "Linear has no active member with the mail address or name '{who}' that this token can see";
+          _ :: List ->
+            self
+              failed: #argument_error
+              because: "Linear has more than one member '{who}', so the mail address is needed";
+          _ -> self unreadable
+        ]
+      ] on: Error do: [:_ | self unreadable]
+    ]
 
   textOf: key :: String
       without: mark :: String
@@ -177,7 +225,12 @@ typed Value subclass: Linear
     TrackedStatus id: (self idOf: d) name: (self nameOf: d)
 
   labelFrom: d :: JsonValue -> TrackedLabel =>
-    TrackedLabel id: (self idOf: d) name: (self nameOf: d)
+    base := TrackedLabel id: (self idOf: d) name: (self nameOf: d)
+    // Only a label of a group has a parent.
+    (self in: d at: #("parent", "name")) match: [
+      group :: String -> base withGroup: group;
+      _ -> base
+    ]
 
   idOf: d :: JsonValue -> String =>
     d match: [
@@ -216,6 +269,36 @@ typed Value subclass: Linear
         _ -> self unreadable
       ];
       Result error: e -> Result error: e
+    ]
+
+  labelsOfGroups: names :: List(String)
+      for: issue :: TrackedIssue
+      token: token :: String -> Result(List(TrackedLabel), Exception) =>
+    names isEmpty ifTrue: [^Result ok: #()]
+    filter := #{
+      "isGroup" => #{"eq" => false},
+      "or" => (names collect: [:name | #{"parent" => #{"name" => #{"eqIgnoreCase" => name}}}])
+    }
+    answer := self
+      ask: Linear labelsQuery
+      with: #{"id" => issue id, "filter" => filter}
+      token: token
+    answer match: [
+      Result error: e -> Result error: e;
+      Result ok: data -> [
+        team := self in: data at: #("issue", "team", "key")
+        found := (self nodes: "issueLabels" in: data)
+          select: [:l :: Dictionary | #(team, nil) includes: (self in: l at: #("team", "key"))]
+        // One of the team wins over one of the workspace, as in `choose:among:team:`.
+        own := found select: [:l :: Dictionary | (self in: l at: #("team", "key")) =:= team]
+        all :: List(TrackedLabel) := #()
+        own ++ found do: [:l :: Dictionary |
+          label := self labelFrom: l
+          (all anySatisfy: [:o :: TrackedLabel | o isNamed: label name])
+            ifFalse: [all := all add: label]
+        ]
+        Result ok: all
+      ] on: Error do: [:_ | self unreadable]
     ]
 
   /// A label of the team wins over one of the workspace.
@@ -363,11 +446,17 @@ typed Value subclass: Linear
 
   // --- Writing ---
   change: issue :: TrackedIssue
-      status: status :: TrackedStatus | Nil
-      add: add :: List(TrackedLabel)
-      remove: remove :: List(TrackedLabel)
+      by: change :: IssueChange
       token: token :: String -> Result(Boolean, Exception) =>
     input :: Dictionary := #{}
+    status := change status
+    add := change add
+    remove := change remove
+    priority := change priority
+    person := change assignee
+    priority isNil
+      ifFalse: [input := input at: "priority" put: (Linear priorities indexOf: priority)]
+    person isNil ifFalse: [input := input at: "assigneeId" put: person id]
     status isNil ifFalse: [input := input at: "stateId" put: status id]
     add isEmpty
       ifFalse: [input := input at: "addedLabelIds" put: (add collect: [:l :: TrackedLabel | l id])]
@@ -441,14 +530,10 @@ typed Value subclass: Linear
 
   /// What is at `path`, or nil.
   in: data :: Object at: path :: List(String) -> Dynamic =>
-    path
-      inject: data
-      into: [:here :: Object :key :: String |
-        here match: [
-          d :: Dictionary -> d at: key ifAbsent: [nil];
-          _ -> nil
-        ]
-      ]
+    data match: [
+      d :: Dictionary -> d atPath: path ifAbsent: [nil];
+      _ -> nil
+    ]
 
   // --- One request ---
 
@@ -535,7 +620,7 @@ typed Value subclass: Linear
     ((codes includes: "authentication error") or: [status =:= 401]) ifTrue: [
       ^self
         failed: #argument_error
-        because: "Linear doesn't accept the token: it is wrong, has expired or was taken back"
+        because: "Linear doesn't accept the token: it is wrong, has expired or was revoked"
     ]
     (status >= 500 or: [codes includes: "internal server error"]) ifTrue: [
       ^self failed: #resource_error because: "Linear has a fault of its own (status {status})"

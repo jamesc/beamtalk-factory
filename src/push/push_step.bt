@@ -28,94 +28,129 @@ typed Value subclass: PushStep
   field: checks :: List(CheckResult) = #()
   /// The address of the plan in the issue tracker, or nil.
   field: plan :: String | Nil = nil
+  /// The files of the plan that a person has approved. `asksFor` doesn't count for them.
+  field: planned :: List(String) = #()
+  /// For a task that an automation started.
+  field: rules :: PushRules | Nil = nil
+  /// Where the service keeps what definitions import.
+  field: importsDir :: String = ""
+  /// What of that a definition may still have.
+  field: limits :: AgentPermissions = AgentPermissions new
+  /// How the title of a new pull request has to look, if the definition says so.
+  field: titles :: TitleRule | Nil = nil
 
   class harness -> String => "factory-push"
 
   class isHarness: harness :: Harness | Nil -> Boolean =>
     harness notNil and: [harness type =:= self harness]
 
+  /// The files of an approved plan that need no other yes at the push. With several repositories
+  /// the path in a plan doesn't say in which of them the file is, so there are none.
+  class planned: files :: List(String) in: factory :: Factory | Nil -> List(String) =>
+    factory match: [
+      f :: Factory -> f repositories size =:= 1 ifTrue: [files] ifFalse: [#()];
+      _ -> #()
+    ]
+
   /// The step of `worker` in `task`; nil if that worker is an agent or is not there.
   class of: worker :: String
       in: factory :: Factory | Nil
       task: task :: String
       settings: settings :: FactorySettings -> Result(PushStep, String) | Nil =>
-    found := factory isNil ifTrue: [nil] ifFalse: [factory worker: worker]
-    (factory isNil or: [found isNil]) ifTrue: [^nil]
-    (self isHarness: found settings harness) ifFalse: [^nil]
-    problem := self
-      problemWith: found
+    factory isNil ifTrue: [^nil]
+    known := ServiceStep
+      worker: worker
       in: factory
-      permissions: settings permissions
-      forges: settings forges
-    problem isNil ifFalse: [^Result error: "worker '{worker}': {problem}"]
-    given := (WorkerRun secretsDeclaredIn: factory)
-      select: [:name | settings permissions tokenNames includes: name]
-    given isEmpty ifFalse: [^Result error: (FactoryCheck tokenRefusal: given first)]
-    repository := (WorkerRun specsOf: found in: factory) first
-    permission := settings permissions pushTo: (RepositoryName of: repository)
-    forge := settings forges at: (RepositoryName hostOf: repository)
-    // `problemWith:` has looked at both already.
-    (permission isNil or: [forge isNil])
-      ifTrue: [^Result error: "agent '{worker}' can't push to {RepositoryName of: repository}"]
-    runner := LocalRunner new: #{#root => settings workspacesDir}
-    Result ok: (PushStep new: #{
-      #worker => worker,
-      #repository => (RepositoryName pathOf: repository),
-      #directory => (runner repositoryName: #{"name" => repository name} url: ""),
-      #permission => permission,
-      #forge => forge,
-      #task => task,
-      #workspacesDir => settings workspacesDir,
-      #pushDir => settings pushDir,
-      #secretNames => (WorkerRun secretsToMaskIn: factory settings: settings)
-        ++ #(RunSpec claudeToken),
-      #written => (SecretEnv from: (WorkerRun secretsWrittenIn: factory))
-    }
-    )
+      settings: settings
+      harness: self harness
+      unless: [:w :: Worker |
+        self problemWith: w in: factory permissions: settings permissions forges: settings forges
+      ]
+    known isNil ifTrue: [^nil]
+    known andThen: [:found :: Worker |
+      repository := (WorkerRun specsOf: found in: factory) first
+      permission := settings permissions pushTo: (RepositoryName of: repository)
+      forge := settings forges at: (RepositoryName hostOf: repository)
+      // `problemWith:` has looked at both already.
+      (permission isNil or: [forge isNil])
+        ifTrue: [^Result error: "agent '{worker}' can't push to {RepositoryName of: repository}"]
+      runner := LocalRunner new: #{#root => settings workspacesDir}
+      Result ok: (PushStep new: #{
+        #worker => worker,
+        #repository => (RepositoryName pathOf: repository),
+        #directory => (runner repositoryName: #{"name" => repository name} url: ""),
+        #permission => permission,
+        #forge => forge,
+        #task => task,
+        #workspacesDir => settings workspacesDir,
+        #pushDir => settings pushDir,
+        #importsDir => settings importsDir,
+        #limits => settings permissions,
+        #secretNames => (WorkerRun secretsToMaskIn: factory settings: settings)
+          ++ #(RunSpec claudeToken),
+        #written => (SecretEnv from: (WorkerRun secretsWrittenIn: factory))
+      }
+      )
+    ]
+
+  /// Those of all `workers` that stand for the service, one for each repository.
+  class allOf: workers :: List(String)
+      in: factory :: Factory | Nil
+      task: task :: String
+      settings: settings :: FactorySettings -> Result(List(PushStep), String) =>
+    steps :: List(PushStep) := #()
+    workers do: [:name :: String |
+      (self of: name in: factory task: task settings: settings) match: [
+        Result ok: step -> [
+          isNew := (steps anySatisfy: [:s :: PushStep | s repository =:= step repository]) not
+          isNew ifTrue: [steps := steps add: step]
+        ] value;
+        Result error: why -> ^Result error: why;
+        _ -> nil
+      ]
+    ]
+    Result ok: steps
 
   /// `{worker, why}` for each worker that can't push.
   class problemsIn: factory :: Factory
       permissions: permissions :: AgentPermissions
       forges: forges :: CodeForges -> List(Tuple(Worker, String)) =>
-    pushers := factory workers select: [:w :: Worker | self isHarness: w settings harness]
-    pushers flatMap: [:w :: Worker |
-      why := self problemWith: w in: factory permissions: permissions forges: forges
-      why isNil ifTrue: [#()] ifFalse: [#({w, why})]
-    ]
+    ServiceStep
+      problemsIn: factory
+      harness: self harness
+      unless: [:w :: Worker |
+        self problemWith: w in: factory permissions: permissions forges: forges
+      ]
 
   class problemWith: worker :: Worker
       in: factory :: Factory
       permissions: permissions :: AgentPermissions
       forges: forges :: CodeForges -> String | Nil =>
-    name := worker name
-    ((self leadersIn: factory) includes: name) ifTrue: [
-      ^"{self harness} is no agent, so its worker can't lead a blueprint or a stage with stages, or do a task by itself"
-    ]
-    (factory automations anySatisfy: [:a :: Automation | a worker =:= name])
-      ifTrue: [^"{self harness} is no agent, so an automation can't start its worker"]
+    leads := ServiceStep leads: worker in: factory harness: self harness
+    leads isNil ifFalse: [^leads]
+    (factory automations anySatisfy: [:a :: Automation | a worker =:= worker name])
+      ifTrue: [^"{self harness} is not an agent, so an automation can't start its worker"]
+    self problemWith: worker in: factory permissions: permissions forges: forges as: self harness
+
+  /// Why the service doesn't reach the repository of `worker`, which stands for it with `harness`.
+  class problemWith: worker :: Worker
+      in: factory :: Factory
+      permissions: permissions :: AgentPermissions
+      forges: forges :: CodeForges
+      as: harness :: String -> String | Nil =>
     targets := WorkerRun specsOf: worker in: factory
-    targets size =:= 1 ifFalse: [
-      ^"{self harness} pushes to exactly one repository; name it in the worker's requiredRepos"
-    ]
+    targets size =:= 1
+      ifFalse: [^"{harness} needs exactly one repository; name it in the worker's requiredRepos"]
     repository := targets first
     (forges at: (RepositoryName hostOf: repository)) isNil ifTrue: [
-      ^"{self harness} can only push to {forges hosts join: ", "}; another server with GitLab needs an entry under 'codeForges' in {AgentPermissions file}"
+      ^"{harness} can only work with {forges hosts join: ", "}; another server with GitLab needs an entry under 'codeForges' in {AgentPermissions file}"
     ]
     full := RepositoryName of: repository
     permission := permissions pushTo: full
     permission isNil ifTrue: [
-      ^"{self harness} needs the operator's permission: an entry '{full}' under 'push' in {AgentPermissions file}, read when the service starts"
+      ^"{harness} needs the operator's permission: an entry '{full}' under 'push' in {AgentPermissions file}, read when the service starts"
     ]
     nil
-
-  class leadersIn: factory :: Factory -> List(String) =>
-    blueprint := factory blueprint
-    blueprint isNil ifTrue: [^#(factory foreman)]
-    nested := blueprint allStages flatMap: [:s :: Stage |
-      inner := s scope
-      inner isNil ifTrue: [#()] ifFalse: [#(inner worker)]
-    ]
-    #(factory foreman, blueprint worker) ++ nested
 
   /// It goes into the text of the pull request, so only what is plainly an address.
   planAddress -> String =>
@@ -126,6 +161,50 @@ typed Value subclass: PushStep
 
   /// The repository as the permissions and the pages name it.
   place -> String => self.forge terms nameOf: self.repository
+
+  /// Whether a person is asked before each push.
+  asks -> Boolean =>
+    self.rules match: [
+      r :: PushRules -> r ask ifNil: [self.permission ask];
+      _ -> self.permission ask
+    ]
+
+  /// Each `PathPattern` for which a person is asked, if not before each push.
+  asksFor -> List(String) =>
+    self.rules match: [
+      r :: PushRules ->
+        r ask isNil ifTrue: [self.permission askFor] ifFalse: [self.permission definitions];
+      _ -> self.permission askFor
+    ]
+
+  /// Why the commits of `offer` have to go back to the agent, or nil.
+  problemWithFilesOf: offer :: PushOffer -> String | Nil =>
+    self.rules match: [
+      r :: PushRules -> (r problemWith: offer) ifNil: [r problemWithTextOf: offer];
+      _ -> nil
+    ]
+
+  /// Whether `compared:in:` looks at anything.
+  compares -> Boolean =>
+    self.rules match: [
+      r :: PushRules -> r compares;
+      _ -> false
+    ]
+
+  /// `offer` with what it changes in the definition of a factory, if an automation has made it that
+  /// may only change some paths.
+  compared: offer :: PushOffer in: clone :: PushClone -> PushOffer =>
+    rules := self.rules
+    (rules isNil or: [self compares not]) ifTrue: [^offer]
+    imports := ImportAnswers new: #{
+      #cache => (ImportCache at: self.importsDir),
+      #permissions => self.limits
+    }
+    look := PushedDefinition new: #{#clone => clone, #rules => rules, #imports => imports}
+    (look changeBy: offer) match: [
+      change :: DefinitionChange -> offer withChange: change;
+      _ -> offer
+    ]
 
   /// Where the service's own clones for this task are.
   root -> String => "{self.pushDir}/{self.task}"
@@ -145,10 +224,11 @@ typed Value subclass: PushStep
       secrets: (self maskWith: token)
       limits: PushLimits new
       |> withTerms: self.forge terms
+      |> withTitles: self.titles
 
   /// Masks the secrets that this service knows, in what an agent or others wrote.
   maskWith: token :: String -> LocalRunner =>
-    values := self.written values at: self.permission token put: token
+    values := (self.written values merge: PhoneKey toMask) at: self.permission token put: token
     self.secretNames do: [:name |
       (SecretResolver resolve: name) match: [
         Result ok: value -> values := values at: name put: value;

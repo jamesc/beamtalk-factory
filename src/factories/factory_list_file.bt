@@ -1,0 +1,332 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// FactoryListFile — reads the factories of a service from the operator's list:
+///
+/// ```yaml
+/// factories:
+///   shelf:
+///     definition: /srv/shelf
+///     path: factory
+///     permissions: shelf.yaml
+///   crate:
+///     definition: ./crate
+///     path: factory
+///     permissions: [packages.yaml, crate.yaml]
+///     formerly: box
+/// olderTasks: shelf
+/// ```
+///
+/// `definition` is a folder, and `path` the one with `factory.yaml` in it. A path that doesn't
+/// begin with `/` starts at the folder of the list. In a list of permissions files each key of a
+/// later file takes the place of the whole key of an earlier one.
+///
+/// The list has to lie where the permissions do, and is checked in the same way. What one factory
+/// may do can depend on another here:
+///
+/// - A repository is below `push` of one factory only. Otherwise the stricter of two files would
+///   mean nothing.
+/// - No key of a factory is in the variable of a token of any other.
+/// - Without `keys` or `reads` a definition may have none.
+/// - A push that changes the definition of any factory is always asked about.
+///
+/// A folder without a definition is no problem here, as it stops only that factory.
+typed Object subclass: FactoryListFile
+
+  /// What the design has and this build can't do yet. To pass over one could be to pass over a
+  /// limit.
+  class later -> List(String) => #("follow", "issues", "limits")
+
+  /// The list in `path`, or every problem with it and the files that it names. `data` is the data
+  /// folder of the service.
+  class read: path :: String data: data :: String -> Result(FactoryList, List(String)) =>
+    file := (File absolutePath: path) unwrap
+    (File isFile: file) ifFalse: [^Result error: #("there is no file {file}")]
+    places := #{self dataPlace => data}
+    (PermissionsFile textOf: file outside: places) match: [
+      Result error: found -> Result error: found;
+      Result ok: text -> (YamlFile parse: text path: "list" lineOffset: 0 allowEmpty: false
+      ) match: [
+        Result error: errors -> Result error: (errors collect: [:e :: LoadError | self lineFor: e]);
+        Result ok: map -> self from: map at: file data: data
+      ]
+    ]
+
+  class dataPlace -> String => "FACTORY_DATA, where the agents work"
+
+  class lineFor: e :: LoadError -> String =>
+    what := e kind match: [
+      #duplicate_key -> "a key occurs twice";
+      #not_a_mapping -> "it must have the key 'factories'";
+      #multiple_documents -> "it must be one YAML document";
+      _ -> "it is not valid YAML"
+    ]
+    e line isNil ifTrue: [what] ifFalse: ["line {e line}: {what}"]
+
+  class from: map :: Dictionary
+      at: file :: String
+      data: data :: String -> Result(FactoryList, List(String)) =>
+    problems := (map includesKey: "trackers") ifTrue: [#(self notYet: "trackers")] ifFalse: [#()]
+    problems := problems
+      ++ (PermissionsFile
+        strangeKeysIn: (map removeKey: "trackers")
+        known: #("factories", "olderTasks")
+        at: "the list"
+      )
+    given := (map at: "factories" ifAbsent: [nil]) match: [
+      d :: Dictionary -> d;
+      _ -> #{}
+    ]
+    given isEmpty ifTrue: [
+      ^Result error: (problems
+        add: "'factories' must have an entry for each factory, with its name as the key"
+      )
+    ]
+    entries :: List(FactoryEntry) := #()
+    folder := TruePath parentOf: file
+    keys := given keys asList
+    names := (keys select: [:key | self isName: key]) sort
+    names size =:= keys size ifFalse: [
+      problems := problems add: "the name of a factory can only have small letters, digits and hyphens, at most 40, and begins with a letter or digit"
+    ]
+    // Every folder has to be known before a file is read, as it may not lie in any.
+    drafts :: List(Tuple(String, String)) := #()
+    places := #{self dataPlace => data}
+    names do: [:name :: String |
+      (self place: (given at: name) of: name in: folder data: data) match: [
+        Result ok: found -> [
+          {whole, root} := found
+          drafts := drafts add: {name, root}
+          places := places at: "the definition of {name}" put: whole
+        ] value;
+        Result error: found -> problems := problems ++ found
+      ]
+    ]
+    inside := places keys asList sort select: [:what :: String |
+      what =/= self dataPlace and: [TruePath is: file in: (places at: what)]
+    ]
+    problems := problems
+      ++ (inside collect: [:what :: String |
+        "the list is inside {what}; keep it where neither a repository nor an agent can change it"
+      ]
+      )
+    drafts do: [:draft |
+      {name, root} := draft
+      (self entry: name from: (given at: name) root: root in: folder outside: places) match: [
+        Result ok: entry -> entries := entries add: entry;
+        Result error: found -> problems := problems ++ found
+      ]
+    ]
+    older :: String | Nil := nil
+    (map includesKey: "olderTasks") ifTrue: [
+      (map at: "olderTasks") match: [
+        s :: String -> older := (names includes: s) ifTrue: [s] ifFalse: [nil];
+        _ -> nil
+      ]
+      older isNil
+        ifTrue: [problems := problems add: "'olderTasks' must be the name of a factory on the list"]
+    ]
+    problems := problems ++ (self problemsOfNames: entries) ++ (self problemsBetween: entries)
+    problems isEmpty ifFalse: [^Result error: problems]
+    Result ok: (FactoryList new: #{
+      #entries => (self guarded: entries with: given),
+      #olderTasks => older,
+      #path => file
+    }
+    )
+
+  /// Such a name fits into a command, an address and the name of a file.
+  class isName: name :: Object -> Boolean =>
+    name match: [
+      s :: String -> s matchesRegex: "^[a-z0-9][a-z0-9-]\{0,39}\\z";
+      _ -> false
+    ]
+
+  class notYet: key :: String -> String =>
+    "'{key}' isn't possible yet; take it out"
+
+  /// `{folder of definition, root}`.
+  class place: given :: Object
+      of: name :: String
+      in: folder :: String
+      data: data :: String -> Result(Tuple(String, String), List(String)) =>
+    map := given match: [
+      d :: Dictionary -> d;
+      _ ->
+        ^Result error: #(
+          "{name} must be a map with the keys 'definition', 'path' and 'permissions'"
+        )
+    ]
+    problems := (self later select: [:key | map includesKey: key])
+      collect: [:key :: String | "{name}: {self notYet: key}"]
+    known := #("definition", "path", "permissions", "formerly")
+    problems := problems ++ (PermissionsFile strangeKeysIn: map known: known ++ self later at: name)
+    whole := (map at: "definition" ifAbsent: [nil]) match: [
+      s :: String ->
+        ((s startsWith: "/") or: [s startsWith: "./"])
+          ifTrue: [self path: s in: folder]
+          ifFalse: [nil];
+      _ -> nil
+    ]
+    whole isNil ifTrue: [
+      problems := problems
+        add: "'definition' of {name} must be a folder on this machine that begins with / or ./"
+    ]
+    below := (map at: "path" ifAbsent: [nil]) match: [
+      s :: String -> (self isPath: s) ifTrue: [s] ifFalse: [nil];
+      _ -> nil
+    ]
+    below isNil ifTrue: [
+      problems := problems add: "'path' of {name} must be the folder with factory.yaml, as it is called in the one of 'definition', such as factory"
+    ]
+    (whole isNil or: [below isNil]) ifTrue: [^Result error: problems]
+    parts := (below split: "/") reject: [:part :: String | part isEmpty]
+    root := "{whole}/{parts join: "/"}"
+    isLink := (1 to: parts size)
+      anySatisfy: [:n :: Integer | File isSymlink: "{whole}/{(parts take: n) join: "/"}"]
+    isLink ifTrue: [problems := problems add: "'path' of {name} is a link; name the folder itself"]
+    (TruePath is: root in: data) ifTrue: [
+      problems := problems add: "the definition of {name} is inside {self dataPlace}; keep it where no agent can change it"
+    ]
+    problems isEmpty ifTrue: [Result ok: {whole, root}] ifFalse: [Result error: problems]
+
+  class path: text :: String in: folder :: String -> String =>
+    DefinitionRoot resolve: ((text startsWith: "/") ifTrue: [text] ifFalse: ["{folder}/{text}"])
+
+  class isPath: text :: String -> Boolean =>
+    (text matchesRegex: "^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/?\\z")
+      and: [(text split: "/") allSatisfy: [:part :: String | (#(".", "..") includes: part) not]]
+
+  class entry: name :: String
+      from: given :: Object
+      root: root :: String
+      in: folder :: String
+      outside: places :: Dictionary(String, String) -> Result(FactoryEntry, List(String)) =>
+    // `place:of:in:data:` has seen that it is one.
+    map :: Dynamic := given
+    texts :: List(Object) := (map at: "permissions" ifAbsent: [nil]) match: [
+      s :: String -> #(s);
+      l :: List -> l;
+      _ -> #()
+    ]
+    areFiles := texts isNotEmpty and: [
+      texts allSatisfy: [:each :: Object |
+        each match: [
+          s :: String -> s trim isNotEmpty;
+          _ -> false
+        ]
+      ]
+    ]
+    areFiles ifFalse: [
+      ^Result error: #(
+        "'permissions' of {name} must be the file that says what this factory may do, or a list of files"
+      )
+    ]
+    files := texts collect: [:each :: Object | self path: "{each}" in: folder]
+    problems :: List(String) := #()
+    whole :: Dictionary := #{}
+    files do: [:file :: String |
+      (PermissionsFile mapIn: file outside: places) match: [
+        Result ok: map -> whole := whole merge: map;
+        Result error: found ->
+          problems := problems ++ (found collect: [:p :: String | "{name}: {file}: {p}"])
+      ]
+    ]
+    before :: String | Nil := nil
+    (map includesKey: "formerly") ifTrue: [
+      said := map at: "formerly"
+      ((self isName: said) and: [said =/= name])
+        ifTrue: [before := said]
+        ifFalse: [
+          problems := problems add: "'formerly' of {name} must be the name that it had before"
+        ]
+    ]
+    problems isEmpty ifFalse: [^Result error: problems]
+    (PermissionsFile from: whole unfinished: false) match: [
+      Result error: found ->
+        Result error: (found collect: [:p :: String | "{name}: {files join: ", "}: {p}"]);
+      Result ok: read ->
+        Result ok: (FactoryEntry new: #{
+          #name => name,
+          #root => root,
+          #permissions => (read withKeys: (read keys ifNil: [#()])
+            |> withReads: (read reads ifNil: [#()])
+          ),
+          #permissionsPaths => files,
+          #formerly => before
+        }
+        )
+    ]
+
+  /// A name of before belongs to one factory.
+  class problemsOfNames: entries :: List(FactoryEntry) -> List(String) =>
+    names := entries collect: [:e :: FactoryEntry | e name]
+    seen :: List(String) := #()
+    problems :: List(String) := #()
+    entries do: [:e :: FactoryEntry |
+      before := e formerly
+      before isNil ifFalse: [
+        ((names includes: before) or: [seen includes: before]) ifTrue: [
+          problems := problems
+            add: "'formerly' of {e name} is {before}, but another factory on the list has that name"
+        ]
+        seen := seen add: before
+      ]
+    ]
+    problems
+
+  class problemsBetween: entries :: List(FactoryEntry) -> List(String) =>
+    problems :: List(String) := #()
+    places :: Dictionary(String, String) := #{}
+    tokens :: Dictionary(String, String) := #{}
+    entries do: [:e :: FactoryEntry |
+      e permissions tokenNames do: [:token :: String |
+        (tokens includesKey: token) ifFalse: [tokens := tokens at: token put: e name]
+      ]
+      e permissions pushes keys asList sort do: [:repository :: String |
+        // No host tells `Acme` from `acme`.
+        key := repository lowercase
+        other := places at: key ifAbsent: [nil]
+        other isNil
+          ifTrue: [places := places at: key put: e name]
+          ifFalse: [
+            problems := problems add: "{other} and {e name} both have {repository} below 'push'; leave it with one of them"
+          ]
+      ]
+    ]
+    entries do: [:e :: FactoryEntry |
+      #({"keys", e keyVariables}, {"variables", e permissions variables}) do: [:each |
+        {what, names} := each
+        names do: [:name :: String |
+          owner := tokens at: name ifAbsent: [nil]
+          owner isNil ifFalse: [
+            problems := problems add: "{e name}: '{what}' has {name}, the token of {owner} for pushes or issues, which only the service may have"
+          ]
+        ]
+      ]
+    ]
+    problems
+
+  /// The entries with the folder of each definition in `askFor` of the repository that it is from.
+  /// If that isn't known, every repository asks for changes in a folder of that name.
+  class guarded: entries :: List(FactoryEntry) with: given :: Dictionary -> List(FactoryEntry) =>
+    origins := entries collect: [:e :: FactoryEntry |
+      map :: Dynamic := given at: e name
+      own :: String := map at: "path"
+      {DefinitionOrigin of: e root, own replaceRegex: "/$" with: ""}
+    ]
+    entries collect: [:e :: FactoryEntry |
+      pushes := e permissions pushes
+      guarded :: Dictionary(String, PushPermission) := #{}
+      pushes keysAndValuesDo: [:repository :: String :push :: PushPermission |
+        folders := origins flatMap: [:each |
+          {origin, own} := each
+          (origin address isNil or: [origin isFrom: repository])
+            ifTrue: [#(DefinitionOrigin pattern: (origin folder ifNil: [own]))]
+            ifFalse: [#()]
+        ]
+        asking := push withAskFor: (push askFor ++ folders) unique |> withDefinitions: folders
+        guarded := guarded at: repository put: asking
+      ]
+      e withPermissions: (e permissions withPushes: guarded)
+    ]

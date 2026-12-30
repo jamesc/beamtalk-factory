@@ -4,8 +4,9 @@
 /// ResultRules — what has to hold in a definition whose stages have `x-willow: result`, besides
 /// what `ofs` checks. See docs/stage-contract.md, sections 3 and 4.
 ///
-/// - **All or none.** If one stage of an agent has a result, each has one. So no result goes on
-///   that nobody has checked.
+/// - **All or none on each way.** If one stage of an agent has a result, each has one that the
+///   same task can come to. So no result goes on that nobody has checked. A task begins where the
+///   blueprint starts, or at the `stage` of an automation.
 /// - **Nobody checks their own work.** The blueprint's worker checks, so it does no stage that has
 ///   a result. Until step 5 of the design it may still sum up, in a stage that something else ends:
 ///   a person, at a gate that always opens, also if the service answers there after a merge; or
@@ -19,8 +20,40 @@ typed Object subclass: ResultRules
   class problemsIn: factory :: Factory at: written :: SpecNode -> List(Tuple(String, String)) =>
     blueprint := factory blueprint
     blueprint isNil ifTrue: [^#()]
-    (blueprint allStages anySatisfy: [:s :: Stage | s result notNil]) ifFalse: [^#()]
-    (self checkerIn: factory) ++ (self stagesIn: blueprint at: written of: factory)
+    (blueprint allStages anySatisfy: [:s :: Stage | self asks: s in: factory]) ifFalse: [^#()]
+    free := self freeIn: blueprint of: factory
+    held := blueprint stages reject: [:s :: Stage | free includes: s name]
+    (self checkerIn: factory) ++ (self problemsOf: held at: written of: factory)
+
+  class asks: s :: Stage in: factory :: Factory -> Boolean =>
+    s result notNil or: [LookStep isHarness: (self harnessOf: s in: factory)]
+
+  /// The outer stages that no task comes to which also comes to a stage with a result. One that
+  /// nothing leads to isn't among them.
+  class freeIn: blueprint :: Scope of: factory :: Factory -> List(String) =>
+    byAutomation := factory automations flatMap: [:a :: Automation |
+      a stage match: [
+        name :: String -> #(#(name));
+        _ -> #()
+      ]
+    ]
+    ways := #(StageWays startOf: blueprint) ++ byAutomation
+      |> collect: [:begin :: List(String) | StageWays from: begin in: blueprint]
+    #{"matching" => held, "nonMatching" => free} := ways partition: [:names :: List(String) |
+      blueprint stages anySatisfy: [:s :: Stage |
+        (names includes: s name)
+          and: [(self withInner: s) anySatisfy: [:each :: Stage | self asks: each in: factory]]
+      ]
+    ]
+    taken := held flatMap: [:names :: List(String) | names]
+    free flatMap: [:names :: List(String) | names]
+      |> reject: [:name :: String | taken includes: name]
+
+  class withInner: s :: Stage -> List(Stage) =>
+    s scope match: [
+      inner :: Scope -> #(s) ++ inner allStages;
+      _ -> #(s)
+    ]
 
   /// A worker without a harness runs with the one of the runtime, which isn't known here;
   /// `ForemanRun` says it then.
@@ -38,16 +71,17 @@ typed Object subclass: ResultRules
       }
     )
 
-  class stagesIn: scope :: Scope
+  class problemsOf: stages :: List(Stage)
       at: written :: SpecNode
       of: factory :: Factory -> List(Tuple(String, String)) =>
-    scope stages flatMap: [:s :: Stage |
+    stages flatMap: [:s :: Stage |
       here := FactoryCheck stage: s name in: written
       inner := s scope
       inner isNil
         ifTrue: [self leaf: s at: here of: factory]
         ifFalse: [
-          own := s result isNil
+          // With one way out, each verdict leads there.
+          own := (s result isNil and: [s to size > 1])
             ifTrue: [
               #(
                 {
@@ -57,18 +91,31 @@ typed Object subclass: ResultRules
               )
             ]
             ifFalse: [#()]
-          own ++ (self stagesIn: inner at: here of: factory)
+          own ++ (self problemsOf: inner stages at: here of: factory)
         ]
     ]
 
   class leaf: s :: Stage
       at: here :: SpecNode
       of: factory :: Factory -> List(Tuple(String, String)) =>
-    found := factory worker: s worker
-    harness := found isNil ifTrue: [nil] ifFalse: [found settings harness]
+    harness := self harnessOf: s in: factory
     (TrackerStep isHarness: harness) ifTrue: [^self tracker: s at: here]
-    (PushStep isHarness: harness) ifTrue: [^self pusher: s at: here]
+    // See `WaitStep` for what it needs. Nobody says anything there.
+    (WaitStep isHarness: harness) ifTrue: [^#()]
+    (PushStep isHarness: harness) ifTrue: [
+      wanted := (WayRules isOnWays: s at: here)
+        ifTrue: [ResultWays pushResults]
+        ifFalse: [ResultWays pushVerdicts]
+      ^self service: s at: here needs: wanted as: "it pushes"
+    ]
+    (LookStep isHarness: harness) ifTrue: [
+      ^self service: s at: here needs: LookBack verdicts as: "it looks back at finished tasks"
+    ]
     self agent: s at: here of: factory
+
+  class harnessOf: s :: Stage in: factory :: Factory -> Harness | Nil =>
+    found := factory worker: s worker
+    found isNil ifTrue: [nil] ifFalse: [found settings harness]
 
   /// It passes on the verdict before it, so there is nothing to choose by.
   class tracker: s :: Stage at: here :: SpecNode -> List(Tuple(String, String)) =>
@@ -77,7 +124,7 @@ typed Object subclass: ResultRules
       ifFalse: [
         #(
           {
-            FactoryCheck own: "result" of: here,
+            self placeOf: s at: here,
             "it writes to the issue and passes on the verdict before it, so it has none of its own"
           }
         )
@@ -94,9 +141,12 @@ typed Object subclass: ResultRules
       ifFalse: [#()]
     has ++ ways
 
-  class pusher: s :: Stage at: here :: SpecNode -> List(Tuple(String, String)) =>
+  /// One whose verdicts the service itself says.
+  class service: s :: Stage
+      at: here :: SpecNode
+      needs: wanted :: List(String)
+      as: deed :: String -> List(Tuple(String, String)) =>
     result := s result
-    wanted := ResultWays pushVerdicts
     names := result isNil
       ifTrue: [#()]
       ifFalse: [
@@ -104,12 +154,24 @@ typed Object subclass: ResultRules
           |> collect: [:v :: StageVerdict | v name]
       ]
     names sort =:= wanted sort ifTrue: [^#()]
-    #(
-      {
-        FactoryCheck own: "result" of: here,
-        "it pushes, so it needs `result` with the verdicts {wanted join: ", "}"
-      }
-    )
+    why := (WayRules isOnWays: s at: here)
+      ifTrue: [
+        "{deed}, so its ways need just these names as `result`: {wanted join: ", "}. It chooses among them itself"
+      ]
+      ifFalse: ["{deed}, so it needs `result` with the verdicts {wanted join: ", "}"]
+    #({self placeOf: s at: here, why})
+
+  /// The field that says what `s` ends with, in the form that the stage has.
+  class placeOf: s :: Stage at: here :: SpecNode -> String =>
+    (WayRules isOnWays: s at: here)
+      ifTrue: ["{here field}.to"]
+      ifFalse: [FactoryCheck own: "result" of: here]
+
+  /// The one that says what the service looks at.
+  class kindOf: s :: Stage at: here :: SpecNode -> String =>
+    (WayRules isOnWays: s at: here)
+      ifTrue: [FactoryCheck own: "checkAs" of: here]
+      ifFalse: ["{FactoryCheck own: "result" of: here}.gives"]
 
   class agent: s :: Stage
       at: here :: SpecNode
@@ -126,13 +188,16 @@ typed Object subclass: ResultRules
         ifFalse: ["another stage has `result`, so each stage of an agent needs it. Without it nobody would check what this one says"]
       ^#({here field, why})
     ]
-    place := FactoryCheck own: "result" of: here
+    place := self placeOf: s at: here
+    kinds := (WayRules isOnWays: s at: here)
+      ifTrue: [StageResult checkKinds]
+      ifFalse: [StageResult kinds]
     kind := result gives isNil
       ifTrue: [
         #(
           {
-            "{place}.gives",
-            "it is missing; an agent has to hand over one of {StageResult kinds join: ", "}"
+            self kindOf: s at: here,
+            "it is missing; an agent has to hand over one of {kinds join: ", "}"
           }
         )
       ]
@@ -147,7 +212,7 @@ typed Object subclass: ResultRules
         )
       ]
       ifFalse: [#()]
-    kind ++ own ++ (self sightOf: s at: place in: factory)
+    kind ++ own ++ (self sightOf: s at: here in: factory)
 
   /// A gate with `when` opens only if the foreman says so, and so is none of these.
   class isEndedByOthers: s :: Stage -> Boolean =>
@@ -155,7 +220,7 @@ typed Object subclass: ResultRules
 
   /// What the service couldn't see, or would wait for in vain.
   class sightOf: s :: Stage
-      at: place :: String
+      at: here :: SpecNode
       in: factory :: Factory -> List(Tuple(String, String)) =>
     result := s result
     result isNil ifTrue: [^#()]
@@ -165,19 +230,23 @@ typed Object subclass: ResultRules
       ifTrue: [
         #(
           {
-            "{place}.gives",
+            self kindOf: s at: here,
             "{none}, and the service sees what was committed only as the one who pushes it"
           }
         )
       ]
       ifFalse: [#()]
     waits := result verdicts select: [:v :: StageVerdict | v pullRequestCheck notNil]
+    places := (WayRules isOnWays: s at: here)
+      ifTrue: [waits isEmpty ifTrue: [#()] ifFalse: [#(FactoryCheck own: "exitChecks" of: here)]]
+      ifFalse: [
+        waits collect: [:v :: StageVerdict |
+          "{FactoryCheck own: "result" of: here}.verdicts.{v name}.checks"
+        ]
+      ]
     commits
-      ++ (waits collect: [:v :: StageVerdict |
-        {
-          "{place}.verdicts.{v name}.checks",
-          "{none}, so there would be no pull request to wait for"
-        }
+      ++ (places collect: [:place :: String |
+        {place, "{none}, so there would be no pull request to wait for"}
       ]
       )
 

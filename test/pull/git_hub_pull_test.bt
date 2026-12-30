@@ -2,59 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// What GitHub says about a pull request, from a server that stands in for its API.
-TestCase subclass: GitHubPullTest
+GitHubServerCase subclass: GitHubPullTest
 
-  class token => "ghp-planted-7781"
-
-  class url => "https://github.com/acme/app/pull/7"
-
-  /// Answers `{result, seen}`. `pages` is by method and path: the data that is answered, or
-  /// `{status, headers, body}`. What isn't there is a 404. `seen` has what was asked, each as
-  /// `{what, headers, body}`.
-  with: pages ask: question =>
-    seen := Ets new: #factoryGitHubPullSeen type: #orderedSet
-    server := HTTPServer
-      start: 0
-      handler: [:request :: HTTPRequest |
-        page := request queryParams at: "page" ifAbsent: [nil]
-        asked := page isNil ifTrue: [""] ifFalse: ["?per_page=100&page={page}"]
-        what := "{request method asString uppercase} {request path}{asked}"
-        seen at: System uniqueId put: {what, request headers, request body}
-        self answerTo: what headers: request headers body: request body from: pages
-      ]
-    [
-      hub := GitHub site: "" api: "http://127.0.0.1:{server port}"
-      result := question value: hub
-      {result, seen keys collect: [:key | seen at: key]}
-    ]
-      ensure: [
-        server stop
-        seen delete
-      ]
-
-  answerTo: what headers: headers body: body from: pages =>
-    found := pages at: what ifAbsent: [{404, #(), #{"message" => "Not Found"}}]
-    reply := found match: [
-      b :: Block -> b value: headers value: body;
-      other -> other
-    ]
-    reply match: [
-      {status, more, data} -> [
-        text := (data isKindOf: String) ifTrue: [data] ifFalse: [Json generate: data]
-        HTTPResponse new: #{#status => status, #headers => more, #body => text}
-      ] value;
-      data -> HTTPResponse new: #{#status => 200, #body => Json generate: data}
-    ]
+  table => #factoryGitHubPullSeen
 
   // --- How it stands ---
-  run: name result: conclusion =>
-    #{
-      "id" => 11,
-      "name" => name,
-      "status" => (conclusion isNil ifTrue: ["in_progress"] ifFalse: ["completed"]),
-      "conclusion" => conclusion,
-      "app" => #{"slug" => "github-actions"}
-    }
 
   /// An open pull request without any check.
   pages =>
@@ -153,6 +105,30 @@ TestCase subclass: GitHubPullTest
     self
       assert: (self lookWith: (self with: self pages pull: "mergeable" is: nil)) conflict
       equals: #unknown
+
+  /// GitHub says it in the state, or a ruleset wants it and the branches are compared.
+  testABranchThatHasToBeUpToDate =>
+    self deny: (self lookWith: self pages) isBehind
+    behind := self with: self pages pull: "mergeable_state" is: "behind"
+    self assert: (self lookWith: behind) isBehind
+    blocked := self with: self pages pull: "mergeable_state" is: "blocked"
+    with := [:strict :missing |
+      rule := #{
+        "type" => "required_status_checks",
+        "parameters" => #{
+          "strict_required_status_checks_policy" => strict,
+          "required_status_checks" => #(#{"context" => "ci"})
+        }
+      }
+      blocked
+        |> at: "GET /repos/acme/app/rules/branches/main?per_page=100&page=1" put: #(rule)
+        |> at: "GET /repos/acme/app/compare/main...c1" put: #{"behind_by" => missing}
+    ]
+    self assert: (self lookWith: (with value: true value: 2)) isBehind
+    self deny: (self lookWith: (with value: true value: 0)) isBehind
+    self deny: (self lookWith: (with value: false value: 2)) isBehind
+    refused := (with value: true value: 2) removeKey: "GET /repos/acme/app/compare/main...c1"
+    self deny: (self lookWith: refused) isBehind
 
   /// Its checks don't matter any more, so nothing else is asked.
   testOneThatIsOver =>
@@ -349,7 +325,13 @@ TestCase subclass: GitHubPullTest
 
   // --- What people said ---
   comment: id by: login type: type =>
-    #{"id" => id, "body" => "text {id}", "author" => #{"login" => login, "__typename" => type}}
+    url := "{self class url}#discussion_r{id drop: 1}"
+    #{
+      "id" => id,
+      "url" => url,
+      "body" => "text {id}",
+      "author" => #{"login" => login, "__typename" => type}
+    }
 
   threads: nodes reviews: reviews next: next =>
     #{
@@ -375,6 +357,23 @@ TestCase subclass: GitHubPullTest
       "originalLine" => 12,
       "comments" => #{"nodes" => comments}
     }
+
+  testWhoIsAskedForAReviewAndIsABot =>
+    asked := #(
+      #{"requestedReviewer" => #{"login" => "helper", "__typename" => "Bot"}},
+      #{"requestedReviewer" => #{"login" => "ann", "__typename" => "User"}},
+      // A team.
+      #{"requestedReviewer" => #{}}
+    )
+    whole := #{
+      "reviewThreads" => #{"nodes" => #(), "pageInfo" => #{"hasNextPage" => false}},
+      "latestOpinionatedReviews" => #{"nodes" => #()},
+      "reviewRequests" => #{"nodes" => asked}
+    }
+    {talk, _} := self
+      with: #{"POST /graphql" => #{"data" => #{"repository" => #{"pullRequest" => whole}}}}
+      ask: [:hub | hub talkAt: self class url token: self class token]
+    self assert: (self assertOk: talk) asked equals: #("helper[bot]", "ann")
 
   testOpenThreadsAndReviewsThatAskForChanges =>
     ann := self comment: "c1" by: "ann" type: "User"
@@ -408,6 +407,9 @@ TestCase subclass: GitHubPullTest
     self
       assert: talk threads first line
       equals: 12
+    self
+      assert: talk threads first anchor
+      equals: "discussion_r1"
     self
       assert: talk threads last comments first author
       equals: ""

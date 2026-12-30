@@ -1,0 +1,93 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PhoneKey — the key by which a push service knows that a message is from this service (VAPID,
+/// RFC 8292).
+///
+/// A phone is told the public half when it asks for messages, and its push service then takes
+/// messages for it only if they are signed with the other one. It is a private key of the curve
+/// P-256, 32 bytes in Base64url, in the variable `FACTORY_PHONE_KEY`. It is read each time that it
+/// is needed, so that no actor and no report of a crash has it. No agent can get it as a secret.
+///
+/// ## Examples
+/// ```beamtalk
+/// (PhoneKey from: PhoneKey make) isOk // => true
+/// (PhoneKey from: "secret") isOk      // => false
+/// ```
+typed Value subclass: PhoneKey
+  field: secret :: Binary = Binary empty
+  /// The point that belongs to it: 65 bytes, of which the first is 4.
+  field: point :: Binary = Binary empty
+
+  class secretFields -> List(Symbol) => #(#secret)
+
+  class variable -> String => "FACTORY_PHONE_KEY"
+
+  /// Who runs this, for the push services. The name of a person or of the machine is none of their
+  /// business.
+  class contact -> String => "https://github.com/jamesc/beamtalk-willow"
+
+  /// How long a signature counts. A push service takes at most 24 hours.
+  class seconds -> Integer => 43200
+
+  class curve -> Symbol => #prime256v1
+
+  /// A new one, as the variable has it.
+  class make -> String =>
+    {_, secret} := Erlang crypto generate_key: #ecdh with: self curve
+    // Without the zeros at its front.
+    WebText of: (self filled: secret)
+
+  class filled: secret :: Binary -> Binary =>
+    missing := 32 - secret size
+    missing > 0
+      ifTrue: [(Binary fromBytes: ((1 to: missing) asList collect: [:_ | 0])) concat: secret]
+      ifFalse: [secret]
+
+  /// Nil if the variable isn't set.
+  class inUse -> Result(PhoneKey, String) | Nil =>
+    text := (System getEnv: self variable default: "") trim
+    text isEmpty ifTrue: [nil] ifFalse: [self from: text]
+
+  /// The variable with its value, for those who mask the secrets of the service in what others see,
+  /// and who refuse a secret of an agent that has the same value. Empty if it isn't set.
+  class toMask -> Dictionary(String, String) =>
+    text := (System getEnv: self variable default: "") trim
+    text isEmpty ifTrue: [#{}] ifFalse: [#{self variable => text}]
+
+  class from: text :: String -> Result(PhoneKey, String) =>
+    refusal := "{self variable} is no key; `sudo willow-server phone` makes one"
+    secret := WebText bytesOf: text
+    (secret isNil or: [secret size =/= 32]) ifTrue: [^Result error: refusal]
+    // An error of the library may quote what it was given.
+    {point, _} := [Erlang crypto generate_key: #ecdh with: self curve with: secret]
+      on: Error
+      do: [:_ | ^Result error: refusal]
+    // Zero has no point.
+    point size =:= 65 ifFalse: [^Result error: refusal]
+    Result ok: (self new: #{#secret => secret, #point => point})
+
+  /// The public half, as a browser wants it.
+  publicText -> String => WebText of: self.point
+
+  /// What a request to the push service at `origin` says in `Authorization`. `now` is in seconds.
+  authorizationFor: origin :: String at: now :: Integer -> String =>
+    claims := #{"aud" => origin, "exp" => now + PhoneKey seconds, "sub" => PhoneKey contact}
+    "vapid t={self tokenOf: claims}, k={self publicText}"
+
+  /// A JSON Web Token with the signature ES256.
+  tokenOf: claims :: Dictionary -> String =>
+    head := WebText of: (Binary fromIolist: "\{""typ"":""JWT"",""alg"":""ES256""}")
+    said := WebText of: (Binary fromIolist: (Json generate: claims))
+    signed := "{head}.{said}"
+    "{signed}.{WebText of: (self signatureOf: signed)}"
+
+  /// Two numbers of 32 bytes each. Erlang has them in a longer form.
+  signatureOf: text :: String -> Binary =>
+    der := Erlang crypto sign: #ecdsa with: #sha256 with: text with: #(self.secret, PhoneKey curve)
+    @expect type
+    parts :: Tuple(Symbol, Integer, Integer) := Erlang public_key
+      der_decode: #'ECDSA-Sig-Value'
+      with: der
+    {_, r, s} := parts
+    <<r:256, s:256>>

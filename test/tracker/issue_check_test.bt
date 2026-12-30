@@ -1,0 +1,242 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the exit check `issue` finds, and that it writes nothing.
+NodeTestCase subclass: IssueCheckTest
+  field: book = nil
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_CHECK_KEY" value: "planted-3308"
+    self.book := TrackerBook spawn
+    self.book set: FakeTracker issue
+    self
+
+  tearDown =>
+    self.book stop
+    self
+
+  all => IssueCheck labels: #("size", "Type") priority: true assignee: true
+
+  /// With what the operator allows beside token and team.
+  stepOn: tracker allowing: more =>
+    entry := #{#token => "FACTORY_TEST_CHECK_KEY", #team => "ENG"} merge: more
+    TrackerStep new: #{
+      #worker => TrackerStep ownWorker,
+      #permission => (TrackerPermission new: entry),
+      #tracker => tracker,
+      #task => "fix-1",
+      #root => "/tmp"
+    }
+
+  fake => FakeTracker book: self.book
+
+  allowing: more => self stepOn: self fake allowing: more
+
+  everything => #{#setsPriority => true, #assignee => "ann@acme.example"}
+
+  proposing: more =>
+    p := IssueProposal
+      new: (#{#issue => "ENG-7", #seenStatus => "Backlog", #seenLabels => #("old")} merge: more)
+    IssueOrder new: #{#issue => "ENG-7", #proposal => p}
+
+  run: check order: order by: step =>
+    job := IssueCheckJob spawn
+    {#done, result} := job run: step check: check order: order
+    self assert: self.book writes equals: #()
+    result
+
+  /// The issue has none of it yet, and the proposal gives it all.
+  testItLooksAtTheIssueAsItWouldBe =>
+    order := self proposing: #{#addLabels => #("S", "Bug"), #priority => "High"}
+    result := self run: self all order: order by: (self allowing: self everything)
+    self assert: {result result, result why} equals: {#passed, nil}
+    self assert: result run equals: "issue"
+    self deny: result isCommand
+
+  testTheAgentIsToldEachGap =>
+    order := self proposing: #{#addLabels => #("S", "M")}
+    result := self run: self all order: order by: (self allowing: self everything)
+    self assert: result hasFailed
+    self
+      assert: result why
+      equals: "ENG-7 has 2 size labels (S, M), has no Type label and has no priority"
+    self
+      assert: result output
+      equals: "ENG-7, as it would be with your proposal:\n- 2 size labels: S, M. Keep one\n- no Type label: Bug or Feature\n- no priority: Urgent, High, Medium or Low"
+
+  /// Such as a name that isn't there, or a change of a person in between.
+  testItSaysWhatOfTheProposalCanNotBeWritten =>
+    size := IssueCheck labels: #("size") priority: false assignee: false
+    order := self proposing: #{#addLabels => #("unknown"), #status => "Gone"}
+    result := self run: size order: order by: (self allowing: #{})
+    self assert: (result output includesSubstring: "The service can't write this of your proposal:\n- there is no status 'Gone'"
+    )
+    self assert: (result output includesSubstring: "- there is no label 'unknown'")
+
+  /// No try of the agent would help, so none is spent.
+  testWhatOnlyAPersonCanChangeNeedsOne =>
+    order := self proposing: #{#addLabels => #("S", "Bug"), #priority => "High"}
+    result := self run: self all order: order by: (self allowing: #{})
+    self
+      assert: result result
+      equals: #notRun
+    self
+      assert: result why
+      equals: "ENG-7 has no priority and is assigned to nobody"
+    self
+      assert: result todo
+      equals: "Set a priority in Linear (Urgent, High, Medium or Low). Assign it in Linear"
+    // A stage that proposes nothing.
+    bare := self
+      run: self all
+      order: (IssueOrder new: #{#issue => "ENG-7"})
+      by: (self allowing: #{})
+    self assert: bare result equals: #notRun
+    self assert: (bare why startsWith: "ENG-7 has no size label, ")
+    self assert: (bare todo startsWith: "Give it a size label (S, M or L). ")
+    // One that is over, such as when main has the change already.
+    self.book set: (FakeTracker issue withIsClosed: true)
+    closed := self run: self all order: order by: (self allowing: self everything)
+    self assert: closed why equals: "passed: ENG-7 is closed (Backlog)"
+
+  testAGroupThatIsNotThereNeedsAPerson =>
+    check := IssueCheck labels: #("area") priority: false assignee: false
+    result := self run: check order: (self proposing: #{}) by: (self allowing: #{})
+    self assert: result result equals: #notRun
+    self assert: result why equals: "ENG-7 has no area label"
+    self assert: (result todo startsWith: "There is no label group 'area': ")
+    named := LabelRule new: #{#name => "area", #group => "Size"}
+    step := self allowing: #{#labels => #{"area" => named}}
+    self
+      assert: (self run: check order: (self proposing: #{#addLabels => #("S")}) by: step) hasPassed
+
+  testWithoutAnIssueItPassesAndSaysSo =>
+    step := self allowing: #{}
+    #(
+      {IssueOrder nothing: "the task has no issue", "passed: the task has no issue"},
+      {
+        IssueOrder new: #{#named => #("UTF-8")},
+        "passed: the text of the task names no issue of the team ENG"
+      },
+      {
+        IssueOrder new: #{#issue => "OPS-3"},
+        "passed: OPS-3 is not an issue of the team ENG, the only one that the operator allows"
+      },
+      {
+        self proposing: #{#duplicateOf => "ENG-3"} |> withIsDuplicate: true,
+        "passed: ENG-7 is proposed as a duplicate, which closes it"
+      }
+    )
+      do: [:row |
+        {order, why} := row
+        result := self run: self all order: order by: step
+        self assert: {result result, result why} equals: {#passed, why}
+      ]
+    self assert: self.book reads equals: 0
+
+  /// The task tries it again, or asks a person.
+  testATrackerThatCanNotBeAskedIsNoResult =>
+    ask := [:step |
+      job := IssueCheckJob spawn
+      [
+        job run: step check: self all order: (self proposing: #{})
+        nil
+      ] on: Error do: [:e | e kind]
+    ]
+    self.book faults: #(#down)
+    self assert: (ask value: (self allowing: #{})) equals: #resource_error
+    self.book faults: #(#refused)
+    self assert: (ask value: (self allowing: #{})) equals: #argument_error
+    lost := (self allowing: #{})
+      withPermission: (TrackerPermission token: "FACTORY_TEST_UNSET_CHECK" team: "ENG")
+    self assert: (ask value: lost) equals: #argument_error
+
+  // --- A tracker without priorities and without groups ---
+  plain => PlainTracker fake: self fake
+
+  rules =>
+    #{
+      "size" => (LabelRule new: #{#name => "size", #prefix => "size: "}),
+      "type" => (LabelRule new: #{#name => "type", #oneOf => #("Bug", "Feature")}),
+      "priority" => (LabelRule new: #{#name => "priority", #prefix => "priority: "})
+    }
+
+  testTheSameCheckOnAPlainTracker =>
+    self.book set: (PlainTracker issueWith: #("old"))
+    step := self stepOn: self plain allowing: (self everything at: #labels put: self rules)
+    order := self proposing: #{#addLabels => #("size: S", "Bug"), #priority => "High"}
+    self assert: (self run: self all order: order by: step) hasPassed
+    empty := self run: self all order: (self proposing: #{}) by: step
+    self assert: empty hasFailed
+    self
+      assert: empty why
+      equals: "ENG-7 has no size label, has no type label and has no priority"
+    self
+      assert: empty output
+      equals: "ENG-7, as it would be with your proposal:\n- no size label: one that begins with 'size: '\n- no type label: Bug or Feature\n- no priority: a label, one that begins with 'priority: '"
+    unknown := self run: self all order: (self proposing: #{#priority => "unknown"}) by: step
+    self assert: (unknown output includesSubstring: "there is no label 'priority: unknown'")
+
+  testAPriorityThatIsALabelIsWrittenAsOne =>
+    self.book set: (PlainTracker issueWith: #("old"))
+    step := self stepOn: self plain allowing: (self everything at: #labels put: self rules)
+    order := self proposing: #{#priority => "High"}
+    {#told, outputs} := TrackerJob spawn run: step order: order
+    self
+      assert: ((outputs at: "issue") at: "written")
+      equals: #("the label 'priority: High' added", "the assignee: nobody -> Ann")
+    // It is set now, so another one doesn't replace it.
+    more := self proposing: #{#priority => "Low", #seenLabels => #("old", "priority: High")}
+    {#told, again} := TrackerJob spawn run: step order: more
+    self assert: ((again at: "text") includesSubstring: "the priority is High and stays")
+    self assert: self.book writes equals: #("change")
+
+  /// With the service's token it would count as a wish of a person.
+  testAPriorityThatStartsTasksIsNotSet =>
+    self.book set: (PlainTracker issueWith: #("old"))
+    step := (self stepOn: self plain allowing: (self everything at: #labels put: self rules)
+    ) withStarters: #{"priority: high" => "urgent"}
+    order := self proposing: #{#priority => "High"}
+    {#told, outputs} := TrackerJob spawn run: step order: order
+    self assert: ((outputs at: "issue") at: "written") equals: #("the assignee: nobody -> Ann")
+    self assert: ((outputs at: "text") includesSubstring: "the label 'priority: High' starts tasks of the automation 'urgent', so only a person sets or removes it"
+    )
+
+  /// As a label it could be changed like any other one.
+  testNoAgentChangesAPriorityThatIsALabel =>
+    self.book set: (PlainTracker issueWith: #("priority: High"))
+    step := self stepOn: self plain allowing: (self everything at: #labels put: self rules)
+    order := self proposing: #{
+      #seenLabels => #("priority: High"),
+      #addLabels => #("priority: Low", "Bug"),
+      #removeLabels => #("priority: High")
+    }
+    {#told, outputs} := TrackerJob spawn run: step order: order
+    issue := outputs at: "issue"
+    self
+      assert: (issue at: "written")
+      equals: #("the label 'Bug' added", "the assignee: nobody -> Ann")
+    self
+      assert: (issue at: "failed") size
+      equals: 2
+    self assert: ((issue at: "failed") first
+      startsWith: "the label 'priority: Low' is a priority. The service sets one only from"
+    )
+
+  /// Which of the two is right only a person knows.
+  testTwoPrioritiesNeedAPerson =>
+    self.book set: (PlainTracker issueWith: #("priority: High", "priority: Low"))
+    step := self stepOn: self plain allowing: (self everything at: #labels put: self rules)
+    check := IssueCheck labels: #() priority: true assignee: false
+    order := self proposing: #{#seenLabels => #("priority: High", "priority: Low")}
+    result := self run: check order: order by: step
+    self assert: result result equals: #notRun
+    self assert: result why equals: "ENG-7 has 2 priority labels (priority: High, priority: Low)"
+    self assert: result todo equals: "Keep one priority label"
+
+  testAPlainTrackerWithoutAnyRuleNeedsAPerson =>
+    self.book set: (PlainTracker issueWith: #())
+    step := self stepOn: self plain allowing: self everything
+    result := self run: self all order: (self proposing: #{}) by: step
+    self assert: result result equals: #notRun
+    self assert: (result todo includesSubstring: "Plain has no priorities")

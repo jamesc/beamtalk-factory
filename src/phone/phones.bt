@@ -1,0 +1,218 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a page or a program is told of the messages to phones. `key` is the public half, and nil
+/// while phones can't get messages; then `problem` says why if something is wrong.
+type PhonesView = #{
+  #key => String | Nil,
+  #address => String | Nil,
+  #problem => String | Nil,
+  #phones => List(Phone)
+}
+
+/// Phones — knows which phones get messages, and keeps them in a file over restarts.
+///
+/// It sends nothing itself: who sends takes `ready`, asks `PhoneSender` in its own process and says
+/// with `noted:as:why:` how it went.
+///
+/// ## Examples
+/// <!-- btskip: needs a running service -->
+/// ```beamtalk
+/// (Phones named: #factory_phones) unwrap view
+/// ```
+typed Actor subclass: Phones
+  /// Only the user of the service can read it.
+  state: file :: String = ""
+  /// The address of the dashboard on other devices, or nil. Without it no phone can be added.
+  state: url :: String | Nil = nil
+  /// Only for tests; else it is the one in the environment.
+  state: key :: PhoneKey | Nil = nil
+  state: sender :: PhoneSender = PhoneSender new
+  state: phones :: List(Phone) = #()
+  /// Why the file can't be used, or nil. It is left as it is then.
+  state: fileProblem :: String | Nil = nil
+  /// When the tests of the last day were sent.
+  state: tests :: List(Integer) = #()
+
+  class secretState -> List(Symbol) => #(#phones, #key)
+
+  class most -> Integer => 5
+
+  /// So long there is no other test, as a push service may shut out who sends too much.
+  class testEveryMs -> Integer => 10000
+
+  /// Any program on this machine can ask for a test, and mustn't keep a phone ringing.
+  class testsAnHour -> Integer => 10
+
+  class testsADay -> Integer => 20
+
+  initialize -> Nil =>
+    // What a crash while writing has left has the addresses in it.
+    File delete: self.file ++ ".new"
+    (self readFile: self.file) match: [
+      Result ok: found -> self.phones := found;
+      Result error: why -> self.fileProblem := why
+    ]
+    nil
+
+  view -> PhonesView =>
+    found := self keyInUse
+    why := self.fileProblem isNil
+      ifTrue: [nil]
+      ifFalse: ["the list of phones can't be read: {self.fileProblem}"]
+    {key, problem} := found match: [
+      Result ok: k :: PhoneKey -> {k publicText, why};
+      Result error: refusal -> {nil, refusal};
+      _ -> {nil, nil}
+    ]
+    #{
+      #key => (self.url isNil ifTrue: [nil] ifFalse: [key]),
+      #address => self.url,
+      #problem => problem,
+      #phones => self.phones
+    }
+
+  /// What a person has to mend. That a phone doesn't get its messages is in `notes`.
+  problems -> List(String) =>
+    why := self view at: #problem
+    why isNil ifTrue: [#()] ifFalse: [#("messages to phones: {why}")]
+
+  notes -> List(String) =>
+    bad := self.phones reject: [:p :: Phone | p problem isNil]
+    bad collect: [:p :: Phone |
+      "{p name} doesn't get messages: {p problem}. `willow phone test` tries it now"
+    ]
+
+  keyInUse -> Result(PhoneKey, String) | Nil =>
+    given := self.key
+    given isNil ifTrue: [PhoneKey inUse] ifFalse: [Result ok: given]
+
+  /// What is needed to send: `{phones, key, url, sender}`, or why nothing can be sent.
+  ready -> Result(Tuple(List(Phone), PhoneKey, String, PhoneSender), String) =>
+    url := self.url
+    url isNil ifTrue: [
+      ^Result
+        error: "phones can't reach the dashboard yet; `sudo willow-server remote` sets that up"
+    ]
+    self keyInUse match: [
+      Result ok: key -> Result ok: {self.phones, key, url, self.sender};
+      Result error: why -> Result error: why;
+      _ ->
+        Result error: "messages to phones are not set up; `sudo willow-server phone` does that on the server"
+    ]
+
+  /// As `ready`, for a test. At least one phone is there.
+  readyForTest -> Result(Tuple(List(Phone), PhoneKey, String, PhoneSender), String) =>
+    self ready match: [
+      Result error: why -> Result error: why;
+      Result ok: all -> [
+        now := Time nowMs
+        self.phones isEmpty
+          ifTrue: [Result error: "no phone gets messages yet; open {self.url}/phone on it"]
+          ifFalse: [
+            why := self whyNoTestAt: now
+            why isNil
+              ifFalse: [Result error: why]
+              ifTrue: [
+                self.tests := self.tests add: now
+                Result ok: all
+              ]
+          ]
+      ] value
+    ]
+
+  whyNoTestAt: now :: Integer -> String | Nil =>
+    // A clock that was set back must not stop the tests, so later ones don't count.
+    self.tests := self.tests select: [:t :: Integer | t <= now and: [now - t < 86400000]]
+    (self.tests anySatisfy: [:t :: Integer | now - t < Phones testEveryMs])
+      ifTrue: [^"a test was just sent; try again in 10 seconds"]
+    lately := self.tests select: [:t :: Integer | now - t < 3600000]
+    lately size >= Phones testsAnHour
+      ifTrue: [^"{Phones testsAnHour} tests were sent in the last hour; try again later"]
+    self.tests size >= Phones testsADay
+      ifTrue: [^"{Phones testsADay} tests were sent in the last 24 hours; try again tomorrow"]
+    nil
+
+  /// `phone` gets messages from now on. One that is there already is replaced.
+  add: phone :: Phone -> Result(Phone, String) =>
+    ready := self ready
+    ready isError ifTrue: [^Result error: ready error]
+    {_, key, _, _} := ready value
+    others := self.phones reject: [:p :: Phone | p id =:= phone id]
+    others size >= Phones most
+      ifTrue: [^Result error: "{Phones most} phones get messages already; remove one first"]
+    added := phone withSigner: key publicText |> withAddedAt: Time nowMs
+    (self keep: (others add: added)) map: [:_ | added]
+
+  /// Whether it was there.
+  remove: id :: String -> Result(Boolean, String) =>
+    others := self.phones reject: [:p :: Phone | p id =:= id]
+    others size =:= self.phones size ifTrue: [^Result ok: false]
+    (self keep: others) map: [:_ | true]
+
+  /// How it went with a message to the phone `id`. One that is gone is forgotten, as its push
+  /// service asks for.
+  noted: id :: String as: outcome :: PhoneOutcome why: why :: String -> Nil =>
+    outcome =:= #gone ifTrue: [
+      self remove: id
+      ^nil
+    ]
+    next := self.phones collect: [:p :: Phone |
+      p id =:= id
+        ifFalse: [p]
+        ifTrue: [
+          outcome =:= #accepted
+            ifTrue: [p withAcceptedAt: Time nowMs |> withProblem: nil]
+            ifFalse: [
+              outcome =:= #refused
+                ifTrue: [p withProblem: "{why}; remove it on the page /phone, then add it again"]
+                ifFalse: [p withProblem: why]
+            ]
+        ]
+    ]
+    self keep: next
+    nil
+
+  // --- The file ---
+  readFile: path :: String -> Result(List(Phone), String) =>
+    (File exists: path) ifFalse: [^Result ok: #()]
+    text := (File readAll: path) match: [
+      Result ok: found -> found;
+      Result error: _ -> ^Result error: "{path} can't be read"
+    ]
+    (Json parse: text) match: [
+      Result ok: #{"phones" => all :: List} -> [
+        found :: List(Phone) := #()
+        all do: [:each :: Object |
+          phone := Phone fromRecord: each
+          phone isNil ifTrue: [^Result error: "{path} is no list of phones"]
+          found := found add: phone
+        ]
+        ids := (found collect: [:p :: Phone | p id]) unique
+        (ids size =:= found size and: [found size <= Phones most])
+          ifTrue: [Result ok: found]
+          ifFalse: [Result error: "{path} is no list of phones"]
+      ] value;
+      _ -> Result error: "{path} is no list of phones"
+    ]
+
+  /// Replaces the file as a whole. It is closed to others before the addresses are in it. If that
+  /// fails all stays as it was.
+  keep: next :: List(Phone) -> Result(Nil, String) =>
+    self.fileProblem isNil ifFalse: [^Result error: "the list of phones can't be read"]
+    path := self.file
+    text := Json generate: #{"phones" => (next collect: [:p :: Phone | p asRecord])}
+    new := "{path}.new"
+    done := (File writeAll: new contents: "") andThen: [:_ | File setMode: new mode: 384]
+      |> andThen: [:_ | File writeAll: new contents: text ++ "\n"]
+      |> andThen: [:_ | File rename: new to: path]
+    done match: [
+      Result ok: _ -> [
+        self.phones := next
+        Result ok: nil
+      ] value;
+      Result error: _ -> [
+        File delete: new
+        Result error: "the list of phones can't be written to {path}"
+      ] value
+    ]

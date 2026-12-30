@@ -1,0 +1,130 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The way through a blueprint that goes on after the merge: `publish` pushes, `main` waits for the
+/// main branch, and `look` asks a person if that is red.
+TestCase subclass: MainWalkTest
+
+  walk =>
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "publish"
+      stages: #(
+        GraphFixture leaf: "publish" worker: "pusher" to: "main",
+        GraphFixture
+          leaf: "main"
+          worker: "watcher"
+          to: #(#("end", "It is green."), #("look", "It is red."))
+          with: #{"mainPipelineCheck" => #{"otherwise" => "look", "timeoutMs" => 1000}},
+        GraphFixture
+          leaf: "look"
+          worker: "helper"
+          to: "end"
+          with: #{"gates" => #(GraphFixture gate: "what-now" when: nil), "whenMainGreen" => "end"}
+      )
+    )
+
+  apply: event to: walk => walk applying: event
+
+  /// Once `publish` has pushed and `main` has begun.
+  atMain =>
+    #[_, _, walk, _] := WalkPlayer play: self walk script: #{}
+    pushed := #{"text" => "Pushed.", "pullRequest" => "u", "commit" => "c1", "worker" => "pusher"}
+    #(
+      JournalEvent stageCompleted: "publish" outputs: pushed,
+      JournalEvent transitionChosen: "publish" to: "main" reason: "only way",
+      JournalEvent stageEntered: "main" attempt: 1 mode: #service
+    ) inject: walk into: [:acc :event | self apply: event to: acc]
+
+  waited: walk =>
+    self
+      apply: ((JournalEvent mainAwaited: "main" urls: #("u")) stamped: 1 task: "t" at: 1000)
+      to: walk
+
+  verdict: result =>
+    PullVerdict new: #{
+      #result => result,
+      #why => "u is {result asString}",
+      #isMain => true,
+      #failed => #(#{"name" => "ci", "text" => "it broke"}),
+      #merges => #("m1 Ours")
+    }
+
+  found: result =>
+    self apply: ((self verdict: result) eventIn: "main") to: (self waited: self atMain)
+
+  testNobodyWorksWhileItWaits =>
+    first := self atMain next
+    self assert: first class equals: AwaitPull
+    self assert: first isMain
+    self assert: first since equals: nil
+    second := (self waited: self atMain) next
+    self assert: second since equals: 1000
+    self assert: second timeoutMs equals: 1000
+    self assert: (second pulls collect: [:p | p url]) equals: #("u")
+
+  testGreenAndNothingToWaitForGoOnWithoutAnAgent =>
+    #(#green, #none) do: [:result |
+      #[log, _, _, prompts] := WalkPlayer play: (self found: result) script: #{}
+      self assert: log equals: #("complete main: u is {result asString}.", "main -> end", "finish")
+      self assert: prompts equals: #()
+    ]
+
+  testRedGoesToTheStageForItWithAllThatWasFound =>
+    #[log, _, walk, prompts] := WalkPlayer
+      play: (self found: #red)
+      script: #{"stage look" => #("Ours.")}
+    self assert: (log includes: "main -> look")
+    prompt := prompts first
+    self assert: (prompt includesSubstring: "failed after the merge")
+    self assert: (prompt includesSubstring: "> it broke")
+    self assert: (prompt includesSubstring: "> m1 Ours")
+    wait := walk next
+    self assert: wait class equals: AwaitGate
+    self assert: wait isMain
+    self assert: (wait pulls collect: [:p | p url]) equals: #("u")
+    // Then it is green, and nobody has to answer.
+    green := JournalEvent gateMainGreen: "what-now" why: "u: main is green again" through: "h"
+    #[after, _, _, _] := WalkPlayer play: (walk applying: green) script: #{}
+    self assert: after equals: #("look -> end", "finish")
+    self assert: (walk applying: green) next reason equals: "the main branch is green again"
+
+  /// Then a person has to see it, and no agent looks at it.
+  testRedWithoutAStageForItWaitsForAPerson =>
+    walk := self found: #red
+    scope := walk blueprint
+    stages := scope stages collect: [:s |
+      s mainPipelineCheck isNil
+        ifTrue: [s]
+        ifFalse: [
+          s withMainPipelineCheck: (MainPipelineCheck otherwise: nil timeoutMs: nil)
+            |> withTo: #(EdgeSpec stage: "end" when: "It is green.")
+        ]
+    ]
+    alone := walk withBlueprint: (scope withStages: stages)
+    done := alone applying: (JournalEvent stageCompleted: "main" outputs: #{"text" => "u."})
+    held := done next
+    self assert: held class equals: HoldTask
+    self assert: held reason equals: "u is red"
+    self assert: held otherwise to equals: "end"
+
+  testWithoutAPushThereIsNothingToWaitFor =>
+    begun := #(
+      JournalEvent stageCompleted: "publish" outputs: #{"text" => "Nothing to push."},
+      JournalEvent transitionChosen: "publish" to: "main" reason: "only way",
+      JournalEvent stageEntered: "main" attempt: 1 mode: #service
+    )
+    #[_, _, start, _] := WalkPlayer play: self walk script: #{}
+    walk := begun inject: start into: [:acc :event | self apply: event to: acc]
+    #[log, _, _, _] := WalkPlayer play: walk script: #{}
+    self assert: (log includes: "main -> end")
+
+  testItNeedsTheNewestFormatAndSurvives =>
+    scope := self walk blueprint
+    data := BlueprintCodec encode: scope
+    self assert: (BlueprintCodec decode: data) unwrap equals: scope
+    event := JournalEvent taskCreated: "manual" prompt: "p" target: "w" blueprint: data
+    self assert: event version equals: 18
+    back := PullVerdict from: ((self verdict: #red) eventIn: "main")
+    self assert: back isMain
+    self assert: back merges equals: #("m1 Ours")

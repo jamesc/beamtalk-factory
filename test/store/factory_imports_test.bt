@@ -22,13 +22,6 @@ TestCase subclass: FactoryImportsTest
 
   root => self.dir ++ "/factory"
 
-  until: block =>
-    deadline := (Time monotonic: #millisecond) + 20000
-    [block value] whileFalse: [
-      (Time monotonic: #millisecond) > deadline ifTrue: [self fail: "condition not reached in 20 s"]
-      Timer sleep: 10
-    ]
-
   repository =>
     skills := #("draft-adr", "review-adr", "other")
       collect: [:name | ImportRepository skill: name about: "imported {name}"]
@@ -72,17 +65,55 @@ TestCase subclass: FactoryImportsTest
       #imports => cache
     }
 
+  storeWith: cache reads: reads =>
+    FactoryStore spawnWith: #{
+      #root => self root,
+      #pollMs => 20,
+      #settleMs => 10,
+      #fetchPauseMs => 100,
+      #permissions => (AgentPermissions new withReads: reads),
+      #imports => cache
+    }
+
   skillsOf: store =>
     store current workers first skills collect: [:s | "{s name}: {s description}"]
 
   problem: store =>
     store problems isEmpty ifTrue: [""] ifFalse: [FactoryStore textFor: store problems first]
 
+  /// It is asked before the cache is, which has it from the time when it was allowed.
+  testARepositoryThatIsNotAllowedIsNotUsedFromTheCache =>
+    repository := self repository
+    self importing: "draft-adr" at: repository commit
+    cache := self cacheOf: repository
+    store := self storeWith: cache
+    self waitUntil: [store current notNil]
+    store stop
+    store := self storeWith: cache reads: #("acme/app")
+    self waitUntil: [store problems isNotEmpty]
+    self assert: store current equals: nil
+    self assert: ((self problem: store) includesSubstring: "fetch acme/skills. ")
+    store stop
+    store := self storeWith: cache reads: #("acme/app", "acme/skills")
+    self waitUntil: [store current notNil]
+    store stop
+
+  testARepositoryThatIsNotAllowedIsNotFetched =>
+    repository := self repository
+    self importing: "draft-adr" at: repository commit
+    store := self storeWith: (self slowCacheOf: repository) reads: #("acme/app")
+    self waitUntil: [store problems isNotEmpty]
+    self assert: ((self problem: store) includesSubstring: "fetch acme/skills. ")
+    // It looks again and again, and would have asked git by now.
+    Timer sleep: 500
+    self deny: (File exists: self.dir ++ "/asked")
+    store stop
+
   testTwoSkillsOfARepositoryForBothHarnesses =>
     repository := self repository
     self importing: "draft-adr, review-adr" at: repository commit
     store := self storeWith: (self cacheOf: repository)
-    self until: [store current notNil]
+    self waitUntil: [store current notNil]
     self
       assert: (self skillsOf: store)
       equals: #("draft-adr: imported draft-adr", "review-adr: imported review-adr")
@@ -113,12 +144,12 @@ TestCase subclass: FactoryImportsTest
   testTheStoreAnswersWhileItFetches =>
     repository := self repository
     store := self storeWith: (self slowCacheOf: repository)
-    self until: [store current notNil]
+    self waitUntil: [store current notNil]
     sub := StoreStubSubscriber spawn
     store subscribe: sub
     self importing: "other" at: repository commit
-    self until: [File exists: self.dir ++ "/asked"]
-    self until: [store problems isNotEmpty]
+    self waitUntil: [File exists: self.dir ++ "/asked"]
+    self waitUntil: [store problems isNotEmpty]
     self
       assert: (self problem: store)
       equals: "imports/dev.yaml:source: not_fetched (acme/skills@{repository commit} is being fetched; try again in a moment)"
@@ -133,7 +164,7 @@ TestCase subclass: FactoryImportsTest
     self assert: store lookNow size equals: 1
     self assert: (Time monotonic: #millisecond) - began < 2000
     (File delete: self gate) unwrap
-    self until: [sub seen size =:= 1]
+    self waitUntil: [sub seen size =:= 1]
     self assert: (self skillsOf: store) equals: #("other: imported other")
     self assert: store lookNow equals: #()
     sub stop
@@ -146,22 +177,22 @@ TestCase subclass: FactoryImportsTest
     self importing: "other" at: old
     cache := self cacheOf: repository
     first := self storeWith: cache
-    self until: [first current notNil]
+    self waitUntil: [first current notNil]
     first stop
     (File rename: repository dir to: repository dir ++ "-gone") unwrap
     store := self storeWith: cache
-    self until: [store current notNil]
+    self waitUntil: [store current notNil]
     self assert: (self skillsOf: store) equals: #("other: imported other")
     // What isn't in the cache is refused, and the last good definition stays.
     self importing: "other" at: newer
-    self until: [(self problem: store) includesSubstring: "could not be fetched"]
+    self waitUntil: [(self problem: store) includesSubstring: "could not be fetched"]
     self assert: (self skillsOf: store) equals: #("other: imported other")
     self assert: ((self problem: store)
       includesSubstring: "there is no such repository, or git has no login"
     )
-    // It is tried again by itself.
+    // The service tries again automatically.
     (File rename: repository dir ++ "-gone" to: repository dir) unwrap
-    self until: [store problems isEmpty]
+    self waitUntil: [store problems isEmpty]
     self assert: (cache at: (repository source: newer)) notNil
     store stop
 
@@ -169,11 +200,11 @@ TestCase subclass: FactoryImportsTest
     repository := self repository
     self importing: "other" at: "1234567890123456789012345678901234567890"
     store := self storeWith: (self cacheOf: repository)
-    self until: [(self problem: store) includesSubstring: "has no commit"]
+    self waitUntil: [(self problem: store) includesSubstring: "has no commit"]
     self assert: store current equals: nil
     self importing: "other" at: repository commit
-    self until: [store problems isEmpty and: [store current notNil]]
-    self until: [store faults isEmpty]
+    self waitUntil: [store problems isEmpty and: [store current notNil]]
+    self waitUntil: [store faults isEmpty]
     store stop
 
   testTheReportSaysHowFarEachImportIs =>
@@ -185,15 +216,15 @@ TestCase subclass: FactoryImportsTest
     ]
     self importing: "other" at: repository commit
     store := self storeWith: (self slowCacheOf: repository)
-    self until: [store problems isNotEmpty]
+    self waitUntil: [store problems isNotEmpty]
     self assert: (state value: store) equals: {"dev", {#fetching, ""}}
     (File delete: self gate) unwrap
-    self until: [store current notNil]
+    self waitUntil: [store current notNil]
     self assert: (state value: store) equals: {"dev", {#fetched, ""}}
     store stop
     self importing: "other" at: "1234567890123456789012345678901234567890"
     failing := self storeWith: (self cacheOf: repository)
-    self until: [(self problem: failing) includesSubstring: "has no commit"]
+    self waitUntil: [(self problem: failing) includesSubstring: "has no commit"]
     {_, last} := state value: failing
     {kind, why} := last
     self assert: kind equals: #failed
@@ -204,7 +235,7 @@ TestCase subclass: FactoryImportsTest
     repository := self repository
     self importing: "draft-adr, gone" at: repository commit
     store := self storeWith: (self cacheOf: repository)
-    self until: [(self problem: store) includesSubstring: "unknown_reference"]
+    self waitUntil: [(self problem: store) includesSubstring: "unknown_reference"]
     self
       assert: (store problems collect: [:e | FactoryStore lineFor: e])
       equals: #("imports/dev.yaml:skills.include[1]: unknown_reference")
@@ -213,33 +244,34 @@ TestCase subclass: FactoryImportsTest
   // As after `:sync` in a service that a build without imports started.
   testAStoreWithoutACacheAsksForARestart =>
     store := self storeWith: nil
-    self until: [store current notNil]
+    self waitUntil: [store current notNil]
     self importing: "other" at: "1234567890123456789012345678901234567890"
-    self until: [store problems isNotEmpty]
+    self waitUntil: [store problems isNotEmpty]
     self assert: ((self problem: store) includesSubstring: "restart it once")
     self assert: store current name equals: "one"
     self rename: "two"
     (File delete: self root ++ "/imports/dev.yaml") unwrap
-    self until: [store current name =:= "two"]
+    self waitUntil: [store current name =:= "two"]
     store stop
 
   testAStoppedStoreLeavesNoGitBehind =>
     repository := self repository
     store := self storeWith: (self slowCacheOf: repository)
     self importing: "other" at: repository commit
-    self until: [(File readAll: self.dir ++ "/asked") map: [:t | t isEmpty not] |> valueOr: false]
+    self
+      waitUntil: [(File readAll: self.dir ++ "/asked") map: [:t | t isEmpty not] |> valueOr: false]
     pid := (File readAll: self.dir ++ "/asked") unwrap trim
     runs := [(TestGit sh: "kill -0 {pid}" in: self.dir root: self.dir ++ "/runner") succeeded]
     self assert: runs value
     store stop
-    self until: [runs value not]
+    self waitUntil: [runs value not]
 
   testReloadsWhileItFetches =>
     repository := self repository
     store := self storeWith: (self slowCacheOf: repository)
-    self until: [store current notNil]
+    self waitUntil: [store current notNil]
     self importing: "other" at: repository commit
-    self until: [File exists: self.dir ++ "/asked"]
+    self waitUntil: [File exists: self.dir ++ "/asked"]
     #(
       "bt@factory@store@factory_store", "bt@factory@store@factory_load_job",
       "bt@factory@store@import_fetching", "bt@factory@imports@import_cache",
@@ -252,7 +284,7 @@ TestCase subclass: FactoryImportsTest
     self assert: store isAlive
     self assert: store current name equals: "one"
     (File delete: self gate) unwrap
-    self until: [(self skillsOf: store) isNotEmpty]
+    self waitUntil: [(self skillsOf: store) isNotEmpty]
     self assert: store problems equals: #()
     store stop
 
@@ -261,11 +293,11 @@ TestCase subclass: FactoryImportsTest
     repository := self repository
     store := self storeWith: (self slowCacheOf: repository)
     self importing: "other" at: repository commit
-    self until: [File exists: self.dir ++ "/asked"]
+    self waitUntil: [File exists: self.dir ++ "/asked"]
     (ReloadFixture
       build: #("bt@factory@store@import_fetch_job", "bt@factory@imports@import_fetch")
       in: self.dir ++ "/code"
     ) loadTwice
     (File delete: self gate) unwrap
-    self until: [store current notNil and: [(self skillsOf: store) isNotEmpty]]
+    self waitUntil: [store current notNil and: [(self skillsOf: store) isNotEmpty]]
     store stop

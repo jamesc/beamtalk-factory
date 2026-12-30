@@ -102,6 +102,8 @@ DOMAIN LENSES:
 - BUnit tests: in a `TestCase` method a `// =>` comment is NOT checked. A test whose expected
   value appears only in such a comment asserts nothing; flag it. A behavioural change with no test change is worth a
   Suggestion. Tests asserting on internals are fine — see DO NOT FLAG.
+  `waitUntil:` and `waitUntil:timeout:` come from BeamTalk's own `TestCase` (since the nightly of
+  2026-12-29), so they are not defined in this repo.
 
 BEAMTALK LANGUAGE & SEMANTICS — enforce these invariants:
 - Two-entity model. `Value` subclasses are immutable with auto-generated accessors;

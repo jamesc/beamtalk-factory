@@ -22,9 +22,9 @@
 ///   that belongs to the calling process (`global:set_lock/3`): it is
 ///   released when the process ends or crashes, so a crash never locks a task
 ///   out. It is per Erlang node cluster, so run one runtime per `root`.
-/// - Commands start with a clean environment: a short allow-list (PATH, HOME,
-///   LANG, LC_ALL, TERM, TMPDIR, TZ, USER, SSH_AUTH_SOCK) plus the runner's
-///   `env`. Nothing else from the BEAM's environment is visible to them.
+/// - Commands start with a clean environment: a short allow-list (PATH, HOME, LANG, LC_ALL, TERM,
+///   TMPDIR, TZ, USER, SSH_AUTH_SOCK) plus the runner's `env`, and those that the operator names
+///   (`passed`). Nothing else from the BEAM's environment is visible to them.
 /// - That environment is never in process arguments, which any user of the
 ///   machine can list. Every name in `env` must be one a shell can set: letters,
 ///   digits and `_`, not starting with a digit.
@@ -75,8 +75,14 @@ Value subclass: LocalRunner
   field: watcher :: CheckWatcher | Nil = nil
   /// Where the commands of a worker run: the setup commands, and those of `runForWorker:`.
   field: programs :: Programs = LocalPrograms new
+  /// More variables for all commands here. They are no secrets, so nothing masks them.
+  field: passed :: Dictionary(String, String) = #{}
+  /// How far all commands here, git too, stand back for other programs, see `ProgramStart`.
+  field: nice :: Integer = 0
   /// That of all commands here, see `Programs`. It is masked like a secret.
   field: label :: String | Nil = nil
+  /// What finds parts of the secrets, if it was made before: that takes long for many.
+  field: parts :: SecretParts | Nil = nil
 
   /// Builds a runner for the spec's `os`, rejecting anything but Linux.
   class root: root :: String
@@ -141,6 +147,12 @@ Value subclass: LocalRunner
   /// The names in `gitEnvIn:key:`.
   class gitEnvNames -> List(String) =>
     #("GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_TEMPLATE_DIR")
+
+  // --- Errors and masking ---
+
+  /// How many parts of secrets in a row are looked for at the start or end of an output. More would
+  /// be a program that prints the same all the time, and take long.
+  class mostRemainders -> Integer => 100
 
   /// Names only: env values are secrets.
   printString -> String =>
@@ -212,8 +224,6 @@ Value subclass: LocalRunner
 
   isSymlink: path :: String -> Boolean => File isSymlink: path
 
-  // --- Errors and masking ---
-
   /// Replaces secret values in `text` with `***`: longest first, each line of
   /// a multi-line value too, and nothing under 4 characters. The text may be
   /// JSON, so a value is also found with the usual escapes of a JSON string. One
@@ -237,16 +247,33 @@ Value subclass: LocalRunner
   /// a part of one, so that the rest could be in the text before or after it. A part of fewer
   /// than 4 characters doesn't count.
   hasPartOfSecret: text :: String -> Boolean =>
-    given := Binary fromIolist: text trim
+    (self beginsInSecret: text) or: [self endsInSecret: text]
+
+  /// Whether `line`, which is masked, begins with the end of a secret, or is nothing but a part of
+  /// one: then the rest could be in what stood before it. Fewer than 4 characters don't count.
+  beginsInSecret: line :: String -> Boolean =>
+    self
+      is: line trim
+      partOfSecret: [:given :: Binary :secret :: Binary :length :: Integer |
+        (given part: 0 size: length) =:= (secret part: secret size - length size: length)
+      ]
+
+  /// The same for its end and the start of a secret.
+  endsInSecret: line :: String -> Boolean =>
+    self
+      is: line trim
+      partOfSecret: [:given :: Binary :secret :: Binary :length :: Integer |
+        (given part: given size - length size: length) =:= (secret part: 0 size: length)
+      ]
+
+  is: text :: String partOfSecret: block :: Block(Binary, Binary, Integer, Boolean) -> Boolean =>
+    given := Binary fromIolist: text
     given size < 4 ifTrue: [^false]
     self secretStrings anySatisfy: [:value |
       secret := Binary fromIolist: value
-      longest := self longestPartOf: secret in: given
       (secret includesSubstring: given) or: [
-        (4 to: longest) anySatisfy: [:length |
-          (given part: given size - length size: length) =:= (secret part: 0 size: length)
-            or: [(given part: 0 size: length) =:= (secret part: secret size - length size: length)]
-        ]
+        (4 to: (self longestPartOf: secret in: given))
+          anySatisfy: [:length | block value: given value: secret value: length]
       ]
     ]
 
@@ -261,6 +288,9 @@ Value subclass: LocalRunner
       (value split: nl) do: [:line | line size >= 8 ifTrue: [candidates := candidates ++ #(line)]]
     ]
     candidates
+
+  secretParts -> SecretParts =>
+    self.parts ifNil: [SecretParts of: self secretStrings]
 
   failure: kind :: ExceptionKind selector: sel :: Symbol hint: hint :: String -> Exception =>
     FactoryError kind: kind class: #LocalRunner selector: sel hint: hint
@@ -639,9 +669,11 @@ Value subclass: LocalRunner
   cleanEnvFor: key :: String -> Dictionary(String, String) =>
     merged := LocalRunner gitEnvIn: self.root key: key
     LocalRunner passedEnvNames do: [:name |
-      value := System getEnv: name
+      value := TaskEnvironment valueOf: name
       value isNil ifFalse: [merged := merged at: name put: value]
     ]
+    more := self passed
+    more keys asList do: [:name | merged := merged at: name put: (more at: name)]
     own := self.secrets values
     own keys asList do: [:name | merged := merged at: name put: (own at: name)]
     merged at: "GIT_TERMINAL_PROMPT" put: "0"
@@ -679,7 +711,8 @@ Value subclass: LocalRunner
       #keys => self.secrets names,
       #log => outFile,
       #timeoutMs => self.timeoutMs,
-      #label => self label
+      #label => self label,
+      #nice => self nice
     }
     )
     ) match: [
@@ -755,7 +788,8 @@ Value subclass: LocalRunner
     overLimit := false
     isTimedOut := false
     finished := false
-    told := {self now, 0}
+    told := {self now, 0, 0}
+    looking := self.watcher isNil ifTrue: [self] ifFalse: [self withParts: self secretParts]
     [finished] whileFalse: [
       remaining := deadline - self now
       remaining <= 0
@@ -767,7 +801,7 @@ Value subclass: LocalRunner
         ifFalse: [
           slice := remaining > 200 ifTrue: [200] ifFalse: [remaining]
           ended := [started wait: slice]
-            on: Error
+            on: ConcurrencyError
             do: [:_ |
               abortedFor := "the subprocess could not be read"
               true
@@ -780,7 +814,7 @@ Value subclass: LocalRunner
             abortedFor := "output limit of {self.outputLimitBytes} bytes exceeded"
             finished := true
           ]
-          told := self tell: outFile since: told
+          told := looking tell: outFile since: told
           finished ifFalse: [Timer sleep: 10]
         ]
     ]
@@ -789,6 +823,7 @@ Value subclass: LocalRunner
     text := last isNil ifTrue: [nil] ifFalse: [last text]
     text isNil ifFalse: [abortedFor := self mask: text]
     started end
+    looking tellRest: outFile since: told cutOff: abortedFor notNil
     output := self readTail: outFile cutOff: abortedFor notNil
     note := last isNil ifTrue: [nil] ifFalse: [last note]
     note isNil ifFalse: [output := "{output}\n{note}"]
@@ -807,18 +842,103 @@ Value subclass: LocalRunner
 
   liveLineChars -> Integer => 200
 
-  /// `told` is when the watcher heard last, and the size of the output then. Answers the
-  /// new ones. What goes wrong here is no matter of the command.
-  tell: outFile :: String since: told :: Tuple(Integer, Integer) -> Tuple(Integer, Integer) =>
+  /// How much new output is read at once. Of more, the first part is left out.
+  freshBytes -> Integer => 65536
+
+  freshLines -> Integer => 500
+
+  /// `told` is when the watcher heard last, the size of the output then, and up to where it got its
+  /// lines. Answers the new ones. What goes wrong here is no matter of the command.
+  tell: outFile :: String since: told :: Tuple -> Tuple =>
     watcher := self.watcher
     watcher isNil ifTrue: [^told]
-    {at, size} := told
+    // A loop that an earlier build began doesn't know the third, and has told of all lines.
+    {at, size, place} := told match: [
+      {t, s} -> {t, s, nil};
+      all -> all
+    ]
     now := self now
     now - at < self tellEveryMs ifTrue: [^told]
     grown := self sizeOf: outFile
     grown =:= size ifTrue: [^told]
-    [watcher output: (self liveTail: outFile)] on: Error do: [:_ | nil]
-    {now, grown}
+    {now, grown, self tell: watcher of: outFile from: (place ifNil: [size]) atEnd: false}
+
+  /// Once the command has ended: the lines since the last look, also the last one without its end.
+  /// Answers up to where they are told.
+  tellRest: outFile :: String since: told :: Tuple cutOff: cutOff :: Boolean -> Integer =>
+    watcher := self.watcher
+    place :: Integer := told match: [
+      {_, _, n} -> n;
+      {_, n} -> n
+    ]
+    (watcher isNil or: [(self sizeOf: outFile) <= place]) ifTrue: [^place]
+    self tell: watcher of: outFile from: place atEnd: cutOff not
+
+  /// Answers up to where the lines are told.
+  tell: watcher :: CheckWatcher
+      of: outFile :: String
+      from: place :: Integer
+      atEnd: atEnd :: Boolean -> Integer =>
+    [
+      {lines, next, hasGap} := self freshIn: outFile from: place atEnd: atEnd
+      watcher output: (self liveTail: outFile) lines: lines after: hasGap
+      next
+    ]
+      on: Error
+      do: [:e |
+        // Its message could have a part of the output in it.
+        (e isKindOf: ConcurrencyError)
+          ifFalse: [Logger warning: "the output so far can't be shown: {e class name} {e kind}"]
+        place
+      ]
+
+  /// The whole lines of a command's output from `place` on, masked, up to where they go, and
+  /// whether some before them are left out. As in `liveTail:`, what may be the start of a secret is
+  /// held back until the rest is there.
+  freshIn: path :: String
+      from: place :: Integer
+      atEnd: atEnd :: Boolean -> Tuple(List(String), Integer, Boolean) =>
+    size := self sizeOf: path
+    start := size - place > self freshBytes ifTrue: [size - self freshBytes] ifFalse: [place]
+    raw := self readBytes: path from: start size: size - start
+    secrets := self secretStrings collect: [:value | Binary fromIolist: value]
+    whole := atEnd ifTrue: [raw] ifFalse: [self linesOf: raw secrets: secrets]
+    next := start + whole size
+    whole isEmpty ifTrue: [^{#(), place, false}]
+    (self isBinary: whole allowed: 200) ifTrue: [^{#("(output that is not text)"), next, false}]
+    hasGap := start > place
+    hasGap ifTrue: [whole := self dropSecretRemainder: whole secrets: secrets]
+    text := self lossyText: whole
+    hasGap ifTrue: [text := self dropFirstLine: text]
+    nl := String fromCodePoint: 10
+    shown := ShownOutput
+      shown: ((text endsWith: nl) ifTrue: [text take: text size - 1] ifFalse: [text])
+      by: self
+    // Only there text can be missing before or after them.
+    lines := self secretParts hide: shown isCut: (hasGap or: [atEnd])
+    kept := lines drop: (lines size - self freshLines max: 0)
+    {
+      kept collect: [:line | LiveText start: line to: ShownOutput lineSize],
+      next,
+      hasGap or: [kept size < lines size]
+    }
+
+  /// `bytes` up to a line end after which no secret goes on.
+  linesOf: bytes :: Binary secrets: secrets :: List(Binary) -> Binary =>
+    nl := String fromCodePoint: 10
+    // Each line end would be the start of one that begins with it.
+    inner := secrets reject: [:s :: Binary | s isEmpty or: [(s part: 0 size: 1) =:= nl]]
+    all := bytes part: 0 size: bytes size - (bytes split: nl) last size
+    whole := all
+    rounds := 0
+    [whole isNotEmpty and: [self endsInSecret: whole secrets: inner]] whileTrue: [
+      // So many lines like the start of a secret are no start of one.
+      rounds := rounds + 1
+      rounds > self class mostRemainders ifTrue: [^all]
+      rest := whole part: 0 size: whole size - 1
+      whole := rest part: 0 size: rest size - (rest split: nl) last size
+    ]
+    whole
 
   /// The last lines of a command's output so far, masked. An unfinished line is held back,
   /// since a secret in it may be unfinished too, and so is the first part of a secret with
@@ -828,7 +948,7 @@ Value subclass: LocalRunner
     start := size > self liveBytes ifTrue: [size - self liveBytes] ifFalse: [0]
     raw := self readBytes: path from: start size: size - start
     // Decoding takes a step for each byte that is no text, and this comes again and again.
-    (self isBinary: raw allowed: 200) ifTrue: [^"(output that is no text)"]
+    (self isBinary: raw allowed: 200) ifTrue: [^"(output that is not text)"]
     secrets := self secretStrings collect: [:value | Binary fromIolist: value]
     start > 0 ifTrue: [raw := self dropSecretRemainder: raw secrets: secrets]
     text := self lossyText: (self wholeLinesOf: raw secrets: secrets)
@@ -846,9 +966,27 @@ Value subclass: LocalRunner
   wholeLinesOf: bytes :: Binary secrets: secrets :: List(Binary) -> Binary =>
     unfinished := (bytes split: (String fromCodePoint: 10)) last
     whole := bytes part: 0 size: bytes size - unfinished size
-    [self endsInSecret: whole secrets: secrets]
-      whileTrue: [whole := whole part: 0 size: whole size - 1]
+    rounds := 0
+    left := self startLength: whole secrets: secrets
+    [left > 0 and: [rounds < self class mostRemainders]] whileTrue: [
+      rounds := rounds + 1
+      whole := whole part: 0 size: whole size - left
+      left := self startLength: whole secrets: secrets
+    ]
     whole
+
+  /// The longest proper start of a secret that `bytes` ends with, or 0.
+  startLength: bytes :: Binary secrets: secrets :: List(Binary) -> Integer =>
+    longest := 0
+    secrets do: [:secret |
+      length := self longestPartOf: secret in: bytes
+      [length > longest] whileTrue: [
+        (bytes part: bytes size - length size: length) =:= (secret part: 0 size: length)
+          ifTrue: [longest := length]
+          ifFalse: [length := length - 1]
+      ]
+    ]
+    longest
 
   /// With more invalid bytes than this, the output is binary: decoding it takes
   /// a step per such byte, so only the last `binaryWindowBytes` are read back.
@@ -897,7 +1035,9 @@ Value subclass: LocalRunner
   dropSecretRemainder: bytes :: Binary secrets: secrets :: List(Binary) -> Binary =>
     rest := bytes
     cut := self remainderLength: rest secrets: secrets
-    [cut > 0] whileTrue: [
+    rounds := 0
+    [cut > 0 and: [rounds < self class mostRemainders]] whileTrue: [
+      rounds := rounds + 1
       rest := rest part: cut size: rest size - cut
       cut := self remainderLength: rest secrets: secrets
     ]

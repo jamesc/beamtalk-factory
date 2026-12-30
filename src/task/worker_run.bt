@@ -51,12 +51,14 @@ typed Object subclass: WorkerRun
     found isNil ifTrue: [^Result error: "the definition has no agent '{worker}'"]
     own := found settings
     (ServiceWorker isHarness: own harness) ifTrue: [
-      ^Result error: "'{worker}' is no agent, but the service itself, which {ServiceWorker deedOf: own harness}"
+      ^Result error: "'{worker}' is not an agent, but the service itself, which {ServiceWorker deedOf: own harness}"
     ]
     harness := self harnessOf: own settings: settings
     permission := settings permissions for: worker
     refusal := HarnessPermission objectionTo: permission harness: harness type worker: worker
     refusal isNil ifFalse: [^Result error: refusal]
+    unfit := self duoObjectionTo: own harness: harness worker: worker by: settings
+    unfit isNil ifFalse: [^Result error: unfit]
     ((WorkerPlugins of: found) isNotEmpty and: [(WorkerPlugins isFor: harness type) not])
       ifTrue: [^Result error: "agent '{worker}': {WorkerPlugins refusal: harness type}"]
     names := (sharers includes: worker) ifTrue: [sharers] ifFalse: [sharers add: worker]
@@ -68,22 +70,27 @@ typed Object subclass: WorkerRun
     clash := self clashIn: repositories
     clash isNil ifFalse: [^Result error: clash]
     // `FactoryCheck` refuses a definition that names one of these as a secret.
-    tokens := settings permissions tokenNames
-    secrets := (self secretsOf: own harness: harness) reject: [:name | tokens includes: name]
+    tokens := settings tokenNames
+    keyVariables := settings permissions keyVariables
+    secrets := (self secretsOf: own harness: harness by: settings permissions)
+      reject: [:name | tokens includes: name]
     fields := #{
       #runId => runId,
       #worker => worker,
       #harnessType => harness type,
       #root => settings workspacesDir,
       #workspaceKey => task,
+      #factory => settings ownFactory,
+      #nice => settings nice,
+      #variableNames => settings permissions variables,
+      #sessionLog => (SessionLog run: runId task: task in: settings data),
       #setupCommands => (self setupOf: all in: factory),
       #repositories => repositories,
       #secretNames => secrets,
       #setupSecretNames => (self setupSecretsOf: all in: factory without: secrets ++ tokens),
       #pushTokenNames => tokens,
-      #otherSecretNames => ((self secretsToMaskIn: factory settings: settings)
-        reject: [:name | secrets includes: name]
-      ),
+      #otherSecretNames => (self secretsBeside: secrets in: factory settings: settings),
+      #keyVariables => keyVariables,
       #model => harness model,
       #reasoning => harness reasoningLevel,
       #skills => found skills,
@@ -98,6 +105,19 @@ typed Object subclass: WorkerRun
       )
     }
     Result ok: (RunSpec new: (fields merge: settings runOptions))
+
+  /// What an agent of Duo can't have, or nil. `FactoryCheck` refuses the most of it already, but
+  /// not if `FACTORY_DEFAULT_HARNESS` says that it is Duo.
+  class duoObjectionTo: own :: Settings
+      harness: harness :: Harness
+      worker: worker :: String
+      by: settings :: FactorySettings -> String | Nil =>
+    (DuoRules isFor: harness type) ifFalse: [^nil]
+    settings permissions containers isNil ifFalse: [^"agent '{worker}': {DuoRules notInContainers}"]
+    problems := DuoRules problemsIn: own harness: harness
+    problems isEmpty ifTrue: [^nil]
+    {field, why} := problems first
+    "agent '{worker}', {field}: {why}"
 
   /// The worker's prompt, what holds for all, and what its harness needs.
   class systemPromptOf: worker :: Worker
@@ -117,13 +137,46 @@ typed Object subclass: WorkerRun
     own harness
       ifNil: [Harness type: settings defaultHarness model: own model reasoningLevel: nil auth: nil]
 
-  class secretsOf: own :: Settings harness: harness :: Harness -> List(String) =>
-    name := self authSecretOf: harness
-    name isNil ifTrue: [own secrets] ifFalse: [(own secrets add: name) unique]
+  class secretsOf: own :: Settings
+      harness: harness :: Harness
+      by: permissions :: AgentPermissions -> List(String) =>
+    (own secrets ++ (self loginOf: harness by: permissions)) unique
 
-  /// Also the tokens that the service pushes with.
+  /// The keys with which the program of `harness` signs in. If the permissions say in which
+  /// variable the one of Claude Code is, its agents need that, though no definition names it. Else
+  /// they would take the one that all have.
+  class loginOf: harness :: Harness by: permissions :: AgentPermissions -> List(String) =>
+    name := self authSecretOf: harness
+    own := (name isNil or: [name isEmpty]) ifTrue: [#()] ifFalse: [#(name)]
+    token := RunSpec claudeToken
+    isElsewhere := harness type =:= "claude-code" and: [permissions keyVariables renames: token]
+    isElsewhere ifTrue: [(own add: token) unique] ifFalse: [own]
+
+  /// Those of `secretsToMaskIn:settings:` that an agent with `secrets` has no use for. It loses
+  /// what is named here. So the login that all factories share isn't among them only because
+  /// another factory names it as its key; it is masked all the same, see
+  /// `RunSpec otherSecretValues`.
+  class secretsBeside: secrets :: List(String)
+      in: factory :: Factory
+      settings: settings :: FactorySettings -> List(String) =>
+    own := settings permissions keyVariables allOf: secrets
+    login := RunSpec claudeToken
+    isShared := (settings listedNames includes: login)
+      and: [((self ownSecretsIn: factory settings: settings) includes: login) not]
+    (self secretsToMaskIn: factory settings: settings)
+      reject: [:name | (own includes: name) or: [isShared and: [name =:= login]]]
+
+  /// The names of the variables. Also the tokens that the service pushes with, and the keys and
+  /// tokens of the other factories.
   class secretsToMaskIn: factory :: Factory settings: settings :: FactorySettings -> List(String) =>
-    ((self secretsDeclaredIn: factory) ++ settings permissions tokenNames) unique
+    ((self ownSecretsIn: factory settings: settings) ++ settings listedNames) unique
+
+  class ownSecretsIn: factory :: Factory settings: settings :: FactorySettings -> List(String) =>
+    permissions := settings permissions
+    keys := permissions keyVariables
+    ((keys reservedBy: (self secretsDeclaredIn: factory)) ++ keys variables
+      ++ permissions tokenNames
+    ) unique
 
   /// The secrets that stand in the definition itself where the MCP servers get theirs, by what to
   /// call each; see `WrittenSecrets`.
@@ -206,9 +259,9 @@ typed Object subclass: WorkerRun
     ]
 
   /// The spec leaves the form of a forge's name open: `github` and
-  /// `github.com` both occur in its examples.
+  /// `github.com` both occur in its examples. In small letters, as the permissions have them.
   class hostOf: forge :: String -> String =>
-    (forge includesSubstring: ".") ifTrue: [forge] ifFalse: ["{forge}.com"]
+    (forge includesSubstring: ".") ifTrue: [forge lowercase] ifFalse: ["{forge lowercase}.com"]
 
   /// Claude Code starts a server without a `type` as a program. One that has only a
   /// `url` it leaves out, and says nothing. Codex wants `http_headers`, and passes over

@@ -1,0 +1,177 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The service merges the target branch into that of a pull request, with the real git.
+CloneForwardCase subclass: BranchUpdateTest
+
+  /// `base` as the host names the target branch.
+  update: base =>
+    BranchUpdate new: #{
+      #step => self step,
+      #pull => (PushedPull new: #{
+        #stage => "publish",
+        #worker => "pusher",
+        #url => "https://github.com/acme/app/pull/7",
+        #commit => self pushed
+      }
+      ),
+      #base => base
+    }
+
+  /// The token is only read.
+  with: block =>
+    self setting: "FACTORY_TEST_FLOW_TOKEN" to: "ghp-planted-5521" while: block
+
+  prepare => (self with: [(self update: "main") prepare]) unwrap
+
+  onMain: script =>
+    self sh: "rm -rf m && git clone --quiet site/acme/app.git m && cd m && {script} && git push --quiet origin main && git rev-parse HEAD"
+
+  pushed => self sh: "git rev-parse refs/heads/factory/task" in: self site
+
+  refusesWith: words => self answers: #no with: words
+
+  answers: expected with: words =>
+    before := {self head, self pushed}
+    {how, why} := self prepare
+    self assert: {how, (why includesSubstring: words)} equals: {expected, true}
+    self assert: {self head, self pushed} equals: before
+
+  testAMergeWithoutAConflictTakesNobody =>
+    own := self head
+    tip := self onMain: (self commit: "main.txt" as: "On main")
+    update := self update: "main"
+    {how, merge} := (self with: [update prepare]) unwrap
+    self
+      assert: how
+      equals: #ready
+    self
+      assert: self head
+      equals: merge commit
+    self
+      assert: (self inClone: "git show -s --format=%P")
+      equals: "{own} {tip}"
+    self
+      assert: (self inClone: "git show -s --format=%an,%cn,%s")
+      equals: "t,t,Merge the target branch into factory/task"
+    self
+      assert: (self inClone: "git status --porcelain; cat b.txt main.txt")
+      equals: "Work\nOn main"
+    self inClone: "git fsck --strict"
+    // The default branch has moved with it, so the task's work is still only its own.
+    self assert: (self inClone: "git diff --name-only origin/main...HEAD") equals: "b.txt"
+    // Nothing is pushed yet.
+    self assert: self pushed equals: own
+    self assert: (self with: [update push: merge]) unwrap equals: {#pushed, merge commit}
+    self assert: self pushed equals: merge commit
+    // Again, as after a restart.
+    self assert: (self with: [update push: merge]) unwrap equals: {#pushed, merge commit}
+    self assert: (File exists: self.base ++ "/push/task/taking") equals: false
+
+  /// It becomes an argument of git, and it comes from the host.
+  testOnlyACommitCanSayWhoseMergeItIs =>
+    e := (Result tryDo: [self pusher mergeBy: "--output=x"]) error
+    self assert: (e hint includesSubstring: "this is not a commit")
+
+  /// They differ after a rebase, or if somebody commits the work of another.
+  testTheMergeHasTheAuthorAndTheCommitterOfTheTasksCommit =>
+    self inClone: "git -c user.name=t -c user.email=t@example.com commit --quiet --amend --no-edit --author='ann <ann@example.com>' && git push --quiet --force '{self site}' HEAD:refs/heads/factory/task"
+    self onMain: (self commit: "main.txt" as: "On main")
+    {how, _} := self prepare
+    self
+      assert: how
+      equals: #ready
+    self
+      assert: (self inClone: "git show -s --format=%an,%ae,%cn,%ce")
+      equals: "ann,ann@example.com,t,t@example.com"
+
+  /// The service ended after the clone had it. The default branch may have gone on meanwhile.
+  testWhatWasBegunGoesOn =>
+    self onMain: (self commit: "main.txt" as: "On main")
+    {_, first} := self prepare
+    self assert: self prepare equals: {#ready, first}
+    self onMain: (self commit: "more.txt" as: "More")
+    self
+      assert: self prepare
+      equals: {#ready, first}
+    self
+      assert: (self with: [(self update: "main") push: first]) unwrap
+      equals: {#pushed, first commit}
+
+  testAConflictIsLeftToAnAgent =>
+    self onMain: (self commit: "b.txt" as: "The same file")
+    before := {self head, self pushed}
+    {how, why} := self prepare
+    self assert: how equals: #conflict
+    self assert: why equals: "the branch is in conflict with main"
+    self assert: {self head, self pushed} equals: before
+
+  /// Commits of others come in with it.
+  testWhatOthersPushedIsInIt =>
+    self onMain: (self commit: "main.txt" as: "On main")
+    theirs := self othersAdd
+    own := self head
+    update := (self update: "main") withPull: ((self update: "main") pull withCommit: own)
+    {how, merge} := (self with: [update prepare]) unwrap
+    self assert: {how, merge head} equals: {#ready, theirs}
+    self assert: (self inClone: "cat a.txt main.txt") equals: "first\ntheirs\nOn main"
+
+  testWhereItHasNothingToDo =>
+    self answers: #current with: "has all of main already"
+    self onMain: (self commit: "main.txt" as: "On main")
+    {how, why} := (self with: [(self update: "release") prepare]) unwrap
+    self
+      assert: how
+      equals: #no
+    self
+      assert: why
+      equals: "it goes to release, and the service merges only the default branch main"
+
+  /// Nobody has looked at those, so they can't go out with the merge.
+  testCommitsThatAreNotPushedStay =>
+    self onMain: (self commit: "main.txt" as: "On main")
+    own := self head
+    update := (self update: "main") withPull: ((self update: "main") pull withCommit: own)
+    mine := self inClone: "{self commit: "mine.txt" as: "Mine"} && git rev-parse HEAD"
+    {how, why} := (self with: [update prepare]) unwrap
+    self assert: {how, why} equals: {#no, "the working copy has commits that are not pushed"}
+    self assert: {self head, self pushed} equals: {mine, own}
+
+  /// It looks like one of the service's, but has something of its own in it.
+  testAMergeOfAnAgentIsNotPushed =>
+    self onMain: (self commit: "main.txt" as: "On main")
+    own := self head
+    update := (self update: "main") withPull: ((self update: "main") pull withCommit: own)
+    self inClone: "git fetch --quiet origin && git -c user.name=t -c user.email=t@example.com merge --quiet --no-commit origin/main && echo more >> b.txt && git add -A && git -c user.name=t -c user.email=t@example.com commit --quiet -m 'Merge the target branch into factory/task'"
+    forged := BranchMerge
+      head: own
+      tip: (self inClone: "git rev-parse origin/main")
+      by: own
+      commit: self head
+    {how, why} := (self with: [update prepare]) unwrap
+    self assert: {how, why} equals: {#no, "the working copy has commits that are not pushed"}
+    {after, _} := (self with: [update push: forged]) unwrap
+    self assert: after equals: #changed
+    self assert: self pushed equals: own
+
+  testABranchThatWentOnIsNotPushedTo =>
+    self onMain: (self commit: "main.txt" as: "On main")
+    update := self update: "main"
+    {_, merge} := (self with: [update prepare]) unwrap
+    theirs := self othersAdd
+    {how, why} := (self with: [update push: merge]) unwrap
+    self assert: {how, why} equals: {#changed, "somebody has pushed to the branch meanwhile"}
+    self assert: self pushed equals: theirs
+
+  testAWorkingCopyWithChangesStays =>
+    self onMain: (self commit: "main.txt" as: "On main")
+    self inClone: "echo mine >> a.txt"
+    self refusesWith: "the working copy can't take it: not everything in the clone is committed"
+
+  /// The repository says that no program may merge such a file.
+  testAFileThatOnlyPeopleMergeIsAConflict =>
+    self inClone: "seq 1 20 > c.lock && echo '*.lock -merge' > .gitattributes && git add -A && git -c user.name=t -c user.email=t@example.com commit --quiet -m lock && git push --quiet origin HEAD:refs/heads/factory/task HEAD:refs/heads/main"
+    self inClone: "sed -i.bak s/^1$/one/ c.lock && rm c.lock.bak && {self commit: "b.txt" as: "Mine"} && git push --quiet origin HEAD:refs/heads/factory/task"
+    self onMain: "sed -i.bak s/^20$/twenty/ c.lock && rm c.lock.bak && {self commit: "main.txt" as: "Theirs"}"
+    {how, _} := self prepare
+    self assert: how equals: #conflict

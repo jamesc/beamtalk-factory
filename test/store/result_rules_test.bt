@@ -12,7 +12,8 @@ TestCase subclass: ResultRulesTest
       {"coder", "claude-code"},
       {"lead", "claude-code"},
       {"clerk", TrackerStep harness},
-      {"pusher", PushStep harness}
+      {"pusher", PushStep harness},
+      {"looker", LookStep harness}
     )
       do: [:pair |
         {name, harness} := pair
@@ -77,12 +78,74 @@ TestCase subclass: ResultRulesTest
     )
     self assert: (self fields: all) equals: #("blueprint.stages.two")
 
-  /// `one` with the stages `look` and `sort` in it, and `more` lines.
-  nested: more sort: sort =>
+  /// Of the stage in the older form, and of the one with its results on the ways.
+  testAWaitForAPullRequestNeedsAStageThatPushes =>
+    older := "\{to: end, when: It is done., checks: [\{pullRequest: green}]}"
+    lines := #("      x-willow:", "        result: \{gives: task, verdicts: \{done: {older}}}")
+    found := self problems: #(self stage: "one" of: "coder" to: "end" with: lines)
+    self
+      assert: (found collect: [:p | p at: 1])
+      equals: #("blueprint.stages.one.x-willow.result.verdicts.done.checks")
+    self assert: ((found first at: 2) includesSubstring: "no pull request to wait for")
+    newer := #(
+      "    one:", "      worker: coder", "      prompt: Do it.", "      to:",
+      "        - stage: end", "          when: It is done.", "          x-willow: \{result: done}",
+      "      x-willow:", "        checkAs: task", "        exitChecks: [\{waitFor: pipeline}]"
+    )
+    self assert: (self fields: #(newer)) equals: #("blueprint.stages.one.x-willow.exitChecks")
+
+  automation: stage =>
+    FactoryTreeFixture
+      write: self.root
+      file: "automations/weekly/automation.md"
+      text: (FactoryTreeFixture lines: #(
+        "---",
+        "stage: {stage}",
+        "triggers:",
+        "  - provider: schedule",
+        "    event: cron_fired",
+        "    schedule: \{cron: ""0 6 * * 1""}",
+        "---",
+        "Look."
+      )
+      )
+
+  /// No task comes from one way to the other, so nothing unchecked gets into a checked stage.
+  testTheWayOfAnAutomationCanDifferFromTheRest =>
+    self automation: "two"
+    plain := self stage: "one" of: "coder" to: "end" with: #()
+    checked := self stage: "two" of: "coder" to: "end" with: (self result: "task")
+    self assert: (self fields: #(plain, checked)) equals: #()
+    // The other way round too.
+    first := self stage: "one" of: "coder" to: "end" with: (self result: "task")
+    other := self stage: "two" of: "coder" to: "end" with: #()
+    self assert: (self fields: #(first, other)) equals: #()
+
+  testWhereTheWaysMeetEachStageNeedsIt =>
+    self automation: "two"
+    // From two the work goes to one, which has none.
+    plain := self stage: "one" of: "coder" to: "end" with: #()
+    into := self stage: "two" of: "coder" to: "one" with: (self result: "task" to: "stage:one")
+    self assert: (self fields: #(plain, into)) equals: #("blueprint.stages.one")
+    // And here from one to two.
+    from := self stage: "one" of: "coder" to: "two" with: #()
+    checked := self stage: "two" of: "coder" to: "end" with: (self result: "task")
+    self assert: (self fields: #(from, checked)) equals: #("blueprint.stages.one")
+
+  /// Nobody can say how a task would get there, so it is held to the rule.
+  testAStageThatNothingLeadsToNeedsItToo =>
+    first := self stage: "one" of: "coder" to: "end" with: (self result: "task")
+    lost := self stage: "two" of: "coder" to: "end" with: #()
+    self assert: (self fields: #(first, lost)) equals: #("blueprint.stages.two")
+
+  /// `one` with the stages `look` and `sort` in it, and `more` lines. It leads to `two`.
+  nested: more sort: sort => self nested: more sort: sort to: "two"
+
+  nested: more sort: sort to: to =>
     inner := (self stage: "look" of: "coder" to: "sort" with: (self result: "task" to: "stage:sort")
     ) ++ (self stage: "sort" of: "coder" to: "end" with: sort)
     #("    one:", "      worker: lead", "      start: \{to: look}", "      stages:")
-      ++ (inner collect: [:line | "    {line}"]) ++ #("      to: two") ++ more
+      ++ (inner collect: [:line | "    {line}"]) ++ #("      to: {to}") ++ more
 
   /// The stage around them takes over the verdict of the last, so it says where that leads.
   testAStageWithStagesOfItsOwn =>
@@ -90,12 +153,19 @@ TestCase subclass: ResultRulesTest
     ways := #("      x-willow: \{result: \{verdicts: \{done: 'stage:two'}}}")
     whole := self nested: ways sort: (self result: "task")
     self assert: (self problems: #(whole, two)) equals: #()
-    without := self problems: #(self nested: #() sort: (self result: "task"), two)
+    both := "[\{stage: two, when: It is clear.}, \{stage: end, when: It is not.}]"
+    without := self problems: #(self nested: #() sort: (self result: "task") to: both, two)
     self assert: (without collect: [:p | p at: 1]) equals: #("blueprint.stages.one")
     self assert: ((without first at: 2) includesSubstring: "where their verdicts lead")
     self
       assert: (self fields: #(self nested: ways sort: #(), two))
       equals: #("blueprint.stages.one.stages.sort")
+
+  /// Then there is nothing to say, as each verdict leads there.
+  testAStageWithStagesAndOneWayOut =>
+    two := self stage: "two" of: "coder" to: "end" with: (self result: "task")
+    one := self nested: #() sort: (self result: "task")
+    self assert: (self problems: #(one, two)) equals: #()
 
   /// Its text goes to a person before anything follows from it.
   testTheForemanChecksNoWorkOfItsOwn =>
@@ -139,3 +209,13 @@ TestCase subclass: ResultRulesTest
       all := #(one, self stage: "open" of: "pusher" to: "end" with: lines)
       self assert: (self fields: all) equals: #("blueprint.stages.open.x-willow.result")
     ]
+
+  /// Also if no other stage has any: without them the foreman would have to choose the way.
+  testTheStageThatLooksBackHasTwoVerdicts =>
+    looks := [:lines | self stage: "one" of: "looker" to: "end" with: lines]
+    result := #("blueprint.stages.one.x-willow.result")
+    self assert: (self fields: #(looks value: #())) equals: result
+    one := #("      x-willow: \{result: \{verdicts: \{found: end}}}")
+    self assert: (self fields: #(looks value: one)) equals: result
+    both := #("      x-willow: \{result: \{verdicts: \{found: end, quiet: end}}}")
+    self assert: (self fields: #(looks value: both)) equals: #()

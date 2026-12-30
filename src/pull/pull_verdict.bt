@@ -7,10 +7,13 @@
 /// - `#red`: an agent has to mend something.
 /// - `#waiting`: neither is known yet, or a person has to do something. This is never in the
 ///   journal.
+/// - `#behind`: the service has to merge the target branch first, see `update`. This is never in
+///   the journal either.
 /// - `#merged`: a person merged it, so there is nothing more to do.
 /// - `#closed`: a person closed it without that.
 /// - `#rewritten`: somebody replaced commits on its branch.
-type PullResult = #green | #red | #waiting | #merged | #closed | #rewritten
+/// - `#none`: there is nothing to wait for. Only for the main branch, see `isMain`.
+type PullResult = #green | #red | #waiting | #behind | #merged | #closed | #rewritten | #none
 
 /// PullVerdict — what came of looking at the pull requests of a task.
 ///
@@ -23,6 +26,8 @@ typed Value subclass: PullVerdict
   field: now :: String = ""
   /// For `#waiting`, whether checks are known to run, so that there is news soon.
   field: isRunning :: Boolean = false
+  /// For `#waiting`, what only a person can do now, or nil.
+  field: turn :: PullTurn | Nil = nil
   /// What an agent has to do about a conflict or commits of others.
   field: notes :: List(String) = #()
   /// `name` and `text` of each failed check.
@@ -33,8 +38,20 @@ typed Value subclass: PullVerdict
   field: reviews :: List(Dictionary(String, JsonValue)) = #()
   /// How many comments no agent gets, since their authors may not write to the repository.
   field: leftOut :: Integer = 0
+  /// What the operator can write to have those of bots passed on, or "".
+  field: advice :: String = ""
   /// What an agent gets with this, by a key of the watcher's, and the commit it was about.
   field: handed :: Dictionary(String, String) = #{}
+  /// For `#behind`, what the service has to do.
+  field: update :: PullUpdate | Nil = nil
+
+  /// Which of several entries with `waitFor` it comes from, from 1 on, or 0 if there is only one.
+  field: criterion :: Integer = 0
+
+  /// Whether it is about the main branch after the merge, see `MainVisit`, and then the merges
+  /// since that was last green, each as its id and its title.
+  field: isMain :: Boolean = false
+  field: merges :: List(String) = #()
 
   class results -> Dictionary(String, PullResult) =>
     #{
@@ -42,7 +59,8 @@ typed Value subclass: PullVerdict
       "red" => #red,
       "merged" => #merged,
       "closed" => #closed,
-      "rewritten" => #rewritten
+      "rewritten" => #rewritten,
+      "none" => #none
     }
 
   class waiting: why :: String -> PullVerdict =>
@@ -68,12 +86,16 @@ typed Value subclass: PullVerdict
       #threads => (get value: "threads" value: #()),
       #reviews => (get value: "reviews" value: #()),
       #leftOut => (get value: "leftOut" value: 0),
-      #handed => (get value: "handed" value: #{})
+      #advice => (get value: "advice" value: ""),
+      #handed => (get value: "handed" value: #{}),
+      #criterion => (get value: "criterion" value: 0),
+      #isMain => (d at: "main" ifAbsent: [false]) =:= true,
+      #merges => (get value: "merges" value: #())
     }
 
   /// That of several pull requests: none is green before all are.
   class of: all :: List(PullVerdict) -> PullVerdict =>
-    result := #(#closed, #rewritten, #waiting, #red, #green)
+    result := #(#closed, #rewritten, #behind, #waiting, #red, #green, #none)
       detect: [:r | all anySatisfy: [:v :: PullVerdict | v result =:= r]]
       ifNone: [#merged]
     // If something is to be waited for, what is wrong elsewhere can wait too.
@@ -85,12 +107,29 @@ typed Value subclass: PullVerdict
       #why => ((told collect: [:v :: PullVerdict | v why]) join: "; "),
       #now => ((told collect: [:v :: PullVerdict | v whyNow]) join: "; "),
       #isRunning => (told anySatisfy: [:v :: PullVerdict | v isRunning]),
+      #turn => (PullTurn of: (told collect: [:v :: PullVerdict | v turn])),
       #notes => (told flatMap: [:v :: PullVerdict | v notes]),
       #failed => (told flatMap: [:v :: PullVerdict | v failed]),
       #threads => (told flatMap: [:v :: PullVerdict | v threads]),
       #reviews => (told flatMap: [:v :: PullVerdict | v reviews]),
+      #advice => ((all collect: [:v :: PullVerdict | v advice])
+        detect: [:a | a isNotEmpty]
+        ifNone: [""]
+      ),
       #leftOut => (all inject: 0 into: [:n :v :: PullVerdict | n + v leftOut]),
-      #handed => (told inject: #{} into: [:acc :v :: PullVerdict | acc merge: v handed])
+      #handed => (told inject: #{} into: [:acc :v :: PullVerdict | acc merge: v handed]),
+      // One at a time; the next look finds the others.
+      #update => (result =:= #behind ifTrue: [told first update] ifFalse: [nil]),
+      #criterion => (told
+        inject: 0
+        into: [:n :v :: PullVerdict |
+          n =:= 0
+            ifTrue: [v criterion]
+            ifFalse: [n min: (v criterion =:= 0 ifTrue: [n] ifFalse: [v criterion])]
+        ]
+      ),
+      #isMain => (all anySatisfy: [:v :: PullVerdict | v isMain]),
+      #merges => (told flatMap: [:v :: PullVerdict | v merges])
     }
 
   class maskAll: list :: List(Dictionary(String, JsonValue))
@@ -108,7 +147,7 @@ typed Value subclass: PullVerdict
     ]
 
   eventIn: stage :: String -> JournalEvent =>
-    JournalEvent
+    plain := JournalEvent
       pullRequestChecked: stage
       result: self.result
       why: self.why
@@ -118,8 +157,14 @@ typed Value subclass: PullVerdict
         "threads" => self.threads,
         "reviews" => self.reviews,
         "leftOut" => self.leftOut,
+        "advice" => self.advice,
         "handed" => self.handed
       }
+    event := self.criterion =:= 0
+      ifTrue: [plain]
+      ifFalse: [plain withData: (plain data at: "criterion" put: self.criterion)]
+    self.isMain ifFalse: [^event]
+    event withData: (event data at: "main" put: true |> at: "merges" put: self.merges)
 
   /// The question `open`, whether to merge, once more: it is no longer green, or is green again. An
   /// older build takes it for a question with a reason, as "closed" is there.
@@ -153,11 +198,11 @@ typed Value subclass: PullVerdict
       self count: self.reviews of: "review asking for changes"
     )
       reject: [:p :: String | p isEmpty]
-    parts isEmpty ifFalse: [^"{what} has {parts join: ", "}. Mend that."]
+    parts isEmpty ifFalse: [^"{what} has {parts join: ", "}. Fix that."]
     words := self.why split: " is in conflict with "
     (words size =:= 2 and: [words last matchesRegex: "[A-Za-z0-9._/-]+\\z"])
-      ifTrue: ["{what} is in conflict with {words last}. Take {words last} in and mend it."]
-      ifFalse: ["{what} is not green any more. Mend what is wrong with it."]
+      ifTrue: ["{what} is in conflict with {words last}. Take {words last} in and fix it."]
+      ifFalse: ["{what} is not green any more. Fix what is wrong with it."]
 
   count: list :: List(Dictionary(String, JsonValue)) of: what :: String -> String =>
     list size match: [
@@ -182,12 +227,16 @@ typed Value subclass: PullVerdict
   counted: text :: String -> String =>
     self.leftOut =:= 0 ifTrue: [^text]
     what := self.leftOut =:= 1 ifTrue: ["1 comment was"] ifFalse: ["{self.leftOut} comments were"]
-    "{text}. {what} left out: the authors may not write to the repository, or are bots that the operator has not listed"
+    advice := self.advice isEmpty ifTrue: [""] ifFalse: [". {self.advice}"]
+    "{text}. {what} left out: the authors may not write to the repository, or are bots that the operator has not listed{advice}"
 
   /// With `mask` over all that others wrote.
   maskedBy: mask :: LocalRunner -> PullVerdict =>
+    turn := self.turn
     self withWhy: (mask mask: self.why)
       |> withNow: (mask mask: self.now)
+      |> withTurn: (turn isNil ifTrue: [nil] ifFalse: [turn maskedBy: mask])
       |> withFailed: (PullVerdict maskAll: self.failed by: mask)
       |> withThreads: (PullVerdict maskAll: self.threads by: mask)
       |> withReviews: (PullVerdict maskAll: self.reviews by: mask)
+      |> withMerges: (self.merges collect: [:m :: String | mask mask: m])

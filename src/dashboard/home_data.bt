@@ -1,0 +1,208 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// HomeData — what the home page shows at one moment: what needs a person, the tasks in progress,
+/// the last ones that ended, the tokens and the automations.
+///
+/// A page that changes by itself must not move anything while somebody is about to tap it. So it
+/// goes on with the rows that it has (`keeping:`), with what is new in them, until the person wants
+/// to see the rest; `newsAfter:` says what that is.
+///
+/// ## Examples
+/// ```beamtalk
+/// HomeData new newsAfter: HomeData new    // => ""
+/// ```
+typed Value subclass: HomeData
+  field: inbox :: Inbox = Inbox new
+  /// Those of `inbox` that have a line, the one that waits longest first.
+  field: items :: List(InboxItem) = #()
+  /// The ids of the tasks in progress and of the last ones that ended, in the order of their rows.
+  field: tasks :: List(String) = #()
+  field: ended :: List(String) = #()
+  /// All tasks with a row, by id.
+  field: views :: Dictionary(String, TaskView) = #{}
+  /// Their titles as HTML. One that changes can get longer, so it changes with the rows.
+  field: titles :: Dictionary(String, String) = #{}
+  /// How many tasks in progress have no row.
+  field: more :: Integer = 0
+  /// How many tasks an agent or a check works on, and how many wait for something but a person.
+  field: working :: Integer = 0
+  field: waiting :: Integer = 0
+  /// Whether there is no task and no mission yet, and then what `MachineCheck known:` says.
+  field: isFirst :: Boolean = false
+  field: check :: Dictionary = #{}
+  field: budget :: FactoryBudget | Nil = nil
+  field: automations :: List(AutomationView) = #()
+  /// Whether the service has said which tasks are open.
+  field: isKnown :: Boolean = true
+
+  /// How many rows each part has at most.
+  class mostItems -> Integer => 6
+
+  class mostTasks -> Integer => 10
+
+  class mostEnded -> Integer => 5
+
+  class of: context :: DashboardContext -> HomeData =>
+    self of: context live: (DashboardData statuses: context) with: #()
+
+  /// `live` is what the service says of the open tasks. The tasks in `others` have rows already.
+  class of: context :: DashboardContext
+      live: live :: Dictionary(String, TaskStatus) | Nil
+      with: others :: List(String) -> HomeData =>
+    inbox := Inbox of: context
+    ids := JournalReader taskIds: context journalDir
+    states :: Dictionary(String, TaskStatus) := live ifNil: [#{}]
+    open := states values reject: [:s :: TaskStatus | s needsYou]
+    waits := open select: [:s :: TaskStatus | #(#waiting, #queued) includes: s phase]
+    // An id begins with the time of the start. Those that wait are below the others.
+    idsOf := [:list :: List(TaskStatus) | (list collect: [:s :: TaskStatus | s taskId]) sort]
+    waiting := idsOf value: waits
+    tasks := ((idsOf value: open) reject: [:id :: String | waiting includes: id]) ++ waiting
+    shown := tasks take: self mostTasks
+    ended := live isNil
+      ifTrue: [#()]
+      ifFalse: [
+        over := ids reject: [:id :: String | states includesKey: id]
+        JournalReader lastWritten: self mostEnded among: over in: context journalDir
+      ]
+    views := self viewsOf: shown ++ ended ++ others among: ids in: context live: live
+    isFirst := ids isEmpty
+      and: [live notNil and: [states isEmpty and: [self hasNoMission: context]]]
+    HomeData new: #{
+      #inbox => inbox,
+      #items => (self itemsOf: inbox first: isFirst),
+      #tasks => (shown select: [:id :: String | views includesKey: id]),
+      #ended => (ended select: [:id :: String | views includesKey: id]),
+      #views => views,
+      #titles => (views collect: [:v :: TaskView | v digest story heading rowTo: "/tasks/{v id}"]),
+      #more => tasks size - shown size,
+      #working => open size - waits size,
+      #waiting => waits size,
+      #isFirst => isFirst,
+      #check => (isFirst ifTrue: [(MachineCheck known: context) asJson] ifFalse: [#{}]),
+      #budget => (BudgetApi budgetOf: context) match: [
+        Result ok: budget -> budget;
+        Result error: _ -> nil
+      ],
+      #automations => ((AutomationApi viewsIn: context) ifNil: [#()])
+        select: [:a :: AutomationView | a isOn],
+      #isKnown => live notNil
+    }
+
+  class viewsOf: wanted :: List(String)
+      among: ids :: List(String)
+      in: context :: DashboardContext
+      live: live :: Dictionary(String, TaskStatus) | Nil -> Dictionary(String, TaskView) =>
+    views :: Dictionary(String, TaskView) := #{}
+    wanted unique do: [:id :: String |
+      view := DashboardData view: context task: id live: live
+      view isNil ifFalse: [views := views at: id put: (DashboardData name: view among: ids)]
+    ]
+    views
+
+  class hasNoMission: context :: DashboardContext -> Boolean =>
+    (MissionData isThere: context) ifFalse: [^true]
+    (MissionData try: [(MissionData missionsOf: context) ids]) match: [
+      Result ok: ids -> ids isEmpty;
+      Result error: _ -> false
+    ]
+
+  /// While there is no task, the list of what is missing says these two better.
+  class itemsOf: inbox :: Inbox first: isFirst :: Boolean -> List(InboxItem) =>
+    all := isFirst
+      ifTrue: [
+        inbox items reject: [:i :: InboxItem |
+          i kind =:= #service and: [#("definition", "machine") includes: i id]
+        ]
+      ]
+      ifFalse: [inbox items]
+    all take: self mostItems
+
+  /// What is on the button that shows these new items.
+  class newsOf: new :: List(InboxItem) -> String =>
+    questions := new select: [:i :: InboxItem | #(#push, #gate, #mission, #limit) includes: i kind]
+    questions size match: [
+      0 -> "Show what needs you";
+      1 -> "Show 1 new question";
+      n -> "Show {n} new questions"
+    ]
+
+  // --- A page that is looked at ---
+
+  /// These rows, each with what `next` knows of it. Those that `next` doesn't have stay as they
+  /// are.
+  keeping: next :: HomeData -> HomeData =>
+    rows := self.tasks ++ self.ended
+    // Not of tasks that had a row once, as a page can be open for days.
+    mine := self.views select: [:v :: TaskView | rows includes: v id]
+    next withItems: self.items
+      |> withTasks: self.tasks
+      |> withEnded: self.ended
+      |> withViews: (mine merge: next views)
+      |> withTitles: (next titles
+        merge: (mine collect: [:v :: TaskView | self.titles at: v id ifAbsent: [""]])
+      )
+      |> withMore: self.more
+      |> withIsFirst: self.isFirst
+      |> withCheck: self.check
+      |> withBudget: (self hasBudget =:= next hasBudget ifTrue: [next budget] ifFalse: [self.budget]
+      )
+      |> withAutomations: (self automationNames =:= next automationNames
+        ifTrue: [next automations]
+        ifFalse: [self.automations]
+      )
+
+  /// With what the service says now of the tasks that it had before.
+  withStatuses: live :: Dictionary(String, TaskStatus) -> HomeData =>
+    self
+      withViews: (self.views collect: [:v :: TaskView |
+        status := live at: v id ifAbsent: [nil]
+        (status isNil or: [v live isNil]) ifTrue: [v] ifFalse: [v withLive: status]
+      ]
+      )
+
+  automationNames -> List(String) =>
+    self.automations collect: [:a :: AutomationView | a name]
+
+  /// Without a limit it is worth a line once something was used.
+  hasBudget -> Boolean =>
+    budget := self.budget
+    budget notNil and: [budget isLimited or: [(budget usedOver: FactoryBudget weekHours) total > 0]]
+
+  /// Whether an item still waits for a person.
+  isWaiting: item :: InboxItem -> Boolean => (self.inbox item: item key) notNil
+
+  /// All on which the place of something on the page depends.
+  layout -> Object =>
+    rows := self.tasks ++ self.ended
+    #(
+      self.items collect: [:i :: InboxItem | {i key, i ask}],
+      self.tasks,
+      self.ended,
+      rows collect: [:id :: String | self.titles at: id ifAbsent: [""]],
+      self.more,
+      self.isFirst,
+      self.check,
+      self hasBudget,
+      self automationNames
+    )
+
+  /// What is on the button that shows this in place of `shown`, or "" if nothing would move.
+  newsAfter: shown :: HomeData -> String =>
+    self layout =:= shown layout ifTrue: [^""]
+    // Also one that has no line. An item that waits longer can be left out of those shown.
+    known := shown items collect: [:i :: InboxItem | i key]
+    hadAll := shown items size < HomeData mostItems
+    new := self.items reject: [:i :: InboxItem | known includes: i key]
+    (hadAll and: [new isNotEmpty]) ifTrue: [^HomeData newsOf: new]
+    // One that has been answered goes on, and isn't new.
+    asked := shown items collect: [:i :: InboxItem | i id]
+    had := shown tasks ++ shown ended ++ asked
+    started := self.tasks reject: [:id :: String | had includes: id]
+    shown more > 0 ifTrue: [^"Show changes"]
+    started size match: [
+      0 -> "Show changes";
+      1 -> "Show 1 new task";
+      n -> "Show {n} new tasks"
+    ]

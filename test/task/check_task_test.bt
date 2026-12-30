@@ -30,6 +30,22 @@ CheckTaskCase subclass: CheckTaskTest
     self assert: ((self.fx director prompts at: 2) includesSubstring: "> have 1")
     self assert: (self.fx journal events: id) first version equals: 4
 
+  /// The second check fails once, and the agent then adds no commit.
+  testWhatPassedOnTheCommitIsNotRunAgainInTheTask =>
+    late := "#!/bin/sh\necho late >> {self.site}/late-ran\n[ $(wc -l < {self.site}/late-ran) -ge 2 ]\n"
+    File writeAll: self.site ++ "/app/late" contents: late
+    self
+      sh: "chmod 755 late && git add -A && {self git} commit --quiet -m late"
+      in: self.site ++ "/app"
+    self.commitsOnce := true
+    self.fx := self start: "}\n          - \{run: ./late" runs: 4
+    id := self.fx start: "Build it"
+    self.fx awaitClosed: id
+    self assert: self runs equals: 1
+    self assert: (self resultsOf: id) equals: #("passed", "failed", "passed", "passed")
+    said := (self events: #CheckEnded of: id) collect: [:e | e data at: "why" ifAbsent: [nil]]
+    self assert: said equals: #(nil, nil, "passed on this commit before", nil)
+
   testOneThatKeepsFailingIsHeldAndARetryAllowsAsMany =>
     self wanted: 5
     self.fx := self start
@@ -37,7 +53,7 @@ CheckTaskCase subclass: CheckTaskTest
     self await: #held of: id
     status := self.fx statusOf: id
     self assert: (status reason
-      includesSubstring: "`./ci` in app before moving on from stage 'build' failed 3 times in a row"
+      includesSubstring: "`./ci` in app failed 3 times in a row at stage 'build'"
     )
     self assert: (status action includesSubstring: "try again")
     self assert: status stage equals: "build"
@@ -109,6 +125,30 @@ CheckTaskCase subclass: CheckTaskTest
     left do: [:pid | self deny: (now includes: pid)]
     self assert: (self events: #RunTurnCompleted of: id) size equals: 3
 
+  // --- A person stops it ---
+
+  /// The task isn't over: a retry runs the check again, without another turn of the agent.
+  testPausedAtOnceNothingOfTheCheckIsLeftAndARetryRunsItAgain =>
+    self isLinux ifFalse: [^self skip: "needs /proc"]
+    self hang
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self.fx until: [(self processesOf: id) size >= 3]
+    ann := Asker who: "ann" through: "a test"
+    self assert: (self.fx dispatcher stopNow: id by: ann) equals: "in stage 'build'"
+    self await: #held of: id
+    self assert: (self.fx statusOf: id) isAtStop
+    self.fx until: [(self processesOf: id) isEmpty]
+    self assert: (self resultsOf: id) equals: #()
+    File delete: self.site ++ "/hang"
+    self.fx dispatcher retry: id by: ann
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self resultsOf: id) equals: #("passed")
+    self assert: self runs equals: 2
+    // One of each stage.
+    self assert: (self events: #RunTurnCompleted of: id) size equals: 2
+
   // --- Looking on ---
   testItsStatusSaysWhatTheCheckPrintsUntilItIsOver =>
     (File writeAll: self.site ++ "/hang" contents: "") unwrap
@@ -143,7 +183,7 @@ CheckTaskCase subclass: CheckTaskTest
     Erlang sys replace_state: actor pid with: [:state | Erlang maps remove: #activity with: state]
     self assert: (self.fx statusOf: id) activity equals: nil
     self assert: (self.fx phaseOf: id) equals: #running
-    job := Erlang maps get: #checkJob with: (Erlang sys get_state: actor pid)
+    job := (Erlang maps get: #work with: (Erlang sys get_state: actor pid)) job
     actor pid send: {#checkActivity, job pid, does withOutput: "one"}
     self assert: (self.fx statusOf: id) activity output equals: "one"
     self.fx dispatcher cancel: id
@@ -164,6 +204,24 @@ CheckTaskCase subclass: CheckTaskTest
     self.fx awaitClosed: id
     self assert: self runs equals: 5
 
+  /// An earlier build knew only checks that are commands. One of those stays one, in what the task
+  /// holds and in its journal.
+  testACommandOfAnEarlierBuildIsStillOne =>
+    self wanted: 4
+    self.fx := self start
+    id := self.fx start: "Build it"
+    self await: #held of: id
+    created := (self.fx journal events: id) first
+    self assert: created version < 24
+    text := Json generate: (created data at: "blueprint")
+    self deny: ((text includesSubstring: """issue""") or: [text includesSubstring: """commits"""])
+    OlderShape in: (self.fx taskFor: id) without: #{#ExitCheck => #(#issue, #commits)}
+    self.fx dispatcher retry: id
+    self.fx awaitClosed: id
+    // A retry looks again before it asks the agent.
+    self assert: (self resultsOf: id) equals: #("failed", "failed", "failed", "failed", "passed")
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
   /// As after a `:sync`: a build that kept only the sentence has held it.
   testATaskThatAnEarlierBuildHeldKeepsItsCause =>
     self wanted: 4
@@ -172,13 +230,10 @@ CheckTaskCase subclass: CheckTaskTest
     self await: #held of: id
     before := self.fx statusOf: id
     self assert: before cause equals: #exitCheckFailed
-    actor := (self.fx taskFor: id) pid
+    task := self.fx taskFor: id
     // That build's sentence, which the cause is found from.
     said := "the exit check `./ci` in app of stage 'build' failed 3 times in a row, the last time with exit status 1"
-    change :: Dictionary := #{#heldFor => said}
-    Erlang sys
-      replace_state: actor
-      with: [:state | Erlang maps merge: (Erlang maps remove: #heldCause with: state) with: change]
+    EarlierTask make: task held: [:slots | (slots at: #heldFor put: said) removeKey: #heldCause]
     self assert: (self.fx statusOf: id) reason equals: said
     self assert: (self.fx statusOf: id) cause equals: before cause
     self.fx dispatcher retry: id
@@ -192,17 +247,17 @@ CheckTaskCase subclass: CheckTaskTest
       {
         "exit",
         #exitCheckFailed,
-        "the check `./ci` in app before moving on from stage 'build' failed 3 times in a row, the last time with exit status 1"
+        "the exit check `./ci` in app failed 3 times in a row at stage 'build', the last time with exit status 1"
       },
       {
         "gave_up",
         #agentGaveUp,
-        "a check before moving on from stage 'build' failed, and the agent says that it can't fix the cause: run `mise trust` in the clone"
+        "an exit check failed at stage 'build', and the agent says that it can't fix the cause: run `mise trust` in the clone"
       },
       {
         "entry",
         #entryCheckFailed,
-        "the check `./ready` in app before starting stage 'build' failed with exit status 1, before any agent began there. No agent has changed the code yet, so the cause is this machine or the branch that the task started from"
+        "the entry check `./ready` in app failed at stage 'build' with exit status 1, before any agent began there. No agent has changed the code yet, so the cause is this machine or the branch that the task started from"
       }
     )
       do: [:each |
@@ -246,13 +301,55 @@ CheckTaskCase subclass: CheckTaskTest
     self await: #held of: id
     status := self.fx statusOf: id
     self assert: (status reason
-      includesSubstring: "could not run: it took longer than 1s and was stopped"
+      includesSubstring: "could not run at stage 'build': it took longer than 1 s and was stopped"
     )
     self assert: (self resultsOf: id) equals: #("notRun")
     File delete: self.site ++ "/hang"
     self.fx dispatcher retry: id
     self.fx awaitClosed: id
     self assert: (self resultsOf: id) equals: #("notRun", "passed")
+
+  /// The agent of the second works meanwhile, though two runs are all that may be.
+  testACheckWaitsForThatOfAnotherTaskAndGivesItsSlotAway =>
+    self hang
+    self.fx := self start: "" runs: 2
+    a := self.fx start: "Build it"
+    self.fx until: [self runs =:= 1]
+    b := self.fx start: "Build another"
+    // It is queued for a moment before its agent starts, too.
+    self.fx until: [(self events: #RunTurnCompleted of: b) size =:= 1]
+    self await: #queued of: b
+    status := self.fx statusOf: b
+    self assert: status reason equals: "1 check runs at the same time at most (FACTORY_MAX_CHECKS)"
+    self assert: (self.fx statusOf: a) reason equals: nil
+    self assert: (self events: #RunTurnCompleted of: b) size equals: 1
+    c := self.fx start: "Build a third"
+    self.fx until: [(self events: #RunTurnCompleted of: c) size =:= 1]
+    self assert: self runs equals: 1
+    self.fx dispatcher cancel: a
+    self.fx until: [self runs =:= 2]
+    self assert: (self.fx phaseOf: b) equals: #running
+    self assert: (self.fx statusOf: b) reason equals: nil
+    self await: #queued of: c
+    self.fx dispatcher cancel: b
+    self.fx dispatcher cancel: c
+
+  testAsManyChecksRunAsTheSettingSays =>
+    self hang
+    self.checks := 2
+    self.fx := self start
+    ids := #("a", "b", "c") collect: [:name | self.fx start: name]
+    self.fx until: [self runs =:= 2]
+    self.fx until: [ids allSatisfy: [:id | (self events: #RunTurnCompleted of: id) size =:= 1]]
+    self.fx until: [(ids collect: [:id | self.fx phaseOf: id]) includes: #queued]
+    waits := ids detect: [:id | (self.fx phaseOf: id) =:= #queued]
+    self
+      assert: (self.fx statusOf: waits) reason
+      equals: "2 checks run at the same time at most (FACTORY_MAX_CHECKS)"
+    self
+      assert: self runs
+      equals: 2
+    ids do: [:id | self.fx dispatcher cancel: id]
 
   testACheckTakesARunSlot =>
     self hang

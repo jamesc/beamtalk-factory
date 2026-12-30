@@ -4,14 +4,19 @@
 /// StepReader — takes from an event of a backend what is worth showing while the agent
 /// works: that a tool is used and on what, that it is done, and what the agent says.
 ///
-/// It takes the tool and one field that says what it is about, by the name of the tool.
-/// All else stays out: what a tool answered, the text of an edit, what is searched for,
+/// It takes the tool and one field that says what it is about, by the name of the tool. Of an
+/// answer it takes what a command printed, and of a file how many lines were read or changed.
+/// Of an edit it also takes the lines that were changed, for the `SessionLog`.
+/// All else stays out: the text of a file that is read, what is searched for,
 /// what the agent thinks, and the input of tools that aren't known here. Text that comes
 /// in pieces (Codex's deltas) is left out too, as a secret could be split over two of
 /// them; the whole message follows.
 ///
 /// Of the agent's to-do list it takes the text and the state of each entry. Claude Code has
 /// tools for that, which count as no steps, and Codex tells its plan.
+///
+/// GitLab Duo sends what it says only in pieces. They come as `{#piece, id, text}`, and
+/// `RunAttempt` makes the whole message of them before anybody sees it.
 ///
 /// What it answers is not masked yet.
 typed Object subclass: StepReader
@@ -24,17 +29,23 @@ typed Object subclass: StepReader
   /// `AgentActivity` can still choose which.
   class maxTodos -> Integer => 1000
 
-  /// Notes such as `{#began, id, tool, what}`, `{#ended, id}` and `{#says, text}`, or for the
-  /// to-do list `{#todoNew, callId, text}`, `{#todoId, callId, id}`, `{#todoIs, id, status, text}`
-  /// and `{#todos, items}`.
+  /// Notes such as `{#began, id, tool, what}`, `{#ended, id}` and `{#says, text}`. Before the end
+  /// can be `{#counted, id, text}`, `{#changed, id, lines, isCut}` with a change as `changeOf:`
+  /// has it, and `{#got, id, text}` with the whole answer. Claude Code
+  /// doesn't say with it of which tool it is, so who gets that has to look whether it was a
+  /// command. For the to-do list `{#todoNew, callId, text}`, `{#todoId, callId, id}`,
+  /// `{#todoIs, id, status, text}` and `{#todos, items}`.
   class in: event :: Dictionary -> List(Tuple) =>
     (event at: "raw" ifAbsent: [nil]) match: [
       #{"type" => "assistant", "message" => message :: Dictionary} ->
         self inMessage: message ofHelper: (self isOfHelper: (event at: "raw"));
       #{"type" => "user", "message" => message :: Dictionary} ->
-        (self endedIn: message) ++ (self todoIdIn: (event at: "raw") message: message);
+        (self gotIn: (event at: "raw") message: message) ++ (self endedIn: message)
+          ++ (self todoIdIn: (event at: "raw") message: message);
       #{"method" => "turn/plan/updated", "params" => params :: Dictionary} ->
         #({#todos, self todosIn: params at: "plan" text: "step"});
+      #{"method" => "session/update", "params" => #{"update" => update :: Dictionary}} ->
+        self inUpdate: update;
       #{"method" => "item/started", "params" => params :: Dictionary} ->
         self begun: (self itemIn: params);
       #{"method" => "item/completed", "params" => params :: Dictionary} ->
@@ -86,6 +97,109 @@ typed Object subclass: StepReader
         _ -> #()
       ]
     ]
+
+  /// What the tools answered. An answer that says of itself that it is of a file is only counted.
+  class gotIn: raw :: Dictionary message: message :: Dictionary -> List(Tuple) =>
+    result := raw at: "tool_use_result" ifAbsent: [nil]
+    ended := self endedIn: message
+    count := ended size =:= 1 ifTrue: [self countIn: result] ifFalse: [""]
+    count isEmpty ifFalse: [
+      {_, id} := ended first
+      ^#({#counted, id, count}) ++ (self changed: id to: (self hunksIn: result))
+    ]
+    isOther := result match: [
+      d :: Dictionary -> (d includesKey: "stdout") not;
+      _ -> false
+    ]
+    isOther ifTrue: [^#()]
+    (self blocksOf: message) flatMap: [:block :: Dictionary |
+      block match: [
+        #{"type" => "tool_result", "tool_use_id" => id :: String} -> [
+          text := self answerIn: block
+          text trim isEmpty ifTrue: [#()] ifFalse: [#({#got, id, text})]
+        ] value;
+        _ -> #()
+      ]
+    ]
+
+  class answerIn: block :: Dictionary -> String =>
+    (block at: "content" ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ :: List ->
+        ((self blocksOf: block) collect: [:b :: Dictionary | self textAt: "text" in: b]) join: "\n";
+      _ -> ""
+    ]
+
+  /// How many lines of a file were read, or changed, or empty.
+  class countIn: result :: Object -> String =>
+    result match: [
+      #{"file" => #{"numLines" => n :: Integer}} -> self lines: n;
+      #{"structuredPatch" => hunks :: List, "type" => "create", "content" => text :: String} ->
+        self lines: (text replaceAllRegex: "\\n\\z" with: "") lines size;
+      #{"structuredPatch" => hunks :: List} -> self
+        changedIn: (hunks flatMap: [:h :: Object |
+          h match: [
+            #{"lines" => lines :: List} -> lines;
+            _ -> #()
+          ]
+        ]
+        );
+      _ -> ""
+    ]
+
+  /// A change as a list of lines. The first sign of each says what it is: `+` a new one, `-` one
+  /// that is gone, a space one that stays, `@@` where in the file that is, and `@ ` which file.
+  class hunksIn: result :: Object -> List(String) =>
+    result match: [
+      #{"structuredPatch" => _, "type" => "create", "content" => text :: String} ->
+        (text replaceAllRegex: "\\n\\z" with: "") lines collect: [:line :: String | "+" ++ line];
+      #{"structuredPatch" => hunks :: List} -> hunks flatMap: [:h :: Object |
+        h match: [
+          #{
+            "lines" => lines :: List,
+            "oldStart" => old :: Integer,
+            "newStart" => new :: Integer
+          } -> #("@@ -{old} +{new} @@") ++ (self signed: (self textsIn: lines));
+          #{"lines" => lines :: List} -> #("@@") ++ (self signed: (self textsIn: lines));
+          _ -> #()
+        ]
+      ];
+      _ -> #()
+    ]
+
+  class textsIn: list :: List -> List(String) =>
+    list flatMap: [:each :: Object |
+      each match: [
+        line :: String -> #(line);
+        _ -> #()
+      ]
+    ]
+
+  /// Of a long change the first lines.
+  class changed: id :: String to: lines :: List(String) -> List(Tuple) =>
+    lines isEmpty ifTrue: [^#()]
+    left := self maxBytes
+    kept := (lines take: ShownOutput mostLines) takeWhile: [:line :: String |
+      left := left - (line bitSize div: 8) - 1
+      left >= 0
+    ]
+    #({#changed, id, kept, kept size < lines size})
+
+  class lines: count :: Integer -> String =>
+    count =:= 1 ifTrue: ["1 line"] ifFalse: ["{count} lines"]
+
+  /// Of the lines of a diff, those that are new and those that are gone.
+  class changedIn: lines :: List -> String =>
+    begins := [:mark :: String |
+      (lines select: [:l :: Object |
+        l match: [
+          line :: String -> line startsWith: mark;
+          _ -> false
+        ]
+      ]
+      ) size
+    ]
+    "+{begins value: "+"} −{begins value: "-"}"
 
   class what: tool :: String in: block :: Dictionary -> String =>
     key := tool match: [
@@ -164,6 +278,33 @@ typed Object subclass: StepReader
       _ -> #()
     ]
 
+  // --- GitLab Duo ---
+
+  /// Of a tool only its kind and its title, which are for a person to read. What it answered
+  /// stays out.
+  class inUpdate: update :: Dictionary -> List(Tuple) =>
+    id := self textAt: "toolCallId" in: update
+    (self textAt: "sessionUpdate" in: update) match: [
+      "agent_message_chunk" -> update match: [
+        #{"messageId" => message :: String, "content" => #{"text" => text :: String}} ->
+          #({#piece, message, text});
+        _ -> #()
+      ];
+      "tool_call" -> [
+        kind := self textAt: "kind" in: update
+        tool := kind isEmpty ifTrue: ["other"] ifFalse: [kind]
+        #({#began, id, tool, self short: (self textAt: "title" in: update)})
+          ++ (self endOf: update id: id)
+      ] value;
+      "tool_call_update" -> self endOf: update id: id;
+      _ -> #()
+    ]
+
+  class endOf: update :: Dictionary id: id :: String -> List(Tuple) =>
+    (#("completed", "failed") includes: (self textAt: "status" in: update))
+      ifTrue: [#({#ended, id})]
+      ifFalse: [#()]
+
   // --- Codex ---
   class itemIn: params :: Dictionary -> Dictionary =>
     (params at: "item" ifAbsent: [nil]) match: [
@@ -187,9 +328,62 @@ typed Object subclass: StepReader
 
   class done: item :: Dictionary -> List(Tuple) =>
     (self textAt: "type" in: item) =:= "agentMessage"
-      ifFalse: [^#({#ended, self textAt: "id" in: item})]
+      ifFalse: [^(self gotIn: item) add: {#ended, self textAt: "id" in: item}]
     text := self textAt: "text" in: item
     text trim isEmpty ifTrue: [#()] ifFalse: [#(self says: text)]
+
+  class gotIn: item :: Dictionary -> List(Tuple) =>
+    id := self textAt: "id" in: item
+    item match: [
+      #{"type" => "commandExecution"} -> [
+        code := (item at: "exitCode" ifAbsent: [nil]) match: [
+          n :: Integer when: [n =/= 0] -> "Exit code {n}\n";
+          _ -> ""
+        ]
+        text := code ++ (self textAt: "aggregatedOutput" in: item)
+        text trim isEmpty ifTrue: [#()] ifFalse: [#({#got, id, text})]
+      ] value;
+      #{"type" => "fileChange", "changes" => changes :: List} -> [
+        lines := changes flatMap: [:c :: Object | self fileChange: c]
+        (lines allSatisfy: [:line :: String | line startsWith: "@ "])
+          ifTrue: [#()]
+          ifFalse: [#({#counted, id, self changedIn: lines}) ++ (self changed: id to: lines)]
+      ] value;
+      _ -> #()
+    ]
+
+  /// See `hunksIn:`. Of a file that is new or gone Codex sends the text and no diff.
+  class fileChange: change :: Object -> List(String) =>
+    change match: [
+      #{"diff" => ""} -> #();
+      #{"diff" => diff :: String} -> [
+        c :: Dynamic := change
+        kind := (c at: "kind" ifAbsent: [nil]) match: [
+          #{"type" => type :: String} -> type;
+          type :: String -> type;
+          _ -> ""
+        ]
+        sign := (#{"add" => "+", "delete" => "-"}) at: kind ifAbsent: [""]
+        // What stands before the first place names the file. Without a place it is no diff.
+        lines := sign isEmpty
+          ifTrue: [
+            self signed: ((self withoutLastEnd: diff) lines
+              dropWhile: [:l :: String | (l startsWith: "@@") not]
+            )
+          ]
+          ifFalse: [(self withoutLastEnd: diff) lines collect: [:l :: String | sign ++ l]]
+        #("@ {self textAt: "path" in: c}") ++ lines
+      ] value;
+      _ -> #()
+    ]
+
+  class withoutLastEnd: text :: String -> String =>
+    text replaceAllRegex: "\\n\\z" with: ""
+
+  /// Each with a sign that a line of a change can have, as the first one is taken for that.
+  class signed: lines :: List(String) -> List(String) =>
+    lines
+      collect: [:l :: String | (l matchesRegex: "^([ +\\\\-]|@@)") ifTrue: [l] ifFalse: [" " ++ l]]
 
   class filesIn: item :: Dictionary -> String =>
     paths := (item at: "changes" ifAbsent: [nil]) match: [

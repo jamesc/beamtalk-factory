@@ -153,7 +153,7 @@ class Service:
         os.makedirs(self.copy)
         for name in ["_build", "src"]:
             shutil.copytree(f"{PROJECT}/{name}", f"{self.copy}/{name}")
-        for name in ["src", "assets", "beamtalk.toml"]:
+        for name in ["src", "priv", "beamtalk.toml"]:
             copy = shutil.copytree if os.path.isdir(f"{PROJECT}/live/{name}") else shutil.copy
             os.makedirs(self.copy + "/live", exist_ok=True)
             copy(f"{PROJECT}/live/{name}", f"{self.copy}/live/{name}")
@@ -231,6 +231,10 @@ class Service:
         os.kill(pid, signal.SIGKILL)
         self.client.kill()
         self.client.wait()
+        # Else `start` could take it for the new one, as long as it is still ending.
+        end = time.time() + 20
+        while self.is_ours(pid) and time.time() < end:
+            time.sleep(0.05)
 
     def await_prompt(self):
         """Waits until an agent has got a prompt from this service."""

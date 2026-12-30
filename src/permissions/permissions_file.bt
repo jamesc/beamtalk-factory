@@ -40,13 +40,20 @@
 /// automations:
 ///   weekly-review:
 ///     tokens: 3M
+/// variables: [CARGO_BUILD_JOBS]
+/// keys: {LINEAR_API_KEY: APP_LINEAR_READ}
+/// reads: [acme/skills]
 /// ```
 ///
 /// `push` is not about agents: it lets the service itself push to a repository, see
 /// `PushPermission`. An entry without a host is on GitHub. `codeForges` says where other servers
 /// are, see `CodeForgesSection`. Neither is `issues` about agents, by which it writes to those of
 /// one team, see `TrackerPermission`. `automations` names those that may start tasks, see
-/// `AutomationsSection`. Every key may be left out. Whatever is not understood is a
+/// `AutomationsSection`. `variables` names those of the service that its checks and setup commands
+/// get. `keys` names those that the definition may name, each with the variable that it is in, or
+/// only the names if that is the same, and `reads` the repositories that it may
+/// have fetched besides those of `push`; `[]` is for none, and without the key any may be, see
+/// `DefinitionNeeds`. Every key may be left out. Whatever is not understood is a
 /// problem, and none is passed over: a key that is ignored could be one that was meant to narrow
 /// something.
 ///
@@ -69,7 +76,13 @@ typed Object subclass: PermissionsFile
   class read: path :: String
       outside: forbidden :: Dictionary(String, String)
       unfinished: unfinished :: Boolean -> Result(AgentPermissions, List(String)) =>
-    inside := forbidden keys sort select: [:what | RealPath is: path in: (forbidden at: what)]
+    (self textOf: path outside: forbidden)
+      andThen: [:text :: String | self parse: text unfinished: unfinished]
+
+  /// The file as it is, or why it can't be trusted or read.
+  class textOf: path :: String
+      outside: forbidden :: Dictionary(String, String) -> Result(String, List(String)) =>
+    inside := forbidden keys sort select: [:what | TruePath is: path in: (forbidden at: what)]
     inside isEmpty ifFalse: [
       ^Result error: (inside collect: [:what |
         "the file is inside {what}; keep it where neither a repository nor an agent can change it"
@@ -84,9 +97,14 @@ typed Object subclass: PermissionsFile
       )
     ]
     (File readAll: path) match: [
-      Result ok: text -> self parse: text unfinished: unfinished;
-      Result error: e -> Result error: #(self whyUnreadable: (RealPath of: path) kind: e kind)
+      Result ok: text -> Result ok: text;
+      Result error: e -> Result error: #(self whyUnreadable: (TruePath of: path) kind: e kind)
     ]
+
+  /// The keys of the file, not looked at yet.
+  class mapIn: path :: String
+      outside: forbidden :: Dictionary(String, String) -> Result(Dictionary, List(String)) =>
+    (self textOf: path outside: forbidden) andThen: [:text :: String | self mapOf: text]
 
   class whyUnreadable: path :: String kind: kind :: Symbol -> String =>
     (File isDirectory: path) ifTrue: [^"{path} is a directory; name the file in it"]
@@ -110,8 +128,8 @@ typed Object subclass: PermissionsFile
   class isReplaceableByOthers: path :: String -> Boolean =>
     written := File absolutePath: path
     ways := (written match: [
-      Result ok: full -> #(full, RealPath of: path);
-      Result error: _ -> #(RealPath of: path)
+      Result ok: full -> #(full, TruePath of: path);
+      Result error: _ -> #(TruePath of: path)
     ]
     )
     ways anySatisfy: [:way :: String |
@@ -125,7 +143,7 @@ typed Object subclass: PermissionsFile
   /// 0 if it can't be said; reading the file then fails too.
   class modeOf: path :: String -> Integer =>
     // `File info:` describes a link itself.
-    (File info: (RealPath of: path)) match: [
+    (File info: (TruePath of: path)) match: [
       Result ok: info -> info mode ifNil: [0];
       Result error: _ -> 0
     ]
@@ -135,9 +153,12 @@ typed Object subclass: PermissionsFile
 
   class parse: text :: String
       unfinished: unfinished :: Boolean -> Result(AgentPermissions, List(String)) =>
+    (self mapOf: text) andThen: [:map :: Dictionary | self from: map unfinished: unfinished]
+
+  class mapOf: text :: String -> Result(Dictionary, List(String)) =>
     // An empty file is most likely one that was not finished.
     (YamlFile parse: text path: "permissions" lineOffset: 0 allowEmpty: false) match: [
-      Result ok: map -> self from: map unfinished: unfinished;
+      Result ok: map -> Result ok: map;
       Result error: errors -> Result error: (errors collect: [:e :: LoadError | self lineFor: e])
     ]
 
@@ -146,7 +167,7 @@ typed Object subclass: PermissionsFile
     what := e kind match: [
       #duplicate_key -> "a key occurs twice";
       #not_a_mapping ->
-        "it must have the keys 'default', 'workers', 'push', 'codeForges', 'issues' or 'automations'";
+        "it must have the keys 'default', 'workers', 'push', 'codeForges', 'issues', 'automations', 'variables', 'keys' or 'reads'";
       #multiple_documents -> "it must be one YAML document";
       _ -> "it is not valid YAML"
     ]
@@ -158,7 +179,10 @@ typed Object subclass: PermissionsFile
     map := whole removeKey: "containers"
     problems := self
       strangeKeysIn: map
-      known: #("default", "workers", "push", "codeForges", "issues", "automations")
+      known: #(
+        "default", "workers", "push", "codeForges", "issues", "automations", "variables", "keys",
+        "reads"
+      )
       at: "the file"
     (hasContainers and: [unfinished not]) ifTrue: [problems := problems add: self notYet]
     hosts :: Dictionary(String, Object) := #{}
@@ -231,8 +255,40 @@ typed Object subclass: PermissionsFile
         Result error: found -> problems := problems ++ found
       ]
     ]
+    variables := (self variablesIn: map) match: [
+      l :: List -> l unique;
+      _ -> [
+        problems := problems add: "'variables' must be a list of names of variables, such as CARGO_BUILD_JOBS, without their values"
+        #()
+      ] value
+    ]
+    tokens := (pushes values asList collect: [:p :: PushPermission | p token])
+      ++ (tracker isNil ifTrue: [#()] ifFalse: [#(tracker token)])
+    (variables anySatisfy: [:name | tokens includes: name]) ifTrue: [
+      problems := problems
+        add: "'variables' names a token of 'push' or 'issues', which only the service may have"
+    ]
+    keys :: List(String) | Nil := nil
+    keyVariables := KeyVariables new
+    (self keysIn: map without: tokens) match: [
+      Result ok: nil -> nil;
+      Result ok: found :: Dictionary -> [
+        keys := found keys asList sort
+        keyVariables := KeyVariables of: found
+      ] value;
+      Result error: found -> problems := problems ++ found
+    ]
+    reads :: List(String) | Nil := nil
+    (self readsIn: map) match: [
+      Result ok: found -> reads := found;
+      Result error: found -> problems := problems ++ found
+    ]
     problems isEmpty ifFalse: [^Result error: problems]
     Result ok: (AgentPermissions new: #{
+      #variables => variables,
+      #keys => keys,
+      #keyVariables => keyVariables,
+      #reads => reads,
       #default => default,
       #workers => workers,
       #pushes => pushes,
@@ -242,6 +298,102 @@ typed Object subclass: PermissionsFile
       #containers => containers
     }
     )
+
+  /// Nil if it isn't a list of names.
+  class variablesIn: map :: Dictionary -> List(String) | Nil =>
+    (map at: "variables" ifAbsent: [#()]) match: [
+      l :: List -> [
+        names :: List(String) := l
+        (l allSatisfy: [:each :: Object | self isVariable: each]) ifTrue: [names] ifFalse: [nil]
+      ] value;
+      _ -> nil
+    ]
+
+  /// What a definition may name, each with the variable that it is in, or nil if the file doesn't
+  /// say. A key without a value is a problem, as it may have been meant for none.
+  class keysIn: map :: Dictionary
+      without: tokens :: List(String) -> Result(Dictionary(String, String) | Nil, List(String)) =>
+    (map includesKey: "keys") ifFalse: [^Result ok: nil]
+    given := map at: "keys"
+    found := given match: [
+      d :: Dictionary -> [
+        (self areKeys: d) ifFalse: [
+          ^Result error: #(
+            "'keys' with a colon must have the name of a variable on both sides, the right one in capital letters, such as LINEAR_API_KEY: APP_LINEAR_READ, without its value"
+          )
+        ]
+        d
+      ] value;
+      _ -> [
+        names := self variablesIn: #{"variables" => given}
+        names isNil ifTrue: [
+          ^Result error: #(
+            "'keys' must be a list of names of variables, such as LINEAR_API_KEY, without their values, or [] for none"
+          )
+        ]
+        names inject: #{} into: [:acc :name | acc at: name put: name]
+      ] value
+    ]
+    all := found keys asList ++ found values asList
+    (all anySatisfy: [:name | tokens includes: name]) ifTrue: [
+      ^Result error: #(
+        "'keys' names a token of 'push' or 'issues', which only the service may have"
+      )
+    ]
+    (all includes: PhoneKey variable) ifTrue: [
+      ^Result error: #("'keys' names {PhoneKey variable}, which only the service may have")
+    ]
+    Result ok: found
+
+  /// On the right somebody may have written the key itself, which is in capital letters rarely.
+  class areKeys: found :: Dictionary -> Boolean =>
+    found keys asList allSatisfy: [:name :: Object |
+      (self isVariable: name) and: [
+        (found at: name) match: [
+          s :: String -> (s matchesRegex: "^[A-Z][A-Z0-9_]*\\z") and: [(Redaction isToken: s) not];
+          _ -> false
+        ]
+      ]
+    ]
+
+  /// The repositories that a definition may have fetched, or nil if the file doesn't say.
+  class readsIn: map :: Dictionary -> Result(List(String) | Nil, List(String)) =>
+    (map includesKey: "reads") ifFalse: [^Result ok: nil]
+    given := (map at: "reads") match: [
+      l :: List -> l;
+      _ ->
+        ^Result error: #(
+          "'reads' must be a list of repositories, <owner>/<name> or <host>:<path>, or [] for none"
+        )
+    ]
+    names := given collect: [:each :: Object | self readableIn: each]
+    problems := (1 to: names size) asList flatMap: [:n :: Integer |
+      (names at: n) isEmpty
+        ifTrue: [
+          #(
+            "entry {n} of 'reads' is not a repository, <owner>/<name> on GitHub or <host>:<path> elsewhere"
+          )
+        ]
+        ifFalse: [#()]
+    ]
+    problems isEmpty ifTrue: [Result ok: names unique] ifFalse: [Result error: problems]
+
+  /// The repository that `written` names, as `RepositoryName` has it, or "". Skills and plugins can
+  /// come from any host, so it needs no entry in `codeForges`.
+  class readableIn: written :: Object -> String =>
+    host := written match: [
+      s :: String -> (s split: ":") first lowercase;
+      _ -> ^""
+    ]
+    isHost := host
+      matchesRegex: "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\\z"
+    self repositoryIn: written among: (isHost ifTrue: [#(host)] ifFalse: [#()])
+
+  class isVariable: name :: Object -> Boolean =>
+    name match: [
+      s :: String -> LocalRunner isShellName: s;
+      _ -> false
+    ]
 
   /// Half a wall would be taken for a whole one.
   class notYet -> String =>
@@ -278,7 +430,12 @@ typed Object subclass: PermissionsFile
             (pushes keys anySatisfy: [:other :: String | other lowercase =:= name lowercase])
               ifTrue: [problems := problems add: "'push' has the repository '{name}' twice"]
             (self push: (given at: written) at: "push '{name}'") match: [
-              Result ok: p -> pushes := pushes at: name put: p;
+              Result ok: p ->
+                (self takesBots: p bots on: name)
+                  ifTrue: [pushes := pushes at: name put: p]
+                  ifFalse: [
+                    problems := problems add: "'bots' of push '{name}' must be a list of logins such as 'name[bot]': on GitHub a person can have the same name without '[bot]'"
+                  ];
               Result error: found -> problems := problems ++ found
             ]
           ]
@@ -312,7 +469,10 @@ typed Object subclass: PermissionsFile
       _ -> ^Result error: #("'linear' of 'issues' must be a map with the keys 'token' and 'team'")
     ]
     place := "issues 'linear'"
-    problems := self strangeKeysIn: entry known: #("token", "team") at: place
+    problems := self
+      strangeKeysIn: entry
+      known: #("token", "team", "setPriority", "assignee", "labels")
+      at: place
     token := (entry at: "token" ifAbsent: [nil]) match: [
       s :: String -> (SecretResolver isName: s) ifTrue: [s] ifFalse: [""];
       _ -> ""
@@ -326,9 +486,91 @@ typed Object subclass: PermissionsFile
       problems := problems
         add: "the 'team' of {place} must be the key of a team, such as ENG for the issue ENG-7"
     ]
-    problems isEmpty
-      ifTrue: [Result ok: (TrackerPermission token: token team: team uppercase)]
-      ifFalse: [Result error: problems]
+    sets := (entry at: "setPriority" ifAbsent: [false]) match: [
+      b :: Boolean -> b;
+      _ -> nil
+    ]
+    sets isNil
+      ifTrue: [problems := problems add: "the 'setPriority' of {place} must be true or false"]
+    given := entry at: "assignee" ifAbsent: [nil]
+    assignee := given match: [
+      s :: String -> s trim;
+      _ -> nil
+    ]
+    ((entry includesKey: "assignee") and: [assignee isNil or: [(self isPerson: assignee) not]])
+      ifTrue: [
+        problems := problems
+          add: "the 'assignee' of {place} must be the mail address or the name of one person there"
+      ]
+    labels :: Dictionary(String, LabelRule) := #{}
+    (self labelRulesIn: (entry at: "labels" ifAbsent: [#{}]) at: place) match: [
+      Result ok: rules -> labels := rules;
+      Result error: found -> problems := problems ++ found
+    ]
+    (problems isNotEmpty or: [sets isNil]) ifTrue: [^Result error: problems]
+    Result ok: (TrackerPermission new: #{
+      #token => token,
+      #team => team uppercase,
+      #setsPriority => sets,
+      #assignee => assignee,
+      #labels => labels
+    }
+    )
+
+  /// By name in lowercase.
+  class labelRulesIn: given :: Object
+      at: place :: String -> Result(Dictionary(String, LabelRule), List(String)) =>
+    entries := given match: [
+      d :: Dictionary -> d;
+      _ ->
+        ^Result error: #(
+          "the 'labels' of {place} must be a map from a name that the definition uses to `\{group: …}`, `\{prefix: …}` or `\{oneOf: […]}`"
+        )
+    ]
+    rules :: Dictionary(String, LabelRule) := #{}
+    problems :: List(String) := #()
+    entries keysAndValuesDo: [:key :: Object :value :: Object |
+      (rules includesKey: "{key}" lowercase) ifTrue: [
+        problems := problems add: "'labels' of {place} has {self shown: key} twice, as upper and lower case count the same there"
+      ]
+      (self labelRule: value named: "{key}") match: [
+        Result ok: rule -> rules := rules at: "{key}" lowercase put: rule;
+        Result error: _ -> [
+          shown := self shown: key
+          problems := problems add: "{shown} under 'labels' of {place} needs exactly one of `group: <name>`, `prefix: <text>` and `oneOf: [<label>, …]`"
+        ] value
+      ]
+    ]
+    problems isEmpty ifTrue: [Result ok: rules] ifFalse: [Result error: problems]
+
+  class labelRule: given :: Object named: name :: String -> Result(LabelRule, Nil) =>
+    (given isKindOf: Dictionary) ifFalse: [^Result error: nil]
+    base := LabelRule new: #{#name => name}
+    isName := [:v :: Object |
+      v match: [
+        text :: String -> self isPerson: text trim;
+        _ -> false
+      ]
+    ]
+    values := given match: [
+      #{"group" => g} -> #(g);
+      #{"prefix" => p} -> #(p);
+      #{"oneOf" => l :: List} -> l;
+      _ -> #()
+    ]
+    isOne := given size =:= 1 and: [values isNotEmpty and: [values allSatisfy: isName]]
+    isOne ifFalse: [^Result error: nil]
+    given match: [
+      #{"group" => g} -> Result ok: (base withGroup: g trim);
+      // Its space at the end counts.
+      #{"prefix" => p} -> Result ok: (base withPrefix: p);
+      _ -> Result ok: (base withOneOf: (values collect: [:each :: String | each trim]))
+    ]
+
+  /// One line without anything that no name has.
+  class isPerson: text :: String -> Boolean =>
+    text isNotEmpty
+      and: [text size <= 200 and: [(text matchesRegex: "[\\p\{C}\\p\{Zl}\\p\{Zp}]") not]]
 
   /// `token` is "" if what is there is no name. That is most likely the token itself, so it isn't
   /// quoted.
@@ -392,7 +634,7 @@ typed Object subclass: PermissionsFile
     problems := problems ++ (self problemsOfAskForIn: map at: place)
     bots := map at: "bots" ifAbsent: [#()]
     (self areBots: bots) ifFalse: [
-      problems := problems add: "'bots' of {place} must be a list of logins such as 'name[bot]'"
+      problems := problems add: "'bots' of {place} must be a list of logins such as 'name[bot]', or for a project on GitLab also 'name'"
     ]
     problems isEmpty ifFalse: [^Result error: problems]
     Result ok: (PushPermission new: #{
@@ -433,11 +675,16 @@ typed Object subclass: PermissionsFile
       ]
     said
 
+  /// On GitLab a name belongs to one account, so it does without the `[bot]`.
+  class takesBots: bots :: List(String) on: repository :: String -> Boolean =>
+    (repository includesSubstring: ":")
+      or: [bots allSatisfy: [:login :: String | login endsWith: "[bot]"]]
+
   class areBots: given :: Object -> Boolean =>
     given match: [
       l :: List -> l allSatisfy: [:each :: Object |
         each match: [
-          s :: String -> s matchesRegex: "^[A-Za-z0-9][A-Za-z0-9_.-]*\\[bot\\]\\z";
+          s :: String -> s matchesRegex: "^[A-Za-z0-9][A-Za-z0-9_.-]*(\\[bot\\])?\\z";
           _ -> false
         ]
       ];

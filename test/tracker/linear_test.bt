@@ -40,6 +40,8 @@ TestCase subclass: LinearTest
         "id" => "i7",
         "identifier" => "ENG-7",
         "url" => "https://linear.app/a/issue/ENG-7",
+        "priority" => 2,
+        "assignee" => #{"name" => "Ann"},
         "state" => #{"id" => "s1", "name" => "Todo", "type" => "unstarted"},
         "team" => #{
           "states" => #{
@@ -51,7 +53,12 @@ TestCase subclass: LinearTest
             )
           }
         },
-        "labels" => #{"nodes" => #(#{"id" => "l1", "name" => "bug"})},
+        "labels" => #{
+          "nodes" => #(
+            #{"id" => "l1", "name" => "bug", "parent" => nil},
+            #{"id" => "l2", "name" => "S", "parent" => #{"name" => "Item Size"}}
+          )
+        },
         "relations" => #{
           "nodes" => #(
             #{"type" => "blocks", "relatedIssue" => #{"identifier" => "ENG-1"}},
@@ -73,8 +80,10 @@ TestCase subclass: LinearTest
     self deny: issue isClosed
     self assert: (issue open collect: [:s | s name]) equals: #("Todo", "In Progress")
     self assert: (issue has: "Bug")
+    self assert: (issue labels collect: [:l | l group]) equals: #(nil, "Item Size")
     self assert: issue duplicateOf equals: #("ENG-2")
     self assert: issue comment text equals: "text"
+    self assert: {issue priority, issue assignee} equals: {"High", "Ann"}
     {login, variables, _} := seen first
     self assert: login equals: self class token
     self assert: variables equals: #{"id" => "ENG-7", "mark" => "m"}
@@ -150,6 +159,8 @@ TestCase subclass: LinearTest
       {#("issue", "id"), nil},
       {#("issue", "identifier"), 7},
       {#("issue", "url"), nil},
+      {#("issue", "priority"), nil},
+      {#("issue", "assignee"), "Ann"},
       {#("issue", "state"), nil},
       {#("issue", "state", "name"), nil},
       {#("issue", "state", "type"), nil},
@@ -162,6 +173,39 @@ TestCase subclass: LinearTest
         {result, _} := self read: #(self put: value at: path in: self data)
         self assert: result isError
         self assert: {path, result error kind} equals: {path, #resource_error}
+      ]
+
+  testAnIssueWithoutPriorityAndAssignee =>
+    data := self put: nil at: #("issue", "assignee") in: self data
+    #({0, nil}, {0.0, nil}, {1, "Urgent"}, {4.0, "Low"}, {5, "5"}) do: [:row |
+      {given, name} := row
+      {result, _} := self read: #(self put: given at: #("issue", "priority") in: data)
+      self assert: {result unwrap priority, result unwrap assignee} equals: {name, nil}
+    ]
+
+  /// A name is only good if one member has it.
+  testAPersonIsFound =>
+    ann := #{"id" => "u1", "name" => "Ann"}
+    ask := [:nodes |
+      self
+        ask: #(#{"users" => #{"nodes" => nodes}})
+        about: [:l | l person: "ann@acme.example" token: self class token]
+    ]
+    {result, seen} := ask value: #(ann)
+    self assert: result unwrap equals: (TrackedPerson id: "u1" name: "Ann")
+    {_, variables, query} := seen first
+    self assert: variables equals: #{"who" => "ann@acme.example"}
+    self assert: (query startsWith: "query ")
+    #(
+      {#(), #argument_error, "no active member"},
+      {#(ann, ann), #argument_error, "more than one member"},
+      {#(#{"id" => "u1"}), #resource_error, "could not be read"}
+    )
+      do: [:row |
+        {nodes, kind, why} := row
+        {none, _} := ask value: nodes
+        self assert: {why, none error kind} equals: {why, kind}
+        self assert: (none error hint includesSubstring: why)
       ]
 
   /// They stop nothing.
@@ -216,6 +260,29 @@ TestCase subclass: LinearTest
       )
     self assert: (result unwrap collect: [:l | l id]) equals: #("2", "3")
 
+  testTheLabelsOfAGroup =>
+    of := [:id :name :team |
+      (self label: id name: name team: team) at: "parent" put: #{"name" => "Item Size"}
+    ]
+    nodes := #(
+      of value: "1" value: "S" value: "ENG",
+      of value: "2" value: "M" value: nil,
+      of value: "3" value: "L" value: "OPS",
+      of value: "4" value: "S" value: nil
+    )
+    {result, seen} := self
+      ask: #(#{"issue" => #{"team" => #{"key" => "ENG"}}, "issueLabels" => #{"nodes" => nodes}})
+      about: [:l | l labelsOfGroups: #("item size") for: self issue token: self class token]
+    // Another team's label can't be given.
+    self
+      assert: (result unwrap collect: [:l | {l name, l group}])
+      equals: #({"S", "Item Size"}, {"M", "Item Size"})
+    {_, variables, query} := seen first
+    self
+      assert: ((variables at: "filter") at: "or")
+      equals: #(#{"parent" => #{"name" => #{"eqIgnoreCase" => "item size"}}})
+    self assert: (query startsWith: "query ")
+
   testALabelWithoutAnIdOrANameIsRefused =>
     label := self label: "1" name: "bug" team: "ENG"
     #(label at: "id" put: nil, label removeKey: "name") do: [:odd |
@@ -237,9 +304,13 @@ TestCase subclass: LinearTest
       about: [:l |
         l
           change: self issue
-          status: (FakeTracker status: "In Progress")
-          add: #(FakeTracker label: "bug")
-          remove: #()
+          by: (IssueChange new: #{
+            #status => (FakeTracker status: "In Progress"),
+            #add => #(FakeTracker label: "bug"),
+            #priority => "High",
+            #assignee => (TrackedPerson id: "u1" name: "Ann")
+          }
+          )
           token: self class token
       ]
     self assert: result isOk
@@ -248,7 +319,12 @@ TestCase subclass: LinearTest
       assert: variables
       equals: #{
         "id" => "i7",
-        "input" => #{"stateId" => "id of In Progress", "addedLabelIds" => #("id of bug")}
+        "input" => #{
+          "stateId" => "id of In Progress",
+          "addedLabelIds" => #("id of bug"),
+          "priority" => 2,
+          "assigneeId" => "u1"
+        }
       }
     self assert: (query includesSubstring: "issueUpdate")
 

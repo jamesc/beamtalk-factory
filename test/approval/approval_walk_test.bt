@@ -1,0 +1,309 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The way through a blueprint with approvals: when a person is asked, and what each answer does.
+TestCase subclass: ApprovalWalkTest
+
+  verdict: name to: target => self verdict: name to: target with: #{}
+
+  verdict: name to: target with: more =>
+    #{"name" => name, "stage" => target, "gate" => nil, "when" => "It is {name}."} merge: more
+
+  /// `plan` leads to `work`, back to itself or to the end, and has `more`.
+  planned: more =>
+    result := #{
+      "gives" => "text",
+      "verdicts" => #(self verdict: "ready" to: "work", self verdict: "unwanted" to: "end")
+    }
+    self scope: (#{"result" => result} merge: more)
+
+  scope: more =>
+    GraphFixture
+      scope: "foreman"
+      start: "plan"
+      stages: #(
+        GraphFixture
+          leaf: "plan"
+          worker: "planner"
+          to: #(
+            #("work", "It is ready."),
+            #("plan", "Something has to change."),
+            #("end", "It is not wanted.")
+          )
+          with: more,
+        GraphFixture leaf: "work" worker: "coder" to: "end"
+      )
+
+  /// As a new task has it, after a way through its journal.
+  walk: data =>
+    scope := (BlueprintCodec decode: data) unwrap
+    recorded := BlueprintCodec encodeNew: scope
+    BlueprintWalk new: #{
+      #blueprint => (BlueprintCodec decode: recorded) unwrap,
+      #request => "Fix ENG-7"
+    }
+
+  say: verdict =>
+    "It is.\n\n```json\n{Json generate: #{"verdict" => verdict}}\n```"
+
+  play: data script: script => WalkPlayer play: (self walk: data) script: script
+
+  log: played => played first
+
+  /// What was done last.
+  ends: played =>
+    log := played first
+    log drop: log size - 2
+
+  walkAfter: played =>
+    #[_, _, walk, _] := played
+    walk
+
+  /// The walk where `answers` of the `plan` with `approvals: count` come next.
+  waiting: count =>
+    self walkAfter: (self
+      play: (self planned: #{"approvals" => count})
+      script: #{"stage plan" => #(self say: "ready")}
+    )
+
+  answer: text by: who at: gate =>
+    GateAnswer gate: gate answer: text who: who through: "a test"
+
+  event: given =>
+    JournalEvent gateAnswered: given gate answer: given answer who: given who through: given through
+
+  // --- One ---
+  testAYesLeadsWhereTheResultDoesWithoutAnAgent =>
+    played := self
+      play: (self planned: #{"approvals" => 1})
+      script: #{"stage plan" => #(self say: "ready"), "gate approval" => #("Yes, go on.")}
+    self
+      assert: (self log: played)
+      equals: #(
+        "start -> plan", "enter plan 1 child", "stage plan by planner in plan-1",
+        "complete plan: It is.", "open approval", "wait at approval", "plan -> work",
+        "enter work 1 child", "stage work by coder in work-1"
+      )
+
+  testTheResultThatEndsTheTaskIsNotAskedFor =>
+    played := self
+      play: (self planned: #{"approvals" => 1})
+      script: #{"stage plan" => #(self say: "unwanted")}
+    self assert: (self ends: played) equals: #("plan -> end", "finish")
+
+  testDropEndsTheTask =>
+    played := self
+      play: (self planned: #{"approvals" => 1})
+      script: #{"stage plan" => #(self say: "ready"), "gate approval" => #("Drop the task.")}
+    self assert: (self ends: played) equals: #("plan -> end", "finish")
+
+  /// The scope's worker reads what the words mean. The stage gets them in its next attempt.
+  testAWishSendsTheStageBackToWorkAndIsAskedAgain =>
+    played := self
+      play: (self planned: #{"approvals" => 1})
+      script: #{
+        "stage plan" => #(self say: "ready", self say: "ready"),
+        "gate approval" => #("Use CSV.", "yes"),
+        "route plan" => #(WalkPlayer choose: "again")
+      }
+    log := self log: played
+    self
+      assert: (log select: [:l | l includesSubstring: " -> "])
+      equals: #("start -> plan", "plan -> plan", "plan -> work")
+    self
+      assert: (log select: [:l | l startsWith: "open"])
+      equals: #("open approval", "open approval")
+    #[_, _, _, prompts] := played
+    route := prompts detect: [:p | p includesSubstring: "Decide how the work goes on"]
+    #("`yes`", "`again`", "`drop`") do: [:key | self assert: (route includesSubstring: key)]
+    self deny: (route includesSubstring: "`verdict:")
+    second := prompts select: [:p | p includesSubstring: "larger task: `plan`"]
+    self assert: (second last includesSubstring: "Use CSV.")
+
+  /// With words of their own, which the next stage gets.
+  testAnAgentCanReadAYes =>
+    played := self
+      play: (self planned: #{"approvals" => 1})
+      script: #{
+        "stage plan" => #(self say: "ready"),
+        "gate approval" => #("Fine, but call it shelf."),
+        "route plan" => #(WalkPlayer choose: "yes")
+      }
+    self assert: ((self log: played) includes: "plan -> work")
+    #[_, _, _, prompts] := played
+    self assert: (prompts last includesSubstring: "call it shelf")
+
+  // --- The files of a plan ---
+  plans: verdict files: files =>
+    "The plan.\n\n```json\n{Json generate: #{"verdict" => verdict, "files" => files}}\n```"
+
+  /// The walk where the approval of a plan with `files` comes next.
+  asked: files =>
+    result := #{
+      "gives" => "plan",
+      "verdicts" => #(self verdict: "ready" to: "work", self verdict: "unwanted" to: "end")
+    }
+    self walkAfter: (self
+      play: (self planned: #{"result" => result, "approvals" => 1})
+      script: #{"stage plan" => #(self plans: "ready" files: files)}
+    )
+
+  testAYesToAPlanIsAboutItsFiles =>
+    walk := self asked: #{"change" => #("Justfile"), "new" => #("src/a.bt")}
+    self assert: (walk openedGate prompt includesSubstring: "- Justfile\n- src/a.bt")
+    self assert: walk planned equals: #()
+    yes := walk applying: (self event: (self answer: "Yes, go on." by: "ann" at: "approval"))
+    self assert: yes planned equals: #("Justfile", "src/a.bt")
+    // The next stage doesn't change that, and another plan needs a yes of its own.
+    enter := [:w :stage :n | w applying: (JournalEvent stageEntered: stage attempt: n mode: #child)]
+    to := [:w :a :b | w applying: (JournalEvent transitionChosen: a to: b reason: "so")]
+    working := enter value: (to value: yes value: "plan" value: "work") value: "work" value: 1
+    self assert: working planned equals: #("Justfile", "src/a.bt")
+    again := enter value: (to value: working value: "work" value: "plan") value: "plan" value: 2
+    self assert: again planned equals: #()
+
+  testALongListSaysHowManyAreNotInIt =>
+    names := (101 to: 153) asList collect: [:n | "src/f{n}.bt"]
+    walk := self asked: #{"change" => names, "new" => #()}
+    prompt := walk openedGate prompt
+    self
+      assert: (prompt includesSubstring: "- src/f150.bt\n- and 3 more, which are not listed here")
+    yes := walk applying: (self event: (self answer: "yes" by: "ann" at: "approval"))
+    self assert: yes planned size equals: 50
+
+  /// An agent reads such words, and they may be about a file.
+  testOtherWordsAreNoYesToTheFiles =>
+    walk := self asked: #{"change" => #("Justfile"), "new" => #()}
+    said := walk
+      applying: (self event: (self answer: "Fine, but keep it short." by: "ann" at: "approval"))
+    self assert: said planned equals: #()
+
+  // --- Several ---
+  testTwoPeopleHaveToSayYes =>
+    walk := self waiting: 2
+    self assert: (walk openedGate prompt includesSubstring: "2 different people")
+    ann := self answer: "yes" by: "ann" at: "approval"
+    self assert: (walk unclear: ann) equals: nil
+    self assert: (walk needsMore: ann)
+    once := walk applying: (self event: ann)
+    self assert: once openedGate name equals: "approval"
+    self assert: (once openedGate prompt includesSubstring: "Yes so far: ann.")
+    self assert: (once next isKindOf: AwaitGate)
+    self assert: ((once unclear: ann) includesSubstring: "you have said yes already")
+    bob := self answer: "Yes, go on." by: "bob" at: "approval"
+    self deny: (once needsMore: bob)
+    twice := once applying: (self event: bob)
+    self assert: twice next to equals: "work"
+
+  testWithoutANameNobodyCountsAsOneOfTwo =>
+    walk := self waiting: 2
+    who := (Asker unnamedThrough: "the dashboard") who
+    why := walk unclear: (self answer: "yes" by: who at: "approval")
+    self assert: (why includesSubstring: "nobody can tell here who you are")
+    // One of one can be anybody.
+    self
+      assert: ((self waiting: 1) unclear: (self answer: "yes" by: who at: "approval"))
+      equals: nil
+
+  /// The next attempt needs both again.
+  testOneNoStopsItAndTheYesesAreGone =>
+    walk := self waiting: 2
+    once := walk applying: (self event: (self answer: "yes" by: "ann" at: "approval"))
+    no := self answer: "No, use CSV." by: "bob" at: "approval"
+    self deny: (once needsMore: no)
+    played := WalkPlayer
+      play: (once applying: (self event: no))
+      script: #{"route plan" => #(WalkPlayer choose: "again"), "stage plan" => #(self say: "ready")}
+    self assert: ((self log: played) includes: "plan -> plan")
+    self assert: ((self walkAfter: played) openedGate prompt includesSubstring: "Nobody has yet")
+
+  /// Words that agree are no yes where only the button counts.
+  testWordsThatAgreeAreAskedAgain =>
+    walk := self waiting: 2
+    once := walk applying: (self event: (self answer: "yes" by: "ann" at: "approval"))
+    played := WalkPlayer
+      play: (once
+        applying: (self event: (self answer: "Looks fine to me." by: "bob" at: "approval"))
+      )
+      script: #{"route plan" => #(WalkPlayer choose: "stay")}
+    self assert: (self ends: played) equals: #("open approval", "wait at approval")
+    gate := (self walkAfter: played) openedGate
+    self assert: (gate prompt includesSubstring: "Yes so far: ann.")
+    self assert: (gate reason includesSubstring: "only the button counts")
+
+  // --- A gate of the definition ---
+
+  /// Its answers have ways of their own.
+  testAnswersWithTheirOwnWays =>
+    data := self planned: #{
+      "result" => #{
+        "gives" => "text",
+        "verdicts" => #(
+          self verdict: "ready" to: "work",
+          self verdict: "wish" to: "plan" with: #{"after" => "ok"},
+          self verdict: "dropped" to: "end" with: #{"after" => "ok"}
+        )
+      },
+      "gates" => #(GraphFixture gate: "ok" when: nil)
+    }
+    script := [:key |
+      #{
+        "stage plan" => #(self say: "ready", self say: "ready"),
+        "gate ok" => #("Hm, CSV."),
+        "route plan" => #(WalkPlayer choose: key)
+      }
+    ]
+    ways := [:key |
+      (self log: (self play: data script: (script value: key)))
+        select: [:l | l startsWith: "plan ->"]
+    ]
+    self assert: (ways value: "verdict:wish") equals: #("plan -> plan")
+    self assert: (ways value: "verdict:dropped") equals: #("plan -> end")
+    self assert: (ways value: "yes") equals: #("plan -> work")
+    asked := self walkAfter: (self play: data script: #{"stage plan" => #(self say: "ready")})
+    self assert: asked openedGate answers equals: #("Yes, go on.")
+    self deny: asked openedGate isMerge
+
+  testOnlyTheMergeIsAYes =>
+    gate := (GraphFixture gate: "merge" when: nil) merge: #{
+      "answers" => #("Yes, it is good.", "Use CSV."),
+      "approvals" => 1,
+      "yesIs" => "merged",
+      "whenMerged" => "work"
+    }
+    walk := self walkAfter: (self
+      play: (self planned: #{"gates" => #(gate)})
+      script: #{"stage plan" => #(self say: "ready")}
+    )
+    self assert: ((walk unclear: (self answer: "Yes!" by: "ann" at: "merge"))
+      includesSubstring: "only the merge"
+    )
+    self assert: walk openedGate isMerge
+    // Nor is a button of the definition.
+    button := self answer: "Yes, it is good." by: "ann" at: "merge"
+    self assert: ((walk unclear: button) includesSubstring: "only the merge")
+    self assert: (walk unclear: (self answer: "Use CSV." by: "ann" at: "merge")) equals: nil
+    merged := walk applying: (JournalEvent gateMerged: "merge" urls: "u" through: "github.com")
+    self assert: merged next to equals: "work"
+
+  // --- Without results ---
+  testAStageWithoutResultsAsksBeforeItGoesOn =>
+    played := self
+      play: (self scope: #{"approvals" => 1})
+      script: #{
+        "stage plan" => #("Done.", "Done."),
+        "gate approval" => #("Use CSV.", "yes"),
+        "route plan" => #(WalkPlayer choose: "again", WalkPlayer choose: "stage:work")
+      }
+    self
+      assert: ((self log: played) select: [:l | l includesSubstring: " -> "])
+      equals: #("start -> plan", "plan -> plan", "plan -> work")
+
+  testWithoutApprovalsTheBlueprintIsAsItWas =>
+    scope := (BlueprintCodec decode: (self planned: #{})) unwrap
+    self assert: (Approvals into: scope) equals: scope
+
+  /// `ofs` says it for a definition, so this is about a full log that is damaged.
+  testLessThanOneIsNoNumberOfApprovals =>
+    #(0, -1)
+      do: [:n | self assert: (BlueprintCodec decode: (self scope: #{"approvals" => n})) isError]

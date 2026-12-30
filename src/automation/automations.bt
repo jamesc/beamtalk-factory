@@ -23,6 +23,10 @@
 /// It reads the definition at each look, so a change needs nothing else. If its file can't be read
 /// or written it starts nothing, since it couldn't know what it has started.
 ///
+/// With several factories there is one of these for each, with its definition, its permissions and
+/// a file of its own. A label may be in one factory only: if an earlier one on the list waits for
+/// it too, the automation here starts nothing and says so.
+///
 /// The clock is that of the wall, as a schedule means that one.
 typed Server subclass: Automations
   state: settings :: FactorySettings
@@ -52,6 +56,10 @@ typed Server subclass: Automations
   /// What each open task was told, by its id. It never changes.
   state: texts :: Dictionary(String, String) = #{}
 
+  /// The stores of the factories that come before this one on the list, by name. Read them with
+  /// `earlierLabels`.
+  state: earlier :: Dictionary(String, FactoryStore) = #{}
+
   state: tickMs :: Integer = 15000
   /// How long a start may take until it is asked for again.
   state: startMs :: Integer = 60000
@@ -65,14 +73,76 @@ typed Server subclass: Automations
 
   begin -> Nil =>
     (self hasField: #journal) ifFalse: [self.journal := (Journal named: #factory_journal) unwrap]
-    (self hasField: #store) ifFalse: [self.store := (FactoryStore named: #factory_store) unwrap]
+    (self hasField: #store)
+      ifFalse: [self.store := (FactoryStore named: self.settings storeName) unwrap]
+    self findEarlier
     (self hasField: #dispatcher)
       ifFalse: [self.dispatcher := (Dispatcher named: #factory_dispatcher) unwrap]
     self tick
 
+  findEarlier -> Nil =>
+    self namesBefore do: [:name :: String |
+      own := self.settings of: name
+      isNew := (self.earlier includesKey: name) not
+      own isNil ifFalse: [
+        isNew ifTrue: [
+          self.earlier := self.earlier at: name put: (FactoryStore named: own storeName) unwrap
+        ]
+      ]
+    ]
+    nil
+
+  namesBefore -> List(String) =>
+    list := self.settings factories
+    name := self.settings factory
+    (list isNil or: [name isNil]) ifTrue: [^#()]
+    list names takeWhile: [:each :: String | each =/= name]
+
+  /// The labels, in lower case, for which the factories before this one wait, with the name of the
+  /// first. Nil if one doesn't say, or is only just reading its definition. One that the operator
+  /// doesn't allow there doesn't count: it can't start anything. One that is off does, as it can be
+  /// on again at any time.
+  earlierLabels -> Dictionary(String, String) | Nil =>
+    [self labelsBefore] on: ConcurrencyError do: [:_ | nil]
+
+  labelsBefore -> Dictionary(String, String) | Nil =>
+    found :: Dictionary(String, String) := #{}
+    self namesBefore do: [:name :: String |
+      store := self.earlier at: name ifAbsent: [nil]
+      own := self.settings of: name
+      (store isNil or: [own isNil]) ifTrue: [^nil]
+      permissions := own permissions
+      // Without a definition that can be used that factory starts nothing either.
+      factory := store current
+      (factory isNil and: [store isLoading]) ifTrue: [^nil]
+      automations := factory isNil ifTrue: [#()] ifFalse: [factory automations]
+      automations do: [:a :: Automation |
+        allowed := permissions automation: a name
+        canStart := a enabled and: [allowed notNil and: [allowed labels notNil]]
+        wanted := canStart ifTrue: [(LabelTrigger of: a) labels] ifFalse: [#()]
+        wanted do: [:l :: String |
+          (found includesKey: l lowercase) ifFalse: [found := found at: l lowercase put: name]
+        ]
+      ]
+    ]
+    found
+
+  /// Why `a` may not start for its labels, as another factory waits for one of them, or nil. Nil
+  /// also if that isn't known; `look` starts nothing then.
+  whyTaken: a :: Automation -> String | Nil =>
+    labels := (LabelTrigger of: a) labels
+    labels isEmpty ifTrue: [^nil]
+    taken := self earlierLabels ifNil: [#{}]
+    label := labels detect: [:l :: String | taken includesKey: l lowercase] ifNone: [nil]
+    label isNil ifTrue: [^nil]
+    "it starts nothing: the factory {taken at: label lowercase} waits for the label {label} too, and a label can be in one factory only"
+
+  /// Whether the task belongs to the factory that this is for.
+  isOurs: s :: TaskState -> Boolean => self.settings isFor: s factory
+
   tick -> Nil =>
     self lookSafely
-    Timer send: #tick to: self after: self.tickMs
+    (self after: self.tickMs) tick
     nil
 
   lookSafely -> Nil =>
@@ -103,6 +173,7 @@ typed Server subclass: Automations
   /// Whether the records are there.
   load -> Boolean =>
     self.records isNil ifFalse: [^true]
+    self takeFormerFile ifFalse: [^false]
     (AutomationRecord read: self file) match: [
       Result ok: found -> [
         self.records := found
@@ -114,6 +185,77 @@ typed Server subclass: Automations
     self.records notNil
 
   file -> String => self.settings automationsFile
+
+  /// A factory that got another name goes on with the file that it had. Its directory is made
+  /// here too. False if that isn't possible.
+  takeFormerFile -> Boolean =>
+    self.settings factory isNil ifTrue: [^true]
+    // It has `olderOwnerFile` too, so also the one with the file from before the list needs it.
+    folder := TruePath parentOf: self.settings olderOwnerFile
+    made := (File mkdirAll: folder) andThen: [:_ | File setMode: folder mode: 8r700]
+    made match: [
+      Result ok: _ -> nil;
+      Result error: why -> [
+        self failed: "the folder {folder} can't be made: {why message}"
+        ^false
+      ] value
+    ]
+    self takeOlderFile ifFalse: [^false]
+    before := self.settings formerAutomationsFile
+    (before isNil or: [File isFile: self file]) ifTrue: [^true]
+    was := before
+    (File isFile: was) ifFalse: [^true]
+    (File rename: was to: self file) match: [
+      Result ok: _ -> true;
+      Result error: why -> [
+        self failed: "{was} can't be renamed to {self file}: {why message}"
+        false
+      ] value
+    ]
+
+  /// The file from before the list belongs to one factory, and `olderOwnerFile` says to which. If
+  /// the list gives it to another one later, that one doesn't take over what is off, and the owner
+  /// goes on with a copy. False if nothing may start.
+  takeOlderFile -> Boolean =>
+    path := self.settings olderOwnerFile
+    name := self.settings factory ifNil: [""]
+    owner := (File isFile: path)
+      ifFalse: [nil]
+      ifTrue: [
+        (File readAll: path) match: [
+          Result ok: text -> text trim;
+          Result error: why -> [
+            self failed: "{path} can't be read: {why message}"
+            ^false
+          ] value
+        ]
+      ]
+    isMine := owner =:= name or: [owner notNil and: [owner =:= self.settings formerName]]
+    older := self.settings olderAutomationsFile
+    self file =:= older ifTrue: [
+      (owner notNil and: [isMine not]) ifTrue: [
+        self failed: "{older} says which automations of the factory {owner} are off, so no automation of {name} starts a task. Write `olderTasks: {owner}` into the list again, or its new name, and start the service again"
+        ^false
+      ]
+      ^owner =:= name or: [self write: name to: path]
+    ]
+    (isMine and: [(File isFile: self file) not and: [File isFile: older]]) ifFalse: [^true]
+    (File readAll: older) match: [
+      Result ok: text -> self write: text to: self file;
+      Result error: why -> [
+        self failed: "{older} can't be read: {why message}"
+        false
+      ] value
+    ]
+
+  write: text :: String to: path :: String -> Boolean =>
+    (JournalWriter replace: path with: text) match: [
+      Result ok: _ -> true;
+      Result error: why -> [
+        self failed: "{path} can't be written: {why}"
+        false
+      ] value
+    ]
 
   failed: why :: String -> Nil =>
     self.fault =:= why ifFalse: [Logger warning: "automations: {why}"]
@@ -173,6 +315,16 @@ typed Server subclass: Automations
       ^nil
     ]
     labels isEmpty ifFalse: [
+      // If it isn't known what the factories before this one wait for, no label counts now.
+      self earlierLabels isNil ifTrue: [^nil]
+      taken := self whyTaken: a
+      taken isNil ifFalse: [
+        // What is labelled until this one may start doesn't count.
+        self.waiting := self.waiting removeKey: name
+        self.troubles := self.troubles at: name put: taken
+        self save: seen asleep as: name
+        ^nil
+      ]
       (self save: (self choose: labels of: name as: seen) as: name) ifTrue: [self ask: name]
       ^nil
     ]
@@ -210,7 +362,7 @@ typed Server subclass: Automations
     found := self.journal openTasks
       detect: [:s :: TaskState |
         key := s automation
-        key notNil and: [key name =:= name]
+        key notNil and: [key name =:= name and: [self isOurs: s]]
       ]
       ifNone: [nil]
     found isNil ifTrue: [nil] ifFalse: [self saidOf: found]
@@ -242,7 +394,7 @@ typed Server subclass: Automations
     isAsked := labels labels allSatisfy: [:l :: String | self.watch names includes: l]
     (issues isNil or: [permission isNil or: [isAsked not]]) ifTrue: [^record]
     // One that can't be read may work on any of the issues. Other automations go on.
-    works :: List(OpenWork) := [self openWorks]
+    works := [self openWorks]
       on: Error
       do: [:e |
         why := e hint ifNil: [e message]
@@ -264,13 +416,19 @@ typed Server subclass: Automations
     self.waiting := self.waiting at: name put: next waiting
     next record
 
+  /// The open tasks of all factories, on purpose: an issue on which one of them works already isn't
+  /// done a second time in another. Its operator sees them all anyway. Only the limits of an
+  /// automation count its own runs alone, so a run of another factory isn't named as one.
   openWorks -> List(OpenWork) =>
     states := self.journal openTasks
     texts :: Dictionary(String, String) := #{}
     works := states collect: [:s :: TaskState |
       text := self.texts at: s taskId ifAbsent: [self textOf: s taskId]
       texts := texts at: s taskId put: text
-      OpenWork said: (self saidOf: s) text: text run: s automation
+      OpenWork
+        said: (self saidOf: s)
+        text: text
+        run: ((self isOurs: s) ifTrue: [s automation] ifFalse: [nil])
     ]
     self.texts := texts
     works
@@ -280,12 +438,15 @@ typed Server subclass: Automations
 
   /// One question for all that may start something.
   askForLabels: factory :: Factory -> Nil =>
+    // As in `look:`.
+    self earlierLabels isNil ifTrue: [^nil]
     names :: List(String) := #()
     sinces :: List(Integer) := #()
     factory automations do: [:a :: Automation |
       labels := LabelTrigger of: a
       record := self recordOf: a name
-      (labels isEmpty not and: [(self stateOf: a record: record) =:= #on]) ifTrue: [
+      isOn := (self stateOf: a record: record) =:= #on and: [(self whyTaken: a) isNil]
+      (labels isEmpty not and: [isOn]) ifTrue: [
         names := names ++ labels labels
         since := record labelSince
         since isNil ifFalse: [sinces := sinces add: since]
@@ -306,23 +467,21 @@ typed Server subclass: Automations
     since := sinces isEmpty
       ifTrue: [nil]
       ifFalse: [sinces inject: sinces first into: [:a :b | a min: b]]
-    call := PendingCall
-      send: #read:by:tracker:known:since:
-      to: LabelReader spawn
-      withArguments: #(self.watch names, tracker, self.settings tracker, self.watch known, since)
-    self.reading := {call, self.watch names, self monotonic}
+    asked := self.watch names
+    call := (self ask: LabelReader spawn then: #labels:for: withArguments: #(asked))
+      read: asked
+      by: tracker
+      tracker: self.settings tracker
+      known: self.watch known
+      since: since
+    self.reading := {call, asked, self monotonic}
     nil
 
-  /// Whether `msg` is what the tracker says. What can start then does so at once.
-  takeLabels: msg :: Object -> Boolean =>
-    open := self.reading
-    open isNil ifTrue: [^false]
-    {call, names, _} := open
-    answer := call answerIn: msg
-    answer isNil ifTrue: [^false]
+  /// What the tracker says of the labels `names`. What can start then does so at once.
+  labels: answer :: Result(Tuple, Exception) for: names :: List(String) -> Nil =>
     self.reading := nil
     // The definition may wait for others by now.
-    names =:= self.watch names ifFalse: [^true]
+    names =:= self.watch names ifFalse: [^nil]
     answer match: [
       Result ok: said -> [
         {_, issues} := said
@@ -338,7 +497,7 @@ typed Server subclass: Automations
         self.watch := self.watch failed: why at: self now
       ] value
     ]
-    true
+    nil
 
   // --- Starting ---
 
@@ -354,28 +513,20 @@ typed Server subclass: Automations
       self.calls := self.calls removeKey: name
     ]
     key isNil ifTrue: [^nil]
-    new := self call: key by: nil
+    new := (self ask: self.dispatcher then: #started:key: withArguments: #(key))
+      startRun: key
+      by: nil
+      in: self.settings factory
     self.calls := self.calls at: name put: {new, key, self monotonic}
     nil
 
-  call: key :: AutomationKey by: asker :: Asker | Nil -> PendingCall =>
-    PendingCall send: #startRun:by: to: self.dispatcher withArguments: #(key, asker)
-
-  /// Whether `msg` is what the dispatcher says about a run of a schedule.
-  takeStart: msg :: Object -> Boolean =>
-    self.calls keys asList do: [:name |
-      {call, key, _} := self.calls at: name
-      answer := call answerIn: msg
-      answer isNil ifFalse: [
-        self.calls := self.calls removeKey: name
-        answer match: [
-          Result ok: task -> self begun: key as: task;
-          Result error: e -> self notBegun: key because: e
-        ]
-        ^true
-      ]
+  /// What the dispatcher says about the run `key` of a schedule.
+  started: answer :: Result(String, Exception) key: key :: AutomationKey -> Nil =>
+    self.calls := self.calls removeKey: key name
+    answer matchExhaustive: [
+      Result ok: task -> self begun: key as: task;
+      Result error: e -> self notBegun: key because: e
     ]
-    false
 
   /// If this can't be recorded, the next look asks again and gets the same task.
   begun: key :: AutomationKey as: task :: String -> Nil =>
@@ -387,7 +538,7 @@ typed Server subclass: Automations
     nil
 
   numberOf: task :: String -> Integer | Nil =>
-    state := [self.journal task: task] on: Error do: [:_ | nil]
+    state := [self.journal task: task] on: ConcurrencyError do: [:_ | nil]
     state isNil ifTrue: [nil] ifFalse: [state number]
 
   /// A refusal is final, all else is tried again at the next look.
@@ -450,30 +601,30 @@ typed Server subclass: Automations
 
   start: key :: AutomationKey by: asker :: Asker -> String =>
     name := key name
-    self.asked := self.asked
-      at: name
-      put: {self call: key by: asker, key, self deferReply, self monotonic}
+    waiter := self deferReply
+    call := (self ask: self.dispatcher then: #started:key:for: withArguments: #(key, waiter))
+      startRun: key
+      by: asker
+      in: self.settings factory
+    self.asked := self.asked at: name put: {call, key, waiter, self monotonic}
     ""
 
-  /// Whether `msg` is what the dispatcher says about a run that a person asked for.
-  takeAsked: msg :: Object -> Boolean =>
-    self.asked keys asList do: [:name |
-      {call, key, waiter, _} := self.asked at: name
-      answer := call answerIn: msg
-      answer isNil ifFalse: [
-        self.asked := self.asked removeKey: name
-        answer match: [
-          Result ok: task -> [
-            record := (self recordOf: name) known withNote: nil
-            self save: (record begun: key as: task number: (self numberOf: task)) as: name
-            waiter reply: task
-          ] value;
-          Result error: e -> waiter replyError: e
-        ]
-        ^true
-      ]
+  /// What the dispatcher says about the run `key`, which `waiter` asked for.
+  started: answer :: Result(String, Exception)
+      key: key :: AutomationKey
+      for: waiter :: ReplyTo -> Nil =>
+    name := key name
+    self.asked := self.asked removeKey: name
+    @expect type
+    answer match: [
+      Result ok: task -> [
+        record := (self recordOf: name) known withNote: nil
+        self save: (record begun: key as: task number: (self numberOf: task)) as: name
+        waiter reply: task
+      ] value;
+      Result error: e -> waiter replyError: e
     ]
-    false
+    nil
 
   /// The person was told long ago that there was no answer. If a task was started after all, the
   /// journal has it.
@@ -580,7 +731,7 @@ typed Server subclass: Automations
   openRunsOf: name :: String -> String | Nil =>
     states := self.journal openTasks select: [:s :: TaskState |
       key := s automation
-      key notNil and: [key name =:= name]
+      key notNil and: [key name =:= name and: [self isOurs: s]]
     ]
     states isEmpty ifTrue: [^nil]
     (states collect: [:s :: TaskState |
@@ -615,8 +766,20 @@ typed Server subclass: Automations
   unavailable: why :: String -> Never =>
     Error signalKind: #resource_error class: #Automations selector: #automation: hint: why
 
+  /// Only for what an earlier build has asked for: its answers and its timer come here.
   handleInfo: msg :: Object -> Nil =>
-    ((self takeStart: msg) or: [(self takeAsked: msg) or: [self takeLabels: msg]]) ifTrue: [^nil]
+    self.calls values asList do: [:open |
+      {call, key, _} := open
+      (call answerIn: msg) ifNotNil: [:answer | ^self started: answer key: key]
+    ]
+    self.asked values asList do: [:open |
+      {call, key, waiter, _} := open
+      (call answerIn: msg) ifNotNil: [:answer | ^self started: answer key: key for: waiter]
+    ]
+    self.reading ifNotNil: [:open |
+      {call, names, _} := open
+      (call answerIn: msg) ifNotNil: [:answer | ^self labels: answer for: names]
+    ]
     msg match: [
       #tick -> self tick;
       _ -> nil

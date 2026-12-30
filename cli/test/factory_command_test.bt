@@ -128,6 +128,14 @@ TestCase subclass: FactoryCommandTest
     self assert: (said includesSubstring: "willow approve 3,")
     self deny: (said includesSubstring: "123456")
 
+  testWhereOnlyTheMergeIsAYesNobodyIsToldToApprove =>
+    self on: "GET /api/service" reply: 200 json: #{"id" => "one", "problems" => #()}
+    gate :: Dictionary := self numbered at: "gate"
+    self open: #(self numbered at: "gate" put: (gate at: "isMerge" put: true))
+    {_, said, _} := self run: #("status")
+    self assert: (said includesSubstring: "to do: merge the pull request, or willow answer 3")
+    self deny: (said includesSubstring: "willow approve")
+
   testAnAnswerToATaskByItsNumber =>
     self on: "GET /api/tasks?open=true&task=3" reply: 200 json: #{"tasks" => #(self numbered)}
     self on: self answerRequest reply: 200 json: #{"id" => "aaaa-123456", "recorded" => true}
@@ -380,18 +388,38 @@ TestCase subclass: FactoryCommandTest
     {_, said, _} := self run: #("status")
     self assert: (said lines select: [:l | l size > 80]) equals: #()
 
+  testOneTaskSaysHowLongItsStagesTook =>
+    task := self waiting merge: #{
+      "times" => #(#{"path" => "build", "text" => "1 h 40 min, checks 1 h 10 min"}),
+      "time" => #{"text" => "2 h"}
+    }
+    self open: #(task)
+    {_, said, _} := self run: #("status")
+    self deny: (said includesSubstring: "time")
+    self on: "GET /api/tasks?task=123456" reply: 200 json: #{"tasks" => #(task)}
+    {_, whole, _} := self run: #("status", "123456")
+    self assert: (whole lines includes: "    time per stage: build 1 h 40 min, checks 1 h 10 min")
+    self assert: (whole lines includes: "    time in all: 2 h")
+
   testWhatWasNotAllowedIsCountedAndShownForOneTask =>
-    task := self waiting merge: #{"refused" => #("Bash: git log -1", "Bash: git log -2")}
+    task := self waiting merge: #{
+      "refused" => #("Bash: git log -1", "Bash: git log {"x" repeat: 200} (3 times)")
+    }
     self open: #(task)
     {_, said, _} := self run: #("status")
     self
-      assert: (said includesSubstring: "not allowed: 2 commands; `willow status 123456` shows all")
+      assert: (said includesSubstring: "not allowed: 2 commands; `willow status 123456` lists them")
     self deny: (said includesSubstring: "git log")
     self on: "GET /api/tasks?task=123456" reply: 200 json: #{"tasks" => #(task)}
     {code, whole, _} := self run: #("status", "123456")
     self assert: code equals: 0
-    self assert: (whole includesSubstring: "not allowed: Bash: git log -1")
-    self assert: (whole includesSubstring: "not allowed: Bash: git log -2")
+    lines := whole lines
+    self assert: (whole includesSubstring: "not allowed: 2 commands, whole with --json")
+    self assert: (lines includes: "      Bash: git log -1")
+    // One line for each, and how often is still there.
+    long := lines detect: [:l | l includesSubstring: "git log xx"]
+    self assert: (long endsWith: "x… (3 times)")
+    self assert: long size equals: 80
 
   // --- Answers ---
   testApproveShowsTheQuestionAndAsks =>
@@ -447,7 +475,7 @@ TestCase subclass: FactoryCommandTest
     screen := ScreenStub typing: #("Did everything complete properly ？!")
     {code, out, _} := self run: #("approve", "123456") on: screen
     self assert: code equals: 1
-    self assert: (out includesSubstring: "Nothing is decided")
+    self assert: (out includesSubstring: "The question above is still open")
     self assert: (out endsWith: "Yes, all checks passed.")
     self
       assert: (self.stub sent: self answerRequest)
@@ -644,37 +672,63 @@ TestCase subclass: FactoryCommandTest
     #(
       {
         self record: 4 kind: "CheckStarted" data: #{"run" => "just ci", "stage" => "code"},
-        "runs the check before moving on `just ci`, stage code"
+        "runs the exit check `just ci`, stage code"
       },
+      {ended value: #{"result" => "passed", "exitStatus" => 0}, "exit check `just ci` passed"},
       {
-        ended value: #{"result" => "passed", "exitStatus" => 0},
-        "check before moving on `just ci` passed"
+        ended value: #{"result" => "passed", "why" => "passed on this commit before"},
+        "exit check `just ci` passed on this commit before"
       },
       {
         ended value: #{"result" => "failed", "exitStatus" => 2},
-        "check before moving on `just ci` failed with exit status 2"
+        "exit check `just ci` failed with exit status 2"
       },
       {
         ended value: #{"result" => "notRun", "why" => "it was too slow"},
-        "check before moving on `just ci` could not run: it was too slow"
+        "exit check `just ci` could not run: it was too slow"
+      },
+      {
+        ended value: #{
+          "run" => "issue",
+          "directory" => "",
+          "result" => "failed",
+          "why" => "no label"
+        },
+        "exit check `issue` failed: no label"
+      },
+      {
+        ended value: #{
+          "run" => "issue",
+          "directory" => "",
+          "result" => "failed",
+          "why" => "no label",
+          "output" => "ENG-7:\n- no label"
+        },
+        "exit check `issue` failed"
+      },
+      {
+        ended value: #{
+          "run" => "issue",
+          "directory" => "",
+          "result" => "notRun",
+          "why" => "no owner"
+        },
+        "exit check `issue` needs you: no owner"
       },
       {
         self
           record: 4
           kind: "CheckStarted"
           data: #{"run" => "just ci", "stage" => "code", "entry" => true},
-        "runs the check before starting `just ci`, stage code"
+        "runs the entry check `just ci`, stage code"
       },
-      {
-        ended value: #{"result" => "passed", "entry" => true},
-        "check before starting `just ci` passed"
-      },
+      {ended value: #{"result" => "passed", "entry" => true}, "entry check `just ci` passed"},
       {
         self
           record: 5
           kind: "EntryChecksSkipped"
           data: #{"stage" => "code", "why" => "app has commits"},
-        "leaves out the checks before starting stage code: app has commits"
+        "leaves out the entry checks of stage code: app has commits"
       },
       {
         self
@@ -689,6 +743,41 @@ TestCase subclass: FactoryCommandTest
           kind: "PullRequestChecked"
           data: #{"stage" => "verify", "result" => "red", "why" => "ci failed"},
         "has looked at its pull request, red: ci failed"
+      },
+      {
+        self
+          record: 8
+          kind: "PullRequestAwaited"
+          data: #{"stage" => "main", "pullRequests" => #("u"), "main" => true},
+        "is waiting for the pipeline of the main branch"
+      },
+      {
+        self
+          record: 9
+          kind: "PullRequestChecked"
+          data: #{"stage" => "main", "result" => "red", "why" => "ci failed", "main" => true},
+        "has looked at the main branch, red: ci failed"
+      },
+      {
+        self
+          record: 10
+          kind: "PullRequestUpdated"
+          data: #{"stage" => "verify", "pullRequest" => "u", "commit" => "c9", "base" => "main"},
+        "has merged main into its pull request, commit c9"
+      },
+      {
+        self
+          record: 10
+          kind: "TaskStarted"
+          data: #{"stage" => "look", "task" => "t-2", "number" => 2, "count" => 1},
+        "has started task 2"
+      },
+      {
+        self
+          record: 11
+          kind: "TaskStarted"
+          data: #{"stage" => "look", "task" => "t-2", "number" => nil, "count" => 1},
+        "has started task t-2"
       }
     )
       do: [:pair |
@@ -712,6 +801,18 @@ TestCase subclass: FactoryCommandTest
     self
       assert: (TaskText record: (self record: 4 kind: "IssueNoted" data: noted) of: self task)
       equals: "123456  is about ENG-7 Export as CSV"
+
+  /// GitLab Duo doesn't say what it uses. An older service doesn't say why nothing is known.
+  testTokensThatAnAgentProgramDoesNotSay =>
+    usage := #{"incomplete" => true}
+    old := TaskText tokensOf: #{"usage" => usage}
+    self deny: (old includesSubstring: "Duo")
+    self
+      assert: (TaskText tokensOf: #{"usage" => usage, "usageNote" => "It doesn't say."})
+      equals: (old replaceFirst: "unknown" with: "not known (Duo)") ++ ". It doesn't say."
+    self
+      assert: (TaskText tokensOf: #{"usageNote" => "It doesn't say."})
+      equals: nil
 
   /// The service says which stages are in another one. An older one doesn't.
   testAStageInAnotherOneIsNamedWithIt =>
@@ -845,12 +946,30 @@ TestCase subclass: FactoryCommandTest
       assert: screen said
       equals: #(
         "123456  working on it  try 1  Fix the login page", "123456  needs you: It is stuck.",
-        "123456  has done stage foreman",
-        "123456  check before moving on `ci` failed with exit status 1", "123456  | broken",
-        "123456  has a pull request: https://github.com/acme/app/pull/7",
+        "123456  has done stage foreman", "123456  exit check `ci` failed with exit status 1",
+        "123456  | broken", "123456  has a pull request: https://github.com/acme/app/pull/7",
         "123456  has done stage note. NOT written to the issue: x. Written to the issue:…",
         "123456  is done"
       )
+
+  /// The service couldn't read the issue again after writing.
+  testWhatIsNotCertainAboutTheIssueIsSaid =>
+    note := #{
+      "key" => "ENG-7",
+      "written" => #("a comment"),
+      "failed" => #(),
+      "unsure" => #("whether it has all")
+    }
+    said := TaskText linesOf: (self task merge: #{"issue" => note}) |> join: "\n"
+    self assert: (said includesSubstring: "not certain for ENG-7: whether it has all")
+    self assert: (said includesSubstring: "written to ENG-7: a comment")
+    ended := self
+      record: 5
+      kind: "StageCompleted"
+      data: #{"stage" => "note", "outputs" => #{"text" => "t", "issue" => note}}
+    self
+      assert: (TaskText wroteIn: (ended at: "data"))
+      equals: ". Not certain: whether it has all. Written to the issue: a comment"
 
   step: text from: start to: end =>
     #{"tool" => "Bash", "what" => "x", "text" => text, "startedAt" => start, "endedAt" => end}
@@ -944,6 +1063,16 @@ TestCase subclass: FactoryCommandTest
     self assert: (said includesSubstring: "looks at it again: in 3 min")
     self assert: (said includesSubstring: "reason: 5 of 14 CI jobs are not finished yet")
 
+  testReviewCommentsThatOnlyYouCanResolve =>
+    url := "https://github.com/acme/app/pull/7#discussion_r1"
+    waits := self waitsFor: "1 review comment is still open" since: Time nowMs - 1390000
+    turn := #{"what" => "1 review comment is still open", "places" => #("a.bt, line 3: {url}")}
+    one := self task merge: (waits at: "pullTurn" put: turn)
+    self on: "GET /api/tasks?open=true" reply: 200 json: #{"tasks" => #(one)}
+    {_, said, _} := self run: #("status")
+    self assert: (said includesSubstring: "  open review comments  ")
+    self assert: (said includesSubstring: "    open: a.bt, line 3: {url}")
+
   testWatchTellsWhatACheckPrints =>
     now := Time nowMs
     said := self watched: #(
@@ -956,9 +1085,9 @@ TestCase subclass: FactoryCommandTest
     self
       assert: said
       equals: #(
-        "123456  runs the check before moving on for 0 s of at most 60 min", "123456  | a",
-        "123456  | b", "123456  | c", "123456  | d", "123456  | 3", "123456  | 4", "123456  | 5",
-        "123456  | 6", "123456  | 7"
+        "123456  runs the exit check for 0 s of at most 60 min", "123456  | a", "123456  | b",
+        "123456  | c", "123456  | d", "123456  | 3", "123456  | 4", "123456  | 5", "123456  | 6",
+        "123456  | 7"
       )
 
   testWhatTakesLongIsToldAgain =>
@@ -997,7 +1126,7 @@ TestCase subclass: FactoryCommandTest
     {_, said, _} := self run: #("status")
     #(
       "now: runs `x`, for 2 min", "last message: Hello.",
-      "now: runs the check before moving on for 2 min of at most 60 min", "last output: last one"
+      "now: runs the exit check for 2 min of at most 60 min", "last output: last one"
     )
       do: [:part | self assert: (said includesSubstring: part)]
 
@@ -1292,7 +1421,7 @@ TestCase subclass: FactoryCommandTest
       equals: 0
     self
       assert: out
-      equals: "task 123456 is told. The next turn gets it."
+      equals: "task 123456 has your instruction. The next turn gets it."
     self
       assert: (self.stub sent: "POST /api/tasks/aaaa-123456/tell")
       equals: #(#{"text" => "Keep it."})
@@ -1356,6 +1485,27 @@ TestCase subclass: FactoryCommandTest
     self
       assert: (self.stub sent: "POST /api/tasks/aaaa-123456/stop")
       equals: #(#{"withdraw" => false}, #{"withdraw" => true})
+
+  testStopNow =>
+    service := #{"id" => "one", "problems" => #(), "stop" => true}
+    self on: "GET /api/service" reply: 200 json: service
+    self named: self task
+    {old, _, why} := self run: #("stop", "123456", "--now")
+    self assert: old equals: 1
+    self assert: (why includesSubstring: "can't be paused at once")
+    self on: "GET /api/service" reply: 200 json: (service at: "stopNow" put: true)
+    stops := #{"id" => "aaaa-123456", "stops" => "in stage 'build'"}
+    self on: "POST /api/tasks/aaaa-123456/stop" reply: 200 json: stops
+    {code, out, _} := self run: #("stop", "123456", "--now")
+    self assert: code equals: 0
+    self assert: (out startsWith: "task 123456 pauses in stage 'build'; ")
+    {both, _, _} := self run: #("stop", "123456", "--now", "--withdraw")
+    self
+      assert: both
+      equals: 1
+    self
+      assert: (self.stub sent: "POST /api/tasks/aaaa-123456/stop")
+      equals: #(#{"withdraw" => false, "now" => true})
 
   testSeen =>
     self on: "GET /api/service" reply: 200 json: #{"id" => "one", "problems" => #(), "seen" => true}
@@ -1449,6 +1599,39 @@ TestCase subclass: FactoryCommandTest
     self on: "POST /api/check" reply: 200 json: all
     {good, _, _} := self run: #("check")
     self assert: good equals: 0
+
+  testAnotherDefinitionIsChecked =>
+    self
+      on: "GET /api/service"
+      reply: 200
+      json: #{"id" => "one", "problems" => #(), "definitionCheck" => true}
+    wrong := #{
+      "ok" => false,
+      "folder" => "/x",
+      "problems" => #("factory.yaml: name: required"),
+      "more" => 3
+    }
+    self on: "POST /api/definition" reply: 200 json: wrong
+    {code, said, errors} := self run: #("check", "--definition", "/x")
+    self
+      assert: {code, errors}
+      equals: {1, ""}
+    self
+      assert: said trim
+      equals: "The service could not use the definition in /x:\n  - factory.yaml: name: required\n    and 3 more"
+    self
+      on: "POST /api/definition"
+      reply: 200
+      json: #{"ok" => true, "folder" => "/x", "problems" => #()}
+    {good, all, _} := self run: #("check", "--definition=/x")
+    self assert: good equals: 0
+    self assert: (all includesSubstring: "The service could use the definition in /x.")
+
+  testAnOlderFactoryChecksNoOtherDefinition =>
+    self on: "GET /api/service" reply: 200 json: #{"id" => "one", "check" => true}
+    {code, _, errors} := self run: #("check", "--definition", "/x")
+    self assert: code equals: 1
+    self assert: (errors includesSubstring: "runs an older build")
 
   testAnOlderFactoryHasNoCheck =>
     {code, _, errors} := self run: #("check")

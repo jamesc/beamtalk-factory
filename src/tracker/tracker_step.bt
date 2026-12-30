@@ -21,10 +21,19 @@ typed Value subclass: TrackerStep
   /// The labels that start tasks of an automation, by the name of that. The service neither sets
   /// nor removes them: with its token, that would count as a wish of a person.
   field: starters :: Dictionary(String, String) = #{}
+  /// The names of the other factories, each with that of its store. Their labels count too, and are
+  /// asked for when one is about to be set, see `startersNow`.
+  field: elsewhere :: List(Tuple(String, Symbol)) = #()
   /// How long to wait before each new try, if the tracker can't be asked.
   field: waits :: List(Integer) = #()
 
   class harness -> String => "factory-tracker"
+
+  /// The worker of the stages that `IssueSteps` makes. It isn't in the definition.
+  class ownWorker -> String => "willow"
+
+  class isOwn: worker :: String in: factory :: Factory -> Boolean =>
+    worker =:= self ownWorker and: [(factory worker: worker) isNil]
 
   class isHarness: harness :: Harness | Nil -> Boolean =>
     harness notNil and: [harness type =:= self harness]
@@ -34,17 +43,51 @@ typed Value subclass: TrackerStep
       in: factory :: Factory | Nil
       task: task :: String
       settings: settings :: FactorySettings -> Result(TrackerStep, String) | Nil =>
-    found := factory isNil ifTrue: [nil] ifFalse: [factory worker: worker]
-    (factory isNil or: [found isNil]) ifTrue: [^nil]
-    (self isHarness: found settings harness) ifFalse: [^nil]
-    problem := self problemWith: found in: factory permissions: settings permissions
-    problem isNil ifFalse: [^Result error: "worker '{worker}': {problem}"]
-    given := (WorkerRun secretsDeclaredIn: factory)
-      select: [:name | settings permissions tokenNames includes: name]
-    given isEmpty ifFalse: [^Result error: (FactoryCheck tokenRefusal: given first)]
+    factory isNil ifTrue: [^nil]
+    (self isOwn: worker in: factory) ifTrue: [
+      given := ServiceStep tokenGivenIn: factory settings: settings
+      ^given isNil
+        ifTrue: [self made: worker in: factory task: task settings: settings]
+        ifFalse: [Result error: given]
+    ]
+    known := ServiceStep
+      worker: worker
+      in: factory
+      settings: settings
+      harness: self harness
+      unless: [:w :: Worker | self problemWith: w in: factory permissions: settings permissions]
+    known isNil ifTrue: [^nil]
+    known andThen: [:_ :: Worker | self made: worker in: factory task: task settings: settings]
+
+  /// The step for an exit check that looks at the issue, whoever the worker of its stage is.
+  class toCheckIn: factory :: Factory | Nil
+      task: task :: String
+      settings: settings :: FactorySettings -> Result(TrackerStep, String) =>
+    factory isNil ifTrue: [^Result error: "there is no definition that can be used"]
+    given := ServiceStep tokenGivenIn: factory settings: settings
+    given isNil
+      ifTrue: [self made: self ownWorker in: factory task: task settings: settings]
+      ifFalse: [Result error: given]
+
+  /// Whether a stage of `factory` has the exit check `issue`.
+  class checksIssuesIn: factory :: Factory -> Boolean =>
+    factory blueprint match: [
+      scope :: Scope -> scope allStages anySatisfy: [:s :: Stage |
+        (ResultWays checksOf: s) anySatisfy: [:each |
+          {_, checks} := each
+          checks anySatisfy: [:c :: ExitCheck | c issue notNil]
+        ]
+      ];
+      _ -> false
+    ]
+
+  class made: worker :: String
+      in: factory :: Factory
+      task: task :: String
+      settings: settings :: FactorySettings -> Result(TrackerStep, String) =>
     permission := settings permissions tracker
-    // `problemWith:` has looked at it already.
-    permission isNil ifTrue: [^Result error: "agent '{worker}' can't write to the issue tracker"]
+    permission isNil
+      ifTrue: [^Result error: "the operator's permissions don't have the issue tracker any more"]
     Result ok: (TrackerStep new: #{
       #worker => worker,
       #permission => permission,
@@ -53,9 +96,15 @@ typed Value subclass: TrackerStep
       #root => settings pushDir,
       #secretNames => (WorkerRun secretsToMaskIn: factory settings: settings),
       #waits => settings trackerWaits,
-      #starters => (self startersIn: factory)
+      #starters => (self startersIn: factory),
+      #elsewhere => (self elsewhere: settings)
     }
     )
+
+  class elsewhere: settings :: FactorySettings -> List(Tuple(String, Symbol)) =>
+    settings factory isNil ifTrue: [^#()]
+    others := settings all reject: [:own :: FactorySettings | own factory =:= settings factory]
+    others collect: [:own :: FactorySettings | {(own factory ifNil: [""]), own storeName}]
 
   /// Also those of an automation that is off.
   class startersIn: factory :: Factory -> Dictionary(String, String) =>
@@ -68,28 +117,66 @@ typed Value subclass: TrackerStep
   /// `{worker, why}` for each worker that can't write there.
   class problemsIn: factory :: Factory
       permissions: permissions :: AgentPermissions -> List(Tuple(Worker, String)) =>
-    writers := factory workers select: [:w :: Worker | self isHarness: w settings harness]
-    writers flatMap: [:w :: Worker |
-      why := self problemWith: w in: factory permissions: permissions
-      why isNil ifTrue: [#()] ifFalse: [#({w, why})]
+    ServiceStep
+      problemsIn: factory
+      harness: self harness
+      unless: [:w :: Worker | self problemWith: w in: factory permissions: permissions]
+
+  /// Why the service can't do the `updateIssue` of a definition, or nil.
+  class updateProblemIn: factory :: Factory
+      permissions: permissions :: AgentPermissions -> String | Nil =>
+    (IssueSteps isIn: factory blueprint) ifFalse: [^nil]
+    (factory worker: self ownWorker) isNil ifFalse: [
+      ^"an agent can't have the name '{self ownWorker}' in a definition with `updateIssue`, as Willow itself has it there. Rename the agent"
     ]
+    permissions tracker isNil ifTrue: [
+      ^"`updateIssue` needs the operator's permission: in {AgentPermissions file} add an entry 'linear' under 'issues', with the 'token' and the 'team', and start the service again"
+    ]
+    nil
 
   class problemWith: worker :: Worker
       in: factory :: Factory
       permissions: permissions :: AgentPermissions -> String | Nil =>
-    ((PushStep leadersIn: factory) includes: worker name) ifTrue: [
-      ^"{self harness} is no agent, so its worker can't lead a blueprint or a stage with stages, or do a task by itself"
-    ]
+    leads := ServiceStep leads: worker in: factory harness: self harness
+    leads isNil ifFalse: [^leads]
     (factory automations anySatisfy: [:a :: Automation | a worker =:= worker name])
-      ifTrue: [^"{self harness} is no agent, so an automation can't start its worker"]
+      ifTrue: [^"{self harness} is not an agent, so an automation can't start its worker"]
     permissions tracker isNil ifTrue: [
       ^"the operator's permissions are older than this definition, in which the service itself writes to the issue tracker. In {AgentPermissions file} add an entry 'linear' under 'issues', with the 'token' and the 'team', take out what an agent was allowed in the place of this worker, and start the service again"
     ]
     nil
 
+  /// `starters` with those of the other factories, each by how to name it: `'nightly'`, or
+  /// `'nightly' of the factory 'shelf'`. Or why it isn't known which labels these are. It
+  /// asks other actors.
+  startersNow -> Result(Dictionary(String, String), String) =>
+    all :: Dictionary(String, String) := #{}
+    self.starters keysAndValuesDo: [:label :: String :automation :: String |
+      all := all at: label put: "'{automation}'"
+    ]
+    self.elsewhere do: [:each :: Tuple(String, Symbol) |
+      {name, store} := each
+      factory := self definitionIn: store
+      factory isNil ifTrue: [
+        ^Result error: "the definition of the factory {name} can't be read now, so it isn't known which labels start a task there; no label is changed"
+      ]
+      (TrackerStep startersIn: factory) keysAndValuesDo: [:label :: String :automation :: String |
+        (all includesKey: label)
+          ifFalse: [all := all at: label put: "'{automation}' of the factory '{name}'"]
+      ]
+    ]
+    Result ok: all
+
+  /// Also one that is refused, as far as it can be read: its labels count once it is corrected.
+  definitionIn: store :: Symbol -> Factory | Nil =>
+    (FactoryStore named: store) match: [
+      Result ok: found -> [found report shown] on: ConcurrencyError do: [:_ | nil];
+      Result error: _ -> nil
+    ]
+
   /// Masks the secrets that this service knows, in what an agent or others wrote.
   maskWith: token :: String -> LocalRunner =>
-    values := #{self.permission token => token}
+    values := PhoneKey toMask at: self.permission token put: token
     self.secretNames do: [:name |
       (SecretResolver resolve: name) match: [
         Result ok: value -> values := values at: name put: value;

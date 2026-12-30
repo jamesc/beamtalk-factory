@@ -1,0 +1,343 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The operator's list of factories, with files on disk. No problem may quote a value that could be
+/// a key.
+NodeTestCase subclass: FactoryListFileTest
+  field: base :: String = ""
+
+  setUp =>
+    base := (File absolutePath: "target/bt-test-tmp/list-" ++ (Uuid v4) asString) unwrap
+    self.base := TruePath of: base
+    #("shelf", "crate") do: [:name |
+      File mkdirAll: "{base}/src/{name}/factory"
+      File writeAll: "{base}/src/{name}/factory/factory.yaml" contents: "name: x\n"
+    ]
+    self write: "etc/shelf.yaml" lines: (self pushes: "acme/shelf" with: "SHELF_TOKEN")
+    self write: "etc/crate.yaml" lines: (self pushes: "acme/crate" with: "CRATE_TOKEN")
+    self
+
+  tearDown =>
+    File deleteAll: self.base
+    nil
+
+  write: path lines: lines =>
+    file := "{self.base}/{path}"
+    File mkdirAll: (TruePath parentOf: file)
+    File writeAll: file contents: (lines join: "\n") ++ "\n"
+    File setMode: file mode: 8r600
+
+  pushes: repository with: token =>
+    #("push:", "  {repository}:", "    token: {token}", "    ask: false", "    askFor: [.github/]")
+
+  entry: name => self entry: name more: #()
+
+  entry: name more: lines =>
+    #(
+      "  {name}:",
+      "    definition: {self.base}/src/{name}",
+      "    path: factory",
+      "    permissions: {name}.yaml"
+    ) ++ (lines collect: [:line | "    {line}"])
+
+  list: lines =>
+    self write: "etc/factories.yaml" lines: #("factories:") ++ lines
+    FactoryListFile read: "{self.base}/etc/factories.yaml" data: "{self.base}/data"
+
+  /// Without the folder of this test in them.
+  problems: lines =>
+    (self list: lines) match: [
+      Result ok: _ -> #();
+      Result error: found -> found collect: [:p | p replaceAll: self.base with: ""]
+    ]
+
+  two => (self entry: "shelf") ++ (self entry: "crate")
+
+  testTwoFactories =>
+    list := (self list: (self entry: "shelf" more: #("formerly: shelves")) ++ (self entry: "crate")
+      ++ #("olderTasks: shelf")
+    ) unwrap
+    self assert: list names equals: #("crate", "shelf")
+    shelf := list named: "shelf"
+    self assert: shelf root equals: "{self.base}/src/shelf/factory"
+    self assert: shelf permissionsPaths equals: #("{self.base}/etc/shelf.yaml")
+    self assert: (shelf permissions pushTo: "acme/shelf") token equals: "SHELF_TOKEN"
+    self assert: (shelf permissions pushTo: "acme/crate") equals: nil
+    self assert: (list named: "box") equals: nil
+    self assert: list tokenNames sort equals: #("CRATE_TOKEN", "SHELF_TOKEN")
+    self assert: list warnings equals: #()
+
+  /// What is recorded says whose it is. What says nothing is from before the list.
+  testWhoseARecordIs =>
+    list := (self list: (self entry: "shelf" more: #("formerly: shelves")) ++ (self entry: "crate")
+      ++ #("olderTasks: crate")
+    ) unwrap
+    of := [:recorded |
+      entry := list of: recorded
+      entry isNil ifTrue: [nil] ifFalse: [entry name]
+    ]
+    self assert: (of value: "shelf") equals: "shelf"
+    self assert: (of value: "shelves") equals: "shelf"
+    self assert: (of value: nil) equals: "crate"
+    self assert: (of value: "gone") equals: nil
+    self assert: ((self list: self two) unwrap of: nil) equals: nil
+
+  /// With one factory a file that says nothing allows any. Here another factory's would be among
+  /// them.
+  testWithoutKeysAndReadsThereAreNone =>
+    self write: "etc/crate.yaml" lines: #("keys: [A_KEY]", "reads: [acme/skills]")
+    list := (self list: self two) unwrap
+    self deny: ((list named: "shelf") permissions allowsKey: "A_KEY")
+    self deny: ((list named: "shelf") permissions allowsReading: "acme/skills")
+    self assert: ((list named: "shelf") permissions allowsReading: "acme/shelf")
+    self assert: ((list named: "crate") permissions allowsKey: "A_KEY")
+
+  testALaterFileTakesTheWholeKeyOfAnEarlierOne =>
+    self
+      write: "etc/packages.yaml"
+      lines: #(
+        "keys: [A_KEY]", "reads: [acme/skills]", "workers:", "  coder:", "    level: all",
+        "  reviewer:", "    level: read"
+      )
+    self
+      write: "etc/crate.yaml"
+      lines: #("workers:", "  coder:", "    level: edit")
+    lines := self two
+      collect: [:l | l replaceAll: ": crate.yaml" with: ": [packages.yaml, crate.yaml]"]
+    allowed := ((self list: lines) unwrap named: "crate") permissions
+    self assert: allowed workers keys equals: #("coder")
+    self assert: (allowed for: "coder") level equals: #edit
+    self assert: allowed keys equals: #("A_KEY")
+    // A problem names the files, and never what is in them.
+    self write: "etc/crate.yaml" lines: #("keys: [pl4nted-value]")
+    self
+      assert: (self problems: lines)
+      equals: #(
+        "crate: /etc/packages.yaml, /etc/crate.yaml: 'keys' must be a list of names of variables, such as LINEAR_API_KEY, without their values, or [] for none"
+      )
+
+  // --- Between factories ---
+  testARepositoryIsPushedToByOneFactoryOnly =>
+    self write: "etc/crate.yaml" lines: (self pushes: "Acme/Shelf" with: "CRATE_TOKEN")
+    self
+      assert: (self problems: self two)
+      equals: #("crate and shelf both have acme/shelf below 'push'; leave it with one of them")
+
+  /// Under whatever name the definition would have it.
+  testATokenOfOneFactoryIsNoKeyOfAnother =>
+    #(
+      {"keys: \{A_KEY: SHELF_TOKEN}", "keys"},
+      {"keys: [SHELF_TOKEN]", "keys"},
+      {"variables: [SHELF_TOKEN]", "variables"}
+    )
+      do: [:each |
+        {line, what} := each
+        self write: "etc/crate.yaml" lines: #(line)
+        self
+          assert: (self problems: self two)
+          equals: #(
+            "crate: '{what}' has SHELF_TOKEN, the token of shelf for pushes or issues, which only the service may have"
+          )
+      ]
+    self
+      write: "etc/shelf.yaml"
+      lines: #("issues:", "  linear:", "    token: WRITE_KEY", "    team: BT")
+    self
+      write: "etc/crate.yaml"
+      lines: #("keys: \{A_KEY: WRITE_KEY}")
+    self assert: (self problems: self two) size equals: 1
+
+  testOneTokenForTwoIsAWarning =>
+    self write: "etc/crate.yaml" lines: (self pushes: "acme/crate" with: "SHELF_TOKEN")
+    self
+      assert: (self list: self two) unwrap warnings
+      equals: #(
+        "crate and shelf push with the same token, SHELF_TOKEN. Give each a token that can write to its own repositories only"
+      )
+
+  /// Also what a definition calls its key, if that is elsewhere.
+  testTheVariablesOfOthers =>
+    self write: "etc/shelf.yaml" lines: #("keys: \{A_KEY: SHELF_A, B_KEY: B_KEY}")
+    list := (self list: self two) unwrap
+    self assert: (list foreignTo: "crate") sort equals: #("A_KEY", "B_KEY", "SHELF_A")
+    self assert: (list foreignTo: "shelf") equals: #("CRATE_TOKEN")
+
+  // --- Pushes that change a definition ---
+  asked: list for: repository =>
+    entry := list entries detect: [:e | (e permissions pushTo: repository) notNil]
+    (entry permissions pushTo: repository) askFor
+
+  origin: url at: place =>
+    self
+      write: "{place}/.git/config"
+      lines: #(
+        "[core]",
+        "\tbare = false",
+        "[remote ""fork""]",
+        "\turl = https://github.com/me/other",
+        "[remote ""origin""]",
+        "\turl = {url}",
+        "[branch ""main""]",
+        "\tremote = origin"
+      )
+
+  /// The definition of shelf is in the repository of crate.
+  testAFactoryIsAskedBeforeItChangesADefinition =>
+    self origin: "git@github.com:Acme/Crate.git" at: "src/shelf"
+    self origin: "https://x:y@github.com/acme/elsewhere.git/" at: "src/crate"
+    list := (self list: self two) unwrap
+    self assert: (self asked: list for: "acme/crate") equals: #(".github/", "factory/")
+    self assert: (self asked: list for: "acme/shelf") equals: #(".github/")
+
+  /// Two definitions, each in a folder of one repository that neither works on.
+  testTwoDefinitionsInOneRepository =>
+    #("shelf", "crate") do: [:name | self write: "src/all/{name}/factory.yaml" lines: #("name: x")]
+    self origin: "ssh://git@github.com/acme/factories" at: "src/all"
+    lines := (self two collect: [:l | l replaceRegex: "/src/.*" with: "/src/all"])
+    lines := (lines take: 2) ++ #("    path: shelf") ++ ((lines drop: 3) take: 3)
+      ++ #("    path: crate") ++ (lines drop: 7)
+    list := (self list: lines) unwrap
+    self assert: (list named: "crate") root equals: "{self.base}/src/all/crate"
+    self assert: (self asked: list for: "acme/shelf") equals: #(".github/")
+    // If one of them works on it, it is asked about both.
+    self write: "etc/crate.yaml" lines: (self pushes: "acme/factories" with: "CRATE_TOKEN")
+    list := (self list: lines) unwrap
+    self assert: (self asked: list for: "acme/factories") equals: #(".github/", "crate/", "shelf/")
+
+  /// It could be from any.
+  testADefinitionWithoutAKnownOriginIsAskedAboutEverywhere =>
+    self origin: "https://github.com/acme/shelf" at: "src/shelf"
+    // As in a worktree.
+    self write: "src/crate/.git" lines: #("gitdir: /somewhere")
+    list := (self list: self two) unwrap
+    self assert: (self asked: list for: "acme/shelf") equals: #(".github/", "factory/")
+    self assert: (self asked: list for: "acme/crate") equals: #(".github/", "factory/")
+
+  /// A clone of a clone on this machine doesn't say where that is from.
+  testAClonedCloneIsAskedAboutEverywhere =>
+    self origin: "https://github.com/acme/shelf # the main one" at: "src/shelf"
+    #("/srv/git/crate", "../crate", "file:///srv/git/crate") do: [:url |
+      self origin: url at: "src/crate"
+      list := (self list: self two) unwrap
+      self assert: (self asked: list for: "acme/shelf") equals: #(".github/", "factory/")
+      self assert: (self asked: list for: "acme/crate") equals: #(".github/", "factory/")
+    ]
+
+  /// What an automation may do without a question can't be to change a definition.
+  testAnAutomationWithoutAQuestionIsAskedForADefinitionToo =>
+    self origin: "https://github.com/acme/shelf" at: "src/shelf"
+    self origin: "https://github.com/acme/crate" at: "src/crate"
+    entry := (self list: self two) unwrap named: "crate"
+    allowed :: PushPermission := entry permissions pushTo: "acme/crate"
+    step := PushStep new: #{
+      #worker => "pusher",
+      #repository => "acme/crate",
+      #directory => "crate",
+      #permission => allowed,
+      #forge => GitHub new,
+      #task => "task",
+      #workspacesDir => self.base,
+      #pushDir => self.base
+    }
+    self
+      assert: step asksFor
+      equals: #(".github/", "factory/")
+    self
+      assert: (step withRules: (PushRules new: #{#automation => "weekly", #ask => false})) asksFor
+      equals: #("factory/")
+
+  // --- What is refused ---
+  testAFactoryWithoutADefinitionIsLeftToItself =>
+    File deleteAll: "{self.base}/src/crate"
+    self assert: (self list: self two) unwrap names equals: #("crate", "shelf")
+
+  testAnEntryThatCanNotBeUsed =>
+    shelf := self entry: "shelf"
+    crate := [:from :to |
+      shelf ++ ((self entry: "crate") collect: [:l | l replaceRegex: from with: to])
+    ]
+    #(
+      {
+        crate value: "/.*/src/crate" value: "acme/crate@main",
+        "'definition' of crate must be a folder on this machine that begins with / or ./"
+      },
+      {
+        crate value: "path: factory" value: "path: ../shelf/factory",
+        "'path' of crate must be the folder with factory.yaml, as it is called in the one of 'definition', such as factory"
+      },
+      {
+        crate value: "path: factory" value: "path: .",
+        "'path' of crate must be the folder with factory.yaml, as it is called in the one of 'definition', such as factory"
+      },
+      {
+        crate value: "permissions: .*" value: "permissions: []",
+        "'permissions' of crate must be the file that says what this factory may do, or a list of files"
+      },
+      {
+        crate value: "permissions: .*" value: "formerly: crate",
+        "'permissions' of crate must be the file that says what this factory may do, or a list of files"
+      },
+      {
+        shelf ++ (self entry: "crate" more: #("limits: \{runs: 1}")),
+        "crate: 'limits' isn't possible yet; take it out"
+      },
+      {
+        shelf ++ (self entry: "crate" more: #("formerly: shelf")),
+        "'formerly' of crate is shelf, but another factory on the list has that name"
+      },
+      {
+        self two ++ #("trackers: \{linear: \{token: A}}"),
+        "'trackers' isn't possible yet; take it out"
+      },
+      {self two ++ #("olderTasks: box"), "'olderTasks' must be the name of a factory on the list"},
+      {
+        shelf ++ (self entry: "Crate"),
+        "the name of a factory can only have small letters, digits and hyphens, at most 40, and begins with a letter or digit"
+      },
+      {
+        shelf ++ (self entry: "crate" more: #("file: x")),
+        "crate can only have the keys definition, path, permissions, formerly, follow, issues, limits, but has 'file'"
+      }
+    )
+      do: [:each |
+        {lines, why} := each
+        self assert: (self problems: lines) equals: #(why)
+      ]
+
+  testNoPlaceThatAnAgentCanChange =>
+    (Erlang file make_symlink: "{self.base}/src/shelf/factory" new: "{self.base}/src/crate/linked"
+    ) unwrap
+    linked := self two collect: [:l | l]
+    linked := (linked take: 6) ++ #("    path: linked") ++ (linked drop: 7)
+    self
+      assert: (self problems: linked)
+      equals: #("'path' of crate is a link; name the folder itself")
+    // The list, or a file of one factory, in the definition of another.
+    self write: "src/shelf/crate.yaml" lines: #("keys: []")
+    inside := self two
+      collect: [:l | l replaceAll: ": crate.yaml" with: ": ../src/shelf/crate.yaml"]
+    self
+      assert: (self problems: inside)
+      equals: #(
+        "crate: /src/shelf/crate.yaml: the file is inside the definition of shelf; keep it where neither a repository nor an agent can change it"
+      )
+    self write: "src/crate/list.yaml" lines: #("factories:") ++ self two
+    found := FactoryListFile read: "{self.base}/src/crate/list.yaml" data: "{self.base}/data"
+    self assert: (found error first startsWith: "the list is inside the definition of crate; ")
+    at := FactoryListFile read: "{self.base}/etc/factories.yaml" data: "{self.base}/src"
+    self assert: at isError
+    self assert: (at error includes: "the definition of crate is inside FACTORY_DATA, where the agents work; keep it where no agent can change it"
+    )
+
+  testAListThatCanNotBeRead =>
+    of := [:path | (FactoryListFile read: path data: "{self.base}/data") error first]
+    self
+      assert: (of value: "{self.base}/none.yaml")
+      equals: "there is no file {self.base}/none.yaml"
+    self write: "etc/list.yaml" lines: #("factories: [")
+    self assert: ((of value: "{self.base}/etc/list.yaml") includesSubstring: "it is not valid YAML")
+    self write: "etc/list.yaml" lines: #("factories: \{}")
+    self
+      assert: ((of value: "{self.base}/etc/list.yaml") startsWith: "'factories' must have an entry")
+    File setMode: "{self.base}/etc/list.yaml" mode: 8r666
+    self assert: ((of value: "{self.base}/etc/list.yaml") startsWith: "other users can write to")
