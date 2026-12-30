@@ -278,6 +278,7 @@ for a few seconds.
 | Variable | Meaning | Default |
 |---|---|---|
 | `FACTORY_ROOT` | the factory definition: the directory that has `factory.yaml` directly in it | none: required |
+| `FACTORY_LIST` | for [several repositories in one Willow](docs/factories.md): the file that names them, in place of `FACTORY_ROOT` and `FACTORY_PERMISSIONS` | none: one factory |
 | `FACTORY_DATA` | full log, working copies and what the definition [imports](#skills-from-other-repositories) | `.factory` |
 | `FACTORY_MAX_RUNS` | agent runs at the same time | 4 |
 | `FACTORY_MAX_ATTEMPTS` | tries or resumes in a row without a finished step before a task stops and needs you | 3 |
@@ -674,6 +675,7 @@ willow image build                  # the image for agents in containers, see be
   one that runs. If several are left it lists them and does nothing. It talks to the
   dashboard's port, so it can't reach a service with `FACTORY_DASHBOARD_PORT=off`;
   there the longer form above still works.
+- **With [several repositories in one Willow](docs/factories.md)**, `--factory <name>` says which one is meant, and `willow factories` lists them.
 - **A text that an open task has already** starts nothing until you say yes.
 - **`cancel`** can't be undone, so at a terminal it shows the task and asks first.
 - **`remove`** can't be undone either. It always asks, so in a script it needs `--yes`; see
@@ -2734,6 +2736,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
 | `POST /api/definition` | `{"folder": "/srv/app/factory"}` checks a definition in [another folder](#check-a-changed-definition): `ok`, `folder`, `problems` (at most 50) and `more`. `"definitionCheck": true` of the service says that it knows this |
 | `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said`, `setups` and `changed`. `"review": true` of the service says that it knows this |
+| `GET /api/factories` | with [several repositories in one Willow](docs/factories.md): `factories`, each with `name`, `repository`, `worksOn`, `directory`, `state` and `problems`. Then every address takes `?factory=<name>`: a list is of that one only, and what starts something needs it. Without it that is refused with 400, the `code` `which_factory`, and the names in `factories`. Each task, question, mission and automation has its `factory`. `factories` of the service has the names |
 | `GET /api/config` | what the page *Setup* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
 | `POST /api/check` | `{}` [looks for all that tasks need](#all-that-is-missing-at-once), which starts programs and can take 45 seconds; `ok`, `items` (each with `group`, `name`, `use`, `says`, `detail` and a `state`, which is `ok`, `missing` or `unknown`) and `steps`, what to do about it |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
