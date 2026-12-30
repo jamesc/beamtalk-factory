@@ -320,6 +320,8 @@ ResultChecked     stage, attempt, verdict, by (service or foreman), decision (ac
 PullRequestAwaited  stage, the pull requests; its time is when the time limit begins
 PullRequestUpdated  stage, the pull request, commit, base, run: while it waits, the service has merged
                   the target branch into it, run that command and pushed the commit
+PullRequestReady  stage, the pull request: while it waits, the service has marked it as ready, which
+                  was a draft until then
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
 StageCompleted    stage, outputs
@@ -1389,6 +1391,8 @@ says so and goes on.
   take 10 minutes again. A failed command is a red verdict. If git finds a conflict or can't do it, the verdict is the one without `updateBranch`, until
   the host sees nothing to merge any more. Whatever is cut off is done again: the same two commits give the same merge. While a person is asked,
   or if each push asks, nothing is merged.
+- *A draft at first.* With `draft: true` on the stage that pushes, the watch marks the pull request as ready (`CodeForge markReady:`) once `pipeline` and
+  `no-conflict` hold and only later conditions are left. It is written down (`PullRequestReady`) and done once. A draft after that is a person's, and waits for them.
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
   reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions
