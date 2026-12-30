@@ -228,8 +228,9 @@ BT-7477 wants drawings with the plan, but only for a visible change of the IDE. 
 ```
 
 - **One question.** It stands on `plan`, so it comes after the last part and shows the results of both.
-- **"The button smaller" goes back to `design`.** Today what you want changed begins a stage again at its start. For a stage with parts Willow needs something new: the question has a button for each part
-  that ran, *Change the plan* and *Change the drawing*. With words alone the stage's worker says which part they are for. After a change of the plan the condition of `design` is checked again.
+- **"The button smaller" goes back to `design`.** Today what you want changed begins a stage again at its start. For a stage with parts Willow needs something new: the agent that leads
+  the task says which part your words are about, and the work goes on there. **Built.** A button for each part, *Change the plan* and *Change the drawing*, needs a form that sends words together with a button.
+  Today it sends one or the other. So the buttons come with the drawings of BT-7477. After a change of the plan the condition of `design` is checked again.
 - **If the commits change files of the IDE and `design` was skipped,** Willow doesn't push, and the task goes back to `plan` with `was-needed`.
 - `design` has another worker and no `session`, so a new session each time. The name of the label is a placeholder. How pictures are handed over and shown is part of BT-7477.
 
@@ -403,7 +404,7 @@ A round comes back after CI, so the cache is gone, and the whole conversation is
 | 2 | `session` for stages of one worker, the limit on length, and the task's page | 1 |
 | 3 | `factory-wait` waits for the pull request too | 3 |
 | 4 | `session` for stages of different workers, with the rules of section 3. **Not now:** once agents run in containers | 2 |
-| 5 | `onlyIf` and `skips` with the record, on the page, in the command and in the API; `withoutApproval`; buttons for the parts of a stage. Two pull requests if it gets larger than 40 files. The size before a merge and `aPersonMerges` go in here if BT-7461 is there already, else with it | 4 |
+| 5 | `onlyIf` and `skips` with the record, on the page, in the command and in the API; `withoutApproval`; the way back to one part of a stage. Two pull requests if it gets larger than 40 files. The size before a merge and `aPersonMerges` go in here if BT-7461 is there already, else with it | 4 |
 | 6 | `willow review` counts skipped stages | 4 |
 | 7 | Beamtalk's definition, after the trial | all |
 

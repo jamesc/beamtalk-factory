@@ -456,7 +456,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
   with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
   with the exit check `issue` or `commits` format 24, with [a draft at first](docs/definition.md#a-draft-at-first) format 25, and with
-  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 28. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 29. Files of tasks that can [skip a stage](docs/definition.md#skipping-a-stage) have format 30. All
+  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 28. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 29. Files of tasks that can [skip a stage](docs/definition.md#skipping-a-stage) have format 30. The way from an approval back to [one part of its stage](docs/definition.md#approvals) is in a record of format 31. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in

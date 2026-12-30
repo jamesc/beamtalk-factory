@@ -384,7 +384,8 @@ One line has the task wait for your yes at the end of a stage:
 Without it nobody is asked. Willow shows what the stage hands on, and the commands that passed. What you can say:
 
 - **Yes:** the task goes where the result of the stage leads.
-- **What has to change:** the stage does its work again with your words, and then you are asked again.
+- **What has to change:** the stage does its work again with your words, and then you are asked again. If the stage has stages of its own and more than one of them ran, the agent that leads
+  the task reads which one your words are about, and the work goes on there. What came before it stays.
 - **Drop the task:** it ends.
 
 You aren't asked about the result with `returnsFindings`, nor about one that ends the task while another would go on.
