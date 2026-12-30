@@ -127,8 +127,11 @@ def tools(base, data, home):
 
 def check(level):
     column = ("read", "edit").index(level)
-    # Not in /tmp: what an operator has isn't there either.
-    base = os.path.realpath(tempfile.mkdtemp(prefix="factory-sandbox-", dir="/var/tmp"))
+    # In /tmp, /var/tmp and the home directory all is closed. So only elsewhere does it show whether each of these is.
+    free = [each for each in ("/srv", "/opt", "/usr/local") if os.access(each, os.W_OK)]
+    if not free:
+        print("nothing can be written in /srv and /opt, so this doesn't show whether each place is closed for itself", flush=True)
+    base = os.path.realpath(tempfile.mkdtemp(prefix="factory-sandbox-", dir=(free or ["/var/tmp"])[0]))
     mark = os.path.basename(base)
     home = os.path.expanduser("~")
     private, opened, planted = f"{home}/.{mark}", f"{home}/.{mark}-tool", mark + "-planted"
