@@ -9,6 +9,10 @@
 /// person who is asked has to know, so this ends with it and the task asks anew. "Not known yet" is
 /// no news.
 ///
+/// **What it tells.** With each such look the task hears how the pull requests stand, see
+/// `PullStand`, so that the person who is asked sees it. If Willow merges after an answer, it does
+/// only that, see `onlyTells`: then no merge answers the question.
+///
 /// It asks at once and then steadily, since a merge can come at any time. If it can't ask, it
 /// does so ever more rarely, and at least as late as the code host wants. It ends with its one
 /// answer or with its task. All that it knows it can find out again.
@@ -37,6 +41,8 @@ typed Server subclass: MergeWatch
   /// When to look the next time, or nil for at once, and what the last look has to say.
   state: lookFrom :: Integer | Nil = nil
   state: note :: String = ""
+  /// Whether it neither waits for the merge nor ends with what it sees. Read it with `isTelling`.
+  state: onlyTells :: Boolean = false
 
   /// How many times rarer than for the merge it looks how they stand.
   class rarer -> Integer => 15
@@ -64,6 +70,16 @@ typed Server subclass: MergeWatch
     Timer send: #look to: self after: 0
     nil
 
+  /// Tells `owner` with `pullStands:` how the pull requests at `urls` stand, until it is stopped.
+  tell: urls :: List(String)
+      looking: step :: Result(PullStep, String)
+      settings: settings :: FactorySettings
+      owner: owner :: Task -> Object =>
+    self.onlyTells := true
+    self run: urls knowsClosed: false looking: step isGreen: nil settings: settings owner: owner
+
+  isTelling -> Boolean => (self hasField: #onlyTells) and: [self.onlyTells]
+
   /// What was not possible when it began is now.
   lookWith: step :: PullStep -> Nil =>
     self.step := Result ok: step
@@ -79,6 +95,11 @@ typed Server subclass: MergeWatch
     nil
 
   look -> Nil =>
+    self isTelling ifTrue: [
+      self hasEndedLooking
+      Timer send: #look to: self after: self.pauseMs
+      ^nil
+    ]
     found := self.urls
       collect: [:url | PullAnswer of: url forges: self.forges permissions: self.permissions]
     unknown := found detect: [:a :: PullAnswer | a state =:= #unknown] ifNone: [nil]
@@ -109,6 +130,7 @@ typed Server subclass: MergeWatch
       Result ok: step -> self hasEndedLookingAt: step;
       Result error: why -> [
         self.note := why isEmpty ifTrue: [""] ifFalse: [self cannotLook: why]
+        self cannotTell: why
         false
       ] value
     ]
@@ -116,26 +138,39 @@ typed Server subclass: MergeWatch
   hasEndedLookingAt: step :: PullStep -> Boolean =>
     looked := self.isGreen =:= true
       ifTrue: [self lookAndHandOver: step]
-      ifFalse: [Result tryDo: [step reading: false |> look]]
+      ifFalse: [Result tryDo: [step reading: false |> telling |> look]]
     looked isError ifTrue: [
       e := looked error
       self.note := self cannotLook: (e hint ifNil: [e message])
+      self cannotTell: (e hint ifNil: [e message])
       pause := (HostPause in: e) ifNil: [0]
       self.lookFrom := (Time monotonic: #millisecond) + (pause max: self.pauseMs * MergeWatch rarer)
       ^false
     ]
     {verdict, after} := looked unwrap
     self.step := Result ok: after
+    self tell: after stands
+    self isTelling ifTrue: [^false]
     self hasEndedWith: verdict
+
+  tell: stands :: List(PullStand) -> Nil =>
+    task := self.task
+    task isNil ifFalse: [task pullStands: stands!]
+    nil
+
+  cannotTell: why :: String -> Nil =>
+    task := self.task
+    (task isNil or: [why isEmpty]) ifFalse: [task noNewStands: why!]
+    nil
 
   /// Whoever is asked has to hear of it, also if the agent's clone can't get what it lacks, such as
   /// when somebody has removed it.
   lookAndHandOver: step :: PullStep -> Result(Tuple(PullVerdict, PullStep), Exception) =>
-    whole := Result tryDo: [step reading: true |> look]
+    whole := Result tryDo: [step reading: true |> telling |> look]
     whole isError ifFalse: [^whole]
     e := whole error
     Result tryDo: [
-      {verdict, after} := step reading: false |> look
+      {verdict, after} := step reading: false |> telling |> look
       why := "The service could not put the commits that your clone lacks next to it: {e hint ifNil: [e message]}"
       told := verdict result =:= #red
         ifTrue: [verdict withNotes: #(why take: 500)]
