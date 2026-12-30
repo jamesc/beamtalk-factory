@@ -173,7 +173,7 @@ It *was changed at 15:36*, and the service *still goes by the earlier version*. 
 ## The check of the environment
 
 It makes *a working copy*, which is *ready after 40 s* or *failed after 40 s*. A program is *not found*, a command is *not allowed*.
-In the inbox: *The setup for tasks fails*. What the repository names, and no agent could run, is a *hint*.
+In the inbox: *No working copy can be made*. What the repository names, and no agent could run, is a *hint*.
 
 ## The command line
 
