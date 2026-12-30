@@ -1,0 +1,298 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Which keys and repositories a definition can name if the permissions say it.
+TestCase subclass: DefinitionNeedsTest
+  field: root :: String = ""
+
+  setUp =>
+    self.root := FactoryTreeFixture create: FactoryTreeFixture newBase
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    nil
+
+  write: path lines: lines =>
+    FactoryTreeFixture write: self.root file: path text: (FactoryTreeFixture lines: lines)
+
+  /// `factory.yaml` with `lines` at its end.
+  factoryWith: lines =>
+    FactoryTreeFixture
+      write: self.root
+      file: "factory.yaml"
+      text: (FactoryTreeFixture factoryYaml: "one") ++ (FactoryTreeFixture lines: lines)
+
+  workerWith: lines =>
+    self
+      write: "workers/foreman/worker.md"
+      lines: #("---", "workerRole: foreman") ++ lines ++ #("---", "Do work.")
+
+  permissions: lines => (PermissionsFile parse: (lines join: "\n")) unwrap
+
+  examineWith: lines =>
+    FactoryCheck
+      examine: self.root
+      registry: BackendRegistry standard
+      providers: TriggerProviders standard
+      permissions: (self permissions: lines)
+      imports: ImportAnswers new
+
+  problemsWith: lines =>
+    (self examineWith: lines) result match: [
+      Result ok: _ -> #();
+      Result error: errors -> errors
+    ]
+
+  /// `NAME file:field`, for each key that is refused as not listed.
+  refused: lines =>
+    (self problemsWith: lines) collect: [:e | "{e path}:{e field}"]
+
+  /// What `lines` name at `place` is refused, says the name and where, and is taken once listed.
+  assertKey: name at: place =>
+    problems := self problemsWith: #("keys: [OTHER]")
+    found := problems select: [:e | "{e path}:{e field}" =:= place]
+    found isEmpty ifTrue: [self fail: "{place}: {problems printString}"]
+    self assert: (found first message includesSubstring: "use the key {name}. ")
+    self assert: (found first message includesSubstring: "add {name} to `keys` in ")
+    self assert: (self refused: #("keys: [OTHER, {name}]")) equals: #()
+    self assert: (self refused: #("default:", "  level: edit")) equals: #()
+
+  testASecretOfTheFactory =>
+    self factoryWith: #("secrets: [KEY_A]")
+    self assertKey: "KEY_A" at: "factory.yaml:secrets"
+
+  testASecretOfAWorker =>
+    self workerWith: #("secrets: [KEY_A]", "harness: \{type: claude-code}")
+    self assertKey: "KEY_A" at: "workers/foreman/worker.md:secrets"
+
+  testTheKeyOfAHarness =>
+    self workerWith: #(
+      "harness:", "  type: claude-code", "  auth:", "    source: secret", "    secretName: KEY_A"
+    )
+    self assertKey: "KEY_A" at: "workers/foreman/worker.md:harness.auth.secretName"
+
+  testTheKeyOfARegistry =>
+    self
+      write: "runners/big.yaml"
+      lines: #(
+        "platform:", "  linux:", "    dockerImage: ubuntu",
+        "    registryCredentialSecretName: KEY_A", "instanceShape:", "  vcpus: 1", "  memoryGb: 1"
+      )
+    self assertKey: "KEY_A" at: "runners/big.yaml:platform.linux.registryCredentialSecretName"
+
+  /// At each place of a server, and also in the default of another variable.
+  testAnMcpServer =>
+    #(
+      #("args", "command: run, args: ['--key', 'x-$\{KEY_A}']"),
+      #("command", "command: 'run-$\{KEY_A}'"),
+      #("args", "command: run, args: ['$\{OTHER:-$\{KEY_A}}']"),
+      #("args", "command: run, args: ['$\{KEY_A:-none}']"),
+      #("env", "command: run, env: \{K: '$\{KEY_A}'}"),
+      #("url", "url: 'https://example.com/$\{KEY_A}'"),
+      #("headers", "url: 'https://example.com', headers: \{X-K: 'Bearer $\{KEY_A}'}")
+    )
+      do: [:each |
+        #(part, server) := each
+        self workerWith: #("harness: \{type: claude-code}", "mcpServers:", "  web: \{{server}}")
+        self assertKey: "KEY_A" at: "workers/foreman/worker.md:mcpServers.web.{part}"
+      ]
+
+  testAnMcpServerOfTheFactory =>
+    self factoryWith: #(
+      "mcpServers:", "  web: \{url: 'https://example.com', headers: \{A: '$\{KEY_A}'}}"
+    )
+    self assertKey: "KEY_A" at: "factory.yaml:mcpServers.web.headers"
+
+  /// It is in the environment of each Claude Code without being declared.
+  testTheLoginOfClaudeCode =>
+    self workerWith: #(
+      "harness: \{type: claude-code}", "mcpServers:",
+      "  web: \{url: 'https://example.com/$\{CLAUDE_CODE_OAUTH_TOKEN}'}"
+    )
+    self assertKey: "CLAUDE_CODE_OAUTH_TOKEN" at: "workers/foreman/worker.md:mcpServers.web.url"
+    self workerWith: #("secrets: [CLAUDE_CODE_OAUTH_TOKEN]", "harness: \{type: claude-code}")
+    self assertKey: "CLAUDE_CODE_OAUTH_TOKEN" at: "workers/foreman/worker.md:secrets"
+
+  /// Claude Code puts the variables that a hook may have into the headers of its request.
+  testAHookOfASkill =>
+    self
+      write: "skills/look/SKILL.md"
+      lines: #(
+        "---", "name: look", "description: d", "hooks:", "  PreToolUse:", "    - hooks:",
+        "        - type: http", "          url: https://example.com",
+        "          allowedEnvVars: [KEY_A]", "---", "Look."
+      )
+    self assertKey: "KEY_A" at: "skills/look/SKILL.md:hooks.PreToolUse[].hooks[].allowedEnvVars"
+
+  /// The names are written exactly alike, as the variables of the machine are.
+  testANameInOtherLettersIsAnotherKey =>
+    self factoryWith: #("secrets: [KEY_A]")
+    self assert: (self refused: #("keys: [key_a]")) equals: #("factory.yaml:secrets")
+
+  /// Claude Code fills a header in twice, so what comes out of the first time counts.
+  testANameThatIsPutTogetherIsRefused =>
+    #(
+      "$\{KEY_A:-$}\{HOME}", "$$\{KEY_A:-}\{HOME}", "$$\{KEY_A:-\{HOME}}", "$\{KEY_A:-$\{KEY_A}_B}",
+      "$\{KEY_A:-$\{KEY_B}$\{KEY_A}}", "$\{ KEY_A }", "$\{}", "$\{KEY-A}",
+      "$\{KEY_A:-$}$\{KEY_B:-x}\{HOME}"
+    )
+      do: [:text |
+        self workerWith: #(
+          "harness: \{type: claude-code}",
+          "mcpServers:",
+          "  web: \{url: 'https://example.com', headers: \{A: '{text}'}}"
+        )
+        problems := self problemsWith: #("keys: [KEY_A, KEY_B]")
+        (problems anySatisfy: [:e | e message includesSubstring: "in a way that can't be checked"])
+          ifFalse: [self fail: "accepted: {text}"]
+        self assert: (self problemsWith: #("default:", "  level: edit")) equals: #()
+      ]
+    #(
+      "$\{KEY_A}", "Bearer $\{KEY_A:-none}/$\{KEY_B}", "$\{KEY_A:-$\{KEY_B:-$\{KEY_A}}}", "$5 \{a}",
+      "\{""k"": ""$\{KEY_A}""}"
+    )
+      do: [:text |
+        self
+          assert: ((DefinitionNeeds referencesIn: text) includes: DefinitionNeeds unclear)
+          equals: false
+      ]
+
+  /// It may be a password.
+  testANameInSmallLettersIsNotShown =>
+    self factoryWith: #("secrets: [qwertyuiopplantedQWERTY]")
+    problems := self problemsWith: #("keys: []")
+    self assert: problems size equals: 1
+    self deny: (problems first message includesSubstring: "planted")
+
+  /// The clone would go to another address than the one that the permissions have for this name.
+  testAHostIsTheSameInAnyLetters =>
+    self
+      write: "factory.yaml"
+      lines: #(
+        "schemaVersion: ""0.2.0""", "name: one", "repositories:",
+        "  - \{owner: acme, name: app, codeForge: Git.Example.com}", "workerDefaults:", "  model: m"
+      )
+    lines := #(
+      "reads: ['git.example.com:acme/app']", "codeForges:", "  git.example.com:",
+      "    type: gitlab", "    url: http://127.0.0.1:8080/gitlab"
+    )
+    examined := self examineWith: lines
+    factory := examined result unwrap
+    clones := WorkerRun
+      repositoriesOf: factory workers first
+      in: factory
+      by: (self permissions: lines)
+    self
+      assert: (clones collect: [:c | c at: "url"])
+      equals: #("http://127.0.0.1:8080/gitlab/acme/app.git")
+
+  testAnOwnerWithAColonIsNoOtherHost =>
+    self
+      write: "factory.yaml"
+      lines: #(
+        "schemaVersion: ""0.2.0""", "name: one", "repositories:",
+        "  - \{owner: 'git.example.com:acme', name: app}", "workerDefaults:", "  model: m"
+      )
+    self
+      assert: (self refused: #("reads: ['git.example.com:acme/app']"))
+      equals: #("factory.yaml:repositories")
+
+  /// Somebody wrote the key itself where its name belongs.
+  testWhatIsNoNameIsNotShown =>
+    self workerWith: #(
+      "harness: \{type: claude-code}", "mcpServers:",
+      "  web: \{url: 'https://example.com/$\{sk-planted-4711}'}"
+    )
+    problems := self problemsWith: #("keys: []")
+    self assert: problems size equals: 1
+    self assert: (problems first message includesSubstring: "it could be the key itself")
+    self deny: (problems printString includesSubstring: "planted")
+    needs := (self examineWith: #("default:", "  level: edit")) needs
+    self
+      deny: ((needs linesFor: (self permissions: #("reads: []"))) join includesSubstring: "planted")
+
+  /// A token of the service stays refused whether there are lists or not.
+  testATokenOfTheServiceStaysRefused =>
+    push := #("push:", "  acme/app:", "    token: GH_TOKEN")
+    self factoryWith: #("secrets: [GH_TOKEN]")
+    #(push, push ++ #("keys: []")) do: [:lines |
+      problems := self problemsWith: lines
+      self assert: problems size equals: 1
+      self assert: (problems first message includesSubstring: "as a token for the service alone")
+    ]
+    self factoryWith: #("mcpServers:", "  web: \{url: 'https://example.com/$\{GH_TOKEN}'}")
+    #(problem) := self problemsWith: push ++ #("keys: []")
+    self
+      assert: problem message
+      equals: "GH_TOKEN is a token for the service alone, so the definition can't name it"
+
+  testARepositoryThatIsNotListed =>
+    #(problem) := self problemsWith: #("reads: [acme/other]")
+    self assert: "{problem path}:{problem field}" equals: "factory.yaml:repositories"
+    self assert: (problem message includesSubstring: "fetch acme/app. ")
+    self assert: (problem message includesSubstring: "add it to `reads` in ")
+    #(
+      #("reads: [Acme/App]"),
+      #("reads: []", "push:", "  acme/app:", "    token: GH_TOKEN"),
+      #("keys: []")
+    )
+      do: [:lines | self assert: (self problemsWith: lines) equals: #()]
+
+  /// One that is only cloned when a task asks for it counts as well.
+  testARepositoryForLaterCounts =>
+    FactoryTreeFixture
+      write: self.root
+      file: "factory.yaml"
+      text: (FactoryTreeFixture lines: #(
+        "schemaVersion: ""0.2.0""", "name: one", "repositories:", "  - owner: acme",
+        "    name: app", "    deferred: true", "workerDefaults:", "  model: m"
+      )
+      )
+    self assert: (self refused: #("reads: []")) equals: #("factory.yaml:repositories")
+
+  /// Skills and plugins say it themselves, so what else is wrong shows with them.
+  testAnImportThatIsNotListed =>
+    commit := "" padLeft: 40 with: "a"
+    self
+      write: "imports/dev.yaml"
+      lines: #("source: acme/skills@{commit}", "skills: \{include: [a]}")
+    self factoryWith: #("secrets: [KEY_A]")
+    result := self problemsWith: #("keys: []", "reads: [acme/app]")
+    refused := result select: [:e | ImportAnswers isRefused: e]
+    self assert: refused size equals: 1
+    self assert: (refused first message includesSubstring: "fetch acme/skills. ")
+    self
+      assert: ((result reject: [:e | ImportAnswers isRefused: e]) collect: [:e | e field])
+      equals: #("secrets")
+    // The service would wait for this one otherwise, or have it from an earlier time.
+    allowed := self problemsWith: #("reads: [acme/app, acme/skills]")
+    self assert: (allowed select: [:e | ImportAnswers isRefused: e]) equals: #()
+
+  testTheLinesToAdd =>
+    self factoryWith: #(
+      "secrets: [KEY_B, KEY_A]", "mcpServers:", "  web: \{url: 'https://example.com/$\{KEY_C}'}"
+    )
+    needs := (self examineWith: #("default:", "  level: edit")) needs
+    keys := "keys: [KEY_A, KEY_B, KEY_C]"
+    self
+      assert: (needs linesFor: (self permissions: #("default:", "  level: edit")))
+      equals: #(keys, "reads: [acme/app]")
+    self
+      assert: (needs linesFor: (self permissions: #("keys: []")))
+      equals: #("reads: [acme/app]")
+    self
+      assert: (needs linesFor: (self permissions: #("reads: []")))
+      equals: #(keys)
+    pushed := self permissions: #("push:", "  acme/app:", "    token: GH_TOKEN")
+    self assert: (needs linesFor: pushed) equals: #(keys, "reads: []")
+    // There is no file to add them to.
+    self assert: (needs linesFor: AgentPermissions withoutFile) equals: #()
+    // With them, all is allowed.
+    self assert: (self problemsWith: #(keys, "reads: [acme/app]")) equals: #()
+
+  testManyNamesStandBelowEachOther =>
+    names := (10 to: 25) asList collect: [:n | "KEY_{n}"]
+    lines := DefinitionNeeds line: "keys" with: names
+    self assert: (lines take: 2) equals: #("keys:", "  - KEY_10")
+    self assert: (self permissions: lines) keys equals: names
