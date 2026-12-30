@@ -176,6 +176,11 @@ typed Value subclass: BlueprintWalk
   /// The question before a push, and its answer, in the stage that is under way.
   field: push :: PushQuestion | Nil = nil
 
+  /// What a yes to the open question merges, and what the last yes was for as long as no other
+  /// question was asked since; see `MergeQuestion`.
+  field: merge :: MergeQuestion | Nil = nil
+  field: mergeYes :: MergeQuestion | Nil = nil
+
   /// The commits that a person has allowed to be pushed.
   field: approved :: List(String) = #()
   /// How often in a row the proposal for the issue could not be used.
@@ -309,6 +314,8 @@ typed Value subclass: BlueprintWalk
         self withTalk: (self talk applying: event)
           |> withPlace: (self.place =:= #worked ifTrue: [#heeding] ifFalse: [self.place]);
       #GateAnswered -> [
+        (self isAskingToMerge and: [(d at: "merged" ifAbsent: [false]) =:= true])
+          ifTrue: [^self withPlace: #working |> withMerge: nil]
         way := self wayWhenMerged
         after := self answered: (GateAnswer
           gate: (d at: "gate")
@@ -357,6 +364,16 @@ typed Value subclass: BlueprintWalk
     self skipped anySatisfy: [:s :: SkippedStage | s needed isNotEmpty]
 
   opened: event :: JournalEvent -> BlueprintWalk =>
+    merge := MergeQuestion from: event
+    // A yes to another commit is none to this one.
+    isSame := merge isNil or: [merge isSameAs: self merge]
+    here := self withMerge: merge
+      |> withMergeYes: nil
+      |> withAgreed: (isSame ifTrue: [self agreed] ifFalse: [#()])
+    (MergeQuestion isOwn: event) ifFalse: [^here openedOther: event]
+    here place =:= #working ifTrue: [here withPlace: #asking] ifFalse: [self foreign]
+
+  openedOther: event :: JournalEvent -> BlueprintWalk =>
     asked := PushQuestion from: event
     asked isNil ifFalse: [
       ^self.place =:= #working
@@ -387,6 +404,28 @@ typed Value subclass: BlueprintWalk
         _ -> self approving
       ]
       )
+
+  /// The stage that follows once a person has approved what `x` asks, or nil if `x` is no approval
+  /// or it isn't certain.
+  stageAfter: x :: OpenGate -> Stage | Nil =>
+    s := self stageAt: x stage
+    g := self gateOf: x
+    (g isNil or: [g approvals isNil or: [g yesIs notNil]]) ifTrue: [^nil]
+    back := (BlueprintCodec pullChecksOf: s) collect: [:c :: PullRequestCheck | c otherwise]
+    on := s to reject: [:e :: EdgeSpec | back includes: e stage]
+    to := x verdict isNil
+      ifTrue: [on size =:= 1 ifTrue: [on first stage] ifFalse: [nil]]
+      ifFalse: [
+        (ResultWays verdict: x verdict of: s) match: [
+          v :: StageVerdict -> v stage;
+          _ -> nil
+        ]
+      ]
+    (self scope stages) detect: [:each :: Stage | each name =:= to] ifNone: [nil]
+
+  /// The gate that `x` opens, or nil.
+  gateOf: x :: OpenGate -> GateSpec | Nil =>
+    (self stageAt: x stage) gates detect: [:each :: GateSpec | each name =:= x gate] ifNone: [nil]
 
   /// Whether it is in a stage in which nobody works, and the service waits for the main branch.
   isAtMain -> Boolean =>
@@ -439,6 +478,7 @@ typed Value subclass: BlueprintWalk
       |> withAttempts: (self.attempts at: name put: attempt)
       |> withVisits: self.visits + (self.place =:= #moving ifTrue: [1] ifFalse: [0])
       |> withPush: nil
+      |> withMerge: nil
       |> withPull: self pull begun
       |> withMain: (found mainPipelineCheck isNil ifTrue: [self main] ifFalse: [MainWait new])
       // The next plan needs a yes of its own.
@@ -637,6 +677,7 @@ typed Value subclass: BlueprintWalk
       url :: String -> url;
       _ -> self comment
     ]
+    isMerge := (MergeStep resultOf: outputs) notNil
     self withStage: name
       |> withVerdict: (self outcome verdictOf: (self stageAt: name) in: outputs)
       |> withPull: pull
@@ -654,6 +695,9 @@ typed Value subclass: BlueprintWalk
       |> found: needed
       |> withOutputs: (self.outputs at: name put: text)
       |> withPoints: points
+      // A yes is for one try. If that ends without a merge, it counts for no later one.
+      |> withMerge: (isMerge ifTrue: [nil] ifFalse: [self merge])
+      |> withMergeYes: (isMerge ifTrue: [nil] ifFalse: [self mergeYes])
       |> withCompleted: ((self.completed reject: [:n | n =:= name]) add: name)
       |> withoutQuestion
       // Only a nested scope has any now: those of its last gates.
@@ -723,6 +767,8 @@ typed Value subclass: BlueprintWalk
       |> withTries: (left inject: self tries into: [:all :name | all removeKey: name])
       |> withBlocked: nil
       |> withPush: nil
+      |> withMerge: nil
+      |> withMergeYes: nil
       |> withTalk: (self talk stopping: nil)
       |> withPlace: #moving
       |> withTarget: to
@@ -730,6 +776,11 @@ typed Value subclass: BlueprintWalk
 
   answered: answer :: GateAnswer -> BlueprintWalk =>
     asked := self push
+    (self.place =:= #asking and: [asked isNil]) ifTrue: [
+      given := self merge isNil ifTrue: [nil] ifFalse: [self merge withAnswer: answer]
+      return := self withPlace: #working |> withMerge: given
+      ^return withMergeYes: ((given notNil and: [given isApproved]) ifTrue: [given] ifFalse: [nil])
+    ]
     (self.place =:= #asking and: [asked notNil]) ifTrue: [
       given := asked withAnswer: answer
       here := self withPlace: #working |> withPush: given
@@ -753,8 +804,11 @@ typed Value subclass: BlueprintWalk
     isYes := g approvals notNil and: [Approvals isYes: answer answer at: g]
     // Only the last yes was the answer to the question; the others stand with it.
     kept := (isYes ifTrue: [self.answers ++ self agreed] ifFalse: [self.answers]) add: answer
+    // What a model makes of other words is no yes to a merge.
+    merge := (isYes and: [self merge notNil]) ifTrue: [self merge withAnswer: answer] ifFalse: [nil]
     said withoutQuestion
       |> withPlace: #done
+      |> withMergeYes: merge
       |> withPassed: at
       |> withAnswers: kept
       |> withApproving: self approving
@@ -810,7 +864,12 @@ typed Value subclass: BlueprintWalk
       #readying -> self ready;
       #working -> self work;
       #judging -> AwaitGate new: #{#stage => self stageName, #gate => ResultReview gate};
-      #asking -> AwaitGate new: #{#stage => self stageName, #gate => PushQuestion gate};
+      #asking -> AwaitGate new: #{
+        #stage => self stageName,
+        #gate => self askingGate,
+        // A person can merge it meanwhile.
+        #pulls => (self push isNil ifTrue: [self pull pulls] ifFalse: [#()])
+      };
       #mending -> self mend;
       #heeding -> self heed;
       #closing -> self close;
@@ -1584,8 +1643,12 @@ typed Value subclass: BlueprintWalk
         otherwise: nil
     ]
     chosen := self.choice
+    // Whoever has to change something then gets nothing else that says what.
+    more := here name =:= "not-merged"
+      ifTrue: [": {self.outputs at: self stageName ifAbsent: [""]}"]
+      ifFalse: [""]
     reason := chosen isNil
-      ifTrue: ["the verdict `{here name}`"]
+      ifTrue: ["the verdict `{here name}`{more}"]
       ifFalse: ["the verdict `{here name}`: {chosen reason}"]
     to := here stage
     to isNil ifFalse: [
@@ -2017,8 +2080,10 @@ typed Value subclass: BlueprintWalk
   /// is so at each gate that wants words and no decision, and for an answer that the gate lists.
   questionHint: answer :: String -> String | Nil =>
     (GateQuestion isQuestion: answer) ifFalse: [^nil]
-    self.place =:= #asking
-      ifTrue: [^GateQuestion hintAt: PushQuestion gate words: PushQuestion decides]
+    self.place =:= #asking ifTrue: [
+      words := self push isNil ifTrue: [MergeQuestion decides] ifFalse: [PushQuestion decides]
+      ^GateQuestion hintAt: self askingGate words: words
+    ]
     self.place =:= #judging
       ifTrue: [^GateQuestion hintAt: ResultReview gate words: "say {self outcome resultAnswers}"]
     self.place =:= #gate ifFalse: [^nil]
@@ -2151,9 +2216,19 @@ typed Value subclass: BlueprintWalk
         }
       ]
 
+  /// Whether the service asks by itself whether it may merge.
+  isAskingToMerge -> Boolean => self.place =:= #asking and: [self push isNil]
+
+  /// The name of the question that the service itself asks before it does something.
+  askingGate -> String =>
+    self push isNil ifTrue: [MergeQuestion gate] ifFalse: [PushQuestion gate]
+
   /// What a person is asked now, or nil.
   openedGate -> OpenedGate | Nil =>
     asked := self push
+    merge := self merge
+    (self.place =:= #asking and: [asked isNil and: [merge notNil]])
+      ifTrue: [^merge openedIn: self stageName]
     (self.place =:= #asking and: [asked notNil]) ifTrue: [^asked openedIn: self stageName]
     self.place =:= #judging ifTrue: [
       ^OpenedGate new: #{
@@ -2175,7 +2250,10 @@ typed Value subclass: BlueprintWalk
     OpenedGate new: #{
       #stage => self stageName,
       #name => self.gate,
-      #prompt => (self promptOf: found),
+      #prompt => (merge isNil
+        ifTrue: [self promptOf: found]
+        ifFalse: [merge addedTo: (self promptOf: found)]
+      ),
       #outputs => ((self decidesAt: found) isNil
         ifTrue: [found outputs]
         ifFalse: [GateQuestion ruleAfter: found outputs]
