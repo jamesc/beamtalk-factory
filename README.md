@@ -847,6 +847,9 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
   more into a script or a recipe. It runs in the directory of the definition, without any secret, for
   30 seconds at most. **An older factory refuses `needs`,** and the definition with it, or [ignores all of `x-willow`](#from-x-beamtalk-to-x-willow), so take the new version first.
 - **Permissions** has a second line if the file was changed after the service started: *changed*, or *changed, invalid* with what is wrong in it.
+- **Commands** are those that the instructions of an agent name and that it may not run. It looks at what stands between backticks in `worker.md` and
+  in the `prompt` and `outputs` of its stages, such as `python -m flake8`, for agents with Claude Code. This is a hint and nothing is missing for it, as instructions can also
+  name what somebody else runs. Under it is the line for the permissions file.
 - **What it doesn't do:** it installs nothing, changes nothing, and doesn't run the entry and exit checks themselves.
   It looks only when you ask. No task waits for a command under `needs`.
 
@@ -1544,6 +1547,8 @@ only what the agents need.
   definition declares are masked there.
   A task's page has it as one line, such as *9 commands not allowed*, that opens to the list. If the task is stuck, the page shows the
   command and the line that would allow it, but only if the agent's own words name it or say that something isn't allowed: no record tells why.
+  The list has the line for each kind of command. If an agent said that it needed one, *Needed, but not allowed* stands below the stages, and in the inbox
+  at the question of that stage, also when the stage is done.
 
 #### What the definition may use
 
@@ -1591,6 +1596,11 @@ workers:
     tools:             # may be left out
       - mcp__linear__RetrieveEntities
 ```
+
+**Let such agents run the checks too:** list `just test`, or whatever the exit checks run. A planner that can't run them can't tell what fails before the
+work begins, and a reviewer has to believe what it is told. What it means: the checks run the code of the repository, with all the rights
+of the service's user. So an agent that only reads can then write files after all, through a test that does. If the repository or its
+contributors aren't trusted, leave the entry out, or run the agents in containers.
 
 With Claude Code, the agent and its subagents have no tools that write files, a redirection to
 a file is refused, and so is each command that Claude Code doesn't know to only read. With Codex
