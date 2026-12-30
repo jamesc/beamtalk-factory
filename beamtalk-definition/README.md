@@ -9,3 +9,5 @@ git apply <this folder>/beamtalk.patch
 ```
 
 It needs a Willow with #288, #290, #294 and #302.
+
+`pull-request.md` has the title and the text for that pull request.
