@@ -9,31 +9,16 @@
 /// if the title or the description are by such a person. What was imported or cloned stands under
 /// the name of who did that, so it counts as written by somebody unknown.
 typed Value subclass: GitLabItem
-  field: lab :: GitLab
+  field: writers :: GitLabWriters
   field: item :: HostItem
-  field: reader :: ForgeReader
   /// Whether agents may get what is confidential.
   field: confidential :: Boolean = false
-  /// Those whose comments count, as `PushPermission bots`.
-  field: bots :: List(String) = #()
 
   /// So many pages of 100 comments are read, the newest first.
   class maxPages -> Integer => 5
 
-  /// Anybody can write long comments, so a page with more than that isn't read.
-  class mostBytes -> Integer => 10000000
-
-  /// What GitLab notes about anything but the title and the description, without its marks at the
-  /// beginning. Any other note can be about a change of these: with a checkbox that somebody ticks,
-  /// they can change the rest of the description, and GitLab notes only the checkbox.
-  class harmless -> String =>
-    "(?i)^(mentioned in|closed|reopened|assigned to|unassigned|(added|removed|set|deleted|created|made) |(cloned|moved) to|marked this |(un)?locked|changed (milestone|due date|start date|time estimate|iteration|weight|(the )?severity|(the )?health status|status)\\b)"
-
-  /// So many people are asked about at most. Each is a request.
-  class maxPeople -> Integer => 20
-
   path -> String =>
-    "{self.lab projectAt: self.item path}/issues/{self.item number}"
+    "{self.writers lab projectAt: self.item path}/issues/{self.item number}"
 
   text -> Result(IssueText, Exception) =>
     [
@@ -47,7 +32,7 @@ typed Value subclass: GitLabItem
     "{self.item name} is confidential. Agents get it only with `confidential: true` in the entry of the project under `issues` in {AgentPermissions file}"
 
   issue -> JsonValue =>
-    (self.reader read: self path seen: SeenAnswers new) match: [
+    (self.writers reader read: self path seen: SeenAnswers new) match: [
       Result ok: pair -> [
         {answer, _} := pair
         answer
@@ -66,27 +51,31 @@ typed Value subclass: GitLabItem
 
   textFrom: found :: JsonValue -> IssueText =>
     (ForgeJson at: #("iid") in: found) =:= self.item number
-      ifFalse: [self.reader api unreadable unwrap]
+      ifFalse: [self.writers reader api unreadable unwrap]
     {notes, isPartial} := self notesFrom: 1
-    changes := notes select: [:n :: JsonValue | self canChangeText: n]
+    changes := notes select: [:n :: JsonValue | self.writers canChangeText: n]
     said := notes reject: [:n :: JsonValue | (ForgeJson at: #("system") in: n) =:= true]
-    open := said select: [:n :: JsonValue | self.confidential or: [(self isInternal: n) not]]
-    own := open reject: [:n :: JsonValue | self isImported: n]
+    open := said
+      select: [:n :: JsonValue | self.confidential or: [(self.writers isInternal: n) not]]
+    own := open reject: [:n :: JsonValue | self.writers isImported: n]
     author := ForgeJson at: #("author") in: found
-    writers := (#(author) ++ (changes collect: [:n :: JsonValue | self authorOf: n])) unique
-    people := writers ++ (own collect: [:n :: JsonValue | self authorOf: n])
-    heard := self heardAmong: people
-    kept := own select: [:n :: JsonValue | heard includes: (self numberOf: (self authorOf: n))]
-    known := writers reject: [:w :: JsonValue |
-      (self numberOf: w) isNotEmpty and: [heard includes: (self numberOf: w)]
+    authors := (#(author) ++ (changes collect: [:n :: JsonValue | self.writers authorOf: n])) unique
+    people := authors ++ (own collect: [:n :: JsonValue | self.writers authorOf: n])
+    heard := self.writers heardAmong: people
+    kept := own select: [:n :: JsonValue |
+      heard includes: (self.writers numberOf: (self.writers authorOf: n))
     ]
-    isCopy := (self isImported: found) or: [notes anySatisfy: [:n :: JsonValue | self isClone: n]]
+    known := authors reject: [:w :: JsonValue |
+      (self.writers numberOf: w) isNotEmpty and: [heard includes: (self.writers numberOf: w)]
+    ]
+    isCopy := (self.writers isImported: found)
+      or: [notes anySatisfy: [:n :: JsonValue | self.writers isClone: n]]
     // Somebody without a name.
     strangers := isCopy ifTrue: [known add: #{}] ifFalse: [known]
     IssueText new: #{
       #key => self.item name,
       // As the service reaches the server, which can call itself by another address.
-      #url => "{self.lab url}/{self.item path}/-/issues/{self.item number}",
+      #url => "{self.writers lab url}/{self.item path}/-/issues/{self.item number}",
       #title => (ForgeJson text: "title" in: found),
       #status => ((ForgeJson text: "state" in: found) =:= "closed"
         ifTrue: ["closed"]
@@ -99,12 +88,12 @@ typed Value subclass: GitLabItem
         sort: [:a :: IssueComment :b :: IssueComment | a at <= b at]
       ),
       #isPartial => isPartial,
-      #warning => (self warningOf: strangers partial: isPartial),
+      #warning => (self.writers warningOf: strangers partial: isPartial),
       #leftOut => (self
         leftOut: own size - kept size
         imported: open size - own size
         internal: said size - open size
-        unasked: (self unaskedAmong: people)
+        unasked: (self.writers unaskedAmong: people)
       )
     }
 
@@ -113,7 +102,7 @@ typed Value subclass: GitLabItem
   /// From `page` on, and whether there are more than are read.
   notesFrom: page :: Integer -> Tuple(List(JsonValue), Boolean) =>
     query := "{self path}/notes?sort=desc&order_by=created_at&per_page=100&page={page}"
-    answer := self.reader api page: query token: self.reader token
+    answer := self.writers reader api page: query token: self.writers reader token
     // Else somebody could stop each task about this work item with long comments.
     isTooLarge := answer match: [
       Result ok: _ -> false;
@@ -124,88 +113,12 @@ typed Value subclass: GitLabItem
     {rest, isPartial} := self notesFrom: page + 1
     {here ++ rest, isPartial or: [isTooLarge]}
 
-  /// Whether GitLab notes there something that can have changed the title or the description.
-  canChangeText: note :: JsonValue -> Boolean =>
-    (ForgeJson at: #("system") in: note) =:= true
-      and: [((self markIn: note) matchesRegex: GitLabItem harmless) not]
-
-  isClone: note :: JsonValue -> Boolean =>
-    (ForgeJson at: #("system") in: note) =:= true
-      and: [(self markIn: note) lowercase startsWith: "cloned from"]
-
-  /// Newer servers write HTML, such as `<p>changed title from <code>`.
-  markIn: note :: JsonValue -> String =>
-    (ForgeJson text: "body" in: note) replaceRegex: "\\A(\\s|<[^>]\{0,200}>)+" with: ""
-
-  isImported: record :: JsonValue -> Boolean =>
-    (ForgeJson at: #("imported") in: record) =:= true
-
-  /// Older servers call it `confidential`.
-  isInternal: note :: JsonValue -> Boolean =>
-    #("internal", "confidential")
-      anySatisfy: [:key :: String | (ForgeJson at: #(key) in: note) =:= true]
-
   commentFrom: note :: JsonValue -> IssueComment =>
     IssueComment new: #{
-      #author => (ForgeJson text: "username" in: (self authorOf: note)),
+      #author => (ForgeJson text: "username" in: (self.writers authorOf: note)),
       #at => (ForgeJson text: "created_at" in: note),
       #text => (ForgeJson text: "body" in: note)
     }
-
-  authorOf: note :: JsonValue -> JsonValue => ForgeJson at: #("author") in: note
-
-  numberOf: user :: JsonValue -> String =>
-    (ForgeJson at: #("id") in: user) match: [
-      n :: Integer -> n asString;
-      _ -> ""
-    ]
-
-  // --- Who wrote it ---
-
-  /// The numbers of those among `people` who may write to the project, or are bots that count. The
-  /// first ones are asked about, which are the author and those with the newest comments.
-  heardAmong: people :: List(JsonValue) -> List(String) =>
-    talk := GitLabTalk reader: self.reader place: ""
-    (self each: people) take: GitLabItem maxPeople
-      |> select: [:p :: JsonValue |
-        (self.lab mayWrite: p in: self.item path with: self.reader)
-          and: [self counts: (talk loginFor: (self numberOf: p))]
-      ]
-      |> collect: [:p :: JsonValue | self numberOf: p]
-
-  /// Each of `people` once.
-  each: people :: List(JsonValue) -> List(JsonValue) =>
-    numbers :: List(String) := #()
-    people select: [:p :: JsonValue |
-      id := self numberOf: p
-      isNew := id isNotEmpty and: [(numbers includes: id) not]
-      isNew ifTrue: [numbers := numbers add: id]
-      isNew
-    ]
-
-  /// How many of them nobody asks about.
-  unaskedAmong: people :: List(JsonValue) -> Integer =>
-    ((self each: people) size - GitLabItem maxPeople) max: 0
-
-  /// `login` has `[bot]` at its end if it is one.
-  counts: login :: String -> Boolean =>
-    login isEmpty ifTrue: [^false]
-    (login endsWith: "[bot]") ifFalse: [^true]
-    bare := [:name :: String | (name replaceAll: "[bot]" with: "") lowercase]
-    self.bots anySatisfy: [:listed :: String | (bare value: listed) =:= (bare value: login)]
-
-  warningOf: strangers :: List(JsonValue) partial: isPartial :: Boolean -> String =>
-    names := strangers collect: [:s :: JsonValue |
-      name := ForgeJson text: "username" in: s
-      (name matchesRegex: "^[A-Za-z0-9_.-]+\\z") ifTrue: [name] ifFalse: ["somebody"]
-    ]
-      |> unique
-    names isNotEmpty ifTrue: [
-      ^"The title or the description, or a part of them, is by {(names take: 5) join: ", "}, who may not write to the project, isn't known, or is a bot that the operator hasn't listed. {IssueText anybody}"
-    ]
-    isPartial
-      ifTrue: ["There are too many comments to see whether somebody who may not write to the project has changed the title or the description."]
-      ifFalse: [""]
 
   leftOut: count :: Integer
       imported: imported :: Integer
@@ -213,7 +126,7 @@ typed Value subclass: GitLabItem
       unasked: unasked :: Integer -> String =>
     others := unasked > 0
       ifTrue: [
-        ", or of the {unasked} people beyond the first {GitLabItem maxPeople}, whose role was not looked up"
+        ", or of the {unasked} people beyond the first {GitLabWriters maxPeople}, whose role was not looked up"
       ]
       ifFalse: [""]
     parts := (count > 0
