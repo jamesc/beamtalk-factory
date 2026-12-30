@@ -1,0 +1,87 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The verdict, the commits by clone, the checksum of the issue, and the rounds that it has
+/// counted.
+type AcceptedStage = Tuple(String, Dictionary(String, String), String, Integer)
+
+/// AcceptedWork — what the foreman accepted last in each stage that gives commits, so that it isn't
+/// asked again about a round in which the agent added none.
+///
+/// It is computed from the events of the task, as part of its `BlueprintWalk`. A stage is forgotten
+/// if its work is refused, and all are once a person has said something that the work may have to
+/// follow. To approve a push isn't that. After `mostInARow` rounds the foreman looks once more, so
+/// that two stages don't send the same work to and fro without anybody who judges.
+///
+/// ## Examples
+/// ```beamtalk
+/// AcceptedWork new stages size // => 0
+/// ```
+typed Value subclass: AcceptedWork
+  /// By stage: the verdict, what was checked out in each clone, the checksum of the issue as the
+  /// foreman saw it, and for how many rounds in a row that has counted since.
+  field: stages :: Dictionary(String, AcceptedStage) = #{}
+
+  class mostInARow -> Integer => 2
+
+  /// Why the foreman isn't asked, for a person to read.
+  class reason -> String => "The foreman accepted the same commits before, and there is no new one."
+
+  /// The checksum of the issue among `evidence`, or "" if there is none.
+  class issueIn: evidence :: List(Dictionary(String, JsonValue)) -> String =>
+    found := evidence
+      detect: [:e :: Dictionary(String, JsonValue) | (e at: "name" ifAbsent: [nil]) =:= "issue"]
+      ifNone: [nil]
+    found isNil ifTrue: [""] ifFalse: ["{found at: "sha256" ifAbsent: [""]}"]
+
+  applying: event :: JournalEvent -> AcceptedWork =>
+    event kind match: [
+      #ResultChecked -> self checked: event;
+      #InstructionGiven -> AcceptedWork new;
+      #WentBack -> AcceptedWork new;
+      #GateAnswered -> (self isPushApproved: event data) ifTrue: [self] ifFalse: [AcceptedWork new];
+      _ -> self
+    ]
+
+  isPushApproved: d :: Dictionary(String, JsonValue) -> Boolean =>
+    (d at: "gate" ifAbsent: [nil]) =:= PushQuestion gate
+      and: [PushQuestion approves: "{d at: "answer" ifAbsent: [""]}"]
+
+  checked: event :: JournalEvent -> AcceptedWork =>
+    d := event data
+    stage := "{d at: "stage"}"
+    found := CheckedResult from: event
+    isAccepted := found decision =:= #accept
+    found by =:= #service ifTrue: [
+      // What the service finds wrong it finds again; it says nothing against the commits.
+      isAccepted ifFalse: [^self]
+      ^self.stages at: stage ifAbsent: [nil]
+        |> match: [
+          {verdict, commits, issue, count} ->
+            self withStages: (self.stages at: stage put: {verdict, commits, issue, count + 1});
+          _ -> self
+        ]
+    ]
+    // An answer that is no use says nothing about the work either way, so it is asked for again.
+    (isAccepted and: [found commits isNotEmpty])
+      ifFalse: [^self withStages: (self.stages removeKey: stage)]
+    verdict := "{d at: "verdict" ifAbsent: [""]}"
+    issue := AcceptedWork issueIn: found evidence
+    self withStages: (self.stages at: stage put: {verdict, found commits, issue, 0})
+
+  /// Whether the foreman needn't look at what `claim` says, with what the service has seen of it.
+  covers: claim :: CheckClaim with: evidence :: ResultEvidence -> Boolean =>
+    said := claim claim
+    isPlain := claim gives =:= #commits and: [
+      said isStuck not
+        and: [said isNothing not and: [said questions isEmpty and: [claim unasked isEmpty]]]
+    ]
+    isPlain ifFalse: [^false]
+    (self.stages at: claim stage ifAbsent: [nil]) match: [
+      {verdict, commits, issue, count} -> [
+        now := AcceptedWork issueIn: (evidence parts collect: [:p :: EvidencePart | p record])
+        isSame := verdict =:= said verdict and: [commits =:= evidence commits and: [issue =:= now]]
+        isSame and: [count < AcceptedWork mostInARow]
+      ] value;
+      _ -> false
+    ]

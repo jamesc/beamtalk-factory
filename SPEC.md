@@ -1270,6 +1270,11 @@ factory's, only reads (`AgentPermission readOffline`, so without the tools for t
 shows it what the service saw, then the claim. Everything that others wrote is quoted. It is told which commands haven't run yet, and why the work came back
 before. `ForemanAnswer` reads its answer, which has to name what it looked for. If the service dies meanwhile, the look is made again.
 
+*Not twice about the same commits* (`AcceptedWork`). The walk keeps what the foreman accepted last in each stage that gives commits: the verdict, the commits, and the checksum of the
+issue. The service looks at each result all the same. If it finds nothing wrong and those three are as they were, it records a `ResultChecked` by
+`service` with `accept`, and the foreman isn't started. That holds for two rounds in a row. It is forgotten if the foreman refuses the stage's work, and whenever
+a person gives an instruction, sends the task back or answers a question, other than with yes to a push.
+
 *What can still get past it.* A cause, a doubt or a finding that sounds right and isn't. A text in the work that talks to the foreman: it is quoted, but a model
 reads it. A file that the foreman opens itself comes from the workspace, where the agent could write; what the service shows it does not. The program of the
 harness needs the network, and so does the foreman's; and the sandbox of Codex can read all files of the service's user. So the check lowers the number of
