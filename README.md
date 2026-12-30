@@ -1099,7 +1099,7 @@ service runs itself once the stage's agent is done:
 
 All of them have to end with exit status 0, in their order, before the stage's gates are
 asked and the task continues. If one doesn't, the stage's agent gets the command, the exit
-status and the end of the output, in the same session, and then all checks run again.
+status, the end of the output and the path of a file with all of it, in the same session, and then all checks run again.
 After 3 failures in a row the task stops and needs you, and `status` says so:
 
 ```text
@@ -1143,7 +1143,13 @@ shows that this machine is the cause.
 
   What Willow can't see is a change on the network, in files that git ignores, and in tools that a starter picks, such as those of
   `rustup`. *Try again* on a stuck task runs all checks for real.
-- **A check that could not run** is not a failed one: the command wasn't found, it took too long,
+- **A check that takes longer than its `timeout`** is stopped, and that is a failure like any other: the agent gets
+  what was printed until then and the limit that was reached. An agent can't change the limit, as it is set in the definition.
+- **The whole output of a failed check** is in `.factory-checks` in the task's working copy, a file for each check. It is beside the
+  repositories and in none of them, so it is in no commit, and an agent can read it at every level. The next run of the check
+  replaces it, and it is deleted once the check passes or you delete the task. Secrets and what is shaped like a key are masked as in
+  [the log on the page](#the-log-on-the-page-of-a-task). Of more than 10 MB only the end is kept.
+- **A check that could not run** is not a failed one: the command wasn't found, it printed more than 100 MB,
   or the task has no such repository any more. The task stops and needs you at once, and `status` says why.
   When a check ends, however it ends, all processes that it started are ended too. (On macOS
   only those of its process group.)
