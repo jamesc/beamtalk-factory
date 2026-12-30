@@ -1953,7 +1953,8 @@ push:
 ```
 
 - **Off unless it is there.** Both numbers are needed. If the definition has smaller ones, those count.
-- **The service measures it before each push:** all commits of the task against the default branch, with added and deleted lines, tests too. A file that isn't text, a submodule, a line of more than 1,000 characters and a merge that git can't compare count as too large.
+- **The service measures it before each push:** all commits of the task against the default branch, with added and deleted lines, tests too. A file that isn't text, a submodule, a line with a zero byte or more than 1,000 characters and a merge that git can't compare count as too large.
+  The limit is for one pull request: if the definition sends the task back to work after its merge, the next one is measured by itself.
   What a later commit takes back isn't counted, though it is published. If a task pushes to several repositories, they count together.
   If it is more, or you have taken the line out meanwhile, nothing is pushed, and the task goes to the stage that was skipped.
 - **`askFor` still asks,** as no approved plan names the file.

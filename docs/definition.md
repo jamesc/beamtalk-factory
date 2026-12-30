@@ -456,9 +456,9 @@ stage a way leaves out.
 - **All of it has to be true.** For "either this or that", write two ways.
 - **It also works the other way round:** two ways with `onlyIf` lead to a stage, and the last one, without `onlyIf`, skips it.
 - **If the stage turns out to be needed,** nothing is pushed: the change is larger than allowed, or it has files that would have led to the stage. The result of the stage
-  that pushes is then `was-needed`, and its way says where the task goes. Let it lead to the skipped stage. Once the task has been there, the limits no longer count.
+  that pushes is then `was-needed`, and its way says where the task goes. Let it lead to the skipped stage. Once the task has been there, the limits no longer count, also if you send it back from there before you have said yes.
 - **A stage with `approvals` is only skipped if the operator allows it,** with [`withoutApproval`](../README.md#push-without-an-approval) in the permissions file. The smaller
-  numbers count. Without that line the way is closed, and the task goes to the stage.
+  numbers count. Without that line a way with `onlyIf` is closed, and the task goes to the stage. A last way that skips it is open all the same, but then nothing is pushed: the result is `was-needed`.
 - **Before [a merge without your yes](../README.md#let-willow-merge)** Willow measures the change once more, and asks you if the stage is needed after all.
 - **`willow check` refuses** a way that leaves out a stage with an approval before the push and doesn't say so with `skips`. It looks only at results with `onlyIf` or `skips` on one of their
   ways. For all others the agent picks the result, as before: if one of them leads past an approval, nobody is asked and no limit counts.
