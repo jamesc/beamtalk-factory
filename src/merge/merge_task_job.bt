@@ -1,0 +1,100 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// MergeTaskJob — takes one try at a `MergeStep`, in a process of its own, so that nobody waits for
+/// the network. It ends after its one answer.
+///
+/// Doing it again is no error: whoever merges looks first how the pull request stands. So after a
+/// restart, or if an answer was lost, the task just begins anew.
+///
+/// The token never gets into this actor's state or a message.
+typed Actor subclass: MergeTaskJob
+
+  /// Answers
+  ///
+  /// - `{#merged, url}`: it is merged, by the service or by a person;
+  /// - `{#ask, question}`: a person has to say yes to what it has now;
+  /// - `{#returned, why}`: it is in conflict, so an agent has to change something first;
+  /// - `{#waits, why, isForPerson}`: it can't be merged now. Ask again later.
+  ///
+  /// The `hint` of an error says why nobody could say anything.
+  run: steps :: List(MergeStep) -> Tuple =>
+    waiter := self deferReply
+    (Result
+      tryDo: [steps size =:= 1 ifTrue: [self carryOut: steps first] ifFalse: [self lookAt: steps]]
+    ) match: [
+      Result ok: outcome -> waiter reply: outcome;
+      Result error: e -> [
+        problem :: Error := e
+        waiter replyError: problem
+      ] value
+    ]
+    self stop
+    {#none}
+
+  /// A yes is for one pull request, so a person merges if the task has several.
+  lookAt: steps :: List(MergeStep) -> Tuple =>
+    open := steps reject: [:step :: MergeStep | (self lookOf: step) state =:= #merged]
+    all := (steps collect: [:s :: MergeStep | s pull url]) join: ", "
+    open isEmpty ifTrue: [^{#merged, all}]
+    urls := (open collect: [:s :: MergeStep | s pull url]) join: ", "
+    {
+      #waits,
+      "the task has {steps size} pull requests, and Willow merges only for a task with one. Merge {urls} yourself. The task goes on then",
+      true
+    }
+
+  lookOf: step :: MergeStep -> PullLook =>
+    token := (SecretResolver resolve: step push permission token) unwrap
+    {look, _} := (step push forge lookAt: step pull url token: token seen: SeenAnswers new) unwrap
+    look
+
+  carryOut: step :: MergeStep -> Tuple =>
+    token := (SecretResolver resolve: step push permission token) unwrap
+    url := step pull url
+    look := self lookOf: step
+    look state =:= #merged ifTrue: [^{#merged, url}]
+    look state =:= #closed ifTrue: [
+      ^{#waits, "{url} was closed without being merged. Open it again, or cancel the task", true}
+    ]
+    permission := step push permission merge
+    permission isNil ifTrue: [
+      ^{
+        #waits,
+        "Willow may not merge in {step push place}. Merge {url} yourself. The task goes on then",
+        true
+      }
+    ]
+    now := MergeQuestion new: #{#url => url, #commit => look commit, #base => look base}
+    (look commit isEmpty or: [look base isEmpty])
+      ifTrue: [^{#waits, "{step push forge terms title} doesn't show {url} fully yet", false}]
+    asked := step approved
+    asked isNil ifTrue: [^{#ask, now asked: nil}]
+    (now isSameAs: asked) ifFalse: [^{#ask, now asked: (self change: asked to: now)}]
+    order := MergeOrder new: #{
+      #url => url,
+      #commit => asked commit,
+      #base => asked base,
+      #branch => step push branch,
+      #permission => (permission ifNil: [MergePermission new])
+    }
+    answer := (step push forge merge: order token: token) unwrap
+    answer state matchExhaustive: [
+      #merged -> {#merged, url};
+      #closed -> {#waits, "{url} was closed without being merged", true};
+      #changed -> [
+        other := MergeQuestion new: #{#url => url, #commit => answer commit, #base => answer base}
+        {#ask, other asked: (self change: asked to: other)}
+      ] value;
+      #conflict ->
+        {#returned, "{url} is in conflict with {PushOffer plain: look base}, so it was not merged"};
+      #waits -> {#waits, answer why, answer isForPerson}
+    ]
+
+  /// Why the yes doesn't count any more.
+  change: before :: MergeQuestion to: now :: MergeQuestion -> String =>
+    before url =:= now url ifFalse: [^"your yes was for another pull request, {before url}"]
+    before base =:= now base ifFalse: [
+      ^"your yes was for a merge into {PushOffer plain: before base}. Since then its target branch was changed to {PushOffer plain: now base}"
+    ]
+    "your yes was for commit {before commit take: 12}. The branch has another commit now"

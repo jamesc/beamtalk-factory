@@ -1531,7 +1531,8 @@ on 2026-12-23, 9 to 11, 13 and 14 on 2026-12-26):
     2026-12-26). The other kinds of components stay in phase 6.
 13. **Exit and entry checks.** The service runs them, not an agent, and only what the operator's
     permissions file allows.
-14. **Waiting for a green pull request.** With the factory's own journal, not with Exdura. It never merges.
+14. **Waiting for a green pull request.** With the factory's own journal, not with Exdura. It never merges by itself: only after a person's
+    yes to that very commit, and only if the operator's permissions file allows it. See [docs/merging.md](docs/merging.md).
 
 Also a consideration of the owner's, with no work planned: the factory may one day use
 the GitLab Duo CLI as an agent backend and GitLab flows to run a blueprint. So

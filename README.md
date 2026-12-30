@@ -1642,7 +1642,7 @@ that, and then the task waits again.
   [`updateBranch`](docs/definition.md#when-the-main-branch-has-moved-on) in the definition.
 - **After three times in a row** without green the task stops and needs you, and also if nothing came of it within `timeout`.
   `willow retry` looks again first.
-- **If you merge it**, the stage is over. If you close it, the task stops and needs you. The service never merges.
+- **If you merge it**, the stage is over. If you close it, the task stops and needs you. The service merges only if you [let it](#let-willow-merge), and after your yes.
 - **Whose comments count.** Those of people who may write to the repository, and of the bots that you list. Others
   reach no agent and don't hold anything up; `status` says how many were left out, and for bots the line for your permissions file. A comment is quoted to
   the agent as data. It can't change what the agent may do or where is pushed.
@@ -1781,7 +1781,7 @@ allow itself anything. The file is read once, when the service starts.
 - **Only what was shown is pushed.** If the agent's branch has moved since, or anything
   else of it has changed, it asks again.
 - **Where to:** the branch `factory/<task>`, new or moved forward. Never with force, no
-  tags, and it never merges. The pull request goes to the default branch. One
+  tags. The pull request goes to the default branch. One
   that is open already is used again, and so is one that had this very commit and was merged.
   If somebody closed that one, the task stops and needs you.
 - **Title and text of the pull request** are the message of the task's first commit: its first line
@@ -1870,6 +1870,32 @@ No level is a sure protection: it wasn't tested whether the sandbox of Codex at 
 `edit` hides the environment of other programs. Give the token the one repository only,
 and let it end after some days. A container for the service protects the rest of your
 machine, but not the token, which is in there too.
+
+#### Let Willow merge
+
+With this entry Willow merges the pull request of a task after your yes, if the definition has [a stage for it](docs/definition.md#willow-merges). Without it you
+merge yourself. No definition can switch it on.
+
+```yaml
+push:
+  acme/app:
+    token: APP_TOKEN
+    ask: false
+    merge:
+      method: squash        # or merge, or rebase
+      deleteBranch: true    # the default is false: the branch of the task stays
+```
+
+- **Your yes counts for one commit and one target branch.** With another one Willow asks again.
+- **The message** of a squash or a merge commit is the title and the text of the pull request, with its number. Marks such as `[skip ci]` lose their brackets.
+- **Protect the main branch** on GitHub or GitLab. Then these rules hold for Willow too: if they aren't met, it says so and waits.
+- **On GitHub** the token needs nothing more than for a push. Take one of an account that is no administrator of the repository and can't bypass its rules:
+  GitHub may not tell an administrator what is missing.
+- **On GitLab** the role of the token has to be one that the protected branch lets merge, under Settings, Repository, Protected branches. By default that is Maintainer,
+  while a push needs only Developer. Whether commits are rebased is a setting of the project there. `method: rebase` works only if the project has that.
+- **`willow check`** says whether the token may merge, before a task gets that far.
+
+What could go wrong, and what stops it, is in [Merging by Willow](docs/merging.md).
 
 #### Keys in what is pushed
 
@@ -2209,7 +2235,7 @@ namespace gets nothing from the groups that you are in. If you have such a group
   of the project that it includes, also for child pipelines. If the service can't tell which those are, for example because
   a name has a variable in it or the configuration is in another project, every YAML file counts, and it says why.
 - **Commands** such as `/merge` in a commit message are only text in the merge request: the service puts a `\` in front.
-- **The service never merges**, and it doesn't set a merge request to merge by itself. If you do that, the task notices the merge.
+- **The service merges only if you [let it](#let-willow-merge)**, and it never sets a merge request to merge by itself. If you do that, the task notices the merge.
 
 Issues on GitLab can't start tasks and aren't written to.
 

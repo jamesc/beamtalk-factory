@@ -1,0 +1,108 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubMerge — carries out a `MergeOrder` on GitHub.
+///
+/// It looks before it merges, and once more if GitHub refuses, so an order that is given again
+/// after a lost answer finds the merge and does nothing. For what could go wrong see
+/// `docs/merging.md`.
+typed Value subclass: GitHubMerge
+  field: api :: ForgeApi
+  field: token :: String
+  field: order :: MergeOrder
+  /// Such as `acme/app`.
+  field: repository :: String
+
+  carryOut -> MergeAnswer =>
+    pull := self pull
+    done := self settledBy: pull
+    done isNil ifFalse: [^done]
+    (ForgeJson at: #("mergeable") in: pull) =:= false ifTrue: [^MergeAnswer state: #conflict]
+    held := self heldBy: pull
+    held isNil ifFalse: [^held]
+    path := "{self path}/merge"
+    sent := self.api ask: #put path: path body: (Json generate: (self body: pull)) token: self.token
+    sent match: [
+      Result ok: #{"merged" => _ :: True} -> self merged: pull;
+      Result ok: _ -> self.api unreadable unwrap;
+      Result error: e -> e kind =:= #argument_error ifTrue: [self refused: e] ifFalse: [e signal]
+    ]
+
+  path -> String => "/repos/{self.repository}/pulls/{self number}"
+
+  number -> String => (self.order url split: "/") last
+
+  pull -> JsonValue =>
+    found := (self.api ask: #get path: self path body: "" token: self.token) unwrap
+    (ForgeJson text: "sha" in: (ForgeJson at: #("head") in: found)) isEmpty
+      ifTrue: [self.api unreadable unwrap]
+    found
+
+  /// What `pull` says already, or nil if it is open and as the person saw it.
+  settledBy: pull :: JsonValue -> MergeAnswer | Nil =>
+    head := ForgeJson at: #("head") in: pull
+    commit := ForgeJson text: "sha" in: head
+    base := ForgeJson text: "ref" in: (ForgeJson at: #("base") in: pull)
+    (FoundPull from: pull) state match: [
+      #merged -> ^self merged: pull;
+      #closed -> ^MergeAnswer state: #closed;
+      _ -> nil
+    ]
+    (commit =:= self.order commit and: [base =:= self.order base]) ifTrue: [^nil]
+    MergeAnswer new: #{#state => #changed, #commit => commit, #base => base}
+
+  /// Why GitHub's rules don't let it be merged now, or nil.
+  heldBy: _pull :: JsonValue -> MergeAnswer | Nil =>
+    reader := GitHubReader api: self.api token: self.token
+    {rules, _} := reader
+      rulesFor: self.order base
+      in: "/repos/{self.repository}"
+      seen: SeenAnswers new
+    hasQueue := rules
+      anySatisfy: [:r :: JsonValue | (ForgeJson text: "type" in: r) =:= "merge_queue"]
+    hasQueue ifTrue: [
+      ^MergeAnswer
+        waits: "{self.order base} has a merge queue, which Willow can't use. Add the pull request to the queue on GitHub"
+        isForPerson: true
+    ]
+    wants := (GitHubWants api: self.api token: self.token)
+      of: self.repository
+      number: self number asInteger
+    MergeAnswer for: wants
+
+  body: pull :: JsonValue -> Dictionary =>
+    method := self.order permission method
+    given :: Dictionary := #{"sha" => self.order commit, "merge_method" => method asString}
+    method =:= #rebase ifTrue: [^given]
+    given
+      at: "commit_title"
+      put: (MergeText titleOf: (ForgeJson text: "title" in: pull) number: "#{self number}")
+      |> at: "commit_message" put: (MergeText textOf: (ForgeJson text: "body" in: pull))
+
+  /// Somebody may have merged or pushed since the look.
+  refused: e :: Exception -> MergeAnswer =>
+    pull := self pull
+    done := self settledBy: pull
+    done isNil ifFalse: [^done]
+    MergeAnswer waits: (e hint ifNil: ["GitHub refused the merge"]) isForPerson: true
+
+  // --- The branch ---
+  merged: pull :: JsonValue -> MergeAnswer =>
+    head := ForgeJson at: #("head") in: pull
+    name := ForgeJson text: "ref" in: head
+    owner := ForgeJson text: "full_name" in: (ForgeJson at: #("repo") in: head)
+    isOurs := name =:= self.order branch
+      and: [name =/= self.order base and: [owner lowercase =:= self.repository lowercase]]
+    isSeen := (ForgeJson text: "sha" in: head) =:= self.order commit
+    (self.order permission deleteBranch and: [isOurs and: [isSeen]]) ifTrue: [self deleteBranch]
+    MergeAnswer state: #merged
+
+  /// Not if it has other commits by now. That it stays is no reason to stop a task.
+  deleteBranch -> Boolean =>
+    path := "/repos/{self.repository}/git"
+    name := ((self.order branch split: "/") collect: [:part :: String | part urlEncoded]) join: "/"
+    found := (self.api ask: #get path: "{path}/ref/heads/{name}" body: "" token: self.token)
+      valueOr: nil
+    last := ForgeJson text: "sha" in: (ForgeJson at: #("object") in: found)
+    last =:= self.order commit ifFalse: [^false]
+    (self.api ask: #delete path: "{path}/refs/heads/{name}" body: "" token: self.token) isOk

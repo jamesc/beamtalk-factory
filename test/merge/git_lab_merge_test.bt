@@ -1,0 +1,149 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a `MergeOrder` does on GitLab, with a server that stands in for it.
+NodeTestCase subclass: GitLabMergeTest
+
+  class serial -> Boolean => true
+
+  class path => "/projects/acme%2Fapp/merge_requests/7"
+
+  class sha => "a" repeat: 40
+
+  mr =>
+    #{
+      "iid" => 7,
+      "state" => "opened",
+      "sha" => self class sha,
+      "title" => "Add b",
+      "description" => "Because of a.",
+      "source_branch" => "factory/task",
+      "target_branch" => "main",
+      "source_project_id" => 1,
+      "target_project_id" => 1,
+      "merge_status" => "can_be_merged",
+      "detailed_merge_status" => "mergeable"
+    }
+
+  pages =>
+    #{
+      "GET {self class path}" => self mr,
+      "GET {self class path}/approvals" => #{"approvals_required" => 0, "approvals_left" => 0},
+      "GET {self class path}/status_checks" => #(),
+      "GET /projects/acme%2Fapp" => #{"merge_method" => "merge", "merge_trains_enabled" => false},
+      "POST /graphql" => #{"data" => #{"project" => nil}},
+      "PUT {self class path}/merge" => (self mr at: "state" put: "merged")
+    }
+
+  /// `{answer, the bodies of the orders to merge}`.
+  merge: method with: pages =>
+    {result, seen} := GitLabServer
+      with: pages
+      do: [:lab |
+        order := MergeOrder new: #{
+          #url => "{lab url}/acme/app/-/merge_requests/7",
+          #commit => self class sha,
+          #base => "main",
+          #branch => "factory/task",
+          #permission => (MergePermission new: #{#method => method, #deleteBranch => true})
+        }
+        lab merge: order token: GitLabServer token
+      ]
+    self assert: result isOk
+    sent := seen flatMap: [:s |
+      {method, _, _, body, _} := s
+      method =:= "PUT" ifTrue: [#((Json parse: body) unwrap)] ifFalse: [#()]
+    ]
+    {result unwrap, sent}
+
+  mr: more => self pages at: "GET {self class path}" put: (self mr merge: more)
+
+  testItMergesTheCommitThatThePersonSaw =>
+    {answer, sent} := self merge: #squash with: self pages
+    body := sent first
+    self assert: answer state equals: #merged
+    message := "Add b (!7)\n\nBecause of a."
+    self
+      assert: body
+      equals: #{
+        "sha" => self class sha,
+        "squash" => true,
+        "should_remove_source_branch" => true,
+        "merge_commit_message" => message,
+        "squash_commit_message" => message
+      }
+
+  testNothingIsMergedThatHasChangedOrIsOver =>
+    each := [:more |
+      {answer, sent} := self merge: #squash with: (self mr: more)
+      self assert: sent equals: #()
+      answer state
+    ]
+    self assert: (each value: #{"sha" => "b2"}) equals: #changed
+    self assert: (each value: #{"target_branch" => "release"}) equals: #changed
+    self assert: (each value: #{"state" => "merged"}) equals: #merged
+    self assert: (each value: #{"state" => "closed"}) equals: #closed
+    self assert: (each value: #{"has_conflicts" => true}) equals: #conflict
+    self assert: (each value: #{"detailed_merge_status" => "not_approved"}) equals: #waits
+    self assert: (each value: #{"detailed_merge_status" => ""}) equals: #waits
+
+  testTrainsAndAnotherWayOfMergingAreLeftToAPerson =>
+    each := [:method :project |
+      {answer, sent} := self
+        merge: method
+        with: (self pages at: "GET /projects/acme%2Fapp" put: project)
+      self assert: sent equals: #()
+      self assert: answer isForPerson
+      answer why
+    ]
+    train := each value: #squash value: #{"merge_trains_enabled" => true}
+    self assert: (train includesSubstring: "Add the merge request to the train")
+    self
+      assert: (each value: #rebase value: #{"merge_method" => "merge"})
+      equals: "the permissions say `method: rebase`, but the project makes merge commits. Change one of the two"
+
+  testARefusalSaysWhy =>
+    refusal := {405, #{"message" => "405 Method Not Allowed"}, #()}
+    {answer, _} := self
+      merge: #merge
+      with: (self pages at: "PUT {self class path}/merge" put: refusal)
+    self assert: answer state equals: #waits
+    self assert: (answer why includesSubstring: "405 Method Not Allowed")
+
+  // --- What `willow check` asks ---
+  whyNot: levels role: role method: method =>
+    project := "/projects/acme%2Ftools%2Fapp"
+    pages := #{
+      "GET {project}" => #{"default_branch" => "main", "merge_method" => "merge"},
+      "GET /user" => #{"id" => 5},
+      "GET {project}/members/all/5" => #{"access_level" => role},
+      "GET {project}/protected_branches/main" => levels
+    }
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab |
+        lab
+          whyNoMergeIn: "acme/tools/app"
+          by: (MergePermission new: #{#method => method})
+          token: "glpat-planted-1"
+      ]
+    self assertOk: result
+
+  testWhoMayMergeIsKnownBefore =>
+    maintainers := #{"merge_access_levels" => #(#{"access_level" => 40})}
+    self assert: ((self whyNot: maintainers role: 30 method: #squash)
+      includesSubstring: "may not merge into main"
+    )
+    self assert: (self whyNot: maintainers role: 40 method: #squash) equals: nil
+    // Nobody.
+    nobody := #{"merge_access_levels" => #(#{"access_level" => 0})}
+    self assert: ((self whyNot: nobody role: 50 method: #squash)
+      includesSubstring: "may not merge into main"
+    )
+    // One for the account itself, and a branch without protection.
+    own := #{"merge_access_levels" => #(#{"access_level" => 40, "user_id" => 5})}
+    self assert: (self whyNot: own role: 30 method: #squash) equals: nil
+    self assert: (self whyNot: {404, #{"message" => "404"}} role: 30 method: #squash) equals: nil
+    self assert: ((self whyNot: maintainers role: 40 method: #rebase)
+      includesSubstring: "`method: rebase`"
+    )

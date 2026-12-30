@@ -233,6 +233,10 @@ typed Server subclass: Task
   state: pullNext :: Integer | Nil = nil
   /// What only a person can do about the pull request, or nil. Read it with `pullTurn`.
   state: pullTurn :: PullTurn | Nil = nil
+  /// The same about its merge, while the service tries that again and again. Read it with
+  /// `mergeTurn`, and the failures in a row with `mergeFailures`.
+  state: mergeTurn :: PullTurn | Nil = nil
+  state: mergeFailures :: Integer = 0
   /// Why it needs a person, or nil. Read it with `held`.
   state: held :: TaskHold | Nil = nil
   /// For how long it was held since the last event, for the journal, in milliseconds.
@@ -438,6 +442,8 @@ typed Server subclass: Task
     (self.pullCall notNil and: [self hasField: #pullNext]) ifTrue: [self.pullNext] ifFalse: [nil]
 
   pullTurn -> PullTurn | Nil =>
+    turn := self mergeTurn
+    turn isNil ifFalse: [^turn]
     (self.pullCall notNil and: [self hasField: #pullTurn]) ifTrue: [self.pullTurn] ifFalse: [nil]
 
   pullSince -> Integer | Nil =>
@@ -911,6 +917,9 @@ typed Server subclass: Task
       _ -> nil
     ]
     unclear isNil ifFalse: [^unclear]
+    (self isAskedToMerge and: [MergeQuestion isUnclear: given answer]) ifTrue: [
+      ^"nothing is done yet, as '{given answer trim take: 40}' is not clear: only 'yes' or 'approved' merges the commit. If it must not be merged, say 'no', or what is to be done instead"
+    ]
     (self isAskedToPush and: [PushQuestion isUnclear: given answer]) ifTrue: [
       ^"nothing is done yet, as '{given answer trim take: 40}' is not clear: only 'yes' or 'approved' pushes the commit. If it must not be pushed, say 'no', or what is to be done instead"
     ]
@@ -923,7 +932,7 @@ typed Server subclass: Task
 
   isAskedToPush -> Boolean =>
     self.walk match: [
-      walk :: BlueprintWalk -> walk place =:= #asking;
+      walk :: BlueprintWalk -> walk place =:= #asking and: [walk isAskingToMerge not];
       _ -> false
     ]
 
@@ -1362,7 +1371,8 @@ typed Server subclass: Task
       #result -> self resultChecked: answer;
       #check -> self checkEnded: answer;
       #start -> self taskStarted: answer;
-      #update -> self updateEnded: answer
+      #update -> self updateEnded: answer;
+      #merge -> self mergeTried: answer
     ]
 
   /// What has reached a server already, such as a push or a comment, stays. The programs of a
@@ -2112,7 +2122,7 @@ typed Server subclass: Task
       x :: CompleteStage -> self write: (JournalEvent stageCompleted: x stage outputs: x outputs);
       x :: TakeTransition ->
         self write: (JournalEvent transitionChosen: x from to: x to reason: x reason);
-      x :: OpenGate -> self write: x event;
+      x :: OpenGate -> self write: (x withMerge: (self mergeAfter: x)) event;
       x :: AwaitGate -> self awaitGate: x;
       _ :: FinishTask ->
         self endRun ifTrue: [self write: (JournalEvent taskCompleted: "completed")];
@@ -2133,6 +2143,7 @@ typed Server subclass: Task
     self endRun ifFalse: [^nil]
     (self isTracker: x worker) ifTrue: [^self enterOwnStage: x]
     (WaitStep isOwn: x worker in: self definitionNow) ifTrue: [^self enterOwnStage: x]
+    (MergeStep isOwn: x worker in: self definitionNow) ifTrue: [^self enterOwnStage: x]
     (self lookStepOf: x worker) match: [
       nil -> nil;
       Result ok: _ -> ^self enterOwnStage: x;
@@ -2170,6 +2181,8 @@ typed Server subclass: Task
       ^nil
     ]
     (x child and: [self isTracker: x worker]) ifTrue: [^self writeIssue: x]
+    (x child and: [MergeStep isOwn: x worker in: self definitionNow])
+      ifTrue: [^self mergeIn: x stage]
     look := x child ifTrue: [self lookStepOf: x worker] ifFalse: [nil]
     look isNil ifFalse: [^self lookBack: look]
     // Any other turn needs an agent, and `mayLaunch:` then says that this is none.
@@ -2441,6 +2454,99 @@ typed Server subclass: Task
       walk :: BlueprintWalk -> walk checked;
       _ -> #()
     ]
+
+  // --- Merging the pull request ---
+
+  /// What a yes to `x` merges, or nil if the service doesn't merge right after it. Then the stage
+  /// that merges asks by itself.
+  mergeAfter: x :: OpenGate -> MergeQuestion | Nil =>
+    walk := self blueprintWalk ifNil: [^nil]
+    next := (walk stageAfter: x) ifNil: [^nil]
+    (MergeStep isOwn: next worker in: self definitionNow) ifFalse: [^nil]
+    asked := walk pull toMerge ifNil: [^nil]
+    (self pushStepOf: walk pull pulls last worker) match: [
+      Result ok: step -> step permission merge isNil ifTrue: [nil] ifFalse: [asked];
+      _ -> nil
+    ]
+
+  blueprintWalk -> BlueprintWalk | Nil =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk;
+      _ -> nil
+    ]
+
+  mergeTurn -> PullTurn | Nil =>
+    (self hasField: #mergeTurn) ifTrue: [self.mergeTurn] ifFalse: [nil]
+
+  mergeFailures -> Integer =>
+    (self hasField: #mergeFailures) ifTrue: [self.mergeFailures] ifFalse: [0]
+
+  /// Whatever became of an earlier try, the job looks first how the pull request stands.
+  mergeIn: stage :: String -> Nil =>
+    self.leaving isNil ifFalse: [^nil]
+    walk := self blueprintWalk ifNil: [^nil]
+    pulls := walk pull pulls
+    pulls isEmpty
+      ifTrue: [^self merged: "Nothing was pushed, so there was nothing to merge." in: stage]
+    asked := walk merge
+    given := asked isNil ifTrue: [nil] ifFalse: [asked answer]
+    (given notNil and: [walk mergeYes isNil]) ifTrue: [
+      text := "{asked url} was not merged. {given who} was asked about it and answered:\n{given answer}"
+      ^self write: (JournalEvent
+        stageCompleted: stage
+        outputs: #{"text" => text, "merge" => "not-merged"}
+      )
+    ]
+    (self pushStepOf: pulls last worker) match: [
+      Result ok: push -> [
+        steps := pulls collect: [:p :: PushedPull |
+          MergeStep new: #{#push => push, #pull => p, #approved => walk mergeYes}
+        ]
+        self mergeTurn isNil ifTrue: [self.waitingFor := nil]
+        self releaseSlot
+        job := MergeTaskJob spawn
+        self begin: #merge job: job call: ((self ask: job then: #mergeTried:) run: steps)
+      ] value;
+      Result error: why -> self waitFor: why;
+      _ -> self waitFor: "agent '{pulls last worker}' of the definition doesn't push any more"
+    ]
+    nil
+
+  merged: text :: String in: stage :: String -> Nil =>
+    self write: (JournalEvent stageCompleted: stage outputs: #{"text" => text, "merge" => "merged"})
+
+  mergeTried: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
+    self.mergeTurn := nil
+    stage := self stage ifNil: [""]
+    answer isOk ifTrue: [self.mergeFailures := 0]
+    answer match: [
+      Result ok: {#merged, urls} -> self merged: "{urls} is merged." in: stage;
+      Result ok: {#ask, question} -> self write: (question eventIn: stage);
+      Result ok: {#returned, why} ->
+        self write: (JournalEvent
+          stageCompleted: stage
+          outputs: #{"text" => "{why}.", "merge" => "not-merged"}
+        );
+      Result ok: {#waits, why, isForPerson} -> [
+        isForPerson =:= true
+          ifTrue: [self.mergeTurn := PullTurn what: "{why}" places: self pullUrls]
+        self waitFor: "{why}" thenAfter: self.settings mergeCheckMs
+      ] value;
+      Result error: e -> self mergeFailed: e;
+      _ -> nil
+    ]
+    nil
+
+  /// The host may be down for hours, so only what a person has to change holds the task.
+  mergeFailed: e :: Exception -> Nil =>
+    why := "it is not known whether the {self pullWord} is merged: {e hint ifNil: [e message]}"
+      take: 1000
+    (self isLasting: e)
+      ifTrue: [^self holdFor: why action: "fix the cause, then try again or cancel the task"]
+    self.mergeFailures := self mergeFailures + 1
+    pause := self.settings backoff intervalForAttempt: self.mergeFailures - 1
+    self waitFor: why thenAfter: (pause max: ((HostPause in: e) ifNil: [0]))
 
   // --- What the issue says ---
 
@@ -2998,7 +3104,7 @@ typed Server subclass: Task
 
   isAtGate -> Boolean =>
     self.walk match: [
-      walk :: BlueprintWalk -> walk place =:= #gate;
+      walk :: BlueprintWalk -> walk place =:= #gate or: [walk isAskingToMerge];
       _ -> false
     ]
 
@@ -3021,12 +3127,37 @@ typed Server subclass: Task
     self.pullCall isNil ifFalse: [self.mergeNote := text]
     nil
 
+  /// What a yes to the open question merges now that the pull request is as `found` says.
+  mergeAnew: found :: PullVerdict -> MergeQuestion | Nil =>
+    self.walk match: [
+      walk :: BlueprintWalk ->
+        walk merge isNil ifTrue: [nil] ifFalse: [(walk pull noted: found) toMerge];
+      _ -> nil
+    ]
+
+  /// Whether the service itself asks if it may merge. Then only the merge by a person is news.
+  isAskedToMerge -> Boolean =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk isAskingToMerge;
+      _ -> false
+    ]
+
+  isMergeIn: answer :: Result(Dynamic, Exception) -> Boolean =>
+    answer match: [
+      Result ok: {#merged, _} -> true;
+      _ -> false
+    ]
+
   /// An answer of a person that is on its way to the journal comes first.
   mergeEnded: answer :: Result(Dynamic, Exception) -> Nil =>
     self.mergeNote := nil
     open := self openedGate
     isAnswered := self.outbox anySatisfy: [:e :: JournalEvent | e kind =:= #GateAnswered]
     (open isNil or: [isAnswered]) ifTrue: [^nil]
+    (self isAskedToMerge and: [(self isMergeIn: answer) not]) ifTrue: [
+      (self after: self.settings mergeCheckMs) lookForMerge
+      ^nil
+    ]
     answer match: [
       Result ok: {#merged, urls} ->
         self write: (JournalEvent
@@ -3034,7 +3165,8 @@ typed Server subclass: Task
           urls: urls
           through: (self.settings forges hostsOf: (urls split: ", "))
         );
-      Result ok: {#changed, found :: PullVerdict} -> self write: (found askedAnew: open);
+      Result ok: {#changed, found :: PullVerdict} ->
+        self write: ((found askedAnew: open) merging: (self mergeAnew: found));
       // Only a green one answers the question.
       Result ok: found :: PullVerdict ->
         found result =:= #green
@@ -3048,12 +3180,13 @@ typed Server subclass: Task
           ifFalse: [(self after: self.settings mergeCheckMs) lookForMerge];
       Result ok: {#expired, _} -> (self after: self.settings mergeCheckMs) lookForMerge;
       Result ok: {what, urls} ->
-        self write: (JournalEvent
+        self write: ((JournalEvent
           gateOpened: open stage
           gate: open name
           prompt: open prompt
           closed: what =:= #closed
           urls: urls
+        ) merging: nil
         );
       Result error: e -> [
         self.mergeNote := "whether the {self pullWord} is merged can't be watched: {e hint ifNil: [e message]}"
