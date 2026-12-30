@@ -1,0 +1,108 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// IssueCheckJob — runs the exit check `issue` of a stage, in a process of its own so that the task
+/// never waits for the tracker. It ends after its one answer, and it only reads.
+///
+/// It looks at the issue as it would be with what the agent of the stage proposes, before anything
+/// of that is written: `IssueChange` works that out just as `TrackerJob` does later.
+///
+/// The token never gets into this actor's state or a message.
+typed Actor subclass: IssueCheckJob
+
+  /// Answers `{#done, result}` with a `CheckResult`. An error is that the tracker could not be
+  /// asked; an `#argument_error` is one that a person has to fix.
+  run: step :: TrackerStep check: check :: IssueCheck order: order :: IssueOrder -> Tuple =>
+    waiter := self deferReply
+    outcome := [Result ok: (self resultOf: step check: check order: order)]
+      on: Error
+      do: [:e | Result error: e]
+    outcome match: [
+      Result ok: result -> waiter reply: {#done, result};
+      Result error: e -> [
+        problem :: Error := e
+        waiter replyError: problem
+      ] value
+    ]
+    self stop
+    {#none}
+
+  /// `passed` with a reason, for an issue that nothing is asked of.
+  passed: why :: String -> CheckResult =>
+    self result: #passed why: "passed: {why}" output: ""
+
+  result: result :: #passed | #failed | #notRun
+      why: why :: String | Nil
+      output: output :: String -> CheckResult =>
+    CheckResult new: #{#run => IssueCheck key, #result => result, #why => why, #output => output}
+
+  resultOf: step :: TrackerStep
+      check: check :: IssueCheck
+      order: order :: IssueOrder -> CheckResult =>
+    why := order nothing
+    why isNil ifFalse: [^self passed: why]
+    team := step permission team
+    key := order issue ifNil: [
+      order named
+        detect: [:n :: String | (IssueProposal teamOf: n) =:= team]
+        ifNone: [^self passed: "the text of the task names no issue of the team {team}"]
+    ]
+    (IssueProposal teamOf: key) =:= team ifFalse: [
+      ^self
+        passed: "{key} is not an issue of the team {team}, the only one that the operator allows"
+    ]
+    order isDuplicate ifTrue: [^self passed: "{key} is proposed as a duplicate, which closes it"]
+    begun := Time monotonic: #millisecond
+    token := (SecretResolver resolve: step permission token) match: [
+      Result ok: value -> value;
+      Result error: _ ->
+        ^Error
+          signalKind: #argument_error
+          class: #IssueCheckJob
+          selector: #run:check:order:
+          hint: "{step permission token} is not set in the environment of the service"
+    ]
+    issue := (step tracker issue: key mark: (PlanComment markOf: step task) token: token) unwrap
+    // An issue that was moved to another team has another name now.
+    (IssueProposal teamOf: issue key) =:= team ifFalse: [
+      ^self passed: "{key} is {issue key} now, and the operator only allows the team {team}"
+    ]
+    p := order proposal
+    // The service changes nothing on a closed one.
+    change := (p isNil or: [issue isClosed])
+      ifTrue: [IssueChange new]
+      ifFalse: [IssueChange of: p on: issue by: step token: token]
+    groups := check labels flatMap: [:name :: String |
+      group := (step permission ruleFor: name) group
+      group isNil ifTrue: [#()] ifFalse: [#(group)]
+    ]
+    gaps := IssueGaps
+      of: check
+      in: (change on: issue)
+      by: step
+      known: (step tracker labelsOfGroups: groups for: issue token: token) unwrap
+      canPropose: p notNil
+    mask := step maskWith: token
+    found := self tell: gaps of: issue after: change mask: mask
+    found withMs: (Time monotonic: #millisecond) - begun
+
+  /// What the agent can do comes first: a person is only asked for the rest.
+  tell: gaps :: IssueGaps
+      of: issue :: TrackedIssue
+      after: change :: IssueChange
+      mask: mask :: LocalRunner -> CheckResult =>
+    gaps isEmpty ifTrue: [^self result: #passed why: nil output: ""]
+    isForAgent := gaps forAgent isNotEmpty
+    lines := isForAgent ifTrue: [gaps forAgent] ifFalse: [gaps forPerson]
+    closed := issue isClosed ifTrue: [#("it is closed ({issue status name})")] ifFalse: [#()]
+    why := mask mask: "{issue key}: {closed ++ lines join: "; "}"
+    isForAgent ifFalse: [^self result: #notRun why: why output: ""]
+    part := [:head :: String :some :: List(String) |
+      some isEmpty
+        ifTrue: [#()]
+        ifFalse: [#("{head}\n{(some collect: [:line :: String | "- {line}"]) join: "\n"}")]
+    ]
+    parts := (part value: "{issue key}, as it would be with your proposal:" value: lines)
+      ++ (part value: "The service can't write this of your proposal:" value: change failed)
+      ++ (part value: "This stays as it is:" value: change left)
+    self result: #failed why: why output: (CheckResult endOf: (mask mask: (parts join: "\n\n")))
