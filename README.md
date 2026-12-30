@@ -1601,6 +1601,9 @@ that, and then the task waits again.
 - **A thread goes to an agent once.** After that you resolve it, or write something more in it, which sends
   it back once more. The agent can't answer there; what it says is in the stage's output. A review that asks for
   changes has to be dismissed or replaced by its author.
+- **If only that is left**, no agent is asked again. The task needs you then: Home, the inbox, the task's page and `status` say
+  how many review comments are still open, with a link to each. The service looks again at most 15 minutes after you have
+  resolved them, and the task goes on. With `resolve: true`, below, the service resolves them itself after a new commit.
 - **If you commit to the branch yourself**, the agent merges that. Nothing is ever overwritten. If you rewrite the
   branch so that the task's commit is gone, the task stops and needs you.
 - **How soon it notices.** It asks after a minute, and less often the longer nothing changes, at most 15 minutes
@@ -2554,8 +2557,8 @@ new block (`2nd time`). Then comes who: the agent of the stage by its name, the 
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
 found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, its
-tokens, and the *Time in each stage*, by the clock: the total, and the longest of checks, waiting for you and
-waiting for the pull request. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
+tokens, and the *Time in each stage*, by the clock: the total, and the longest of checks, waiting for you,
+waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
 `willow status <task>` and the JSON (`times`, `time`) have it too. If an older build didn't record how long a task was stuck, it says *unknown*. Below a check that did not pass are the last lines that it printed, and a link to all that the
 full log has of it, the last 10,000 characters. All of the page comes from the full log and costs no step of an agent. *Full log and
 tokens* leads to all that is recorded. Turns in which an agent chose the way on count as
@@ -2664,7 +2667,7 @@ A task with a [token limit](#a-token-limit-for-a-task) has `budget`, else that i
 `incomplete`, all of it as `text`, whether the task has stopped for it (`held`), and what the tokens went to, as lines, in `byStage` and `byRound`.
 In the inbox, `notes` has a line for each task that is near its token limit and still continues, and one for the token limit for all tasks if that is near. Used up, that is an item.
 
-A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. Else they are null.
+A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. If only you can do what is left there, `pullTurn` has `what` that is and `places`, a list with the address of each open review comment. Else they are null.
 
 Each open task has `activity`: what goes on right now, or null. It is what [`willow watch`](#the-command-willow) shows, with the
 same limits. The [log](#the-log-on-the-page-of-a-task) is only on the page. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
