@@ -1,0 +1,114 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// When a check is made by itself, and what is known of it. No repository is there to clone, so
+/// each check fails soon.
+NodeTestCase subclass: EnvironmentWatchTest
+
+  class serial -> Boolean => true
+
+  /// What `block` answers for a watch with its own look at a definition with the setup command
+  /// `command`. `file` is what earlier ones have noted.
+  with: command file: file do: block =>
+    System setEnv: "WATCH_TEST_KEY" value: "a-made-up-key-1234"
+    files := ConfigFixture plain collect: [:text |
+      text replaceAll: "CONFIG_TEST" with: "WATCH_TEST" |> replaceAll: "echo ready" with: command
+    ]
+    [
+      ConfigFixture
+        with: files
+        permissions: "default:\n  level: commands\n  commands: [make ci]\npush:\n  acme/app:\n    token: WATCH_TEST_PUSH\n    ask: true\n"
+        do: [:config |
+          given := config settings
+          settings := given
+            withPermissions: (given permissions withCodeForges: #{"github.com" => "/none/code"})
+          check := EnvironmentCheck of: config store current with: settings
+          watch := EnvironmentWatch spawnWith: #{
+            #settings => settings,
+            #file => file,
+            #tickMs => 3600000
+          }
+          [block value: watch value: check] ensure: [watch stop]
+        ]
+    ] ensure: [System unsetEnv: "WATCH_TEST_KEY"]
+
+  fileDo: block =>
+    file := "{File tempDirectory}/factory-watch-{(Uuid v4) asString}.json"
+    [block value: file] ensure: [File delete: file]
+
+  until: condition =>
+    n := 0
+    [condition value or: [n > 200]] whileFalse: [
+      Timer sleep: 50
+      n := n + 1
+    ]
+    self assert: condition value
+
+  testOnlyAChangeIsCheckedByItself =>
+    self fileDo: [:file |
+      self
+        with: "echo same"
+        file: file
+        do: [:watch :check |
+          // The first one is noted.
+          watch look: check named: ""
+          self assert: (watch stateOf: "") equals: #{"state" => "none"}
+          self assert: (watch failureOf: "") equals: nil
+        ]
+      // Another run of the service, with the same and then with another one.
+      self
+        with: "echo same"
+        file: file
+        do: [:watch :check |
+          watch look: check named: ""
+          watch beginNext
+          self assert: (watch stateOf: "") equals: #{"state" => "none"}
+        ]
+      self
+        with: "echo changed"
+        file: file
+        do: [:watch :check |
+          watch look: check named: ""
+          self assert: (watch stateOf: "") equals: #{"state" => "running"}
+        ]
+    ]
+
+  testAFailureIsKeptOverARestart =>
+    self fileDo: [:file |
+      ask := [:watch |
+        watch check: ""
+        self until: [((watch stateOf: "") at: "state") =:= "done"]
+        (watch stateOf: "") at: "report"
+      ]
+      self
+        with: "echo same"
+        file: file
+        do: [:watch :check |
+          // The fixture's store has no name, so it finds no definition.
+          report := ask value: watch
+          self assert: (report at: "ok") equals: false
+          self
+            assert: (((report at: "items") first at: "detail") includesSubstring: "no definition")
+          // As the end of a check that has failed.
+          watch note: "" mark: check mark at: 5 problem: "exit 3"
+          self assert: (watch failureOf: "") equals: {5, "exit 3"}
+        ]
+      self assert: (File readAll: file) unwrap size > 10
+      self
+        with: "echo same"
+        file: file
+        do: [:watch :check |
+          self assert: (watch failureOf: "") equals: {5, "exit 3"}
+          watch look: check named: ""
+          self assert: (watch stateOf: "") equals: #{"state" => "none"}
+        ]
+    ]
+
+  testAFileThatIsNone =>
+    self fileDo: [:file |
+      File writeAll: file contents: "[1"
+      self
+        with: "echo same"
+        file: file
+        do: [:watch :check | self assert: (watch failureOf: "") equals: nil]
+    ]

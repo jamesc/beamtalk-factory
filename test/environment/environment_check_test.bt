@@ -1,0 +1,153 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A throwaway working copy with a real clone, of a repository on this machine.
+NodeTestCase subclass: EnvironmentCheckTest
+  field: base :: String = ""
+
+  class serial -> Boolean => true
+
+  setUp =>
+    dir := File tempDirectory ++ "/factory-environment-" ++ (Uuid v4) asString
+    (File mkdirAll: dir) unwrap
+    self.base := TruePath of: dir
+    self
+      write: "code/acme/app.git/ready"
+      text: "#!/bin/sh\necho no >> {self.base}/ran\n"
+    self
+      write: "code/acme/app.git/AGENTS.md"
+      text: "Run `./ready` and `flake8-factory src`, or `make all`."
+    self
+      write: "code/acme/app.git/.github/workflows/ci.yml"
+      text: "jobs:\n  a:\n    steps:\n      - run: git fetch\n      - run: |\n          npm ci\n          tox -e no-such\n"
+    self sh: "cd code/acme/app.git && chmod +x ready && git init -q -b main && git add -A && git -c user.name=x -c user.email=x@example.com commit -q -m x"
+    self
+
+  tearDown => File deleteAll: self.base
+
+  write: path text: text =>
+    File mkdirAll: (TruePath parentOf: "{self.base}/{path}")
+    File writeAll: "{self.base}/{path}" contents: text
+
+  sh: line => (Erlang os cmd: "cd {self.base} && \{ {line}; } 2>&1") asString
+
+  /// What `block` answers for the check of a definition with these setup commands.
+  with: setup commands: commands do: block =>
+    files := ConfigFixture plain collect: [:text |
+      text replaceAll: "CONFIG_TEST" with: "ENVIRONMENT_TEST"
+        |> replaceAll: "make ci" with: "./ready"
+    ]
+    path := "runners/box.yaml"
+    lines := (setup collect: [:c | "  - {Json generate: c}"]) join: "\n"
+    files := files at: path put: ((files at: path) replaceFirst: "  - echo ready" with: lines)
+    listed := (commands ++ #("./ready")) collect: [:c | "      - {c}"]
+    permissions := "workers:\n  coder:\n    level: commands\n    commands:\n{listed join: "\n"}\npush:\n  acme/app:\n    token: ENVIRONMENT_TEST_PUSH\n    ask: true\n"
+    System setEnv: "ENVIRONMENT_TEST_KEY" value: "a-made-up-key-1234"
+    [
+      ConfigFixture
+        with: files
+        permissions: permissions
+        do: [:config |
+          given := config settings
+          here := given permissions withCodeForges: #{"github.com" => "{self.base}/code"}
+          settings := given withPermissions: here
+          block value: (EnvironmentCheck of: config store current with: settings)
+        ]
+    ] ensure: [System unsetEnv: "ENVIRONMENT_TEST_KEY"]
+
+  told: report =>
+    report items collect: [:i :: MachineItem | {i group, i name, i state, i says}]
+
+  testAllIsThere =>
+    self
+      with: #("echo made > note", "echo two")
+      commands: #("cat *")
+      do: [:check |
+        report := check run
+        #(copy, first, second) := (report items take: 3)
+        self assert: {report isOk, report problem} equals: {true, nil}
+        self assert: {copy name, copy use} equals: {"a working copy", "with 2 setup commands"}
+        self assert: (copy says matchesRegex: "ready after \\d+ s")
+        self assert: {first name, first says} equals: {"./ready", "ok"}
+        self assert: {second name, second use} equals: {"cat", "allowed for 'coder'"}
+        // The checks were looked for, and not run. Nothing is left.
+        self deny: (File exists: "{self.base}/ran")
+        self deny: (File isDirectory: "{check settings workspacesDir}/environment-check")
+      ]
+
+  testAProgramThatIsNotThere =>
+    self
+      with: #("true")
+      commands: #("factory-no-such-tool *", "python3 -m factory_no_module x", "python3 -m json")
+      do: [:check |
+        report := check run
+        found := (self told: report) select: [:each |
+          {group, _, _, _} := each
+          group =:= "programs"
+        ]
+        self deny: report isOk
+        self
+          assert: found
+          equals: #(
+            {"programs", "./ready", #ok, "ok"},
+            {"programs", "factory-no-such-tool", #missing, "not found"},
+            {"programs", "python3 -m factory_no_module", #missing, "not found"},
+            {"programs", "python3 -m json", #ok, "ok"}
+          )
+        steps := report asJson at: "steps"
+        self
+          assert: steps first
+          equals: "add factory-no-such-tool to the setup commands, or install it for the service"
+      ]
+
+  testASetupCommandThatFails =>
+    self
+      with: #("echo fine", "echo it is broken; exit 3")
+      commands: #()
+      do: [:check |
+        report := check run
+        #(copy) := report items
+        self deny: report isOk
+        self assert: (copy says matchesRegex: "failed after \\d+ s")
+        self assert: (report problem includesSubstring: "setup command 2 of 2 failed (exit 3)")
+        self assert: (report problem includesSubstring: "it is broken")
+        self deny: (File isDirectory: "{check settings workspacesDir}/environment-check")
+      ]
+
+  /// What a check that was cut off has left isn't taken for a new one.
+  testWhatIsLeftOfAnEarlierOneIsDeleted =>
+    self
+      with: #("test ! -e old")
+      commands: #()
+      do: [:check |
+        root := check settings workspacesDir
+        File mkdirAll: "{root}/environment-check"
+        File mkdirAll: "{root}/.ready"
+        File writeAll: "{root}/environment-check/old" contents: ""
+        File writeAll: "{root}/.ready/environment-check" contents: "ready"
+        report := check run
+        self assert: report problem equals: nil
+      ]
+
+  testWhatTheRepositoryNamesIsAHint =>
+    self
+      with: #("true")
+      commands: #()
+      do: [:check |
+        hints := check run items select: [:i | i group =:= "hints"]
+        self
+          assert: (hints collect: [:i | {i name, i use, i state}])
+          equals: #({"make all", "in AGENTS.md", #ok}, {"tox", "in the CI", #ok})
+        self
+          assert: (hints last detail)
+          equals: "The CI runs tox. It isn't in the environment, and no agent may run it."
+      ]
+
+  testTheMarkChangesWithTheSetupOnly =>
+    marks := #({#("a"), #()}, {#("a"), #("cat")}, {#("b"), #()}) collect: [:each |
+      {setup, commands} := each
+      self with: setup commands: commands do: [:check | check mark]
+    ]
+    #(one, same, other) := marks
+    self assert: one equals: same
+    self deny: one =:= other
