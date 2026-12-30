@@ -175,19 +175,47 @@ for it. The exit checks come after that.
 
 ### What the pull request has to have
 
-`waitFor` names one or more of these. All three together are what the pages call *green*.
+`waitFor` names one or more of these. The first three together are what the pages call *green*.
 
 | `waitFor` | What has to be so |
 |---|---|
 | `pipeline` | the required checks have passed, or all of them if none is required |
 | `review` | no review asks for changes, and no thread is open |
 | `no-conflict` | the branch is not in conflict with its target |
+| `host-approvals` | the approvals are there that GitHub or GitLab wants before a merge |
+| `host-rules` | nothing else is in the way that GitHub or GitLab names, such as a locked file or a wrong title |
 
 What isn't named isn't looked at, and no agent hears of it. If the pull request has no check at all because of a conflict, that counts as a failed
-`pipeline`. Only with all three does Willow also wait for what else the host wants before a merge, such as an approval on GitLab.
+`pipeline`. An entry with the first three and neither of the last two also waits for what else GitLab wants before a merge, such as an approval.
 
 If something is wrong, the task goes to `otherwise`, and the agent there gets what was found. After the third time in a row, or when `timeout` is over, the
 task needs you.
+
+#### One after the other
+
+A stage can have several entries with `waitFor`, each with its own `otherwise` and `timeout`:
+
+```yaml
+        exitChecks:
+          - waitFor: [pipeline, no-conflict]
+            otherwise: build
+            updateBranch: just build
+          - waitFor: review
+            otherwise: build
+            timeout: 12h
+          - waitFor: [host-approvals, host-rules]
+            timeout: 72h
+```
+
+- **The order** is that of the file. An entry is looked at once those before it are right, so here nobody is asked for an approval before the
+  review is through. After each push it begins with the first one again.
+- **What is missing** is on the task's page and in `willow status`. A missing approval shows with its number, such as *1 of 2 approvals are there*, and the task needs you.
+- **Approvals are counted by the host,** by its own rules: who may approve, and whether a push takes an approval away. The author often may not. On GitHub the
+  number is only shown if a ruleset has it; with the older branch protection it says *an approval is missing*. These are not the
+  [`approvals`](#approvals) of the definition, which Willow asks for itself.
+- **`timeout`** of an entry is added to those of the entries before it, 24 hours each if there is none. Time that one didn't need is left for the next.
+- Each condition can be in one entry only, and one entry can have `updateBranch`. If the host only wants an up-to-date branch, Willow merges before the first
+  entry with `host-approvals` or `host-rules`.
 
 #### When the main branch has moved on
 

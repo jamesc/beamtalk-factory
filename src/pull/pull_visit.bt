@@ -23,6 +23,11 @@
 /// `updateBranch`. If the host only wants an up-to-date branch, it waits until all else is green:
 /// each merge begins the pipeline anew.
 ///
+/// **Several entries with `waitFor`** are looked at in turn, see `PullCriterion`: what is wrong
+/// with the first one that isn't right yet is the answer. Approvals and the host's rules are asked
+/// about only if an entry names them. An up-to-date branch comes before both, since a push can take
+/// an approval away.
+///
 /// **What it writes.** Nothing, except what `PushPermission rerun` and `resolve` allow, and that
 /// only with `mayWrite`.
 typed Value subclass: PullVisit
@@ -43,8 +48,11 @@ typed Value subclass: PullVisit
   field: handsOver :: Boolean = true
   /// What comes next if it is not green; see `AwaitPull`.
   field: next :: String = ""
-  /// Which of `PullRequestCheck conditions` count.
+  /// Which of `PullRequestCheck all` count, and if the stage has several entries, those.
   field: waitFor :: List(String) = PullRequestCheck conditions
+  field: criteria :: List(PullCriterion) = #()
+  /// Whether it looks for one of several entries.
+  field: isPart :: Boolean = false
   /// Whether the service may merge the target branch by itself, and the last such merge that it
   /// could not do, or nil. That counts until the host sees nothing to merge any more.
   field: mayUpdate :: Boolean = false
@@ -98,7 +106,7 @@ typed Value subclass: PullVisit
     ]
     isUpToDate := found conflict =:= #no and: [found isBehind not]
     {
-      here judgeOpen: found isOurs: isOurs token: token,
+      here judgeAll: found isOurs: isOurs token: token,
       isUpToDate ifTrue: [here withRefused: nil] ifFalse: [here]
     }
 
@@ -137,6 +145,52 @@ typed Value subclass: PullVisit
 
   isForAll -> Boolean =>
     PullRequestCheck conditions allSatisfy: [:c :: String | self isFor: c]
+
+  /// The first entry that isn't right yet, or that all are.
+  judgeAll: found :: PullLook isOurs: isOurs :: Boolean token: token :: String -> PullVerdict =>
+    self.criteria isEmpty ifTrue: [^self judgeOpen: found isOurs: isOurs token: token]
+    leftOut := 0
+    advice := ""
+    // The entry that has it, wherever it stands: what comes of it goes by its `otherwise`.
+    updating := (1 to: self.criteria size)
+      detect: [:n | (self.criteria at: n) hasUpdate]
+      ifNone: [0]
+    1
+      to: self.criteria size
+      do: [:n |
+        one := self.criteria at: n
+        (one isForHost and: [self isToUpdate: found]) ifTrue: [^self behind: found at: updating]
+        here := self withIsPart: true
+          |> withWaitFor: one waitFor
+          |> withNext: one next
+          |> withMayUpdate: (self.mayUpdate and: [one hasUpdate])
+        verdict := here judgeOpen: found isOurs: isOurs token: token
+        verdict result =:= #green ifFalse: [^self number: verdict as: n]
+        leftOut := leftOut + verdict leftOut
+        advice isEmpty ifTrue: [advice := verdict advice]
+      ]
+    (self isToUpdate: found) ifTrue: [^self behind: found at: updating]
+    self green: "" |> withLeftOut: leftOut |> withAdvice: advice
+
+  number: verdict :: PullVerdict as: n :: Integer -> PullVerdict =>
+    update := verdict update match: [
+      u :: PullUpdate -> u withCriterion: n;
+      _ -> nil
+    ]
+    verdict withCriterion: n |> withUpdate: update
+
+  /// Whether an up-to-date branch is all that the service has to do.
+  isToUpdate: found :: PullLook -> Boolean =>
+    found isBehind and: [(self isFor: "no-conflict") and: [self updates]]
+
+  behind: found :: PullLook at: n :: Integer -> PullVerdict =>
+    self number: (self behind: found) as: n
+
+  green: more :: String -> PullVerdict =>
+    PullVerdict new: #{
+      #result => #green,
+      #why => "{self.pull url} is green{self whatWasSeen}{more}"
+    }
 
   judgeOpen: found :: PullLook isOurs: isOurs :: Boolean token: token :: String -> PullVerdict =>
     hasPipeline := self isFor: "pipeline"
@@ -178,17 +232,12 @@ typed Value subclass: PullVisit
       |> take: PullVisit maxThreads
     (failed isEmpty and: [threads isEmpty and: [reviews isEmpty]]) ifTrue: [
       left := self leftOf: heard at: found commit token: token
-      (left isNil and: [found isBehind and: [(self isFor: "no-conflict") and: [self updates]]])
+      (left isNil and: [self.isPart not and: [self isToUpdate: found]])
         ifTrue: [^self behind: found]
-      (left isNil and: [self isForAll and: [found holds isNotEmpty]])
-        ifTrue: [^self waiting: (self holdsOf: found) |> withLeftOut: leftOut |> withAdvice: advice]
+      still := left isNil ifTrue: [self hostWants: found token: token] ifFalse: [nil]
+      still isNil ifFalse: [^still withLeftOut: leftOut |> withAdvice: advice]
       left isNil ifTrue: [
-        ^PullVerdict new: #{
-          #result => #green,
-          #why => "{self.pull url} is green{self whatWasSeen}{self withoutReviewOf: late}",
-          #leftOut => leftOut,
-          #advice => advice
-        }
+        ^self green: (self withoutReviewOf: late) |> withLeftOut: leftOut |> withAdvice: advice
       ]
       ^self waiting: left what |> withTurn: left |> withLeftOut: leftOut |> withAdvice: advice
     ]
@@ -223,6 +272,40 @@ typed Value subclass: PullVisit
         #handed => given
       }
 
+  /// What is still missing by the rules of the host, or nil. If no entry names them, that counts
+  /// for one with all of `PullRequestCheck conditions`, as far as the look has it.
+  hostWants: found :: PullLook token: token :: String -> PullVerdict | Nil =>
+    wantsApprovals := self isFor: "host-approvals"
+    wantsRules := self isFor: "host-rules"
+    (wantsApprovals or: [wantsRules]) ifFalse: [
+      (self.isPart not and: [self isForAll and: [found holds isNotEmpty]]) ifFalse: [^nil]
+      ^self waiting: (self holdsOf: found)
+    ]
+    wants := (self.push forge wantsOf: self.pull url token: token) unwrap
+    word := self.push forge terms pull
+    (wantsApprovals and: [wants lacksApproval]) ifTrue: [
+      turn := PullTurn
+        what: "somebody still has to approve the {word} on {self title}"
+        places: #(self.pull url)
+      ^self waiting: wants approvals |> withTurn: turn
+    ]
+    (wantsRules and: [wants rules isNotEmpty]) ifFalse: [^nil]
+    text := self.refused match: [
+      update :: PullUpdate ->
+        found isBehind
+          ifTrue: ["{wants text}. The service can't merge {update base} into it: {update why}"]
+          ifFalse: [wants text];
+      _ -> wants text
+    ]
+    turn := wants isForPerson
+      ifFalse: [nil]
+      ifTrue: [
+        PullTurn
+          what: "{self title} still wants something before the merge that only a person can do"
+          places: #(self.pull url)
+      ]
+    self waiting: text |> withTurn: turn
+
   /// How far the checks are, as sentences after another one. The required ones alone may look as
   /// if nothing went on, since one of them often comes after all the others.
   progressOf: found :: PullLook -> String =>
@@ -244,8 +327,14 @@ typed Value subclass: PullVisit
   /// What a person has to know if not everything was looked at.
   whatWasSeen -> String =>
     self isForAll ifTrue: [^""]
-    words := #{"pipeline" => "its pipeline", "review" => "its review", "no-conflict" => "conflicts"}
-    seen := PullRequestCheck conditions select: [:c :: String | self isFor: c]
+    words := #{
+      "pipeline" => "its pipeline",
+      "review" => "its review",
+      "no-conflict" => "conflicts",
+      "host-approvals" => "its approvals",
+      "host-rules" => "the rules of {self title}"
+    }
+    seen := PullRequestCheck all select: [:c :: String | self isFor: c]
     " (only {(seen collect: [:c :: String | words at: c]) join: " and "} looked at)"
 
   waiting: why :: String -> PullVerdict =>
@@ -313,12 +402,15 @@ typed Value subclass: PullVisit
   /// The entry with which the operator can add `bots`. No more than a few, and none whose name
   /// could be anything but a login.
   adviceFor: bots :: List(String) -> String =>
-    names := bots
+    all := bots
       select: [:login :: String | login matchesRegex: "^[A-Za-z0-9][A-Za-z0-9_.-]*\\[bot\\]\\z"]
-      |> take: 3
-    names isEmpty ifTrue: [^""]
-    all := (self.push permission bots ++ names) collect: [:login :: String | """{login}"""]
-    "To pass on what {names join: ", "} writes, put `bots: [{all join: ", "}]` into the entry of {self.push repository} under `push` in the permissions file, and restart the service"
+    all isEmpty ifTrue: [^""]
+    names := all take: 3
+    more := all size > 3
+      ifTrue: [". Bots besides these that are left out: {all size - 3}"]
+      ifFalse: [""]
+    listed := (self.push permission bots ++ names) collect: [:login :: String | """{login}"""]
+    "To pass on the comments of {names join: ", "}, put `bots: [{listed join: ", "}]` into the entry of {self.push repository} under `push` in the permissions file, and restart the service{more}"
 
   /// Those that the operator lists whose review is under way. People take the time that they need.
   lateIn: talk :: PullTalk -> List(String) =>

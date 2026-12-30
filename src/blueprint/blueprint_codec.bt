@@ -70,6 +70,26 @@ typed Object subclass: BlueprintCodec
       in: data
       through: #("stages", "scope", "pullRequestCheck", "result", "verdicts")
 
+  /// Whether a stage waits for things at the pull request in turn, or for what only the host's own
+  /// rules say.
+  class hasCriteria: data :: JsonValue -> Boolean =>
+    data match: [
+      d :: Dictionary -> [
+        waits := (d at: "waitFor" ifAbsent: [nil]) match: [
+          l :: List -> l;
+          _ -> #()
+        ]
+        (d includesKey: "steps") or: [
+          (#("host-approvals", "host-rules") anySatisfy: [:c | waits includes: c]) or: [
+            #("stages", "scope", "pullRequestCheck", "result", "verdicts")
+              anySatisfy: [:key | self hasCriteria: (d at: key ifAbsent: [nil])]
+          ]
+        ]
+      ] value;
+      l :: List -> l anySatisfy: [:each :: JsonValue | self hasCriteria: each];
+      _ -> false
+    ]
+
   /// `scope` as a new task gets it: what the service does by itself is in it as stages and gates.
   class encodeNew: scope :: Scope -> Dictionary =>
     self encode: (IssueSteps into: (Approvals into: scope))
@@ -166,6 +186,11 @@ typed Object subclass: BlueprintCodec
     pull updateBranch match: [
       update :: ExitCheck -> base := base at: "updateBranch" put: (self encodeCheck: update);
       _ -> nil
+    ]
+    pull steps isEmpty ifFalse: [
+      base := base
+        at: "steps"
+        put: (pull steps collect: [:s :: PullRequestCheck | self encodePullCheck: s])
     ]
     way := pull whenMerged
     way isNil ifTrue: [base] ifFalse: [base at: "whenMerged" put: way]
@@ -347,15 +372,27 @@ typed Object subclass: BlueprintCodec
       otherwise: (self optional: "otherwise" in: d)
       timeoutMs: (self limitIn: d)
       whenMerged: (self optional: "whenMerged" in: d)
-    check := (d includesKey: "updateBranch")
+    own := (d includesKey: "updateBranch")
       ifTrue: [base withUpdateBranch: (self checkFrom: (d at: "updateBranch"))]
       ifFalse: [base]
+    check := (d includesKey: "steps")
+      ifTrue: [own withSteps: (self stepsFrom: (self list: "steps" in: d))]
+      ifFalse: [own]
     (d includesKey: "waitFor") ifFalse: [^check]
     waits := self list: "waitFor" in: d
-    known := PullRequestCheck conditions select: [:c :: String | waits includes: c]
+    known := PullRequestCheck all select: [:c :: String | waits includes: c]
     (waits isEmpty or: [known size < waits size])
       ifTrue: [self fail: "what a stage waits for is empty, unknown or there twice"]
     check withWaitFor: known
+
+  /// Each condition is in one of them only, and one may have the update.
+  class stepsFrom: all :: List(JsonValue) -> List(PullRequestCheck) =>
+    steps := all collect: [:s :: JsonValue | self pullCheckFrom: s]
+    waits := steps flatMap: [:s :: PullRequestCheck | s waitFor]
+    updates := steps select: [:s :: PullRequestCheck | s updateBranch notNil]
+    (waits unique size < waits size or: [updates size > 1])
+      ifTrue: [self fail: "two steps wait for the same or both update the branch"]
+    steps
 
   class mainCheckFrom: data :: JsonValue -> MainPipelineCheck =>
     d := self map: data

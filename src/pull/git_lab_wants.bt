@@ -1,0 +1,75 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabWants — what GitLab still wants before it lets a merge request be merged; see `HostWants`.
+///
+/// GraphQL has all that is missing, in a field that GitLab calls an experiment. If a server doesn't
+/// have it, `detailed_merge_status` names one thing at a time.
+///
+/// The number of approvals is GitLab's: whose approval counts by its rules is already in
+/// `approvals_left`.
+typed Value subclass: GitLabWants
+  field: api :: ForgeApi
+  /// The same server's GraphQL.
+  field: graph :: ForgeApi
+  field: token :: String
+  /// The whole path of the project, the number of the merge request there, and its path in the API.
+  field: repository :: String
+  field: number :: String
+  field: path :: String
+
+  class question -> String =>
+    "query($path: ID!, $iid: String!) \{ project(fullPath: $path) \{ mergeRequest(iid: $iid) \{ mergeabilityChecks \{ identifier status } } } }"
+
+  look -> HostWants =>
+    reader := ForgeReader api: self.api token: self.token
+    {mr, _} := (reader read: self.path seen: SeenAnswers new) unwrap
+    {needed, left} := self approvalsBy: reader
+    named := self namedIn: mr
+    lacks := left match: [
+      n :: Integer -> n > 0;
+      _ -> named includes: "not_approved"
+    ]
+    given := needed match: [
+      n :: Integer -> n - (left ifNil: [0]) max: 0;
+      _ -> 0
+    ]
+    hold := GitLabHold reader: reader path: self.path
+    others := named reject: [:name :: String | name =:= "not_approved"]
+    HostWants new: #{
+      #lacksApproval => lacks,
+      #needed => needed,
+      #given => given,
+      #rules => (others collect: [:name :: String | hold ruleFor: name])
+    }
+
+  /// `{how many it takes, how many are missing}`, each nil if GitLab doesn't tell this token.
+  approvalsBy: reader :: ForgeReader -> Tuple(Integer | Nil, Integer | Nil) =>
+    (reader read: "{self.path}/approvals" seen: SeenAnswers new) match: [
+      Result ok: {
+        #{"approvals_required" => n :: Integer, "approvals_left" => left :: Integer},
+        _
+      } -> {n, left};
+      Result ok: _ -> {nil, nil};
+      Result error: e -> e kind =:= #argument_error ifTrue: [{nil, nil}] ifFalse: [e signal]
+    ]
+
+  /// What is missing, by the names of `detailed_merge_status`.
+  namedIn: mr :: JsonValue -> List(String) =>
+    status := ForgeJson text: "detailed_merge_status" in: mr
+    one := (#("", "mergeable", "not_open") includes: status) ifTrue: [#()] ifFalse: [#(status)]
+    asked := self.graph
+      query: GitLabWants question
+      with: #{"path" => self.repository, "iid" => self.number}
+      token: self.token
+    asked match: [
+      Result error: e -> e kind =:= #argument_error ifTrue: [one] ifFalse: [e signal];
+      Result ok: data -> [
+        checks := ForgeJson listAt: #("project", "mergeRequest", "mergeabilityChecks") in: data
+        open := checks select: [:c :: JsonValue |
+          #("FAILED", "CHECKING") includes: (ForgeJson text: "status" in: c)
+        ]
+          |> collect: [:c :: JsonValue | (ForgeJson text: "identifier" in: c) lowercase]
+        (open ++ one) unique
+      ] value
+    ]
