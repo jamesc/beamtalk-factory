@@ -74,15 +74,9 @@ The rules have to hold even if the agent obeys an order that stands in an issue 
 
 ### How Willow tells your yes from the agent's
 
-**Today it can't.** Tried with a real service and a stand-in for the agent program: a small script answered three gates.
-
-| The script sent the answer to | Recorded as |
-|---|---|
-| port 8630, nothing added | a user of the JSON API |
-| port 8630, calling itself `willow` | a user of willow |
-| port 8631, with a made-up Tailscale header | `ann@example.com` |
-
-On another device nobody can make up the header, but a program on your laptop has your login anyway.
+**Today it can't.** Tried with a real service and a stand-in for the agent program: a small script answered three gates. Port 8630 took the answers without asking who sent them, and
+recorded *a user of willow* because the script called itself `willow`. On port 8631 it made up the Tailscale header, and was recorded as `ann@example.com`. On another device nobody can
+make up the header, but a program on your laptop has your login anyway.
 
 **A passkey closes this.** The browser signs only after your fingerprint, face or PIN, and Willow checks the signature. Once one is registered, **every** POST needs it, except for the proposal
 itself and a short list of requests that change nothing, such as `check`. `willow start` and
@@ -138,17 +132,13 @@ handles free slots, order, retries and pipelines. Labels, sizes, areas and the t
 
 ## What the API lacks
 
-It has the data for step 1. What is new since a time can be asked only task by task, which is slower.
+It has the data for step 1. What is new since a time can be asked only task by task, which is slower. Missing are:
 
-| Missing | Step |
-|---|---|
-| A tool server: nothing in Willow speaks MCP. A text for the form: `/issues?new=1` takes none (tried) | 1 |
-| Proposals, and "drafted by an agent" in the records, which have only `who` and `through` | 2 |
-| Creating an issue: `Linear` changes and comments on issues, and creates none | 2 |
-| The checksum of an issue at your yes. `IssueText sum` exists and is recorded when a stage begins | 2 |
-| A task that can't skip its plan, whatever the conditions say | 2, BT-7475 |
-| Any proof of who asks | 3 |
-| An agent run outside a task, with its own count of tokens | 4 |
+- **Step 1:** a tool server, as nothing in Willow speaks MCP, and a text for the form: `/issues?new=1` takes none (tried).
+- **Step 2:** proposals; "drafted by an agent" in the records, which have only `who` and `through`; creating an issue, as `Linear` only changes and comments; the checksum of an issue at your
+  yes (one is recorded when a stage begins); a task that can't skip its plan.
+- **Step 3:** any proof of who asks.
+- **Step 4:** an agent that runs outside a task, with its own count of tokens.
 
 ## What it needs from others
 
