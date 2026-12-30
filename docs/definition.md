@@ -350,6 +350,7 @@ work goes back as often as needed before the next stage looks at it, and a revie
 - **The way on:** nobody chooses it. Each entry needs an `otherwise`, and `to` needs exactly one other way, for when all is green.
 - **A failed check** sends the work back 10 minutes after it was first seen, or sooner if all checks are over. So two failures that come close together cost one round.
   The agent also hears which checks had no result yet. In a stage with an agent, Willow waits until all checks are over.
+  If the service restarts meanwhile, the 10 minutes begin again.
 - **The third time in a row** without green the task waits for you, as in any other stage.
 - **An instruction** that you give meanwhile goes to the next agent.
 - The stage has no gates, approvals, results or other checks.
