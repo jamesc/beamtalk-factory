@@ -164,6 +164,13 @@ typed Value subclass: BlueprintWalk
   /// question was asked since; see `MergeQuestion`.
   field: merge :: MergeQuestion | Nil = nil
   field: mergeYes :: MergeQuestion | Nil = nil
+  /// What a merge without a yes goes by: the reviewed commits, the files that a person has said yes
+  /// to before a push, whether somebody has said no to a merge, and what the service has decided to
+  /// merge last. See `UnaskedMerge`.
+  field: reviewed :: ReviewedCommits = ReviewedCommits new
+  field: allowedFiles :: List(String) = #()
+  field: mergeRefused :: Boolean = false
+  field: mergeDecided :: MergeQuestion | Nil = nil
 
   /// The commits that a person has allowed to be pushed.
   field: approved :: List(String) = #()
@@ -229,6 +236,7 @@ typed Value subclass: BlueprintWalk
   applying: event :: JournalEvent -> BlueprintWalk =>
     self withPasses: (self passes applying: event)
       |> withAccepted: (self accepted applying: event)
+      |> withReviewed: (self reviewedAfter: event)
       |> folding: event
 
   folding: event :: JournalEvent -> BlueprintWalk =>
@@ -258,6 +266,7 @@ typed Value subclass: BlueprintWalk
             )
           ]
           ifFalse: [self foreign];
+      #MergeDecided -> self withMergeDecided: (MergeQuestion fromData: d);
       #PullRequestReady ->
         self hasDoneWork
           ifTrue: [self withPull: (self pull ready: (d at: "pullRequest") at: event timestamp)]
@@ -519,6 +528,56 @@ typed Value subclass: BlueprintWalk
   placedBy: review :: ResultReview -> BlueprintWalk =>
     review step =:= #mend ifTrue: [self withPlace: #mending] ifFalse: [self withPlace: #worked]
 
+  /// The foreman's word about a stage that returns findings. That of the service comes before it
+  /// and says nothing about the commits.
+  reviewedAfter: event :: JournalEvent -> ReviewedCommits =>
+    d := event data
+    event kind match: [
+      #InstructionGiven -> ReviewedCommits new;
+      #WentBack -> ReviewedCommits new;
+      #PullRequestUpdated -> [
+        url := d at: "pullRequest"
+        before := self pull pulls detect: [:p :: PushedPull | p url =:= url] ifNone: [nil]
+        before isNil
+          ifTrue: [self reviewed]
+          ifFalse: [self reviewed merged: before commit into: "{d at: "commit"}"]
+      ] value;
+      #ResultChecked -> [
+        found := CheckedResult from: event
+        name := "{d at: "stage"}"
+        form := (self graph stageNamed: name) match: [
+          s :: Stage -> ResultWays formOf: s;
+          _ -> nil
+        ]
+        (found by =:= #service or: [form isNil or: [form gives =/= #findings]])
+          ifTrue: [^self reviewed]
+        said := "{d at: "verdict" ifAbsent: [""]}"
+        isFine := form verdicts
+          anySatisfy: [:v :: ResultVerdict | v name =:= said and: [v returnsFindings not]]
+        self reviewed
+          by: name
+          of: found commits values asList
+          isClean: (isFine and: [found decision =:= #accept])
+      ] value;
+      _ -> self reviewed
+    ]
+
+  /// What the merge in the stage where the task is now depends on, if nobody says yes to it.
+  mergeTrust: pull :: PushedPull -> MergeTrust =>
+    scope := (self.blueprint scopeOf: self stageName) ifNil: [self.blueprint]
+    why := self mergeRefused
+      ifTrue: ["a person has said no to a merge of this task before"]
+      ifFalse: [
+        (MergeTrust asksFrom: pull stage to: self stageName in: scope)
+          ifTrue: ["the definition has an approval before the merge"]
+          ifFalse: [""]
+      ]
+    MergeTrust new: #{
+      #why => why,
+      #reviewers => (self reviewed stagesOf: pull commit),
+      #allowed => self allowedFiles ++ self planned
+    }
+
   completed: name :: String outputs: outputs :: Dictionary -> BlueprintWalk =>
     (self graph stageNamed: name) isNil ifTrue: [^self foreign]
     text := (outputs at: "text" ifAbsent: [nil]) match: [
@@ -634,14 +693,20 @@ typed Value subclass: BlueprintWalk
     asked := self push
     (self.place =:= #asking and: [asked isNil]) ifTrue: [
       given := self merge isNil ifTrue: [nil] ifFalse: [self merge withAnswer: answer]
-      return := self withPlace: #working |> withMerge: given
+      isNo := given notNil and: [given isApproved not]
+      return := self withPlace: #working
+        |> withMerge: given
+        |> withMergeRefused: (self mergeRefused or: [isNo])
       ^return withMergeYes: ((given notNil and: [given isApproved]) ifTrue: [given] ifFalse: [nil])
     ]
     (self.place =:= #asking and: [asked notNil]) ifTrue: [
       given := asked withAnswer: answer
       here := self withPlace: #working |> withPush: given
       ^given isApproved
-        ifTrue: [here withApproved: (self approved add: asked commit)]
+        ifTrue: [
+          here withApproved: (self approved add: asked commit)
+            |> withAllowedFiles: (self allowedFiles ++ asked askedFor) unique
+        ]
         ifFalse: [here]
     ]
     self.place =:= #judging ifTrue: [
