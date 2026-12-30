@@ -6,8 +6,8 @@
 type ReportStep = #opened | #stepped | #over
 
 /// What the backend is asked for, or `#none`: to open the session, to begin a turn, for its next
-/// event, or for its report.
-type AttemptStep = #none | #session | #turn | #step | ReportStep
+/// event, for its report, or whether it takes a message during the turn.
+type AttemptStep = #none | #session | #turn | #step | #takes | ReportStep
 
 /// RunAttempt — does the work of one try at a run.
 ///
@@ -29,6 +29,10 @@ type AttemptStep = #none | #session | #turn | #step | ReportStep
 /// What the agent does goes to the run as an `AgentActivity`, for looking on. However much
 /// that is, it is masked and sent at most every `tellEveryMs`, and only the last of it.
 /// Until then it is with the secrets, since it may hold one.
+///
+/// While the agent works, the run can hand over a message for it (`steer:key:turn:`). That goes
+/// beside the calls that pump the turn. The backend says when the agent has read it, and
+/// ends no turn before that.
 ///
 /// Nothing here raises: an uncaught error would be logged by OTP unmasked.
 /// Secret values are kept in a private table, never in a state slot, so they
@@ -332,6 +336,8 @@ typed Server subclass: RunAttempt
       {#notes, notes} -> [^self noteSteps: notes] value;
       #tellActivity -> [^self tellActivity] value;
       {#servers, report} -> [^self noteServers: report] value;
+      {#steer, turn, key, text} -> [^self steer: text key: key turn: turn] value;
+      {#read, id} -> [^self noteRead: id] value;
       _ -> nil
     ]
     // Only for an attempt that an earlier build started: the answers come here.
@@ -784,6 +790,7 @@ typed Server subclass: RunAttempt
       #session -> self onSession: answer;
       #turn -> self onTurnSent: answer;
       #step -> self onStep: answer;
+      #takes -> self onTakes: answer;
       #over -> self onReport: answer;
       #opened -> self after: #opened report: (self reportIn: answer);
       #stepped -> self after: #stepped report: (self reportIn: answer);
@@ -821,7 +828,7 @@ typed Server subclass: RunAttempt
     (self accepts: report sessionId) ifFalse: [^nil]
     step matchExhaustive: [
       #opened -> self tell: {#ready, self, self.sessionId};
-      #stepped -> self step;
+      #stepped -> self lookThenStep;
       #over -> self turnDone: report
     ]
     nil
@@ -894,6 +901,8 @@ typed Server subclass: RunAttempt
   turn: turn :: RunTurn -> Nil =>
     self.turnNumber := turn number
     self.said := nil
+    self.secrets at: #takes put: false
+    self.secrets at: #steered put: #{}
     self noteSteps: #(#newTurn)
     self keepPrompt: turn prompt
     self.choices := turn choices
@@ -913,6 +922,13 @@ typed Server subclass: RunAttempt
   /// Reads the next backend event; nil means the turn is still going.
   step -> Nil => self ask: #streamStep with: #() then: #step
 
+  /// Asks first whether the backend takes a message during the turn, until it says so: some only
+  /// know once the turn is under way.
+  lookThenStep -> Nil =>
+    (self takes or: [self canTake not])
+      ifTrue: [self step]
+      ifFalse: [self ask: #canSteer with: #() then: #takes]
+
   onStep: answer :: Result(Object, Exception) -> Nil =>
     answer match: [
       Result error: e -> self failBackend: e doing: "running step {self.turnNumber}";
@@ -922,6 +938,81 @@ typed Server subclass: RunAttempt
         Result ok: _ -> self turnOver
       ]
     ]
+
+  // --- Messages during a turn ---
+  //
+  // As with looking on, what this needs is in the table.
+
+  /// Whether the backend has said in this turn that it takes one.
+  takes -> Boolean =>
+    (self hasField: #secrets) and: [self.secrets at: #takes ifAbsent: [false]]
+
+  /// Whether the backend can be asked that at all.
+  canTake -> Boolean =>
+    self.secrets
+      at: #canTake
+      ifAbsent: [
+        can := [self.backend respondsTo: #canSteer] on: Error do: [:_ | false]
+        self.secrets at: #canTake put: can
+        can
+      ]
+
+  onTakes: answer :: Result(Object, Exception) -> Nil =>
+    says := answer match: [
+      Result ok: said -> said =:= true;
+      Result error: _ -> false
+    ]
+    says ifTrue: [
+      self.secrets at: #takes put: true
+      self tell: {#takes, self.turnNumber}
+    ]
+    self step
+
+  /// Gives the agent `text`, unless `turn` is over. It answers no question of the backend.
+  steer: text :: String key: key :: Object turn: turn :: Integer -> Nil =>
+    (turn =:= self.turnNumber and: [self takes]) ifFalse: [^nil]
+    (self hasField: #backend) ifTrue: [
+      @expect dnu
+      (self ask: self.backend then: #steered:key:text: withArguments: #(key, text))
+        perform: #steer:
+        withArguments: #(text)
+    ]
+    nil
+
+  /// The backend has it, under an id of its own, or won't take it, as when the turn has just
+  /// ended. Then nobody says that it was read.
+  steered: answer :: Result(Object, Exception) key: key :: Object text: text :: String -> Nil =>
+    taken := answer match: [
+      Result ok: said -> said;
+      Result error: e -> Result error: e
+    ]
+    taken match: [
+      Result ok: id -> [
+        // A CLI that goes on for it lists its servers once more. By now it has had them.
+        self.hadTurn := true
+        known :: Dictionary := self.secrets at: #steered ifAbsent: [#{}]
+        self.secrets at: #steered put: (known at: id put: {key, text})
+      ] value;
+      Result error: e ->
+        self warn: "the agent didn't get a message in its step: {self maskOrWithhold: (self describe: e)}";
+      _ -> nil
+    ]
+    nil
+
+  /// The backend tells it before the end of the turn, and after it has taken the message.
+  noteRead: id :: String -> Nil =>
+    (self hasField: #secrets) ifTrue: [
+      known :: Dictionary := self.secrets at: #steered ifAbsent: [#{}]
+      (known at: id ifAbsent: [nil]) match: [
+        {key, text} -> [
+          self.secrets at: #steered put: (known removeKey: id)
+          self tell: {#read, self.turnNumber, key}
+          self keepPrompt: text
+        ] value;
+        _ -> nil
+      ]
+    ]
+    nil
 
   /// The run is about to give up on the turn. Asks the backend for its own
   /// error for that, which can say that it could not read some of the output.

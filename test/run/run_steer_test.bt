@@ -1,0 +1,244 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A `Run` whose owner has a message for the agent while that works: it gets there once, the
+/// owner hears when it was read, and nothing of it is lost with an attempt.
+NodeTestCase subclass: RunSteerTest
+  field: tmpDir = nil
+  field: owner = nil
+
+  setUp =>
+    self.tmpDir := (File absolutePath: "target/bt-test-tmp/steer-" ++ (Uuid v4) asString) unwrap
+    File mkdirAll: self.tmpDir
+    self.owner := RunStubOwner spawn
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  // --- Helpers ---
+  director: sessions => RunStubDirector spawnWith: #{#sessions => sessions}
+
+  spec: harness config: config =>
+    RunSpec new: #{
+      #runId => "r-1",
+      #worker => "foreman",
+      #harnessType => harness,
+      #root => self.tmpDir ++ "/ws",
+      #workspaceKey => "t-1",
+      #backendConfig => config,
+      #leaseGraceMs => 0,
+      #retry => (RetryPolicy new: #{#initialInterval => 10, #maximumAttempts => 3})
+    }
+
+  start: director => self start: director class: RunStubBackend
+
+  start: director class: backend =>
+    Run
+      start: (self spec: "stub" config: #{"director" => director})
+      owner: self.owner
+      registry: (BackendRegistry standard register: "stub" class: backend)
+
+  until: block => self waitUntil: block timeout: 10000
+
+  awaitTakes => self until: [self.owner steering includes: {#takes, true}]
+
+  again: ids => JournalEvent instructionPassedOn: ids stage: "s" runId: "r-1"
+
+  steer: run key: key text: text =>
+    run pid send: {#steer, key, text, self again: #(key)}
+
+  /// Everything that `run` has in its mailbox has been handled, and so has what it then sent to
+  /// its attempt.
+  settle: run =>
+    run status
+    attempt := Erlang maps get: #attempt with: (Erlang sys get_state: run pid)
+    attempt isNil ifFalse: [Erlang sys get_state: attempt pid]
+
+  finish: run =>
+    run finish
+    self.owner perform: #awaitOutcome withArguments: #() timeout: 25000
+
+  passedOn =>
+    self.owner journaled select: [:e | e kind =:= #InstructionPassedOn]
+
+  // --- While the agent works ---
+  testAMessageReachesTheAgentInItsTurn =>
+    d := self director: #(#{#turns => #({#reads, 2, #ok}), #steers => true})
+    run := self start: d
+    run turn: "one" title: "T"
+    self awaitTakes
+    self steer: run key: 7 text: "Keep it small."
+    self steer: run key: 8 text: "Really."
+    out := self finish: run
+    self assert: out status equals: #completed
+    self assert: out completedTurns equals: 1
+    self assert: d steered equals: #("Keep it small.", "Really.")
+    self assert: d prompts equals: #("one")
+    self assert: (self.owner steering take: 3) equals: #({#takes, true}, {#read, 7}, {#read, 8})
+    self assert: self passedOn equals: #()
+
+  testTheOwnerHearsThatItWasReadBeforeTheTurnIsOver =>
+    d := self director: #(#{#turns => #({#reads, 1, #ok}), #steers => true})
+    order := RunOrderOwner spawn
+    run := Run
+      start: (self spec: "stub" config: #{"director" => d})
+      owner: order
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+    run turn: "one" title: "T"
+    self until: [order seen includes: #takes]
+    self steer: run key: 7 text: "x"
+    self until: [order seen includes: #RunTurnCompleted]
+    self assert: (order seen take: 4) equals: #(#RunStarted, #takes, #read, #RunTurnCompleted)
+    run cancel
+
+  /// It says so anew for each turn, and only while that runs.
+  testEachTurnSaysWhetherItTakesOne =>
+    d := self director: #(#{#turns => #({#reads, 1, #ok}, {#reads, 1, #ok}), #steers => true})
+    run := self start: d
+    run turn: "one" title: "T"
+    self awaitTakes
+    self steer: run key: 1 text: "a"
+    self until: [self.owner turnsDone =:= 1]
+    run turn: "two" title: "T"
+    self until: [self.owner steering size =:= 3]
+    self steer: run key: 2 text: "b"
+    self
+      assert: (self finish: run) completedTurns
+      equals: 2
+    self
+      assert: (self.owner steering take: 4)
+      equals: #({#takes, true}, {#read, 1}, {#takes, true}, {#read, 2})
+
+  // --- When it can't ---
+  testAnAgentThatTakesNoneSaysNothingAndWorksOn =>
+    #(RunStubBackend, RunPlainStubBackend) do: [:backend |
+      self.owner := RunStubOwner spawn
+      d := self director: #(#{#turns => #({#emits, #(#{}, #{}, #{}), #ok})})
+      run := self start: d class: backend
+      run turn: "one" title: "T"
+      self assert: (self finish: run) status equals: #completed
+      self assert: self.owner steering equals: #({#takes, false})
+    ]
+
+  /// The backend gets it only after the end of its turn, and then takes none.
+  testOneThatComesAsTheTurnEndsIsNotReadAndNotSaidToBe =>
+    turns := #({#emits, #(#{}), #held}, #ok)
+    d := self director: #(#{#turns => turns, #steers => true})
+    run := self start: d
+    run turn: "one" title: "T"
+    self awaitTakes
+    d perform: #awaitHeld withArguments: #() timeout: 5000
+    self steer: run key: 7 text: "x"
+    self settle: run
+    d releaseStep
+    self until: [self.owner turnsDone =:= 1]
+    // and one that comes when it is over
+    self steer: run key: 8 text: "y"
+    self settle: run
+    run turn: "two" title: "T"
+    self
+      assert: (self finish: run) completedTurns
+      equals: 2
+    self
+      assert: d prompts
+      equals: #("one", "two")
+    self
+      assert: d steered
+      equals: #()
+    self
+      assert: (self.owner steering anySatisfy: [:s | s =:= {#read, 7} or: [s =:= {#read, 8}]])
+      equals: false
+
+  // --- An attempt that fails ---
+
+  /// Nobody knows what a session still has of it, so it goes along with the prompt, read or not.
+  testWhatAFailedAttemptWasGivenGoesWithThePromptAndIsJournaled =>
+    d := self director: #(
+      #{#turns => #({#reads, 1, #breaks}), #steers => true},
+      #{#turns => #(#ok), #resumes => true}
+    )
+    run := self start: d
+    run turn: "one" title: "T"
+    self awaitTakes
+    self steer: run key: 7 text: "Keep it small."
+    self until: [self.owner steering includes: {#read, 7}]
+    d perform: #awaitHeld withArguments: #() timeout: 5000
+    // This one is not read any more.
+    run pid send: {#steer, 8, "Really.", self again: #(7, 8)}
+    self settle: run
+    d releaseStep
+    out := self finish: run
+    self
+      assert: out status
+      equals: #completed
+    self
+      assert: out attempts
+      equals: 2
+    self
+      assert: d prompts
+      equals: #("one", "one\n\nKeep it small.\n\nReally.")
+    self
+      assert: (self passedOn collect: [:e | e data at: "instructions"])
+      equals: #(#(7, 8))
+    self
+      assert: (self.owner steering take: 3)
+      equals: #({#takes, true}, {#read, 7}, {#takes, false})
+
+  /// It waits for the next attempt.
+  testOneThatComesBetweenTwoAttemptsGoesWithThePrompt =>
+    d := self director: #(#{#turns => #("no luck"), #steers => true}, #{#turns => #(#ok)})
+    spec := (self spec: "stub" config: #{"director" => d})
+      withRetry: (RetryPolicy new: #{#initialInterval => 300, #maximumAttempts => 3})
+    run := Run
+      start: spec
+      owner: self.owner
+      registry: (BackendRegistry standard register: "stub" class: RunStubBackend)
+    run turn: "one" title: "T"
+    self until: [run status phase =:= #backingOff]
+    self steer: run key: 7 text: "x"
+    self assert: (self finish: run) status equals: #completed
+    self assert: d prompts equals: #("one", "one\n\nx")
+    self assert: self passedOn size equals: 1
+
+  // --- Builds before this one ---
+
+  /// The turn that is under way was made without a list for what comes meanwhile.
+  testATurnOfAnEarlierBuildTakesOne =>
+    d := self director: #(#{#turns => #({#reads, 1, #ok}), #steers => true})
+    run := self start: d
+    run turn: "one" title: "T"
+    self awaitTakes
+    OlderShape in: run without: #{#RunTurn => #(#more)}
+    self steer: run key: 7 text: "x"
+    self assert: (self finish: run) status equals: #completed
+    self assert: d steered equals: #("x")
+
+  // --- With the real backend ---
+
+  /// The script does what Claude Code does with a message that comes while a tool runs, and with
+  /// one that comes too late for that: it goes on after its answer, and lists its servers anew.
+  testClaudeCodeReadsItBetweenTwoToolCallsOrAfterItsAnswer =>
+    cli := (File absolutePath: "test/fixtures/steered_claude.sh") unwrap
+    #("TOOL", "ANSWER") do: [:when |
+      self.owner := RunStubOwner spawn
+      log := SessionLog run: "r-1" task: when in: self.tmpDir
+      spec := (self spec: "claude-code" config: #{"command" => cli}) withMcpServers: #{
+        "linear" => #{"url" => "https://mcp.example.com"}
+      }
+        |> withSessionLog: log
+      run := Run start: spec owner: self.owner
+      run turn: when title: "T"
+      self awaitTakes
+      self steer: run key: 7 text: "Keep it small."
+      out := self finish: run
+      self assert: out status equals: #completed
+      self assert: out attempts equals: 1
+      self assert: (self.owner steering take: 2) equals: #({#takes, true}, {#read, 7})
+      done := self.owner journaled detect: [:e | e kind =:= #RunTurnCompleted]
+      self assert: (done data at: "text") equals: "heard: Keep it small."
+      self until: [log isThere and: [log entries last kind =:= #ends]]
+      prompts := log entries select: [:e | e kind =:= #prompt]
+      self assert: (prompts collect: [:e | e lines]) equals: #(#(when), #("Keep it small."))
+    ]
