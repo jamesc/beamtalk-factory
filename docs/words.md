@@ -26,7 +26,7 @@ them, so that you find one from the other.
 | stage | one part of the way of a task | `stage` |
 | agent | who does a stage. One that is the service itself says so | `worker` |
 | the foreman, the agent that checks results and picks the next stage | in full where it first stands, then *foreman* | `workerRole: foreman` |
-| agent program | Claude Code or Codex | `harness`, `backend` |
+| agent program | Claude Code, Codex or GitLab Duo | `harness`, `backend` |
 | part | a stage inside another one | `blueprint` of a stage |
 | step | what an agent does between two messages to it | `turn` |
 | try | one attempt at a stage | `attempt`, `round` |
