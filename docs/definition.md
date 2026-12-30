@@ -160,6 +160,30 @@ task needs you. If one stage of an agent has results, each stage that the same t
 Willow does this itself, as a short stage such as `plan-issue` on the task's page. If Linear can't be changed, that page says so, and the task goes on. It needs the
 same [permission](../README.md#writing-to-the-tasks-issue) as a stage that writes to the issue. No agent can be named `willow` then.
 
+### Checking the issue
+
+The exit check `issue` looks whether the task's issue is complete:
+
+```yaml
+      x-willow:
+        exitChecks:
+          - issue: {labels: [type, size, area], priority: set, assignee: set}
+```
+
+`labels` wants exactly one label for each name. `priority: set` and `assignee: set` want that there is one. Leave out what you don't
+need. Whether it is the *right* size or priority no check can tell; ask that with `foremanAlsoChecks`.
+
+- **It looks before anything is written.** The issue counts as it would be with what the agent proposes. So put the check on the
+  stage whose way has `updateIssue: status-and-labels`.
+- **If something is missing**, the agent is told what, such as *no size label: S, M, L or XL*, and proposes again. The
+  third time in a row the task needs you.
+- **If only a person can change it**, the task needs you at once, and says what to do: *ENG-7 is assigned to nobody. Assign it in Linear, then try
+  again.* With an `assignee` in the permissions, Willow assigns it itself.
+- **A task without an issue** passes, and its page says so. So does an issue that is closed, or proposed as a duplicate.
+
+It needs the same [permission](../README.md#writing-to-the-tasks-issue) as writing to the issue. There you also say what a name such
+as `size` stands for in your tracker. No model is asked, and it takes about a second.
+
 ### What is looked at before a result counts
 
 `checkAs` says what Willow looks at. Then the foreman compares the result with the task, and `foremanAlsoChecks` is one more question
