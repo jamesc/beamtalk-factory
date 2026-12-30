@@ -1,0 +1,103 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// How long the stages of a task took.
+TestCase subclass: StageTimesTest
+
+  min: n => n * 60000
+
+  at: minutes put: event =>
+    event stamped: 1 task: "t-1" at: 1000 + (self min: minutes)
+
+  check: minutes =>
+    CheckResult new: #{
+      #run => "ci",
+      #directory => "app",
+      #result => #passed,
+      #ms => (self min: minutes)
+    }
+      |> eventIn: "build"
+
+  entered: stage => JournalEvent stageEntered: stage attempt: 1 mode: #inline
+
+  /// Of a task with two stages.
+  digestOf: events =>
+    notes := #("build", "verify") collect: [:name | StageNote new: #{#name => name}]
+    begun := (TaskDigest forTask: "t-1") withStory: (TaskStory new withStages: notes)
+    events inject: begun into: [:d :e | d applying: e size: 1]
+
+  recorded =>
+    ann := Asker who: "ann" through: "a test"
+    self digestOf: #(
+      self at: 0 put: (self entered: "build"),
+      self at: 90 put: (self check: 50),
+      self
+        at: 95
+        put: (JournalEvent transitionChosen: "build" to: "verify" reason: "there is no other way"),
+      self at: 95 put: (self entered: "verify"),
+      // What a person says ends nothing.
+      self at: 100 put: (JournalEvent stopAsked: "verify" by: ann),
+      self at: 105 put: (JournalEvent transitionChosen: "verify" to: "build" reason: "it is wrong"),
+      self at: 105 put: (self entered: "build"),
+      // It was stuck for half an hour of the last.
+      self at: 145 put: (self check: 10 |> afterHold: (self min: 30))
+    )
+
+  minutesOf: t =>
+    spent := t spent
+    #(t total, spent agents, spent checks, t person, spent pullRequest, t rest)
+      collect: [:ms | ms div: 60000]
+
+  rowsOf: times =>
+    times shown collect: [:t | {t stage, t runs, self minutesOf: t}]
+
+  testAStageHasAllOfItsVisits =>
+    self
+      assert: (self rowsOf: self recorded times)
+      equals: #({"build", 2, #(135, 0, 60, 30, 0, 45)}, {"verify", 1, #(10, 0, 0, 0, 0, 10)})
+    self
+      assert: (self minutesOf: self recorded times sum)
+      equals: #(145, 0, 60, 30, 0, 55)
+
+  testATaskThatIsOpenCountsUpToNow =>
+    now := 1000 + (self min: 165)
+    times := self recorded times until: now in: "build" doing: #agents
+    self assert: (self minutesOf: times stages last) equals: #(10, 0, 0, 0, 0, 10)
+    self assert: (self rowsOf: times) first equals: {"build", 2, #(155, 20, 60, 30, 0, 45)}
+
+  /// A clock that was set back, and a check that says that it took longer than there was time.
+  testNoPartIsLongerThanTheWhole =>
+    digest := self digestOf: #(
+      self at: 10 put: (self entered: "build"),
+      self at: 5 put: (self check: 3),
+      self at: 7 put: (self check: 30)
+    )
+    self assert: (self rowsOf: digest times) equals: #({"build", 1, #(2, 0, 2, 0, 0, 0)})
+
+  /// An older build let a task go on without a word on how long it was stuck.
+  testWhatNobodyRecordedIsUnknown =>
+    ann := Asker who: "ann" through: "a test"
+    digest := self digestOf: #(
+      self at: 0 put: (self entered: "build"),
+      self at: 90 put: (self entered: "build" |> retriedBy: #(ann))
+    )
+    time := digest times shown first
+    self assert: time text equals: "1 h 30 min, needed you: unknown, other waiting 1 h 30 min"
+    self assert: (time asJson at: "person") equals: nil
+
+  /// A line has room for one part.
+  testTheLongestPartIsNamed =>
+    self assert: self recorded times shown first mainNote equals: "checks 1 h"
+    self assert: (StageTime new: #{#isHoldUnknown => true}) mainNote equals: "needed you: unknown"
+    self assert: StageTime new mainNote equals: ""
+    waited := SpentTime new: #{#checks => 60000, #pullRequest => 120000}
+    self assert: (StageTime new: #{#spent => waited}) mainNote equals: "pull request 2 min"
+
+  testHowATimeIsWritten =>
+    self
+      assert: self recorded times shown first text
+      equals: "2 h 15 min, checks 1 h, needed you 30 min"
+    #({30000, "under 1 min"}, {3600000, "1 h"}, {187200000, "2 days 4 h"}) do: [:pair |
+      {ms, text} := pair
+      self assert: (StageTime textOf: ms) equals: text
+    ]
