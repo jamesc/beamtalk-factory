@@ -442,11 +442,11 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   `result` format 12. Files of tasks whose stages wait for a part of the pull request only have format 16, those with
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, and with `startTask` format 19. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
-  records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
+  records of format 6 (and 20 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. What the issues of a task are about is in records of format 15. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|1[0-9])' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|1[0-9]|20)' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task stops and needs you: look at the file, then
@@ -643,7 +643,7 @@ willow answer 1 "yes, but only the first one"
 willow cancel 1                     # stop it for good; it stays to look at
 willow retry 1                      # stuck: try again; paused: continue
 willow seen 1                       # a failed task: take it off the inbox
-willow tell 1 "keep the old column"       # its agents get this from their next step on
+willow tell 1 "keep the old column"       # its agents get this, also while they work
 willow ask 1 "what is left to do?"        # an agent of its own answers from the task's full log
 willow stop 1                       # pause it after its current stage; with --now at once
 willow back 1 build "the dates are wrong"   # a stuck or paused task: do this stage again
@@ -841,18 +841,22 @@ willow tell 18 "Keep the old column."
 It is recorded at once, word for word, with who said it and through what. The command says from when it counts, and
 the task's page whether it still waits or which stages' agents have it:
 
-- **The next step that does a stage's work gets it, and so does every one after that.** A step that is under
-  way isn't cut off. When it is over, the same agent gets one more turn for what you said, before the
-  stage's checks and what comes after. A stage that holds other stages, or that pushes, has no
+- **An agent at work reads it between two of its tool calls,** if its agent program can do that. Claude Code can. It goes
+  on with its step, and you wait for nothing.
+- **Codex and GitLab Duo take nothing while they work.** Then, and also if the step ends before the agent has read it,
+  the same agent gets one more turn for what you said, before the
+  stage's checks and what comes after. It gets it in one of the two ways and never in both.
+- **Every later step that does a stage's work gets it too.** No step is cut off for it. A stage that holds other stages, or that pushes, has no
   agent for that; there the next stage gets it. If no stage follows, no agent does.
-- **All that waits goes along in one step**, so ten instructions while an agent works are one more step and not ten. That step
+- **All that waits goes along in one step**, so ten instructions while Codex works are one more step and not ten. That step
   has the time limit of any other, and takes no place of its own in `FACTORY_MAX_RUNS`.
 - **It is no answer at a gate**, whatever it says. The question stays open, also the one before a push. The agent that
   chooses how the work continues doesn't get it either, so "skip the review" doesn't change the way.
 - **It gives no permission.** What an agent may do is only in your permissions file.
 - **A stuck or paused task stays stuck or paused** until you continue it.
-- **Each time that an agent gets it is in the full log**, before it is sent. After a crash in the middle of a step that step is
-  sent again, and then there are two such records.
+- **Each time that an agent gets it is in the full log**, before it is sent, and for one that reaches an agent at work also when that
+  has read it. After a crash in the middle of a step that step is
+  sent again with all that you said, and then there are two such records.
 
 One instruction can have 32 KiB, and all of a task 64 KiB. The full log keeps them unmasked, so don't put a
 secret in one. As with answers at a gate, a program that runs under your account can send one too.
