@@ -431,7 +431,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   with the same variables. Open tasks continue. One that was stuck in between needs a
   retry.
 - **Going back to an older build.** One from before [`keys` and `reads`](#what-the-definition-may-use) doesn't start with these
-  in the permissions file: take them out first. Files of tasks with a blueprint have format 2.
+  in the permissions file: take them out first. One from before `keys` with a colon needs them as a list. Files of tasks with a blueprint have format 2.
   A build from before blueprints doesn't start with one in the full log
   directory: finish or cancel those tasks, and move their files away first. Files of
   tasks that wait or have waited for others have format 3, and the same goes for those
@@ -1461,8 +1461,11 @@ has them. Look through them before you add them. The file is read when the servi
 
 - **`keys`** is for each name of a variable in the definition: under `secrets`, for the login of an agent program, for a runner or a webhook, as
   `${NAME}` in `mcpServers`, and in `allowedEnvVars` of a hook in a skill or a plugin. That includes `CLAUDE_CODE_OAUTH_TOKEN`, which Claude Code has
-  without a word in the definition: list it only if the definition names it. Names are compared exactly. In `mcpServers`, write
+  without a word in the definition: in a list, name it only if the definition does. Names are compared exactly. In `mcpServers`, write
   `${NAME}` or `${NAME:-default}`: with other `$` or braces around it the definition is refused, as a second name could come out of it.
+- **A key can be in a variable of another name.** Write `keys: {LINEAR_API_KEY: APP_LINEAR_READ}`: the definition and its agents say
+  `LINEAR_API_KEY`, and the service takes it from `APP_LINEAR_READ`, written in capital letters. What the variable `LINEAR_API_KEY` has, they don't get. Keys that keep their name
+  stand there twice, as in `NPM_TOKEN: NPM_TOKEN`. With `CLAUDE_CODE_OAUTH_TOKEN: APP_CLAUDE` all agents of Claude Code sign in with `APP_CLAUDE`, and none starts while that isn't set.
 - **`reads`** is for the repositories of tasks, and for those that [skills](#skills-from-other-repositories) and [plugins](#plugins-for-claude-code) come
   from. One on GitHub is `<owner>/<name>`, any other `<host>:<path>`. What isn't listed isn't fetched, and isn't used from an earlier time either.
 - **With any other name the definition is refused.** `status` says which name it is and where it stands. No new task starts, and
@@ -1471,7 +1474,8 @@ has them. Look through them before you add them. The file is read when the servi
 - **The tokens for pushing and for issues** can't be named by a definition, with or without the list, and can't be in `keys`.
 - **It holds what is named, and is no wall.** A program that the definition starts, or that an agent may run, can still read
   the environment of the service and use its git login.
-- **An older build** doesn't know the two lists and doesn't start with them. Take them out before you go back.
+- **An older build** doesn't know the two lists and doesn't start with them. Take them out before you go back. One that knows them may still not know
+  `keys` with a colon, and then doesn't start either.
 
 #### Only reading
 
