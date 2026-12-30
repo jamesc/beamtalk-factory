@@ -258,6 +258,18 @@ FACTORY_ROOT=/srv/my-factory FACTORY_DATA=/srv/my-factory-data beamtalk run .
 starts the service in the background. Its log is `workspace.log` in the
 workspace's directory under `~/.beamtalk/workspaces`.
 
+That one is soon written over, so the service keeps two files of its own in
+`<FACTORY_DATA>/logs`, which only you can open:
+
+| File | Holds | Keeps |
+|---|---|---|
+| `factory.log` | what the service logs, without the requests | 10 files of 10 MB |
+| `requests.log` | a line for each request to the dashboard: method, path, status and time | 3 files of 10 MB |
+
+A request that ends in an error is in both. The query of a request, its headers and its body are in neither,
+as they can hold tokens. If the files can't be written, the service runs all the same, and
+everything is in `workspace.log`.
+
 With settings that can't work, or a data directory that another service is
 using, the command exits with status 1 and names a `startup.log`, which holds
 the reason. One of them is a `FACTORY_ROOT` without a `factory.yaml` directly in it, such as
@@ -444,12 +456,12 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
   with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
   with the exit check `issue` or `commits` format 24, with [a draft at first](docs/definition.md#a-draft-at-first) format 25, and with
-  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 27. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 28. All
+  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 28. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 29. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
   records of format 9. What the issues of a task are about is in records of format 15. That a check failed again without a
-  new commit is in records of format 26, and so can be the first failure after you tried again. An older build doesn't start with one of those in the journal directory, and says
+  new commit is in records of format 26, and so can be the first failure after you tried again. A failed entry check is in a record of format 27. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
   the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
@@ -1208,6 +1220,11 @@ Then set them for the service, for example `CARGO_BUILD_JOBS=6 NEXTEST_TEST_THRE
 - **They are not secret.** What a check prints of them is shown. One that the definition declares as a secret, or that has a push token in it, isn't
   passed on.
 
+**Which check goes where.** An exit check runs again after each fix, on this machine and in the task's slot. So a short one belongs there,
+such as the build and the tests of what was changed. Let the agent run the long one itself once before it is done, and the CI of the pull
+request run it on the way to the merge, which [waits for it](#waiting-until-the-pull-request-is-green). In a project without CI the long one stays an
+exit check: nothing else would run it. More in [Writing `factory.yaml`](docs/definition.md#which-check-goes-where).
+
 ### Checks before a stage begins
 
 An agent that finds a broken build looks for the cause in its own work. The entry checks, `entryChecks` beside `exitChecks`, are
@@ -1225,17 +1242,22 @@ run before the first step of the stage's agent, on code that no worker has chang
 They have the same form, and need the same entries in the permissions file. The environment, the time limit, the
 live output and the slot are the same too. Different is what follows from them:
 
-- **If one fails, the task stops and needs you at once, and no agent is started.** Nobody has changed the code yet,
-  so the cause is this machine or the branch that the task started from:
+- **If one fails or takes too long, the stage's agent looks at it first.** It gets the output, and is told to find out why
+  and to do only that. It has the rights that it has in this stage, and no more. If the cause is in the code it fixes and commits it;
+  then all entry checks run again, and the work of the stage begins once they pass. From then on they are the agent's to pass, as
+  exit checks are: after 3 failures in a row, each on a new commit, the task stops and needs you.
+- **If it can't fix it**, such as a program that this machine lacks, it says in a line that begins with `CANNOT MEND:` what a person has to do,
+  and the task stops at once. It also stops if a check fails again without a new commit. `status`, the inbox and the page of the task
+  have what the agent said:
 
   ```text
-      check: `just build` in my-app failed with exit status 1, before the stage began
-      reason: the entry check `just build` in my-app failed at stage 'build' with exit status 1, before any agent began there. No agent has changed the code yet, so the cause is this machine or the branch that the task started from
+      check: `just build` in my-app failed again without a new commit with exit status 1, failure 1 of 3, before the stage began. The agent says: main doesn't build since 4f1c2d0
+      reason: the entry check `just build` in my-app failed again at stage 'build' with exit status 1, before the work began, and there is no new commit in my-app since it failed before. The agent says: main doesn't build since 4f1c2d0
   ```
 
-  The inbox and the page of the task have the last lines that it printed. Fix the machine. If it was the branch, fix
-  that and merge it in the task's working copy. Then retry the task: all entry checks run again, and the agent
-  starts once they pass.
+  Fix the machine. If it was the branch, fix that and merge it in the task's working copy. Then try again: all entry checks run
+  again. If the same one fails in the same way on the same commit, the agent isn't asked again, so trying again costs no tokens.
+- **A check that could not run**, as its command isn't there, needs you at once.
 - **They pass once for each task.** If the task comes back to the stage, or if its agent is started again, they don't
   run again. After a restart of the service only the one that was interrupted is repeated.
 - **If a worker has changed the code before,** in an earlier stage, they are left out, and the page of the task says why. The service
@@ -2653,7 +2675,7 @@ from the start, and a stage with one says *problem* in its box. The page shows
 - **the definition**: whether the files as they are now are in use, and since when. If the changed
   files can't be used, the page says so and shows the version that open tasks continue with. If there is
   none, it shows as much of the files as can be read;
-- **the stages** of a task: who does each, its *Instructions*, *Input* and *Output*, the *Entry checks* (`entryChecks`, before the agent starts)
+- **the stages** of a task: who does each, its *Instructions*, *Input* and *Output*, the *Entry checks* (`entryChecks`, before the work begins)
   and *Exit checks* (`exitChecks`, when its work is done) with what follows if one fails, the *Questions* that it may ask you, what it *Waits for*, the *Approval* that it always asks for, and what comes *Next*. A stage whose agent gives
   *Results* has those in place of *Next*, each with where it leads. A stage with parts shows their order, and each way that doesn't lead
   to the next part. The repository of a check is named if the definition has more than one. A text with a line at its side is
