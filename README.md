@@ -9,3 +9,7 @@ All names, tasks and addresses in them are made up.
 - `inbox-before`: a question before it is settled.
 - `settled-words`: the same page after the task was cancelled on another page, while an answer was half written.
 - `after`: after "Show the next one".
+
+## 2-service-stopped
+
+The pages after 30 seconds without the service: `list` (new: the notice, instead of the browser's error page), `question` and `task`, on a computer.
