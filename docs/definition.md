@@ -285,6 +285,8 @@ review above leads to it, with `stage: main` in place of `stage: end` where the 
 
 - **What counts:** the first run on main that ends and has the merge in it, also if a later merge started it. A cancelled run doesn't count.
   On GitHub the checks count that a merge needs, if they run on main as well, and otherwise all.
+- **A check that a merge needs and that has not begun on the main branch** is waited for too, for 15 minutes from the first look at that commit. After that it is taken
+  for one that only pull requests have. GitHub only.
 - **If none begins within 15 minutes,** as after a change of the docs, there is nothing to wait for and the task goes on.
 - **If it fails,** the stage in `otherwise` gets the logs of the failed jobs, the merges since main was last green, and main as it is now. Without
   `otherwise` no agent looks at it, and the task waits for you.
