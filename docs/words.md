@@ -40,6 +40,7 @@ them, so that you find one from the other.
 | question | what a task asks you | `gate` |
 | entry check | a command that has to pass before the agent of a stage starts | `entryChecks` |
 | exit check | a command that has to pass when the work of a stage is done | `exitChecks` |
+| failure 2 of 3 | the second failure in a row of a stage's exit checks; a check that failed again without a new commit doesn't count. Not *try 2*, which is the second start of a stage | `failure` in `CheckEnded` |
 | the exit check `issue` | whether the task's issue has the labels, the priority and the assignee that the definition asks for; Willow looks itself, with no command | `issue` under `exitChecks` |
 | the exit check `commits` | whether the titles of the task's new commits look as the definition says; Willow looks itself, with no command | `commits` under `exitChecks` |
 | approval | the question at the end of a stage whether the task may go on; it is always asked. Other *questions* are asked only in some cases | `approvals`, `gate` without a condition |
