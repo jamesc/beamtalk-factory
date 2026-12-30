@@ -846,6 +846,7 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
   for it. It is words with one space between them and no quotes, as no shell reads it: put what needs
   more into a script or a recipe. It runs in the directory of the definition, without any secret, for
   30 seconds at most. **An older factory refuses `needs`,** and the definition with it, or [ignores all of `x-willow`](#from-x-beamtalk-to-x-willow), so take the new version first.
+- **Permissions** has a second line if the file was changed after the service started: *changed*, or *changed, invalid* with what is wrong in it.
 - **What it doesn't do:** it installs nothing, changes nothing, and doesn't run the entry and exit checks themselves.
   It looks only when you ask. No task waits for a command under `needs`.
 
@@ -1472,7 +1473,9 @@ only what the agents need.
 - **The file is yours, not the factory's.** The service doesn't start if the file is
   inside `FACTORY_ROOT` or `FACTORY_DATA`, if others can write to it
   or to a directory on the way to it (`chmod go-w`), or if anything in it isn't
-  understood. The message has all that is wrong at once, and names a key that doesn't belong where it is, unless that could be a secret. It is read once, at the start. A worker in it that the definition doesn't have is a problem in `status`.
+  understood. The message has all that is wrong at once, and names a key that doesn't belong where it is, unless that could be a secret. It is read once, at the start. If it says something else later, `willow status`, `willow check` and Home say that it was changed,
+  and when, until you restart the service. If the changed file is invalid, they say why, as the service wouldn't start with it. Until the restart the earlier version applies,
+  since its tokens are masked and a push is judged by it at several points, which can't all change at one moment. A worker in it that the definition doesn't have is a problem in `status`.
 - **A repository can't allow anything.** Claude Code is told to read no settings: not
   the `.claude/settings.json`, `.mcp.json`, hooks, skills or plugins of a repository,
   and not yours. It then doesn't load a `CLAUDE.md` by itself either, so each agent
