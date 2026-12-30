@@ -1,0 +1,102 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `ServiceLog` on a directory of its own, and with a stand-in for `workspace.log`.
+TestCase subclass: ServiceLogTest
+  field: base = nil
+
+  /// The names in Erlang's logger exist once per node.
+  class serial -> Boolean => true
+
+  setUp =>
+    self.base := (File absolutePath: "target/bt-test-tmp/service-log-" ++ (Uuid v4) asString) unwrap
+    self assertOk: (File mkdirAll: self.base)
+    self assertOk: (Erlang logger
+      add_handler: #service_log_test_workspace
+      module: #logger_std_h
+      config: #{
+        #config => #{#file => (Erlang erlang binary_to_atom: self.base ++ "/workspace.log")}
+      }
+    )
+    self
+
+  tearDown =>
+    Erlang logger remove_handler: #service_log_test_workspace
+    File deleteAll: self.base
+    self
+
+  open: dir =>
+    ServiceLog spawnWith: #{
+      #dir => dir,
+      #factoryId => #service_log_test_factory,
+      #requestsId => #service_log_test_requests,
+      #workspaceId => #service_log_test_workspace
+    }
+
+  textOf: name =>
+    #(#service_log_test_workspace, #service_log_test_factory, #service_log_test_requests)
+      do: [:id | Result tryDo: [Erlang logger_std_h filesync: id]]
+    (File readAll: "{self.base}/{name}") unwrap
+
+  testRequestsAndTheRestAreInFilesOfTheirOwn =>
+    log := self open: self.base ++ "/logs"
+    [
+      self logRequest
+      Logger warning: "PLANTED_WARNING"
+      requests := self textOf: "logs/requests.log"
+      self assert: (requests includesSubstring: " info PLANTED_REQUEST\n")
+      self deny: (requests includesSubstring: "PLANTED_WARNING")
+      factory := self textOf: "logs/factory.log"
+      self assert: (factory includesSubstring: " warning PLANTED_WARNING\n")
+      self deny: (factory includesSubstring: "PLANTED_REQUEST")
+      workspace := self textOf: "workspace.log"
+      self assert: (workspace includesSubstring: "PLANTED_WARNING")
+      self deny: (workspace includesSubstring: "PLANTED_REQUEST")
+    ] ensure: [log stop]
+
+  testRequestsAreInTheWorkspaceLogAgainOnceItEnds =>
+    log := self open: self.base ++ "/logs"
+    log stop
+    self logRequest
+    self assert: ((self textOf: "workspace.log") includesSubstring: "PLANTED_REQUEST")
+    self deny: ((self textOf: "logs/requests.log") includesSubstring: "PLANTED_REQUEST")
+
+  testTheNextOneGoesOnAfterAKilledOne =>
+    (self open: self.base ++ "/logs") kill
+    log := self open: self.base ++ "/logs"
+    [
+      self logRequest
+      parts := (self textOf: "logs/requests.log") split: "PLANTED_REQUEST"
+      self assert: parts size equals: 2
+    ] ensure: [log stop]
+
+  /// A file stands where the directory should be.
+  testWithoutItsDirectoryTheServiceRunsAndLogsAsBefore =>
+    self assertOk: (File writeAll: self.base ++ "/logs" contents: "")
+    log := self open: self.base ++ "/logs"
+    [
+      self assert: log isAlive
+      self logRequest
+      self assert: ((self textOf: "workspace.log") includesSubstring: "PLANTED_REQUEST")
+    ] ensure: [log stop]
+
+  /// The stand-in for `workspace.log` has no filter, so it shows that there was a second report.
+  testACrashShowsNoSecretAndIsThereOnce =>
+    log := self open: self.base ++ "/logs"
+    [
+      holder := SecretHolder spawnWith: #{#token => "PLANTED_SECRET"}
+      // Answers once the crash report is logged.
+      Erlang gen_server stop: holder pid with: #forced_crash with: 5000
+      factory := self textOf: "logs/factory.log"
+      self assert: (factory includesSubstring: "forced_crash")
+      self assert: (factory includesSubstring: "[redacted]")
+      self deny: (factory includesSubstring: "PLANTED_SECRET")
+      self deny: (factory includesSubstring: "crasher:")
+      self assert: ((self textOf: "workspace.log") includesSubstring: "crasher:")
+    ] ensure: [log stop]
+
+  /// The log level of a test run is above `info`, that of the service isn't.
+  logRequest =>
+    level := Logger logLevel
+    Logger logLevel: #info
+    [ServiceLog request: "PLANTED_REQUEST"] ensure: [Logger logLevel: level]

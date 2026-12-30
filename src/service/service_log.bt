@@ -1,0 +1,134 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ServiceLog — keeps the service's log in files of its own, in the data directory.
+///
+/// `workspace.log` belongs to the Beamtalk workspace and is soon written over. While this actor
+/// runs there are, besides it:
+///
+/// - `<dir>/factory.log`: what the service logs from `info` up, without the requests
+/// - `<dir>/requests.log`: a line for each request to the dashboard. They aren't in `workspace.log`
+///   then.
+///
+/// Each file is followed by older ones, `factory.log.0` and so on, once it is full. If a file
+/// can't be written, the service runs all the same and its lines are in `workspace.log`.
+///
+/// ## Examples
+/// <!-- btskip: writes to the directory -->
+/// ```beamtalk
+/// ServiceLog spawnWith: #{#dir => "/srv/factory-data/logs"}
+/// ServiceLog request: "dashboard: GET /issues 200 3 ms"
+/// ```
+typed Actor subclass: ServiceLog
+  state: dir :: String
+  /// The names that Erlang's logger has for the two files, and for `workspace.log`.
+  state: factoryId :: Symbol = #factory_service_log
+  state: requestsId :: Symbol = #factory_request_log
+  state: workspaceId :: Symbol = #beamtalk_file_log
+
+  /// What marks the line of a request.
+  class requestDomain -> List(Symbol) => #(#factory, #requests)
+
+  /// Logs a line about a request. `Logger` would put a mark of its own in place of ours.
+  class request: line :: String -> Nil =>
+    Erlang logger log: #info with: line with: #{#domain => self requestDomain}
+    nil
+
+  /// For Erlang's logger: does `action` (`#log` or `#stop`) with the lines of requests. The
+  /// function is one of Erlang's own and not a block, which would stop working once this class
+  /// has been loaded anew twice.
+  class requestFilter: action :: Symbol -> Tuple =>
+    {
+      Erlang erlang make_fun: #logger_filters with: #domain with: 2,
+      {action, #sub, self requestDomain}
+    }
+
+  class progressFilter -> Tuple =>
+    {Erlang erlang make_fun: #logger_filters with: #progress with: 2, #stop}
+
+  /// Leaves out the second report of a crash, as `workspace.log` does. The secrets of actors are
+  /// masked for all files, by a filter of the logger itself.
+  class crashFilter -> Tuple =>
+    {Erlang erlang make_fun: #beamtalk_log_filter with: #filter_proc_lib_crash with: 2, #()}
+
+  initialize -> Nil =>
+    (File mkdirAll: self.dir) match: [
+      Result ok: _ -> self open;
+      Result error: e ->
+        Logger warning: "factory: {self.dir} can't be created, so the log is only in workspace.log: {e message}"
+    ]
+    nil
+
+  open -> Nil =>
+    // Closes the older files to others too.
+    OwnerOnly directory: self.dir
+    // Those of an earlier actor that was killed.
+    self close
+    self
+      add: self.factoryId
+      file: "factory.log"
+      older: 9
+      default: #log
+      filters: #(
+        {#factory_requests, ServiceLog requestFilter: #stop},
+        {#factory_progress, ServiceLog progressFilter},
+        {#factory_crashes, ServiceLog crashFilter}
+      )
+    isOpen := self
+      add: self.requestsId
+      file: "requests.log"
+      older: 2
+      default: #stop
+      filters: #({#factory_requests, ServiceLog requestFilter: #log})
+    // Only now, so that no request is in neither file.
+    isOpen ifTrue: [
+      Erlang logger
+        add_handler_filter: self.workspaceId
+        filterid: #factory_requests
+        filter: (ServiceLog requestFilter: #stop)
+    ]
+    nil
+
+  /// Whether the file is written from now on.
+  add: id :: Symbol
+      file: name :: String
+      older: older :: Integer
+      default: default :: Symbol
+      filters: filters :: List -> Boolean =>
+    path := "{self.dir}/{name}"
+    added := Result tryDo: [
+      (Erlang logger
+        add_handler: id
+        module: #logger_std_h
+        config: #{
+          #level => #info,
+          #filter_default => default,
+          #filters => filters,
+          #formatter => {
+            #logger_formatter,
+            #{#single_line => true, #template => #(#time, #(32), #level, #(32), #msg, #(10))}
+          },
+          #config => #{
+            // Erlang's logger takes no binary here.
+            #file => (Erlang erlang binary_to_atom: path),
+            #max_no_bytes => 10485760,
+            #max_no_files => older
+          }
+        }
+      ) unwrap
+    ]
+    added match: [
+      Result ok: _ -> true;
+      Result error: e -> [
+        Logger warning: "factory: {path} can't be written, so its lines are only in workspace.log: {e message}"
+        false
+      ] value
+    ]
+
+  close -> Nil =>
+    Erlang logger remove_handler_filter: self.workspaceId filterid: #factory_requests
+    Erlang logger remove_handler: self.requestsId
+    Erlang logger remove_handler: self.factoryId
+    nil
+
+  terminate: _reason :: Object -> Nil => self close
