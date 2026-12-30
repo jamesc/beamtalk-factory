@@ -441,7 +441,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [entry checks](#checks-before-a-stage-begins) have format 10, and those of tasks whose stages have a
   `result` format 12. Files of tasks whose stages wait for a part of the pull request only have format 16, those with
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
-  with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, and those with the exit check `issue` format 22. All
+  with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
+  and with the exit check `issue` format 24. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
