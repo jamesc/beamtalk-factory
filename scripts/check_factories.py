@@ -31,10 +31,11 @@ KEYS = {"CRATE_KEY": "key-of-crate-0001", "SHELF_KEY": "key-of-shelf-0002",
 class Several(Service):
     def __init__(self, base):
         super().__init__(base)
-        # The stand-in notes the made-up keys that it can see.
+        # The stand-in notes the made-up keys that it can see, and waits while there is a file `hold`.
         first, rest = read(base + "/bin/claude").split("\n", 1)
         write(base + "/bin/claude", f"{first}\necho \"$(basename \"$PWD\") $(env | grep -o 'key-of-[a-z]*\\|token-of-[a-z]*'"
-              f" | sort -u | tr '\\n' ' ')\" >> '{base}/keys.log'\n{rest}")
+              f" | sort -u | tr '\\n' ' ')\" >> '{base}/keys.log'\n"
+              f"while [ -e '{base}/hold' ]; do sleep 0.1; done\n{rest}")
         for name in ["crate", "shelf"]:
             shutil.copytree(base + "/tree", f"{base}/src/{name}/factory")
             write(f"{base}/src/{name}/factory/factory.yaml",
@@ -141,6 +142,7 @@ def check_all(factory, service, base, older):
     write(broken, good)
 
     # --- Back to one, with an open task of shelf ---
+    write(base + "/hold", "")
     code, answer = factory.json("start", "--factory", "shelf", "Left open")
     left = answer.get("id")
     check("a task starts for shelf again", code == 0 and left, (code, answer))
@@ -167,6 +169,7 @@ def check_all(factory, service, base, older):
         code, said = service.refused(old)
         check("an older build doesn't start on these tasks", code != 0 and "from a newer build" in flat(said), (code, said[-1500:]))
 
+    os.remove(base + "/hold")
     service.env = service.several
     started(factory, service)
     check("back on the list it ends", service.over([left]) == ["TaskCompleted"], service.last(left))
