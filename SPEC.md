@@ -332,6 +332,8 @@ GateOpened        stage, gate, prompt; the agent's reason if it had a choice; be
                   if since it isn't green any more, or is again: `closed` false, and `pull` with what
                   a `PullRequestChecked` has
                   if it is about a stage's result, and no gate of the blueprint: `result`
+                  if a yes merges: `merge` with the pull request, commit and branch; `ownMerge`
+                  if the stage that merges asks by itself, at no gate of the blueprint
 GateAnswered      gate, answer, who, through (the command line, the dashboard, ...); `merged` if
                   the service wrote it since the pull request is merged
 InstructionGiven  text, who, through: what a person told the foreman
@@ -1393,6 +1395,10 @@ says so and goes on.
   or if each push asks, nothing is merged.
 - *A draft at first.* With `draft: true` on the stage that pushes, the watch marks the pull request as ready (`CodeForge markReady:`) once `pipeline` and
   `no-conflict` hold and only later conditions are left. It is written down (`PullRequestReady`) and done once. A draft after that is a person's, and waits for them.
+- *Merging.* A stage whose worker has the harness `factory-merge` merges with a `MergeTaskJob`, if the push entry of the operator's permissions has `merge`; else it
+  waits for a person's merge. It takes a `MergeQuestion` with a literal yes: that of the approval right before it, or its own at the gate `merge`. The `MergeOrder`
+  has the commit and the target branch of that question. `GitHubMerge` and `GitLabMerge` look first and then order, so a repeated order does nothing. The stage ends with
+  `merge` in its outputs, `merged` or `not-merged`. What could go wrong is in [docs/merging.md](docs/merging.md).
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
   reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions

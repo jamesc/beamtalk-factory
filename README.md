@@ -445,7 +445,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
-  records of format 9. What the issues of a task are about is in records of format 15. An older build doesn't start with one of those in the journal directory, and says
+  records of format 9. What the issues of a task are about is in records of format 15. That [Willow asked whether to merge](#let-willow-merge), and what came of it, is in records of format 23. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
   the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
