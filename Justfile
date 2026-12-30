@@ -75,6 +75,10 @@ check-phone-page: build
 check-live-inbox: build
     node scripts/check_live_inbox.js
 
+# See that open pages stay while the service is stopped, and go on after that. Needs Playwright.
+check-restart: build
+    node scripts/check_restart.js
+
 # Check formatting
 fmt:
     beamtalk fmt-check
