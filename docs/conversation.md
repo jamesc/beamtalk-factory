@@ -8,11 +8,11 @@ A design for BT-7476. Nothing of it is built, and the owner decides before anyth
 
 1. **Tools first, for the agent program you use anyway.** A page of Willow's own comes later, with the same tools.
 2. **The agent reads and proposes. It never starts, instructs, answers or cancels.** It has no tool for that.
-3. **Your yes is a button on a page of Willow, not a word in the conversation.** The page shows the exact text and what will happen. Later the button asks for
-   a passkey: your fingerprint, face or PIN. A login isn't enough, as programs on your machine have it too.
+3. **Your yes is a button on a page of Willow, not a word in the conversation.** The page shows the exact text and what will happen. You can switch on
+   that the button asks for a passkey: your fingerprint, face or PIN. Without it a program on your machine can press the button too.
 4. **First step:** the tools that only read, a skill, and a link to Willow's start form with the text filled in. Size M.
 
-## An example, with steps 1 to 3 built
+## An example, with steps 1 and 2 built
 
 > **You:** Should the checks have a tab of their own on the page of a task?
 >
@@ -26,7 +26,7 @@ A design for BT-7476. Nothing of it is built, and the owner decides before anyth
 The link opens a page of Willow with the text and what will happen, on the laptop or the phone. Drawings: that page at [1280](https://raw.githubusercontent.com/jamesc/beamtalk-willow/dd542f3050aed10f8e5096185f0ce57ec525d223/proposal-1280.png) and [390](https://raw.githubusercontent.com/jamesc/beamtalk-willow/dd542f3050aed10f8e5096185f0ce57ec525d223/proposal-390.png) pixels,
 and the later page for the conversation at [1280](https://raw.githubusercontent.com/jamesc/beamtalk-willow/dd542f3050aed10f8e5096185f0ce57ec525d223/conversation-1280.png) and [390](https://raw.githubusercontent.com/jamesc/beamtalk-willow/dd542f3050aed10f8e5096185f0ce57ec525d223/conversation-390.png).
 
-You press *Start with passkey*. Willow creates ENG-41 and starts task 18. Later:
+You press *Start* (*Start with passkey* in the drawing, if that is on). Willow creates ENG-41 and starts task 18. Later:
 
 > **You:** How is 18 doing?
 >
@@ -66,8 +66,8 @@ The rules have to hold even if the agent obeys an order that stands in an issue 
    definition and the expiry. If any of it differs at the start, Willow asks again. A proposal can be used once and expires after 24 hours.
 4. **An issue that changes after your yes stops the task.** Agents read it again when a stage begins. Willow keeps a checksum of what you saw. If the text or a comment
    has changed, other than by Willow, the task asks you before it continues.
-5. **You always see a plan.** A task from a conversation doesn't skip `plan` because of a label, a size or an agent's judgement, as text by others can cause all three. Only you can leave it out, on the page of the
-   proposal. Such a task then also asks before the merge.
+5. **You know whether there will be a plan to approve.** The page of the proposal says so. If a condition would skip `plan`, you can ask for one there. Text by others or an agent may make a task stricter, never
+   looser. A small task without a plan is merged without a look by a person, if the settings allow that.
 6. **An instruction says where it is from.** Agents at work are told today that it is "an instruction of a person, word for word". It becomes "drafted by an agent, confirmed by a
    person". If the task has reached another stage since, Willow asks you again.
 7. **At most five proposals are open, and ten in an hour.** Text that makes the agent propose without end can't bury your inbox. The phone gets no message for them.
@@ -78,7 +78,10 @@ The rules have to hold even if the agent obeys an order that stands in an issue 
 recorded *a user of willow* because the script called itself `willow`. On port 8631 it made up the Tailscale header, and was recorded as `ann@example.com`. On another device nobody can
 make up the header, but a program on your laptop has your login anyway.
 
-**A passkey closes this.** The browser signs only after your fingerprint, face or PIN, and Willow checks the signature. Once one is registered, **every** POST needs it, except for the proposal
+**Without a passkey the button protects against** an agent that has only Willow's tools: it can propose and nothing else, whatever a text tells it. **It doesn't protect against** a program that sends
+requests itself, such as an agent with a shell, or one that controls your browser.
+
+**With a passkey those can't press it either.** You switch it on; it is no condition for proposals. The browser signs only after your fingerprint, face or PIN, and Willow checks the signature. Once one is registered, **every** POST needs it, except for the proposal
 itself and a short list of requests that change nothing, such as `check`. `willow start` and
 `willow approve` then print a link. Only an administrator of the machine can register or replace a passkey, with a code from the terminal.
 
@@ -86,10 +89,10 @@ itself and a short list of requests that change nothing, such as `check`. `willo
 
 - **An agent with a shell as the service's user goes round all of this,** the passkey included. It can read the tokens and change the service's files. Only another user or containers (BT-7262) close it.
 - **A label starts a task without a proposal,** if the definition has such an automation. An agent with your Linear key can set the label, and Linear says it was you.
-  So such a task has to ask for its plan as well, and a proposed issue can't have such a label.
+  A proposed issue can't have such a label. If you don't need the automation, leave it out.
 - **With A, private code can leave.** Your agent program may have the web, and text in a log can ask it to send a diff there. Willow can't prevent that. The tools for diffs and logs are off until you switch
   them on, and mark all they return as text by others.
-- **You can confirm something bad.** The plan is then your second look.
+- **You can confirm something bad.** The plan is then your second look, if the task has one.
 
 ## 3. Does it speak first?
 
@@ -121,9 +124,9 @@ the repository, and press *Start* on the form. Nothing gets a new right. The iss
 | Step | | Size | Needs |
 |---|---|---|---|
 | 1 | The tools that read, the skill, the form | M | nothing |
-| 2 | Proposals: rules 1, 2, 4, 6 and 7, creating an issue, the page above | L | rule 5: BT-7475 |
-| 3 | The passkey, and rule 3 | M | step 2. An independent security review |
-| 4 | The page for the conversation, with its limit | L | step 3. On a server with keys: containers |
+| 2 | Proposals: rules 1 to 7 without the signature, creating an issue, the page above | L | rule 5: BT-7475 |
+| 3 | The passkey, as an option, and the signature in rule 3 | M | step 2. An independent security review |
+| 4 | The page for the conversation, with its limit | L | step 2. On a server with keys: containers |
 | 5 | "Main is red" in the inbox. Today only a task in `ship` knows it | S | BT-7461 |
 
 **The skill** takes from `burn-backlog`, which instructs the session that does this by hand today, what is general: write no code, look before you say that something is done, don't start what waits for
@@ -136,13 +139,13 @@ It has the data for step 1. What is new since a time can be asked only task by t
 
 - **Step 1:** a tool server, as nothing in Willow speaks MCP, and a text for the form: `/issues?new=1` takes none (tried).
 - **Step 2:** proposals; "drafted by an agent" in the records, which have only `who` and `through`; creating an issue, as `Linear` only changes and comments; the checksum of an issue at your
-  yes (one is recorded when a stage begins); a task that can't skip its plan.
+  yes (one is recorded when a stage begins); a task that keeps its plan because you asked for one.
 - **Step 3:** any proof of who asks.
 - **Step 4:** an agent that runs outside a task, with its own count of tokens.
 
 ## What it needs from others
 
-- **BT-7475** (skipping stages): its record of *who decided* must tell a person from an agent, and it needs a mark "always ask for the plan" on a task. Text or an agent may make a task stricter, never looser.
+- **BT-7475** (skipping stages): its record of *who decided* must tell a person from an agent, and it needs a mark "ask for the plan" on a task, which a person sets.
 - **BT-7461** (merging without a person): the files that always ask need the decisions file and `AGENTS.md` on the list.
 - **BT-7444** (several factories): the tools need its `--factory` and `/api/factories`.
 
@@ -151,7 +154,6 @@ An agent that hadn't seen this document tried to break the rules. Its findings a
 ## For the owner to decide
 
 1. **Tools for your agent program first, the page later?** Suggestion: yes.
-2. **A passkey for every change, so that `willow start` and `willow approve` print a link?** Suggestion: yes, and switched on by you. Without it the page prevents mistakes, and no program that means harm.
-3. **Does every task get at least one look by a person, at the plan or at the merge,** also those from a label or the command line? With BT-7461 and BT-7475 together a small task could have none. Suggestion: yes.
-4. **May Willow create issues in Linear with its own key?** Suggestion: yes, only from a confirmed proposal and only in the team in your permissions.
-5. **Is `docs/decisions.md` the right place for decisions?** Suggestion: yes. Changes to it always ask you.
+2. **A passkey as an option,** later, and no condition for proposals? With it `willow start` and `willow approve` print a link. Suggestion: yes.
+3. **May Willow create issues in Linear with its own key?** Suggestion: yes, only from a confirmed proposal and only in the team in your permissions.
+4. **Is `docs/decisions.md` the right place for decisions?** Suggestion: yes. Changes to it always ask you.
