@@ -52,6 +52,9 @@ them, so that you find one from the other.
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
 | approvals on GitHub or GitLab, such as *1 of 2 approvals are there* | what the host wants before a merge, by its own rules; not the *approval* that Willow asks for | `waitFor: host-approvals` |
 | the rules of GitHub or GitLab | what else the host wants before a merge | `waitFor: host-rules` |
+| *nobody has reviewed this commit* | the pull request is green, and there is no review at all | `waitFor: review` without `from` |
+| *no good review of commit … by …* | a review that the definition names has not come, or doesn't approve. Never *late* or *skipped* | `from`, `ReviewAwaited` |
+| ask for a review | what Willow or you do so that a bot begins one | `requestReview` |
 | draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | Willow merges | what Willow does with the pull request after your yes, if the permissions file lets it. Always say of which commit | `factory-merge`, `merge` |
 | merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |
