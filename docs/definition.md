@@ -57,6 +57,27 @@ This is also their order in time. A stage has only those that it needs.
 What an agent says about a check never counts as a pass. If a check failed by chance, the agent can say so, and it runs once more. If it fails again
 without a new commit, the task needs you.
 
+### One conversation for several tries
+
+If work comes back to a stage, a new agent begins, which has to look at everything again. With `session`, the agent goes on with its conversation from the last
+try, so it still knows why it did something:
+
+```yaml
+    build:
+      worker: coder
+      prompt: Do what the issue says, and commit it.
+      x-willow: {session: author}
+```
+
+- **The word** can be any. All stages with the same one share one conversation.
+- **One worker:** they need the same `worker`. `willow check` refuses another one, as an agent that may do more would then go on with text by others that the
+  first one has read. `foreman`, and a stage whose results are checked with `checkAs: findings`, can't have a `session`.
+- **What the agent may do** is worked out anew at each try. It takes only what it remembers with it, no permission.
+- **A new conversation begins** if the last one had more than 200,000 tokens, if the worker has another agent program now, and if that program can't resume it.
+  Nothing else is lost then: each prompt says all that the agent needs. The page of the task says which of them it was.
+- **After a restart** of the service it goes on in the same way.
+- **A task that is under way** keeps the stages it began with, so `session` counts for new tasks only.
+
 ## With a pull request and a review
 
 The foreman reads each result before it counts, so it does no stage itself. Willow pushes, not an agent.
