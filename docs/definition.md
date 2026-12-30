@@ -459,6 +459,7 @@ stage a way leaves out.
   that pushes is then `was-needed`, and its way says where the task goes. Let it lead to the skipped stage. Once the task has been there, the limits no longer count.
 - **A stage with `approvals` is only skipped if the operator allows it,** with [`withoutApproval`](../README.md#push-without-an-approval) in the permissions file. The smaller
   numbers count. Without that line the way is closed, and the task goes to the stage.
+- **Before [a merge without your yes](../README.md#let-willow-merge)** Willow measures the change once more, and asks you if the stage is needed after all.
 - **`willow check` refuses** a way that leaves out a stage with an approval before the push and doesn't say so with `skips`. It looks only at results with `onlyIf` or `skips` on one of their
   ways. For all others the agent picks the result, as before: if one of them leads past an approval, nobody is asked and no limit counts.
 - **Your approval for a skipped stage** is a plain yes to a question in `onlyAfter`: *yes*, *approved* or a button that begins with *Yes*. The question says so. With other words, or if the stage needs
@@ -504,6 +505,10 @@ Without this you merge yourself, and Willow notices it. To have Willow do it aft
 - **The rules of GitHub or GitLab hold.** If an approval or a check is missing there, Willow says which and waits. It never uses a right to pass them by.
 - **With a conflict** the result is `not-merged`, and so it is if you say no. After what the agent changes you are asked again.
 - **You can still merge yourself** at any time. Willow never merges twice.
+
+**Without your yes:** leave out the approval between the push and the merge, and have the operator allow it with [`withoutApproval`](../README.md#let-willow-merge). Both are needed. If
+one is missing, Willow asks. It also asks if anything isn't as it should be, and says what: see the list there. So give the definition a stage with `checkAs: findings` between the push and
+the merge, leave `review` out of `waitFor`, as Willow can't tell yet whether a review came and so asks, and let the stage after the merge [wait for the main branch](#after-the-merge) with `waitFor: main-pipeline`.
 - **A merge queue or a merge train** isn't used. Willow asks you to put the pull request there, and goes on once it is merged.
 - **A task with several pull requests** leaves the merges to you.
 

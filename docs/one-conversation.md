@@ -317,7 +317,7 @@ A file on `askFor` that the approved plan names isn't asked about, whatever is d
 **Decided by the owner:** a small fix needs no approval of a plan, and once BT-7461 is there, Willow merges it without a person like any other task.
 
 **The risk:** as long as agents run outside containers, text in an issue can lead to a change that reaches main without any person having seen it. This design had suggested that a person merges such tasks. The owner
-decided otherwise, knowing this, and for now only issues whose text is trusted go in. An operator who wants it the other way adds `aPersonMerges: true`.
+decided otherwise, knowing this, and for now only issues whose text is trusted go in. An operator who wants it the other way writes `withoutApproval: {files: 5, lines: 100, aPersonMerges: true}`.
 
 | | |
 |---|---|

@@ -1,0 +1,302 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose pull request the service merges though nobody has said yes to that; see "Without a
+/// yes" in `docs/merging.md`.
+MergeTaskCase subclass: UnaskedMergeTaskTest
+
+  setUp =>
+    ready := super setUp withHasApproval: false
+    ready book set: #before to: (MainLook new: #{#state => #passed, #commit => "abc"})
+    ready withAllowed: #{#merge => (MergePermission new: #{#withoutApproval => true})}
+
+  /// Asks about the merge because of `why`, and has merged nothing.
+  assertAsks: why of: id =>
+    open := self askedAt: "merge" of: id
+    self
+      assert: ((open reason includesSubstring: why) ifTrue: [why] ifFalse: [open reason])
+      equals: why
+    self
+      assert: self merges
+      equals: #()
+    self
+      assert: (self events: #MergeDecided of: id)
+      equals: #()
+    open
+
+  testItMergesWithoutAQuestion =>
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx awaitClosed: id
+    head := self pushedHead
+    self assert: self merges equals: #(head)
+    self assert: (self shipped: id) equals: #("merged")
+    self assert: (self events: #GateOpened of: id) equals: #()
+    decided := (self events: #MergeDecided of: id)
+    self assert: decided size equals: 1
+    data := decided first data
+    self assert: (data at: "commit") equals: head
+    self assert: (data at: "base") equals: "main"
+    self assert: (data at: "grounds") size equals: 4
+
+  /// The permission for a merge after a yes is none for this.
+  testWithoutThePermissionItAsks =>
+    self.allowed := #{#merge => MergePermission new}
+    self.fx := self start
+    id := self.fx start: "Do it"
+    open := self askedAt: "merge" of: id
+    self assert: self merges equals: #()
+    self answer: "yes" to: open of: id
+    self.fx awaitClosed: id
+    self assert: self merges size equals: 1
+
+  testAnApprovalOfTheDefinitionStays =>
+    self.hasApproval := true
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self askedAt: "approval" of: id
+    self assert: self merges equals: #()
+
+  testARedMainBranchStopsIt =>
+    self.book set: #before to: (MainLook new: #{#state => #failed, #commit => "abc"})
+    self.fx := self start
+    id := self.fx start: "Do it"
+    open := self assertAsks: "main is red: its last pipeline failed at abc" of: id
+    self answer: "yes" to: open of: id
+    self.fx awaitClosed: id
+    self assert: self merges equals: #(self pushedHead)
+
+  /// A person has seen it before the push.
+  testAFileOfTheListWithAYesIsFine =>
+    self.allowed := self.allowed at: #askFor put: #("a.txt")
+    self.fx := self start
+    id := self.fx start: "Do it"
+    push := self askedAt: "push" of: id
+    self assert: self merges equals: #()
+    self answer: "yes" to: push of: id
+    self.fx awaitClosed: id
+    self assert: self merges equals: #(self pushedHead)
+    grounds := (self events: #MergeDecided of: id) first data at: "grounds"
+    self assert: (grounds includes: "a person has said yes to its files that 'askFor' names")
+
+  /// Nobody has reviewed it, and that must not count as a good review.
+  testAReviewThatTheDefinitionWaitsForIsAskedAbout =>
+    self.waits := "pipeline, review, no-conflict"
+    self.fx := self start
+    id := self.fx start: "Do it"
+    open := self assertAsks: "a review on GitHub is expected" of: id
+    self answer: "yes" to: open of: id
+    self.fx awaitClosed: id
+    self assert: self merges equals: #(self pushedHead)
+
+  testTheReviewOfAListedBotIsAskedAbout =>
+    self.allowed := self.allowed at: #bots put: #("helper[bot]")
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self assertAsks: "a review on GitHub is expected" of: id
+
+  testAnOpenThreadIsAskedAbout =>
+    self.book set: #writers to: #("ann")
+    said := self comment: "c1" by: "ann" text: "Rename this."
+    self.book set: #threads to: #(self thread: "t1" comments: #(said))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self assertAsks: "1 open review thread" of: id
+
+  testACommitOfSomebodyElseIsAskedAbout =>
+    self.book set: #before to: (MainLook new: #{#state => #running})
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitSaid: "no pipeline of main has said yet that all is well there" of: id
+    self others: "b.txt" text: "two" on: "factory/{id}"
+    self assertAsks: "was not pushed by this task" of: id
+
+  /// Nor does it merge later without asking.
+  testANoCountsForTheWholeTask =>
+    self.book set: #before to: (MainLook new: #{#state => #failed, #commit => "abc"})
+    self.fx := self start
+    id := self.fx start: "Do it"
+    open := self assertAsks: "main is red" of: id
+    self.book set: #before to: (MainLook new: #{#state => #passed})
+    self answer: "no, use another name" to: open of: id
+    self.fx until: [
+      now := (self.fx statusOf: id) gate
+      now notNil and: [now event =/= open event]
+    ]
+    self assert: self merges equals: #()
+
+  /// All has been looked at, and the order would be next.
+  testAStopWhileItLooksHolds =>
+    self.fx := self start
+    dispatcher := self.fx dispatcher
+    self.book
+      set: #before
+      to: [
+        dispatcher stop: dispatcher status first taskId by: (Asker who: "ann" through: "a test")
+        MainLook new: #{#state => #passed}
+      ]
+    id := self.fx start: "Do it"
+    self.fx until: [(self.fx statusOf: id) isAtStop]
+    self assert: self merges equals: #()
+    self assert: (self events: #MergeDecided of: id) equals: #()
+
+  /// Words may change what is wanted, so what the agents have reviewed doesn't count any more.
+  testWordsWhileItLooksHaveItAsk =>
+    self.fx := self start
+    dispatcher := self.fx dispatcher
+    words := Instruction
+      text: "Wait, the price is wrong."
+      who: "ann"
+      through: "a test"
+      event: 0
+      passed: #()
+    book := self.book
+    self.book
+      set: #before
+      to: [
+        book set: #before to: (MainLook new: #{#state => #passed})
+        dispatcher tell: dispatcher status first taskId given: words
+        MainLook new: #{#state => #passed}
+      ]
+    id := self.fx start: "Do it"
+    self assertAsks: "no stage of the task has reviewed commit" of: id
+
+  /// The look at the main branch takes a while, so all is looked at again after it.
+  testAThreadThatComesWhileItLooksIsAskedAbout =>
+    self.book set: #writers to: #("ann")
+    said := self comment: "c1" by: "ann" text: "Rename this."
+    open := self thread: "t1" comments: #(said)
+    book := self.book
+    self.book
+      set: #before
+      to: [
+        book set: #threads to: #(open)
+        MainLook new: #{#state => #passed}
+      ]
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self assertAsks: "1 open review thread" of: id
+
+  /// The service brings the branch up to date, and with it what somebody else has pushed. The
+  /// review was for the commit before that.
+  testAnUpdateOverACommitOfSomebodyElseIsAskedAbout =>
+    self.more := ", updateBranch: ls"
+    self.book set: #script to: #(#(self running: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitSaid: "1 of 1 checks have no result yet" of: id
+    self others: "b.txt" text: "theirs" on: "factory/{id}"
+    self others: "c.txt" text: "main" on: "main"
+    self.book set: #outdated to: {#conflict, self pushedHead}
+    self.fx until: [(self events: #PullRequestUpdated of: id) isNotEmpty]
+    self.book checks: #(self passed: "ci") of: self pushedHead
+    self assertAsks: "no stage of the task has reviewed commit" of: id
+    self assert: (self events: #PullRequestUpdated of: id) size equals: 1
+
+  /// Without such a commit the review goes on to count, as the definition wants it.
+  testAnUpdateOfItsOwnCommitNeedsNoQuestion =>
+    self.more := ", updateBranch: ls"
+    self.book set: #script to: #(#(self running: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitSaid: "1 of 1 checks have no result yet" of: id
+    self others: "c.txt" text: "main" on: "main"
+    self.book set: #outdated to: {#conflict, self pushedHead}
+    self.fx until: [(self events: #PullRequestUpdated of: id) isNotEmpty]
+    self.book checks: #(self passed: "ci") of: self pushedHead
+    self.fx awaitClosed: id
+    self assert: self merges equals: #(self pushedHead)
+
+  /// The merge is written down before the task ends.
+  testACancelAfterTheOrderKeepsTheMerge =>
+    self.fx := self start
+    dispatcher := self.fx dispatcher
+    cancels := [
+      [[dispatcher cancel: dispatcher status first taskId] on: Error do: [:_ | nil]] fork
+      Timer sleep: 100
+      MergeAnswer state: #merged
+    ]
+    self.book set: #mergeAnswers to: #(cancels)
+    id := self.fx start: "Do it"
+    self.fx until: [(self.fx kinds: id) last =:= #TaskCancelled]
+    self assert: self merges size equals: 1
+    self assert: (self shipped: id) equals: #("merged")
+
+  /// The answer to the order never comes, and then a person cancels. One more look says what became
+  /// of it, or the log says that nobody knows.
+  testACancelAfterALostAnswerLooksOnceMore =>
+    self.fx := self start
+    {id, reason} := self cancelledWhile: nil
+    self assert: (self shipped: id) equals: #("merged")
+    self assert: reason equals: "cancelled by a person"
+
+  testACancelOfWhatNobodyKnowsSaysSo =>
+    self.fx := self start
+    {id, reason} := self cancelledWhile: "the host is down"
+    self assert: (self shipped: id) equals: #()
+    self assert: (reason includesSubstring: "It isn't known whether https://")
+
+  /// The host may still be at it.
+  testACancelWhileTheHostHasNotMergedYetSaysSo =>
+    self.fx := self start
+    {id, reason} := self cancelledWhile: nil state: #open
+    self assert: (self shipped: id) equals: #()
+    self assert: (reason includesSubstring: "It isn't known whether https://")
+
+  cancelledWhile: down => self cancelledWhile: down state: #merged
+
+  cancelledWhile: down state: state =>
+    dispatcher := self.fx dispatcher
+    book := self.book
+    cancels := [
+      [[dispatcher cancel: dispatcher status first taskId] on: Error do: [:_ | nil]] fork
+      Timer sleep: 100
+      book set: #state to: state
+      book set: #down to: down
+      "no answer came"
+    ]
+    self.book set: #mergeAnswers to: #(cancels)
+    id := self.fx start: "Do it"
+    self.fx until: [(self.fx kinds: id) last =:= #TaskCancelled]
+    self assert: self merges size equals: 1
+    {id, (self.fx journal events: id) last data at: "reason"}
+
+  /// Then it is too late, and that is said.
+  testAStopAfterTheOrderIsToldSo =>
+    self.fx := self start
+    dispatcher := self.fx dispatcher
+    book := self.book
+    stops := [
+      ann := Asker who: "ann" through: "a test"
+      book set: #heard to: (dispatcher stop: dispatcher status first taskId by: ann)
+      MergeAnswer state: #merged
+    ]
+    self.book set: #mergeAnswers to: #(stops)
+    self.fx start: "Do it"
+    self.fx until: [self.book heard isNil not]
+    self assert: (self.book heard includesSubstring: "already sent the order to merge")
+    self assert: self merges size equals: 1
+
+  /// What was decided is on disk, so a restart goes on with it and orders no second merge.
+  testALostAnswerIsNoSecondMergeHereEither =>
+    self.book set: #mergeAnswers to: #(#lost)
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx until: [self merges size =:= 1]
+    self.fx := self revived
+    self.fx awaitClosed: id
+    self assert: self merges size equals: 1
+    self assert: (self events: #MergeDecided of: id) size equals: 1
+
+  testAStopHoldsBeforeTheMerge =>
+    self.book set: #before to: (MainLook new: #{#state => #running})
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitSaid: "no pipeline of main has said yet that all is well there" of: id
+    self.fx dispatcher stop: id by: (Asker who: "ann" through: "a test")
+    self.book set: #before to: (MainLook new: #{#state => #passed})
+    self.fx until: [(self.fx statusOf: id) isAtStop]
+    self assert: self merges equals: #()
+    self.fx dispatcher retry: id by: (Asker who: "ann" through: "a test")
+    self.fx awaitClosed: id
+    self assert: self merges size equals: 1

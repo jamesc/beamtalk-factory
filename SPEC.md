@@ -319,7 +319,8 @@ CheckEnded        stage, command, directory, result (passed, failed or notRun), 
 ImagesChosen        images: the ids of the images that its containers have, by name
 EntryChecksSkipped  stage, why: a worker had changed the code before
 IssuesRead        stage, attempt, issues: name, checksum, and the text if it is new, or why it
-                  could not be read, with its address
+                  could not be read, with its address; of a work item on GitLab also `about`,
+                  what the service says of who wrote it
 IssueNoted        issues: name, title, address and the beginning of the description, for people; read
                   soon after the task was created if no stage has read them by then
 ResultChecked     stage, attempt, verdict, by (service or foreman), decision (accept, back, owner,
@@ -331,6 +332,8 @@ PullRequestUpdated  stage, the pull request, commit, base, run: while it waits, 
                   the target branch into it, run that command and pushed the commit
 PullRequestReady  stage, the pull request: while it waits, the service has marked it as ready, which
                   was a draft until then
+MergeDecided      stage, the pull request, commit, base, grounds: the service is about to merge
+                  though nobody has said yes to it
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
                   an agent gets: failed checks, threads, reviews, and which of them it now had
 StageCompleted    stage, outputs
@@ -750,7 +753,23 @@ comment gets into the text of a new pull request only if it is plainly one of `h
 **Older tasks and journals.** The blueprint of a new task has `issueWrite` at its stages, which an older build ignores, so the
 format of the journal stays. A task whose blueprint lacks it and whose worker is one of the service now completes the stage without writing, and says so.
 
-**GitLab's issues** are not built, only its [merge requests](#pushing-finished-work). The protocol was compared with what they have:
+**GitLab's work items** can be read, but not written.
+
+- *Which ones.* `NamedItems` looks once, when the task starts, at which work items its text names (`HostItem`), and `TaskCreated` keeps their
+  whole names in `items` (format 32). A definition or permissions that change later don't change that. `IssueProposal namesIn:` leaves them out, so
+  `acme/shelf-2#12` is not the Linear issue SHELF-2.
+- *Which project.* Only an entry of the operator under `issues` lets the service read, with the token that it names (`ItemsSection`). The token goes to the address of
+  that host only, and to no agent.
+- *When.* Before each stage and each try, also for a stage without a result form, by `IssueReader` in a process of its own.
+- *Whose text.* GitLab lets anybody write in a public project. `GitLabItem` asks for the role of each author, leaves out comments of those below Developer and of bots that
+  aren't listed, and warns if such a person wrote the title or the description, or changed them, which GitLab's own notes say. The warning stands outside the quoted text,
+  where nobody else can write it.
+- *Where a text ends.* What people wrote is indented, and the lines of the service aren't, such as who wrote a comment (`IssueText isIndented`). So a description can't hold a forged comment.
+- *What GitLab notes.* Any note by somebody who may not write counts as a possible change of the text, unless it is one of `GitLabItem harmless`: with a ticked checkbox GitLab notes only that.
+- *Pages.* GitLab takes out of a page what the token may not see, so the header `x-next-page` says whether there is more, not the size. A page of more than 10 MB is left out, and agents are told that comments are missing.
+- *Confidential* ones and internal notes need `confidential: true`.
+
+Writing to them isn't built. The protocol was compared with what they have:
 
 - *Status*: open and closed only, in the free edition. `TrackedIssue open` would have the one status "open", so something like "In
   Progress" has to be a label, which the operator would have to name.
@@ -1449,7 +1468,10 @@ says so and goes on.
 - *Merging.* A stage whose worker has the harness `factory-merge` merges with a `MergeTaskJob`, if the push entry of the operator's permissions has `merge`; else it
   waits for a person's merge. It takes a `MergeQuestion` with a literal yes: that of the approval right before it, or its own at the gate `merge`. The `MergeOrder`
   has the commit and the target branch of that question. `GitHubMerge` and `GitLabMerge` look first and then order, so a repeated order does nothing. The stage ends with
-  `merge` in its outputs, `merged` or `not-merged`. What could go wrong is in [docs/merging.md](docs/merging.md).
+  `merge` in its outputs, `merged` or `not-merged`. With `withoutApproval` in the permissions and no approval in the blueprint between push and merge (`MergeTrust`), no yes
+  is needed if `UnaskedMerge` finds everything right for that commit: it looks at the pull request with all conditions, at the review (`ReviewedCommits`, computed by the walk), at the
+  files under `askFor` as the host has them, and at the main branch (`CodeForge mainNow:`). Else it asks, as it does if a review on the host is expected. Right before each order the job asks the task (`Task mayMerge:on:`), which says no if a
+  person wants it to stop, and writes `MergeDecided` first if there was no yes. What could go wrong is in [docs/merging.md](docs/merging.md).
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
   reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions
@@ -1606,8 +1628,8 @@ on 2026-12-23, 9 to 11, 13 and 14 on 2026-12-26):
     2026-12-26). The other kinds of components stay in phase 6.
 13. **Exit and entry checks.** The service runs them, not an agent, and only what the operator's
     permissions file allows.
-14. **Waiting for a green pull request.** With the factory's own journal, not with Exdura. It never merges by itself: only after a person's
-    yes to that very commit, and only if the operator's permissions file allows it. See [docs/merging.md](docs/merging.md).
+14. **Waiting for a green pull request.** With the factory's own journal, not with Exdura. It merges only if the operator's
+    permissions file allows it, and only after a person's yes to that very commit, unless the file and the blueprint both do without. See [docs/merging.md](docs/merging.md).
 
 Also a consideration of the owner's, with no work planned: the factory may one day use
 the GitLab Duo CLI as an agent backend and GitLab flows to run a blueprint. So

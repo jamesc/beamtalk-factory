@@ -28,6 +28,8 @@ them, so that you find one from the other.
 |---|---|---|
 | task | one piece of work, from its text to its end | `task`; the page is `/issues` |
 | Linear issue | the entry in Linear that a task is about | `issue` |
+| work item | an issue on GitLab, as GitLab calls it, written `group/project#58`. *Issue* alone is one in Linear or on GitHub | `items`, `issue` |
+| *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
 | assignee | the person whom an issue is assigned to, or *nobody* | `assignee` |
 | stage | one part of the way of a task | `stage` |
@@ -50,6 +52,7 @@ them, so that you find one from the other.
 | the rules of GitHub or GitLab | what else the host wants before a merge | `waitFor: host-rules` |
 | draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | Willow merges | what Willow does with the pull request after your yes, if the permissions file lets it. Always say of which commit | `factory-merge`, `merge` |
+| merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |
 | merge the main branch into the pull request | what Willow does itself if main has moved on and there is no conflict | `updateBranch` |
 | time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
 | pipeline of the main branch, *green* or *not green* | what runs on it after a merge, on GitHub and GitLab | `waitFor: main-pipeline` |
