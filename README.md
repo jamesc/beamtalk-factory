@@ -258,6 +258,18 @@ FACTORY_ROOT=/srv/my-factory FACTORY_DATA=/srv/my-factory-data beamtalk run .
 starts the service in the background. Its log is `workspace.log` in the
 workspace's directory under `~/.beamtalk/workspaces`.
 
+That one is soon written over, so the service keeps two files of its own in
+`<FACTORY_DATA>/logs`, which only you can open:
+
+| File | Holds | Keeps |
+|---|---|---|
+| `factory.log` | what the service logs, without the requests | 10 files of 10 MB |
+| `requests.log` | a line for each request to the dashboard: method, path, status and time | 3 files of 10 MB |
+
+A request that ends in an error is in both. The query of a request, its headers and its body are in neither,
+as they can hold tokens. If the files can't be written, the service runs all the same, and
+everything is in `workspace.log`.
+
 With settings that can't work, or a data directory that another service is
 using, the command exits with status 1 and names a `startup.log`, which holds
 the reason. One of them is a `FACTORY_ROOT` without a `factory.yaml` directly in it, such as
