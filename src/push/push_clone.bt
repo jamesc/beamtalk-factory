@@ -235,10 +235,13 @@ typed Value subclass: PushClone
     base := self fetchPull
     (self isInPull: commit) ifFalse: [^nil]
     // Somebody may have pushed more since.
-    tips := #("refs/heads/pull", "refs/heads/base")
-      collect: [:ref | self git: #("--git-dir", self clone, "rev-parse", ref) or: "git can't read"]
-    #(last, baseTip) := tips
-    self given: "{last}\n{baseTip}\n^{commit}\n"
+    self ahead: self pullTip over: commit base: base
+
+  /// What `tip` has more than `commit`, which is one of those behind it. Both are in `clone.git`,
+  /// and so is the default branch `base`.
+  ahead: tip :: String over: commit :: String base: base :: String -> CloneAhead =>
+    baseTip := self tipOf: "refs/heads/base"
+    self given: "{tip}\n{baseTip}\n^{commit}\n"
     made := self
       sh: "prefix=$1; shift; ""$@"" ""$prefix"" <in"
       with: #("{self.dir}/news", "env") ++ (self settings: "none")
@@ -246,7 +249,13 @@ typed Value subclass: PushClone
     name := made output trim
     (made succeeded and: [AgentClone isCommit: name])
       ifFalse: [self no: "the commits of others can't be packed" by: made]
-    CloneAhead tip: last base: base baseTip: baseTip pack: "{self.dir}/news-{name}"
+    CloneAhead tip: tip base: base baseTip: baseTip pack: "{self.dir}/news-{name}"
+
+  /// The last commit of the pull request's branch, as `fetchPull` fetched it.
+  pullTip -> String => self tipOf: "refs/heads/pull"
+
+  tipOf: ref :: String -> String =>
+    self git: #("--git-dir", self clone, "rev-parse", ref) or: "git can't read"
 
   /// Whether what `fetchPull` fetched has `commit` in it.
   isInPull: commit :: String -> Boolean =>
@@ -260,6 +269,107 @@ typed Value subclass: PushClone
     )
     known abortedFor isNil ifFalse: [self no: "git can't read what was fetched" by: known]
     known succeeded
+
+  // --- Merging the target branch ---
+
+  /// Two empty repositories, for a `fetchPull` without a `take`.
+  prepareToFetch -> Boolean =>
+    self check
+    self made
+
+  /// Merges the default branch into that of the pull request, as `fetchPull` fetched them. Nil if
+  /// that takes somebody. `own` is a commit of the task, whose author the merge gets.
+  ///
+  /// It writes no files, so nothing of the repository can run: a filter or a merge driver would
+  /// have to be in git's settings, which are the service's.
+  mergeBy: own :: String -> BranchMerge | Nil =>
+    head := self pullTip
+    tip := self tipOf: "refs/heads/base"
+    commit := self merge: tip into: head by: own
+    commit isNil ifTrue: [nil] ifFalse: [BranchMerge head: head tip: tip by: own commit: commit]
+
+  /// The merge that `commit`, which `take` has answered, is, if the service has made it for the
+  /// last commit of the pull request; or nil.
+  mergeIn: commit :: String by: own :: String -> BranchMerge | Nil =>
+    said := self run: #("--git-dir", self view, "rev-list", "--parents", "-n", "1", commit)
+    said succeeded ifFalse: [^nil]
+    (said output trim split: " ") match: [
+      #(_, head, tip) -> [
+        found := BranchMerge head: head tip: tip by: own commit: commit
+        (head =:= self pullTip and: [self remake: found]) ifTrue: [found] ifFalse: [nil]
+      ] value;
+      _ -> nil
+    ]
+
+  /// Makes `merge` once more, for `push:`. False if something else comes of it, or if the default
+  /// branch doesn't have what was merged. So it doesn't matter who says what is in it.
+  remake: merge :: BranchMerge -> Boolean =>
+    self check: merge tip
+    self check: merge head
+    self check: merge by
+    known := self run: #(
+      "--git-dir",
+      self clone,
+      "merge-base",
+      "--is-ancestor",
+      merge tip,
+      "refs/heads/base"
+    )
+    known succeeded ifFalse: [^false]
+    (self merge: merge tip into: merge head by: merge by) =:= merge commit ifFalse: [^false]
+    self
+      git: #("--git-dir", self clone, "update-ref", "refs/heads/offered", merge commit)
+      or: "git can't write"
+    true
+
+  /// The same commit each time: it has the author of `own`, and the later of the two dates.
+  merge: tip :: String into: head :: String by: own :: String -> String | Nil =>
+    // Git has this since 2.38. It ends with 1 on a conflict. The attributes, such as `-merge` for
+    // a file that no program may merge, are read from the commit, by git since 2.41.
+    merged := self
+      run: #("--git-dir", self clone, "merge-tree", "--write-tree", "--no-messages", head, tip)
+      with: #("GIT_ATTR_SOURCE={head}")
+    merged abortedFor isNil ifFalse: [self no: "git can't merge" by: merged]
+    merged exitCode =:= 1 ifTrue: [^nil]
+    tree := merged output trim
+    (merged succeeded and: [AgentClone isCommit: tree])
+      ifFalse: [self no: "git can't merge the branches; that takes git 2.38 or newer" by: merged]
+    #[name, email] := self linesOf: "%cn%n%ce" of: #(own) size: 2
+    dates := (self linesOf: "%ct" of: #(head, tip) size: 2) asList
+      collect: [:each :: String | each asInteger]
+    #(first, second) := dates
+    people := #("AUTHOR", "COMMITTER") flatMap: [:who :: String |
+      #(
+        "GIT_{who}_NAME={name}",
+        "GIT_{who}_EMAIL={email}",
+        "GIT_{who}_DATE={first max: second} +0000"
+      )
+    ]
+    made := self
+      run: #(
+        "--git-dir",
+        self clone,
+        "commit-tree",
+        tree,
+        "-p",
+        head,
+        "-p",
+        tip,
+        "-m",
+        "Merge the target branch into {self.branch}"
+      )
+      with: people
+    (made succeeded and: [AgentClone isCommit: made output trim])
+      ifFalse: [self no: "git can't write the merge" by: made]
+    made output trim
+
+  linesOf: format :: String of: commits :: List(String) size: size :: Integer -> Array(String) =>
+    said := self
+      git: #("--git-dir", self clone, "show", "--no-patch", "--format={format}") ++ commits
+      or: "git can't read what was fetched"
+    lines := said split: "\n"
+    lines size =:= size ifFalse: [self no: "git can't read what was fetched"]
+    lines asArray
 
   /// Answers the name of the default branch.
   fetchPull -> String =>
@@ -1060,6 +1170,10 @@ typed Value subclass: PushClone
 
   run: args :: List(String) -> ProcessOutcome =>
     self.runner run: "env" args: (self settings: "file") ++ args in: self.dir
+
+  /// The same with `more` in its environment.
+  run: args :: List(String) with: more :: List(String) -> ProcessOutcome =>
+    self.runner run: "env" args: more ++ (self settings: "none") ++ args in: self.dir
 
   remoteGit: args :: List(String) -> String =>
     outcome := self network: args
