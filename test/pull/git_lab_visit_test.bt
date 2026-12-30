@@ -75,6 +75,10 @@ NodeTestCase subclass: GitLabVisitTest
 
   /// The same, where the stage waits for `conditions` only.
   visit: pages for: conditions =>
+    self visit: pages for: conditions bots: #() reviewMs: 0
+
+  visit: pages for: conditions bots: bots reviewMs: ms =>
+    permission := PushPermission token: self class tokenName ask: true workflows: false
     {verdict, _} := GitLabServer
       with: pages
       do: [:lab |
@@ -82,7 +86,7 @@ NodeTestCase subclass: GitLabVisitTest
           #worker => "pusher",
           #repository => "acme/app",
           #directory => "app",
-          #permission => (PushPermission token: self class tokenName ask: true workflows: false),
+          #permission => (permission withBots: bots),
           #forge => lab,
           #task => "task",
           #workspacesDir => "/none",
@@ -97,6 +101,8 @@ NodeTestCase subclass: GitLabVisitTest
             commit: self head
           ),
           #settleMs => 0,
+          #since => Time nowMs,
+          #reviewMs => ms,
           #handsOver => false,
           #waitFor => conditions
         }
@@ -105,6 +111,88 @@ NodeTestCase subclass: GitLabVisitTest
         found
       ]
     verdict
+
+  /// With a review that Duo has begun, and a comment of its last one.
+  withDuo =>
+    mr := "{self class project}/merge_requests/7"
+    duo := self user: 9 named: "GitLabDuo"
+    said := #{
+      "id" => 31,
+      "body" => "Too long",
+      "resolvable" => true,
+      "resolved" => false,
+      "created_at" => "2026-01-01T10:00:00.000Z",
+      "author" => duo
+    }
+    passed := self mr: #{
+      "head_pipeline" => #{"id" => 40, "sha" => self head, "status" => "success"}
+    }
+    self pages merge: #{
+      "GET {mr}" => passed,
+      "GET {self class project}/pipelines/40/jobs" => #(),
+      "GET {mr}/discussions" => #(
+        #{"id" => "ab13", "individual_note" => false, "notes" => #(said)}
+      ),
+      "GET {mr}/reviewers" => #(#{"user" => duo, "state" => "reviewed"}),
+      "GET {mr}/versions" => #(#{"id" => 1, "created_at" => "2026-01-02T10:00:00.000Z"}),
+      "GET /users/9" => duo
+    }
+
+  testTheReviewOfDuoIsWaitedForIfItIsListed =>
+    all := PullRequestCheck conditions
+    #("GitLabDuo", "GitLabDuo[bot]") do: [:name |
+      verdict := self visit: self withDuo for: all bots: #(name) reviewMs: 60000
+      self assert: verdict result equals: #waiting
+      self assert: (verdict why endsWith: "the review of GitLabDuo is not finished yet")
+    ]
+    // After that time what is there counts.
+    verdict := self visit: self withDuo for: all bots: #("GitLabDuo") reviewMs: 0
+    self assert: verdict result equals: #red
+    self assert: (verdict why endsWith: "has 1 open review thread")
+
+  testWithoutTheEntryTheStatusHasItReadyToCopy =>
+    verdict := self
+      visit: self withDuo
+      for: PullRequestCheck conditions
+      bots: #("a_bot")
+      reviewMs: 60000
+    self assert: verdict result equals: #green
+    self assert: (verdict line includesSubstring: "1 comment was left out")
+    self assert: (verdict line
+      includesSubstring: "put `bots: [""a_bot"", ""GitLabDuo[bot]""]` into the entry of"
+    )
+
+  /// Of a pull request that nobody is asked about here.
+  quietVisit =>
+    step := PushStep new: #{
+      #worker => "pusher",
+      #repository => "acme/app",
+      #directory => "app",
+      #permission => (PushPermission new: #{#token => "NOBODY_HAS_THIS"}),
+      #forge => GitHub new,
+      #task => "t",
+      #workspacesDir => "/none",
+      #pushDir => "/none"
+    }
+    pull := PushedPull new: #{#stage => "publish", #url => "https://github.com/acme/app/pull/7"}
+    PullVisit new: #{#push => step, #pull => pull}
+
+  testTheEntryNamesAFewBotsAndHowManyMoreThereAre =>
+    advice := self quietVisit adviceFor: #("a[bot]", "b[bot]", "c[bot]", "d[bot]")
+    self assert: (advice includesSubstring: "the comments of a[bot], b[bot], c[bot], put")
+    self assert: (advice endsWith: ". Bots besides these that are left out: 1")
+
+  /// The way back is that of the entry with the update, not of the one that was looked at.
+  testABranchThatIsBehindIsForTheEntryWithTheUpdateWhereverItStands =>
+    host := PullCriterion new: #{#waitFor => #("host-rules"), #untilMs => 1000}
+    own := PullCriterion new: #{#waitFor => #("no-conflict"), #untilMs => 1000, #hasUpdate => true}
+    found := PullLook new: #{#base => "main", #conflict => #no, #isBehind => true}
+    #({#(host, own), 2}, {#(own, host), 1}) do: [:pair |
+      {criteria, number} := pair
+      visit := self quietVisit withCriteria: criteria |> withMayUpdate: true
+      verdict := visit judgeAll: found isOurs: true token: "t"
+      self assert: {verdict result, verdict criterion} equals: {#behind, number}
+    ]
 
   testWhatIsWrongReachesTheAgent =>
     verdict := self visit: self pages

@@ -11,7 +11,7 @@ typed Value subclass: GitHubTalk
   class maxPages -> Integer => 10
 
   class threads -> String =>
-    "query($owner: String!, $name: String!, $number: Int!, $after: String) \{ repository(owner: $owner, name: $name) \{ pullRequest(number: $number) \{ reviewThreads(first: 100, after: $after) \{ pageInfo \{ hasNextPage endCursor } nodes \{ id isResolved path line originalLine comments(last: 50) \{ nodes \{ id url body author \{ __typename login } } } } } latestOpinionatedReviews(first: 100) \{ nodes \{ id state body author \{ __typename login } } } } } }"
+    "query($owner: String!, $name: String!, $number: Int!, $after: String) \{ repository(owner: $owner, name: $name) \{ pullRequest(number: $number) \{ reviewThreads(first: 100, after: $after) \{ pageInfo \{ hasNextPage endCursor } nodes \{ id isResolved path line originalLine comments(last: 50) \{ nodes \{ id url body author \{ __typename login } } } } } latestOpinionatedReviews(first: 100) \{ nodes \{ id state body author \{ __typename login } } } reviewRequests(first: 100) \{ nodes \{ requestedReviewer \{ ... on Actor \{ __typename login } } } } } } }"
 
   class resolving -> String =>
     "mutation($thread: ID!) \{ resolveReviewThread(input: \{threadId: $thread}) \{ thread \{ isResolved } } }"
@@ -27,8 +27,8 @@ typed Value subclass: GitHubTalk
       after: cursor :: String | Nil
       page: page :: Integer -> PullTalk =>
     #(owner, name) := repository split: "/"
-    asked := #{"owner" => owner, "name" => name, "number" => number, "after" => cursor}
-    data := (self.api query: GitHubTalk threads with: asked token: self.token) unwrap
+    values := #{"owner" => owner, "name" => name, "number" => number, "after" => cursor}
+    data := (self.api query: GitHubTalk threads with: values token: self.token) unwrap
     pull := ForgeJson at: #("repository", "pullRequest") in: data
     nodes := ForgeJson at: #("reviewThreads", "nodes") in: pull
     (nodes isKindOf: List) ifFalse: [self.api unreadable unwrap]
@@ -36,9 +36,16 @@ typed Value subclass: GitHubTalk
     here := open collect: [:t :: JsonValue | self threadFrom: t]
     wanting := (ForgeJson listAt: #("latestOpinionatedReviews", "nodes") in: pull)
       select: [:r :: JsonValue | (ForgeJson text: "state" in: r) =:= "CHANGES_REQUESTED"]
+    // A team has no login.
+    asked := (ForgeJson listAt: #("reviewRequests", "nodes") in: pull)
+      collect: [:r :: JsonValue | self loginOf: (ForgeJson at: #("requestedReviewer") in: r)]
+      |> reject: [:login :: String | login isEmpty]
     info := ForgeJson at: #("reviewThreads", "pageInfo") in: pull
     (ForgeJson at: #("hasNextPage") in: info) =:= true ifFalse: [
-      ^PullTalk threads: here reviews: (wanting collect: [:r :: JsonValue | self commentFrom: r])
+      ^PullTalk
+        threads: here
+        reviews: (wanting collect: [:r :: JsonValue | self commentFrom: r])
+        asked: asked
     ]
     page >= GitHubTalk maxPages ifTrue: [
       (self.api
@@ -79,20 +86,19 @@ typed Value subclass: GitHubTalk
       _ -> self.api unreadable unwrap
     ]
 
-  /// GraphQL leaves out the `[bot]` that a bot's login has everywhere else. Nobody is the author of
-  /// what a deleted account wrote.
+  /// Nobody is the author of what a deleted account wrote.
   commentFrom: c :: JsonValue -> PullComment =>
-    author := ForgeJson at: #("author") in: c
-    login := ForgeJson text: "login" in: author
-    bot := (ForgeJson text: "__typename" in: author) =/= "User" and: [login isEmpty not]
     PullComment new: #{
       #id => (self idOf: c),
-      #author => ((bot and: [(login endsWith: "[bot]") not])
-        ifTrue: ["{login}[bot]"]
-        ifFalse: [login]
-      ),
+      #author => (self loginOf: (ForgeJson at: #("author") in: c)),
       #text => (ForgeJson text: "body" in: c)
     }
+
+  /// GraphQL leaves out the `[bot]` that a bot's login has everywhere else.
+  loginOf: user :: JsonValue -> String =>
+    login := ForgeJson text: "login" in: user
+    isBot := (ForgeJson text: "__typename" in: user) =/= "User" and: [login isEmpty not]
+    (isBot and: [(login endsWith: "[bot]") not]) ifTrue: ["{login}[bot]"] ifFalse: [login]
 
   /// Resolved first: if the reply is then lost, nobody writes it twice.
   resolve: thread :: PullThread saying: text :: String -> Result(Boolean, Exception) =>

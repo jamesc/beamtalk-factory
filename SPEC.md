@@ -1401,6 +1401,9 @@ says so and goes on.
   take 10 minutes again. A failed command is a red verdict. If git finds a conflict or can't do it, the verdict is the one without `updateBranch`, until
   the host sees nothing to merge any more. Whatever is cut off is done again: the same two commits give the same merge. While a person is asked,
   or if each push asks, nothing is merged.
+- *The host's own rules.* `host-approvals` and `host-rules` ask the host what it still wants before a merge (`CodeForge wantsOf:token:`, `HostWants`), and only then.
+  What isn't known, such as a rule that a later GitHub or GitLab adds, counts as a rule that is missing. Only people can fulfil these, so none goes to an agent. Several entries
+  in `exitChecks` are looked at in their order in one wait: one counts once those before it hold, and after each push it begins with the first again.
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What
   reaches one is quoted as data. No text from the host is read by the service as a command: limits, permissions

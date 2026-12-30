@@ -441,7 +441,8 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [entry checks](#checks-before-a-stage-begins) have format 10, and those of tasks whose stages have a
   `result` format 12. Files of tasks whose stages wait for a part of the pull request only have format 16, those with
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
-  with `updateBranch` format 20, and with the exit check `issue` format 21. All
+  with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
+  and with the exit check `issue` format 24. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6, what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
@@ -1682,8 +1683,10 @@ that, and then the task waits again.
   `willow retry` looks again first.
 - **If you merge it**, the stage is over. If you close it, the task stops and needs you. The service never merges.
 - **Whose comments count.** Those of people who may write to the repository, and of the bots that you list. Others
-  reach no agent and don't hold anything up; `status` says how many were left out. A comment is quoted to
+  reach no agent and don't hold anything up; `status` says how many were left out, and for bots the line for your permissions file. A comment is quoted to
   the agent as data. It can't change what the agent may do or where is pushed.
+- **The review of a bot that you list** is waited for while it is under way, so that the agent gets all of it at once: from the time the bot is asked for a review
+  until it has written one, but at most 30 minutes after the push. Then the task goes on, and its page says that the review didn't come. A person's review isn't waited for.
 - **A thread goes to an agent once.** After that you resolve it, or write something more in it, which sends
   it back once more. The agent can't answer there; what it says is in the stage's output. A review that asks for
   changes has to be dismissed or replaced by its author.
@@ -2252,7 +2255,8 @@ namespace gets nothing from the groups that you are in. If you have such a group
   changes has to approve or review again.
 - **Whose comments count**: those of members with the role Developer or higher, also through a group. Every other account
   that GitLab calls a bot is left out, unless `bots` lists it, with `[bot]` after its user name:
-  `"project_123_bot_0a1b[bot]"`.
+  `"project_123_bot_0a1b[bot]"`. You can leave the `[bot]` out here.
+- **Reviews by GitLab Duo** come from the account `GitLabDuo`. To pass them on to the agent, write `bots: ["GitLabDuo"]`. A push starts its next review by itself.
 - **`workflows`** is about the CI configuration: `.gitlab-ci.yml`, or the file that the project has set instead, and all files
   of the project that it includes, also for child pipelines. If the service can't tell which those are, for example because
   a name has a variable in it or the configuration is in another project, every YAML file counts, and it says why.

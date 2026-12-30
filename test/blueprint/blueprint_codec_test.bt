@@ -151,6 +151,46 @@ TestCase subclass: BlueprintCodecTest
     event := JournalEvent taskCreated: "manual" prompt: "p" target: "w" blueprint: data
     self assert: event version equals: 20
 
+  /// An older build doesn't know the steps nor the two conditions of the host.
+  testSeveralWaitsSurviveAndNeedTheNewestFormat =>
+    one := #{"otherwise" => "a", "timeoutMs" => 5000, "waitFor" => #("pipeline", "no-conflict")}
+    two := #{"otherwise" => nil, "timeoutMs" => nil, "waitFor" => #("host-approvals")}
+    both := #{
+      "otherwise" => "a",
+      "timeoutMs" => nil,
+      "waitFor" => #("pipeline", "no-conflict", "host-approvals"),
+      "steps" => #(one, two)
+    }
+    #({both, 2}, {two, 0}) do: [:pair |
+      {check, count} := pair
+      leaf := GraphFixture leaf: "a" worker: "w" to: "end" with: #{"pullRequestCheck" => check}
+      scope := (BlueprintCodec decode: (GraphFixture scope: "w" start: "a" stages: #(leaf))) unwrap
+      self assert: (scope stage: "a") pullRequestCheck steps size equals: count
+      data := BlueprintCodec encode: scope
+      self assert: (BlueprintCodec decode: data) unwrap equals: scope
+      event := JournalEvent taskCreated: "manual" prompt: "p" target: "w" blueprint: data
+      self assert: event version equals: 22
+    ]
+
+  testTwoStepsForTheSameAreRefused =>
+    pipeline := #{"otherwise" => nil, "timeoutMs" => nil, "waitFor" => #("pipeline")}
+    host := pipeline at: "waitFor" put: #("host-rules")
+    command := #{"run" => "just build", "in" => nil, "timeoutMs" => nil}
+    updating := [:step | step at: "updateBranch" put: command]
+    #(
+      {#(pipeline, host), true},
+      {#(updating value: pipeline, host), true},
+      {#(pipeline, pipeline), false},
+      {#(updating value: pipeline, updating value: host), false}
+    )
+      do: [:pair |
+        {steps, isRight} := pair
+        check := #{"otherwise" => nil, "timeoutMs" => nil, "steps" => steps}
+        leaf := GraphFixture leaf: "a" worker: "w" to: "end" with: #{"pullRequestCheck" => check}
+        read := BlueprintCodec decode: (GraphFixture scope: "w" start: "a" stages: #(leaf))
+        self assert: read isOk equals: isRight
+      ]
+
   testAWaitForSomethingUnknownIsRefused =>
     #(#("piepline"), #()) do: [:waits |
       check := #{"otherwise" => nil, "timeoutMs" => nil, "waitFor" => waits}
@@ -171,7 +211,7 @@ TestCase subclass: BlueprintCodecTest
       }
     GraphFixture scope: "w" start: "a" stages: #(leaf)
 
-  /// An older build would run `issue` as a command. They can be at a stage or at a verdict.
+  /// An older build would run `issue` as a command.
   testTheChecksOfTheServiceNeedTheNewestFormat =>
     own := #(
       ExitCheck issue: (IssueCheck labels: #("size") priority: true assignee: false),
@@ -187,14 +227,38 @@ TestCase subclass: BlueprintCodecTest
       s withResult: (s result withVerdicts: (s result verdicts collect: [:v | v withChecks: own]))
     ]
     )
-    #(atStage, atVerdict) do: [:scope |
+    // A definition can't have them there, but the format doesn't rely on that.
+    atEntry := plain withStages: (plain stages collect: [:s | s withEntryChecks: own])
+    afterMerge := plain withStages: (plain stages
+      collect: [:s | s withPullRequestCheck: (PullRequestCheck new: #{#updateBranch => own first})]
+    )
+    steps := #(
+      PullRequestCheck new: #{#waitFor => #("pipeline"), #updateBranch => own first},
+      PullRequestCheck new: #{#waitFor => #("review")}
+    )
+    inStep := plain withStages: (plain stages
+      collect: [:s | s withPullRequestCheck: (PullRequestCheck new: #{#steps => steps})]
+    )
+    #(atStage, atVerdict, atEntry, afterMerge, inStep) do: [:scope |
       data := BlueprintCodec encode: scope
       event := JournalEvent taskCreated: "manual" prompt: "p" target: "w" blueprint: data
-      self assert: event version equals: 21
+      self assert: event version equals: 24
+      self assert: (event ofFactory: "site") version equals: 24
       back := (JournalEvent decode: (event stamped: 1 task: "t" at: 1) encode) unwrap
       self assert: (BlueprintCodec decode: (back data at: "blueprint")) unwrap equals: scope
     ]
     self deny: (BlueprintCodec hasOwnChecks: (BlueprintCodec encode: plain))
+
+  testACheckOfTheServiceWithSomethingElseThanTextIsRefused =>
+    #(
+      #{"issue" => #{"labels" => #(1)}},
+      #{"commits" => #{"rules" => #("conventional"), "types" => 7}}
+    )
+      do: [:check |
+        leaf := GraphFixture leaf: "a" worker: "w" to: "end" with: #{"exitChecks" => #(check)}
+        read := BlueprintCodec decode: (GraphFixture scope: "w" start: "a" stages: #(leaf))
+        self assert: read isError
+      ]
 
   verdict: name stage: stage gate: gate =>
     #{"name" => name, "stage" => stage, "gate" => gate}
