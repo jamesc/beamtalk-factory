@@ -1,0 +1,139 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// MainVisit — looks once at how it stands with the main branch since the merge of one pull
+/// request, and says what is to be done; see `PullVerdict`. It only reads.
+///
+/// - Until a run with the merge in it has ended it waits. One that was cancelled says nothing.
+/// - What a merge needs and has not begun there is waited for too, for as long as for a first run.
+///   After that it is taken for one that only pull requests have.
+/// - If none has begun for a while, there is nothing to wait for, as after a change of the docs.
+/// - If the branch doesn't have the merge any more, that is as bad as a red one.
+/// - With `newest` a person is asked already what to do about a red one, and it only waits until
+///   the branch is green again.
+typed Value subclass: MainVisit
+  field: push :: PushStep
+  field: pull :: PushedPull
+  field: since :: Integer = 0
+  /// How long to wait for a first run.
+  field: settleMs :: Integer = 900000
+  field: newest :: Boolean = false
+  field: seen :: SeenAnswers = SeenAnswers new
+  /// The commit that it goes by, and since when.
+  field: commit :: String = ""
+  field: commitSince :: Integer = 0
+
+  /// What it found, and itself with what it knows for the next time.
+  look -> Tuple(PullVerdict, MainVisit) =>
+    token := (SecretResolver resolve: self.push permission token) unwrap
+    asked := self.push forge
+      mainAfter: self.pull url
+      token: token
+      newest: self.newest
+      seen: self.seen
+    {found, seen} := asked unwrap
+    now := (self goingBy: found commit) withSeen: seen
+    verdict := (now judge: found token: token) withIsMain: true
+    {verdict maskedBy: (self.push maskWith: token), now}
+
+  goingBy: commit :: String -> MainVisit =>
+    commit =:= self.commit
+      ifTrue: [self]
+      ifFalse: [(self withCommit: commit) withCommitSince: Time nowMs]
+
+  /// Whether a check that has not begun may still say something else.
+  isEarly: found :: MainLook -> Boolean =>
+    found hasEnded
+      and: [found missing isNotEmpty and: [Time nowMs - self.commitSince < self.settleMs]]
+
+  judge: found :: MainLook token: token :: String -> PullVerdict =>
+    url := self.pull url
+    branch := PushOffer plain: found branch
+    found pull matchExhaustive: [
+      #open -> ^PullVerdict waiting: "{url} is not merged yet";
+      #closed -> ^self nothing: "{url} was closed without being merged";
+      #merged -> nil
+    ]
+    (self isEarly: found) ifTrue: [
+      ^PullVerdict
+        waiting: "{url} is merged. {found missing join: ", "} has not begun on {branch} yet"
+    ]
+    self.newest ifTrue: [
+      found isGone
+        ifTrue: [^PullVerdict waiting: "{branch} doesn't have the merge of {url} any more"]
+      ^found state =:= #passed
+        ifTrue: [PullVerdict new: #{#result => #green, #why => "{url}: {branch} is green again"}]
+        ifFalse: [PullVerdict waiting: "{url}: {branch} is not green yet"]
+    ]
+    found isGone ifTrue: [^self gone: branch token: token]
+    more := found later match: [
+      0 -> "";
+      1 -> ", with 1 later merge";
+      n -> ", with {n} later merges"
+    ]
+    found state matchExhaustive: [
+      #none ->
+        Time nowMs - self.since < self.settleMs
+          ifTrue: [PullVerdict waiting: "{url} is merged. No pipeline of {branch} has begun yet"]
+          ifFalse: [
+            self nothing: "{url} is merged, and no pipeline of {branch} has begun in {self.settleMs div: 60000} minutes"
+          ];
+      #running ->
+        PullVerdict waiting: "{url} is merged. Waiting for the pipeline of {branch}{more}"
+          |> withIsRunning: true;
+      #cancelled ->
+        PullVerdict waiting: "{url} is merged. The pipeline of {branch} was cancelled, so it waits for the next one";
+      #passed ->
+        PullVerdict new: #{
+          #result => #green,
+          #why => "{url} is merged, and {branch} is green with it at {self short: found commit}"
+        };
+      #failed -> self red: found on: branch token: token
+    ]
+
+  /// Somebody replaced the commits of the branch, so no pipeline there says anything about this.
+  gone: branch :: String token: token :: String -> PullVerdict =>
+    PullVerdict new: #{
+      #result => #red,
+      #why => "{self.pull url} was merged, but {branch} doesn't have that merge any more. Somebody has replaced its commits",
+      #notes => self handOver: token
+    }
+
+  short: commit :: String -> String => commit take: 10
+
+  nothing: why :: String -> PullVerdict =>
+    PullVerdict new: #{#result => #none, #why => why}
+
+  red: found :: MainLook on: branch :: String token: token :: String -> PullVerdict =>
+    failed := found checks select: [:c :: PullCheck | c hasFailed and: [c wasCancelled not]]
+    reader := PullVisit new: #{#push => self.push, #pull => self.pull}
+    names := failed isEmpty ifTrue: [""] ifFalse: [": {reader namesOf: failed}"]
+    green := found lastGreen isEmpty
+      ifTrue: [
+        "None of the {found merges size} last merges into {branch} up to there had a green pipeline."
+      ]
+      ifFalse: ["{branch} was last green at {found lastGreen}. The quoted merges came after that."]
+    PullVerdict new: #{
+      #result => #red,
+      #why => "{self.pull url} is merged, and the pipeline of {branch} failed at {self short: found commit}{names}",
+      #failed => (reader logsOf: failed token: token),
+      #merges => found merges,
+      #notes => #(green) ++ (self handOver: token)
+    }
+
+  /// What the agent's clone lacks. If that can't be had now, the logs are still worth it.
+  handOver: token :: String -> List(String) =>
+    commit := self.pull commit
+    commit isEmpty ifTrue: [^#()]
+    clone := self.push cloneFor: token
+    [
+      [clone handOverBase: commit]
+        on: Error
+        do: [:e |
+          #(
+            "The service could not put the newest commits next to your clone: {e hint ifNil: [e message]}"
+              take: 500
+          )
+        ]
+    ]
+      ensure: [clone remove]
