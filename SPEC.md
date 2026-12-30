@@ -676,6 +676,13 @@ mend is a failed check, which goes back to the session of the agent; if there is
 stage; then the task is held. No issue, an issue of another team and a proposed duplicate pass, with the reason in `why`. The result is a `CheckEnded` with `issue` as
 `run` and an empty `directory`. After a restart a check that has no result starts again.
 
+**The check `commits`.** It is made by the service like `issue`, in a `CommitsCheckJob`. The commits are read from a clone of the service's own, as for a
+push: those that neither the default branch nor the task's branch at the remote has, without merges and without changes that the default branch has under another
+id. A `TitleRule` has the rules of the definition and the names that count as the task's issue: what a proposal names, else each that the text of the task
+has, of the operator's team if there is one. The walk makes it anew each time, and it goes into the prompt of a stage that has the check, is inside of one that has it, or
+gives commits. `PushStep` gets it too, so that the text of a new pull request begins with the first commit whose title is right. A definition with the check but no
+stage that pushes is refused.
+
 **Labels, priority and assignee mean the same for each tracker.** How a tracker keeps them is a setting of the operator, not of the
 check: `labels` under the tracker's entry has a `LabelRule` for a name, which is a group, a prefix or a list. A tracker that
 says that it has no priorities can keep them as labels, under the name `priority`. `PlainTracker` in the tests is such a one.
