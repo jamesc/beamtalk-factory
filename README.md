@@ -2352,7 +2352,52 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **Commands** such as `/merge` in a commit message are only text in the merge request: the service puts a `\` in front.
 - **The service merges only if you [let it](#let-willow-merge)**, and it never sets a merge request to merge by itself. If you do that, the task notices the merge.
 
-Issues on GitLab can't start tasks and aren't written to.
+- **Work items** can be [what a task is about](#a-task-about-a-work-item-on-gitlab). Nothing is written to them, and a label on one starts no task.
+
+#### A task about a work item on GitLab
+
+```bash
+willow start "#58"                      # if the definition has one repository
+willow start "group/project#58"
+willow start "https://gitlab.com/group/project/-/issues/58"
+```
+
+The service reads the title, the description and the comments, and each agent of the task gets them as text. No agent gets a login or a
+key for that. Your text can say more, such as `#58, but only the export`, and name up to five work items. The page of the task has the
+title with a link.
+
+**In your permissions file** the project needs an entry under `issues`, beside `linear` if you have that:
+
+```yaml
+issues:
+  gitlab.com:group/project: {}         # with the token of the same project under `push`
+  gitlab.example.com:group/other:      # a server of your own, with its entry in `codeForges`
+    token: GITLAB_READ_TOKEN           # the variable with a token for this
+    confidential: true                 # optional: agents get confidential ones and internal comments too
+```
+
+The file is read when the service starts, so restart the service after a change.
+
+- **The token** of `push` is enough. One that is for reading alone needs the scope `read_api` and has to see the project's work items and members.
+- **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
+- **Comments count** if their author has the role Developer or a higher one in the project. Others are left out, as are those of bots that `bots` of the
+  project under `push` doesn't list, and imported ones. If the title or the description is by somebody else, or may have been changed by them, agents are told
+  that with the name. If the work item was imported or cloned, GitLab doesn't say who wrote it, and agents are told that somebody unknown did.
+- **Confidential** work items aren't read without `confidential: true`, and internal comments are left out.
+- **It is read again** before each stage and each try. The full log keeps what the agents got.
+- **At most** 500 comments are read, the newest ones, and 20 people are looked up for each work item. Agents get 60,000 characters of it, the beginning and the end.
+- **If the text says nothing but the name**, and the entry is missing, there is no task, and the message has the line to add. If GitLab
+  refuses to show the work item later, the task needs you: correct the cause and try again.
+- **`#58` in a longer text** counts only if the project has an entry. Otherwise it is only text, as before.
+- **A definition without stages** gets no work items.
+
+To see what an agent would get, without a service or a task, run this in Willow's folder. It only reads:
+
+```bash
+bash scripts/try_git_lab_item.sh <permissions file> 'gitlab.com:group/project#58' GITLAB_TOKEN
+```
+
+It asks for the token of that variable. Leave out the name if the variable is set. This was built from GitLab's documentation and tested with a stand-in, not with a real token.
 
 #### An example on gitlab.com
 
@@ -2822,7 +2867,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
-| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. If the question is about a merge, `stands` says how each pull request stood when Willow last looked: `commit`, `base`, `conflict`, the checks (`passed`, `failed`, `open`, `allowedToFail`), the reviews (`threads`, `changesBy`, `asked`), what the code host still `wants`, and `at`. What could not be read is null, and `why` says why. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
+| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. If the question is about a merge, `stands` says how each pull request stood when Willow last looked: `commit`, `base`, `conflict`, the checks (`passed`, `failed`, `open`, `allowedToFail`), the reviews (`threads`, `changesBy`, `asked`), what the code host still `wants`, and `at`. What could not be read is null, and `why` says why. `merge` has what the page shows for it: the heading, the main button with its answer or addresses, and the state in words. `ends` names the answers that end the task or throw its work away: `yes`, or `maybe` if an agent decides that. The page asks once more before one of them; this address doesn't. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"now": true}` [ends what runs](#pausing-at-once) and pauses it there. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
 | `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a stuck or paused task back](#going-back-to-a-stage) to one of the stages in its `backTo` |

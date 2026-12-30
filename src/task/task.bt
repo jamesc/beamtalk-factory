@@ -1841,6 +1841,7 @@ typed Server subclass: Task
       Result ok: blueprint -> BlueprintWalk new: #{
         #blueprint => blueprint,
         #request => request,
+        #items => event items,
         #maxStages => self.settings maxStages,
         #mendsMain => (TaskOrigin in: event data) match: [
           origin :: TaskOrigin -> origin mendsMain;
@@ -2937,7 +2938,8 @@ typed Server subclass: Task
   // --- What the issue says ---
 
   /// So that each agent gets it from the tracker, and not in the words of another agent. Without a
-  /// worker that may read there, the text of the task has to do.
+  /// worker that may read there, the text of the task has to do. Work items of a code host need no
+  /// such worker, but an entry in the operator's permissions.
   readIssues: x :: ReadIssues -> Nil =>
     self.leaving isNil ifFalse: [^nil]
     current := self definitionNow
@@ -2945,13 +2947,37 @@ typed Server subclass: Task
     made := self trackerStepIn: current
     made isError ifTrue: [^self waitFor: made error]
     step :: TrackerStep | Nil := made unwrap
-    step isNil ifTrue: [^self issuesRead: #()]
+    hasItems := x names anySatisfy: [:name :: String | (HostItem named: name) notNil]
+    (step isNil and: [hasItems not]) ifTrue: [^self issuesRead: #()]
+    // Only an agent needs to know. What was read before stays known.
+    (hasItems and: [self isServiceAt: x stage in: current])
+      ifTrue: [^self issuesRead: (self issuesKnown reject: [:k :: KnownIssue | k sum isEmpty])]
     self.waitingFor := nil
     reader := IssueReader spawn
     self
       begin: #issues
       job: reader
-      call: ((self ask: reader then: #issuesAnswered:) read: x names by: step)
+      call: ((self ask: reader then: #issuesAnswered:)
+        read: x names
+        by: step
+        from: (self.settings itemsFor: current)
+      )
+
+  /// Whether the service itself does the stage `name`.
+  isServiceAt: name :: String in: factory :: Factory -> Boolean =>
+    self.walk match: [
+      walk :: BlueprintWalk -> [
+        worker := factory worker: (walk stageAt: name) worker
+        worker isNil or: [ServiceWorker isHarness: worker settings harness]
+      ] value;
+      _ -> false
+    ]
+
+  issuesKnown -> List(KnownIssue) =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk issues;
+      _ -> #()
+    ]
 
   noteSoon: ms :: Integer -> Nil =>
     (self noted or: [self.position isClosed]) ifFalse: [(self after: ms) noteIssues]
@@ -2970,15 +2996,21 @@ typed Server subclass: Task
     isOver := self.cancelling or: [self.position isClosed]
     (isOver or: [self noted or: [self noteCall notNil]]) ifTrue: [^nil]
     names := self.walk match: [
-      walk :: BlueprintWalk -> (IssueProposal namesIn: walk request) unique take: 5;
+      walk :: BlueprintWalk -> walk items ++ ((IssueProposal namesIn: walk request) unique take: 5);
       _ -> #()
     ]
     names isEmpty ifTrue: [^nil]
     current := self definitionNow
     current isNil ifTrue: [^self noteSoon: Task noteAgainMs]
     (self trackerStepIn: current) match: [
-      Result ok: step :: TrackerStep ->
-        self.noteCall := (self ask: IssueReader spawn then: #issuesNoted:) note: names by: step;
+      Result ok: step -> [
+        hasItems := names anySatisfy: [:name :: String | (HostItem named: name) notNil]
+        (step isNil and: [hasItems not]) ifTrue: [^nil]
+        self.noteCall := (self ask: IssueReader spawn then: #issuesNoted:)
+          note: names
+          by: step
+          from: (self.settings itemsFor: current)
+      ] value;
       _ -> nil
     ]
     nil
@@ -3003,10 +3035,7 @@ typed Server subclass: Task
 
   // --- What the issue says, for an agent ---
   issuesRead: found :: List(KnownIssue) -> Nil =>
-    before := self.walk match: [
-      walk :: BlueprintWalk -> walk issues;
-      _ -> #()
-    ]
+    before := self issuesKnown
     self write: (JournalEvent
       issuesRead: (self stage ifNil: [""])
       attempt: self stageAttempt
@@ -3030,12 +3059,32 @@ typed Server subclass: Task
     ]
     Result ok: step
 
+  /// If the text of the task is nothing but the names of work items, and none of them can be read,
+  /// no agent could know what to do.
+  whyNothingToDo: found :: List(KnownIssue) -> String | Nil =>
+    request := self.walk match: [
+      walk :: BlueprintWalk -> walk request;
+      _ -> ^nil
+    ]
+    (HostItem isAllOf: request) ifFalse: [^nil]
+    items := found select: [:k :: KnownIssue | (HostItem named: k key) notNil]
+    missing := items select: [:k :: KnownIssue | k sum isEmpty]
+    (missing isEmpty or: [missing size < items size])
+      ifTrue: [nil]
+      ifFalse: [
+        "the text of the task says nothing but what it is about, and {missing first key} could not be read: {missing first why}"
+      ]
+
   issuesAnswered: answer :: Result(Dynamic, Exception) -> Nil =>
     self.work := nil
     answer match: [
       Result ok: {#read, found} -> [
         self.checkFailures := 0
-        self issuesRead: found
+        known :: List(KnownIssue) := found
+        why := self whyNothingToDo: known
+        why isNil
+          ifFalse: [^self holdFor: why action: "correct that, then try again, or cancel the task"]
+        self issuesRead: known
       ] value;
       Result error: e -> self checkFailed: e of: "the issue of the task could not be read";
       _ -> nil
