@@ -1,7 +1,8 @@
 # One agent from the plan to a pull request that is ready, and stages that can be skipped
 
-**Status:** a design for BT-7475, 2026-12-30. Nothing of it is built. The owner has approved the four points; the
-[questions at the end](#questions-for-the-owner) are open.
+**Status:** a design for BT-7475, 2026-12-30. Nothing of it is built. The owner has approved the four points, and has said since: small fixes go through without an approval of a plan,
+as long as it is recorded why a stage was skipped. The [questions at the end](#questions-for-the-owner) are open. How an agent assesses the other plans is in
+[plan-assessment.md](plan-assessment.md).
 
 **Today** each visit to a stage starts a new session. A coder that gets work back from `verify`, and a coder after the planner, read the
 code again with only notes in hand. In the first task that was measured, the coder worked five times.
@@ -11,7 +12,7 @@ code again with only notes in hand. In the first task that was measured, the cod
 | 1 | The coder keeps its conversation when work comes back | A new key, `session` |
 | 2 | The planner goes on as the coder after your yes | The same key. [I suggest to wait with it](#text-by-others-in-a-session-that-can-write) |
 | 3 | One stay in `build` until the pull request is ready | No new key: a third stage in `build`, which `factory-wait` learns to do |
-| 4 | A small task skips `plan` | A new key, `onlyIf`, and a new line in the [operator's permissions](#4-what-may-skip-the-plan) |
+| 4 | A small task skips `plan`, and a part of a stage runs only when it is needed | Two new keys, `onlyIf` and `skips`, and a new line in the [operator's permissions](#4-what-may-skip-the-plan) |
 
 ## 1. How the definition says it
 
@@ -47,17 +48,23 @@ Point 2 needs a key in any case. The same key does point 1, and `verify` stays w
   So the reviewer can't get the coder's conversation by mistake.
 - Other tools ignore the key and start a new session. The stages still hand on their `outputs`, so the definition works there too.
 
-### `onlyIf`
+### `onlyIf` and `skips`
 
-It stands on a way in `to`. The way is open only if all of it is so.
+`onlyIf` stands on a way in `to`. The way is open only if all of it is so.
 
 | In `onlyIf` | Willow checks it | On what |
 |---|---|---|
-| `label: S` | when the agent picks the way | the issue in the tracker, with what `triage` proposes |
+| `label: S` | when the stage has ended | the issue in the tracker, with what the stage proposes for it |
+| `changes: ["desktop/**"]` | when the stage has ended, and before each push | the files that the plan names, later those in the commits. One that fits is enough |
 | `files: 5`, `lines: 100` | before each push, and again before a merge | the commits, in Willow's own clone; added and deleted lines, tests too |
 
-If the change is larger, Willow doesn't push. The stage that pushes gets one more result of Willow's own, `too-large`, beside `pushed`, `declined` and
-`not-pushed`. Its way leads back to `plan`. The limit no longer holds once you have approved a plan.
+**Several ways may have the same `result`.** Willow takes the first whose `onlyIf` is so, and no agent chooses between them. The last one has no `onlyIf`, so there is always a way. `willow check` refuses it otherwise.
+"Either this or that" is two ways. This works in both directions: a condition can leave a stage out or bring one in.
+
+**`skips: plan`** says which stage a way leaves out. `willow check` wants it wherever ways share a result, so that Willow can [record it](#the-record-of-a-skipped-stage).
+
+**If the condition turns out wrong,** Willow doesn't push: the change is larger than allowed, or it has files that should have brought a stage in. The stage that pushes gets one more result of Willow's own, `was-needed`, beside
+`pushed`, `declined` and `not-pushed`. Its way leads back to `plan`. The limits on size no longer hold once a plan has been approved.
 
 ### Beamtalk's definition
 
@@ -71,11 +78,15 @@ example of a skipped `plan`:
           when: >-
             It is a small fix with one obvious way to do it, nobody has to decide anything, and nothing changes
             for users but that the mistake is gone.
-          # Willow offers this only if the operator allows it with `withoutApproval`.
+          # Open only if the operator allows it with `withoutApproval`.
           x-willow:
             result: small
             updateIssue: status-and-labels
             onlyIf: {label: S, files: 5, lines: 100}
+            skips: plan
+        - stage: plan
+          when: It is a small fix, but not one that may go without a plan.
+          x-willow: {result: small, updateIssue: status-and-labels}
         - stage: plan
           when: The work can be planned.
           x-willow: {result: clear, updateIssue: status-and-labels}
@@ -131,8 +142,8 @@ example of a skipped `plan`:
               when: It was not pushed. The owner wants changes first, or Willow says what has to be fixed.
               x-willow: {result: not-pushed}
             - stage: end
-              when: The change is larger than a task without a plan may be.
-              x-willow: {result: too-large}
+              when: The change is larger than a task without a plan may be, or a stage that was skipped is needed.
+              x-willow: {result: was-needed}
         # Willow waits here, and no agent works. What is wrong goes straight back to code.
         ready:
           worker: watcher
@@ -159,8 +170,8 @@ example of a skipped `plan`:
           when: The owner wants no pull request.
           x-willow: {result: declined}
         - stage: plan
-          when: The change is larger than a task without a plan may be.
-          x-willow: {result: too-large}
+          when: The change is larger than a task without a plan may be, or a stage that was skipped is needed.
+          x-willow: {result: was-needed}
       x-willow:
         session: author
 
@@ -175,6 +186,54 @@ example of a skipped `plan`:
             timeout: 24h
 ```
 
+### A second example: a part that runs only when it is needed
+
+BT-7477 wants drawings with the plan, but only for a visible change of the IDE. That is known only once the plan is written. So `plan` gets two parts:
+
+```yaml
+    plan:
+      worker: planner
+      start:
+        to: write
+      stages:
+        write:
+          worker: planner
+          prompt: Find out what has to change and how to test it. Change nothing.
+          # inputs and outputs as before
+          to:
+            - stage: design
+              when: The plan can be carried out, and the issue has the label of the IDE.
+              x-willow: {result: ready, onlyIf: {label: ide}}
+            - stage: design
+              when: The plan can be carried out, and it changes files of the IDE.
+              x-willow: {result: ready, onlyIf: {changes: ["editors/liveview/**", "desktop/**"]}}
+            - stage: end
+              when: The plan can be carried out, and nothing of it shows in the IDE.
+              x-willow: {result: ready, skips: design}
+          x-willow: {checkAs: plan}
+        design:
+          worker: designer
+          prompt: Draw what the plan proposes, beside how it looks today. Change nothing.
+          inputs: The task, the plan, and what the owner said to earlier drawings.
+          outputs: The pictures, and what each shows.
+          to: end
+      to:
+        - stage: build
+          when: The plan can be carried out, with what the owner decided.
+          x-willow: {result: ready, updateIssue: add-comment}
+      x-willow:
+        # Asked once, after both parts or after `write` alone.
+        approvals: 1
+```
+
+- **One question.** It stands on `plan`, so it comes after the last part and shows the results of both.
+- **"The button smaller" goes back to `design`.** Today what you want changed begins a stage again at its start. For a stage with parts Willow needs something new: the question has a button for each part
+  that ran, *Change the plan* and *Change the drawing*. With words alone the stage's worker says which part they are for. After a change of the plan the condition of `design` is checked again.
+- **If the commits change files of the IDE and `design` was skipped,** Willow doesn't push, and the task goes back to `plan` with `was-needed`.
+- `design` has another worker and no `session`, so a new session each time. The name of the label is a placeholder. How pictures are handed over and shown is part of BT-7477.
+
+### What it costs in time
+
 `verify` now begins after the pipeline and not beside it, so a smooth task takes as much longer as the reviewer works. In return the reviewer
 reads each version once, and only one that is green.
 
@@ -185,7 +244,7 @@ reads each version once, and only one that is green.
 | **1** | The full log has the session's id, as today. A step that was cut off is sent again in the same session | A new session with the notes of today: plan, answers, last output, what has to change. The task's page says so and why | Keeps its definition, which has no `session`: a new session for each visit |
 | **2** | Which stage it is, and so what the agent may do, comes from the full log. No yes there, no right to write | The coder starts new, with the approved plan. That is what happens today | The same |
 | **3** | Willow looks at the pull request again. The log has when the wait began | As 1 | Goes from `build` to `verify` and waits there |
-| **4** | Willow measures the commits anew before each push. Nothing is kept in memory only | Nothing changes: the limits don't depend on a session | Has no such way |
+| **4** | The record of what was skipped is in the full log. Willow measures the commits anew before each push | Nothing changes: the limits don't depend on a session | Has no such way |
 
 - **When a session can't be resumed:** another agent program, a new working copy, a file that the program has deleted, a program that can't do it, or one that is
   [too long](#5-long-conversations). The prompt always has the notes, since Willow only learns while starting whether the old session is there.
@@ -253,27 +312,47 @@ A file on `askFor` that the approved plan names isn't asked about, whatever is d
 
 ## 4. What may skip the plan
 
-BT-7461 lets Willow merge without a person. A task that skips `plan` would then reach main with no person's yes at all, and "it is small" was said by an agent that has read the issue's comments. So:
+**Decided by the owner:** a small fix needs no approval of a plan. What is small, and what Willow checks itself, is proposed here. BT-7461 lets Willow merge without a person. A small task would then reach main with
+no person's yes at all, and "it is small" was said by an agent that has read the issue's comments. So:
 
-| | Default |
+| | Proposed |
 |---|---|
-| **Who allows it** | The operator, in the permissions file, for each repository. Without the line the way is closed: triage doesn't see it, and the task goes to `plan` |
-| **How large** | At most 5 files and 100 lines, tests included. The smaller number counts if the definition has another. A binary file is too large |
-| **Which files** | None that is on `askFor`, without a question. No plan names them, so Willow asks before the push, as today |
-| **Who merges** | **A person, always,** also where BT-7461 merges alone. Each change has at least one yes from a person, for the plan or for the merge |
-| **When Willow measures** | Before each push, and again when it asks for the merge, for that commit |
+| **Who allows it** | The operator, in the permissions file, for each repository. Without the line the way is closed, and the task goes to `plan`. Beamtalk's file gets the line |
+| **Before the start** | The issue has the size `S`, also with what triage proposes, and triage says that there is one obvious way and nobody has to decide anything. The label alone, or triage alone, isn't enough |
+| **Before each push** | At most 5 files and 100 lines, tests included. The smaller number counts if the definition has another. A binary file is too large |
+| **Which files** | For one that is on `askFor`, Willow asks before the push, as today: no approved plan names it |
+| **Who merges** | **A person,** also where BT-7461 merges alone, as long as agents don't run in containers. See question 3 |
 
 ```yaml
 push:
   jamesc/beamtalk:
-    # Small tasks may skip the approval of a plan. A person still merges each of them.
+    # Small tasks may go without an approved plan.
     withoutApproval: {files: 5, lines: 100}
 ```
 
 Of the last 500 commits on Beamtalk's main, 18 % are within 5 files and 100 lines, 12 % within 3 files and 60 lines, and 28 % within 8 files and 200 lines.
 
-**What you see:** the task's page and the question for the merge say "No plan: small task (3 files, 41 lines)". If it became too large, the page says "7 files, more than the 5 for a task without a plan: back to
-plan". `willow check` says whether the way is open. The foreman checks triage's "small" as it checks every result, but the numbers are Willow's.
+### The record of a skipped stage
+
+The owner's condition for point 4. **Without the record the stage isn't skipped:** it is written to the full log first, and only then does the task go on. If the log can't be written, the task stops there, as it does today.
+
+| In the record | Example |
+|---|---|
+| The stage, and the approval that went with it | `plan`, with 1 approval |
+| The way in the definition that allowed it, with its condition | `triage` to `build`, `onlyIf: {label: S, files: 5, lines: 100}` |
+| The values as they were then, and the operator's limits | label `S`, proposed by triage; files and lines not known yet |
+| Who decided | Willow by a rule; an agent, with its reason in its own words; or a person with their login, if they sent the task past the stage |
+
+Before each push Willow adds the size that it measured. If the task goes back because of `was-needed`, that is a record of the same kind, with the values that changed: *7 files, 5 are allowed*.
+
+**Where it shows**
+
+- **The task's page:** the bar of stages has the stage as *skipped*, not as done and not as missing, with the reason. The question for the merge says "No plan was approved: small fix, 3 files, 41 lines".
+- **The full log, `willow status <task>` and the JSON API** have the whole record.
+- **`willow review`** counts skipped stages by their condition, and what came of those tasks: sent back from `verify`, back to `plan`, main red after the merge, a task that fixes or reverts it. So you can see whether a condition is too wide.
+  A later fix counts only if a task was started for it (`startTask`) or its issue names the pull request. Willow doesn't see others.
+
+*skipped* goes into [words.md](words.md) before it is used.
 
 ## 5. Long conversations
 
@@ -306,22 +385,26 @@ A round comes back after CI, so the cache is gone, and the whole conversation is
 | BT-7461 (Willow merges) | It needs `verify`'s "no mistake" and green for the same commit; the entry in `verify` gives that. It leaves tasks without an approved plan to a person | `push_step.bt`, `permissions_file.bt`, `push_permission.bt`, `task.bt` |
 | BT-7471, #344 (failed checks) | A failed exit check stays within the step, in the session it has. The path of the whole output works in a resumed session too | `blueprint_prompt.bt`, `blueprint_walk.bt` |
 | BT-7397, #338 (a message to an agent at work) | Not needed here. Both change how a turn is sent | `task.bt`, `run.bt`, `run_attempt.bt`, `journal_event.bt` |
-| BT-7445, #345 (titles of commits) | Its look at the commits before the push is where the size is measured too | `blueprint_walk.bt`, `push_clone.bt`, `push_step.bt`, `task.bt` |
-| BT-7282 (one form for verdicts) | `too-large` becomes one of its verdicts, by `facts` | `task_story.bt` |
+| BT-7445, #345 (titles of commits, merged) | Its look at the commits before the push is where the size is measured too | `blueprint_walk.bt`, `push_clone.bt`, `push_step.bt`, `task.bt` |
+| BT-7282 (one form for verdicts) | `was-needed` becomes one of its verdicts, by `facts` | `task_story.bt` |
+| BT-7477 (drawings) | It needs `onlyIf` and the buttons for parts | the definition, the question for the approval |
 | BT-7444, #346 (several factories) | `withoutApproval` belongs to a repository, so to one factory. The folder of Codex has the factory's name already | `codex_home.bt` and `run_spec.bt`, which #342 has changed |
 
-**The order.** First #338, #343, #344 and #345, which are open. Then these, each useful alone:
+**The order.** First #338, #343 and #344, which are open. #345 is merged. Then these, each useful alone:
 
 | | Pull request | Point |
 |---|---|---|
-| 1 | beamtalk-ofs: reads `session`, `onlyIf` and `too-large`. A definition with unknown keys is refused there, so this comes first | all |
+| 1 | beamtalk-ofs: reads `session`, `onlyIf`, `skips` and `was-needed`, and allows the same `result` on several ways. A definition with unknown keys is refused there, so this comes first | all |
 | 2 | `session` for stages of one worker, the limit on length, and the task's page | 1 |
 | 3 | `factory-wait` waits for the pull request too | 3 |
 | 4 | `session` for stages of different workers, with the rules of section 3. Left out for now if question 1 is answered as I suggest | 2 |
-| 5 | `onlyIf` and `withoutApproval`. If BT-7461 comes first, the rule that a person merges goes in here; if it comes later, there | 4 |
-| 6 | Beamtalk's definition, after the trial | all |
+| 5 | `onlyIf` and `skips` with the record, on the page, in the command and in the API; `withoutApproval`; buttons for the parts of a stage. Two pull requests if it gets larger than 40 files. If BT-7461 comes first, the rule that a person merges goes in here; if it comes later, there | 4 |
+| 6 | `willow review` counts skipped stages | 4 |
+| 7 | Beamtalk's definition, after the trial | all |
 
-**The trial** comes after 5. I propose the issues, the measuring and the cost then, and run nothing before the owner says so. By the one task that is known, a task costs up to $40, so
+The [assessment of plans](plan-assessment.md) follows as an issue of its own, and so do the drawings of BT-7477, which need 5.
+
+**The trial** comes after 6. I propose the issues, the measuring and the cost then, and run nothing before the owner says so. By the one task that is known, a task costs up to $40, so
 three issues in both ways cost up to $240.
 
 ## Questions for the owner
@@ -329,7 +412,7 @@ three issues in both ways cost up to $240.
 | | Question | My suggestion |
 |---|---|---|
 | 1 | You approved point 2, and the independent look says no to it while agents don't run in containers. Build it now all the same? | Later, with containers. Points 1, 3 and 4 don't need it |
-| 2 | May small tasks skip the plan, and up to which size? | Yes, off until you add `withoutApproval`, 5 files and 100 lines |
-| 3 | Must a person merge a task that had no approved plan, also when Willow may merge alone? | Yes, until agents run in containers |
+| 2 | You said that small fixes go through. Is up to 5 files and 100 lines, with the size `S` on the issue, right for "small"? | Yes, to begin with. `willow review` then shows whether it is too wide |
+| 3 | Such a task has no approved plan. Must a person merge it, also when Willow may merge alone (BT-7461)? | Yes, until agents run in containers. Without that, text in an issue could reach main with no person in between |
 | 4 | May `verify` begin only after the pipeline is green? A smooth task takes a few minutes longer | Yes, as the reviewer then reads each version once |
 | 5 | Shall Willow ask again if a later push changes a file on `askFor` that the plan had named? | Yes. It means a few more questions |
