@@ -214,6 +214,10 @@ typed Value subclass: BlueprintWalk
   /// The files that the task changes, as they were at the last look at the commits that are there,
   /// or nil if nobody has looked or they aren't known.
   field: changedFiles :: List(String) | Nil = nil
+  /// What runs which tests, and what has run.
+  field: tests :: TouchedTests = TouchedTests new
+  /// What the pipeline of the last push has said of each job, see `PipelineWords`.
+  field: jobs :: List(Dictionary(String, JsonValue)) = #()
   /// How it stands with the result of the stage that is under way.
   field: review :: ResultReview = ResultReview new
   /// By stage, what was checked out when the foreman looked at it last: a commit for each clone.
@@ -290,7 +294,10 @@ typed Value subclass: BlueprintWalk
       #RunTurnCompleted ->
         self turned: (d at: "purpose" ifAbsent: [""]) text: (d at: "text" ifAbsent: [nil]);
       #CheckStarted -> self checkStarted;
-      #CheckEnded -> self checkEnded: (CheckResult from: event);
+      #CheckEnded -> [
+        result := CheckResult from: event
+        (self checkEnded: result) withTests: (self tests checked: result)
+      ] value;
       #EntryChecksSkipped -> self isEntering ifTrue: [self begunWork] ifFalse: [self foreign];
       #ResultChecked -> self resultChecked: (CheckedResult from: event);
       #IssuesRead ->
@@ -484,7 +491,8 @@ typed Value subclass: BlueprintWalk
     self hasDoneWork ifFalse: [^self foreign]
     check := self pullCheckOf: (self stageAt: self stageName)
     counted := check isNil ifTrue: [self pull] ifFalse: [self pull withWaitFor: check waitFor]
-    self withPull: (counted checked: verdict)
+    here := verdict result =:= #green ifTrue: [self withJobs: verdict jobs] ifFalse: [self]
+    here withPull: (counted checked: verdict)
 
   foreign -> BlueprintWalk => self withPlace: #foreign
 
@@ -741,6 +749,27 @@ typed Value subclass: BlueprintWalk
       _ -> false
     ]
 
+  /// Why a person has to be asked before the merge, by what the service knows of the tests, the
+  /// jobs and the points of the task, or "".
+  openProblem -> String =>
+    tests := self tests problemIn: self changedFiles jobs: self jobs
+    tests isEmpty ifFalse: [^tests]
+    self keepsJobs ifFalse: [^""]
+    jobs := PipelineWords problemIn: self jobs
+    jobs isEmpty ifFalse: [^jobs]
+    self asksPoints ifTrue: [self pointsNow mergeProblem] ifFalse: [""]
+
+  keepsJobs -> Boolean => self asksPoints or: [self tests isAsked]
+
+  /// The same for a person who decides about the merge, with what is well.
+  openText -> String =>
+    parts := #(
+      self tests problemIn: self changedFiles jobs: self jobs,
+      self keepsJobs ifTrue: [PipelineWords textOf: self jobs] ifFalse: [""],
+      self asksPoints ifTrue: [self pointsNow questionText] ifFalse: [""]
+    )
+    (parts reject: [:p :: String | p isEmpty]) join: "\n\n"
+
   /// What the merge in the stage where the task is now depends on, if nobody says yes to it.
   mergeTrust: pull :: PushedPull -> MergeTrust =>
     scope := (self.blueprint scopeOf: self stageName) ifNil: [self.blueprint]
@@ -749,7 +778,7 @@ typed Value subclass: BlueprintWalk
       ifFalse: [
         (MergeTrust asksFrom: pull stage to: self stageName in: scope)
           ifTrue: ["the definition has an approval before the merge"]
-          ifFalse: [self asksPoints ifTrue: [self pointsNow mergeProblem] ifFalse: [""]]
+          ifFalse: [self openProblem]
       ]
     MergeTrust new: #{
       #why => why,
@@ -777,6 +806,10 @@ typed Value subclass: BlueprintWalk
         self pull pushed: "{outputs at: "commit" ifAbsent: [""]}" to: url by: (self stageAt: name);
       _ -> self pull
     ]
+    tests := (outputs at: "pullRequest" ifAbsent: [nil]) match: [
+      url :: String -> self tests pushed: "{outputs at: "commit" ifAbsent: [""]}" to: url;
+      _ -> self tests
+    ]
     points := (outputs at: "looked" ifAbsent: [nil]) match: [
       looked :: Dictionary ->
         (ForgeJson listAt: #("points") in: looked) collect: [:p :: JsonValue | "{p}"];
@@ -794,6 +827,8 @@ typed Value subclass: BlueprintWalk
     self withStage: name
       |> withVerdict: (self outcome verdictOf: (self stageAt: name) in: outputs)
       |> withPull: pull
+      |> withTests: tests
+      |> withJobs: (pushed ifTrue: [#()] ifFalse: [self jobs])
       |> withHasOthers: (self hasOthers or: [self foundOthers: outputs])
       |> withComment: written
       |> withReturned: returned
@@ -1307,7 +1342,8 @@ typed Value subclass: BlueprintWalk
       #waitFor => check waitFor,
       #update => (self updateFor: check),
       #updatedAt => pull updatedAt,
-      #isEarly => self.isWait
+      #isEarly => self.isWait,
+      #keepsJobs => self keepsJobs
     }
     pull isBlocked
       ifTrue: [HoldTask reason: pull reason action: pull action otherwise: wait]
@@ -1670,7 +1706,7 @@ typed Value subclass: BlueprintWalk
       #accepted => self accepted,
       #facts => (self factsForCheck: s back: again),
       #isBack => again,
-      #keepsFiles => (form gives =:= #findings and: [self goesByFiles]),
+      #keepsFiles => (form gives =:= #findings and: [self goesByFiles or: [self tests isAsked]]),
       #objections => self review objections
     }
 
@@ -2235,17 +2271,18 @@ typed Value subclass: BlueprintWalk
   /// What the person has to know of the points of the task, or "": those that the plan leaves, and
   /// at an approval once the work was looked at, those that nobody has seen to be met.
   pointsAt: gate :: GateSpec -> String =>
-    self asksPoints ifFalse: [^""]
-    points := self pointsNow
-    (points leftText isEmpty and: [gate approvals notNil and: [self pull pulls isNotEmpty]])
-      ifTrue: [points questionText]
-      ifFalse: [points leftText]
+    self keepsJobs ifFalse: [^""]
+    left := self asksPoints ifTrue: [self pointsNow leftText] ifFalse: [""]
+    (left isEmpty and: [gate approvals notNil and: [self pull pulls isNotEmpty]])
+      ifTrue: [self openText]
+      ifFalse: [left]
 
   /// The question of the service itself whether to merge, with the same.
   aboutPoints: question :: MergeQuestion -> MergeQuestion =>
-    self asksPoints ifFalse: [^question]
+    text := self openText
+    text isEmpty ifTrue: [^question]
     why := question reason isNil ifTrue: [#()] ifFalse: [#(question reason)]
-    question withReason: ((why add: self pointsNow questionText) join: "\n\n")
+    question withReason: ((why add: text) join: "\n\n")
 
   /// What a yes to the plan is also about, or "".
   plannedAt: gate :: GateSpec -> String =>
