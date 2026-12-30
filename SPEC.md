@@ -298,7 +298,9 @@ TaskCreated       source, prompt, target (the foreman); if it has one, number; w
 DependencyFound   task, state (met, failed, dropped, or waiting again), how; if the host
                   was asked, each pull request with its state and the commit of its merge
 StageEntered      stage, attempt; in a blueprint also mode (child, inline, scope, service)
-RunEntered        run id, worker, scope: a new session for a scope's worker is about to start
+RunEntered        run id, worker, scope: a new session for a scope's worker is about to start.
+                  This and StageEntered, if the stage has `session`: conversation (its word), and
+                  continues (the run whose conversation goes on) or anew (why it doesn't)
 RunStarted        run id, worker, backend, backend session id, workspace
 RunTurnCompleted  run id, turn, usage, transcript reference; in a blueprint also
                   the agent's last message, the stage and the purpose of the turn
@@ -382,6 +384,12 @@ its agent session by id in the same workspace if the journal has the id and the
 worker still has the same harness. Otherwise, a stage with a session of its own is
 entered again with the attempt number raised, and a scope's worker goes on in a new
 session. That works because each prompt holds all the facts its turn needs.
+
+**One conversation for several runs.** Stages with the same `session` go on with the agent session
+of the last run that had that word. It is still a run of its own, with its own process, so its
+permissions are worked out anew. `ConversationStart` decides, before the run is entered, whether the
+conversation goes on, and that is in the record. If the harness can't resume it, the stage is entered
+again with a new one, and the two count as one attempt.
 
 **A turn can run twice.** The journal says that a turn ended, not that it was
 sent. If the run, its task or the service dies during a turn, the prompt is sent

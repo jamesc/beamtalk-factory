@@ -1,0 +1,194 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A stage with `session`: if work comes back to it, its agent goes on with what it remembers.
+TestCase subclass: ConversationTest
+  field: holder = nil
+
+  setUp =>
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  fx => self.holder held
+
+  /// `build` and then `check`, which sends the work back once.
+  yaml: build =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: build}", "  stages:"
+      ) ++ build
+        ++ #(
+          "    check:", "      worker: reviewer", "      inputs: The change.",
+          "      prompt: Check it.", "      to:", "        - \{stage: build, when: It is bad.}",
+          "        - \{stage: end, when: It is good.}"
+        )
+      )
+
+  leaf =>
+    #(
+      "    build:", "      worker: helper", "      prompt: Build it.",
+      "      x-willow: \{session: author}", "      to: check"
+    )
+
+  /// The same as a stage with stages, of which `write` runs in the session of `build`.
+  parts =>
+    #(
+      "    build:", "      worker: helper", "      x-willow: \{session: author}",
+      "      start: \{to: write}", "      stages:", "        write:", "          worker: helper",
+      "          prompt: Build it.", "          to: end", "      to: check"
+    )
+
+  /// The first look at the work finds something.
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    ((has value: "larger task: `build`") or: [has value: "larger task: `write`"])
+      ifTrue: [^{#says, ((has value: "> draft") ifTrue: ["final"] ifFalse: ["draft"])}]
+    (has value: "larger task: `check`")
+      ifTrue: [^{#says, ((has value: "> final") ifTrue: ["good"] ifFalse: ["bad"])}]
+    (has value: "The stage `check` is done.")
+      ifTrue: [^self choose: ((has value: "> good") ifTrue: ["end"] ifFalse: ["stage:build"])]
+    "unexpected: {prompt}"
+
+  choose: key => {#says, WalkPlayer choose: key}
+
+  agents =>
+    #{#answers => [:prompt | self answerTo: prompt], #resumes => true, #repeats => true}
+
+  once => self agents removeKey: #repeats
+
+  run: build with: sessions =>
+    made := TaskFixture yaml: (self yaml: build) sessions: sessions tweak: [:s | s] writer: nil
+    self.holder keep: made
+    id := made loaded start: "Fix it"
+    self fx awaitClosed: id
+    self assert: (self fx kinds: id) last equals: #TaskCompleted
+    id
+
+  events: kind of: id =>
+    (self fx journal events: id) select: [:e | e kind =:= kind]
+
+  /// The runs with the session that each began with.
+  runsOf: id =>
+    (self events: #RunStarted of: id)
+      collect: [:e | "{e data at: "runId"} {e data at: "sessionId"}"]
+
+  /// Which session each agent was told to resume.
+  resumed =>
+    self fx director configs collect: [:c | c at: "resumeSessionId" ifAbsent: ["new"]]
+
+  testWorkThatComesBackGoesOnInTheSameSession =>
+    id := self run: self leaf with: #(self agents)
+    self
+      assert: (self runsOf: id)
+      equals: #(
+        "build-1 session-1", "check-1 session-2", "start/1 session-3", "build-2 session-1",
+        "check-2 session-4", "start/1 session-3"
+      )
+    self
+      assert: self resumed
+      equals: #("new", "new", "new", "session-1", "new", "session-3")
+    // Each try has a process of its own, so that its permissions are worked out anew.
+    self
+      assert: self fx director spawns
+      equals: 6
+    entered := (self events: #StageEntered of: id) select: [:e | (e data at: "stage") =:= "build"]
+    self
+      assert: (entered collect: [:e | e data at: "conversation"])
+      equals: #("author", "author")
+    self
+      assert: (entered collect: [:e | e data at: "continues" ifAbsent: [nil]])
+      equals: #(nil, "build-1")
+    self
+      assert: ((self fx journal events: id) first) version
+      equals: 26
+
+  testTheAgentOfAStageWithStagesGoesOnToo =>
+    id := self run: self parts with: #(self agents)
+    self
+      assert: (self runsOf: id)
+      equals: #(
+        "build/1/1 session-1", "check-1 session-2", "start/1 session-3", "build/2/1 session-1",
+        "check-2 session-4", "start/1 session-3"
+      )
+    self
+      assert: ((self events: #RunEntered of: id)
+        collect: [:e | e data at: "continues" ifAbsent: [nil]]
+      )
+      equals: #(nil, nil, "build/1/1")
+
+  /// Without the key all is as before.
+  testWithoutTheKeyEachTryHasASessionOfItsOwn =>
+    plain := self leaf reject: [:l | l includesSubstring: "x-willow"]
+    id := self run: plain with: #(self agents)
+    self assert: self resumed equals: #("new", "new", "new", "new", "new", "session-3")
+    self assert: ((self fx journal events: id) first) version equals: 2
+
+  /// The prompt has all that the agent needs, so that nothing is lost but its memory. It doesn't
+  /// count as a try that failed.
+  testASessionThatCannotBeResumedBeginsAnew =>
+    id := self
+      run: self leaf
+      with: #(self once, self once, self once, #{#refuses => "unknown_session"}, self agents)
+    self assert: (self resumed take: 5) equals: #("new", "new", "new", "session-1", "new")
+    entered := (self events: #StageEntered of: id) select: [:e | (e data at: "stage") =:= "build"]
+    self assert: (entered collect: [:e | e data at: "attempt"]) equals: #(1, 2, 3)
+    self assert: (entered last data at: "anew") equals: "the agent program could not resume it"
+    self deny: (entered last data includesKey: "continues")
+    prompts := self fx director prompts select: [:p | p includesSubstring: "larger task: `build`"]
+    self assert: (prompts last includesSubstring: "> draft")
+
+  /// Killed after any record, the service goes on without doing a step again.
+  testAfterARestartItGoesOn =>
+    id := self run: self parts with: #(self agents)
+    path := Journal pathIn: self fx settings journalDir task: id
+    lines := ((File readAll: path) unwrap split: "\n") reject: [:l | l isEmpty]
+    events := self fx journal events: id
+    whole := (events select: [:e | e kind =:= #RunTurnCompleted]) size
+    entered := (1 to: events size) asList
+      select: [:n | (events at: n) data includesKey: "continues"]
+    self assert: entered size equals: 1
+    first := entered first
+    #(first - 1, first, first + 1, first + 2) do: [:n |
+      done := ((events take: n) select: [:e | e kind =:= #RunTurnCompleted]) size
+      self fx die
+      File writeAll: path contents: ((lines take: n) join: "\n") ++ "\n"
+      again := self fx revivedWith: #(self agents) tweak: [:x | x]
+      self.holder keep: again
+      again awaitClosed: id
+      self assert: again director prompts size equals: whole - done
+      starts := (self events: #RunStarted of: id)
+        select: [:e | "{e data at: "runId"}" startsWith: "build/2/"]
+      self assert: ((starts collect: [:e | e data at: "sessionId"])
+        allSatisfy: [:s | s =:= "session-1"]
+      )
+    ]
+
+  /// One of the calls says how large the conversation is.
+  testALongConversationBeginsAnew =>
+    big := #{
+      "type" => "assistant",
+      "message" => #{
+        "id" => "m1",
+        "usage" => #{
+          "input_tokens" => 10,
+          "cache_read_input_tokens" => 200000,
+          "output_tokens" => 1
+        }
+      }
+    }
+    answers := [:prompt |
+      said := self answerTo: prompt
+      (prompt includesSubstring: "larger task: `build`")
+        ifTrue: [{#emits, #(big), said}]
+        ifFalse: [said]
+    ]
+    id := self run: self leaf with: #(self agents at: #answers put: answers)
+    self assert: ((self resumed) at: 4) equals: "new"
+    entered := (self events: #StageEntered of: id) select: [:e | (e data at: "stage") =:= "build"]
+    self assert: ((entered last data at: "anew") includesSubstring: "and the limit is")

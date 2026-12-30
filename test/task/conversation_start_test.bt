@@ -1,0 +1,134 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// When an agent goes on with an earlier conversation, and what the state knows of it.
+TestCase subclass: ConversationStartTest
+
+  after: events =>
+    all := #(JournalEvent taskCreated: "manual" prompt: "p" target: "f") ++ events
+    (1 to: all size) asList
+      inject: (TaskState forTask: "t")
+      into: [:s :n | s applying: ((all at: n) stamped: n task: "t" at: n)]
+
+  /// The first try of a stage, whose conversation had `size` tokens in the end.
+  first: size =>
+    #(
+      (ConversationStart new: #{#word => "author"})
+        notedIn: (JournalEvent stageEntered: "build" attempt: 1 mode: #child),
+      JournalEvent
+        runStarted: "build-1"
+        worker: "coder"
+        backend: "claude-code"
+        sessionId: "s1"
+        workspace: "/w",
+      JournalEvent
+        runTurnCompleted: "build-1"
+        turn: 1
+        usage: #{"inputTokens" => 1, "outputTokens" => 1, "totalTokens" => 2, "context" => size}
+        transcript: nil
+    )
+
+  from: state worker: worker backend: backend lost: lost =>
+    ConversationStart word: "author" in: state worker: worker backend: backend lost: lost
+
+  testItGoesOnOnlyWithTheSameAgentAndProgram =>
+    state := self after: (self first: 200000)
+    self
+      assert: (self from: state worker: "coder" backend: "claude-code" lost: false) continues
+      equals: "build-1"
+    #(
+      {"planner", "claude-code", false, "another agent"},
+      {"coder", "codex", false, "another one now"},
+      {"coder", "claude-code", true, "could not resume"}
+    )
+      do: [:each |
+        {worker, backend, lost, words} := each
+        start := self from: state worker: worker backend: backend lost: lost
+        self assert: start continues equals: nil
+        self assert: (start anew includesSubstring: words)
+      ]
+
+  testATooLongOneBeginsAnew =>
+    state := self after: (self first: 200001)
+    start := self from: state worker: "coder" backend: "claude-code" lost: false
+    self assert: start continues equals: nil
+    self assert: start anew notNil
+
+  testTheFirstOneHasNothingToSay =>
+    start := self from: (self after: #()) worker: "coder" backend: "claude-code" lost: false
+    self assert: (start continues isNil and: [start anew isNil])
+    entered := JournalEvent stageEntered: "x" attempt: 1 mode: #child
+    self assert: (ConversationStart new notedIn: entered) equals: entered
+
+  /// Two entries, as the program could not resume the session of the first, count as one try.
+  testALostOneIsNoFurtherTry =>
+    going := (ConversationStart new: #{#word => "author", #continues => "build-1"})
+      notedIn: (JournalEvent stageEntered: "build" attempt: 2 mode: #child)
+    state := self after: ((self first: 5) add: going)
+    self assert: state attemptsWithoutTurn equals: 1
+    self assert: state continues equals: "build-1"
+    anew := (ConversationStart new: #{#word => "author", #anew => "why"})
+      notedIn: (JournalEvent stageEntered: "build" attempt: 3 mode: #child)
+    after := self after: ((self first: 5) ++ #(going, anew))
+    self assert: after attemptsWithoutTurn equals: 1
+    self assert: after continues equals: nil
+
+  /// Codex counts the tokens of the whole session, also in a later run.
+  testTokensOfTheEarlierRunAreNotCountedAgain =>
+    turn := [:run :total |
+      JournalEvent
+        runTurnCompleted: run
+        turn: 1
+        usage: #{
+          "inputTokens" => total,
+          "outputTokens" => 0,
+          "totalTokens" => total,
+          "scope" => "session",
+          "session" => #{
+            "inputTokens" => total,
+            "cacheReadTokens" => 0,
+            "cacheCreationTokens" => 0,
+            "outputTokens" => 0,
+            "totalTokens" => total
+          }
+        }
+        transcript: nil
+    ]
+    begin := [:run |
+      JournalEvent runStarted: run worker: "coder" backend: "codex" sessionId: "s1" workspace: "/w"
+    ]
+    state := self after: #(
+      begin value: "build-1",
+      turn value: "build-1" value: 100,
+      begin value: "build-2",
+      turn value: "build-2" value: 130
+    )
+    self assert: state spend usage total equals: 130
+    self assert: (state spend runs collect: [:r | r usage total]) equals: #(100, 30)
+    // It counts from zero again.
+    less := self after: #(
+      begin value: "build-1",
+      turn value: "build-1" value: 100,
+      begin value: "build-2",
+      turn value: "build-2" value: 40
+    )
+    self assert: less spend usage total equals: 140
+
+  testWhatSubagentsUseIsNotTheSizeOfTheConversation =>
+    call := [:parent :read |
+      (TurnUsage in: #{
+        "raw" => #{
+          "type" => "assistant",
+          "parent_tool_use_id" => parent,
+          "message" => #{"id" => "m{read}", "usage" => #{"cache_read_input_tokens" => read}}
+        }
+      }
+      )
+        ifNil: [TurnUsage new]
+    ]
+    own := call value: nil value: 700
+    both := own with: (call value: "tool-1" value: 90)
+    self assert: both context equals: 700
+    later := call value: nil value: 300
+    self assert: (both with: later) context equals: 300
+    self assert: both count total equals: 790

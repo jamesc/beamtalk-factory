@@ -77,6 +77,13 @@ typed Value subclass: TaskState
   /// this one need not wait for that.
   field: isAfterMerge :: Boolean = false
 
+  /// By the word of a conversation, the last run that was in it. See `ConversationStart`.
+  field: conversations :: Dictionary(String, String) = #{}
+  /// The word of the conversation that the run belongs to which was entered last, or nil.
+  field: conversation :: String | Nil = nil
+  /// The run whose conversation that one is to go on with, or nil.
+  field: continues :: String | Nil = nil
+
   class forTask: id :: String -> TaskState =>
     TaskState new: #{#taskId => id, #runs => #{}, #spend => TaskSpend none}
 
@@ -102,6 +109,7 @@ typed Value subclass: TaskState
             sessionId: self.sessionId
             workspace: self.workspace
             turns: self.turns
+            context: nil
           )
         }
       ]
@@ -161,8 +169,22 @@ typed Value subclass: TaskState
       |> withNextStage: nil
       |> withGate: nil
     (d at: "mode" ifAbsent: ["child"]) =:= "child"
-      ifTrue: [self countedAttempt: entered]
+      ifTrue: [self talkingIn: d from: (self countedAttempt: entered)]
       ifFalse: [entered]
+
+  /// A run that goes on with an earlier conversation is like one that is resumed: if the agent
+  /// program can't do it, the next one isn't a further attempt.
+  talkingIn: d :: Dictionary(String, Dynamic) from: base :: TaskState -> TaskState =>
+    word :: Dynamic := d at: "conversation" ifAbsent: [nil]
+    continues :: Dynamic := d at: "continues" ifAbsent: [nil]
+    // One that was given up isn't tried again.
+    kept := (d includesKey: "anew")
+      ifTrue: [self.conversations removeKey: word]
+      ifFalse: [self.conversations]
+    base withConversation: word
+      |> withConversations: kept
+      |> withContinues: continues
+      |> withResumed: (base resumed or: [continues notNil])
 
   countedAttempt: state :: TaskState -> TaskState =>
     more := self.resumed ifTrue: [0] ifFalse: [1]
@@ -171,7 +193,7 @@ typed Value subclass: TaskState
   runEntered: d :: Dictionary(String, Dynamic) from: base :: TaskState -> TaskState =>
     scope := d at: "scope"
     count := (self.scopeRuns at: scope ifAbsent: [0]) + 1
-    self countedAttempt: base
+    self talkingIn: d from: (self countedAttempt: base)
       |> withScopeRuns: (self.scopeRuns at: scope put: count)
       |> withRunId: (d at: "runId")
       |> withWorker: (d at: "worker")
@@ -186,24 +208,38 @@ typed Value subclass: TaskState
     known := self runs at: runId ifAbsent: [nil]
     runs := known isNil
       ifTrue: [self runs]
-      ifFalse: [self runs at: runId put: (known withTurns: known turns + 1)]
+      ifFalse: [self runs at: runId put: (self run: known after: d)]
     base withTurns: self.turns + 1
       |> withRuns: runs
       |> withRefused: (self refused adding: more)
       |> withAttemptsWithoutTurn: 0
       |> withResumed: false
 
+  /// `run` after one more turn. What a turn doesn't say about the size stays as it was.
+  run: run :: RecordedRun after: d :: Dictionary(String, Dynamic) -> RecordedRun =>
+    more := run withTurns: run turns + 1
+    (d at: "usage") match: [
+      #{"context" => size :: Integer} -> more withContext: size;
+      _ -> more
+    ]
+
   runStarted: d :: Dictionary(String, Dynamic) from: base :: TaskState -> TaskState =>
     id := d at: "runId"
     known := self runs at: id ifAbsent: [nil]
     turns := known isNil ifTrue: [0] ifFalse: [known turns]
     again := known notNil and: [(d at: "sessionId") =:= known sessionId]
+    // It goes on with an earlier one, and has no turn of its own yet.
+    going := known isNil ifTrue: [self.continues] ifFalse: [nil]
+    earlier := going isNil ifTrue: [known] ifFalse: [self runs at: going ifAbsent: [nil]]
     run := RecordedRun
       worker: (d at: "worker")
       backend: (d at: "backend")
       sessionId: (d at: "sessionId")
       workspace: (d at: "workspace")
       turns: turns
+      context: (earlier isNil ifTrue: [nil] ifFalse: [earlier context])
+    word := known isNil ifTrue: [self.conversation] ifFalse: [nil]
+    talks := word isNil ifTrue: [self.conversations] ifFalse: [self.conversations at: word put: id]
     base withRunId: id
       |> withRuns: (self runs at: id put: run)
       |> withWorker: (d at: "worker")
@@ -212,4 +248,5 @@ typed Value subclass: TaskState
       |> withWorkspace: (d at: "workspace")
       |> withTurns: turns
       |> withAttemptsWithoutTurn: self.attemptsWithoutTurn + (again ifTrue: [1] ifFalse: [0])
-      |> withResumed: again
+      |> withResumed: (again or: [going notNil])
+      |> withConversations: talks
