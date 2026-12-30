@@ -1,0 +1,241 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Commits that others pushed to the branch of a pull request, and what becomes of the clone.
+PushCloneCase subclass: CloneForwardTest
+
+  step =>
+    PushStep new: #{
+      #worker => "pusher",
+      #repository => "acme/app",
+      #directory => "app",
+      #permission => (PushPermission token: "FACTORY_TEST_FLOW_TOKEN" ask: false workflows: true),
+      #forge => (GitHub site: self.base ++ "/site" api: ""),
+      #task => "task",
+      #workspacesDir => self.base ++ "/ws",
+      #pushDir => self.base ++ "/push"
+    }
+
+  setUp =>
+    ready := super setUp
+    // As `PushJob` has pushed it.
+    ready inClone: "{ready commit: "b.txt" as: "Work"} && git push --quiet origin HEAD:refs/heads/factory/task"
+    ready
+
+  head => self inClone: "git rev-parse HEAD"
+
+  /// In a clone of somebody else.
+  others: script =>
+    self sh: "rm -rf other && git clone --quiet -b factory/task site/acme/app.git other && cd other && {script} && git push --quiet origin HEAD:refs/heads/factory/task && git rev-parse HEAD"
+
+  othersAdd =>
+    self others: "{self commit: "a.txt" as: "theirs"} && {self commit: "new/c.txt" as: "more"} && git rm --quiet b.txt && git -c user.name=o -c user.email=o@example.com commit --quiet -m gone"
+
+  /// What `CloneForward` answers for the clone as it is.
+  forward =>
+    clone := self pusher
+    commit := clone take unwrap
+    (CloneForward of: self step clone: clone from: commit) match: [
+      nil -> nil;
+      tip -> [
+        self assert: clone take unwrap equals: tip
+        tip
+      ] value
+    ]
+
+  /// Nothing at all is different after it.
+  assertStays: why =>
+    show := "git rev-parse HEAD; git status --porcelain; git for-each-ref; cat *.txt"
+    before := self inClone: show
+    self assert: {why, self forward} equals: {why, nil}
+    self assert: (self inClone: show) equals: before
+
+  testTheCloneGetsWhatOthersAdded =>
+    tip := self othersAdd
+    self deny: self head =:= tip
+    self
+      assert: self forward
+      equals: tip
+    self
+      assert: self head
+      equals: tip
+    self
+      assert: (self inClone: "git symbolic-ref HEAD")
+      equals: "refs/heads/factory/task"
+    self
+      assert: (self inClone: "git status --porcelain")
+      equals: ""
+    self
+      assert: (self inClone: "cat a.txt new/c.txt; test ! -e b.txt")
+      equals: "first\ntheirs\nmore"
+    self inClone: "git fsck --strict"
+    // The next piece of work goes on from there.
+    self inClone: (self commit: "d.txt" as: "Next")
+    self assert: self forward equals: nil
+
+  /// The default branch moves with it, or its commits would pass for the task's.
+  testAMergeOfTheDefaultBranchIsTakenIn =>
+    self sh: "rm -rf m && git clone --quiet site/acme/app.git m && cd m && {self commit: "main.txt" as: "On main"} && git push --quiet origin main"
+    tip := self
+      others: "git -c user.name=o -c user.email=o@example.com merge --quiet --no-edit origin/main"
+    self assert: self forward equals: tip
+    self assert: (self inClone: "git diff --name-only origin/main...HEAD") equals: "b.txt"
+
+  testWithNothingNewNothingHappens => self assertStays: "nothing new"
+
+  testIfAMergeIsNeededTheAgentGetsIt =>
+    self othersAdd
+    self inClone: (self commit: "mine.txt" as: "Mine")
+    self assertStays: "both have added"
+
+  testABranchThatWasReplacedIsNotTaken =>
+    self sh: "rm -rf r && git clone --quiet site/acme/app.git r && cd r && {self commit: "z.txt" as: "anew"} && git push --quiet --force origin HEAD:refs/heads/factory/task"
+    self assertStays: "replaced"
+
+  testWorkThatIsNotCommittedStaysAsItIs =>
+    self othersAdd
+    self inClone: "echo mine >> a.txt"
+    self assertStays: "a change"
+    self inClone: "git checkout --quiet a.txt && echo x > untracked.txt"
+    self assertStays: "a new file"
+
+  /// It would be overwritten without a word.
+  testAnIgnoredFileInTheWayStays =>
+    self inClone: "echo new/ >> .git/info/exclude && mkdir new && echo mine > new/c.txt"
+    self othersAdd
+    self assertStays: "an ignored file"
+    self assert: (self inClone: "cat new/c.txt") equals: "mine"
+    // The same where a directory has to be.
+    self inClone: "rm -r new && echo new > .git/info/exclude && echo mine > new"
+    self assertStays: "a file in place of a directory"
+    self inClone: "rm new && mkdir -p new/c.txt && echo mine > new/c.txt/x"
+    self assertStays: "a directory in place of a file"
+
+  testWhatGitIsToldNotToLookAtStays =>
+    self othersAdd
+    self inClone: "echo mine >> a.txt && git update-index --assume-unchanged a.txt"
+    self assertStays: "assumed unchanged"
+
+  testAMergeUnderWayStays =>
+    self othersAdd
+    self inClone: "git rev-parse HEAD > .git/MERGE_HEAD"
+    self assertStays: "a merge"
+
+  testWithFiltersOrSubmodulesTheAgentDoesIt =>
+    self others: "echo '*.bin filter=lfs' > .gitattributes && {self commit: "x.txt" as: "a filter"}"
+    self assertStays: "a filter"
+    self others: "git rm --quiet .gitattributes && git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),sub && git -c user.name=o -c user.email=o@example.com commit --quiet -m sub"
+    self assertStays: "a submodule"
+
+  testAWorkspaceInUseStays =>
+    self othersAdd
+    busy := LeaseHolder spawn
+    lease := WorkspaceLease root: (RealPath of: self.base ++ "/ws") key: "task" tag: Reference new
+    [
+      self assert: (busy hold: lease)
+      self assertStays: "in use"
+    ] ensure: [busy stop]
+    self assert: self forward notNil
+
+  /// Neither the settings of the clone nor its hooks start anything.
+  testNothingOfTheCloneIsRun =>
+    tip := self othersAdd
+    self inClone: "printf '#!/bin/sh\n{self planted}\n' > .git/hooks/post-checkout && cp .git/hooks/post-checkout .git/hooks/reference-transaction && cp .git/hooks/post-checkout .git/hooks/post-index-change && chmod +x .git/hooks/* && git config core.fsmonitor ""{self planted}"""
+    File deleteAll: self.base ++ "/ran"
+    self assert: self forward equals: tip
+    self assertNothingRan
+
+  // --- If it is cut off ---
+  note => self.base ++ "/push/task/taking"
+
+  /// As if the service were killed right before the program `name` gets an argument with `part`.
+  cutOffAt: name with: part =>
+    real := self sh: "command -v {name}"
+    script := "case ""$*"" in *{part}*) kill -9 $PPID; exit 1;; esac\nexec {real} ""$@"""
+    self replacing: name with: script while: [self assert: self forward equals: nil]
+    self assert: (File exists: self note)
+
+  /// Others change a file and add one, as `text`.
+  othersWrite: text =>
+    self others: "{self commit: "a.txt" as: text} && {self commit: "new/c.txt" as: text}"
+
+  testWhatWasCutOffIsPutBack =>
+    before := self head
+    #({"cp", "index.factory"}, {"mv", "index.factory"}, {"mv", "ref.factory"}) do: [:at |
+      {name, part} := at
+      self othersWrite: "before {name} {part}"
+      self cutOffAt: name with: part
+      self assert: self head equals: before
+      self deny: (self inClone: "cat a.txt") =:= "first"
+      CloneForward settle: self step
+      self deny: (File exists: self note)
+      self
+        assert: (self inClone: "git status --porcelain; cat a.txt b.txt; test ! -e new")
+        equals: "first\nWork"
+      // The agent gets these.
+      self
+        assert: self forward
+        equals: nil
+    ]
+    tip := self othersWrite: "last"
+    self assert: self forward equals: tip
+    self assert: (self inClone: "git status --porcelain") equals: ""
+
+  /// Git was still writing a file, and has not come to another one.
+  testAFileThatIsHalfWrittenIsPutBack =>
+    self othersAdd
+    self cutOffAt: "cp" with: "index.factory"
+    self inClone: "printf 'first\nth' > a.txt && : > new/c.txt && echo Work > b.txt"
+    CloneForward settle: self step
+    self
+      assert: (self inClone: "git status --porcelain; cat a.txt b.txt; test ! -e new")
+      equals: "first\nWork"
+
+  /// Somebody has worked there since, so nothing is touched.
+  testWorkOfSomebodyElseIsNotPutBack =>
+    #(
+      "echo mine > a.txt", "git checkout --quiet a.txt; echo mine > other.txt",
+      "echo x > s.txt; git add s.txt"
+    )
+      do: [:work |
+        self othersWrite: work size printString
+        self cutOffAt: "cp" with: "index.factory"
+        self inClone: work
+        show := "git status --porcelain; cat *.txt"
+        before := self inClone: show
+        CloneForward settle: self step
+        self assert: {work, self inClone: show} equals: {work, before}
+        self deny: (File exists: self note)
+        self inClone: "git reset --quiet --hard && git clean --quiet -d --force"
+      ]
+
+  /// A push begins with it, and says that it has to wait.
+  testNothingGoesOnWhileItCanNotBePutBack =>
+    self othersAdd
+    self cutOffAt: "cp" with: "index.factory"
+    busy := LeaseHolder spawn
+    lease := WorkspaceLease root: (RealPath of: self.base ++ "/ws") key: "task" tag: Reference new
+    [
+      self assert: (busy hold: lease)
+      e := self failureOf: (Result tryDo: [CloneForward settle: self step])
+      self assert: e kind equals: #resource_error
+      self assert: (File exists: self note)
+    ] ensure: [busy stop]
+
+  // --- The whole step ---
+  testNothingIsLeftToPush =>
+    tip := self othersAdd
+    book := HostBook spawn
+    book opened: "https://github.com/acme/app/pull/7"
+    step := self step withForge: (FakeForge book: book path: self site)
+    [
+      {what, outputs} := self
+        setting: "FACTORY_TEST_FLOW_TOKEN"
+        to: "planted-token-4417"
+        while: [(PushJob spawn) perform: #run:question: withArguments: #(step, nil) timeout: 60000]
+      self assert: what equals: #pushed
+      self assert: (outputs at: "commit") equals: tip
+      self assert: ((outputs at: "text") startsWith: "Others had added commits to the branch")
+      self assert: self head equals: tip
+      self assert: (self remoteRefs includesSubstring: "refs/heads/factory/task {tip}")
+    ] ensure: [book stop]

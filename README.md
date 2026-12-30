@@ -1623,6 +1623,10 @@ permission for such a token to read the checks of other apps than its own Action
 those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
 GitHub refuses a question, `status` says so. None of this has been tried with a real token yet.
 
+If others only added commits to the branch and the task has none of its own since, the service takes theirs into the clone at the next push. No
+agent runs for that, and the task goes on with the pull request as it is. The service leaves it to an agent if the task has new commits or
+something that isn't committed, and in a repository with submodules, Git LFS or other filters.
+
 An agent needs `git fetch *` and `git merge *` among its `commands` to take in commits of others and to solve
 conflicts. The service puts those commits next to the clone, so neither needs the network.
 
