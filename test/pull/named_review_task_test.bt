@@ -1,0 +1,263 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task that waits for the reviews of those whom its definition names; see `NamedReviews`.
+PullTaskCase subclass: NamedReviewTaskTest
+  field: settleMs = 0
+  field: from = "[""helper[bot]""]"
+  field: limit = "2h"
+  field: hasWayBack = true
+  field: hasDraft = false
+
+  setUp =>
+    ready := super setUp
+    ready book set: #script to: #(#(ready passed: "ci"))
+    ready withAllowed: #{#bots => #("helper[bot]"), #requestReview => #allow, #resolve => true}
+
+  tweak: s => (super tweak: s) withPullSettleMs: self.settleMs
+
+  afterVerify =>
+    names := self.from isNil ifTrue: [#()] ifFalse: [#("            from: {self.from}")]
+    back := self.hasWayBack ifTrue: [#("            otherwise: implement")] ifFalse: [#()]
+    lines := #(
+      "      x-willow:",
+      "        exitChecks:",
+      "          - waitFor: [pipeline, no-conflict]",
+      "            otherwise: implement",
+      "          - waitFor: review",
+      "            timeout: {self.limit}"
+    )
+    lines ++ back ++ names
+
+  yaml =>
+    self.hasDraft ifFalse: [^super yaml]
+    super yaml
+      replaceAll: "        - stage: verify\n          when: It is pushed."
+      with: "        - stage: verify\n          when: It is pushed.\n      x-willow:\n        draft: true"
+
+  why: id =>
+    (self events: #PullRequestChecked of: id) collect: [:e | e data at: "why"]
+
+  waitSaid: text of: id =>
+    self.fx until: [(self.fx statusOf: id) notNil]
+    self awaitSaid: text of: id
+
+  awaitTurn: id =>
+    self.fx until: [
+      status := self.fx statusOf: id
+      status notNil and: [status needsYou]
+    ]
+
+  verdicts: n of: id => self.fx until: [(self results: id) size >= n]
+
+  // --- A good one ---
+  testItIsAskedForAndWaitedFor =>
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self waitSaid: "no good review of commit" of: id
+    self.fx until: [self.book requests size =:= 1]
+    head := self pushedHead
+    self assert: self.book requests equals: #({"helper[bot]", head})
+    self deny: (self.fx statusOf: id) needsYou
+    self assert: (self results: id) equals: #()
+    self.book review: "helper[bot]" state: #running of: head
+    self waitSaid: "helper[bot] is reviewing it now" of: id
+    self.book review: "helper[bot]" state: #good of: head
+    self.fx awaitClosed: id
+    self assert: (self results: id) equals: #("green")
+    self assert: ((self why: id) first includesSubstring: "(reviewed by helper[bot])")
+    self assert: self.book requests size equals: 1
+
+  /// BT-7516 from real use: a person asks while it is a draft, Willow marks it ready, and the
+  /// review ends before Willow looks again. A person asks once more, and that one is waited for
+  /// too.
+  testAReviewCountsByItsCommitAndNotByWhenItBegan =>
+    self.settleMs := 600000
+    self.hasDraft := true
+    self.book set: #script to: #(#(self running: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self waitSaid: "1 of 1 checks have no result yet" of: id
+    head := self pushedHead
+    self.book review: "helper[bot]" state: #running of: head
+    self.book checks: #(self passed: "ci") of: head
+    self waitSaid: "helper[bot] is reviewing it now" of: id
+    self deny: self.book isDraft
+    self assert: (self results: id) equals: #()
+    self.book review: "helper[bot]" state: #good of: head
+    self.fx awaitClosed: id
+    self assert: (self results: id) equals: #("green")
+    // Whoever asked, one was under way.
+    self assert: self.book requests equals: #()
+
+  /// The same without `from`: nothing is left that could still begin.
+  testWithoutANameAReviewThatIsOverEndsTheWaitToo =>
+    self.settleMs := 600000
+    self.hasDraft := true
+    self.book review: "helper[bot]" state: #good of: #any
+    self.from := nil
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx awaitClosed: id
+    self assert: (self results: id) equals: #("green")
+    self assert: self.book readied equals: 1
+
+  testWithoutANameItSaysThatNobodyHasReviewed =>
+    self.from := nil
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx awaitClosed: id
+    self assert: ((self why: id) first includesSubstring: "(nobody has reviewed this commit)")
+
+  // --- One for another commit ---
+  testAReviewOfAnEarlierCommitDoesNotCount =>
+    said := self comment: "c1" by: "helper[bot]" text: "Rename this."
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self waitSaid: "no good review of commit" of: id
+    first := self pushedHead
+    self.book set: #threads to: #(self thread: "t1" comments: #(said))
+    self.book review: "helper[bot]" state: #good of: first
+    self.fx until: [self pushedHead =/= first]
+    self waitSaid: "has reviewed only an earlier commit" of: id
+    self assert: (self results: id) equals: #("red")
+    // It was asked for this commit too.
+    self.fx until: [self.book requests size =:= 2]
+    self.book review: "helper[bot]" state: #good of: self pushedHead
+    self.fx awaitClosed: id
+    self assert: (self results: id) equals: #("red", "green")
+
+  /// Several are asked at once, and their findings go back together.
+  testAllOfThemHaveToAnswer =>
+    self.from := "[""helper[bot]"", ""other[bot]""]"
+    self.allowed := self.allowed at: #bots put: #("helper[bot]", "other[bot]")
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx until: [self.book requests size =:= 2]
+    head := self pushedHead
+    said := self comment: "c1" by: "helper[bot]" text: "Rename this."
+    self.book set: #threads to: #(self thread: "t1" comments: #(said))
+    self.book review: "helper[bot]" state: #good of: head
+    self waitSaid: "by other[bot] yet" of: id
+    self assert: (self results: id) equals: #()
+    self.book review: "other[bot]" state: #good of: head
+    self verdicts: 1 of: id
+    self assert: (self results: id) equals: #("red")
+    self assert: ((self why: id) first includesSubstring: "1 open review thread")
+
+  // --- One that never comes ---
+  testAfterTheTimeLimitItIsNotGood =>
+    self.limit := "1s"
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self verdicts: 1 of: id
+    self assert: (self results: id) first equals: "red"
+    said := (self why: id) first
+    self assert: (said includesSubstring: "no good review of commit")
+    self assert: (said includesSubstring: "by helper[bot] within 1 s")
+    self assert: (said includesSubstring: "Willow asked 2 times")
+    // Agents had their tries. Then it is for a person.
+    self.fx until: [(self.fx statusOf: id) phase =:= #held]
+    self assert: (self results: id) equals: #("red", "red", "red")
+    self assert: ((self.fx statusOf: id) reason includesSubstring: "no good review of commit")
+
+  /// The only way on is forward, and the review is missing.
+  testWithoutAWayBackItNeverGoesOnWithoutTheReview =>
+    self.limit := "1s"
+    self.hasWayBack := false
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx until: [
+      status := self.fx statusOf: id
+      status notNil and: [status phase =:= #held]
+    ]
+    self assert: (self results: id) equals: #("red")
+    reason := (self.fx statusOf: id) reason
+    self assert: (reason includesSubstring: "is not green: ")
+    self assert: (reason includesSubstring: "no good review of commit")
+
+  testARestartNeitherAsksAgainNorBeginsAnew =>
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self.fx
+      until: [(self events: #ReviewAwaited of: id) size >= 2 or: [self.book requests size > 0]]
+    self.fx until: [
+      (self events: #ReviewAwaited of: id) anySatisfy: [:e | (e data at: "asks") isNotEmpty]
+    ]
+    before := (self events: #ReviewAwaited of: id) last data at: "since"
+    self.fx := self revived
+    self waitSaid: "Willow asked at" of: id
+    self assert: ((self events: #ReviewAwaited of: id) last data at: "since") equals: before
+    self assert: self.book requests size equals: 1
+
+  // --- Who asks ---
+  testItIsOffUnlessTheOperatorAllowsIt =>
+    self.allowed := #{#bots => #("helper[bot]")}
+    self.limit := "1s"
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self verdicts: 1 of: id
+    self assert: self.book requests equals: #()
+    self assert: ((self why: id) first includesSubstring: "helper[bot] has not begun")
+
+  testWithAskItIsForAPerson =>
+    self.allowed := self.allowed at: #requestReview put: #ask
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitTurn: id
+    self assert: ((self.fx statusOf: id) pullTurn what startsWith: "ask helper[bot] for a review")
+    self assert: self.book requests equals: #()
+
+  testWhatTheHostRefusesAPersonCanDo =>
+    self.book set: #noRequest to: "the token may not"
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitTurn: id
+    self assert: ((self.fx statusOf: id) pullTurn what
+      includesSubstring: "Willow can't: the token may not"
+    )
+    self.book review: "helper[bot]" state: #good of: self pushedHead
+    self.fx awaitClosed: id
+
+  testAPersonIsNotAskedByWillow =>
+    self.from := "ann"
+    // The case makes no difference on a code host.
+    self.book set: #writers to: #("ann", "Ann")
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitTurn: id
+    self assert: ((self.fx statusOf: id) pullTurn what startsWith: "ann has to review commit")
+    self assert: self.book requests equals: #()
+    self.book review: "Ann" state: #said of: self pushedHead
+    self waitSaid: "ann has commented and not approved it" of: id
+    self assert: (self results: id) equals: #()
+    self.book review: "Ann" state: #good of: self pushedHead
+    self.fx awaitClosed: id
+
+  // --- Whose word counts ---
+  testABotThatIsNotListedDoesNotCount =>
+    self.allowed := #{#requestReview => #allow}
+    self.book review: "helper[bot]" state: #good of: #any
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self waitSaid: "nothing they say counts" of: id
+    self assert: (self.fx statusOf: id) needsYou
+    self assert: (self results: id) equals: #()
+    self assert: self.book requests equals: #()
+
+  testAPersonWhoMayNotWriteDoesNotCount =>
+    self.from := "eve"
+    self.book review: "eve" state: #good of: #any
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self waitSaid: "nothing they say counts" of: id
+    self assert: (self results: id) equals: #()
+
+  /// Nobody waits for the review of what fails anyway.
+  testAFailedPipelineComesFirst =>
+    self.book set: #script to: #(#(self failed: "ci"), #(self passed: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self verdicts: 1 of: id
+    self assert: (self results: id) equals: #("red")
+    self assert: self.book requests equals: #()

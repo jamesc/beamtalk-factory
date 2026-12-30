@@ -39,9 +39,7 @@ typed Value subclass: MachineCheck
     [
       _ := (ServicePart of: (ConfigData storeOf: context)) lookNow
       nil
-    ]
-      on: Error
-      do: [:e | e kind =:= #resource_error ifTrue: [e hint] ifFalse: [nil]]
+    ] on: Error do: [:e | e kind =:= #resource_error ifTrue: [e hint] ifFalse: [nil]]
 
   /// Only what the service knows without asking anybody: the definition, the permissions, and
   /// whether each key is set and each program is there. No command runs for it and nothing is sent,
@@ -80,22 +78,34 @@ typed Value subclass: MachineCheck
 
   /// Whether a stage goes on only once no review comment is open.
   class waitsForReview: factory :: Factory -> Boolean =>
-    blueprint := factory blueprint
-    blueprint notNil and: [
-      blueprint allStages anySatisfy: [:s :: Stage |
+    self pullChecksOf: factory
+      |> anySatisfy: [:p :: PullRequestCheck | p waitFor includes: "review"]
+
+  /// Those who have to have reviewed what a task pushes, by the definition.
+  class reviewersIn: factory :: Factory -> List(String) =>
+    names := self pullChecksOf: factory
+      |> flatMap: [:p :: PullRequestCheck |
+        p reviewers ++ (p steps flatMap: [:one :: PullRequestCheck | one reviewers])
+      ]
+    names unique
+
+  class pullChecksOf: factory :: Factory -> List(PullRequestCheck) =>
+    factory blueprint match: [
+      b :: Scope -> b allStages flatMap: [:s :: Stage |
         verdicts := s result match: [
           r :: StageResult -> r verdicts;
           _ -> #()
         ]
         checks := #(s pullRequestCheck)
           ++ (verdicts collect: [:v :: StageVerdict | v pullRequestCheck])
-        checks anySatisfy: [:c |
+        checks flatMap: [:c |
           c match: [
-            p :: PullRequestCheck -> p waitFor includes: "review";
-            _ -> false
+            p :: PullRequestCheck -> #(p);
+            _ -> #()
           ]
         ]
-      ]
+      ];
+      _ -> #()
     ]
 
   class aboutResolve: forge :: CodeForge -> String =>
@@ -208,7 +218,9 @@ typed Value subclass: MachineCheck
   /// `item`, with what the definition was before a change that the service hasn't loaded yet.
   aged: item :: MachineItem why: why :: String -> MachineItem =>
     (item group =:= "definition" and: [item isOk])
-      ifTrue: [item unknown: "still loading" because: "this is the definition before the change: {why}"]
+      ifTrue: [
+        item unknown: "still loading" because: "this is the definition before the change: {why}"
+      ]
       ifFalse: [item]
 
   definition -> List(MachineItem) =>
@@ -475,6 +487,7 @@ typed Value subclass: MachineCheck
       select: [:w :: Worker | PushStep isHarness: w settings harness]
     specs := pushers flatMap: [:w :: Worker | WorkerRun specsOf: w in: factory]
     waits := MachineCheck waitsForReview: factory
+    reviewers := MachineCheck reviewersIn: factory
     merges := (MissingNeeds workersOf: factory)
       anySatisfy: [:w :: Worker | MergeStep isHarness: w settings harness]
     names :: List(String) := #()
@@ -512,8 +525,81 @@ typed Value subclass: MachineCheck
                   merge: (merges ifTrue: [entry merge] ifFalse: [nil])
               ]
             }
-          )
+          ) ++ (reviewers collect: [:who :: String |
+              one := MachineItem
+                in: "push"
+                name: "{name}, review by {who}"
+                use: "with {entry token}"
+              {
+                one,
+                [
+                  self
+                    reviewer: one
+                    by: who
+                    in: name
+                    at: (RepositoryName pathOf: r)
+                    entry: entry
+                    token: token
+                    forge: forge
+                ]
+              }
+            ]
+            )
         ]
+    ]
+
+  /// Whether the review by `name`, whom the definition names, can come and count.
+  reviewer: item :: MachineItem
+      by: name :: String
+      in: repository :: String
+      at: path :: String
+      entry: entry :: PushPermission
+      token: token :: String
+      forge: forge :: CodeForge -> MachineItem =>
+    file := AgentPermissions file
+    (NamedReviews isBot: name for: entry on: forge) ifFalse: [
+      ^forge canWrite: name in: path token: token
+        |> match: [
+          Result ok: may ->
+            may
+              ifTrue: [
+                item withSays: "counts" |> withDetail: "Willow doesn't ask people for a review"
+              ]
+              ifFalse: [
+                item missing: "doesn't count"
+                  |> withDetail: "{name} may not write to the repository"
+                  |> withTodo: "give {name} the right to write to {repository}, or name somebody else in the definition"
+              ];
+          Result error: e -> item unknown: "not known" because: (e hint ifNil: [nil])
+        ]
+    ]
+    (NamedReviews isListed: name for: entry on: forge) ifFalse: [
+      ^item missing: "doesn't count"
+        |> withDetail: "{name} is not in `bots`"
+        |> withTodo: "add {name} to `bots` of {repository} in {file}"
+        |> withRestarts: true
+    ]
+    entry requestReview matchExhaustive: [
+      #off ->
+        item withSays: "has to begin by itself"
+          |> withDetail: "with `requestReview: allow` in {file} Willow asks for it";
+      #ask -> item withSays: "you ask for it" |> withDetail: "the task says when";
+      #allow -> self asking: item for: name in: repository token: token forge: forge
+    ]
+
+  asking: item :: MachineItem
+      for: name :: String
+      in: repository :: String
+      token: token :: String
+      forge: forge :: CodeForge -> MachineItem =>
+    (forge whyNoReviewBy: name token: token) match: [
+      Result ok: nil -> item withSays: "Willow asks for it";
+      Result ok: why ->
+        item missing: "Willow can't ask for it"
+          |> withDetail: why
+          |> withTodo: "write `requestReview: ask` for {repository} in {AgentPermissions file} and ask {name} yourself, or `off` if it begins by itself"
+          |> withRestarts: true;
+      Result error: e -> item unknown: "not known" because: (e hint ifNil: [nil])
     ]
 
   /// `note` is for one that may push, and `merge` says how the service merges, or is nil if it
