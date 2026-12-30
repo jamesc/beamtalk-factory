@@ -71,7 +71,7 @@ UNITS="willow.service willow-prepare.service willow-nightly.service willow-night
 SYSTEMD=/etc/systemd/system
 TABLE="inet willow_server"
 # What Beamtalk's checks and this script need of Ubuntu.
-PACKAGES="sudo ca-certificates curl wget git gh jq gettext-base htop strace socat netcat-openbsd lsof
+PACKAGES="sudo ca-certificates curl wget git gh jq gettext-base htop strace bubblewrap socat netcat-openbsd lsof
   unzip shellcheck procps psmisc iproute2 nftables e2fsprogs python3 python3-yaml build-essential pkg-config libssl-dev
   libncurses-dev xz-utils openssl tar"
 
@@ -424,6 +424,7 @@ $found"
       say "               What else they need shows only after sudo apt-get update"
     fi
   fi
+  say "  sandbox      $(sandbox_plan)"
   say "  commands     willow, and factory for the same, in /usr/local/bin, willow-server in /usr/local/sbin, a line at the login"
   say "  port         $(dashboard_port), on this machine only, and one more after \`remote\`"
   say "  firewall     a table of its own, $TABLE, which counts for these two users only"
@@ -483,6 +484,64 @@ install_packages() { # packages and options; uninstall takes away what is new by
   apt install -y -q --no-upgrade --no-remove "$@"
   comm -13 <(echo "$before") <(dpkg-query -W -f='${db:Status-Abbrev}${binary:Package}\n' | grep '^ii' | sort) |
     sed 's/^ii *//' >>$STATE/packages
+}
+
+# --- The sandbox for the agents' commands ---
+
+PROFILE=/etc/apparmor.d/bwrap
+
+# Since 24.04 Ubuntu lets only programs with a profile do what a sandbox needs. A profile for the same
+# program that is there already is somebody else's, and two for one don't go together.
+needs_profile() {
+  [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] &&
+    ! grep -qs '^[^#]*/bwrap' /etc/apparmor.d/* 2>/dev/null
+}
+
+sandbox_plan() {
+  local why
+  if needs_profile; then
+    echo "$PROFILE, a profile with which Ubuntu lets \`bwrap\` start one. It counts for every program here that uses \`bwrap\`"
+  elif ! id $AGENT >/dev/null 2>&1 || ! command -v bwrap >/dev/null; then
+    echo "nothing but its package"
+  elif why=$(sandbox_problem); then
+    echo "works already"
+  else
+    echo "can't start: $why"
+  fi
+}
+
+# The one of Claude Code's documentation.
+sandbox_profile() {
+  needs_profile || return 0
+  step "A profile for the sandbox of the agents' commands"
+  cat >$PROFILE <<'T'
+# Made by willow-server, from Claude Code's documentation.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+T
+  chmod 644 $PROFILE
+  touch $STATE/profile
+  apparmor_parser -r $PROFILE || say "AppArmor didn't take $PROFILE, so the sandbox can't start; all else works without it"
+}
+
+# Says why none starts for an agent, and fails then. With what the service sees of this server.
+sandbox_problem() {
+  local said
+  command -v bwrap >/dev/null || { echo "bubblewrap isn't installed; \`sudo willow-server setup\` does that"; return 1; }
+  if said=$(inside $AGENT bwrap --new-session --die-with-parent --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc \
+    /bin/sh -c : 2>&1 </dev/null); then return 0; fi
+  if needs_profile; then
+    echo "Ubuntu doesn't let it; \`sudo willow-server setup\` writes the profile that it needs"
+  else
+    said=$(grep . <<<"$said" | head -n 1) || true
+    echo "${said:-bwrap gives no reason}"
+  fi
+  return 1
 }
 
 # A file as a disk: so the factory can't fill the disk of the others, nor they the factory's.
@@ -919,6 +978,7 @@ cmd_setup() {
   # A setup under the older names that ended in the middle goes on under the new ones.
   [ -z "$OLD" ] || new_names
   packages
+  sandbox_profile
   disk
   users
   local factory definition trouble
@@ -1066,6 +1126,11 @@ cmd_check() {
   [ -z "$found" ] || { say "warning      $found"; bad=1; }
   found=$(docker_reached)
   if [ -n "$found" ]; then say "warning      $found"; bad=1; else docker_ports_note; fi
+  if found=$(sandbox_problem); then
+    say "sandbox      works, for agents whose worker has it in $ETC/permissions.yaml"
+  else
+    say "sandbox      can't start: $found"
+  fi
   say "disk         $(df -BG --output=used,size,pcent $DATA | tail -1 | xargs | awk '{ print $1 " of " $2 " used, " $3 }')"
   # Without what the kernel only keeps of files as long as nobody needs the memory.
   found=$(awk '/^anon / { print int($2 / 1048576) }' /sys/fs/cgroup/willow.slice/memory.stat 2>/dev/null) || true
@@ -1788,6 +1853,10 @@ cmd_uninstall() {
   # A disk that the owner put there stays, empty.
   find ${SRV:?} -mindepth 1 -delete 2>/dev/null || true
   rmdir ${SRV:?} 2>/dev/null || true
+  if [ -e $STATE/profile ] && [ -f $PROFILE ]; then
+    apparmor_parser -R $PROFILE 2>/dev/null || true
+    rm -f ${PROFILE:?}
+  fi
   # nftables stays: a stop of its service empties the rules of all, Docker's too.
   list=$(sort -u $STATE/packages 2>/dev/null | grep -v '^nftables$' | xargs) || true
   for unit in willow factory; do ! is_ours /usr/local/bin/$unit || rm -f /usr/local/bin/${unit:?}; done

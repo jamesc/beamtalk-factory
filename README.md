@@ -1613,6 +1613,9 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 - **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
 - **An older build** doesn't know `sandbox` and doesn't start with it. Take it out before you go back.
 
+`willow check` says whether the sandbox can start, once a worker has it. `willow check --environment` tries it with Claude Code itself, without asking a
+model, and also before you switch it on.
+
 `just check-sandbox` tries to get out of it with the Claude Code that you have, without signing in and without cost. It takes about four minutes.
 
 #### What the definition may use
