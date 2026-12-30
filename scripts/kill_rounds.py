@@ -241,7 +241,10 @@ class Service:
         """As a person does it, so that it ends its connections itself."""
         subprocess.run(["beamtalk", "workspace", "stop"], cwd=self.copy, env=self.env, check=True,
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
-        self.client.wait(30)
+        try:
+            self.client.wait(30)
+        except subprocess.TimeoutExpired:
+            sys.exit("the service did not stop in time")
         end = time.time() + 20
         while self.is_ours(pid) and time.time() < end:
             time.sleep(0.05)
