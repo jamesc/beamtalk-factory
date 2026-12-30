@@ -344,6 +344,7 @@ typed Server subclass: Task
       #number => self number,
       #mission => self mission,
       #automation => self automation,
+      #origin => self origin,
       #isSignedOut => (self isHeldFor: #signIn),
       #signInRetry => self signInRetry
     }
@@ -359,6 +360,11 @@ typed Server subclass: Task
   mission -> MissionKey | Nil =>
     event := self.creating
     event isNil ifTrue: [self.position mission] ifFalse: [MissionKey in: event data]
+
+  /// Which task has started it, or nil. As `number`.
+  origin -> TaskOrigin | Nil =>
+    event := self.creating
+    event isNil ifTrue: [self.position origin] ifFalse: [TaskOrigin in: event data]
 
   /// Which run of an automation it is, or nil. As `number`.
   automation -> AutomationKey | Nil =>
@@ -1333,7 +1339,8 @@ typed Server subclass: Task
       #look -> self lookEnded: answer;
       #issues -> self issuesAnswered: answer;
       #result -> self resultChecked: answer;
-      #check -> self checkEnded: answer
+      #check -> self checkEnded: answer;
+      #start -> self taskStarted: answer
     ]
 
   /// What has reached a server already, such as a push or a comment, stays. The programs of a
@@ -1614,12 +1621,15 @@ typed Server subclass: Task
     plain := WorkerWalk new: #{#worker => event data at: "target", #request => request}
     recorded isNil ifTrue: [^plain]
     (BlueprintCodec decode: recorded) match: [
-      Result ok: blueprint ->
-        BlueprintWalk new: #{
-          #blueprint => blueprint,
-          #request => request,
-          #maxStages => self.settings maxStages
-        };
+      Result ok: blueprint -> BlueprintWalk new: #{
+        #blueprint => blueprint,
+        #request => request,
+        #maxStages => self.settings maxStages,
+        #mendsMain => (TaskOrigin in: event data) match: [
+          origin :: TaskOrigin -> origin mendsMain;
+          _ -> false
+        ]
+      };
       Result error: why -> [
         self.walkProblem := why
         plain withPlace: #foreign
@@ -2088,6 +2098,7 @@ typed Server subclass: Task
       x :: AwaitPull -> self awaitPull: x;
       x :: CheckClaim -> self checkClaim: x;
       x :: ReadIssues -> self readIssues: x;
+      x :: StartTask -> self startTask: x;
       x :: HoldTask -> self hold: x
     ]
     nil
@@ -2247,14 +2258,68 @@ typed Server subclass: Task
   /// What a person has to mend holds the task at once, anything else after `maxAttempts` failures
   /// in a row. Until then it tries again.
   failed: e :: Exception because: why :: String times: count :: Integer -> Nil =>
-    lasting := #(#argument_error, #not_found) includes: e kind
-    (lasting or: [count >= self.settings maxAttempts])
+    ((self isLasting: e) or: [count >= self.settings maxAttempts])
       ifTrue: [^self holdFor: why action: "fix the cause, then try again or cancel the task"]
     self waitFor: why thenAfter: (self.settings backoff intervalForAttempt: count - 1)
+
+  /// Whether it fails again however often it is tried.
+  isLasting: e :: Exception -> Boolean =>
+    #(#argument_error, #not_found) includes: e kind
 
   /// See `trackerFailures`.
   lookFailures -> Integer =>
     (self hasField: #lookFailures) ifTrue: [self.lookFailures] ifFalse: [0]
+
+  // --- Starting another task ---
+  startTask: x :: StartTask -> Nil =>
+    self.leaving isNil ifFalse: [^nil]
+    self endRun ifFalse: [^nil]
+    self releaseSlot
+    self.waitingFor := nil
+    number := self number
+    origin := TaskOrigin new: #{
+      #task => self.taskId,
+      #number => number,
+      #count => x count,
+      #mendsMain => x mendsMain
+    }
+    job := StartJob spawn
+    call := (self ask: job then: #taskStarted:)
+      start: (x promptFrom: origin name)
+      origin: origin
+      by: x asker
+      with: self.dispatcher
+      journal: self.journal
+    self begin: #start job: job call: call
+
+  /// Without a definition that can be used none can be started, and that can last until a person
+  /// has corrected it. So it waits, says why, and tries again. What can't work holds the task.
+  taskStarted: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
+    answer match: [
+      Result ok: {#started, id, number} -> [
+        walk := self.walk
+        count := walk match: [
+          w :: BlueprintWalk -> w tasksStarted + 1;
+          _ -> 1
+        ]
+        self write: (JournalEvent
+          taskStarted: (self stage ifNil: [""])
+          task: id
+          number: number
+          count: count
+        )
+      ] value;
+      Result error: e -> [
+        why := "the task that follows from this one can't be started: {e hint ifNil: [e message]}"
+          take: 1000
+        (self isLasting: e)
+          ifTrue: [self failed: e because: why times: 1]
+          ifFalse: [self waitFor: why thenAfter: self.settings mergeCheckMs]
+      ] value;
+      _ -> nil
+    ]
+    nil
 
   // --- Pushing ---
 
@@ -2746,10 +2811,14 @@ typed Server subclass: Task
 
   /// What the host calls what the task has opened.
   pullWord -> String =>
+    urls := self pullUrls
+    urls isEmpty ifTrue: [ForgeTerms gitHub pull] ifFalse: [ForgeTerms pullIn: (urls join: " ")]
+
+  /// The pull requests that the task has opened.
+  pullUrls -> List(String) =>
     self.walk match: [
-      walk :: BlueprintWalk ->
-        ForgeTerms pullIn: ((walk pull pulls collect: [:p :: PushedPull | p url]) join: " ");
-      _ -> ForgeTerms gitHub pull
+      walk :: BlueprintWalk -> walk pull pulls collect: [:p :: PushedPull | p url];
+      _ -> #()
     ]
 
   mergeNote -> String | Nil =>
@@ -2780,7 +2849,7 @@ typed Server subclass: Task
             self write: (JournalEvent
               gateMainGreen: open name
               why: found why
-              through: (self.settings forges hostsOf: (found why split: ": "))
+              through: (self.settings forges hostsOf: self pullUrls)
             )
           ]
           ifFalse: [(self after: self.settings mergeCheckMs) lookForMerge];

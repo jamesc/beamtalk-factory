@@ -3,6 +3,25 @@
 
 /// Whole tasks whose results are checked, by the service and then by the foreman.
 ResultTaskCase subclass: ResultTaskTest
+  /// Whether `open` comes after a clean `verify` and not before each one.
+  field: pushesLast = false
+
+  yaml =>
+    self.pushesLast ifFalse: [^super yaml]
+    #(
+      {"to: open", "to: verify"},
+      {"done: \{to: 'stage:open'", "done: \{to: 'stage:verify'"},
+      {"        - \{stage: verify, when: It is pushed.}\n", ""},
+      {"pushed: 'stage:verify'", "pushed: end"},
+      {"\{stage: end, when: There is none.}", "\{stage: open, when: There is none.}"},
+      {"clean: end", "clean: 'stage:open'"}
+    )
+      inject: super yaml
+      into: [:yaml :change |
+        {old, new} := change
+        self assert: (yaml includesSubstring: old)
+        yaml replaceAll: old with: new
+      ]
 
   /// Until the check is held, about 25 programs run one after the other: the clone, the commit and
   /// the copy that the check reads. That is 1.1 s on an idle Linux and 3 to 4 s on a Mac, more
@@ -95,33 +114,46 @@ ResultTaskCase subclass: ResultTaskTest
     ]
     )
 
-  /// Twice in a row it needn't look at the same commit again, and then it does.
-  testTheForemanIsNotAskedAgainAboutTheSameCommits =>
+  mend =>
     finding := #{"must" => true, "where" => "a.txt", "what" => "It has no test."}
-    mend := self said: "No." with: #{"verdict" => "mend", "findings" => #(finding)}
-    clean := self said: "Fine." with: #{"verdict" => "clean", "findings" => #()}
-    self let: "verify" say: #(mend, mend, mend, clean)
+    self said: "No." with: #{"verdict" => "mend", "findings" => #(finding)}
+
+  clean => self said: "Fine." with: #{"verdict" => "clean", "findings" => #()}
+
+  /// What it has accepted it needn't look at again if no commit came since.
+  testTheForemanIsNotAskedAgainAboutTheSameCommits =>
+    self let: "verify" say: #(self mend, self clean)
     self let: "code" say: #("commit Did it.", "I leave it, as no test can see that.")
     self.fx := self start
     id := self.fx start: "Do it."
-    // Eight times through a stage instead of twice, which the usual 20 s are too short for beside
-    // other tests.
-    self waitUntil: [self.fx journal isClosed: id] timeout: 90000
-    ofCode := (self checks: id) select: [:line | line startsWith: "code"]
-    self
-      assert: ofCode
-      equals: #(
-        "code foreman accept", "code service accept", "code service accept", "code foreman accept"
-      )
-    self
-      assert: (self.fx kinds: id) last
-      equals: #TaskCompleted
+    self.fx awaitClosed: id
+    self assert: (self checksOfCode: id) equals: #("code foreman accept", "code service accept")
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
     again := ((self events: #ResultChecked of: id)
       select: [:e | (e data at: "stage") =:= "code" and: [(e data at: "by") =:= "service"]]
     ) first data
     self assert: (again at: "reason") equals: AcceptedWork reason
     self assert: ((again at: "commits") at: "app") equals: self pushedHead
     self assert: (again at: "usage") equals: nil
+
+  /// Else two stages could send the same work to and fro without anybody who judges. Each result
+  /// takes most of a second to check, so there is no push between them, and the story ends with
+  /// the foreman's second look.
+  testAfterTwoRoundsTheForemanIsAskedAgain =>
+    self.pushesLast := true
+    self let: "verify" say: #(self mend)
+    self let: "code" say: #("commit Did it.", "I leave it, as no test can see that.")
+    self.fx := self start
+    id := self.fx start: "Do it."
+    #(2, 4) do: [:n | self.fx until: [(self checksOfCode: id) size >= n]]
+    self
+      assert: (self checksOfCode: id)
+      equals: #(
+        "code foreman accept", "code service accept", "code service accept", "code foreman accept"
+      )
+
+  checksOfCode: id =>
+    (self checks: id) select: [:line | line startsWith: "code"]
 
   /// After two objections in a row the owner is asked, and what they say goes on.
   testTheOwnerDecidesAfterTwoObjections =>
