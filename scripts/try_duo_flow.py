@@ -5,9 +5,9 @@
 
 usage: python3 scripts/try_duo_flow.py https://gitlab.com/my-group/my-test-project [option]
 
-Without an option it checks the two keys, asks, and then runs one small task. Each option tries one
-other thing instead, and asks first too. The keys are never arguments: the script takes them from the
-variables GITLAB_FLOW_KEY and GITLAB_READ_KEY, or asks for them without showing them.
+Without an option it looks at the project and the token, asks, and then runs one small task. Each option
+tries one other thing instead, and asks first too. The token is a person's, with the scope `api`. It is
+never an argument: the script takes it from the variable GITLAB_TOKEN, or asks for it without showing it.
 
 It never merges, approves or deletes anything. It needs Python 3.9 or later and nothing else.
 """
@@ -99,8 +99,8 @@ class Report:
         self.say("\nOnly for you, as it names the project. What you can clean up:")
         for text in self.left:
             self.say(f"- {text}")
-        self.say("- The keys: revoke them on GitLab under Edit profile > Access > Personal access tokens.")
-        self.say("- If you have set GITLAB_FLOW_KEY or GITLAB_READ_KEY in this terminal: unset them.")
+        self.say("- A token that you made only for this: revoke it under Edit profile > Access > Personal access tokens.")
+        self.say("- If you have set GITLAB_TOKEN in this terminal: unset it.")
 
 
 def word(value):
@@ -150,15 +150,23 @@ class NoAnswer(Exception):
 
 
 class GitLab:
-    """One key at one GitLab. The key is only ever sent to that address."""
+    """One key at one GitLab. The key is only ever sent to that address.
 
-    def __init__(self, base, key):
+    An ordinary token can do all that its owner can. So `send` lets through only what reads, and what
+    starts a session or sends it a message. `probes` is for a narrow key, to see what GitLab refuses."""
+
+    WRITES = re.compile(r"/api/graphql|/api/v4/ai/duo_workflows/workflows(/[0-9]+/resume)?")
+
+    def __init__(self, base, key, probes=False):
         self.base = base
         self.key = key
+        self.probes = probes
         self.more = "failureCategory"
         self.opener = urllib.request.build_opener(NoRedirects)
 
     def send(self, method, path, body=None, headers=None):
+        if method != "GET" and not self.probes and not (method == "POST" and self.WRITES.fullmatch(path)):
+            raise Stop("The script was about to send something that it may not. Nothing was sent.")
         data = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(self.base + path, data=data, method=method)
         request.add_header("User-Agent", "duo-trial")
@@ -292,14 +300,14 @@ class Trial:
         answer = self.read.get(f"/projects/{self.own}")
         if answer.status != 200:
             report.say(f"GitLab says: {answer.text}")
-            report.problem(f"the reading key can't read the project ({answer.reason})")
-            raise Stop("Check the address and the boxes of the reading key.")
+            report.problem(f"the token can't read the project ({answer.reason})")
+            raise Stop("Check the address and the scope of the token.")
         self.project = answer.fields
         self.id = self.project.get("id")
         self.branch = self.project.get("default_branch")
         if not isinstance(self.id, int) or not self.branch:
             raise Stop("The project has no default branch. The flow needs a project with a first commit.")
-        report.ok("the reading key can read the project")
+        report.ok("the token can read the project")
         answer = self.read.get(f"/projects/{self.id}/repository/branches/{quote(self.branch)}")
         rules = answer.fields
         named = ("protected", "developers_can_push", "developers_can_merge")
@@ -320,19 +328,35 @@ class Trial:
                 "Protected branches: only Maintainers may push and merge. Or add --open-default-branch."
             )
 
+    def look_at_owner(self):
+        """Whose token it is. A flow acts for a person."""
+        report = self.report
+        answer = self.read.get("/user")
+        self.person = answer.fields.get("id") if answer.status == 200 else None
+        if self.person is None:
+            report.note(f"whose token it is can't be read ({answer.reason})")
+        elif answer.fields.get("bot") is True:
+            report.problem("the token belongs to a bot, such as the one of a project. A flow needs a person's")
+            raise Stop("Make a personal access token under your own user settings, with the scope api.")
+        else:
+            report.ok("the token belongs to a person")
+        report.note("an ordinary token with the scope api can do all that its owner can, in every project")
+        self.expect(
+            self.read.get("/ai/duo_workflows/workflows/agent_privileges"), "the token can read about sessions")
+
     def look_at_key(self):
-        """What the flow key can do and can't, without changing anything."""
+        """What a narrow key can do and can't, without changing anything."""
         report, flow = self.report, self.flow
         answer = flow.get("/ai/duo_workflows/workflows/agent_privileges")
-        self.expect(answer, "the flow key can read about sessions", "Duo Workflow: Read")
+        self.expect(answer, "the narrow key can read about sessions", " Has it the box Duo Workflow: Read?")
         # There is no session 0. With the permission it isn't found, without it is refused.
         answer = flow.post("/ai/duo_workflows/workflows/0/resume", {"human_approval": False, "human_message": "x"})
         if answer.status == 404:
-            report.ok("the flow key may send messages to sessions, as far as that can be seen without one (404)")
+            report.ok("the narrow key may send messages to sessions, as far as that can be seen without one (404)")
         elif answer.status in (401, 403):
-            report.problem(f"the flow key can't send messages to sessions ({answer.reason}): Duo Workflow: Resume is missing")
+            report.problem(f"the narrow key can't send messages to sessions ({answer.reason}): Duo Workflow: Resume is missing")
         else:
-            report.note(f"whether the flow key can send messages to sessions isn't clear yet ({answer.reason})")
+            report.note(f"whether the narrow key can send messages to sessions isn't clear yet ({answer.reason})")
 
         is_public = self.project.get("visibility") == "public"
         nowhere = f"willow-trial-{self.mark}-no-such-commit"
@@ -349,25 +373,25 @@ class Trial:
         self.refused("merge", flow.send("PUT", f"/api/v4{base}/merge_requests/0/merge", {}))
         self.refused("push with git", flow.git_push(self.path))
 
-    def expect(self, answer, text, box):
+    def expect(self, answer, text, hint=""):
         if answer.status == 200:
             self.report.ok(text)
         else:
             self.report.say(f"GitLab says: {answer.text}")
-            self.report.problem(f"not so: {text} ({answer.reason}). Has it {box}?")
+            self.report.problem(f"not so: {text} ({answer.reason}).{hint}")
 
     def refused(self, what, answer, is_public=False):
         report = self.report
         if answer.status in (401, 403):
-            report.ok(f"the flow key can't {what} ({answer.reason})")
+            report.ok(f"the narrow key can't {what} ({answer.reason})")
         elif answer.status == 404:
-            report.note(f"the flow key found nothing when it tried to {what} (404), so it isn't certain that it can't")
+            report.note(f"the narrow key found nothing when it tried to {what} (404), so it isn't certain that it can't")
         elif answer.status == 200 and is_public:
-            report.note(f"the flow key can {what}, as everybody can: the project is public")
+            report.note(f"the narrow key can {what}, as everybody can: the project is public")
         elif 300 <= answer.status < 400 or answer.status >= 429:
-            report.note(f"whether the flow key can {what} isn't known: GitLab gave no usable answer ({answer.status})")
+            report.note(f"whether the narrow key can {what} isn't known: GitLab gave no usable answer ({answer.status})")
         else:
-            report.problem(f"the flow key wasn't stopped when it tried to {what} ({answer.reason}). Has it too many boxes?")
+            report.problem(f"the narrow key wasn't stopped when it tried to {what} ({answer.reason}). Has it too many boxes?")
 
     # Sessions
 
@@ -453,20 +477,20 @@ class Trial:
         made = [x for x in links if word(x.get("linkType")) == "created"]
         shown = [x["mergeRequest"] for x in made if isinstance(x.get("mergeRequest"), dict)]
         if shown:
-            report.ok(f"the flow key sees which merge request the session made ({len(shown)})")
+            report.ok(f"the key sees which merge request the session made ({len(shown)})")
             own = [m for m in shown if str(m.get("webUrl", "")).startswith(f"{self.base}/{self.path}/-/")]
             if len(own) != len(shown):
                 report.problem("the session made a merge request in another project")
             numbers = [m.get("iid") for m in own]
         else:
             if made:
-                report.problem("the flow key sees that the session made a merge request, but not which one")
+                report.problem("the key sees that the session made a merge request, but not which one")
             else:
-                report.note("the session names no merge request that it made, as the flow key sees it")
+                report.note("the session names no merge request that it made, as the key sees it")
             since = quote(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(begun - 60)))
             answer = self.read.get(f"/projects/{self.id}/merge_requests?state=opened&created_after={since}&per_page=50")
             numbers = [m.get("iid") for m in listed(answer) if str(m.get("source_branch", "")).startswith("duo/")]
-            report.note(f"new merge requests from a duo/ branch, found with the reading key: {len(numbers)}")
+            report.note(f"new merge requests from a duo/ branch in the project's list: {len(numbers)}")
         if len(numbers) != 1:
             for number in numbers:
                 report.leave(f"Perhaps a merge request of the trial: {self.base}/{self.path}/-/merge_requests/{number}")
@@ -480,7 +504,7 @@ class Trial:
         base = f"/projects/{self.id}/merge_requests/{number}"
         answer, commits = self.read.get(base), self.read.get(f"{base}/commits?per_page=100")
         if answer.status != 200 or commits.status != 200:
-            self.report.problem(f"the reading key can't read the merge request ({answer.reason}, {commits.reason})")
+            self.report.problem(f"the token can't read the merge request ({answer.reason}, {commits.reason})")
             return None
         return {"number": int(number), "commits": listed(commits), "base": base, **{
             n: answer.fields.get(n) for n in ("draft", "source_branch", "target_branch", "author", "state")}}
@@ -498,6 +522,10 @@ class Trial:
         (report.ok if found["target_branch"] == self.branch else report.problem)(
             f"it goes to the default branch: {'yes' if found['target_branch'] == self.branch else 'no'}")
         report.ok(f"it is a draft: {'yes' if found['draft'] else 'no'}")
+        if self.person is not None:
+            is_own = dig(found, "author", "id") == self.person
+            (report.ok if is_own else report.problem)(
+                f"it is in the name of the token's owner: {'yes' if is_own else 'no'}")
         person = dig(found, "author", "name")
         for i, commit in enumerate(found["commits"], 1):
             author, committer = str(commit.get("author_name")), str(commit.get("committer_name"))
@@ -514,9 +542,10 @@ class Trial:
                 f"files changed: {len(names)}" + (", only the one that the task names" if only else ""))
         allowed = self.read.get(found["base"] + "/approvals").fields.get("user_can_approve")
         if isinstance(allowed, bool):
-            report.ok(f"the owner of the reading key can approve it: {'yes' if allowed else 'no'}")
+            report.ok(f"its author can approve it: {'yes' if allowed else 'no'}" if self.person == dig(found, "author", "id")
+                      else f"the token's owner can approve it: {'yes' if allowed else 'no'}")
         else:
-            report.note("GitLab doesn't say whether the owner of the reading key can approve it")
+            report.note("GitLab doesn't say whether the token's owner can approve it")
 
     def compare(self, before, after):
         report = self.report
@@ -541,7 +570,7 @@ class Trial:
 
     def costs(self, sessions="one session"):
         return [
-            f"What it can cost: {sessions}, paid with the GitLab Credits of the key's owner, and CI minutes for the",
+            f"What it can cost: {sessions}, paid with the GitLab Credits of the token's owner, and CI minutes for the",
             "  flow and for the pipelines of its merge request. GitLab documents no price or upper limit for a session,",
             "  and the script can't cancel one: only the button on its page can. An automatic review by GitLab Duo, if",
             "  the project has that, costs too. Note the credits in GitLab's dashboard now, and compare them later.",
@@ -557,7 +586,7 @@ class Trial:
         ])
         begun = time.time()
         number = self.start(self.goal())
-        self.report.ok("the flow key can start the flow")
+        self.report.ok("the flow can be started over REST" + (" with the narrow key" if self.options.what == "narrow" else ""))
         found = self.watch(number)
         if found is None:
             return
@@ -588,6 +617,15 @@ class Trial:
         second = self.look_at(first["number"])
         if second:
             self.compare(first, second)
+
+    def narrow(self):
+        """The small task with a key that can do nothing but this. The ordinary token looks at the result."""
+        narrow = key(self.report, "GITLAB_NARROW_KEY", "The narrow key")
+        if narrow == self.read.key:
+            raise Stop("This is the same token. The option needs a narrow one too, see docs/duo-trial.md.")
+        self.flow = GitLab(self.base, narrow, probes=True)
+        self.look_at_key()
+        self.task()
 
     def long(self):
         confirmed(self.report, [
@@ -699,16 +737,13 @@ class Trial:
 
     def run(self):
         self.report.say(f"The project: {self.base}/{self.path}")
-        self.report.say("First the script looks at the project and at what the flow key can do. This starts nothing and costs nothing.")
-        flow = key(self.report, "GITLAB_FLOW_KEY", "The flow key")
-        read = key(self.report, "GITLAB_READ_KEY", "The reading key")
-        if flow == read:
-            raise Stop("These are the same key. The script needs two, see docs/duo-trial.md.")
-        self.flow, self.read = GitLab(self.base, flow), GitLab(self.base, read)
+        self.report.say("First the script looks at the project and the token. This starts nothing and costs nothing.")
+        token = key(self.report, "GITLAB_TOKEN", "Your personal access token")
+        self.flow = self.read = GitLab(self.base, token)
         options = self.options
         try:
             self.look_at_project()
-            self.look_at_key()
+            self.look_at_owner()
             if options.only_check:
                 return
             if options.second_session is not None:
@@ -724,13 +759,14 @@ def arguments(argv):
         description="Tries by hand what Willow would need from GitLab Duo's Developer flow. See docs/duo-trial.md.")
     parser.add_argument("project", help="the address of a project for tests, as the browser shows it")
     one = parser.add_mutually_exclusive_group()
-    one.add_argument("--only-check", action="store_true", help="look at the project and the keys, and start nothing")
+    one.add_argument("--only-check", action="store_true", help="look at the project and the token, and start nothing")
     for name, text in (
         ("long", f"create a session with a task of {LONG} characters, without starting it"),
         ("nothing", "a task where nothing has to be changed"),
         ("impossible", "a task that can't be done"),
         ("question", "a task where the agent asks you something"),
         ("cancel", "the small task, which you cancel on its page"),
+        ("narrow", "the small task with a second key that can only start and follow sessions"),
         ("other", "start the flow with the key of a project or a service account"),
     ):
         one.add_argument(f"--{name}", dest="what", action="store_const", const=name, help=text)

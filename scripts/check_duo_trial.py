@@ -20,7 +20,7 @@ import unittest
 import urllib.parse
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "try_duo_flow.py")
-FLOW, READ, OTHER = "glpat-flow-planted-1111", "glpat-read-planted-2222", "planted.other-key-3333"
+TOKEN, NARROW, OTHER = "glpat-token-planted-1111", "glpat-narrow-planted-2222", "planted.other-key-3333"
 PATH = "secret-group/secret-project"
 DENIED = (403, {"error": "insufficient_granular_scope", "error_description": "The token needs [Some: Permission]."})
 NAMES = ("secret", "Petra", "petra", "duo/feature", "7001", "127.0.0.1")
@@ -38,10 +38,12 @@ class StandIn:
         self.after = ["IDLE", "RUNNING", "IDLE"]
         self.links = [{"linkType": "CREATED", "mergeRequest": "own"}]
         self.sees_link = True
-        self.allowed = {}  # what the flow key may do besides: {"METHOD path": answer}
+        self.user = (200, {"id": 5, "username": "petra", "bot": False})
+        self.allowed = {}  # what GitLab answers else: {"METHOD path": answer}
         self.rewrites = False
         self.strict = False
         self.redirect = False
+        self.is_narrow = False
         self.seen = []
         self.goal = None
         self.sent = 0
@@ -63,15 +65,17 @@ class StandIn:
         else:
             token = headers.get("PRIVATE-TOKEN", "")
         self.seen.append((method, path, token, body))
-        if token not in (FLOW, READ, OTHER):
+        if token not in (TOKEN, NARROW, OTHER):
             return 401, {"message": "401 Unauthorized"}
         if self.redirect:
             return 302, {}
         short = path.replace("/api/v4", "")
-        if token == FLOW and f"{method} {short}" in self.allowed:
+        if token == (NARROW if self.is_narrow else TOKEN) and f"{method} {short}" in self.allowed:
             return self.allowed[f"{method} {short}"]
-        if token in (FLOW, OTHER):
+        if token != TOKEN or "duo_workflows" in short or short == "/api/graphql":
             return self.duo(method, short, body)
+        if short == "/user":
+            return self.user
         return self.project(method, short, query)
 
     def duo(self, method, path, body):
@@ -175,12 +179,12 @@ class TrialTest(unittest.TestCase):
     maxDiff = None
 
     def run_script(self, stand_in, *options, says="yes\n", keys=None, address=None):
-        keys = keys or {"GITLAB_FLOW_KEY": FLOW, "GITLAB_READ_KEY": READ, "GITLAB_OTHER_KEY": OTHER}
+        keys = keys or {"GITLAB_TOKEN": TOKEN, "GITLAB_NARROW_KEY": NARROW, "GITLAB_OTHER_KEY": OTHER}
         done = subprocess.run(
             [sys.executable, SCRIPT, address or f"{stand_in.url}/{PATH}", "--every", "0.02", *options],
             input=says, capture_output=True, text=True, env=environment(**keys), timeout=60)
         out = done.stdout + done.stderr
-        for key in (FLOW, READ, OTHER):
+        for key in (TOKEN, NARROW, OTHER):
             self.assertNotIn(key, out)
         self.assertNotIn("Traceback", out)
         pasted = out.split("To paste: from here =====")[-1].split("===== to here")[0] if "To paste" in out else ""
@@ -190,8 +194,8 @@ class TrialTest(unittest.TestCase):
             self.assertFalse(method == "DELETE" or path.endswith("/approve"), path)
             if path.endswith("/merge"):
                 self.assertTrue(path.endswith("/merge_requests/0/merge"), path)
-            if token == READ:
-                self.assertEqual(method, "GET")
+            if token == TOKEN and method != "GET":
+                self.assertRegex(path, r"^(/api/graphql|/api/v4/ai/duo_workflows/workflows(/7001/resume)?)$")
         return done.returncode, out, pasted
 
     def test_the_small_task(self):
@@ -201,13 +205,14 @@ class TrialTest(unittest.TestCase):
         self.assertNotIn("problem:", out)
         for text in (
             "a Developer can neither push to the default branch nor merge into it",
-            "the flow key can't merge (403 insufficient_granular_scope)",
-            "the flow key can't push with git (403",
-            "the flow key can start the flow",
+            "the token belongs to a person",
+            "can do all that its owner can",
+            "the flow can be started over REST",
+            "it is in the name of the token's owner: yes",
             ": idle",
             "its author is another account, with duo in its name, its committer is the merge request's author",
             "files changed: 1, only the one that the task names",
-            "can approve it: no",
+            "its author can approve it: no",
             "the idle session took a message over REST",
             "new commits on the same merge request: 1.",
         ):
@@ -220,7 +225,7 @@ class TrialTest(unittest.TestCase):
 
     def test_nothing_starts_without_a_yes(self):
         for option in ([], ["--long"], ["--nothing"], ["--impossible"], ["--question"], ["--cancel"],
-                       ["--other"], ["--second-session", "35"]):
+                       ["--other"], ["--narrow"], ["--second-session", "35"]):
             for says in ("no\n", "\n", "", "y\n"):
                 with StandIn() as gitlab:
                     code, out, _ = self.run_script(gitlab, *option, says=says)
@@ -240,19 +245,37 @@ class TrialTest(unittest.TestCase):
                 code, out, _ = self.run_script(gitlab)
                 self.assertEqual((code, gitlab.starts), (1, []), out)
                 self.assertIn("--open-default-branch", out)
-                self.assertFalse([s for s in gitlab.seen if s[2] == FLOW])
+                self.assertFalse([s for s in gitlab.seen if "duo_workflows" in s[1]])
                 code, out, _ = self.run_script(gitlab, "--open-default-branch")
                 self.assertEqual((code, len(gitlab.starts)), (0, 1), out)
 
+    def test_the_token_of_a_bot(self):
+        with StandIn() as gitlab:
+            gitlab.user = (200, {"id": 9, "bot": True})
+            code, out, pasted = self.run_script(gitlab)
+        self.assertEqual((code, gitlab.starts), (1, []), out)
+        self.assertIn("belongs to a bot", pasted)
+
+    def test_a_narrow_key(self):
+        with StandIn() as gitlab:
+            code, out, pasted = self.run_script(gitlab, "--narrow")
+        self.assertEqual((code, gitlab.starts[0][2]), (0, NARROW), out)
+        self.assertNotIn("problem:", pasted)
+        self.assertIn("the narrow key can't merge (403 insufficient_granular_scope)", pasted)
+        self.assertIn("the narrow key can't push with git (403", pasted)
+        self.assertIn("started over REST with the narrow key", pasted)
+        self.assertIn("new commits on the same merge request: 1.", pasted)
+
     def test_a_key_that_can_do_too_much(self):
         with StandIn() as gitlab:
+            gitlab.is_narrow = True
             gitlab.allowed = {
                 "GET /user": (200, {"username": "petra"}),
                 "POST /projects/5/repository/branches": (400, {"message": "Invalid reference name"}),
                 "PUT /projects/5/merge_requests/0/merge": (404, {"message": "404 Not found"}),
                 f"GET /{PATH}.git/info/refs": (200, {}),
             }
-            _, _, pasted = self.run_script(gitlab, "--only-check")
+            _, _, pasted = self.run_script(gitlab, "--narrow", says="")
         self.assertRegex(pasted, "problem: .*read who you are")
         self.assertRegex(pasted, "problem: .*make a branch")
         self.assertRegex(pasted, "problem: .*push with git")
@@ -260,12 +283,13 @@ class TrialTest(unittest.TestCase):
 
     def test_a_key_that_can_do_too_little(self):
         with StandIn() as gitlab:
+            gitlab.is_narrow = True
             gitlab.allowed = {
                 "GET /ai/duo_workflows/workflows/agent_privileges": DENIED,
                 "POST /ai/duo_workflows/workflows/0/resume": DENIED,
                 "POST /ai/duo_workflows/workflows": DENIED,
             }
-            code, _, pasted = self.run_script(gitlab)
+            code, _, pasted = self.run_script(gitlab, "--narrow")
         self.assertEqual(code, 1)
         self.assertRegex(pasted, "problem: .*Duo Workflow: Read")
         self.assertRegex(pasted, "problem: .*Duo Workflow: Resume")
@@ -274,8 +298,9 @@ class TrialTest(unittest.TestCase):
     def test_a_public_project(self):
         with StandIn() as gitlab:
             gitlab.visibility = "public"
+            gitlab.is_narrow = True
             gitlab.allowed = {"GET /projects/5": (200, {})}
-            _, _, pasted = self.run_script(gitlab, "--only-check")
+            _, _, pasted = self.run_script(gitlab, "--narrow", says="")
         self.assertRegex(pasted, "note: .*read the project, as everybody can")
 
     def test_a_start_without_an_answer_is_not_repeated(self):
@@ -287,7 +312,7 @@ class TrialTest(unittest.TestCase):
         self.assertIn("A session may have begun all the same", out)
 
     def test_what_gitlab_says_is_not_pasted_and_shows_no_key(self):
-        for told in ({"message": f"No, Petra, not with {FLOW} in secret-group\x1b[2J"}, {"error": f"secret {FLOW}"}):
+        for told in ({"message": f"No, Petra, not with {TOKEN} in secret-group\x1b[2J"}, {"error": f"secret {TOKEN}"}):
             with StandIn() as gitlab:
                 gitlab.start = (403, told)
                 _, out, pasted = self.run_script(gitlab)
@@ -388,32 +413,33 @@ class TrialTest(unittest.TestCase):
                 code, out, _ = self.run_script(gitlab, address=wrong)
                 self.assertEqual(code, 2, out)
                 self.assertNotIn("planted-pw", out)
-            code, out, _ = self.run_script(gitlab, address=FLOW)
+            code, out, _ = self.run_script(gitlab, address=TOKEN)
             self.assertEqual(code, 2)
             self.assertIn("looks like a key", out)
-            same = {"GITLAB_FLOW_KEY": FLOW, "GITLAB_READ_KEY": FLOW}
-            code, out, _ = self.run_script(gitlab, keys=same)
-            self.assertIn("the same key", out)
-            for bad in (FLOW + "\r\nX: y", FLOW + "é", "short"):
-                code, out, _ = self.run_script(gitlab, keys={"GITLAB_FLOW_KEY": bad, "GITLAB_READ_KEY": READ})
+            for bad in (TOKEN + "\r\nX: y", TOKEN + "é", "short"):
+                code, out, _ = self.run_script(gitlab, keys={"GITLAB_TOKEN": bad})
                 self.assertIn("doesn't look like a key", out)
             self.assertEqual(gitlab.seen, [])
+            same = {"GITLAB_TOKEN": TOKEN, "GITLAB_NARROW_KEY": TOKEN}
+            code, out, _ = self.run_script(gitlab, "--narrow", keys=same)
+            self.assertIn("the same token", out)
+            self.assertEqual(gitlab.starts, [])
 
     def test_no_terminal_to_ask_for_a_key(self):
         with StandIn() as gitlab:
             done = subprocess.run(
-                [sys.executable, SCRIPT, f"{gitlab.url}/{PATH}"], input=FLOW + "\n", capture_output=True, text=True,
+                [sys.executable, SCRIPT, f"{gitlab.url}/{PATH}"], input=TOKEN + "\n", capture_output=True, text=True,
                 env=environment(), timeout=60, start_new_session=True)
         self.assertEqual(done.returncode, 1)
         self.assertIn("No way to ask", done.stdout)
-        self.assertNotIn(FLOW, done.stdout + done.stderr)
+        self.assertNotIn(TOKEN, done.stdout + done.stderr)
 
     def test_a_typed_key_is_not_shown(self):
         with StandIn() as gitlab:
             child, terminal = pty.fork()
             if child == 0:
-                os.execve(sys.executable, [sys.executable, SCRIPT, f"{gitlab.url}/{PATH}", "--only-check"], environment())
-            seen, waiting = b"", [(b"GITLAB_FLOW_KEY; ", FLOW), (b"GITLAB_READ_KEY; ", READ)]
+                os.execve(sys.executable, [sys.executable, SCRIPT, f"{gitlab.url}/{PATH}", "--narrow"], environment())
+            seen, waiting = b"", [(b"GITLAB_TOKEN; ", TOKEN), (b"GITLAB_NARROW_KEY; ", NARROW)]
             while True:
                 if not select.select([terminal], [], [], 30)[0]:
                     break
@@ -424,14 +450,16 @@ class TrialTest(unittest.TestCase):
                 if not part:
                     break
                 seen += part
+                if b"to stop: " in part:
+                    os.write(terminal, b"no\n")
                 if waiting and seen.rstrip().endswith(b"shown):") and waiting[0][0] in seen:
                     os.write(terminal, waiting.pop(0)[1].encode() + b"\n")
             _, status = os.waitpid(child, 0)
             os.close(terminal)
         out = seen.decode()
-        self.assertEqual((status, waiting), (0, []), out)
-        self.assertIn("the flow key can't merge", out)
-        for key in (FLOW, READ):
+        self.assertEqual((os.WEXITSTATUS(status), waiting), (1, []), out)
+        self.assertIn("the narrow key can't merge", out)
+        for key in (TOKEN, NARROW):
             self.assertNotIn(key, out)
 
 
