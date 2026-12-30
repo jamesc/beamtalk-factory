@@ -110,6 +110,8 @@
       else if (draft?.fields) {
         for (const f of fields) if (f.name in draft.fields) f.value = draft.fields[f.name];
         this.el.hasWords = true;
+        // Else nobody would see them.
+        for (const f of fields) if (f.value !== f.defaultValue) f.closest("details")?.setAttribute("open", "");
       }
       this.el.addEventListener("input", () => keep(false));
       this.el.addEventListener("submit", () => { keep(true); sessionStorage.setItem("sending", name); });

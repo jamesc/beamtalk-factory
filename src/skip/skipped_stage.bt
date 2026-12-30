@@ -1,0 +1,231 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// SkippedStage — a stage that a task has left out, by a way with `skips`, as a `WayChosen` in the
+/// journal has it. Nothing is left out without that record.
+///
+/// It holds until the task comes to the stage after all. Before each push the service looks whether
+/// it was right, now that there are commits; see `problemWith:changing:allowed:`.
+typed Value subclass: SkippedStage
+  field: stage :: String
+  /// How many people would have had to approve something there.
+  field: approvals :: Integer = 0
+  /// The way that led past it.
+  field: from :: String = ""
+  field: to :: String = ""
+  field: result :: String = ""
+  /// The `onlyIf` of that way.
+  field: condition :: WayCondition = (WayCondition new)
+  /// What was known then: the labels of the issue, those among them that the stage has proposed,
+  /// and the files that a plan had named.
+  field: labels :: List(String) = #()
+  field: proposed :: List(String) = #()
+  field: planned :: List(String) = #()
+  /// What the operator allowed without an approval, or nil if there was none to leave out.
+  field: allowed :: SizeLimit | Nil = nil
+  /// The patterns of ways that would have led to the stage if the task had changed such a file.
+  field: unless :: List(String) = #()
+  /// `rule`, `agent` or `person`; the name of the person; and what the agent of `from` said.
+  field: by :: String = "rule"
+  field: who :: String = ""
+  field: said :: String = ""
+  /// How large the change is, by repository, as it was at the last push to each.
+  field: sizes :: Dictionary(String, ChangeSize) = #{}
+
+  /// Why the service found before a push that the stage is needed after all, or "".
+  field: needed :: String = ""
+
+  /// The one in a `WayChosen`, or nil if its way leaves nothing out.
+  class in: event :: JournalEvent -> SkippedStage | Nil =>
+    d := event data
+    (d at: "skipped" ifAbsent: [nil]) match: [
+      s :: Dictionary -> self new: #{
+        #stage => "{s at: "stage"}",
+        #approvals => ((SizeLimit countIn: s at: "approvals") ifNil: [0]),
+        #from => "{d at: "stage"}",
+        #to => "{d at: "to"}",
+        #result => "{d at: "result"}",
+        #condition => (BlueprintCodec conditionFrom: (s at: "onlyIf" ifAbsent: [#{}])),
+        #labels => (ForgeJson listAt: #("labels") in: s) collect: [:l :: JsonValue | "{l}"],
+        #proposed => (ForgeJson listAt: #("proposed") in: s) collect: [:l :: JsonValue | "{l}"],
+        #planned => (ForgeJson listAt: #("planned") in: s) collect: [:l :: JsonValue | "{l}"],
+        #allowed => ((s at: "allowed" ifAbsent: [nil]) match: [
+          a :: Dictionary -> SizeLimit from: a;
+          _ -> nil
+        ]
+        ),
+        #unless => (ForgeJson listAt: #("unless") in: s) collect: [:l :: JsonValue | "{l}"],
+        #by => "{s at: "by" ifAbsent: ["rule"]}",
+        #who => "{s at: "who" ifAbsent: [""]}",
+        #said => "{s at: "said" ifAbsent: [""]}"
+      };
+      _ -> nil
+    ]
+
+  /// Such as `label S, at most 5 files and 100 lines`, or "".
+  class textOf: c :: WayCondition within: limit :: SizeLimit -> String =>
+    label := c label match: [
+      name :: String -> #("label {name}");
+      _ -> #()
+    ]
+    changes := c changes isEmpty
+      ifTrue: [#()]
+      ifFalse: [#("changes in {(c changes collect: [:p :: String | "`{p}`"]) join: ", "}")]
+    size := limit isNone ifTrue: [#()] ifFalse: [#("at most {limit text}")]
+    (label ++ changes ++ size) join: ", "
+
+  asRecord -> Dictionary =>
+    #{
+      "stage" => self.stage,
+      "approvals" => self.approvals,
+      "onlyIf" => (BlueprintCodec encodeCondition: self.condition),
+      "labels" => self.labels,
+      "proposed" => self.proposed,
+      "planned" => self.planned,
+      "allowed" => (self.allowed match: [
+        a :: SizeLimit -> a asRecord;
+        _ -> nil
+      ]
+      ),
+      "unless" => self.unless,
+      "by" => self.by,
+      "who" => self.who,
+      "said" => self.said
+    }
+
+  /// Whether an approval is left out that no person has given up either.
+  isWithoutYes -> Boolean => self.approvals > 0 and: [self.by =/= "person"]
+
+  /// How large the change may be. `now` is what the operator allows without an approval at the
+  /// moment; it counts only if one was left out.
+  limitWith: now :: SizeLimit | Nil -> SizeLimit =>
+    own := SizeLimit files: self.condition files lines: self.condition lines
+    self isWithoutYes ifFalse: [^own]
+    #(self.allowed, now)
+      inject: own
+      into: [:acc :: SizeLimit :each |
+        each match: [
+          limit :: SizeLimit -> acc least: limit;
+          _ -> acc
+        ]
+      ]
+
+  /// That of all repositories together, or nil before the first push.
+  size -> ChangeSize | Nil =>
+    self.sizes values asList
+      inject: nil
+      into: [:sum :each :: ChangeSize |
+        sum match: [
+          s :: ChangeSize -> s + each;
+          _ -> each
+        ]
+      ]
+
+  withSize: size :: ChangeSize at: place :: String -> SkippedStage =>
+    self withSizes: (self.sizes at: place put: size)
+
+  /// With the size that the outputs of a push have, if they have one.
+  measuredBy: record :: Dynamic -> SkippedStage =>
+    {ChangeSize from: record, record} match: [
+      {found :: ChangeSize, #{"repository" => place :: String}} -> self withSize: found at: place;
+      _ -> self
+    ]
+
+  /// Why the stage is needed after all, for a change of `here` in `paths` of the repository
+  /// `place`, or nil. `now` is what the operator allows without an approval. `passing` are paths
+  /// that a later commit takes back; they are published all the same.
+  problemWith: here :: ChangeSize
+      at: place :: String
+      changing: paths :: List(String)
+      passing: passing :: List(String)
+      allowed: now :: SizeLimit | Nil -> String | Nil =>
+    size := (self withSize: here at: place) size ifNil: [here]
+    decides := self isWithoutYes
+      or: [(self.condition =/= WayCondition new) or: [self.unless isNotEmpty]]
+    (decides and: [here unclear isNotEmpty]) ifTrue: [^here unclear]
+    (here odd isNotEmpty and: [(self limitWith: now) lines notNil]) ifTrue: [^here odd]
+    (self isWithoutYes and: [now isNil])
+      ifTrue: [^"the operator's permissions don't allow a push without an approval any more"]
+    over := size over: (self limitWith: now)
+    over isNil ifFalse: [^over]
+    wanted := self.condition changes
+    (wanted isEmpty or: [paths anySatisfy: [:p :: String | self is: p among: wanted]])
+      ifFalse: [^"no changed file fits {self listed: wanted}"]
+    odd := (paths ++ passing) unique select: [:p :: String | self is: p among: self.unless]
+    odd isEmpty
+      ifTrue: [nil]
+      ifFalse: [
+        more := odd size > 3 ifTrue: [" and {odd size - 3} more"] ifFalse: [""]
+        "it changes {(odd take: 3) collect: [:p :: String | PushOffer plain: p] |> join: ", "}{more}"
+      ]
+
+  is: path :: String among: patterns :: List(String) -> Boolean =>
+    patterns anySatisfy: [:pattern :: String | PathPattern does: pattern cover: path]
+
+  listed: names :: List(String) -> String =>
+    (names collect: [:name :: String | "`{name}`"]) join: ", "
+
+  // --- For people ---
+
+  /// For `willow status` and the API.
+  asJson -> Dictionary =>
+    self asRecord merge: #{
+      "from" => self.from,
+      "to" => self.to,
+      "result" => self.result,
+      "size" => (self size match: [
+        s :: ChangeSize -> s asRecord;
+        _ -> nil
+      ]
+      ),
+      "needed" => (self.needed isEmpty ifTrue: [nil] ifFalse: [self.needed]),
+      "text" => self statusText
+    }
+
+  /// In one line.
+  statusText -> String =>
+    size := self size match: [
+      s :: ChangeSize -> "; {s text} pushed";
+      _ -> ""
+    ]
+    after := self.needed isEmpty ifTrue: [size] ifFalse: ["; needed after all: {self.needed}"]
+    "{self.stage}: {self reasonText}{after}"
+
+  /// Which condition it was, with the operator's numbers if those are smaller, or "".
+  conditionText -> String =>
+    SkippedStage textOf: self.condition within: (self limitWith: self.allowed)
+
+  /// Who has decided it, with the reason.
+  reasonText -> String =>
+    why := self conditionText
+    self.by match: [
+      "person" -> "{self.who} decided it";
+      "agent" -> "the agent of `{self.from}` decided it";
+      _ -> why isEmpty ifTrue: ["by the definition"] ifFalse: ["{why}"]
+    ]
+
+  /// For a person who is asked something later.
+  questionText -> String =>
+    size := self size match: [
+      s :: ChangeSize -> ", now {s text}";
+      _ -> ""
+    ]
+    head := self.approvals =:= 0
+      ifTrue: ["The stage `{self.stage}` was skipped"]
+      ifFalse: ["Nobody has approved `{self.stage}`, as it was skipped"]
+    "{head}: {self reasonText}{size}."
+
+  /// What the next agents have to know of it.
+  workText -> String =>
+    limit := self limitWith: self.allowed
+    size := limit isNone
+      ifTrue: [""]
+      ifFalse: [
+        " All commits of the task together may change at most {limit text}, tests included and deleted lines too. The service measures it before each push. If the work needs more, don't make it smaller than it has to be: say so, and the task goes to `{self.stage}`."
+      ]
+    unless := self.unless isEmpty
+      ifTrue: [""]
+      ifFalse: [
+        " If the commits change a file that fits {self listed: self.unless}, the task goes to `{self.stage}` after all."
+      ]
+    "There is nothing from it.{size}{unless}"

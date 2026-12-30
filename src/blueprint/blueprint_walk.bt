@@ -4,7 +4,7 @@
 /// What a walk says comes next.
 type Decision =
   | EnterStage | SendTurn | CompleteStage | TakeTransition | OpenGate | AwaitGate | FinishTask
-  | HoldTask | RunCheck | AwaitPull | CheckClaim | ReadIssues | StartTask
+  | HoldTask | RunCheck | AwaitPull | CheckClaim | ReadIssues | StartTask | ChooseWay
 
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
@@ -71,6 +71,12 @@ type WalkPlace =
 /// stage with stages takes over the verdict of the last one, and a stage without `result`, such as
 /// one that writes to the issue, passes on the one before it. See `ResultWays`.
 ///
+/// **Ways with a condition.** Several ways can have the same result. Then the first is taken whose
+/// `onlyIf` holds, and no agent chooses (`ChooseWay`). Which one it was, and the stage that it
+/// leaves out, is recorded before the work goes there (`WayChosen`), and read from there after a
+/// restart. What was left out stays in `skipped` until the task comes to that stage after all: each
+/// push is held against it.
+///
 /// **The pull request.** If the stage waits for that, it comes after the commands; see
 /// `PullWait`. If it is not green, the stage is completed all the same, and the work goes on at the
 /// stage that the check names, past gates and without a question. If it names none, the scope's
@@ -127,6 +133,11 @@ typed Value subclass: BlueprintWalk
   /// now.
   field: tasksStarted :: Integer = 0
   field: hasStarted :: Boolean = false
+  /// Where the result of this visit leads, as `{result, stage}`, once that is recorded; see
+  /// `ChooseWay`. Nil before.
+  field: wayTaken :: Tuple(String, String) | Nil = nil
+  /// The stages that are left out.
+  field: skipped :: List(SkippedStage) = #()
   /// Entry checks that failed in a task that is to mend the main branch, and the stage where they
   /// may: the first with any. Later ones run on what the task has changed itself.
   field: broken :: List(CheckResult) = #()
@@ -303,6 +314,7 @@ typed Value subclass: BlueprintWalk
           ifFalse: [self pullChecked: (PullVerdict from: event)];
       #TaskStarted -> self withTasksStarted: (d at: "count") |> withHasStarted: true;
       #WentBack -> self wentBack: d;
+      #WayChosen -> self wayChosen: event;
       #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
       #TransitionChosen -> self moved: (d at: "to") reason: (d at: "reason");
       #GateOpened -> self opened: event;
@@ -335,6 +347,37 @@ typed Value subclass: BlueprintWalk
       ] value;
       _ -> self
     ]
+
+  /// One that is left out again replaces what is known of it.
+  wayChosen: event :: JournalEvent -> BlueprintWalk =>
+    d := event data
+    (self.place =:= #done and: [self.stage =:= (d at: "stage")]) ifFalse: [^self foreign]
+    here := self withWayTaken: {d at: "result", d at: "to"}
+    (SkippedStage in: event) match: [
+      left :: SkippedStage -> here withSkipped: ((self without: left stage) add: left);
+      _ -> here
+    ]
+
+  without: name :: String -> List(SkippedStage) =>
+    self skipped reject: [:s :: SkippedStage | s stage =:= name]
+
+  /// With what the service has measured, as it is in the outputs of a push.
+  measured: size :: Dynamic -> BlueprintWalk =>
+    self withSkipped: (self skipped collect: [:s :: SkippedStage | s measuredBy: size])
+
+  /// With the stage that a push has found to be needed after all, as it is in its outputs.
+  found: needed :: Dynamic -> BlueprintWalk =>
+    needed match: [
+      #{"stage" => name :: String, "why" => why :: String} ->
+        self withSkipped: (self skipped
+          collect: [:s :: SkippedStage | s stage =:= name ifTrue: [s withNeeded: why] ifFalse: [s]]
+        );
+      _ -> self
+    ]
+
+  /// Whether an earlier push has found that, and the work hasn't come to the stage since.
+  hasFoundNeeded -> Boolean =>
+    self skipped anySatisfy: [:s :: SkippedStage | s needed isNotEmpty]
 
   opened: event :: JournalEvent -> BlueprintWalk =>
     merge := MergeQuestion from: event
@@ -438,6 +481,7 @@ typed Value subclass: BlueprintWalk
     place := isDue ifTrue: [entering] ifFalse: [self placeToWorkIn: found]
     self withStage: name
       |> withFailures: failures
+      |> withSkipped: (self without: name)
       |> withTries: (isVisit ifTrue: [self tries removeKey: name] ifFalse: [self tries])
       |> withReview: (self.place =:= #moving ifTrue: [ResultReview new] ifFalse: [self review])
       |> withDecided: nil
@@ -695,7 +739,8 @@ typed Value subclass: BlueprintWalk
       s :: String -> s;
       _ -> ""
     ]
-    back := (outputs at: "returned" ifAbsent: [false]) =:= true
+    needed := outputs at: "needed" ifAbsent: [nil]
+    back := (outputs at: "returned" ifAbsent: [false]) =:= true or: [needed notNil]
     pushed := outputs includesKey: "pullRequest"
     returned := pushed
       ifTrue: [0]
@@ -726,6 +771,11 @@ typed Value subclass: BlueprintWalk
       |> withChecksPassed: 0
       |> withPlace: #done
       |> withHasStarted: false
+      |> withWayTaken: nil
+      // What a yes to the plan was also about has been pushed, so a later change is asked about.
+      |> withPlanned: (pushed ifTrue: [#()] ifFalse: [self planned])
+      |> measured: (outputs at: "size" ifAbsent: [nil])
+      |> found: needed
       |> withOutputs: (self.outputs at: name put: text)
       |> withPoints: points
       // A yes is for one try. If that ends without a merge, it counts for no later one.
@@ -741,6 +791,7 @@ typed Value subclass: BlueprintWalk
     from := self origin
     before := self arrivalAtIssueStep
     here := (self withLastRoute: "{from} -> {to}: {reason}")
+      |> withWayTaken: nil
       |> withVerdict: (self outcome verdictLeadingTo: to)
       |> withoutQuestion
     to =:= "end" ifTrue: [
@@ -793,6 +844,7 @@ typed Value subclass: BlueprintWalk
     left := self failures keys asList reject: [:name | around includes: name]
     kept := left inject: self failures into: [:all :name | all removeKey: name]
     self withoutQuestion
+      |> withWayTaken: nil
       |> withFailures: kept
       |> withTries: (left inject: self tries into: [:all :name | all removeKey: name])
       |> withBlocked: nil
@@ -1745,14 +1797,7 @@ typed Value subclass: BlueprintWalk
   endsTask: v :: StageVerdict -> Boolean =>
     (self graph holderOf: self scope) isNil ifFalse: [^false]
     to := v stage ifNil: [^false]
-    (self scope stage: to) match: [
-      s :: Stage ->
-        s issueWrite notNil and: [
-          s worker =:= TrackerStep ownWorker
-            and: [s to allSatisfy: [:e :: EdgeSpec | e stage =:= "end"]]
-        ];
-      _ -> to =:= "end"
-    ]
+    self graph ends: to in: self scope
 
   askApproval: g :: GateSpec of: verdict :: String | Nil reason: why :: String | Nil -> Decision =>
     OpenGate new: #{
@@ -1791,8 +1836,18 @@ typed Value subclass: BlueprintWalk
     to isNil ifTrue: [^nil]
     self take: v to: to reason: "the verdict `{taken name}`: {chosen reason}"
 
-  /// The way of the result `v`, or before it the task that it starts.
-  take: v :: StageVerdict | Nil to: to :: String reason: reason :: String -> Decision =>
+  /// The way of the result `v`, or before it the task that it starts, or which of its ways it is.
+  take: v :: StageVerdict | Nil to: open :: String reason: reason :: String -> Decision =>
+    to := {v, self wayTaken} match: [
+      {found :: StageVerdict, {result, chosen}} when: [result =/= nil] ->
+        result =:= found name ifTrue: [chosen] ifFalse: [open];
+      _ -> open
+    ]
+    first := v match: [
+      found :: StageVerdict -> self choosing: found;
+      _ -> nil
+    ]
+    first isNil ifFalse: [^first]
     way := TakeTransition from: self origin to: to reason: reason
     text := v match: [
       found :: StageVerdict -> found startTask;
@@ -1817,6 +1872,63 @@ typed Value subclass: BlueprintWalk
       #issue => self issueNamed,
       #mendsMain => self main isRed,
       #count => self tasksStarted + 1
+    }
+
+  /// What has to be found out and recorded before the result `v` leads on, or nil.
+  choosing: v :: StageVerdict -> ChooseWay | Nil =>
+    (ChooseWay isFor: v) ifFalse: [^nil]
+    isKnown := self wayTaken match: [
+      {result, _} -> result =:= v name;
+      _ -> false
+    ]
+    isKnown ifTrue: [^nil]
+    proposal := self taskIssue proposalHere
+    {added, removed} := proposal match: [
+      p :: IssueProposal -> {p addLabels, p removeLabels};
+      _ -> {#(), #()}
+    ]
+    named := self taskIssue settledIssue ifNil: [
+      all := IssueProposal namesIn: self.request |> unique
+      all size =:= 1 ifTrue: [all first] ifFalse: [""]
+    ]
+    known := self issues detect: [:k :: KnownIssue | k key =:= named] ifNone: [nil]
+    // One that the service could not read has no labels that count, also none that are proposed.
+    isRead := known match: [
+      k :: KnownIssue -> k sum isNotEmpty;
+      _ -> false
+    ]
+    gone := removed collect: [:l :: String | l lowercase]
+    has := known match: [
+      k :: KnownIssue -> k labels reject: [:l :: String | gone includes: l lowercase];
+      _ -> #()
+    ]
+    counts := (ChooseWay waysOf: v)
+      inject: #{}
+      into: [:all :each :: StageVerdict |
+        each skips match: [
+          name :: String -> all at: name put: (Approvals neededIn: (self graph stageNamed: name));
+          _ -> all
+        ]
+      ]
+    // Only a plain yes is one to leaving a stage out. Other words are read by an agent.
+    here := self gates
+    yes := self.answers select: [:a :: GateAnswer |
+      (v onlyAfter includes: a gate) and: [
+        here anySatisfy: [:g :: GateSpec | g name =:= a gate and: [Approvals isYes: a answer at: g]]
+      ]
+    ]
+    ChooseWay new: #{
+      #stage => self stageName,
+      #result => v,
+      #labels => (isRead
+        ifTrue: [(has ++ added) withoutDuplicatesBy: [:l :: String | l]]
+        ifFalse: [#()]
+      ),
+      #proposed => added,
+      #planned => self namedInPlan,
+      #approvals => counts,
+      #who => (yes isEmpty ifTrue: [nil] ifFalse: [yes last who]),
+      #said => (self outputs at: self stageName ifAbsent: [""])
     }
 
   /// The first work item of a code host that the text of the task names, or nil.
@@ -1949,6 +2061,7 @@ typed Value subclass: BlueprintWalk
       view,
       self passedBefore: gate,
       self plannedAt: gate,
+      self skippedAt: gate,
       Approvals countAt: gate agreed: self agreed
     )
     line := self taskIssue lineAt: gate
@@ -1979,7 +2092,27 @@ typed Value subclass: BlueprintWalk
     list := (files collect: [:path :: String | "- {path}"]) join: "\n"
     left := self namedInPlan size - files size
     more := left =:= 0 ifTrue: [""] ifFalse: ["\n- and {left} more, which are not listed here"]
-    "Files that the plan changes or adds:\n{list}{more}\n\nWith *yes* or the button you also approve those listed for the push, if 'askFor' in the permissions names them. With more than one repository you are asked about them again."
+    "Files that the plan changes or adds:\n{list}{more}\n\nWith *yes* or the button you also approve those listed for the next push, if 'askFor' in the permissions names them. With more than one repository you are asked about them again."
+
+  /// What a person who is asked has to know of a stage that nobody has approved, or that nobody
+  /// will if the answer leads past it, or "".
+  skippedAt: gate :: GateSpec -> String =>
+    before := gate approvals isNil
+      ifTrue: [#()]
+      ifFalse: [self skipped collect: [:s :: SkippedStage | s questionText]]
+    ways := (ResultWays of: (self stageAt: self stageName) behind: gate name)
+      select: [:v :: StageVerdict | v onlyAfter includes: gate name]
+    past := ways flatMap: [:v :: StageVerdict |
+      v skips match: [
+        name :: String when: [name =/= ""] ->
+          (Approvals neededIn: (self graph stageNamed: name)) > 0 ifTrue: [#(name)] ifFalse: [#()];
+        _ -> #()
+      ]
+    ]
+    after := past unique collect: [:name :: String |
+      "The work can go past the stage `{name}`, which has an approval. A plain yes here counts as that approval too."
+    ]
+    (before ++ after) join: "\n"
 
   /// The commands that have passed, for a person who is asked to approve, or "".
   passedBefore: gate :: GateSpec -> String =>
@@ -2159,18 +2292,25 @@ typed Value subclass: BlueprintWalk
   openedGate -> OpenedGate | Nil =>
     asked := self push
     merge := self merge
-    (self.place =:= #asking and: [asked isNil and: [merge notNil]])
-      ifTrue: [^merge openedIn: self stageName]
-    (self.place =:= #asking and: [asked notNil]) ifTrue: [^asked openedIn: self stageName]
+    (self.place =:= #asking and: [asked isNil and: [merge notNil]]) ifTrue: [
+      ends := self answerEnds withIsAboutMerge: true
+      ^(merge openedIn: self stageName) withNo: (ends endOfResult: "not-merged")
+    ]
+    (self.place =:= #asking and: [asked notNil])
+      ifTrue: [^(asked openedIn: self stageName) withNo: (self answerEnds endOfResult: "declined")]
     self.place =:= #judging ifTrue: [
+      asWorker := ResultReview asWorker: self outcome isReview
+      said := self outcome verdictSaid
+      end := said isNil ifTrue: [#no] ifFalse: [self answerEnds endOfResult: said name]
       ^OpenedGate new: #{
         #stage => self stageName,
         #name => ResultReview gate,
+        #ends => (end =:= #no ifTrue: [#{}] ifFalse: [#{} at: asWorker put: end]),
         #prompt => self outcome disagreement,
         #outputs => "one of the two answers, or in your own words what the {self outcome isReview ifTrue: ["reviewer"] ifFalse: ["worker"]} has to do",
         #reason => self.gateReason,
         #event => self.gateEvent,
-        #answers => #(ResultReview asWorker: self outcome isReview, ResultReview asForeman)
+        #answers => #(asWorker, ResultReview asForeman)
       }
     ]
     self.place =:= #gate ifFalse: [^nil]
@@ -2179,6 +2319,13 @@ typed Value subclass: BlueprintWalk
       ifNone: [nil]
     found isNil ifTrue: [^nil]
     noted := self.gateIsNews ifTrue: [self pull noted] ifFalse: [nil]
+    awaits := self wayWhenMerged notNil and: [self isUntilMainIsGreen not]
+    isAboutMerge := awaits or: [merge notNil or: [found yesIs notNil]]
+    ends := self answerEnds withGate: found
+      |> withApproving: self approving
+      |> withIsAboutMerge: isAboutMerge
+      |> withMerges: merge notNil
+    answers := BlueprintCodec answersOf: found
     OpenedGate new: #{
       #stage => self stageName,
       #name => self.gate,
@@ -2195,11 +2342,17 @@ typed Value subclass: BlueprintWalk
       #mend => (self mendingOf: noted at: found),
       #pulls => (self pull pulls collect: [:p :: PushedPull | p url]) unique,
       #event => self.gateEvent,
-      #answers => (BlueprintCodec answersOf: found),
+      #answers => answers,
+      #ends => (ends of: answers),
+      #moreYes => ((found approvals ifNil: [1]) - self agreed size - 1 max: 0),
       #isMerge => found yesIs notNil,
-      #endsWithMerge => (self wayWhenMerged notNil and: [self isUntilMainIsGreen not]),
+      #endsWithMerge => awaits,
       #merge => merge
     }
+
+  /// What the answers at the open question do; see `AnswerEnds`.
+  answerEnds -> AnswerEnds =>
+    AnswerEnds new: #{#graph => self graph, #stage => (self stageAt: self stageName)}
 
   /// The answer at `gate` that has an agent mend `noted`, or nil.
   mendingOf: noted :: PullVerdict | Nil at: gate :: GateSpec -> String | Nil =>
@@ -2261,9 +2414,13 @@ typed Value subclass: BlueprintWalk
     around := self graph scopesAround: scope
     held := around flatMap: [:s :: Scope | s stages collect: [:each :: Stage | each name]]
     seen := self.completed select: [:name | held includes: name]
-    #(BlueprintPrompt request: self.request) ++ (self arrivalsInto: scope)
+    #(BlueprintPrompt request: self.request) ++ self skippedText ++ (self arrivalsInto: scope)
       ++ (seen collect: [:name | BlueprintPrompt output: (self.outputs at: name) of: name])
       ++ (self earlierAnswersAt: held besides: shown ++ (self answersInto: around))
+
+  /// What was left out, for whoever works later, and what holds since then.
+  skippedText -> List(String) =>
+    self skipped collect: [:s :: SkippedStage | BlueprintPrompt skipped: s]
 
   /// What people said at the gates of `stages`, without those in `shown`. Like the outputs of
   /// these stages it is there for all that comes later, and not only for the next one.
@@ -2331,7 +2488,7 @@ typed Value subclass: BlueprintWalk
     found isNil ifTrue: [#()] ifFalse: [BlueprintPrompt arrival: found at: name]
 
   /// Another worker gets the earlier outputs and answers if its stage declares `inputs`, and
-  /// always what it did itself the last time.
+  /// always what it did itself the last time and what was skipped.
   factsForWork: s :: Stage -> List(String) =>
     scope := self scope
     all := (s run =:= #inline or: [s inputs notNil])
@@ -2339,7 +2496,9 @@ typed Value subclass: BlueprintWalk
       ifFalse: [
         own := self.outputs at: s name ifAbsent: [nil]
         before := own isNil ifTrue: [#()] ifFalse: [#(BlueprintPrompt output: own of: s name)]
-        #(BlueprintPrompt request: self.request) ++ (self arrivalsInto: scope) ++ before
+        // What was skipped says how large the change may get, which the agent can't know else.
+        #(BlueprintPrompt request: self.request) ++ self skippedText ++ (self arrivalsInto: scope)
+          ++ before
       ]
     failed := self brokenAt =:= s name ifTrue: [self broken] ifFalse: [#()]
     all ++ self issueFacts ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name))
