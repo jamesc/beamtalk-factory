@@ -1,0 +1,194 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// How it stands with the main branch on GitHub after a merge, from a server that stands in for
+/// its API.
+GitHubServerCase subclass: GitHubMainTest
+
+  table => #factoryGitHubMainSeen
+
+  commit: sha title: title after: parent =>
+    #{
+      "sha" => sha,
+      "commit" => #{"message" => "{title}\n\nMore."},
+      "parents" => #(#{"sha" => parent})
+    }
+
+  /// Pull request 7 was merged as `m1`, and then came what `later` has, the oldest first.
+  pages: later =>
+    state := later isEmpty ifTrue: ["identical"] ifFalse: ["ahead"]
+    #{
+      "GET /repos/acme/app/pulls/7" => #{
+        "state" => "closed",
+        "merged_at" => "2026-01-01T00:00:00Z",
+        "merge_commit_sha" => "m1",
+        "html_url" => self class url,
+        "head" => #{"sha" => "c1"},
+        "base" => #{"ref" => "main"}
+      },
+      "GET /repos/acme/app/compare/m1...main?per_page=100&page=1" => #{
+        "status" => state,
+        "commits" => later
+      },
+      "GET /repos/acme/app/branches/main" => #{"name" => "main"},
+      "GET /repos/acme/app/rules/branches/main?per_page=100&page=1" => #(),
+      // With a query of more than the page the server shows only that.
+      "GET /repos/acme/app/commits?per_page=100&page=1" => #(
+        self commit: "m1" title: "Ours" after: "m0",
+        self commit: "m0" title: "Theirs" after: "l9",
+        self commit: "l9" title: "Older" after: "l8"
+      )
+    }
+
+  /// The runs of `commit`, each as `{name, conclusion}`; nil for one that runs.
+  with: pages at: commit runs: runs =>
+    self with: pages at: commit runs: runs suites: #()
+
+  with: pages at: commit runs: runs suites: suites =>
+    at := "GET /repos/acme/app/commits/{commit}"
+    data := runs collect: [:pair |
+      {name, conclusion} := pair
+      self run: name result: conclusion
+    ]
+    pages
+      |> at: "{at}/check-runs?per_page=100&page=1" put: #{"check_runs" => data}
+      |> at: "{at}/check-suites?per_page=100&page=1" put: #{"check_suites" => suites}
+      |> at: "{at}/status?per_page=100&page=1" put: #{"statuses" => #()}
+
+  look: pages => self look: pages newest: false
+
+  look: pages newest: isNewest =>
+    {result, _} := self
+      with: pages
+      ask: [:hub |
+        hub mainAfter: self class url token: self class token newest: isNewest seen: SeenAnswers new
+      ]
+    {look, _} := self assertOk: result
+    look
+
+  testItsOwnRunSaysIt =>
+    pages := self with: (self pages: #()) at: "m1" runs: #({"ci", "success"})
+    look := self look: pages
+    self assert: look state equals: #passed
+    self assert: look commit equals: "m1"
+    self assert: look branch equals: "main"
+    self assert: look later equals: 0
+
+  /// As after a forced push.
+  testAMergeThatIsNotThereAnyMoreIsNoSilentPass =>
+    compare := "GET /repos/acme/app/compare/m1...main?per_page=100&page=1"
+    #("diverged", "behind") do: [:status |
+      pages := (self pages: #()) at: compare put: #{"status" => status, "commits" => #()}
+      self assert: (self look: pages) isGone
+    ]
+    there := self with: (self pages: #()) at: "m1" runs: #({"ci", "success"})
+    self deny: (self look: there) isGone
+
+  testWithoutAnyRunThereIsNothing =>
+    look := self look: (self with: (self pages: #()) at: "m1" runs: #())
+    self assert: look state equals: #none
+
+  /// GitHub keeps only the newest merge that waits, so the run of ours never ends.
+  testARunOfALaterMergeCountsIfOursWasCancelled =>
+    later := #(self commit: "m2" title: "Next" after: "m1")
+    pages := self with: (self pages: later) at: "m1" runs: #({"ci", "cancelled"})
+    waiting := self look: (self with: pages at: "m2" runs: #({"ci", nil}))
+    self assert: waiting state equals: #running
+    self assert: waiting later equals: 1
+    done := self look: (self with: pages at: "m2" runs: #({"ci", "success"}))
+    self assert: done state equals: #passed
+    self assert: done commit equals: "m2"
+    alone := self look: (self
+      with: (self pages: #())
+      at: "m1"
+      runs: #({"ci", "cancelled"}, {"lint", "success"})
+    )
+    self assert: alone state equals: #cancelled
+
+  /// What a merge brought in is not on the branch itself, and says nothing.
+  testTheCommitsInsideAMergeAreLeftOut =>
+    merge := (self commit: "m2" title: "Next" after: "m1")
+      at: "parents"
+      put: #(#{"sha" => "m1"}, #{"sha" => "x1"})
+    later := #(self commit: "x1" title: "Inside" after: "m0", merge)
+    pages := self with: (self pages: later) at: "m1" runs: #()
+    look := self look: (self with: pages at: "m2" runs: #({"ci", "success"}))
+    self assert: look later equals: 1
+    self assert: look commit equals: "m2"
+
+  testARedOneHasTheMergesSinceItWasGreen =>
+    pages := self
+      with: (self pages: #())
+      at: "m1"
+      runs: #({"ci", "failure"}, {"lint", "cancelled"}, {"docs", "success"})
+    broken := self with: pages at: "m0" runs: #({"ci", "failure"})
+    look := self look: (self with: broken at: "l9" runs: #({"ci", "success"}))
+    self assert: look state equals: #failed
+    self assert: look merges equals: #("m1 Ours", "m0 Theirs")
+    self assert: look lastGreen equals: "l9"
+    never := self look: (self with: broken at: "l9" runs: #({"ci", "failure"}))
+    self assert: never lastGreen equals: ""
+    self assert: never merges size equals: 3
+
+  /// The last one that has ended, for whoever asks whether it is green by now.
+  testTheNewestOneSaysWhetherItIsGreenAgain =>
+    later := #(
+      self commit: "m2" title: "Mended" after: "m1",
+      self commit: "m3" title: "Next" after: "m2"
+    )
+    pages := self with: (self pages: later) at: "m1" runs: #({"ci", "failure"})
+    mended := self with: pages at: "m2" runs: #({"ci", "success"})
+    look := self look: (self with: mended at: "m3" runs: #({"ci", nil})) newest: true
+    self assert: look state equals: #passed
+    self assert: look commit equals: "m2"
+
+  requiring: pages names: names =>
+    pages
+      at: "GET /repos/acme/app/branches/main"
+      put: #{"protection" => #{"required_status_checks" => #{"contexts" => names}}}
+
+  /// Else a check that nobody needs would call main red, and one that runs on pull requests alone
+  /// would be waited for in vain.
+  testOnlyWhatAMergeNeedsCountsIfItRunsThere =>
+    runs := #({"ci", "success"}, {"nightly", "failure"})
+    ours := self with: (self pages: #()) at: "m1" runs: runs
+    pages := self with: ours at: "m0" runs: #({"ci", "success"})
+    needed := self look: (self requiring: pages names: #("ci", "title"))
+    self assert: needed state equals: #passed
+    self assert: needed missing equals: #("title")
+    other := self look: (self requiring: pages names: #("title"))
+    self assert: other state equals: #failed
+
+  /// It may only be late. `MainVisit` decides how long that is believed.
+  testARequiredOneThatIsNotThereIsNamed =>
+    pages := self with: (self pages: #()) at: "m1" runs: #({"cla", "success"})
+    look := self look: (self requiring: pages names: #("ci"))
+    self assert: look state equals: #passed
+    self assert: look missing equals: #("ci")
+    // One of those that are needed has failed, so the other can't change it.
+    before := self with: (self pages: #()) at: "m0" runs: #({"ci", "success"})
+    red := self with: before at: "m1" runs: #({"ci", "failure"})
+    self assert: (self look: (self requiring: red names: #("ci", "title"))) missing equals: #()
+
+  /// It comes last, so there is nothing of it before the others are over.
+  testARequiredOneThatHasNotBegunIsWaitedFor =>
+    suite := #{
+      "status" => "in_progress",
+      "latest_check_runs_count" => 2,
+      "app" => #{"name" => "GitHub Actions"}
+    }
+    pages := self with: (self pages: #()) at: "m1" runs: #({"lint", "success"}) suites: #(suite)
+    look := self look: (self requiring: pages names: #("lint", "ci"))
+    self assert: look state equals: #running
+
+  testOneThatIsNotMergedSaysSo =>
+    open := (self pages: #())
+      at: "GET /repos/acme/app/pulls/7"
+      put: #{
+        "state" => "open",
+        "html_url" => self class url,
+        "merge_commit_sha" => "t1",
+        "head" => #{"sha" => "c1"},
+        "base" => #{"ref" => "main"}
+      }
+    self assert: (self look: open) pull equals: #open

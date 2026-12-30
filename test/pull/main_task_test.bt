@@ -1,0 +1,213 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task that goes on after the merge: `verify` ends with it, `main` waits for the main branch,
+/// and `look` asks a person if that is red.
+PullTaskCase subclass: MainTaskTest
+  /// Without `otherwise` nobody but a person sees a red one.
+  field: hasStageForRed = true
+
+  setUp =>
+    ready := super setUp
+    ready withGateLines: (ready gateWith: "            whenMerged: main")
+
+  yaml =>
+    self.hasStageForRed ifFalse: [
+      ^super yaml
+        ++ (FactoryTreeFixture lines: #(
+          "        - stage: main", "          when: It is merged.", "    main:",
+          "      worker: watcher", "      prompt: Wait.",
+          "      x-willow: \{exitChecks: [\{waitFor: main-pipeline}]}", "      to: end"
+        )
+        )
+    ]
+    after := FactoryTreeFixture lines: #(
+      "        - stage: main", "          when: It is merged.", "    main:",
+      "      worker: watcher", "      prompt: Wait.", "      x-willow:", "        exitChecks:",
+      "          - waitFor: main-pipeline", "            otherwise: look", "      to:",
+      "        - stage: end", "          when: It is green.", "        - stage: look",
+      "          when: It is red.", "    look:", "      worker: helper",
+      "      prompt: Find the cause.", "      gates:", "        what-now:",
+      "          prompt: What now?", "          outputs: Any words.", "      to:",
+      "        - stage: end", "          when: Somebody has answered.", "        - stage: end",
+      "          when: It is green again.", "          x-willow: \{asSoonAs: main-pipeline}"
+    )
+    super yaml ++ after
+
+  answerTo: prompt workspaces: dir =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "larger task: `look`") ifTrue: [^{#says, "It is ours."}]
+    (has value: "The stage `look` is done.") ifTrue: [^{#says, WalkPlayer choose: "end"}]
+    super answerTo: prompt workspaces: dir
+
+  tweak: s =>
+    FactoryTreeFixture
+      write: s root
+      file: "workers/watcher/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "description: d", "harness:", "  type: factory-wait", "---", "Waits."
+      )
+      )
+    (super tweak: s) withMainSettleMs: 200
+
+  /// The id of a task whose pull request is merged, with `look` for how main stands then.
+  merged: look =>
+    self.book set: #main to: look
+    id := self.fx start: "Do it"
+    self await: #gate of: id
+    self.book set: #state to: #merged
+    id
+
+  red =>
+    MainLook new: #{
+      #state => #failed,
+      #commit => "m1",
+      #checks => #(self failed: "ci"),
+      #merges => #("m1 Ours")
+    }
+
+  looking =>
+    self.fx director prompts select: [:p | p includesSubstring: "larger task: `look`"]
+
+  entered: id =>
+    (self events: #StageEntered of: id) collect: [:e | e data at: "stage"]
+
+  testItWaitsWithoutAnAgentAndEndsWhenMainIsGreen =>
+    self.fx := self start
+    id := self merged: (MainLook new: #{#state => #running, #later => 2})
+    self awaitSaid: "Waiting for the pipeline of main, with 2 later merges" of: id
+    mode := (self events: #StageEntered of: id) last data at: "mode"
+    self assert: mode equals: "service"
+    prompts := self.fx director prompts size
+    self.book set: #main to: (MainLook new: #{#state => #passed, #commit => "m2"})
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: (self results: id) equals: #("green")
+    self assert: self.fx director prompts size equals: prompts
+    self deny: ((self entered: id) includes: "look")
+
+  /// They need its change, and not the rest of its way.
+  testTasksThatWaitForItStartAtItsMerge =>
+    self.book set: #main to: (MainLook new: #{#state => #running})
+    self.fx := self start
+    id := self.fx start: "Do it"
+    next := self.fx dispatcher start: "Do the next" after: #(id)
+    self await: #gate of: id
+    self assert: (self.fx phaseOf: next) equals: #waiting
+    self.book set: #state to: #merged
+    self.fx until: [(self events: #StageEntered of: next) isNotEmpty]
+    self deny: ((self.fx kinds: id) includes: #TaskCompleted)
+
+  /// As after a change of the docs only.
+  testWithoutAPipelineItEndsAfterAWhile =>
+    self.fx := self start
+    id := self merged: MainLook new
+    self.fx awaitClosed: id
+    self assert: (self results: id) equals: #("none")
+    self deny: ((self entered: id) includes: "look")
+
+  testAMergeThatIsNotThereAnyMoreIsLookedInto =>
+    self.fx := self start
+    id := self merged: (MainLook new: #{#isGone => true})
+    self.fx until: [self looking size =:= 1]
+    self assert: (self looking first
+      includesSubstring: "main doesn't have that merge any more. Somebody has replaced its commits"
+    )
+    self assert: (self results: id) equals: #("red")
+
+  testTheQuestionGoesAwayOnceMainIsGreenAgain =>
+    self.fx := self start
+    id := self merged: self red
+    self.fx until: [self looking size =:= 1]
+    prompt := self looking first
+    self assert: (prompt includesSubstring: "> log of ci, with ")
+    self deny: (prompt includesSubstring: self class token)
+    self.fx until: [self isAskedWhatNow: id]
+    self.book set: #mainNow to: (MainLook new: #{#state => #passed, #commit => "m2"})
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    last := (self events: #GateAnswered of: id) last data
+    self assert: (last at: "who") equals: "the service"
+    self assert: (last at: "main") equals: true
+
+  bare => self.site ++ "/app.git"
+
+  /// The prompt of `look`, for a task whose work gets into main with the git commands `merge`, run
+  /// in the bare repository.
+  afterMerge: merge =>
+    self.book set: #main to: self red
+    id := self.fx start: "Do it"
+    self await: #gate of: id
+    self sh: merge in: self bare
+    self.book set: #state to: #merged
+    self.fx until: [self looking size =:= 1]
+    self looking first
+
+  /// The agent's clone has main as it was when the task began.
+  takesMainFrom: prompt =>
+    fetch := "git fetch ../app-pull-request.bundle refs/heads/base:refs/remotes/origin/main"
+    self assert: (prompt includesSubstring: fetch)
+    self sh: "cd $(ls -dt */app | head -1) && {fetch}" in: self workspaces
+    self assert: self mainInTheClone equals: (self sh: "git rev-parse main" in: self bare)
+
+  branch => "$(git for-each-ref --format='%(refname)' refs/heads/factory)"
+
+  /// One commit with the same files, which doesn't lead to those of the task.
+  squash =>
+    "git update-ref refs/heads/main $({self git} commit-tree {self branch}^\{tree} -p main -m Squashed)"
+
+  testTheAgentGetsMainAsItIsAfterASquash =>
+    self.fx := self start
+    self takesMainFrom: (self afterMerge: self squash)
+
+  /// As if the host cleaned up after it.
+  testTheAgentGetsMainAlsoIfTheBranchIsGone =>
+    self.fx := self start
+    prune := "git update-ref -d {self branch} && git reflog expire --expire=now --all && git gc --quiet --prune=now"
+    self takesMainFrom: (self afterMerge: "{self squash} && {prune}")
+
+  testAMergeThatOnlyMovedMainLeavesNothingToFetch =>
+    self.fx := self start
+    prompt := self afterMerge: "git update-ref refs/heads/main {self branch}"
+    self assert: (prompt includesSubstring: "main has no commit that your clone lacks")
+    self deny: (prompt includesSubstring: "could not put")
+
+  testRedWithoutAStageForItWaitsForAPerson =>
+    self.hasStageForRed := false
+    self.fx := self start
+    id := self merged: self red
+    self await: #held of: id
+    status := self.fx statusOf: id
+    self assert: (status reason includesSubstring: "the pipeline of main failed")
+    self assert: (status action includesSubstring: "the task goes on without another look")
+    self assert: (self.fx dispatcher retry: id)
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+
+  testAPersonCanAnswerBeforeThat =>
+    self.fx := self start
+    id := self merged: self red
+    self.fx until: [self isAskedWhatNow: id]
+    self.fx dispatcher
+      answer: id
+      given: (GateAnswer gate: "what-now" answer: "It isn't ours." who: "ann" through: "a test")
+      opened: nil
+    self.fx awaitClosed: id
+    self assert: ((self events: #GateAnswered of: id) last data at: "who") equals: "ann"
+
+  isAskedWhatNow: id =>
+    status := self.fx statusOf: id
+    gate := status gate
+    // Before that the run of its agent isn't over yet, and no answer is taken.
+    status phase =:= #gate and: [gate notNil and: [gate name =:= "what-now"]]
+
+  testItWaitsOnAfterARestart =>
+    self.fx := self start
+    id := self merged: (MainLook new: #{#state => #running})
+    self awaitSaid: "Waiting for the pipeline of main" of: id
+    self.fx die
+    self.fx := self revived
+    self awaitSaid: "Waiting for the pipeline of main" of: id
+    self.book set: #main to: (MainLook new: #{#state => #passed, #commit => "m2"})
+    self.fx awaitClosed: id
+    self assert: (self events: #PullRequestAwaited of: id) size equals: 1
