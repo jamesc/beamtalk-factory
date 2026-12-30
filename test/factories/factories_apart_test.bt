@@ -1,0 +1,192 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What the agents of one factory get, and what is masked for them, beside another factory. The
+/// values are planted, so that a test can look for them.
+NodeTestCase subclass: FactoriesApartTest
+  field: base = nil
+
+  /// It sets the variable with the login that all share.
+  class serial -> Boolean => true
+
+  names -> List(String) =>
+    #(
+      "APART_CRATE_READ", "APART_CRATE_PUSH", "APART_CRATE_CLAUDE", "APART_SHELF_READ",
+      "APART_SHELF_PUSH"
+    )
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self names do: [:name | System setEnv: name value: "planted-{name lowercase}"]
+    System setEnv: RunSpec claudeToken value: "planted-shared-login"
+    self
+
+  tearDown =>
+    self names do: [:name | System unsetEnv: name]
+    System unsetEnv: RunSpec claudeToken
+    File deleteAll: self.base
+    self
+
+  /// Both definitions call their key `TRACKER_KEY`.
+  entry: name keys: keys =>
+    root := "{self.base}/{name}"
+    FactoryTreeFixture
+      write: root
+      file: "factory.yaml"
+      text: TaskFixture factoryYaml
+    FactoryTreeFixture
+      write: root
+      file: "workers/foreman/worker.md"
+      text: "---\ndescription: d\nworkerRole: foreman\nharness:\n  type: claude-code\nsecrets: [TRACKER_KEY]\n---\nWork.\n"
+    push := PushPermission token: "APART_{name uppercase}_PUSH" ask: true workflows: false
+    permissions := AgentPermissions default: AgentPermission edit workers: #{}
+    FactoryEntry new: #{
+      #name => name,
+      #root => root,
+      #permissions => permissions withKeys: keys keys asList sort
+        |> withKeyVariables: (KeyVariables of: keys)
+        |> withPushes: #{"acme/{name}" => push}
+    }
+
+  settings: crateKeys =>
+    entries := #(
+      self entry: "crate" keys: crateKeys,
+      self entry: "shelf" keys: #{"TRACKER_KEY" => "APART_SHELF_READ"}
+    )
+    base := TaskFixture settingsIn: self.base director: nil
+    base withFactories: (FactoryList new: #{#entries => entries})
+      |> withRunOptions: #{}
+      |> withPermissions: AgentPermissions withoutFile
+
+  settings =>
+    self settings: #{
+      "TRACKER_KEY" => "APART_CRATE_READ",
+      RunSpec claudeToken => "APART_CRATE_CLAUDE"
+    }
+
+  /// Loaded with what its factory allows.
+  factoryOf: own =>
+    (FactoryCheck
+      load: own root
+      registry: BackendRegistry standard
+      providers: TriggerProviders standard
+      permissions: own permissions
+    ) unwrap
+
+  specIn: settings of: name =>
+    own := settings of: name
+    factory := self factoryOf: own
+    (WorkerRun of: "foreman" in: factory task: "t-1" runId: "r-1" settings: own) unwrap
+
+  envOf: spec => spec agentEnv: spec secretValues unwrap
+
+  testEachGetsItsOwnKeyUnderTheSameName =>
+    settings := self settings
+    crate := self envOf: (self specIn: settings of: "crate")
+    shelf := self envOf: (self specIn: settings of: "shelf")
+    self assert: (crate at: "TRACKER_KEY") equals: "planted-apart_crate_read"
+    self assert: (shelf at: "TRACKER_KEY") equals: "planted-apart_shelf_read"
+
+  /// Under no name at all.
+  testNoneGetsAnythingOfTheOther =>
+    settings := self settings
+    of := [:name | (self envOf: (self specIn: settings of: name)) values asList join: " "]
+    self deny: ((of value: "crate") includesSubstring: "planted-apart_shelf")
+    self deny: ((of value: "crate") includesSubstring: "planted-apart_crate_push")
+    self deny: ((of value: "shelf") includesSubstring: "planted-apart_crate")
+    self deny: ((of value: "shelf") includesSubstring: "planted-apart_shelf_push")
+
+  testTheKeysAndTokensOfBothAreMasked =>
+    spec := self specIn: self settings of: "shelf"
+    masked := spec otherSecretValues unwrap values asList
+    #(
+      "planted-apart_crate_read", "planted-apart_crate_push", "planted-apart_crate_claude",
+      "planted-apart_shelf_push", "planted-shared-login"
+    )
+      do: [:value | self assert: (masked includes: value)]
+
+  /// What `RunAttempt` masks with, if the key of the other factory is in a variable that is called
+  /// as the key here.
+  testAKeyOfTheOtherIsMaskedAlsoUnderTheNameOfAnOwnOne =>
+    System setEnv: "TRACKER_KEY" value: "planted-crate-direct"
+    spec := self specIn: (self settings: #{"TRACKER_KEY" => "TRACKER_KEY"}) of: "shelf"
+    masked := SecretEnv join: spec secretValues unwrap with: spec otherSecretValues unwrap
+    env := self envOf: spec
+    System unsetEnv: "TRACKER_KEY"
+    self assert: (masked values asList includes: "planted-crate-direct")
+    self assert: (masked values asList includes: "planted-apart_shelf_read")
+    self assert: (env at: "TRACKER_KEY") equals: "planted-apart_shelf_read"
+
+  /// Both have their key elsewhere, but the service has one of that name too.
+  testTheValueUnderTheNameThatADefinitionUsesIsMasked =>
+    System setEnv: "ODD_KEY" value: "planted-odd"
+    keys := #{"TRACKER_KEY" => "APART_CRATE_READ", "ODD_KEY" => "APART_CRATE_CLAUDE"}
+    spec := self specIn: (self settings: keys) of: "shelf"
+    masked := spec otherSecretValues unwrap values asList
+    passed := (spec withVariableNames: #("ODD_KEY")) passedVariables
+    System unsetEnv: "ODD_KEY"
+    self assert: (masked includes: "planted-odd")
+    self assert: passed equals: #{}
+
+  /// A definition must not be able to take the mask off a key by not naming it.
+  testAKeyThatTheDefinitionDoesNotNameIsMaskedInItsOwnFactory =>
+    keys := #{"TRACKER_KEY" => "APART_CRATE_READ", "EXTRA_KEY" => "EXTRA_KEY"}
+    settings := self settings: keys
+    settings all do: [:own |
+      names := WorkerRun secretsToMaskIn: (self factoryOf: own) settings: own
+      self assert: (names includes: "EXTRA_KEY")
+    ]
+
+  /// It has what the agents said.
+  testCodexHasAFolderForEachFactory =>
+    settings := self settings
+    self assert: (self specIn: settings of: "crate") codexName equals: "foreman@crate"
+    self assert: (self specIn: settings of: "shelf") codexName equals: "foreman@shelf"
+
+  /// The factory with a login of its own doesn't take the shared one from the other.
+  testTheSharedLoginStaysWithTheOther =>
+    settings := self settings
+    token := RunSpec claudeToken
+    of := [:name | (self envOf: (self specIn: settings of: name)) at: token]
+    self assert: (of value: "crate") equals: "planted-apart_crate_claude"
+    self assert: (of value: "shelf") equals: "planted-shared-login"
+
+  testAlsoIfTheOtherNamesTheSharedOne =>
+    keys := #{"TRACKER_KEY" => "APART_CRATE_READ", RunSpec claudeToken => RunSpec claudeToken}
+    spec := self specIn: (self settings: keys) of: "shelf"
+    self assert: ((self envOf: spec) at: RunSpec claudeToken) equals: "planted-shared-login"
+    self assert: (spec otherSecretValues unwrap values asList includes: "planted-shared-login")
+
+  /// By mistake the operator has put a token of one factory where a key of the other is.
+  testAKeyWithTheTokenOfAnotherFactoryIsRefused =>
+    System setEnv: "APART_SHELF_READ" value: "planted-apart_crate_push"
+    refused := (self specIn: self settings of: "shelf") secretValues
+    self
+      assert: refused error hint
+      equals: "TRACKER_KEY has the value of APART_CRATE_PUSH in it, which is for the service alone; no agent may have it, so give TRACKER_KEY another one"
+
+  /// What is searched for in commits, pull requests and issues.
+  testWhatGoesOutIsSearchedForTheKeysOfBoth =>
+    own := self settings of: "shelf"
+    factory := self factoryOf: own
+    names := WorkerRun secretsToMaskIn: factory settings: own
+    self names do: [:name | self assert: (names includes: name)]
+
+  testALoginOfItsOwnHasAPauseOfItsOwn =>
+    settings := self settings
+    self
+      assert: ((settings of: "crate") loginFor: "claude-code")
+      equals: "claude-code (APART_CRATE_CLAUDE)"
+    self
+      assert: ((settings of: "shelf") loginFor: "claude-code")
+      equals: "claude-code"
+    self
+      assert: ((settings of: "crate") loginFor: "codex")
+      equals: "codex"
+
+  /// Nothing is allowed by them, so no part can use the permissions of some factory by mistake.
+  testTheSettingsOfTheServiceItselfAllowNothing =>
+    settings := self settings
+    self assert: settings permissions pushes equals: #{}
+    self assert: (settings of: "rack") equals: nil
+    self assert: (settings of: nil) equals: nil
