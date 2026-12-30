@@ -13,8 +13,11 @@ build: _beamtalk
     beamtalk build
     cd live && beamtalk build
 
-# Run the test suite
+# Run the test suite, without the settings of a factory that this shell may have
 test: _beamtalk
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for name in $(compgen -e FACTORY_ || true); do unset "$name"; done
     beamtalk test
     cd live && beamtalk test
 
