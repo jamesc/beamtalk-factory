@@ -456,7 +456,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [approvals](docs/definition.md#approvals) format 17, with a wait for the main branch after the merge format 18, with `startTask` format 19,
   with `updateBranch` format 20, those of a [named factory](docs/several-factories.md) format 21, with [several waits, `host-approvals` or `host-rules`](docs/definition.md#one-after-the-other) format 22,
   with the exit check `issue` or `commits` format 24, with [a draft at first](docs/definition.md#a-draft-at-first) format 25, and with
-  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 30. All
+  [one conversation for several tries](docs/definition.md#one-conversation-for-several-tries) format 29. The start of [a stage that only waits](docs/definition.md#a-stage-that-only-waits) is in records of format 30. Files of tasks that can [skip a stage](docs/definition.md#skipping-a-stage) have format 33. All
   other files keep format 1. In any file, what you [told a task](#telling-a-task-something) is in
   records of format 6 (and 23 once it is handed to an agent at work), what you [asked about one](#asking-about-a-task) in records of format 7, that you wanted one to
   [stop](#pausing-after-a-stage) in records of format 8, and that you [sent one back](#going-back-to-a-stage) in
@@ -465,7 +465,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   [Willow asked whether to merge](#let-willow-merge), and what came of it, is in records of format 28, and that it merged
   [without your yes](#let-willow-merge) in records of format 31. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9]|3[01])' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9]|3[0-3])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task stops and needs you: look at the file, then
@@ -1966,7 +1966,7 @@ push:
 - **The question says which files are the reason.** Every other push goes by itself. After your yes the same commit isn't asked about again.
 - **A file that you have approved with the plan is no reason.** If the stage that gives the plan has [`approvals`](docs/definition.md#approvals), the question there lists the
   files that the plan names. After *yes*, *approved* or the button, a push
-  doesn't ask about these, until the task has a new plan. Upper and lower case differ here, as they can be two files. Other words don't count for that. Nor does a file after the 50th that the plan names, or a plan in a factory with several repositories.
+  doesn't ask about these. This counts for the next push only: a later one that changes such a file asks. Upper and lower case differ here, as they can be two files. Other words don't count for that. Nor does a file after the 50th that the plan names, or a plan in a factory with several repositories.
 - **Each commit that would be pushed counts**, not only what they come to: a file that a later commit takes back is a reason too. So are one
   that is deleted or moved away, and one that a merge sets back to an older version. If a pull request is open, only what is new to it counts.
   If the service can't tell what is new, all commits do.
@@ -1975,6 +1975,26 @@ push:
   Upper and lower case are the same.
 - **`workflows` comes first.** Without `workflows: true` a change below `.github/workflows` is refused, whatever this list has.
 - **It is no complete guard.** CI runs the branch's own scripts, and what those call can lie anywhere, so no list has all of it. And it goes by names only: it doesn't look into the files. The search for the service's keys is another check. Both run on every push, with or without a question.
+
+<a id="push-without-an-approval"></a>**Push without an approval.** A definition can let small tasks [skip a stage](docs/definition.md#skipping-a-stage) that has an approval, such as the one with the
+plan. This counts only if you allow it here:
+
+```yaml
+push:
+  jamesc/beamtalk-yaml:
+    token: GH_TOKEN
+    withoutApproval: {files: 5, lines: 100}
+```
+
+- **Off unless it is there.** Both numbers are needed. If the definition has smaller ones, those count.
+- **The service measures it before each push:** all commits of the task against the default branch, with added and deleted lines, tests too. A file that isn't text, a submodule, a line with a zero byte or more than 1,000 characters and a merge that git can't compare count as too large.
+  The limit is for one pull request: if the definition sends the task back to work after its merge, the next one is measured by itself.
+  What a later commit takes back isn't counted, though it is published. If a task pushes to several repositories, they count together.
+  If it is more, or you have taken the line out meanwhile, nothing is pushed, and the task goes to the stage that was skipped.
+- **`askFor` still asks,** as no approved plan names the file.
+- **If Willow [merges without your yes](#let-willow-merge),** it does that for such a task too. It measures the change once more, for the commit that it merges, and asks you if that is larger than allowed or
+  has files that would have led to the skipped stage. To merge each such task yourself, write `withoutApproval: {files: 5, lines: 100, aPersonMerges: true}`: then Willow asks before the merge.
+- **Nobody has read the task before the push.** The label that opens the way can be one that an agent proposes, after reading text by others. So use this only for issues whose text you trust.
 
 **What this doesn't protect from.** A pushed branch can run code in the repository's CI,
 with whatever that CI may do. The question shows names and messages, not what is in the
@@ -2903,7 +2923,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
-| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. If the question is about a merge, `stands` says how each pull request stood when Willow last looked: `commit`, `base`, `conflict`, the checks (`passed`, `failed`, `open`, `allowedToFail`), the reviews (`threads`, `changesBy`, `asked`), what the code host still `wants`, and `at`. What could not be read is null, and `why` says why. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
+| `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. If the question is about a merge, `stands` says how each pull request stood when Willow last looked: `commit`, `base`, `conflict`, the checks (`passed`, `failed`, `open`, `allowedToFail`), the reviews (`threads`, `changesBy`, `asked`), what the code host still `wants`, and `at`. What could not be read is null, and `why` says why. `merge` has what the page shows for it: the heading, the main button with its answer or addresses, and the state in words. `ends` names the answers that end the task or throw its work away: `yes`, or `maybe` if an agent decides that. The page asks once more before one of them; this address doesn't. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"now": true}` [ends what runs](#pausing-at-once) and pauses it there. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
 | `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a stuck or paused task back](#going-back-to-a-stage) to one of the stages in its `backTo` |

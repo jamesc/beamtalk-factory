@@ -1,0 +1,215 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Which way a result takes, what is recorded of it, and when a stage that was left out is needed
+/// after all.
+TestCase subclass: ChooseWayTest
+
+  way: stage if: condition skips: name =>
+    StageVerdict new: #{#name => "small", #stage => stage, #onlyIf => condition, #skips => name}
+
+  /// Past `plan` with the label S, else to it.
+  small =>
+    limit := WayCondition new: #{#label => "S", #files => 5, #lines => 100}
+    (self way: "plan" if: nil skips: nil) withConditional: #(
+      self way: "build" if: limit skips: "plan"
+    )
+
+  labels: names =>
+    ChooseWay new: #{
+      #stage => "triage",
+      #result => self small,
+      #labels => names,
+      #approvals => #{"plan" => 1}
+    }
+
+  files: files lines: lines =>
+    ChangeSize new: #{#files => files, #lines => lines}
+
+  see: left with: size changing: paths allowed: now =>
+    left problemWith: size at: "acme/app" changing: paths passing: #() allowed: now
+
+  allowed => SizeLimit files: 5 lines: 100
+
+  /// As the journal gives it back.
+  back: event =>
+    (JournalEvent decode: (event stamped: 1 task: "t" at: 1) encode) unwrap
+
+  testTheFirstWayWhoseConditionHoldsIsTaken =>
+    event := self back: ((self labels: #("bug", "s ")) eventAllowing: self allowed)
+    self assert: event version equals: 33
+    self assert: (event data at: "to") equals: "build"
+    self assert: (event data at: "way") equals: 1
+    self assert: (event data at: "closed") equals: #()
+    left := SkippedStage in: event
+    self assert: left stage equals: "plan"
+    self assert: left labels equals: #("bug", "s ")
+    self assert: left allowed equals: self allowed
+    self assert: left by equals: "rule"
+    self assert: left condition equals: (self small conditional first onlyIf)
+    self assert: left isWithoutYes
+    self assert: left statusText equals: "plan: label S, at most 5 files and 100 lines"
+
+  testWhyAWayIsClosedIsRecorded =>
+    #(
+      {#("bug"), self allowed, "the issue doesn't have the label S"},
+      {#("S"), nil, "the operator's permissions have no `withoutApproval` for the repository"}
+    )
+      do: [:row |
+        {names, allowed, why} := row
+        event := self back: ((self labels: names) eventAllowing: allowed)
+        self assert: (event data at: "to") equals: "plan"
+        self assert: (event data at: "way") equals: 2
+        self assert: (event data at: "closed") equals: #(#{"to" => "build", "why" => why})
+        self assert: (SkippedStage in: event) equals: nil
+      ]
+
+  /// Without an approval there is nothing that the operator has to allow.
+  testAStageWithoutAnApprovalNeedsNoPermission =>
+    choice := (self labels: #("S")) withApprovals: #{}
+    self deny: choice needsPermission
+    left := SkippedStage in: (choice eventAllowing: nil)
+    self assert: left stage equals: "plan"
+    self deny: left isWithoutYes
+    self
+      assert: left questionText
+      equals: "The stage `plan` was skipped: label S, at most 5 files and 100 lines."
+
+  // --- By the files of a plan ---
+  drawn =>
+    changes := WayCondition new: #{#changes => #("desktop/**")}
+    label := WayCondition new: #{#label => "ide"}
+    (self way: "end" if: nil skips: "design") withConditional: #(
+      self way: "design" if: label skips: nil,
+      self way: "design" if: changes skips: nil
+    )
+
+  planning: paths labels: names =>
+    ChooseWay new: #{#stage => "write", #result => self drawn, #labels => names, #planned => paths}
+
+  testAConditionCanBringAStageIn =>
+    to := [:choice | (choice eventAllowing: nil) data at: "to"]
+    self assert: (to value: (self planning: #("desktop/main.ts") labels: #())) equals: "design"
+    self assert: (to value: (self planning: #("a.txt") labels: #("IDE"))) equals: "design"
+    self assert: (to value: (self planning: #("a.txt") labels: #())) equals: "end"
+
+  /// The plan named no such file, but the commits have one.
+  testFilesThatWouldHaveBroughtItInAreSeenBeforeThePush =>
+    choice := self planning: #("a.txt") labels: #()
+    left := SkippedStage in: (self back: (choice eventAllowing: nil))
+    self assert: left stage equals: "design"
+    self assert: left unless equals: #("desktop/**")
+    size := self files: 900 lines: 9000
+    self assert: (self see: left with: size changing: #("a.txt") allowed: nil) equals: nil
+    why := self see: left with: size changing: #("a.txt", "desktop/b.ts") allowed: nil
+    self assert: why equals: "it changes desktop/b.ts"
+
+  // --- Before a push ---
+  testTheSizeAndThePermissionAreLookedAtAgain =>
+    left := SkippedStage in: ((self labels: #("S")) eventAllowing: (SizeLimit files: 9 lines: 50))
+    size := [:files :lines | self files: files lines: lines]
+    see := [:s :now | self see: left with: s changing: #("a.txt") allowed: now]
+    wide := SizeLimit files: 99 lines: 999
+    self
+      assert: (see value: (size value: 5 value: 50) value: wide)
+      equals: nil
+    // The numbers of the definition, of the operator then, and of the operator now.
+    self
+      assert: (see value: (size value: 6 value: 1) value: wide)
+      equals: "6 files, 5 are allowed"
+    self
+      assert: (see value: (size value: 1 value: 51) value: wide)
+      equals: "51 lines, 50 are allowed"
+    self
+      assert: (see value: (size value: 2 value: 1) value: (SizeLimit files: 1 lines: 1))
+      equals: "2 files, 1 is allowed"
+    gone := see value: (size value: 1 value: 1) value: nil
+    self assert: (gone includesSubstring: "don't allow a push without an approval any more")
+
+  /// Their answer is the yes, so what the operator allows without one doesn't matter.
+  testAPersonWhoSendsItPastAStageGivesTheApprovalUp =>
+    direct := StageVerdict new: #{
+      #name => "small",
+      #stage => "build",
+      #skips => "plan",
+      #onlyAfter => #("unclear")
+    }
+    choice := (self labels: #()) withResult: direct |> withWho: "ann"
+    left := SkippedStage in: (self back: (choice eventAllowing: nil))
+    self assert: left by equals: "person"
+    self assert: left reasonText equals: "ann decided it"
+    self deny: left isWithoutYes
+    size := self files: 50 lines: 5000
+    self assert: (self see: left with: size changing: #("a.txt") allowed: nil) equals: nil
+
+  /// One yes can't stand for two, and other words are read by an agent.
+  testAWayPastTwoApprovalsKeepsTheOperatorsLimits =>
+    direct := StageVerdict new: #{#name => "small", #stage => "build", #skips => "plan"}
+    two := (self labels: #()) withResult: direct |> withApprovals: #{"plan" => 2}
+    #(two withWho: "ann", two withApprovals: #{"plan" => 1}) do: [:choice |
+      left := SkippedStage in: (self back: (choice eventAllowing: self allowed))
+      self assert: left by equals: "agent"
+      self assert: left isWithoutYes
+      why := self
+        see: left
+        with: (self files: 6 lines: 1)
+        changing: #("a.txt")
+        allowed: self allowed
+      self assert: why equals: "6 files, 5 are allowed"
+    ]
+
+  testWhatIsPushedToSeveralRepositoriesCountsTogether =>
+    left := SkippedStage in: ((self labels: #("S")) eventAllowing: self allowed)
+    first := left measuredBy: #{"files" => 3, "lines" => 10, "repository" => "acme/web"}
+    self
+      assert: (self see: first with: (self files: 2 lines: 1) changing: #() allowed: self allowed)
+      equals: nil
+    self
+      assert: (self see: first with: (self files: 3 lines: 1) changing: #() allowed: self allowed)
+      equals: "6 files, 5 are allowed"
+    // The next push to the same one takes its place.
+    again := first measuredBy: #{"files" => 4, "lines" => 11, "repository" => "acme/web"}
+    self assert: again size text equals: "4 files, 11 lines"
+    both := again measuredBy: #{"files" => 1, "lines" => 2, "repository" => "acme/app"}
+    self assert: both size text equals: "5 files, 13 lines"
+
+  /// A push whose answer got lost, or commits of others: the rest must not look small.
+  testAPushThatNobodyMeasuredCountsForTheOtherRepository =>
+    left := SkippedStage in: ((self labels: #("S")) eventAllowing: self allowed)
+    unknown := ChangeSize new: #{#unclear => "how much was pushed isn't known"}
+    pushed := left measuredBy: (unknown asRecord at: "repository" put: "acme/web")
+    self assert: pushed size text equals: "a change of unknown size"
+    see := [:place |
+      pushed
+        problemWith: (self files: 1 lines: 1)
+        at: place
+        changing: #()
+        passing: #()
+        allowed: self allowed
+    ]
+    self assert: (see value: "acme/app") equals: "how much was pushed isn't known"
+    // Once it is measured there, that counts.
+    self assert: (see value: "acme/web") equals: nil
+
+  /// A file that a later commit takes back is published, but the task doesn't change it.
+  testAFileThatIsTakenBackOnlyCountsAgainstIt =>
+    changes := WayCondition new: #{#changes => #("docs/**")}
+    left := SkippedStage new: #{#stage => "plan", #condition => changes, #unless => #("desktop/**")}
+    see := [:now :passing |
+      left
+        problemWith: (self files: 1 lines: 1)
+        at: "acme/app"
+        changing: now
+        passing: passing
+        allowed: nil
+    ]
+    self assert: (see value: #("docs/a") value: #()) equals: nil
+    self assert: (see value: #("a") value: #("docs/a")) equals: "no changed file fits `docs/**`"
+    self assert: (see value: #("docs/a") value: #("desktop/b")) equals: "it changes desktop/b"
+
+  testAChangeThatNobodyCanReadIsNeverSmall =>
+    left := SkippedStage in: ((self labels: #("S")) eventAllowing: self allowed)
+    size := (self files: 0 lines: 0) withUnclear: "nobody can say what it changes"
+    self
+      assert: (self see: left with: size changing: #() allowed: self allowed)
+      equals: "nobody can say what it changes"
