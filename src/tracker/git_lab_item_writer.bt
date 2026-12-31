@@ -1,0 +1,164 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabItemWriter — writes to the work items of one project on GitLab for one task. Each method
+/// first looks whether that is done already, so that doing it again does nothing twice.
+///
+/// All of its errors are signalled. An `#argument_error` is something that a person has to mend,
+/// and with any other it can be tried again.
+typed Value subclass: GitLabItemWriter
+  field: lab :: GitLab
+  /// The project, with all of its groups.
+  field: path :: String
+  field: token :: String
+  field: task :: String
+
+  /// So many pages of 100 are looked through for what the task has written before.
+  class maxPages -> Integer => 5
+
+  /// GitLab takes 255.
+  class titleLimit -> Integer => 200
+
+  /// The mark in the description of a work item that the service has created for `task`. Nobody can
+  /// know it before, as the id of a task has random parts.
+  class markOf: task :: String -> String =>
+    "<!-- willow-task {ItemPlan idOf: task for: "item"} -->"
+
+  project -> String => self.lab projectAt: self.path
+
+  /// Such as `gitlab.com:group/app#58`.
+  nameOf: number :: Integer -> String =>
+    HostItem new: #{#host => self.lab host, #path => self.path, #number => number} |> name
+
+  /// As the service reaches the server, which can call itself by another address.
+  urlOf: number :: Integer -> String =>
+    "{self.lab url}/{self.path}/-/issues/{number}"
+
+  send: method :: Symbol
+      to: path :: String
+      with: fields :: Dictionary(String, String) -> JsonValue =>
+    body := fields isEmpty ifTrue: [""] ifFalse: [Json generate: fields]
+    (self.lab api ask: method path: path body: body token: self.token) unwrap
+
+  numberIn: item :: JsonValue -> Integer =>
+    (ForgeJson at: #("iid") in: item) match: [
+      n :: Integer -> n;
+      _ -> self.lab api unreadable unwrap
+    ]
+
+  /// All that `path` lists for which `test` holds, the newest first. An error if there are more
+  /// than can be looked through, as what isn't seen could be there.
+  allAt: path :: String where: test :: Block(JsonValue, Boolean) -> List(JsonValue) =>
+    found :: List(JsonValue) := #()
+    page := 1
+    hasMore := true
+    [hasMore] whileTrue: [
+      page > GitLabItemWriter maxPages ifTrue: [
+        (self.lab api
+          failed: #argument_error
+          because: "there are too many entries to see whether the task has written there before"
+        ) unwrap
+      ]
+      {here, more} := (self.lab api page: "{path}&per_page=100&page={page}" token: self.token
+      ) unwrap
+      found := found ++ (here select: test)
+      hasMore := more
+      page := page + 1
+    ]
+    found
+
+  // --- A new work item ---
+
+  /// The number of the one that was created for the task, or nil. The list of what the token's user
+  /// has created is read, and no search is used, which would know a new one only later.
+  created -> Integer | Nil =>
+    mark := GitLabItemWriter markOf: self.task
+    since := (TaskId isValid: self.task)
+      ifFalse: [""]
+      ifTrue: [
+        {ms, _} := TaskId partsOf: self.task
+        // The clock of the server can be another one.
+        day := DateTime fromTimestamp: ((ms div: 1000) - 86400)
+        "&created_after={day asString urlEncoded}"
+      ]
+    list := "{self project}/issues?scope=created_by_me&state=all&order_by=created_at&sort=desc{since}"
+    found := self
+      allAt: list
+      where: [:i :: JsonValue | (ForgeJson text: "description" in: i) includesSubstring: mark]
+    // A lost answer could still have left two behind, and the first is the one.
+    found isEmpty ifTrue: [nil] ifFalse: [self numberIn: found last]
+
+  /// The number of a new one. `text` has to be harmless.
+  create: title :: String text: text :: String -> Integer =>
+    made := self
+      send: #post
+      to: "{self project}/issues"
+      with: #{"title" => title, "description" => "{text}\n\n{GitLabItemWriter markOf: self.task}"}
+    self numberIn: made
+
+  /// Whether the work item is there, and open.
+  isOpen: number :: Integer -> Boolean =>
+    asked := self.lab api
+      ask: #get
+      path: "{self project}/issues/{number}"
+      body: ""
+      token: self.token
+    asked match: [
+      Result ok: item -> (ForgeJson text: "state" in: item) =:= "opened";
+      Result error: e -> (ForgeApi is: 404 in: e) ifTrue: [false] ifFalse: [e signal]
+    ]
+
+  // --- The plan ---
+
+  /// Saves `text`, which `ItemPlan` has made, and answers `report` with what came of it. A plan in
+  /// the field that isn't just as this task has left it stays, and the plan goes into a comment.
+  save: text :: String to: number :: Integer report: report :: TrackerReport -> TrackerReport =>
+    field := GitLabPlan new: #{
+      #lab => self.lab,
+      #path => self.path,
+      #number => number,
+      #token => self.token
+    }
+    why := field read unwrap match: [
+      {id, before} -> [
+        isOwn := ItemPlan is: before untouchedOf: self.task
+        (isOwn and: [(ItemPlan hashOf: before) =:= (ItemPlan hashOf: text)])
+          ifTrue: [^report leaving: "the field for an agent's plan has this plan already"]
+        (isOwn or: [before trim isEmpty])
+          ifFalse: ["the field for an agent's plan has another one, which stays as it is"]
+          ifTrue: [
+            refused := (field write: text to: id) unwrap
+            refused isNil ifTrue: [^report with: "the plan"]
+            "GitLab didn't save it in the field for an agent's plan: {refused}"
+          ]
+      ] value;
+      _ -> ""
+    ]
+    self comment: text on: number because: why report: report
+
+  comment: text :: String
+      on: number :: Integer
+      because: why :: String
+      report: report :: TrackerReport -> TrackerReport =>
+    notes := "{self project}/issues/{number}/notes"
+    me := ForgeJson at: #("id") in: (self send: #get to: "/user" with: #{})
+    own := self
+      allAt: "{notes}?sort=desc&order_by=created_at"
+      where: [:n :: JsonValue |
+        (ForgeJson at: #("author", "id") in: n) =:= me
+          and: [ItemPlan is: (ForgeJson text: "body" in: n) untouchedOf: self.task]
+      ]
+    more := why isEmpty ifTrue: [""] ifFalse: [", as {why}"]
+    own isEmpty ifTrue: [
+      made := self send: #post to: notes with: #{"body" => text}
+      ^(report with: "a comment with the plan{more}") withComment: (self urlOf: made on: number)
+    ]
+    here := report withComment: (self urlOf: own first on: number)
+    same := (ItemPlan hashOf: (ForgeJson text: "body" in: own first)) =:= (ItemPlan hashOf: text)
+    same ifTrue: [^here leaving: "the comment has this plan already"]
+    id := ForgeJson at: #("id") in: own first
+    self send: #put to: "{notes}/{id}" with: #{"body" => text}
+    here with: "the comment with the plan, which has the new one now{more}"
+
+  urlOf: note :: JsonValue on: number :: Integer -> String =>
+    "{self urlOf: number}#note_{ForgeJson at: #("id") in: note}"
