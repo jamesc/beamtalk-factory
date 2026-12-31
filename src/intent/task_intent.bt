@@ -1,0 +1,305 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TaskIntent — what a task is about in the words of people, as far as its journal has them, and
+/// whether the work has been compared with that. It is a part of `BlueprintWalk`.
+///
+/// Each stage that gives findings has that comparison to make, unless the definition says
+/// `sameIntent: false` there. One is enough for the same work: the next stage is asked again only
+/// once there may be other commits, a person has said something, or the text of an issue is
+/// another.
+///
+/// A stage that says what the task is, or that plans it, lists what the issue leaves open and it
+/// has chosen itself. Those stay open until a person says yes to a question that lists them.
+///
+/// Whether a stage is asked is settled when the task comes to it, so that the form of its result
+/// stays the same as long as its agent works.
+///
+/// ## Examples
+/// ```beamtalk
+/// TaskIntent new decisions isEmpty // => true
+/// ```
+typed Value subclass: TaskIntent
+  /// The oldest first. One is only ever added, as agents name them by number.
+  field: decisions :: List(PersonDecision) = #()
+  /// The text of the question that is open.
+  field: question :: String = ""
+  /// The gate of the definition that asks it, or nil.
+  field: gate :: GateSpec | Nil = nil
+  /// The checksum of each issue as the task read it first, by its name.
+  field: first :: Dictionary(String, String) = #{}
+  /// The same as it was read last.
+  field: now :: Dictionary(String, String) = #{}
+  /// Of the issues when the work was compared last, or nil if it isn't since anything has changed.
+  field: compared :: Dictionary(String, String) | Nil = nil
+  /// Whether the stage that the task is in makes the comparison.
+  field: isAsked :: Boolean = false
+  /// Whether it lists what it assumes, and the foreman compares its result with what was asked for.
+  field: isListing :: Boolean = false
+  /// What was assumed, by the name of the stage that did it last.
+  field: assumed :: Dictionary(String, List(Assumption)) = #{}
+
+  /// `scope` with that comparison at each stage that has it, unless the definition turns it off.
+  /// There is none where nothing is changed.
+  class into: scope :: Scope -> Scope =>
+    changes := scope allStages
+      anySatisfy: [:s :: Stage | s pullRequestCheck notNil or: [(self kindOf: s) =:= #commits]]
+    changes ifTrue: [self defaultsIn: scope] ifFalse: [scope]
+
+  class defaultsIn: scope :: Scope -> Scope =>
+    scope
+      withStages: (scope stages collect: [:s :: Stage |
+        s scope match: [
+          inner :: Scope -> s withScope: (self defaultsIn: inner);
+          _ ->
+            (s sameIntent isNil and: [#(#task, #plan, #findings) includes: (self kindOf: s)])
+              ifTrue: [s withSameIntent: true]
+              ifFalse: [s]
+        ]
+      ]
+      )
+
+  class kindOf: s :: Stage -> ResultKind | Nil =>
+    (ResultWays formOf: s) match: [
+      form :: ResultForm -> form gives;
+      _ -> nil
+    ]
+
+  // --- What has happened ---
+
+  /// `s` is the stage that `event` names, or nil.
+  applying: event :: JournalEvent at: s :: Stage | Nil -> TaskIntent =>
+    d := event data
+    event kind match: [
+      #StageEntered -> self withIsAsked: (self asks: s) |> withIsListing: (self lists: s);
+      #IssuesRead -> self read: event at: s;
+      #GateOpened ->
+        self withQuestion: (self questionIn: event) |> withGate: (self gateIn: d at: s);
+      #GateAnswered ->
+        (self isWord: d)
+          ifTrue: [self said: "{d at: "answer"}" by: event to: self.question]
+          ifFalse: [self];
+      #InstructionGiven -> self said: "{d at: "text"}" by: event to: "";
+      #WentBack -> self said: "{d at: "reason"}" by: event to: "";
+      #DuoStarted -> self withCompared: nil;
+      #StageCompleted -> self completed: s outputs: (d at: "outputs");
+      _ -> self
+    ]
+
+  gateIn: d :: Dictionary(String, JsonValue) at: s :: Stage | Nil -> GateSpec | Nil =>
+    name := d at: "gate" ifAbsent: [nil]
+    s match: [
+      stage :: Stage -> stage gates detect: [:g :: GateSpec | g name =:= name] ifNone: [nil];
+      _ -> nil
+    ]
+
+  /// The service says why it asks about a merge beside the question. A yes is to both.
+  questionIn: event :: JournalEvent -> String =>
+    d := event data
+    prompt := "{d at: "prompt" ifAbsent: [""]}"
+    why := d at: "reason" ifAbsent: [nil]
+    ((MergeQuestion isOwn: event) and: [why notNil]) ifFalse: [^prompt]
+    "{prompt}\n\n{why}"
+
+  /// That the service may push says nothing about what is wanted, and the service says it itself if
+  /// something was merged.
+  isWord: d :: Dictionary(String, JsonValue) -> Boolean =>
+    text := "{d at: "answer" ifAbsent: [""]}"
+    isPush := (d at: "gate" ifAbsent: [nil]) =:= PushQuestion gate
+      and: [PushQuestion approves: text]
+    isOwn := #("merged", "main") anySatisfy: [:key | (d at: key ifAbsent: [false]) =:= true]
+    (isPush or: [isOwn or: [text trim isEmpty]]) not
+
+  said: text :: String by: event :: JournalEvent to: question :: String -> TaskIntent =>
+    // An empty reason for going back decides nothing, but what was compared doesn't count any more.
+    text trim isEmpty ifTrue: [^self withCompared: nil]
+    one := PersonDecision new: #{
+      #event => event eventId,
+      #who => "{event data at: "who" ifAbsent: [""]}",
+      #question => question,
+      #text => text
+    }
+    // A plain yes wants nothing else than what is there.
+    plain := one withIsPlainYes: (self isYes: text)
+    here := self withDecisions: (self.decisions add: plain)
+    (question isNotEmpty and: [plain isPlainYes]) ifFalse: [^here withCompared: nil]
+    // As long as others have to say yes too, they have to see the list as well.
+    isOver := (event data at: "open" ifAbsent: [false]) =/= true
+    listed := self assumedText
+    (isOver and: [listed isNotEmpty and: [question includesSubstring: listed]])
+      ifTrue: [here agreed]
+      ifFalse: [here]
+
+  /// Also one of the buttons of an approval, such as that of the service.
+  isYes: text :: String -> Boolean =>
+    (PushQuestion approves: text) or: [
+      self.gate match: [
+        g :: GateSpec -> g approvals notNil and: [Approvals isYes: text at: g];
+        _ -> false
+      ]
+    ]
+
+  /// A person has said yes to all that was assumed.
+  agreed -> TaskIntent =>
+    self withAssumed: (self.assumed keys
+      inject: self.assumed
+      into: [:all :stage :: String |
+        all at: stage put: ((all at: stage) collect: [:a :: Assumption | a withIsSettled: true])
+      ]
+    )
+
+  /// Whether the agent of `s` lists what it assumes.
+  lists: s :: Stage | Nil -> Boolean =>
+    s match: [
+      stage :: Stage ->
+        stage sameIntent =:= true and: [#(#task, #plan) includes: (TaskIntent kindOf: stage)];
+      _ -> false
+    ]
+
+  asks: s :: Stage | Nil -> Boolean =>
+    s match: [
+      stage :: Stage ->
+        stage sameIntent =:= true and: [
+          (TaskIntent kindOf: stage) =:= #findings
+            and: [self.compared isNil or: [self.compared =/= self.now]]
+        ];
+      _ -> false
+    ]
+
+  /// This comes before the agent of `s` gets its first prompt. An issue that could not be read has
+  /// no checksum, and says nothing about whether the text is another.
+  read: event :: JournalEvent at: s :: Stage | Nil -> TaskIntent =>
+    sums := (KnownIssue allIn: event before: #()) reject: [:k :: KnownIssue | k sum isEmpty]
+    now := sums inject: self.now into: [:all :k :: KnownIssue | all at: k key put: k sum]
+    first := sums
+      inject: self.first
+      into: [:all :k :: KnownIssue |
+        (all includesKey: k key) ifTrue: [all] ifFalse: [all at: k key put: k sum]
+      ]
+    here := self withNow: now |> withFirst: first
+    here withIsAsked: (self.isAsked or: [here asks: s])
+
+  completed: s :: Stage | Nil outputs: outputs :: Dynamic -> TaskIntent =>
+    kind := s match: [
+      stage :: Stage -> TaskIntent kindOf: stage;
+      _ -> nil
+    ]
+    kind =:= #commits ifTrue: [^self withCompared: nil]
+    has := outputs match: [
+      o :: Dictionary -> o includesKey: "intent";
+      _ -> false
+    ]
+    has ifTrue: [^self withCompared: self.now]
+    {s, outputs} match: [
+      {stage :: Stage, o :: Dictionary} ->
+        (o includesKey: "assumptions")
+          ifTrue: [self withAssumed: (self.assumed at: stage name put: (AssumptionsForm new in: o))]
+          ifFalse: [self];
+      _ -> self
+    ]
+
+  // --- What was assumed ---
+  allAssumed -> List(Assumption) =>
+    (self.assumed keys asList sort) flatMap: [:stage :: String | self.assumed at: stage]
+
+  /// What decides what is built, and no person has said yes to.
+  unsettled -> List(Assumption) =>
+    self allAssumed select: [:a :: Assumption | a isUnsettled]
+
+  /// Why a person has to be asked before the merge, or "".
+  mergeProblem -> String =>
+    open := self unsettled
+    open isEmpty ifTrue: [^""]
+    count := open size =:= 1 ifTrue: ["one thing"] ifFalse: ["{open size} things"]
+    "agents have assumed {count} that the issue leaves open and that decides what is built, and nobody has said yes to it"
+
+  /// What a person has to know first when they are asked, or "": what was assumed since they said
+  /// yes last. What decides what is built comes before the rest.
+  assumedText -> String =>
+    open := self allAssumed reject: [:a :: Assumption | a isSettled]
+    open isEmpty ifTrue: [^""]
+    first := open select: [:a :: Assumption | a decides]
+    rest := open reject: [:a :: Assumption | a decides]
+    lines := (first ++ rest) collect: [:a :: Assumption | "- {a text}"]
+    "{Assumption title}:\n\n{lines join: "\n"}"
+
+  /// The same for a reviewer, with what a person has said yes to.
+  assumedView -> List(String) =>
+    all := self allAssumed
+    all isEmpty ifTrue: [^#()]
+    part := [:title :: String :list :: List(Assumption) |
+      list isEmpty
+        ifTrue: [""]
+        ifFalse: [
+          "{title}\n\n{QuotedText of: ((list collect: [:a :: Assumption | "- {a text}"]) join: "\n")}"
+        ]
+    ]
+    #(
+      BlueprintPrompt paragraphs: #(
+        "# What agents have assumed, as the issue leaves it open",
+        (part
+          value: "No person has said yes to this:"
+          value: (all reject: [:a :: Assumption | a isSettled])
+        ),
+        (part
+          value: "A person has said yes to this:"
+          value: (all select: [:a :: Assumption | a isSettled])
+        )
+      )
+    )
+
+  // --- For the agents ---
+
+  /// The form for the stage that the task is in, or nil if it isn't asked.
+  form -> IntentForm | Nil =>
+    self.isAsked ifTrue: [self formHere] ifFalse: [nil]
+
+  /// The same for the foreman who compares what the stage lists, or nil if it doesn't.
+  foremanForm -> IntentForm | Nil =>
+    self.isListing ifTrue: [self formHere] ifFalse: [nil]
+
+  formHere -> IntentForm =>
+    IntentForm new: #{
+      #decisions => self.decisions size,
+      #plain => (self numbersOf: [:d :: PersonDecision | d isPlainYes]),
+      #hasChanged => self changed isNotEmpty,
+      #hasAssumed => self allAssumed isNotEmpty
+    }
+
+  numbersOf: test :: Block(PersonDecision, Boolean) -> List(Integer) =>
+    (1 to: self.decisions size) asList select: [:i :: Integer | test value: (self.decisions at: i)]
+
+  /// The last thing that a person said is what is right, and not what the task or the plan says.
+  settled -> TaskIntent =>
+    self.decisions isEmpty ifTrue: [^self]
+    self withDecisions: (self.decisions take: self.decisions size - 1)
+      ++ #(self.decisions last withIsRight: true)
+
+  /// All of that, for whoever works on the task after it.
+  rightView -> String =>
+    numbers := self numbersOf: [:d :: PersonDecision | d isRight]
+    BlueprintPrompt settled: (numbers collect: [:i :: Integer | (self.decisions at: i) view: i])
+
+  /// The names of the issues whose text is another than when the task read it first.
+  changed -> List(String) =>
+    (self.now keys asList sort)
+      select: [:key :: String | (self.first at: key ifAbsent: [nil]) =/= (self.now at: key)]
+
+  /// What stands before the issue, and `view` after it.
+  heading -> String =>
+    changed := self changed
+    more := changed isEmpty
+      ifTrue: [""]
+      ifFalse: [
+        " The text or the comments of {changed join: ", "} have changed since the task began. What counts is how they are now. Say in `wants` that they have changed. No person has decided yet that the task follows that."
+      ]
+    "# What was asked for, in the words of people\n\nThis comes first, since all that agents have made of it stands below. The form of your answer at the end says what to do with it.{more}"
+
+  /// The decisions by number, or nothing if there are none.
+  view -> List(String) =>
+    self.decisions isEmpty ifTrue: [^#()]
+    all := (1 to: self.decisions size) asList
+      collect: [:i :: Integer | (self.decisions at: i) view: i]
+    #(
+      "# What people decided since then, by number\n\nThe oldest first. They stand above the issue and the text of the task where they differ."
+    ) ++ all

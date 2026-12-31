@@ -15,7 +15,7 @@ type JournalKind =
   | #QuestionAsked | #QuestionPassedOn | #QuestionAnswered | #StopAsked | #StopEnded | #WentBack
   | #TokensAllowed | #DependencyFound | #TaskStarted | #DuoAsked | #DuoStarted | #MissionCreated
   | #MissionTaskStarted | #MissionTaskEnded | #MissionStepAsked | #MissionAsked | #MissionAnswered
-  | #MissionPaused | #MissionResumed | #MissionCancelling | EndKind
+  | #MissionPaused | #MissionResumed | #MissionCancelling | #FindingsCompared | EndKind
 
 /// One record in a task's journal.
 ///
@@ -170,10 +170,15 @@ typed Value subclass: JournalEvent
   /// - 44: tasks whose blueprint says which status their issue has in a stage, see `BlueprintCodec
   ///   hasStatus:`, and `StatusSet`. An older build would not set it, and doesn't know that
   ///   record.
+  /// - 45: tasks whose blueprint has stages that say whether what was built is what was asked for,
+  ///   see `TaskIntent`. An older build would go on with a difference that only a person can
+  ///   settle.
+  /// - 46: `FindingsCompared` and the question about it. An older build would hand over what a
+  ///   person has decided not to build.
   ///
-  /// A file has the format of its first record. Only records that need a newer one have that,
-  /// so a file can have some of format 6 to 15, 23, 26 to 28, 30 to 36 and 38 to 44 among others.
-  class currentVersion -> Integer => 44
+  /// A file has the format of its first record. Only records that need a newer one have that, so a
+  /// file can have some of format 6 to 15, 23, 26 to 28, 30 to 36, 38 to 44 and 46 among others.
+  class currentVersion -> Integer => 46
 
   /// Required `data` keys for each event kind.
   class schema -> Dictionary(JournalKind, List(String)) =>
@@ -188,6 +193,7 @@ typed Value subclass: JournalEvent
       #CheckEnded => #("stage", "run", "directory", "result"),
       #EntryChecksSkipped => #("stage", "why"),
       #ResultChecked => #("stage", "by", "decision", "reason"),
+      #FindingsCompared => #("stage", "entries", "why"),
       #IssuesRead => #("stage", "attempt", "issues"),
       #IssueNoted => #("issues"),
       #ItemWritten => #("stage", "what", "item", "issue"),
@@ -466,6 +472,16 @@ typed Value subclass: JournalEvent
       kind: #ResultChecked
       data: (#{"stage" => stage, "by" => by, "decision" => decision, "reason" => reason} merge: more
       )
+
+  /// What the foreman says about what a review of the pull request asks for, see `Corrections`.
+  /// Without `entries` its answer was no use, and `why` says that.
+  class findingsCompared: stage :: String
+      entries: entries :: List(Dictionary)
+      why: why :: String
+      more: more :: Dictionary -> JournalEvent =>
+    self
+      kind: #FindingsCompared
+      data: (#{"stage" => stage, "entries" => entries, "why" => why} merge: more)
 
   /// What the service read in the issues of the task for the agent of `stage`; see `KnownIssue`.
   class issuesRead: stage :: String
@@ -751,6 +767,7 @@ typed Value subclass: JournalEvent
       #WentBack -> 9;
       #EntryChecksSkipped -> 10;
       #ResultChecked -> 12;
+      #FindingsCompared -> 46;
       #IssuesRead -> 12;
       #ImagesChosen -> 11;
       #TokensAllowed -> 13;
@@ -768,9 +785,13 @@ typed Value subclass: JournalEvent
       #StatusSet -> 44;
       #GateAnswered -> (data includesKey: "heard") ifTrue: [38] ifFalse: [1];
       #GateOpened ->
-        (data includesKey: "duo")
-          ifTrue: [42]
-          ifFalse: [(data includesKey: "ownMerge") ifTrue: [28] ifFalse: [1]];
+        (data includesKey: "findings")
+          ifTrue: [46]
+          ifFalse: [
+            (data includesKey: "duo")
+              ifTrue: [42]
+              ifFalse: [(data includesKey: "ownMerge") ifTrue: [28] ifFalse: [1]]
+          ];
       #DuoAsked -> (data includesKey: "session") ifTrue: [41] ifFalse: [40];
       #DuoStarted -> 40;
       #StageCompleted ->
@@ -791,6 +812,7 @@ typed Value subclass: JournalEvent
     (data includesKey: "part") ifTrue: [^34]
     (data includesKey: "waits") ifTrue: [^30]
     blueprint := data at: "blueprint" ifAbsent: [^1]
+    (BlueprintCodec hasIntent: blueprint) ifTrue: [^45]
     (BlueprintCodec hasStatus: blueprint) ifTrue: [^44]
     ((BlueprintCodec hasPoints: blueprint) or: [data includesKey: "tests"]) ifTrue: [^37]
     (BlueprintCodec hasReviewers: blueprint) ifTrue: [^36]
@@ -965,12 +987,24 @@ typed Value subclass: JournalEvent
   isAboutResult -> Boolean =>
     (self.data at: "result" ifAbsent: [false]) =:= true
 
+  /// This `GateOpened` for the question about what a review asks for; see `Corrections`.
+  aboutFindings -> JournalEvent =>
+    (self withData: (self.data at: "findings" put: true)) withVersion: (self.version max: 46)
+
+  isAboutFindings -> Boolean =>
+    (self.data at: "findings" ifAbsent: [false]) =:= true
+
   /// This `GateOpened` for the question whether to create a work item; see `ItemWrites`.
   aboutItem -> JournalEvent =>
     (self withData: (self.data at: "createsItem" put: true)) withVersion: (self.version max: 39)
 
   isAboutItem -> Boolean =>
     (self.data at: "createsItem" ifAbsent: [false]) =:= true
+
+  /// This `DuoStarted` for a session that GitLab has not linked to the work item, and why. With ""
+  /// nothing is missing.
+  unlinked: why :: String -> JournalEvent =>
+    why isEmpty ifTrue: [self] ifFalse: [self withData: (self.data at: "unlinked" put: why)]
 
   /// This `DuoAsked` for the answer to a question of the session, and `DuoStarted` for one that no
   /// longer waited for it, so nothing was sent.
@@ -1065,6 +1099,10 @@ typed Value subclass: JournalEvent
     origin isNil
       ifTrue: [self]
       ifFalse: [self withData: (self.data at: "origin" put: origin asRecord)]
+
+  /// This `TaskCreated` with that the main branch was red when it was started. Not a required key.
+  onRedMain: isRed :: Boolean -> JournalEvent =>
+    isRed ifTrue: [self withData: (self.data at: "mainIsRed" put: true)] ifFalse: [self]
 
   /// This `TaskCreated`, `TaskCancelled` or `DependencyFound` with who asked for it.
   /// Not required keys: older builds read the record all the same.

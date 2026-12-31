@@ -1,0 +1,109 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+TestCase subclass: ReadyPlaceTest
+
+  repository: forge name: name =>
+    RepositorySpec new: #{#owner => "acme", #name => name, #codeForge => forge}
+
+  automation: name label: label from: provider =>
+    trigger := TriggerSpec new: #{
+      #provider => provider,
+      #event => "issue_labeled",
+      #filter => #{"labels" => #{"in" => #(label)}}
+    }
+    Automation new: #{#name => name, #triggers => #(trigger)}
+
+  factory =>
+    Factory new: #{
+      #repositories => #(
+        self repository: "github" name: "app",
+        self repository: "gitlab.example.com" name: "site",
+        self repository: "github" name: "other",
+        self repository: "github" name: "app"
+      ),
+      #automations => #(
+        self automation: "a" label: "go" from: "gitlab",
+        self automation: "b" label: "not-allowed" from: "gitlab",
+        self automation: "c" label: "start" from: "linear"
+      )
+    }
+
+  settings: permissions =>
+    FactorySettings new: #{#root => "/r", #data => "/d", #permissions => permissions}
+
+  allowed =>
+    labels := AutomationPermission new: #{#labels => LabelPermission new}
+    rule := LabelRule groupNamed: "state"
+    AgentPermissions new: #{
+      #codeForges => #{"gitlab.example.com" => "https://gitlab.example.com/git"},
+      #automations => #{"a" => labels, "b" => AutomationPermission new, "c" => labels},
+      #tracker => (TrackerPermission token: "LINEAR_KEY" team: "ENG"
+        |> withAssignee: "bot@example.com"
+      ),
+      #items => #{
+        "Acme/App" => (ItemPermission new: #{#token => "HUB_KEY"}),
+        "gitlab.example.com:acme/site" => (ItemPermission new: #{
+          #token => "LAB_KEY",
+          #confidential => true,
+          #tracker => (TrackerPermission token: "LAB_KEY" team: "gitlab.example.com:acme/site"
+            |> withLabels: #{"status" => rule}
+          )
+        }
+        )
+      }
+    }
+
+  testTheOnesThatTheOperatorAllows =>
+    places := ReadyPlace allOf: self factory with: (self settings: self allowed)
+    self
+      assert: (places collect: [:p | {p name, p title, p item, p token}])
+      equals: #(
+        {"ENG", "Linear", "issue", "LINEAR_KEY"},
+        {"acme/app", "GitHub", "issue", "HUB_KEY"},
+        {"gitlab.example.com:acme/site", "GitLab", "work item", "LAB_KEY"}
+      )
+    #(linear, hub, lab) := places collect: [:p | p query]
+    self
+      assert: {linear starting, linear person}
+      equals: {#("start"), "bot@example.com"}
+    self
+      assert: hub
+      equals: ReadyQuery new
+    self
+      assert: {lab starting, lab confidential, lab statusRule name}
+      equals: {#("go"), true, "state"}
+
+  testWithoutATrackerThereIsNone =>
+    places := ReadyPlace allOf: self factory with: (self settings: AgentPermissions new)
+    self assert: places equals: #()
+
+  place =>
+    (ReadyPlace allOf: self factory with: (self settings: self allowed)) first
+
+  testWhenItIsReadAgain =>
+    place := self place
+    self assert: (place isDueAt: 0)
+    read := place read: #(OpenIssue new) url: "u" at: 1000
+    self deny: (read isDueAt: 1000 + ReadyPlace everyMs - 1)
+    self assert: (read isDueAt: 1000 + ReadyPlace everyMs)
+    // A clock that was set back far.
+    self assert: (read isDueAt: 1000 - ReadyPlace mostPauseMs)
+    self assert: (place after: read) equals: read
+    self assert: (place after: nil) equals: place
+    other := place withQuery: (ReadyQuery new: #{#label => "x"})
+    self assert: (other after: read) equals: other
+
+  testAFailureKeepsTheLastOnes =>
+    read := self place read: #(OpenIssue new) url: "u" at: 1000
+    failed := read failed: "no" at: 2000
+    self assert: {failed issues size, failed trouble, failed readAt} equals: {1, "no", 1000}
+    self assert: failed nextAt equals: 2000 + ReadyPlace everyMs
+    again := failed failed: "no" at: 2000
+    self assert: again nextAt equals: 2000 + (2 * ReadyPlace everyMs)
+    slow := read failed: (HostPause tell: "wait" for: 900000) at: 2000
+    self assert: slow nextAt equals: 902000
+    last := (1 to: 30) inject: read into: [:p :_ | p failed: "no" at: 2000]
+    self assert: last nextAt equals: 2000 + ReadyPlace mostPauseMs
+    good := last read: #() url: "u" at: 3000
+    self assert: {good trouble, good failures} equals: {nil, 0}

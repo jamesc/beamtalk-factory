@@ -1,0 +1,98 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `status` and `updateIssue` in a whole task about an issue on GitHub, with a server that stands
+/// in for it.
+GitHubServerCase subclass: GitHubFieldsTaskTest
+  field: book = nil
+  field: holder = nil
+
+  class variable => "FACTORY_TEST_HUB_STAGES_KEY"
+
+  table => #factoryGitHubFieldsTaskSeen
+
+  setUp =>
+    System setEnv: self class variable value: self class token
+    self.book := HubFieldBook spawn
+    self.book status: "Backlog"
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.book stop
+    self
+
+  yaml =>
+    (TaskFixture factoryYaml replaceAll: "    name: app\n" with: "    name: shop\n")
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: look}", "  stages:", "    look:",
+        "      worker: helper", "      prompt: Look at it.", "      to:", "        - stage: code",
+        "          when: It is clear.",
+        "          x-willow: \{result: clear, updateIssue: status-and-labels}",
+        "      x-willow: \{checkAs: task, status: Todo}", "    code:", "      worker: helper",
+        "      prompt: Do it.", "      to:",
+        "        - \{stage: end, when: It is done., x-willow: \{result: done}}",
+        "      x-willow: \{checkAs: text, status: In review}"
+      )
+      )
+
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "larger task: `look`") ifTrue: [
+      issue := "\{""issue"": ""#12"", ""seenLabels"": [""old""], ""addLabels"": [""bug""], ""removeLabels"": [""old""]}"
+      ^{
+        #says,
+        "Seen.\n```issue\n{issue}\n```\n```json\n\{""verdict"": ""clear"", ""task"": ""An export.""}\n```"
+      }
+    ]
+    (has value: "larger task: `code`")
+      ifTrue: [^{#says, "Done.\n```json\n\{""verdict"": ""done""}\n```"}]
+    {#says, "\{""points"": [\{""what"": ""It"", ""holds"": ""yes""}], ""decision"": ""accept""}"}
+
+  tweak: s at: hub =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    TaskFixture write: "claude-code" in: s root; write: "stub" of: "helper" in: s root
+    variable := self class variable
+    entry := ItemPermission new: #{
+      #token => variable,
+      #create => #off,
+      #plan => false,
+      #tracker => (TrackerPermission token: variable team: "acme/shop")
+    }
+    s withForge: hub
+      |> withTrackerWaits: #(1)
+      |> withRegistry: (s registry register: "claude-code" class: RunStubBackend)
+      |> withPermissions: (s permissions withItems: #{"acme/shop" => entry})
+
+  testStagesAndAProposalChangeTheIssue =>
+    self
+      with: (HubFieldBook pagesOf: self.book)
+      ask: [:hub |
+        fx := TaskFixture
+          sessions: #(#{#answers => [:p | self answerTo: p], #resumes => true, #repeats => true})
+          tweak: [:s | self tweak: s at: hub]
+          writer: nil
+        self.holder keep: fx
+        fx loaded
+        id := fx start: "Work on acme/shop#12."
+        fx awaitClosed: id
+        self
+          assert: (fx kinds: id) last
+          equals: #TaskCompleted
+        self
+          assert: {self.book status, self.book labels}
+          equals: {"In review", #("bug")}
+        self
+          assert: self.book writes
+          equals: #(#{"status" => "Todo"}, "labels bug", "without old", #{"status" => "In review"})
+        look := fx director prompts detect: [:p | p includesSubstring: "larger task: `look`"]
+        #("Export as CSV", "Labels: old", "This task names `github.com:acme/shop#12` on GitHub")
+          do: [:text |
+            (look includesSubstring: text) ifFalse: [self fail: "'{text}' is not in: {look}"]
+          ]
+        all := (fx journal events: id) printString
+        self assert: ((look ++ all) includesSubstring: self class token) equals: false
+      ]

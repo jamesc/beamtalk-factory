@@ -1,0 +1,144 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubReady — the open issues of a repository on GitHub that could be started next. It only
+/// reads.
+///
+/// The priority is the field `Priority` that an organization can have, or else a label such as `P1`
+/// or `priority: high`.
+typed Value subclass: GitHubReady
+  field: hub :: GitHub
+  /// Such as `acme/app`.
+  field: path :: String
+
+  /// So many pages of 100 are read, the newest first.
+  class mostPages -> Integer => 3
+
+  /// The statuses of GitHub's own with which somebody works on it, or has yet to finish the text.
+  class busy -> List(String) => #("draft", "in progress", "in review")
+
+  title -> String => "GitHub"
+
+  item -> String => "issue"
+
+  api -> ForgeApi => ForgeApi gitHub: self.hub api
+
+  read: query :: ReadyQuery
+      token: token :: String -> Result(Tuple(List(OpenIssue), String), Exception) =>
+    [
+      me := self accountOf: token
+      found := self listedBy: query token: token
+        |> flatMap: [:d :: JsonValue | self from: d for: query as: me]
+      wanted := (query among: found) select: [:i :: OpenIssue |
+        query status notNil or: [(GitHubReady busy includes: i status lowercase) not]
+      ]
+      // All that a look could tell is known already.
+      fit := wanted select: [:i :: OpenIssue | query hasStatus: i] |> take: ReadyQuery most
+      Result ok: {self withPulls: fit token: token, "https://github.com/{self.path}/issues"}
+    ] on: Error do: [:e | Result error: e]
+
+  /// "" for a token that isn't that of an account, such as one of an app.
+  accountOf: token :: String -> String =>
+    (self api ask: #get path: "/user" body: "" token: token) match: [
+      Result ok: d -> ForgeJson text: "login" in: d;
+      Result error: e ->
+        ((ForgeApi is: 403 in: e) or: [ForgeApi is: 404 in: e]) ifTrue: [""] ifFalse: [e signal]
+    ]
+
+  /// The newest, and those with a label that starts tasks.
+  listedBy: query :: ReadyQuery token: token :: String -> List(JsonValue) =>
+    label := query label
+    needed := label isNil ifTrue: [#()] ifFalse: [#(label)]
+    found := self labelled: needed pages: GitHubReady mostPages token: token
+    (query starting take: ReadyQuery mostLabels)
+      inject: found
+      into: [:all :: List(JsonValue) :l :: String |
+        all ++ (self labelled: (needed add: l) pages: 1 token: token)
+      ]
+
+  labelled: labels :: List(String)
+      pages: most :: Integer
+      token: token :: String -> List(JsonValue) =>
+    names := (labels collect: [:l :: String | l urlEncoded]) join: ","
+    only := names isEmpty ifTrue: [""] ifFalse: ["&labels={names}"]
+    list := "/repos/{self.path}/issues?state=open&sort=created&direction=desc{only}"
+    ReadyPages of: list by: self api most: most token: token
+
+  /// None for a pull request, which GitHub lists among the issues.
+  from: d :: JsonValue for: query :: ReadyQuery as: me :: String -> List(OpenIssue) =>
+    (ForgeJson at: #("pull_request") in: d) isNil ifFalse: [^#()]
+    {number, title, at} := d match: [
+      #{"number" => number :: Integer, "title" => title :: String, "created_at" => at :: String} ->
+        {number, title, at};
+      _ -> self api unreadable unwrap
+    ]
+    labels := (ForgeJson listAt: #("labels") in: d)
+      collect: [:l :: JsonValue | ForgeJson text: "name" in: l]
+    people := (ForgeJson listAt: #("assignees") in: d)
+      collect: [:p :: JsonValue | ForgeJson text: "login" in: p]
+    type := ForgeJson text: "name" in: (ForgeJson at: #("type") in: d)
+    #(
+      OpenIssue new: #{
+        #name => (RepositoryName on: "github.com" path: "{self.path}#{number}"),
+        #url => "https://github.com/{self.path}/issues/{number}",
+        #title => title,
+        #type => (type isEmpty ifTrue: [LabelWords typeIn: labels] ifFalse: [type lowercase]),
+        #createdAt => (ReadyPages msOf: at),
+        #priority => (self priorityIn: d labels: labels),
+        #labels => labels,
+        #status => (ForgeJson text: "name" in: (ForgeJson at: #("status") in: d)),
+        #isBlocked => (self isBlocked: d),
+        #isOthers => (people isNotEmpty and: [
+          (people anySatisfy: [:p :: String |
+            (me isNotEmpty and: [p lowercase =:= me lowercase]) or: [query isPerson: p]
+          ]
+          ) not
+        ]
+        )
+      }
+    )
+
+  isBlocked: d :: JsonValue -> Boolean =>
+    (ForgeJson at: #("issue_dependencies_summary", "blocked_by") in: d) match: [
+      n :: Integer -> n > 0;
+      _ -> false
+    ]
+
+  priorityIn: d :: JsonValue labels: labels :: List(String) -> Integer =>
+    field := (ForgeJson listAt: #("issue_field_values") in: d)
+      detect: [:f :: JsonValue | GitHubPriority isIt: (ForgeJson text: "issue_field_name" in: f)]
+      ifNone: [nil]
+    name := ForgeJson text: "name" in: (ForgeJson at: #("single_select_option") in: field)
+    name isEmpty ifTrue: [LabelWords priorityIn: labels] ifFalse: [LabelWords priorityNamed: name]
+
+  /// Only GraphQL tells which pull request would close an issue. If a token may not ask that, none
+  /// is shown.
+  withPulls: issues :: List(OpenIssue) token: token :: String -> List(OpenIssue) =>
+    issues isEmpty ifTrue: [^issues]
+    #[owner, name] := (self.path split: "/") asArray
+    each := issues collect: [:i :: OpenIssue |
+      number := i shortName drop: 1
+      "i{number}: issue(number: {number}) \{ closedByPullRequestsReferences(first: 5) \{ nodes \{ url state } } }"
+    ]
+    asked := self api
+      query: "query($owner: String!, $name: String!) \{ repository(owner: $owner, name: $name) \{ {each join: " "} } }"
+      with: #{"owner" => owner, "name" => name}
+      token: token
+    data := asked match: [
+      Result ok: found -> found;
+      Result error: e -> e kind =:= #argument_error ifTrue: [^issues] ifFalse: [e signal]
+    ]
+    issues collect: [:i :: OpenIssue |
+      key := "i{i shortName drop: 1}"
+      nodes := ForgeJson
+        listAt: #("repository", key, "closedByPullRequestsReferences", "nodes")
+        in: data
+      open := nodes select: [:p :: JsonValue | (ForgeJson text: "state" in: p) =:= "OPEN"]
+        |> collect: [:p :: JsonValue | ForgeJson text: "url" in: p]
+      i withPull: (open
+        detect: [:url :: String |
+          url matchesRegex: "^https://github\\.com/[^/\\s]+/[^/\\s]+/pull/[0-9]+\\z"
+        ]
+        ifNone: [nil]
+      )
+    ]

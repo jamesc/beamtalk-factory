@@ -456,6 +456,19 @@ typed Server subclass: Task
     event := self.creating
     event isNil ifTrue: [self.position origin] ifFalse: [TaskOrigin in: event data]
 
+  /// Whether it waits on while the main branch has the same failures as its pull request. One that
+  /// was started when that was red already may be there to mend it, and would wait for itself.
+  heedsMain -> Boolean =>
+    event := self.creating
+    isOnRed := event isNil
+      ifTrue: [self.position isOnRedMain]
+      ifFalse: [(event data at: "mainIsRed" ifAbsent: [false]) =:= true]
+    mends := self origin match: [
+      from :: TaskOrigin -> from mendsMain;
+      _ -> false
+    ]
+    self.settings pausesOnRedMain and: [isOnRed not and: [mends not]]
+
   /// Its factory as the records have it, or nil. As `number`.
   factory -> String | Nil =>
     event := self.creating
@@ -732,7 +745,7 @@ typed Server subclass: Task
     (walk notNil and: [walk isAtStop]) ifFalse: [^nil]
     // Not without a check: it also forgets the activity, which has the tokens of a turn.
     work := self work
-    (work notNil and: [#(#check, #result) includes: work kind]) ifTrue: [self stopWork]
+    (work notNil and: [#(#check, #result, #findings) includes: work kind]) ifTrue: [self stopWork]
     self stopPull
     (self.run isNil or: [self.asked isNil or: [self isCutting]]) ifTrue: [^nil]
     self.pausing := true
@@ -1550,7 +1563,7 @@ typed Server subclass: Task
     whole := event refused: self.refused
     self.refused := RefusedCalls new
     (asked isNil or: [self isBlueprint not]) ifTrue: [^self write: whole plain]
-    fault := self formFaultIn: whole asked: "{asked purpose}"
+    fault := self formFaultIn: whole asked: asked purpose asString
     self write: ((whole asked: asked purpose stage: asked stage) formed: fault)
 
   /// See `BlueprintWalk formFaultOf:text:`.
@@ -1688,6 +1701,7 @@ typed Server subclass: Task
       #item -> self itemEnded: answer;
       #status -> self statusEnded: answer;
       #result -> self resultChecked: answer;
+      #findings -> self findingsCompared: answer;
       // One after a merge of the service's own is a `#check` too.
       #check ->
         (self pullUpdate notNil and: [self pullUpdate step =:= #check])
@@ -1711,8 +1725,9 @@ typed Server subclass: Task
     work isNil ifTrue: [^nil]
     work call cancel
     work job match: [
-      // It has a run to end.
+      // Each of the two has a run to end.
       job :: ResultJob -> [job giveUp!] value;
+      job :: FindingsJob -> [job giveUp!] value;
       job -> job kill
     ]
     nil
@@ -2491,6 +2506,7 @@ typed Server subclass: Task
       x :: SetStatus -> self setStatus: x;
       x :: StartTask -> self startTask: x;
       x :: ChooseWay -> self chooseWay: x;
+      x :: CompareFindings -> self compareFindings: x;
       x :: HoldTask -> self hold: x
     ]
     nil
@@ -2590,7 +2606,7 @@ typed Server subclass: Task
   isTracker: worker :: String -> Boolean =>
     current := self definitionNow
     current isNil ifTrue: [^false]
-    (TrackerStep isOwn: worker in: current) ifTrue: [^true]
+    (TrackerStep isUnlisted: worker in: current) ifTrue: [^true]
     found := current worker: worker
     found notNil and: [TrackerStep isHarness: found settings harness]
 
@@ -2941,7 +2957,7 @@ typed Server subclass: Task
     self.leaving isNil ifFalse: [^nil]
     found isError ifTrue: [^self waitFor: found error]
     {plan, points, planned, skipped} := self.walk match: [
-      walk :: BlueprintWalk -> {walk comment, walk points, walk planned, walk skipped};
+      walk :: BlueprintWalk -> {walk comment, walk points, walk planned, walk skippedAtPush};
       _ -> {nil, nil, #(), #()}
     ]
     rules := PushRules for: self automation in: self.settings permissions
@@ -3224,7 +3240,7 @@ typed Server subclass: Task
   askDuoBy: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
     self isDuoKeptOut ifTrue: [^nil]
     mark := self nextDuoMark
-    goal := walk duoGoal: mark
+    goal := walk duoGoal: mark in: step project
     goal isNil ifTrue: [
       ^self
         holdFor: "GitLab Duo only gets a plan that a person has approved, and the last answer in this task was no yes to one"
@@ -3248,7 +3264,11 @@ typed Server subclass: Task
     isAnswer := round say isNotEmpty
     goal := isAnswer
       ifTrue: [round say]
-      ifFalse: [round told > 0 ifTrue: [walk duoMessage] ifFalse: [walk duoGoal: round mark]]
+      ifFalse: [
+        round told > 0
+          ifTrue: [walk duoMessage]
+          ifFalse: [walk duoGoal: round mark in: step project]
+      ]
     goal isNil ifTrue: [^nil]
     self.waitingFor := nil
     // From here on nobody knows it for sure.
@@ -3256,7 +3276,9 @@ typed Server subclass: Task
     self.duoStarts := true
     self.duoIsBusy := false
     job := DuoJob spawn
-    known := step withBefore: walk duoPull |> withIsAnswer: isAnswer
+    known := step withBefore: walk duoPull
+      |> withIsAnswer: isAnswer
+      |> withItem: (walk itemIn: step project)
     round told > 0 ifTrue: [
       ^self
         begin: #duo
@@ -3350,7 +3372,8 @@ typed Server subclass: Task
       #done -> [
         self.duoSince := 0
         page := self duoPageOf: reply number or: round page
-        self write: (JournalEvent duoStarted: stage session: reply number page: page)
+        begun := JournalEvent duoStarted: stage session: reply number page: page
+        self write: (begun unlinked: reply unlinked)
       ] value;
       #later -> [
         self.duoMark := round mark
@@ -3992,6 +4015,80 @@ typed Server subclass: Task
     ]
     nil
 
+  // --- What a review asks for ---
+
+  /// Has the foreman compare it with the issue and the plan. As with the result of a stage, no
+  /// agent of the task works meanwhile, and one that was cut off is done again.
+  compareFindings: x :: CompareFindings -> Nil =>
+    self endRun ifFalse: [^nil]
+    self hasTokensLeft ifFalse: [^nil]
+    current := self definitionNow
+    current isNil ifTrue: [^self waitFor: "no definition has loaded from {self.settings root}"]
+    made := ForemanRun
+      of: x foreman
+      in: current
+      task: self.taskId
+      runId: "{x stage}-{x attempt}-findings-{self.position lastEventId}"
+      settings: self.settings
+    made isError ifTrue: [^self waitFor: made error]
+    spec := self boxed: made unwrap reaching: #(x foreman)
+    (self holdForNeeds: (RunNeeds missingFor: spec in: self.settings registry)) ifTrue: [^nil]
+    (self hasContainersFor: x foreman) ifFalse: [^nil]
+    self.waitingFor := nil
+    (self hasSlotFor: spec harnessType) ifFalse: [^nil]
+    // The next run asks anew.
+    self.slotFor := ""
+    self.imagesReady := #{}
+    job := FindingsJob spawn
+    self
+      begin: #findings
+      job: job
+      call: ((self ask: job then: #findingsCompared:)
+        compare: x prompt
+        about: x stage
+        with: spec
+        in: self.settings
+        for: self
+      )
+
+  findingsCompared: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
+    asked := self.walk match: [
+      walk :: BlueprintWalk ->
+        walk corrections step =:= #compare ifTrue: [walk compareFindings] ifFalse: [nil];
+      _ -> nil
+    ]
+    asked isNil ifTrue: [^self pump]
+    answer match: [
+      Result ok: {#said, text, more} -> [
+        self.checkFailures := 0
+        self.busyRuns := 0
+        // The foreman has answered, so somebody is signed in.
+        self noteModel
+        said := asked read: "{text}"
+        self
+          write: (said match: [
+            Result ok: entries ->
+              asked eventWith: entries why: "each of {entries size} has its place" more: more;
+            Result error: why -> asked eventWith: #() why: "{why}" more: more
+          ]
+          )
+      ] value;
+      Result ok: {#failed, why, more} -> self write: (asked eventWith: #() why: "{why}" more: more);
+      Result ok: {#busy, why} -> [
+        self.busyRuns := self.busyRuns + 1
+        self
+          waitFor: "{why}"
+          thenAfter: (self.settings backoff intervalForAttempt: self.busyRuns - 1)
+      ] value;
+      Result ok: {#lacks, why} ->
+        self holdFor: "{why}" action: RunNeeds lateAdvice cause: #machineLacks;
+      Result ok: {#signedOut, why} -> self holdForSignInAs: "{why}";
+      Result error: e -> self checkFailed: e of: "the review findings could not be compared";
+      _ -> nil
+    ]
+    nil
+
   stageAttempt -> Integer =>
     self.walk match: [
       walk :: BlueprintWalk -> walk attempt;
@@ -4182,7 +4279,7 @@ typed Server subclass: Task
       settings: self.settings
       stepOf: [:worker :: String | self askingStepOf: worker]
     made isError ifTrue: [^self waitFor: made error]
-    step := made unwrap
+    step := self heedsMain ifTrue: [made unwrap heedingMain] ifFalse: [made unwrap]
     self.waitingFor := "it looks at {step urls}"
     self.pullNext := nil
     self.pullLooked := nil

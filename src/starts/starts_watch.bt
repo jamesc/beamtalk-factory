@@ -1,0 +1,167 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// StartsWatch — looks now and then whether several tasks in a row failed or got stuck, whether too
+/// many need a person, and whether the main branch is red. The journal keeps what it finds, and
+/// `NewTasks` goes by that.
+///
+/// After a restart the tasks come back one by one, so for two minutes what was found before stays.
+/// It also stays while a task doesn't say what it does, but not for more than ten minutes: one that
+/// hangs must not stop all others for good.
+///
+/// Nobody waits for it, so it may wait for the dispatcher. If something doesn't answer, what was
+/// found before stays too, and it looks again.
+///
+/// ## Examples
+/// <!-- btskip: needs a running service -->
+/// ```beamtalk
+/// StartsWatch spawnWith: #{#settings => settings}
+/// ```
+typed Server subclass: StartsWatch
+  state: settings :: FactorySettings
+  /// Nil for those of the service.
+  state: journal :: Journal | Nil = nil
+  state: dispatcher :: Dispatcher | Nil = nil
+  /// Answers `nowMs`.
+  state: clock :: Dynamic = Time
+  /// 0 to look only when somebody says so.
+  state: tickMs :: Integer = 20000
+  state: begunAt :: Integer = 0
+  /// Since when some task doesn't say what it does, or 0.
+  state: unsureSince :: Integer = 0
+  /// How the main branches stand, by the name of the repository, and when they were asked for.
+  state: mains :: Dictionary(String, MainStand) = #{}
+  state: mainsAt :: Integer | Nil = nil
+  /// What was wrong at the last look, or "". The log has it once.
+  state: problem :: String = ""
+
+  class settleMs -> Integer => 120000
+
+  /// The time between two questions to a code host.
+  class mainMs -> Integer => 60000
+
+  class unsureMs -> Integer => 600000
+
+  initialize -> Nil =>
+    self.begunAt := self.clock nowMs
+    self.tickMs > 0 ifTrue: [Timer send: #tick to: self after: self.tickMs]
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg =:= #tick ifTrue: [
+      self lookSafely
+      Timer send: #tick to: self after: self.tickMs
+    ]
+    nil
+
+  lookSafely -> Nil =>
+    before := self.problem
+    self.problem := ""
+    [self look] on: Error do: [:e | self.problem := "{e kind}"]
+    (self.problem isEmpty or: [self.problem =:= before]) ifFalse: [
+      Logger warning: "it isn't known whether something has to stop new tasks: {self.problem}. It is asked again"
+    ]
+    nil
+
+  look -> Nil =>
+    all := self.settings all
+    (all anySatisfy: [:own :: FactorySettings | own looksAtTasks]) ifFalse: [^nil]
+    now := self.clock nowMs
+    journal := self.journal ifNil: [(Journal named: #factory_journal) unwrap]
+    dispatcher := self.dispatcher ifNil: [(Dispatcher named: #factory_dispatcher) unwrap]
+    statuses := dispatcher status
+    // Its file can be mended only by a person, and until then no new task starts.
+    record := journal startsRecord match: [
+      Result ok: known -> known;
+      Result error: _ -> ^nil
+    ]
+    states := #{}
+    journal openTasks do: [:s :: TaskState | states := states at: s taskId put: s]
+    open :: List(Tuple(TaskState, TaskStatus)) := #()
+    statuses do: [:s :: TaskStatus |
+      state := states at: s taskId ifAbsent: [nil]
+      state isNil ifFalse: [open := open add: {state, s}]
+    ]
+    found := all flatMap: [:own :: FactorySettings |
+      (StartsLook
+        settings: own
+        at: now
+        since: (record resumedFor: own)
+        ended: (journal lastEnded: (own pauseAfterFailed ifNil: [0]) for: own)
+        open: open
+      ) holds
+    ]
+    shared := (StartsLook new: #{
+      #settings => self.settings,
+      #at => now,
+      #since => record lastResumed,
+      #open => open
+    }
+    ) sharedHolds
+    reds := self redMainsOf: all in: dispatcher knowing: record at: now
+    journal keepHolds: found ++ shared ++ reds at: now isWhole: (self isWhole: statuses at: now)
+    nil
+
+  /// Whether what isn't found is over, and not only unknown.
+  isWhole: statuses :: List(TaskStatus) at: now :: Integer -> Boolean =>
+    isUnsure := statuses anySatisfy: [:s :: TaskStatus | #(#restarting, #silent) includes: s phase]
+    self.unsureSince := isUnsure
+      ifTrue: [self.unsureSince =:= 0 ifTrue: [now] ifFalse: [self.unsureSince]]
+      ifFalse: [0]
+    isKnown := isUnsure not or: [(now - self.unsureSince) abs >= StartsWatch unsureMs]
+    isKnown and: [(now - self.begunAt) abs >= StartsWatch settleMs]
+
+  // --- The main branch ---
+  redMainsOf: all :: List(FactorySettings)
+      in: dispatcher :: Dispatcher
+      knowing: record :: StartsRecord
+      at: now :: Integer -> List(StartHold) =>
+    isDue := self.mainsAt isNil or: [(now - self.mainsAt) abs >= StartsWatch mainMs]
+    isDue ifTrue: [self.mainsAt := now]
+    all flatMap: [:own :: FactorySettings |
+      own pausesOnRedMain
+        ifFalse: [#()]
+        ifTrue: [self redMainOf: own in: dispatcher knowing: record at: now isDue: isDue]
+    ]
+
+  redMainOf: own :: FactorySettings
+      in: dispatcher :: Dispatcher
+      knowing: record :: StartsRecord
+      at: now :: Integer
+      isDue: isDue :: Boolean -> List(StartHold) =>
+    before := record redMainFor: own
+    names := dispatcher repositoriesOf: own
+    // No definition has loaded yet, so what was known stays.
+    names isNil ifTrue: [^before isNil ifTrue: [#()] ifFalse: [#(before)]]
+    reds :: List(MainStand) := #()
+    names do: [:name :: String |
+      (own permissions pushTo: name) isNil ifFalse: [
+        known := self.mains at: name ifAbsent: [nil]
+        stand := known isNil ifTrue: [self standOf: name before: before at: now] ifFalse: [known]
+        (isDue or: [known isNil]) ifTrue: [stand := stand askedOf: own at: now]
+        self.mains := self.mains at: name put: stand
+        stand problem isEmpty ifFalse: [
+          self.problem := "the code host didn't say how the main branch of {name} stands ({stand problem})"
+        ]
+        stand isRed ifTrue: [reds := reds add: stand]
+      ]
+    ]
+    reds isEmpty ifTrue: [^#()]
+    #(
+      StartHold new: #{
+        #kind => #main,
+        #factory => (own factory ifNil: [""]),
+        #tasks => (reds collect: [:s :: MainStand | s repository]),
+        #at => now,
+        #note => ((reds collect: [:s :: MainStand | s text]) join: "; ")
+      }
+    )
+
+  /// After a restart what was found before counts as if the host had just said it.
+  standOf: name :: String before: before :: StartHold | Nil at: now :: Integer -> MainStand =>
+    stand := MainStand new: #{#repository => name}
+    wasRed := before match: [
+      hold :: StartHold -> hold tasks includes: name;
+      _ -> false
+    ]
+    wasRed ifTrue: [stand withState: #red |> withKnownAt: now] ifFalse: [stand]

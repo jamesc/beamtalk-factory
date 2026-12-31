@@ -1,0 +1,585 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubIssues — the issues of one repository on GitHub as an `IssueTracker`, so that the same
+/// `TrackerJob` and `IssueCheckJob` change and check them as issues in Linear.
+///
+/// The operator can say which labels stand for the status and for the priority. Otherwise GitHub's
+/// own are used where they are there; see `GitHubStatus` and `GitHubPriority`.
+///
+/// Plans aren't written here, but by `ItemJob`. A pull request is never changed.
+typed Value subclass: GitHubIssues
+  field: hub :: GitHub
+  /// Such as `acme/shop`.
+  field: path :: String
+  /// Which labels are the status, or nil.
+  field: statusRule :: LabelRule | Nil = nil
+  /// Whether labels are the priority.
+  field: hasPriorityLabels :: Boolean = false
+
+  /// For what the operator allows there.
+  class hub: hub :: GitHub path: path :: String by: p :: TrackerPermission -> GitHubIssues =>
+    self new: #{
+      #hub => hub,
+      #path => path,
+      #statusRule => (p labels at: "status" ifAbsent: [nil]),
+      #hasPriorityLabels => (p labels includesKey: "priority")
+    }
+
+  /// The version of the interface that has the status.
+  class version -> String => "2026-03-10"
+
+  /// So many issues are asked about for who set their labels, one request for each and more for the
+  /// people.
+  class mostRead -> Integer => 10
+
+  /// No further issue is asked about after this time. `Automations` waits for a minute.
+  class mostMs -> Integer => 30000
+
+  title -> String => "GitHub"
+
+  priorities -> List(String) =>
+    self.hasPriorityLabels ifTrue: [#()] ifFalse: [GitHubPriority names]
+
+  hasStatusLabels -> Boolean => true
+
+  api -> ForgeApi =>
+    (ForgeApi gitHub: self.hub api) withVersion: GitHubIssues version
+
+  labelsWith: token :: String -> GitHubLabels =>
+    GitHubLabels api: self api path: self.path token: token
+
+  priorityOf: number :: Integer with: token :: String -> GitHubPriority =>
+    GitHubPriority api: self api path: self.path number: number token: token
+
+  at: number :: Integer -> String => "/repos/{self.path}/issues/{number}"
+
+  numberOf: key :: String -> Integer =>
+    (HostItem named: key) match: [
+      item :: HostItem -> item number;
+      _ -> (self no: "'{key}' is not the name of an issue") unwrap
+    ]
+
+  no: why :: String -> Result(Never, Exception) =>
+    self api failed: #argument_error because: why
+
+  /// `block`, whose errors are signalled.
+  ask: block :: Block(Object) -> Result(Dynamic, Exception) =>
+    [Result ok: block value] on: Error do: [:e | Result error: e]
+
+  send: method :: Symbol
+      to: path :: String
+      with: data :: Dictionary
+      token: token :: String -> JsonValue =>
+    body := data isEmpty ifTrue: [""] ifFalse: [Json generate: data]
+    (self api ask: method path: path body: body token: token) unwrap
+
+  // --- Reading ---
+
+  /// What a repository has, only labels can say. GitHub's own status is seen at an issue.
+  statusesOf: _team :: String token: token :: String -> Result(List(TrackedStatus), Exception) =>
+    rule := self.statusRule
+    rule isNil ifTrue: [^Result ok: #()]
+    self ask: [
+      (self labelsWith: token) of: rule
+        |> collect: [:l :: TrackedLabel | TrackedStatus labelled: #(l)]
+    ]
+
+  /// The issue `number` of the repository `path`. An error if there is none, or if that is a pull
+  /// request.
+  read: number :: Integer of: path :: String token: token :: String -> JsonValue =>
+    asked := self api ask: #get path: "/repos/{path}/issues/{number}" body: "" token: token
+    found := asked match: [
+      Result ok: issue -> issue;
+      Result error: e ->
+        ((ForgeApi is: 404 in: e) or: [ForgeApi is: 410 in: e])
+          ifFalse: [e signal]
+          ifTrue: [(self no: "GitHub has no issue {path}#{number} that this token can read") unwrap]
+    ]
+    (ForgeJson at: #("number") in: found) =:= number ifFalse: [self api unreadable unwrap]
+    (ForgeJson at: #("pull_request") in: found) isNil
+      ifFalse: [(self no: "{path}#{number} is a pull request and no issue") unwrap]
+    found
+
+  assigneeOf: found :: JsonValue -> String | Nil =>
+    people := ForgeJson listAt: #("assignees") in: found
+    people isEmpty ifTrue: [nil] ifFalse: [ForgeJson text: "login" in: people first]
+
+  issue: key :: String
+      mark: _mark :: String
+      token: token :: String -> Result(TrackedIssue, Exception) =>
+    self ask: [
+      number := self numberOf: key
+      found := self read: number of: self.path token: token
+      {status, open} := (GitHubStatus labels: (self labelsWith: token) rule: self.statusRule)
+        of: found
+      isClosed := (ForgeJson text: "state" in: found) =/= "open"
+      isDouble := (ForgeJson text: "state_reason" in: found) =:= "duplicate"
+      TrackedIssue new: #{
+        #key => key,
+        #id => number asString,
+        #url => "https://github.com/{self.path}/issues/{number}",
+        #status => status,
+        #isClosed => isClosed,
+        #duplicateOf => ((isClosed and: [isDouble])
+          ifTrue: [self originalOf: number token: token]
+          ifFalse: [#()]
+        ),
+        #open => open,
+        #labels => (GitHubStatus labelsIn: found),
+        #priority => (self.hasPriorityLabels
+          ifTrue: [nil]
+          ifFalse: [self priorityAt: number with: token]
+        ),
+        #assignee => (self assigneeOf: found)
+      }
+    ]
+
+  /// Or nil if the token may not see it. `GitHubPriority set:` looks again before it writes.
+  priorityAt: number :: Integer with: token :: String -> String | Nil =>
+    (self priorityOf: number with: token) now match: [
+      Result ok: name -> name;
+      Result error: e -> e kind =:= #argument_error ifTrue: [nil] ifFalse: [e signal]
+    ]
+
+  /// Only where labels are the status. GitHub gives the oldest events first.
+  whoMoved: issue :: TrackedIssue token: token :: String -> Result(String | Nil, Exception) =>
+    names := issue status labels collect: [:l :: TrackedLabel | l name]
+    names isEmpty ifTrue: [^Result ok: nil]
+    self ask: [
+      adding := (self api
+        all: "{self at: issue id asInteger}/events"
+        where: [:e :: JsonValue |
+          (ForgeJson text: "event" in: e) =:= "labeled"
+            and: [names includes: (ForgeJson text: "name" in: (ForgeJson at: #("label") in: e))]
+        ]
+        token: token
+      ) unwrap
+      name := adding isEmpty
+        ifTrue: [""]
+        ifFalse: [ForgeJson text: "login" in: (ForgeJson at: #("actor") in: adding last)]
+      name isEmpty ifTrue: [nil] ifFalse: [Excerpt title: name to: 60]
+    ]
+
+  /// `ItemSource` reads what people wrote there, as it knows whose words count.
+  textOf: _key :: String
+      without: _mark :: String
+      token: _token :: String -> Result(IssueText, Exception) =>
+    self no: "the text of an issue on GitHub isn't read this way"
+
+  labels: names :: List(String)
+      for: _issue :: TrackedIssue
+      token: token :: String -> Result(List(TrackedLabel), Exception) =>
+    (self labelsWith: token) named: names
+
+  /// GitHub has no groups of labels. The operator says which ones belong together.
+  labelsOfGroups: _names :: List(String)
+      for: _issue :: TrackedIssue
+      token: _token :: String -> Result(List(TrackedLabel), Exception) =>
+    Result ok: #()
+
+  /// GitHub tells nobody's mail address reliably, so it has to be the login.
+  person: who :: String token: token :: String -> Result(TrackedPerson, Exception) =>
+    self ask: [
+      login := who replaceRegex: "^@" with: ""
+      place := "/repos/{self.path}/assignees/{login urlEncoded}"
+      (self api ask: #get path: place body: "" token: token) match: [
+        Result ok: _ -> nil;
+        Result error: e ->
+          (ForgeApi is: 404 in: e)
+            ifFalse: [e signal]
+            ifTrue: [
+              (self no: "no issue of {self.path} can be assigned to the login '{login}'") unwrap
+            ]
+      ]
+      // As GitHub writes it.
+      user := self send: #get to: "/users/{login urlEncoded}" with: #{} token: token
+      name := ForgeJson text: "login" in: user
+      name lowercase =:= login lowercase ifFalse: [self api unreadable unwrap]
+      TrackedPerson id: name name: name
+    ]
+
+  // --- Who set which label ---
+  mostLabelled -> Integer => 100
+
+  /// GitHub takes several labels only as "all of them", so each is a question. A comma would make
+  /// two of one.
+  labelled: names :: List(String)
+      in: _team :: String
+      token: token :: String -> Result(List(LabelledIssue), Exception) =>
+    self ask: [
+      seen :: List(String) := #()
+      (names reject: [:name :: String | name includesSubstring: ","]) flatMap: [:name :: String |
+        list := "/repos/{self.path}/issues?state=open&sort=updated&direction=desc&per_page={self mostLabelled}&labels={name urlEncoded}"
+        {here, _} := (self api page: list token: token) unwrap
+        found := here flatMap: [:item :: JsonValue | self labelledFrom: item by: names]
+        new := found reject: [:i :: LabelledIssue | seen includes: i key]
+        seen := seen ++ (new collect: [:i :: LabelledIssue | i key])
+        new
+      ]
+    ]
+
+  /// Not for a pull request, which GitHub lists here too.
+  labelledFrom: item :: JsonValue by: names :: List(String) -> List(LabelledIssue) =>
+    (ForgeJson at: #("pull_request") in: item) isNil ifFalse: [^#()]
+    number := (ForgeJson at: #("number") in: item) match: [
+      n :: Integer -> n;
+      _ -> self api unreadable unwrap
+    ]
+    labels := (ForgeJson listAt: #("labels") in: item) collect: [:l :: JsonValue |
+      (GitHubLabels named: (ForgeJson text: "name" in: l)) withId: (self idOf: l)
+    ]
+      |> select: [:l :: TrackedLabel | names anySatisfy: [:n :: String | l isNamed: n]]
+    labels isEmpty ifTrue: [^#()]
+    #(
+      LabelledIssue new: #{
+        #key => "github.com:{self.path}#{number}",
+        #id => number asString,
+        #changedAt => (self msOf: (ForgeJson text: "updated_at" in: item)),
+        #labels => labels
+      }
+    )
+
+  /// A time as GitHub writes it, in milliseconds.
+  msOf: text :: String -> Integer =>
+    [Erlang calendar rfc3339_to_system_time: text options: #({#unit, #millisecond})]
+      on: Error
+      do: [:_ | self api unreadable unwrap]
+
+  idOf: label :: JsonValue -> String =>
+    (ForgeJson at: #("id") in: label) match: [
+      n :: Integer -> n asString;
+      _ -> self api unreadable unwrap
+    ]
+
+  /// By the number of the label, which stays if it gets another name. "" for one that isn't there.
+  idsOf: names :: List(String)
+      in: _team :: String
+      token: token :: String -> Result(Dictionary(String, String), Exception) =>
+    self ask: [
+      all :: Dictionary(String, String) := #{}
+      names do: [:name :: String |
+        path := "/repos/{self.path}/labels/{name urlEncoded}"
+        id := (self api ask: #get path: path body: "" token: token) match: [
+          Result ok: l ->
+            (ForgeJson text: "name" in: l) lowercase =:= name lowercase
+              ifTrue: [self idOf: l]
+              ifFalse: [self api unreadable unwrap];
+          Result error: e -> (ForgeApi is: 404 in: e) ifTrue: [""] ifFalse: [e signal]
+        ]
+        all := all at: name lowercase put: id
+      ]
+      all
+    ]
+
+  /// Of so many at once, and for so long. The others are asked for a minute later, as is one that
+  /// can't be read, which holds up no other.
+  settingsOf: issues :: List(LabelledIssue)
+      token: token :: String -> Result(List(LabelledIssue), Exception) =>
+    self ask: [
+      begun := self monotonic
+      read :: List(LabelledIssue) := #()
+      trouble :: Exception | Nil := nil
+      // Each is asked about once.
+      givers :: Dictionary(String, LabelGiver) := #{}
+      (issues take: GitHubIssues mostRead) do: [:i :: LabelledIssue |
+        self monotonic - begun < GitHubIssues mostMs ifTrue: [
+          [
+            settings :: List(LabelSetting) := #()
+            // GitHub doesn't say in which order they come, so all of them are needed.
+            events := self labelEventsOf: i id asInteger token: token
+            i labels do: [:l :: TrackedLabel |
+              last := events isNil ifTrue: [nil] ifFalse: [self lastOf: l in: events]
+              last isNil
+                ifTrue: [settings := settings add: (LabelSetting label: l name at: 0)]
+                ifFalse: [
+                  login := GitHubAuthors loginOf: (ForgeJson at: #("actor") in: last)
+                  isApp := (ForgeJson at: #("performed_via_github_app") in: last) notNil
+                  giver := isApp
+                    ifTrue: [#program]
+                    ifFalse: [givers at: login ifAbsent: [self giverOf: login token: token]]
+                  isApp ifFalse: [givers := givers at: login put: giver]
+                  settings := settings add: (LabelSetting new: #{
+                    #label => l name,
+                    #at => (self timeOf: last),
+                    #giver => giver,
+                    #name => (Excerpt title: login to: 60),
+                    #user => (login isEmpty ifTrue: [nil] ifFalse: [login])
+                  }
+                  )
+                ]
+            ]
+            read := read add: (i withSettings: settings)
+          ] on: Error do: [:e | trouble := e]
+        ]
+      ]
+      (read isEmpty and: [trouble notNil]) ifTrue: [trouble signal]
+      read
+    ]
+
+  monotonic -> Integer => Erlang erlang monotonic_time: #millisecond
+
+  /// Those that set or take away a label, or nil if the issue has more events of all kinds than are
+  /// looked through. Its author can bring that about, so it is no error and holds up no other
+  /// issue.
+  labelEventsOf: number :: Integer token: token :: String -> List(JsonValue) | Nil =>
+    found :: List(JsonValue) := #()
+    page := 1
+    hasMore := true
+    [hasMore] whileTrue: [
+      page > ForgeApi mostPages ifTrue: [^nil]
+      list := "{self at: number}/events?per_page=100&page={page}"
+      {here, more} := (self api page: list token: token) unwrap
+      found := found
+        ++ (here select: [:e :: JsonValue |
+          #("labeled", "unlabeled") includes: (ForgeJson text: "event" in: e)
+        ]
+        )
+      hasMore := more
+      page := page + 1
+    ]
+    found
+
+  /// The last event of `label` if that has added it, or nil. An event has only the name that the
+  /// label had then. So nobody has set one that got this name later.
+  lastOf: label :: TrackedLabel in: events :: List(JsonValue) -> JsonValue =>
+    own := events select: [:e :: JsonValue |
+      name := ForgeJson text: "name" in: (ForgeJson at: #("label") in: e)
+      label isNamed: name
+    ]
+    own isEmpty ifTrue: [^nil]
+    last := own
+      inject: own first
+      into: [:best :: JsonValue :e :: JsonValue |
+        // Of two in one second, the one with the higher number is the later one.
+        since := (self timeOf: e) - (self timeOf: best)
+        isLater := since > 0
+          or: [since =:= 0 and: [(self idOf: e) asInteger > (self idOf: best) asInteger]]
+        isLater ifTrue: [e] ifFalse: [best]
+      ]
+    (ForgeJson text: "event" in: last) =:= "labeled" ifTrue: [last] ifFalse: [nil]
+
+  timeOf: event :: JsonValue -> Integer =>
+    self msOf: (ForgeJson text: "created_at" in: event)
+
+  /// A person counts who may write to the repository now, by the rule for comments. A role with
+  /// which one may only sort issues sets labels too, and doesn't count.
+  giverOf: login :: String token: token :: String -> LabelGiver =>
+    login isEmpty ifTrue: [^#nobody]
+    (login endsWith: "[bot]") ifTrue: [^#program]
+    (self.hub canWrite: login in: self.path token: token) unwrap
+      ifTrue: [#person]
+      ifFalse: [#nobody]
+
+  // --- Writing ---
+
+  /// Several requests, and the status is the last. Each adds or takes away only what differs. The
+  /// labels are never written as a whole, which would undo what somebody does meanwhile.
+  ///
+  /// If one of them is refused, the others are done all the same, and the answer says which.
+  change: issue :: TrackedIssue
+      by: change :: IssueChange
+      token: token :: String -> Result(String | Nil, Exception) =>
+    self ask: [
+      self checkSame: issue token: token
+      whys :: List(String) := #()
+      isBegun := false
+      (self partsOf: change on: issue token: token) do: [:part |
+        {isDone, write} := part
+        (self do: write until: isDone on: issue token: token) match: [
+          Result ok: why -> [
+            isBegun := true
+            why isNil ifFalse: [whys := whys add: why]
+          ] value;
+          Result error: e -> [
+            // Nothing is written yet, so the job can wait and begin anew.
+            (isBegun not and: [e kind =:= #resource_error]) ifTrue: [e signal]
+            whys := whys add: (e hint ifNil: [e message])
+          ] value
+        ]
+      ]
+      whys isEmpty ifTrue: [nil] ifFalse: [whys join: "; "]
+    ]
+
+  /// For each request: whether an issue shows that it is done, and a block that sends it and
+  /// answers why it did nothing, or nil.
+  partsOf: change :: IssueChange
+      on: issue :: TrackedIssue
+      token: token :: String -> List(Tuple(Block, Block)) =>
+    number := issue id asInteger
+    path := self at: number
+    status := change status
+    // Also one without a label, as an issue has it before it gets the first.
+    isLabel := status notNil and: [self.statusRule notNil]
+    old := isLabel ifTrue: [issue status labels] ifFalse: [#()]
+    new := isLabel ifTrue: [status labels] ifFalse: [#()]
+    names := [:all :: List(TrackedLabel) | all collect: [:l :: TrackedLabel | l name]]
+    add := (names value: change add ++ new) unique
+    remove := (names value: change remove ++ old) unique reject: [:n :: String | add includes: n]
+    parts :: List(Tuple(Block, Block)) := #()
+    add isEmpty ifFalse: [
+      parts := parts add: {
+        [:now :: TrackedIssue | add allSatisfy: [:n :: String | now has: n]],
+        [
+          self send: #post to: "{path}/labels" with: #{"labels" => add} token: token
+          nil
+        ]
+      }
+    ]
+    remove do: [:n :: String |
+      parts := parts add: {
+        [:now :: TrackedIssue | (now has: n) not],
+        [self take: n from: path token: token]
+      }
+    ]
+    person := change assignee
+    person isNil ifFalse: [
+      wanted := #{"assignees" => #(person name)}
+      parts := parts add: {
+        [:now :: TrackedIssue | now assignee =:= person name],
+        [
+          self send: #post to: "{path}/assignees" with: wanted token: token
+          nil
+        ]
+      }
+    ]
+    priority := change priority
+    priority isNil ifFalse: [
+      parts := parts add: {
+        [:now :: TrackedIssue | now priority =:= priority],
+        [((self priorityOf: number with: token) set: priority) unwrap]
+      }
+    ]
+    (status isNil or: [isLabel]) ifFalse: [
+      parts := parts add: {
+        [:now :: TrackedIssue | now status id =:= status id],
+        [self give: issue status: status token: token]
+      }
+    ]
+    parts
+
+  /// Sends one request. If its answer got lost, the issue tells what became of it, and it is sent
+  /// once more at most.
+  do: write :: Block
+      until: isDone :: Block
+      on: issue :: TrackedIssue
+      token: token :: String -> Result(String | Nil, Exception) =>
+    first := self ask: write
+    (self isLost: first) ifFalse: [^first]
+    now := self issue: issue key mark: "" token: token
+    now isError ifTrue: [^now]
+    (isDone value: now unwrap) ifTrue: [^Result ok: nil]
+    Timer sleep: 1000
+    second := self ask: write
+    (self isLost: second) ifFalse: [^second]
+    after := self issue: issue key mark: "" token: token
+    after isError ifTrue: [^after]
+    (isDone value: after unwrap) ifTrue: [Result ok: nil] ifFalse: [second]
+
+  isLost: asked :: Result(Dynamic, Exception) -> Boolean =>
+    asked match: [
+      Result ok: _ -> false;
+      Result error: e -> e kind =:= #resource_error
+    ]
+
+  /// Without the label it is fine too: somebody else was faster.
+  take: name :: String from: path :: String token: token :: String -> String | Nil =>
+    // With such a name the address could be the one of all labels.
+    (#(".", "..") includes: name) ifTrue: [^"the label '{name}' can't be removed by its name"]
+    gone := self api ask: #delete path: "{path}/labels/{name urlEncoded}" body: "" token: token
+    gone match: [
+      Result ok: _ -> nil;
+      Result error: e -> (ForgeApi is: 404 in: e) ifTrue: [nil] ifFalse: [e signal]
+    ]
+
+  /// The requests before this one take a while, so it is looked again whether somebody has changed
+  /// the status or closed the issue.
+  give: issue :: TrackedIssue
+      status: status :: TrackedStatus
+      token: token :: String -> String | Nil =>
+    now := (self issue: issue key mark: "" token: token) unwrap
+    isSame := now isClosed not and: [now status id =:= issue status id]
+    isSame ifFalse: [^"the status is {now status name} now. Someone has changed it, so it stays"]
+    path := self at: issue id asInteger
+    self send: #patch to: path with: #{"status" => status name} token: token
+    nil
+
+  /// An error if the issue isn't as `issue` any more. GitHub has no write that depends on that, so
+  /// this is asked right before it. The kind of the error has the job look at all of it again.
+  checkSame: issue :: TrackedIssue token: token :: String -> TrackedIssue =>
+    now := (self issue: issue key mark: "" token: token) unwrap
+    parts := [:i :: TrackedIssue |
+      {
+        i isClosed,
+        i status id,
+        i assignee,
+        i priority,
+        (i labels collect: [:l :: TrackedLabel | l name]) sort
+      }
+    ]
+    (parts value: now) =:= (parts value: issue) ifTrue: [^now]
+    (self api
+      failed: #resource_error
+      because: "someone changed the issue just now, so nothing is written"
+    ) unwrap
+
+  /// It closes the issue.
+  mark: issue :: TrackedIssue
+      duplicateOf: other :: String
+      token: token :: String -> Result(String, Exception) =>
+    self ask: [
+      original := (HostItem named: other)
+        ifNil: [(self no: "'{other}' is not the name of an issue") unwrap]
+      (original isPull not and: [original isGitHub])
+        ifFalse: [(self no: "{other} is no issue on GitHub") unwrap]
+      original name lowercase =:= issue key lowercase
+        ifTrue: [(self no: "an issue is no duplicate of itself") unwrap]
+      found := self read: original number of: original path token: token
+      id := (ForgeJson at: #("id") in: found) match: [
+        n :: Integer -> n;
+        _ -> self api unreadable unwrap
+      ]
+      // The service may have changed the labels just before, so only this counts.
+      now := (self issue: issue key mark: "" token: token) unwrap
+      now isClosed
+        ifTrue: [(self no: "someone has closed the issue just now, so it stays as it is") unwrap]
+      wanted := #{"state" => "closed", "state_reason" => "duplicate", "duplicate_issue_id" => id}
+      self send: #patch to: (self at: issue id asInteger) with: wanted token: token
+      after := (self issue: issue key mark: "" token: token) unwrap
+      isDone := after isClosed
+        and: [after duplicateOf anySatisfy: [:k :: String | k lowercase =:= other lowercase]]
+      isDone ifFalse: [
+        (self no: "GitHub took the request to mark it as a duplicate of {other}, but doesn't show it as one"
+        ) unwrap
+      ]
+      after status name
+    ]
+
+  /// The one that the issue is a duplicate of. Only GraphQL tells that.
+  originalOf: number :: Integer token: token :: String -> List(String) =>
+    #[owner, name] := (self.path split: "/") asArray
+    asked := self api
+      query: "query($owner: String!, $name: String!, $number: Int!) \{ repository(owner: $owner, name: $name) \{ issue(number: $number) \{ duplicateOf \{ ... on Issue \{ number repository \{ nameWithOwner } } } } } }"
+      with: #{"owner" => owner, "name" => name, "number" => number}
+      token: token
+    data := asked match: [
+      Result ok: found -> found;
+      Result error: e -> e kind =:= #argument_error ifTrue: [^#()] ifFalse: [e signal]
+    ]
+    other := ForgeJson at: #("repository", "issue", "duplicateOf") in: data
+    path := ForgeJson at: #("repository", "nameWithOwner") in: other
+    (HostItem named: "github.com:{path}#{ForgeJson at: #("number") in: other}") match: [
+      found :: HostItem -> #(found name);
+      _ -> #()
+    ]
+
+  comment: _text :: String
+      on: _issue :: TrackedIssue
+      mark: _mark :: String
+      token: _token :: String -> Result(String, Exception) =>
+    self no: "comments on issues are written with the plan"
+
+  comment: _comment :: TrackedComment
+      text: _text :: String
+      token: _token :: String -> Result(String, Exception) =>
+    self no: "comments on issues are written with the plan"
