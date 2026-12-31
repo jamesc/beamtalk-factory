@@ -1,0 +1,170 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Against a server that stands in for Linear's API. A real key was never used.
+TestCase subclass: LinearReadyTest
+
+  class token => "lin_api_planted5512"
+
+  /// Answers `{result, seen}`, with the body of each request.
+  read: query from: answer =>
+    log := RequestLog spawn
+    server := HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        log add: (Json parse: request body) unwrap
+        answer match: [
+          {status, text} -> HTTPResponse new: #{#status => status, #body => text};
+          data -> HTTPResponse new: #{#status => 200, #body => (Json generate: #{"data" => data})}
+        ]
+      ]
+    [
+      linear := Linear api: "http://127.0.0.1:{server port}" timeoutMs: 5000
+      result := (LinearReady linear: linear team: "ENG") read: query token: self class token
+      {result, log all}
+    ]
+      ensure: [
+        server stop
+        log stop
+      ]
+
+  issue: number with: more =>
+    base := #{
+      "identifier" => "ENG-{number}",
+      "url" => "https://linear.app/acme/issue/ENG-{number}/a-title",
+      "title" => "Title {number}",
+      "createdAt" => "2026-12-0{number}T00:00:00.000Z",
+      "priority" => 0,
+      "state" => #{"name" => "Todo", "type" => "unstarted"},
+      "labels" => #{"nodes" => #()},
+      "inverseRelations" => #{"nodes" => #()},
+      "attachments" => #{"nodes" => #()}
+    }
+    base merge: more
+
+  answer: lists =>
+    all := #{"organization" => #{"urlKey" => "acme"}}
+    number := 0
+    lists do: [:nodes |
+      number := number + 1
+      all := all at: "l{number}" put: #{"nodes" => nodes}
+    ]
+    all
+
+  relation: type to: state =>
+    #{
+      "inverseRelations" => #{
+        "nodes" => #(#{"type" => type, "issue" => #{"state" => #{"type" => state}}})
+      }
+    }
+
+  pull: status =>
+    #{
+      "attachments" => #{
+        "nodes" => #(
+          #{"url" => "https://example.com/a", "metadata" => #{}},
+          #{"url" => "https://github.com/acme/app/pull/7", "metadata" => #{"status" => status}}
+        )
+      }
+    }
+
+  testTheOpenOnes =>
+    labels := #{"labels" => #{"nodes" => #(#{"name" => "Bug"})}, "priority" => 1}
+    urgent := self issue: 1 with: labels
+    {result, seen} := self
+      read: ReadyQuery new
+      from: (self answer: #(#(self issue: 2 with: #{}, self issue: 3 with: #{}, urgent), #(urgent)))
+    {issues, all} := result unwrap
+    self assert: (issues collect: [:i | i name]) equals: #("ENG-1", "ENG-3", "ENG-2")
+    self assert: all equals: "https://linear.app/acme/team/ENG/all"
+    first := issues first
+    self
+      assert: {first title, first type, first priority, first status}
+      equals: {"Title 1", "Bug", 1, "Todo"}
+    self
+      assert: first createdAt
+      equals: 1796083200000
+    self
+      assert: first url
+      equals: "https://linear.app/acme/issue/ENG-1/a-title"
+    // It only reads, and asks for what is nobody's or its own.
+    #{"query" => text, "variables" => variables} := seen first
+    self assert: (text startsWith: "query ")
+    self assert: variables keys sort equals: #("f1", "f2")
+    #{"team" => team, "state" => state, "or" => people} := variables at: "f1"
+    self
+      assert: team
+      equals: #{"key" => #{"eqIgnoreCase" => "ENG"}}
+    self
+      assert: state
+      equals: #{"type" => #{"in" => #("backlog", "unstarted")}}
+    self
+      assert: people
+      equals: #(#{"assignee" => #{"null" => true}}, #{"assignee" => #{"isMe" => #{"eq" => true}}})
+
+  testWhatIsBlockedOrInAnotherTeamIsLeftOut =>
+    other := self issue: 4 with: #{"identifier" => "OPS-4"}
+    {result, _} := self
+      read: ReadyQuery new
+      from: (self answer: #(
+        #(
+          self issue: 1 with: (self relation: "blocks" to: "started"),
+          self issue: 2 with: (self relation: "blocks" to: "completed"),
+          self issue: 3 with: (self relation: "related" to: "started"),
+          other
+        )
+      )
+      )
+    {issues, _} := result unwrap
+    self assert: (issues collect: [:i | i name]) equals: #("ENG-3", "ENG-2")
+
+  testAnOpenPullRequest =>
+    #(
+      #("open", "https://github.com/acme/app/pull/7"),
+      #("draft", "https://github.com/acme/app/pull/7"),
+      #("merged", nil),
+      #("closed", nil),
+      #("", nil)
+    )
+      do: [:pair |
+        #(status, url) := pair
+        {result, _} := self
+          read: ReadyQuery new
+          from: (self answer: #(#(self issue: 1 with: (self pull: status))))
+        {issues, _} := result unwrap
+        self assert: {status, issues first pull} equals: {status, url}
+      ]
+
+  testWhatTheDefinitionAsksFor =>
+    query := ReadyQuery new: #{
+      #starting => #("go"),
+      #label => "ready",
+      #status => "Todo",
+      #person => "bot@example.com"
+    }
+    ready :: Dictionary := #{"labels" => #{"nodes" => #(#{"name" => "Ready"})}}
+    elsewhere := ready at: "state" put: #{"name" => "Doing", "type" => "started"}
+    {result, seen} := self
+      read: query
+      from: (self answer: #(
+        #(self issue: 1 with: ready, self issue: 2 with: #{}, self issue: 3 with: elsewhere)
+      )
+      )
+    {issues, _} := result unwrap
+    self assert: (issues collect: [:i | i name]) equals: #("ENG-1")
+    #{"variables" => variables} := seen first
+    self assert: variables size equals: 3
+    #{"state" => state, "or" => people, "and" => parts} := variables at: "f3"
+    self assert: (state at: "name") equals: #{"eqIgnoreCase" => "Todo"}
+    self assert: people size equals: 5
+    of := [:name | #{"labels" => #{"some" => #{"name" => #{"eqIgnoreCase" => name}}}}]
+    self assert: parts equals: #(of value: "ready", #{"or" => #(of value: "go")})
+
+  testWhenItCantBeRead =>
+    {refused, _} := self read: ReadyQuery new from: {401, "\{}"}
+    self assert: refused error kind equals: #argument_error
+    #({500, "x"}, #{"l1" => #{"nodes" => #(#{"identifier" => 5})}}, #{"l1" => 7}) do: [:answer |
+      {failed, _} := self read: ReadyQuery new from: answer
+      self assert: failed error kind equals: #resource_error
+      self deny: (failed error hint includesSubstring: self class token)
+    ]

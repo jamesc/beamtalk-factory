@@ -622,6 +622,21 @@ The task and the plan are compared with the issue before that, at each stage wit
 - **No approval is left out on an assumption:** a way with `skips` past a stage with approvals is closed while something is assumed that decides what is built and nobody has said yes to it. If a way without a condition leads past it, nothing is pushed, and the work goes to that stage after all.
 - **Nothing is merged on one either:** Willow asks before the merge then, also where the operator's file lets it merge without a yes.
 
+What a review of the pull request asks for is compared too, before any of it goes back to be fixed. The foreman reads each open thread and each review that asks for changes, and says of each:
+
+| The finding | What happens |
+|---|---|
+| **A mistake,** or something that the issue, the plan or a person asks for | It goes to the agent that fixes it, or to GitLab Duo. |
+| **The issue, the plan or a person decided it otherwise** | It isn't built. The foreman has to quote the sentence, and Willow checks that it is there. The page of the task shows it. With [`resolve: true`](../README.md#waiting-until-the-pull-request-is-green) the thread gets that sentence as its answer. It stays open: you or the reviewer close it. |
+| **New behaviour that nobody has decided** | Willow asks you and shows what was written. *Keep to the plan*: it isn't built, and stays open in the review. *Take it in*: it is built. You can also say in your own words what is to be built. Your answer counts from then on, also at the next comparison. |
+
+- **Failed checks and conflicts** go back without that.
+- **If the foreman gives no usable answer** three times, Willow shows you all the findings and asks.
+- **If nothing is left to fix,** the task goes on waiting for the pull request, and its page names the open threads.
+- **After a fix** the review compares the whole change with the issue and the plan again, not only the new commits.
+- **It is on** if one stage with `checkAs: findings` makes the comparison above. `sameIntent: false` at all of them turns both off.
+- **If you say at the question before the merge that something is to be fixed,** that is your decision, and Willow compares nothing.
+
 ## Each point of the task, with evidence
 
 `checkAs: findings` finds mistakes. It doesn't say that everything was done that the task asks for. With `answersPoints: true` the stage also answers each point of the task, and Willow

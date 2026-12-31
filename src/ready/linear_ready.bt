@@ -1,0 +1,165 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// LinearReady — the open issues of a team in Linear that could be started next. It only reads.
+///
+/// Those in triage are left out, as nobody has decided about them, and so are those that somebody
+/// has started.
+typed Value subclass: LinearReady
+  field: linear :: Linear
+  /// Its key, such as `ENG`.
+  field: team :: String
+
+  class kinds -> List(String) => #("backlog", "unstarted")
+
+  /// Linear counts a list with its `first`, whatever it has, and allows 10000 points. Three lists
+  /// of these stay below that.
+  class fields -> String =>
+    "nodes \{ identifier url title createdAt priority state \{ name type }\n      labels(first: 20) \{ nodes \{ name } }\n      inverseRelations(first: 10) \{ nodes \{ type issue \{ state \{ type } } } }\n      attachments(first: 5) \{ nodes \{ url metadata } } }"
+
+  class mostListed -> Integer => 30
+
+  /// Asks for as many lists as there are filters.
+  class questionFor: count :: Integer -> String =>
+    numbers := (1 to: count) collect: [:n :: Integer | n]
+    given := (numbers collect: [:n :: Integer | "$f{n}: IssueFilter!"]) join: ", "
+    lists := numbers collect: [:n :: Integer |
+      "l{n}: issues(first: {self mostListed}, orderBy: createdAt, filter: $f{n}) \{ {self fields} }"
+    ]
+    "query Ready({given}) \{ organization \{ urlKey }\n      {lists join: "\n      "} }"
+
+  title -> String => "Linear"
+
+  item -> String => "issue"
+
+  /// Every one also has what `query` asks for. Linear gives the newest first, so the urgent ones
+  /// and those that start tasks need lists of their own.
+  filtersFor: query :: ReadyQuery -> List(Dictionary) =>
+    is := [:text :: String | #{"eqIgnoreCase" => text}]
+    status := query status
+    label := query label
+    state := status isNil
+      ifTrue: [#{"type" => #{"in" => LinearReady kinds}}]
+      ifFalse: [#{"name" => (is value: status), "type" => #{"nin" => Linear closedKinds}}]
+    person := query person
+    nobody :: Dictionary := #{"assignee" => #{"null" => true}}
+    me :: Dictionary := #{"assignee" => #{"isMe" => #{"eq" => true}}}
+    others := person isNil
+      ifTrue: [#()]
+      ifFalse: [
+        #("email", "name", "displayName")
+          collect: [:key :: String | #{"assignee" => (#{} at: key put: (is value: person))}]
+      ]
+    base :: Dictionary := #{
+      "team" => #{"key" => #{"eqIgnoreCase" => self.team}},
+      "state" => state,
+      "or" => #(nobody, me) ++ others
+    }
+    labelled := [:name :: String | #{"labels" => #{"some" => #{"name" => (is value: name)}}}]
+    needed := label isNil ifTrue: [#()] ifFalse: [#(labelled value: label)]
+    all := [:more :: List(Dictionary) |
+      parts := needed ++ more
+      parts isEmpty ifTrue: [base] ifFalse: [base at: "and" put: parts]
+    ]
+    first := #(all value: #(), all value: #(#{"priority" => #{"in" => #(1, 2)}}))
+    query starting isEmpty ifTrue: [^first]
+    starting := query starting take: ReadyQuery mostLabels
+      |> collect: [:l :: String | labelled value: l]
+    first add: (all value: #(#{"or" => starting}))
+
+  read: query :: ReadyQuery
+      token: token :: String -> Result(Tuple(List(OpenIssue), String), Exception) =>
+    filters := self filtersFor: query
+    variables :: Dictionary := #{}
+    number := 0
+    filters do: [:f :: Dictionary |
+      number := number + 1
+      variables := variables at: "f{number}" put: f
+    ]
+    asked := self.linear ask: (LinearReady questionFor: number) with: variables token: token
+    asked match: [
+      Result error: e -> Result error: e;
+      Result ok: data ->
+        [Result ok: (self in: data for: query)] on: Error do: [:_ | self.linear unreadable]
+    ]
+
+  in: data :: Dictionary(String, Dynamic)
+      for: query :: ReadyQuery -> Tuple(List(OpenIssue), String) =>
+    lists := data keys asList select: [:k :: String | k matchesRegex: "^l[0-9]+\\z"]
+    found := lists flatMap: [:k :: String |
+      ((data at: k) at: "nodes") collect: [:d :: Dictionary | self from: d]
+    ]
+    own := found select: [:i :: OpenIssue | self isOwn: i name]
+    fit := query first: (query among: own) by: [:i :: OpenIssue | i]
+    {fit, self allIn: data}
+
+  /// One that was moved to another team has another name.
+  isOwn: name :: String -> Boolean =>
+    (name matchesRegex: "^[A-Za-z][A-Za-z0-9_]*-[0-9]+\\z")
+      and: [(IssueProposal teamOf: name) lowercase =:= self.team lowercase]
+
+  allIn: data :: Dictionary -> String =>
+    key := ForgeJson text: "urlKey" in: (ForgeJson at: #("organization") in: data)
+    (key matchesRegex: "^[A-Za-z0-9_-]+\\z")
+      ifTrue: ["https://linear.app/{key}/team/{self.team uppercase}/all"]
+      ifFalse: ["https://linear.app"]
+
+  from: d :: Dictionary(String, Dynamic) -> OpenIssue =>
+    {name, url, title, at} := d match: [
+      #{
+        "identifier" => name :: String,
+        "url" => url :: String,
+        "title" => title :: String,
+        "createdAt" => at :: String
+      } -> {name, url, title, at};
+      _ -> self.linear unreadable unwrap
+    ]
+    labels := self names: "labels" in: d
+    OpenIssue new: #{
+      #name => name,
+      #url => ((url startsWith: "https://linear.app/")
+        ifTrue: [url]
+        ifFalse: ["https://linear.app/issue/{name}"]
+      ),
+      #title => title,
+      #type => (LabelWords typeIn: labels),
+      #createdAt => (self.linear msOf: at),
+      #priority => (self priorityIn: d),
+      #labels => labels,
+      #status => (ForgeJson text: "name" in: (ForgeJson at: #("state") in: d)),
+      #isBlocked => (self isBlocked: d),
+      #pull => (self pullIn: d)
+    }
+
+  names: key :: String in: d :: Dictionary(String, Dynamic) -> List(String) =>
+    (ForgeJson listAt: #(key, "nodes") in: d)
+      collect: [:l :: JsonValue | ForgeJson text: "name" in: l]
+
+  /// 0 is none.
+  priorityIn: d :: Dictionary(String, Dynamic) -> Integer =>
+    (d at: "priority") match: [
+      n :: Integer when: [n >= 1] -> n;
+      f :: Float when: [f >= 1.0] -> f truncated;
+      _ -> OpenIssue none
+    ]
+
+  /// The relation is that of the other issue, which blocks this one.
+  isBlocked: d :: Dictionary(String, Dynamic) -> Boolean =>
+    (ForgeJson listAt: #("inverseRelations", "nodes") in: d) anySatisfy: [:r :: JsonValue |
+      kind := ForgeJson text: "type" in: (ForgeJson at: #("issue", "state") in: r)
+      (ForgeJson text: "type" in: r) =:= "blocks"
+        and: [kind isNotEmpty and: [(Linear closedKinds includes: kind) not]]
+    ]
+
+  /// Linear has a pull request as an attachment. One whose state it doesn't say isn't counted.
+  pullIn: d :: Dictionary(String, Dynamic) -> String | Nil =>
+    urls := (ForgeJson listAt: #("attachments", "nodes") in: d) select: [:a :: JsonValue |
+      #("open", "opened", "draft", "inreview", "reviewed", "approved")
+        includes: (ForgeJson text: "status" in: (ForgeJson at: #("metadata") in: a)) lowercase
+    ]
+      |> collect: [:a :: JsonValue | ForgeJson text: "url" in: a]
+    urls
+      detect: [:url :: String |
+        url matchesRegex: "^https://[^\\s/]+/[^\\s?#]+/(pull|-/merge_requests)/[0-9]+\\z"
+      ]
+      ifNone: [nil]
