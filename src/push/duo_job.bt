@@ -1,0 +1,216 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// DuoJob — does one thing for a `DuoStep` in a process of its own, so that its task never waits
+/// for GitLab or git: it starts a session, or looks at one and, once that is over, takes the
+/// commits into the clone of the task. It ends after its one answer.
+///
+/// It never pushes, merges, approves or marks anything. Looking again is no error.
+///
+/// No token gets into this actor's state or a message.
+typed Actor subclass: DuoJob
+
+  /// On one line and not too long, as GitLab or an author may have written it.
+  class short: text :: String -> String => (PushOffer plain: text) take: 500
+
+  /// Starts one session with `goal`. Answers a `DuoReply`; it is no error if GitLab doesn't want
+  /// it.
+  start: step :: DuoStep goal: goal :: String -> DuoReply =>
+    waiter := self deferReply
+    waiter reply: (self begin: step goal: goal)
+    self stop
+    DuoReply new
+
+  begin: step :: DuoStep goal: goal :: String -> DuoReply =>
+    // Before the request nothing can have begun.
+    ready := Result tryDo: [self ready: step for: goal]
+    ready match: [
+      Result ok: flows -> [
+        reply := [flows start: goal]
+          on: Error
+          do: [:e | DuoReply new: #{#why => (e hint ifNil: [e message])}]
+        mask := step push maskWith: flows token
+        reply withWhy: (DuoJob short: (mask mask: reply why))
+      ] value;
+      Result error: e ->
+        DuoReply new: #{#kind => #refused, #why => (DuoJob short: (e hint ifNil: [e message]))}
+    ]
+
+  ready: step :: DuoStep for: goal :: String -> DuoFlows =>
+    token := (SecretResolver resolve: step key) unwrap
+    ((step push maskWith: token) mask: goal) =:= goal
+      ifFalse: [Error signal: "the plan has a secret in it"]
+    flows := (step flowsWith: token) ifNil: [Error signal: "{step push place} is not on GitLab"]
+    access := flows access unwrap
+    access problem isNil ifFalse: [Error signal: "{access problem}"]
+    // The flow can do what a Developer can, whatever is in the goal.
+    access danger isNil ifFalse: [
+      Error signal: "{access danger}, and so may GitLab Duo. On GitLab under Settings, Repository, Protected branches, let only Maintainers push and merge"
+    ]
+    flows
+
+  /// How the session `number` stands. Answers
+  ///
+  /// - `{#working}`;
+  /// - `{#waits, why}`: GitLab doesn't show all of it yet;
+  /// - `{#ended, why}`: it is over, and there is nothing to take;
+  /// - `{#held, why, action}`: a person has to look, and then this can be asked again;
+  /// - `{#done, outputs}`: the clone has the commits, and `outputs` are those of the stage.
+  look: step :: DuoStep at: number :: Integer -> Tuple =>
+    waiter := self deferReply
+    (self do: step at: number) match: [
+      Result ok: outcome -> waiter reply: outcome;
+      Result error: e -> [
+        problem :: Error := e
+        waiter replyError: problem
+      ] value
+    ]
+    self stop
+    {#none}
+
+  do: step :: DuoStep at: number :: Integer -> Result(Tuple, Exception) =>
+    [
+      key := (SecretResolver resolve: step key) unwrap
+      token := (SecretResolver resolve: step push permission token) unwrap
+      // Each knows one of the two.
+      masks := #(step push maskWith: key, step push maskWith: token)
+      [Result ok: (self run: step at: number key: key token: token)]
+        on: Error
+        do: [:e |
+          said := masks
+            inject: (e hint ifNil: [e message])
+            into: [:text :: String :mask :: LocalRunner | mask mask: text]
+          (PushRefusal isMendable: e)
+            ifTrue: [Result ok: (self held: "Willow would not have pushed this: {said take: 800}")]
+            ifFalse: [Result error: (self failed: e because: said)]
+        ]
+    ] on: Error do: [:e | Result error: (self failed: e because: (e hint ifNil: [e message]))]
+
+  failed: e :: Exception because: why :: String -> Exception =>
+    kind :: ExceptionKind := e kind
+    FactoryError kind: kind class: #DuoJob selector: #look:at: hint: why
+
+  held: why :: String -> Tuple =>
+    {
+      #held,
+      why,
+      "look at the merge request and the session on GitLab. Try again to look once more, or cancel the task"
+    }
+
+  run: step :: DuoStep at: number :: Integer key: key :: String token: token :: String -> Tuple =>
+    page := step pageOf: number
+    flows := step flowsWith: key
+    flows isNil ifTrue: [^self held: "{step push place} is not on GitLab"]
+    found := (flows sessionAt: number) unwrap
+    found isNil ifTrue: [
+      ^self held: "GitLab doesn't show the session {page} with this key. A fine-grained token needs *Duo Workflow: Read* for that"
+    ]
+    found stand matchExhaustive: [
+      #working -> {#working};
+      #asks ->
+        {
+          #held,
+          "GitLab Duo waits for a person ({DuoJob short: found status}): {page}",
+          "answer it there, then try again, or cancel the task"
+        };
+      #strange ->
+        self held: "GitLab says '{DuoJob short: found status}' of the session, which Willow doesn't know: {page}";
+      #failed -> {#ended, "the session has failed{self failureOf: found}: {page}"};
+      #stopped -> {#ended, "the session was stopped on GitLab: {page}"};
+      #over -> self take: found of: step with: flows token: token
+    ]
+
+  failureOf: found :: DuoSession -> String =>
+    found failure isEmpty ifTrue: [""] ifFalse: [" ({DuoJob short: found failure})"]
+
+  take: found :: DuoSession
+      of: step :: DuoStep
+      with: flows :: DuoFlows
+      token: token :: String -> Tuple =>
+    page := step pageOf: found number
+    found hasForeign
+      ifTrue: [^self held: "the session has made a merge request in another project: {page}"]
+    found pulls size > 1
+      ifTrue: [^self held: "the session has made {found pulls size} merge requests: {page}"]
+    found pulls isEmpty ifTrue: [^{#ended, "the session is over without a merge request: {page}"}]
+    pull := (flows pullAt: found pulls first) unwrap
+    isThere := ((step push forge repositoryOf: pull url) ifNil: [""]
+    ) lowercase =:= step push repository lowercase
+    isThere ifFalse: [^self held: "GitLab gives no address for the merge request of {page}"]
+    person := flows person unwrap
+    why := pull problemFor: person
+    why isNil
+      ifFalse: [^self held: "{pull url} is not what the session was to make: {DuoJob short: why}"]
+    pull commits isEmpty ifTrue: [^{#ended, "the session is over, but {pull url} has no commit"}]
+    pull commits first id =:= pull commit
+      ifFalse: [^{#waits, "GitLab doesn't show all commits of {pull url} yet"}]
+    self take: pull of: (step push withOwnBranch: pull branch) session: found number token: token
+
+  take: pull :: DuoPull
+      of: push :: PushStep
+      session: number :: Integer
+      token: token :: String -> Tuple =>
+    // Before its note is deleted with all else.
+    CloneForward settle: push
+    File deleteAll: push root
+    clone := push cloneFor: token
+    [
+      had := clone take unwrap
+      why := had =:= pull commit
+        ifTrue: [nil]
+        ifFalse: [self bring: pull of: push to: clone from: had]
+      why isNil ifFalse: [^why]
+      offer := (clone withFlowSource: (push forge flowSourceOf: push repository token: token) unwrap
+      ) offer: pull commit
+        |> unwrap
+      outside := push problemWithFilesOf: offer
+      outside isNil ifFalse: [^self held: "{pull url}: {DuoJob short: outside}"]
+      flows := offer workflows
+      (flows isEmpty or: [push permission workflows]) ifFalse: [
+        ^self held: "{pull url} changes {offer terms flows} ({DuoJob short: ((flows take: 10) join: ", ")}), which the entry '{push place}' under 'push' in the operator's permissions does not allow"
+      ]
+      {#done, self outputsOf: pull offer: offer by: push session: number}
+    ] ensure: [clone remove]
+
+  /// Nil once the clone has the commits, or what to answer instead.
+  bring: pull :: DuoPull
+      of: push :: PushStep
+      to: clone :: PushClone
+      from: had :: String -> Tuple | Nil =>
+    ahead := clone addedTo: had
+    ahead isNil ifTrue: [
+      clone pushedCommit unwrap =:= pull commit
+        ifFalse: [^{#waits, "the branch of {pull url} has just changed"}]
+      ^self held: "the task's working copy has commits that {pull url} lacks, so Willow can't take that over"
+    ]
+    ahead tip =:= pull commit ifFalse: [^{#waits, "the branch of {pull url} has just changed"}]
+    why := CloneForward forward: push from: had to: ahead
+    why isNil ifFalse: [
+      ^self held: "the commits of {pull url} could not be taken into the task's working copy: {DuoJob short: why}"
+    ]
+    clone take unwrap =:= pull commit
+      ifFalse: [^{#waits, "the task's working copy has just changed"}]
+    nil
+
+  outputsOf: pull :: DuoPull
+      offer: offer :: PushOffer
+      by: push :: PushStep
+      session: number :: Integer -> Dictionary =>
+    rules := push asksFor
+    paths := ((offer files ++ offer passing) collect: [:f :: PushedFile | f path]) unique sort
+    named := paths select: [:path :: String |
+      rules anySatisfy: [:rule :: String | PathPattern does: rule cover: path]
+    ]
+    more := named isEmpty
+      ifTrue: [""]
+      ifFalse: [
+        "\nIt changes files for which the permissions want a person's yes ({DuoJob short: ((named take: 10) join: ", ")}). They are on GitLab already. Willow asks before the merge."
+      ]
+    #{
+      "text" => "GitLab Duo wrote the code in its session {number}, pushed it to the branch {push branch} of {push place} and opened the merge request {pull url}. Its last commit is {pull commit}, which the task's working copy has now. No check of this task has run on it yet.{more}",
+      "commit" => pull commit,
+      "pullRequest" => pull url,
+      "branch" => push branch,
+      "session" => number,
+      "draft" => pull isDraft
+    }

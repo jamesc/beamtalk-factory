@@ -310,6 +310,14 @@ typed Server subclass: RunAttempt
           Result error: e -> [^self failWith: e doing: "giving Codex a directory of its own"] value
         ]
       ]
+    (self deskFor: path) match: [
+      {box, reads} -> [
+        options := options
+          withMcpServers: (options mcpServers at: AgentReads server put: box asServer)
+        config := HarnessPermission config: config harness: self.spec harnessType allowing: reads
+      ] value;
+      _ -> nil
+    ]
     // Each part runs what is behind it. In a container the shell is one of the image then.
     words := (self.spec programs wordsForAgentIn: path environment: options env keys)
       ++ (HarnessPermission wordsToTrust: trusted)
@@ -344,6 +352,34 @@ typed Server subclass: RunAttempt
     self.reports := [started respondsTo: #sessionResult] on: ConcurrencyError do: [:_ | false]
     self ask: #startSession with: #() then: #session
 
+  /// Where the agent can ask the service, which has somebody there then; nil if it has nothing to
+  /// ask or that can't be. Then the agent works without: none of it is needed for its work.
+  deskFor: workspace :: String -> Tuple(McpMailbox, AgentReads) | Nil =>
+    reads := self.spec reads
+    reads isNil ifTrue: [^nil]
+    (reads isEmpty or: [(HarnessPermission canAsk: self.spec harnessType) not]) ifTrue: [^nil]
+    (AgentReads isTakenBy: self.spec mcpServers) ifTrue: [
+      self warn: "the agent gets none of Willow's own tools, since the definition has a server called '{AgentReads server}'"
+      ^nil
+    ]
+    place := AgentDesk directoryIn: self.spec absoluteRoot key: (File fileName: workspace)
+    box := McpMailbox path: "{place}/{System uniqueId}"
+    isOpen := [
+      desk := AgentDesk spawnWith: #{
+        #box => box,
+        #reads => reads,
+        #masked => (SecretEnv from: (self.secrets at: #masked ifAbsent: [#{}])),
+        #attempt => self pid
+      }
+      desk open
+    ] on: Error do: [:_ | false]
+    isOpen ifTrue: [
+      self.secrets at: #desk put: true
+      ^{box, reads}
+    ]
+    self warn: "the agent gets none of Willow's own tools, as their directory could not be made"
+    nil
+
   // --- Backend calls ---
 
   /// Asks the backend; the answer goes to `on:answer:` under `step`.
@@ -361,7 +397,9 @@ typed Server subclass: RunAttempt
     msg match: [
       {#said, text} -> [^self note: text] value;
       {#refused, calls} -> [^self noteRefused: calls] value;
-      {#notes, notes} -> [^self noteSteps: notes] value;
+      {#notes, notes} -> [^self noteSteps: (self withoutOwnTools: notes)] value;
+      {#asked, id, tool, what} ->
+        [^self noteSteps: #({#began, id, tool, what}, {#ended, id})] value;
       #tellActivity -> [^self tellActivity] value;
       {#servers, report} -> [^self noteServers: report] value;
       #whetherItTakes -> [^self tellAgainIfItTakes] value;
@@ -435,6 +473,20 @@ typed Server subclass: RunAttempt
   /// What the agent does, not masked yet.
   activity -> AgentActivity =>
     self.secrets at: #activity ifAbsent: [AgentActivity new]
+
+  /// What the agent asks Willow's own tools comes from `AgentDesk`, which hears of all of it. The
+  /// agent's program tells only of what went through it.
+  withoutOwnTools: notes :: List(Tuple | Symbol) -> List(Tuple | Symbol) =>
+    hasDesk := (self hasField: #secrets)
+      ifTrue: [self.secrets at: #desk ifAbsent: [false]]
+      ifFalse: [false]
+    hasDesk ifFalse: [^notes]
+    notes reject: [:note |
+      note match: [
+        {#began, _, tool :: String, _} -> tool startsWith: (AgentReads fullName: "");
+        _ -> false
+      ]
+    ]
 
   noteSteps: notes :: List(Tuple | Symbol) -> Nil =>
     [
