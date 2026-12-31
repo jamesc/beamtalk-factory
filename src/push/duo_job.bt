@@ -17,16 +17,23 @@ typed Actor subclass: DuoJob
   /// it.
   start: step :: DuoStep goal: goal :: String -> DuoReply =>
     waiter := self deferReply
-    waiter reply: (self begin: step goal: goal)
+    waiter reply: (self begin: step goal: goal at: 0)
     self stop
     DuoReply new
 
-  begin: step :: DuoStep goal: goal :: String -> DuoReply =>
+  /// Sends `text` to the session `number`, which is over with a round. As for a new session.
+  tell: step :: DuoStep at: number :: Integer text: text :: String -> DuoReply =>
+    waiter := self deferReply
+    waiter reply: (self begin: step goal: text at: number)
+    self stop
+    DuoReply new
+
+  begin: step :: DuoStep goal: goal :: String at: number :: Integer -> DuoReply =>
     // Before the request nothing can have begun.
     ready := Result tryDo: [self ready: step for: goal]
     ready match: [
       Result ok: flows -> [
-        reply := [flows start: goal]
+        reply := [number > 0 ifTrue: [flows tell: number text: goal] ifFalse: [flows start: goal]]
           on: Error
           do: [:e | DuoReply new: #{#why => (e hint ifNil: [e message])}]
         mask := step push maskWith: flows token
@@ -39,7 +46,7 @@ typed Actor subclass: DuoJob
   ready: step :: DuoStep for: goal :: String -> DuoFlows =>
     token := (SecretResolver resolve: step key) unwrap
     ((step push maskWith: token) mask: goal) =:= goal
-      ifFalse: [Error signal: "the plan has a secret in it"]
+      ifFalse: [Error signal: "the text for it has a secret in it"]
     flows := (step flowsWith: token) ifNil: [Error signal: "{step push place} is not on GitLab"]
     access := flows access unwrap
     access problem isNil ifFalse: [Error signal: "{access problem}"]
@@ -130,10 +137,39 @@ typed Actor subclass: DuoJob
     page := step pageOf: found number
     found hasForeign
       ifTrue: [^self held: "the session has made a merge request in another project: {page}"]
+    before := step before
+    before isNil ifFalse: [^self takeMore: found of: step after: before with: flows token: token]
     found pulls size > 1
       ifTrue: [^self held: "the session has made {found pulls size} merge requests: {page}"]
     found pulls isEmpty ifTrue: [^{#ended, "the session is over without a merge request: {page}"}]
-    pull := (flows pullAt: found pulls first) unwrap
+    self takePull: found pulls first of: found after: nil by: step with: flows token: token
+
+  /// GitLab may not list the merge request for a session that has only gone on with it.
+  takeMore: found :: DuoSession
+      of: step :: DuoStep
+      after: before :: PushedPull
+      with: flows :: DuoFlows
+      token: token :: String -> Tuple =>
+    number := DuoStep numberIn: before url
+    others := found pulls reject: [:n :: Integer | n =:= number]
+    others isEmpty ifFalse: [
+      ^self held: "the session has made another merge request instead of going on with {before url}: {step pageOf: found number}"
+    ]
+    self takePull: number of: found after: before by: step with: flows token: token
+
+  takePull: number :: Integer
+      of: found :: DuoSession
+      after: before :: PushedPull | Nil
+      by: step :: DuoStep
+      with: flows :: DuoFlows
+      token: token :: String -> Tuple =>
+    page := step pageOf: found number
+    whole := (flows pullAt: number) unwrap
+    known := before match: [
+      p :: PushedPull -> p commit;
+      _ -> ""
+    ]
+    pull := whole after: known
     isThere := ((step push forge repositoryOf: pull url) ifNil: [""]
     ) lowercase =:= step push repository lowercase
     isThere ifFalse: [^self held: "GitLab gives no address for the merge request of {page}"]
@@ -141,6 +177,10 @@ typed Actor subclass: DuoJob
     why := pull problemFor: person
     why isNil
       ifFalse: [^self held: "{pull url} is not what the session was to make: {DuoJob short: why}"]
+    pull commit =:= known ifTrue: [
+      step isFresh ifTrue: [^{#waits, "GitLab may not have begun yet"}]
+      ^{#ended, "the session is over, but {pull url} has no new commit: {page}"}
+    ]
     pull commits isEmpty ifTrue: [^{#ended, "the session is over, but {pull url} has no commit"}]
     pull commits first id =:= pull commit
       ifFalse: [^{#waits, "GitLab doesn't show all commits of {pull url} yet"}]
