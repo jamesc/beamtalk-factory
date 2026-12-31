@@ -525,7 +525,7 @@ stage a way leaves out.
 
 | In `onlyIf` | When Willow checks it | What it goes by |
 |---|---|---|
-| `label: S` | when the stage has ended | the labels of the task's issue in Linear, with those that the stage proposes |
+| `label: S` | when the stage has ended | the labels of the task's issue in Linear or work item on GitLab, with those that the stage proposes |
 | `changes: ["desktop/**"]` | when the stage has ended, and before each push | after `checkAs: plan` the files that the plan names, later those in the commits; after `checkAs: findings` the files that the task's commits have changed. One that fits is enough |
 | `files: 5`, `lines: 100` | before each push | the commits of the task in Willow's own copy of the repository, of all repositories together. Added and deleted lines count, tests too |
 
