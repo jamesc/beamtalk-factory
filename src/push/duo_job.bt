@@ -17,16 +17,23 @@ typed Actor subclass: DuoJob
   /// it.
   start: step :: DuoStep goal: goal :: String -> DuoReply =>
     waiter := self deferReply
-    waiter reply: (self begin: step goal: goal)
+    waiter reply: (self begin: step goal: goal at: 0)
     self stop
     DuoReply new
 
-  begin: step :: DuoStep goal: goal :: String -> DuoReply =>
+  /// Sends `text` to the session `number`, which is over with a round. As for a new session.
+  tell: step :: DuoStep at: number :: Integer text: text :: String -> DuoReply =>
+    waiter := self deferReply
+    waiter reply: (self begin: step goal: text at: number)
+    self stop
+    DuoReply new
+
+  begin: step :: DuoStep goal: goal :: String at: number :: Integer -> DuoReply =>
     // Before the request nothing can have begun.
     ready := Result tryDo: [self ready: step for: goal]
     ready match: [
       Result ok: flows -> [
-        reply := [flows start: goal]
+        reply := [number > 0 ifTrue: [flows tell: number text: goal] ifFalse: [flows start: goal]]
           on: Error
           do: [:e | DuoReply new: #{#why => (e hint ifNil: [e message])}]
         mask := step push maskWith: flows token
@@ -39,7 +46,7 @@ typed Actor subclass: DuoJob
   ready: step :: DuoStep for: goal :: String -> DuoFlows =>
     token := (SecretResolver resolve: step key) unwrap
     ((step push maskWith: token) mask: goal) =:= goal
-      ifFalse: [Error signal: "the plan has a secret in it"]
+      ifFalse: [Error signal: "the text for it has a secret in it"]
     flows := (step flowsWith: token) ifNil: [Error signal: "{step push place} is not on GitLab"]
     access := flows access unwrap
     access problem isNil ifFalse: [Error signal: "{access problem}"]
@@ -54,6 +61,9 @@ typed Actor subclass: DuoJob
   /// - `{#working}`;
   /// - `{#waits, why}`: GitLab doesn't show all of it yet;
   /// - `{#ended, why}`: it is over, and there is nothing to take;
+  /// - `{#stale, why}`: the same, but GitLab may only not show it yet;
+  /// - `{#others, why, commit}`: a person has to say whether the commits up to that one are all
+  ///   right;
   /// - `{#held, why, action}`: a person has to look, and then this can be asked again;
   /// - `{#done, outputs}`: the clone has the commits, and `outputs` are those of the stage.
   look: step :: DuoStep at: number :: Integer -> Tuple =>
@@ -130,24 +140,127 @@ typed Actor subclass: DuoJob
     page := step pageOf: found number
     found hasForeign
       ifTrue: [^self held: "the session has made a merge request in another project: {page}"]
+    before := step before
+    before isNil ifFalse: [^self takeMore: found of: step after: before with: flows token: token]
     found pulls size > 1
       ifTrue: [^self held: "the session has made {found pulls size} merge requests: {page}"]
-    found pulls isEmpty ifTrue: [^{#ended, "the session is over without a merge request: {page}"}]
-    pull := (flows pullAt: found pulls first) unwrap
+    found pulls isEmpty ifTrue: [^{#stale, "the session is over without a merge request: {page}"}]
+    self takePull: found pulls first of: found after: nil by: step with: flows token: token
+
+  /// GitLab may not list the merge request for a session that has only gone on with it.
+  takeMore: found :: DuoSession
+      of: step :: DuoStep
+      after: before :: PushedPull
+      with: flows :: DuoFlows
+      token: token :: String -> Tuple =>
+    number := DuoStep numberIn: before url
+    others := found pulls reject: [:n :: Integer | n =:= number]
+    others isEmpty ifFalse: [
+      ^self held: "the session has made another merge request instead of going on with {before url}: {step pageOf: found number}"
+    ]
+    self takePull: number of: found after: before by: step with: flows token: token
+
+  takePull: number :: Integer
+      of: found :: DuoSession
+      after: before :: PushedPull | Nil
+      by: step :: DuoStep
+      with: flows :: DuoFlows
+      token: token :: String -> Tuple =>
+    page := step pageOf: found number
+    known := before match: [
+      p :: PushedPull -> p commit;
+      _ -> ""
+    ]
+    pull := (flows pullAt: number) unwrap
     isThere := ((step push forge repositoryOf: pull url) ifNil: [""]
     ) lowercase =:= step push repository lowercase
     isThere ifFalse: [^self held: "GitLab gives no address for the merge request of {page}"]
+    (before notNil and: [pull isMergedIntoBase]) ifTrue: [
+      ^self merged: pull after: before of: (step push withOwnBranch: before branch) token: token
+    ]
     person := flows person unwrap
     why := pull problemFor: person
     why isNil
       ifFalse: [^self held: "{pull url} is not what the session was to make: {DuoJob short: why}"]
-    pull commits isEmpty ifTrue: [^{#ended, "the session is over, but {pull url} has no commit"}]
-    pull commits first id =:= pull commit
-      ifFalse: [^{#waits, "GitLab doesn't show all commits of {pull url} yet"}]
-    self take: pull of: (step push withOwnBranch: pull branch) session: found number token: token
+    pull commit =:= known
+      ifTrue: [^{#stale, "the session is over, but {pull url} has no new commit: {page}"}]
+    self
+      take: pull
+      of: (step push withOwnBranch: pull branch)
+      after: known
+      for: person
+      accepted: step accepted
+      session: found number
+      token: token
+
+  /// Somebody has merged it while the session was at work. The stage that waits for it sees that.
+  /// The working copy gets the last commits if the branch is still there. Nobody has to say yes to
+  /// them any more, since a person has merged them.
+  merged: pull :: DuoPull
+      after: before :: PushedPull
+      of: push :: PushStep
+      token: token :: String -> Tuple =>
+    CloneForward settle: push
+    File deleteAll: push root
+    clone := push cloneFor: token
+    found := [self tip: pull of: push in: clone or: before] ensure: [clone remove]
+    has := found match: [
+      {#has, commit} -> "{commit}";
+      _ -> ^found
+    ]
+    more := has =:= pull commit
+      ifTrue: [""]
+      ifFalse: [", and lacks what came after that up to {pull commit}, as that could not be taken"]
+    {
+      #done,
+      #{
+        "text" => "{pull url} was merged on GitLab while GitLab Duo was at work on it. The task's working copy has it up to {has}{more}.",
+        "commit" => has,
+        "pullRequest" => before url,
+        "branch" => before branch,
+        "session" => before session,
+        "draft" => false
+      }
+    }
+
+  /// `{#has, commit}` with what the working copy has now, or `{#waits, why}` if that may change.
+  tip: pull :: DuoPull
+      of: push :: PushStep
+      in: clone :: PushClone
+      or: before :: PushedPull -> Tuple =>
+    [
+      had := clone take unwrap
+      why := had =:= pull commit
+        ifTrue: [nil]
+        ifFalse: [self bring: pull of: push to: clone from: had]
+      why match: [
+        nil -> {#has, pull commit};
+        {#waits, _} -> self untaken: pull in: clone or: before;
+        _ -> {#has, before commit}
+      ]
+    ]
+      on: Error
+      do: [:e |
+        // Any other fault stays, such as a working copy that git can't read.
+        e kind =:= #resource_error
+          ifTrue: [self untaken: pull in: clone or: before]
+          ifFalse: [{#has, before commit}]
+      ]
+
+  /// GitLab may be out of reach. Only if it says that the branch is gone or somewhere else, waiting
+  /// is of no use.
+  untaken: pull :: DuoPull in: clone :: PushClone or: before :: PushedPull -> Tuple =>
+    last := pull commit
+    clone pushedCommit match: [
+      Result ok: tip when: [tip =/= last] -> {#has, before commit};
+      _ -> {#waits, "the last commits of {pull url} could not be fetched yet"}
+    ]
 
   take: pull :: DuoPull
       of: push :: PushStep
+      after: known :: String
+      for: person :: DuoPerson
+      accepted: accepted :: String
       session: number :: Integer
       token: token :: String -> Tuple =>
     // Before its note is deleted with all else.
@@ -156,6 +269,19 @@ typed Actor subclass: DuoJob
     clone := push cloneFor: token
     [
       had := clone take unwrap
+      writers := clone writersTo: pull commit after: known
+      writers isNil ifTrue: [^{#waits, "the branch of {pull url} has just changed"}]
+      writers isEmpty ifTrue: [^{#stale, "the session is over, but {pull url} has no commit"}]
+      first := known isEmpty ifTrue: [nil] ifFalse: [clone firstWriterTo: pull commit]
+      others := person problemWith: writers after: first
+      names := (writers collect: [:c :: DuoCommit | c author]) unique
+      (others isNil or: [accepted =:= pull commit]) ifFalse: [
+        ^{
+          #others,
+          "{pull url} is not only by GitLab Duo: {DuoJob short: others}. New commits: {writers size}, by {DuoJob short: (names join: ", ")}",
+          pull commit
+        }
+      ]
       why := had =:= pull commit
         ifTrue: [nil]
         ifFalse: [self bring: pull of: push to: clone from: had]

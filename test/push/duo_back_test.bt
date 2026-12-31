@@ -1,0 +1,374 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Work that comes back to GitLab Duo; see `DuoTaskCase`.
+DuoTaskCase subclass: DuoBackTest
+  field: hasLimit = false
+
+  yaml =>
+    more := FactoryTreeFixture lines: #("x-willow:", "  tokens: 5000000")
+    self.hasLimit ifTrue: [super yaml ++ more] ifFalse: [super yaml]
+
+  /// The pipeline fails for the first commit and passes afterwards.
+  setUp =>
+    ready := super setUp
+    ready book set: #script to: #(#(ready failed: "ci"))
+    ready flowEnds
+    ready
+
+  told: n of: here in: fx =>
+    fx until: [here duo told size =:= n]
+    here duo told last
+
+  testTheSameSessionGetsWhatIsWrong =>
+    self within: [:here |
+      {fx, id} := here planned
+      message := here told: 1 of: here in: fx
+      self assert: (message
+        startsWith: "The work on https://github.com/acme/app/pull/7 has come back."
+      )
+      self assert: (message includesSubstring: "`duo/feature/a-txt`")
+      self assert: (message includesSubstring: "ci")
+      here book set: #script to: #(#(here passed: "ci"))
+      sha := here flowAdds: "three"
+      fx awaitClosed: id
+      self assert: {here duo goals size, here duo told size} equals: {1, 1}
+      asked := here of: #DuoAsked in: fx of: id
+      self
+        assert: (asked collect: [:e | {e version, e data at: "session" ifAbsent: [0]}])
+        equals: #({40, 0}, {41, 7001})
+      built := (here of: #StageCompleted in: fx of: id)
+        select: [:e | (e data at: "stage") =:= "build"]
+      self assert: ((built last data at: "outputs") at: "commit") equals: sha
+      seen := (here of: #StageCompleted in: fx of: id)
+        select: [:e | (e data at: "stage") =:= "verify"]
+      self assert: ((seen last data at: "outputs") at: "text") equals: "seen: three"
+      // Not before it is green.
+      self assert: here book readied equals: 1
+    ]
+
+  /// Until the merge request wasn't green three times.
+  twoRoundsOf: id in: fx =>
+    #(1, 2) do: [:n |
+      self told: n of: self in: fx
+      self flowAdds: "round {n}"
+    ]
+    self awaitHeld: "3 times in a row" in: fx of: id
+
+  /// Whether a lost answer means that it has come there shows in the session.
+  testAMessageWithoutAClearAnswerIsNotRepeated =>
+    self.duo set: #takes to: {502, "<html>"}
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      here awaitHeld: "has no new commit" in: fx of: id
+      self assert: here duo told size equals: 1
+    ]
+
+  /// GitLab may take a while until it says that the session is at work again.
+  testAnOldStateRightAfterTheMessageCountsForNothing =>
+    self.duo set: #takes to: {201, #{"id" => 7001}}
+    here := self withSettleMs: 60000
+    here within: [:one |
+      {fx, id} := one planned
+      one told: 1 of: one in: fx
+      asks := one duo asks
+      fx until: [one duo asks > (asks + 3)]
+      self deny: (fx statusOf: id) phase =:= #held
+      one duo set: #status to: "RUNNING"
+      asks := one duo asks
+      fx until: [one duo asks > (asks + 3)]
+      one book set: #script to: #(#(one passed: "ci"))
+      one flowAdds: "three"
+      fx awaitClosed: id
+    ]
+
+  /// A new session costs more than a message, so a person decides.
+  testAMessageThatIsRefusedNeedsAPerson =>
+    self.duo set: #takes to: {404, #{"message" => "gone"}}
+    self within: [:here |
+      {fx, id} := here planned
+      here awaitHeld: "has not taken the work back into the session" in: fx of: id
+      self assert: here duo goals size equals: 1
+      fx dispatcher retry: id
+      fx until: [here duo goals size =:= 2]
+      goal := here duo goals last
+      self assert: (goal includesSubstring: "Change a.txt to two.")
+      self assert: (goal includesSubstring: "Open no other one")
+      self assert: (goal includesSubstring: "# What has to be fixed")
+    ]
+
+  testASessionThatIsBusyGetsItLater =>
+    self.duo set: #takes to: {409, #{"message" => "running"}}
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 2 of: here in: fx
+      here duo set: #takes to: nil
+      fx until: [(here of: #DuoStarted in: fx of: id) size =:= 2]
+      self assert: (here of: #DuoAsked in: fx of: id) size equals: 2
+    ]
+
+  testTryAgainWaitsAsLongOnceMoreForABusySession =>
+    self.duo set: #takes to: {409, #{"message" => "running"}}
+    here := self withRoundMs: 1500
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitHeld: "GitLab Duo is still busy in its session" in: fx of: id
+      sent := one duo told size
+      fx dispatcher retry: id
+      fx until: [one duo told size > (sent + 3)]
+      one duo set: #takes to: nil
+      fx until: [(one of: #DuoStarted in: fx of: id) size =:= 2]
+    ]
+
+  /// GitLab takes at most 2,000 characters in a message.
+  testALongTextGoesToANewSessionForTheSameMergeRequest =>
+    self.book set: #script to: #(#(self failed: ("x" repeat: 2000)))
+    one := self withSettleMs: 60000
+    one within: [:here |
+      {fx, id} := here planned
+      fx until: [here duo goals size =:= 2]
+      self assert: here duo told equals: #()
+      // It may be listed as made by the first session only.
+      here duo set: #links to: #()
+      here book set: #script to: #(#(here passed: "ci"))
+      here flowAdds: "three"
+      fx awaitClosed: id
+    ]
+
+  testAnotherMergeRequestIsNotTaken =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      here duo set: #links to: #(DuoSite link: 8 in: "acme/app")
+      here flowAdds: "three"
+      here awaitHeld: "has made another merge request instead of going on" in: fx of: id
+    ]
+
+  testCommitsOfSomebodyElseAreTakenOnlyByAPerson =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      first := here flowAdds: "evil" by: "Eve" for: "Eve"
+      here awaitHeld: "was not committed for ann" in: fx of: id
+      self assert: ((fx statusOf: id) action includesSubstring: (first take: 12))
+      // One more has come since the person looked.
+      sha := here flowAdds: "worse" by: "Eve" for: "Eve"
+      fx dispatcher retry: id
+      fx until: [
+        status := fx statusOf: id
+        status phase =:= #held and: [status action includesSubstring: (sha take: 12)]
+      ]
+      here book set: #script to: #(#(here passed: "ci"))
+      fx dispatcher retry: id
+      fx awaitClosed: id
+      built := (here of: #StageCompleted in: fx of: id)
+        select: [:e | (e data at: "stage") =:= "build"]
+      self assert: ((built last data at: "outputs") at: "commit") equals: sha
+    ]
+
+  /// Its author is the only one of this round.
+  testACommitOfSomebodyElseAloneIsNotTheFlows =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      here flowAdds: "bob" by: "Bob" for: "Ann"
+      here awaitHeld: "by somebody else than the first one. New commits: 1, by Bob" in: fx of: id
+    ]
+
+  /// The session hasn't begun yet, and somebody has added a commit before the message.
+  testACommitFromBeforeTheMessageDoesNotEndTheRound =>
+    self.duo set: #takes to: {201, #{"id" => 7001}}
+    here := self withSettleMs: 60000
+    here within: [:one |
+      {fx, id} := one planned
+      one told: 1 of: one in: fx
+      one flowAdds: "three"
+      asks := one duo asks
+      fx until: [one duo asks > (asks + 3)]
+      ends := (one of: #StageCompleted in: fx of: id)
+        select: [:e | (e data at: "stage") =:= "build"]
+      self assert: ends size equals: 1
+      self deny: (fx statusOf: id) phase =:= #held
+    ]
+
+  testMoreTokensAreNoYes =>
+    self.duo set: #takes to: {404, #{"message" => "gone"}}
+    here := self withHasLimit: true
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitHeld: "has not taken the work back into the session" in: fx of: id
+      self assert: (fx dispatcher retry: id tokens: 1000 by: self ann)
+      fx until: [(one of: #TokensAllowed in: fx of: id) size =:= 1]
+      Timer sleep: 300
+      self assert: (fx statusOf: id) phase equals: #held
+      self assert: one duo goals size equals: 1
+    ]
+
+  /// Older commits that come in with a merge stand after the known one in a list by date.
+  testOlderCommitsThatAMergeBringsAreLookedAt =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      sha := here
+        sh: "cd flow && git checkout --quiet -b side HEAD^ && echo b > b.txt && git add -A && GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z' git -c user.name=Eve -c user.email=eve@example.com commit --quiet -m side && git checkout --quiet duo/feature/a-txt && GIT_AUTHOR_NAME='GitLab Duo' GIT_AUTHOR_EMAIL=duo@noreply.example.com GIT_COMMITTER_NAME=Ann GIT_COMMITTER_EMAIL=ann@example.com git merge --quiet --no-ff -m Merge side && git push --quiet origin HEAD && git rev-parse HEAD"
+        in: here site
+      here duo adds: sha
+      here awaitHeld: "was not committed for ann" in: fx of: id
+    ]
+
+  testAMergeWhileTheFlowWorksEndsTheStage =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      sha := here flowCommits: "three"
+      self assert: (here mergedOf: id in: fx at: sha) equals: sha
+    ]
+
+  /// GitLab can delete the branch with the merge.
+  testAMergeWhoseBranchIsGoneEndsTheStageToo =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      old := here duo request at: "sha"
+      sha := here flowCommits: "three"
+      here sh: "git --git-dir app.git update-ref -d refs/heads/duo/feature/a-txt" in: here site
+      self assert: (here mergedOf: id in: fx at: sha) equals: old
+      self deny: sha =:= old
+    ]
+
+  /// Somebody who may not merge into the default branch can change the target first.
+  testAMergeIntoAnotherBranchTakesNothing =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      sha := here flowCommits: "evil"
+      merged := #{"state" => "merged", "target_branch" => "eves", "sha" => sha}
+      here duo set: #pull to: (here duo request merge: merged)
+      here duo set: #status to: "IDLE"
+      here awaitHeld: "it was merged into 'eves' and not into the default branch" in: fx of: id
+      built := (here of: #StageCompleted in: fx of: id)
+        select: [:e | (e data at: "stage") =:= "build"]
+      self assert: built size equals: 1
+    ]
+
+  /// The commit that the stage hands over once somebody has merged it.
+  mergedOf: id in: fx at: sha =>
+    self book set: #script to: #(#(self passed: "ci"))
+    self duo set: #pull to: ((self duo request at: "state" put: "merged") at: "sha" put: sha)
+    self duo set: #status to: "IDLE"
+    ends := [
+      (self of: #StageCompleted in: fx of: id) select: [:e | (e data at: "stage") =:= "build"]
+    ]
+    fx until: [ends value size =:= 2]
+    outputs := ends value last data at: "outputs"
+    self assert: ((outputs at: "text") includesSubstring: "was merged on GitLab")
+    outputs at: "commit"
+
+  /// GitLab may show the commit only a while after the session is over.
+  testACommitThatIsShownLateIsTaken =>
+    here := self withSettleMs: 60000
+    here within: [:one |
+      {fx, id} := one planned
+      one told: 1 of: one in: fx
+      old := one duo request
+      sha := one flowAdds: "three"
+      one duo set: #pull to: old
+      asks := one duo asks
+      fx until: [one duo asks > (asks + 3)]
+      self deny: (fx statusOf: id) phase =:= #held
+      one book set: #script to: #(#(one passed: "ci"))
+      one duo set: #pull to: (old at: "sha" put: sha)
+      fx awaitClosed: id
+      self assert: one duo goals size equals: 1
+    ]
+
+  testANewPlanReachesTheSession =>
+    self within: [:here |
+      {fx, id} := here planned
+      here twoRoundsOf: id in: fx
+      here duo set: #plan to: "Second plan: a.txt to five."
+      fx dispatcher goBack: id to: "plan" because: "Another plan." by: self ann
+      fx until: [(fx phaseOf: id) =:= #gate]
+      here answer: "approved" in: fx of: id
+      fx until: [here duo told size =:= 3]
+      self assert: (here duo told last includesSubstring: "Second plan: a.txt to five.")
+    ]
+
+  testANoToTheNewPlanSendsNothing =>
+    self within: [:here |
+      {fx, id} := here planned
+      here twoRoundsOf: id in: fx
+      fx dispatcher goBack: id to: "plan" because: "Another plan." by: self ann
+      fx until: [(fx phaseOf: id) =:= #gate]
+      here answer: "no, stop, that is wrong" in: fx of: id
+      here awaitHeld: "GitLab Duo only gets a plan that a person has approved" in: fx of: id
+      self assert: {here duo goals size, here duo told size} equals: {1, 2}
+    ]
+
+  testACancelDoesNotNameASessionWhoseMessageWasRefused =>
+    self.duo set: #takes to: {404, #{"message" => "gone"}}
+    here := self withSettleMs: 60000
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitHeld: "has not taken the work back into the session" in: fx of: id
+      fx dispatcher retry: id
+      fx until: [(one of: #DuoStarted in: fx of: id) size =:= 2]
+      fx dispatcher cancel: id
+      fx awaitClosed: id
+      reason := (one of: #TaskCancelled in: fx of: id) last data at: "reason"
+      self assert: (reason includesSubstring: "agent-sessions/7002")
+      self deny: (reason includesSubstring: "agent-sessions/7001")
+    ]
+
+  /// A branch that was rewritten may have lost what the task has looked at.
+  testARewrittenBranchNeedsAPerson =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      sha := here
+        sh: "cd flow && echo four > a.txt && git add -A && GIT_AUTHOR_NAME='GitLab Duo' GIT_AUTHOR_EMAIL=duo@noreply.example.com GIT_COMMITTER_NAME=Ann GIT_COMMITTER_EMAIL=ann@example.com git commit --quiet --amend -m 'Other' && git push --quiet --force origin HEAD && git rev-parse HEAD"
+        in: here site
+      here duo ends: "duo/feature/a-txt" at: sha
+      here awaitHeld: "the task's working copy has commits that" in: fx of: id
+    ]
+
+  /// Each round costs, so there is an end to what goes on by itself. That the merge request isn't
+  /// green three times in a row has one of its own.
+  testAfterFiveRoundsAPersonIsAsked =>
+    self within: [:here |
+      {fx, id} := here planned
+      #(1, 2) do: [:n |
+        here told: n of: here in: fx
+        here flowAdds: "round {n}"
+      ]
+      here awaitHeld: "3 times in a row" in: fx of: id
+      fx dispatcher retry: id
+      #(3, 4) do: [:n |
+        here told: n of: here in: fx
+        here flowAdds: "round {n}"
+      ]
+      fx until: [
+        status := fx statusOf: id
+        why := "{status reason}"
+        (status phase =:= #held and: [why includesSubstring: "in a row"])
+          ifTrue: [[fx dispatcher retry: id] on: Error do: [:_ | nil]]
+        why includesSubstring: "GitLab Duo has worked on it 5 times"
+      ]
+      self assert: here duo told size equals: 4
+      fx dispatcher retry: id
+      here told: 5 of: here in: fx
+    ]
+
+  testARestartAfterTheMessageLooksFirst =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      fx until: [(here of: #DuoStarted in: fx of: id) size =:= 2]
+      fx die
+      again := (here withFx: fx) revived
+      here book set: #script to: #(#(here passed: "ci"))
+      here flowAdds: "three"
+      again awaitClosed: id
+      self assert: {here duo goals size, here duo told size} equals: {1, 1}
+    ]
