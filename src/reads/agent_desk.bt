@@ -1,0 +1,163 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// AgentDesk — answers what the agent of one attempt asks through the service.
+///
+/// It brings three things together, each of which knows nothing of the others: `McpMailbox` carries
+/// the messages, `McpServer` knows what they mean, and `AgentReads` decides what may be answered.
+///
+/// It answers one question after the other, in a process of its own, so a host that is slow holds
+/// up nobody else. It ends with the attempt and takes its directory along.
+///
+/// An answer is kept for a short time, as an agent may ask the same again and again, and hosts
+/// limit how often they may be asked. For the same reason there is a most for an attempt.
+///
+/// Each question goes to the attempt, which has it in the task's log. So one is there too that the
+/// agent has put into the directory itself, without its program.
+///
+/// Whoever sends more than any work needs, or fills the directory, ends it: the agent goes on
+/// without.
+typed Server subclass: AgentDesk
+  state: box :: McpMailbox
+  state: reads :: AgentReads
+  /// What else has to be masked: all that the run knows of.
+  state: masked :: SecretEnv = SecretEnv new
+  state: attempt :: Pid
+  state: attemptRef :: Reference | Nil = nil
+  /// By tool and arguments: when it was asked for, and what was answered.
+  state: kept :: Dictionary(Tuple(String, Dictionary), Tuple(Integer, String)) = #{}
+  /// How much went out, see `AgentReads weightOf:`.
+  state: asked :: Integer = 0
+  /// How many messages of any kind there were.
+  state: heard :: Integer = 0
+  /// The names of the answers that are still there, the oldest first.
+  state: answers :: List(String) = #()
+  /// Until when a host wants no more of them.
+  state: pausedUntil :: Integer = 0
+
+  class pollMs -> Integer => 200
+
+  class keepMs -> Integer => 60000
+
+  class mostKept -> Integer => 20
+
+  class mostAsked -> Integer => 200
+
+  class mostHeard -> Integer => 2000
+
+  /// Below `root`, the directory with the workspaces, but in none of them. All attempts of a task
+  /// have the same one, and no two of them run at a time.
+  class directoryIn: root :: String key: key :: String -> String =>
+    "{root}/.desk/{key}"
+
+  /// Whether it is ready; then the agent can start. What an earlier attempt left is deleted. This
+  /// one has a directory of its own, so that one of those that ends late doesn't take it along.
+  open -> Boolean =>
+    TreeRemoval delete: (File parentDirectory: self.box path)
+    self.box open isError ifTrue: [^false]
+    self.attemptRef := self.attempt monitor
+    Timer send: #look to: self after: AgentDesk pollMs
+    true
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      #look -> [
+        [self look] on: Error do: [:e | Logger warning: "the tools of an agent: {e class name}"]
+        self isTooMuch
+          ifTrue: [
+            Logger warning: "an agent sent more than {AgentDesk mostHeard} messages to Willow's own tools, or filled their directory; it goes on without them"
+            self stop
+          ]
+          ifFalse: [Timer send: #look to: self after: AgentDesk pollMs]
+      ] value;
+      {#DOWN, ref, #process, _, _} -> ref =:= self.attemptRef ifTrue: [self stop];
+      _ -> nil
+    ]
+    nil
+
+  terminate: _reason :: Object -> Nil =>
+    self.box close
+    nil
+
+  isTooMuch -> Boolean =>
+    self.heard > AgentDesk mostHeard or: [self.box isFlooded]
+
+  look -> Nil =>
+    self.box messages do: [:pair |
+      {name, message} := pair
+      self.heard := self.heard + 1
+      self.box answer: name with: (self answerTo: message)
+      self.answers := self.answers add: name
+    ]
+    old := self.answers take: (self.answers size - McpMailbox mostAnswers max: 0)
+    self.box forget: old
+    self.answers := self.answers drop: old size
+    nil
+
+  /// For the task's log.
+  tellOf: request :: McpRequest -> Nil =>
+    tool := AgentReads fullName: request tool
+    what := StepReader askedBy: tool in: request arguments
+    self.attempt send: {#asked, "willow-{self.heard}", tool, what}
+    nil
+
+  answerTo: message :: Result(String, String) -> String =>
+    server := self.reads asServer
+    line := message match: [
+      Result ok: text -> text;
+      // As with a line that is no JSON: nobody knows whose question it was.
+      Result error: _ -> ""
+    ]
+    request := server read: line
+    request what matchExhaustive: [
+      #nothing -> "";
+      #said -> request text;
+      #call -> server answer: (self call: request) to: request
+    ]
+
+  call: request :: McpRequest -> Result(String, String) =>
+    self tellOf: request
+    now := Time nowMs
+    key := {request tool, request arguments}
+    fresh := self.kept select: [:pair |
+      {at, _} := pair
+      now - at < AgentDesk keepMs
+    ]
+    self.kept := fresh
+    (fresh at: key ifAbsent: [nil]) match: [
+      {at, text :: String} ->
+        ^Result ok: "{text}\n\n(This answer is {(now - at) div: 1000} s old. The service asks again after {AgentDesk keepMs div: 1000} s.)";
+      _ -> nil
+    ]
+    now < self.pausedUntil ifTrue: [^Result error: (self pauseFrom: now)]
+    weight := AgentReads weightOf: request tool
+    self.asked + weight > AgentDesk mostAsked ifTrue: [
+      ^Result
+        error: "one run of an agent can ask only so much, and this was all of it; go on without"
+    ]
+    self.asked := self.asked + weight
+    found := self.reads call: request tool with: request arguments masking: #(self runner)
+    found isOk ifTrue: [
+      text := found unwrap
+      self keep: text for: key at: now
+      ^Result ok: text
+    ]
+    self heed: found error at: now
+    found
+
+  keep: text :: String for: key :: Tuple(String, Dictionary) at: now :: Integer -> Nil =>
+    self.kept size < AgentDesk mostKept ifTrue: [self.kept := self.kept at: key put: {now, text}]
+    nil
+
+  /// If a host wants a pause, it gets one, whatever the agent asks next.
+  heed: why :: String at: now :: Integer -> Nil =>
+    pause := HostPause inText: why
+    pause isNil ifFalse: [self.pausedUntil := now + pause]
+    nil
+
+  pauseFrom: now :: Integer -> String =>
+    HostPause tell: "the host wants no more questions for now" for: self.pausedUntil - now
+
+  /// It only masks.
+  runner -> LocalRunner =>
+    LocalRunner new: #{#root => self.box path, #secrets => self.masked}
