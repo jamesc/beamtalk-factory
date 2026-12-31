@@ -284,6 +284,11 @@ typed Value subclass: BlueprintWalk
   field: duo :: DuoRound | Nil = nil
   /// Those that the task has gone away from before they had made anything. They may still run.
   field: duoLeft :: List(DuoRound) = #()
+  /// How often one has begun with work; the plan that the last one got, and the stage that it is
+  /// from.
+  field: duoCount :: Integer = 0
+  field: duoPlan :: String | Nil = nil
+  field: duoPlanStage :: String = ""
 
   /// What people said about the task.
   field: talk :: TaskTalk = TaskTalk new
@@ -376,7 +381,11 @@ typed Value subclass: BlueprintWalk
           ifFalse: [self pullChecked: (PullVerdict from: event)];
       #TaskStarted -> self withTasksStarted: (d at: "count") |> withHasStarted: true;
       #DuoAsked -> self duoAsked: event;
-      #DuoStarted -> self withDuo: ((self duo ifNil: [DuoRound new]) started: event);
+      #DuoStarted ->
+        self withDuo: ((self duo ifNil: [DuoRound new]) started: event)
+          |> withDuoCount: self duoCount + 1
+          |> withDuoPlan: self planNow
+          |> withDuoPlanStage: self planStage;
       #WentBack -> self leftDuo wentBack: d;
       #WayChosen -> self wayChosen: event;
       #StageCompleted -> (self withDuo: nil) completed: (d at: "stage") outputs: (d at: "outputs");
@@ -3262,7 +3271,9 @@ typed Value subclass: BlueprintWalk
   /// if GitLab had said that it is over.
   duoAsked: event :: JournalEvent -> BlueprintWalk =>
     round := self duo
-    old := (round isNil or: [round hasBegun]) ifTrue: [self] ifFalse: [self leftDuo]
+    // A message that GitLab has refused began nothing.
+    isOver := round isNil or: [round hasBegun or: [round told > 0]]
+    old := isOver ifTrue: [self] ifFalse: [self leftDuo]
     seen := old duoLeft collect: [:r :: DuoRound | r withIsSeen: true]
     old withDuoLeft: seen |> withDuo: (DuoRound asked: event)
 
@@ -3274,16 +3285,64 @@ typed Value subclass: BlueprintWalk
   /// a person has approved last, whole, with the mark by which its session is found. Nothing else
   /// that somebody has written goes in, as it can run commands on GitLab. Nil without a yes.
   duoGoal: mark :: String -> String | Nil =>
-    plan := self approvedPlan
+    before := self duoPull
+    plan := self planNow
     plan isNil ifTrue: [^nil]
-    BlueprintPrompt duo: (self stageAt: self stageName) plan: plan mark: mark
+    goal := BlueprintPrompt duo: (self stageAt: self stageName) plan: plan mark: mark
+    before match: [
+      p :: PushedPull -> BlueprintPrompt duoNew: goal after: self duoFindings in: p;
+      _ -> goal
+    ]
 
-  /// What the stage handed over at whose gate a person has answered last, if that was a yes and the
-  /// stage hasn't begun anew since. An answer in other words is no yes: what it wants isn't in the
-  /// text.
-  approvedPlan -> String | Nil =>
-    self told isEmpty ifTrue: [^nil]
-    {name, attempt, answer} := self told last
+  /// The merge request that GitLab Duo has made for the task, or nil.
+  duoPull -> PushedPull | Nil =>
+    self pull pulls detect: [:p :: PushedPull | p session > 0] ifNone: [nil]
+
+  /// For the session that has made it, once the work comes back, or nil if there is none.
+  duoMessage -> String | Nil =>
+    self duoPull match: [
+      p :: PushedPull -> BlueprintPrompt duoAgain: self duoNewPlan ++ self duoFindings in: p;
+      _ -> nil
+    ]
+
+  /// Why the work came back: the words of the task's own stages and people, and what the wait for
+  /// the merge request has found. Comments in there are only of those who may write to the project.
+  duoFindings -> List(String) =>
+    name := self stageName
+    from := (self.arrivals at: name ifAbsent: [nil]) match: [
+      a :: StageArrival -> a who isNil ifTrue: [a from] ifFalse: [""];
+      _ -> ""
+    ]
+    // The plan goes on its own.
+    said := from =:= self planStage ifTrue: [nil] ifFalse: [self.outputs at: from ifAbsent: [nil]]
+    found := said isNil ifTrue: [#()] ifFalse: [#(BlueprintPrompt output: said of: from)]
+    (self arrivalAt: name) ++ found ++ (self failureFacts: #(name)) ++ self pullFacts
+
+  /// The plan if the last session got another one.
+  duoNewPlan -> List(String) =>
+    plan := self planNow
+    (plan isNil or: [plan =:= self duoPlan])
+      ifTrue: [#()]
+      ifFalse: [#(BlueprintPrompt newPlan: plan)]
+
+  /// The stage whose result is the plan: that of the last answer, and once there is a merge request
+  /// that of the plan for it. Answers at later stages are then about the code.
+  planStage -> String =>
+    (self duoPull notNil and: [self duoPlanStage isNotEmpty]) ifTrue: [^self duoPlanStage]
+    self told isEmpty ifTrue: [^""]
+    {name, _, _} := self told last
+    name
+
+  /// What that stage handed over, if a person's last answer there was a yes and it hasn't begun
+  /// anew since. An answer in other words is no yes: what it wants isn't in the text.
+  planNow -> String | Nil =>
+    stage := self planStage
+    given := self told select: [:each |
+      {name, _, _} := each
+      name =:= stage
+    ]
+    given isEmpty ifTrue: [^nil]
+    {name, attempt, answer} := given last
     (self.attempts at: name ifAbsent: [0]) =:= attempt ifFalse: [^nil]
     asked := (self stageAt: name) gates
       detect: [:g :: GateSpec | g name =:= answer gate]

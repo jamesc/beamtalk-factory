@@ -1,0 +1,411 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Automations that wait for a label on a work item, with a server that stands in for GitLab, a
+/// real journal and dispatcher, and stand-ins for the agents and the clock.
+NodeTestCase subclass: GitLabLabelTest
+  field: base = nil
+  field: holder = nil
+  field: clock = nil
+  field: book = nil
+
+  setUp =>
+    System setEnv: GitLabItemPages variable value: GitLabServer token
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self.clock := SetClock spawn
+    self.book := FieldBook spawn
+    self.clock setTo: (self at: 0)
+    self
+
+  tearDown =>
+    held := self.holder held
+    held isNil ifFalse: [
+      {fx, automations} := held
+      [automations stop] on: Error do: [:_ | nil]
+      fx close
+    ]
+    self.holder stop
+    self.clock stop
+    self.book stop
+    File deleteAll: self.base
+    self
+
+  at: minutes => 1798500000000 + (minutes * 60000)
+
+  project => "gitlab.example.com:acme/app"
+
+  /// Runs `question` with `{fx, automations}` for `people`.
+  with: people do: question => self with: people turns: #(#ok) do: question
+
+  with: people turns: turns do: question =>
+    self with: people turns: turns tweak: [:s | s] do: question
+
+  with: people turns: turns tweak: tweak do: question =>
+    pages := FieldBook pagesOf: self.book notes: #()
+    GitLabServer
+      with: pages
+      do: [:lab |
+        parts := self serviceAt: lab people: people turns: turns tweak: tweak
+        self.holder keep: parts
+        self minute: 0 in: parts
+        question value: parts
+      ]
+
+  serviceAt: lab people: people turns: turns tweak: tweak =>
+    root := self.base ++ "/factory"
+    FactoryTreeFixture
+      write: root
+      file: "automations/ready/automation.md"
+      text: (self automation: "gitlab" label: "go")
+    director := RunStubDirector spawnWith: #{#sessions => #(#{#turns => turns, #repeats => true})}
+    labels := LabelPermission new: #{#team => self project, #people => people}
+    allowed := #{"ready" => (AutomationPermission new: #{#tokens => 5000, #labels => labels})}
+    s := TaskFixture settingsIn: self.base director: director
+    FactoryTreeFixture write: root file: "factory.yaml" text: TaskFixture blueprintYaml
+    permissions := (GitLabItemPages permissionsAt: lab confidential: false) withAutomations: allowed
+    fx := TaskFixture
+      on: self.base
+      settings: (tweak value: (s withPermissions: permissions))
+      director: director
+      writer: nil
+    fx loaded
+    automations := Automations spawnWith: #{
+      #settings => fx settings,
+      #journal => fx journal,
+      #store => fx store,
+      #dispatcher => fx dispatcher,
+      #clock => self.clock,
+      #tickMs => 3600000
+    }
+    {fx, automations}
+
+  automation: provider label: label =>
+    FactoryTreeFixture lines: #(
+      "---",
+      "triggers:",
+      "  - provider: {provider}",
+      "    event: issue_labeled",
+      "    filter:",
+      "      labels:",
+      "        in: [{label}]",
+      "---",
+      "Do what it says."
+    )
+
+  minute: minutes in: parts =>
+    {fx, automations} := parts
+    self.clock setTo: (self at: minutes)
+    automations look
+    fx until: [automations isAsking not]
+
+  tasksIn: parts =>
+    {fx, _} := parts
+    fx journal tasks
+
+  textIn: parts =>
+    {_, automations} := parts
+    automations views first text
+
+  has: text in: parts =>
+    said := self textIn: parts
+    (said includesSubstring: text) ifFalse: [self fail: "'{text}' is not in: {said}"]
+
+  testALabelStartsOneTask =>
+    self
+      with: #("ann")
+      do: [:parts |
+        self
+          has: "when a work item of {self project} gets the label go from somebody in `people`"
+          in: parts
+        self.book event: "add" of: "go" by: GitLabItemPages ann at: (self at: 1)
+        self minute: 2 in: parts
+        #(state) := self tasksIn: parts
+        {fx, _} := parts
+        created := (fx journal events: state taskId) first
+        self
+          assert: (created data at: "prompt")
+          equals: "Work on {self project}#58.\n\nDo what it says."
+        self
+          assert: created items
+          equals: #("{self project}#58")
+        self
+          assert: (created data at: "source")
+          equals: "automation ready, label go, set by ann"
+        fx dispatcher cancel: state taskId
+        fx awaitClosed: state taskId
+        // The label is still there, and something else of the work item changes.
+        self.book event: "add" of: "bug" by: GitLabItemPages ann at: (self at: 5)
+        self minute: 6 in: parts
+        self minute: 8 in: parts
+        self assert: (self tasksIn: parts) size equals: 1
+        // Removed and set anew it is a new wish.
+        self.book event: "remove" of: "go" by: GitLabItemPages ann at: (self at: 9)
+        self.book event: "add" of: "go" by: GitLabItemPages ann at: (self at: 10)
+        self minute: 12 in: parts
+        self assert: (self tasksIn: parts) size equals: 2
+      ]
+
+  testWhoeverIsNotListed =>
+    self
+      startsNothingFor: #("gus")
+      by: GitLabItemPages ann
+      because: "the label go was set by ann, who isn't in `people`"
+
+  testABot =>
+    self
+      startsNothingFor: #()
+      by: GitLabItemPages bot
+      because: "was set by a program (helper), and only a person's counts"
+
+  /// Also if the operator lists them, such as somebody who has left.
+  testWhoeverMayNotWriteToTheProject =>
+    self
+      startsNothingFor: #("gus")
+      by: GitLabItemPages gus
+      because: "gus, who may not write to the project"
+
+  testAStranger =>
+    self
+      startsNothingFor: #()
+      by: GitLabItemPages eve
+      because: "eve, who may not write to the project"
+
+  startsNothingFor: people by: user because: why =>
+    self
+      with: people
+      do: [:parts |
+        self.book event: "add" of: "go" by: user at: (self at: 1)
+        self minute: 2 in: parts
+        self assert: (self tasksIn: parts) equals: #()
+        self has: why in: parts
+      ]
+
+  /// From before the automation counted, and one of which GitLab doesn't say who set it.
+  testLabelsFromBefore =>
+    self.book event: "add" of: "go" by: GitLabItemPages ann at: (self at: -30)
+    self
+      with: #()
+      do: [:parts |
+        self minute: 2 in: parts
+        self has: "1 open issue already had the label" in: parts
+        self.book labels: #("bug")
+        self minute: 4 in: parts
+        self.book labels: #("bug", "go")
+        self minute: 6 in: parts
+        self assert: (self tasksIn: parts) equals: #()
+      ]
+
+  testALabelThatIsNotThereIsSaid =>
+    self.book forget: "go"
+    self
+      with: #()
+      do: [:parts |
+        self has: "GitLab has no label go in {self project}; create it there first" in: parts
+      ]
+
+  testAClosedOneStartsNothing =>
+    self
+      with: #()
+      do: [:parts |
+        self.book event: "add" of: "go" by: GitLabItemPages ann at: (self at: 1)
+        self.book close
+        self minute: 2 in: parts
+        self assert: (self tasksIn: parts) equals: #()
+      ]
+
+  /// Whoever started the first one.
+  testNoSecondTaskForAWorkItem =>
+    self
+      with: #()
+      turns: #(#hang)
+      do: [:parts |
+        {fx, _} := parts
+        id := fx start: "Fix {self project}#58"
+        self assert: (self itemsOf: id in: parts) equals: #("{self project}#58")
+        self.book event: "add" of: "go" by: GitLabItemPages ann at: (self at: 1)
+        self minute: 2 in: parts
+        self minute: 4 in: parts
+        self assert: (self tasksIn: parts) size equals: 1
+        self has: "#58: #1 works on it already" in: parts
+        fx dispatcher cancel: id
+        fx awaitClosed: id
+      ]
+
+  itemsOf: id in: parts =>
+    {fx, _} := parts
+    (fx journal events: id) first items
+
+  /// Each tracker is asked by itself.
+  testLinearAndGitLabTogether =>
+    other := TrackerBook spawn
+    FactoryTreeFixture
+      write: self.base ++ "/factory"
+      file: "automations/linear/automation.md"
+      text: (self automation: "linear" label: "ready")
+    self
+      with: #()
+      turns: #(#ok)
+      tweak: [:s |
+        entry := AutomationPermission new: #{#labels => (LabelPermission new: #{#team => "ENG"})}
+        p := s permissions
+        all := p withAutomations: (p automations at: "linear" put: entry)
+        s withTracker: (FakeTracker book: other)
+          |> withPermissions: (all
+            withTracker: (TrackerPermission token: GitLabItemPages variable team: "ENG")
+          )
+      ]
+      do: [:parts |
+        self.book event: "add" of: "go" by: GitLabItemPages ann at: (self at: 1)
+        other label: "ENG-7" with: "ready" at: (self at: 1) by: #{}
+        self minute: 2 in: parts
+        {fx, _} := parts
+        fx until: [(self tasksIn: parts) size =:= 2]
+        keys := (self tasksIn: parts) collect: [:s | s automation issue]
+        self assert: keys sort equals: #("ENG-7", "{self project}#58")
+      ]
+    other stop
+
+  // --- Labels that aren't new ---
+
+  /// The automation counts labels already, and `then` changes what they are. Nothing that was
+  /// labelled before that starts.
+  startsNothingAfter: then =>
+    self
+      with: #()
+      turns: #(#ok)
+      do: [:parts |
+        self.book event: "add" of: "bug" by: GitLabItemPages ann at: (self at: 20)
+        then value: parts
+        self assert: (self tasksIn: parts) equals: #()
+        // What is set from then on counts.
+        self.book event: "remove" of: "go" by: GitLabItemPages ann at: (self at: 60)
+        self.book event: "add" of: "go" by: GitLabItemPages ann at: (self at: 61)
+        self minute: 62 in: parts
+        self assert: (self tasksIn: parts) size equals: 1
+      ]
+
+  /// GitLab shows the new name in what was before, too, so it says that ann has added `go`.
+  testALabelThatGotTheNameStartsNothing =>
+    self startsNothingAfter: [:parts |
+      self.book rename: "bug" to: "go"
+      self minute: 22 in: parts
+      self minute: 24 in: parts
+    ]
+
+  /// The record is of the time when the automation was for another project.
+  testAnotherProjectCountsFromThenOn =>
+    record := AutomationRecord new withLabelSince: 5
+    self assert: (record on: "ENG" isTeam: true) labelSince equals: 5
+    self assert: (record on: "gitlab.com:a/b go=1" isTeam: false) labelSince equals: nil
+    known := record withBasis: "gitlab.com:a/b go=1"
+    self assert: (known on: "gitlab.com:a/b go=1" isTeam: false) labelSince equals: 5
+    #("gitlab.com:a/c go=1", "gitlab.com:a/b go=2", "gitlab.com:a/b confidential go=1", "ENG")
+      do: [:other | self assert: (known on: other isTeam: false) labelSince equals: nil]
+    again := AutomationRecord fromJson: known asJson
+    self assert: again basis equals: "gitlab.com:a/b go=1"
+
+  /// Two automations wait for the same label, and the first one takes the work item.
+  testTwoAutomationsDoNotBothStart =>
+    FactoryTreeFixture
+      write: self.base ++ "/factory"
+      file: "automations/second/automation.md"
+      text: (self automation: "gitlab" label: "go")
+    self
+      with: #()
+      turns: #(#hang)
+      tweak: [:s |
+        all := s permissions automations
+        s withPermissions: (s permissions withAutomations: (all at: "second" put: (all at: "ready"))
+        )
+      ]
+      do: [:parts |
+        self.book event: "add" of: "go" by: GitLabItemPages ann at: (self at: 1)
+        self minute: 2 in: parts
+        self minute: 4 in: parts
+        #(only) := self tasksIn: parts
+        {fx, _} := parts
+        fx dispatcher cancel: only taskId
+        fx awaitClosed: only taskId
+      ]
+
+  // --- What the tracker is asked ---
+  issue: number labels: names =>
+    LabelledIssue new: #{
+      #key => "{self project}#{number}",
+      #id => number asString,
+      #changedAt => (self at: 5),
+      #labels => (names collect: [:n | TrackedLabel id: (self.book idOf: n) asString name: n])
+    }
+
+  settingsOf: issues =>
+    {found, _} := GitLabServer
+      with: (FieldBook pagesOf: self.book notes: #())
+      do: [:lab |
+        (GitLabIssues new: #{#lab => lab, #path => "acme/app"})
+          settingsOf: issues
+          token: GitLabServer token
+      ]
+    found
+
+  /// The events of 59 can't be read.
+  testOneThatCannotBeReadHoldsUpNoOther =>
+    self.book event: "add" of: "go" by: GitLabItemPages ann at: (self at: 1)
+    found := self settingsOf: #(self issue: 59 labels: #("go"), self issue: 58 labels: #("go"))
+    #(one) := found unwrap
+    self assert: one id equals: "58"
+    #(setting) := one settings
+    self assert: {setting giver, setting at} equals: {#person, self at: 1}
+    self assert: (self settingsOf: #(self issue: 59 labels: #("go"))) isError
+
+  /// The last event counts, in whatever order GitLab gives them.
+  testTheLastEventCounts =>
+    self.book event: "add" of: "go" by: GitLabItemPages eve at: (self at: 3)
+    self.book event: "add" of: "go" by: GitLabItemPages ann at: (self at: 1)
+    #(one) := (self settingsOf: #(self issue: 58 labels: #("go"))) unwrap
+    #(setting) := one settings
+    self assert: {setting giver, setting user} equals: {#nobody, "eve"}
+    self.book event: "remove" of: "go" by: GitLabItemPages ann at: (self at: 4)
+    #(gone) := (self settingsOf: #(self issue: 58 labels: #("go"))) unwrap
+    #(none) := gone settings
+    self assert: none at equals: 0
+
+  // --- What the operator writes ---
+  parse: entry =>
+    PermissionsFile
+      parse: "issues:\n  gitlab.com:a/b: \{token: A}\nautomations:\n  ready: \{{entry}}\n"
+
+  testTheEntry =>
+    p := (self parse: "gitlab: \{project: 'gitlab.com:A/b', people: ['@ann'], open: 3}") unwrap
+    self
+      assert: (p automation: "ready") labels
+      equals: (LabelPermission new: #{#team => "gitlab.com:a/b", #people => #("ann"), #open => 3})
+
+  testAWrongEntry =>
+    #(
+      {"gitlab: \{project: 'gitlab.com:a/c'}", "needs an entry for gitlab.com:a/c"},
+      {"gitlab: \{}", "the 'project' of"},
+      {"gitlab: \{project: ENG}", "the 'project' of"},
+      {"gitlab: \{project: 'gitlab.com:a/b', people: []}", "leave it out"},
+      {"gitlab: \{project: 'gitlab.com:a/b', people: [ann@acme.example]}", "user names on GitLab"},
+      {"gitlab: \{project: 'gitlab.com:a/b', open: 0}", "from 1 to 100"},
+      {"gitlab: \{project: 'gitlab.com:a/b', team: ENG}", "team"},
+      {"linear: \{team: ENG}, gitlab: \{project: 'gitlab.com:a/b'}", "can't have both"}
+    )
+      do: [:each |
+        {entry, said} := each
+        found := self parse: entry
+        found isOk ifTrue: [self fail: "accepted: {entry}"]
+        why := found error join: "; "
+        self assert: {why, (why includesSubstring: said)} equals: {why, true}
+      ]
+
+  /// An entry for Linear allows nothing on GitLab, nor the other way round.
+  testTheEntryIsForItsTracker =>
+    lab := LabelTrigger new: #{#labels => #("go"), #provider => "gitlab"}
+    linear := LabelTrigger labels: #("go")
+    project := LabelPermission new: #{#team => "gitlab.com:a/b"}
+    team := LabelPermission new: #{#team => "ENG"}
+    self assert: {project fits: lab, team fits: linear} equals: {true, true}
+    self assert: {project fits: linear, team fits: lab} equals: {false, false}
+    self assert: {project placed: "Go", team placed: "Go"} equals: {"gitlab.com:a/b go", "go"}

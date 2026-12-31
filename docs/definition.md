@@ -215,7 +215,7 @@ task needs you. If one stage of an agent has results, each stage that the same t
 - **`add-comment`** writes what the stage hands on as a comment, with your answers. A new one replaces the old. An earlier stage has to
   have a way with one of the other two, as its proposal says which issue the task is about.
 
-This works for issues in Linear and for work items on GitLab. On GitLab `close-as-duplicate` isn't possible yet, and `add-comment` does nothing, as Willow
+This works for issues in Linear and for work items on GitLab. On GitLab `add-comment` does nothing, as Willow
 saves an approved plan there [without it](../README.md#what-willow-writes-to-work-items).
 
 Willow does this itself, as a short stage such as `plan-issue` on the task's page. If the issue can't be changed, that page says so, and the task goes on. It needs the
@@ -694,6 +694,7 @@ is done, and the stages after it check the code in the task's working copy, as t
 - **After 45 minutes** the task needs you. *Try again* gives it 45 more. Willow can't cancel a session: do that on its page, which the task links.
 - **Before Willow takes the code,** it looks whether the merge request is the one that this session made, is in this project, leads to the default branch, belongs to the person whose
   token it is, and has only commits by one other account that were committed for that person. If not, the task needs you. Names in commits can be faked, so this finds mistakes and not somebody who wants in.
+- **Commits of others:** if you or somebody else has added commits to the branch while GitLab Duo had the work, Willow names one and the last commit of the branch. *Try again* takes all of them up to that one. If more have come since, it asks again.
 - **The default branch has to be protected** so that a Developer can neither push to it nor merge into it. Else Willow doesn't start. It looks at that only before the start, and
   can't see a rule that lets a single user or group push.
 - **The merge always needs your yes,** also if the permissions let Willow merge others without one.
@@ -701,7 +702,11 @@ is done, and the stages after it check the code in the task's working copy, as t
   only change some `paths` doesn't start a session at all.
 - **Ask for the yes to the plan last:** what goes to GitLab is the result of the stage whose question you answered last. Put no other question between the plan and this stage.
 - **Its stage does nothing else:** no gates, approvals, results or checks, and exactly one way on. A definition has one such stage, no stage with `factory-push`, and leaves out no stages.
-- **Not yet:** sending work back to GitLab Duo. If a stage leads back to `build`, the task needs you. Willow also doesn't limit how many sessions run at the same time; each follows from a plan that you approved.
+- **If the work comes back** to the stage, the session that made the merge request gets the reason: the words of the stage that sent it back or yours, failed checks, and comments in the merge request by those who
+  may write to the project. If you have approved another plan since, it gets that too. If your last answer to the plan is no yes, it gets nothing. GitLab takes at most 2,000 characters in a message. A longer text goes to a new session, which is told to add to the same merge request.
+- **After five rounds** the task needs you before each further one. A round is a session or a message to one, since each costs. If the merge request isn't green three times in a row, the task needs you sooner.
+- **The work item stays open:** Willow adds a line that closes it only to merge requests that it opens itself. This one is GitLab Duo's.
+- **No limit across tasks:** Willow doesn't limit how many sessions run at the same time. Each task's first one follows from a plan that you approved.
 
 ### What is assumed
 
@@ -712,7 +717,11 @@ GitLab doesn't document this, and nobody has tried it yet. If it is otherwise, t
 | A goal may have 20,000 characters. Willow sends no longer one | GitLab refuses it, and the task says so |
 | `idle` and `finished` are the end of a round | A session that goes on after that would be looked at too early. Its merge request then has other commits later, and the wait for the pull request sees them |
 | A session that is over without a merge request or a commit has not done the task | *Try again* looks once more before it starts a new one |
-| Commits have the person as committer, by name or address, and one other account as author | Willow takes nothing and names the commit |
+| A session that is over takes a message, and adds to the same merge request | The task needs you, and *Try again* starts a new session |
+| Up to two minutes after a message GitLab may still say that the session is over, and after its end not yet show the new commit. Until then a new commit counts only if Willow has seen the session at work since | If it takes longer, the task says that there is no new commit. *Try again* looks once more first |
+| A new session can go on with a merge request that is there | If it opens another one or adds nothing, the task needs you |
+| GitLab Duo doesn't rewrite commits that are there | Willow takes nothing, and the task needs you |
+| Commits have the person as committer, by name or address, and one other account as author | Willow names the commit and takes nothing until you choose *Try again* |
 | The branch begins with `duo/` | Willow takes nothing and names the branch |
 
 ## Willow merges

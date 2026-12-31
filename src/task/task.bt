@@ -229,6 +229,16 @@ typed Server subclass: Task
   /// Whether records were lost since the stage was last asked for one, so that nobody knows whether
   /// they had a session.
   state: duoMayBeLost :: Boolean = false
+  /// Since when the session has looked over without anything to take, or 0.
+  state: duoStaleSince :: Integer = 0
+  /// Whether the session was seen at work since it was asked last.
+  state: duoWorked :: Boolean = false
+  /// Whether GitLab has said that the session is busy when it was sent something.
+  state: duoIsBusy :: Boolean = false
+  /// The last commit up to which commits of others were shown to a person, and the one up to which
+  /// they have taken them, or "".
+  state: duoOthers :: String = ""
+  state: duoAccepted :: String = ""
   state: duoSince :: Integer = 0
   state: duoFailures :: Integer = 0
 
@@ -620,8 +630,11 @@ typed Server subclass: Task
     self let: waiter wait: #retry
     // Who sends the task back from there has not said that.
     agreed := (self isHeldFor: #duo) ifTrue: [self duoLastMark] ifFalse: [""]
+    others := (self hasField: #duoOthers) ifTrue: [self.duoOthers] ifFalse: [""]
+    accepted := (self isHeldFor: #duoOthers) ifTrue: [others] ifFalse: [""]
     self letGoOn
     self.duoAgreed := agreed
+    self.duoAccepted := accepted
     nil
 
   /// What a person has looked at no longer holds it.
@@ -884,6 +897,9 @@ typed Server subclass: Task
       ^self load
     ]
     self isHeld ifFalse: [^self tell: #tokens said: true]
+    // More tokens are no yes to a session that costs, nor to commits of others.
+    ((self isHeldFor: #duo) or: [self isHeldFor: #duoOthers])
+      ifTrue: [^self tell: #tokens said: true]
     waiters := self waiting who: #tokens
     self.waiting := self waiting without: #tokens
     waiters do: [:waiter | self retryFor: waiter]
@@ -2101,7 +2117,8 @@ typed Server subclass: Task
       // It may be merged at this moment. What came of it is written down first.
       (self isMergeOrdered or: [self looksForMerge or: [self isDuoStarting]]) ifTrue: [^nil]
       // One that was only noted, or refused, has not begun.
-      rounds := self duoRounds reject: [:r :: DuoRound | r mark =:= self duoMark]
+      rounds := self duoRounds
+        reject: [:r :: DuoRound | r mark =:= self duoMark and: [self isDuoBusy not]]
       known := self lastMergeLook =:= #unknown
         ifTrue: [JournalEvent taskCancelledBy: self.canceller unsureOf: (self pullUrls join: ", ")]
         ifFalse: [JournalEvent taskCancelledBy: self.canceller]
@@ -2917,7 +2934,9 @@ typed Server subclass: Task
 
   duoLastMark -> String =>
     rounds := self duoRounds ++ self lostDuoRounds
-    rounds isEmpty ifTrue: [""] ifFalse: [rounds last mark]
+    rounds isEmpty ifFalse: [^rounds last mark]
+    walk := self blueprintWalk
+    walk isNil ifTrue: [""] ifFalse: ["after {walk duoCount}"]
 
   /// One of which the lost records may have told, for a task in which GitLab Duo writes code. The
   /// beginning of its mark is known.
@@ -2938,6 +2957,9 @@ typed Server subclass: Task
   duoMark -> String =>
     (self hasField: #duoMark) ifTrue: [self.duoMark] ifFalse: [""]
 
+  isDuoBusy -> Boolean =>
+    (self hasField: #duoIsBusy) ifTrue: [self.duoIsBusy] ifFalse: [false]
+
   isDuoStarting -> Boolean =>
     (self hasField: #duoStarts) ifTrue: [self.duoStarts] ifFalse: [false]
 
@@ -2952,8 +2974,11 @@ typed Server subclass: Task
   /// that: who tries again after another hold has not been told that it starts one.
   takeDuoYes -> Boolean =>
     agreed := (self hasField: #duoAgreed) ifTrue: [self.duoAgreed] ifFalse: [""]
-    self takeDuoRetry
-    agreed isNotEmpty and: [agreed =:= self duoLastMark]
+    self.duoAgreed := ""
+    isYes := agreed isNotEmpty and: [agreed =:= self duoLastMark]
+    // If it was none, it may still give more time.
+    isYes ifTrue: [self takeDuoRetry]
+    isYes
 
   offerDuo: why :: String action: action :: String -> Nil =>
     self holdFor: why action: action cause: #other kind: #duo
@@ -2970,7 +2995,18 @@ typed Server subclass: Task
     round := walk duo
     round isNil ifTrue: [^self askDuoAgainBy: step in: walk]
     round hasBegun ifTrue: [^self lookAtDuo: round by: step in: walk]
-    round mark =:= self duoMark ifTrue: [^self startDuo: round by: step in: walk]
+    round mark =:= self duoMark ifTrue: [
+      (round told > 0 and: [self takeDuoYes]) ifTrue: [^self askDuoBy: step in: walk]
+      ^self startDuo: round by: step in: walk
+    ]
+    // Whether the message has come there shows in the session. Nobody has to know it before.
+    round told > 0 ifTrue: [
+      ^self write: (JournalEvent
+        duoStarted: walk stageName
+        session: round told
+        page: (step pageOf: round told)
+      )
+    ]
     self takeDuoYes ifTrue: [^self askDuoBy: step in: walk]
     self
       offerDuo: "it isn't known whether GitLab Duo has begun to write the code, since Willow got no clear answer. A session of it would have '{round mark}' at the beginning of its goal, on {round page}"
@@ -2978,29 +3014,55 @@ typed Server subclass: Task
 
   /// The stage has none in this visit. If it was left before, the one of that time may still run.
   askDuoAgainBy: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
+    hasYes := self takeDuoYes
     // One that was refused has never begun.
     left := (walk duoLeft reject: [:r :: DuoRound | r isSeen or: [r mark =:= self duoMark]])
       ++ self lostDuoRounds
-    (left isEmpty or: [self takeDuoYes]) ifTrue: [^self askDuoBy: step in: walk]
+    (left isEmpty or: [hasYes]) ifTrue: [
+      (walk duoCount >= DuoStep mostRounds and: [hasYes not]) ifTrue: [
+        ^self
+          offerDuo: "GitLab Duo has worked on it {walk duoCount} times, and the work has come back again"
+          action: "look at the merge request. Try again to send it back once more, which costs credits, or cancel the task and finish it on GitLab"
+      ]
+      ^self sendDuoBackBy: step in: walk
+    ]
     pages := (left collect: [:r :: DuoRound | r shown]) join: ", "
     self
       offerDuo: "GitLab Duo may still be at work on this task from before: {pages}"
       action: "look there, and cancel what still runs. Then try again, which starts a new session and costs credits, or cancel the task"
 
-  askDuoBy: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
-    before := walk pull pulls detect: [:p :: PushedPull | p session > 0] ifNone: [nil]
-    before isNil ifFalse: [
-      ^self
-        holdFor: "the work has gone back to GitLab Duo, and this version of Willow can't send it anything. The merge request is {before url}"
-        action: "cancel the task, and finish the merge request on GitLab"
-    ]
+  /// Holds the task if it may not use GitLab Duo.
+  isDuoKeptOut -> Boolean =>
     rules := PushRules for: self automation in: self.settings permissions
-    (rules notNil and: [rules paths isNotEmpty]) ifTrue: [
-      ^self
-        holdFor: "the automation '{rules automation}' may only change {rules paths join: ", "}, and nothing keeps GitLab Duo to that"
-        action: "cancel the task, or have an agent of Willow write the code"
-    ]
-    mark := "willow-{self.taskId}-{self.position lastEventId}"
+    (rules isNil or: [rules paths isEmpty]) ifTrue: [^false]
+    self
+      holdFor: "the automation '{rules automation}' may only change {rules paths join: ", "}, and nothing keeps GitLab Duo to that"
+      action: "cancel the task, or have an agent of Willow write the code"
+    true
+
+  /// Work that comes back goes to the session that has made the merge request, unless the text is
+  /// longer than GitLab takes in a message. If that session is still busy, GitLab says so.
+  sendDuoBackBy: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
+    // Then it says that it wants a yes.
+    walk planNow isNil ifTrue: [^self askDuoBy: step in: walk]
+    self isDuoKeptOut ifTrue: [^nil]
+    message := walk duoMessage
+    before := walk duoPull
+    (before isNil or: [message isNil or: [message size > DuoFlows longestMessage]])
+      ifTrue: [^self askDuoBy: step in: walk]
+    mark := self nextDuoMark
+    self.duoMark := mark
+    self.duoMayBeLost := false
+    self write: (JournalEvent
+      duoAsked: walk stageName
+      mark: mark
+      page: (step pageOf: before session)
+      again: before session
+    )
+
+  askDuoBy: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
+    self isDuoKeptOut ifTrue: [^nil]
+    mark := self nextDuoMark
     goal := walk duoGoal: mark
     goal isNil ifTrue: [
       ^self
@@ -3015,14 +3077,27 @@ typed Server subclass: Task
     self takeDuoRetry
     self write: (JournalEvent duoAsked: walk stageName mark: mark page: step page)
 
+  nextDuoMark -> String =>
+    self.duoStaleSince := 0
+    self.duoWorked := false
+    self.duoIsBusy := false
+    "willow-{self.taskId}-{self.position lastEventId}"
+
   startDuo: round :: DuoRound by: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
-    goal := walk duoGoal: round mark
+    goal := round told > 0 ifTrue: [walk duoMessage] ifFalse: [walk duoGoal: round mark]
     goal isNil ifTrue: [^nil]
     self.waitingFor := nil
     // From here on nobody knows it for sure.
     self.duoMark := ""
     self.duoStarts := true
+    self.duoIsBusy := false
     job := DuoJob spawn
+    round told > 0 ifTrue: [
+      ^self
+        begin: #duo
+        job: job
+        call: ((self ask: job then: #duoAnswered:) tell: step at: round told text: goal)
+    ]
     self begin: #duo job: job call: ((self ask: job then: #duoAnswered:) start: step goal: goal)
 
   /// `waitingFor` stays while it looks, so that the page doesn't change each time.
@@ -3031,11 +3106,15 @@ typed Server subclass: Task
     push := step push
       withRules: (rules isNil ifTrue: [nil] ifFalse: [rules withPoints: walk points])
       |> withPlanned: (PushStep planned: walk planned in: self definitionNow)
+    accepted := (self hasField: #duoAccepted) ifTrue: [self.duoAccepted] ifFalse: [""]
     job := DuoJob spawn
     self
       begin: #duo
       job: job
-      call: ((self ask: job then: #duoAnswered:) look: (step withPush: push) at: round number)
+      call: ((self ask: job then: #duoAnswered:)
+        look: (step withPush: push |> withBefore: walk duoPull |> withAccepted: accepted)
+        at: round number
+      )
 
   duoAnswered: answer :: Result(Dynamic, Exception) -> Nil =>
     self.work := nil
@@ -3046,8 +3125,25 @@ typed Server subclass: Task
     round isNil ifTrue: [^self pump]
     wasStart ifTrue: [^self duoStarted: answer for: round in: stage]
     answer isOk ifTrue: [self.duoFailures := 0]
+    isEarly := self isDuoEarly: round
     answer match: [
-      Result ok: {#working} -> self duoGoesOn: round;
+      Result ok: {#working} -> [
+        self.duoStaleSince := 0
+        self.duoWorked := true
+        self duoGoesOn: round
+      ] value;
+      Result ok: {#stale, why} -> self duoStale: "{why}" of: round;
+      Result ok: {#others, _, _} when: [isEarly =:= true] -> self duoGoesOn: round;
+      Result ok: {#done, _} when: [isEarly =:= true] -> self duoGoesOn: round;
+      Result ok: {#others, why, commit} -> [
+        self takeDuoRetry
+        self.duoOthers := "{commit}"
+        self
+          holdFor: "{why}"
+          action: "look at the commits on GitLab. Try again to take all of them up to {"{commit}" take: 12}, or cancel the task"
+          cause: #other
+          kind: #duoOthers
+      ] value;
       Result ok: {#waits, _} -> self duoGoesOn: round;
       Result ok: {#held, why, action} -> [
         self takeDuoRetry
@@ -3090,13 +3186,31 @@ typed Server subclass: Task
           waitFor: "GitLab wants no new session yet: {reply why}"
           thenAfter: self.settings mergeCheckMs
       ] value;
-      // Not known of a start, so it counts as the unclear one.
-      #busy -> self pump;
+      // It is still at something, which nobody here has sent.
+      #busy -> [
+        round told =:= 0 ifTrue: [^self pump]
+        self.duoMark := round mark
+        self.duoIsBusy := true
+        self.cancelling ifTrue: [^self pump]
+        (self isDuoOver: round) ifTrue: [
+          ^self
+            holdFor: "GitLab Duo is still busy in its session, so it can't take the work back: {round page}"
+            action: "look there, then try again to wait as long once more, or cancel the task"
+        ]
+        self
+          waitFor: "GitLab Duo is still busy in its session, and gets the work after that: {round page}"
+          thenAfter: self.settings duoCheckMs
+      ] value;
       #unclear -> self pump;
       #refused -> [
         // Nothing has begun, and the note for it is on disk already.
         self.duoMark := round mark
         self.cancelling ifTrue: [^self pump]
+        round told > 0 ifTrue: [
+          ^self
+            offerDuo: "GitLab has not taken the work back into the session of GitLab Duo: {reply why}"
+            action: "try again to start a new session for the same merge request, which costs credits, or cancel the task"
+        ]
         self
           holdFor: "GitLab has started no session of GitLab Duo: {reply why}"
           action: "fix the cause, then try again, or cancel the task"
@@ -3113,12 +3227,16 @@ typed Server subclass: Task
     ]
 
   /// A person who has said that it goes on gives it the whole time again.
-  duoGoesOn: round :: DuoRound -> Nil =>
-    limit := self.settings duoRoundMs
+  /// Whether its time is up. *Try again* gives it as much once more.
+  isDuoOver: round :: DuoRound -> Boolean =>
     self takeDuoRetry ifTrue: [self.duoSince := Time nowMs]
     given := (self hasField: #duoSince) ifTrue: [self.duoSince] ifFalse: [0]
+    Time nowMs - (round since max: given) > self.settings duoRoundMs
+
+  duoGoesOn: round :: DuoRound -> Nil =>
+    limit := self.settings duoRoundMs
     minutes := limit div: 60000
-    Time nowMs - (round since max: given) > limit ifTrue: [
+    (self isDuoOver: round) ifTrue: [
       ^self
         holdFor: "GitLab Duo has not finished within {minutes} minutes. Its session may still be running and cost credits: {round page}"
         action: "look at the session. Try again to give it {minutes} more minutes, or cancel it there and then cancel the task"
@@ -3126,6 +3244,23 @@ typed Server subclass: Task
     self
       waitFor: "GitLab Duo writes the code on GitLab, for at most {minutes} minutes: {round page}"
       thenAfter: self.settings duoCheckMs
+
+  /// Whether what is there may be from before the message, as GitLab may still show the old state.
+  isDuoEarly: round :: DuoRound -> Boolean =>
+    worked := (self hasField: #duoWorked) and: [self.duoWorked]
+    round told > 0 and: [worked not and: [Time nowMs - round since < self.settings duoSettleMs]]
+
+  /// Nothing to take yet. A person hears it only if that stays so for a while.
+  duoStale: why :: String of: round :: DuoRound -> Nil =>
+    since := (self hasField: #duoStaleSince) ifTrue: [self.duoStaleSince] ifFalse: [0]
+    since =:= 0 ifTrue: [
+      since := Time nowMs
+      self.duoStaleSince := since
+    ]
+    Time nowMs - since < self.settings duoSettleMs
+      ifTrue: [self duoGoesOn: round]
+      ifFalse: [self duoEnded: why]
+    nil
 
   /// A person decides about another session, as it costs. They may also have mended the old one, so
   /// it was looked at first.
