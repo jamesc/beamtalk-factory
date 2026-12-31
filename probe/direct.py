@@ -3,7 +3,7 @@ sys.path.insert(0,'scripts'); sys.dont_write_bytecode=True
 from check_permissions import Model,text_of
 import concurrent.futures as cf
 CMD="env | grep TMP"
-PY="cat <<'END'\nheredoc works\nEND"
+PY="true; cat <<'END'\nheredoc works\nEND"
 def go(arg):
     n,extra=arg
     s=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
@@ -21,4 +21,4 @@ def go(arg):
     out=[text_of(x)[:500] for x in s.results]
     subprocess.run(["rm","-rf",w,h,t]); return n,extra,out,e
 with cf.ThreadPoolExecutor(3) as p:
-    for x in p.map(go,[(20,{}),(50,{}),(85,{}),(21,{"_deny":1}),(22,{"_deny":1,"CLAUDE_TMPDIR":"/private/tmp/"+"y"*9}),(23,{"_deny":1,"TMPPREFIX":"/private/tmp/"+"y"*10+"/zsh"})]): print(*x,sep="\n  ")
+    for x in p.map(go,[(n,{}) for n in (32,34,36,38,40,42,44,46,48)]): print(*x,sep="\n  ")
