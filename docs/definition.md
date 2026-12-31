@@ -698,6 +698,7 @@ is done, and the stages after it check the code in the task's working copy, as t
 - **Before Willow takes the code,** it looks whether the merge request is the one that this session made, is in this project, leads to the default branch, belongs to the person whose
   token it is, and has only commits by one other account that were committed for that person. If not, the task needs you. Names in commits can be faked, so this finds mistakes and not somebody who wants in.
 - **Commits of others:** if you or somebody else has added commits to the branch while GitLab Duo had the work, Willow names one and the last commit of the branch. *Try again* takes all of them up to that one. If more have come since, it asks again.
+  From the command line name the commit: `willow retry 14 --commit 1f0c5a77b2de`.
 - **The default branch has to be protected** so that a Developer can neither push to it nor merge into it. Else Willow doesn't start. It looks at that only before the start, and
   can't see a rule that lets a single user or group push.
 - **The merge always needs your yes,** also if the permissions let Willow merge others without one.
