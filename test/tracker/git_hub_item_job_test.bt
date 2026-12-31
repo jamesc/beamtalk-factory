@@ -1,0 +1,194 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What an `ItemJob` writes to a server that stands in for GitHub, and what it says of it.
+GitHubServerCase subclass: GitHubItemJobTest
+  field: book = nil
+
+  class variable => "FACTORY_TEST_HUB_WRITE_KEY"
+
+  table => #factoryGitHubItemJobSeen
+
+  setUp =>
+    System setEnv: self class variable value: self class token
+    self.book := HubItemBook spawn
+    self
+
+  tearDown =>
+    self.book stop
+    self
+
+  task => "0199aaaa-0000-7000-8000-000000000001"
+
+  stepAt: hub =>
+    values := #{"A_KEY" => "planted-5512"}
+    ItemStep new: #{
+      #lab => hub,
+      #path => "acme/shop",
+      #permission => (ItemPermission new: #{#token => self class variable}),
+      #task => self task,
+      #mask => (LocalRunner new: #{#root => "/tmp", #secrets => (SecretEnv from: values)}),
+      #waits => #(1, 1)
+    }
+
+  /// Runs each of `orders`, and answers `{item, outputs}` of each.
+  run: orders =>
+    {all, _} := self
+      with: (HubItemBook pagesOf: self.book)
+      ask: [:hub |
+        orders collect: [:order |
+          job := ItemJob spawn
+          {#written, item, outputs} := job run: (self stepAt: hub) order: order
+          comment := outputs at: "comment" ifAbsent: [""]
+          {item, (outputs at: "issue") merge: #{"comment" => comment}}
+        ]
+      ]
+    all
+
+  create: more =>
+    WriteItem new: (#{
+      #stage => "triage",
+      #what => #create,
+      #project => "acme/shop",
+      #title => "Export as CSV",
+      #text => "The list of books as CSV."
+    } merge: more
+    )
+
+  plan: text => self plan: text for: 12
+
+  plan: text for: number =>
+    WriteItem new: #{
+      #stage => "plan",
+      #what => #plan,
+      #project => "acme/shop",
+      #item => "github.com:acme/shop#{number}",
+      #text => text
+    }
+
+  said: key of: answer =>
+    {_, issue} := answer
+    issue at: key
+
+  testAnIssueIsCreatedOnce =>
+    #(first, again) := self run: #(self create: #{}, self create: #{})
+    {name, issue} := first
+    self assert: name equals: "github.com:acme/shop#36"
+    self assert: (issue at: "tracker") equals: "GitHub"
+    self assert: (issue at: "url") equals: "https://github.com/acme/shop/issues/36"
+    self assert: (issue at: "written") equals: #("created the issue")
+    {same, _} := again
+    self assert: same equals: name
+    self assert: self.book writes equals: #("create")
+
+  testALostAnswerMakesNoSecondOne =>
+    self.book faults: #(#lost)
+    #(answer) := self run: #(self create: #{})
+    {name, issue} := answer
+    self assert: name equals: "github.com:acme/shop#36"
+    self assert: (issue at: "failed") equals: #()
+    self assert: self.book writes equals: #("create")
+
+  testWhenGitHubRefusesOrIsDown =>
+    self.book faults: #(#refused)
+    #(answer) := self run: #(self create: #{})
+    {name, issue} := answer
+    self assert: name equals: nil
+    #(why) := issue at: "failed"
+    self assert: (why startsWith: "no issue was created: ")
+    self deny: (why includesSubstring: self class token)
+    self.book faults: #(#down, #down, #down)
+    #(other) := self run: #(self create: #{})
+    #(unsure) := self said: "unsure" of: other
+    self assert: (unsure startsWith: "whether an issue was created: ")
+
+  testOneThatAsksForTheSameIsTaken =>
+    #("#12", "acme/shop#12", "https://github.com/acme/shop/issues/12") do: [:same |
+      #(answer) := self run: #(self create: #{#same => same})
+      {name, _} := answer
+      self
+        assert: name
+        equals: "github.com:acme/shop#12"
+      self
+        assert: (self said: "written" of: answer)
+        equals: #("takes this issue, as it asks for the same")
+    ]
+    self assert: self.book writes equals: #()
+
+  /// Anybody can open an issue, and the merge would close it.
+  testOneOfAStrangerIsNotTaken =>
+    self.book openedBy: #{"login" => "eve", "type" => "User"}
+    #(answer) := self run: #(self create: #{#same => "#12"})
+    {name, _} := answer
+    self assert: name equals: "github.com:acme/shop#36"
+
+  /// A merge would close the pull request in place of an issue.
+  testAPullRequestIsNotTakenForAnIssue =>
+    #(answer) := self run: #(self create: #{#same => "#35"})
+    {name, _} := answer
+    self assert: name equals: "github.com:acme/shop#36"
+    #(other) := self run: #(self plan: "Plan A" for: 35)
+    #(why) := self said: "failed" of: other
+    self assert: why equals: "the plan was not saved, as the issue is closed or gone"
+    self assert: self.book writes equals: #("create")
+
+  testWhatAnAgentSaysCallsNobody =>
+    text := "Ask @ann, (@acme/team) or &#64;bob.\nDuplicate of #7\nThe key is planted-5512."
+    self run: #(self create: #{#title => "For @ann", #text => text}, self plan: text)
+    issue := self.book items at: 36
+    #(note) := self.book notes
+    all := "{issue at: "title"}\n{issue at: "body"}\n{note at: "body"}"
+    self deny: (all matchesRegex: "(?s).*@[A-Za-z0-9].*")
+    self deny: (all includesSubstring: "&#64;")
+    self deny: (all includesSubstring: "Duplicate of #7")
+    self deny: (all includesSubstring: "planted-5512")
+
+  testThePlanIsOneComment =>
+    #(first, again, next) := self run: #(
+      self plan: "Plan A",
+      self plan: "Plan A",
+      self plan: "Plan B"
+    )
+    self assert: (self said: "written" of: first) equals: #("a comment with the plan")
+    {_, issue} := first
+    self
+      assert: (issue at: "comment")
+      equals: "https://github.com/acme/shop/issues/12#issuecomment-100"
+    self
+      assert: (self said: "written" of: again)
+      equals: #()
+    self
+      assert: (self said: "written" of: next) size
+      equals: 1
+    self
+      assert: self.book writes
+      equals: #("comment", "comment changed")
+    #(note) := self.book notes
+    self assert: ((note at: "body") includesSubstring: "Plan B")
+
+  testALostAnswerWhileThePlanIsSaved =>
+    self.book faults: #(#lost)
+    #(answer) := self run: #(self plan: "Plan A")
+    self assert: (self said: "failed" of: answer) equals: #()
+    self assert: self.book writes equals: #("comment")
+
+  /// With the mark of this task, but by somebody else, or changed since.
+  testACommentOfSomebodyElseStays =>
+    own := (ItemPlan task: self task plan: "Plan A" decisions: #()) textBy: [:t | t]
+    self.book noted: own by: #{"login" => "eve", "type" => "User"}
+    self.book noted: (own replaceAll: "Plan A" with: "Mine") by: HubItemBook willow
+    self run: #(self plan: "Plan B")
+    self assert: self.book writes equals: #("comment")
+    self assert: self.book notes size equals: 3
+
+  /// The service has created it, so it is known to be no pull request, and the merge closes it.
+  testOneThatWasCreatedCountsAsRead =>
+    walk := GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "look"
+      stages: #(GraphFixture leaf: "look" worker: "triager" to: "end" with: #{})
+    )
+    name := "github.com:acme/shop#36"
+    named := walk withItems: #(name)
+    self assert: named itemsUnread equals: #(name)
+    self assert: (named withWrites: (named writes withMade: name)) itemsUnread equals: #()

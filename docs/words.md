@@ -31,7 +31,7 @@ them, so that you find one from the other.
 | work item | an issue on GitLab, as GitLab calls it, written `#58`, see *Links*. *Issue* alone is one in Linear or on GitHub | `items`, `issue` |
 | issue on GitHub | an entry on GitHub that a task is about, written `#12`, or `acme/shop#12` where several repositories can be meant. A pull request there is written `#35` too, and the label before it says which it is | `items`, `issue` |
 | plan | what a stage with `checkAs: plan` hands over. In *Details* it is *not approved yet*, *waits for your yes*, *waits for your answer*, *approved*, *approved without a person* with the reason, *not approved*, or *replaced* once a newer one is approved. *Skipped* if the task left it out | `checkAs: plan` |
-| saves the plan | what Willow does with an approved plan at the work item: in GitLab's own field for an agent's plan, or as a comment | `plan` below `issues` |
+| saves the plan | what Willow does with an approved plan at the work item or issue: in GitLab's own field for an agent's plan, or as a comment | `plan` below `issues` |
 | status of an issue on GitHub | GitHub's own status, or else only *open* and *closed* | |
 | status of a work item | GitLab's own status, or the label that stands for it, or else only *open* and *closed* | `status` below `labels` |
 | *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
