@@ -17,6 +17,12 @@ typed Value subclass: GitLabIssues
   /// Whether the service may touch confidential ones.
   field: confidential :: Boolean = false
 
+  /// So many issues are asked about for who set their labels, one request for each and more for the
+  /// people.
+  class mostRead -> Integer => 10
+
+  class mostEventPages -> Integer => 5
+
   title -> String => "GitLab"
 
   priorities -> List(String) => #()
@@ -137,14 +143,124 @@ typed Value subclass: GitLabIssues
   // --- Who set which label ---
   mostLabelled -> Integer => 100
 
-  labelled: _names :: List(String)
+  /// GitLab takes several labels only as "all of them", so each is a question.
+  labelled: names :: List(String)
       in: _team :: String
-      token: _token :: String -> Result(List(LabelledIssue), Exception) =>
-    self no: "labels on GitLab start no tasks yet"
+      token: token :: String -> Result(List(LabelledIssue), Exception) =>
+    self ask: [
+      found :: List(LabelledIssue) := #()
+      names do: [:name :: String |
+        list := "{self.lab projectAt: self.path}/issues?state=opened&order_by=updated_at&sort=desc&per_page={self mostLabelled}&labels={name urlEncoded}"
+        {here, _} := (self.lab api page: list token: token) unwrap
+        found := found ++ (here flatMap: [:item :: JsonValue | self labelledFrom: item by: names])
+      ]
+      seen :: List(String) := #()
+      found select: [:i :: LabelledIssue |
+        isNew := (seen includes: i key) not
+        isNew ifTrue: [seen := seen add: i key]
+        isNew
+      ]
+    ]
 
-  settingsOf: _issues :: List(LabelledIssue)
-      token: _token :: String -> Result(List(LabelledIssue), Exception) =>
-    self no: "labels on GitLab start no tasks yet"
+  /// Not for a confidential one that the service may not touch, as its task couldn't read it.
+  labelledFrom: item :: JsonValue by: names :: List(String) -> List(LabelledIssue) =>
+    ((ForgeJson at: #("confidential") in: item) =:= true and: [self.confidential not])
+      ifTrue: [^#()]
+    number := (ForgeJson at: #("iid") in: item) match: [
+      n :: Integer -> n;
+      _ -> self.lab api unreadable unwrap
+    ]
+    labels := (ForgeJson listAt: #("labels") in: item)
+      collect: [:l :: JsonValue | GitLabLabels named: "{l}"]
+      |> select: [:l :: TrackedLabel | names anySatisfy: [:n :: String | l isNamed: n]]
+    labels isEmpty ifTrue: [^#()]
+    #(
+      LabelledIssue new: #{
+        #key => "{self.lab host}:{self.path}#{number}",
+        #id => number asString,
+        #changedAt => (self msOf: (ForgeJson text: "updated_at" in: item)),
+        #labels => labels
+      }
+    )
+
+  /// A time as GitLab writes it, in milliseconds.
+  msOf: text :: String -> Integer =>
+    [Erlang calendar rfc3339_to_system_time: text options: #({#unit, #millisecond})]
+      on: Error
+      do: [:_ | self.lab api unreadable unwrap]
+
+  /// Of so many at once. The others are asked for a minute later.
+  settingsOf: issues :: List(LabelledIssue)
+      token: token :: String -> Result(List(LabelledIssue), Exception) =>
+    self ask: [
+      people := GitLabWriters new: #{
+        #lab => self.lab,
+        #path => self.path,
+        #reader => (ForgeReader
+          api: (self.lab api withMostBytes: GitLabWriters mostBytes)
+          token: token
+        )
+      }
+      (issues take: GitLabIssues mostRead)
+        collect: [:i :: LabelledIssue | self settingsOf: i by: people token: token]
+    ]
+
+  settingsOf: issue :: LabelledIssue
+      by: people :: GitLabWriters
+      token: token :: String -> LabelledIssue =>
+    list := "{self at: issue id asInteger}/resource_label_events?per_page=100"
+    events :: List(JsonValue) := #()
+    page := 1
+    hasMore := true
+    [hasMore and: [page <= GitLabIssues mostEventPages]] whileTrue: [
+      {here, more} := (self.lab api page: "{list}&page={page}" token: token) unwrap
+      events := events ++ here
+      hasMore := more
+      page := page + 1
+    ]
+    // The newest ones are the last, so without them it isn't known who set it now.
+    settings := issue labels collect: [:l :: TrackedLabel |
+      hasMore
+        ifTrue: [LabelSetting label: l name at: 0]
+        ifFalse: [self settingOf: l in: events by: people]
+    ]
+    issue withSettings: settings
+
+  /// The last event of `label` has to have added it. Without one GitLab doesn't say who it was.
+  settingOf: label :: TrackedLabel
+      in: events :: List(JsonValue)
+      by: people :: GitLabWriters -> LabelSetting =>
+    own := events select: [:e :: JsonValue |
+      (ForgeJson text: "name" in: (ForgeJson at: #("label") in: e)) =:= label name
+    ]
+    own isEmpty ifTrue: [^LabelSetting label: label name at: 0]
+    last := own
+      inject: own first
+      into: [:best :: JsonValue :e :: JsonValue |
+        (self msOf: (ForgeJson text: "created_at" in: e)) >= (self
+          msOf: (ForgeJson text: "created_at" in: best)
+        ) ifTrue: [e] ifFalse: [best]
+      ]
+    (ForgeJson text: "action" in: last) =:= "add" ifFalse: [^LabelSetting label: label name at: 0]
+    user := ForgeJson at: #("user") in: last
+    name := ForgeJson text: "username" in: user
+    LabelSetting new: #{
+      #label => label name,
+      #at => (self msOf: (ForgeJson text: "created_at" in: last)),
+      #giver => (self giverFrom: user by: people),
+      #name => (Excerpt title: name to: 60),
+      #user => (name isEmpty ifTrue: [nil] ifFalse: [name])
+    }
+
+  /// A person counts who has the role Developer now, by the rule for comments. A bot is a program,
+  /// whatever the operator lists.
+  giverFrom: user :: JsonValue by: people :: GitLabWriters -> LabelGiver =>
+    id := people numberOf: user
+    id isEmpty ifTrue: [^#nobody]
+    login := (GitLabTalk reader: people reader place: "") loginFor: id
+    login isEmpty ifTrue: [^#nobody]
+    (login endsWith: "[bot]") ifTrue: [^#program]
+    (self.lab mayWrite: user in: self.path with: people reader) ifTrue: [#person] ifFalse: [#nobody]
 
   // --- Writing ---
 
