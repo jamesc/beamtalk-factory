@@ -13,8 +13,11 @@ build: _beamtalk
     beamtalk build
     cd live && beamtalk build
 
-# Run the test suite
+# Run the test suite, without the settings of a factory that this shell may have
 test: _beamtalk
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for name in $(compgen -e FACTORY_ || true); do unset "$name"; done
     beamtalk test
     cd live && beamtalk test
 
@@ -47,9 +50,17 @@ check-server *args:
 check-permissions: build
     python3 scripts/check_permissions.py
 
+# Try to get out of the sandbox of an agent, with the real Claude Code, signed out
+check-sandbox: build
+    python3 scripts/check_sandbox.py
+
 # See that the real CLIs get the MCP servers of a worker, and what happens without one
 check-mcp-servers: build
     python3 scripts/check_mcp_servers.py
+
+# Test the script that tries GitLab Duo's Developer flow, with a stand-in for GitLab
+check-duo-trial:
+    python3 scripts/check_duo_trial.py
 
 # See that live pages work in a real browser. Needs Playwright
 check-live:

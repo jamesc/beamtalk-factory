@@ -1,0 +1,133 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+// `scripts/check_sandbox.py` tries it with the real Claude Code.
+
+NodeTestCase subclass: SandboxRulesTest
+
+  // It changes a variable of the node.
+  class serial -> Boolean => true
+
+  settings =>
+    SandboxSettings new: #{
+      #hosts => #("registry.npmjs.org"),
+      #reads => #(self dir),
+      #closed => #("/etc/ssl"),
+      #variables => #("A_NAME")
+    }
+
+  /// One that is there.
+  dir => TruePath of: File tempDirectory
+
+  in: permission => permission withSandbox: self settings
+
+  rules: permission =>
+    HarnessPermission config: #{} harness: "claude-code" permission: (self in: permission)
+
+  configOf: permission =>
+    SandboxRules
+      config: #{}
+      permission: (self in: permission)
+      closed: #("/etc", "/planted/not/there")
+      open: #("/usr")
+      kept: #("/bin/sh")
+      variables: #("GIT_EDITOR")
+
+  /// The listed commands are for the checks of the service. Any other may run too.
+  testNoCommandNeedsARule =>
+    rules := self rules: (AgentPermission commands: #("just test") |> withTools: #("mcp__a__b"))
+    self assert: (rules at: "allowedTools") equals: #("mcp__a__b")
+    self assert: (rules at: "permissionMode") equals: "acceptEdits"
+    self assert: (rules at: "settingSources") equals: #()
+    self assert: (rules at: "strictMcpConfig")
+
+  testAPushAndAMergeAreRefusedAtEveryLevel =>
+    #(AgentPermission read, AgentPermission edit, (AgentPermission commands: #("git *"))) do: [:p |
+      without := (self rules: p) at: "disallowedTools"
+      #(
+        "Bash(git push*)", "Bash(git -* push*)", "Bash(gh pr merge*)", "Bash(glab mr merge*)",
+        "WebFetch", "WebSearch", "SendMessage", "ListAgents", "EnterPlanMode"
+      )
+        do: [:rule | self assert: (without includes: rule)]
+    ]
+
+  /// The next session would read them as the user's.
+  testAnAgentWritesNoNotesForTheNextSession =>
+    self assert: (SandboxRules environment at: "CLAUDE_CODE_DISABLE_AUTO_MEMORY") equals: "1"
+    without := (self rules: AgentPermission edit) at: "disallowedTools"
+    self assert: SandboxRules notes isEmpty not
+    SandboxRules notes do: [:rule |
+      self assert: (without includes: rule)
+      self assert: (rule matchesRegex: "^Edit\\(//.+/projects/\\*\\*\\)$")
+    ]
+
+  /// It can be moved out of the home directory, and has the key that all agents sign in with.
+  testClaudeCodesOwnDirectoryIsClosedWhereverItIs =>
+    before := System getEnv: "CLAUDE_CONFIG_DIR"
+    [
+      System setEnv: "CLAUDE_CONFIG_DIR" value: "/etc/ssl"
+      self assert: (SandboxRules secretPlaces includes: "/etc/ssl")
+      self assert: (SandboxRules notes includes: "Edit(//etc/ssl/projects/**)")
+      self assert: (SandboxSection problemOfPath: "/etc/ssl/certs") notNil
+    ]
+      ensure: [
+        before isNil
+          ifTrue: [System unsetEnv: "CLAUDE_CONFIG_DIR"]
+          ifFalse: [System setEnv: "CLAUDE_CONFIG_DIR" value: before]
+      ]
+
+  testOnlyAnErrorOfTheSandboxIsItsFault =>
+    self assert: (SandboxRules isFault: (ClaudeError invalidOption: "'sandbox' has no key 'x'"))
+    self deny: (SandboxRules isFault: (ClaudeError invalidOption: "'model' must be a String"))
+
+  testOnlyReadHasNoToolsThatWrite =>
+    #("Write", "Edit", "NotebookEdit") do: [:tool |
+      self assert: (((self rules: AgentPermission read) at: "disallowedTools") includes: tool)
+      self deny: (((self rules: AgentPermission edit) at: "disallowedTools") includes: tool)
+    ]
+
+  testItIsForClaudeCodeBelowAllOnly =>
+    is := [:harness :p | SandboxRules isFor: harness permission: p]
+    self assert: (is value: "claude-code" value: (self in: AgentPermission edit))
+    self deny: (is value: "codex" value: (self in: AgentPermission edit))
+    self deny: (is value: "claude-code" value: (self in: AgentPermission all))
+    self deny: (is value: "claude-code" value: AgentPermission edit)
+
+  testTheBackendIsToldWhatIsClosedAndOpen =>
+    config := self configOf: AgentPermission edit
+    self assert: (config at: "readTimeoutMs") equals: 30000
+    sandbox := config at: "sandbox"
+    self deny: (sandbox at: "readOnly")
+    self assert: (sandbox at: "allowEnv") sort equals: #("A_NAME", "GIT_EDITOR")
+    self assert: (sandbox at: "network") equals: #{"allowedDomains" => #("registry.npmjs.org")}
+    files := sandbox at: "filesystem"
+    self assert: ((files at: "allowRead") includes: self dir)
+    self assert: ((files at: "allowRead") includes: (TruePath of: "/usr"))
+    self assert: ((files at: "denyRead") includes: (TruePath of: "/etc/ssl"))
+    // Directories too, and nothing that isn't there.
+    self assert: ((files at: "denyRead") includes: (TruePath of: "/etc"))
+    self deny: ((files at: "denyRead") anySatisfy: [:each | each includesSubstring: "planted"])
+    self assert: (files at: "denyWrite") equals: #((TruePath of: "/bin/sh"))
+    self assert: (((self configOf: AgentPermission read) at: "sandbox") at: "readOnly")
+
+  testAnAgentIsToldWhatItCanDo =>
+    text := HarnessPermission adviceFor: "claude-code" permission: (self in: AgentPermission edit)
+    #("in any form", "only these hosts: registry.npmjs.org", "in your workspace", "You can't push")
+      do: [:part | self assert: (text includesSubstring: part)]
+    reads := SandboxRules adviceFor: (AgentPermission read withSandbox: SandboxSettings new)
+    self assert: (reads includesSubstring: "They reach no host")
+    self deny: (reads includesSubstring: "in your workspace")
+
+  /// What is said without a sandbox would be wrong in it.
+  testAnAgentIsNotToldOfListedCommands =>
+    p := self in: (AgentPermission commands: #("git log *"))
+    self assert: (HarnessPermission listedFor: "claude-code" permission: p) isNil
+    self assert: (HarnessPermission gitAdviceFor: "claude-code" permission: p) isNil
+    self deny: (HarnessPermission readsGit: "claude-code" permission: p)
+    self assert: (HarnessPermission gitIn: "/w" clones: #("a") permission: p) equals: #()
+
+  testTheInstructionsMayNameAnyCommandButAPush =>
+    p := self in: AgentPermission edit
+    self
+      assert: (NamedCommands in: "Run `npm test`, then `git push origin`." notAllowedBy: p)
+      equals: #("git push origin")
