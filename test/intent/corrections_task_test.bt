@@ -1,0 +1,119 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A whole task, with the real git and a stand-in for the host: a person has approved a plan, and
+/// then a review of the pull request asks for something that the plan decided otherwise.
+ResultTaskCase subclass: CorrectionsTaskTest
+
+  decided => "The message states the total of the order that was placed."
+
+  wish => "State the changed total instead."
+
+  yaml =>
+    TaskFixture factoryYaml
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: plan}", "  stages:", "    plan:",
+        "      worker: helper", "      prompt: Plan it.", "      gates:", "        approve:",
+        "          prompt: Is the plan right?", "          outputs: yes or no", "      to:",
+        "        - \{stage: code, when: It is ready., x-willow: \{result: ready}}",
+        "      x-willow: \{checkAs: plan}", "    code:", "      worker: helper",
+        "      prompt: Do it and commit it.", "      inputs: The plan.", "      to:",
+        "        - \{stage: open, when: It is done., x-willow: \{result: done}}",
+        "      x-willow: \{checkAs: commits}", "    open:", "      worker: pusher",
+        "      prompt: Push it.", "      to:",
+        "        - \{stage: verify, when: It was pushed., x-willow: \{result: pushed}}",
+        "        - \{stage: end, when: No., x-willow: \{result: declined}}",
+        "        - \{stage: code, when: It was not pushed., x-willow: \{result: not-pushed}}",
+        "    verify:", "      worker: reviewer", "      prompt: Look at it.", "      to:",
+        "        - \{stage: end, when: There is none., x-willow: \{result: clean}}",
+        "        - \{stage: code, when: There is one., x-willow: \{result: mend, returnsFindings: true}}",
+        "      x-willow:", "        checkAs: findings", "        exitChecks:",
+        "          - waitFor: [pipeline, review, no-conflict]", "            otherwise: code"
+      )
+      )
+
+  answerTo: prompt workspaces: dir =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "The stage `plan` says that it is done") ifTrue: [^{#says, self accept}]
+    (prompt startsWith: "A review of the pull request asks for changes.")
+      ifTrue: [^{#says, self sayOf: "findings"}]
+    (has value: "larger task: `plan`") ifTrue: [
+      files := #{"change" => #("a.txt"), "new" => #()}
+      ^{#says, self said: self decided with: #{"verdict" => "ready", "files" => files}}
+    ]
+    super answerTo: prompt workspaces: dir
+
+  comparedAs: is quote: quote =>
+    one := #{"finding" => 1, "is" => is, "why" => "The plan has another total.", "quote" => quote}
+    self said: "I looked." with: #{"findings" => #(one)}
+
+  answer: id at: gate with: text =>
+    self.fx dispatcher
+      answer: id
+      given: (GateAnswer gate: gate answer: text who: "ann" through: "a test")
+      opened: nil
+
+  /// Up to the first look at the thread.
+  begin =>
+    self.book set: #script to: #(#(self passed: "ci"))
+    self.book set: #writers to: #("ann")
+    said := self comment: "c1" by: "ann" text: self wish
+    self.book set: #threads to: #(self thread: "t1" comments: #(said))
+    self let: "code" say: #("commit Did it.", "commit Did it again.")
+    self.fx := self start
+    id := self.fx start: "A message after an order states the total."
+    self await: #gate of: id
+    self answer: id at: "approve" with: "yes"
+    #[self, id]
+
+  coded =>
+    self.fx director prompts select: [:p | p includesSubstring: "larger task: `code`"]
+
+  testWhatThePlanDecidedIsAnsweredInTheThread =>
+    self.allowed := #{#resolve => true, #resolvePeople => true}
+    self let: "findings" say: #(self comparedAs: "decided" quote: self decided)
+    #[me, id] := self begin
+    me fx until: [me book answered isEmpty not]
+    me assert: me coded size equals: 1
+    me assert: (me events: #FindingsCompared of: id) size equals: 1
+    {_, text} := me book answered first
+    me assert: (text includesSubstring: "Decided before: ""{me decided}"".")
+    me assert: me book resolved equals: #()
+    me book set: #threads to: #()
+    me fx awaitClosed: id
+    me assert: me coded size equals: 1
+
+  /// A restart while the question is open changes nothing.
+  testAPersonKeepsToThePlan =>
+    self let: "findings" say: #(self comparedAs: "ask" quote: "")
+    #[me, id] := self begin
+    me await: #gate of: id
+    asked := (me events: #GateOpened of: id) last
+    me assert: asked isAboutFindings
+    me assert: ((asked data at: "prompt") includesSubstring: me wish)
+    me fx die
+    again := me withFx: me revived
+    again await: #gate of: id
+    again answer: id at: "findings" with: Corrections keep
+    again awaitSaid: "1 review comment is open" of: id
+    again assert: (again events: #FindingsCompared of: id) size equals: 1
+    again book set: #threads to: #()
+    again fx awaitClosed: id
+    codes := (again events: #StageEntered of: id) select: [:e | (e data at: "stage") =:= "code"]
+    again assert: codes size equals: 1
+
+  testAPersonTakesItIn =>
+    self let: "findings" say: #(self comparedAs: "ask" quote: "")
+    #[me, id] := self begin
+    me await: #gate of: id
+    me answer: id at: "findings" with: Corrections take
+    me fx until: [me coded size =:= 2]
+    me assert: (me coded last includesSubstring: "> {me wish}")
+    me assert: (me coded last includesSubstring: "> Take it in")
+    me book set: #threads to: #()
+    me fx awaitClosed: id
+    // The review of what came of it compares it with that decision.
+    look := me fx director prompts select: [:p | p includesSubstring: "larger task: `verify`"]
+      |> last
+    me assert: (look includesSubstring: "# What people decided since then")
+    me assert: (look includesSubstring: "> Take it in")
