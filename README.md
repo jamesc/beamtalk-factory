@@ -1109,7 +1109,7 @@ Worth a look: what at least 2 of these tasks have in common
 Task 44 used 4.4M tokens, the others 1M to 2.1M. One task shows no pattern
 ```
 
-Then come the tokens by stage and agent, why work was sent back, what was not allowed, where the time went, what you had to say, and with which
+Then come the tokens by stage and agent, why work was sent back, what was not allowed, how good the results were, where the time went, what you had to say, and with which
 version of the definition each task began. The titles of the tasks are at the end.
 
 - **It only reads,** and no agent runs for it, so it uses no tokens. The service has to run.
@@ -1117,6 +1117,13 @@ version of the definition each task began. The titles of the tasks are at the en
 - **Tokens "after work had come back"** are all from then on, up to the next time or the end, so none counts twice. The work that the task would have needed anyway is among them.
   What was read from a cache doesn't count, as [for a token limit](#a-token-limit-for-a-task).
 - **"The answer was always yes"** stands there only if no answer to that question was ever another one. It is a fact and no advice.
+- **Answers sent back for their form** are those that Willow couldn't read, such as one without its result. Each costs one more step. It says how many of how many, by stage and agent,
+  and the commonest reason. The foreman's own answers are among them. A task from before this version recorded it only for the foreman, and is named there.
+- **"Changed by the foreman's checks"** has the findings of a reviewer that the foreman wanted to strike or to add, and how many of them were after you agreed, how often it sent work back,
+  and how often you decided against it.
+- **"Results without a finding that were wrong"** counts how often the last stage that looks at the work found nothing to fix, and something was fixed later. It says what found that: a review on GitHub
+  or GitLab, the pipeline of the pull request, you before the merge, or the pipeline of the main branch. A failure after which nothing was changed doesn't count: a job that passes the next time, or a
+  main branch of which you say that it isn't yours. A conflict doesn't count either.
 - **Skipped stages** are listed with the condition that let a task skip the stage, so you see whether it is too wide. With each comes which tasks needed the stage after all, which came back later from
   another stage, the pull request or a person, where the main branch was red after the merge, and which tasks followed from them. A check that failed in a stage doesn't count here.
 - **For a program,** `willow review --json` has all of it. With each point come its `records`: the tasks, and the numbers of the lines in their full logs that say it.
@@ -3254,6 +3261,11 @@ While the service runs, <http://127.0.0.1:8630/> opens on **Home**: what needs y
 that waits longest and a button to where you answer it, the tasks in progress and what is done in each right now, the last five
 that ended and how, the tokens and the automations. As long as there is no task it
 shows what the first one needs and what of that is missing, in the words of `willow check`, and a field to start it.
+
+Above the finished tasks Home says how many got through with nothing but approvals, such as *6 of the last 10 tasks needed only your approval*,
+with a link to what the others needed: a stuck task that somebody tried again, an instruction, more tokens, an answer to a question of an
+agent, or a cancel. Each has a cause, such as *Missing access or program* or *Wrong result*. The page of a finished task says the same of that
+task. Approvals of the definition don't count, and tasks that triage closed as done already or as a duplicate are left out.
 
 Home updates without reloading. What it says is always up to date, but nothing moves
 while you look at it: new questions and tasks wait behind a button at the top, such as *Show 1 new question*. They also

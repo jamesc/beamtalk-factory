@@ -38,6 +38,19 @@ async function open(browser, options) {
   return page;
 }
 const now = (page) => page.locator("#log ol").evaluate((e) => e.lastElementChild.id);
+// The menu, and the bar with the way back to the pages above, stay where the page is scrolled to.
+const stay = async (page, where) => {
+  await page.evaluate(() => scrollTo(0, 0));
+  const top = await page.evaluate(() => Math.min(...[...document.querySelectorAll(".crumbs, .crumbs *")].map((e) => e.getBoundingClientRect()).filter((r) => r.height).map((r) => r.top)));
+  check(`the bar begins at the top on ${where}`, top === 0, `${top} px`);
+  await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  await page.waitForTimeout(300);
+  const at = await page.evaluate(() => ["nav a", "nav a:last-of-type", ".crumbs a"].map((s) => {
+    const all = [...document.querySelectorAll(s)].map((e) => e.getBoundingClientRect()).filter((r) => r.height);
+    return all.length > 0 && all.every((r) => r.top >= 0 && r.bottom <= innerHeight && document.elementFromPoint(r.x + 5, r.y + r.height / 2)?.closest("nav, .crumbs"));
+  }));
+  check(`the menu and the way back stay in view on ${where}`, at.every(Boolean), at.join());
+};
 const picture = async (page, what) => { if (pictures) await page.screenshot({ path: `${pictures}/${what}.png` }); };
 
 (async () => {
@@ -48,8 +61,9 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   const long = page.locator(".history details").first();
   await box.locator("summary").click();
   await long.locator("summary").click();
-  await page.evaluate(() => { window.mark = 1; scrollTo(0, 300); });
+  // When the log comes, the browser moves the page along so that what is below it stays in its place.
   await page.waitForSelector("#log li");
+  await page.evaluate(() => { window.mark = 1; scrollTo(0, 300); });
   const before = await now(page);
   await page.waitForTimeout(3500);
   check("it changes by itself", (await now(page)) !== before);
@@ -100,11 +114,12 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.waitForTimeout(1500);
   check("it goes back to the newest line and follows", (await toEnd()) < 2 && !(await page.isVisible("text='To the newest'")));
   await page.evaluate(() => scrollTo(0, 300));
-  const moved = await page.evaluate(() => {
+  const { moved, went } = await page.evaluate(() => {
     const seen = [...document.querySelectorAll("nav, h1, h2, summary, button, main p, .text, .md, .history li, aside")];
     const places = () => seen.map((e) => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(); });
     // The log scrolls, and has buttons, only with the switch.
     document.querySelector(".log").remove();
+    scrollTo(0, 300);
     const with_ = places();
     const around = [...document.querySelectorAll(".piece, [data-phx-main]")];
     const back = around.map((e) => {
@@ -113,11 +128,14 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
       e.replaceWith(place, ...inner);
       return [e, place, inner];
     });
+    // A browser may scroll by itself when what one sees is put elsewhere.
+    const went = scrollY;
+    scrollTo(0, 300);
     const without = places();
     for (const [e, place, inner] of back.reverse()) { place.replaceWith(e); e.append(...inner); }
-    return seen.filter((e, n) => with_[n] !== without[n]).map((e) => e.outerHTML.slice(0, 80));
+    return { went, moved: seen.filter((e, n) => with_[n] !== without[n]).map((e) => { const n = seen.indexOf(e); return `${with_[n]} -> ${without[n]} ${e.outerHTML.slice(0, 80)}`; }) };
   });
-  check("it looks as without the switch", moved.length === 0, moved.slice(0, 3).join("\n"));
+  check("it looks as without the switch", moved.length === 0, `${moved.slice(0, 3).join("\n")} it had scrolled from 300 to ${went}`);
 
   // This task has more lines than are shown, so the oldest drops out for the one that comes.
   const lines = page.locator(".history li li");
@@ -161,11 +179,13 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await page.click("main button[type=submit]");
   await page.waitForSelector("text=Look at the clock too.");
   check("the other forms work", page.url().startsWith(url), page.url());
+  await stay(page, "a task");
   await page.click("text='Full log and tokens'");
   await page.waitForURL("**/journal");
-  await page.goBack();
+  await stay(page, "the full log");
+  await page.click(".crumbs li.up a");
   await page.waitForSelector("[data-phx-main].phx-connected");
-  check("so do links, and the way back", true);
+  check("so do links, and the way back", page.url().startsWith(url), page.url());
 
   // All that the agent did, on a page of its own that follows it.
   await page.click("text='Open the session of foreman'");
@@ -179,6 +199,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await log.locator("details").first().evaluate((e) => { e.open = true; });
   await page.waitForTimeout(1500);
   check("what is unfolded there stays so", await log.locator("details").first().evaluate((e) => e.open));
+  await stay(page, "a session");
   await picture(page, "agent");
   await page.click("text='Search, or read from the start'");
   await page.fill("input[type=search]", "just test 1");
@@ -192,6 +213,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   await small.waitForTimeout(1500);
   const wide = await small.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   check("it fits a phone", wide <= 0, `${wide} px too wide`);
+  await stay(small, "a phone");
   await picture(small, "phone");
   await small.click("text='Open the session of foreman'");
   await small.waitForSelector("[data-phx-main].phx-connected");
