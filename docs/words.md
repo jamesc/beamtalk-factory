@@ -70,6 +70,7 @@ them, so that you find one from the other.
 | draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | Willow merges | what Willow does with the pull request after your yes, if the permissions file lets it. Always say of which commit | `factory-merge`, `merge` |
 | merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |
+| *You are asked because …* | why Willow asks before a merge that it may do without your yes | `reason` in `GateOpened`, `withoutApproval` |
 | merge the main branch into the pull request | what Willow does itself if main has moved on and there is no conflict | `updateBranch` |
 | put on the merge train, *take off* | what Willow does instead of merging where a project on GitLab has merge trains; GitLab merges from there | `mergeTrain` |
 | time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
