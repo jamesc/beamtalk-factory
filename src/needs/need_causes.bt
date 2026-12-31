@@ -1,0 +1,105 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Why a task did not get through without a person.
+///
+/// - `#right`: a program, a key, a login, a container or an MCP server was missing.
+/// - `#information`: an agent didn't know something that only a person knows.
+/// - `#check`: a check failed or could not run for a reason outside the task.
+/// - `#conflict`: the merge with the target branch could not be made or checked.
+/// - `#wait`: a pull request, a pipeline or GitLab Duo had no result in time.
+/// - `#tokens`: the token limit.
+/// - `#result`: what the agents made was wrong, by a check, the foreman or a person.
+/// - `#question`: an agent asked, or Willow asked something that the definition doesn't have.
+/// - `#other`: none of these, or the full log doesn't say it.
+type NeedCause =
+  | #right | #information | #check | #conflict | #wait | #tokens | #result | #question | #other
+
+/// NeedCauses — how each cause is told from what the journal has.
+///
+/// ## Examples
+/// ```beamtalk
+/// NeedCauses ofHold: #{"cause" => "other", "kind" => "tokens"} after: nil    // => #tokens
+/// ```
+typed Object subclass: NeedCauses
+
+  class all -> List(NeedCause) =>
+    #(#right, #information, #check, #conflict, #wait, #tokens, #result, #question, #other)
+
+  /// Of a record that `TaskHold asRecord` made. `last` is the last step before it, or nil.
+  class ofHold: hold :: Dictionary after: last :: JournalEvent | Nil -> NeedCause =>
+    kind := hold at: "kind" ifAbsent: [""]
+    kind match: [
+      "tokens" -> #tokens;
+      // Whether to pay for one more session, or to take the commits of others.
+      "duo" -> #question;
+      "duoOthers" -> #question;
+      "signIn" -> #right;
+      "needs" -> #right;
+      "containers" -> #right;
+      _ -> self ofCause: (hold at: "cause" ifAbsent: [""]) after: last
+    ]
+
+  /// `cause` is a `HoldCause` as text. A newer build may have one that this one doesn't know.
+  class ofCause: cause :: Object after: last :: JournalEvent | Nil -> NeedCause =>
+    cause match: [
+      "machineLacks" -> #right;
+      "notSignedIn" -> #right;
+      "serversMissing" -> #right;
+      "noAccess" -> #right;
+      "needsPerson" -> #information;
+      "entryCheckFailed" -> #check;
+      "agentGaveUp" -> #check;
+      "checkOutside" -> #check;
+      "exitCheckFailed" -> (self hasFailedAgain: last) ifTrue: [#check] ifFalse: [#result];
+      "resultWrong" -> #result;
+      "notMergeable" -> #conflict;
+      "noResultInTime" -> #wait;
+      _ -> #other
+    ]
+
+  /// For a journal of a build that didn't record why the task was stuck: by the last step before
+  /// a person let it go on, and `#other` where that doesn't tell it.
+  class after: last :: JournalEvent | Nil -> NeedCause =>
+    last isNil ifTrue: [^#other]
+    d := last data
+    result := d at: "result" ifAbsent: [nil]
+    last kind match: [
+      #CheckEnded -> [
+        result =:= "passed" ifTrue: [^#other]
+        isOutside := last isOnEntry or: [result =:= "notRun" or: [self hasFailedAgain: last]]
+        isOutside ifTrue: [#check] ifFalse: [#result]
+      ] value;
+      #ResultChecked ->
+        (d at: "decision" ifAbsent: [nil]) =:= "back" ifTrue: [#result] ifFalse: [#other];
+      #TurnCut -> (d at: "paused" ifAbsent: [false]) =:= true ifTrue: [#other] ifFalse: [#tokens];
+      #PullRequestAwaited -> #wait;
+      #PullRequestUpdated -> #conflict;
+      #PullRequestChecked -> self afterPull: last;
+      #RunTurnCompleted -> (self saysStuck: last) ifTrue: [#information] ifFalse: [#other];
+      _ -> #other
+    ]
+
+  class afterPull: last :: JournalEvent -> NeedCause =>
+    (PullVerdict from: last) isInConflict ifTrue: [^#conflict]
+    (last data at: "main" ifAbsent: [false]) =:= true ifTrue: [^#check]
+    (last data at: "result" ifAbsent: [nil]) match: [
+      "red" -> #result;
+      "waiting" -> #wait;
+      _ -> #other
+    ]
+
+  /// It failed on the same commit as before: the agent found nothing to change.
+  class hasFailedAgain: last :: JournalEvent | Nil -> Boolean =>
+    last notNil
+      and: [last kind =:= #CheckEnded and: [(last data at: "code" ifAbsent: [nil]) =:= "again"]]
+
+  /// Whether the agent said that it can't go on without a person.
+  class saysStuck: last :: JournalEvent -> Boolean =>
+    (last data at: "text" ifAbsent: [nil]) match: [
+      text :: String -> (AnswerObject in: text) match: [
+        said :: Dictionary -> (said at: "verdict" ifAbsent: [nil]) =:= ResultForm stuck;
+        _ -> false
+      ];
+      _ -> false
+    ]
