@@ -154,25 +154,40 @@ It shows the same list and asks whether to go on. It takes about 3 minutes with 
 asks for your password if `sudo` does.
 
 **Codex**, if a worker of the definition uses it: `sudo willow-server run codex login --device-auth` shows an address and a code, which you
-enter on any device. Codex shuts its commands off with a sandbox of its own, which Ubuntu 24.04 doesn't let start. Ubuntu has a profile that allows it, but it counts for every program on the server that uses `bwrap`,
-so the script doesn't switch it on. Beamtalk's workers all use Claude Code and don't need it. If you do:
-
-```bash
-sudo apt-get install -y bubblewrap apparmor-profiles
-sudo install -m 644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
-sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
-```
+enter on any device. Codex shuts its commands off with a sandbox of its own, which needs the same profile as [the one of Claude Code](#commands-in-a-sandbox). `setup` writes that.
 
 ### Commands in a sandbox
 
-[The sandbox](../README.md#commands-in-a-sandbox) for the commands of Claude Code is off until your permissions file switches it on. On Linux it needs two packages:
+[The sandbox](../README.md#commands-in-a-sandbox) for the commands of Claude Code is off until you switch it on. First see whether it works on this server:
 
 ```bash
-sudo apt-get install -y bubblewrap socat
+sudo willow-server check
 ```
 
-Ubuntu 24.04 and newer also need this profile, as they let no program start a sandbox otherwise. It's the one from
-[Claude Code's documentation](https://code.claude.com/docs/en/sandbox-troubleshooting#add-an-apparmor-profile-for-bubblewrap), and it counts for every program on the server that uses `bwrap`:
+The line `sandbox` says `works`, or why it can't start. On a server that was set up before there was this line, enter `sudo willow-server update` and `sudo willow-server setup` first:
+`setup` installs the package `bubblewrap`. On Ubuntu 24.04 and newer it also writes the profile
+`/etc/apparmor.d/bwrap`, as Ubuntu lets no program start a sandbox otherwise. It's the one from
+[Claude Code's documentation](https://code.claude.com/docs/en/sandbox-troubleshooting#add-an-apparmor-profile-for-bubblewrap), and it counts for every program on the server that uses `bwrap`. If there
+is a profile for `bwrap` already, it stays as it is. `uninstall` takes away the one that `setup` wrote.
+
+Then try it with one worker. In `/etc/willow/permissions.yaml`:
+
+```yaml
+workers:
+  coder:               # its other lines stay
+    level: commands
+    commands: [just test]
+    sandbox: true
+sandbox:
+  hosts: [index.crates.io, static.crates.io, repo.hex.pm, registry.npmjs.org]
+  reads: [~/.cargo, ~/.rustup, ~/.config/mise, ~/.local/share/mise]
+```
+
+`reads` has what lies in the home directory of `willow` and is needed to build with Rust, Erlang and Elixir on this server; leave out what your repositories don't use, in `hosts` too.
+Enter `sudo systemctl restart willow`, then `willow check --environment`: it starts Claude Code with its sandbox in a new working copy, without asking a model. To switch it off, take out
+`sandbox: true` and restart.
+
+**On another Linux** without `willow-server`, install `bubblewrap` and `socat`, and on Ubuntu 24.04 and newer write that profile yourself:
 
 ```bash
 sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
@@ -186,8 +201,6 @@ profile bwrap /usr/bin/bwrap flags=(unconfined) {
 EOF
 sudo systemctl reload apparmor
 ```
-
-To see whether it works, enter `sudo willow-server run bwrap --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc echo works`. It says `works`, or why not.
 
 ### How much it may take
 

@@ -361,6 +361,8 @@ first() {
     sleep 1; curl -fsS http://127.0.0.1:2376/ && ! runuser -u willow -- curl -sS -m 5 http://127.0.0.1:2376/; s=$?; systemctl stop later; exit $s'
   check "an agent reaches the internet" as_agent "curl -sS -m 20 -o /dev/null https://github.com"
   check "another app's download arrives as a whole" whole_download
+  # Whether this container lets it, depends on the machine around it. It is said in either case.
+  check "the sandbox is looked at" sh -c 'willow-server check | grep -E "^sandbox      (works, for|can.t start: .)"'
   check "the look before a start is quick" timeout 6 willow-server prepare
   check "an agent doesn't see its files" as_agent "! ls /srv/neighbour && ! ls /neighbour"
   check "nor its programs" as_agent "! ps -eo user | grep -q neighbour"
