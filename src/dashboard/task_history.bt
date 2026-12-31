@@ -33,6 +33,12 @@ typed Value subclass: TaskHistory
   /// The issues that were read already.
   field: known :: List(String) = #()
 
+  /// How often in a row an answer had something wrong with its form: what the agent of the stage
+  /// said, a name in that which can't be used, and what the foreman said.
+  field: misread :: Integer = 0
+  field: misnamed :: Integer = 0
+  field: unread :: Integer = 0
+
   /// How many lines are kept.
   class most -> Integer => 80
 
@@ -58,12 +64,15 @@ typed Value subclass: TaskHistory
           ifTrue: [
             base add: (self tellLooked: event of: name in: before) in: (before placeNamed: name)
           ]
-          ifFalse: [base turned: d at: event timestamp];
-      #StageEntered ->
-        ((base add: (self tellEntered: event before: before) in: (after placeNamed: name))
-          add: (self tellConversation: event)
-          in: (after placeNamed: name)
-        ) withIsService: (d at: "mode" ifAbsent: [nil]) =:= "service";
+          ifFalse: [base turned: event in: before];
+      #StageEntered -> ((base
+        add: (self tellEntered: event before: before)
+        in: (after placeNamed: name)
+      ) add: (self tellConversation: event) in: (after placeNamed: name)
+      ) withIsService: (d at: "mode" ifAbsent: [nil]) =:= "service"
+        |> withMisread: 0
+        |> withMisnamed: 0
+        |> withUnread: 0;
       #ResultChecked -> base checked: event of: name in: before;
       #StageCompleted ->
         base completed: event of: name in: before |> withSaid: nil |> withTold: nil;
@@ -172,7 +181,24 @@ typed Value subclass: TaskHistory
   // --- Results ---
 
   /// A turn that chose the way, or summed up a stage with stages, gives no result.
-  turned: d :: Dictionary at: at :: Integer -> TaskHistory =>
+  turned: event :: JournalEvent in: story :: TaskStory -> TaskHistory =>
+    d := event data
+    at := event timestamp
+    fault := event formFault ifNil: [""]
+    fault isEmpty ifFalse: [
+      stage := "{(d at: "stage" ifAbsent: [nil]) ifNil: [""]}"
+      count := self.misread + 1
+      line := self
+        tellForm: "the answer"
+        of: (story workerOf: stage)
+        why: fault
+        isLast: count >= BlueprintWalk maxRefused
+        at: at
+      ^self withSaid: nil |> withMisread: count |> add: line in: (story placeNamed: stage)
+    ]
+    self withMisread: 0 |> heard: d at: at
+
+  heard: d :: Dictionary at: at :: Integer -> TaskHistory =>
     d match: [
       #{"purpose" => "stage", "stage" => stage :: String, "text" => text :: String} ->
         self withSaid: {stage, text, at} |> withTold: nil;
@@ -185,7 +211,65 @@ typed Value subclass: TaskHistory
     text := "{(event data at: "text" ifAbsent: [nil]) ifNil: [""]}"
     self resultLine: text by: (story workerOf: stage) at: event timestamp in: story
 
+  /// An answer that has to be said again in the right form is no result yet, and nothing goes back:
+  /// it gets one quiet line. After the last try a person is asked, and nobody else.
+  tellForm: what :: String
+      of: who :: String
+      why: why :: String
+      isLast: isLast :: Boolean
+      at: at :: Integer -> StoryLine =>
+    said := isLast
+      ifTrue: ["The form of {what} of {who} was wrong again"]
+      ifFalse: ["Asked {who} to correct the form of {what}"]
+    StoryLine who: TaskHistory service what: said at: at
+      |> withWhole: (Excerpt plain: why) trim
+      |> withIsWhy: true
+      |> withIsQuiet: true
+
+  /// A look at the result that found something wrong with the form of an answer.
+  misformed: event :: JournalEvent of: stage :: String in: story :: TaskStory -> TaskHistory =>
+    d := event data
+    why := "{d at: "reason"}"
+    place := story placeNamed: stage
+    (d at: "by") =:= "foreman" ifTrue: [
+      count := self.unread + 1
+      said := count % ResultReview maxRounds =:= 0
+        ifTrue: ["The foreman's answer could not be read again"]
+        ifFalse: ["Asked the foreman again, as its answer could not be read"]
+      line := StoryLine who: TaskHistory service what: said at: event timestamp
+        |> withWhole: (Excerpt plain: why) trim
+        |> withIsWhy: true
+        |> withIsQuiet: true
+      ^self tellingResultOf: stage in: story |> withUnread: count |> add: line in: place
+    ]
+    count := self.misnamed + 1
+    line := self
+      tellForm: "the answer"
+      of: (story workerOf: stage)
+      why: why
+      isLast: count % ResultReview maxRounds =:= 0
+      at: event timestamp
+    self withSaid: nil
+      |> withMisnamed: count
+      |> add: (line withWhat: "{line what}: {event answerFault}") in: place
+
   checked: event :: JournalEvent of: stage :: String in: story :: TaskStory -> TaskHistory =>
+    event answerFault isEmpty ifFalse: [^self misformed: event of: stage in: story]
+    // As `ResultReview` counts.
+    d := event data
+    isUnusable := (d at: "decision") =:= "unusable"
+    isFact := (d at: "decision") =:= "back" and: [(d at: "by") =/= "foreman"]
+    isObjection := (d at: "decision") =:= "back" and: [isFact not]
+    isAccepted := (d at: "decision") =:= "accept"
+    misnamed := isFact
+      ifTrue: [self.misnamed + 1]
+      ifFalse: [(isAccepted or: [isObjection]) ifTrue: [0] ifFalse: [self.misnamed]]
+    unread := isUnusable
+      ifTrue: [self.unread + 1]
+      ifFalse: [isFact ifTrue: [self.unread] ifFalse: [0]]
+    self withMisnamed: misnamed |> withUnread: unread |> toldChecked: event of: stage in: story
+
+  toldChecked: event :: JournalEvent of: stage :: String in: story :: TaskStory -> TaskHistory =>
     self tellingResultOf: stage in: story
       |> add: (self tellChecked: event data at: event timestamp) in: (story placeNamed: stage)
 

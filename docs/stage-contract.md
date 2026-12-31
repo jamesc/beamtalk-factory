@@ -54,6 +54,18 @@ The object is read from the whole message, before the journal cuts that, so no a
 object as it is, and of a longer text before it 32 KiB: the start and the end. Only a message of more than 256 KiB, or an object of more than 32 KiB, goes back.
 If the form is wrong, the agent is told what is wrong, in the same session. After three times the task is held, as today.
 
+**What is certain is put right** before anything goes back, since each round costs a turn:
+
+- A full path of a file in the task's workspace counts as the path from the repository or from the workspace, once links are followed. That holds for
+  `where`, for the files of a plan and for evidence. The record of the look has which path stands for which, so later stages and people get the
+  short one. One outside is refused, and the reason says so.
+- An object that ends the message counts also without its fence, or if a fence is not closed.
+- A verdict, `is`, `kind`, `holds` or `decision` counts also in other capitals or in backticks, `"true"` as `true`, and one entry as a list with it.
+
+Words after the object, JSON that can't be parsed, and a number written as a text aren't put right. A name that can't be used is a mistake in the form
+too, so it counts as an answer sent back for its form and not as work that came back. The foreman's choice of the way on is read as strictly as before:
+refused answers are in journals, and must not count when those are read again.
+
 **`stuck`** is a verdict that every stage has without listing it. It takes the place of the line `CANNOT MEND:`, and is possible at any
 time, not only after a failed check. `needs` says what a person has to do. The foreman checks it, since an agent can give up too early. If it accepts, the
 task is held and shows `needs`. After `willow retry` the worker goes on in its session and is told that a person says it is done.

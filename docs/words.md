@@ -78,7 +78,7 @@ them, so that you find one from the other.
 | time; *checks*, *needed you*, *pull request*, *other waiting* in the full log | how long a task was in each stage by the clock, and how much of that went where; the rest is the agent at work. *Details* has the longest of them in words: *4 min, 2 of them waiting for you* | from the times in the `journal` |
 | pipeline of the main branch, *green* or *not green* | what runs on it after a merge, on GitHub and GitLab | `waitFor: main-pipeline` |
 | result | how a stage ended | `verdict` |
-| answer sent back for its form | Willow couldn't read how the stage ended, so the agent is asked once more | `form` in `RunTurnCompleted`, `unusable` |
+| answer sent back for its form; *Asked tester to correct the form of the answer* | Willow couldn't read how the stage ended, or a file that the answer names can't be used, so the agent is asked once more. Not *sent back* alone: that is for work | `form` in `RunTurnCompleted` and `ResultChecked`, `unusable` |
 | *to strike*, *to add*, *you decided against the foreman* | what the foreman's check wanted to change about the findings of a reviewer, and what you said to it | `doubted`, `missed`, `against` |
 | assumed | the issue leaves it open, and an agent has chosen it. *Decides what is built* if something else would be built otherwise | `assumptions` |
 | not as asked for | the task, the plan or the change is something else than what the issue wants. *Leave it as it is* takes it so | `intent`, `sameIntent` |
