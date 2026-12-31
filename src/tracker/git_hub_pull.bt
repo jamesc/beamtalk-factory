@@ -7,7 +7,6 @@
 /// Whose words count is as with a review of the task's own pull request: people who may write to
 /// the repository, and bots that the operator lists. Threads of others are left out, and
 /// `IssueText warning` says if the title, the description or the commits can be by such a person.
-/// Only the author and those who may write can change the first two on GitHub.
 typed Value subclass: GitHubPull
   field: hub :: GitHub
   field: repository :: String
@@ -53,8 +52,24 @@ typed Value subclass: GitHubPull
     ]
 
   textFrom: found :: JsonValue -> IssueText =>
-    author := self loginOf: (ForgeJson at: #("user") in: found)
-    talk := (self.hub talkAt: self url token: self.token) unwrap
+    author := GitHubAuthors loginOf: (ForgeJson at: #("user") in: found)
+    // Else strangers could hide all of it with many or long comments.
+    {talk, isTalkRead} := (self.hub talkAt: self url token: self.token) match: [
+      Result ok: read -> {read, true};
+      Result error: e ->
+        ((ForgeApi isTooLarge: e) or: [GitHubTalk isTooLong: e])
+          ifTrue: [{PullTalk new, false}]
+          ifFalse: [e signal]
+    ]
+    {changers, isKnown} := (GitHubAuthors new: #{
+      #api => self reader api,
+      #repository => self.repository,
+      #number => self.number,
+      #token => self.token,
+      #isPull => true
+    }
+    ) changers
+    authors := (#(author) ++ changers) unique
     said := talk threads flatMap: [:t :: PullThread | t comments]
     ears := PullEars new: #{
       #forge => self.hub,
@@ -63,7 +78,7 @@ typed Value subclass: GitHubPull
       #bots => self.bots
     }
     // The newest first, as only so many people are asked about.
-    people := #(author) ++ (said reversed collect: [:c :: PullComment | c author])
+    people := authors ++ (said reversed collect: [:c :: PullComment | c author])
     heard := ears heardAmong: people
     threads := talk threads collect: [:t :: PullThread |
       t withComments: (t comments select: [:c :: PullComment | heard includes: c author])
@@ -79,8 +94,19 @@ typed Value subclass: GitHubPull
       #isClosed => (ForgeJson text: "state" in: found) =:= "closed",
       #description => (ForgeJson text: "body" in: found),
       #isIndented => true,
-      #facts => #(self stateOf: found, self files) ++ (self shown: threads),
-      #warning => (self warningOf: author heard: heard fork: (self isFromElsewhere: found)),
+      #facts => #(self stateOf: found, self files)
+        ++ (isTalkRead
+          ifTrue: [self shown: threads]
+          ifFalse: [
+            #("The open threads could not be read: there are too many, or they are too long.")
+          ]
+        ),
+      #warning => (self
+        warningOf: author
+        among: (authors reject: [:a :: String | heard includes: a])
+        known: isKnown
+        fork: (self isFromElsewhere: found)
+      ),
       #leftOut => (left =:= 0
         ifTrue: [""]
         ifFalse: [
@@ -88,11 +114,6 @@ typed Value subclass: GitHubPull
         ]
       )
     }
-
-  loginOf: user :: JsonValue -> String =>
-    login := ForgeJson text: "login" in: user
-    isBot := (ForgeJson text: "type" in: user) =:= "Bot" and: [(login endsWith: "[bot]") not]
-    isBot ifTrue: ["{login}[bot]"] ifFalse: [login]
 
   // --- What it is ---
   statusOf: found :: JsonValue -> String =>
@@ -177,13 +198,16 @@ typed Value subclass: GitHubPull
     ) ++ parts
 
   // --- Whose words they are ---
-  warningOf: author :: String heard: heard :: List(String) fork: isFork :: Boolean -> String =>
+  warningOf: author :: String
+      among: strangers :: List(String)
+      known: isKnown :: Boolean
+      fork: isFork :: Boolean -> String =>
     name := (author matchesRegex: "^[A-Za-z0-9-]+(\\[bot\\])?\\z")
       ifTrue: [author]
       ifFalse: ["somebody"]
-    text := (heard includes: author)
-      ifTrue: [""]
-      ifFalse: [
+    text := (strangers includes: author)
+      ifFalse: [GitHubAuthors warningOf: strangers known: isKnown]
+      ifTrue: [
         "The title and the description are by {name}, who may not write to the repository, isn't known, or is a bot that the operator hasn't listed. {IssueText anybody}"
       ]
     code := isFork
