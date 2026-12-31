@@ -133,6 +133,7 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Try again | does again what failed | `willow retry` |
 | Back to the question | has the question asked again that sent the work back, and nothing is changed | `willow back` |
 | Continue without 12 | doesn't wait for a task that failed | `willow retry --without 12` |
+| Try again, for commits of others | takes them up to the last one that the page shows | `willow retry --commit` |
 | Add tokens | raises the limit by the amount in the field | `willow retry --tokens` |
 | Start as a new task | the same text, from the first stage | `willow start` |
 | Start another one | starts a task though one with the same text is open | `willow start --again` |
