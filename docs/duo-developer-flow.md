@@ -87,6 +87,11 @@ Its second check waits for the merge request, and there Willow marks it as ready
 **Sending something back.** Failed checks, findings and review comments go to the same session, which adds to the same merge request (trial). Willow first [compares the comments with the plan](definition.md#the-change-compared-with-the-issue). The message says that the plan counts, and which threads aren't to be done. A message has at most 2,000 characters, and the REST call for it is still an
 experiment [5]. For a longer text Willow starts a new session for the same merge request; whether that works well is unknown. If the answer to a message is lost, Willow doesn't repeat it: the session shows whether it came there.
 
+**Review threads.** The message asks GitLab Duo, for each thread that it was given: do what it asks for, answer in the thread what it did and in which commit, and resolve it. If it doesn't do it, it says why there and leaves the thread open. Each thread is named by its address. Those that were decided otherwise aren't named.
+Afterwards Willow looks: if the threads are resolved and there is a newer commit, the task goes on. If a thread is still open, the task needs you, and what the bots in `bots` say of the newer commit stands beside it. Resolving alone is not enough: without a newer commit the task needs you too.
+Willow doesn't write into these threads for GitLab Duo, and doesn't take an approval as proof that a thread was dealt with. **Unknown:** whether the Developer flow has the tools to answer and resolve threads. GitLab lists both among the tools of its agents, but not which of them this flow has. Without them the threads stay open, and you resolve them.
+Don't put the account that writes GitLab Duo's commits into `bots`: Willow would take its answer in a thread for a new review comment and send it back.
+
 **Time limit, pause, cancel.** A program has no documented way to cancel a session; there is only the button on its page [6]. So at the time limit, or when you cancel the task, Willow stops waiting, ignores what is pushed
 later, and says that the flow may still be running, with the link. A pause lets the current round end and starts nothing new.
 
