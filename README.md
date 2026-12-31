@@ -304,6 +304,8 @@ for a few seconds.
 | `FACTORY_TASK_TOKENS` | [tokens that a task may use](#a-token-limit-for-a-task) before it stops and needs you, such as `3M` or `500k` | none: no limit |
 | `FACTORY_DAY_TOKENS` | [tokens that all tasks together may use](#a-token-limit-for-all-tasks) in 24 hours before no new step begins, such as `20M` | none: no limit |
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
+| `FACTORY_PAUSE_AFTER_FAILED` | tasks in a row that failed or got stuck before [no new one starts by itself](#no-new-tasks); `off` for never | 3 |
+| `FACTORY_PAUSE_AT_WAITING` | the same for tasks that need you at one time | 5 |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
 | `FACTORY_LIVE_PAGES` | Home, the inbox and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds. If a page says that its scripts didn't load, `willow status` says why | `yes` |
@@ -1033,8 +1035,18 @@ the limit is no plan, but stops what runs away, such as a trigger that starts on
 ### No new tasks
 
 `willow pause` has no new task start by itself, and `willow resume` ends that. On [Home](#the-dashboard) the buttons are *Pause new
-tasks* and *Allow new tasks*. The same state begins without you once [the tokens for all tasks](#a-token-limit-for-all-tasks) are used
-up, and ends when there are some again.
+tasks* and *Allow new tasks*. The same state begins without you, and ends by itself, for these reasons:
+
+| Reason | It begins | It ends |
+|---|---|---|
+| Tokens | [the tokens for all tasks](#a-token-limit-for-all-tasks) are used up | there are some again |
+| Failures | 3 tasks in a row failed or got stuck (`FACTORY_PAUSE_AFTER_FAILED`) | a task is done, or fewer are stuck |
+| Too much waits | 5 tasks need you (`FACTORY_PAUSE_AT_WAITING`) | fewer do |
+
+`willow resume` and the button in the inbox end the last two at once; the tasks that were there then don't count any more. A cancelled
+task doesn't count as failed, nor does one that you paused or that is at [its own token limit](#a-token-limit-for-a-task). With several
+factories failures count for each one, and what needs you for all together: that is one reason, and allowing new tasks
+of one factory ends it for all. The service looks every 20 seconds.
 
 - **What waits:** the runs of [automations](#tasks-by-a-schedule), the tasks of [missions](#missions-a-plan-of-many-tasks), and tasks that
   another task starts. Nothing is lost: a run that is due, a label that is set and the next task of a mission start once new tasks do.
@@ -1044,9 +1056,10 @@ up, and ends when there are some again.
   `--anyway`, as does `Main main: -- start`. From a program `FactoryService start:` raises `resource_error`, and `begin:after:anyway:` can start it. The form on the page has the button *Start it anyway*. `willow automation run`, and *Start as a new task* at a failed one,
   start at once.
 - **Where you see it:** `willow status` has a line `no new tasks` with each reason and what ends it. Your own pause is on Home and no message
-  is sent for it. Tokens that are used up are in the inbox, and so on [your phone](#messages-to-your-phone).
+  is sent for it. The other reasons are in the inbox, and so on [your phone](#messages-to-your-phone).
 - **With several factories** `willow pause --factory <name>` pauses one, and without the name it is for all. A pause for all ends for all.
-- **After a restart** it is as before: `starts.json` beside the full log has who paused them and when. If that file can't be read, nothing
+- **After a restart** it is as before: `starts.json` beside the full log has who paused them and when, and
+  the reasons that the service found. If that file can't be read, nothing
   starts by itself, `willow status` says so, and `willow resume` writes it again.
 
 ### Going back to a stage
@@ -3430,7 +3443,7 @@ The same data is JSON, and programs can do there what the command line can:
 |---|---|
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"stopNow": true` that they can be stopped at once, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can delete what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
-| `GET /api/new-tasks` | [whether new tasks start by themselves](#no-new-tasks): `factories`, each with `factory` (null for the only one), `allowed`, `text` and `reasons`. A reason has its `kind` (`person`, `tokens`, or `unread` if the file can't be read), `text`, `next` (what ends it) and `all` (whether it is for all factories). `notes` has the same as lines. `POST` it `{"paused": true}` or `{"paused": false}`, with `?factory=<name>` for one. `"newTasks": true` of the service says that it knows this |
+| `GET /api/new-tasks` | [whether new tasks start by themselves](#no-new-tasks): `factories`, each with `factory` (null for the only one), `allowed`, `text` and `reasons`. A reason has its `kind` (`person`, `tokens`, `failed`, `waiting`, or `unread` if the file can't be read), `text`, `next` (what ends it) and `all` (whether it is for all factories). `notes` has the same as lines. `POST` it `{"paused": true}` or `{"paused": false}`, with `?factory=<name>` for one. `"newTasks": true` of the service says that it knows this |
 | `POST /api/definition` | `{"folder": "/srv/app/factory"}` checks a definition in [another folder](#check-a-changed-definition): `ok`, `folder`, `problems` (at most 50) and `more`. `"definitionCheck": true` of the service says that it knows this |
 | `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said`, `setups` and `changed`. `"review": true` of the service says that it knows this |
 | `GET /api/factories` | with [several repositories in one Willow](docs/factories.md): `factories`, each with `name`, `repository`, `worksOn`, `directory`, `state` and `problems`. Then every address takes `?factory=<name>`: a list is of that one only, and what starts something needs it. Without it that is refused with 400, the `code` `which_factory`, and the names in `factories`. Each task, question, mission and automation has its `factory`. `factories` of the service has the names |

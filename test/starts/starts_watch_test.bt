@@ -1,0 +1,112 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// That new tasks wait once several failed or got stuck in a row, or too many need a person, with a
+/// real dispatcher and journal. The watch looks only when a test says so.
+TestCase subclass: StartsWatchTest
+  field: base = nil
+  field: holder = nil
+  field: clock = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self.clock := SetClock spawnWith: #{#ms => Time nowMs}
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    #(self.holder, self.clock) do: [:each | each stop]
+    File deleteAll: self.base
+    self
+
+  ann => Asker who: "ann" through: "a test"
+
+  start: block =>
+    sessions := #(#{#turns => #(#quiet), #repeats => true, #resumes => true})
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    settings := block value: (TaskFixture settingsIn: self.base director: director)
+    fx := TaskFixture on: self.base settings: settings director: director writer: nil
+    self.holder keep: fx
+    fx loaded
+
+  watch: fx =>
+    StartsWatch spawnWith: #{
+      #settings => fx settings,
+      #journal => fx journal,
+      #dispatcher => fx dispatcher,
+      #clock => self.clock,
+      #tickMs => 0
+    }
+
+  /// A look `ms` after the one before.
+  look: watch after: ms =>
+    self.clock setTo: self.clock nowMs + ms
+    watch lookSafely
+
+  kindsIn: fx =>
+    #(one) := fx dispatcher newTasks
+    one reasons collect: [:r | r kind]
+
+  /// Two that can't start, since the one before them was cancelled. Answers their ids.
+  twoStuckIn: fx =>
+    first := fx start: "first"
+    ids := #("second", "third") collect: [:text | fx dispatcher start: text after: #(first)]
+    fx dispatcher cancel: first
+    fx until: [ids allSatisfy: [:id | (fx phaseOf: id) =:= #held]]
+    ids
+
+  origin => TaskOrigin new: #{#task => "t-1", #number => 1}
+
+  startsItself: fx =>
+    [
+      fx dispatcher startFrom: self origin prompt: "go on" by: nil
+      ""
+    ] on: Error do: [:e | e hint]
+
+  testStuckTasksStopNewOnesUntilOneGoesOn =>
+    limit := [:s | s withPauseAfterFailed: 2]
+    fx := self start: limit
+    #(second, _) := self twoStuckIn: fx
+    watch := self watch: fx
+    self look: watch after: 0
+    self
+      assert: (self kindsIn: fx)
+      equals: #(#failed)
+    self
+      assert: (self startsItself: fx)
+      equals: "no new tasks: 2 tasks in a row failed or got stuck: 2, 3"
+    // One that is only cancelled leaves one stuck, but just after a start that isn't believed yet.
+    fx dispatcher cancel: second
+    self look: watch after: 1000
+    self assert: (self kindsIn: fx) equals: #(#failed)
+    self look: watch after: StartsWatch settleMs
+    self assert: (self kindsIn: fx) equals: #()
+    self assert: (self startsItself: fx) equals: ""
+
+  testTooManyThatNeedAPersonAndTheirWord =>
+    limit := [:s | s withPauseAtWaiting: 2]
+    fx := self start: limit
+    self twoStuckIn: fx
+    watch := self watch: fx
+    self look: watch after: StartsWatch settleMs
+    self assert: (self kindsIn: fx) equals: #(#waiting)
+    // It is kept, so a restart starts nothing meanwhile.
+    fx die
+    again := self start: limit
+    self assert: (self kindsIn: again) equals: #(#waiting)
+    #(allowed) := again dispatcher resumeNewTasks: nil by: self ann
+    self assert: allowed isAllowed
+    // The person knew of these two.
+    later := self watch: again
+    self.clock setTo: Time nowMs + 1000
+    self look: later after: StartsWatch settleMs
+    self assert: (self kindsIn: again) equals: #()
+
+  testWithoutLimitsNothingIsLookedAt =>
+    fx := self start: [:s | s]
+    self twoStuckIn: fx
+    self look: (self watch: fx) after: StartsWatch settleMs
+    self assert: (self kindsIn: fx) equals: #()
+    self assert: (File exists: fx journal startsFile) equals: false
