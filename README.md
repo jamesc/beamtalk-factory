@@ -1383,6 +1383,8 @@ The verdict `undecided` is gone: each question with `when` is one that the agent
 - **Every agent can say `stuck`,** with what a person has to do. The task then stops and needs you.
 - **The service looks first:** the files that a plan names are there, the work is committed and nothing is left over, the commit that is said
   to have done it already is in the default branch, the issue called the same is open. What is wrong goes back to the agent.
+- **A plan can be read in Willow.** *Details* on the page of the task has a row *Plan* with a link to its text, whether it is approved, and where it
+  is saved. If there are several, the link goes to the one that counts, and that page lists the others.
 - **Then the foreman.** It gets the issue, the plan and the changes from the service, not from the agent, and what the agent says as
   a quote. It says `accept`, `back` or `owner`. If the agent has asked you nothing, the foreman is also told when the definition wants
   you asked at this stage, and says `back` if that holds. With `back` the agent gets the reason and continues. After two of those in a row, or with
@@ -1919,11 +1921,11 @@ push:
     # requestReviewWith: REVIEW_TOKEN  # ask with this key and not with `token`
 ```
 
-**`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
+**`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition, and about a bot in `bots` that has asked for changes. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
 
 **`requestReviewWith`** names a variable with a second key, for asking for these reviews and nothing else. Willow uses it only on the pull request that the task itself opened, and only for a
-bot that is in `from` and in `bots`. All else stays with `token`. No agent, check or setup command gets it. If it isn't set or the host refuses it, the task needs you and says why; `token` doesn't
+bot in `bots` that is in `from` or has asked for changes. All else stays with `token`. No agent, check or setup command gets it. If it isn't set or the host refuses it, the task needs you and says why; `token` doesn't
 stand in. Without this line Willow asks with `token`. On GitLab you need it if `token` belongs to a project or a group, see [below](#a-key-for-asking-for-reviews-on-gitlab). On GitHub you don't: there a
 [bot can ask Copilot too](https://docs.github.com/en/copilot/concepts/agents/code-review), and the review is billed to the organization then. With the key of a person it is billed for that person.
 
