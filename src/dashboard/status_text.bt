@@ -1,0 +1,150 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// StatusText — how a task is getting on, for *Details*: with the stage that it is in, or what it
+/// waits for and since when.
+///
+/// ## Examples
+/// <!-- btskip: needs a task -->
+/// ```beamtalk
+/// (StatusText of: view busy: 1) html // => "Working on build: code"
+/// ```
+typed Value subclass: StatusText
+  field: view :: TaskView
+  /// How many agents work now, of all tasks.
+  field: busy :: Integer = 0
+
+  class of: view :: TaskView busy: busy :: Integer -> StatusText =>
+    self view: view busy: busy
+
+  html -> String =>
+    self.view status match: [
+      "running" -> self working;
+      "gate" -> self asks;
+      "queued" -> Html text: self queued;
+      "waiting" -> self waits;
+      "held" -> Html text: self.view heldWord ++ self inStage;
+      "failed" -> Html text: self.view statusWord ++ self inStage;
+      _ -> Html text: self.view statusWord
+    ]
+
+  /// What people call its stage, such as `build: code`, or "".
+  stage -> String =>
+    story := self.view digest story
+    name := story current ifNil: [""]
+    story labels at: name ifAbsent: [name]
+
+  inStage -> String =>
+    stage := self stage
+    stage isEmpty ifTrue: [""] ifFalse: [" in {stage}"]
+
+  working -> String =>
+    stage := self stage
+    stage isEmpty ifTrue: [^Html text: self.view statusWord]
+    self.view activity match: [
+      _ :: CheckActivity -> Html text: "Running the checks of {stage}";
+      _ -> Html text: "Working on {stage}"
+    ]
+
+  queued -> String =>
+    said := self.view queuedWord
+    (self.view reason notNil or: [self.busy < 1]) ifTrue: [^said]
+    self.busy =:= 1
+      ifTrue: ["{said}: 1 other task runs"]
+      ifFalse: ["{said}: {self.busy} other tasks run"]
+
+  /// The question itself is at the top of the page.
+  asks -> String =>
+    gate := self.view gate ifNil: [^Html text: self.view statusWord]
+    story := self.view digest story
+    gate isMerge ifTrue: [
+      story pullRequest match: [
+        url :: String -> ^"Waiting for your yes to merge {PullLink to: url}";
+        _ -> ^"Waiting for your yes to merge"
+      ]
+    ]
+    plan := story plans shown
+    (plan notNil and: [plan state =:= #waits])
+      ifTrue: ["Waiting for your approval of the plan"]
+      ifFalse: ["Waiting for your answer{Html text: self inStage}"]
+
+  // --- What it waits for ---
+  waits -> String =>
+    more := self.view tokensFrom
+    more isNil ifFalse: [^Html text: "Goes on {Html ahead: more}: token limit"]
+    self.view pullSince isNil ifTrue: [self waitsApart] ifFalse: [self waitsForPull]
+
+  /// For other tasks, for GitLab Duo or for what is missing in the setup.
+  waitsApart -> String =>
+    open := self.view after reject: [:d :: Dependency | d isSettled]
+    open isEmpty ifFalse: [
+      names := open collect: [:d :: Dependency | Html link: "/tasks/{d taskId}" label: d shortName]
+      word := names size =:= 1 ifTrue: ["task"] ifFalse: ["tasks"]
+      ^"Waiting for {word} {names join: ", "}"
+    ]
+    reason := self.view reason ifNil: [""]
+    reason isEmpty ifTrue: [^"Waiting"]
+    (reason startsWith: "GitLab Duo writes the code") ifTrue: [
+      page := (reason split: " ") last
+      ^"GitLab Duo writes the code in {Html link: "a session on GitLab" at: page}"
+    ]
+    "Waiting: {PullLink in: (Excerpt of: reason to: 160)}"
+
+  /// The reason begins with the address, and `PullVerdict` has only words for the rest.
+  waitsForPull -> String =>
+    reason := self.view reason ifNil: [""]
+    first := (reason split: " ") first replaceRegex: ":\\z" with: ""
+    isNamed := PullLink isOne: first
+    url := isNamed ifTrue: [first] ifFalse: [self.view digest story pullRequest ifNil: [""]]
+    why := isNamed
+      ifTrue: [reason drop: first size |> replaceRegex: "^:?\\s*" with: ""]
+      ifFalse: [reason]
+    isGitLab := (ForgeTerms pullIn: url) =/= ForgeTerms gitHub pull
+    pull := (PullLink isOne: url)
+      ifTrue: [PullLink to: url]
+      ifFalse: ["its {ForgeTerms pullIn: url}"]
+    "{self waitFor: why of: pull isGitLab: isGitLab}{self since}"
+
+  waitFor: why :: String of: pull :: String isGitLab: isGitLab :: Boolean -> String =>
+    host := isGitLab ifTrue: ["GitLab"] ifFalse: ["GitHub"]
+    (why matchesRegex: "^([0-9]+ of [0-9]+ checks have no result yet|no check has begun yet).*|.* never began and is run again.*"
+    )
+      ifTrue: [
+        what := isGitLab ifTrue: ["pipeline"] ifFalse: ["checks"]
+        ^"Waiting for the {what} of {pull}"
+      ]
+    lacks := self approvalsIn: why
+    lacks =:= 1 ifTrue: [^"Waiting for 1 approval on {host}"]
+    lacks > 1 ifTrue: [^"Waiting for {lacks} approvals on {host}"]
+    who := self reviewersIn: why
+    who isEmpty ifFalse: [^"Waiting for {Html text: who}'s review of {pull}"]
+    (why includesSubstring: "its review may still begin")
+      ifTrue: [^"Waiting for the review of {pull}"]
+    (why matchesRegex: ".*(review comment|review thread|open comment).*")
+      ifTrue: [^"Open review comments on {pull}"]
+    why isEmpty ifTrue: [^"Waiting for {pull}"]
+    "Waiting for {pull}: {PullLink in: (Excerpt of: why to: 160)}"
+
+  /// How many are missing in "1 of 2 approvals are there", or 0.
+  approvalsIn: why :: String -> Integer =>
+    (why matchesRegex: "^[0-9]\{1,4} of [0-9]\{1,4} approvals? (is|are) there.*") ifFalse: [^0]
+    words := why split: " "
+    #(given, _, all) := words take: 3
+    all asInteger - given asInteger
+
+  /// Whose review is not over, such as `ann, Duo`, or "".
+  reviewersIn: why :: String -> String =>
+    late := "^the review of (.+) is not finished yet.*"
+    none := "^no good review of commit [^ ]+ by (.+?) yet, since .*"
+    form := (why matchesRegex: late) ifTrue: [late] ifFalse: [none]
+    (why matchesRegex: form) ifFalse: [^""]
+    names := (why replaceRegex: form with: "\\1") split: ", "
+    shown := names collect: [:name :: String |
+      (name matchesRegex: "(?i)^@?gitlab-?duo.*") ifTrue: ["Duo"] ifFalse: [name]
+    ]
+    shown join: ", "
+
+  since -> String =>
+    at := self.view pullSince ifNil: [^""]
+    waited := Html waited: at
+    waited =:= "now" ifTrue: [""] ifFalse: [", for {waited}"]

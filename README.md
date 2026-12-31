@@ -777,7 +777,7 @@ line with the stage and the agent begins the next part. When a stage has ended, 
 ### What is kept of an agent's work
 
 For each try of a stage the service writes down what its agent did, the *session*, in the same form for Claude Code and Codex, also if it works in a container.
-Each session has a page. To open it, click a stage in the bar, *Open the session of …* on the page of the task (also below a result in *What happened*),
+Each session has a page. To open it, click a stage in the bar, *The coder's session* on the page of the task (*Session* below a result in *What happened*),
 or the agent in the full log. If one agent did several stages in one session, they are on one page, and each stage links to its prompt.
 
 - **On the page** you see messages with their headings, lists, tables and code, each command with the first and last lines of its output, a change in colour, the calls that were
@@ -2688,12 +2688,13 @@ issues:
     create: ask                  # for a task without one: true (create one), ask (ask me first) or false
     plan: true                   # save the plan there once I have approved it
     close: false                 # optional: the merge leaves the issue open
+    update: true                 # change status, labels, priority and assignee, see below
 ```
 
-Without them, `create` and `plan` are `false` here, unlike on GitLab, since anybody can read an issue of a public repository, and `close` is `true`. The file is read when the
+Without them, `create`, `plan` and `update` are `false` here, and `close` is `true`. On GitLab `create` and `plan` are `true`, but anybody can read an issue of a public repository. The file is read when the
 service starts, so restart the service after a change. `willow check` says whether the token can read there. Whether it may write, GitHub doesn't tell.
 
-- **The token** of `push` is enough if it may also read issues. With `create` or `plan` it needs write access to `Issues`. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
+- **The token** of `push` is enough if it may also read issues. With `create`, `plan` or `update` it needs write access to `Issues`. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
   repository: only then does GitHub tell who else is.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Anybody can write in a public repository**, so comments count only if their author may write to it. Others are left out, as are those of bots that `bots` of the
@@ -2722,7 +2723,35 @@ service starts, so restart the service after a change. `willow check` says wheth
   pull requests and answers in reviews too. Keys that the service knows and paths of its machine are taken out of issues and plans.
 - **If GitHub refuses or can't be reached**, the task goes on without, and its page says what is missing.
 
-Willow changes no status, label or assignee on GitHub yet. None of this has been tried with the real GitHub yet.
+None of this has been tried with the real GitHub yet.
+
+**Status, labels, priority and assignee** need `updateIssue: status-and-labels` [in the definition](docs/definition.md#changing-the-issue), and in the permissions file `update: true`:
+
+```yaml
+issues:
+  acme/shop:
+    update: true
+    setPriority: true                  # optional: set the priority that an agent proposes
+    assignee: ann                      # optional: who gets an issue that nobody has, by login
+    labels:                            # optional: which labels stand for what
+      status: {prefix: "status: "}     # without it: GitHub's own status
+      priority: {oneOf: [P1, P2, P3]}  # without it: GitHub's field Priority
+      size: {prefix: "size: "}
+```
+
+The rules are [those for Linear](#writing-to-the-tasks-issue): an agent proposes and Willow writes, what a person has changed since stays, and a closed issue isn't changed. What is different on GitHub:
+
+- **The status** is one of three things. If `labels` has `status`, these labels are it. Otherwise it is GitHub's own: *Draft*, *Backlog*, *Todo*, *In progress* or *In review*. That is a preview, and
+  not every repository has it. Without it there is only open and closed, Willow changes neither, and the page of the task says so.
+- **A status that closes the issue** is never set. Labels for the status close nothing.
+- **Labels** have to be there already. Willow creates none. GitHub has no groups of labels, so say under `labels` what belongs together, such as `size` for the check [`issue`](docs/definition.md#checking-the-issue).
+- **An agent can propose any other label** that is there, and take one away. If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
+  for that repository, or have a person say yes before the way with `updateIssue`.
+- **The priority** is the issue field *Priority* with *Urgent*, *High*, *Medium* and *Low*. Only an organization has such fields, and only if its owner has turned them on. A fine-grained token also needs read access to
+  `Issue Fields` of the organization for it, a classic one the scope `read:org`. In the repository of a person, use labels.
+- **The assignee** has to be somebody to whom GitHub lets issues of the repository be assigned.
+- **Each of these is a request of its own.** If GitHub refuses one, those before it stay, and the page says what is missing.
+- **A duplicate** is marked, and so closed, only after your yes, [as with Linear](#writing-to-the-tasks-issue). The original is an issue on GitHub that the token can read, also in another repository.
 
 #### A task about a work item on GitLab
 
@@ -2771,7 +2800,7 @@ whether the token can read and write there.
 ##### What Willow writes to work items
 
 - **A work item for a task that has none.** If you start a task with text alone, Willow creates a work item once the first stage is done and the task has more work to do.
-  Title and description are what that stage says is asked for, or else your text; with `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
+  Title and description are what that stage says is asked for, or else your text. The title is one line of at most 70 characters, unless you began your text with `Title:` and your own. With `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
   From then on the task is about it. A task gets no work item if its text names one, a merge request or a Linear issue, if it ends with its first stage, or if an automation or a mission started it.
 - **Only one**, also after a restart or if GitLab's answer got lost: the description has a mark that isn't shown, and Willow looks for it before it creates one.
 - **The plan**, once you have approved it, with what you said about it. Only a stage whose result is a plan counts (`checkAs: plan`), with an approval on it or on the stage around it.
@@ -3292,13 +3321,14 @@ then, your words are above the next one, never in its field.
   do, where the factory knows it. There is nothing to answer: an item goes away by itself once that is fixed.
 
 **Tasks** has all tasks and missions in groups: *Needs you*, *No status* (the service doesn't answer
-for them), *In progress*, *Waiting* (for another task, a free slot or tokens) and *Finished*. Each says how far it is. A task
+for them), *In progress*, *Waiting* (for another task, a free place or tokens) and *Finished*. Each says how far it is. A task
 from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
 **What a task is about** stands beside its number on every page, in `willow status` and in the JSON API
 (`title`, `issues`, `summary`). If its text only names an issue of Linear, such as `Do BT-12`, that is the title of the issue, with
-its name as a link. A task with words of its own keeps them, with the title of the issue below. The page of the
+its name as a link. A task with words of its own keeps them, with the title of the issue below. If they begin with a long
+sentence, the task gets the short title that its first stage gives it. To choose the title yourself, begin with a short line, or with `Title:`. The page of the
 task also has a summary: what the first stage understood, and until then how the description of the issue begins. The service reads the issue soon after
 the start, with the key that the operator's permissions name for the tracker. The task never waits for that, and no agent is asked. A definition without
 a worker that writes to the tracker has no titles.
@@ -3347,15 +3377,15 @@ to the inbox, what goes on [right now](#the-log-on-the-page-of-a-task), and what
 new block (`2nd time`). Then comes who: the agent of the stage by its name, the foreman (the agent that checks results and picks the next stage), the service, you or
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
-found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, its
-tokens, and the *Time in each stage*, by the clock: the total, and the longest of checks, waiting for you,
-waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
+found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it, in *Details*, are first the status, with what the task waits for and since when, then the issue, the plan,
+the pull request, the branch, what it starts after, what waits for it, its *Time* by the clock and its *Tokens*. *Time* is the whole, and for each stage
+how long it took and the longest of checks, waiting for you, waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
 `willow status <task>` and the JSON (`times`, `time`) have it too. If an older build didn't record how long a task was stuck, it says *unknown*. Below a check that did not pass are the last lines that it printed, and a link to all that the
 full log has of it, the last 10,000 characters. All of the page comes from the full log and costs no step of an agent. *Full log and
 tokens* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage, what the foreman used to check results as `(checks)`, and answers to questions about the
 task as `(questions)`. If an agent program didn't report on a step, the count says `at least`.
-Claude Code also says what its steps cost, by its own estimate, and that is shown as *Cost (estimate)*. With a subscription nobody bills it.
+Claude Code also says what its steps cost, by its own estimate, and that stands below the tokens, as *about $1.01*. With a subscription nobody bills it.
 The factory has no prices of its own, and no limit is about money.
 
 **The box of a task that is stuck or paused** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the check
