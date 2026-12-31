@@ -48,12 +48,13 @@ them, so that you find one from the other.
 | try | one attempt at a stage | `attempt`, `round` |
 | question | what a task asks you | `gate` |
 | entry check | a command that has to pass before the work of a stage starts | `entryChecks` |
-| exit check | a command that has to pass when the work of a stage is done | `exitChecks` |
+| exit check | anything that has to be right before a task leaves a stage: the foreman's check of the result, a command, one of Willow's own, or something on GitHub or GitLab, such as the pipeline, a review or an approval there. The list says who looks: *Foreman*, *Command*, *Willow*, *GitHub* or *GitLab* | `checkAs`, `exitChecks` |
+| *pipeline green*, *no conflict*, *review by Duo, no open threads*, *no changes requested*, *approved as the project's rules demand* | what an exit check on GitHub or GitLab asks for, the same words on every page | `waitFor` |
 | the name of a check, such as *Unit tests* | what the definition calls it; people read it in place of the command, as in *Unit tests failed* | `name` of an entry under `entryChecks` or `exitChecks`, and in `CheckStarted` and `CheckEnded` |
 | failure 2 of 3 | the second failure in a row of a stage's exit checks, or of its entry checks; a check that failed again without a new commit doesn't count. Not *try 2*, which is the second start of a stage | `failure` in `CheckEnded` |
 | the exit check `issue` | whether the task's issue has the labels, the priority and the assignee that the definition asks for; Willow looks itself, with no command | `issue` under `exitChecks` |
 | the exit check `commits` | whether the titles of the task's new commits look as the definition says; Willow looks itself, with no command | `commits` under `exitChecks` |
-| approval | the question at the end of a stage whether the task may go on; it is always asked. Other *questions* are asked only in some cases | `approvals`, `gate` without a condition |
+| approval | the question of Willow at the end of a stage whether the task may go on; it is always asked. One on GitHub or GitLab is an *exit check*. Other *questions* are asked only in some cases | `approvals`, `gate` without a condition |
 | passed on this commit before | a check that didn't run again, since nothing has changed since it passed | `CheckEnded` with that in `why` |
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
 | approvals on GitHub or GitLab, such as *1 of 2 approvals are there* | what the host wants before a merge, by its own rules; not the *approval* that Willow asks for | `waitFor: host-approvals` |
@@ -226,7 +227,7 @@ One line below the title has the definition's name, its folder and when it was *
 *Automations and limits* has *Automations*, *Limits* and *Settings*. A limit has what is *used* of it, what there is *at most*, and what happens *when it is reached*.
 
 One stage or part is *selected*. Its panel has, in this order, *Entry checks*, *Instructions*, *Input*,
-*Parts*, *Output*, *Questions*, *Exit checks*, *Waits for*, *Approval*, and *Results* or *Next*. Beside a label stands when its part
+*Parts*, *Output*, *Questions*, *Exit checks*, *Approval*, and *Results* or *Next*. Beside a label stands when its part
 happens, or who does it. *Questions* says so too if they are asked after the exit checks. A stage with parts is *led by* an agent.
 The way of a stage that has no result is *any other result*, with those that take it in brackets.
 A box says *problem* if the permissions don't allow what its stage does. On a phone, *all* selects the stage around the parts.
