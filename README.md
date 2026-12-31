@@ -306,6 +306,7 @@ for a few seconds.
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_PAUSE_AFTER_FAILED` | tasks in a row that failed or got stuck before [no new one starts by itself](#no-new-tasks); `off` for never | 3 |
 | `FACTORY_PAUSE_AT_WAITING` | the same for tasks that need you at one time | 5 |
+| `FACTORY_PAUSE_ON_RED_MAIN` | whether no new task starts by itself while the main branch is red, and open ones wait for it; `yes` or `no` | `yes` |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
 | `FACTORY_LIVE_PAGES` | Home, the inbox and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds. If a page says that its scripts didn't load, `willow status` says why | `yes` |
@@ -1042,11 +1043,22 @@ tasks* and *Allow new tasks*. The same state begins without you, and ends by its
 | Tokens | [the tokens for all tasks](#a-token-limit-for-all-tasks) are used up | there are some again |
 | Failures | 3 tasks in a row failed or got stuck (`FACTORY_PAUSE_AFTER_FAILED`) | a task is done, or fewer are stuck |
 | Too much waits | 5 tasks need you (`FACTORY_PAUSE_AT_WAITING`) | fewer do |
+| Main is red | the last finished pipeline of the main branch failed (`FACTORY_PAUSE_ON_RED_MAIN`) | one passes |
 
-`willow resume` and the button in the inbox end the last two at once; the tasks that were there then don't count any more. A cancelled
+`willow resume` and the button in the inbox end the last three at once. The tasks that were there then don't count any more, and a red main branch doesn't until it was
+green once. A cancelled
 task doesn't count as failed, nor does one that you paused or that is at [its own token limit](#a-token-limit-for-a-task). With several
 factories failures count for each one, and what needs you for all together: that is one reason, and allowing new tasks
 of one factory ends it for all. The service looks every 20 seconds.
+
+**A red main branch.** The service asks GitHub or GitLab once a minute, for each repository of the definition that has an entry under
+`push` in the [permissions file](#what-agents-may-do), with the token of that entry. A factory waits only for its own repositories. If the
+host doesn't answer, no new reason begins; a branch that was red counts as red for one more hour, and `willow status` says that the host
+doesn't answer. A task that `startTask` starts to mend the main branch, since that was red after a merge, starts all the same.
+
+Open tasks wait too: if a pull request fails only with checks that fail on the main branch as well, its task doesn't go back to the agent
+but waits until the main branch is green. Then the service merges it into the branch, if the definition has `updateBranch`; otherwise the
+agent is told to. This isn't done for a task that was started while the main branch was red, as it may be there to mend that.
 
 - **What waits:** the runs of [automations](#tasks-by-a-schedule), the tasks of [missions](#missions-a-plan-of-many-tasks), and tasks that
   another task starts. Nothing is lost: a run that is due, a label that is set and the next task of a mission start once new tasks do.
@@ -3401,7 +3413,7 @@ The same data is JSON, and programs can do there what the command line can:
 |---|---|
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"stopNow": true` that they can be stopped at once, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can delete what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
-| `GET /api/new-tasks` | [whether new tasks start by themselves](#no-new-tasks): `factories`, each with `factory` (null for the only one), `allowed`, `text` and `reasons`. A reason has its `kind` (`person`, `tokens`, `failed`, `waiting`, or `unread` if the file can't be read), `text`, `next` (what ends it) and `all` (whether it is for all factories). `notes` has the same as lines. `POST` it `{"paused": true}` or `{"paused": false}`, with `?factory=<name>` for one. `"newTasks": true` of the service says that it knows this |
+| `GET /api/new-tasks` | [whether new tasks start by themselves](#no-new-tasks): `factories`, each with `factory` (null for the only one), `allowed`, `text` and `reasons`. A reason has its `kind` (`person`, `tokens`, `failed`, `waiting`, `main`, or `unread` if the file can't be read), `text`, `next` (what ends it) and `all` (whether it is for all factories). `notes` has the same as lines. `POST` it `{"paused": true}` or `{"paused": false}`, with `?factory=<name>` for one. `"newTasks": true` of the service says that it knows this |
 | `POST /api/definition` | `{"folder": "/srv/app/factory"}` checks a definition in [another folder](#check-a-changed-definition): `ok`, `folder`, `problems` (at most 50) and `more`. `"definitionCheck": true` of the service says that it knows this |
 | `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said`, `setups` and `changed`. `"review": true` of the service says that it knows this |
 | `GET /api/factories` | with [several repositories in one Willow](docs/factories.md): `factories`, each with `name`, `repository`, `worksOn`, `directory`, `state` and `problems`. Then every address takes `?factory=<name>`: a list is of that one only, and what starts something needs it. Without it that is refused with 400, the `code` `which_factory`, and the names in `factories`. Each task, question, mission and automation has its `factory`. `factories` of the service has the names |

@@ -88,6 +88,10 @@ typed Value subclass: PullVisit
   field: due :: Integer | Nil = nil
   /// Whether its verdict has what the pipeline says of each job, once all is well.
   field: keepsJobs :: Boolean = false
+  /// Whether it waits on while each check that failed fails on the target branch too; and the last
+  /// commit for which it did, or "".
+  field: heedsMain :: Boolean = false
+  field: waitedOn :: String = ""
 
   /// So many logs, threads and reviews an agent gets at once, and so much of each comment.
   class maxLogs -> Integer => 5
@@ -112,7 +116,8 @@ typed Value subclass: PullVisit
     token := (SecretResolver resolve: self.push permission token) unwrap
     {found, seen} := (self.push forge lookAt: self.pull url token: token seen: self.seen) unwrap
     here := self withSeen: seen
-    {judged, visit} := here judge: found token: token
+    {judged, before} := here judge: found token: token
+    visit := judged isMains ifTrue: [before withWaitedOn: found commit] ifFalse: [before]
     awaitsChecks := judged isRunning
       and: [found checks anySatisfy: [:c :: PullCheck | c hasResult not]]
     isKept := self.keepsJobs and: [judged result =:= #green]
@@ -159,6 +164,19 @@ typed Value subclass: PullVisit
     passed := found succeeded
       collect: [:name :: String | #{"name" => (clean value: name), "result" => "passed"}]
     (failed ++ passed) take: PullVisit maxJobs
+
+  /// Whether each of `failed` has failed on the target branch too. If the host won't say it, they
+  /// count as failures of the pull request.
+  hasMainThe: failed :: List(PullCheck) at: found :: PullLook token: token :: String -> Boolean =>
+    there := self.push forge jobsOf: found base in: self.push repository token: token
+    there match: [
+      Result ok: jobs -> failed allSatisfy: [:c :: PullCheck | (jobs wordFor: c name) =:= "failed"];
+      Result error: e -> [
+        // All else may go away by itself, and is asked again.
+        e kind =:= #argument_error ifFalse: [e signal]
+        false
+      ] value
+    ]
 
   /// All there is to say to a person, whatever the definition waits for. What can't be read is left
   /// out: the verdict doesn't depend on it.
@@ -724,6 +742,19 @@ typed Value subclass: PullVisit
         |> withClosing: closing
         |> withPauseMs: pauseMs
     ]
+    onlyFailed := failed isNotEmpty and: [threads isEmpty and: [reviews isEmpty and: [gap isEmpty]]]
+    isMains := self.heedsMain
+      and: [onlyFailed and: [self hasMainThe: failed at: found token: token]]
+    base := PushOffer plain: found base
+    isMains ifTrue: [
+      ^self waiting: "{self count: failed size of: "failed check"}: {self namesOf: failed}. {base} fails there too, so it waits until {base} is green"
+        |> withIsMains: true
+        |> withLeftOut: leftOut
+        |> withAdvice: advice
+    ]
+    // The branch still lacks what has mended the main branch.
+    lacksMain := onlyFailed and: [self.waitedOn =:= found commit]
+    (lacksMain and: [self updates]) ifTrue: [^self behind: found]
     keys := (threads collect: [:t :: PullThread | self keyOf: t])
       ++ (reviews collect: [:r :: PullComment | self keyOfReview: r])
     given := keys
@@ -754,7 +785,15 @@ typed Value subclass: PullVisit
       red: "has {parts join: ", "}"
       with: #{
         #notes => (isOurs ifTrue: [#()] ifFalse: [self notesFor: found isOurs: isOurs token: token])
-          ++ ((gap isEmpty or: [named isNil]) ifTrue: [#()] ifFalse: [#(named note)]),
+          ++ ((gap isEmpty or: [named isNil]) ifTrue: [#()] ifFalse: [#(named note)])
+          ++ (lacksMain
+            ifFalse: [#()]
+            ifTrue: [
+              #(
+                "These checks failed on {base} too, and don't any more. Merge {base} into the branch before you change anything for them."
+              )
+            ]
+          ),
         #failed => (self logsOf: failed token: token),
         #threads => (threads collect: [:t :: PullThread | self quoted: t]),
         #reviews => (reviews collect: [:r :: PullComment | self quotedComment: r]),
