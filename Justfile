@@ -13,8 +13,11 @@ build: _beamtalk
     beamtalk build
     cd live && beamtalk build
 
-# Run the test suite
+# Run the test suite, without the settings of a factory that this shell may have
 test: _beamtalk
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for name in $(compgen -e FACTORY_ || true); do unset "$name"; done
     beamtalk test
     cd live && beamtalk test
 
@@ -47,6 +50,10 @@ check-server *args:
 check-permissions: build
     python3 scripts/check_permissions.py
 
+# Try to get out of the sandbox of an agent, with the real Claude Code, signed out
+check-sandbox: build
+    python3 scripts/check_sandbox.py
+
 # See that the real CLIs get the MCP servers of a worker, and what happens without one
 check-mcp-servers: build
     python3 scripts/check_mcp_servers.py
@@ -70,6 +77,10 @@ check-phone-page: build
 # Open the inbox in a browser, with a stand-in for the agent. Needs Playwright.
 check-live-inbox: build
     node scripts/check_live_inbox.js
+
+# See that open pages stay while the service is stopped, and go on after that. Needs Playwright.
+check-restart: build
+    node scripts/check_restart.js
 
 # Check formatting
 fmt:

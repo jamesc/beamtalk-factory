@@ -163,6 +163,32 @@ sudo install -m 644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /et
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
 
+### Commands in a sandbox
+
+[The sandbox](../README.md#commands-in-a-sandbox) for the commands of Claude Code is off until your permissions file switches it on. On Linux it needs two packages:
+
+```bash
+sudo apt-get install -y bubblewrap socat
+```
+
+Ubuntu 24.04 and newer also need this profile, as they let no program start a sandbox otherwise. It's the one from
+[Claude Code's documentation](https://code.claude.com/docs/en/sandbox-troubleshooting#add-an-apparmor-profile-for-bubblewrap), and it counts for every program on the server that uses `bwrap`:
+
+```bash
+sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+EOF
+sudo systemctl reload apparmor
+```
+
+To see whether it works, enter `sudo willow-server run bwrap --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc echo works`. It says `works`, or why not.
+
 ### How much it may take
 
 - **Disk.** `/srv/willow` is a file of a fixed size, used as a disk: two thirds of what is free and at most 200 GB, or what you write as `DISK_GB`. It is taken at once. So the factory can't fill the disk of the
