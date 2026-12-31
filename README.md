@@ -1856,7 +1856,12 @@ push:
     rerun: false                   # true: run a job again, once, if none of its own steps began
     requestReview: off             # allow: ask a bot for a review that the definition waits for
     # requestReviewWith: REVIEW_TOKEN  # ask with this key and not with `token`
+    reviewers: [ann]               # who is added as reviewer once only an approval is missing; none by default
 ```
+
+**`reviewers`** are people. Willow adds them once the pipeline, the review and all else that the stage waits for is right and only an approval by the rules of GitHub or GitLab is missing, once for each
+commit. Whoever has already said something about that commit, or is asked already, isn't asked again. If the host refuses it, the task's page says why and the task goes on waiting. On GitLab it is the
+comment `/request_review @ann`, for which the account of `token` needs the role Developer.
 
 **`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
