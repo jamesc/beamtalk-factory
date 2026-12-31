@@ -475,6 +475,7 @@ typed Server subclass: Task
       check: self checkLine
       isAtStop: (self isHeld and: [self isHeldFor: #stop])
       backTo: self backStages
+      questionStage: self questionStage
       activity: self activityNow
       log: self logNow
       pullSince: (phase =:= #waiting ifTrue: [self pullSince] ifFalse: [nil])
@@ -690,6 +691,16 @@ typed Server subclass: Task
     (self isHeld and: [walk notNil and: [self.walkProblem isNil]])
       ifTrue: [walk backStages]
       ifFalse: [#()]
+
+  /// One of those whose question sent the work back to the stage of now, or nil.
+  questionStage -> String | Nil =>
+    stages := self backStages
+    stages isEmpty ifTrue: [^nil]
+    from := self blueprintWalk match: [
+      walk :: BlueprintWalk -> walk questionStage;
+      _ -> nil
+    ]
+    (from notNil and: [stages includes: from]) ifTrue: [from] ifFalse: [nil]
 
   /// Records that first, so that a crash doesn't lose it, and then goes on there. `waiter` hears
   /// true once it is on disk, or why it can't be done.
@@ -931,7 +942,26 @@ typed Server subclass: Task
       walk :: BlueprintWalk -> walk needsMore: given;
       _ -> false
     ]
-    self write: (needsMore ifTrue: [answered stillOpen] ifFalse: [answered])
+    self
+      write: (needsMore ifTrue: [answered stillOpen] ifFalse: [self standing: answered for: given])
+
+  /// `answered` with how the pull requests stand, if they are what the question is about. Whoever
+  /// reads the answer or works on it gets that.
+  standing: answered :: JournalEvent for: given :: GateAnswer -> JournalEvent =>
+    walk := self blueprintWalk ifNil: [^answered]
+    (walk asksAboutMerge and: [(PushQuestion approves: given answer) not]) ifFalse: [^answered]
+    stands := self pullStands
+    names := stands flatMap: [:s :: PullStand |
+      s asked ++ s changesBy ++ (s reviews match: [
+          all :: List -> all collect: [:r :: HostReview | r author];
+          _ -> #()
+        ]
+        )
+    ]
+    answered
+      standing: (StandWords textOf: stands)
+      heard: (walk isToHear: given)
+      by: (names withoutDuplicatesBy: [:n :: String | n])
 
   /// What `given` asks instead of deciding at the open gate, or nil. One that can't be taken at
   /// that gate anyway is left to `objectionTo:opened:`.
@@ -2327,7 +2357,8 @@ typed Server subclass: Task
           _ -> JournalEvent transitionChosen: x from to: x to reason: x reason
         ]
         );
-      x :: OpenGate -> self write: (x withMerge: (self mergeAfter: x)) event;
+      x :: OpenGate ->
+        self write: (x own isNil ifTrue: [x withMerge: (self mergeAfter: x)] ifFalse: [x]) event;
       x :: AwaitGate -> self awaitGate: x;
       _ :: FinishTask ->
         self endRun ifTrue: [self write: (JournalEvent taskCompleted: "completed")];
@@ -2778,6 +2809,16 @@ typed Server subclass: Task
   mergeFailures -> Integer =>
     (self hasField: #mergeFailures) ifTrue: [self.mergeFailures] ifFalse: [0]
 
+  /// `question`, with why nothing was changed since it was asked last, if that is so.
+  saying: question :: MergeQuestion -> MergeQuestion =>
+    why := self blueprintWalk match: [
+      walk :: BlueprintWalk -> walk whyUnchanged;
+      _ -> nil
+    ]
+    why isNil ifTrue: [^question]
+    before := question reason isNil ifTrue: [""] ifFalse: ["\n{question reason}"]
+    question withReason: "{why}{before}"
+
   /// Whatever became of an earlier try, the job looks first how the pull request stands.
   mergeIn: stage :: String -> Nil =>
     self.leaving isNil ifFalse: [^nil]
@@ -2960,7 +3001,7 @@ typed Server subclass: Task
           walk :: BlueprintWalk -> walk aboutPoints: question;
           _ -> question
         ]
-        self write: (whole eventIn: stage)
+        self write: ((self saying: whole) eventIn: stage)
       ] value;
       Result ok: {#returned, why} ->
         self write: (JournalEvent
@@ -3014,7 +3055,7 @@ typed Server subclass: Task
       call: ((self ask: reader then: #issuesAnswered:)
         read: x names
         by: step
-        from: (self.settings itemsFor: current)
+        from: (self.settings itemsFor: current task: self.taskId)
       )
 
   /// Whether the service itself does the stage `name`.
@@ -3063,7 +3104,7 @@ typed Server subclass: Task
         self.noteCall := (self ask: IssueReader spawn then: #issuesNoted:)
           note: names
           by: step
-          from: (self.settings itemsFor: current)
+          from: (self.settings itemsFor: current task: self.taskId)
       ] value;
       _ -> nil
     ]
@@ -3669,6 +3710,13 @@ typed Server subclass: Task
       _ -> false
     ]
 
+  /// Whether it finds out what an answer about a merge means, or waits as that wants.
+  isHearing -> Boolean =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk place =:= #hearing;
+      _ -> false
+    ]
+
   isAtGate -> Boolean =>
     self.walk match: [
       walk :: BlueprintWalk -> walk place =:= #gate or: [walk isAskingToMerge];
@@ -3835,6 +3883,9 @@ typed Server subclass: Task
     self.waitingFor := nil
     answer match: [
       Result ok: {#expired, why} -> [
+        // A person has wanted that wait, so that person is asked again.
+        self isHearing
+          ifTrue: [^self write: ((PullVerdict waiting: why) eventIn: (self stage ifNil: [""]))]
         self.pullExpired := true
         self isAtMain ifTrue: [
           ^self

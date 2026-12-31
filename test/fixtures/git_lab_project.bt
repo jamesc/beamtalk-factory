@@ -1,0 +1,429 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabProject — the project `acme/app` on a server that stands in for GitLab, with one merge
+/// request that changes as GitLab's documentation says: a push makes a new version, begins a
+/// pipeline and takes the approvals away; a draft, an open thread, a missing approval or a pipeline
+/// that hasn't passed keep it from being merged; and the merge brings a commit into `main`, for
+/// which a pipeline begins too.
+///
+/// Its branches are those of the bare repository `site`. A test plays all that people, bots and
+/// runners do. `log` has every request that writes, with the account of its token.
+Actor subclass: GitLabProject
+  state: site = ""
+  /// How the project is set up, beside what `settings` always has.
+  state: more = #{}
+  /// How many approvals the project wants.
+  state: needed = 0
+  state: mr = nil
+  state: head = ""
+  state: versions = #()
+  state: pipelines = #()
+  state: discussions = #()
+  /// By login: `unreviewed`, `review_started`, `reviewed`, `approved` or `requested_changes`.
+  state: reviewers = #{}
+  /// By login, when.
+  state: approvals = #{}
+  state: mergedAs = ""
+  state: log = #()
+  state: clock = 0
+
+  class personToken => "glpat-planted-of-ann"
+
+  class projectToken => "glpat-planted-of-the-project"
+
+  /// Whom a token belongs to, by its value.
+  class owners =>
+    #{self personToken => "ann", self projectToken => "project_1_bot_2f"}
+
+  class at => "/projects/acme%2Fapp"
+
+  class users =>
+    #{
+      "ann" => #{"id" => 1, "username" => "ann", "bot" => false},
+      "bob" => #{"id" => 2, "username" => "bob", "bot" => false},
+      "GitLabDuo" => #{"id" => 9, "username" => "GitLabDuo", "bot" => true},
+      "project_1_bot_2f" => #{"id" => 20, "username" => "project_1_bot_2f", "bot" => true}
+    }
+
+  /// A server that answers from `project`. Whoever starts it stops it.
+  class serve: project =>
+    HTTPServer
+      start: 0
+      handler: [:request :: HTTPRequest |
+        #(target, query) := GitLabServer targetOf: request
+        token := request headers
+          inject: ""
+          into: [:found :pair |
+            #(name, value) := pair
+            name lowercase =:= "private-token" ifTrue: [value] ifFalse: [found]
+          ]
+        method := request method asString uppercase
+        (project answer: "{method} {target}" query: query body: request body by: token) match: [
+          list :: List -> GitLabServer page: list by: query;
+          {status, value} -> GitLabServer status: status json: value headers: #();
+          value -> GitLabServer status: 200 json: value headers: #()
+        ]
+      ]
+
+  // --- What a test does ---
+  setUp: settings => self.more := self.more merge: settings
+
+  want: n => self.needed := n
+
+  /// The pipeline of the last commit, or of `main`, comes to `state`.
+  pipelineOf: ref is: state =>
+    self sync
+    sha := ref =:= "main" ifTrue: [self mainHead] ifFalse: [self.head]
+    self.pipelines := self.pipelines
+      collect: [:p | (p at: "sha") =:= sha ifTrue: [p at: "status" put: state] ifFalse: [p]]
+    nil
+
+  /// `login` writes a thread about line 1 of `a.txt`.
+  thread: text by: login =>
+    id := "d{self.discussions size + 1}"
+    note := (self note: text by: login) merge: #{
+      "resolvable" => true,
+      "resolved" => false,
+      "position" => #{"new_path" => "a.txt", "new_line" => 1}
+    }
+    self.discussions := self.discussions add: #{
+      "id" => id,
+      "individual_note" => false,
+      "notes" => #(note)
+    }
+    nil
+
+  review: login is: state =>
+    self sync
+    self.reviewers := self.reviewers at: login put: state
+    state =:= "approved" ifTrue: [self.approvals := self.approvals at: login put: self tick]
+    state =:= "requested_changes" ifTrue: [self mark: "requested changes" by: login]
+    nil
+
+  // --- What a test sees ---
+  log => self.log
+
+  mr =>
+    self sync
+    self.mr
+
+  head =>
+    self sync
+    self.head
+
+  reviewers => self.reviewers
+
+  discussions => self.discussions
+
+  isDraft => ((self.mr at: "title") lowercase) startsWith: "draft:"
+
+  mainHead => self git: "rev-parse refs/heads/main"
+
+  // --- Its state ---
+  git: args =>
+    done := TestGit
+      sh: "git --git-dir '{self.site}' -c user.name=t -c user.email=t@example.com {args}"
+      in: self.site
+      root: self.site ++ "-tool"
+    done output trim
+
+  tick =>
+    self.clock := self.clock + 1
+    minutes := (self.clock div: 60) + 10
+    seconds := self.clock % 60 + 100
+    "2026-05-01T10:{minutes}:{seconds asString drop: 1}.000Z"
+
+  user: login => self class users at: login
+
+  note: text by: login =>
+    at := self tick
+    #{
+      "id" => self.clock,
+      "body" => text,
+      "author" => (self user: login),
+      "system" => false,
+      "created_at" => at
+    }
+
+  /// What GitLab writes itself.
+  mark: text by: login =>
+    note := (self note: text by: login) at: "system" put: true
+    self.discussions := self.discussions add: #{
+      "id" => "d{self.discussions size + 1}",
+      "individual_note" => true,
+      "notes" => #(note)
+    }
+
+  begin: sha on: ref =>
+    self.pipelines := self.pipelines add: #{
+      "id" => self.pipelines size + 1,
+      "sha" => sha,
+      "ref" => ref,
+      "status" => "running"
+    }
+
+  /// Takes in what was pushed since the last request.
+  sync =>
+    self.mr isNil ifTrue: [^nil]
+    (self.mr at: "state") =:= "opened" ifFalse: [^nil]
+    now := self git: "rev-parse refs/heads/{self.mr at: "source_branch"}"
+    now =:= self.head ifTrue: [^nil]
+    self.head := now
+    self.versions := self.versions add: #{
+      "id" => self.versions size + 1,
+      "head_commit_sha" => now,
+      "created_at" => self tick
+    }
+    self begin: now on: "refs/merge-requests/1/head"
+    self.approvals := #{}
+    self.reviewers keys do: [:login |
+      (self.reviewers at: login) =:= "approved"
+        ifTrue: [self.reviewers := self.reviewers at: login put: "unreviewed"]
+    ]
+    nil
+
+  settings =>
+    #{
+      "id" => 1,
+      "default_branch" => "main",
+      "merge_method" => "merge",
+      "merge_trains_enabled" => false,
+      "squash_option" => "default_off",
+      "only_allow_merge_if_pipeline_succeeds" => true,
+      "only_allow_merge_if_all_discussions_are_resolved" => true
+    } merge: self.more
+
+  isOn: setting => (self settings at: setting) =:= true
+
+  pipelineOf: sha =>
+    found := self.pipelines select: [:p | (p at: "sha") =:= sha]
+    found isEmpty ifTrue: [nil] ifFalse: [found last]
+
+  /// How `sha` stands, by its pipeline.
+  statusOf: sha =>
+    found := self pipelineOf: sha
+    found isNil ifTrue: [""] ifFalse: [found at: "status"]
+
+  openThreads =>
+    self.discussions select: [:d |
+      (d at: "notes") anySatisfy: [:n | (n at: "resolved" ifAbsent: [true]) =:= false]
+    ]
+
+  isBehind =>
+    isLinear := #("ff", "rebase_merge") includes: (self settings at: "merge_method")
+    isLinear and: [(self git: "merge-base refs/heads/main {self.head}") =/= self mainHead]
+
+  /// What is in the way, in GitLab's order, by the names of `detailed_merge_status`.
+  lacks =>
+    all := #(
+      {"draft_status", self isDraft},
+      {"requested_changes", self.reviewers values includes: "requested_changes"},
+      {
+        "discussions_not_resolved",
+        (self isOn: "only_allow_merge_if_all_discussions_are_resolved")
+          and: [self openThreads isNotEmpty]
+      },
+      {"not_approved", self.approvals size < self.needed},
+      {"need_rebase", self isBehind},
+      {
+        "ci_must_pass",
+        (self isOn: "only_allow_merge_if_pipeline_succeeds")
+          and: [(self statusOf: self.head) =/= "success"]
+      }
+    )
+    all select: [:pair |
+      {_, isMissing} := pair
+      isMissing
+    ]
+      |> collect: [:pair |
+        {name, _} := pair
+        name
+      ]
+
+  shown =>
+    lacks := self lacks
+    self.mr merge: #{
+      "sha" => self.head,
+      "draft" => self isDraft,
+      "has_conflicts" => false,
+      "merge_status" => "can_be_merged",
+      "detailed_merge_status" => (lacks isEmpty ifTrue: ["mergeable"] ifFalse: [lacks first]),
+      "head_pipeline" => (self pipelineOf: self.head)
+    }
+
+  // --- What it answers ---
+  answer: asked query: query body: body by: token =>
+    api := "/gitlab/api"
+    login := self class owners at: token ifAbsent: [^{401, #{"message" => "401 Unauthorized"}}]
+    self sync
+    #(method, target) := asked split: " "
+    given := body isEmpty ifTrue: [#{}] ifFalse: [(Json parse: body) unwrap]
+    path := (target drop: api size) replaceAll: "/v4" with: ""
+    path =:= "/graphql" ifTrue: [^self checks]
+    method =:= "GET" ifFalse: [self.log := self.log add: {login, "{method} {path}", given, query}]
+    place := path startsWith: self class at
+      |> ifTrue: [path drop: self class at size] ifFalse: [path]
+    (path startsWith: self class at)
+      ifTrue: [self project: "{method} {place}" query: query given: given by: login]
+      ifFalse: [self account: "{method} {place}" query: query by: login]
+
+  none => {404, #{"message" => "404 Not found"}}
+
+  checks =>
+    checks := self lacks collect: [:name | #{"identifier" => name uppercase, "status" => "FAILED"}]
+    #{"data" => #{"project" => #{"mergeRequest" => #{"mergeabilityChecks" => checks}}}}
+
+  account: asked query: query by: login =>
+    asked =:= "GET /user" ifTrue: [^self user: login]
+    asked =:= "GET /personal_access_tokens/self" ifTrue: [^#{"scopes" => #("api")}]
+    asked =:= "GET /users" ifTrue: [
+      ^self class users values select: [:u | (u at: "username") =:= (query at: "username")]
+    ]
+    self class users values detect: [:u | asked =:= "GET /users/{u at: "id"}"] ifNone: [self none]
+
+  project: asked query: query given: given by: login =>
+    asked =:= "GET " ifTrue: [^self settings]
+    asked =:= "GET /protected_branches/main"
+      ifTrue: [^#{"merge_access_levels" => #(#{"access_level" => 40})}]
+    (asked startsWith: "GET /members/all/") ifTrue: [
+      id := (asked split: "/") last asInteger
+      ^id =:= 9
+        ifTrue: [self none]
+        ifFalse: [#{"id" => id, "access_level" => 40, "state" => "active"}]
+    ]
+    asked =:= "GET /pipelines" ifTrue: [
+      ^self.pipelines select: [:p |
+        (p at: "sha") =:= (query at: "sha") and: [(p at: "ref") =:= (query at: "ref")]
+      ]
+    ]
+    (asked matchesRegex: "^GET /pipelines/[0-9]+/jobs\\z") ifTrue: [
+      #(_, _, id, _) := asked split: "/"
+      state := (self.pipelines at: id asInteger) at: "status"
+      ^#(#{"id" => id asInteger, "name" => "test", "status" => state, "started_at" => self tick})
+    ]
+    (asked matchesRegex: "^GET /jobs/[0-9]+/trace\\z") ifTrue: [^"the log"]
+    asked =:= "GET /repository/merge_base" ifTrue: [^#{"id" => self mergeBase}]
+    asked =:= "GET /repository/commits"
+      ifTrue: [^self commitsOf: ((query at: "ref_name") urlDecoded)]
+    asked =:= "GET /merge_requests" ifTrue: [^self.mr isNil ifTrue: [#()] ifFalse: [#(self shown)]]
+    asked =:= "POST /merge_requests" ifTrue: [^self open: given by: login]
+    self.mr isNil ifTrue: [^self none]
+    (asked includesSubstring: " /merge_requests/1")
+      ifTrue: [
+        self
+          pull: (asked replaceAll: "/merge_requests/1" with: "")
+          query: query
+          given: given
+          by: login
+      ]
+      ifFalse: [self none]
+
+  /// It is asked about `main` and what the merge request was merged as. The query is no help here,
+  /// as only the last of two with one name is left of it.
+  mergeBase => self git: "merge-base refs/heads/main {self.mergedAs}"
+
+  commitsOf: ref =>
+    lines := self git: "log --first-parent --format='%H %s' {ref}"
+    lines lines reject: [:l | l isEmpty]
+      |> collect: [:l | #{"id" => (l split: " ") first, "title" => (l drop: 41)}]
+
+  open: given by: login =>
+    self.mr := given merge: #{
+      "iid" => 1,
+      "state" => "opened",
+      "author" => (self user: login),
+      "source_project_id" => 1,
+      "target_project_id" => 1
+    }
+    self sync
+    self shown
+
+  pull: asked query: query given: given by: login =>
+    asked match: [
+      "GET " -> self shown;
+      "PUT " -> [
+        self.mr := self.mr merge: given
+        self shown
+      ] value;
+      "GET /pipelines" -> self.pipelines select: [:p | (p at: "ref") =/= "main"];
+      "GET /versions" -> self.versions reversed;
+      "GET /discussions" -> self.discussions;
+      "GET /reviewers" ->
+        self.reviewers keys
+          collect: [:k | #{"user" => (self user: k), "state" => (self.reviewers at: k)}];
+      "GET /approvals" ->
+        #{
+          "approvals_required" => self.needed,
+          "approvals_left" => (self.needed - self.approvals size max: 0),
+          "approved_by" => (self.approvals keys
+            collect: [:k | #{"user" => (self user: k), "approved_at" => (self.approvals at: k)}]
+          )
+        };
+      "POST /notes" -> self comment: (given at: "body") by: login;
+      "PUT /merge" -> self merge: given;
+      _ -> self discussion: asked query: query given: given by: login
+    ]
+
+  /// GitLab begins no review of its Duo for the account of an access token, and doesn't say so.
+  comment: text by: login =>
+    name := (text split: "@") last
+    isAsk := text startsWith: "/request_review @"
+    isDuo := name =:= "GitLabDuo"
+    isBot := (self user: login) at: "bot"
+    (isAsk and: [(isDuo and: [isBot]) not]) ifTrue: [
+      self.reviewers := self.reviewers
+        at: name
+        put: (isDuo ifTrue: ["review_started"] ifFalse: ["unreviewed"])
+    ]
+    isAsk ifTrue: [{202, #{"commands_changes" => #{}}}] ifFalse: [{201, self note: text by: login}]
+
+  discussion: asked query: query given: given by: login =>
+    parts := asked split: "/"
+    (parts size >= 3 and: [(parts at: 2) =:= "discussions"]) ifFalse: [^self none]
+    id := parts at: 3
+    (self.discussions anySatisfy: [:d | (d at: "id") =:= id]) ifFalse: [^self none]
+    isReply := asked startsWith: "POST"
+    more := isReply
+      ifTrue: [
+        #(
+          (self note: (given at: "body") by: login) merge: #{
+            "resolvable" => true,
+            "resolved" => true
+          }
+        )
+      ]
+      ifFalse: [#()]
+    self.discussions := self.discussions collect: [:d |
+      (d at: "id") =:= id
+        ifFalse: [d]
+        ifTrue: [
+          notes := isReply
+            ifTrue: [d at: "notes"]
+            ifFalse: [
+              (d at: "notes")
+                collect: [:n | n at: "resolved" put: (query at: "resolved") =:= "true"]
+            ]
+          d at: "notes" put: notes ++ more
+        ]
+    ]
+    isReply
+      ifTrue: [{201, more first}]
+      ifFalse: [self.discussions detect: [:d | (d at: "id") =:= id]]
+
+  /// One commit in `main` with both parents, or without the second if it squashes.
+  merge: given =>
+    (given at: "sha") =:= self.head
+      ifFalse: [^{409, #{"message" => "SHA does not match HEAD of source branch"}}]
+    self lacks isEmpty ifFalse: [^{405, #{"message" => "405 Method Not Allowed"}}]
+    squash := (given at: "squash" ifAbsent: [false]) =:= true
+    second := squash ifTrue: [""] ifFalse: [" -p {self.head}"]
+    made := self git: "commit-tree {self.head}^\{tree} -p refs/heads/main{second} -m Merged"
+    self merged: made as: (squash ifTrue: ["squash_commit_sha"] ifFalse: ["merge_commit_sha"])
+
+  merged: made as: key =>
+    self git: "update-ref refs/heads/main {made}"
+    self.mergedAs := made
+    self.mr := (self.mr at: "state" put: "merged") at: key put: made
+    self begin: made on: "main"
+    self shown
