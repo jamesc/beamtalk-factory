@@ -337,7 +337,9 @@ merge question say *nobody has reviewed this commit* then. With `from` you name 
 - **Whose review counts:** a bot has to be in [`bots`](../README.md#waiting-until-the-pull-request-is-green) of the permissions file, and a person needs the right to write to the repository. Otherwise the task
   says so and waits.
 - **`willow check`** says for each of them whether their review counts, who asks for it, and if Willow can't ask with the key that it has. A `requestReviewWith` gets a line of its own.
-- **Open threads:** the agent doesn't resolve any. Without `resolve: true` in the permissions file a person has to resolve each thread, also one that is dealt with.
+- **Open threads:** the agent doesn't resolve any. It says of each what it did. Without [`resolve: true`](../README.md#waiting-until-the-pull-request-is-green) in the permissions file a person has to resolve each thread, also one that is dealt with. With it, the service resolves those of bots that the agent has dealt with, and the others stay open.
+- **A bot in `bots` that has asked for changes** has to approve the last commit, also without `from`: once a newer commit is there and its checks have passed, Willow waits for its next review, up to 30 minutes, and asks
+  for it as described above. If none comes, or only a comment, the task needs you. On GitLab that is so after every later push too, as long as the bot is a reviewer of the merge request. On GitHub, Willow can ask only Copilot. A person who has asked for changes is never asked by Willow; the task needs you then.
 - **What Willow can't see:** on GitLab, that somebody opened the merge request before a push and approves it after that push. On GitHub, that a program looked at the commit before and sent its review without
   naming the commit: GitHub then takes the last one. And whether an approval by `github-actions[bot]` is one: code of the pull request can send it when a workflow runs that code with the right to write to pull
   requests. So don't name that bot. A [merge without your yes](merging.md) never goes by its review.

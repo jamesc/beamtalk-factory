@@ -8,9 +8,12 @@
 /// Only those count who may write to the repository, and the bots of the operator's list. So nobody
 /// else can have a person asked again and again.
 ///
-/// It is kept as a list of short texts, one for each such thing: `thread <id> <last comment>`,
-/// `changes <login>`, `good <login>`. `reviews` says that the approvals are known at all, and
-/// `unread` that the comments can't be read. They are only compared, and never shown.
+/// It is kept as a list of short texts, one for each such thing: `changes <login> <review>`,
+/// `good <login>`, `thread <id> <what people wrote there>`. What a bot adds to a thread that is
+/// known to be open is nothing new, as it often answers whatever anybody writes. `reviews` says
+/// that the approvals are known at all, `unread` that the comments can't be read, `cut <id>` that a
+/// thread has more comments than the service gets, and `many <n>` that there are more threads than
+/// it keeps. They are only compared, and never shown.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -22,15 +25,14 @@ typed Object subclass: MergeMatters
   /// More than that is a pull request that nobody merges by a button.
   class most -> Integer => 500
 
-  /// `talk` has only what counts. `reviews` is nil if they can't be read.
+  /// `talk` has only what counts, and `cutOff` the threads that aren't whole. `reviews` is nil if
+  /// they can't be read.
   class of: talk :: PullTalk
+      cutOff: cutOff :: List(PullThread)
       reviews: reviews :: List(HostReview) | Nil
       isHeard: isHeard :: Block -> List(String) =>
-    threads := talk threads collect: [:t :: PullThread |
-      last := t comments isEmpty ifTrue: [""] ifFalse: [t comments last id]
-      "thread {t id} {last}"
-    ]
-    changes := talk reviews collect: [:r :: PullComment | "changes {self nameOf: r author}"]
+    changes := talk reviews
+      collect: [:r :: PullComment | "changes {self nameOf: r author} {self nameOf: r id}"]
     good := reviews match: [
       all :: List -> [
         approving :: List(HostReview) := all select: [:r :: HostReview | r isGood]
@@ -39,7 +41,19 @@ typed Object subclass: MergeMatters
       ] value;
       _ -> #()
     ]
-    (threads ++ changes ++ good) unique take: self most
+    cut := cutOff collect: [:t :: PullThread | "cut {t id}"]
+    threads := (talk threads collect: [:t :: PullThread | "thread {t id} {self markOf: t}"]) unique
+    many := threads size > self most ifTrue: [#("many {threads size}")] ifFalse: [#()]
+    (changes ++ good ++ cut ++ many) unique ++ (threads take: self most)
+
+  /// Another one if a person has written something, or changed it.
+  class markOf: t :: PullThread -> String =>
+    said := t comments
+      collect: [:c :: PullComment | c isByBot ifTrue: [#()] ifFalse: [#(#(c id, c text))]]
+      |> inject: #() into: [:all :one | all ++ one]
+    first := t comments isEmpty ifTrue: [""] ifFalse: [t comments first id]
+    sum := Erlang crypto hash: #sha256 with: (Json generate: #(first, said))
+    (sum asHex lowercase) take: 16
 
   class nameOf: login :: String -> String => (PushOffer plain: login) take: 200
 
@@ -48,25 +62,39 @@ typed Object subclass: MergeMatters
   class newsIn: now :: List(String) since: before :: List(String) -> String =>
     fresh := now reject: [:each :: String | before includes: each]
     threads := fresh count: [:each :: String | each startsWith: "thread "]
-    changes := self named: "changes " in: fresh
-    isKnown := (now includes: "reviews") and: [before includes: "reviews"]
-    lost := isKnown
+    changes := (self named: "changes " in: fresh) unique
+    couldRead := before includes: "reviews"
+    canRead := now includes: "reviews"
+    lost := (couldRead and: [canRead])
       ifTrue: [self named: "good " in: (before reject: [:each :: String | now includes: each])]
       ifFalse: [#()]
     parts := #(
       self aboutThreads: threads,
       self about: changes one: "asks for changes" more: "ask for changes",
       self about: lost one: "no longer approves it" more: "no longer approve it",
+      (couldRead and: [canRead not])
+        ifTrue: ["who approves it can't be read any more, so look at that yourself"]
+        ifFalse: [""],
       (fresh includes: "unread")
         ifTrue: ["the review comments can't be read, so look at them yourself"]
+        ifFalse: [""],
+      (fresh
+        anySatisfy: [:each :: String | (each startsWith: "cut ") or: [each startsWith: "many "]]
+      )
+        ifTrue: ["there are more review comments than Willow reads, so look at them yourself"]
         ifFalse: [""]
     )
       reject: [:p :: String | p isEmpty]
     parts join: "; "
 
+  /// The same for somebody who was asked before anything of it was known: what is open, in words.
+  class openIn: now :: List(String) -> String => self newsIn: now since: #()
+
   class aboutThreads: n :: Integer -> String =>
     n =:= 0 ifTrue: [^""]
-    n =:= 1 ifTrue: ["there is a new review comment"] ifFalse: ["there are {n} new review comments"]
+    n =:= 1
+      ifTrue: ["there is a review comment that you weren't told of"]
+      ifFalse: ["there are {n} review comments that you weren't told of"]
 
   class about: names :: List(String) one: one :: String more: more :: String -> String =>
     names isEmpty ifTrue: [^""]
@@ -74,7 +102,7 @@ typed Object subclass: MergeMatters
 
   class named: word :: String in: all :: List(String) -> List(String) =>
     all select: [:each :: String | each startsWith: word]
-      |> collect: [:each :: String | each drop: word size]
+      |> collect: [:each :: String | ((each drop: word size) split: " ") first]
 
   /// The same as the reason of a question, after the reason that the question had before.
   class reason: before :: String | Nil news: news :: String -> String =>
@@ -86,22 +114,26 @@ typed Object subclass: MergeMatters
 
   class since -> String => ". Since you were asked: "
 
-  /// What whoever answers `question` can know, by the `stands` that their page shows; or nil.
+  /// What whoever answers `question` can know: what it says, and who approves now by the `stands`
+  /// that their page shows. Comments that came later aren't in it, as nobody can tell whether the
+  /// person has seen them.
   class knownAt: question :: MergeQuestion | Nil
       in: stands :: List(PullStand) -> List(String) | Nil =>
     question match: [
       q :: MergeQuestion -> [
-        found := stands
-          detect: [:s :: PullStand | s url =:= q url and: [s commit =:= q commit]]
-          ifNone: [nil]
-        seen := found match: [
-          s :: PullStand -> s known;
-          _ -> nil
-        ]
-        seen ifNil: [q known]
+        shown :: List(String) := stands
+          select: [:s :: PullStand | s url =:= q url and: [s commit =:= q commit]]
+          |> flatMap: [:s :: PullStand | s known ifNil: [#()]]
+        now := shown select: [:each :: String | self isAboutApproval: each]
+        (q known isNil and: [now isEmpty])
+          ifTrue: [nil]
+          ifFalse: [((q known ifNil: [#()]) ++ now) unique]
       ] value;
       _ -> nil
     ]
+
+  class isAboutApproval: each :: String -> Boolean =>
+    each =:= "reviews" or: [each startsWith: "good "]
 
   /// `answered` with that, so that it is known before the merge, also after a restart.
   class noted: answered :: JournalEvent
@@ -132,7 +164,7 @@ typed Object subclass: MergeMatters
         asked := w merge ifNil: [^nil]
         anew := asked withKnown: known |> withAnswer: nil
         why := self reason: open reason news: news
-        w isAskingToMerge ifTrue: [^(anew withReason: why) eventIn: open stage]
+        w isAskingToMerge ifTrue: [^((anew withReason: why) eventIn: open stage) asNews]
         JournalEvent gateOpened: open stage gate: open name prompt: open prompt news: why
           |> merging: anew
       ] value;
