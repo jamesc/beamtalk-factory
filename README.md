@@ -2265,6 +2265,8 @@ If the text of a task names an issue in Linear, such as `ENG-7` or its address, 
 date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
 can write there. Again it takes two things.
 
+The status can also follow the stages of the task, with [`status`](docs/definition.md#the-status-of-the-issue-by-stage) on a stage. No agent has a part in that.
+
 In [the newer form of a definition](docs/definition.md#changing-the-issue) one line on a way does it, `updateIssue`, with the same permission and
 without a worker or a stage for it. What follows is the older form.
 
@@ -2880,7 +2882,7 @@ service runs the tests, asks you, pushes, and waits until the pipeline is green 
 <a id="gitlab-duo-example"></a>
 
 In `examples/gitlab-duo` an agent of yours writes a plan and you approve it. GitLab Duo then writes the code on GitLab and opens the merge request. Willow runs the tests, an agent compares the change with the plan, Willow waits for
-the pipeline, and merges after your yes. **This has never run against the real GitLab,** only against a server that stands in for it. See [what is assumed](docs/definition.md#what-is-assumed).
+the pipeline, and merges after your yes. **No whole task has run against the real GitLab yet,** only the calls to GitLab Duo, in [a trial by hand](docs/duo-trial.md#what-the-first-trial-showed). See [what is assumed](docs/definition.md#what-is-assumed).
 
 1. **A project in a group that has GitLab Duo.** Fill and protect it as in steps 1, 3 and 4 above. In the settings of the group and the project, *Flow execution* and the *Developer* flow have to be on, see
    [GitLab's page](https://docs.gitlab.com/user/project/merge_requests/developer/). [Try the flow by hand](docs/duo-trial.md) first.
