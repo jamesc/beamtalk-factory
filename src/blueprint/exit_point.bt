@@ -1,0 +1,100 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Who finds out: the foreman, a command, Willow itself, or the code host.
+type ExitKind = #foreman | #command | #willow | #pull | #main
+
+/// ExitPoint — one of the exit checks of a stage: something that has to be right before the task
+/// leaves it, whoever looks. All pages name them with the words from here.
+///
+/// They come in this order: the foreman's check, the commands, and what the code host has to say,
+/// each in the order of the definition. An approval in Willow is none of them, and comes after all.
+///
+/// ## Examples
+/// ```beamtalk
+/// ExitPoint waitFor: #("pipeline", "no-conflict") by: #() on: "GitLab"
+/// // => "pipeline green, no conflict"
+/// ```
+typed Value subclass: ExitPoint
+  field: kind :: ExitKind = #command
+  /// Such as "Foreman", "Command" or "GitLab".
+  field: by :: String = ""
+  /// What has to be so.
+  field: what :: String = ""
+
+  /// Those of `s` in their order. `title` is what the code host is called. Those of its verdicts
+  /// are with them, each once.
+  class of: s :: Stage on: title :: String -> List(ExitPoint) =>
+    result := BlueprintCodec resultOf: s
+    verdicts := result isNil ifTrue: [#()] ifFalse: [result verdicts]
+    commands := (verdicts flatMap: [:v :: StageVerdict | v checks]) unique
+    waits := (verdicts flatMap: [:v :: StageVerdict | self partsOf: v pullRequestCheck]) unique
+    look := (result isNil or: [result gives isNil])
+      ifTrue: [#()]
+      ifFalse: [#(self kind: #foreman by: "Foreman" what: (self foreman: result gives))]
+    main := s mainPipelineCheck isNil
+      ifTrue: [#()]
+      ifFalse: [#(self kind: #main by: title what: self mainWords)]
+    look ++ (commands ++ s exitChecks collect: [:c :: ExitCheck | self check: c])
+      ++ (waits ++ (self partsOf: s pullRequestCheck) collect: [:p :: PullRequestCheck |
+        self kind: #pull by: title what: (self waitFor: p waitFor by: p reviewers on: title)
+      ]
+      ) ++ main
+
+  /// The entries of the definition that are in `check`.
+  class partsOf: check :: PullRequestCheck | Nil -> List(PullRequestCheck) =>
+    check isNil ifTrue: [^#()]
+    check steps isEmpty ifTrue: [#(check)] ifFalse: [check steps]
+
+  class check: c :: ExitCheck -> ExitPoint =>
+    asks := CheckText of: c
+    asks isNil
+      ifTrue: [self kind: #command by: "Command" what: (c name ifNil: [Redaction command: c run])]
+      ifFalse: [self kind: #willow by: "Willow" what: asks]
+
+  /// What the foreman looks for in a result of the kind `gives`; see `ForemanPrompt`.
+  class foreman: gives :: Object -> String =>
+    "{gives}" match: [
+      "task" -> "what the agent says is asked for fits the task";
+      "plan" -> "each point of the task is in the plan";
+      "commits" -> "each point of the task is done, with evidence";
+      "findings" -> "each finding is so, and the result fits them";
+      _ -> "all that the stage has to hand over is there"
+    ]
+
+  /// What Willow looks at before the foreman does, or ""; see `ResultLook`.
+  class firstLook: gives :: Object -> String =>
+    "{gives}" match: [
+      "task" -> "the commits, pull requests and issues that the agent names are there";
+      "plan" -> "the files that the plan names are there";
+      "commits" -> "there is a new commit, and nothing is left uncommitted";
+      "findings" -> "the files that the findings name are there";
+      _ -> ""
+    ]
+
+  class mainWords -> String => "pipeline of the main branch green, with this task merged into it"
+
+  /// What an entry with `waitFor` asks for, of which the logins `reviewers` have to review.
+  class waitFor: conditions :: List(String)
+      by: reviewers :: List(String)
+      on: title :: String -> String =>
+    names := reviewers collect: [:login :: String | self nameOf: login]
+    place := title =:= ForgeTerms gitHub title ifTrue: ["repository"] ifFalse: ["project"]
+    review := names isEmpty
+      ifTrue: ["no changes requested, no open threads"]
+      ifFalse: ["review by {names join: ", "}, no open threads"]
+    said := conditions collect: [:c :: String |
+      c match: [
+        "pipeline" -> "pipeline green";
+        "review" -> review;
+        "no-conflict" -> "no conflict";
+        "host-approvals" -> "approved as the {place}'s rules demand";
+        "host-rules" -> "nothing else missing that {title} wants before a merge";
+        other -> other
+      ]
+    ]
+    said join: ", "
+
+  /// What people call the reviewer with this login.
+  class nameOf: login :: String -> String =>
+    (login matchesRegex: "(?i)^@?gitlab-?duo.*") ifTrue: ["Duo"] ifFalse: [login]
