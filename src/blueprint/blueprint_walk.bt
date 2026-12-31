@@ -673,7 +673,16 @@ typed Value subclass: BlueprintWalk
   nextIfRed: entry :: PullRequestCheck -> String =>
     (self isHeldBy: entry)
       ifTrue: ["the task needs you"]
-      ifFalse: [self pull nextIfRed: entry otherwise]
+      ifFalse: [self pull nextIfRed: (self backBy: entry)]
+
+  /// Where `entry` sends the work if it is not right: the name of a stage, `end` if that is the end
+  /// of the task, or nil if the definition doesn't say.
+  backBy: entry :: PullRequestCheck -> String | Nil =>
+    entry otherwiseResult isNil ifTrue: [^entry otherwise]
+    (self graph stageBehind: entry from: self stageName) match: [
+      s :: Stage -> s name;
+      _ -> entry otherwise
+    ]
 
   isHeldBy: entry :: PullRequestCheck -> Boolean =>
     entry reviewers isNotEmpty and: [entry otherwise isNil]
@@ -1058,7 +1067,13 @@ typed Value subclass: BlueprintWalk
       form :: ResultForm -> form gives =:= #commits;
       _ -> false
     ]
+    // A new plan takes the place of what was decided about the one before.
+    isPlan := (TaskIntent kindOf: (self stageAt: name)) =:= #plan
+    writes := isPlan
+      ifTrue: [self writes withTaken: #() |> withIsPlanOld: false]
+      ifFalse: [self writes]
     self withStage: name
+      |> withWrites: writes
       |> withDuo: nil
       |> withVerdict: (self outcome verdictOf: (self stageAt: name) in: outputs)
       |> withPull: pull
@@ -1142,7 +1157,7 @@ typed Value subclass: BlueprintWalk
     before := self arrivalAtIssueStep
     here := (self withLastRoute: "{from} -> {to}: {reason}")
       |> withWayTaken: nil
-      |> withVerdict: (self outcome verdictLeadingTo: to)
+      |> withVerdict: (self verdictOnWayTo: to)
       |> withWrites: ((self writes plans and: [self isReadAsYes])
         ifTrue: [self writes withApproved: self planApprovedHere]
         ifFalse: [self writes]
@@ -1164,6 +1179,39 @@ typed Value subclass: BlueprintWalk
     ((self scope stage: to) isNil and: [isPart not]) ifTrue: [^self foreign]
     arrival := before ifNil: [StageArrival from: from reason: reason answers: self.answers who: nil]
     here withPlace: #moving |> withTarget: to |> withArrivals: (self.arrivals at: to put: arrival)
+
+  /// The result that holds once the work goes on at `to`. If a check that failed sends it there, it
+  /// is the one that its `otherwise` names. If a merge ends a part, whose stage has a way for all
+  /// that has no result, there is none: what the agent has said was before the merge.
+  verdictOnWayTo: to :: String -> String | Nil =>
+    seen := self mergedTo ifNil: [self wayAfterMerge]
+    hasLeft := to =:= "end" and: [
+      (self graph holderOf: self scope) match: [
+        holder :: Stage -> (ResultWays othersOf: holder) notNil;
+        _ -> false
+      ]
+    ]
+    (seen =:= to and: [hasLeft]) ifTrue: [^nil]
+    seen isNil ifTrue: [
+      self resultBack match: [
+        name :: String -> ^name;
+        _ -> nil
+      ]
+    ]
+    self outcome verdictLeadingTo: to
+
+  /// The result that the `otherwise` of a check names which has just failed, or nil.
+  resultBack -> String | Nil =>
+    self place =:= #done ifFalse: [^nil]
+    s := self stageAt: self stageName
+    s mainPipelineCheck match: [
+      check :: MainPipelineCheck -> ^self main isRed ifTrue: [check otherwiseResult] ifFalse: [nil];
+      _ -> nil
+    ]
+    self checkBack match: [
+      check :: PullRequestCheck -> check otherwiseResult;
+      _ -> nil
+    ]
 
   /// How the work came to the stage that it leaves, if that is one of `IssueSteps`. Whoever comes
   /// next has to know that, and not that the service wrote to the issue between.
@@ -1252,7 +1300,11 @@ typed Value subclass: BlueprintWalk
     self.place =:= #weighing ifTrue: [
       // The task waited for the pull request in one of these two.
       back := self corrections isClosing ifTrue: [#closing] ifFalse: [#worked]
-      ^(self withPlace: back) corrected: (self corrections answered: answer answer)
+      writes := (Corrections keeps: answer answer)
+        ifTrue: [self writes]
+        ifFalse: [self writes taking: (self corrections taken: answer)]
+      ^(self withPlace: back |> withWrites: writes)
+        corrected: (self corrections answered: answer answer)
         |> withTold: (self told add: {self stageName, self attempt, answer})
     ]
     self.place =:= #judging ifTrue: [
@@ -1901,7 +1953,7 @@ typed Value subclass: BlueprintWalk
   /// to fix what it finds.
   updateFor: check :: PullRequestCheck -> RunCheck | Nil =>
     own := check steps detect: [:s :: PullRequestCheck | s updateBranch notNil] ifNone: [check]
-    {own updateBranch, self graph stageNamed: (own otherwise ifNil: [""])} match: [
+    {own updateBranch, self graph stageBehind: own from: self stageName} match: [
       {command :: ExitCheck, fixes :: Stage} ->
         RunCheck new: #{
           #stage => self stageName,
@@ -1933,9 +1985,8 @@ typed Value subclass: BlueprintWalk
     s := self stageAt: self stageName
     s mainPipelineCheck match: [
       check :: MainPipelineCheck -> [
-        ways := s to collect: [:e :: EdgeSpec | e stage]
-          |> reject: [:way :: String | way =:= check otherwise]
         // `WaitStep` refuses a definition with more or none.
+        ways := WaitStep waysOn: s
         onward := self wayFromMain: (ways isEmpty ifTrue: ["end"] ifFalse: [ways first])
         self main isRed ifFalse: [^onward]
         check otherwise match: [
@@ -1977,6 +2028,13 @@ typed Value subclass: BlueprintWalk
 
   /// Where the work goes since the pull request is not green, or nil.
   wayBack -> String | Nil =>
+    self checkBack match: [
+      check :: PullRequestCheck -> check otherwise;
+      _ -> nil
+    ]
+
+  /// The entry of the wait because of which the work goes back, or nil.
+  checkBack -> PullRequestCheck | Nil =>
     (self.place =:= #done and: [self pull sendsBack]) ifFalse: [^nil]
     check := self pullCheckOf: (self stageAt: self stageName)
     check isNil ifTrue: [^nil]
@@ -1985,9 +2043,7 @@ typed Value subclass: BlueprintWalk
       v :: PullVerdict -> v criterion;
       _ -> 0
     ]
-    (number between: 1 and: check steps size)
-      ifTrue: [(check steps at: number) otherwise]
-      ifFalse: [check otherwise]
+    (number between: 1 and: check steps size) ifTrue: [check steps at: number] ifFalse: [check]
 
   pullFacts -> List(String) => self pullFactsWith: self corrections facts
 
@@ -2269,8 +2325,7 @@ typed Value subclass: BlueprintWalk
     from := self sender ifNil: [^nil]
     came := self.arrivals at: self stageName ifAbsent: [^nil]
     // The service's own question about a merge is no gate.
-    isMerge := self mergeRefused
-      and: [(ResultWays verdict: "not-merged" of: (self stageAt: from)) notNil]
+    isMerge := self mergeRefused and: [ResultWays has: "not-merged" in: (self stageAt: from)]
     (came answers isNotEmpty or: [isMerge]) ifTrue: [from] ifFalse: [nil]
 
   /// Before the question about a merge: why nothing was changed since the last one, or nil.
@@ -2611,8 +2666,8 @@ typed Value subclass: BlueprintWalk
       ifTrue: [": {self.outputs at: self stageName ifAbsent: [""]}"]
       ifFalse: [""]
     reason := chosen isNil
-      ifTrue: ["the verdict `{here name}`{more}"]
-      ifFalse: ["the verdict `{here name}`: {chosen reason}"]
+      ifTrue: ["the verdict `{ResultWays wordFor: here}`{more}"]
+      ifFalse: ["the verdict `{ResultWays wordFor: here}`: {chosen reason}"]
     to := here stage
     to isNil ifFalse: [
       approval := self approvalOf: here
@@ -2648,7 +2703,11 @@ typed Value subclass: BlueprintWalk
     returns := [:each :: StageVerdict |
       isReviewed and: [ResultWays returnsFindings: each among: all]
     ]
-    ((ResultWays is: v openedBy: g name) or: [returns value: v]) ifTrue: [^nil]
+    // A part can end with a result whose way here is only for after the answer. That says nothing
+    // about whether anybody has been asked.
+    isAnswered := self answers anySatisfy: [:a :: GateAnswer | a gate =:= g name]
+    (isAnswered and: [ResultWays is: v openedBy: g name]) ifTrue: [^nil]
+    (returns value: v) ifTrue: [^nil]
     leadsOn := all anySatisfy: [:each :: StageVerdict |
       each gate isNil and: [
         each onlyAfter isEmpty
@@ -2837,8 +2896,9 @@ typed Value subclass: BlueprintWalk
     (#(#moving, #closing, #finished) includes: self.place) ifFalse: [^nil]
     self isItemDue ifTrue: [^self itemToCreate]
     planned := self writes approved
+      ifNil: [self writes isPlanOld ifTrue: [self planSaved] ifFalse: [nil]]
     item := self itemNamed
-    item isNil ifTrue: [^nil]
+    item isNil ifTrue: [^self planToTell]
     planned isNil ifTrue: [^self itemToClose]
     WriteItem new: #{
       #stage => self stageName,
@@ -2855,7 +2915,40 @@ typed Value subclass: BlueprintWalk
           {_, _, answer} := each
           answer
         ]
-      )
+      ) ++ self writes taken
+    }
+
+  /// The stage whose approved plan was saved at a work item, or nil if none is.
+  planSaved -> String | Nil =>
+    self writes plans ifFalse: [^nil]
+    self.completed
+      inject: nil
+      into: [:last :name :: String |
+        (ItemWrites givesPlan: (self stageAt: name)) ifTrue: [name] ifFalse: [last]
+      ]
+
+  /// The comment with the plan at an issue in Linear once more, with what a person has taken in, or
+  /// nil. If the task has written none, there is nothing to change.
+  planToTell -> Decision | Nil =>
+    (self writes isPlanOld and: [self comment notNil]) ifFalse: [^nil]
+    orders := self.blueprint allStages flatMap: [:s :: Stage |
+      isPlan := (BlueprintCodec issueWriteOf: s) match: [
+        w :: IssueWrite -> w plan notNil and: [self.completed includes: s name];
+        _ -> false
+      ]
+      order := isPlan ifTrue: [self taskIssue orderFor: s] ifFalse: [nil]
+      order isNil ifTrue: [#()] ifFalse: [#(order)]
+    ]
+    orders isEmpty ifTrue: [^nil]
+    order := orders last
+    issue := order issue
+    (issue isNil or: [order plan isNil]) ifTrue: [^nil]
+    WriteItem new: #{
+      #stage => self stageName,
+      #what => #plan,
+      #project => "",
+      #item => issue,
+      #order => (order withDecisions: order decisions ++ self writes taken)
     }
 
   /// With several in the text of the task nobody knows which of them are done.
@@ -3050,8 +3143,16 @@ typed Value subclass: BlueprintWalk
         key: "again:{p name}"
         condition: "What the person wants changed is only about what the part `{p name}` has made. The work goes on there, with these words, and what comes before that part stays."
     ]
-    others := (Approvals isPlain: g at: s)
-      ifTrue: [
+    free := ResultWays of: s behind: nil
+    // The result that waits for the yes is no way for another answer.
+    own := (self outcome) verdictOptions reject: [:o :: RoutingOption |
+      o key =:= "verdict:{held}"
+        or: [free anySatisfy: [:v :: StageVerdict | o key =:= "verdict:{v name}"]]
+    ]
+    hasOwn := (Approvals isPlain: g at: s) not and: [held isNil or: [own isNotEmpty]]
+    others := hasOwn
+      ifTrue: [own]
+      ifFalse: [
         parts
           ++ #(
             RoutingOption
@@ -3059,12 +3160,6 @@ typed Value subclass: BlueprintWalk
               condition: "The person wants something changed or done in another way. The stage does {parts isEmpty ifTrue: ["its work again"] ifFalse: ["all its work again from its first part"]}, with these words.",
             RoutingOption key: "drop" condition: "The person drops the task. It ends then."
           )
-      ]
-      ifFalse: [
-        free := ResultWays of: s behind: nil
-        self outcome verdictOptions reject: [:o :: RoutingOption |
-          free anySatisfy: [:v :: StageVerdict | o key =:= "verdict:{v name}"]
-        ]
       ]
     agrees ++ others
 

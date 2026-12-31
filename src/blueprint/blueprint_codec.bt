@@ -8,11 +8,26 @@
 typed Object subclass: BlueprintCodec
 
   class encode: scope :: Scope -> Dictionary =>
-    #{
+    base :: Dictionary := #{
       "worker" => scope worker,
       "start" => (self encodeEdges: scope start),
       "stages" => (scope stages collect: [:s :: Stage | self encodeStage: s])
     }
+    groups := scope issueLabels
+    groups isEmpty ifTrue: [^base]
+    base
+      at: "issueLabels"
+      put: (groups collect: [:g :: LabelGroup |
+        #{
+          "name" => g name,
+          "oneOf" => g oneOf,
+          "prefix" => g prefix,
+          "group" => g group,
+          "about" => g about,
+          "required" => g isRequired
+        }
+      ]
+      )
 
   /// Whether a stage in `data`, as `encode:` made it, has exit checks.
   class hasExitChecks: data :: JsonValue -> Boolean =>
@@ -130,6 +145,42 @@ typed Object subclass: BlueprintCodec
   class hasStatus: data :: JsonValue -> Boolean =>
     self has: "status" in: data through: #("stages", "scope")
 
+  /// Whether it says which labels an agent can change at the task's issue.
+  class hasLabels: data :: JsonValue -> Boolean =>
+    data match: [
+      d :: Dictionary -> d includesKey: "issueLabels";
+      _ -> false
+    ]
+
+  /// Whether the work can leave a part by a failed check whose `otherwise` names a result, or go a
+  /// way for all that no other way names. An older build would take another way, or ask an agent.
+  class hasWaysOut: data :: JsonValue -> Boolean =>
+    data match: [
+      d :: Dictionary ->
+        (d includesKey: "otherwiseResult") or: [
+          (self hasNameless: (d at: "verdicts" ifAbsent: [nil])) or: [
+            #(
+              "stages", "scope", "result", "verdicts", "conditional", "pullRequestCheck", "steps",
+              "mainPipelineCheck"
+            )
+              anySatisfy: [:key | self hasWaysOut: (d at: key ifAbsent: [nil])]
+          ]
+        ];
+      l :: List -> l anySatisfy: [:each :: JsonValue | self hasWaysOut: each];
+      _ -> false
+    ]
+
+  class hasNameless: verdicts :: JsonValue -> Boolean =>
+    verdicts match: [
+      l :: List -> l anySatisfy: [:each :: JsonValue |
+        each match: [
+          v :: Dictionary -> (v at: "name" ifAbsent: [nil]) =:= "";
+          _ -> false
+        ]
+      ];
+      _ -> false
+    ]
+
   /// Whether a way in it leaves out a stage, or is open only under a condition.
   class hasSkips: data :: JsonValue -> Boolean =>
     inside := #("stages", "scope", "result", "verdicts", "conditional")
@@ -182,7 +233,10 @@ typed Object subclass: BlueprintCodec
     main isNil ifFalse: [
       base := base
         at: "mainPipelineCheck"
-        put: #{"otherwise" => main otherwise, "timeoutMs" => main timeoutMs}
+        put: (self
+          put: main otherwiseResult
+          in: #{"otherwise" => main otherwise, "timeoutMs" => main timeoutMs}
+        )
     ]
     green := self whenMainGreenOf: s
     green isNil ifFalse: [base := base at: "whenMainGreen" put: green]
@@ -250,8 +304,14 @@ typed Object subclass: BlueprintCodec
       #lines => (SizeLimit countIn: d at: "lines")
     }
 
+  /// The result that an `otherwise` names, only where it does.
+  class put: result :: String | Nil in: check :: Dictionary -> Dictionary =>
+    result isNil ifTrue: [check] ifFalse: [check at: "otherwiseResult" put: result]
+
   class encodePullCheck: pull :: PullRequestCheck -> Dictionary =>
-    base :: Dictionary := #{"otherwise" => pull otherwise, "timeoutMs" => pull timeoutMs}
+    base := self
+      put: pull otherwiseResult
+      in: #{"otherwise" => pull otherwise, "timeoutMs" => pull timeoutMs}
     // An older build would wait for all of them.
     pull waitFor sort =:= PullRequestCheck conditions sort
       ifFalse: [base := base at: "waitFor" put: pull waitFor]
@@ -353,7 +413,26 @@ typed Object subclass: BlueprintCodec
     (stages inject: start into: [:acc :s | acc ++ s to]) do: [:e :: EdgeSpec |
       (names includes: e stage) ifFalse: [self fail: "an edge leads to an unknown stage"]
     ]
-    Scope worker: worker start: start stages: stages
+    Scope new: #{
+      #worker => worker,
+      #start => start,
+      #stages => stages,
+      #issueLabels => (self groupsFrom: d)
+    }
+
+  class groupsFrom: d :: Dictionary -> List(LabelGroup) =>
+    (d includesKey: "issueLabels") ifFalse: [^#()]
+    (self list: "issueLabels" in: d) collect: [:each :: JsonValue |
+      g := self map: each
+      LabelGroup new: #{
+        #name => (self text: "name" in: g),
+        #oneOf => (self textsIn: g at: "oneOf"),
+        #prefix => (self optional: "prefix" in: g),
+        #group => (self optional: "group" in: g),
+        #about => (self optional: "about" in: g),
+        #isRequired => (self isTrue: "required" in: g)
+      }
+    ]
 
   class stageFrom: data :: JsonValue scopeWorker: outer :: String -> Stage =>
     d := self map: data
@@ -483,6 +562,7 @@ typed Object subclass: BlueprintCodec
       otherwise: (self optional: "otherwise" in: d)
       timeoutMs: (self limitIn: d)
       whenMerged: (self optional: "whenMerged" in: d)
+      |> withOtherwiseResult: (self optional: "otherwiseResult" in: d)
     base := (d includesKey: "reviewers")
       ifTrue: [plain withReviewers: (self reviewersFrom: (self list: "reviewers" in: d))]
       ifFalse: [plain]
@@ -526,6 +606,7 @@ typed Object subclass: BlueprintCodec
   class mainCheckFrom: data :: JsonValue -> MainPipelineCheck =>
     d := self map: data
     MainPipelineCheck otherwise: (self optional: "otherwise" in: d) timeoutMs: (self limitIn: d)
+      |> withOtherwiseResult: (self optional: "otherwiseResult" in: d)
 
   class issueWriteFrom: data :: JsonValue -> IssueWrite =>
     d := self map: data

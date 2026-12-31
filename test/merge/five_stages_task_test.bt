@@ -1,0 +1,274 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task with the stages `triage`, `plan`, `build`, `verify` and `ship`, as in
+/// `test/fixtures/five_stages.yaml`: the merge is a part of `verify`, and `ship` waits for the main
+/// branch. The real git, a `FakeForge`, and stubs for the agents.
+MergeTaskCase subclass: FiveStagesTaskTest
+  /// Whether `review` has an approval.
+  field: isApproved = true
+
+  setUp =>
+    me := super setUp
+    me let: "triage" say: #(me said: "Clear." with: #{"verdict" => "clear", "task" => "One line."})
+    plan := #{"verdict" => "ready", "files" => #{"change" => #("a.txt"), "new" => #()}}
+    me let: "plan" say: #(me said: "Change a.txt." with: plan)
+    me let: "review" say: #(me clean)
+    me let: "main-is-red" say: #(me asksWhatNow, me said: "Seen." with: #{"verdict" => "not-ours"})
+    me book set: #main to: (MainLook new: #{#state => #running})
+    me
+
+  clean => self said: "Fine." with: #{"verdict" => "clean", "findings" => #()}
+
+  asksWhatNow =>
+    self
+      said: "It is a job of another change."
+      with: #{
+        "verdict" => "what-now",
+        "questions" => #(#{"question" => "What shall happen?", "suggest" => "Nothing."})
+      }
+
+  wrong: what =>
+    finding := #{"must" => true, "where" => "a.txt", "what" => what}
+    self said: "Not yet." with: #{"verdict" => "needs-changes", "findings" => #(finding)}
+
+  yaml =>
+    text := (File readAll: "test/fixtures/five_stages.yaml") unwrap
+    stages := self.isApproved
+      ifTrue: [text]
+      ifFalse: [text replaceAll: "            approvals: 1\n" with: ""]
+    TaskFixture factoryYaml ++ stages
+
+  tweak: s =>
+    FactoryTreeFixture
+      write: s root
+      file: "workers/watcher/worker.md"
+      text: "---\ndescription: d\nharness:\n  type: factory-wait\n---\nWaits.\n"
+    (super tweak: s) withMainSettleMs: 200
+
+  answerTo: prompt workspaces: dir =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "The stage `review` is done.") ifTrue: [^{#says, WalkPlayer choose: "again"}]
+    #("triage", "plan", "review", "main-is-red") do: [:stage |
+      (has value: "The stage `{stage}` says that it is done") ifTrue: [^{#says, self accept}]
+      (has value: "larger task: `{stage}`") ifTrue: [^{#says, self sayOf: stage}]
+    ]
+    super answerTo: prompt workspaces: dir
+
+  /// Where it has gone, as `from>to`.
+  way: id =>
+    (self events: #TransitionChosen of: id) collect: [:e | "{e data at: "from"}>{e data at: "to"}"]
+
+  lastResultOf: stage in: id =>
+    ((self events: #StageCompleted of: id) select: [:e | (e data at: "stage") =:= stage]) last
+
+  /// Its plan has its yes.
+  planned =>
+    id := self.fx start: "Do it"
+    self answer: "yes" to: (self askedAt: "approval" of: id) of: id
+    id
+
+  /// The question about the merge, which comes at `review`.
+  askedToMerge: id =>
+    self.fx until: [
+      status := self.fx statusOf: id
+      status stage =:= "review" and: [status gate notNil]
+    ]
+    (self.fx statusOf: id) gate
+
+  green => MainLook new: #{#state => #passed, #commit => "m2"}
+
+  red =>
+    MainLook new: #{
+      #state => #failed,
+      #commit => "m1",
+      #checks => #(self failed: "ci"),
+      #merges => #("m1 Ours")
+    }
+
+  toBuild => #("start>triage", "triage>plan", "plan>build", "start>code")
+
+  /// From the start of `code` to that of `review`.
+  toReview => #("code>publish", "publish>end", "build>verify", "start>review")
+
+  /// Once around, with a round of corrections, a red main, and a restart while it waits for that.
+  testFromTheIssueToARedMain =>
+    self let: "review" say: #(self wrong: "It says nothing", self clean)
+    self.fx := self start
+    id := self planned
+    self.fx until: [self mending size =:= 1]
+    open := self askedToMerge: id
+    self assert: self merges equals: #()
+    #(mend) := self mending
+    self assert: (mend includesSubstring: "It says nothing")
+    head := self pushedHead
+    self assert: (open prompt includesSubstring: "with commit {head}")
+    self answer: "yes" to: open of: id
+    self awaitSaid: "Waiting for the pipeline of main" of: id
+    self assert: self merges equals: #(head)
+    self.fx die
+    self.fx := self revived
+    self awaitSaid: "Waiting for the pipeline of main" of: id
+    self.book set: #main to: self red
+    asked := self askedAt: "what-now" of: id
+    self assert: (self.fx statusOf: id) stage equals: "main-is-red"
+    self answer: "It isn't ours." to: asked of: id
+    self.fx awaitClosed: id
+    self
+      assert: (self.fx kinds: id) last
+      equals: #TaskCompleted
+    self
+      assert: (self way: id)
+      equals: self toBuild ++ self toReview ++ #("review>end", "verify>build", "start>code")
+        ++ self toReview
+        ++ #(
+          "review>merge", "merge>end", "verify>ship", "start>watch", "watch>main-is-red",
+          "main-is-red>end", "ship>end"
+        )
+    self
+      assert: self merges
+      equals: #(head)
+
+  testAGreenMainEndsIt =>
+    self.book set: #main to: self green
+    self.fx := self start
+    id := self planned
+    self answer: "yes" to: (self askedToMerge: id) of: id
+    self.fx awaitClosed: id
+    self
+      assert: ((self way: id) drop: 8)
+      equals: #("review>merge", "merge>end", "verify>ship", "start>watch", "watch>end", "ship>end")
+
+  /// The end of `review` by a check that failed is that of `verify` with the result which
+  /// `otherwise` names. It counts as a round, as in a definition without parts.
+  testAFailedPipelineGoesBackToBuild =>
+    self.book set: #script to: #(#(self failed: "ci"), #(self passed: "ci"))
+    self.fx := self start
+    id := self planned
+    self.fx until: [self mending size =:= 1]
+    open := self askedToMerge: id
+    self
+      assert: ((self way: id) drop: 8 |> take: 3)
+      equals: #("review>end", "verify>build", "start>code")
+    self assert: (self mending first includesSubstring: "log of ci")
+    self assert: (open prompt includesSubstring: "with commit {self pushedHead}")
+    attempts := (self events: #StageEntered of: id) select: [:e | (e data at: "stage") =:= "build"]
+      |> collect: [:e | e data at: "attempt"]
+    self assert: attempts equals: #(1, 2)
+
+  /// After what the agent has changed, somebody is asked anew.
+  testAConflictAtTheMergeGoesBackToBuild =>
+    self.book set: #mergeAnswers to: #(MergeAnswer state: #conflict)
+    self.fx := self start
+    id := self planned
+    self answer: "yes" to: (self askedToMerge: id) of: id
+    self.fx until: [self mending size =:= 1]
+    self
+      assert: ((self way: id) drop: 8 |> take: 4)
+      equals: #("review>merge", "merge>end", "verify>build", "start>code")
+    self assert: (self mending first includesSubstring: "is in conflict with main")
+    self.fx until: [(self events: #GateOpened of: id) size =:= 3]
+    self assert: self merges size equals: 1
+    self book set: #main to: self green
+    self answer: "yes" to: (self askedToMerge: id) of: id
+    self.fx awaitClosed: id
+    self assert: self merges last equals: self pushedHead
+
+  /// The foreman reads the words, and `review` looks once more with them.
+  testANoAtTheQuestionGoesBackToBuild =>
+    self let: "review" say: #(self clean, self wrong: "A test is missing", self clean)
+    self.fx := self start
+    id := self planned
+    self answer: "No, add a test." to: (self askedToMerge: id) of: id
+    self.fx until: [self mending size =:= 1]
+    self assert: (self mending first includesSubstring: "A test is missing")
+    self assert: self merges equals: #()
+
+  /// Nobody has to say yes then, and nothing is merged a second time.
+  testAMergeByHandWhileTheQuestionIsOpen =>
+    self.book set: #main to: self green
+    self.fx := self start
+    id := self planned
+    self askedToMerge: id
+    self.book set: #state to: #merged
+    self.fx awaitClosed: id
+    self
+      assert: (self.fx kinds: id) last
+      equals: #TaskCompleted
+    self
+      assert: self merges
+      equals: #()
+    self
+      assert: ((self way: id) drop: 8)
+      equals: #("review>merge", "merge>end", "verify>ship", "start>watch", "watch>end", "ship>end")
+
+  testAMergeByHandWhileReviewWaits =>
+    self.book set: #main to: self green
+    self.book set: #script to: #(#(self running: "ci"))
+    self.fx := self start
+    id := self planned
+    self.fx
+      until: [(self.fx statusOf: id) stage =:= "review" and: [(self.fx phaseOf: id) =:= #waiting]]
+    self.book set: #state to: #merged
+    self.fx awaitClosed: id
+    self assert: self merges equals: #()
+    self assert: (self way: id) last equals: "ship>end"
+
+  /// The permission alone passes no approval by.
+  testAnApprovalInAPartStaysWithThePermission =>
+    self.allowed := #{#merge => (MergePermission new: #{#withoutApproval => true})}
+    self.book set: #before to: self green
+    self.fx := self start
+    id := self planned
+    self askedToMerge: id
+    self assert: self merges equals: #()
+    self assert: (self events: #MergeDecided of: id) equals: #()
+
+  testWithoutAnApprovalAndWithThePermissionNobodyIsAsked =>
+    self.isApproved := false
+    self.allowed := #{#merge => (MergePermission new: #{#withoutApproval => true})}
+    self.book set: #before to: self green
+    self.book set: #main to: self green
+    self.fx := self start
+    id := self planned
+    self.fx awaitClosed: id
+    self assert: self merges equals: #(self pushedHead)
+    self assert: (self events: #MergeDecided of: id) size equals: 1
+
+  /// The part `merge` asks by itself.
+  testWithoutBothItAsks =>
+    self.isApproved := false
+    self.book set: #main to: self green
+    self.fx := self start
+    id := self planned
+    open := self askedAt: "merge" of: id
+    self assert: (self.fx statusOf: id) stage equals: "merge"
+    self assert: self merges equals: #()
+    self.fx die
+    self.fx := self revived
+    again := self askedAt: "merge" of: id
+    self assert: again event equals: open event
+    self answer: "yes" to: again of: id
+    self.fx awaitClosed: id
+    self assert: self merges equals: #(self pushedHead)
+
+  /// In `review`, with its question open, and in `main-is-red`, with that one.
+  testARestartAtEachQuestion =>
+    self.book set: #main to: self red
+    self.fx := self start
+    id := self planned
+    open := self askedToMerge: id
+    self.fx die
+    self.fx := self revived
+    again := self askedToMerge: id
+    self assert: again event equals: open event
+    self answer: "yes" to: again of: id
+    self askedAt: "what-now" of: id
+    self.fx die
+    self.fx := self revived
+    self askedAt: "what-now" of: id
+    // Main is green after all, and nobody has to answer.
+    self.book set: #mainNow to: self green
+    self.fx awaitClosed: id
+    self assert: (self.fx kinds: id) last equals: #TaskCompleted
+    self assert: self merges size equals: 1

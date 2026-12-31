@@ -1,0 +1,186 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Ways out of a part that need no result of their own: the `otherwise` of a check names a result,
+/// and the stage around has one way for all that is left. The definition is
+/// `test/fixtures/five_stages.yaml`.
+TestCase subclass: WaysOutTest
+  field: root = nil
+
+  setUp =>
+    self.root := FactoryTreeFixture newBase
+    #(
+      {"helper", "claude-code"},
+      {"reviewer", "claude-code"},
+      {"watcher", "factory-wait"},
+      {"merger", "factory-merge"}
+    )
+      do: [:pair |
+        {name, harness} := pair
+        TaskFixture write: harness of: name in: self.root
+      ]
+    TaskFixture write: "claude-code" in: self.root
+    FactoryTreeFixture
+      write: self.root
+      file: "workers/pusher/worker.md"
+      text: "---\ndescription: d\nharness:\n  type: factory-push\nrequiredRepos:\n  - owner: acme\n    name: app\n---\nPushes.\n"
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    self
+
+  text => (File readAll: "test/fixtures/five_stages.yaml") unwrap
+
+  factoryOf: text =>
+    FactoryTreeFixture write: self.root file: "factory.yaml" text: TaskFixture factoryYaml ++ text
+    (FactoryResolver resolve: (FactoryLoader read: self.root)) unwrap
+
+  scopeOf: text -> Scope => (self factoryOf: text) blueprint ifNil: [Scope new]
+
+  /// `{field, message}` of what `ResultRules` and `WaitStep` say.
+  problems: text =>
+    factory := self factoryOf: text
+    written := FactoryCheck blueprintIn: (FactoryLoader read: self.root)
+    (ResultRules problemsIn: factory at: written) ++ (WaitStep problemsIn: factory at: written)
+
+  versionOf: scope =>
+    JournalEvent versionFor: #{"blueprint" => (BlueprintCodec encode: scope)}
+
+  testTheDefinitionIsTaken =>
+    self assert: (self problems: self text) equals: #()
+
+  testItSurvivesTheJournalInAFormatOfItsOwn =>
+    scope := self scopeOf: self text
+    data := BlueprintCodec encode: scope
+    back := (BlueprintCodec decode: data) unwrap
+    self assert: (BlueprintCodec encode: back) equals: data
+    said := [:all :: Scope |
+      all allStages
+        collect: [:each | (BlueprintCodec pullChecksOf: each) collect: [:c | c otherwiseResult]]
+    ]
+    self assert: (said value: back) equals: (said value: scope)
+    self assert: (BlueprintCodec hasWaysOut: data)
+    self assert: (self versionOf: scope) equals: 47
+
+  /// Neither the way for all that is left nor a result in `otherwise`.
+  testWithoutThemTheFormatIsThatOfBefore =>
+    text := self text
+      replaceAll: "\{stage: ship, when: Anything else.}"
+      with: "\{stage: ship, when: It is merged., x-willow: \{result: merged}}"
+      |> replaceAll: "otherwise: needs-changes" with: "otherwise: merge"
+    data := BlueprintCodec encode: (self scopeOf: text)
+    self deny: (BlueprintCodec hasWaysOut: data)
+    self assert: ((JournalEvent versionFor: #{"blueprint" => data}) < 47)
+    self deny: ((Json generate: data) includesSubstring: "otherwiseResult")
+
+  testEachWayOutIsEnoughForTheNewFormat =>
+    named := self text
+      replaceAll: "\{stage: ship, when: Anything else.}"
+      with: "\{stage: ship, when: It is merged., x-willow: \{result: merged}}"
+    rest := self text replaceAll: "otherwise: needs-changes" with: "otherwise: merge"
+    #(named, rest) do: [:text | self assert: (self versionOf: (self scopeOf: text)) equals: 47]
+
+  /// `verify` would go on with `ship`, though nothing is merged.
+  testWhatIsNotMergedNeedsAWayOfItsOwn =>
+    way := "        - \{stage: build, when: It was not merged., x-willow: \{result: not-merged}}\n"
+    #(problem) := self problems: (self text replaceAll: way with: "")
+    {field, why} := problem
+    self assert: field equals: "blueprint.stages.verify.to"
+    self assert: (why includesSubstring: "can end with the result `not-merged`")
+
+  /// The merge is in a stage of its own inside of `verify`, which says nothing about its results.
+  testThatHoldsForAPartOfAPartToo =>
+    part := "        merge:\n          worker: merger\n          prompt: Merge the pull request.\n"
+    #[before, rest] := (self text split: part) asArray
+    #[ways, after] := (rest split: "      to:\n        - \{stage: build, when: Something") asArray
+    deeper := (ways split: "\n") collect: [:l | l isEmpty ifTrue: [l] ifFalse: ["        {l}"]]
+      |> join: "\n"
+    text := before
+      ++ "        merge:\n          worker: helper\n          start: \{to: order}\n          stages:\n            order:\n              worker: merger\n              prompt: Merge it.\n"
+      ++ (deeper replaceAll: "                  to:" with: "              to:"
+        |> replaceAll: "                    - " with: "                - "
+      ) ++ "          to: end\n      to:\n        - \{stage: build, when: Something" ++ after
+    self assert: (self problems: text) equals: #()
+    way := "        - \{stage: build, when: It was not merged., x-willow: \{result: not-merged}}\n"
+    #(problem) := self problems: (text replaceAll: way with: "")
+    self assert: (problem at: 1) equals: "blueprint.stages.verify.to"
+
+  testWhereAFailedCheckLeads =>
+    scope := self scopeOf: self text
+    graph := StageGraph blueprint: scope
+    review := scope allStages detect: [:s | s name =:= "review"]
+    check := (BlueprintCodec pullChecksOf: review) first
+    self assert: {check otherwise, check otherwiseResult} equals: {"end", "needs-changes"}
+    self assert: (graph stageBehind: check from: "review") name equals: "build"
+
+  testTheVerdictForAllThatIsLeft =>
+    all := (self scopeOf: self text) allStages
+    verify := all detect: [:s | s name =:= "verify"]
+    at := [:name | (ResultWays verdict: name of: verify) stage]
+    self assert: (at value: "merged") equals: "ship"
+    self assert: (at value: nil) equals: "ship"
+    self assert: (at value: "not-merged") equals: "build"
+    self assert: (at value: "needs-changes") equals: "build"
+    self assert: (ResultWays verdict: "merged" of: verify) name equals: "merged"
+
+  /// A result that is new in a part would take that way too, so it is said which do.
+  testWillowCheckSaysWhichResultsTakeIt =>
+    said := MachineCheck waysOut: (self factoryOf: self text)
+    self
+      assert: (said collect: [:i | i name])
+      equals: #("stage `verify`: from `merged` to `ship`, by the way without a result")
+
+  /// Only a name that is written there counts where it is asked whether there is a way for it, such
+  /// as after "nothing had to be changed".
+  testTheWayForAllThatIsLeftHasNoName =>
+    verify := (self factoryOf: self text) blueprint allStages detect: [:s | s name =:= "verify"]
+    self assert: (ResultWays verdict: "nothing" of: verify) stage equals: "ship"
+    self deny: (ResultWays has: "nothing" in: verify)
+    self assert: (ResultWays has: "not-merged" in: verify)
+
+  said: object => "Said.\n\n```json\n{Json generate: object}\n```"
+
+  /// Plays until the service has to push, and pushes `commit`. The walk that follows.
+  pushed: commit from: walk script: script =>
+    #[log, _, there, _] := WalkPlayer play: walk script: script
+    self assert: (log last startsWith: "stage publish by pusher")
+    there applying: (JournalEvent
+      stageCompleted: "publish"
+      outputs: #{
+        "text" => "Pushed.",
+        "commit" => commit,
+        "pullRequest" => "https://github.com/acme/app/pull/7"
+      }
+    )
+
+  /// The end of `verify` by a check that failed doesn't start the count anew.
+  testTheThirdTimeInARowAPersonHasToLook =>
+    data := BlueprintCodec encode: (Approvals into: (self scopeOf: self text))
+    files := #{"change" => #("a.txt"), "new" => #()}
+    start := WalkPlayer
+      play: (GraphFixture walk: data)
+      script: #{
+        "stage triage" => #(self said: #{"verdict" => "clear", "task" => "One line."}),
+        "stage plan" => #(self said: #{"verdict" => "ready", "files" => files}),
+        "gate approval" => #("yes")
+      }
+    #[_, _, first, _] := start
+    walk := first
+    clean := self said: #{"verdict" => "clean", "findings" => #()}
+    done := self said: #{"verdict" => "done"}
+    logs := #()
+    #("c1", "c2", "c3") do: [:commit |
+      there := self pushed: commit from: walk script: #{"stage code" => #(done)}
+      #[log, _, after, _] := WalkPlayer
+        play: there
+        script: #{"stage review" => #(clean), "pull review" => #("red")}
+      walk := after
+      logs := logs add: log
+    ]
+    #[one, two, three] := logs asArray
+    #[one, two] do: [:log |
+      #("review -> end", "verify -> build", "start -> code")
+        do: [:way | self assert: (log includes: way)]
+    ]
+    self assert: (three last startsWith: "hold: the pull request was not green 3 times in a row")
