@@ -1383,6 +1383,8 @@ The verdict `undecided` is gone: each question with `when` is one that the agent
 - **Every agent can say `stuck`,** with what a person has to do. The task then stops and needs you.
 - **The service looks first:** the files that a plan names are there, the work is committed and nothing is left over, the commit that is said
   to have done it already is in the default branch, the issue called the same is open. What is wrong goes back to the agent.
+- **A plan can be read in Willow.** *Details* on the page of the task has a row *Plan* with a link to its text, whether it is approved, and where it
+  is saved. If there are several, the link goes to the one that counts, and that page lists the others.
 - **Then the foreman.** It gets the issue, the plan and the changes from the service, not from the agent, and what the agent says as
   a quote. It says `accept`, `back` or `owner`. If the agent has asked you nothing, the foreman is also told when the definition wants
   you asked at this stage, and says `back` if that holds. With `back` the agent gets the reason and continues. After two of those in a row, or with
