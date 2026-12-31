@@ -1664,6 +1664,7 @@ typed Server subclass: Task
       #look -> self lookEnded: answer;
       #issues -> self issuesAnswered: answer;
       #item -> self itemEnded: answer;
+      #status -> self statusEnded: answer;
       #result -> self resultChecked: answer;
       // One after a merge of the service's own is a `#check` too.
       #check ->
@@ -2464,6 +2465,7 @@ typed Server subclass: Task
       x :: CheckClaim -> self checkClaim: x;
       x :: ReadIssues -> self readIssues: x;
       x :: WriteItem -> self writeItem: x;
+      x :: SetStatus -> self setStatus: x;
       x :: StartTask -> self startTask: x;
       x :: ChooseWay -> self chooseWay: x;
       x :: HoldTask -> self hold: x
@@ -2668,6 +2670,62 @@ typed Server subclass: Task
               self.trackerFailures := 0
               self itemNotWritten: x because: why
             ]
+            ifFalse: [
+              self
+                waitFor: why
+                thenAfter: (self.settings backoff intervalForAttempt: self trackerFailures - 1)
+            ]
+        ] value;
+        _ -> nil
+      ];
+      _ -> self pump
+    ]
+    nil
+
+  // --- The status of the issue ---
+
+  /// As for a work item: what isn't set stands on the page of the task, and the work goes on.
+  setStatus: x :: SetStatus -> Nil =>
+    self.leaving isNil ifFalse: [^nil]
+    current := self definitionNow
+    current isNil ifTrue: [^self waitFor: "no definition has loaded from {self.settings root}"]
+    (TrackerStep toCheckIn: current task: self.taskId settings: self.settings) match: [
+      Result ok: step -> [
+        self.waitingFor := nil
+        self releaseSlot
+        job := TrackerJob spawn
+        // The next stage can set it as well, so this one doesn't wait long.
+        quick := step withWaits: (step waits take: 2)
+        order := IssueOrder new: #{#issue => x issue, #status => x order}
+        self
+          begin: #status
+          job: job
+          call: ((self ask: job then: #statusEnded:) run: quick order: order)
+      ] value;
+      Result error: why ->
+        self statusSet: x outputs: (TrackerReport noStatus: #missing because: why)
+    ]
+    nil
+
+  statusSet: x :: SetStatus outputs: outputs :: Dictionary -> Nil =>
+    self.trackerFailures := 0
+    self write: (JournalEvent statusSet: x stage about: x issue outputs: outputs)
+
+  /// It is simply done again if it was cut off, since the job looks first at what is there.
+  statusEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
+    due := self.walk match: [
+      walk :: BlueprintWalk -> walk statusToSet;
+      _ -> nil
+    ]
+    due match: [
+      x :: SetStatus -> answer match: [
+        Result ok: {#told, outputs} -> self statusSet: x outputs: outputs;
+        Result error: e -> [
+          self.trackerFailures := self trackerFailures + 1
+          why := "it is not known whether the status was set, since that was cut off ({e kind})"
+          self trackerFailures >= self.settings maxAttempts
+            ifTrue: [self statusSet: x outputs: (TrackerReport noStatus: #unsure because: why)]
             ifFalse: [
               self
                 waitFor: why
@@ -3193,8 +3251,9 @@ typed Server subclass: Task
         self.duoWorked := true
         self duoGoesOn: round
       ] value;
+      // The state may be the one from before the last answer, as after a slow start.
+      Result ok: {#stale, _} when: [isEarly =:= true] -> self duoGoesOn: round;
       Result ok: {#stale, why} -> self duoStale: "{why}" of: round;
-      // The state may be the one from before the last answer.
       Result ok: {#asks, _} when: [isEarly =:= true] -> self duoGoesOn: round;
       Result ok: {#asks, text} -> [
         self takeDuoRetry

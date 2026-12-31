@@ -220,6 +220,43 @@ saves an approved plan there [without it](../README.md#what-willow-writes-to-wor
 
 Willow does this itself, as a short stage such as `plan-issue` on the task's page. If the issue can't be changed, that page says so, and the task goes on. It needs the
 same [permission](../README.md#writing-to-the-tasks-issue) as a stage that writes to the issue, or `update: true` for [a project on GitLab](../README.md#what-willow-writes-to-work-items). No agent can be named `willow` then.
+To have the status follow the stages, use [`status`](#the-status-of-the-issue-by-stage).
+
+### The status of the issue by stage
+
+`status` on a stage says which status the task's issue has while that stage runs. Willow sets it when the task comes to the stage. No agent
+has a part in it.
+
+```yaml
+  stages:
+    plan:
+      x-willow: {status: Planning}
+    build:
+      x-willow: {status: In progress}
+    verify:
+      x-willow: {status: In review}
+```
+
+- **The names** are those of your Linear team or GitLab project. Upper and lower case don't matter. On GitLab it is the name of a label if
+  [labels stand for the status](../README.md#what-willow-writes-to-work-items), such as `"status::doing"`.
+- **If the work goes back**, from `verify` to `build`, the issue is *In progress* again.
+- **A stage without `status`** leaves the status as it is. A part without one has that of the stage around it. A skipped stage sets nothing.
+- **If somebody changes the status** while the task runs, or closes the issue, Willow leaves it alone for the rest of the task. The task's page says so.
+- **A status that closes the issue** can't be set here. The merge does that.
+- **If it can't be set**, the task goes on, and its page says why. The next stage with a `status` tries again.
+- **Which issue it is:** the one that a stage with `updateIssue` names. Until then, or without such a stage, it is the one in the text of the task:
+  - Without `updateIssue`, if the text names only one.
+  - With `updateIssue`, if the first line is only the name or address, such as `ENG-7` or *Work on ENG-7.*
+- **A task without an issue** has no status to set. If Willow creates a work item for it, that gets the status at once.
+- **Several tasks about one issue:** once a second task sets the status, the first one leaves it alone.
+
+With `status` on any stage, Willow no longer asks an agent for a status at `updateIssue`. Labels and priority stay as they are there. It needs the same
+[permission](../README.md#writing-to-the-tasks-issue) as `updateIssue`.
+
+A task keeps the stages that it began with. So a `status` that you add counts for tasks that start afterwards.
+
+Linear can't be told to change a status only if it is still the same. Willow looks right before it writes. If somebody moves the card in that moment, Willow's status
+replaces theirs. The same holds for labels on GitLab.
 
 ### Checking the issue
 
@@ -646,7 +683,7 @@ the same time.
 On GitLab a stage can leave the code to GitLab's Developer flow. It works in a pipeline on GitLab, pushes to a branch of its own and opens the merge request. Then the stage
 is done, and the stages after it check the code in the task's working copy, as they do any other.
 
-**This has never run against the real GitLab.** It was built with a server that stands in for it. [What is assumed](#what-is-assumed) is listed below.
+**No whole task has run against the real GitLab yet.** A [trial by hand](duo-trial.md#what-the-first-trial-showed) has shown that the start, the merge request and a message to the session work as Willow expects. The rest was built with a server that stands in for GitLab. [What is assumed](#what-is-assumed) is listed below.
 
 ```yaml
     plan:
@@ -720,7 +757,7 @@ is done, and the stages after it check the code in the task's working copy, as t
 
 ### What is assumed
 
-GitLab doesn't document this, and nobody has tried it yet. If it is otherwise, the task needs you and nothing is lost.
+GitLab doesn't document this. The [first trial](duo-trial.md#what-the-first-trial-showed) agreed with it for one small task and one message. If it is otherwise, the task needs you and nothing is lost.
 
 | Assumption | If it is wrong |
 |---|---|
@@ -728,7 +765,7 @@ GitLab doesn't document this, and nobody has tried it yet. If it is otherwise, t
 | `idle` and `finished` are the end of a round | A session that goes on after that would be looked at too early. Its merge request then has other commits later, and the wait for the pull request sees them |
 | A session that is over without a merge request or a commit has not done the task | *Try again* looks once more before it starts a new one |
 | A session that is over takes a message, and adds to the same merge request | The task needs you, and *Try again* starts a new session |
-| Up to two minutes after a message GitLab may still say that the session is over, and after its end not yet show the new commit. Until then a new commit counts only if Willow has seen the session at work since | If it takes longer, the task says that there is no new commit. *Try again* looks once more first |
+| Up to two minutes after a message GitLab may still say that the session is over, and after its end not yet show the new commit. Until then a new commit counts only if Willow has seen the session at work since | If nothing has come after two more minutes, the task says that there is no new commit. *Try again* looks once more first |
 | A session that waits for an answer takes it by the same call as other messages. GitLab describes this only for the tool `send_duo_session_input` of its MCP server, which has the same fields | GitLab refuses it, nothing is lost, and the task links the session, where you can answer |
 | The last message of such a session is its question. GitLab gives it as an experiment, since version 19.3 | The task shows another message, or says that it can't read the question. The session has all of them |
 | A new session can go on with a merge request that is there | If it opens another one or adds nothing, the task needs you |
