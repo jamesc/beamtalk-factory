@@ -34,7 +34,7 @@ them, so that you find one from the other.
 | saves the plan | what Willow does with an approved plan at the work item or issue: in GitLab's own field for an agent's plan, or as a comment | `plan` below `issues` |
 | status of an issue on GitHub | GitHub's own status, or else only *open* and *closed* | |
 | status of a work item | GitLab's own status, or the label that stands for it, or else only *open* and *closed* | `status` below `labels` |
-| *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
+| *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task*, *has the status Backlog again, as before this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
 | merge request | what GitLab calls a pull request, written `group/project!35` | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
@@ -70,6 +70,7 @@ them, so that you find one from the other.
 | draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | Willow merges | what Willow does with the pull request after your yes, if the permissions file lets it. Always say of which commit | `factory-merge`, `merge` |
 | merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |
+| *You are asked because …* | why Willow asks before a merge that it may do without your yes | `reason` in `GateOpened`, `withoutApproval` |
 | merge the main branch into the pull request | what Willow does itself if main has moved on and there is no conflict | `updateBranch` |
 | put on the merge train, *take off* | what Willow does instead of merging where a project on GitLab has merge trains; GitLab merges from there | `mergeTrain` |
 | time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
@@ -81,10 +82,13 @@ them, so that you find one from the other.
 | *failed on the target branch too* | a job that was failing before the task | `jobs` |
 | a new task that follows from this one | one that a task starts at the end of a stage | `startTask` |
 | working copy | the files that the agents of a task work on | `workspace` |
+| the bar at the top of a page, such as *Tasks / #8 A rejected checkout … / Full log / Entry 214* | where the page is. Each part leads there, and the last one is this page. `#8` is the task's number and stands only behind *Tasks* or *Inbox*; elsewhere `#58` is a work item. On a phone only the page above, as *‹ #8 A rejected checkout …* | `Crumbs` |
+| *‹ planner*, *reviewer ›* | the earlier and the later session of the same task, by agent and stage | `Crumbs` |
 | full log, entry | all that was recorded of a task, and one line of it | `journal`, record |
 | session | what one agent did in one try of a stage, kept on disk until the task is deleted. Not a *log*: that is only the full log | `sessions` |
 | conversation | what an agent remembers of its earlier tries. It can go on over several *sessions* | `session` on a stage, `resume` |
 | token limit; tokens | what may be used; what was used | `budget` |
+| new tasks; *paused*, *allowed* | whether tasks start by themselves: of automations, of missions, and those that other tasks start | `newTasks`, `starts.json` |
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
 | the service | the program that runs the tasks | `factory` |
@@ -92,6 +96,15 @@ them, so that you find one from the other.
 | you | whoever looks at the page. Somebody else has the part of the login before the `@`, or all of it if two would look the same; *someone* if nobody signed in | `who` |
 | triage: look | a part, always with the stage that it is in | `look` |
 | message | what Willow sends to a phone. Not *notification* | `phones` |
+| *6 of the last 10 tasks needed only your approval* | how many of the last finished tasks got through without anything else from a person. A failed or cancelled one didn't | `src/needs` |
+| *Needed a person twice* | how often that was so for one task, on its page once it has ended | `TaskNeeds` |
+| Missing access or program | cause: a program, a key, a login, a container or an MCP server wasn't there, or access was refused | `right` |
+| Missing information | cause: an agent had to be told something, by an instruction or since it couldn't go on | `information` |
+| Check failed for an outside reason | cause: a check that the task didn't break, such as an entry check, one that couldn't run or a red main branch | `check` |
+| Conflict with main, Waited too long, Token limit | causes: no merge without a person; no result in time from a pull request, a pipeline or GitLab Duo; the tokens were used up | `conflict`, `wait`, `tokens` |
+| Wrong result | cause: a check failed too often, or a person or the foreman didn't accept the work | `result` |
+| Question | cause: an agent asked, or Willow asked something that the definition doesn't have | `question` |
+| Other reason | cause: none of these, or the full log doesn't say it | `other` |
 | Home | the first page: what needs you, what is in progress and what has ended | `/` |
 | Inbox | the page where you answer | `/inbox` |
 | Setup | the page with the stages, the agents and the settings | `/config` |
@@ -109,7 +122,8 @@ them, so that you find one from the other.
 | Open review comments | an agent got the review comments of its pull request, and only you can resolve them on GitHub. The task then continues automatically | `waiting`, with `pullTurn` |
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it; *In progress* for the group | an agent or a check is running | `running` |
-| Waiting, and why | *Waiting for a free slot*, *Waiting for another check*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
+| Waiting, and why | *Waiting for a free slot*, *Waiting for another check*, *Goes on in 3 h: token limit* | `waiting`, `queued` |
+| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann* or *the token limit for all tasks is reached*. Open tasks continue, and a person can start one anyway | `newTasks` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
@@ -140,6 +154,9 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Add tokens | raises the limit by the amount in the field | `willow retry --tokens` |
 | Start as a new task | the same text, from the first stage | `willow start` |
 | Start another one | starts a task though one with the same text is open | `willow start --again` |
+| Start it anyway | starts a task while there are no new tasks | `willow start --anyway` |
+| Pause new tasks | none starts by itself any more; open ones continue | `willow pause` |
+| Allow new tasks, *Allow in all factories* | ends that pause | `willow resume` |
 | Dismiss | takes a failed one off the inbox | `willow seen` |
 | Pause after this stage | | `willow stop` |
 | Look now | has the service look at the pull request or its pipeline at once, not at the next time that the page says | |

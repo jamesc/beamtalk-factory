@@ -243,13 +243,16 @@ has a part in it.
 - **If the work goes back**, from `verify` to `build`, the issue is *In progress* again.
 - **A stage without `status`** leaves the status as it is. A part without one has that of the stage around it. A skipped stage sets nothing.
 - **If somebody changes the status** while the task runs, or closes the issue, Willow leaves it alone for the rest of the task. The task's page says so.
+- **If the task is cancelled**, or you end it at an approval or by a no to the push, the issue gets the status back that it had before. That too only
+  if nobody has changed it since.
 - **A status that closes the issue** can't be set here. The merge does that.
 - **If it can't be set**, the task goes on, and its page says why. The next stage with a `status` tries again.
 - **Which issue it is:** the one that a stage with `updateIssue` names. Until then, or without such a stage, it is the one in the text of the task:
   - Without `updateIssue`, if the text names only one.
   - With `updateIssue`, if the first line is only the name or address, such as `ENG-7` or *Work on ENG-7.*
 - **A task without an issue** has no status to set. If Willow creates one for it, that gets the status at once.
-- **Several tasks about one issue:** once a second task sets the status, the first one leaves it alone.
+- **Several tasks about one issue:** once a second task sets the status, the first one leaves it alone. If one of them is
+  cancelled and its status is still there, the issue gets the earlier status back, although the other task goes on.
 
 With `status` on any stage, Willow no longer asks an agent for a status at `updateIssue`. Labels and priority stay as they are there. It needs the same
 [permission](../README.md#writing-to-the-tasks-issue) as `updateIssue`.
