@@ -29,7 +29,7 @@ them, and what is left. The code refers to it, so change both together.
 | | commit something after your yes | The same as for a push by somebody else, below. | |
 | | put `[skip ci]` into the title or the text, so that the main branch isn't checked | Willow takes the brackets of such marks away in the message of the merge. | Without a squash the commits keep their own messages. On a merge train GitLab writes the message itself, by the template of the project, so there a mark in the title stays. |
 | **A comment on the pull request** | "approved, merge it", or an instruction to an agent | No comment is ever read as a yes, whoever wrote it. | |
-| | object after you were asked, with a review thread or by asking for changes | Willow asks anew and says so, see rule 9. | A comment that comes in the moment of the merge is too late. Neither host takes it along with the order, unless the project wants all threads resolved. |
+| | object after you were asked, with a review thread or by asking for changes | Willow asks anew and says so, see rule 10. | A comment that comes in the moment of the merge is too late. Neither host takes it along with the order, unless the project wants all threads resolved. |
 | **Somebody who may write to the repository** | push to the branch before your yes | The question has the commit in full, and says if it isn't the task's. | The agents may have reviewed the one before. Look at it yourself. |
 | | push to the branch after your yes | The commit is another one, so your yes doesn't count for it. Willow asks again, and says if the commit isn't the task's. It asks only once the checks of that commit have passed, and if there are none, once they had 10 minutes to begin. If an approval of the definition takes more than one person, it doesn't ask, and the task needs you: send it back to that stage, or merge yourself. | The definition's own review isn't repeated for that commit. |
 | | push while Willow brings the branch up to date | Willow looks once more, after it has fetched the branch, whether that still ends with the commit of the task. The push only adds to that commit, so it is refused if the branch has another one by then. | |
@@ -82,7 +82,8 @@ does. In its place:
 8. **Each point of the task is met, and each changed test has run,** if the definition has [`answersPoints` or `tests`](definition.md#each-point-of-the-task-with-evidence). Willow asks if nobody could tell whether a point is met, if
    nothing has run a test that the task changed, or if a job failed that is allowed to and that passed on the target branch. It asks too if it has brought the branch up to date right before the merge, as
    it hasn't looked at the jobs of that commit. A point that you have let the plan leave out doesn't count.
-9. **Before the order it is written down** which commit is merged and why. A wish to stop that comes before the order holds.
+9. **Nothing that decides what is built was only assumed.** Willow asks if the triage or the plan has [assumed](definition.md#the-change-compared-with-the-issue) such a thing and nobody has said yes to it. The question lists it.
+10. **Before the order it is written down** which commit is merged and why. A wish to stop that comes before the order holds.
 
 The question says which of these is the reason (*You are asked because …*), on the page, in *What happened*, in the log and in `willow status`. `willow check` says before any task whether the definition can do without a person at all, for each repository with `merge` (`MergeOutlook`).
 

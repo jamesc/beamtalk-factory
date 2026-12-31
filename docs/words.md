@@ -78,6 +78,7 @@ them, so that you find one from the other.
 | result | how a stage ended | `verdict` |
 | answer sent back for its form | Willow couldn't read how the stage ended, so the agent is asked once more | `form` in `RunTurnCompleted`, `unusable` |
 | *to strike*, *to add*, *you decided against the foreman* | what the foreman's check wanted to change about the findings of a reviewer, and what you said to it | `doubted`, `missed`, `against` |
+| assumed | the issue leaves it open, and an agent has chosen it. *Decides what is built* if something else would be built otherwise | `assumptions` |
 | not as asked for | the task, the plan or the change is something else than what the issue wants. *Leave it as it is* takes it so | `intent`, `sameIntent` |
 | decided, decision | what a person said while the task was there and that changes what is wanted. It counts more than the issue | `decision` in `intent` |
 | point of the task; *met*, *not met*, *can't tell* | one thing that has to be so when the task is done, and what an agent has seen of it | `points`, `answersPoints` |
