@@ -333,9 +333,10 @@ PullRequestUpdated  stage, the pull request, commit, base, run: while it waits, 
 PullRequestReady  stage, the pull request: while it waits, the service has marked it as ready, which
                   was a draft until then
 DuoAsked          stage, mark, page: the service is about to ask GitLab for a session of GitLab Duo,
-                  with the mark in its goal; the page has all sessions of the project
-DuoStarted        stage, session, page: that session has begun. If it is missing, nobody knows
-                  whether one has
+                  with the mark in its goal; the page has all sessions of the project. With
+                  session: that one is about to get the work back in a message
+DuoStarted        stage, session, page: that session has begun, or gone on. If it is missing,
+                  nobody knows whether one has
 MergeDecided      stage, the pull request, commit, base, grounds: the service is about to merge
                   though nobody has said yes to it
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what

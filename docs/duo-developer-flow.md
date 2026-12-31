@@ -19,7 +19,7 @@ This section and the next are what you need for the decision. The rest is the de
 | 3. Is it all right that code is on GitLab before Willow has checked it? | Yes, if the settings under *Trust* are in place. If not, don't build this |
 | 4. Merge without asking? | No, always ask |
 | 5. May the flow ask questions? | Not in the first version |
-| 6. Limits | 5 rounds, 45 minutes, one session at a time |
+| 6. Limits | 5 rounds, 45 minutes. One session at a time in a project isn't built yet |
 
 **The trial by hand, in a project for tests, with a personal token (kind B):**
 
@@ -73,7 +73,7 @@ A later stage waits for the merge request, and there Willow marks it as ready.
 | anything else | the task needs you |
 
 **Sending something back.** Failed checks, findings and review comments go to the same session, which adds to the same merge request (trial). A message has at most 2,000 characters, and the REST call for it is still an
-experiment [5]. For a longer text Willow starts a new session for the same merge request; whether that works well is unknown.
+experiment [5]. For a longer text Willow starts a new session for the same merge request; whether that works well is unknown. If the answer to a message is lost, Willow doesn't repeat it: the session shows whether it came there.
 
 **Time limit, pause, cancel.** A program has no documented way to cancel a session; there is only the button on its page [6]. So at the time limit, or when you cancel the task, Willow stops waiting, ignores what is pushed
 later, and says that the flow may still be running, with the link. A pause lets the current round end and starts nothing new.
@@ -120,7 +120,7 @@ Willow can fetch the branch with its normal `token`; it does so today when other
 | `checkAs: commits` | **holds**, on the fetched commits. What the flow left uncommitted can't be seen |
 | limits on files and size, `askFor`, changes to workflows, search for keys | **too late to prevent the push.** The code is on GitLab, and its pipeline has begun. They can still stop the task before the merge request is ready and before the merge |
 | your approval before the push (`ask`) | **not possible.** Your approval of the plan takes its place |
-| only adding commits | **needs a new rule.** The flow can rewrite its branch, after a backup as `duo-developer-backup/…` [13]. Willow stops at that today. It would be allowed for this stage only, and everything is checked again |
+| only adding commits | **needs a new rule.** The flow can rewrite its branch, after a backup as `duo-developer-backup/…` [13]. Willow stops at that, and the task needs you |
 
 Willow itself doesn't push to that branch while a round is running.
 
@@ -152,7 +152,7 @@ Otherwise nothing is marked as ready and the task needs you. Somebody who may pu
 ## Money
 
 GitLab bills each call to a model, at a price that depends on model and length [8]. What a session used is in GitLab's dashboard and its export [18]; I found no documented way for a program to ask for it. So the page
-never shows a number. Limits that work without one: **5 rounds for a task, 45 minutes for a round, one session at a time in a project**. GitLab's own monthly limit for the account comes on top, but takes effect late [18].
+never shows a number. Limits that work without one: **5 rounds for a task, 45 minutes for a round**. One session at a time in a project would be a third, and isn't built. GitLab's own monthly limit for the account comes on top, but takes effect late [18].
 A push can also start an automatic review, billed to the merge request's author [19].
 
 ## On the pages
