@@ -1,0 +1,174 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Where an exit check stands.
+type ExitState = #passed | #now | #failed | #ahead
+
+/// ExitList — the exit checks of the stage that a task is in, each with where it stands, and the
+/// approval after them: for the page of the task. Setup has the same names; see `ExitPoint`.
+///
+/// ## Examples
+/// ```beamtalk
+/// (ExitList new: #{}) html // => ""
+/// ```
+typed Value subclass: ExitList
+  field: view :: TaskView | Nil = nil
+  field: stage :: StageNote | Nil = nil
+
+  /// None for a task that is over or not in a stage.
+  class of: view :: TaskView -> ExitList =>
+    story := view digest story
+    place := story place ifNil: [""]
+    stage := view isOpen ifTrue: [story noteOf: place] ifFalse: [nil]
+    // Nothing of a stage with parts is checked before the last one is over.
+    isInside := stage notNil and: [story isLeaving not and: [story isKnown: stage name |> not]]
+    self view: view stage: (isInside ifTrue: [nil] ifFalse: [stage])
+
+  /// Each with where it stands.
+  points -> List(Tuple(ExitPoint, ExitState)) =>
+    view := self.view ifNil: [^#()]
+    stage := self.stage ifNil: [^#()]
+    progress := self progressOf: view at: stage
+    all := stage exits select: [:p :: ExitPoint | p isFor: progress result]
+    behind := self behind: progress of: all in: view at: stage
+    isChecking := view activity match: [
+      c :: CheckActivity -> c entry not;
+      _ -> false
+    ]
+    isNow := isChecking or: [progress isDone and: [self isGoingOn: view]]
+    isFailed := progress fault =/= #none and: [isChecking not]
+    next :: ExitState := isFailed
+      ifTrue: [#failed]
+      ifFalse: [isNow ifTrue: [#now] ifFalse: [#ahead]]
+    (1 to: all size) collect: [:n :: Integer |
+      state :: ExitState := n <= behind
+        ifTrue: [#passed]
+        ifFalse: [n =:= (behind + 1) ifTrue: [next] ifFalse: [#ahead]]
+      {all at: n, state}
+    ]
+      |> asList
+
+  /// How many of `all` have passed.
+  behind: progress :: ExitProgress
+      of: all :: List(ExitPoint)
+      in: view :: TaskView
+      at: stage :: StageNote -> Integer =>
+    (progress isGreen or: [self isAsked: view of: stage]) ifTrue: [^all size]
+    (progress isWaiting or: [view pullSince notNil]) ifTrue: [
+      own := (all reject: [:p :: ExitPoint | p isOnHost]) size
+      entry := progress fault =:= #pull ifTrue: [progress entry] ifFalse: [view pullEntry]
+      ^own + (entry - 1 max: 0)
+    ]
+    looks := (all select: [:p :: ExitPoint | p kind =:= #foreman]) size
+    // Willow may leave the foreman out, and then the commands come at once.
+    (progress isAccepted or: [progress passed > 0 or: [progress fault =:= #check]])
+      ifTrue: [looks + progress passed]
+      ifFalse: [0]
+
+  progressOf: view :: TaskView at: stage :: StageNote -> ExitProgress =>
+    known := view digest story exits
+    known stage =:= stage name
+      ifTrue: [known]
+      ifFalse: [ExitProgress new withIsDone: (view digest story isKnown: stage name) not]
+
+  isGoingOn: view :: TaskView -> Boolean =>
+    #("running", "waiting", "queued") includes: view status
+
+  /// Whether the approval of `stage` is what the task waits for.
+  isAsked: view :: TaskView of: stage :: StageNote -> Boolean =>
+    gate := view gate ifNil: [^false]
+    stage approval match: [
+      a :: GateSpec -> a name =:= gate name;
+      _ -> false
+    ]
+
+  /// What the code host of its pull request is called.
+  host -> String =>
+    view := self.view ifNil: [^""]
+    view digest story pullRequest match: [
+      url :: String ->
+        (ForgeTerms pullIn: url) =:= ForgeTerms gitHub pull
+          ifTrue: [ForgeTerms gitHub title]
+          ifFalse: [(ForgeTerms gitLab: "") title];
+      _ -> "GitHub or GitLab"
+    ]
+
+  approvalState -> ExitState | Nil =>
+    view := self.view ifNil: [^nil]
+    stage := self.stage ifNil: [^nil]
+    stage approval isNil ifTrue: [^nil]
+    (self isAsked: view of: stage) ifTrue: [^#now]
+    (self progressOf: view at: stage) isAnswered ifTrue: [#passed] ifFalse: [#ahead]
+
+  asJson -> List(Dictionary) =>
+    title := self host
+    self points collect: [:pair |
+      {point, state} := pair
+      #{"by" => (point by: title), "what" => (point what: title), "state" => state asString}
+    ]
+
+  // --- On the page ---
+
+  /// While an agent works all of them are still to come, so they are folded.
+  html -> String =>
+    points := self points
+    approval := self approvalState
+    view := self.view ifNil: [^""]
+    stage := self.stage ifNil: [^""]
+    (points isEmpty and: [approval isNil]) ifTrue: [^""]
+    title := self host
+    rows := points collect: [:pair |
+      {point, state} := pair
+      self
+        row: (point by: title)
+        what: (point what: title)
+        state: state
+        said: (self said: state of: point in: view)
+    ]
+    yes := approval match: [
+      nil -> #();
+      state ->
+        #(
+          self
+            row: "Approval"
+            what: "in Willow"
+            state: state
+            said: (state =:= #now
+              ifTrue: ["waiting for your answer"]
+              ifFalse: [state =:= #passed ifTrue: ["answered"] ifFalse: ["to come"]]
+            )
+        )
+    ]
+    list := "<ul class=""exits now"">{(rows ++ yes) join: ""}</ul>"
+    name := Html text: (view digest story labelOf: stage name)
+    isAhead := (points allSatisfy: [:pair |
+      {_, state} := pair
+      state =:= #ahead
+    ]
+    ) and: [approval =/= #now]
+    count := points size
+    isAhead
+      ifFalse: ["<section class=""leaving""><h2>Exit checks of {name}</h2>{list}</section>"]
+      ifTrue: [
+        what := count =:= 0
+          ifTrue: ["Approval of {name}"]
+          ifFalse: ["Exit checks of {name}: {count} to come"]
+        "<details class=""leaving""><summary>{what}</summary>{list}</details>"
+      ]
+
+  row: by :: String what: what :: String state: state :: ExitState said: said :: String -> String =>
+    "<li class=""{state}""><b>{Html text: by}<span class=""heard"">: </span></b><div>{Html text: what}</div><div class=""state"">{said}</div></li>"
+
+  said: state :: ExitState of: point :: ExitPoint in: view :: TaskView -> String =>
+    state matchExhaustive: [
+      #passed -> "passed";
+      #failed -> "failed";
+      #ahead -> "to come";
+      #now -> point kind matchExhaustive: [
+        #foreman -> "checking now";
+        #command -> view status =:= "running" ifTrue: ["running"] ifFalse: ["waiting to run"];
+        #willow -> "checking now";
+        #pull -> (StatusText of: view busy: 0) html;
+        #main -> (StatusText of: view busy: 0) html
+      ]
+    ]

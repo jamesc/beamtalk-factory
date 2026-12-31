@@ -756,6 +756,14 @@ with a task adds its output. After a check that did not pass, `watch` repeats th
 - **It is a look and no record.** An agent or check that says a lot isn't slowed down;
   you then see only some of it.
 
+### The exit checks on the page of a task
+
+*Exit checks of ready* is the list of what has to be right before the task leaves its stage, in the order in which it is
+looked at and with the names that *Setup* has. Behind each stands *passed*, *failed*, *to come*, or what is going on: a
+command is *running*, and for GitHub or GitLab it says what is missing, such as *Waiting for 1 approval of !41 on GitLab,
+for 3 min*, with the link. An approval that you give in Willow is the last line. While the agent still works, the list is
+folded.
+
 ### The log on the page of a task
 
 Under *Right now* the page of an open task has a log in
@@ -2864,7 +2872,7 @@ changed. What is different on GitLab:
 - **Scoped labels** are a group: `size` in the check [`issue`](docs/definition.md#checking-the-issue) means `size::S`, `size::M` and so on, without an entry here.
 - **An agent can propose any other label** that is there, and take one away, unless the definition says [which ones](docs/definition.md#the-labels-of-the-issue). If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
   for that project, or have a person say yes before the way with `updateIssue`. Labels that start tasks of Willow are never touched.
-- **The names of the labels** that the token can see, those of the groups around the project too, are shown to the agents.
+- **The names of the labels** that the token can see, those of the groups around the project too, are shown to the agents. If the definition says which labels an agent picks from, only those are.
 - **A label of a group stays** unless the proposal takes it away, also if a new status or priority would push it out.
 - **The priority** needs an entry `priority` under `labels`. The Setup page says which labels are the status.
 - **The assignee** has to be a member of the project or of a group around it.
@@ -3579,6 +3587,8 @@ A task with a [token limit](#a-token-limit-for-a-task) has `budget`, else that i
 In the inbox, `notes` has a line for each task that is near its token limit and still continues, and one for the token limit for all tasks if that is near. Used up, that is an item.
 
 A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, `pullLooked`, when the service looked at it last, and `pullNext`, when it does again. If only you can do what is left there, `pullTurn` has `what` that is and `places`, a list with the address of each open review comment. Else they are null.
+
+`exits` has the exit checks of the stage that an open task is in, in their order. Each has `by`, who looks, `what` has to be so, and `state`: `passed`, `now` if it runs or is waited for, `failed`, or `ahead`.
 
 Each open task has `activity`: what goes on right now, or null. It is what [`willow watch`](#the-command-willow) shows, with the
 same limits. The [log](#the-log-on-the-page-of-a-task) is only on the page. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and

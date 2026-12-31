@@ -130,7 +130,7 @@ them, so that you find one from the other.
 | Open review comments | an agent got the review comments of its pull request, and only you can resolve them on GitHub. The task then continues automatically | `waiting`, with `pullTurn` |
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it, in *Details* *Working on build: code*; *In progress* for the group | an agent or a check is running | `running` |
-| Waiting, and why | *Waiting for the pipeline of !41, for 3 min*, *Waiting for Duo's review of !41*, *Waiting for 1 approval on GitLab*, *Waiting for a free place: 1 other task runs*, *Waiting for another check*, *Goes on in 3 h: token limit* | `waiting`, `queued` |
+| Waiting, and why | *Waiting for the pipeline of !41, for 3 min*, *Waiting for Duo's review of !41*, *Waiting for 1 approval of !41 on GitLab*, *Waiting for a free place: 1 other task runs*, *Waiting for another check*, *Goes on in 3 h: token limit* | `waiting`, `queued` |
 | No new tasks, and why | no task starts by itself, for a reason such as *paused by ann*, *the token limit for all tasks is reached*, *3 tasks in a row failed or got stuck*, *5 tasks need you* or *main of example/shop is red*. Open tasks continue, and a person can start one anyway | `newTasks` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
@@ -206,6 +206,9 @@ While checks run, it says which one and what comes after them: *Entry checks, 2 
 after them.* A check with a name has that there, *Exit checks, 2 of 3: Unit tests is running*, with the command below it. *Passed: Linter* and
 *To come: Build* are the others of the stage. An agent's answer to the service is shown as what it means: *Goes on with build*, *Nothing more to do here*, *Asks you first*, *Accepts
 the result*, *Sends it back*, *Leaves it to you* and *Result: done*, with the reason below it. The JSON is only in the full log.
+
+*Exit checks of build* is the list of them for the stage under way, with the names that Setup has. One is *passed*, *failed*, *running*, *checking now* or
+*to come*. For one on GitHub or GitLab it says what is missing: *Waiting for 1 approval of !41 on GitLab*. *Approval, in Willow* is the last line, if you are asked there.
 
 ## An instruction
 
