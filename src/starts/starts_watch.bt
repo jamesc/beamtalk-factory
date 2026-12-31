@@ -1,0 +1,104 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// StartsWatch — looks now and then whether several tasks in a row failed or got stuck, and whether
+/// too many need a person. The journal keeps what it finds, and `NewTasks` goes by that.
+///
+/// After a restart the tasks come back one by one, so for two minutes what was found before stays.
+/// It also stays while a task doesn't say what it does, but not for more than ten minutes: one that
+/// hangs must not stop all others for good.
+///
+/// Nobody waits for it, so it may wait for the dispatcher. If something doesn't answer, what was
+/// found before stays too, and it looks again.
+///
+/// ## Examples
+/// <!-- btskip: needs a running service -->
+/// ```beamtalk
+/// StartsWatch spawnWith: #{#settings => settings}
+/// ```
+typed Server subclass: StartsWatch
+  state: settings :: FactorySettings
+  /// Nil for those of the service.
+  state: journal :: Journal | Nil = nil
+  state: dispatcher :: Dispatcher | Nil = nil
+  /// Answers `nowMs`.
+  state: clock :: Dynamic = Time
+  /// 0 to look only when somebody says so.
+  state: tickMs :: Integer = 20000
+  state: begunAt :: Integer = 0
+  /// Since when some task doesn't say what it does, or 0.
+  state: unsureSince :: Integer = 0
+  /// What was wrong at the last look, or "". The log has it once.
+  state: problem :: String = ""
+
+  class settleMs -> Integer => 120000
+
+  class unsureMs -> Integer => 600000
+
+  initialize -> Nil =>
+    self.begunAt := self.clock nowMs
+    self.tickMs > 0 ifTrue: [Timer send: #tick to: self after: self.tickMs]
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg =:= #tick ifTrue: [
+      self lookSafely
+      Timer send: #tick to: self after: self.tickMs
+    ]
+    nil
+
+  lookSafely -> Nil =>
+    before := self.problem
+    self.problem := ""
+    [self look] on: Error do: [:e | self.problem := "{e kind}"]
+    (self.problem isEmpty or: [self.problem =:= before]) ifFalse: [
+      Logger warning: "it isn't known whether too many tasks failed or need a person ({self.problem}); trying again"
+    ]
+    nil
+
+  look -> Nil =>
+    all := self.settings all
+    (all anySatisfy: [:own :: FactorySettings | own looksAtTasks]) ifFalse: [^nil]
+    now := self.clock nowMs
+    journal := self.journal ifNil: [(Journal named: #factory_journal) unwrap]
+    dispatcher := self.dispatcher ifNil: [(Dispatcher named: #factory_dispatcher) unwrap]
+    statuses := dispatcher status
+    // Its file can be mended only by a person, and until then no new task starts.
+    record := journal startsRecord match: [
+      Result ok: known -> known;
+      Result error: _ -> ^nil
+    ]
+    states := #{}
+    journal openTasks do: [:s :: TaskState | states := states at: s taskId put: s]
+    open :: List(Tuple(TaskState, TaskStatus)) := #()
+    statuses do: [:s :: TaskStatus |
+      state := states at: s taskId ifAbsent: [nil]
+      state isNil ifFalse: [open := open add: {state, s}]
+    ]
+    found := all flatMap: [:own :: FactorySettings |
+      (StartsLook
+        settings: own
+        at: now
+        since: (record resumedFor: own)
+        ended: (journal lastEnded: (own pauseAfterFailed ifNil: [0]) for: own)
+        open: open
+      ) holds
+    ]
+    shared := (StartsLook new: #{
+      #settings => self.settings,
+      #at => now,
+      #since => record lastResumed,
+      #open => open
+    }
+    ) sharedHolds
+    journal keepHolds: found ++ shared at: now isWhole: (self isWhole: statuses at: now)
+    nil
+
+  /// Whether what isn't found is over, and not only unknown.
+  isWhole: statuses :: List(TaskStatus) at: now :: Integer -> Boolean =>
+    isUnsure := statuses anySatisfy: [:s :: TaskStatus | #(#restarting, #silent) includes: s phase]
+    self.unsureSince := isUnsure
+      ifTrue: [self.unsureSince =:= 0 ifTrue: [now] ifFalse: [self.unsureSince]]
+      ifFalse: [0]
+    isKnown := isUnsure not or: [(now - self.unsureSince) abs >= StartsWatch unsureMs]
+    isKnown and: [(now - self.begunAt) abs >= StartsWatch settleMs]

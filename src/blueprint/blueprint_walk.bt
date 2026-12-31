@@ -180,6 +180,8 @@ typed Value subclass: BlueprintWalk
   field: points :: List(String) | Nil = nil
   /// The points of the task, and what was seen of each.
   field: taskPoints :: TaskPoints = TaskPoints new
+  /// What people want, and whether the work has been compared with that.
+  field: intent :: TaskIntent = TaskIntent new
   field: completed :: List(String) = #()
   field: arrivals :: Dictionary(String, StageArrival) = #{}
   field: lastRoute :: String | Nil = nil
@@ -326,7 +328,15 @@ typed Value subclass: BlueprintWalk
       |> withAccepted: (self accepted applying: event)
       |> withReviewed: (self reviewedAfter: event)
       |> withWrites: (self writes applying: event)
+      |> withIntent: (self intent applying: event at: (self stageIn: event))
       |> folding: event
+
+  /// The stage that `event` names, or nil.
+  stageIn: event :: JournalEvent -> Stage | Nil =>
+    (event data at: "stage" ifAbsent: [nil]) match: [
+      name :: String -> self graph stageNamed: name;
+      _ -> nil
+    ]
 
   folding: event :: JournalEvent -> BlueprintWalk =>
     d := event data
@@ -852,7 +862,15 @@ typed Value subclass: BlueprintWalk
     files := (self outcome isReview and: [found commits isNotEmpty])
       ifTrue: [found files]
       ifFalse: [self changedFiles]
-    self withReview: next |> withSeen: seen |> withChangedFiles: files |> placedBy: next
+    review := self askingIntentFirst: next
+    self withReview: review |> withSeen: seen |> withChangedFiles: files |> placedBy: review
+
+  /// `next` with the question to a person before the result counts, if only they can say what is
+  /// right.
+  askingIntentFirst: next :: ResultReview -> ResultReview =>
+    (next step =:= #go and: [(self withReview: next) outcome driftToAsk isNotEmpty])
+      ifTrue: [next askingIntent]
+      ifFalse: [next]
 
   /// The worker goes on if it has to.
   placedBy: review :: ResultReview -> BlueprintWalk =>
@@ -1221,11 +1239,16 @@ typed Value subclass: BlueprintWalk
       ^self withPlace: #moving |> withWrites: settled
     ]
     self.place =:= #judging ifTrue: [
-      next := self review answered: answer isReview: self outcome isReview
-      return := self withReview: next
+      next := self review isAboutIntent
+        ifTrue: [self review answeredIntent: answer]
+        ifFalse: [self review answered: answer isReview: self outcome isReview]
+      said := next wantedInstead isNil ifTrue: [self intent] ifFalse: [self intent settled]
+      review := self askingIntentFirst: next
+      return := self withReview: review
+        |> withIntent: said
         |> withTold: (self told add: {self stageName, self attempt, answer})
         |> withMergeRefused: (self mergeRefused or: [self pull pulls isNotEmpty])
-      ^return placedBy: next
+      ^return placedBy: review
     ]
     g := self gates detect: [:each :: GateSpec | each name =:= answer gate] ifNone: [^self foreign]
     (Approvals needsMore: answer at: g agreed: self agreed) ifTrue: [
@@ -2148,7 +2171,8 @@ typed Value subclass: BlueprintWalk
         s :: Stage -> self threadsFormFor: s;
         _ -> nil
       ]
-      )
+      ),
+      #intent => self intent form
     }
 
   /// The stage that has sent the work back to this one, or nil if it came here on its way forward
@@ -2330,11 +2354,16 @@ typed Value subclass: BlueprintWalk
     failed := (said notNil and: [said isStuck])
       ifTrue: [self failureFacts: #(s name)]
       ifFalse: [#()]
-    answers := self told collect: [:each |
-      {stage, attempt, answer} := each
-      again := (self.attempts at: stage ifAbsent: [0]) > attempt
-      BlueprintPrompt earlier: answer at: stage redone: again
-    ]
+    // A reviewer who compares the work with them names them by number.
+    answers := self intent isAsked
+      ifTrue: [self intent view]
+      ifFalse: [
+        self told collect: [:each |
+          {stage, attempt, answer} := each
+          again := (self.attempts at: stage ifAbsent: [0]) > attempt
+          BlueprintPrompt earlier: answer at: stage redone: again
+        ]
+      ]
     looks := isWork ifTrue: [self looksBack] ifFalse: [#()]
     wanted := kind =:= #text ifTrue: [BlueprintPrompt wantedOf: s] ifFalse: [#()]
     // A worker who lists them has them in what it hands over.
@@ -2402,7 +2431,7 @@ typed Value subclass: BlueprintWalk
     OpenGate new: #{
       #stage => s name,
       #gate => ResultReview gate,
-      #prompt => self outcome disagreement,
+      #prompt => self outcome resultQuestion,
       #reason => nil,
       #aboutResult => true
     }
@@ -2434,7 +2463,8 @@ typed Value subclass: BlueprintWalk
     ]
     outputs :: Dictionary := #{"text" => text}
     verdict isNil ifFalse: [outputs := outputs at: "verdict" put: verdict]
-    said isNil ifFalse: [outputs := outputs merge: (self pointsIn: said)]
+    said isNil
+      ifFalse: [outputs := outputs merge: (self pointsIn: said) |> merge: (self intentIn: said)]
     threads := self threadsSaid: said in: text
     threads isEmpty ifFalse: [outputs := outputs at: "threads" put: threads]
     CompleteStage stage: s name outputs: outputs
@@ -2448,6 +2478,17 @@ typed Value subclass: BlueprintWalk
         _ -> #()
       ]
     ]
+
+  /// The same about what was asked for, with the issues whose text has changed meanwhile.
+  intentIn: said :: StageClaim -> Dictionary =>
+    (self intent isAsked and: [said isStuck not]) ifFalse: [^#{}]
+    #{
+      "intent" => #{
+        "wants" => said wants,
+        "drift" => (said drift collect: [:e :: Drift | e asRecord]),
+        "changed" => self intent changed
+      }
+    }
 
   /// What the claim of an agent says about the points of the task, as `StageCompleted` has it.
   pointsIn: said :: StageClaim -> Dictionary =>
@@ -3253,18 +3294,25 @@ typed Value subclass: BlueprintWalk
     (self.place =:= #asking and: [asked notNil])
       ifTrue: [^(asked openedIn: self stageName) withNo: (self answerEnds endOfResult: "declined")]
     self.place =:= #judging ifTrue: [
-      asWorker := ResultReview asWorker: self outcome isReview
+      isIntent := self review isAboutIntent
+      asWorker := isIntent
+        ifTrue: [ResultReview leave]
+        ifFalse: [ResultReview asWorker: self outcome isReview]
+      who := self outcome isReview ifTrue: ["reviewer"] ifFalse: ["worker"]
       said := self outcome verdictSaid
       end := said isNil ifTrue: [#no] ifFalse: [self answerEnds endOfResult: said name]
       ^OpenedGate new: #{
         #stage => self stageName,
         #name => ResultReview gate,
         #ends => (end =:= #no ifTrue: [#{}] ifFalse: [#{} at: asWorker put: end]),
-        #prompt => self outcome disagreement,
-        #outputs => "one of the two answers, or in your own words what the {self outcome isReview ifTrue: ["reviewer"] ifFalse: ["worker"]} has to do",
+        #prompt => self outcome resultQuestion,
+        #outputs => (isIntent
+          ifTrue: ["the answer, or in your own words what is right"]
+          ifFalse: ["one of the two answers, or in your own words what the {who} has to do"]
+        ),
         #reason => self.gateReason,
         #event => self.gateEvent,
-        #answers => #(asWorker, ResultReview asForeman)
+        #answers => (isIntent ifTrue: [#(asWorker)] ifFalse: [#(asWorker, ResultReview asForeman)])
       }
     ]
     self.place =:= #replying ifTrue: [
@@ -3475,7 +3523,13 @@ typed Value subclass: BlueprintWalk
     failed := self brokenAt =:= s name ifTrue: [self broken] ifFalse: [#()]
     // One who answers them, or says which of them a plan leaves, has them in the form.
     points := (self pointsFormFor: s) isNil ifTrue: [self pointFacts] ifFalse: [#()]
-    all ++ points ++ self issueFacts ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name))
+    // Whoever compares the work with what was asked for reads that first.
+    compares := s name =:= self stageName and: [self intent isAsked]
+    asked := compares
+      ifTrue: [#(self intent heading) ++ self issueFacts ++ self intent view]
+      ifFalse: [#(self intent rightView)]
+    issues := compares ifTrue: [#()] ifFalse: [self issueFacts]
+    asked ++ all ++ points ++ issues ++ (self arrivalAt: s name) ++ (self failureFacts: #(s name))
       ++ (self reviewFacts: s name) ++ self pullFacts
       ++ (failed collect: [:c :: CheckResult | BlueprintPrompt broken: c])
       ++ (BlueprintPrompt instructions: self talk instructions)
@@ -3503,14 +3557,31 @@ typed Value subclass: BlueprintWalk
   /// What GitLab Duo gets for the stage that is under way: the stage's own prompt and the plan that
   /// a person has approved last, whole, with the mark by which its session is found. Nothing else
   /// that somebody has written goes in, as it can run commands on GitLab. Nil without a yes.
-  duoGoal: mark :: String -> String | Nil =>
+  duoGoal: mark :: String in: project :: String -> String | Nil =>
     before := self duoPull
     plan := self planNow
     plan isNil ifTrue: [^nil]
-    goal := BlueprintPrompt duo: (self stageAt: self stageName) plan: plan mark: mark
+    goal := BlueprintPrompt
+      duo: (self stageAt: self stageName)
+      plan: plan
+      mark: mark
+      item: (self itemIn: project)
+      closes: self writes closes
     before match: [
       p :: PushedPull -> BlueprintPrompt duoNew: goal after: self duoFindings in: p;
       _ -> goal
+    ]
+
+  /// The number of the work item that the task is about if `project` has it, or 0. With several
+  /// nobody knows which of them the session is for.
+  itemIn: project :: String -> Integer =>
+    (self items select: [:name :: String | ItemWrites isItem: name]) match: [
+      #(name) -> (HostItem named: name) match: [
+        item :: HostItem ->
+          item repository lowercase =:= project lowercase ifTrue: [item number] ifFalse: [0];
+        _ -> 0
+      ];
+      _ -> 0
     ]
 
   /// The merge request that GitLab Duo has made for the task, or nil.

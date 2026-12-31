@@ -215,11 +215,11 @@ task needs you. If one stage of an agent has results, each stage that the same t
 - **`add-comment`** writes what the stage hands on as a comment, with your answers. A new one replaces the old. An earlier stage has to
   have a way with one of the other two, as its proposal says which issue the task is about.
 
-This works for issues in Linear and for work items on GitLab. On GitLab `add-comment` does nothing, as Willow
-saves an approved plan there [without it](../README.md#what-willow-writes-to-work-items).
+This works for issues in Linear and on GitHub, and for work items on GitLab. On GitHub and GitLab `add-comment` does nothing, as Willow
+can save an approved plan there without it: on [GitHub](../README.md#a-task-about-an-issue-on-github) with `plan: true`, on [GitLab](../README.md#what-willow-writes-to-work-items) unless you turn it off.
 
 Willow does this itself, as a short stage such as `plan-issue` on the task's page. If the issue can't be changed, that page says so, and the task goes on. It needs the
-same [permission](../README.md#writing-to-the-tasks-issue) as a stage that writes to the issue, or `update: true` for [a project on GitLab](../README.md#what-willow-writes-to-work-items). No agent can be named `willow` then.
+same [permission](../README.md#writing-to-the-tasks-issue) as a stage that writes to the issue, or `update: true` for [a repository on GitHub](../README.md#a-task-about-an-issue-on-github) or [a project on GitLab](../README.md#what-willow-writes-to-work-items). No agent can be named `willow` then.
 To have the status follow the stages, use [`status`](#the-status-of-the-issue-by-stage).
 
 ### The status of the issue by stage
@@ -237,8 +237,9 @@ has a part in it.
       x-willow: {status: In review}
 ```
 
-- **The names** are those of your Linear team or GitLab project. Upper and lower case don't matter. On GitLab it is the name of a label if
+- **The names** are those of your Linear team, GitLab project or GitHub repository. Upper and lower case don't matter. On GitLab it is the name of a label if
   [labels stand for the status](../README.md#what-willow-writes-to-work-items), such as `"status::doing"`.
+  On GitHub they are *Draft*, *Backlog*, *Todo*, *In progress* and *In review*, or [labels](../README.md#a-task-about-an-issue-on-github) where the repository has no status.
 - **If the work goes back**, from `verify` to `build`, the issue is *In progress* again.
 - **A stage without `status`** leaves the status as it is. A part without one has that of the stage around it. A skipped stage sets nothing.
 - **If somebody changes the status** while the task runs, or closes the issue, Willow leaves it alone for the rest of the task. The task's page says so.
@@ -249,7 +250,7 @@ has a part in it.
 - **Which issue it is:** the one that a stage with `updateIssue` names. Until then, or without such a stage, it is the one in the text of the task:
   - Without `updateIssue`, if the text names only one.
   - With `updateIssue`, if the first line is only the name or address, such as `ENG-7` or *Work on ENG-7.*
-- **A task without an issue** has no status to set. If Willow creates a work item for it, that gets the status at once.
+- **A task without an issue** has no status to set. If Willow creates one for it, that gets the status at once.
 - **Several tasks about one issue:** once a second task sets the status, the first one leaves it alone. If one of them is
   cancelled and its status is still there, the issue gets the earlier status back, although the other task goes on.
 
@@ -259,7 +260,7 @@ With `status` on any stage, Willow no longer asks an agent for a status at `upda
 A task keeps the stages that it began with. So a `status` that you add counts for tasks that start afterwards.
 
 Linear can't be told to change a status only if it is still the same. Willow looks right before it writes. If somebody moves the card in that moment, Willow's status
-replaces theirs. The same holds for labels on GitLab.
+replaces theirs. The same holds for labels on GitLab, and for GitHub.
 
 ### Checking the issue
 
@@ -583,6 +584,29 @@ stage a way leaves out.
 - **What was skipped is recorded** in the full log before the task goes on: which stage, by which condition, the labels, the limits, and who decided. The task's page shows the stage as *skipped*, with the
   reason, and `willow status <task>` says it too. Each push adds the size that Willow measured.
 - **If one of the ways has `updateIssue`,** the others with the same result need the same one.
+
+## The change compared with the issue
+
+The task, the plan, the code and its tests can all agree with each other and still not be what the issue asks for. So the first stage with `checkAs: findings` that sees a commit compares it with
+the issue. You don't have to turn that on, and it holds without a plan too:
+
+1. Its prompt begins with the issue in its own words, with the comments that count, and then what people decided since then, by number: answers, instructions, and why they sent the task back. The task
+   and the plan come after that. Without an issue, the text of the task takes its place.
+2. The agent first says in one or two sentences what is asked for. Then it names each difference: the two that differ (issue, task, plan or change), the sentence that asks for it, and what was made of it.
+   Something that nobody asked for is a difference too.
+3. The foreman checks both.
+
+| The difference | What happens |
+|---|---|
+| **The change is wrong** | It counts as something to fix, so the task goes where the result with `returnsFindings` leads. |
+| **The task or the plan is wrong, and the change follows it** | Willow asks you. *Leave it as it is* counts as decided. If you say what is right, the work goes back to be fixed, and your words count more than the task and the plan. |
+| **A person decided it so** | Nothing. The full log says which decision. A plain *yes* is not enough, as it doesn't say to what. |
+| **The issue has changed since the task began** | Willow asks you whether the new text counts, as anybody may have written it. |
+
+- **A later stage** such as `try` isn't asked again about the same commits. It is, if a person has said something since, or if the issue has another text.
+- **If the issue has changed,** the agent gets its text of now, and the full log names the issue.
+- **To turn it off,** write `sameIntent: false` in the `x-willow` of that stage. If you turn it off at one of two reviews, the other one makes the comparison.
+- **A task that has started already** keeps the way that it began with.
 
 ## Each point of the task, with evidence
 
