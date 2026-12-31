@@ -388,7 +388,9 @@ A stage can have several entries with `waitFor`, each with its own `otherwise` a
 
 - **The order** is that of the file. An entry is looked at once those before it are right, so here nobody is asked for an approval before the
   review is through. After each push it begins with the first one again.
-- **What is missing** is on the task's page and in `willow status`. A missing approval shows with its number, such as *1 of 2 approvals are there*, and the task needs you.
+- **What is missing** is on the task's page and in `willow status`. A missing approval shows with its number, such as *1 of 2 approvals are there*. The task waits for
+  others then, so the inbox only notes it, *Task 12 waits for 1 approval of its merge request on GitLab*, and your phone gets no message. It needs you only if
+  GitLab says that the person whose token Willow uses may approve.
   On GitLab it also says which rule wants it and who can give it, and if the person whose token Willow uses can't.
 - **Approvals are counted by the host,** by its own rules: who may approve, and whether a push takes an approval away. The author often may not. On GitHub the
   number is only shown if a ruleset has it; with the older branch protection it says *an approval is missing*. These are not the

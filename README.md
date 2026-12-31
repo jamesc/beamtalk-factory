@@ -3488,7 +3488,7 @@ A task with a [token limit](#a-token-limit-for-a-task) has `budget`, else that i
 `incomplete`, all of it as `text`, whether the task has stopped for it (`held`), and what the tokens went to, as lines, in `byStage` and `byRound`.
 In the inbox, `notes` has a line for each task that is near its token limit and still continues, and one for the token limit for all tasks if that is near. Used up, that is an item.
 
-A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, `pullLooked`, when the service looked at it last, and `pullNext`, when it does again. If only you can do what is left there, `pullTurn` has `what` that is and `places`, a list with the address of each open review comment. Else they are null.
+A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, `pullLooked`, when the service looked at it last, and `pullNext`, when it does again. If only you can do what is left there, `pullTurn` has `what` that is and `places`, a list with the address of each open review comment. If somebody else has to approve it, `othersTurn` has the same. Else they are null.
 
 `exits` has the exit checks of the stage that an open task is in, in their order. Each has `by`, who looks, `what` has to be so, and `state`: `passed`, `now` if it runs or is waited for, `failed`, or `ahead`.
 

@@ -123,6 +123,7 @@ them, so that you find one from the other.
 | Stuck | it can't go on by itself | `held` |
 | Paused | you asked for it | `held`, with `stop` as `reached` |
 | Open review comments | an agent got the review comments of its pull request, and only you can resolve them on GitHub. The task then continues automatically | `waiting`, with `pullTurn` |
+| Waiting for your approval | GitLab says that you may approve its merge request. With an approval that others have to give the task is *Waiting*, and the inbox notes *Task 12 waits for 1 approval of its merge request on GitLab* | `waiting`, with `pullTurn`; with `othersTurn` if it is for others |
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it, in *Details* *Working on build: code*; *In progress* for the group | an agent or a check is running | `running` |
 | Waiting, and why | *Waiting for the pipeline of !41, for 3 min*, *Waiting for Duo's review of !41*, *Waiting for 1 approval of !41 on GitLab*, *Waiting for a free place: 1 other task runs*, *Waiting for another check*, *Goes on in 3 h: token limit* | `waiting`, `queued` |
