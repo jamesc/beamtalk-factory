@@ -1,0 +1,73 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabPlan — the field for an agent's plan that a work item on GitLab can have. It is there
+/// since GitLab 19.0, only with some licenses, and GitLab calls it an experiment. So whoever uses
+/// it has to do without as well.
+///
+/// GitLab reaches it only by GraphQL.
+typed Value subclass: GitLabPlan
+  field: lab :: GitLab
+  /// The project, with all of its groups, and the number of the work item in it.
+  field: path :: String
+  field: number :: Integer
+  field: token :: String
+
+  class question -> String =>
+    "query($path: ID!, $iid: String!) \{ namespace(fullPath: $path) \{ workItem(iid: $iid) \{ id features \{ agentPlan \{ content } } } } }"
+
+  class order -> String =>
+    "mutation($id: WorkItemID!, $text: String!) \{ workItemUpdate(input: \{ id: $id, agentPlanWidget: \{ content: $text } }) \{ errors workItem \{ features \{ agentPlan \{ content } } } } }"
+
+  graph -> ForgeApi => ForgeApi gitLab: "{self.lab url}/api"
+
+  /// The id by which GraphQL knows the work item, and the plan, which can be "". Nil if there is no
+  /// such field, or the token can't see it. An error is that GitLab can't be asked now.
+  read -> Result(Tuple(String, String) | Nil, Exception) =>
+    asked := self graph
+      query: GitLabPlan question
+      with: #{"path" => self.path, "iid" => self.number asString}
+      token: self.token
+    asked match: [
+      Result ok: data -> [
+        item := ForgeJson at: #("namespace", "workItem") in: data
+        plan := ForgeJson at: #("features", "agentPlan") in: item
+        id := ForgeJson text: "id" in: item
+        Result ok: ((plan isNil or: [id isEmpty])
+          ifTrue: [nil]
+          ifFalse: [{id, ForgeJson text: "content" in: plan}]
+        )
+      ] value;
+      // Such as one that says that it knows no field with this name.
+      Result error: e ->
+        e kind =:= #argument_error ifTrue: [Result ok: nil] ifFalse: [Result error: e]
+    ]
+
+  /// Why GitLab hasn't taken `text` as the plan of `id`, or nil if it has. It says nothing of its
+  /// own if the token's user may not change the work item, so what it has afterwards is looked at.
+  write: text :: String to: id :: String -> Result(String | Nil, Exception) =>
+    asked := self graph
+      query: GitLabPlan order
+      with: #{"id" => id, "text" => text}
+      token: self.token
+    asked match: [
+      Result ok: data -> [
+        done := ForgeJson at: #("workItemUpdate") in: data
+        errors := ForgeJson listAt: #("errors") in: done
+        now := ForgeJson
+          text: "content"
+          in: (ForgeJson at: #("workItem", "features", "agentPlan") in: done)
+        Result ok: (errors isNotEmpty
+          ifTrue: [("{errors first}" replaceAll: self.token with: "***") take: 300]
+          ifFalse: [
+            (ItemPlan hashOf: now) =:= (ItemPlan hashOf: text)
+              ifTrue: [nil]
+              ifFalse: ["the token's user may not change it there"]
+          ]
+        )
+      ] value;
+      Result error: e ->
+        e kind =:= #argument_error
+          ifTrue: [Result ok: (e hint ifNil: [e message])]
+          ifFalse: [Result error: e]
+    ]
