@@ -2648,7 +2648,7 @@ Without them, `create`, `plan` and `close` are `true`, and `update` is `false`. 
 whether the token can read and write there.
 
 - **The token** of `push` is enough, if its user has the role Planner or a higher one (before GitLab 17.7: Reporter). To write, it needs the scope `api`. If `create` and `plan` are
-  `false` and `update` isn't there, one that only reads will do: with the scope `read_api`, if it can see the project's work items and members.
+  `false` and `update` isn't there, one that only reads will do: with the scope `read_api`, if it can see the project's work items and members. Closing after a merge request of GitLab Duo needs `api` too.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Comments count** if their author has the role Developer or a higher one in the project. Others are left out, as are those of bots that `bots` of the
   project under `push` doesn't list, and imported ones. If the title or the description is by somebody else, or may have been changed by them, agents are told
@@ -2673,6 +2673,7 @@ whether the token can read and write there.
 - **A plan of somebody else stays**, as does one of the task that somebody has changed. The new plan is then in a comment, and the page of the task says so. Agents get a plan that is there already as text to look at.
 - **The merge closes the work item**: a new merge request says `Closes group/project#58`, if the task is about one work item alone. You see the line before the push. GitLab does it when the
   merge request goes to the default branch, unless the project has turned that off. A merge request that isn't merged leaves the work item open.
+- **If GitLab Duo wrote the code**, the merge request isn't Willow's. So Willow closes the work item itself when it sees the merge, by the same rules. The token of the entry has to be allowed to write for that. The task has to be still open then, and started with this version or a later one.
 - **Never in the texts:** keys that the service knows, paths of its machine, and lines that GitLab would run as commands.
 - **If GitLab refuses or can't be reached**, the task goes on without, and its page says what is missing.
 
