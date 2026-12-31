@@ -1521,7 +1521,7 @@ says so and goes on.
   has the commit and the target branch of that question. `GitHubMerge` and `GitLabMerge` look first and then order, so a repeated order does nothing. The stage ends with
   `merge` in its outputs, `merged` or `not-merged`. With `withoutApproval` in the permissions and no approval in the blueprint between push and merge (`MergeTrust`), no yes
   is needed if `UnaskedMerge` finds everything right for that commit: it looks at the pull request with all conditions, at the review (`ReviewedCommits`, computed by the walk), at the
-  files under `askFor` as the host has them, and at the main branch (`CodeForge mainNow:`). Else it asks, as it does if a review on the host is expected. Right before each order the job asks the task (`Task mayMerge:on:`), which says no if a
+  files under `askFor` as the host has them, and at the main branch (`CodeForge mainNow:`). Else it asks, as it does if an expected review on the host isn't there. With `reviewCheck` in the permissions a required check of GitHub Actions can be that review (`CodeForge reviewCheck:at:of:into:token:`). Right before each order the job asks the task (`Task mayMerge:on:`), which says no if a
   person wants it to stop, and writes `MergeDecided` first if there was no yes. What could go wrong is in [docs/merging.md](docs/merging.md).
 - *Whose words reach an agent.* Those of people who may write to the repository, which the host is asked for each
   author, and of bots in the operator's `bots`. All else neither reaches an agent nor blocks; the status counts it. What

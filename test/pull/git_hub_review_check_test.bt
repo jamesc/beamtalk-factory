@@ -1,0 +1,180 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// When a required check on GitHub counts as the review of a commit.
+GitHubServerCase subclass: GitHubReviewCheckTest
+
+  table => #factoryGitHubReviewCheckSeen
+
+  run: id is: conclusion =>
+    (self run: "Review" result: conclusion) at: "id" put: id
+
+  runsAt => "GET /repos/acme/app/commits/c1/check-runs?per_page=100&page=1"
+
+  pages: runs =>
+    checks := #{"required_status_checks" => #{"contexts" => #("Review", "ci")}}
+    #{
+      "GET /repos/acme/app/branches/main" => #{"name" => "main", "protection" => checks},
+      "GET /repos/acme/app/rules/branches/main?per_page=100&page=1" => #(),
+      "POST /graphql" => (self moves: #() pulls: #(#{"number" => 7, "headRefOid" => "c1"})),
+      (self runsAt) => #{"check_runs" => runs},
+      "GET /repos/acme/app/actions/jobs/1" => self job,
+      "GET /repos/acme/app/actions/jobs/2" => self job,
+      "GET /repos/acme/app/actions/runs/5" => self flow
+    }
+
+  job => #{"name" => "Review", "head_sha" => "c1", "run_id" => 5}
+
+  flow =>
+    #{
+      "event" => "pull_request",
+      "head_branch" => "factory/t",
+      "head_repository" => #{"full_name" => "acme/app"}
+    }
+
+  moves: moves pulls: pulls =>
+    #{
+      "data" => #{
+        "repository" => #{
+          "pullRequest" => #{
+            "timelineItems" => #{"nodes" => moves},
+            "headRefName" => "factory/t",
+            "headRepository" => #{"nameWithOwner" => "acme/app"}
+          },
+          "pullRequests" => #{"nodes" => pulls}
+        }
+      }
+    }
+
+  resultWith: pages =>
+    {result, _} := self
+      with: pages
+      ask: [:hub |
+        hub reviewCheck: "Review" at: self class url of: "c1" into: "main" token: self class token
+      ]
+    result
+
+  stateWith: pages => (self assertOk: (self resultWith: pages)) state
+
+  testOnlyASuccessCounts =>
+    #(
+      {"success", #passed},
+      {"skipped", #leftOut},
+      {"neutral", #leftOut},
+      {"failure", #failed},
+      {"cancelled", #failed},
+      {"timed_out", #failed},
+      {"action_required", #failed},
+      {"something new", #failed},
+      {nil, #running}
+    )
+      do: [:row |
+        {conclusion, state} := row
+        self assert: (self stateWith: (self pages: #(self run: 1 is: conclusion))) equals: state
+      ]
+    self assert: (self stateWith: (self pages: #())) equals: #missing
+
+  /// In whatever order GitHub lists them. A draft's run is skipped, and the next one may be queued.
+  testTheNewestRunCountsAndNoneMayRun =>
+    #(
+      {"success", "skipped", #leftOut},
+      {"skipped", "success", #passed},
+      {"failure", "success", #passed},
+      {"success", "failure", #failed},
+      {"skipped", nil, #running},
+      {"success", nil, #running},
+      {nil, "success", #running}
+    )
+      do: [:row |
+        {old, new, state} := row
+        runs := #(self run: 1 is: old, self run: 2 is: new)
+        self assert: (self stateWith: (self pages: runs)) equals: state
+        self assert: (self stateWith: (self pages: runs reversed)) equals: state
+      ]
+
+  testOnlyGitHubActionsCounts =>
+    other := (self run: 2 is: "success") at: "app" put: #{"slug" => "helper"}
+    self
+      assert: (self stateWith: (self pages: #(other)))
+      equals: #foreign
+    self
+      assert: (self stateWith: (self pages: #(self run: 1 is: "success", other)))
+      equals: #foreign
+    named := (self run: 1 is: "success") at: "name" put: "Review "
+    self assert: (self stateWith: (self pages: #(named))) equals: #missing
+
+  /// Any program with `checks: write` can add a check, which is no job then. And a workflow of
+  /// another branch can say what it likes.
+  testItHasToBeAJobForThisPullRequest =>
+    good := self pages: #(self run: 1 is: "success")
+    self assert: (self stateWith: good) equals: #passed
+    job := "GET /repos/acme/app/actions/jobs/1"
+    flow := "GET /repos/acme/app/actions/runs/5"
+    #(
+      good removeKey: job,
+      good removeKey: flow,
+      good at: job put: (self job at: "name" put: "ci"),
+      good at: job put: (self job at: "head_sha" put: "c0"),
+      good at: flow put: (self flow at: "event" put: "push"),
+      good at: flow put: (self flow at: "head_branch" put: "other"),
+      good at: flow put: (self flow at: "head_repository" put: #{"full_name" => "eve/app"}),
+      good at: flow put: #{"event" => "pull_request"}
+    )
+      do: [:pages | self assert: (self stateWith: pages) equals: #foreign]
+    refused := good at: job put: {403, #(), #{"message" => "no"}}
+    self assert: (self resultWith: refused) isError
+
+  testGitHubHasToRequireIt =>
+    good := self pages: #(self run: 1 is: "success")
+    free := good
+      at: "GET /repos/acme/app/branches/main"
+      put: #{"name" => "main", "protection" => #{"enabled" => false}}
+    self assert: (self stateWith: free) equals: #notRequired
+    rule := #{
+      "type" => "required_status_checks",
+      "parameters" => #{"required_status_checks" => #(#{"context" => "Review"})}
+    }
+    ruled := free at: "GET /repos/acme/app/rules/branches/main?per_page=100&page=1" put: #(rule)
+    self assert: (self stateWith: ruled) equals: #passed
+
+  /// A run belongs to a commit, so it may be about other changes.
+  testTheRunMayBeForAnotherPullRequest =>
+    good := self pages: #(self run: 1 is: "success")
+    own := #{"number" => 7, "headRefOid" => "c1"}
+    state := [:moves :pulls |
+      self stateWith: (good at: "POST /graphql" put: (self moves: moves pulls: pulls))
+    ]
+    self
+      assert: (state value: #() value: #(#{"number" => 8, "headRefOid" => "c1"}, own))
+      equals: #shared
+    self
+      assert: (state value: #() value: #(#{"number" => 8, "headRefOid" => "c2"}, own))
+      equals: #passed
+    self
+      assert: (state value: #(#{"__typename" => "BaseRefChangedEvent"}) value: #(own))
+      equals: #moved
+    self assert: (self resultWith: (good at: "POST /graphql" put: #{"data" => #{}})) isError
+
+  /// A fine-grained token can't read check runs.
+  testTheJobsOfActionsDoToo =>
+    no := {403, #(), #{"message" => "Resource not accessible by personal access token"}}
+    with := [:jobs |
+      (self pages: #()) at: self runsAt put: no
+        |> at: "GET /repos/acme/app/actions/runs?per_page=100&page=1"
+           put: #{"workflow_runs" => #(#{"id" => 5, "status" => "completed"})}
+        |> at: "GET /repos/acme/app/actions/runs/5/jobs?per_page=100&page=1" put: #{"jobs" => jobs}
+    ]
+    job := [:id :conclusion | (self run: id is: conclusion) removeKey: "app"]
+    old := job value: 1 value: "skipped"
+    self
+      assert: (self stateWith: (with value: #(old)))
+      equals: #leftOut
+    self
+      assert: (self stateWith: (with value: #(old, job value: 2 value: "success")))
+      equals: #passed
+    self
+      assert: (self stateWith: (with value: #(old, job value: 2 value: nil)))
+      equals: #running
+    // If neither can be read, a person is asked.
+    refused := self resultWith: ((self pages: #()) at: self runsAt put: no)
+    self assert: refused error kind equals: #argument_error
