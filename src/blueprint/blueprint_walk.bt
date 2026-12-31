@@ -234,6 +234,9 @@ typed Value subclass: BlueprintWalk
   field: tests :: TouchedTests = TouchedTests new
   /// What the pipeline of the last push has said of each job, see `PipelineWords`.
   field: jobs :: List(Dictionary(String, JsonValue)) = #()
+  /// Whether the service has merged the target branch in right before the merge. Then `jobs` and
+  /// `tests` know nothing of the commit that would be merged.
+  field: isJobless :: Boolean = false
   /// How it stands with the result of the stage that is under way.
   field: review :: ResultReview = ResultReview new
   /// By stage, what was checked out when the foreman looked at it last: a commit for each clone.
@@ -329,10 +332,21 @@ typed Value subclass: BlueprintWalk
         self isAtMain
           ifTrue: [self withMain: (self main awaited: event timestamp)]
           ifFalse: [self pullAwaited: event timestamp];
-      #PullRequestUpdated -> self mayAwaitPull
+      // Without a command it came right before the merge.
+      #PullRequestUpdated -> (self mayAwaitPull
+        or: [self place =:= #working and: [(d at: "run") =:= ""]]
+      )
         ifTrue: [
           isOwn := (self commitOf: "{d at: "pullRequest"}") =:= (d at: "head" ifAbsent: [nil])
-          self withPull: (self pull
+          // No wait comes after it that would look at the jobs of the new commit.
+          here := (d at: "run") =:= ""
+            ifTrue: [
+              self withIsJobless: true
+                |> withJobs: #()
+                |> withTests: (self tests pushed: "{d at: "commit"}" to: "{d at: "pullRequest"}")
+            ]
+            ifFalse: [self]
+          here withPull: (self pull
             updated: (d at: "pullRequest")
             to: (d at: "commit")
             at: event timestamp
@@ -543,7 +557,9 @@ typed Value subclass: BlueprintWalk
     // Without the review that it names it must not go on, so without a way back a person is asked.
     isStuck := next sendsBack
       and: [check notNil and: [self isHeldBy: (self entryOf: verdict in: check)]]
-    here := verdict result =:= #green ifTrue: [self withJobs: verdict jobs] ifFalse: [self]
+    here := verdict result =:= #green
+      ifTrue: [self withJobs: verdict jobs |> withIsJobless: false]
+      ifFalse: [self]
     here withPull: (isStuck ifTrue: [next withIsOver: false |> withIsBlocked: true] ifFalse: [next])
 
   /// What a person reads that comes next if `entry` is not right.
@@ -829,6 +845,8 @@ typed Value subclass: BlueprintWalk
   /// Why a person has to be asked before the merge, by what the service knows of the tests, the
   /// jobs and the points of the task, or "".
   openProblem -> String =>
+    unseen := self unseenJobs
+    unseen isEmpty ifFalse: [^unseen]
     tests := self tests problemIn: self changedFiles jobs: self jobs
     tests isEmpty ifFalse: [^tests]
     self keepsJobs ifFalse: [^""]
@@ -836,11 +854,16 @@ typed Value subclass: BlueprintWalk
     jobs isEmpty ifFalse: [^jobs]
     self asksPoints ifTrue: [self pointsNow mergeProblem] ifFalse: [""]
 
+  unseenJobs -> String =>
+    (self isJobless and: [self keepsJobs]) ifFalse: [^""]
+    "Willow has merged the target branch into it since the last look at its jobs and tests, so it isn't known which of them have run and passed on this commit"
+
   keepsJobs -> Boolean => self asksPoints or: [self tests isAsked]
 
   /// The same for a person who decides about the merge, with what is well.
   openText -> String =>
     parts := #(
+      self unseenJobs,
       self tests problemIn: self changedFiles jobs: self jobs,
       self keepsJobs ifTrue: [PipelineWords textOf: self jobs] ifFalse: [""],
       self asksPoints ifTrue: [self pointsNow questionText] ifFalse: [""]
@@ -907,6 +930,7 @@ typed Value subclass: BlueprintWalk
       |> withPull: pull
       |> withTests: tests
       |> withJobs: (pushed ifTrue: [#()] ifFalse: [self jobs])
+      |> withIsJobless: (self isJobless and: [pushed not])
       |> withHasOthers: (self hasOthers or: [self foundOthers: outputs])
       |> withComment: written
       |> withReturned: returned
