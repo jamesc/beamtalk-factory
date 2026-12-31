@@ -105,6 +105,16 @@ def check_images(factory, base):
           (done.returncode, done.stdout, done.stderr))
 
 
+def held_by_a_file(base):
+    """Lets no agent end its turn while the file whose path it answers is there."""
+    hold = base + "/hold"
+    agent = read(base + "/bin/claude")
+    held = agent.replace("\npause() {", f"\npause() {{ while [ -e '{hold}' ] && kill -0 $PPID; do sleep 0.2; done;")
+    assert held != agent
+    write(base + "/bin/claude", held)
+    return hold
+
+
 def check_all(factory, service, base):
     check_images(factory, base)
     code, out, err = factory("status")
@@ -135,9 +145,16 @@ def check_all(factory, service, base):
     watch = subprocess.Popen([factory.path, "watch"], cwd=service.copy, stdin=subprocess.DEVNULL,
                              stdout=told, stderr=subprocess.STDOUT, start_new_session=True)
     time.sleep(4)
+    # `watch` asks once a second which tasks are open, so one that is over sooner could be missed.
+    hold = held_by_a_file(base)
+    write(hold, "")
     code, answer = factory.json("start", "say hello")
     check("start answers the id", code == 0 and "id" in answer and "definition" in answer, (code, answer))
     started = answer.get("id", "none")
+    end = time.time() + 20
+    while "  is new: say hello" not in read(told.name) and time.time() < end:
+        time.sleep(0.2)
+    os.remove(hold)
     code, out, err = factory("watch", started)
     check("watch of a task ends with it", code == 0 and is_done(out), (code, out, err))
     name = str(service.events(started)[0]["data"].get("number", "none"))
@@ -356,12 +373,7 @@ class MissionCheck:
         self.service = service
         self.plan = base + "/plan.yaml"
         self.pid = None
-        # While this file is there no agent ends its turn.
-        self.hold = base + "/hold"
-        agent = read(base + "/bin/claude")
-        held = agent.replace("\npause() {", f"\npause() {{ while [ -e '{self.hold}' ] && kill -0 $PPID; do sleep 0.2; done;")
-        assert held != agent
-        write(base + "/bin/claude", held)
+        self.hold = held_by_a_file(base)
 
     def restart(self):
         try:
