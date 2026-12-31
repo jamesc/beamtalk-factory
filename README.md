@@ -2198,7 +2198,8 @@ push:
   GitHub may not tell an administrator what is missing.
 - **On GitLab** the role of the token has to be one that the protected branch lets merge, under Settings, Repository, Protected branches. By default that is Maintainer,
   while a push needs only Developer. Whether commits are rebased is a setting of the project there. `method: rebase` works only if the project has that.
-- **`willow check`** says whether the token may merge, before a task gets that far.
+- **`willow check`** says whether the token may merge, before a task gets that far. For each repository with `merge` it also says whether Willow can merge there [without your yes](#without-your-yes), and if not, why: such as
+  the stage of the definition that has the approval.
 
 - **If main has moved on** by the time of the merge, and GitHub or GitLab wants an up-to-date branch: with `updateBranch: true` Willow merges the main branch into the pull request and pushes that,
   if git can do it without a conflict. The checks run again, and if you had said yes, Willow asks you anew, as your yes was for the commit before. It does so up to three times.
@@ -2211,10 +2212,10 @@ push:
   On a train GitLab decides about two things: the message of the commit, and with *Delete source branch* in the merge request whether the branch is deleted. `deleteBranch` doesn't count there.
   Once the merge request is on the train, only GitLab's rules hold it back. To stop it then, take it off on GitLab: `willow stop` and `willow cancel` don't do that.
 
-**Without your yes.** With `withoutApproval: true` Willow also merges if nobody has said yes. The definition has to want that too: no stage from the push to the
+<a id="without-your-yes"></a>**Without your yes.** With `withoutApproval: true` Willow also merges if nobody has said yes. The definition has to want that too: no stage from the push to the
 merge has an [approval](docs/definition.md#approvals). An approval of the plan doesn't matter here. Leave the line out, and Willow asks before each merge, whatever a definition says.
 
-Willow merges only if all of this holds for the very commit, and asks you otherwise, with the reason:
+Willow merges only if all of this holds for the very commit, and asks you otherwise. The question, *What happened* and the log then say why: *You are asked because …*.
 
 - **The pull request:** its checks have passed and at least one has really run, its reviews are over, no thread is open, there is no conflict, and nothing is missing that GitHub or GitLab wants.
 - **The review by an agent:** at least one stage with `checkAs: findings` has looked at this commit, found nothing to fix, and the foreman accepted that.
