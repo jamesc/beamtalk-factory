@@ -1,0 +1,173 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// MergeMatters — what people and bots have said about a pull request, as far as it matters to
+/// whoever is asked to merge it: the open review comments, who asks for changes, and who has
+/// approved. A yes counts only for what was known when it was given.
+///
+/// Only those count who may write to the repository, and the bots of the operator's list. So nobody
+/// else can have a person asked again and again.
+///
+/// It is kept as a list of short texts, one for each such thing: `changes <login> <review>`,
+/// `good <login>`, `thread <id> <what people wrote there>`. What a bot adds to a thread that is
+/// known to be open is nothing new, as it often answers whatever anybody writes. `reviews` says
+/// that the approvals are known at all, `unread` that the comments can't be read, `cut <id>` that a
+/// thread has more comments than the service gets, and `many <n>` that there are more threads than
+/// it keeps. They are only compared, and never shown.
+///
+/// ## Examples
+/// ```beamtalk
+/// MergeMatters newsIn: #("changes ann") since: #() // => "ann asks for changes"
+/// MergeMatters newsIn: #("changes ann") since: #("changes ann") // => ""
+/// ```
+typed Object subclass: MergeMatters
+
+  /// More than that is a pull request that nobody merges by a button.
+  class most -> Integer => 500
+
+  /// `talk` has only what counts, and `cutOff` the threads that aren't whole. `reviews` is nil if
+  /// they can't be read.
+  class of: talk :: PullTalk
+      cutOff: cutOff :: List(PullThread)
+      reviews: reviews :: List(HostReview) | Nil
+      isHeard: isHeard :: Block -> List(String) =>
+    changes := talk reviews
+      collect: [:r :: PullComment | "changes {self nameOf: r author} {self nameOf: r id}"]
+    good := reviews match: [
+      all :: List -> [
+        approving := all select: [:r :: HostReview | r isGood]
+        counted := approving select: [:r :: HostReview | isHeard value: r author]
+        #("reviews") ++ (counted collect: [:r :: HostReview | "good {self nameOf: r author}"])
+      ] value;
+      _ -> #()
+    ]
+    cut := cutOff collect: [:t :: PullThread | "cut {t id}"]
+    threads := (talk threads collect: [:t :: PullThread | "thread {t id} {self markOf: t}"]) unique
+    many := threads size > self most ifTrue: [#("many {threads size}")] ifFalse: [#()]
+    (changes ++ good ++ cut ++ many) unique ++ (threads take: self most)
+
+  /// Another one if a person has written something, or changed it.
+  class markOf: t :: PullThread -> String =>
+    said := t comments
+      collect: [:c :: PullComment | c isByBot ifTrue: [#()] ifFalse: [#(#(c id, c text))]]
+      |> inject: #() into: [:all :one | all ++ one]
+    first := t comments isEmpty ifTrue: [""] ifFalse: [t comments first id]
+    sum := Erlang crypto hash: #sha256 with: (Json generate: #(first, said))
+    (sum asHex lowercase) take: 16
+
+  class nameOf: login :: String -> String => (PushOffer plain: login) take: 200
+
+  /// What of `now` whoever knows `before` has not heard of, in words, or "". What they know of is
+  /// no news when it is gone, but for an approval.
+  class newsIn: now :: List(String) since: before :: List(String) -> String =>
+    fresh := now reject: [:each :: String | before includes: each]
+    threads := fresh count: [:each :: String | each startsWith: "thread "]
+    changes := (self named: "changes " in: fresh) unique
+    couldRead := before includes: "reviews"
+    canRead := now includes: "reviews"
+    lost := (couldRead and: [canRead])
+      ifTrue: [self named: "good " in: (before reject: [:each :: String | now includes: each])]
+      ifFalse: [#()]
+    parts := #(
+      self aboutThreads: threads,
+      self about: changes one: "asks for changes" more: "ask for changes",
+      self about: lost one: "no longer approves it" more: "no longer approve it",
+      (couldRead and: [canRead not])
+        ifTrue: ["who approves it can't be read any more, so look at that yourself"]
+        ifFalse: [""],
+      (fresh includes: "unread")
+        ifTrue: ["the review comments can't be read, so look at them yourself"]
+        ifFalse: [""],
+      (fresh
+        anySatisfy: [:each :: String | (each startsWith: "cut ") or: [each startsWith: "many "]]
+      )
+        ifTrue: ["there are more review comments than Willow reads, so look at them yourself"]
+        ifFalse: [""]
+    )
+      reject: [:p :: String | p isEmpty]
+    parts join: "; "
+
+  /// The same for somebody who was asked before anything of it was known: what is open, in words.
+  class openIn: now :: List(String) -> String => self newsIn: now since: #()
+
+  class aboutThreads: n :: Integer -> String =>
+    n =:= 0 ifTrue: [^""]
+    n =:= 1
+      ifTrue: ["there is a review comment that you weren't told of"]
+      ifFalse: ["there are {n} review comments that you weren't told of"]
+
+  class about: names :: List(String) one: one :: String more: more :: String -> String =>
+    names isEmpty ifTrue: [^""]
+    "{names join: ", "} {names size =:= 1 ifTrue: [one] ifFalse: [more]}"
+
+  class named: word :: String in: all :: List(String) -> List(String) =>
+    all select: [:each :: String | each startsWith: word]
+      |> collect: [:each :: String | ((each drop: word size) split: " ") first]
+
+  /// The same as the reason of a question, after the reason that the question had before.
+  class reason: before :: String | Nil news: news :: String -> String =>
+    said := before ifNil: [""]
+    isOnlyNews := said startsWith: (MergeMatters since drop: 2)
+    first := isOnlyNews ifTrue: [""] ifFalse: [(said split: MergeMatters since) first]
+    first isEmpty
+      ifTrue: ["{MergeMatters since drop: 2}{news}"]
+      ifFalse: ["{first}{MergeMatters since}{news}"]
+
+  class since -> String => ". Since you were asked: "
+
+  /// What whoever answers `question` can know: what it says, and who approves now by the `stands`
+  /// that their page shows. Comments that came later aren't in it, as nobody can tell whether the
+  /// person has seen them.
+  class knownAt: question :: MergeQuestion | Nil
+      in: stands :: List(PullStand) -> List(String) | Nil =>
+    question match: [
+      q :: MergeQuestion -> [
+        shown :: List(String) := stands
+          select: [:s :: PullStand | s url =:= q url and: [s commit =:= q commit]]
+          |> flatMap: [:s :: PullStand | s known ifNil: [#()]]
+        now := shown select: [:each :: String | self isAboutApproval: each]
+        (q known isNil and: [now isEmpty])
+          ifTrue: [nil]
+          ifFalse: [((q known ifNil: [#()]) ++ now) unique]
+      ] value;
+      _ -> nil
+    ]
+
+  class isAboutApproval: each :: String -> Boolean =>
+    each =:= "reviews" or: [each startsWith: "good "]
+
+  /// `answered` with that, so that it is known before the merge, also after a restart.
+  class noted: answered :: JournalEvent
+      at: question :: MergeQuestion | Nil
+      in: stands :: List(PullStand) -> JournalEvent =>
+    (self knownAt: question in: stands) match: [
+      known :: List -> answered withData: (answered data at: "known" put: known);
+      _ -> answered
+    ]
+
+  /// The list in the data of an event, or nil.
+  class knownIn: data :: Dictionary -> List(String) | Nil =>
+    (data at: "known" ifAbsent: [nil]) match: [
+      all :: List -> all select: [:each :: Object | each isKindOf: String];
+      _ -> nil
+    ]
+
+  /// The question `open` once more if that is what the watch has ended with, or nil.
+  class askedAnew: answer :: Result(Dynamic, Exception)
+      at: open :: OpenedGate
+      in: walk :: BlueprintWalk | Nil -> JournalEvent | Nil =>
+    {news, known} := answer match: [
+      Result ok: {#news, what, all} -> {"{what}", all};
+      _ -> ^nil
+    ]
+    walk match: [
+      w :: BlueprintWalk -> [
+        asked := w merge ifNil: [^nil]
+        anew := asked withKnown: known |> withAnswer: nil
+        why := self reason: open reason news: news
+        w isAskingToMerge ifTrue: [^((anew withReason: why) eventIn: open stage) asNews]
+        JournalEvent gateOpened: open stage gate: open name prompt: open prompt news: why
+          |> merging: anew
+      ] value;
+      _ -> nil
+    ]
