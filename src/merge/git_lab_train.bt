@@ -29,7 +29,9 @@ typed Value subclass: GitLabTrain
     (GitLabTrain isIn: project) ifFalse: [^TrainLook state: #none]
     // Before the notes: if it leaves the train in between, the next look sees why.
     self isOn ifTrue: [^TrainLook state: #on]
-    self removal match: [
+    versions := self all: "versions"
+    (self isNewest: versions) ifFalse: [^TrainLook state: #changed]
+    (self removalSince: (self pushedIn: versions)) match: [
       nil -> TrainLook state: #free;
       note -> [
         text := ForgeJson text: "body" in: note
@@ -41,23 +43,37 @@ typed Value subclass: GitLabTrain
       ] value
     ]
 
-  /// GitLab answers 404 for one that is on no train. It keeps the place of one that is merged,
-  /// which can be so since the look at the merge request a moment ago.
+  /// GitLab answers 404 for one that is on no train. The place of one that it has merged stays, and
+  /// is no place on a train any more.
   isOn -> Boolean =>
     place := "{self.project}/merge_trains/merge_requests/{self.number}"
     (self.reader read: place seen: SeenAnswers new) match: [
-      Result ok: _ -> true;
+      Result ok: answer -> [
+        {car, _} := answer
+        #("idle", "fresh", "stale", "merging") includes: (ForgeJson text: "status" in: car)
+      ] value;
       Result error: e -> (ForgeApi is: 404 in: e) ifTrue: [false] ifFalse: [e signal]
     ]
 
-  /// GitLab's last note since the last push that it was taken off, or nil.
-  removal -> JsonValue =>
-    all := [:what :: String |
-      {found, _} := self.reader all: "" at: "{self.path}/{what}" with: "" seen: SeenAnswers new
-      found
-    ]
-    pushed := self pushedIn: (all value: "versions")
-    notes :: List(JsonValue) := (all value: "discussions")
+  all: what :: String -> List(JsonValue) =>
+    {found, _} := self.reader all: "" at: "{self.path}/{what}" with: "" seen: SeenAnswers new
+    found
+
+  /// Whether the last version is of `commit`. Somebody may have pushed since that was read, and
+  /// what GitLab notes then is not about it.
+  isNewest: versions :: List(JsonValue) -> Boolean =>
+    last := versions
+      inject: nil
+      into: [:found :v :: JsonValue |
+        (ForgeJson text: "created_at" in: v) > (ForgeJson text: "created_at" in: found)
+          ifTrue: [v]
+          ifFalse: [found]
+      ]
+    last isNil or: [(ForgeJson text: "head_commit_sha" in: last) =:= self.commit]
+
+  /// GitLab's last note since `pushed` that it was taken off, or nil.
+  removalSince: pushed :: String -> JsonValue =>
+    notes :: List(JsonValue) := (self all: "discussions")
       flatMap: [:d :: JsonValue | ForgeJson listAt: #("notes") in: d]
     notes select: [:n :: JsonValue |
       isOwn := (ForgeJson at: #("system") in: n) =:= true
@@ -73,14 +89,24 @@ typed Value subclass: GitLabTrain
              ifFalse: [last]
          ]
 
-  /// When `commit` was pushed. If GitLab doesn't know that yet, "", and every note counts: that
-  /// leads to a question, and never to a merge.
+  /// When `commit` was there first. GitLab makes another version of the same commit if only the
+  /// target branch changes, and a removal from before that still counts. If GitLab doesn't know the
+  /// commit yet, "", and every note counts: that leads to a question, and never to a merge.
   pushedIn: versions :: List(JsonValue) -> String =>
     versions select: [:v :: JsonValue | (ForgeJson text: "head_commit_sha" in: v) =:= self.commit]
+      |> collect: [:v :: JsonValue | ForgeJson text: "created_at" in: v]
       |> inject: ""
-         into: [:last :: String :v :: JsonValue | last max: (ForgeJson text: "created_at" in: v)]
+         into: [:first :: String :at :: String |
+           first isEmpty ifTrue: [at] ifFalse: [first min: at]
+         ]
 
-  /// GitLab names the cause after "because", and none if a person has taken it off.
+  /// GitLab names the cause after "because", and none if a person has taken it off. It can have
+  /// names of files in it, which anybody who pushes chooses, so nothing in it ends a quotation or
+  /// makes a link.
   reasonIn: body :: String -> String =>
     rest := (body drop: GitLabTrain removed size) trim
-    (rest startsWith: "because ") ifTrue: [(rest drop: 8) take: 300] ifFalse: [""]
+    (rest startsWith: "because ")
+      ifTrue: [
+        (PushOffer plain: (rest drop: 8)) replaceAllRegex: "[""`<>\\[\\]]" with: "'" |> take: 300
+      ]
+      ifFalse: [""]

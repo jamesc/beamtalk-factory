@@ -31,7 +31,7 @@ them, and what is left. The code refers to it, so change both together.
 | | push while Willow brings the branch up to date | Willow looks once more, after it has fetched the branch, whether that still ends with the commit of the task. The push only adds to that commit, so it is refused if the branch has another one by then. | |
 | | take the merge request off a merge train, or make its pipeline fail there | Willow doesn't put it on again without a new yes. | |
 | | push while it is on a merge train | GitLab takes it off the train then, and the commit is another one. | |
-| | object while it is on a merge train, with a comment or a thread | GitLab's documentation doesn't name that as something that takes it off. | It may be merged all the same. Who wants to stop it takes it off the train. |
+| | object while it is on a merge train, with a comment or a thread | Nothing: on GitLab a new thread neither takes it off nor stops the merge. | It is merged all the same. Who wants to stop it takes it off the train. |
 | | merge into main all the time, so that the branch is never up to date | After three updates of one pull request the task needs you. | A restart of the service begins to count anew. |
 | | lead the pull request to another branch, such as one that is released from | The branch is part of the yes. Willow asks for it once more as the last thing before the order. | Between that answer and the merge there is a moment. Neither host takes the branch along with the order. |
 | | change the title or the text | They become the message of a squash. They can't change what is merged. | The message can have words that you haven't seen, also such as *Fixes #5*, which closes an issue, or a name as co-author. |
@@ -98,7 +98,8 @@ What isn't certain is a reason to ask, and so is something that doesn't end with
 ## What it doesn't do
 
 - **Merge queues on GitHub, and merge trains on GitLab without `mergeTrain: true`.** An order to merge would pass a train by, and GitHub refuses it where a queue is. Willow says so and waits until you have put the pull request there and it is merged.
-- **Take a merge request off a merge train.** If you stop or cancel the task then, Willow says that it is still there.
+- **Take a merge request off a merge train.** If you stop the task then, Willow says that it may still be merged from there. If you cancel it, the log says that it isn't known whether it is merged. After a restart of the service Willow looks again only once it goes on, so a task that you
+  had stopped before says no more about the train.
 - **Bring a branch up to date** without `updateBranch: true` below `merge`. The task needs you then.
 - **Resolve a conflict.** That goes back to the agent, and your yes is used up.
 - **Delete anything but the branch of the task,** and that only with `deleteBranch: true` and if the branch still ends with the merged commit.
