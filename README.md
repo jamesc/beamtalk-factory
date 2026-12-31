@@ -2656,7 +2656,8 @@ service starts, so restart the service after a change. `willow check` says wheth
 - **The merge closes the issue:** a new pull request says `Closes acme/shop#123`, if the task is about one issue alone and Willow could read it. You see the line before the push. GitHub does it when the
   pull request goes to the default branch. With `close: false` it says `Issue: acme/shop#123`.
 - **No other issue** is closed by the title or the text that an agent writes for a pull request: words such as `Fixes #7` get a character without width there. In a commit message they stay,
-  and GitHub closes the issue once that commit is on the default branch. So look at the messages before you allow the push.
+  and GitHub closes the issue once that commit is on the default branch. So look at the messages before you allow the push. This holds for a repository without an entry
+  under `issues` too: if tasks there should close issues, add one.
 - **Pull requests** count in one row with issues on GitHub. So `#35` can be one too, and Willow sees that when it reads it. An agent then gets its text, its reviews and its open threads, and a clone
   of the repository has its commits.
 - **It is read again** before each stage and each try. The full log keeps what the agents got.
