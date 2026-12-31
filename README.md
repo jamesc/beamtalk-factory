@@ -1862,9 +1862,9 @@ push:
     reviewers: [ann]               # who is added as reviewer once only an approval is missing; none by default
 ```
 
-**`reviewers`** are people. Willow adds them once the pipeline, the review and all else that the stage waits for is right and only an approval by the rules of GitHub or GitLab is missing, once for each
-commit. Whoever has already said something about that commit, or is asked already, isn't asked again. If the host refuses it, the task's page says why and the task goes on waiting. On GitLab it is the
-comment `/request_review @ann`, for which the account of `token` needs the role Developer.
+**`reviewers`** are the logins of people, not of groups. Willow adds them when a stage waits for `host-approvals`, or on GitLab for the pipeline, the review and `no-conflict` in one entry, and only an approval by the rules of GitHub or GitLab is missing, once for each commit.
+If the definition has several entries, one with `host-approvals` has to come after those for the pipeline and the review, or people are asked too early. Whoever has already said something about that commit, is asked already, or has an approval that GitLab still counts, isn't asked. If the host
+refuses it, the task's page says why and the task goes on waiting. On GitLab it is the comment `/request_review @ann`, for which the account of `token` needs the role Developer; after a restart of the service it can come once more.
 
 **`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
@@ -1874,7 +1874,7 @@ bot that is in `from` and in `bots`. All else stays with `token`. No agent, chec
 stand in. Without this line Willow asks with `token`. On GitLab you need it if `token` belongs to a project or a group, see [below](#a-key-for-asking-for-reviews-on-gitlab). On GitHub you don't: there a
 [bot can ask Copilot too](https://docs.github.com/en/copilot/concepts/agents/code-review), and the review is billed to the organization then. With the key of a person it is billed for that person.
 
-Without the last three the service only reads. **A fine-grained token** needs, besides what the push needs, read
+Without `resolve`, `rerun`, `requestReview` and `reviewers` the service only reads. **A fine-grained token** needs, besides what the push needs, read
 access to `Actions` and `Commit statuses`, and write access to `Actions` for `rerun`. GitHub has no
 permission for such a token to read the checks of other apps than its own Actions in a private repository. If one of
 those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
