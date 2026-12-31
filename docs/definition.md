@@ -320,7 +320,7 @@ x-willow:
 - **`required: true`**: the stage that proposes isn't done before the issue has one. The agent is told which there are. After the third time in a row the task needs
   you. This is the exit check [`issue`](#checking-the-issue), which you don't have to write then.
 - **What a person has changed stays.** If a label of these groups was changed since the agent looked, Willow leaves them all as they are.
-- **Labels that aren't there** aren't created.
+- **Labels that aren't there** aren't created. `willow check` names them, and the Setup page shows the groups.
 - **`status`, `priority` and `assignee`** can't be the name of a group, as they have places of their own.
 
 Whether Willow may write at all is still up to the [permissions file](../README.md#writing-to-the-tasks-issue). If `labels` there has an entry with the same name, only labels that fit both
