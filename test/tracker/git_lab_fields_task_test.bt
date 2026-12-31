@@ -1,0 +1,106 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `updateIssue` and the check `issue` in whole tasks about a work item on GitLab, with a server
+/// that stands in for it.
+NodeTestCase subclass: GitLabFieldsTaskTest
+  field: holder = nil
+  field: book = nil
+
+  setUp =>
+    System setEnv: GitLabItemPages variable value: GitLabServer token
+    self.holder := Holder spawn
+    self.book := FieldBook spawn
+    self.book status: "To do"
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.book stop
+    self
+
+  yaml =>
+    (TaskFixture factoryYaml
+      replaceAll: "    name: app\n"
+      with: "    name: app\n    codeForge: gitlab.example.com\n"
+    )
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: look}", "  stages:", "    look:",
+        "      worker: helper", "      prompt: Look at it.", "      to:", "        - stage: plan",
+        "          when: It is clear.",
+        "          x-willow: \{result: clear, updateIssue: status-and-labels}",
+        "      x-willow: \{checkAs: task}", "    plan:", "      worker: helper",
+        "      prompt: Plan it.", "      to:", "        - stage: end",
+        "          when: It can be done.",
+        "          x-willow: \{result: ready, updateIssue: add-comment}",
+        "      x-willow: \{checkAs: plan}"
+      )
+      )
+
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "larger task: `look`") ifTrue: [
+      issue := "\{""issue"": ""#58"", ""seenStatus"": ""To do"", ""status"": ""In progress"", ""seenLabels"": [""old""], ""addLabels"": [""bug""], ""removeLabels"": [""old""]}"
+      ^{
+        #says,
+        "Seen.\n```issue\n{issue}\n```\n```json\n\{""verdict"": ""clear"", ""task"": ""An export.""}\n```"
+      }
+    ]
+    (has value: "larger task: `plan`") ifTrue: [
+      ^{
+        #says,
+        "Step 1.\n```json\n\{""verdict"": ""ready"", ""files"": \{""change"": [], ""new"": []}}\n```"
+      }
+    ]
+    {#says, "\{""points"": [\{""what"": ""It"", ""holds"": ""yes""}], ""decision"": ""accept""}"}
+
+  tweak: s at: lab =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    TaskFixture write: "claude-code" in: s root; write: "stub" of: "helper" in: s root
+    entry := ItemPermission new: #{
+      #token => GitLabItemPages variable,
+      #create => #off,
+      #plan => false,
+      #tracker => (TrackerPermission
+        token: GitLabItemPages variable
+        team: "gitlab.example.com:acme/app"
+      )
+    }
+    all := GitLabItemPages permissionsAt: lab confidential: false
+    s withTrackerWaits: #(1)
+      |> withRegistry: (s registry register: "claude-code" class: RunStubBackend)
+      |> withPermissions: (all withItems: #{"gitlab.example.com:acme/app" => entry})
+
+  /// Runs `question` with the `TaskFixture`.
+  with: question =>
+    GitLabServer
+      with: (FieldBook pagesOf: self.book notes: #())
+      do: [:lab |
+        fx := TaskFixture
+          sessions: #(#{#answers => [:p | self answerTo: p], #resumes => true, #repeats => true})
+          tweak: [:s | self tweak: s at: lab]
+          writer: nil
+        self.holder keep: fx
+        question value: fx loaded
+      ]
+
+  testStatusAndLabelsOnTheWay =>
+    self with: [:fx |
+      id := fx start: "Do #58"
+      fx awaitClosed: id
+      self assert: (fx kinds: id) last equals: #TaskCompleted
+      self assert: {self.book status, self.book labels} equals: {"In progress", #("bug")}
+      // The comment with the plan is none of `updateIssue` here.
+      self assert: self.book writes size equals: 2
+      look := fx director prompts detect: [:p | p includesSubstring: "larger task: `look`"]
+      self assert: (look includesSubstring: "Status: To do")
+      self assert: (look includesSubstring: "Statuses that Willow can set: To do, In progress")
+      self assert: (look includesSubstring: "Labels: old")
+      self assert: (look includesSubstring: "This task names `gitlab.example.com:acme/app#58`")
+      self deny: (look includesSubstring: GitLabServer token)
+      all := (fx journal events: id) printString
+      self assert: (all includesSubstring: "the status: To do -> In progress")
+      self deny: (all includesSubstring: GitLabServer token)
+    ]

@@ -1,0 +1,175 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// FieldBook — the fields of the work item 58 of `acme/app` on a server that stands in for GitLab:
+/// status, labels and assignee. `GitLabItemPages` has the rest.
+///
+/// Like GitLab it makes a new label of a name that it doesn't know, so that a test sees if the
+/// service writes one.
+Actor subclass: FieldBook
+  state: labels = #("old")
+  state: people = #()
+  state: condition = "opened"
+  /// The name of GitLab's own status, or nil on an edition without it.
+  state: status = nil
+  /// All labels of the project and its groups. Archived ones are in `archived`.
+  state: known = #(
+    "old", "bug", "size::S", "size::M", "status::Todo", "status::Doing", "P1", "P2", "gone",
+    "flow::todo", "flow::doing", "flow::go", "a,b", "go"
+  )
+  state: archived = #("gone")
+  /// Of each write, what it was.
+  state: writes = #()
+  /// What goes wrong with the next writes: `#down`, `#refused`, or `#lost` for one that is carried
+  /// out without an answer.
+  state: faults = #()
+  /// The labels that a person sets once the work item was read next.
+  state: next = nil
+  /// What a person does right before the next write of the status.
+  state: before = nil
+
+  /// Name and category.
+  class statuses =>
+    #(
+      {"Triage", "TRIAGE"},
+      {"To do", "TO_DO"},
+      {"In progress", "IN_PROGRESS"},
+      {"Done", "DONE"},
+      {"Won't do", "CANCELED"}
+    )
+
+  /// For `GitLabServer`.
+  class pagesOf: book notes: notes =>
+    project := GitLabItemPages project
+    all := GitLabItemPages with: GitLabItemPages issue notes: notes
+    all merge: #{
+      "GET {project}/issues/58" => [:_ | GitLabItemPages issue merge: book fields],
+      "PUT {project}/issues/58" => [:r | book put: r body],
+      "GET {project}/labels" => [:r |
+        #(_, query) := GitLabServer targetOf: r
+        book labelsWith: (query at: "search" ifAbsent: [""])
+      ],
+      "GET {project}/members/all" => [:_ |
+        #(
+          (GitLabItemPages user: 7 named: "annette") at: "state" put: "active",
+          GitLabItemPages ann at: "state" put: "active",
+          GitLabItemPages gus at: "state" put: "blocked"
+        )
+      ],
+      "GET /user" => GitLabItemPages bot,
+      "POST /graphql" => [:r | book graph: r body]
+    }
+
+  fields =>
+    now := #{"labels" => self.labels, "assignees" => self.people, "state" => self.condition}
+    moved := self.next
+    moved isNil ifFalse: [
+      self.next := nil
+      self.labels := moved
+    ]
+    now
+
+  next: names =>
+    self.next := names
+    nil
+
+  labels => self.labels
+
+  known => self.known
+
+  status => self.status
+
+  writes => self.writes
+
+  people => self.people collect: [:p | p at: "username"]
+
+  labels: names =>
+    self.labels := names
+    nil
+
+  status: name =>
+    self.status := name
+    nil
+
+  people: list =>
+    self.people := list
+    nil
+
+  close =>
+    self.condition := "closed"
+    nil
+
+  faults: list =>
+    self.faults := list
+    nil
+
+  /// A person sets this status when the service has looked and is about to write.
+  before: name =>
+    self.before := name
+    nil
+
+  labelsWith: text =>
+    self.known select: [:n | text isEmpty or: [n lowercase includesSubstring: text lowercase]]
+      |> collect: [:n | #{"name" => n, "archived" => (self.archived includes: n)}]
+
+  write: what do: answer =>
+    fault := self.faults isEmpty ifTrue: [#none] ifFalse: [self.faults first]
+    self.faults := self.faults isEmpty ifTrue: [#()] ifFalse: [self.faults rest]
+    fault =:= #down ifTrue: [^{503, #{"message" => "down"}}]
+    fault =:= #refused ifTrue: [^{403, #{"message" => "403 Forbidden"}}]
+    self.writes := self.writes add: what
+    done := answer value
+    fault =:= #lost ifTrue: [{502, #{"message" => "gone"}}] ifFalse: [done]
+
+  put: body =>
+    given := (Json parse: body) unwrap
+    self write: given do: [self carryOut: given]
+
+  names: text => text isEmpty ifTrue: [#()] ifFalse: [text split: ","]
+
+  carryOut: given =>
+    add := self names: (given at: "add_labels" ifAbsent: [""])
+    remove := self names: (given at: "remove_labels" ifAbsent: [""])
+    self.known := (self.known ++ add) unique
+    self.labels := ((self.labels reject: [:n | remove includes: n]) ++ add) unique
+    ids := given at: "assignee_ids" ifAbsent: [nil]
+    ids isNil ifFalse: [
+      self.people := ids
+        collect: [:id | #{1 => GitLabItemPages ann, 3 => GitLabItemPages gus} at: id]
+      self.people
+    ]
+    GitLabItemPages issue merge: self fields
+
+  graph: body =>
+    #{"query" => query, "variables" => given} := (Json parse: body) unwrap
+    self.status isNil ifTrue: [
+      ^#{"errors" => #(#{"message" => "Field 'status' doesn't exist on type 'WorkItemFeatures'"})}
+    ]
+    (query startsWith: "query") ifTrue: [
+      item := self item
+      moved := self.before
+      moved isNil ifFalse: [
+        self.before := nil
+        self.status := moved
+      ]
+      ^#{"data" => #{"namespace" => #{"workItem" => item}}}
+    ]
+    name := ((given at: "status") split: "/") last
+    self
+      write: "status {name}"
+      do: [
+        self.status := name
+        #{"data" => #{"workItemUpdate" => #{"errors" => #()}}}
+      ]
+
+  item =>
+    allowed := self class statuses collect: [:each |
+      {name, kind} := each
+      #{"id" => "gid://gitlab/Status/{name}", "name" => name, "category" => kind}
+    ]
+    now := #{"id" => "gid://gitlab/Status/{self.status}", "name" => self.status}
+    #{
+      "id" => "gid://gitlab/WorkItem/58",
+      "features" => #{"status" => #{"status" => now}},
+      "workItemType" => #{"widgetDefinitions" => #(#{}, #{"allowedStatuses" => allowed})}
+    }

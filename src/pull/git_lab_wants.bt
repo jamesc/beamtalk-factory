@@ -24,10 +24,14 @@ typed Value subclass: GitLabWants
   class question -> String =>
     "query($path: ID!, $iid: String!) \{ project(fullPath: $path) \{ mergeRequest(iid: $iid) \{ mergeabilityChecks \{ identifier status } } } }"
 
+  /// So many rules, and people for each, are named.
+  class most -> Integer => 5
+
   look -> HostWants =>
     reader := ForgeReader api: self.api token: self.token
     {mr, _} := (reader read: self.path seen: SeenAnswers new) unwrap
-    {needed, left} := self approvalsBy: reader
+    approvals := self approvalsBy: reader
+    {needed, left} := self countIn: approvals
     named := self namedIn: mr
     lacks := left match: [
       n :: Integer -> n > 0;
@@ -43,19 +47,95 @@ typed Value subclass: GitLabWants
       #lacksApproval => lacks,
       #needed => needed,
       #given => given,
+      #missing => (lacks ifTrue: [self missingIn: mr with: approvals by: reader] ifFalse: [#()]),
       #rules => (others collect: [:name :: String | hold ruleFor: name])
     }
 
-  /// `{how many it takes, how many are missing}`, each nil if GitLab doesn't tell this token.
-  approvalsBy: reader :: ForgeReader -> Tuple(Integer | Nil, Integer | Nil) =>
+  /// Or nil, if GitLab doesn't tell this token.
+  approvalsBy: reader :: ForgeReader -> JsonValue =>
     (reader read: "{self.path}/approvals" seen: SeenAnswers new) match: [
-      Result ok: {
-        #{"approvals_required" => n :: Integer, "approvals_left" => left :: Integer},
-        _
-      } -> {n, left};
-      Result ok: _ -> {nil, nil};
-      Result error: e -> e kind =:= #argument_error ifTrue: [{nil, nil}] ifFalse: [e signal]
+      Result ok: answer -> [
+        {found, _} := answer
+        found
+      ] value;
+      Result error: e -> e kind =:= #argument_error ifTrue: [nil] ifFalse: [e signal]
     ]
+
+  /// `{how many it takes, how many are missing}`, each nil if GitLab doesn't tell.
+  countIn: approvals :: JsonValue -> Tuple(Integer | Nil, Integer | Nil) =>
+    approvals match: [
+      #{"approvals_required" => n :: Integer, "approvals_left" => left :: Integer} -> {n, left};
+      _ -> {nil, nil}
+    ]
+
+  /// Which rules lack an approval, and who can give it. Without approval rules, as in GitLab's free
+  /// edition, or for a token that may not see them, nothing is said.
+  missingIn: mr :: JsonValue
+      with: approvals :: JsonValue
+      by: reader :: ForgeReader -> List(String) =>
+    author := ForgeJson text: "username" in: (ForgeJson at: #("author") in: mr)
+    state := self read: "{self.path}/approval_state" by: reader
+    open := (ForgeJson listAt: #("rules") in: state) select: [:r :: JsonValue |
+      (self required: r) > 0 and: [(ForgeJson at: #("approved") in: r) =/= true]
+    ]
+    more := open size - GitLabWants most
+    rest := more match: [
+      n when: [n < 1] -> #();
+      1 -> #("1 more rule lacks an approval too");
+      n -> #("{n} more rules lack an approval too")
+    ]
+    ((open take: GitLabWants most) collect: [:r :: JsonValue | self lineFor: r without: author])
+      ++ rest ++ (self aboutMe: approvals by: reader)
+
+  read: path :: String by: reader :: ForgeReader -> JsonValue =>
+    (reader read: path seen: SeenAnswers new) match: [
+      Result ok: answer -> [
+        {found, _} := answer
+        found
+      ] value;
+      // It only explains what is known to be missing. A pause that GitLab wants is kept to.
+      Result error: e -> (HostPause in: e) isNil ifTrue: [nil] ifFalse: [e signal]
+    ]
+
+  required: rule :: JsonValue -> Integer =>
+    (ForgeJson at: #("approvals_required") in: rule) match: [
+      n :: Integer -> n;
+      _ -> 0
+    ]
+
+  lineFor: rule :: JsonValue without: author :: String -> String =>
+    logins := [:key :: String |
+      (ForgeJson listAt: #(key) in: rule)
+        collect: [:u :: JsonValue | ForgeJson text: "username" in: u]
+        |> reject: [:name :: String | name isEmpty]
+    ]
+    given := logins value: "approved_by"
+    all := logins value: "eligible_approvers"
+    able := all reject: [:name :: String | name =:= author or: [given includes: name]]
+    left := (self required: rule) - given size max: 1
+    named := (PushOffer plain: (ForgeJson text: "name" in: rule)) take: 80
+    who := (ForgeJson text: "rule_type" in: rule) match: [
+      "any_approver" -> "the project wants {left} more";
+      "code_owner" -> "the code owners of {named} have to give {left} more";
+      _ -> "the rule {named} wants {left} more"
+    ]
+    able isEmpty ifTrue: [^who]
+    shown := (able take: GitLabWants most) collect: [:n :: String | (PushOffer plain: n) take: 80]
+    others := able size - shown size
+    more := others =:= 0 ifTrue: [""] ifFalse: [" or {others} others"]
+    "{who}, by {shown join: ", "}{more}"
+
+  /// A person whose token Willow uses may be the one who is asked.
+  aboutMe: mine :: JsonValue by: reader :: ForgeReader -> List(String) =>
+    isOut := (ForgeJson at: #("user_can_approve") in: mine) =:= false
+      and: [(ForgeJson at: #("user_has_approved") in: mine) =/= true]
+    isOut ifFalse: [^#()]
+    me := self read: "/user" by: reader
+    name := ForgeJson text: "username" in: me
+    (name isEmpty or: [(ForgeJson at: #("bot") in: me) =:= true]) ifTrue: [^#()]
+    #(
+      "{(PushOffer plain: name) take: 80} may not approve it by GitLab's rules, so somebody else has to"
+    )
 
   /// Whether the branch lacks commits of the target branch and has to have them, with `mr` as
   /// GitLab has just answered it. `detailed_merge_status` names that last: with a draft, an open

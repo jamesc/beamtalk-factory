@@ -1920,12 +1920,17 @@ push:
     rerun: false                   # true: run a job again, once, if none of its own steps began
     requestReview: off             # allow: ask a bot for a review that the definition waits for
     # requestReviewWith: REVIEW_TOKEN  # ask with this key and not with `token`
+    reviewers: [ann]               # who is added as reviewer once only an approval is missing; none by default
 ```
 
 **`resolve`** has the service write into each thread what the agent says about it. It then resolves the thread if the agent says that it did what was asked for, a newer
 commit is pushed, and only bots have written there. Where the definition has a foreman look at the agent's result, the foreman compares that with the changes first. All other threads stay open: those of
 people, unless `resolvePeople` is true as well, those that the agent didn't do anything about, with its reason, and those that it said nothing about. A thread also stays open if anybody at all has written there or changed a comment since the agent got it, and if somebody opens it again after the
 service has resolved it. What the agent says goes out in one quoted line without links, pictures or names that would be called. If a key that the service knows is in it, the text is left out. If the host doesn't resolve a thread after the answer, the service tries it again at the next look. After a restart in between it can't tell such a thread from one that somebody has opened again, and leaves it to you.
+
+**`reviewers`** are the logins of people, not of groups. Willow adds them when a stage waits for `host-approvals`, or on GitLab for the pipeline, the review and `no-conflict` in one entry, and only an approval by the rules of GitHub or GitLab is missing, once for each commit.
+If the definition has several entries, one with `host-approvals` has to come after those for the pipeline and the review, or people are asked too early. Whoever has already said something about that commit, is asked already, or has an approval that GitLab still counts, isn't asked. If the host
+refuses it, the task's page says why and the task goes on waiting. On GitLab it is the comment `/request_review @ann`, for which the account of `token` needs the role Developer; after a restart of the service it can come once more.
 
 **`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition, and about a bot in `bots` that has asked for changes. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
@@ -1935,7 +1940,7 @@ bot in `bots` that is in `from` or has asked for changes. All else stays with `t
 stand in. Without this line Willow asks with `token`. On GitLab you need it if `token` belongs to a project or a group, see [below](#a-key-for-asking-for-reviews-on-gitlab). On GitHub you don't: there a
 [bot can ask Copilot too](https://docs.github.com/en/copilot/concepts/agents/code-review), and the review is billed to the organization then. With the key of a person it is billed for that person.
 
-Without the last three the service only reads. **A fine-grained token** needs, besides what the push needs, read
+Without `resolve`, `rerun`, `requestReview` and `reviewers` the service only reads. **A fine-grained token** needs, besides what the push needs, read
 access to `Actions` and `Commit statuses`, and write access to `Actions` for `rerun`. GitHub has no
 permission for such a token to read the checks of other apps than its own Actions in a private repository. If one of
 those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
@@ -2258,7 +2263,7 @@ If the text of a task names an issue in Linear, such as `ENG-7` or its address, 
 date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
 can write there. Again it takes two things.
 
-In [the newer form of a definition](docs/definition.md#changing-the-issue-in-linear) one line on a way does it, `updateIssue`, with the same permission and
+In [the newer form of a definition](docs/definition.md#changing-the-issue) one line on a way does it, `updateIssue`, with the same permission and
 without a worker or a stage for it. What follows is the older form.
 
 **In the factory definition**, a worker with the agent program `factory-tracker`, and a stage for each time it writes. No agent
@@ -2636,13 +2641,14 @@ issues:
     create: ask                        # for a task without one: true (create one), ask (ask me first) or false
     plan: true                         # save the plan there once I have approved it
     close: true                        # let the merge close the work item
+    update: true                       # change status, labels, priority and assignee, see below
 ```
 
-Without them, `create`, `plan` and `close` are `true`. The file is read when the service starts, so restart the service after a change. `willow check` says
+Without them, `create`, `plan` and `close` are `true`, and `update` is `false`. The file is read when the service starts, so restart the service after a change. `willow check` says
 whether the token can read and write there.
 
 - **The token** of `push` is enough, if its user has the role Planner or a higher one (before GitLab 17.7: Reporter). To write, it needs the scope `api`. If `create` and `plan` are
-  `false`, one that only reads will do: with the scope `read_api`, if it can see the project's work items and members.
+  `false` and `update` isn't there, one that only reads will do: with the scope `read_api`, if it can see the project's work items and members.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Comments count** if their author has the role Developer or a higher one in the project. Others are left out, as are those of bots that `bots` of the
   project under `push` doesn't list, and imported ones. If the title or the description is by somebody else, or may have been changed by them, agents are told
@@ -2669,7 +2675,39 @@ whether the token can read and write there.
   merge request goes to the default branch, unless the project has turned that off. A merge request that isn't merged leaves the work item open.
 - **Never in the texts:** keys that the service knows, paths of its machine, and lines that GitLab would run as commands.
 - **If GitLab refuses or can't be reached**, the task goes on without, and its page says what is missing.
-- **Not written:** status, labels and assignee.
+
+**Status, labels, priority and assignee** need two things: `updateIssue: status-and-labels` [in the definition](docs/definition.md#changing-the-issue), and
+in the permissions file `update: true` for the project:
+
+```yaml
+issues:
+  gitlab.com:group/project:
+    update: true
+    setPriority: true                  # optional: set the priority that an agent proposes
+    assignee: ann                      # optional: who gets a work item that nobody has, by user name
+    labels:                            # optional: which labels stand for what
+      status: {prefix: "status::"}     # without it: GitLab's own status
+      priority: {oneOf: [P1, P2, P3]}  # GitLab has no field for it
+      type: {oneOf: [bug, feature]}
+```
+
+The rules are [those for Linear](#writing-to-the-tasks-issue): an agent proposes and Willow writes, what a person has changed since stays, and a closed work item isn't
+changed. What is different on GitLab:
+
+- **The status** is one of three things. If `labels` has `status`, these labels are it, and Willow replaces one by the other. Otherwise it is GitLab's own status, which GitLab
+  has since version 18.4 with Premium and Ultimate. Without that there is only open and closed, Willow changes neither, and the page of the task says so.
+- **A status that closes the work item** is never set, nor is one of the category *Triage*. Labels for the status close nothing.
+- **Labels** have to be there already, in the project or in a group around it. Willow creates none.
+- **Scoped labels** are a group: `size` in the check [`issue`](docs/definition.md#checking-the-issue) means `size::S`, `size::M` and so on, without an entry here.
+- **An agent can propose any other label** that is there, and take one away. If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
+  for that project, or have a person say yes before the way with `updateIssue`. Labels that start tasks of Willow are never touched.
+- **The names of the labels** that the token can see, those of the groups around the project too, are shown to the agents.
+- **A label of a group stays** unless the proposal takes it away, also if a new status or priority would push it out.
+- **The priority** needs an entry `priority` under `labels`. The Setup page says which labels are the status.
+- **The assignee** has to be a member of the project or of a group around it.
+- **Labels and status are two requests** if the status is GitLab's own. If GitLab refuses the second one, the labels are changed all the same, and the page says what is missing.
+- **Not yet:** marking a work item as a duplicate, and all of this for a work item that Willow creates during the task's first stage. A later stage can propose changes for that.
+- **Not tried with the real GitLab:** GitLab calls its interface for the status an experiment.
 
 ##### Merge requests
 

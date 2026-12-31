@@ -23,13 +23,13 @@ typed Value subclass: IssueChange
       on: issue :: TrackedIssue
       by: step :: TrackerStep
       token: token :: String -> IssueChange =>
-    labels := (self new statusOf: p on: issue) labelsOf: p on: issue by: step token: token
+    labels := (self new statusOf: p on: issue by: step) labelsOf: p on: issue by: step token: token
     // A duplicate is closed, or a person says that it is none and the task goes on.
     p duplicateOf isNil ifFalse: [
-      ^labels leaving: "the status, the priority and the assignee stay, as the proposal names {p duplicateOf} as the original of this issue"
+      ^(labels keepingGroupsOf: issue) leaving: "the status, the priority and the assignee stay, as the proposal names {p duplicateOf} as the original of this issue"
     ]
     first := labels priorityOf: p on: issue by: step token: token
-    first assigneeOn: issue by: step token: token
+    (first assigneeOn: issue by: step token: token) keepingGroupsOf: issue
 
   isNothing -> Boolean =>
     self.status isNil and: [
@@ -43,7 +43,7 @@ typed Value subclass: IssueChange
     self withFailed: (self.failed add: line)
 
   // --- What is to be written ---
-  statusOf: p :: IssueProposal on: issue :: TrackedIssue -> IssueChange =>
+  statusOf: p :: IssueProposal on: issue :: TrackedIssue by: step :: TrackerStep -> IssueChange =>
     wanted := p status
     // A duplicate gets its status with that.
     (wanted isNil or: [p duplicateOf notNil]) ifTrue: [^self]
@@ -55,8 +55,32 @@ typed Value subclass: IssueChange
     now := issue status name
     status id =:= issue status id ifTrue: [^self leaving: "the status is {now} already"]
     seen := p seenStatus ifNil: [now]
-    seen lowercase =:= now lowercase ifTrue: [^self withStatus: status]
+    seen lowercase =:= now lowercase ifTrue: [^self setting: status on: issue by: step]
     self without: "the status is {now} now and was {seen} when an agent looked. Someone has changed it, so it stays"
+
+  /// Where labels stand for the status, one that starts tasks is neither set nor removed for it.
+  setting: status :: TrackedStatus
+      on: issue :: TrackedIssue
+      by: step :: TrackerStep -> IssueChange =>
+    touched := status labels ++ issue status labels
+    touched isEmpty ifTrue: [^self withStatus: status]
+    starters := step startersNow match: [
+      Result ok: all -> all;
+      Result error: why -> ^self without: why
+    ]
+    touched do: [:l :: TrackedLabel |
+      starter := starters at: l name lowercase ifAbsent: [nil]
+      starter isNil ifFalse: [
+        ^self
+          without: "the status stays {issue status name}: {self whyNotStarter: l name of: starter}"
+      ]
+    ]
+    self withStatus: status
+
+  /// The labels that stand for a status of `issue`, by name.
+  statusLabelsOf: issue :: TrackedIssue -> List(String) =>
+    (issue open add: issue status)
+      flatMap: [:s :: TrackedStatus | s labels collect: [:l :: TrackedLabel | l name lowercase]]
 
   labelsOf: p :: IssueProposal
       on: issue :: TrackedIssue
@@ -88,6 +112,20 @@ typed Value subclass: IssueChange
       (found anySatisfy: [:l :: TrackedLabel | l isNamed: name])
         ifFalse: [here := here without: "there is no label '{name}'"]
     ]
+    states := self statusLabelsOf: issue
+    statusRule := step tracker hasStatusLabels
+      ifTrue: [step permission labels at: "status" ifAbsent: [nil]]
+      ifFalse: [nil]
+    // By the rule too, as the tracker may not have listed them all.
+    isStatus := [:l :: TrackedLabel |
+      (states includes: l name lowercase) or: [statusRule notNil and: [statusRule has: l]]
+    ]
+    (found ++ gone select: isStatus) do: [:l :: TrackedLabel |
+      here := here
+        without: "the label '{l name}' is a status. The service sets one only from `status`"
+    ]
+    found := found reject: isStatus
+    gone := gone reject: isStatus
     rule := self priorityRuleOf: step
     rule isNil ifTrue: [^here withAdd: found |> withRemove: gone]
     isPriority := [:l :: TrackedLabel | rule has: l]
@@ -95,6 +133,58 @@ typed Value subclass: IssueChange
       here := here without: "the label '{l name}' is a priority. The service sets one only from `priority`, on an issue that has none"
     ]
     here withAdd: (found reject: isPriority) |> withRemove: (gone reject: isPriority)
+
+  /// This without the labels that would push out one that the issue has, as it has only one of a
+  /// group. That could be a label that starts tasks, or one of which the proposal says nothing.
+  keepingGroupsOf: issue :: TrackedIssue -> IssueChange =>
+    here := self
+    status := self.status
+    new := status isNil ifTrue: [#()] ifFalse: [status labels]
+    old := status isNil ifTrue: [#()] ifFalse: [issue status labels]
+    stays := issue labels
+      reject: [:l :: TrackedLabel | (self.remove includes: l) or: [old includes: l]]
+    new do: [:l :: TrackedLabel |
+      other := self sameGroupAs: l in: stays
+      other isNil ifFalse: [
+        here := here withStatus: nil
+          |> without: "the status stays {issue status name}, as '{other name}' is of the same group as the label {l name}"
+      ]
+    ]
+    here notAdding: stays
+
+  /// This with only one new label of each group, for the write. `IssueGaps` wants to see them all.
+  /// The status goes first, and the priority last.
+  oneOfEachGroup -> IssueChange =>
+    status := self.status
+    has := status isNil ifTrue: [#()] ifFalse: [status labels]
+    here := self
+    self.add do: [:l :: TrackedLabel |
+      (self sameGroupAs: l in: has) isNil
+        ifTrue: [has := has add: l]
+        ifFalse: [here := here notAdding: l besides: has]
+    ]
+    here
+
+  notAdding: stays :: List(TrackedLabel) -> IssueChange =>
+    self.add
+      inject: self
+      into: [:here :: IssueChange :l :: TrackedLabel | here notAdding: l besides: stays]
+
+  notAdding: label :: TrackedLabel besides: stays :: List(TrackedLabel) -> IssueChange =>
+    other := self sameGroupAs: label in: stays
+    other isNil ifTrue: [^self]
+    self withAdd: (self.add reject: [:l :: TrackedLabel | l id =:= label id])
+      |> without: "the label '{label name}' is not added, as '{other name}' is of the same group"
+
+  /// Another one of its group, or nil.
+  sameGroupAs: label :: TrackedLabel in: all :: List(TrackedLabel) -> TrackedLabel | Nil =>
+    group := label group
+    group isNil ifTrue: [^nil]
+    all
+      detect: [:l :: TrackedLabel |
+        (l group ifNil: [""]) lowercase =:= group lowercase and: [l id =/= label id]
+      ]
+      ifNone: [nil]
 
   /// `automation` is as `startersNow` names it.
   whyNotStarter: label :: String of: automation :: String -> String =>
@@ -185,10 +275,16 @@ typed Value subclass: IssueChange
   /// `issue` as it would be with this.
   on: issue :: TrackedIssue -> TrackedIssue =>
     gone := self.remove collect: [:l :: TrackedLabel | l id]
-    kept := issue labels reject: [:l :: TrackedLabel | gone includes: l id]
+    status := self.status
+    // Those that stand for the status go and come with it.
+    {old, new} := status isNil
+      ifTrue: [{#(), #()}]
+      ifFalse: [{issue status labels collect: [:l :: TrackedLabel | l id], status labels}]
+    kept := issue labels
+      reject: [:l :: TrackedLabel | (gone includes: l id) or: [old includes: l id]]
     person := self.assignee
-    issue withStatus: (self.status ifNil: [issue status])
-      |> withLabels: kept ++ self.add
+    issue withStatus: (status ifNil: [issue status])
+      |> withLabels: kept ++ self.add ++ new
       |> withPriority: (self.priority ifNil: [issue priority])
       |> withAssignee: (person isNil ifTrue: [issue assignee] ifFalse: [person name])
 

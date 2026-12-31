@@ -193,7 +193,9 @@ task needs you. If one stage of an agent has results, each stage that the same t
 - **A stage with stages of its own** takes over the result of its last one. Its ways say where each leads. If it has only one way,
   such as `to: end`, each leads there.
 
-### Changing the issue in Linear
+<a id="changing-the-issue-in-linear"></a>
+
+### Changing the issue
 
 `updateIssue` on a way with a `result` says what Willow changes on the task's issue before the work goes on:
 
@@ -213,8 +215,11 @@ task needs you. If one stage of an agent has results, each stage that the same t
 - **`add-comment`** writes what the stage hands on as a comment, with your answers. A new one replaces the old. An earlier stage has to
   have a way with one of the other two, as its proposal says which issue the task is about.
 
-Willow does this itself, as a short stage such as `plan-issue` on the task's page. If Linear can't be changed, that page says so, and the task goes on. It needs the
-same [permission](../README.md#writing-to-the-tasks-issue) as a stage that writes to the issue. No agent can be named `willow` then.
+This works for issues in Linear and for work items on GitLab. On GitLab `close-as-duplicate` isn't possible yet, and `add-comment` does nothing, as Willow
+saves an approved plan there [without it](../README.md#what-willow-writes-to-work-items).
+
+Willow does this itself, as a short stage such as `plan-issue` on the task's page. If the issue can't be changed, that page says so, and the task goes on. It needs the
+same [permission](../README.md#writing-to-the-tasks-issue) as a stage that writes to the issue, or `update: true` for [a project on GitLab](../README.md#what-willow-writes-to-work-items). No agent can be named `willow` then.
 
 ### Checking the issue
 
@@ -324,6 +329,7 @@ A stage can have several entries with `waitFor`, each with its own `otherwise` a
 - **The order** is that of the file. An entry is looked at once those before it are right, so here nobody is asked for an approval before the
   review is through. After each push it begins with the first one again.
 - **What is missing** is on the task's page and in `willow status`. A missing approval shows with its number, such as *1 of 2 approvals are there*, and the task needs you.
+  On GitLab it also says which rule wants it and who can give it, and if the person whose token Willow uses can't.
 - **Approvals are counted by the host,** by its own rules: who may approve, and whether a push takes an approval away. The author often may not. On GitHub the
   number is only shown if a ruleset has it; with the older branch protection it says *an approval is missing*. These are not the
   [`approvals`](#approvals) of the definition, which Willow asks for itself.
