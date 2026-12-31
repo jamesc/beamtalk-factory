@@ -694,6 +694,7 @@ is done, and the stages after it check the code in the task's working copy, as t
 - **If the work comes back** to the stage, the session that made the merge request gets the reason: the words of the stage that sent it back or yours, failed checks, and comments in the merge request by those who
   may write to the project. If you have approved another plan since, it gets that too. If your last answer to the plan is no yes, it gets nothing. GitLab takes at most 2,000 characters in a message. A longer text goes to a new session, which is told to add to the same merge request.
 - **After five rounds** the task needs you before each further one. A round is a session or a message to one, since each costs. If the merge request isn't green three times in a row, the task needs you sooner.
+- **The work item stays open:** Willow adds a line that closes it only to merge requests that it opens itself. This one is GitLab Duo's.
 - **No limit across tasks:** Willow doesn't limit how many sessions run at the same time. Each task's first one follows from a plan that you approved.
 
 ### What is assumed
