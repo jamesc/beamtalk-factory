@@ -1,0 +1,298 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// How good the results of the stages were, from the records of a task: `code` gives commits,
+/// `verify` looks at them, `open` pushes and `main` waits for the main branch.
+TestCase subclass: ResultNotesTest
+
+  // --- What the tests share ---
+  created =>
+    verdict := [:name | #{"name" => name, "gate" => nil}]
+    stage := [:name :worker :result |
+      #{"name" => name, "worker" => worker, "gates" => #(), "to" => #(), "result" => result}
+    ]
+    names := [:gives :all | #{"gives" => gives, "verdicts" => (all collect: verdict)}]
+    JournalEvent
+      taskCreated: "manual"
+      prompt: "Do it"
+      target: "coder"
+      blueprint: #{
+        "worker" => "foreman",
+        "stages" => #(
+          stage value: "code" value: "coder" value: (names value: "commits" value: #("done")),
+          stage
+            value: "verify"
+            value: "reviewer"
+            value: (names value: "findings" value: #("clean", "mend")),
+          stage value: "open" value: "pusher" value: (names value: nil value: #("pushed")),
+          stage value: "main" value: "watcher" value: nil
+        )
+      }
+
+  notesOf: events =>
+    n := 0
+    #(self created) ++ events
+      inject: ResultNotes new
+      into: [:all :event |
+        n := n + 1
+        stamped := event stamped: n task: "t-1" at: 1000 * n
+        // As it is read from a file.
+        all applying: (JournalEvent decode: stamped encode) unwrap
+      ]
+
+  /// Each in one line, without the good results and the answers that nothing was wrong with.
+  linesOf: events =>
+    found := (self notesOf: events) found
+    shown := found reject: [:n | #(#answer, #look, #good) includes: n kind]
+    shown collect: [:n | "{n stage} {n worker} {n kind asString} {n count}: {n why}"]
+
+  count: kind in: events =>
+    (self notesOf: events) found count: [:n | n kind =:= kind]
+
+  turn: stage => self turn: stage form: ""
+
+  turn: stage form: fault =>
+    JournalEvent
+      runTurnCompleted: "r"
+      turn: 1
+      usage: (ReviewBook usage: 1)
+      transcript: nil
+      text: "It is done."
+      |> asked: #stage stage: stage
+      |> formed: fault
+
+  enter: stage => JournalEvent stageEntered: stage attempt: 1
+
+  done: stage with: outputs =>
+    JournalEvent stageCompleted: stage outputs: outputs
+
+  done: stage says: verdict =>
+    self done: stage with: #{"text" => "", "verdict" => verdict}
+
+  /// Coded, reviewed without a finding, and pushed.
+  good =>
+    #(
+      self enter: "code",
+      self done: "code" says: "done",
+      self enter: "verify",
+      self done: "verify" says: "clean",
+      self enter: "open",
+      self done: "open" with: #{"verdict" => "pushed", "commit" => "b1", "onto" => ""}
+    )
+
+  /// The work is done again, with a new commit.
+  again => #(self enter: "code", self done: "code" says: "done")
+
+  pull: result more: more =>
+    JournalEvent pullRequestChecked: "open" result: result why: "it is {result}" more: more
+
+  failed => #{"failed" => #(#{"name" => "build", "text" => "no"})}
+
+  failedOnMain =>
+    #{"failed" => #(#{"name" => "build", "text" => "no"}), "main" => true}
+
+  foreman: decision more: more =>
+    JournalEvent
+      resultChecked: "verify"
+      by: #foreman
+      decision: decision
+      reason: "It is another way"
+      more: (#{"worker" => "foreman"} merge: more)
+
+  ask =>
+    JournalEvent gateOpened: "verify" gate: "result" prompt: "Who is right?" reason: nil
+
+  answer: text at: gate =>
+    JournalEvent gateAnswered: gate answer: text who: "ann@example.com" through: "a test"
+
+  // --- The form of an answer ---
+  testAnswersThatWereSentBackForTheirForm =>
+    events := #(
+      self turn: "code" form: "the answer had no text",
+      self turn: "code" form: "",
+      self turn: "verify" form: ""
+    )
+    self assert: (self count: #answer in: events) equals: 3
+    self assert: (self linesOf: events) equals: #("code coder unusable 1: the answer had no text")
+    self deny: (self notesOf: events) isUnrecorded
+
+  /// Nothing is guessed for the turns of an earlier build.
+  testATurnOfAnEarlierBuildSaysNothingOfItsForm =>
+    notes := self notesOf: #(self turn: "code" form: nil)
+    self assert: notes found equals: #()
+    self assert: notes isUnrecorded
+    // This one ends with any text, so there is nothing to count.
+    self deny: (self notesOf: #(self turn: "main" form: nil)) isUnrecorded
+
+  testAnAnswerOfTheForemanThatWasOfNoUse =>
+    events := #(self foreman: #unusable more: #{}, self foreman: #accept more: #{})
+    self assert: (self linesOf: events) equals: #("verify foreman unusable 1: It is another way")
+    self assert: (self count: #answer in: events) equals: 2
+    self assert: (self count: #look in: events) equals: 1
+
+  // --- The foreman's look ---
+  testFindingsThatTheForemanStruckAndAdded =>
+    differs := #{"doubted" => #(1, 2), "missed" => #(#{"where" => "", "what" => "No test"})}
+    begun := #(self foreman: #back more: differs, self ask aboutResult)
+    wanted := #("verify reviewer doubted 2: ", "verify reviewer missed 1: ")
+    self
+      assert: (self linesOf: begun ++ #(self answer: "As the foreman says" at: "result"))
+      equals: wanted ++ #("verify reviewer struck 2: ", "verify reviewer added 1: ")
+    self
+      assert: (self linesOf: begun ++ #(self answer: "As the reviewer says" at: "result"))
+      equals: wanted ++ #("verify reviewer against 1: It is another way")
+    // Somebody's own words side with neither.
+    self
+      assert: (self linesOf: begun ++ #(self answer: "Ask ENG-5" at: "result", self turn: "verify"))
+      equals: wanted
+
+  testWorkThatTheForemanSentBack =>
+    back := JournalEvent
+      resultChecked: "code"
+      by: #foreman
+      decision: #back
+      reason: "No test"
+      more: #{"worker" => "foreman"}
+    sent := #("code coder sentBack 1: ")
+    self assert: (self linesOf: #(back, self turn: "code")) equals: sent
+    asked := #(back, self ask aboutResult)
+    // The question alone sends nothing back.
+    self
+      assert: (self linesOf: asked)
+      equals: #()
+    self
+      assert: (self linesOf: asked
+        ++ #(self answer: "As the foreman says" at: "result", self turn: "code")
+      )
+      equals: sent
+    self
+      assert: (self linesOf: asked ++ #(self answer: "As the worker says" at: "result"))
+      equals: #("code coder against 1: No test")
+
+  /// What the service itself sees is no look of the foreman.
+  testTheServicesOwnLookIsNotCounted =>
+    own := JournalEvent
+      resultChecked: "code"
+      by: #service
+      decision: #back
+      reason: "There is no commit"
+      more: #{}
+    self assert: (self linesOf: #(own, self turn: "code")) equals: #()
+
+  // --- A good result that turned out wrong ---
+  testAGoodResultThatHolds =>
+    events := self good ++ #(self pull: #green more: #{}, JournalEvent taskCompleted: "completed")
+    self assert: (self count: #good in: events) equals: 1
+    self assert: (self linesOf: events) equals: #()
+
+  testWhatFoundTheMistake =>
+    said := #{"threads" => #(#{"place" => "a.txt:1", "comments" => #()})}
+    #(
+      {self pull: #red more: self failed, "byPipeline 1: it is red"},
+      {self pull: #red more: said, "byReview 1: it is red"},
+      {self answer: "Rename it" at: "merge", "byPerson 1: Rename it"},
+      {
+        JournalEvent
+          wentBack: "open"
+          to: "code"
+          reason: "Rename it"
+          by: (Asker who: "ann@example.com" through: "a test"),
+        "byPerson 1: Rename it"
+      },
+      {self pull: #red more: self failedOnMain, "byMain 1: it is red"}
+    )
+      do: [:each |
+        {found, line} := each
+        events := self good ++ #(found) ++ self again
+        self assert: (self linesOf: events) equals: #("verify reviewer {line}")
+        self assert: (self count: #good in: events) equals: 1
+        // Nothing was changed for it.
+        self assert: (self linesOf: self good ++ #(found)) equals: #()
+      ]
+
+  /// The next one is a result of its own, and holds.
+  testEachGoodResultCountsOnce =>
+    red := self pull: #red more: self failed
+    events := self good ++ #(red) ++ self good
+    self assert: (self count: #good in: events) equals: 2
+    self assert: (self linesOf: events) equals: #("verify reviewer byPipeline 1: it is red")
+
+  testWhatNeedsNoChangeIsNoMistake =>
+    red := self pull: #red more: self failed
+    // It passes the next time.
+    self
+      assert: (self linesOf: self good ++ #(red, self pull: #green more: #{}) ++ self again)
+      equals: #()
+    // The agent finds nothing to change.
+    nothing := #(self enter: "code", self done: "code" says: ResultForm nothing)
+    self
+      assert: (self linesOf: self good ++ #(red) ++ nothing)
+      equals: #()
+    // It is only behind the target branch.
+    self
+      assert: (self linesOf: self good ++ #(self pull: #red more: #{}) ++ self again)
+      equals: #()
+    self
+      assert: (self linesOf: self good ++ #(self answer: "Approved." at: "merge") ++ self again)
+      equals: #()
+
+  testARedMainBranch =>
+    red := self pull: #red more: self failedOnMain
+    fix := JournalEvent taskStarted: "main" task: "t-2" number: 2 count: 1
+    self
+      assert: (self linesOf: self good ++ #(red, fix))
+      equals: #("verify reviewer byMain 1: it is red")
+    theirs := #(self answer: "It isn't ours." at: "what-now", self done: "main" says: "not-ours")
+    self assert: (self linesOf: self good ++ #(red) ++ theirs) equals: #()
+    green := JournalEvent gateMainGreen: "what-now" why: "main is green" through: "GitHub"
+    self assert: (self linesOf: self good ++ #(red, green, fix)) equals: #()
+
+  /// Of two stages that look at the same work the last one has to answer for it, and one that finds
+  /// something gives no good result.
+  testOnlyTheLastStageThatLooks =>
+    clean := self done: "verify" says: "clean"
+    self assert: (self count: #good in: #(clean, clean)) equals: 1
+    self assert: (self count: #good in: #(clean, self done: "verify" says: "mend")) equals: 0
+
+  // --- Over several tasks ---
+  testByStageAndWorker =>
+    note := [:kind :why |
+      ResultNote new: #{
+        #kind => kind,
+        #stage => "code",
+        #worker => "coder",
+        #record => 4,
+        #why => why
+      }
+    ]
+    #(row) := StageResults in: #(
+      {"1", note value: #answer value: ""},
+      {"1", note value: #unusable value: "no text"},
+      {"2", note value: #answer value: ""},
+      {"2", note value: #unusable value: "it had 40 KiB"},
+      {"2", note value: #answer value: ""},
+      {"2", note value: #unusable value: "it had 41 KiB"},
+      {"3", note value: #good value: ""},
+      {"3", note value: #byMain value: "red"}
+    )
+    json := row asJson
+    self assert: {json at: "answers", json at: "unusable"} equals: {3, 3}
+    self assert: (json at: "reason") equals: #{"text" => "it had 40 KiB", "times" => 2}
+    self assert: {json at: "good", json at: "wrong"} equals: {1, 1}
+    by :: Dictionary := json at: "wrongBy"
+    records :: Dictionary := json at: "records"
+    self assert: (by at: "main") equals: 1
+    self assert: (records at: "wrong") equals: #(#{"task" => "3", "records" => #(4)})
+
+  /// The journals that earlier builds have written are read without an error.
+  testJournalsOfEarlierBuilds =>
+    dir := "test/fixtures/journals"
+    ids := (File listDirectory: dir) unwrap select: [:n | n endsWith: ".jsonl"]
+      |> collect: [:n | n replaceAll: ".jsonl" with: ""]
+    self assert: ids size > 20
+    ids do: [:id |
+      review := TaskReview of: id in: dir words: ReviewWords new
+      self assert: {id, review fault} equals: {id, nil}
+      kinds := (review resultNotes collect: [:n | n kind]) unique
+      self assert: {id, kinds includes: #unusable} equals: {id, false}
+    ]
