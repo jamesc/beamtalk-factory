@@ -1,0 +1,162 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+TestCase subclass: GitLabReadyTest
+
+  item: number with: more =>
+    base := #{
+      "iid" => number,
+      "title" => "Title {number}",
+      "created_at" => "2026-12-0{number}T01:00:00.000+01:00",
+      "confidential" => false,
+      "issue_type" => "issue",
+      "labels" => #(),
+      "assignees" => #()
+    }
+    base merge: more
+
+  pages: items with: more =>
+    base := #{
+      "GET /user" => #{"username" => "willow"},
+      "GET /projects/acme%2Fapp/labels" => #(),
+      "GET /projects/acme%2Fapp/issues" => items
+    }
+    base merge: more
+
+  /// Answers `{result, seen}`.
+  read: query from: pages =>
+    GitLabServer
+      with: pages
+      do: [:lab | (GitLabReady lab: lab path: "acme/app") read: query token: GitLabServer token]
+
+  numbersIn: result =>
+    {issues, _} := result unwrap
+    issues collect: [:i | i shortName]
+
+  testTheOpenOnes =>
+    items := #(
+      self item: 1 with: #{"labels" => #("type::bug", "priority::high")},
+      self item: 2 with: #{"issue_type" => "incident"},
+      self item: 3 with: #{"assignees" => #(#{"username" => "ann"})},
+      self item: 4 with: #{"assignees" => #(#{"username" => "ann"}, #{"username" => "Willow"})},
+      self item: 5 with: #{"confidential" => true},
+      self item: 6 with: #{"issue_type" => "test_case"}
+    )
+    {result, seen} := self read: ReadyQuery new from: (self pages: items with: #{})
+    {issues, all} := result unwrap
+    self assert: (self numbersIn: result) equals: #("#1", "#4", "#2")
+    first := issues first
+    self assert: first name equals: "gitlab.example.com:acme/app#1"
+    self assert: (first url endsWith: "/gitlab/acme/app/-/issues/1")
+    self assert: (all endsWith: "/gitlab/acme/app/-/issues")
+    self assert: {first type, first priority, first createdAt} equals: {"bug", 2, 1796083200000}
+    self assert: issues last type equals: "incident"
+    self
+      assert: (seen allSatisfy: [:r |
+        {method, _, _, _, _} := r
+        method =:= "GET"
+      ]
+      )
+
+  testAConfidentialOneIfThatIsAllowed =>
+    pages := self pages: #(self item: 5 with: #{"confidential" => true}) with: #{}
+    {result, _} := self read: (ReadyQuery new: #{#confidential => true}) from: pages
+    self assert: (self numbersIn: result) equals: #("#5")
+
+  testTheOrderOfTheProjectsLabels =>
+    labels := #(
+      #{"name" => "soon", "priority" => 1},
+      #{"name" => "later", "priority" => 2},
+      #{"name" => "urgent", "priority" => nil}
+    )
+    items := #(
+      self item: 1 with: #{"labels" => #("later")},
+      self item: 2 with: #{"labels" => #("soon")},
+      self item: 3 with: #{"labels" => #("urgent")}
+    )
+    {result, _} := self
+      read: ReadyQuery new
+      from: (self pages: items with: #{"GET /projects/acme%2Fapp/labels" => labels})
+    self assert: (self numbersIn: result) equals: #("#2", "#1", "#3")
+
+  testABlockedOneAndOneWithAMergeRequest =>
+    place := "GET /projects/acme%2Fapp/issues"
+    link := [:type :state | #(#{"link_type" => type, "state" => state})]
+    pull := [:state |
+      [:request |
+        #(
+          #{
+            "state" => state,
+            "web_url" => "http://{request headers detect: [:pair | (pair at: 1) lowercase =:= "host"] ifNone: [#("", "")] |> at: 2}/gitlab/acme/app/-/merge_requests/9"
+          }
+        )
+      ]
+    ]
+    more := #{
+      "{place}/1/links" => (link value: "is_blocked_by" value: "opened"),
+      "{place}/2/links" => (link value: "is_blocked_by" value: "closed"),
+      "{place}/3/links" => (link value: "blocks" value: "opened"),
+      "{place}/2/related_merge_requests" => (pull value: "opened"),
+      "{place}/3/related_merge_requests" => (pull value: "merged"),
+      "{place}/4/related_merge_requests" => #(
+        #{"state" => "opened", "web_url" => "https://other.example/a/-/merge_requests/1"}
+      )
+    }
+    items := (1 to: 4) collect: [:n | self item: n with: #{}]
+    {result, _} := self read: ReadyQuery new from: (self pages: items with: more)
+    {issues, _} := result unwrap
+    self assert: (self numbersIn: result) equals: #("#4", "#3", "#2")
+    pulls := issues collect: [:i | (i pull ifNil: ["-"]) split: "/" |> last]
+    self assert: pulls equals: #("-", "-", "9")
+
+  testTheLabelsAreAskedFor =>
+    query := ReadyQuery new: #{#starting => #("go now"), #label => "a&b"}
+    items := #(self item: 1 with: #{"labels" => #("a&b")}, self item: 2 with: #{})
+    {result, seen} := self read: query from: (self pages: items with: #{})
+    self assert: (self numbersIn: result) equals: #("#1")
+    asked := seen flatMap: [:r |
+      {_, target, given, _, _} := r
+      (target endsWith: "/issues")
+        ifTrue: [#({given at: "labels", given at: "order_by", given at: "state"})]
+        ifFalse: [#()]
+    ]
+    self
+      assert: asked
+      equals: #(
+        {"a&b", "created_at", "opened"},
+        {"a&b", "label_priority", "opened"},
+        {"a&b,go now", "created_at", "opened"}
+      )
+
+  testAStatusOfGitLabsOwn =>
+    graph := [:request |
+      body :: Dictionary(String, Dictionary) := (Json parse: request body) unwrap
+      number := (body at: "variables") at: "iid"
+      name := number =:= "1" ifTrue: ["Ready"] ifFalse: ["To do"]
+      #{
+        "data" => #{
+          "namespace" => #{
+            "workItem" => #{
+              "id" => "w{number}",
+              "features" => #{"status" => #{"status" => #{"id" => "s", "name" => name}}},
+              "workItemType" => #{"widgetDefinitions" => #()}
+            }
+          }
+        }
+      }
+    ]
+    items := #(self item: 1 with: #{}, self item: 2 with: #{})
+    {result, _} := self
+      read: (ReadyQuery new: #{#status => "ready"})
+      from: (self pages: items with: #{"POST /graphql" => graph})
+    self assert: (self numbersIn: result) equals: #("#1")
+
+  testWhenItCantBeRead =>
+    {none, _} := self read: ReadyQuery new from: #{}
+    self assert: none error kind equals: #argument_error
+    odd := self pages: #(#{"iid" => "x"}) with: #{}
+    {unreadable, _} := self read: ReadyQuery new from: odd
+    self assert: unreadable error kind equals: #resource_error
+    down := self pages: #() with: #{"GET /projects/acme%2Fapp/issues" => {502, "\{}"}}
+    {failed, _} := self read: ReadyQuery new from: down
+    self assert: failed error kind equals: #resource_error
