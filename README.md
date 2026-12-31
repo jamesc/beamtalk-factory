@@ -1855,11 +1855,11 @@ push:
     # requestReviewWith: REVIEW_TOKEN  # ask with this key and not with `token`
 ```
 
-**`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
+**`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition, and about a bot in `bots` that has asked for changes. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
 
 **`requestReviewWith`** names a variable with a second key, for asking for these reviews and nothing else. Willow uses it only on the pull request that the task itself opened, and only for a
-bot that is in `from` and in `bots`. All else stays with `token`. No agent, check or setup command gets it. If it isn't set or the host refuses it, the task needs you and says why; `token` doesn't
+bot in `bots` that is in `from` or has asked for changes. All else stays with `token`. No agent, check or setup command gets it. If it isn't set or the host refuses it, the task needs you and says why; `token` doesn't
 stand in. Without this line Willow asks with `token`. On GitLab you need it if `token` belongs to a project or a group, see [below](#a-key-for-asking-for-reviews-on-gitlab). On GitHub you don't: there a
 [bot can ask Copilot too](https://docs.github.com/en/copilot/concepts/agents/code-review), and the review is billed to the organization then. With the key of a person it is billed for that person.
 
