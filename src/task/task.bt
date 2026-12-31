@@ -222,6 +222,8 @@ typed Server subclass: Task
   /// on, since when they give it more time, in milliseconds, and how often in a row the look at it
   /// failed.
   state: duoStarts :: Boolean = false
+  /// What the job for the status of the issue does just now, or nil.
+  state: statusOrder :: SetStatus | Nil = nil
   state: duoRetried :: Boolean = false
   /// The mark of the session after which a person wants another one, having been told that it
   /// costs, or "".
@@ -615,7 +617,8 @@ typed Server subclass: Task
     self.cancelling := true
     self unhold
     // An order that is out is waited for, so that the journal has what came of it.
-    (self isMergeOrdered or: [self isDuoStarting]) ifFalse: [self stopRun]
+    (self isMergeOrdered or: [self isDuoStarting])
+      ifFalse: [self isSettingStatus ifTrue: [self leaveRun] ifFalse: [self stopRun]]
     self isDuoStarting ifTrue: [(self after: self.settings duoCancelMs) cancelWithoutDuo]
     self stopQuestion
     self pump
@@ -1540,7 +1543,19 @@ typed Server subclass: Task
     whole := event refused: self.refused
     self.refused := RefusedCalls new
     (asked isNil or: [self isBlueprint not]) ifTrue: [^self write: whole plain]
-    self write: (whole asked: asked purpose stage: asked stage)
+    fault := self formFaultIn: whole asked: "{asked purpose}"
+    self write: ((whole asked: asked purpose stage: asked stage) formed: fault)
+
+  /// See `BlueprintWalk formFaultOf:text:`.
+  formFaultIn: event :: JournalEvent asked: purpose :: String -> String | Nil =>
+    text := (event data at: "text" ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+    self.walk match: [
+      walk :: BlueprintWalk -> walk formFaultOf: purpose text: text;
+      _ -> nil
+    ]
 
   run: runId :: String refused: call :: RefusedCall -> Nil =>
     (self isCurrent: runId) ifTrue: [self.refused := self.refused add: call]
@@ -2144,6 +2159,7 @@ typed Server subclass: Task
       self.position lastEventId =:= 0 ifTrue: [^self over]
       // It may be merged at this moment. What came of it is written down first.
       (self isMergeOrdered or: [self looksForMerge or: [self isDuoStarting]]) ifTrue: [^nil]
+      self givesStatusBack ifTrue: [^nil]
       // One that was only noted, or refused, has not begun.
       rounds := self duoRounds
         reject: [:r :: DuoRound | r mark =:= self duoMark and: [self isDuoBusy not]]
@@ -2688,15 +2704,18 @@ typed Server subclass: Task
   setStatus: x :: SetStatus -> Nil =>
     self.leaving isNil ifFalse: [^nil]
     current := self definitionNow
-    current isNil ifTrue: [^self waitFor: "no definition has loaded from {self.settings root}"]
+    (current isNil and: [self.cancelling not])
+      ifTrue: [^self waitFor: "no definition has loaded from {self.settings root}"]
     (TrackerStep toCheckIn: current task: self.taskId settings: self.settings) match: [
       Result ok: step -> [
         self.waitingFor := nil
         self releaseSlot
         job := TrackerJob spawn
-        // The next stage can set it as well, so this one doesn't wait long.
-        quick := step withWaits: (step waits take: 2)
+        // The next stage can set it as well, so this one doesn't wait long. Nor does a person who
+        // has cancelled the task.
+        quick := step withWaits: (step waits take: (self.cancelling ifTrue: [1] ifFalse: [2]))
         order := IssueOrder new: #{#issue => x issue, #status => x order}
+        self.statusOrder := x
         self
           begin: #status
           job: job
@@ -2709,22 +2728,43 @@ typed Server subclass: Task
 
   statusSet: x :: SetStatus outputs: outputs :: Dictionary -> Nil =>
     self.trackerFailures := 0
-    self write: (JournalEvent statusSet: x stage about: x issue outputs: outputs)
+    self write: (JournalEvent
+      statusSet: x stage
+      about: x issue
+      isBack: x order isBack
+      outputs: outputs
+    )
+
+  /// The order of the job under way; an earlier build had no such field.
+  orderedStatus -> SetStatus | Nil =>
+    (self hasField: #statusOrder) ifTrue: [self.statusOrder] ifFalse: [nil]
+
+  isSettingStatus -> Boolean =>
+    work := self work
+    work notNil and: [work kind =:= #status]
+
+  /// Before a cancel is written down, the issue gets its earlier status back. One that is just
+  /// being set is waited for first, so that the service knows that it is its own. Answers whether
+  /// something of that is under way.
+  givesStatusBack -> Boolean =>
+    self isSettingStatus ifTrue: [^true]
+    walk := self blueprintWalk ifNil: [^false]
+    x := walk statusBack ifNil: [^false]
+    self setStatus: x
+    true
 
   /// It is simply done again if it was cut off, since the job looks first at what is there.
   statusEnded: answer :: Result(Dynamic, Exception) -> Nil =>
     self.work := nil
-    due := self.walk match: [
-      walk :: BlueprintWalk -> walk statusToSet;
-      _ -> nil
-    ]
+    due := self orderedStatus
+    self.statusOrder := nil
     due match: [
       x :: SetStatus -> answer match: [
         Result ok: {#told, outputs} -> self statusSet: x outputs: outputs;
         Result error: e -> [
           self.trackerFailures := self trackerFailures + 1
           why := "it is not known whether the status was set, since that was cut off ({e kind})"
-          self trackerFailures >= self.settings maxAttempts
+          (self.cancelling or: [self trackerFailures >= self.settings maxAttempts])
             ifTrue: [self statusSet: x outputs: (TrackerReport noStatus: #unsure because: why)]
             ifFalse: [
               self
@@ -5090,6 +5130,10 @@ typed Server subclass: Task
   /// What it still reports is ignored.
   stopRun -> Nil =>
     self stopWork
+    self leaveRun
+
+  /// The same, but what the service itself does for the task goes on.
+  leaveRun -> Nil =>
     self stopPull
     run := self.run
     run isNil ifTrue: [^nil]
