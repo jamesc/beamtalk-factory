@@ -1,5 +1,5 @@
 ---
-description: Waits for the merge request.
+description: Waits for the pipeline of the default branch.
 harness:
   type: factory-wait
 ---

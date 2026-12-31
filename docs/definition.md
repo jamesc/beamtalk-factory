@@ -192,6 +192,10 @@ task needs you. If one stage of an agent has results, each stage that the same t
 - **A stage that merges** has the results `merged` and `not-merged`. Willow picks these too.
 - **A stage with stages of its own** takes over the result of its last one. Its ways say where each leads. If it has only one way,
   such as `to: end`, each leads there.
+- **One way without a `result`** at such a stage takes each result that no other way names, and a part that ends without one, as a wait does. A result that sends the work back needs its own way:
+  the one with `returnsFindings`, the one that an `otherwise` names, `not-merged` and `not-pushed`. Else Willow refuses the file.
+- **`otherwise` can name a result** of the same stage in place of a stage. With `otherwise: needs-changes` a check that fails takes the way with that result. So a part that waits for the pull request
+  can send the work [back out of its stage](#five-stages).
 
 <a id="changing-the-issue-in-linear"></a>
 
@@ -650,7 +654,7 @@ checks that none is missing. Here `verify` has two parts: one reads the change, 
             otherwise: build
 ```
 
-[`examples/web-project`](../examples/web-project) has all of it. The stage that pushes needs a way with `was-needed`, as [`skips`](#skipping-a-stage) says; let it lead to `verify`.
+[`examples/web-project`](../examples/web-project) has all of it, with the wait and the merge as two more parts of `verify`. The stage that pushes needs a way with `was-needed`, as [`skips`](#skipping-a-stage) says; let it lead to `verify`.
 
 - **Where the points come from:** the stage with `checkAs: task` lists them, and Willow numbers them. Without such a stage the text of the task is the only point.
 - **What the plan can't meet:** the stage with `checkAs: plan` says so, with a reason. You see it in the question of the approval. If the work goes on after your answer, that point is left out. A plan
@@ -800,29 +804,118 @@ GitLab doesn't document this. The [first trial](duo-trial.md#what-the-first-tria
 | Commits have the person as committer, by name or address, and one other account as author | Willow names the commit and takes nothing until you choose *Try again* |
 | The branch begins with `duo/` | Willow takes nothing and names the branch |
 
+<a id="five-stages"></a>
+
+## Five stages
+
+`triage`, `plan`, `build`, `verify` and `ship` are enough for the whole way to main. `build` writes and pushes, `verify` looks at the change and merges it, and `ship` [waits for main's pipeline](#after-the-merge). The page
+of a task shows the parts below their stage. `triage` and `plan` are as above. The other three:
+
+```yaml
+    build:
+      worker: reviewer
+      start: {to: code}
+      stages:
+        code:
+          worker: helper
+          prompt: Do what the plan says, and commit it.
+          inputs: The task, the plan, and what has to be fixed if the work came back.
+          to:
+            - {stage: publish, when: It is committed., x-willow: {result: done}}
+          x-willow: {checkAs: commits}
+        publish:
+          worker: pusher
+          prompt: Push the branch.
+          to:
+            - {stage: end, when: It was pushed., x-willow: {result: pushed}}
+            - {stage: code, when: It was not., x-willow: {result: not-pushed}}
+            - {stage: end, when: You want none., x-willow: {result: declined}}
+      to:
+        - {stage: verify, when: It was pushed., x-willow: {result: pushed}}
+        - {stage: end, when: You want none., x-willow: {result: declined}}
+    # One part looks at the change, one merges it. Each of them can send the work back.
+    verify:
+      worker: reviewer
+      start: {to: review}
+      stages:
+        review:
+          worker: reviewer
+          prompt: Look for mistakes.
+          to:
+            - {stage: merge, when: There is nothing to fix., x-willow: {result: clean}}
+            - stage: end
+              when: Something has to be fixed.
+              x-willow: {result: needs-changes, returnsFindings: true}
+            - {stage: merge, when: It is merged already., x-willow: {asSoonAs: merged}}
+          x-willow:
+            checkAs: findings
+            approvals: 1
+            exitChecks:
+              - {waitFor: [pipeline, no-conflict], otherwise: needs-changes, timeout: 2h}
+        merge:
+          worker: merger
+          prompt: Merge the pull request.
+          to:
+            - {stage: end, when: It is merged., x-willow: {result: merged}}
+            - {stage: end, when: It is not., x-willow: {result: not-merged}}
+      to:
+        - {stage: build, when: Something has to be fixed., x-willow: {result: needs-changes}}
+        - {stage: build, when: It was not merged., x-willow: {result: not-merged}}
+        - {stage: ship, when: Anything else.}
+    # ship: see "After the merge"
+```
+
+- **Back to `build`:** `review` ends with `needs-changes`, and so ends `verify`. Its way with that result leads to `build`. A red pipeline goes the same way, as `otherwise` names that result.
+- **On to `ship`:** the last way of `verify` has no `result`. Here it takes `merged`.
+- **Each round counts** as in a definition without parts: after three failed checks in a row a person has to look.
+- **The approval is at `review`.** Its yes is the one for the merge. An approval at `verify` itself would come after the merge, so Willow asks before it anyway.
+- **`inputs` at `code`** has the plan and what has to be fixed handed to the agent when the work comes back.
+
+With GitLab Duo as the coder `build` has no parts, as it pushes itself:
+
+```yaml
+    build:
+      worker: duo
+      prompt: Do what the plan says, with tests.
+      to: verify
+```
+
+`verify` and `ship` stay as they are. Give `review` a check of your own before the wait, such as `- {name: Unit tests, run: just test}`. [`examples/web-project`](../examples/web-project) and
+[`examples/gitlab-duo`](../examples/gitlab-duo) have all five stages.
+
 ## Willow merges
 
-Without this you merge yourself, and Willow notices it. To have Willow do it after your yes, give the merge a stage of its own, after the one with the approval:
+Without this you merge yourself, and Willow notices it. To have Willow do it after your yes, give the merge a part of its own in `verify`, after the one with the approval:
 
 ```yaml
     verify:
-      # … as above, with approvals: 1
+      worker: reviewer
+      start: {to: review}
+      stages:
+        review:
+          worker: reviewer
+          prompt: Look for mistakes.
+          to:
+            - {stage: merge, when: There is nothing to fix., x-willow: {result: clean}}
+            - stage: end
+              when: Something has to be fixed.
+              x-willow: {result: needs-changes, returnsFindings: true}
+            - {stage: merge, when: It is merged already., x-willow: {asSoonAs: merged}}
+          x-willow:
+            checkAs: findings
+            approvals: 1
+            exitChecks:
+              - {waitFor: [pipeline, no-conflict], otherwise: needs-changes, timeout: 2h}
+        merge:
+          worker: merger
+          prompt: Merge the pull request.
+          to:
+            - {stage: end, when: It is merged., x-willow: {result: merged}}
+            - {stage: end, when: It is not., x-willow: {result: not-merged}}
       to:
-        - stage: ship
-          when: There is nothing to fix.
-          x-willow: {result: clean}
-        # …
-
-    ship:
-      worker: merger
-      prompt: Merge the pull request.
-      to:
-        - stage: main
-          when: It is merged.
-          x-willow: {result: merged}
-        - stage: build
-          when: It has a conflict, or you want a change.
-          x-willow: {result: not-merged}
+        - {stage: build, when: Something has to be fixed., x-willow: {result: needs-changes}}
+        - {stage: build, when: It was not merged., x-willow: {result: not-merged}}
+        - {stage: ship, when: Anything else.}
 ```
 
 `merger` has the harness `factory-merge`. No agent works there: Willow merges with the token that the worker who pushes has.
@@ -832,8 +925,8 @@ Without this you merge yourself, and Willow notices it. To have Willow do it aft
 - **Your yes is for one commit.** The question of the approval ends with a line such as *With a yes, Willow merges https://github.com/acme/app/pull/7 with commit
   1f0c… into main.* If the branch gets another commit after your yes, or the pull request another target branch, Willow asks again, once the checks of that commit
   have passed. After an approval of several people it doesn't ask one of them. The task needs you then, and you can send it back to the stage with the approval.
-- **Only `yes`, `approved` or the button *Yes, go on.* merges.** After any other words, buttons of your own included, and without an approval before, the stage
-  `ship` asks by itself, as at a question named `merge`.
+- **Only `yes`, `approved` or the button *Yes, go on.* merges.** After any other words, buttons of your own included, and without an approval before, the part
+  `merge` asks by itself, as at a question named `merge`.
 - **What other words do** is up to what they ask for. The foreman reads them together with how the pull request stands:
   - *Has anybody reviewed it?* or *tell me what failed*: you get the reply, and the same question again.
   - *Wait for the pipeline* or *check that the review of ann is through*: Willow looks, waits for that for up to a day, and asks you again. If something is wrong with the pull request, the question says so.
@@ -856,45 +949,44 @@ What could go wrong, and what stops it, is in [Merging by Willow](merging.md).
 ## After the merge
 
 Is main still good with the change in it? A stage of its own waits for main's pipeline. No agent works there and no slot is taken. The
-review above leads to it, with `stage: main` in place of `stage: end` where the pull request is merged:
+`verify` above leads to it once the pull request is merged:
 
 ```yaml
-    main:
-      worker: watcher
-      prompt: Wait until main's pipeline has passed with this change in it.
-      x-willow:
-        exitChecks:
-          - waitFor: main-pipeline
-            otherwise: main-is-red
-            timeout: 12h
-      to:
-        - stage: end
-          when: Main's pipeline has passed.
-        - stage: main-is-red
-          when: Main's pipeline has failed.
-
-    main-is-red:
+    ship:
       worker: reviewer
-      prompt: Find out whether this change broke main's pipeline. Change nothing.
-      gates:
-        what-now:
-          when: Main's pipeline has failed.
-          prompt: Main's pipeline has failed with this change in it. What shall happen?
-          outputs: Whether it is to be fixed.
+      start: {to: watch}
+      stages:
+        watch:
+          worker: watcher
+          prompt: Wait until main's pipeline has passed with this change in it.
+          to:
+            - {stage: end, when: Main's pipeline has passed.}
+            - {stage: main-is-red, when: Main's pipeline has failed.}
           x-willow:
-            buttons: [Start a task that fixes it., It isn't ours.]
-      to:
-        - stage: end
-          when: You want a fix.
-          x-willow: {result: fix, onlyAfter: what-now, startTask: Fix what broke main.}
-        - stage: end
-          when: You don't.
-          x-willow: {result: not-ours, onlyAfter: what-now}
-        - stage: end
-          when: Main's pipeline has passed after all.
-          x-willow: {asSoonAs: main-pipeline}
-      x-willow:
-        checkAs: text
+            exitChecks:
+              - {waitFor: main-pipeline, otherwise: main-is-red, timeout: 12h}
+        main-is-red:
+          worker: reviewer
+          prompt: Find out whether this change broke main's pipeline. Change nothing.
+          gates:
+            what-now:
+              when: Main's pipeline has failed.
+              prompt: Main's pipeline has failed with this change in it. What shall happen?
+              outputs: Whether it is to be fixed.
+              x-willow:
+                buttons: [Start a task that fixes it., It isn't ours.]
+          to:
+            - stage: end
+              when: You want a fix.
+              x-willow: {result: fix, onlyAfter: what-now, startTask: Fix what broke main.}
+            - stage: end
+              when: You don't.
+              x-willow: {result: not-ours, onlyAfter: what-now}
+            - stage: end
+              when: Main's pipeline has passed after all.
+              x-willow: {asSoonAs: main-pipeline}
+          x-willow: {checkAs: text}
+      to: end
 ```
 
 `watcher` has the harness `factory-wait`: Willow itself waits, with the token that the worker who pushes has.

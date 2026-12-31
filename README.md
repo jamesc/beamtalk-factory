@@ -1917,7 +1917,7 @@ A stage after the push can wait for the pull request. For merge requests see als
       x-willow:
         exitChecks:
           - pullRequest: green   # the last entry, after commands if there are any
-            otherwise: build     # where to go if it isn't; one of the stages in `to`
+            otherwise: build     # where to go if it isn't: a stage in `to`, or a result there
             timeout: 24h         # the default
 ```
 
@@ -2968,8 +2968,8 @@ service runs the tests, asks you, pushes, and waits until the pipeline is green 
 #### The same with GitLab Duo writing the code
 <a id="gitlab-duo-example"></a>
 
-In `examples/gitlab-duo` an agent of yours writes a plan and you approve it. GitLab Duo then writes the code on GitLab and opens the merge request. Willow runs the tests, an agent compares the change with the plan, Willow waits for
-the pipeline, and merges after your yes. **No whole task has run against the real GitLab yet,** only the calls to GitLab Duo, in [a trial by hand](docs/duo-trial.md#what-the-first-trial-showed). See [what is assumed](docs/definition.md#what-is-assumed).
+In `examples/gitlab-duo` an agent of yours looks whether the task is clear, writes a plan, and you approve it. GitLab Duo then writes the code on GitLab and opens the merge request. Willow runs the tests, an agent compares the change with the plan, Willow waits for
+the pipeline, and merges after your yes. Then it waits for the pipeline of the default branch. **No whole task has run against the real GitLab yet,** only the calls to GitLab Duo, in [a trial by hand](docs/duo-trial.md#what-the-first-trial-showed). See [what is assumed](docs/definition.md#what-is-assumed).
 
 1. **A project in a group that has GitLab Duo.** Fill and protect it as in steps 1, 3 and 4 above. In the settings of the group and the project, *Flow execution* and the *Developer* flow have to be on, see
    [GitLab's page](https://docs.gitlab.com/user/project/merge_requests/developer/). [Try the flow by hand](docs/duo-trial.md) first.
@@ -3064,10 +3064,11 @@ definition: an earlier version refuses a definition that has one, and `:sync` al
 
 - **`triage`** reproduces a bug and hands over the command, the commit and the output. If it can't, it asks you.
 - **`plan`** builds on that and doesn't try it again on the same commit.
-- **`build`** writes a test that fails first, and Willow runs `npm test`.
-- **`verify`** has two parts: `review` reads the change, `try` starts the program and tries it in a browser. Both answer [each point of the task with evidence](docs/definition.md#each-point-of-the-task-with-evidence). What
+- **`build`** writes a test that fails first, Willow runs `npm test`, and pushes.
+- **`verify`** has four parts: `review` reads the change, `try` starts the program and tries it in a browser, `ready` waits for the pipeline, and `merge` merges. `review` and `try` answer [each point of the task with evidence](docs/definition.md#each-point-of-the-task-with-evidence). What
   has to be fixed goes back to `build`.
-- **`ship`** merges. Willow asks you if a point is open, if a changed test has not run, or if a job failed that did not fail on the target branch.
+- **`merge` asks you** if a point is open, if a changed test has not run, or if a job failed that did not fail on the target branch.
+- **`ship`** waits for main's pipeline. If that fails, an agent looks why, and you are asked what shall happen.
 
 To use it for your project:
 
