@@ -2169,6 +2169,7 @@ push:
       deleteBranch: true    # the default is false: the branch of the task stays
       withoutApproval: true # the default is false: see below
       updateBranch: true    # the default is false: see "If main has moved on"
+      mergeTrain: true      # the default is false: see "Merge trains on GitLab"
 ```
 
 - **Your yes counts for one commit and one target branch.** With another one Willow asks again.
@@ -2185,6 +2186,11 @@ push:
   Without the line, if `ask: true` has you asked before each push, or if somebody else has added a commit, the task needs you: bring the branch up to date on GitHub or GitLab.
   On GitLab that is so in projects that merge by *fast-forward* or with a *semi-linear history*. Use `method: squash` in one with fast-forward merges, or the merge of main
   shows up in the history of main. A push can take approvals on GitHub or GitLab away, and they have to be given again.
+
+- **Merge trains on GitLab.** With `mergeTrain: true` Willow puts the merge request on the train of its target branch if the project has merge trains, and waits until GitLab has merged it from there.
+  If GitLab or a person takes it off the train, Willow asks you, with GitLab's reason, and puts it on again only after a new yes. Without the line you put it on the train yourself. Willow never merges past a train.
+  On a train GitLab decides about two things: the message of the commit, and with *Delete source branch* in the merge request whether the branch is deleted. `deleteBranch` doesn't count there.
+  Once the merge request is on the train, only GitLab's rules hold it back. To stop it then, take it off on GitLab: `willow stop` and `willow cancel` don't do that.
 
 **Without your yes.** With `withoutApproval: true` Willow also merges if nobody has said yes. The definition has to want that too: no stage from the push to the
 merge has an [approval](docs/definition.md#approvals). An approval of the plan doesn't matter here. Leave the line out, and Willow asks before each merge, whatever a definition says.
