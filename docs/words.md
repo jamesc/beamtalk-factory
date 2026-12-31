@@ -223,7 +223,7 @@ and `(several stages)`. The last column of *Tokens* is the *total*.
 
 One line below the title has the definition's name, its folder and when it was *loaded*. *Problems* stand above the tabs, on each of them.
 *Agents and access* has *Agents*, *Done by Willow and GitHub*, *Keys and repositories*, *What it may change* and *From other repositories*.
-*Automations and limits* has *Automations* and *Settings*.
+*Automations and limits* has *Automations*, *Limits* and *Settings*. A limit has what is *used* of it, what there is *at most*, and what happens *when it is reached*.
 
 One stage or part is *selected*. Its panel has, in this order, *Entry checks*, *Instructions*, *Input*,
 *Parts*, *Output*, *Questions*, *Exit checks*, *Waits for*, *Approval*, and *Results* or *Next*. Beside a label stands when its part
