@@ -66,10 +66,7 @@ def run(part, parts):
     files = classes()
     mine = set(split(files, parts)[0][part - 1])
     print(f"part {part} of {parts}: {len(mine)} of {len(files)} test classes", flush=True)
-    if part == 1:
-        code = subprocess.run(["beamtalk", "test", READS_ALL]).returncode
-        if code:
-            return code
+    first = subprocess.run(["beamtalk", "test", READS_ALL]).returncode if part == 1 else 0
     aside = pathlib.Path(tempfile.mkdtemp(prefix="willow-tests-"))
     moved = [f for f in [*files, pathlib.Path(READS_ALL)] if str(f) not in mine]
     # So that they are put back after Ctrl-C and a stop by CI too.
@@ -78,12 +75,24 @@ def run(part, parts):
         for f in moved:
             (aside / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.move(f, aside / f)
-        return subprocess.run(["beamtalk", "test"]).returncode
+        return subprocess.run(["beamtalk", "test"]).returncode or first
     finally:
-        for f in moved:
+        put_back(moved, aside)
+
+
+def put_back(moved, aside):
+    """Each on its own, so that one that can't be moved doesn't keep the others away."""
+    failed = []
+    for f in moved:
+        try:
             if (aside / f).exists():
+                f.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(aside / f, f)
-        shutil.rmtree(aside)
+        except OSError as problem:
+            failed.append(f"  {f}: {problem}")
+    if failed:
+        sys.exit("\n".join([f"these test classes are still in {aside}, please move them back:", *failed]))
+    shutil.rmtree(aside)
 
 
 def main(args):
