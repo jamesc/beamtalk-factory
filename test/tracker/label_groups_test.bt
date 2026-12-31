@@ -1,0 +1,172 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The groups of labels that a definition describes: what an agent is told, and what is written.
+NodeTestCase subclass: LabelGroupsTest
+  field: book = nil
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_GROUPS_KEY" value: "planted-6620"
+    self.book := TrackerBook spawn
+    self.book set: FakeTracker issue
+    self
+
+  tearDown =>
+    self.book stop
+    self
+
+  /// S and M, of which an issue needs one, and what begins with `area/`.
+  groups =>
+    #(
+      LabelGroup new: #{
+        #name => "size",
+        #oneOf => #("S", "M"),
+        #about => "How much work it is.\nS is a day.",
+        #isRequired => true
+      },
+      LabelGroup new: #{#name => "area", #prefix => "area/"}
+    )
+
+  step => self stepWith: #{}
+
+  stepWith: labels =>
+    TrackerStep new: #{
+      #worker => TrackerStep ownWorker,
+      #permission => (TrackerPermission new: #{
+        #token => "FACTORY_TEST_GROUPS_KEY",
+        #team => "ENG",
+        #labels => labels
+      }
+      ),
+      #tracker => (FakeTracker book: self.book),
+      #task => "fix-1",
+      #root => "/tmp",
+      #groups => self groups
+    }
+
+  has: names =>
+    labels := names collect: [:n | FakeTracker label: n]
+    self.book set: (FakeTracker issue withLabels: labels)
+
+  order: more =>
+    p := IssueProposal new: (#{#issue => "ENG-7", #seenLabels => #()} merge: more)
+    IssueOrder new: #{#issue => "ENG-7", #proposal => p}
+
+  write: more => self write: more by: self step
+
+  /// `{written, failed}`.
+  write: more by: step =>
+    {#told, outputs} := TrackerJob spawn run: step order: (self order: more)
+    told := outputs at: "issue"
+    {told at: "written", told at: "failed"}
+
+  // --- What is written ---
+  testOnlyLabelsOfTheGroupsAreChanged =>
+    self has: #("old", "M")
+    {written, failed} := self write: #{
+      #seenLabels => #("M"),
+      #addLabels => #("S", "area/web", "bug"),
+      #removeLabels => #("M", "old")
+    }
+    self
+      assert: written
+      equals: #("the label 'S' added", "the label 'area/web' added", "the label 'M' removed")
+    self
+      assert: failed size
+      equals: 2
+    self assert: (failed first startsWith: "the label 'bug' is none of those")
+    self assert: (failed last startsWith: "the label 'old' is none of those")
+
+  /// The agent isn't shown the others, so it can't say what they were.
+  testOthersMayChangeMeanwhile =>
+    self has: #("old", "new")
+    self assert: (self write: #{#addLabels => #("S")}) equals: {#("the label 'S' added"), #()}
+
+  testAPersonsChangeInAGroupStays =>
+    self has: #("old", "M")
+    {written, failed} := self write: #{#addLabels => #("S")}
+    self
+      assert: written
+      equals: #()
+    self
+      assert: failed
+      equals: #(
+        "the labels are M now and were none when an agent looked. Someone has changed them, so they stay"
+      )
+
+  testAnIssueHasOneOfEachGroup =>
+    self has: #("M")
+    {written, failed} := self write: #{#seenLabels => #("M"), #addLabels => #("S")}
+    self assert: written equals: #()
+    self assert: failed equals: #("the label 'S' is not added, as 'M' is of the same group")
+
+  // --- What the operator allows ---
+  testThePermissionsCanOnlyNarrow =>
+    rule := LabelRule new: #{#name => "size", #oneOf => #("S", "XL")}
+    step := self stepWith: #{"size" => rule}
+    self assert: (step ruleFor: "Size") names equals: #("S")
+    self has: #()
+    {written, _} := self write: #{#addLabels => #("M")} by: step
+    self assert: written equals: #()
+    {again, _} := self write: #{#addLabels => #("S")} by: step
+    self assert: again equals: #("the label 'S' added")
+
+  /// A name without any labels in the definition is what the operator says that it is.
+  testANameAloneMeansWhatThePermissionsSay =>
+    group := LabelGroup new: #{#name => "size", #group => "size"}
+    rule := LabelRule new: #{#name => "Size", #prefix => "size: "}
+    self assert: (LabelRule of: group allowed: rule) equals: (rule withName: "size")
+    self assert: (LabelRule of: group allowed: nil) equals: (LabelRule groupNamed: "size")
+
+  // --- What the agent is told ---
+  testTheFormDescribesTheGroups =>
+    form := IssueProposal formFor: #() hasStatus: true groups: self groups
+    self assert: (form includesSubstring: "- size (the issue needs one): S, M. How much work it is. S is a day.\n- area: the labels that begin with 'area/'"
+    )
+    self deny: (form includesSubstring: "all labels that the issue")
+    // As before without them.
+    self
+      assert: (IssueProposal formFor: #() hasStatus: true groups: #())
+      equals: (IssueProposal formFor: #())
+
+  testAProposalWithAnotherLabelIsRefused =>
+    p := IssueProposal new: #{#issue => "ENG-7", #addLabels => #("area/web", "XL")}
+    self
+      assert: (p outside: self groups)
+      equals: "the label 'XL' can't be added or removed. There are size: S, M; area: the labels that begin with 'area/'"
+    self
+      assert: (p outside: #())
+      equals: nil
+    // Of a group only the tracker knows what is in it.
+    self
+      assert: (p outside: #(LabelGroup new: #{#name => "size", #group => "size"}))
+      equals: nil
+
+  // --- The blueprint ---
+  stage: name with: more =>
+    Stage new: (#{#name => name, #worker => "helper", #prompt => "Do it."} merge: more)
+
+  way: name update: update to: target =>
+    StageVerdict new: #{#name => name, #stage => target, #updateIssue => update}
+
+  scope: verdicts =>
+    result := StageResult new: #{#gives => "task", #verdicts => verdicts}
+    look := self
+      stage: "look"
+      with: #{#result => result, #to => #(EdgeSpec new: #{#stage => "end"})}
+    Scope new: #{
+      #worker => "foreman",
+      #start => #(EdgeSpec new: #{#stage => "look"}),
+      #stages => #(look),
+      #issueLabels => self groups
+    }
+
+  testATaskKeepsItsGroups =>
+    scope := self scope: #(self way: "clear" update: "status-and-labels" to: "end")
+    encoded := BlueprintCodec encodeNew: scope
+    read := (Json parse: (Json generate: encoded)) unwrap
+    self assert: (BlueprintCodec decode: read) unwrap issueLabels equals: self groups
+    self assert: (JournalEvent versionFor: #{"blueprint" => encoded}) equals: 49
+    without := BlueprintCodec encodeNew: (scope withIssueLabels: #())
+    self deny: (without includesKey: "issueLabels")
+    self assert: (JournalEvent versionFor: #{"blueprint" => without}) < 45
