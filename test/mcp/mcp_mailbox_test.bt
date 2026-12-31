@@ -1,0 +1,122 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `McpMailbox` with the script that an agent's program runs, and with files that an agent puts
+/// there itself.
+TestCase subclass: McpMailboxTest
+  field: tmpDir :: String = ""
+  field: box = nil
+
+  setUp =>
+    self.tmpDir := (File absolutePath: "target/bt-test-tmp/box-" ++ (Uuid v4) asString) unwrap
+    self.box := McpMailbox path: self.tmpDir ++ "/it's here"
+    self assert: self.box open isOk
+    self
+
+  tearDown =>
+    File deleteAll: self.tmpDir
+    self
+
+  put: name with: text => File writeAll: "{self.box in}/{name}" contents: text
+
+  /// Answers what comes until `count` messages are answered.
+  serve: count with: answer =>
+    seen := #()
+    end := Time nowMs + 20000
+    [seen size < count and: [Time nowMs < end]] whileTrue: [
+      self.box messages do: [:pair |
+        {name, text} := pair
+        seen := seen add: text unwrap
+        self.box answer: name with: (answer value: text unwrap)
+      ]
+      Timer sleep: 20
+    ]
+    seen
+
+  /// The words that start the script with `lines` as its input; what it prints goes to `out`.
+  start: lines =>
+    server := self.box asServer
+    words := #(server at: "command") ++ (server at: "args")
+    quoted := (words collect: [:w | TreeRemoval quoted: w]) join: " "
+    File
+      writeAll: self.tmpDir ++ "/lines"
+      contents: (lines join: "\n") ++ "\n"
+    File
+      writeAll: self.tmpDir ++ "/run.sh"
+      contents: "{quoted} <'{self.tmpDir}/lines' >'{self.tmpDir}/out' 2>'{self.tmpDir}/err'\necho $? >'{self.tmpDir}/end'\n"
+    OS run: "sh -c 'sh {self.tmpDir}/run.sh >/dev/null 2>&1 &'"
+
+  end =>
+    self waitUntil: [File exists: self.tmpDir ++ "/end"] timeout: 20000
+    (File readAll: self.tmpDir ++ "/end") unwrap trim
+
+  printed => (File readAll: self.tmpDir ++ "/out") unwrap
+
+  testTheScriptCarriesLines =>
+    odd := "\{""a"":""b \\n $(touch x) `id` 'q' %s""}"
+    self start: #(odd, "second")
+    seen := self serve: 2 with: [:text | "got {text trim size}"]
+    self assert: self end equals: "0"
+    self assert: seen equals: #(odd ++ "\n", "second\n")
+    self assert: self printed equals: "got {odd size}\ngot 6\n"
+    self assert: (File readAll: self.tmpDir ++ "/err") unwrap equals: ""
+
+  /// Nothing is printed for a message that gets no answer, and the next one still comes.
+  testAMessageWithoutAnAnswer =>
+    self start: #("one", "two")
+    self serve: 2 with: [:text | text trim =:= "one" ifTrue: [""] ifFalse: ["yes"]]
+    self assert: self end equals: "0"
+    self assert: self printed equals: "yes\n"
+
+  testTheScriptEndsWithTheDirectory =>
+    self start: #("one")
+    self waitUntil: [((File listDirectory: self.box in) valueOr: #()) isNotEmpty] timeout: 20000
+    self.box close
+    self assert: self end equals: "0"
+    self deny: (File exists: self.box path)
+
+  testOnlyTheUserOfTheServiceGetsIn =>
+    #(self.box path, self.box in, self.box out, self.box taken)
+      do: [:dir | self assert: (OS run: "stat -c %a {TreeRemoval quoted: dir}") trim equals: "700"]
+
+  // --- What an agent puts there itself ---
+  testOtherNamesAreLeftAlone =>
+    #("a", ".1-1-1", "1-1", "1-1-1.answer", "1-1-1 ") do: [:name | self put: name with: "x"]
+    self assert: self.box messages equals: #()
+
+  testALinkIsNotRead =>
+    File writeAll: self.tmpDir ++ "/secret" contents: "PLANTED"
+    OS run: "ln -s {self.tmpDir}/secret {TreeRemoval quoted: "{self.box in}/1-1-1"}"
+    #(only) := self.box messages
+    {name, text} := only
+    self assert: name equals: "1-1-1"
+    self assert: text isError
+    self assert: (File readAll: self.tmpDir ++ "/secret") unwrap equals: "PLANTED"
+    self assert: self.box messages equals: #()
+
+  /// To read one would wait for ever.
+  testAPipeAndADirectory =>
+    OS run: "mkfifo {TreeRemoval quoted: "{self.box in}/1-1-1"}"
+    File mkdirAll: "{self.box in}/1-1-2/deep"
+    found := self.box messages
+    self assert: found size equals: 2
+    found do: [:pair |
+      {_, text} := pair
+      self assert: text isError
+    ]
+    self assert: ((File listDirectory: self.box taken) unwrap) equals: #()
+
+  testATooLargeOne =>
+    self put: "1-1-1" with: ("x" repeat: McpMailbox mostBytes + 1)
+    #(only) := self.box messages
+    {_, text} := only
+    self assert: text error equals: "the message is too large"
+
+  testTheOldestComeFirstAndNotAllAtOnce =>
+    (1 to: McpMailbox mostAtOnce + 3) do: [:n | self put: "5-1-{n}" with: "{n}"]
+    first := self.box messages collect: [:pair |
+      {_, text} := pair
+      text unwrap
+    ]
+    self assert: first equals: ((1 to: McpMailbox mostAtOnce) asList collect: [:n | "{n}"])
+    self assert: self.box messages size equals: 3
