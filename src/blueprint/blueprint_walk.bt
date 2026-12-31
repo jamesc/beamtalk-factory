@@ -4,12 +4,12 @@
 /// What a walk says comes next.
 type Decision =
   | EnterStage | SendTurn | CompleteStage | TakeTransition | OpenGate | AwaitGate | FinishTask
-  | HoldTask | RunCheck | AwaitPull | CheckClaim | ReadIssues | StartTask | ChooseWay
+  | HoldTask | RunCheck | AwaitPull | CheckClaim | ReadIssues | WriteItem | StartTask | ChooseWay
 
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
   | #start | #moving | #entering | #readying | #working | #asking | #mending | #heeding | #closing
-  | #worked | #judging | #done | #gate | #hearing | #finished | #foreign
+  | #worked | #judging | #done | #gate | #hearing | #offering | #finished | #foreign
 
 /// BlueprintWalk — where a task is in its blueprint, and what comes next.
 ///
@@ -97,6 +97,10 @@ type WalkPlace =
 /// agent gets one more turn before the stage's checks. A stage that holds others has no agent of
 /// its own, so there it is the next stage that gets it.
 ///
+/// **Work items on GitLab** (`ItemWrites`). A task that a person has started without one gets one
+/// once its first stage has led on to more work, and an approved plan is saved there. The service
+/// does both before the work goes on (`WriteItem`), and it goes on also if that fails.
+///
 /// **Loops.** After every `maxStages` stages that were entered, the task is held.
 typed Value subclass: BlueprintWalk
   field: blueprint :: Scope
@@ -120,6 +124,7 @@ typed Value subclass: BlueprintWalk
   /// - `#done`: `stage` is completed; its gates and edges come next.
   /// - `#gate`: waiting at `gate`.
   /// - `#hearing`: a person has answered about a merge in words, and what they mean is found out.
+  /// - `#offering`: as `#moving`, but waiting for the answer whether to create a work item.
   /// - `#finished`: the blueprint reached its end.
   /// - `#foreign`: the events don't fit the blueprint.
   field: place :: WalkPlace = #start
@@ -220,6 +225,8 @@ typed Value subclass: BlueprintWalk
   /// The work items and merge requests of a code host that the text of the task names, by their
   /// whole names.
   field: items :: List(String) = #()
+  /// What the service writes to work items there.
+  field: writes :: ItemWrites = ItemWrites new
   /// The files that the task changes, as they were at the last look at the commits that are there,
   /// or nil if nobody has looked or they aren't known.
   field: changedFiles :: List(String) | Nil = nil
@@ -320,6 +327,7 @@ typed Value subclass: BlueprintWalk
       #IssuesRead ->
         self withIssues: (KnownIssue allIn: event before: self issues)
           |> withIssuesFor: {d at: "stage", d at: "attempt"};
+      #ItemWritten -> self itemWritten: d;
       #PullRequestAwaited ->
         self isAtMain
           ifTrue: [self withMain: (self main awaited: event timestamp)]
@@ -468,6 +476,11 @@ typed Value subclass: BlueprintWalk
         ifFalse: [self foreign]
     ]
     d := event data
+    event isAboutItem ifTrue: [
+      ^self.place =:= #moving
+        ifTrue: [self withPlace: #offering |> withWrites: (self writes withAsked: event eventId)]
+        ifFalse: [self foreign]
+    ]
     event isAboutResult ifTrue: [
       ^self.place =:= #worked
         ifTrue: [
@@ -984,6 +997,10 @@ typed Value subclass: BlueprintWalk
     here := (self withLastRoute: "{from} -> {to}: {reason}")
       |> withWayTaken: nil
       |> withVerdict: (self outcome verdictLeadingTo: to)
+      |> withWrites: ((self writes plans and: [self isReadAsYes])
+        ifTrue: [self writes withApproved: self planApprovedHere]
+        ifFalse: [self writes]
+      )
       |> withoutQuestion
     to =:= "end" ifTrue: [
       holder := self graph holderOf: self scope
@@ -1013,7 +1030,7 @@ typed Value subclass: BlueprintWalk
   /// The stages that a person can send the task back to: those that were entered, of the scope
   /// that it is in and of those around it. A question that is open has to be answered first.
   backStages -> List(String) =>
-    (#(#gate, #asking, #judging, #foreign) includes: self.place) ifTrue: [^#()]
+    (#(#gate, #asking, #judging, #offering, #foreign) includes: self.place) ifTrue: [^#()]
     names := (self graph scopesAround: self scope)
       flatMap: [:s :: Scope | s stages collect: [:each :: Stage | each name]]
     names select: [:name :: String | self.attempts includesKey: name]
@@ -1074,6 +1091,13 @@ typed Value subclass: BlueprintWalk
         ]
         ifFalse: [here]
     ]
+    self.place =:= #offering ifTrue: [
+      isYes := PushQuestion approves: answer answer
+      settled := isYes
+        ifTrue: [self writes withAsks: false]
+        ifFalse: [self writes withIsSettled: true]
+      ^self withPlace: #moving |> withWrites: settled
+    ]
     self.place =:= #judging ifTrue: [
       next := self review answered: answer isReview: self outcome isReview
       return := self withReview: next
@@ -1112,6 +1136,10 @@ typed Value subclass: BlueprintWalk
       |> withApproving: self approving
       |> withPlanned: ((isYes and: [self isPlan]) ifTrue: [self filesOfPlan] ifFalse: [self planned]
       )
+      |> withWrites: ((isYes and: [self writes plans])
+        ifTrue: [self writes withApproved: self planApprovedHere]
+        ifFalse: [self writes]
+      )
       |> withAgreed: (isYes ifTrue: [#()] ifFalse: [self agreed])
 
   // --- What an answer about a merge means ---
@@ -1123,7 +1151,9 @@ typed Value subclass: BlueprintWalk
     self.place =:= #gate ifFalse: [^false]
     found := self gates detect: [:g :: GateSpec | g name =:= self.gate] ifNone: [^false]
     awaits := self wayWhenMerged notNil and: [self isUntilMainIsGreen not]
-    awaits or: [self merge notNil or: [found yesIs notNil]]
+    // Once something is wrong with the pull request, a yes merges nothing.
+    isWrong := self pull noted notNil
+    awaits or: [isWrong or: [self merge notNil or: [found yesIs notNil]]]
 
   /// Whether `given` is to be read before it counts: words at such a question that neither a rule
   /// nor a button settles.
@@ -1206,14 +1236,16 @@ typed Value subclass: BlueprintWalk
     chosen := self.choice ifNil: [^self askWhatIsMeant]
     h := self hearsNow
     wait := HeardAnswer waitOf: chosen key naming: self namedReviewers
-    wait isNil
-      ifTrue: [^self askAnew: "You wrote: {self said: h}\nThe foreman answers: {chosen reason}"]
+    said := "You wrote: {self said: h}"
+    wait isNil ifTrue: [
+      ^self askAnew: (self leadingWithWrong: "{said}\nThe foreman answers: {chosen reason}")
+    ]
     h found match: [
-      // What is wrong comes first, as the inbox makes the heading of it.
       v :: PullVerdict ->
-        ^self askAnew: (v isBroken
-          ifTrue: ["{v line}\nYou wrote before: {self said: h}"]
-          ifFalse: ["You wrote: {self said: h}\n{self waitedFor: v}"]
+        ^self askAnew: (self leadingWithWrong: (v isBroken
+          ifTrue: ["You wrote before: {self said: h}"]
+          ifFalse: ["{said}\n{self waitedFor: v}"]
+        )
         );
       _ -> nil
     ]
@@ -1227,6 +1259,18 @@ typed Value subclass: BlueprintWalk
       #waitFor => conditions,
       #reviewers => reviewers
     }
+
+  /// What is wrong with the pull request by the last look, or nil.
+  wrongNow -> PullVerdict | Nil =>
+    self pull noted match: [
+      v :: PullVerdict -> v isBroken ifTrue: [v] ifFalse: [nil];
+      _ -> nil
+    ]
+
+  /// What is wrong comes first, as the inbox makes the heading of it.
+  leadingWithWrong: text :: String -> String =>
+    wrong := self wrongNow
+    wrong isNil ifTrue: [text] ifFalse: ["{wrong line}\n{text}"]
 
   said: h :: HeardAnswer -> String => (Excerpt line: h answer answer) take: 300
 
@@ -1247,11 +1291,7 @@ typed Value subclass: BlueprintWalk
       #reason => why,
       #verdict => self approving,
       // Any other news is no reason to hide the yes.
-      #found => (h found match: [
-        v :: PullVerdict -> v isBroken ifTrue: [v] ifFalse: [nil];
-        _ -> nil
-      ]
-      ),
+      #found => self wrongNow,
       #own => h merge
     }
 
@@ -1327,11 +1367,14 @@ typed Value subclass: BlueprintWalk
   isAtStop -> Boolean =>
     self talk stop isNil ifTrue: [^false]
     (#(#moving, #finished) includes: self.place) or: [
-      self talk stopsNow and: [(#(#judging, #asking, #gate, #foreign) includes: self.place) not]
+      self talk stopsNow
+        and: [(#(#judging, #asking, #gate, #offering, #foreign) includes: self.place) not]
     ]
 
   next -> Decision =>
     self isAtStop ifTrue: [^self talk holdAfter: self stage]
+    write := self itemToWrite
+    write isNil ifFalse: [^write]
     self.place matchExhaustive: [
       #start -> self route;
       #done -> self route;
@@ -1340,6 +1383,7 @@ typed Value subclass: BlueprintWalk
       #readying -> self ready;
       #working -> self work;
       #judging -> AwaitGate new: #{#stage => self stageName, #gate => ResultReview gate};
+      #offering -> AwaitGate new: #{#stage => self stageName, #gate => ItemWrites gate};
       #asking -> AwaitGate new: #{
         #stage => self stageName,
         #gate => self askingGate,
@@ -2420,6 +2464,96 @@ typed Value subclass: BlueprintWalk
       ]
       ifNone: [nil]
 
+  // --- What is written to a work item of a code host ---
+
+  /// What the service has to write before the work goes on, or nil.
+  itemToWrite -> Decision | Nil =>
+    (#(#moving, #closing, #finished) includes: self.place) ifFalse: [^nil]
+    self isItemDue ifTrue: [^self itemToCreate]
+    planned := self writes approved
+    item := self itemNamed
+    (planned isNil or: [item isNil]) ifTrue: [^nil]
+    WriteItem new: #{
+      #stage => self stageName,
+      #what => #plan,
+      #project => (HostItem named: item) repository,
+      #item => item,
+      #text => (self.outputs at: planned ifAbsent: [""]),
+      #decisions => (self told select: [:each |
+        {stage, attempt, _} := each
+        (stage =:= planned or: [self graph is: planned inside: stage])
+          and: [attempt =:= (self.attempts at: stage ifAbsent: [0])]
+      ]
+        |> collect: [:each |
+          {_, _, answer} := each
+          answer
+        ]
+      )
+    }
+
+  /// Whether the first stage of the task has just led on to work that it hasn't seen yet. What
+  /// ends the task there is no work: neither its end, nor a stage behind which nothing comes.
+  isItemDue -> Boolean =>
+    (self writes isToCreate and: [self itemNamed isNil]) ifFalse: [^false]
+    (self.place =:= #moving and: [self.completed isNotEmpty]) ifFalse: [^false]
+    next := (self.blueprint stage: self.target) ifNil: [^false]
+    (self.attempts includesKey: self.target) ifTrue: [^false]
+    next scope notNil or: [next to anySatisfy: [:e :: EdgeSpec | e stage =/= "end"]]
+
+  itemToCreate -> Decision =>
+    said := self outcome claimSaid
+    asked := said isNil ifTrue: [nil] ifFalse: [said task]
+    found := self.outputs at: self stageName ifAbsent: [""]
+    self writes asks ifTrue: [
+      ^OpenGate new: #{
+        #stage => self stageName,
+        #gate => ItemWrites gate,
+        #prompt => self itemQuestion,
+        #aboutItem => true
+      }
+    ]
+    parts := asked isNil ifTrue: [#(self.request, found)] ifFalse: [#(asked)]
+    WriteItem new: #{
+      #stage => self stageName,
+      #what => #create,
+      #project => self writes project,
+      #title => self itemTitle,
+      #text => ((parts reject: [:p :: String | p trim isEmpty]) join: "\n\n"),
+      #same => (said isNil ifTrue: [nil] ifFalse: [said duplicateOf])
+    }
+
+  /// What the first stage says that is asked for, or else what the person has written.
+  itemTitle -> String =>
+    said := self outcome claimSaid
+    asked := said isNil ifTrue: [nil] ifFalse: [said task]
+    Excerpt title: (asked ifNil: [self.request]) to: GitLabItemWriter titleLimit
+
+  itemQuestion -> String =>
+    ItemWrites question: self writes project title: self itemTitle
+
+  itemWritten: d :: Dictionary(String, Dynamic) -> BlueprintWalk =>
+    (d at: "what") =:= "create" ifFalse: [^self withWrites: (self writes withApproved: nil)]
+    here := self withWrites: (self writes withIsSettled: true)
+    (d at: "item") match: [
+      name :: String -> here withItems: (self.items add: name);
+      _ -> here
+    ]
+
+  /// Whether an agent has read the answer to an approval as a yes, such as one with a remark.
+  isReadAsYes -> Boolean =>
+    chosen := self.choice
+    (self.place =:= #done and: [chosen notNil and: [self approvalPassed notNil]]) ifFalse: [^false]
+    chosen key =:= "yes" or: [chosen key =:= "verdict:{self approving}"]
+
+  /// The stage whose plan a person has just approved, or nil: this one, or the last one in it.
+  planApprovedHere -> String | Nil =>
+    self.completed
+      inject: nil
+      into: [:last :name :: String |
+        isHere := name =:= self stageName or: [self graph is: name inside: self stageName]
+        (isHere and: [ItemWrites givesPlan: (self stageAt: name)]) ifTrue: [name] ifFalse: [last]
+      ]
+
   /// The issue that the task is about, with its address if the service has read it, or nil.
   issueNamed -> String | Nil =>
     tracked := self taskIssue settledIssue ifNil: [
@@ -2664,6 +2798,10 @@ typed Value subclass: BlueprintWalk
   unclear: given :: GateAnswer -> String | Nil =>
     answer := given answer
     self.place =:= #judging ifTrue: [^self outcome unclearAboutResult: answer]
+    self.place =:= #offering ifTrue: [
+      isClear := (PushQuestion approves: answer) or: [answer matchesRegex: "(?i)^\\s*no\\b.*"]
+      ^isClear ifTrue: [nil] ifFalse: ["nothing is done yet: {ItemWrites decides}"]
+    ]
     self.place =:= #gate ifFalse: [^nil]
     found := self gates detect: [:g :: GateSpec | g name =:= self.gate] ifNone: [^nil]
     (Approvals problemOf: given at: found agreed: self agreed)
@@ -2685,6 +2823,8 @@ typed Value subclass: BlueprintWalk
     ]
     self.place =:= #judging
       ifTrue: [^GateQuestion hintAt: ResultReview gate words: "say {self outcome resultAnswers}"]
+    self.place =:= #offering
+      ifTrue: [^GateQuestion hintAt: ItemWrites gate words: ItemWrites decides]
     self.place =:= #gate ifFalse: [^nil]
     found := self gates detect: [:g :: GateSpec | g name =:= self.gate] ifNone: [^nil]
     listed := BlueprintCodec answersOf: found
@@ -2847,6 +2987,16 @@ typed Value subclass: BlueprintWalk
         #answers => #(asWorker, ResultReview asForeman)
       }
     ]
+    self.place =:= #offering ifTrue: [
+      ^OpenedGate new: #{
+        #stage => self stageName,
+        #name => ItemWrites gate,
+        #prompt => self itemQuestion,
+        #outputs => ItemWrites outputs,
+        #event => self writes asked,
+        #answers => #("yes", "no")
+      }
+    ]
     self.place =:= #gate ifFalse: [^nil]
     found := (self stageAt: self stageName) gates
       detect: [:g :: GateSpec | g name =:= self.gate]
@@ -2881,6 +3031,7 @@ typed Value subclass: BlueprintWalk
       #moreYes => ((found approvals ifNil: [1]) - self agreed size - 1 max: 0),
       #isMerge => found yesIs notNil,
       #endsWithMerge => awaits,
+      #isHeard => self asksAboutMerge,
       #merge => merge
     }
 
