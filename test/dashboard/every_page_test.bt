@@ -1,0 +1,194 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Every page that the dashboard serves has the menu, and is either one of its pages or says by
+/// breadcrumbs where it is. The addresses come from `DashboardHandler routes:`, so a new page is
+/// looked at too.
+TestCase subclass: EveryPageTest
+  field: base = nil
+  field: fx = nil
+  field: journal = nil
+  field: missions = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    director := RunStubDirector spawnWith: #{#sessions => #(#{#turns => #(#ok), #repeats => true})}
+    settings := TaskFixture settingsIn: self.base director: director
+    self.fx := TaskFixture on: self.base settings: settings director: director writer: nil
+    self.fx loaded
+    self.journal := Journal spawnWith: #{#dataDir => settings missionsDir}
+    self.missions := Missions spawnWith: #{
+      #settings => settings,
+      #journal => self.journal,
+      #taskJournal => self.fx journal,
+      #dispatcher => self.fx dispatcher,
+      #tickMs => 40
+    }
+    self
+
+  tearDown =>
+    self.missions stop
+    self.fx close
+    [self.journal stop] on: Error do: [:_ | nil]
+    File deleteAll: self.base
+    self
+
+  context =>
+    DashboardContext new: #{
+      #journalDir => self.fx journal directory,
+      #port => 8630,
+      #token => "secret-token",
+      #dispatcher => self.fx dispatcher,
+      #missions => self.missions
+    }
+
+  ask: method path: path form: form query: query =>
+    DashboardHandler
+      handle: (HTTPRequest new: #{
+        #method => method,
+        #path => path,
+        #headers => #(
+          #("host", "127.0.0.1:8630"),
+          #("content-type", "application/x-www-form-urlencoded")
+        ),
+        #body => form,
+        #queryParams => query
+      }
+      )
+      context: self context
+
+  get: path => self get: path query: #{}
+
+  get: path query: query => self ask: "GET" path: path form: "" query: query
+
+  post: path form: form => self ask: "POST" path: path form: form query: #{}
+
+  write: id events: events =>
+    events do: [:e | self.fx journal append: e task: id]
+
+  /// The task `t-1` with a plan and a session.
+  task =>
+    ways := #(#{"name" => "ready", "stage" => "end", "gate" => nil, "when" => "It is ready."})
+    stage := GraphFixture
+      leaf: "plan"
+      worker: "w"
+      to: #(#("end", "It is ready."))
+      with: #{"result" => #{"gives" => "plan", "verdicts" => ways}}
+    scope := (BlueprintCodec decode: (GraphFixture scope: "w" start: "plan" stages: #(stage))
+    ) unwrap
+    self
+      write: "t-1"
+      events: #(
+        (JournalEvent
+          taskCreated: "manual"
+          prompt: "Mend it"
+          target: "w"
+          blueprint: (BlueprintCodec encodeNew: scope)
+        ),
+        (JournalEvent transitionChosen: "start" to: "plan" reason: "on"),
+        (JournalEvent stageEntered: "plan" attempt: 1),
+        (JournalEvent runStarted: "r-1" worker: "w" backend: "codex" sessionId: "s" workspace: "/w"
+        ),
+        (JournalEvent stageCompleted: "plan" outputs: #{"text" => "The plan.", "verdict" => "ready"}
+        )
+      )
+
+  mission =>
+    plan := "mission: m\ngoal: g\nwaves:\n  - name: one\n    tasks:\n      a: \{text: do a}\n"
+    made := DashboardHandler
+      handle: (HTTPRequest new: #{
+        #method => "POST",
+        #path => "/api/missions",
+        #headers => #(#("host", "127.0.0.1:8630"), #("content-type", "application/json")),
+        #body => (Json generate: #{"plan" => plan})
+      }
+      )
+      context: self context
+    self assert: made status equals: 201
+
+  /// Why `html` doesn't say where it is, or nil.
+  faultOf: html =>
+    (html includesSubstring: "<nav aria-label=""Dashboard"">") ifFalse: [^"it has no menu"]
+    menu := ((html split: "<nav aria-label=""Dashboard"">") last split: "</nav>") first
+    isTop := menu includesSubstring: "aria-current=""page"""
+    isBelow := (html includesSubstring: "aria-label=""Breadcrumbs""")
+      and: [menu includesSubstring: "aria-current=""true"""]
+    isTop =:= isBelow
+      ifTrue: ["it has neither a place in the menu nor breadcrumbs, or both"]
+      ifFalse: [nil]
+
+  assertPlaced: response at: path =>
+    fault := self faultOf: response body
+    fault isNil ifFalse: [self fail: "{path}: {fault}: {response body}"]
+
+  /// The values for what the addresses have in them. A new page with another one needs it here.
+  known =>
+    #{"id" => "t-1", "record" => "5", "name" => (SessionLog nameOf: "r-1")}
+
+  /// The addresses of all pages, and not of the JSON or of files.
+  addresses =>
+    known := self known
+    routes := (DashboardHandler routes: self context) compiledRoutes
+    routes flatMap: [:route |
+      {method, segments, _} := route
+      isMission := segments isNotEmpty and: [segments first =:= {#literal, "missions"}]
+      parts := segments collect: [:segment |
+        {kind, text} := segment
+        kind =:= #literal
+          ifTrue: [text]
+          ifFalse: [
+            (isMission and: [text =:= "id"])
+              ifTrue: ["M1"]
+              ifFalse: [known at: text ifAbsent: [self fail: "no value for :{text}, see `known`"]]
+          ]
+      ]
+      path := "/{parts join: "/"}"
+      isPage := method =:= "GET"
+        and: [((path startsWith: "/api/") or: [path startsWith: "/live/"]) not]
+      isPage ifTrue: [#(path)] ifFalse: [#()]
+    ]
+
+  testEachPageSaysWhereItIs =>
+    self task
+    self mission
+    pages := 0
+    self addresses do: [:path |
+      response := self get: path
+      isHtml := response headers includes: #("content-type", "text/html; charset=utf-8")
+      // The others are files, and old addresses that lead to a page.
+      isHtml ifFalse: [self assert: (#(200, 303, 404) includes: response status)]
+      isHtml ifTrue: [
+        (#(200, 409) includes: response status)
+          ifFalse: [self fail: "{path}: {response status}, so the test has nothing for it"]
+        self assertPlaced: response at: path
+        pages := pages + 1
+      ]
+    ]
+    self assert: pages >= 20
+
+  /// Those that come by a query or after a form.
+  testThePagesWithoutAnAddressOfTheirOwn =>
+    self task
+    self mission
+    self assertPlaced: (self get: "/issues" query: #{"new" => "1"}) at: "the form for a task"
+    token := "token=secret-token"
+    #(
+      {"/tasks/t-1/tell", "{token}&text="},
+      {"/tasks/t-1/ask", "{token}&text="},
+      {"/tasks/t-1/back", "{token}&text=&to="},
+      {"/missions/M1/resume", token},
+      {"/tasks/t-1/remove", token},
+      {"/budget", "{token}&tokens=x"},
+      {"/tasks", "{token}&prompt="},
+      {"/inbox", "{token}&key=x"}
+    )
+      do: [:each |
+        {path, form} := each
+        response := self post: path form: form
+        response status >= 400 ifFalse: [self fail: "{path}: {response status}"]
+        self assertPlaced: response at: "POST {path}"
+      ]
+
+  testAPageWithoutAPlaceIsFound =>
+    self deny: (self faultOf: (PageFrame new page: "x" main: "y")) isNil
+    self deny: (self faultOf: "<p>x</p>") isNil
