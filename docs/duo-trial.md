@@ -1,7 +1,7 @@
 # Trying GitLab Duo's Developer flow by hand
 
 For BT-7411. Before Willow can let this flow write code, some things have to be known that GitLab's documentation doesn't say. `scripts/try_duo_flow.py` finds them out, with a token and in a project of yours. It is tested with a stand-in
-for GitLab, not with a real key.
+for GitLab. On 31 December 2026 the small task ran for the first time against the real GitLab: see [what it showed](#what-the-first-trial-showed).
 
 ## Before you begin
 
@@ -44,6 +44,20 @@ The script can't cancel a session. After 45 minutes it stops waiting and says wh
 - **To clean up:** the list at the end, which is only for you. Revoke a token that you made only for this.
 
 The script never merges, approves or deletes anything.
+
+## What the first trial showed
+
+On 31 December 2026, with an ordinary personal token (scope `api`), the small task and one message:
+
+- **Start:** it works over REST. The session was `created` after 20 seconds, `running` after 60 and `idle` after 81.
+- **Merge request:** a draft, on a branch that begins with `duo/`, into the default branch, in the name of the token's owner. The session names it, and the token sees that. Its owner may approve it.
+- **Commits:** the author is "Duo Developer", the committer is the token's owner. A pipeline ran for each.
+- **A message to the idle session** works over REST. The second commit came on top of the first, and the merge request stayed a draft.
+- **`idle` soon after a message is no end:** the session was still `idle` after 20 seconds, `running` after 60 and `idle` again after 101. So for two minutes after a message Willow takes that state for the old one, unless it has seen the session at work since. A restart of the service doesn't change that.
+- **A second session on the same merge request:** GitLab started one itself, of the flow `recommend_reviewers/v1`, which ended after 5 seconds. Willow only asks for the session whose number it got at the start, so another one changes neither the status nor the link nor the copy.
+- **No automatic review** came while it was a draft. Willow marks the draft as ready before it asks anybody for a review, and doesn't ask for one that has begun by itself within two minutes after that.
+
+Not tried yet: whether an automatic review begins once the draft is ready, a question of the session, a long plan, a second session for the same merge request, a narrow key, the messages of a session, and a whole task in Willow.
 
 ## If you want to know whether a narrow key is enough
 

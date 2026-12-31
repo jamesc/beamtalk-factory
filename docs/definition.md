@@ -646,7 +646,7 @@ the same time.
 On GitLab a stage can leave the code to GitLab's Developer flow. It works in a pipeline on GitLab, pushes to a branch of its own and opens the merge request. Then the stage
 is done, and the stages after it check the code in the task's working copy, as they do any other.
 
-**This has never run against the real GitLab.** It was built with a server that stands in for it. [What is assumed](#what-is-assumed) is listed below.
+**No whole task has run against the real GitLab yet.** A [trial by hand](duo-trial.md#what-the-first-trial-showed) has shown that the start, the merge request and a message to the session work as Willow expects. The rest was built with a server that stands in for GitLab. [What is assumed](#what-is-assumed) is listed below.
 
 ```yaml
     plan:
@@ -720,7 +720,7 @@ is done, and the stages after it check the code in the task's working copy, as t
 
 ### What is assumed
 
-GitLab doesn't document this, and nobody has tried it yet. If it is otherwise, the task needs you and nothing is lost.
+GitLab doesn't document this. The [first trial](duo-trial.md#what-the-first-trial-showed) agreed with it for one small task and one message. If it is otherwise, the task needs you and nothing is lost.
 
 | Assumption | If it is wrong |
 |---|---|
@@ -728,7 +728,7 @@ GitLab doesn't document this, and nobody has tried it yet. If it is otherwise, t
 | `idle` and `finished` are the end of a round | A session that goes on after that would be looked at too early. Its merge request then has other commits later, and the wait for the pull request sees them |
 | A session that is over without a merge request or a commit has not done the task | *Try again* looks once more before it starts a new one |
 | A session that is over takes a message, and adds to the same merge request | The task needs you, and *Try again* starts a new session |
-| Up to two minutes after a message GitLab may still say that the session is over, and after its end not yet show the new commit. Until then a new commit counts only if Willow has seen the session at work since | If it takes longer, the task says that there is no new commit. *Try again* looks once more first |
+| Up to two minutes after a message GitLab may still say that the session is over, and after its end not yet show the new commit. Until then a new commit counts only if Willow has seen the session at work since | If nothing has come after two more minutes, the task says that there is no new commit. *Try again* looks once more first |
 | A session that waits for an answer takes it by the same call as other messages. GitLab describes this only for the tool `send_duo_session_input` of its MCP server, which has the same fields | GitLab refuses it, nothing is lost, and the task links the session, where you can answer |
 | The last message of such a session is its question. GitLab gives it as an experiment, since version 19.3 | The task shows another message, or says that it can't read the question. The session has all of them |
 | A new session can go on with a merge request that is there | If it opens another one or adds nothing, the task needs you |
