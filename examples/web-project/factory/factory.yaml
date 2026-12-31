@@ -61,43 +61,55 @@ blueprint:
           x-willow: {result: ready}
       x-willow: {checkAs: plan}
 
+    # One part writes the code, the other pushes it.
     build:
-      worker: coder
-      prompt: >-
-        Do what the plan says, with tests, and commit it. For a bug first write a test that
-        fails as triage saw it. Don't push.
-      inputs: >-
-        The task, the plan, and for a bug the command and the output of triage. If the work
-        came back: what has to be fixed.
-      outputs: What changed, and what the tests said.
+      displayName: Build
+      worker: reviewer
+      start: {to: code}
+      stages:
+        code:
+          worker: coder
+          prompt: >-
+            Do what the plan says, with tests, and commit it. For a bug first write a test that
+            fails as triage saw it. Don't push.
+          inputs: >-
+            The task, the plan, and for a bug the command and the output of triage. If the work
+            came back: what has to be fixed.
+          outputs: What changed, and what the tests said.
+          to:
+            - stage: publish
+              when: It is done and committed.
+              x-willow: {result: done}
+          x-willow:
+            checkAs: commits
+            exitChecks:
+              - {name: Tests, run: npm test, timeout: 10m}
+        # Willow does this one.
+        publish:
+          worker: publisher
+          prompt: Push the branch, and open the pull request if there is none yet.
+          to:
+            - stage: end
+              when: It was pushed.
+              x-willow: {result: pushed}
+            - stage: code
+              when: It was not pushed, as something has to change first.
+              x-willow: {result: not-pushed}
+            - stage: end
+              when: A part that was left out is needed after all.
+              x-willow: {result: was-needed}
+            - stage: end
+              when: You want no pull request.
+              x-willow: {result: declined}
       to:
-        - stage: publish
-          when: It is done and committed.
-          x-willow: {result: done}
-      x-willow:
-        checkAs: commits
-        exitChecks:
-          - {name: Tests, run: npm test, timeout: 10m}
-
-    # Willow does this one.
-    publish:
-      worker: publisher
-      prompt: Push the branch, and open the pull request if there is none yet.
-      to:
-        - stage: verify
-          when: It was pushed.
-          x-willow: {result: pushed}
-        - stage: build
-          when: It was not pushed, as something has to change first.
-          x-willow: {result: not-pushed}
-        - stage: verify
-          when: A part that was left out is needed after all.
-          x-willow: {result: was-needed}
         - stage: end
           when: You want no pull request.
           x-willow: {result: declined}
+        # Without a result: this way is for all the others.
+        - {stage: verify, when: The pull request is open.}
 
-    # One part reads the change, one tries it out. The pipeline runs meanwhile.
+    # One part reads the change, one tries it out, and the pipeline runs meanwhile. Willow waits for
+    # that and merges.
     verify:
       displayName: Verify
       worker: reviewer
@@ -112,7 +124,7 @@ blueprint:
             - stage: try
               when: There is nothing to fix.
               x-willow: {result: clean, onlyIf: {changes: ["src/**", "public/**"]}}
-            - stage: end
+            - stage: ready
               when: There is nothing to fix, and nothing to try.
               x-willow: {result: clean, skips: try}
             - stage: end
@@ -127,37 +139,76 @@ blueprint:
             For a bug, do what triage did, and see that the fault is gone.
           inputs: The task, the command and the output of triage, and what build did.
           to:
-            - stage: end
+            - stage: ready
               when: It works.
               x-willow: {result: works}
             - stage: end
               when: Something has to be fixed.
               x-willow: {result: needs-changes, returnsFindings: true}
           x-willow: {checkAs: findings, answersPoints: true}
+        ready:
+          worker: watcher
+          prompt: Wait until the pull request can be merged.
+          to:
+            - {stage: merge, when: The pipeline is green.}
+            - {stage: end, when: Something has to be fixed., x-willow: {result: needs-changes}}
+          x-willow:
+            exitChecks:
+              - {waitFor: [pipeline, no-conflict], otherwise: needs-changes, timeout: 2h}
+        # It asks you if something is open; see permissions.yaml.
+        merge:
+          worker: merger
+          prompt: Merge the pull request.
+          to:
+            - stage: end
+              when: It is merged.
+              x-willow: {result: merged}
+            - stage: end
+              when: It has a conflict, or you want a change.
+              x-willow: {result: not-merged}
       to:
-        - stage: ship
-          when: There is nothing to fix.
-          x-willow: {result: clean}
-        - stage: ship
-          when: It works.
-          x-willow: {result: works}
         - stage: build
           when: Something has to be fixed.
           x-willow: {result: needs-changes}
-      x-willow:
-        exitChecks:
-          - waitFor: [pipeline, no-conflict]
-            otherwise: build
-            timeout: 2h
-
-    # Willow does this one too. It asks you if something is open; see permissions.yaml.
-    ship:
-      worker: merger
-      prompt: Merge the pull request.
-      to:
-        - stage: end
-          when: It is merged.
-          x-willow: {result: merged}
         - stage: build
           when: It has a conflict, or you want a change.
           x-willow: {result: not-merged}
+        - {stage: ship, when: It is merged.}
+
+    # Willow waits for the pipeline of the default branch. An agent looks only if that has failed.
+    ship:
+      displayName: Ship
+      worker: reviewer
+      start: {to: watch}
+      stages:
+        watch:
+          worker: watcher
+          prompt: Wait until main's pipeline has passed with this change in it.
+          to:
+            - {stage: end, when: Main's pipeline has passed.}
+            - {stage: main-is-red, when: Main's pipeline has failed.}
+          x-willow:
+            exitChecks:
+              - {waitFor: main-pipeline, otherwise: main-is-red, timeout: 12h}
+        main-is-red:
+          worker: reviewer
+          prompt: Find out whether this change broke main's pipeline. Change nothing.
+          gates:
+            what-now:
+              when: Main's pipeline has failed.
+              prompt: Main's pipeline has failed with this change in it. What shall happen?
+              outputs: Whether it is to be fixed.
+              x-willow:
+                buttons: [Start a task that fixes it., It isn't ours.]
+          to:
+            - stage: end
+              when: You want a fix.
+              x-willow: {result: fix, onlyAfter: what-now, startTask: Fix what broke main.}
+            - stage: end
+              when: You don't.
+              x-willow: {result: not-ours, onlyAfter: what-now}
+            - stage: end
+              when: Main's pipeline has passed after all.
+              x-willow: {asSoonAs: main-pipeline}
+          x-willow: {checkAs: text}
+      to: end

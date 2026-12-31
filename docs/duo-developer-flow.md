@@ -40,16 +40,23 @@ the code, and if it turns out wrong the task needs you.
       worker: duo                 # workers/duo/worker.md has `harness: {type: factory-duo}`, as the publisher has `factory-push`
       prompt: Do what the approved plan says. Add tests.
       to: verify                  # no publish stage: the flow pushes and opens the merge request
-    verify:                       # the first stage that looks at the code
+    verify:                       # its first part looks at the code, the second merges
       worker: reviewer
-      prompt: Compare the change with the plan.
-      x-willow:
-        exitChecks:
-          - run: just test
+      start: {to: review}
+      stages:
+        review:
+          worker: reviewer
+          prompt: Compare the change with the plan.
+          x-willow:
+            checkAs: findings
+            exitChecks:
+              - run: just test
+              - {waitFor: [pipeline, no-conflict], otherwise: needs-changes}
+          # … its results, and the part `merge`: see "Five stages" in definition.md
 ```
 
 The stage of the flow has no checks of its own, as a stage that pushes has none today. So a failed check can't start another paid round by itself: it goes to the agent of `verify` first.
-A later stage waits for the merge request, and there Willow marks it as ready.
+Its second check waits for the merge request, and there Willow marks it as ready.
 
 - **Fits:** writing the code, and fixing it after a review or a failed pipeline, by leading back to `build`.
 - **Doesn't fit:** triage, plan, review, merge; several repositories; GitHub; a project where people you don't trust can write to issues.

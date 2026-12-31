@@ -11,8 +11,31 @@ workerDefaults:
 blueprint:
   worker: foreman
   start:
-    to: plan
+    to: triage
   stages:
+    triage:
+      worker: planner
+      prompt: >-
+        Find out whether the task is real, clear, new and small enough. Change nothing, and look
+        for no cause.
+      outputs: What is asked for.
+      gates:
+        unclear:
+          when: The task can be read in two ways, or is too large for one merge request.
+          prompt: What is meant?
+          outputs: The answer, or that the task is dropped.
+          x-willow: {buttons: [Drop the task.]}
+      to:
+        - stage: plan
+          when: The task is clear.
+          x-willow: {result: clear}
+        - stage: end
+          when: It is done already, or another issue has it.
+          x-willow: {result: nothing-to-do}
+        - stage: end
+          when: You drop the task.
+          x-willow: {result: dropped, onlyAfter: unclear}
+      x-willow: {checkAs: task}
     plan:
       worker: planner
       prompt: Write the plan. Change nothing.
@@ -35,64 +58,105 @@ blueprint:
       to: verify
     # To go back to an agent of your own, put these lines in place of `build` above:
     # build:
-    #   worker: coder
-    #   prompt: Do what the plan says, with tests, and commit it. Don't push.
+    #   worker: reviewer
+    #   start: {to: code}
+    #   stages:
+    #     code:
+    #       worker: coder
+    #       prompt: Do what the plan says, with tests, and commit it. Don't push.
+    #       inputs: The task, the plan, and what has to be fixed if the work came back.
+    #       to:
+    #         - {stage: publish, when: It is done and committed., x-willow: {result: done}}
+    #       x-willow: {checkAs: commits}
+    #     publish:
+    #       worker: publisher
+    #       prompt: Push the branch and open the merge request.
+    #       to:
+    #         - {stage: end, when: It was pushed., x-willow: {result: pushed}}
+    #         - {stage: code, when: Something has to change first., x-willow: {result: not-pushed}}
+    #         - {stage: end, when: You want no merge request., x-willow: {result: declined}}
     #   to:
-    #     - stage: publish
-    #       when: It is done and committed.
-    #       x-willow: {result: done}
-    #   x-willow: {checkAs: commits}
-    # publish:
-    #   worker: publisher
-    #   prompt: Push the branch and open the merge request.
-    #   to:
-    #     - stage: build
-    #       when: It was not pushed, as something has to change first.
-    #       x-willow: {result: not-pushed}
-    #     - stage: verify
-    #       when: It was pushed.
-    #       x-willow: {result: pushed}
-    #     - stage: end
-    #       when: You want no merge request.
-    #       x-willow: {result: declined}
+    #     - {stage: verify, when: It was pushed., x-willow: {result: pushed}}
+    #     - {stage: end, when: You want no merge request., x-willow: {result: declined}}
+    # One part looks at the change, one merges it. Each of them can send the work back.
     verify:
       worker: reviewer
-      prompt: Compare the change with the plan, and look for mistakes.
-      inputs: The task and the plan.
+      start: {to: review}
+      stages:
+        review:
+          worker: reviewer
+          prompt: Compare the change with the plan, and look for mistakes.
+          inputs: The task and the plan.
+          to:
+            - stage: merge
+              when: There is nothing to fix.
+              x-willow: {result: clean}
+            - stage: end
+              when: Something has to be fixed.
+              x-willow: {result: needs-changes, returnsFindings: true}
+            - stage: merge
+              when: Somebody has merged it already.
+              x-willow: {asSoonAs: merged}
+          x-willow:
+            checkAs: findings
+            exitChecks:
+              # Willow runs this itself, whatever GitLab Duo says of its tests.
+              - {name: Unit tests, run: just test}
+              # Willow marks the draft as ready and waits. `needs-changes` is the result above.
+              - {waitFor: [pipeline, no-conflict], otherwise: needs-changes, timeout: 2h}
+        # Willow does this one, after your yes.
+        merge:
+          worker: merger
+          prompt: Merge the merge request.
+          to:
+            - stage: end
+              when: It is merged.
+              x-willow: {result: merged}
+            - stage: end
+              when: It has a conflict, or you want a change.
+              x-willow: {result: not-merged}
       to:
-        - stage: ready
-          when: There is nothing to fix.
-          x-willow: {result: clean}
         - stage: build
           when: Something has to be fixed.
-          x-willow: {result: needs-changes, returnsFindings: true}
-      x-willow:
-        checkAs: findings
-        # Willow runs this itself, whatever GitLab Duo says of its tests.
-        exitChecks:
-          - {name: Unit tests, run: just test}
-    # Willow marks the draft as ready and waits.
-    ready:
-      worker: watcher
-      prompt: Wait until the merge request can be merged.
-      to:
-        - stage: ship
-          when: The pipeline is green.
-        - stage: build
-          when: Something has to be fixed.
-      x-willow:
-        exitChecks:
-          - waitFor: [pipeline, no-conflict]
-            otherwise: build
-            timeout: 2h
-    # Willow does this one too, after your yes.
-    ship:
-      worker: merger
-      prompt: Merge the merge request.
-      to:
-        - stage: end
-          when: It is merged.
-          x-willow: {result: merged}
+          x-willow: {result: needs-changes}
         - stage: build
           when: It has a conflict, or you want a change.
           x-willow: {result: not-merged}
+        # Without a result: this way is for all the others.
+        - {stage: ship, when: It is merged.}
+    # Willow waits for the pipeline of the default branch. An agent looks only if that has failed.
+    ship:
+      worker: reviewer
+      start: {to: watch}
+      stages:
+        watch:
+          worker: watcher
+          prompt: Wait until main's pipeline has passed with this change in it.
+          to:
+            - {stage: end, when: Main's pipeline has passed.}
+            - {stage: main-is-red, when: Main's pipeline has failed.}
+          x-willow:
+            exitChecks:
+              - {waitFor: main-pipeline, otherwise: main-is-red, timeout: 12h}
+        main-is-red:
+          worker: reviewer
+          prompt: Find out whether this change broke main's pipeline. Change nothing.
+          gates:
+            what-now:
+              when: Main's pipeline has failed.
+              prompt: Main's pipeline has failed with this change in it. What shall happen?
+              outputs: Whether it is to be fixed.
+              x-willow:
+                buttons: [Start a task that fixes it., It isn't ours.]
+          to:
+            - stage: end
+              when: You want a fix.
+              x-willow: {result: fix, onlyAfter: what-now, startTask: Fix what broke main.}
+            - stage: end
+              when: You don't.
+              x-willow: {result: not-ours, onlyAfter: what-now}
+            - stage: end
+              when: Main's pipeline has passed after all.
+              x-willow: {asSoonAs: main-pipeline}
+          x-willow: {checkAs: text}
+      to: end
