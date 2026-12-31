@@ -1832,11 +1832,11 @@ that, and then the task waits again.
   until it has written one, but at most 30 minutes after the push. Then the task goes on, and its page says that the review didn't come. A person's review isn't waited for.
   On GitHub it is also under way while a check of that bot's app runs, required or not. For a review by GitHub Actions (`github-actions[bot]`) these are all jobs of Actions.
 - **A thread goes to an agent once.** After that you resolve it, or write something more in it, which sends
-  it back once more. The agent can't answer there; what it says is in the stage's output. A review that asks for
+  it back once more. The agent says of each thread what it did, or why it did nothing; that is in the stage's output, and with `resolve: true` in the thread too. A review that asks for
   changes has to be dismissed or replaced by its author.
 - **If only that is left**, no agent is asked again. The task needs you then: Home, the inbox, the task's page and `status` say
   how many review comments are still open, with a link to each. The service looks again at most 15 minutes after you have
-  resolved them, and the task goes on. With `resolve: true`, below, the service resolves them itself after a new commit.
+  resolved them, and the task goes on. With `resolve: true`, below, the service resolves those itself that the agent has dealt with.
 - **If you commit to the branch yourself**, the agent merges that. Nothing is ever overwritten. If you rewrite the
   branch so that the task's commit is gone, the task stops and needs you.
 - **How soon it notices.** It asks after a minute, and less often the longer nothing changes, at most 15 minutes
@@ -1849,11 +1849,16 @@ push:
   jamesc/beamtalk-yaml:
     token: GH_TOKEN
     bots: ["github-actions[bot]"]  # whose review comments an agent gets; none by default
-    resolve: false                 # true: resolve a thread once a newer commit is pushed
+    resolve: false                 # true: answer review threads, and resolve what the agent has dealt with
+    resolvePeople: false           # true: also a thread in which a person has written
     rerun: false                   # true: run a job again, once, if none of its own steps began
     requestReview: off             # allow: ask a bot for a review that the definition waits for
     # requestReviewWith: REVIEW_TOKEN  # ask with this key and not with `token`
 ```
+
+**`resolve`** has the service write into each thread what the agent says about it. It then resolves the thread if the agent says that it did what was asked for, a newer
+commit is pushed, and only bots have written there. Where the definition has a foreman look at the agent's result, the foreman compares that with the changes first. All other threads stay open: those of
+people, unless `resolvePeople` is true as well, those that the agent didn't do anything about, with its reason, and those that it said nothing about.
 
 **`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition, and about a bot in `bots` that has asked for changes. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
