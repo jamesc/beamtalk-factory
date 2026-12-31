@@ -525,7 +525,7 @@ stage a way leaves out.
 
 | In `onlyIf` | When Willow checks it | What it goes by |
 |---|---|---|
-| `label: S` | when the stage has ended | the labels of the task's issue in Linear, with those that the stage proposes |
+| `label: S` | when the stage has ended | the labels of the task's issue in Linear or work item on GitLab, with those that the stage proposes |
 | `changes: ["desktop/**"]` | when the stage has ended, and before each push | after `checkAs: plan` the files that the plan names, later those in the commits; after `checkAs: findings` the files that the task's commits have changed. One that fits is enough |
 | `files: 5`, `lines: 100` | before each push | the commits of the task in Willow's own copy of the repository, of all repositories together. Added and deleted lines count, tests too |
 
@@ -707,6 +707,8 @@ is done, and the stages after it check the code in the task's working copy, as t
 - **After five rounds** the task needs you before each further one. A round is a session or a message to one, since each costs. If the merge request isn't green three times in a row, the task needs you sooner.
 - **The merge closes the work item**, if the task is about one alone and [the project's entry under `issues`](../README.md#what-willow-writes-to-work-items) doesn't have `close: false`. Willow does it itself here, once, when it sees the merge,
   as the text of the merge request is GitLab Duo's. If GitLab has closed the work item already, or somebody has opened it again since, it stays as it is.
+- **If the merge request is merged or closed** when the work comes back, Willow sends nothing, as nothing could come of it and it would cost. The task needs you.
+- **Only a merge into the default branch counts.** If somebody changed the target and merged it into another branch, the task says so and doesn't go on.
 - **No limit across tasks:** Willow doesn't limit how many sessions run at the same time. Each task's first one follows from a plan that you approved.
 
 ### What is assumed

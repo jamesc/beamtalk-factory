@@ -2770,6 +2770,8 @@ service runs the tests, asks you, pushes, and waits until the pipeline is green 
    perl -pi -e "s{your-name}{$OWNER}g" ~/.config/factory/gitlab.yaml ../merge-request-factory/factory.yaml
    ```
 
+   If the project is in a group, write your user name into `people` in `gitlab.yaml`: only labels that you set start tasks.
+
 6. **Start the service.** Run the first line alone, paste the token and press Enter. If the service runs already, stop it
    first with `beamtalk workspace stop`.
 
@@ -2800,13 +2802,16 @@ service runs the tests, asks you, pushes, and waits until the pipeline is green 
    comment on a line of the change: once the pipeline is done, it goes to the agent, and you are asked again before
    the next push. Resolve the thread when you are content. When all is green, you are asked to merge. Do that on gitlab.com, and the
    task ends by itself within a minute or so.
-9. **Afterwards** stop the service with `beamtalk workspace stop`, and revoke the token.
+9. **With a label.** Create the label `willow-ready` in the project, wait two minutes, and then give it to a small work item, as yourself. Within about a minute
+   `willow status` shows a task for it. If not, `willow automation` says why. If the agent finds that
+   another work item asks for the same, the task asks you whether this one is a duplicate. After your yes Willow closes it as one.
+10. **Afterwards** stop the service with `beamtalk workspace stop`, and revoke the token.
 
 **With a server of your own** instead, three things change:
 
 - Everywhere `https://gitlab.com` becomes the server's address, such as `http://127.0.0.1:8080/gitlab`.
 - In `gitlab.yaml`, take the `# ` away from the lines of `codeForges`, put the address into `url`, and write
-  `gitlab.example.com:` in place of `gitlab.com:` under `push`. In `factory.yaml` write `codeForge: gitlab.example.com`.
+  `gitlab.example.com:` in place of `gitlab.com:` under `push`, `issues` and `automations`. In `factory.yaml` write `codeForge: gitlab.example.com`.
 - The server needs a runner that can take jobs with an image, else the pipeline never begins, and the task waits until its time is over. Without
   one, leave out `.gitlab-ci.yml` and don't want pipelines to succeed: then the merge request counts as green after 10
   minutes without a check.
