@@ -21,8 +21,8 @@ them, and what is left. The code refers to it, so change both together.
    and from the bots in `bots`. A comment outside of a thread doesn't count, and neither does a review that only comments: to stop a merge, open a thread or ask for changes.
 
 10. **An approval counts for the commit it was given for,** also at an earlier stage and if it takes several people. If the branch gets another commit while the question is open, the question comes anew, says why, and everybody is asked again. Willow sees that at its next look, within 15 minutes; until then a yes
-    counts for the commit in the question. What several people have approved, one person's yes later doesn't replace: if they said yes to another commit than the one that would be merged, the task needs you. Send it back to that stage, or merge yourself. If Willow itself has brought the main branch in, their yes stays.
-11. **A no never leads on to the merge.** If the answer is no yes and the definition has no way for that, nothing goes on, and the task needs you. Other words are read by the foreman first, who can say that no way fits. That is so in both forms of a definition, with `onlyAfter` and with a table of `verdicts`.
+    counts for the commit in the question. What several people have approved, one person's yes later doesn't replace: if they said yes to another commit than the one that would be merged, the task needs you. Send it back to that stage, or merge yourself. A definition that always pushes once more between the two can't get there by itself, so put the approval of several people after the last push. If Willow itself has brought the main branch in, their yes stays.
+11. **A no never leads on to the merge.** At an approval, and at every gate once something is pushed: if the answer is no yes and the definition has no way for that, nothing goes on, and the task needs you. Other words are read by the foreman first, who can say that no way fits. That is so in both forms of a definition, with `onlyAfter` and with a table of `verdicts`.
 
 ## Tasks from before an update
 
@@ -31,6 +31,7 @@ An older version of Willow didn't record the commit of an approval. In a task th
 - A question that several people have to answer is asked anew once, and their yeses so far don't count.
 - If several people had already approved an earlier stage, the merge needs you, as above.
 - A question for one person stays as it is.
+- If the checks of a way had begun after an answer, the task goes on that way. After a no, Willow doesn't merge without asking.
 
 ## Who could try what
 

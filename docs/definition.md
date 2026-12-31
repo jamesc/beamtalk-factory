@@ -598,7 +598,7 @@ without `approvals`:
 
 - **`onlyAfter`** gives an answer a way of its own. As soon as one way has it for this gate, Willow no longer sends the stage back to
   work or drops the task by itself.
-- **A no never goes on to the merge.** If you say no and there is no way for that, the task needs you: try again to be asked once more, send it back to a stage, or cancel it. So give each such gate a way for a no.
+- **A no never goes on to the merge.** That is so at each approval, and at every gate once something is pushed. Before that, a no can be the answer to a question, such as *As CSV?*, and the task goes on with it. If you say no and there is no way for that, the task needs you: try again to be asked once more, send it back to a stage, or cancel it. So give each such gate a way for a no.
 - **`yesIs: merged`:** only the merge is the yes, and typing *yes* does nothing. The main button of the page is *Merge #7 on GitHub*. The question also
   shows the pipeline, reviews, open threads, conflicts and approvals, read again every 15 minutes.
 - **An answer that ends the task,** such as one of a way to `end` without a merge, is a small button below and asks once more.
