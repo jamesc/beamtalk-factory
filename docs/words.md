@@ -101,6 +101,9 @@ them, so that you find one from the other.
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
 
+In *What happened* the stage is a heading and its parts are below it: *build*, then `code` and `try`. From the second time on it says
+which: *build, 2nd time*. A part that was skipped or not needed has its line there too.
+
 A stage that is still to come says nothing. The others say *now*, *needs you*, *stopped here*, *skipped*, *not needed* or *not reached*.
 
 *Skipped* is a stage that the task has left out, by a way of the definition that says so. The reason stands below it. If the task
