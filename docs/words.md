@@ -101,6 +101,9 @@ them, so that you find one from the other.
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
 
+In *What happened* the stage is a heading and its parts are below it: *build*, then `code` and `try`. From the second time on it says
+which: *build, 2nd time*. A part that was skipped or not needed has its line there too.
+
 A stage that is still to come says nothing. The others say *now*, *needs you*, *stopped here*, *skipped*, *not needed* or *not reached*.
 
 *Skipped* is a stage that the task has left out, by a way of the definition that says so. The reason stands below it. If the task
@@ -118,6 +121,7 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 |---|---|---|
 | Continue | lets a paused one go on | `willow retry`, `willow mission resume` |
 | Try again | does again what failed | `willow retry` |
+| Back to the question | has the question asked again that sent the work back, and nothing is changed | `willow back` |
 | Continue without 12 | doesn't wait for a task that failed | `willow retry --without 12` |
 | Add tokens | raises the limit by the amount in the field | `willow retry --tokens` |
 | Start as a new task | the same text, from the first stage | `willow start` |
@@ -194,7 +198,7 @@ neither *refused* nor *denied*.
 can't start*. A *host* is a name on the network, such as registry.npmjs.org.
 
 If an agent said that it needed one, *Needed, but not allowed* stands with the name of the stage below the stages, and in the inbox
-at the question of that stage. In the list each kind of command has the line that would allow it, as in the box.
+at the question of that stage. For a web page it says why the agent couldn't read it: *agents have no leave to fetch pages, and no login on other sites*, or *Willow reads the merge request itself*. In the list each kind of command has the line that would allow it, as in the box.
 
 ## A changed permissions file
 
