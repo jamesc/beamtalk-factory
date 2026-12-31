@@ -1625,10 +1625,12 @@ It has been tried on Linux and on a Mac.
 - **Not in the sandbox:** the exit checks, the setup commands, the MCP servers and the hooks of plugins. **An exit check runs what the agent
   wrote, with all the rights of the service's user.** So the sandbox alone doesn't protect you against a hostile repository. For that, run the service under a user of its own.
 - **No notes for the next session:** Claude Code's automatic memory is off for an agent in the sandbox, as it writes that outside of it.
-- **On a Mac** a command can't read your Keychain or the one of the system, the clipboard, the settings of other programs or their variables, and can't
-  take a picture of the screen or start a program outside of the sandbox. A keychain file that you keep elsewhere is a file like any other: list it in `closed`. Two things don't work there:
+- **On a Mac** a command can't read your Keychain or the one of the system, the clipboard, the settings that programs keep in your home directory, or the variables of other programs, and can't
+  take a picture of the screen or start a program outside of the sandbox. A keychain file that you keep elsewhere is a file like any other: list it in `closed`. So are
+  the settings of what you have installed with Homebrew, in `/opt/homebrew/etc` or `/usr/local/etc`, which can have passwords in them. Three things don't work there:
   - `mktemp` without a template, as it wants to write where all your programs do. Agents are told to write `mktemp "$TMPDIR/x.XXXXXX"`. A script of yours that
     has `mktemp` alone fails in an agent's hands, and so does a program that takes no other place for its temporary files. The exit checks still run it.
+  - A test that starts a server of its own, on `127.0.0.1` too. The exit checks still run it.
   - Certificates that your company has put into the system's keychain can't be read by a command. Give its programs a file with them, in a variable such as `NODE_EXTRA_CA_CERTS`.
 - **A name in `hosts` is trusted.** Data can be sent there too, and it is up to that host where its name and its answers lead.
 - **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
@@ -1638,7 +1640,7 @@ It has been tried on Linux and on a Mac.
 model, and also before you switch it on.
 
 `just check-sandbox` tries to get out of it with the Claude Code that you have, without signing in and without cost. It takes about four minutes.
-It lists each call with *ok* or *NO*, and says at the end whether the sandbox can be used on this machine. On a Mac it plants entries of its own in the Keychain and elsewhere, and takes them away again; it reads none of yours.
+It lists each call with *ok* or *NO*, and says at the end whether the sandbox can be used on this machine. On a Mac it plants entries of its own in the Keychain and elsewhere, and takes them away again; it shows and changes none of yours.
 
 #### What the definition may use
 

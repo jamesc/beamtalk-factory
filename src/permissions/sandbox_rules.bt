@@ -94,6 +94,13 @@ typed Object subclass: SandboxRules
       "network" => #{"allowedDomains" => settings hosts}
     }
     copy isNil ifFalse: [sandbox := sandbox at: "copyDir" put: copy]
+    self isMac ifTrue: [
+      own := "/private/tmp/willow-{self userId}"
+      // The backend starts no agent if the directory isn't there.
+      sandbox := sandbox
+        at: "tempDir"
+        put: ((self privateDirectory: own) ifNil: ["{own}/is-not-yours"])
+    ]
     limit := config at: "readTimeoutMs" ifAbsent: [self startMs]
     config at: "sandbox" put: sandbox |> at: "readTimeoutMs" put: limit
 
@@ -140,19 +147,51 @@ typed Object subclass: SandboxRules
   class isMac -> Boolean => System osPlatform =:= "darwin"
 
   /// Where other programs leave files that anybody may read. The directory of the session is in one
-  /// of them and stays open.
+  /// of them and stays open. What Homebrew has started, such as a database, keeps its files as the
+  /// user's own.
   class sharedPlaces -> List(String) =>
     self isMac
-      ifTrue: [#("/tmp", "/var/tmp", "/var/folders", File tempDirectory)]
+      ifTrue: [
+        #(
+          "/tmp",
+          "/var/tmp",
+          "/var/folders",
+          "/opt/homebrew/var",
+          "/usr/local/var",
+          File tempDirectory
+        )
+      ]
       ifFalse: [#("/tmp", "/var/tmp", "/dev/shm", File tempDirectory)]
 
   /// On a Mac, Claude Code lets the commands of every session write in these, whatever its
   /// temporary directory is. Other sessions of the user have their files there. They needn't be
   /// there yet.
+  ///
+  /// It uses the second itself if the path of its own directory is too long for a socket, as each
+  /// in the system's directory for temporary files is there. Then every command would fail at its
+  /// end. So `config:` gives it one with a short path.
   class foreignPlaces -> List(String) =>
-    self isMac ifFalse: [^#()]
-    user := "{(Erlang os) cmd: "id -u"}" trim
-    #("/private/tmp/claude", "/private/tmp/claude-{user}")
+    self isMac
+      ifTrue: [#("/private/tmp/claude", "/private/tmp/claude-{self userId}")]
+      ifFalse: [#()]
+
+  class userId -> String => "{(Erlang os) cmd: "id -u"}" trim
+
+  /// `path` as a directory that only this user can use, made if it isn't there. Nil if somebody
+  /// else has made it, or a link in its place.
+  class privateDirectory: path :: String -> String | Nil =>
+    File mkdir: path
+    made := Result tryDo: [
+      isOwn := (File entryType: path) unwrap =:= #directory
+        and: ["{self ownerOf: path}" =:= self userId]
+      isOwn ifTrue: [(File setMode: path mode: 8r700) unwrap]
+      isOwn
+    ]
+    (made valueOr: false) =:= true ifTrue: [path] ifFalse: [nil]
+
+  /// The numeric owner of `path` itself, not of what a link leads to.
+  class ownerOf: path :: String -> Integer =>
+    (Erlang erlang) element: 13 with: (Erlang file read_link_info: path) unwrap
 
   /// Where keys and logins are, whichever place around them is opened. The home directory is
   /// closed as a whole.
@@ -183,7 +222,7 @@ typed Object subclass: SandboxRules
     own ++ claude
       ++ #(
         "/etc/willow", "/var/lib/willow-server", "/etc/shadow", "/etc/gshadow", "/etc/sudoers",
-        "/etc/sudoers.d", "/etc/ssl/private", "/Library/Keychains"
+        "/etc/sudoers.d", "/etc/ssl/private", "/Library/Keychains", "/Library/Managed Preferences"
       )
 
   /// Directories in which many programs have something, and some of them logins. So they are opened
@@ -223,12 +262,17 @@ typed Object subclass: SandboxRules
       writes,
       hosts,
       self isMac ifTrue: [self adviceOnMac] ifFalse: [""],
-      "They can't read the home directory{opened}, nor what other tasks have. A server that you start, for a test say, is reached only by the command that started it.",
+      "They can't read the home directory{opened}, nor what other tasks have. {self adviceOnServers}",
       "You can't push, merge or ask for a review: the service does that. You have no tools that fetch pages.",
       "If something is refused or can't be reached, don't look for a way around it. Do without it, and if your task needs it, say which host, file or variable is missing."
     )
       reject: [:each :: String | each isEmpty]
       |> join: " "
+
+  class adviceOnServers -> String =>
+    self isMac
+      ifTrue: ["They can't start a server, not even for a test: leave such a test out and say so."]
+      ifFalse: ["A server that you start, for a test say, is reached only by the command that started it."]
 
   /// There `mktemp` asks the system for the user's directory instead of taking $TMPDIR.
   class adviceOnMac -> String =>
