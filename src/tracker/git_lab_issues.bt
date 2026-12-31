@@ -21,7 +21,10 @@ typed Value subclass: GitLabIssues
   /// people.
   class mostRead -> Integer => 10
 
-  class mostEventPages -> Integer => 5
+  class mostEventPages -> Integer => 3
+
+  /// No further issue is asked about after this time. `Automations` waits for a minute.
+  class mostMs -> Integer => 30000
 
   title -> String => "GitLab"
 
@@ -150,7 +153,7 @@ typed Value subclass: GitLabIssues
     self ask: [
       found :: List(LabelledIssue) := #()
       names do: [:name :: String |
-        list := "{self.lab projectAt: self.path}/issues?state=opened&order_by=updated_at&sort=desc&per_page={self mostLabelled}&labels={name urlEncoded}"
+        list := "{self.lab projectAt: self.path}/issues?state=opened&order_by=updated_at&sort=desc&per_page={self mostLabelled}&with_labels_details=true&labels={name urlEncoded}"
         {here, _} := (self.lab api page: list token: token) unwrap
         found := found ++ (here flatMap: [:item :: JsonValue | self labelledFrom: item by: names])
       ]
@@ -170,8 +173,9 @@ typed Value subclass: GitLabIssues
       n :: Integer -> n;
       _ -> self.lab api unreadable unwrap
     ]
-    labels := (ForgeJson listAt: #("labels") in: item)
-      collect: [:l :: JsonValue | GitLabLabels named: "{l}"]
+    labels := (ForgeJson listAt: #("labels") in: item) collect: [:l :: JsonValue |
+      (GitLabLabels named: (ForgeJson text: "name" in: l)) withId: (self idOf: l)
+    ]
       |> select: [:l :: TrackedLabel | names anySatisfy: [:n :: String | l isNamed: n]]
     labels isEmpty ifTrue: [^#()]
     #(
@@ -189,7 +193,45 @@ typed Value subclass: GitLabIssues
       on: Error
       do: [:_ | self.lab api unreadable unwrap]
 
-  /// Of so many at once. The others are asked for a minute later.
+  /// By the number of the label. If names differ in upper and lower case only, it is all of them.
+  idsOf: names :: List(String)
+      in: _team :: String
+      token: token :: String -> Result(Dictionary(String, String), Exception) =>
+    self ask: [
+      all :: Dictionary(String, String) := #{}
+      names do: [:name :: String |
+        list := "{self.lab projectAt: self.path}/labels?per_page=100&search={name urlEncoded}"
+        found := (self pagesOf: list most: GitLabLabels maxPages token: token)
+          ifNil: [(self no: "GitLab has too many labels with '{name}' in their names") unwrap]
+        ids := found
+          select: [:l :: JsonValue | (ForgeJson text: "name" in: l) lowercase =:= name lowercase]
+          |> collect: [:l :: JsonValue | self idOf: l]
+        all := all at: name lowercase put: (ids sort join: ",")
+      ]
+      all
+    ]
+
+  idOf: label :: JsonValue -> String =>
+    (ForgeJson at: #("id") in: label) match: [
+      n :: Integer -> n asString;
+      _ -> self.lab api unreadable unwrap
+    ]
+
+  /// All that the pages of `list` have, or nil if they are more than `most`.
+  pagesOf: list :: String most: most :: Integer token: token :: String -> List(JsonValue) | Nil =>
+    found :: List(JsonValue) := #()
+    page := 1
+    hasMore := true
+    [hasMore and: [page <= most]] whileTrue: [
+      {here, more} := (self.lab api page: "{list}&page={page}" token: token) unwrap
+      found := found ++ here
+      hasMore := more
+      page := page + 1
+    ]
+    hasMore ifTrue: [nil] ifFalse: [found]
+
+  /// Of so many at once, and for so long. The others are asked for a minute later, as is one that
+  /// can't be read, which holds up no other.
   settingsOf: issues :: List(LabelledIssue)
       token: token :: String -> Result(List(LabelledIssue), Exception) =>
     self ask: [
@@ -201,53 +243,63 @@ typed Value subclass: GitLabIssues
           token: token
         )
       }
-      (issues take: GitLabIssues mostRead)
-        collect: [:i :: LabelledIssue | self settingsOf: i by: people token: token]
+      begun := self monotonic
+      read :: List(LabelledIssue) := #()
+      trouble :: Exception | Nil := nil
+      // Each is asked about once.
+      givers :: Dictionary(String, LabelGiver) := #{}
+      (issues take: GitLabIssues mostRead) do: [:i :: LabelledIssue |
+        self monotonic - begun < GitLabIssues mostMs ifTrue: [
+          [
+            settings :: List(LabelSetting) := #()
+            list := "{self at: i id asInteger}/resource_label_events?per_page=100"
+            // The newest events are the last, so without all of them it isn't known who it was.
+            events := self pagesOf: list most: GitLabIssues mostEventPages token: token
+            i labels do: [:l :: TrackedLabel |
+              last := events isNil ifTrue: [nil] ifFalse: [self lastOf: l in: events]
+              last isNil
+                ifTrue: [settings := settings add: (LabelSetting label: l name at: 0)]
+                ifFalse: [
+                  user := ForgeJson at: #("user") in: last
+                  id := people numberOf: user
+                  giver := givers at: id ifAbsent: [self giverFrom: user by: people]
+                  givers := givers at: id put: giver
+                  settings := settings add: (self settingOf: l by: giver in: last)
+                ]
+            ]
+            read := read add: (i withSettings: settings)
+          ] on: Error do: [:e | trouble := e]
+        ]
+      ]
+      (read isEmpty and: [trouble notNil]) ifTrue: [trouble signal]
+      read
     ]
 
-  settingsOf: issue :: LabelledIssue
-      by: people :: GitLabWriters
-      token: token :: String -> LabelledIssue =>
-    list := "{self at: issue id asInteger}/resource_label_events?per_page=100"
-    events :: List(JsonValue) := #()
-    page := 1
-    hasMore := true
-    [hasMore and: [page <= GitLabIssues mostEventPages]] whileTrue: [
-      {here, more} := (self.lab api page: "{list}&page={page}" token: token) unwrap
-      events := events ++ here
-      hasMore := more
-      page := page + 1
-    ]
-    // The newest ones are the last, so without them it isn't known who set it now.
-    settings := issue labels collect: [:l :: TrackedLabel |
-      hasMore
-        ifTrue: [LabelSetting label: l name at: 0]
-        ifFalse: [self settingOf: l in: events by: people]
-    ]
-    issue withSettings: settings
+  monotonic -> Integer => Erlang erlang monotonic_time: #millisecond
 
-  /// The last event of `label` has to have added it. Without one GitLab doesn't say who it was.
-  settingOf: label :: TrackedLabel
-      in: events :: List(JsonValue)
-      by: people :: GitLabWriters -> LabelSetting =>
+  /// The last event of `label` if that has added it, or nil. It goes by the number of the label:
+  /// GitLab shows the name that it has now for all that was before, too.
+  lastOf: label :: TrackedLabel in: events :: List(JsonValue) -> JsonValue =>
     own := events select: [:e :: JsonValue |
-      (ForgeJson text: "name" in: (ForgeJson at: #("label") in: e)) =:= label name
+      ("{ForgeJson at: #("id") in: (ForgeJson at: #("label") in: e)}") =:= label id
     ]
-    own isEmpty ifTrue: [^LabelSetting label: label name at: 0]
+    own isEmpty ifTrue: [^nil]
     last := own
       inject: own first
       into: [:best :: JsonValue :e :: JsonValue |
-        (self msOf: (ForgeJson text: "created_at" in: e)) >= (self
-          msOf: (ForgeJson text: "created_at" in: best)
-        ) ifTrue: [e] ifFalse: [best]
+        (self timeOf: e) >= (self timeOf: best) ifTrue: [e] ifFalse: [best]
       ]
-    (ForgeJson text: "action" in: last) =:= "add" ifFalse: [^LabelSetting label: label name at: 0]
-    user := ForgeJson at: #("user") in: last
-    name := ForgeJson text: "username" in: user
+    (ForgeJson text: "action" in: last) =:= "add" ifTrue: [last] ifFalse: [nil]
+
+  timeOf: event :: JsonValue -> Integer =>
+    self msOf: (ForgeJson text: "created_at" in: event)
+
+  settingOf: label :: TrackedLabel by: giver :: LabelGiver in: event :: JsonValue -> LabelSetting =>
+    name := ForgeJson text: "username" in: (ForgeJson at: #("user") in: event)
     LabelSetting new: #{
       #label => label name,
-      #at => (self msOf: (ForgeJson text: "created_at" in: last)),
-      #giver => (self giverFrom: user by: people),
+      #at => (self timeOf: event),
+      #giver => giver,
       #name => (Excerpt title: name to: 60),
       #user => (name isEmpty ifTrue: [nil] ifFalse: [name])
     }

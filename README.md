@@ -2984,10 +2984,14 @@ automations:
   holds a person's token can start work as that person**, agents included. So give no agent a token that may write there.
 - **`people` goes by the user name.** If somebody gives up a name on GitLab, somebody else can take it. They count only if they have the role in the project too.
 - **When the label was set** and by whom comes from the history of labels that GitLab keeps for each work item. If the last entry there doesn't say
-  that a person has set it, nothing starts. An entry says which label by its name, so a label that was renamed has to be set again.
+  that a person has set it, nothing starts.
+- **Create the label first**, and in the project rather than in its group: if a work item moves to another project, the label of a group and who set it move along.
+- **What counts from now on only:** if the label is new or was renamed, or if you change `project` or `confidential` in the permissions file, only labels count that are set after Willow has seen
+  that. This is so that nobody starts tasks by giving another label this name.
+- **Somebody who leaves the project** starts nothing more. For the work items that are next in line Willow asks again each time.
 - **A confidential work item** starts nothing unless its project has `confidential: true` under `issues`.
 - **One automation waits at one place**: at Linear or in one project. Make a second one for another project.
-- **How often it asks:** once a minute for each label, and more when a work item with the label changes. With several projects, one after the other.
+- **How often it asks:** twice a minute for each label, and more when a work item with the label changes. With several projects, one after the other.
 - **At most 100 work items** with one label are looked at, those that changed last.
 - **Not tried with the real GitLab.** It was built from GitLab's documentation and tested with a stand-in.
 
