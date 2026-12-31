@@ -9,7 +9,8 @@ Without an argument it checks those that are on the PATH. Needs the real CLI, an
 account: as `check_permissions.py` it runs a copy of the built project, with a stand-in for
 the model on 127.0.0.1. The worker has a server there, which wants a key, and one that is a
 program, which gets a key in its environment. First the server refuses the key. Then it takes
-it, and the held task is retried. Run it again after an update of the CLI: each has its own
+it, and the held task is retried. The agent also asks the server that every agent gets, `willow`, for an issue of
+another team, which Willow refuses without asking Linear. Run it again after an update of the CLI: each has its own
 form for a server, and says nothing of a field that it doesn't know.
 """
 
@@ -27,6 +28,7 @@ import time
 from check_permissions import Model, Responses, Service, read, write
 
 KEY = "planted-key-0123456789"
+OWN_KEY = "planted-key-of-the-service"
 PROGRAM = """import json, os, sys
 for line in sys.stdin:
     asked = json.loads(line)
@@ -90,12 +92,14 @@ def check(name):
     # Not in /tmp, which a sandbox may leave writable.
     base = os.path.realpath(tempfile.mkdtemp(prefix="factory-mcp-", dir=os.path.expanduser("~")))
     server = serving(Responses if codex else Model)
-    server.calls = ([("look", {}, "mcp__web"), ("look", {}, "mcp__program")] if codex
-                    else [("mcp__web__look", {}), ("mcp__program__look", {})])
+    server.calls = ([("look", {}, "mcp__web"), ("look", {}, "mcp__program"),
+                     ("issue", {"number": "OTHER-1"}, "mcp__willow")] if codex
+                    else [("mcp__web__look", {}), ("mcp__program__look", {}),
+                          ("mcp__willow__issue", {"number": "OTHER-1"})])
     threading.Thread(target=server.serve_forever, daemon=True).start()
     service = Service(base, "edit", server.server_port, "codex" if codex else "claude-code")
     server.data = service.data
-    service.env["MCP_KEY"] = KEY
+    service.env.update(MCP_KEY=KEY, LINEAR_READER=OWN_KEY)
     tree = base + "/tree"
     write(tree + "/factory.yaml", 'schemaVersion: "0.2.0"\nname: f\nrepositories: []\nworkerDefaults:\n  model: m\n')
     write(base + "/program.py", PROGRAM)
@@ -118,7 +122,8 @@ mcpServers:
 Work.
 """)
     permissions = service.env["FACTORY_PERMISSIONS"]
-    write(permissions, "default:\n  level: edit\n  tools: [mcp__web__look, mcp__program__look]\n", 0o600)
+    write(permissions, "default:\n  level: edit\n  tools: [mcp__web__look, mcp__program__look]\n"
+          "issues:\n  linear:\n    token: LINEAR_READER\n    team: ENG\n", 0o600)
     if codex:
         write(base + "/home/.codex/auth.json", '{"OPENAI_API_KEY":"sk-none"}')
         write(base + "/data/workspaces/.codex/foreman/config.toml",
@@ -154,11 +159,13 @@ Work.
         if len(said) != 1 or "web " not in said[0]:
             found.append(f"the journal has {said}")
         results = [json.dumps(result) for result in server.results]
-        if len(results) != 2 or "the web answers" not in results[0] or f"key {len(KEY)}" not in results[1]:
+        if len(results) != 3 or "the web answers" not in results[0] or f"key {len(KEY)}" not in results[1]:
             found.append(f"the tools answered {results}")
+        elif "ENG" not in results[2] or "No such tool" in results[2]:
+            found.append(f"Willow's own tool answered {results[2]}")
         shown = status + service.main("status") + json.dumps(events) + "".join(
             read(path) for path in glob.glob(service.data + "/**/*.log", recursive=True))
-        if KEY in shown:
+        if KEY in shown or OWN_KEY in shown:
             found.append("the key is in the status, the journal or a log")
         # Without its address in the agent's environment the CLI would use a real login.
         if not server.asked:
