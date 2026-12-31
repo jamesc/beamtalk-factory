@@ -38,6 +38,8 @@ typed Value subclass: PullVisit
   field: push :: PushStep
   field: pull :: PushedPull
   field: handed :: Dictionary(String, String) = #{}
+  /// What agents have said about review threads; see `ThreadCare`.
+  field: said :: Dictionary(String, Dictionary) = #{}
   field: since :: Integer = 0
   /// How long to wait for a first check, before it counts as having none.
   field: settleMs :: Integer = 600000
@@ -722,6 +724,7 @@ typed Value subclass: PullVisit
   /// `talk` with only what counts, how many comments were left out, and what the operator can do to
   /// have those of the bots among them.
   heardIn: talk :: PullTalk token: token :: String -> Tuple(PullTalk, Integer, String) =>
+    talk := talk withThreads: (talk threads collect: [:t :: PullThread | t withoutAnswers])
     said := (talk threads flatMap: [:t :: PullThread | t comments]) ++ talk reviews
     authors := (said collect: [:c :: PullComment | c author]) unique
     allowed := authors select: [:login | self isHeard: login token: token]
@@ -792,22 +795,21 @@ typed Value subclass: PullVisit
 
   /// What still stands in the way of green, although agents had all of it, or nil.
   leftOf: heard :: PullTalk at: commit :: String token: token :: String -> PullTurn | Nil =>
+    care := ThreadCare new: #{#push => self.push, #commit => commit, #said => self.said}
+    isNewer := [:t :: PullThread | self isAnswered: (self keyOf: t) at: commit]
     open := heard threads reject: [:t :: PullThread |
-      isDone := self.mayWrite
-        and: [self.push permission resolve and: [self isAnswered: (self keyOf: t) at: commit]]
-      isDone and: [
-        (self.push forge
-          resolve: t
-          saying: "The task was given this thread and has pushed {commit} since, so the service resolves it. Reopen it if something is still missing."
-          token: token
-        ) unwrap
-      ]
+      self.mayWrite and: [care see: t isNewer: (isNewer value: t) token: token]
     ]
     (open isEmpty and: [heard reviews isEmpty]) ifTrue: [^nil]
-    answered := (open select: [:t :: PullThread | self isAnswered: (self keyOf: t) at: commit]) size
+    newer := open select: isNewer
+    declined := (open select: [:t :: PullThread | care isDeclined: t]) size
+    done := (newer select: [:t :: PullThread | care isDone: t]) size
+    silent := (newer select: [:t :: PullThread | (care recordOf: t) isNil]) size
     parts := #(
-      self aboutAnswered: answered,
-      self aboutUnanswered: open size - answered,
+      self aboutAnswered: done,
+      self aboutDeclined: declined,
+      self aboutSilent: silent,
+      self aboutUnanswered: open size - done - declined - silent,
       self aboutReviews: heard reviews size
     )
       reject: [:p :: String | p isEmpty]
@@ -829,11 +831,23 @@ typed Value subclass: PullVisit
     more := self.mayWrite
       ifTrue: [
         self.push permission resolve
-          ifTrue: [""]
+          ifTrue: [
+            ". A person has written there, and only `resolvePeople: true` in your permissions file lets Willow do it"
+          ]
           ifFalse: [", or allow it with `resolve: true` in your permissions file"]
       ]
       ifFalse: [", as the service resolves none while you are asked to merge"]
     "{self count: n of: "review comment"} {were} dealt with and {are} still open; resolve {them} on {self title}{more}"
+
+  aboutDeclined: n :: Integer -> String =>
+    n =:= 0 ifTrue: [^""]
+    {_, are, them} := self wordsFor: n
+    "{self count: n of: "review comment"} {are} open since the agent has not done what {n =:= 1 ifTrue: ["it asks"] ifFalse: ["they ask"]} for, and its result says why; resolve {them} on {self title}, or write there what is missing"
+
+  aboutSilent: n :: Integer -> String =>
+    n =:= 0 ifTrue: [^""]
+    {were, are, them} := self wordsFor: n
+    "{self count: n of: "review comment"} {were} given to the agent, which has pushed since but doesn't say what it did about {them}, and {are} still open; resolve {them} on {self title}, or write there what is missing"
 
   aboutUnanswered: n :: Integer -> String =>
     n =:= 0 ifTrue: [^""]
@@ -855,7 +869,10 @@ typed Value subclass: PullVisit
   title -> String => self.push forge terms title
 
   quoted: t :: PullThread -> Dictionary(String, JsonValue) =>
+    {key, last} := self keyOf: t
     #{
+      "key" => key,
+      "last" => last,
       "place" => t place,
       "comments" => (t comments collect: [:c :: PullComment | self quotedComment: c])
     }

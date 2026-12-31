@@ -1,0 +1,78 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ThreadCare — what the service does with an open review thread that an agent has had, by what
+/// that agent said about it; see `ThreadsForm`.
+///
+/// - Dealt with, and a newer commit is there: the answer is written into the thread, which is then
+///   resolved if only bots have written there. With a person among them it takes the operator's
+///   `resolvePeople`, and else the thread stays open for them.
+/// - Not dealt with: the answer says why, and the thread stays open.
+/// - Nothing was said about it: it stays open.
+///
+/// All of that needs `resolve` in the operator's permissions.
+///
+/// **An answer** ends with a mark that nobody sees on the page. By that it isn't taken for a new
+/// comment, and isn't written twice. Whoever writes the mark themselves only hides their own
+/// comment from the task.
+typed Value subclass: ThreadCare
+  field: push :: PushStep
+  field: commit :: String
+  /// By the key of the thread, what an agent said last.
+  field: said :: Dictionary(String, Dictionary) = #{}
+
+  class markFor: last :: String -> String => "<!-- willow answers {last} -->"
+
+  /// The id of the comment that `text` answers as one of the service's own, or "".
+  class answeredIn: text :: String -> String =>
+    mark := text trim
+    (mark matchesRegex: "(?s)^.*<!-- willow answers [A-Za-z0-9_=+/.-]+ -->\\z") ifFalse: [^""]
+    mark replaceRegex: "(?s)^.*<!-- willow answers ([A-Za-z0-9_=+/.-]+) -->\\z" with: "\\1"
+
+  /// What the agent said about `t` as it is now, or nil. After another comment that is old.
+  recordOf: t :: PullThread -> Dictionary | Nil =>
+    record := self.said at: "thread {t id}" ifAbsent: [nil]
+    (record notNil and: [(record at: "last" ifAbsent: [""]) =:= t last]) ifTrue: [record] ifFalse: [nil]
+
+  isDone: t :: PullThread -> Boolean =>
+    record := self recordOf: t
+    record notNil and: [(record at: "is") =:= "done"]
+
+  isDeclined: t :: PullThread -> Boolean =>
+    record := self recordOf: t
+    record notNil and: [(record at: "is") =/= "done"]
+
+  mayResolve: t :: PullThread -> Boolean =>
+    self.push permission resolvePeople
+      or: [t comments allSatisfy: [:c :: PullComment | self isByBot: c author]]
+
+  /// GitLab Duo is a bot whatever GitLab says, as everywhere here.
+  isByBot: login :: String -> Boolean => login endsWith: "[bot]"
+
+  /// Answers `t`, and resolves it if that is right. `isNewer` says whether there is a commit since
+  /// the agent got it. Answers whether it is resolved.
+  see: t :: PullThread isNewer: isNewer :: Boolean token: token :: String -> Boolean =>
+    self.push permission resolve ifFalse: [^false]
+    record := (self recordOf: t) ifNil: [^false]
+    closes := isNewer and: [(self isDone: t) and: [self mayResolve: t]]
+    text := self textOf: record for: t closes: closes token: token
+    closes ifTrue: [^(self.push forge resolve: t saying: text token: token) unwrap]
+    (t answered includes: t last)
+      ifFalse: [(self.push forge answer: t saying: text token: token) unwrap]
+    false
+
+  /// An agent wrote what is in it, so no secret goes out with it, and it can't have a mark.
+  textOf: record :: Dictionary
+      for: t :: PullThread
+      closes: closes :: Boolean
+      token: token :: String -> String =>
+    mask := self.push maskWith: token
+    what := (mask mask: "{record at: "what"}") replaceAll: "<!--" with: "<! --"
+    end := closes
+      ifTrue: ["Commit {self.commit take: 12} is the last one of this task, which resolves the thread. Reopen it if something is still missing."]
+      ifFalse: [
+        (self isDone: t)
+          ifTrue: ["Commit {self.commit take: 12} is the last one of this task. The thread stays open for whoever wrote it."]
+          ifFalse: ["The agent has not done what this thread asks for, so it stays open."]
+      ]
+    "The agent of this task says: {what}\n\n{end}\n\n{ThreadCare markFor: t last}"
