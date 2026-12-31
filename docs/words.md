@@ -82,6 +82,7 @@ them, so that you find one from the other.
 | session | what one agent did in one try of a stage, kept on disk until the task is deleted. Not a *log*: that is only the full log | `sessions` |
 | conversation | what an agent remembers of its earlier tries. It can go on over several *sessions* | `session` on a stage, `resume` |
 | token limit; tokens | what may be used; what was used | `budget` |
+| new tasks; *paused*, *allowed* | whether tasks start by themselves: of automations, of missions, and those that other tasks start | `newTasks`, `starts.json` |
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
 | the service | the program that runs the tasks | `factory` |
@@ -107,6 +108,7 @@ them, so that you find one from the other.
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it; *In progress* for the group | an agent or a check is running | `running` |
 | Waiting, and why | *Waiting for a free slot*, *Waiting for another check*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
+| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann* or *the token limit for all tasks is reached*. Open tasks continue, and a person can start one anyway | `newTasks` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
@@ -137,6 +139,9 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Add tokens | raises the limit by the amount in the field | `willow retry --tokens` |
 | Start as a new task | the same text, from the first stage | `willow start` |
 | Start another one | starts a task though one with the same text is open | `willow start --again` |
+| Start it anyway | starts a task while there are no new tasks | `willow start --anyway` |
+| Pause new tasks | none starts by itself any more; open ones continue | `willow pause` |
+| Allow new tasks, *Allow in all factories* | ends that pause | `willow resume` |
 | Dismiss | takes a failed one off the inbox | `willow seen` |
 | Pause after this stage | | `willow stop` |
 | Look now | has the service look at the pull request or its pipeline at once, not at the next time that the page says | |

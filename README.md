@@ -657,6 +657,9 @@ willow status --all                 # also the finished tasks, 25 at a time
 willow check                        # what tasks need of this machine, and what is missing
 willow check --definition factory   # whether the service could use the definition in that folder
 willow check --environment          # make a working copy as for a task, and say what is missing in it
+willow pause                        # no new task starts by itself; open ones continue
+willow resume                       # they start again
+willow start "Fix it now" --anyway  # start one while new tasks are paused
 willow budget                       # the tokens that all tasks used, and their limit
 willow budget --more 10M            # so many more at once, for all of them
 willow review                       # what the last ten finished tasks have in common
@@ -1012,7 +1015,7 @@ together may use in 24 hours and in 7 days. One of the two is enough. Without th
 - **From 80 % on** `willow status` and the inbox say so.
 - **When it is used up** no new step begins, whoever started the task: you, a trigger or a mission. Steps under way end by themselves, so it
   can get somewhat more than the limit. Tasks wait with "the token limit for all tasks is used up, more from 2026-12-28 09:00 UTC", and
-  continue by themselves then. New ones are taken and wait too. A question about a task gets no answer until then, and says so. What costs no
+  continue by themselves then. [No new task starts by itself](#no-new-tasks) until then; one that you start with `--anyway` waits too. A question about a task gets no answer until then, and says so. What costs no
   tokens continues.
 - **`willow budget --more 10M`** adds 10 million at once to both windows, and the waiting tasks continue. It counts for a day in the one, and for a week in
   the other. `willow budget` shows who gave how many more and when, for a week.
@@ -1022,6 +1025,25 @@ page with both, with who gave how many more, and with a form for that. The same 
 
 `willow budget` works without a limit too: it shows what a day and a week of yours use. Begin with twice that, so that
 the limit is no plan, but stops what runs away, such as a trigger that starts one task after the other.
+
+### No new tasks
+
+`willow pause` has no new task start by itself, and `willow resume` ends that. On [Home](#the-dashboard) the buttons are *Pause new
+tasks* and *Allow new tasks*. The same state begins without you once [the tokens for all tasks](#a-token-limit-for-all-tasks) are used
+up, and ends when there are some again.
+
+- **What waits:** the runs of [automations](#tasks-by-a-schedule), the tasks of [missions](#missions-a-plan-of-many-tasks), and tasks that
+  another task starts. Nothing is lost: a run that is due, a label that is set and the next task of a mission start once new tasks do.
+  Of several runs of a schedule that were due, one starts.
+- **What continues:** every open task, and a mission's tasks at work.
+- **You can still start one.** `willow start` says why no new task starts and asks whether to start this one; without a terminal it needs
+  `--anyway`. The form on the page has the button *Start it anyway*. `willow automation run`, and *Start as a new task* at a failed one,
+  start at once.
+- **Where you see it:** `willow status` has a line `no new tasks` with each reason and what ends it. Your own pause is on Home and no message
+  is sent for it. Tokens that are used up are in the inbox, and so on [your phone](#messages-to-your-phone).
+- **With several factories** `willow pause --factory <name>` pauses one, and without the name it is for all. A pause for all ends for all.
+- **After a restart** it is as before: `starts.json` beside the full log has who paused them and when. If that file can't be read, nothing
+  starts by itself, `willow status` says so, and `willow resume` writes it again.
 
 ### Going back to a stage
 
@@ -3291,6 +3313,7 @@ The same data is JSON, and programs can do there what the command line can:
 |---|---|
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"stopNow": true` that they can be stopped at once, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can delete what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
+| `GET /api/new-tasks` | [whether new tasks start by themselves](#no-new-tasks): `factories`, each with `factory` (null for the only one), `allowed`, `text` and `reasons`. A reason has its `kind` (`person`, `tokens`, or `unread` if the file can't be read), `text`, `next` (what ends it) and `all` (whether it is for all factories). `notes` has the same as lines. `POST` it `{"paused": true}` or `{"paused": false}`, with `?factory=<name>` for one. `"newTasks": true` of the service says that it knows this |
 | `POST /api/definition` | `{"folder": "/srv/app/factory"}` checks a definition in [another folder](#check-a-changed-definition): `ok`, `folder`, `problems` (at most 50) and `more`. `"definitionCheck": true` of the service says that it knows this |
 | `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said`, `setups` and `changed`. `"review": true` of the service says that it knows this |
 | `GET /api/factories` | with [several repositories in one Willow](docs/factories.md): `factories`, each with `name`, `repository`, `worksOn`, `directory`, `state` and `problems`. Then every address takes `?factory=<name>`: a list is of that one only, and what starts something needs it. Without it that is refused with 400, the `code` `which_factory`, and the names in `factories`. Each task, question, mission and automation has its `factory`. `factories` of the service has the names |
@@ -3305,7 +3328,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>/sessions` | the agents that worked on it, each with the `name` of its log, its stage and whether it `hasLog` |
 | `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
-| `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
+| `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others). While there are [no new tasks](#no-new-tasks) the answer is 409 with the `code` `paused`, and `"anyway": true` starts it |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. If the question is about a merge, `stands` says how each pull request stood when Willow last looked: `commit`, `base`, `conflict`, the checks (`passed`, `failed`, `open`, `allowedToFail`), the reviews (`threads`, `changesBy`, `asked`), what the code host still `wants`, and `at`. What could not be read is null, and `why` says why. `merge` has what the page shows for it: the heading, the main button with its answer or addresses, and the state in words. `ends` names the answers that end the task or throw its work away: `yes`, or `maybe` if an agent decides that. The page asks once more before one of them; this address doesn't. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"now": true}` [ends what runs](#pausing-at-once) and pauses it there. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
