@@ -323,6 +323,8 @@ IssuesRead        stage, attempt, issues: name, checksum, and the text if it is 
                   what the service says of who wrote it
 IssueNoted        issues: name, title, address and the beginning of the description, for people; read
                   soon after the task was created if no stage has read them by then
+ItemWritten       stage, what (create or plan), item: the work item that the task has now, or none; issue:
+                  what is written there, what isn't and why, and what nobody knows for certain
 ResultChecked     stage, attempt, verdict, by (service or foreman), decision (accept, back, owner,
                   unusable or notRun), reason, what was checked out; by the foreman also its
                   points, the findings it doubts or misses, the evidence with size and checksum,
@@ -753,7 +755,7 @@ comment gets into the text of a new pull request only if it is plainly one of `h
 **Older tasks and journals.** The blueprint of a new task has `issueWrite` at its stages, which an older build ignores, so the
 format of the journal stays. A task whose blueprint lacks it and whose worker is one of the service now completes the stage without writing, and says so.
 
-**GitLab's work items** and merge requests can be read, but not written.
+**GitLab's work items** and merge requests can be read. What is written there comes below.
 
 - *Which ones.* `NamedItems` looks once, when the task starts, at which work items its text names (`HostItem`), and `TaskCreated` keeps their
   whole names in `items` (format 32). A definition or permissions that change later don't change that. `IssueProposal namesIn:` leaves them out, so
@@ -772,16 +774,31 @@ format of the journal stays. A task whose blueprint lacks it and whose worker is
   the task's issue and the line in a new merge request are always a work item. `LocalRunner` fetches `refs/merge-requests/<n>/head` into a new clone, with git's own check of
   each object (`transfer.fsckObjects`), under a ref that is no branch, so that `UntouchedCode` doesn't take it for the remote's.
 
-Writing to them isn't built. The protocol was compared with what they have:
+*What is written* are a work item for a task that has none, and an approved plan. That is no stage of the definition, so it needs no change there:
+
+- *Decided once.* When a person starts a task, the dispatcher puts into `TaskCreated` what applies to it (`writes`, format 38; `ItemWrites`): the project, whether a person is
+  asked first, and whether plans are saved. Before each write `ItemStep` looks at the permission again, so turning it off works for tasks that go on.
+- *When.* `BlueprintWalk itemToWrite` comes before the way to the next stage. A work item is created once the first stage has led on to a stage that wasn't entered yet and behind which
+  something comes. The plan is that of the stage at which a person said yes, or of the last stage in it. An agent can have read the answer as a yes (`isReadAsYes`).
+- *The question* of `create: ask` is a `GateOpened` with `createsItem`, at the walk's place `#offering`. No agent reads the answer: only a yes or a no counts.
+- *Once.* `ItemJob` ends in one `ItemWritten`, also if nothing was written, and the walk doesn't ask for the same again. Before it creates one, it reads what the token's user has created since
+  a day before the task began, and looks for the task's mark, an HTML comment in the description. GitLab's search isn't used, as it can lag behind. After an answer that got lost it looks again before it tries again.
+  With more than 500 to look through it creates none, and says so.
+- *The field for a plan* is an experiment of GitLab (`GitLabPlan`), and only GraphQL has it. If the token's user may not change it, GitLab reports success and changes nothing. So the answer is asked for
+  the plan as it is now, and that is compared.
+- *Whose plan.* The last line of a saved plan is a mark with the task's own UUID and a hash of the text above it (`ItemPlan`). Only a text that still has both is replaced. Anything else in the field stays, and the plan
+  goes into a comment. A comment is the task's own only if the token's user has written it, too. Between the look and the write somebody could still save another plan: GitLab has no write that checks for that.
+- *Untrusted text* is made harmless as for Linear, and `ForgeTerms safe:` puts a `\` before a line that GitLab would run as a command. Paths of the machine are replaced as well.
+- *Closing.* `PushOffer` writes `Closes group/project#58` instead of `Work item: …` if the task is about one work item alone and the entry doesn't say `close: false`.
+
+What else a tracker has, compared with GitLab, isn't built:
 
 - *Status*: open and closed only, in the free edition. `TrackedIssue open` would have the one status "open", so something like "In
   Progress" has to be a label, which the operator would have to name.
 - *Labels*: by name, not by id; `scoped::labels` push each other out. An unknown name creates a label, so `labels:for:token:` has to look
   first, as it does.
 - *Duplicate*: the quick action `/duplicate #5` in a note links and closes; the API for links has only `relates_to`, `blocks` and
-  `is_blocked_by`. Lines of an agent that begin with `/` would be quick actions too, so `harmless:` needs a rule for them.
-- *Comment*: the server chooses the id of a note. The mark would be a hidden HTML comment in the text, and finding it means reading
-  the notes of the token's own user. Two tries at once could then still write two.
+  `is_blocked_by`.
 - *Names*: `group/project#5` instead of `ENG-7`. `IssueProposal namesIn:` and `team` in the permissions would depend on the tracker.
 
 What stays: nobody checks whether a proposal is sensible, only that it is allowed. And nothing was tried with a real key yet.
