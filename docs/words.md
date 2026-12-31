@@ -29,8 +29,10 @@ them, so that you find one from the other.
 | task | one piece of work, from its text to its end | `task`; the page is `/issues` |
 | Linear issue | the entry in Linear that a task is about | `issue` |
 | work item | an issue on GitLab, as GitLab calls it, written `#58`, see *Links*. *Issue* alone is one in Linear or on GitHub | `items`, `issue` |
+| issue on GitHub | an entry on GitHub that a task is about, written `#12`, or `acme/shop#12` where several repositories can be meant. A pull request there is written `#35` too, and the label before it says which it is | `items`, `issue` |
 | plan | what a stage with `checkAs: plan` hands over. In *Details* it is *not approved yet*, *waits for your yes*, *waits for your answer*, *approved*, *approved without a person* with the reason, *not approved*, or *replaced* once a newer one is approved. *Skipped* if the task left it out | `checkAs: plan` |
 | saves the plan | what Willow does with an approved plan at the work item: in GitLab's own field for an agent's plan, or as a comment | `plan` below `issues` |
+| status of an issue on GitHub | GitHub's own status, or else only *open* and *closed* | |
 | status of a work item | GitLab's own status, or the label that stands for it, or else only *open* and *closed* | `status` below `labels` |
 | merge request | what GitLab calls a pull request, written `group/project!35` | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
