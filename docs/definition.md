@@ -621,8 +621,8 @@ What a review of the pull request asks for is compared too, before any of it goe
 | The finding | What happens |
 |---|---|
 | **A mistake,** or something that the issue, the plan or a person asks for | It goes to the agent that fixes it, or to GitLab Duo. |
-| **The issue, the plan or a person decided it otherwise** | It isn't built. The foreman has to quote the sentence, and Willow checks that it is there. With [`resolve: true`](../README.md#waiting-until-the-pull-request-is-green) the thread gets that sentence as its answer. It stays open: you or the reviewer close it. |
-| **New behaviour that nobody has decided** | Willow asks you. *Keep to the plan*: it isn't built, and the thread gets that answer. *Take it in*: it is built. You can also say in your own words what is right. Your answer counts from then on, also at the next comparison. |
+| **The issue, the plan or a person decided it otherwise** | It isn't built. The foreman has to quote the sentence, and Willow checks that it is there. The page of the task shows it. With [`resolve: true`](../README.md#waiting-until-the-pull-request-is-green) the thread gets that sentence as its answer. It stays open: you or the reviewer close it. |
+| **New behaviour that nobody has decided** | Willow asks you and shows what was written. *Keep to the plan*: it isn't built, and stays open in the review. *Take it in*: it is built. You can also say in your own words what is to be built. Your answer counts from then on, also at the next comparison. |
 
 - **Failed checks and conflicts** go back without that.
 - **If the foreman gives no usable answer** three times, Willow shows you all the findings and asks.
