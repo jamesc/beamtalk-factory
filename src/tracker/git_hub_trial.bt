@@ -1,0 +1,213 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubTrial — tries once with the real GitHub what Willow does with issues, in a repository that
+/// is there for tests. `scripts/try_git_hub_issues.sh` runs it, and `docs/github-trial.md` says
+/// how.
+///
+/// It uses the same classes as the service. It creates two issues, and closes the second one as a
+/// duplicate of the first. What it says names no repository, person or token.
+typed Value subclass: GitHubTrial
+  field: hub :: GitHub
+  /// Such as `acme/shop`.
+  field: path :: String
+  field: token :: String
+  /// The id of a task that never ran. The marks in the issues come from it.
+  field: task :: String
+  /// So long it waits, in milliseconds, before it looks again for what it has just written.
+  field: waits :: List(Integer) = #(1000, 2000, 4000, 8000)
+
+  class variable -> String => "GITHUB_TRIAL_TOKEN"
+
+  class newTask -> String =>
+    TaskId after: nil at: (Erlang erlang system_time: #millisecond)
+
+  /// `args` is the name of the repository.
+  class main: args :: List(String) -> Nil =>
+    #(path) := args
+    (path matchesRegex: "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+\\z")
+      ifFalse: [Error signal: "say the repository, such as acme/shop"]
+    token := (System getEnv: self variable) ifNil: [Error signal: "{self variable} is not set"]
+    trial := self new: #{
+      #hub => GitHub new,
+      #path => path,
+      #token => token,
+      #task => GitHubTrial newTask
+    }
+    trial run do: [:line :: String | Console printLine: line]
+    nil
+
+  issues -> GitHubIssues =>
+    GitHubIssues hub: self.hub path: self.path by: (TrackerPermission token: "" team: self.path)
+
+  writerFor: task :: String -> GitHubItemWriter =>
+    GitHubItemWriter new: #{
+      #hub => self.hub,
+      #path => self.path,
+      #token => self.token,
+      #task => task
+    }
+
+  /// One line for each thing that was tried: `ok`, `failed`, or `-` if the repository lacks it.
+  run -> List(String) =>
+    why := (self.hub whyNoIssuesOf: self.path token: self.token) match: [
+      Result ok: found -> found;
+      Result error: e -> e hint ifNil: [e message]
+    ]
+    why isNil ifFalse: [^#(self hide: "failed  reading: {why}")]
+    writer := self writerFor: self.task
+    number := (Result tryDo: [writer create: "Willow trial" text: self text]) match: [
+      Result ok: n -> n;
+      Result error: e ->
+        ^#("ok      reading", self hide: "failed  create an issue: {e hint ifNil: [e message]}")
+    ]
+    name := writer nameOf: number
+    #("ok      reading", "ok      create an issue: yes") ++ (self aboutPlans: number with: writer)
+      ++ (self aboutFields: name) ++ #(self aboutDuplicates: name)
+
+  /// With a mention of the person who runs it, which must not become a link.
+  text -> String =>
+    me := (self writerFor: self.task) login
+    who := me isEmpty ifTrue: ["octocat"] ifFalse: [me]
+    lines := #(
+      "This is a trial of Willow. You can close and delete this issue.",
+      "The next name must be plain text and no link: @{who}",
+      "Nor may this mark anything: Duplicate of #1"
+    )
+    ForgeTerms gitHub safe: (lines join: "\n\n")
+
+  aboutPlans: number :: Integer with: writer :: GitHubItemWriter -> List(String) =>
+    report := TrackerReport tracker: "GitHub" issue: (writer nameOf: number)
+    save := [:plan :: String |
+      text := (ItemPlan new: #{#task => self.task, #plan => plan})
+        textBy: [:t :: String | t]
+        on: ForgeTerms gitHub
+      (writer save: text to: number report: report) written join: ", "
+    ]
+    #(
+      self try: "find the issue again by its mark" do: [self until: [writer created =:= number]],
+      self try: "save a plan" do: [save value: "Step 1."],
+      self try: "change that plan" do: [save value: "Step 2."]
+    )
+
+  aboutFields: name :: String -> List(String) =>
+    #(
+      self
+        try: "set the status"
+        do: [
+          now := self issue: name
+          wanted := now open detect: [:s :: TrackedStatus | s name =:= "In progress"] ifNone: [nil]
+          wanted isNil
+            ifTrue: ["not there: this repository has no status of its own"]
+            ifFalse: [self change: (IssueChange new withStatus: wanted) of: now]
+        ],
+      self
+        try: "add a label"
+        do: [
+          all := (self issues labelsWith: self.token) all
+          all isEmpty
+            ifTrue: ["not tried: the repository has no labels"]
+            ifFalse: [self change: (IssueChange new withAdd: #(all first)) of: (self issue: name)]
+        ],
+      self try: "see who set the label" do: [self giverOn: name],
+      self
+        try: "remove the label"
+        do: [
+          now := self issue: name
+          self change: (IssueChange new withRemove: now labels) of: now
+        ],
+      self
+        try: "assign it to you"
+        do: [
+          me := (self writerFor: self.task) login
+          me isEmpty
+            ifTrue: ["not tried: this is the token of an app"]
+            ifFalse: [
+              person := (self issues person: me token: self.token) unwrap
+              self change: (IssueChange new withAssignee: person) of: (self issue: name)
+            ]
+        ],
+      self
+        try: "set the priority"
+        do: [
+          said := self change: (IssueChange new withPriority: "Low") of: (self issue: name)
+          said replaceRegex: "^no: (the priority is not set: )?" with: "not set: "
+        ]
+    )
+
+  aboutDuplicates: name :: String -> String =>
+    self
+      try: "mark a second issue as a duplicate"
+      do: [
+        writer := self writerFor: GitHubTrial newTask
+        number := writer create: "Willow trial, a duplicate" text: "You can delete this issue."
+        other := self issue: (writer nameOf: number)
+        (self issues mark: other duplicateOf: name token: self.token) unwrap
+        "yes"
+      ]
+
+  issue: name :: String -> TrackedIssue =>
+    (self issues issue: name mark: "" token: self.token) unwrap
+
+  /// What the issue shows afterwards counts, and not what GitHub answered.
+  change: change :: IssueChange of: issue :: TrackedIssue -> String =>
+    why := (self issues change: issue by: change token: self.token) unwrap
+    why isNil ifFalse: [^"no: {why}"]
+    self until: [
+      after := self issue: issue key
+      (change writtenOn: issue as: after) allSatisfy: [:pair :: Tuple(String, String | Nil) |
+        {_, missing} := pair
+        missing isNil
+      ]
+    ]
+
+  /// Whether the service would start a task by it.
+  giverOn: name :: String -> String =>
+    now := self issue: name
+    now labels isEmpty ifTrue: [^"not tried: the issue has no label"]
+    asked := LabelledIssue new: #{
+      #key => name,
+      #id => now id,
+      #changedAt => 0,
+      #labels => #(now labels first)
+    }
+    self until: [
+      #(read) := (self issues settingsOf: #(asked) token: self.token) unwrap
+      (read settings ifNil: [#()]) allSatisfy: [:s :: LabelSetting | s isByPerson]
+    ]
+
+  /// GitHub may show a moment later what was written.
+  until: isDone :: Block(Boolean) -> String =>
+    isDone value ifTrue: [^"yes"]
+    begun := 0
+    self.waits do: [:ms :: Integer |
+      Timer sleep: ms
+      begun := begun + ms
+      isDone value ifTrue: [^"yes, after about {begun div: 1000} seconds"]
+    ]
+    "no: GitHub doesn't show it after {begun div: 1000} seconds"
+
+  try: what :: String do: block :: Block(String) -> String =>
+    said := [block value] on: Error do: [:e | "no: {e hint ifNil: [e message]}"]
+    line := (said startsWith: "no:")
+      ifTrue: ["failed  {what}: {said drop: 4}"]
+      ifFalse: [
+        mark := (said startsWith: "not ") ifTrue: ["-     "] ifFalse: ["ok    "]
+        "{mark}  {what}: {said}"
+      ]
+    self hide: line
+
+  /// Without the names, in small and in capital letters.
+  hide: line :: String -> String =>
+    #[owner, repository] := (self.path split: "/") asArray
+    me := [(self writerFor: self.task) login] on: Error do: [:_ | ""]
+    #(self.token, self.path, me, owner, repository)
+      inject: line
+      into: [:acc :: String :name :: String |
+        plain := name replaceAll: "." with: "\\."
+        name isEmpty
+          ifTrue: [acc]
+          ifFalse: [
+            acc replaceAllRegex: "(?i)(?<![A-Za-z0-9]){plain}(?![A-Za-z0-9])" with: "<name>"
+          ]
+      ]
