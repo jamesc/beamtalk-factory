@@ -2693,6 +2693,8 @@ several projects, and it may be the `token` of another one. If both are there, `
 
 #### A task about an issue on GitHub
 
+[Working from issues on GitHub](docs/github-issues.md) sets all of this up step by step, with a short example.
+
 ```bash
 willow start "#123"                     # if the definition has one repository
 willow start "acme/shop#123"
@@ -2748,7 +2750,7 @@ service starts, so restart the service after a change. `willow check` says wheth
   pull requests and answers in reviews too. Keys that the service knows and paths of its machine are taken out of issues and plans.
 - **If GitHub refuses or can't be reached**, the task goes on without, and its page says what is missing.
 
-None of this has been tried with the real GitHub yet.
+None of this has been tried with the real GitHub yet. [A script](docs/github-trial.md) does that once, with a token and a test repository of yours.
 
 **Status, labels, priority and assignee** need `updateIssue: status-and-labels` [in the definition](docs/definition.md#changing-the-issue), and in the permissions file `update: true`:
 
