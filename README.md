@@ -2260,6 +2260,7 @@ push:
       withoutApproval: true # the default is false: see below
       updateBranch: true    # the default is false: see "If main has moved on"
       mergeTrain: true      # the default is false: see "Merge trains on GitLab"
+      reviewCheck: Review   # only on GitHub, off without the line: see "Without your yes"
 ```
 
 - **Your yes counts for one commit and one target branch.** With another one Willow asks again.
@@ -2294,6 +2295,9 @@ Willow merges only if all of this holds for the very commit, and asks you otherw
 - **The main branch** isn't red. If it becomes red after a merge, no other task is merged there without your yes until it is green again.
 - **The reviews on GitHub or GitLab** that are expected are there, for this commit, and good: by everybody whom the definition names in [`from`](docs/definition.md#a-review-that-has-to-come). If it names nobody,
   by each of your `bots`, and with `waitFor: review` by at least one person or bot. Without all of these, reviews that ask for changes and open threads still count.
+- **If a workflow on GitHub writes the review:** an approval by `github-actions[bot]` never counts, as code of the pull request can write one. Name the check of that workflow with `reviewCheck`, by the name that GitHub shows
+  for it. If it has passed for the commit, it counts in place of that approval, or as the one review if nobody is named. GitHub has to require the check for the main branch, its workflow has to run `on: pull_request`, and a skipped one doesn't count. The check isn't looked at if a review by somebody else is enough. With the line a review
+  is always expected. Put `.github/` under `askFor` and leave `workflows` off, since whoever changes a workflow can make the check pass. [Who could forge it](docs/merging.md#without-a-yes) is in the table there.
 
 If you have answered a question of the task with something else than a yes since the push, Willow asks before the merge. `willow stop` holds the task until Willow gives the order to merge. The page of the task says which commit
 Willow merged and why it could.

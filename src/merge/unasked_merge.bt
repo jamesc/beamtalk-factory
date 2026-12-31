@@ -127,6 +127,9 @@ typed Value subclass: UnaskedMerge
   /// operator lists, and with `waitFor: review` at least one person who may write or such a bot. If
   /// others that the operator lists are at it, or ask for changes, that counts too, and so does a
   /// bot that asked for changes in an earlier commit.
+  ///
+  /// With `reviewCheck` in the permissions a review is always expected. That check then stands for
+  /// one by `github-actions[bot]`, or for the only one if nobody is named, but for no other.
   reviewProblem: token :: String -> Tuple(Tuple | Nil, String) =>
     push := self.step push
     trust := self.step trust
@@ -134,7 +137,9 @@ typed Value subclass: UnaskedMerge
     // Nobody can ask one any more that the operator has taken off the list.
     objectors := trust objectors
       select: [:name :: String | NamedReviews isListed: name for: push permission on: push forge]
-    (trust awaitsReview or: [trust named isNotEmpty or: [bots isNotEmpty]]) ifFalse: [^{nil, ""}]
+    check := push permission merge reviewCheck
+    (check notNil or: [trust awaitsReview or: [trust named isNotEmpty or: [bots isNotEmpty]]])
+      ifFalse: [^{nil, ""}]
     title := push forge terms title
     found := (push forge reviewsAt: self.now url of: self.now commit token: token) match: [
       Result ok: all -> all;
@@ -145,10 +150,17 @@ typed Value subclass: UnaskedMerge
     ]
     visit := PullVisit new: #{#push => push, #pull => self.step pull}
     // Whatever runs in a workflow can write a review in the name of GitHub Actions, also the code
-    // of the pull request itself.
+    // of the pull request itself. If a check of Actions is the review, its wish for changes counts
+    // in any case.
+    isActions := [:name :: String | name lowercase =:= "github-actions[bot]"]
     heard := found select: [:r :: HostReview |
-      (visit isHeard: r author token: token)
-        and: [(r isGood and: [r author lowercase =:= "github-actions[bot]"]) not]
+      (isActions value: r author)
+        ifTrue: [
+          r isGood not and: [
+            (visit isHeard: r author token: token) or: [check notNil and: [r state =:= #changes]]
+          ]
+        ]
+        ifFalse: [visit isHeard: r author token: token]
     ]
     isSame := [:one :: String :other :: String | push forge terms isAccount: one as: other]
     of := [:name :: String | heard select: [:r :: HostReview | isSame value: r author value: name]]
@@ -157,15 +169,27 @@ typed Value subclass: UnaskedMerge
       (of value: bot)
         anySatisfy: [:r :: HostReview | #(#running, #asked, #changes) includes: r state]
     ]
-    asked := (expected ++ others ++ objectors) unique
-    open := asked
+    wantsChanges := heard
+      anySatisfy: [:r :: HostReview | (isActions value: r author) and: [r state =:= #changes]]
+    more := (check notNil and: [wantsChanges]) ifTrue: [#("github-actions[bot]")] ifFalse: [#()]
+    asked := (expected ++ others ++ objectors ++ more) unique
+    lacking := asked
       reject: [:name :: String | (of value: name) anySatisfy: [:r :: HostReview | r isGood]]
+    // What the check can stand for.
+    byCheck := (check isNil or: [wantsChanges]) ifTrue: [#()] ifFalse: [lacking select: isActions]
+    open := lacking reject: [:name :: String | byCheck includes: name]
+    // The approval by a workflow is there, and all that is missing is one that counts.
+    isWritten := wantsChanges not
+      and: [found anySatisfy: [:r :: HostReview | r isGood and: [isActions value: r author]]]
+    hint := (check isNil and: [isWritten and: [open allSatisfy: isActions]])
+      ifTrue: [". If a check that GitHub requires is the review, name it with `reviewCheck` under `merge` in the permissions file"]
+      ifFalse: [""]
     open isEmpty ifFalse: [
-      forgeable := (open
-        anySatisfy: [:name :: String | isSame value: name value: "github-actions[bot]"]
-      )
-        ifTrue: [". A review by github-actions[bot] doesn't count here, since the code of the pull request can write one when a workflow runs it"]
-        ifFalse: [""]
+      forgeable := (check isNil and: [open anySatisfy: isActions])
+        ifTrue: [
+          ". A review by github-actions[bot] doesn't count here, since the code of the pull request can write one when a workflow runs it{hint}"
+        ]
+        ifFalse: [more isNotEmpty ifTrue: [". github-actions[bot] asks for changes"] ifFalse: [""]]
       why := "{open join: ", "} has not reviewed commit {self short} on {title} and found it good{forgeable}"
       isComing := open allSatisfy: [:name :: String |
         (of value: name) anySatisfy: [:r :: HostReview | #(#running, #asked) includes: r state]
@@ -173,9 +197,47 @@ typed Value subclass: UnaskedMerge
       ^{isComing ifTrue: [self waitFor: why] ifFalse: [self ask: why], ""}
     ]
     good := heard select: [:r :: HostReview | r isGood]
-    good isEmpty ifTrue: [^{self ask: "nobody has reviewed commit {self short} on {title}", ""}]
     names := (good collect: [:r :: HostReview | PushOffer plain: r author]) unique join: ", "
-    {nil, "{names} reviewed this commit on {title} and asked for nothing"}
+    people := "{names} reviewed this commit on {title} and asked for nothing"
+    (good isNotEmpty and: [byCheck isEmpty]) ifTrue: [^{nil, people}]
+    check match: [
+      name :: String -> [
+        {no, ground} := self reviewBy: name token: token
+        no isNil ifFalse: [^{no, ""}]
+        {nil, good isEmpty ifTrue: [ground] ifFalse: ["{people}; {ground}"]}
+      ] value;
+      _ -> {self ask: "nobody has reviewed commit {self short} on {title}{hint}", ""}
+    ]
+
+  /// `{outcome, ground}` as above, for the check `name`, which is the review.
+  reviewBy: name :: String token: token :: String -> Tuple(Tuple | Nil, String) =>
+    looked := self.step push forge
+      reviewCheck: name
+      at: self.now url
+      of: self.now commit
+      into: self.now base
+      token: token
+    look := looked match: [
+      Result ok: found -> found;
+      Result error: e -> [
+        e kind =:= #argument_error ifFalse: [e signal]
+        ^{
+          self ask: "the check {PushOffer plain: name}, which is the review, can't be read: {e hint ifNil: [e message]}",
+          ""
+        }
+      ] value
+    ]
+    why := look whyNot: self short into: self.now base
+    why isNil ifTrue: [
+      ^{
+        nil,
+        "the check {PushOffer plain: name}, which GitHub requires, has passed for this commit and counts as its review"
+      }
+    ]
+    // On a draft it was skipped, and the new run begins a moment after the mark is gone.
+    isFresh := (self.step sight isSettledAfter: self.step settleMs) not
+    isComing := look isRunning or: [isFresh and: [look hasNotBegun]]
+    {isComing ifTrue: [self waitFor: why] ifFalse: [self ask: why], ""}
 
   /// For a while. Then a person is asked.
   waitFor: why :: String -> Tuple =>

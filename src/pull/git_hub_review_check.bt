@@ -1,0 +1,146 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubReviewCheck — whether a required check has reviewed the commit `commit` on GitHub. Unlike
+/// `GitHubReader` it doesn't take a skipped check for one that has passed.
+///
+/// All runs of that name count, also those of earlier tries and of other apps: none may still run,
+/// and the newest has to be a success of GitHub Actions. GitHub gives a later run a higher id.
+///
+/// A run belongs to a commit, not to a pull request. So it doesn't count if the target branch was
+/// changed, or if another pull request has the commit too.
+///
+/// A program with `checks: write` can add a check of any name to any commit, also in the name of
+/// GitHub Actions. So the run has to be a job, of a workflow that began for a pull request from the
+/// same branch. A job has the id of its check run.
+typed Value subclass: GitHubReviewCheck
+  field: checks :: GitHubReader
+  /// `<owner>/<name>`.
+  field: repository :: String
+  field: commit :: String
+
+  /// The last 100 pull requests with a change, in any state.
+  class query -> String =>
+    "query($owner: String!, $name: String!, $number: Int!) \{ repository(owner: $owner, name: $name) \{ pullRequest(number: $number) \{ timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]) \{ nodes \{ __typename } } headRefName headRepository \{ nameWithOwner } } pullRequests(first: 100, orderBy: \{field: UPDATED_AT, direction: DESC}) \{ nodes \{ number headRefOid } } } }"
+
+  /// For the pull request `number`, which goes to `base`.
+  stateOf: name :: String for: base :: String number: number :: Integer -> ReviewCheckState =>
+    {required, _} := self.checks
+      requiredFor: base
+      in: "/repos/{self.repository}"
+      seen: SeenAnswers new
+    (required includes: name) ifFalse: [^#notRequired]
+    pull := self pullOf: number
+    odd := self problemOf: pull number: number
+    odd isNil ifFalse: [^odd]
+    runs := self runsOf: name
+    runs isEmpty ifTrue: [^#missing]
+    (runs allSatisfy: [:r :: JsonValue | (ForgeJson text: "status" in: r) =:= "completed"])
+      ifFalse: [^#running]
+    newest := runs
+      inject: runs first
+      into: [:a :: JsonValue :b :: JsonValue |
+        (self idOf: b) > (self idOf: a) ifTrue: [b] ifFalse: [a]
+      ]
+    app := ForgeJson text: "slug" in: (ForgeJson at: #("app") in: newest)
+    app =:= "github-actions" ifFalse: [^#foreign]
+    (ForgeJson text: "conclusion" in: newest) match: [
+      "success" -> (self isJob: newest named: name of: pull) ifTrue: [#passed] ifFalse: [#foreign];
+      "skipped" -> #leftOut;
+      "neutral" -> #leftOut;
+      _ -> #failed
+    ]
+
+  idOf: run :: JsonValue -> Integer =>
+    (ForgeJson at: #("id") in: run) match: [
+      n :: Integer -> n;
+      _ -> self.checks api unreadable unwrap
+    ]
+
+  /// Whether `run` is a job of a workflow that ran for the pull request in `pull`.
+  isJob: run :: JsonValue named: name :: String of: pull :: Dictionary -> Boolean =>
+    at := "/repos/{self.repository}/actions"
+    job := (self found: "{at}/jobs/{self idOf: run}") ifNil: [^false]
+    ((ForgeJson text: "name" in: job) =:= name
+      and: [(ForgeJson text: "head_sha" in: job) =:= self.commit]
+    )
+      ifFalse: [^false]
+    id := (ForgeJson at: #("run_id") in: job) match: [
+      n :: Integer -> n;
+      _ -> self.checks api unreadable unwrap
+    ]
+    flow := (self found: "{at}/runs/{id}") ifNil: [^false]
+    branch := ForgeJson at: #("repository", "pullRequest", "headRefName") in: pull
+    from := ForgeJson at: #("repository", "pullRequest", "headRepository", "nameWithOwner") in: pull
+    branch notNil and: [
+      from notNil and: [
+        (ForgeJson text: "event" in: flow) =:= "pull_request" and: [
+          (ForgeJson at: #("head_branch") in: flow) =:= branch
+            and: [(ForgeJson at: #("head_repository", "full_name") in: flow) =:= from]
+        ]
+      ]
+    ]
+
+  /// What is at `path`, or nil if there is nothing.
+  found: path :: String -> JsonValue =>
+    (self.checks reader read: path seen: SeenAnswers new) match: [
+      Result ok: pair -> [
+        {data, _} := pair
+        data
+      ] value;
+      Result error: e -> (ForgeApi is: 404 in: e) ifTrue: [nil] ifFalse: [e signal]
+    ]
+
+  pullOf: number :: Integer -> Dictionary =>
+    #(owner, name) := self.repository split: "/"
+    api := self.checks api
+    values := #{"owner" => owner, "name" => name, "number" => number}
+    (api query: GitHubReviewCheck query with: values token: self.checks token) unwrap
+
+  problemOf: data :: Dictionary number: number :: Integer -> #moved | #shared | Nil =>
+    api := self.checks api
+    moves := ForgeJson at: #("repository", "pullRequest", "timelineItems", "nodes") in: data
+    pulls := ForgeJson at: #("repository", "pullRequests", "nodes") in: data
+    ((moves isKindOf: List) and: [pulls isKindOf: List]) ifFalse: [api unreadable unwrap]
+    moves isEmpty ifFalse: [^#moved]
+    isShared := pulls anySatisfy: [:p :: JsonValue |
+      (ForgeJson text: "headRefOid" in: p) =:= self.commit
+        and: [(ForgeJson at: #("number") in: p) =/= number]
+    ]
+    isShared ifTrue: [#shared] ifFalse: [nil]
+
+  /// All tries. A fine-grained token can't read check runs, but the jobs of Actions, as in
+  /// `GitHubReader`.
+  runsOf: name :: String -> List(JsonValue) =>
+    all := [
+      {runs, _} := self.checks reader
+        all: "check_runs"
+        at: "/repos/{self.repository}/commits/{self.commit}/check-runs"
+        with: "filter=all&check_name={name urlEncoded}&"
+        seen: SeenAnswers new
+      runs
+    ] on: Error do: [:e | e kind =:= #argument_error ifTrue: [self jobs] ifFalse: [e signal]]
+    all select: [:r :: JsonValue | (ForgeJson text: "name" in: r) =:= name]
+
+  /// All jobs of the commit, each with the app of a check run.
+  jobs -> List(JsonValue) =>
+    at := "/repos/{self.repository}/actions/runs"
+    reader := self.checks reader
+    {runs, _} := reader
+      all: "workflow_runs"
+      at: at
+      with: "head_sha={self.commit}&"
+      seen: SeenAnswers new
+    runs flatMap: [:run :: JsonValue |
+      {jobs, _} := reader
+        all: "jobs"
+        at: "{at}/{self idOf: run}/jobs"
+        with: "filter=all&"
+        seen: SeenAnswers new
+      jobs collect: [:j :: JsonValue |
+        j match: [
+          d :: Dictionary -> d at: "app" put: #{"slug" => "github-actions"};
+          _ -> self.checks api unreadable unwrap
+        ]
+      ]
+    ]
