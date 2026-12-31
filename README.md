@@ -1680,7 +1680,7 @@ with its own token, so the agent needs no key and no network. Nothing can be wri
 | | Issues | Pull requests and logs |
 |---|---|---|
 | GitLab | with an entry for the project below `issues` | with an entry for the project below `issues` or `push` |
-| GitHub | not yet | with an entry for the repository below `push` |
+| GitHub | with an entry for the repository below `issues` | with an entry for the repository below `push` |
 | Linear | with `issues: linear:`, those of its `team` | |
 
 **All of this is on without a setting.** To turn it off, for all agents or for one:
@@ -2265,6 +2265,8 @@ If the text of a task names an issue in Linear, such as `ENG-7` or its address, 
 date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
 can write there. Again it takes two things.
 
+The status can also follow the stages of the task, with [`status`](docs/definition.md#the-status-of-the-issue-by-stage) on a stage. No agent has a part in that.
+
 In [the newer form of a definition](docs/definition.md#changing-the-issue) one line on a way does it, `updateIssue`, with the same permission and
 without a worker or a stage for it. What follows is the older form.
 
@@ -2619,6 +2621,49 @@ several projects, and it may be the `token` of another one. If both are there, `
   wherever your account may. If *Duo Workflow: Read* is missing, GitLab gives no error but shows no session: the session runs and costs credits, and the task needs you. `willow check` can't see whether that right is there, so
   it lists them all. Nobody has tried this with a fine-grained token yet.
 
+#### A task about an issue on GitHub
+
+```bash
+willow start "#123"                     # if the definition has one repository
+willow start "acme/shop#123"
+willow start "https://github.com/acme/shop/issues/123"
+willow start "Answer the open threads of https://github.com/acme/shop/pull/35"
+```
+
+The service reads the title, the description, the status, the labels and the comments, and each agent of the task gets them as text. No agent gets a login or a
+key for that. Your text can say more, such as `#123, but only the export`, and name up to five issues and pull requests.
+
+**In your permissions file** the repository needs an entry under `issues`:
+
+```yaml
+issues:
+  acme/shop: {}                  # with the token of the same repository under `push`
+  acme/web:
+    token: GITHUB_ISSUES_TOKEN   # the variable with a token for this
+    close: false                 # optional: the merge leaves the issue open
+```
+
+The file is read when the service starts, so restart the service after a change. `willow check` says whether the token can read there.
+
+- **The token** of `push` is enough if it may also read issues. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
+  repository: only then does GitHub tell who else is.
+- **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
+- **Anybody can write in a public repository**, so comments count only if their author may write to it. Others are left out, as are those of bots that `bots` of the
+  repository under `push` doesn't list, and agents are told how many. If the title or the description is by somebody else, or was changed by them, agents are told
+  that with the name.
+- **The status** is GitHub's own, such as *In progress*, if the repository has that, or else *open* or *closed*.
+- **The merge closes the issue:** a new pull request says `Closes acme/shop#123`, if the task is about one issue alone and Willow could read it. You see the line before the push. GitHub does it when the
+  pull request goes to the default branch. With `close: false` it says `Issue: acme/shop#123`.
+- **Pull requests** count in one row with issues on GitHub. So `#35` can be one too, and Willow sees that when it reads it. An agent then gets its text, its reviews and its open threads, and a clone
+  of the repository has its commits.
+- **It is read again** before each stage and each try. The full log keeps what the agents got.
+- **At most** 500 comments are read, the newest ones, and 20 people are looked up for each issue. Agents get 60,000 characters of it, the beginning and the end.
+- **Without an entry** for the repository, `#123` and an address of GitHub are only text, as before.
+- **If GitHub refuses** to show the issue, the task needs you: correct the cause and try again.
+- **A definition without stages** gets no issues.
+
+Willow only reads issues on GitHub so far. It creates none, writes no comment and changes no status or label. None of this has been tried with the real GitHub yet.
+
 #### A task about a work item on GitLab
 
 ```bash
@@ -2822,7 +2867,7 @@ service runs the tests, asks you, pushes, and waits until the pipeline is green 
 <a id="gitlab-duo-example"></a>
 
 In `examples/gitlab-duo` an agent of yours writes a plan and you approve it. GitLab Duo then writes the code on GitLab and opens the merge request. Willow runs the tests, an agent compares the change with the plan, Willow waits for
-the pipeline, and merges after your yes. **This has never run against the real GitLab,** only against a server that stands in for it. See [what is assumed](docs/definition.md#what-is-assumed).
+the pipeline, and merges after your yes. **No whole task has run against the real GitLab yet,** only the calls to GitLab Duo, in [a trial by hand](docs/duo-trial.md#what-the-first-trial-showed). See [what is assumed](docs/definition.md#what-is-assumed).
 
 1. **A project in a group that has GitLab Duo.** Fill and protect it as in steps 1, 3 and 4 above. In the settings of the group and the project, *Flow execution* and the *Developer* flow have to be on, see
    [GitLab's page](https://docs.gitlab.com/user/project/merge_requests/developer/). [Try the flow by hand](docs/duo-trial.md) first.
