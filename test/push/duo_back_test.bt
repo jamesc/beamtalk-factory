@@ -31,7 +31,7 @@ DuoTaskCase subclass: DuoBackTest
       asked := here of: #DuoAsked in: fx of: id
       self
         assert: (asked collect: [:e | {e version, e data at: "session" ifAbsent: [0]}])
-        equals: #({38, 0}, {39, 7001})
+        equals: #({39, 0}, {40, 7001})
       built := (here of: #StageCompleted in: fx of: id)
         select: [:e | (e data at: "stage") =:= "build"]
       self assert: ((built last data at: "outputs") at: "commit") equals: sha
@@ -41,6 +41,14 @@ DuoTaskCase subclass: DuoBackTest
       // Not before it is green.
       self assert: here book readied equals: 1
     ]
+
+  /// Until the merge request wasn't green three times.
+  twoRoundsOf: id in: fx =>
+    #(1, 2) do: [:n |
+      self told: n of: self in: fx
+      self flowAdds: "round {n}"
+    ]
+    self awaitHeld: "3 times in a row" in: fx of: id
 
   /// Whether a lost answer means that it has come there shows in the session.
   testAMessageWithoutAClearAnswerIsNotRepeated =>
@@ -116,20 +124,113 @@ DuoTaskCase subclass: DuoBackTest
       here awaitHeld: "has made another merge request instead of going on" in: fx of: id
     ]
 
-  testCommitsOfSomebodyElseAreNotTaken =>
+  testCommitsOfSomebodyElseAreTakenOnlyByAPerson =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      first := here flowAdds: "evil" by: "Eve" for: "Eve"
+      here awaitHeld: "was not committed for ann" in: fx of: id
+      self assert: ((fx statusOf: id) action includesSubstring: (first take: 12))
+      // One more has come since the person looked.
+      sha := here flowAdds: "worse" by: "Eve" for: "Eve"
+      fx dispatcher retry: id
+      fx until: [
+        status := fx statusOf: id
+        status phase =:= #held and: [status action includesSubstring: (sha take: 12)]
+      ]
+      here book set: #script to: #(#(here passed: "ci"))
+      fx dispatcher retry: id
+      fx awaitClosed: id
+      built := (here of: #StageCompleted in: fx of: id)
+        select: [:e | (e data at: "stage") =:= "build"]
+      self assert: ((built last data at: "outputs") at: "commit") equals: sha
+    ]
+
+  /// Older commits that come in with a merge stand after the known one in a list by date.
+  testOlderCommitsThatAMergeBringsAreLookedAt =>
     self within: [:here |
       {fx, id} := here planned
       here told: 1 of: here in: fx
       sha := here
-        sh: "cd flow && echo evil > a.txt && git add -A && git -c user.name=Eve -c user.email=eve@example.com commit --quiet -m x && git push --quiet origin HEAD && git rev-parse HEAD"
+        sh: "cd flow && git checkout --quiet -b side HEAD^ && echo b > b.txt && git add -A && GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z' git -c user.name=Eve -c user.email=eve@example.com commit --quiet -m side && git checkout --quiet duo/feature/a-txt && GIT_AUTHOR_NAME='GitLab Duo' GIT_AUTHOR_EMAIL=duo@noreply.example.com GIT_COMMITTER_NAME=Ann GIT_COMMITTER_EMAIL=ann@example.com git merge --quiet --no-ff -m Merge side && git push --quiet origin HEAD && git rev-parse HEAD"
         in: here site
       here duo adds: sha
-      old := (DuoSite commit: sha) merge: #{
-        "committer_name" => "Eve",
-        "committer_email" => "eve@example.com"
-      }
-      here duo set: #commits to: #(old)
       here awaitHeld: "was not committed for ann" in: fx of: id
+    ]
+
+  testAMergeWhileTheFlowWorksEndsTheStage =>
+    self within: [:here |
+      {fx, id} := here planned
+      here told: 1 of: here in: fx
+      here book set: #script to: #(#(here passed: "ci"))
+      here duo set: #pull to: (here duo request at: "state" put: "merged")
+      here duo set: #status to: "IDLE"
+      fx until: [
+        ends := (here of: #StageCompleted in: fx of: id)
+          select: [:e | (e data at: "stage") =:= "build"]
+        ends size =:= 2
+      ]
+      last := ((here of: #StageCompleted in: fx of: id)
+        select: [:e | (e data at: "stage") =:= "build"]
+      ) last
+      self
+        assert: (((last data at: "outputs") at: "text") includesSubstring: "was merged on GitLab")
+    ]
+
+  /// GitLab may show the commit only a while after the session is over.
+  testACommitThatIsShownLateIsTaken =>
+    here := self withSettleMs: 60000
+    here within: [:one |
+      {fx, id} := one planned
+      one told: 1 of: one in: fx
+      old := one duo request
+      sha := one flowAdds: "three"
+      one duo set: #pull to: old
+      asks := one duo asks
+      fx until: [one duo asks > (asks + 3)]
+      self deny: (fx statusOf: id) phase =:= #held
+      one book set: #script to: #(#(one passed: "ci"))
+      one duo set: #pull to: (old at: "sha" put: sha)
+      fx awaitClosed: id
+      self assert: one duo goals size equals: 1
+    ]
+
+  testANewPlanReachesTheSession =>
+    self within: [:here |
+      {fx, id} := here planned
+      here twoRoundsOf: id in: fx
+      here duo set: #plan to: "Second plan: a.txt to five."
+      fx dispatcher goBack: id to: "plan" because: "Another plan." by: self ann
+      fx until: [(fx phaseOf: id) =:= #gate]
+      here answer: "approved" in: fx of: id
+      fx until: [here duo told size =:= 3]
+      self assert: (here duo told last includesSubstring: "Second plan: a.txt to five.")
+    ]
+
+  testANoToTheNewPlanSendsNothing =>
+    self within: [:here |
+      {fx, id} := here planned
+      here twoRoundsOf: id in: fx
+      fx dispatcher goBack: id to: "plan" because: "Another plan." by: self ann
+      fx until: [(fx phaseOf: id) =:= #gate]
+      here answer: "no, stop, that is wrong" in: fx of: id
+      here awaitHeld: "GitLab Duo only gets a plan that a person has approved" in: fx of: id
+      self assert: {here duo goals size, here duo told size} equals: {1, 2}
+    ]
+
+  testACancelDoesNotNameASessionWhoseMessageWasRefused =>
+    self.duo set: #takes to: {404, #{"message" => "gone"}}
+    here := self withSettleMs: 60000
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitHeld: "has not taken the work back into the session" in: fx of: id
+      fx dispatcher retry: id
+      fx until: [(one of: #DuoStarted in: fx of: id) size =:= 2]
+      fx dispatcher cancel: id
+      fx awaitClosed: id
+      reason := (one of: #TaskCancelled in: fx of: id) last data at: "reason"
+      self assert: (reason includesSubstring: "agent-sessions/7002")
+      self deny: (reason includesSubstring: "agent-sessions/7001")
     ]
 
   /// A branch that was rewritten may have lost what the task has looked at.

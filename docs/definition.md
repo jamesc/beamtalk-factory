@@ -250,6 +250,10 @@ Put it before the slow checks. It needs a stage that pushes, takes a few seconds
 
 ### What is looked at before a result counts
 
+**If work comes back that needs no change:** an agent of a stage with `checkAs: commits` can then also end with the verdict `nothing` and say why. The foreman looks whether that holds.
+Nothing is pushed, and the task goes on with the stage that sent the work back, such as the one that asks about the merge. You see the reason there. A verdict `nothing` of your own has its own way.
+The agent is told how the pull request stood last: pipeline, reviews, open threads and approvals.
+
 `checkAs` says what Willow looks at. Then the foreman compares the result with the task, and `foremanAlsoChecks` is one more question
 for it. The exit checks come after that.
 
@@ -657,6 +661,7 @@ is done, and the stages after it check the code in the task's working copy, as t
 - **After 45 minutes** the task needs you. *Try again* gives it 45 more. Willow can't cancel a session: do that on its page, which the task links.
 - **Before Willow takes the code,** it looks whether the merge request is the one that this session made, is in this project, leads to the default branch, belongs to the person whose
   token it is, and has only commits by one other account that were committed for that person. If not, the task needs you. Names in commits can be faked, so this finds mistakes and not somebody who wants in.
+- **Commits of others:** if you or somebody else has added commits to the branch while GitLab Duo had the work, Willow names one and the last commit of the branch. *Try again* takes all of them up to that one. If more have come since, it asks again.
 - **The default branch has to be protected** so that a Developer can neither push to it nor merge into it. Else Willow doesn't start. It looks at that only before the start, and
   can't see a rule that lets a single user or group push.
 - **The merge always needs your yes,** also if the permissions let Willow merge others without one.
@@ -665,7 +670,7 @@ is done, and the stages after it check the code in the task's working copy, as t
 - **Ask for the yes to the plan last:** what goes to GitLab is the result of the stage whose question you answered last. Put no other question between the plan and this stage.
 - **Its stage does nothing else:** no gates, approvals, results or checks, and exactly one way on. A definition has one such stage, no stage with `factory-push`, and leaves out no stages.
 - **If the work comes back** to the stage, the session that made the merge request gets the reason: the words of the stage that sent it back or yours, failed checks, and comments in the merge request by those who
-  may write to the project. GitLab takes at most 2,000 characters in a message. A longer text goes to a new session, which is told to add to the same merge request.
+  may write to the project. If you have approved another plan since, it gets that too. If your last answer to the plan is no yes, it gets nothing. GitLab takes at most 2,000 characters in a message. A longer text goes to a new session, which is told to add to the same merge request.
 - **After five rounds** the task needs you before each further one. A round is a session or a message to one, since each costs. If the merge request isn't green three times in a row, the task needs you sooner.
 - **No limit across tasks:** Willow doesn't limit how many sessions run at the same time. Each task's first one follows from a plan that you approved.
 
@@ -679,10 +684,10 @@ GitLab doesn't document this, and nobody has tried it yet. If it is otherwise, t
 | `idle` and `finished` are the end of a round | A session that goes on after that would be looked at too early. Its merge request then has other commits later, and the wait for the pull request sees them |
 | A session that is over without a merge request or a commit has not done the task | *Try again* looks once more before it starts a new one |
 | A session that is over takes a message, and adds to the same merge request | The task needs you, and *Try again* starts a new session |
-| Up to two minutes after a message GitLab may still say that the session is over | If it takes longer, the task says that there is no new commit. *Try again* looks once more first |
+| Up to two minutes after a message GitLab may still say that the session is over, and after its end not yet show the new commit | If it takes longer, the task says that there is no new commit. *Try again* looks once more first |
 | A new session can go on with a merge request that is there | If it opens another one or adds nothing, the task needs you |
 | GitLab Duo doesn't rewrite commits that are there | Willow takes nothing, and the task needs you |
-| Commits have the person as committer, by name or address, and one other account as author | Willow takes nothing and names the commit |
+| Commits have the person as committer, by name or address, and one other account as author | Willow names the commit and takes nothing until you choose *Try again* |
 | The branch begins with `duo/` | Willow takes nothing and names the branch |
 
 ## Willow merges
@@ -719,6 +724,12 @@ Without this you merge yourself, and Willow notices it. To have Willow do it aft
   have passed. After an approval of several people it doesn't ask one of them. The task needs you then, and you can send it back to the stage with the approval.
 - **Only `yes`, `approved` or the button *Yes, go on.* merges.** After any other words, buttons of your own included, and without an approval before, the stage
   `ship` asks by itself, as at a question named `merge`.
+- **What other words do** is up to what they ask for. The foreman reads them together with how the pull request stands:
+  - *Has anybody reviewed it?* or *tell me what failed*: you get the reply, and the same question again.
+  - *Wait for the pipeline* or *check that the review of ann is through*: Willow looks, waits for that for up to a day, and asks you again. If something is wrong with the pull request, the question says so.
+  - *Please add a test*: the work goes back, as the definition says.
+  - If it isn't clear, the foreman asks you. No agent of another stage starts for a question or a wait.
+  - An answer that begins with `No,` is a change, and nobody has to read it first.
 - **On the page this button reads *Merge #7*,** with the first 8 characters of the commit and the target branch beside it. *The question in full* has the whole commit.
 - **The rules of GitHub or GitLab hold.** If an approval or a check is missing there, Willow says which and waits. It never uses a right to pass them by.
 - **With a conflict** the result is `not-merged`, and so it is if you say no. After what the agent changes you are asked again.

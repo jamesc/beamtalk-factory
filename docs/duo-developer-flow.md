@@ -78,7 +78,7 @@ experiment [5]. For a longer text Willow starts a new session for the same merge
 **Time limit, pause, cancel.** A program has no documented way to cancel a session; there is only the button on its page [6]. So at the time limit, or when you cancel the task, Willow stops waiting, ignores what is pushed
 later, and says that the flow may still be running, with the link. A pause lets the current round end and starts nothing new.
 
-**Restart of the service.** With the session's number noted, Willow goes on asking. If it stopped before that, nobody knows whether a session began. Then the task needs you: look on GitLab for a session with the task's mark. Willow starts another one only if you say so.
+**Restart of the service.** With the session's number noted, Willow goes on asking. If it stopped before that, nobody knows whether a session began. Then the task needs you: look on GitLab for a session with the task's mark. Willow starts another one only if you say so. A message to a session that is there is different: Willow notes it before it sends it, takes it for sent after a restart, and looks for new commits. If none come within two minutes after the session is over, the task needs you.
 
 ## Sign-in
 
