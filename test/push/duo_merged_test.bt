@@ -1,0 +1,139 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a merge by a person means for a task in which GitLab Duo writes the code; see
+/// `DuoTaskCase` and `DuoMerge`.
+DuoTaskCase subclass: DuoMergedTest
+  /// Whether `verify` can send the work back.
+  field: goesBack = false
+  /// What the merge request does while the agent of `verify` looks the first time.
+  field: meanwhile = #{}
+  /// Whether a person is asked at the end, until it is merged.
+  field: asks = false
+
+  yaml =>
+    all := super yaml
+    self.goesBack ifTrue: [
+      all := all
+        replaceAll: "      prompt: Look at it.\n      to: ready\n"
+        with: "      prompt: Look at it.\n      to:\n        - stage: build\n          when: Something is wrong.\n        - stage: ready\n          when: It is good.\n"
+    ]
+    self.asks ifFalse: [^all]
+    (all
+      replaceAll: "        - stage: end\n          when: It is ready."
+      with: "        - stage: ask\n          when: It is ready."
+    )
+      ++ (FactoryTreeFixture lines: #(
+        "    ask:", "      worker: helper", "      prompt: Say so.", "      gates:",
+        "        done:", "          prompt: Merge it.",
+        "          outputs: merged or what is wrong", "          x-willow:",
+        "            answers: [merged]", "            whenMerged: end", "      to: end"
+      )
+      )
+
+  /// The server that stands in for GitLab knows only one token.
+  pushing: s =>
+    more := self withAllowed: (self.allowed at: #token put: "FACTORY_TEST_DUO_KEY")
+    more duoPushing: s
+
+  duoPushing: s => super pushing: s
+
+  answerTo: prompt workspaces: dir =>
+    (prompt includesSubstring: "The stage `verify` is done.") ifTrue: [
+      isFirst := self.duo told isEmpty
+      (isFirst and: [self.meanwhile isNotEmpty])
+        ifTrue: [self.duo set: #pull to: (self.duo request merge: self.meanwhile)]
+      ^{#says, WalkPlayer choose: (isFirst ifTrue: ["stage:build"] ifFalse: ["stage:ready"])}
+    ]
+    super answerTo: prompt workspaces: dir
+
+  setUp =>
+    ready := super setUp
+    ready flowEnds
+    ready
+
+  /// Somebody merges it into `branch`.
+  merge: branch =>
+    self.duo
+      set: #pull
+      to: (self.duo request merge: #{"state" => "merged", "target_branch" => branch})
+    self.book
+      set: #state
+      to: #merged
+
+  /// A message costs, and what GitLab Duo would add comes into no branch.
+  testNothingIsSentForAMergeRequestThatIsMerged =>
+    here := (self withGoesBack: true) withMeanwhile: #{"state" => "merged"}
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitHeld: "is merged already. Nothing was sent" in: fx of: id
+      fx dispatcher retry: id
+      fx until: [(fx statusOf: id) phase =/= #held]
+      one awaitHeld: "is merged already. Nothing was sent" in: fx of: id
+      self assert: {one duo told size, one duo goals size} equals: {0, 1}
+    ]
+
+  testOneThatIsOpenAgainGetsTheMessage =>
+    here := (self withGoesBack: true) withMeanwhile: #{"state" => "closed"}
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitHeld: "is not open any more. Nothing was sent" in: fx of: id
+      self assert: one duo told size equals: 0
+      one duo set: #pull to: (one duo request at: "state" put: "opened")
+      fx dispatcher retry: id
+      fx until: [one duo told size =:= 1]
+    ]
+
+  /// Whoever merges it may stop the session, as nobody needs it any more.
+  testAMergeCountsAlsoIfTheSessionWasStopped =>
+    self.book set: #script to: #(#(self failed: "ci"))
+    self within: [:here |
+      {fx, id} := here planned
+      fx until: [here duo told size =:= 1]
+      here merge: "main"
+      here duo set: #status to: "STOPPED"
+      fx awaitClosed: id
+      self assert: (here kindsIn: fx of: id) last equals: #TaskCompleted
+      self assert: here duo goals size equals: 1
+    ]
+
+  /// Who may not merge into the default branch can change the target first.
+  testAMergeIntoAnotherBranchIsNoEndOfTheWait =>
+    self.book set: #script to: #(#(self running: "ci"))
+    self within: [:here |
+      {fx, id} := here planned
+      fx until: [(fx statusOf: id) stage =:= "ready"]
+      here merge: "eves"
+      here awaitHeld: "was merged into 'eves' and not into the default branch" in: fx of: id
+    ]
+
+  awaitGate: fx of: id =>
+    fx until: [
+      open := (fx statusOf: id) gate
+      open notNil and: [open name =:= "done"]
+    ]
+
+  testAMergeIntoAnotherBranchIsNoAnswerAtTheQuestion =>
+    self.book set: #script to: #(#(self passed: "ci"))
+    here := self withAsks: true
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitGate: fx of: id
+      one merge: "eves"
+      fx until: [
+        said := (fx statusOf: id) check
+        said notNil and: [said includesSubstring: "was merged into 'eves'"]
+      ]
+      one awaitGate: fx of: id
+    ]
+
+  testAMergeIntoTheDefaultBranchAnswersIt =>
+    self.book set: #script to: #(#(self passed: "ci"))
+    here := self withAsks: true
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitGate: fx of: id
+      one merge: "main"
+      fx awaitClosed: id
+      self assert: (one kindsIn: fx of: id) last equals: #TaskCompleted
+    ]
