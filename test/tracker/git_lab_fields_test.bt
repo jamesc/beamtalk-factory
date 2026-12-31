@@ -1,0 +1,293 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a `TrackerJob` writes to the fields of a work item on GitLab, and what the check `issue`
+/// finds there, with a server that stands in for it.
+NodeTestCase subclass: GitLabFieldsTest
+  field: book = nil
+
+  setUp =>
+    System setEnv: GitLabItemPages variable value: GitLabServer token
+    self.book := FieldBook spawn
+    self
+
+  tearDown =>
+    self.book stop
+    self
+
+  name => "gitlab.example.com:acme/app#58"
+
+  byLabels =>
+    #{"status" => (LabelRule new: #{#name => "status", #prefix => "status::"})}
+
+  stepAt: lab entry: more =>
+    p := TrackerPermission new: (#{
+      #token => GitLabItemPages variable,
+      #team => "gitlab.example.com:acme/app"
+    } merge: more
+    )
+    TrackerStep new: #{
+      #worker => TrackerStep ownWorker,
+      #permission => p,
+      #tracker => (GitLabIssues new: #{
+        #lab => lab,
+        #path => "acme/app",
+        #statusRule => (p labels at: "status" ifAbsent: [nil])
+      }
+      ),
+      #task => "fix-1",
+      #root => "/tmp",
+      #waits => #(1, 1)
+    }
+
+  proposal: more =>
+    IssueProposal new: (#{#issue => self name, #seenLabels => #("old")} merge: more)
+
+  order: more =>
+    IssueOrder new: #{#issue => self name, #proposal => (self proposal: more)}
+
+  /// The part `issue` of the outputs, for a proposal and what the operator allows.
+  run: more entry: entry =>
+    {outputs, _} := GitLabServer
+      with: (FieldBook pagesOf: self.book notes: #())
+      do: [:lab |
+        {#told, told} := TrackerJob spawn
+          run: (self stepAt: lab entry: entry)
+          order: (self order: more)
+        told
+      ]
+    self deny: (outputs printString includesSubstring: GitLabServer token)
+    outputs at: "issue"
+
+  run: more => self run: more entry: #{}
+
+  /// Status and labels are two requests, and doing it again writes nothing.
+  testGitLabsOwnStatusAndLabels =>
+    self.book status: "To do"
+    wanted := #{
+      #seenStatus => "To do",
+      #status => "in progress",
+      #addLabels => #("Bug", "size::M"),
+      #removeLabels => #("old")
+    }
+    found := self run: wanted
+    self
+      assert: (found at: "failed")
+      equals: #()
+    self
+      assert: (found at: "written")
+      equals: #(
+        "the status: To do -> In progress", "the label 'bug' added", "the label 'size::M' added",
+        "the label 'old' removed"
+      )
+    self
+      assert: self.book writes
+      equals: #(#{"add_labels" => "bug,size::M", "remove_labels" => "old"}, "status In progress")
+    again := self run: wanted
+    self assert: (again at: "written") equals: #()
+    self assert: self.book writes size equals: 2
+
+  /// Neither the kind triage nor what closes a work item.
+  testOnlyAnOpenStatus =>
+    self.book status: "To do"
+    #("Triage", "Done", "Won't do", "Else") do: [:name |
+      found := self run: #{#seenStatus => "To do", #status => name}
+      self
+        assert: (found at: "failed")
+        equals: #(
+          "there is no status '{name}' that the service could set; there are To do, In progress"
+        )
+    ]
+    self assert: self.book writes equals: #()
+
+  testLabelsThatAreTheStatus =>
+    self.book labels: #("old", "status::Todo")
+    found := self
+      run: #{
+        #seenStatus => "status::Todo",
+        #seenLabels => #("old", "status::Todo"),
+        #status => "status::Doing",
+        #addLabels => #("bug")
+      }
+      entry: #{#labels => self byLabels}
+    self assert: (found at: "failed") equals: #()
+    self assert: self.book labels sort equals: #("bug", "old", "status::Doing")
+    self assert: self.book writes size equals: 1
+
+  /// Such a label comes only by `status`, where the kept one is taken away with it.
+  testALabelForTheStatusIsNoOtherLabel =>
+    found := self run: #{#addLabels => #("status::Doing")} entry: #{#labels => self byLabels}
+    self assert: ((found at: "failed") first includesSubstring: "'status::Doing' is a status")
+    self assert: self.book writes equals: #()
+
+  /// The labels are changed all the same.
+  testNoStatusAtAll =>
+    found := self run: #{#seenStatus => "open", #status => "In progress", #addLabels => #("bug")}
+    self
+      assert: (found at: "written")
+      equals: #("the label 'bug' added")
+    self
+      assert: (found at: "failed")
+      equals: #("there is no status 'In progress' that the service could set; there are open")
+
+  testWhatAPersonChangedSinceStays =>
+    self.book status: "In progress"
+    self.book labels: #("P1")
+    found := self run: #{#seenStatus => "Triage", #status => "To do", #addLabels => #("bug")}
+    self assert: (found at: "failed") size equals: 2
+    self assert: ((found at: "failed") first includesSubstring: "Someone has changed it")
+    self assert: self.book writes equals: #()
+
+  /// Between the look and the write, after the labels.
+  testAStatusThatAPersonChangesMeanwhile =>
+    self.book status: "To do"
+    self.book before: "Done"
+    found := self run: #{#seenStatus => "To do", #status => "In progress"}
+    self
+      assert: (found at: "written")
+      equals: #()
+    self
+      assert: ((found at: "failed") first)
+      equals: "someone has just changed the status to Done, so it stays"
+    self
+      assert: {self.book status, self.book writes}
+      equals: {"Done", #()}
+
+  /// GitLab would make one of each unknown name.
+  testNoLabelIsMade =>
+    before := self.book known
+    found := self run: #{#addLabels => #("unknown", "gone", "a,b", "bug,evil")}
+    self
+      assert: (found at: "failed")
+      equals: #(
+        "there is no label 'unknown'", "there is no label 'gone'", "there is no label 'a,b'",
+        "there is no label 'bug,evil'"
+      )
+    self
+      assert: {self.book known, self.book writes}
+      equals: {before, #()}
+
+  testOnlyOneOfAGroup =>
+    self.book labels: #("size::S")
+    more := #{#seenLabels => #("size::S"), #addLabels => #("size::M")}
+    found := self run: more
+    self assert: ((found at: "failed") first includesSubstring: "'size::S' is of the same group")
+    self assert: self.book writes equals: #()
+    self run: (more merge: #{#removeLabels => #("size::S")})
+    self assert: self.book labels equals: #("size::M")
+
+  testAnAnswerThatGotLostIsNotWrittenTwice =>
+    self.book status: "To do"
+    self.book faults: #(#lost, #lost)
+    found := self run: #{#seenStatus => "To do", #status => "In progress", #addLabels => #("bug")}
+    self assert: (found at: "failed") equals: #()
+    self assert: {self.book status, self.book labels sort} equals: {"In progress", #("bug", "old")}
+    self assert: self.book writes equals: #(#{"add_labels" => "bug"}, "status In progress")
+
+  testARefusal =>
+    self.book faults: #(#refused)
+    found := self run: #{#addLabels => #("bug")}
+    self assert: (found at: "written") equals: #()
+    self assert: (found at: "failed") size equals: 1
+
+  /// As a label, since GitLab has no field for it, and only where there is none.
+  testThePriority =>
+    rule := #{"priority" => (LabelRule new: #{#name => "priority", #oneOf => #("P1", "P2")})}
+    denied := self run: #{#priority => "P1"} entry: #{#labels => rule}
+    self assert: ((denied at: "failed") first includesSubstring: "setPriority: true")
+    entry := #{#labels => rule, #setsPriority => true}
+    self run: #{#priority => "P1"} entry: entry
+    self assert: self.book labels sort equals: #("P1", "old")
+    kept := self run: #{#seenLabels => #("old", "P1"), #priority => "P2"} entry: entry
+    self assert: (kept at: "failed") equals: #()
+    self assert: self.book labels sort equals: #("P1", "old")
+
+  testTheAssigneeOnlyIfThereIsNone =>
+    found := self run: #{} entry: #{#assignee => "@Ann"}
+    self assert: (found at: "written") equals: #("the assignee: nobody -> ann")
+    self assert: self.book writes equals: #(#{"assignee_ids" => #(1)})
+    self.book people: #(GitLabItemPages gus)
+    self run: #{} entry: #{#assignee => "ann"}
+    self assert: self.book people equals: #("gus")
+
+  testAnAssigneeWhoIsNotThere =>
+    #("anne", "gus") do: [:name |
+      found := self run: #{#addLabels => #("bug")} entry: #{#assignee => name}
+      self assert: ((found at: "failed") first includesSubstring: "no active member")
+    ]
+    self assert: self.book people equals: #()
+    self assert: (self.book labels includes: "bug")
+
+  testAClosedOneIsNotTouched =>
+    self.book close
+    found := self run: #{#addLabels => #("bug")} entry: #{#assignee => "ann"}
+    self assert: ((found at: "failed") first includesSubstring: "closed")
+    self assert: self.book writes equals: #()
+
+  testAConfidentialOneIsNotTouched =>
+    pages := (FieldBook pagesOf: self.book notes: #())
+      at: "GET {GitLabItemPages project}/issues/58"
+      put: (GitLabItemPages issue at: "confidential" put: true)
+    {outputs, _} := GitLabServer
+      with: pages
+      do: [:lab |
+        {#told, told} := TrackerJob spawn
+          run: (self stepAt: lab entry: #{})
+          order: (self order: #{#addLabels => #("bug")})
+        told
+      ]
+    why := ((outputs at: "issue") at: "failed") first
+    self assert: (why includesSubstring: "confidential")
+    self assert: self.book writes equals: #()
+
+  // --- The check `issue` ---
+  check: check with: more entry: entry =>
+    {result, _} := GitLabServer
+      with: (FieldBook pagesOf: self.book notes: #())
+      do: [:lab |
+        {#done, done} := IssueCheckJob spawn
+          run: (self stepAt: lab entry: entry)
+          check: check
+          order: (self order: more)
+        done
+      ]
+    self assert: self.book writes equals: #()
+    result
+
+  testTheCheckOfTheFields =>
+    check := IssueCheck labels: #("size") priority: false assignee: true
+    entry := #{#assignee => "ann"}
+    self
+      assert: (self check: check with: #{#addLabels => #("size::S")} entry: entry) result
+      equals: #passed
+    failed := self check: check with: #{} entry: #{}
+    self assert: failed hasFailed
+    self assert: (failed output includesSubstring: "no size label: ")
+    self assert: (failed output includesSubstring: "size::S")
+
+  // --- Which place ---
+  testEachIssueGetsItsPlace =>
+    GitLabServer
+      with: #{}
+      do: [:lab |
+        whole := self stepAt: lab entry: #{}
+        other := TrackerPlace
+          permission: (TrackerPermission token: "OTHER" team: "ENG")
+          tracker: (FakeTracker book: TrackerBook spawn)
+        both := whole withOthers: #(other)
+        self
+          assert: (both for: "gitlab.example.com:Acme/app#58") tracker title
+          equals: "GitLab"
+        self
+          assert: (both for: "ENG-7") permission token
+          equals: "OTHER"
+        self
+          assert: (both for: "gitlab.example.com:acme/else#58")
+          equals: nil
+        self
+          assert: (both for: "OPS-7")
+          equals: nil
+        self
+          assert: (both whyNot: "OPS-7")
+          equals: "OPS-7 is in none of those that the operator allows: the project gitlab.example.com:acme/app, the team ENG"
+      ]

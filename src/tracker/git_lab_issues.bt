@@ -1,0 +1,193 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabIssues — the work items of one project on GitLab as an `IssueTracker`, so that the same
+/// `TrackerJob` and `IssueCheckJob` change and check them as issues in Linear.
+///
+/// GitLab has no field for a priority. As for the status, see `GitLabStatus`, the operator can say
+/// which labels stand for it.
+///
+/// Plans aren't written here, but by `ItemJob`.
+typed Value subclass: GitLabIssues
+  field: lab :: GitLab
+  /// The project, with all of its groups.
+  field: path :: String
+  /// Which labels are the status, or nil.
+  field: statusRule :: LabelRule | Nil = nil
+  /// Whether the service may touch confidential ones.
+  field: confidential :: Boolean = false
+
+  title -> String => "GitLab"
+
+  priorities -> List(String) => #()
+
+  labelsWith: token :: String -> GitLabLabels =>
+    GitLabLabels new: #{#lab => self.lab, #path => self.path, #token => token}
+
+  statusOf: number :: Integer with: token :: String -> GitLabStatus =>
+    GitLabStatus new: #{
+      #lab => self.lab,
+      #path => self.path,
+      #number => number,
+      #token => token,
+      #rule => self.statusRule
+    }
+
+  at: number :: Integer -> String =>
+    "{self.lab projectAt: self.path}/issues/{number}"
+
+  numberOf: key :: String -> Integer =>
+    (HostItem named: key) match: [
+      item :: HostItem -> item number;
+      _ -> (self no: "'{key}' is not the name of a work item") unwrap
+    ]
+
+  no: why :: String -> Result(Never, Exception) =>
+    self.lab api failed: #argument_error because: why
+
+  /// `block`, whose errors are signalled.
+  ask: block :: Block(Object) -> Result(Dynamic, Exception) =>
+    [Result ok: block value] on: Error do: [:e | Result error: e]
+
+  // --- Reading ---
+
+  /// GitLab gives those of each work item; what a project has at all, only labels can say.
+  statusesOf: _team :: String token: token :: String -> Result(List(TrackedStatus), Exception) =>
+    rule := self.statusRule
+    rule isNil ifTrue: [^Result ok: #()]
+    self ask: [
+      (self labelsWith: token) of: rule
+        |> collect: [:l :: TrackedLabel | GitLabStatus labelled: #(l)]
+    ]
+
+  issue: key :: String
+      mark: _mark :: String
+      token: token :: String -> Result(TrackedIssue, Exception) =>
+    self ask: [
+      number := self numberOf: key
+      asked := self.lab api ask: #get path: (self at: number) body: "" token: token
+      item := asked match: [
+        Result ok: found -> found;
+        Result error: e ->
+          (ForgeApi is: 404 in: e)
+            ifFalse: [e signal]
+            ifTrue: [(self no: "GitLab has no work item {key} that this token can read") unwrap]
+      ]
+      (ForgeJson at: #("iid") in: item) =:= number ifFalse: [self.lab api unreadable unwrap]
+      ((ForgeJson at: #("confidential") in: item) =:= true and: [self.confidential not])
+        ifTrue: [(self no: (GitLabItem secretOf: key)) unwrap]
+      {status, open} := (self statusOf: number with: token) of: item
+      people := ForgeJson listAt: #("assignees") in: item
+      TrackedIssue new: #{
+        #key => key,
+        #id => number asString,
+        #url => "{self.lab url}/{self.path}/-/issues/{number}",
+        #status => status,
+        #isClosed => (ForgeJson text: "state" in: item) =/= "opened",
+        #open => open,
+        #labels => ((ForgeJson listAt: #("labels") in: item)
+          collect: [:l :: JsonValue | GitLabLabels named: "{l}"]
+        ),
+        #assignee => (people isEmpty
+          ifTrue: [nil]
+          ifFalse: [ForgeJson text: "username" in: people first]
+        )
+      }
+    ]
+
+  /// `ItemSource` reads what people wrote there, as it knows whose words count.
+  textOf: _key :: String
+      without: _mark :: String
+      token: _token :: String -> Result(IssueText, Exception) =>
+    self no: "the text of a work item isn't read this way"
+
+  labels: names :: List(String)
+      for: _issue :: TrackedIssue
+      token: token :: String -> Result(List(TrackedLabel), Exception) =>
+    (self labelsWith: token) named: names
+
+  labelsOfGroups: names :: List(String)
+      for: _issue :: TrackedIssue
+      token: token :: String -> Result(List(TrackedLabel), Exception) =>
+    self ask: [
+      names flatMap: [:name :: String | (self labelsWith: token) of: (LabelRule groupNamed: name)]
+    ]
+
+  /// GitLab doesn't tell anybody's mail address, so it has to be the name of the user. The members
+  /// of the groups around the project count too.
+  person: who :: String token: token :: String -> Result(TrackedPerson, Exception) =>
+    self ask: [
+      name := (who replaceRegex: "^@" with: "") lowercase
+      list := "{self.lab projectAt: self.path}/members/all?per_page=100&query={name urlEncoded}"
+      {found, _} := (self.lab api page: list token: token) unwrap
+      one := found
+        detect: [:m :: JsonValue |
+          (ForgeJson text: "username" in: m) lowercase =:= name
+            and: [(ForgeJson text: "state" in: m) =:= "active"]
+        ]
+        ifNone: [nil]
+      (ForgeJson at: #("id") in: one) match: [
+        id :: Integer -> TrackedPerson id: id asString name: (ForgeJson text: "username" in: one);
+        _ ->
+          (self no: "the project {self.path} has no active member with the user name '{name}'"
+          ) unwrap
+      ]
+    ]
+
+  // --- Who set which label ---
+  mostLabelled -> Integer => 100
+
+  labelled: _names :: List(String)
+      in: _team :: String
+      token: _token :: String -> Result(List(LabelledIssue), Exception) =>
+    self no: "labels on GitLab start no tasks yet"
+
+  settingsOf: _issues :: List(LabelledIssue)
+      token: _token :: String -> Result(List(LabelledIssue), Exception) =>
+    self no: "labels on GitLab start no tasks yet"
+
+  // --- Writing ---
+
+  /// Labels and assignee are one request. GitLab's own status is another, and it is the last: what
+  /// is there already isn't written again if it is tried once more.
+  change: issue :: TrackedIssue
+      by: change :: IssueChange
+      token: token :: String -> Result(String | Nil, Exception) =>
+    status := change status
+    isLabel := status notNil and: [status labels isNotEmpty]
+    old := isLabel ifTrue: [issue status labels] ifFalse: [#()]
+    new := isLabel ifTrue: [status labels] ifFalse: [#()]
+    names := [:all :: List(TrackedLabel) | all collect: [:l :: TrackedLabel | l name]]
+    add := (names value: change add ++ new) unique
+    remove := (names value: change remove ++ old) unique reject: [:n :: String | add includes: n]
+    fields :: Dictionary := #{}
+    add isEmpty ifFalse: [fields := fields at: "add_labels" put: (add join: ",")]
+    remove isEmpty ifFalse: [fields := fields at: "remove_labels" put: (remove join: ",")]
+    person := change assignee
+    person isNil ifFalse: [fields := fields at: "assignee_ids" put: #(person id asInteger)]
+    fields isEmpty ifFalse: [
+      path := self at: (issue id asInteger)
+      sent := self.lab api ask: #put path: path body: (Json generate: fields) token: token
+      sent match: [
+        Result error: e -> ^Result error: e;
+        _ -> nil
+      ]
+    ]
+    (status isNil or: [isLabel]) ifTrue: [^Result ok: nil]
+    (self statusOf: issue id asInteger with: token) write: status after: issue status
+
+  mark: _issue :: TrackedIssue
+      duplicateOf: _other :: String
+      token: _token :: String -> Result(String, Exception) =>
+    self no: "work items on GitLab can't be marked as duplicates yet"
+
+  comment: _text :: String
+      on: _issue :: TrackedIssue
+      mark: _mark :: String
+      token: _token :: String -> Result(String, Exception) =>
+    self no: "comments on work items are written with the plan"
+
+  comment: _comment :: TrackedComment
+      text: _text :: String
+      token: _token :: String -> Result(String, Exception) =>
+    self no: "comments on work items are written with the plan"
