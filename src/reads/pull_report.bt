@@ -1,0 +1,138 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// PullReport — how it stands with a pull request, for an agent that asks: its checks, its reviews
+/// and who gave them, and what the host still wants before a merge. It only reads.
+///
+/// Whoever changes the repository chooses the names of its jobs, so each stands on a line of its
+/// own, indented, as in the other facts of an `IssueText`.
+typed Value subclass: PullReport
+  field: forge :: CodeForge
+  field: url :: String
+  /// As the host has it, such as `acme/app`.
+  field: repository :: String
+  field: number :: Integer
+  field: token :: String
+  field: bots :: List(String) = #()
+  /// Whether agents may get internal comments.
+  field: confidential :: Boolean = false
+
+  /// So many checks are named.
+  class maxChecks -> Integer => 50
+
+  /// What there is to say. A part that the host refuses is replaced by why.
+  facts -> List(String) =>
+    look := self look match: [
+      Result ok: found -> found;
+      Result error: e -> ^#(self missing: "The checks" because: e)
+    ]
+    look state =:= #open
+      ifFalse: [^#("It isn't open any more, so its checks and reviews are not shown.")]
+    #(self checksOf: look) ++ (self reviewsOf: look commit) ++ self wants
+
+  look -> Result(PullLook, Exception) =>
+    (self.forge lookAt: self.url token: self.token seen: SeenAnswers new) match: [
+      Result ok: pair -> [
+        {found, _} := pair
+        Result ok: found
+      ] value;
+      Result error: e -> Result error: e
+    ]
+
+  /// Only a wish of the host for a pause ends all of it.
+  missing: what :: String because: e :: Exception -> String =>
+    (HostPause in: e) isNil ifFalse: [e signal]
+    "{what} could not be read: {PushOffer plain: (e hint ifNil: [e message])}"
+
+  quoted: text :: String -> String => "  {PushOffer plain: text}"
+
+  // --- The checks ---
+  checksOf: look :: PullLook -> String =>
+    checks := look checks
+    which := look hasRequired ifTrue: ["Required checks"] ifFalse: ["Checks"]
+    checks isEmpty ifTrue: [^"{which} of the last commit: none.{self conflictIn: look}"]
+    states := #({"failed", #failed}, {"running or waiting", #running}, {"not begun", #missing})
+    lines := states flatMap: [:pair |
+      {word, state} := pair
+      (checks select: [:c :: PullCheck | c state =:= state])
+        collect: [:c :: PullCheck | self quoted: "{word}: {c name}{self jobOf: c}"]
+    ]
+    passed := (checks select: [:c :: PullCheck | c state =:= #passed]) size
+    more := lines size > PullReport maxChecks
+      ifTrue: ["\n(Others that haven't passed: {lines size - PullReport maxChecks}.)"]
+      ifFalse: [""]
+    head := "{which} of the last commit: {passed} of {checks size} passed."
+    lines isEmpty ifTrue: [^"{head}{self conflictIn: look}"]
+    "{head}{self conflictIn: look} The others:\n{(lines take: PullReport maxChecks) join: "\n"}{more}"
+
+  jobOf: check :: PullCheck -> String =>
+    check job isEmpty ifTrue: [""] ifFalse: [" (job {check job})"]
+
+  conflictIn: look :: PullLook -> String =>
+    look conflict =:= #yes ifTrue: [" It is in conflict with its target branch."] ifFalse: [""]
+
+  // --- The reviews ---
+  reviewsOf: commit :: String -> List(String) =>
+    [self readReviewsOf: commit] on: Error do: [:e | #(self missing: "The reviews" because: e)]
+
+  /// Who has reviewed, and what those wrote who ask for changes.
+  readReviewsOf: commit :: String -> List(String) =>
+    talk := (self.forge talkAt: self.url token: self.token) unwrap
+    all := (self.forge reviewsAt: self.url of: commit token: self.token) unwrap
+    ears := PullEars new: #{
+      #forge => self.forge,
+      #repository => self.repository,
+      #token => self.token,
+      #bots => self.bots
+    }
+    // Those who ask for changes first, and of them the newest, as only so many are asked about.
+    people := (talk reviews reversed collect: [:r :: PullComment | r author])
+      ++ (all collect: [:r :: HostReview | r author])
+    heard := ears heardAmong: people
+    changes := talk reviews select: [:r :: PullComment | heard includes: r author]
+    counting := all select: [:r :: HostReview | heard includes: r author]
+    left := talk reviews size + all size - changes size - counting size
+    states := #(
+      {"Reviewed the last commit and asked for nothing", #(#good)},
+      {"Commented on the last commit in a review", #(#said)},
+      {"Asked for changes of the last commit", #(#changes)},
+      {"Reviewed it, but maybe an earlier commit", #(#old)},
+      {"Asked for a review, which isn't there yet", #(#asked, #running, #failed)}
+    )
+    lines := states flatMap: [:pair |
+      {what, wanted} := pair
+      names := counting select: [:r :: HostReview | wanted includes: r state]
+        |> collect: [:r :: HostReview | self quoted: r author]
+      names isEmpty ifTrue: [#()] ifFalse: [#("{what}:\n{(names take: 20) join: "\n"}")]
+    ]
+    parts := changes collect: [:r :: PullComment |
+      text := (r isInternal and: [self.confidential not])
+        ifTrue: ["(an internal comment, which is not shown)"]
+        ifFalse: [r text]
+      "Review by {r author}, who asks for changes:\n{QuotedText of: text with: "  "}"
+    ]
+    others := left > 0
+      ifTrue: [
+        #(
+          "Some reviews are left out: they are by people who may not write to the repository, or by bots that the operator hasn't listed{ears unaskedAmong: people}."
+        )
+      ]
+      ifFalse: [#()]
+    found := lines ++ parts ++ others
+    found isEmpty ifTrue: [#("Reviews: none.")] ifFalse: [found]
+
+  // --- What is missing ---
+  wants -> List(String) =>
+    (self.forge wantsOf: self.url token: self.token) match: [
+      Result error: e -> #(self missing: "What the host still wants before a merge" because: e);
+      Result ok: found -> [
+        lines := #(found approvals, found text) reject: [:t :: String | t trim isEmpty]
+        lines isEmpty
+          ifTrue: [#()]
+          ifFalse: [
+            #(
+              "Before a merge {self.forge terms title} still looks at:\n{(lines collect: [:l | self quoted: l]) join: "\n"}"
+            )
+          ]
+      ] value
+    ]
