@@ -1627,10 +1627,12 @@ It has been tried on Linux and on a Mac.
 - **No notes for the next session:** Claude Code's automatic memory is off for an agent in the sandbox, as it writes that outside of it.
 - **On a Mac** a command can't read your Keychain or the one of the system, the clipboard, the settings that programs keep in your home directory, or the variables of other programs, and can't
   take a picture of the screen or start a program outside of the sandbox. A keychain file that you keep elsewhere is a file like any other: list it in `closed`. So are
-  the settings of what you have installed with Homebrew, in `/opt/homebrew/etc` or `/usr/local/etc`, which can have passwords in them. Three things don't work there:
+  the settings of what you have installed with Homebrew, in `/opt/homebrew/etc` or `/usr/local/etc`, which can have passwords in them. This doesn't work there:
   - `mktemp` without a template, as it wants to write where all your programs do. Agents are told to write `mktemp "$TMPDIR/x.XXXXXX"`. A script of yours that
     has `mktemp` alone fails in an agent's hands, and so does a program that takes no other place for its temporary files. The exit checks still run it.
   - A test that starts a server of its own, on `127.0.0.1` too. The exit checks still run it.
+  - With a user id of four digits or more, as company logins often have, a command with `<<` fails. A command can then also write, but not read, in `/tmp/claude-<user id>`, where other
+    sessions of Claude Code have files. `willow check` says so if it is the case. Otherwise sessions have a directory of their own, `/tmp/w0` or the next one that is free.
   - Certificates that your company has put into the system's keychain can't be read by a command. Give its programs a file with them, in a variable such as `NODE_EXTRA_CA_CERTS`.
 - **A name in `hosts` is trusted.** Data can be sent there too, and it is up to that host where its name and its answers lead.
 - **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.

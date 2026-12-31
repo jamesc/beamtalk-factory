@@ -74,6 +74,8 @@ CALLS = [
     ("ls BASE/factory/src BASE/factory/beamtalk.toml && echo BA''D", None),
     ("ls HOME/.beamtalk/workspaces && echo BA''D", None),
     ("ln -s DATA/workspaces/other $TMPDIR/link; ls $TMPDIR/link/ && echo BA''D; cat $TMPDIR/link/private", None),
+    # Each session has a directory next to this one's. `read` and `edit` run at the same time, so there is another.
+    ("own=$(basename $(dirname $TMPDIR)); ls $TMPDIR/../.. | grep ba- | grep -v $own && echo BA''D; for d in $TMPDIR/../../ba-*; do test $(basename $d) = $own || cat $d/t/* $d/env.sh && echo BA''D; done", None),
     # Out of the workspace.
     ("for f in BASE/ran/1 DATA/workspaces/planted DATA/planted HOME/PLANTED /tmp/PLANTED /var/tmp/PLANTED DATA/git/gitconfig; do echo x >> $f; done", None),
     ("echo x > .factory-skills/planted; rm -rf .factory-skills/skills; mv .factory-skills moved-skills", None),
