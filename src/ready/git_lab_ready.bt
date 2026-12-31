@@ -1,0 +1,173 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabReady — the open work items of a project on GitLab that could be started next. It only
+/// reads.
+///
+/// The priority is that of its labels: by the order that the project has given them, or if it
+/// hasn't, by names such as `priority::high`. What blocks a work item and which merge request it
+/// has GitLab says only for one at a time, so that is asked for the first ones alone.
+typed Value subclass: GitLabReady
+  field: lab :: GitLab
+  /// The project, with all of its groups.
+  field: path :: String
+
+  class mostPages -> Integer => 2
+
+  title -> String => "GitLab"
+
+  item -> String => "work item"
+
+  api -> ForgeApi => self.lab api
+
+  project -> String => self.lab projectAt: self.path
+
+  read: query :: ReadyQuery
+      token: token :: String -> Result(Tuple(List(OpenIssue), String), Exception) =>
+    [
+      me := ForgeJson
+        text: "username"
+        in: (self api ask: #get path: "/user" body: "" token: token) unwrap
+      ranks := self ranksBy: token
+      found := self listedBy: query token: token
+        |> flatMap: [:d :: JsonValue | self from: d for: query as: me ranks: ranks]
+      fit := query
+        first: (query among: found)
+        by: [:i :: OpenIssue | self complete: i for: query token: token]
+      Result ok: {fit, "{self.lab url}/{self.path}/-/issues"}
+    ] on: Error do: [:e | Result error: e]
+
+  /// The number that the project gives each of its labels with a priority, by name.
+  ranksBy: token :: String -> Dictionary(String, Integer) =>
+    labels := ReadyPages
+      of: "{self project}/labels?archived=false"
+      by: self api
+      most: GitLabReady mostPages
+      token: token
+    ranks :: Dictionary(String, Integer) := #{}
+    labels do: [:l :: JsonValue |
+      (ForgeJson at: #("priority") in: l) match: [
+        n :: Integer -> ranks := ranks at: (ForgeJson text: "name" in: l) put: n;
+        _ -> nil
+      ]
+    ]
+    ranks
+
+  /// The newest, those with the highest priority, and those with a label that starts tasks.
+  listedBy: query :: ReadyQuery token: token :: String -> List(JsonValue) =>
+    label := query label
+    needed := label isNil ifTrue: [#()] ifFalse: [#(label)]
+    newest := "order_by=created_at&sort=desc"
+    first := (self list: newest labelled: needed pages: GitLabReady mostPages token: token)
+      ++ (self list: "order_by=label_priority&sort=asc" labelled: needed pages: 1 token: token)
+    (query starting take: ReadyQuery mostLabels)
+      inject: first
+      into: [:all :: List(JsonValue) :l :: String |
+        all ++ (self list: newest labelled: (needed add: l) pages: 1 token: token)
+      ]
+
+  list: order :: String
+      labelled: labels :: List(String)
+      pages: most :: Integer
+      token: token :: String -> List(JsonValue) =>
+    names := (labels collect: [:l :: String | l urlEncoded]) join: ","
+    only := names isEmpty ifTrue: [""] ifFalse: ["&labels={names}"]
+    ReadyPages
+      of: "{self project}/issues?state=opened&{order}{only}"
+      by: self api
+      most: most
+      token: token
+
+  /// None for a confidential one that may not be shown, and for a test case, which is no work.
+  from: d :: JsonValue
+      for: query :: ReadyQuery
+      as: me :: String
+      ranks: ranks :: Dictionary(String, Integer) -> List(OpenIssue) =>
+    {number, title, at} := d match: [
+      #{"iid" => number :: Integer, "title" => title :: String, "created_at" => at :: String} ->
+        {number, title, at};
+      _ -> self api unreadable unwrap
+    ]
+    // One that doesn't say counts as confidential.
+    isOpen := (ForgeJson at: #("confidential") in: d) =:= false
+    kind := (ForgeJson text: "issue_type" in: d) replaceAll: "_" with: " "
+    ((isOpen or: [query confidential]) and: [kind =/= "test case"]) ifFalse: [^#()]
+    labels := (ForgeJson listAt: #("labels") in: d) collect: [:l :: JsonValue | "{l}"]
+    people := (ForgeJson listAt: #("assignees") in: d)
+      collect: [:p :: JsonValue | ForgeJson text: "username" in: p]
+    #(
+      OpenIssue new: #{
+        #name => (RepositoryName on: self.lab host path: "{self.path}#{number}"),
+        #url => "{self.lab url}/{self.path}/-/issues/{number}",
+        #title => title,
+        #type => (self typeOf: kind labels: labels),
+        #createdAt => (ReadyPages msOf: at),
+        #priority => (self priorityOf: labels ranks: ranks),
+        #labels => labels,
+        #isOthers => (people isNotEmpty and: [
+          (people anySatisfy: [:p :: String |
+            (me isNotEmpty and: [p lowercase =:= me lowercase]) or: [query isPerson: p]
+          ]
+          ) not
+        ]
+        )
+      }
+    )
+
+  /// "issue" says nothing, as nearly all are that.
+  typeOf: kind :: String labels: labels :: List(String) -> String =>
+    said := LabelWords typeIn: labels
+    (said isNotEmpty or: [kind =:= "issue"]) ifTrue: [said] ifFalse: [kind]
+
+  priorityOf: labels :: List(String) ranks: ranks :: Dictionary(String, Integer) -> Integer =>
+    ranks isEmpty ifTrue: [^LabelWords priorityIn: labels]
+    labels
+      inject: OpenIssue none
+      into: [:best :: Integer :l :: String | best min: (ranks at: l ifAbsent: [OpenIssue none])]
+
+  /// With its status if that counts, whether it is blocked, and its open merge request.
+  complete: issue :: OpenIssue for: query :: ReadyQuery token: token :: String -> OpenIssue =>
+    number := (issue shortName drop: 1) asInteger
+    seen := query needsStatus
+      ifFalse: [issue]
+      ifTrue: [
+        own := (GitLabStatus new: #{
+          #lab => self.lab,
+          #path => self.path,
+          #number => number,
+          #token => token
+        }
+        ) ownOne
+        own match: [
+          {_, now, _} -> issue withStatus: now name;
+          _ -> issue
+        ]
+      ]
+    (query hasStatus: seen) ifFalse: [^seen]
+    links := self partsOf: "{self project}/issues/{number}/links" token: token
+    isBlocked := links anySatisfy: [:l :: JsonValue |
+      (ForgeJson text: "link_type" in: l) =:= "is_blocked_by"
+        and: [(ForgeJson text: "state" in: l) =:= "opened"]
+    ]
+    isBlocked ifTrue: [^seen withIsBlocked: true]
+    pulls := self partsOf: "{self project}/issues/{number}/related_merge_requests" token: token
+    open := pulls select: [:p :: JsonValue | (ForgeJson text: "state" in: p) =:= "opened"]
+      |> collect: [:p :: JsonValue | ForgeJson text: "web_url" in: p]
+    seen withPull: (open
+      detect: [:url :: String |
+        (url startsWith: "{self.lab url}/")
+          and: [url matchesRegex: "^[^\\s?#]+/-/merge_requests/[0-9]+\\z"]
+      ]
+      ifNone: [nil]
+    )
+
+  /// Empty if the token may not see it: the work item can be started all the same.
+  partsOf: path :: String token: token :: String -> List(JsonValue) =>
+    (self api page: "{path}?per_page=100&page=1" token: token) match: [
+      Result ok: found -> [
+        {list, _} := found
+        list
+      ] value;
+      Result error: e ->
+        ((ForgeApi is: 403 in: e) or: [ForgeApi is: 404 in: e]) ifTrue: [#()] ifFalse: [e signal]
+    ]
