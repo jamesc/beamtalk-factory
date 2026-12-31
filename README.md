@@ -2815,6 +2815,38 @@ service runs the tests, asks you, pushes, and waits until the pipeline is green 
   one, leave out `.gitlab-ci.yml` and don't want pipelines to succeed: then the merge request counts as green after 10
   minutes without a check.
 
+#### The same with GitLab Duo writing the code
+<a id="gitlab-duo-example"></a>
+
+In `examples/gitlab-duo` an agent of yours writes a plan and you approve it. GitLab Duo then writes the code on GitLab and opens the merge request. Willow runs the tests, an agent compares the change with the plan, Willow waits for
+the pipeline, and merges after your yes. **This has never run against the real GitLab,** only against a server that stands in for it. See [what is assumed](docs/definition.md#what-is-assumed).
+
+1. **A project in a group that has GitLab Duo.** Fill and protect it as in steps 1, 3 and 4 above. In the settings of the group and the project, *Flow execution* and the *Developer* flow have to be on, see
+   [GitLab's page](https://docs.gitlab.com/user/project/merge_requests/developer/). [Try the flow by hand](docs/duo-trial.md) first.
+2. **The keys.** GitLab starts the flow only for a person. So either:
+   - **one key:** a personal access token with the scope `api` as `GITLAB_TOKEN`. It can do all that you can, in every project of yours. Or
+   - **two keys:** the token of the project as `GITLAB_TOKEN`, which pushes, reads and merges, and one of a person in `GITLAB_PERSON_TOKEN`. For that, take the `# ` away from the line `personToken` in `permissions.yaml`.
+
+   Whoever `GITLAB_TOKEN` belongs to needs a role that may merge into `main`, by default Maintainer. With less, leave out the lines of `merge` there: then you merge on GitLab, and Willow notices it.
+3. **Copy the definition and the permissions** as in step 5 above, from `examples/gitlab-duo`. The name of the project also stands in `workers/duo/worker.md`:
+
+   ```bash
+   cp examples/gitlab-duo/permissions.yaml ~/.config/factory/gitlab-duo.yaml
+   chmod 600 ~/.config/factory/gitlab-duo.yaml
+   cp -R examples/gitlab-duo/factory ../gitlab-duo-factory
+   OWNER=my-group
+   perl -pi -e "s{your-name}{$OWNER}g" ~/.config/factory/gitlab-duo.yaml ../gitlab-duo-factory/factory.yaml ../gitlab-duo-factory/workers/duo/worker.md
+   ```
+
+4. **Start the service** with these files and the keys, as in step 6 above. `willow check` says whose key it is, and whether the key and the project are fit for the flow. Then start a task.
+
+**What it costs.** Each session, and each message to it, uses GitLab Credits of the person whose token it is. GitLab bills each call to a model, by model and length, and names no price for a session. Willow can't see it: look at GitLab's
+dashboard before and after. A session begins only after your yes to the plan. What the checks or the reviewer find, or what you answer, is one more round. After five rounds Willow asks you before each further one. CI minutes come on top, and the tokens of your own
+agents for the plan and the review.
+
+**Back to an agent of your own.** In `factory.yaml` put the lines that stand there as a comment in place of the stage `build`. The workers `coder` and `publisher` and their permissions are there already. Open tasks keep the stages that they
+began with.
+
 ### Tasks by a schedule
 <a id="automations"></a>
 
