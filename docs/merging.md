@@ -52,6 +52,7 @@ does. In its place:
 
 1. **Both sides want it.** The permissions file has `withoutApproval`, and the definition has no approval on any way from the push to the merge. If Willow can't tell, it asks.
    A gate with `when` isn't one, as it is a question for some cases. But after any answer to it other than a plain yes, Willow asks before the merge.
+   What the foreman makes of an answer in words never is a yes: it can only have you asked again, or send the work back.
 2. **Everything is looked at once more, for the commit that is merged,** whatever the definition waits for: checks (at least one has to have run and succeeded), reviews, threads, conflicts, and the rules of the
    host.
 3. **The task has pushed that commit, and an agent has reviewed it.** Each stage with `checkAs: findings` that the task was in must have found nothing to fix in exactly this commit, and the
