@@ -279,7 +279,7 @@ class GitLab:
         return found if isinstance(found, dict) and isinstance(found.get("status"), str) else None
 
     def messages(self, number):
-        """`(messages, parts)` with all that a session has, or nil in the place of the messages if GitLab doesn't give them."""
+        """`(messages, parts, are_more)` with what a session has, or nil in the place of the messages if GitLab doesn't give them."""
         found, before = [], None
         for part in range(1, MOST_PARTS + 1):
             asked = {"query": MESSAGES, "variables": {
@@ -291,12 +291,12 @@ class GitLab:
             page = dig(nodes[0] if isinstance(nodes, list) and nodes else None, "latestCheckpoint", "messages")
             new = dicts(dig(page, "nodes"))
             if answer.fields.get("errors") or new is None:
-                return None, part
+                return None, part, False
             found = new + found
             before = dig(page, "pageInfo", "startCursor")
             if dig(page, "pageInfo", "hasPreviousPage") is not True or not before:
-                break
-        return found, part
+                return found, part, False
+        return found, MOST_PARTS, True
 
 
 def dig(value, *names):
@@ -377,6 +377,7 @@ class Trial:
         self.file = f"willow-trial-{self.mark}.md"
         self.project = {}
         self.own = quote(path)
+        self.shown = None  # the merge request that was looked at last
 
     # What starts nothing
 
@@ -590,13 +591,16 @@ class Trial:
         """How many messages the session has and of which kinds. What they say is never printed."""
         report = self.report
         try:
-            found, parts = client.messages(number)
+            found, parts, are_more = client.messages(number)
         except NoAnswer as error:
             report.note(f"the messages of the session can't be read ({error}), so Willow would have no copy")
             return
         if found is None:
             report.note("GitLab doesn't give the messages of the session to this key, so Willow would have no copy")
             return
+
+        if are_more:
+            report.note("there are more messages, which the script didn't read. Willow would leave out the oldest too")
 
         def counted(words):
             return ", ".join(f"{w} {words.count(w)}" for w in sorted(set(words))) or "none"
@@ -666,8 +670,9 @@ class Trial:
         if answer.status != 200 or not answer.fields or found is None or not all(isinstance(c.get("id"), str) for c in found):
             self.report.problem(f"the token can't read the merge request ({answer.reason}, {commits.reason})")
             return None
-        return {"number": int(number), "commits": found, "base": base, **{
+        self.shown = {"number": int(number), "commits": found, "base": base, **{
             n: answer.fields.get(n) for n in ("draft", "source_branch", "target_branch", "author", "state")}}
+        return self.shown
 
     def tell_about(self, found):
         report = self.report
@@ -712,6 +717,35 @@ class Trial:
             report.ok(f"{who} can approve it: {yes(allowed)}")
         else:
             report.note("GitLab doesn't say whether the token's owner can approve it")
+
+    def tell_about_reviews(self):
+        """Whether GitLab Duo was asked to review the last merge request, by whom, and whether it wrote there."""
+        found, report = self.shown, self.report
+        if found is None:
+            return
+        try:
+            notes = listed(self.read.get(found["base"] + "/notes?sort=asc&per_page=100"))
+        except NoAnswer:
+            notes = None
+        if notes is None:
+            report.note("whether GitLab Duo reviews the merge request can't be read")
+            return
+
+        def is_duo(name):
+            return "duo" in name.lower() and not name.lower().startswith("duo-developer")
+
+        def who(note):
+            name = str(dig(note, "author", "username"))
+            if self.person is not None and dig(note, "author", "id") == self.person:
+                return "the token's owner"
+            return "the flow's account" if name.lower().startswith("duo-developer") else (
+                "another account, with duo in its name" if is_duo(name) else "somebody else")
+
+        asked = [n for n in notes if n.get("system") is True and any(
+            is_duo(name) for name in re.findall(r"@([\w.-]+)", str(n.get("body"))) if "requested review" in str(n.get("body")))]
+        said = [n for n in notes if n.get("system") is False and is_duo(str(dig(n, "author", "username")))]
+        report.note("GitLab Duo was asked for a review by: " + (", ".join(sorted({who(n) for n in asked})) or "nobody so far"))
+        report.note(f"comments of GitLab Duo on the merge request, without those of the flow: {len(said)} so far")
 
     def compare(self, before, after):
         report = self.report
@@ -924,6 +958,7 @@ class Trial:
                 self.second()
             else:
                 getattr(self, options.what or "task")()
+            self.tell_about_reviews()
         except NoAnswer as error:
             if error.hint:
                 self.report.say(error.hint)
