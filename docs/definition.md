@@ -240,7 +240,8 @@ can save an approved plan there without it: on [GitHub](../README.md#a-task-abou
 
 Willow does this itself, as a short stage such as `plan-issue` on the task's page. If the issue can't be changed, that page says so, and the task goes on. It needs the
 same [permission](../README.md#writing-to-the-tasks-issue) as a stage that writes to the issue, or `update: true` for [a repository on GitHub](../README.md#a-task-about-an-issue-on-github) or [a project on GitLab](../README.md#what-willow-writes-to-work-items). No agent can be named `willow` then.
-To have the status follow the stages, use [`status`](#the-status-of-the-issue-by-stage).
+To have the status follow the stages, use [`status`](#the-status-of-the-issue-by-stage). To say which labels an agent may pick, use
+[`labels`](#the-labels-of-the-issue).
 
 ### The status of the issue by stage
 
@@ -286,6 +287,38 @@ A task keeps the stages that it began with. So a `status` that you add counts fo
 
 Linear can't be told to change a status only if it is still the same. Willow looks right before it writes. If somebody moves the card in that moment, Willow's status
 replaces theirs. The same holds for labels on GitLab, and for GitHub.
+
+### The labels of the issue
+
+At `updateIssue: status-and-labels` an agent proposes labels. `issue: labels` at the top of `factory.yaml` says from which it picks:
+
+```yaml
+x-willow:
+  issue:
+    labels:
+      type:
+        oneOf: [Bug, Feature, Chore]
+        about: Bug is something that worked before. Chore is work that no user notices.
+      size:
+        oneOf: [S, M, L]
+        about: S is up to a day, M up to three, L is more.
+      area:
+        prefix: "area: "
+```
+
+- **Each entry is a group**, and an issue has at most one label of it. The labels are a list (`oneOf`), all that begin with a text (`prefix`), or
+  a group in your tracker (`group`): in Linear a label group, on GitLab the scoped labels `size::…` for `group: size`. GitHub has none. With none of the three it is the group with
+  the name of the entry.
+- **`about`** is for the agent. Say what the labels mean and when each fits.
+- **Only these labels are added or removed.** All others stay. A proposal with another label goes back to the agent.
+- **What a person has changed stays.** If a label of these groups was changed since the agent looked, Willow leaves them all as they are.
+- **Labels that aren't there** aren't created.
+- **`status`, `priority` and `assignee`** can't be the name of a group, as they have places of their own.
+
+Whether Willow may write at all is still up to the [permissions file](../README.md#writing-to-the-tasks-issue). If `labels` there has an entry with the same name, only labels that fit both
+can be set. If the entry in the definition has none of `oneOf`, `prefix` and `group`, the one in the permissions file says which labels are meant.
+
+Without `issue: labels` an agent can propose any label. A task keeps the groups that it began with.
 
 ### Checking the issue
 

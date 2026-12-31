@@ -39,6 +39,7 @@ them, so that you find one from the other.
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
 | assignee | the person whom an issue is assigned to, or *nobody* | `assignee` |
+| group of labels | labels of which an issue has at most one, such as the sizes; what the definition says that an agent picks from | `labels` below `issue` in the definition, `labels` in the permissions file |
 | stage | one part of the way of a task | `stage` |
 | agent | who does a stage. A stage without one is *done by Willow* or *done by GitLab Duo*. Not *the service itself* | `worker` |
 | the foreman, the agent that checks results and picks the next stage | in full where it first stands, then *foreman* | `workerRole: foreman` |
