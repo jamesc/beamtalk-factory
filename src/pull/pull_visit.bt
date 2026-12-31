@@ -94,6 +94,11 @@ typed Value subclass: PullVisit
   /// So many jobs are kept.
   class maxJobs -> Integer => 200
 
+  /// The bots whose wish for changes an agent has had, by what a task keeps of that.
+  class objectorsIn: handed :: Dictionary(String, String) -> List(String) =>
+    handed keys asList select: [:key :: String | key startsWith: "changes by "]
+      |> collect: [:key :: String | key drop: 11]
+
   /// What it found, and itself with what it knows for the next time.
   look -> Tuple(PullVerdict, PullVisit) =>
     token := (SecretResolver resolve: self.push permission token) unwrap
@@ -348,6 +353,58 @@ typed Value subclass: PullVisit
     ]
     named withWait: wait
 
+  // --- Bots that have asked for changes ---
+
+  /// The bots of the operator's list that wanted changes and have to look at `commit`. An agent has
+  /// had what they said. One that the definition names is waited for anyway.
+  ///
+  /// GitHub keeps such a review until it is replaced or dismissed. GitLab forgets it once the bot
+  /// is asked again or begins by itself, so there the task keeps who it was, over every push.
+  botsAgain: heard :: PullTalk at: commit :: String -> List(String) =>
+    self.mayWrite ifFalse: [^#()]
+    asking := heard reviews select: [:r :: PullComment |
+      (self isListed: r author) and: [self isAnswered: (self keyOfReview: r) at: commit]
+    ]
+      |> collect: [:r :: PullComment | r author]
+    open := heard reviews collect: [:r :: PullComment | r author]
+    kept := self.push forge terms isGitLab
+      ifFalse: [#()]
+      ifTrue: [
+        PullVisit objectorsIn: self.handed
+          |> select: [:name :: String |
+            (self isListed: name) and: [(self isOneOf: open login: name) not]
+          ]
+      ]
+    asking ++ kept unique reject: [:name :: String | self isOneOf: self.reviewers login: name]
+
+  isOneOf: names :: List(String) login: login :: String -> Boolean =>
+    names anySatisfy: [:name :: String | self.push forge terms isAccount: login as: name]
+
+  /// Waits for their next review, or says that a person has to see to it: after the time for
+  /// reviews, or if one of them has only commented. Nil if each has found this commit good, or is
+  /// no reviewer any more. What else they find is open like any other review.
+  awaitAgain: names :: List(String)
+      at: found :: PullLook
+      token: token :: String -> PullVerdict | Nil =>
+    here := self withReviewers: names |> withLimitMs: self.reviewMs
+    named := here namedReviewsOf: found commit token: token |> underWay: found underWay
+    open := named open select: [:name :: String | (named stateOf: name) notNil]
+    open isEmpty ifTrue: [^nil]
+    coming := open reject: [:name :: String | (named stateOf: name) =:= #said]
+    // One that nobody has asked yet gets its time, however long others have taken before.
+    due := named withNames: coming
+    isOver := due isLateAfterAsking and: [due toAsk isEmpty]
+    (coming isNotEmpty and: [isOver not]) ifTrue: [^here await: coming in: due token: token]
+    all := open join: ", "
+    word := self.push forge terms pull
+    each := open collect: [:name :: String | "{name} {named stateWords: name}"]
+    turn := PullTurn
+      what: "{all} asked for changes and has not approved the {word} since; ask for another review on {self title}, or dismiss the earlier one there"
+      places: #(self.pull url)
+    self waiting: "changes were asked for, and commit {found commit take: 12} has no good review by {all}: {each join: "; "}"
+      |> withTurn: turn
+      |> withReview: named wait
+
   /// What to do if some of `named` are not good though nothing is left to mend: to wait, or after
   /// the time limit to go on as with something wrong. Nil if all are good.
   lacking: named :: NamedReviews token: token :: String -> PullVerdict | Nil =>
@@ -500,7 +557,12 @@ typed Value subclass: PullVisit
       ifTrue: [(self.push forge talkAt: self.pull url token: token) unwrap]
       ifFalse: [PullTalk new]
     {heard, leftOut, advice} := self heardIn: talk token: token
-    late := named isNil ifTrue: [self lateIn: talk at: found] ifFalse: [#()]
+    again := (self isFor: "review") ifTrue: [self botsAgain: heard at: found commit] ifFalse: [#()]
+    late := named isNil
+      ifTrue: [
+        (self lateIn: talk at: found) reject: [:login :: String | self isOneOf: again login: login]
+      ]
+      ifFalse: [#()]
     gap := ""
     named isNil ifFalse: [
       here := named underWay: found underWay
@@ -530,7 +592,10 @@ typed Value subclass: PullVisit
     reviews := heard reviews select: [:r :: PullComment | self isNew: (self keyOfReview: r)]
       |> take: PullVisit maxThreads
     (failed isEmpty and: [threads isEmpty and: [reviews isEmpty and: [gap isEmpty]]]) ifTrue: [
-      left := self leftOf: heard at: found commit token: token
+      others := heard reviews reject: [:r :: PullComment | self isOneOf: again login: r author]
+      left := self leftOf: (heard withReviews: others) at: found commit token: token
+      anew := again isEmpty ifTrue: [nil] ifFalse: [self awaitAgain: again at: found token: token]
+      anew isNil ifFalse: [^anew withLeftOut: leftOut |> withAdvice: advice]
       (left isNil and: [self.isPart not and: [self isToUpdate: found]])
         ifTrue: [^self behind: found]
       lacking := (left isNil and: [named notNil])
@@ -556,6 +621,10 @@ typed Value subclass: PullVisit
         {key, last} := pair
         acc at: key put: "{last} {found commit}"
       ]
+    reviews do: [:r :: PullComment |
+      (self isListed: r author)
+        ifTrue: [given := given at: "changes by {r author}" put: "- {found commit}"]
+    ]
     parts := #(
       failed isEmpty
         ifTrue: [""]
