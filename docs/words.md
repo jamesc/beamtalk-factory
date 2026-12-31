@@ -34,7 +34,7 @@ them, so that you find one from the other.
 | saves the plan | what Willow does with an approved plan at the work item or issue: in GitLab's own field for an agent's plan, or as a comment. Where it is saved is on the page of the plan. *Details* only says if that failed: *Not saved on #62: …* | `plan` below `issues` |
 | status of an issue on GitHub | GitHub's own status, or else only *open* and *closed* | |
 | status of a work item | GitLab's own status, or the label that stands for it, or else only *open* and *closed* | `status` below `labels` |
-| *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task*, *has the status Backlog again, as before this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
+| *has the status Planning now*, *is not set*, *stays in Blocked: ann moved it there*, *has the status Backlog again, as before this task* | what came of the status that a stage gives the issue. Say *someone* if the tracker doesn't say who | `status` of a stage, `StatusSet` |
 | merge request | what GitLab calls a pull request, written `group/project!35`. The address of one is shown as a link with its number, `!41`, or `#7` for a pull request, and the whole address where the pointer rests | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
@@ -78,6 +78,7 @@ them, so that you find one from the other.
 | result | how a stage ended | `verdict` |
 | answer sent back for its form | Willow couldn't read how the stage ended, so the agent is asked once more | `form` in `RunTurnCompleted`, `unusable` |
 | *to strike*, *to add*, *you decided against the foreman* | what the foreman's check wanted to change about the findings of a reviewer, and what you said to it | `doubted`, `missed`, `against` |
+| assumed | the issue leaves it open, and an agent has chosen it. *Decides what is built* if something else would be built otherwise | `assumptions` |
 | not as asked for | the task, the plan or the change is something else than what the issue wants. *Leave it as it is* takes it so | `intent`, `sameIntent` |
 | decided, decision | what a person said while the task was there and that changes what is wanted. It counts more than the issue | `decision` in `intent` |
 | point of the task; *met*, *not met*, *can't tell* | one thing that has to be so when the task is done, and what an agent has seen of it | `points`, `answersPoints` |
@@ -127,7 +128,7 @@ them, so that you find one from the other.
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it, in *Details* *Working on build: code*; *In progress* for the group | an agent or a check is running | `running` |
 | Waiting, and why | *Waiting for the pipeline of !41, for 3 min*, *Waiting for Duo's review of !41*, *Waiting for 1 approval on GitLab*, *Waiting for a free place: 1 other task runs*, *Waiting for another check*, *Goes on in 3 h: token limit* | `waiting`, `queued` |
-| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann*, *the token limit for all tasks is reached*, *3 tasks in a row failed or got stuck* or *5 tasks need you*. Open tasks continue, and a person can start one anyway | `newTasks` |
+| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann*, *the token limit for all tasks is reached*, *3 tasks in a row failed or got stuck*, *5 tasks need you* or *main of example/shop is red*. Open tasks continue, and a person can start one anyway | `newTasks` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |

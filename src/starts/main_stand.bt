@@ -1,0 +1,72 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// MainStand — how the main branch of one repository stands, as far as `StartsWatch` knows.
+///
+/// One that was red counts as red for an hour more if the code host doesn't answer. After that it
+/// isn't known, and what isn't known stops nothing.
+///
+/// ## Examples
+/// ```beamtalk
+/// (MainStand new: #{#repository => "acme/app"}) isRed    // => false
+/// ```
+typed Value subclass: MainStand
+  /// As `RepositoryName` has it.
+  field: repository :: String
+  /// The name of the main branch, or "" until the host has said it.
+  field: branch :: String = ""
+  field: state :: #unknown | #green | #red = #unknown
+  /// The commit whose pipeline failed, or "".
+  field: commit :: String = ""
+  /// When the host said that.
+  field: knownAt :: Integer = 0
+  /// Why the last question got no answer, or "".
+  field: problem :: String = ""
+  field: answers :: SeenAnswers = SeenAnswers new
+
+  class keepMs -> Integer => 3600000
+
+  isRed -> Boolean => self.state =:= #red
+
+  /// After a question to the host at `ms`, which may take a while.
+  askedOf: settings :: FactorySettings at: ms :: Integer -> MainStand =>
+    (Result tryDo: [self answeredTo: settings at: ms]) match: [
+      Result ok: stand -> stand;
+      Result error: e -> [
+        isOld := (ms - self.knownAt) abs >= MainStand keepMs
+        self withProblem: "{e kind}" |> withState: (isOld ifTrue: [#unknown] ifFalse: [self.state])
+      ] value
+    ]
+
+  answeredTo: settings :: FactorySettings at: ms :: Integer -> MainStand =>
+    {host, path} := RepositoryName partsOf: self.repository
+    permission := settings permissions pushTo: self.repository
+    forge := settings forges at: host
+    // Then the service has nothing to do with it any more.
+    (permission isNil or: [forge isNil]) ifTrue: [^self withState: #unknown |> withProblem: ""]
+    token := (SecretResolver resolve: permission token) unwrap
+    branch := self.branch isEmpty
+      ifTrue: [(forge mainBranchOf: path token: token) unwrap]
+      ifFalse: [self.branch]
+    {look, seen} := (forge mainNow: branch in: path token: token seen: self.answers) unwrap
+    here := self withBranch: branch |> withAnswers: seen |> withProblem: ""
+    look state matchExhaustive: [
+      #failed ->
+        here withState: #red
+          |> withCommit: ((PushOffer plain: look commit) take: 12)
+          |> withKnownAt: ms;
+      #passed -> here withState: #green |> withKnownAt: ms;
+      #none -> here withState: #green |> withKnownAt: ms;
+      // Neither has said anything new.
+      #running -> here;
+      #cancelled -> here
+    ]
+
+  /// For a person, if it is red.
+  text -> String =>
+    name := self.branch isEmpty ifTrue: ["main"] ifFalse: [PushOffer plain: self.branch]
+    at := self.commit isEmpty ifTrue: [""] ifFalse: [" at {self.commit}"]
+    red := "{name} of {self.repository} is red: its last pipeline failed{at}"
+    self.problem isEmpty
+      ifTrue: [red]
+      ifFalse: ["{red}. The code host doesn't answer now, so it is asked again"]
