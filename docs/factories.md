@@ -82,7 +82,7 @@ no new task starts there, and the others continue.
   then.** With another factory there, those tasks would get the permissions of another repository, so the service doesn't start with that either. If the factory gets a new
   name, write the new name there and the old one as its `formerly`.
 - A factory that you take off the list keeps its tasks. They don't continue, and each says why. Once it is back on the list, they do.
-- A label in Linear can start tasks of one factory only.
+- A label in Linear or on GitLab can start tasks of one factory only.
 - Limits are for all factories together: `FACTORY_MAX_RUNS`, `FACTORY_MAX_CHECKS`, and the tokens of a day and a week. All agents of one program share its sign-in, unless
   `keys` gives a factory its own key for it.
 
