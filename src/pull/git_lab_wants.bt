@@ -24,6 +24,9 @@ typed Value subclass: GitLabWants
   class question -> String =>
     "query($path: ID!, $iid: String!) \{ project(fullPath: $path) \{ mergeRequest(iid: $iid) \{ mergeabilityChecks \{ identifier status } } } }"
 
+  /// So many rules, and people for each, are named.
+  class most -> Integer => 5
+
   look -> HostWants =>
     reader := ForgeReader api: self.api token: self.token
     {mr, _} := (reader read: self.path seen: SeenAnswers new) unwrap
@@ -43,6 +46,7 @@ typed Value subclass: GitLabWants
       #lacksApproval => lacks,
       #needed => needed,
       #given => given,
+      #missing => (lacks ifTrue: [self missingIn: mr by: reader] ifFalse: [#()]),
       #rules => (others collect: [:name :: String | hold ruleFor: name])
     }
 
@@ -56,6 +60,70 @@ typed Value subclass: GitLabWants
       Result ok: _ -> {nil, nil};
       Result error: e -> e kind =:= #argument_error ifTrue: [{nil, nil}] ifFalse: [e signal]
     ]
+
+  /// Which rules lack an approval, and who can give it. Without approval rules, as in GitLab's free
+  /// edition, or for a token that may not see them, nothing is said.
+  missingIn: mr :: JsonValue by: reader :: ForgeReader -> List(String) =>
+    author := ForgeJson text: "username" in: (ForgeJson at: #("author") in: mr)
+    state := self read: "{self.path}/approval_state" by: reader
+    open := (ForgeJson listAt: #("rules") in: state) select: [:r :: JsonValue |
+      (self required: r) > 0 and: [(ForgeJson at: #("approved") in: r) =/= true]
+    ]
+    rest := open size > GitLabWants most
+      ifTrue: [#("{open size - GitLabWants most} more rules lack an approval too")]
+      ifFalse: [#()]
+    ((open take: GitLabWants most) collect: [:r :: JsonValue | self lineFor: r without: author])
+      ++ rest ++ (self aboutMe: reader)
+
+  read: path :: String by: reader :: ForgeReader -> JsonValue =>
+    (reader read: path seen: SeenAnswers new) match: [
+      Result ok: answer -> [
+        {found, _} := answer
+        found
+      ] value;
+      Result error: e -> e kind =:= #argument_error ifTrue: [nil] ifFalse: [e signal]
+    ]
+
+  required: rule :: JsonValue -> Integer =>
+    (ForgeJson at: #("approvals_required") in: rule) match: [
+      n :: Integer -> n;
+      _ -> 0
+    ]
+
+  lineFor: rule :: JsonValue without: author :: String -> String =>
+    logins := [:key :: String |
+      (ForgeJson listAt: #(key) in: rule)
+        collect: [:u :: JsonValue | ForgeJson text: "username" in: u]
+        |> reject: [:name :: String | name isEmpty]
+    ]
+    given :: List(String) := logins value: "approved_by"
+    all :: List(String) := logins value: "eligible_approvers"
+    able := all reject: [:name :: String | name =:= author or: [given includes: name]]
+    left := (self required: rule) - given size max: 1
+    named := (PushOffer plain: (ForgeJson text: "name" in: rule)) take: 80
+    who := (ForgeJson text: "rule_type" in: rule) match: [
+      "any_approver" -> "the project wants {left} more";
+      "code_owner" -> "the code owners of {named} have to give {left} more";
+      _ -> "the rule {named} wants {left} more"
+    ]
+    able isEmpty ifTrue: [^who]
+    shown := (able take: GitLabWants most) collect: [:n :: String | (PushOffer plain: n) take: 80]
+    others := able size - shown size
+    more := others =:= 0 ifTrue: [""] ifFalse: [" or {others} others"]
+    "{who}, by {shown join: ", "}{more}"
+
+  /// A person whose token Willow uses may be the one who is asked.
+  aboutMe: reader :: ForgeReader -> List(String) =>
+    mine := self read: "{self.path}/approvals" by: reader
+    isOut := (ForgeJson at: #("user_can_approve") in: mine) =:= false
+      and: [(ForgeJson at: #("user_has_approved") in: mine) =/= true]
+    isOut ifFalse: [^#()]
+    me := self read: "/user" by: reader
+    name := ForgeJson text: "username" in: me
+    (name isEmpty or: [(ForgeJson at: #("bot") in: me) =:= true]) ifTrue: [^#()]
+    #(
+      "{(PushOffer plain: name) take: 80} may not approve it by GitLab's rules, so somebody else has to"
+    )
 
   /// Whether the branch lacks commits of the target branch and has to have them, with `mr` as
   /// GitLab has just answered it. `detailed_merge_status` names that last: with a draft, an open
