@@ -232,52 +232,95 @@ typed Value subclass: EnvironmentCheck
 
   // --- Hints ---
 
-  /// The commands of the repositories that aren't there, or that no agent may run.
+  /// The commands of the repositories that aren't there, or that no agent may run. One that an
+  /// allowed command or a check runs in another form, such as `.venv/bin/python -m pytest`, is
+  /// none, and if that isn't there, the list of programs has it.
   hintsIn: places :: List(String) with: runner :: LocalRunner -> List(MachineItem) =>
     agents := self agents select: [:w :: Worker |
       (WorkerRun harnessOf: w settings settings: self.settings) type =:= "claude-code"
     ]
     clones := places take: places size - 1
+    covered := AgentPermission commands: self coveredEntries
     seen :: List(String) := #()
     clones flatMap: [:clone :: String |
       (RepositoryCommands in: clone) flatMap: [:pair :: Tuple(String, String) |
         {command, where} := pair
-        shape := self shapeOf: command
+        shape := self shapeOf: (ProjectTool plain: command)
         isKnown := seen includes: shape
         seen := seen add: shape
-        isKnown
+        (isKnown or: [NamedCommands is: shape allowedBy: covered])
           ifTrue: [#()]
           ifFalse: [
-            isThere := self has: (self programOf: shape) in: places with: runner
+            form := self formOf: command in: places with: runner
             mayRun := agents isEmpty or: [
               agents anySatisfy: [:w :: Worker |
-                NamedCommands is: shape allowedBy: (self.settings permissions for: w name)
+                permission := self.settings permissions for: w name
+                plain := permission commands collect: [:c :: String | ProjectTool plain: c]
+                (NamedCommands is: (self shapeOf: command) allowedBy: permission)
+                  or: [NamedCommands is: shape allowedBy: (permission withCommands: plain)]
               ]
             ]
-            self hintFor: shape from: where isThere: isThere mayRun: mayRun
+            self
+              hintFor: (self shapeOf: command)
+              from: where
+              isThere: form notNil
+              mayRun: mayRun
+              entry: "{form ifNil: [self shapeOf: command]} *"
           ]
       ]
     ]
+
+  /// What the allowed commands and the checks run from the project's own environment, in plain
+  /// words.
+  coveredEntries -> List(String) =>
+    own := self commands collect: [:pair :: Tuple(String, String) |
+      {command, _} := pair
+      command
+    ]
+    (own select: [:c :: String | ProjectTool isOwn: c])
+      flatMap: [:c :: String | ProjectTool entriesOf: c]
+
+  /// How `command` can be run in the working copy, or nil: from the project's own folder with
+  /// programs, or else as it is.
+  formOf: command :: String
+      in: places :: List(String)
+      with: runner :: LocalRunner -> String | Nil =>
+    shape := self shapeOf: command
+    plain := self shapeOf: (ProjectTool plain: command)
+    folders := #(".venv/bin", "venv/bin", "node_modules/.bin")
+      collect: [:folder :: String | "{folder}/{plain}"]
+    modules := (ProjectTool python includes: (plain split: " ") first)
+      ifTrue: [#("python3 -m {plain}", "python -m {plain}")]
+      ifFalse: [#()]
+    folders ++ #(shape, plain) ++ modules
+      |> detect: [:c :: String | self has: (self programOf: c) in: places with: runner]
+         ifNone: [nil]
 
   /// `just test` of `just test --all`: what one entry in the permissions is about.
   shapeOf: command :: String -> String =>
     (Refusal new: #{#tool => "Bash", #what => command}) shape
 
+  /// `entry` is the line for the permissions file that allows it.
   hintFor: command :: String
       from: where :: String
       isThere: isThere :: Boolean
-      mayRun: mayRun :: Boolean -> List(MachineItem) =>
+      mayRun: mayRun :: Boolean
+      entry: entry :: String -> List(MachineItem) =>
     (isThere and: [mayRun]) ifTrue: [^#()]
     verb := where =:= "the CI" ifTrue: ["runs"] ifFalse: ["names"]
-    text := isThere
-      ifTrue: ["No agent may run it"]
+    setup := "add it to the setup commands"
+    allow := "add `{entry}` to the agent's commands in the permissions file"
+    {text, todo} := isThere
+      ifTrue: [{"No agent may run it", allow}]
       ifFalse: [
         mayRun
-          ifTrue: ["It isn't in the environment"]
-          ifFalse: ["It isn't in the environment, and no agent may run it"]
+          ifTrue: [{"It isn't in the environment", setup}]
+          ifFalse: [
+            {"It isn't in the environment, and no agent may run it", "{setup}, and {allow}"}
+          ]
       ]
     #(
       MachineItem in: "hints" name: command use: "in {where}"
         |> withSays: (isThere ifTrue: ["not allowed"] ifFalse: ["not found"])
-        |> withDetail: "{where capitalize} {verb} {command}. {text}."
+        |> withDetail: "{where capitalize} {verb} {command}. {text}. If a task needs it, {todo}. If none does, do nothing."
     )
