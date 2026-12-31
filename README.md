@@ -1045,7 +1045,8 @@ tasks* and *Allow new tasks*. The same state begins without you, and ends by its
 
 `willow resume` and the button in the inbox end the last two at once; the tasks that were there then don't count any more. A cancelled
 task doesn't count as failed, nor does one that you paused or that is at [its own token limit](#a-token-limit-for-a-task). With several
-factories failures count for each one, and what needs you for all together. The service looks every 20 seconds.
+factories failures count for each one, and what needs you for all together: that is one reason, and allowing new tasks
+of one factory ends it for all. The service looks every 20 seconds.
 
 - **What waits:** the runs of [automations](#tasks-by-a-schedule), the tasks of [missions](#missions-a-plan-of-many-tasks), and tasks that
   another task starts. Nothing is lost: a run that is due, a label that is set and the next task of a mission start once new tasks do.
