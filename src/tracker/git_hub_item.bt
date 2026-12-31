@@ -25,10 +25,6 @@ typed Value subclass: GitHubItem
   /// of them are, and GitHub hides it of some, so it only decides who is asked about first.
   class insiders -> List(String) => #("OWNER", "MEMBER", "COLLABORATOR")
 
-  /// Who has edited the description, and who has changed the title. Only GraphQL tells the first.
-  class changes -> String =>
-    "query($owner: String!, $name: String!, $number: Int!) \{ repository(owner: $owner, name: $name) \{ issue(number: $number) \{ userContentEdits(first: 100) \{ nodes \{ editor \{ login __typename } } pageInfo \{ hasNextPage } } timelineItems(last: 100, itemTypes: [RENAMED_TITLE_EVENT]) \{ nodes \{ ... on RenamedTitleEvent \{ actor \{ login __typename } } } pageInfo \{ hasPreviousPage } } } } }"
-
   path -> String => "/repos/{self.item path}/issues/{self.item number}"
 
   api -> ForgeApi =>
@@ -74,9 +70,15 @@ typed Value subclass: GitHubItem
     ]
 
   textFrom: found :: JsonValue -> IssueText =>
-    {said, isPartial} := self commentsOf: found
-    author := self loginOf: (ForgeJson at: #("user") in: found)
-    {changers, isKnown} := self changers
+    {said, isPartial, isMissing} := self commentsOf: found
+    author := GitHubAuthors loginOf: (ForgeJson at: #("user") in: found)
+    {changers, isKnown} := (GitHubAuthors new: #{
+      #api => self api,
+      #repository => self.item path,
+      #number => self.item number,
+      #token => self.token
+    }
+    ) changers
     authors := (#(author) ++ changers) unique
     ears := PullEars new: #{
       #forge => self.hub,
@@ -93,6 +95,14 @@ typed Value subclass: GitHubItem
     heard := ears heardAmong: people
     kept := said select: [:c :: JsonValue | heard includes: (self authorOf: c)]
     left := said size - kept size
+    others := left =:= 0
+      ifTrue: [""]
+      ifFalse: [
+        "Comments that are left out: {left}. They are by people who may not write to the repository, or by bots that the operator hasn't listed{ears unaskedAmong: people}."
+      ]
+    missing := isMissing
+      ifTrue: ["Some comments could not be read, as they are too long or there were changes meanwhile. The newest can be among them."]
+      ifFalse: [""]
     isClosed := (ForgeJson text: "state" in: found) =:= "closed"
     IssueText new: #{
       #key => self.item name,
@@ -107,16 +117,11 @@ typed Value subclass: GitHubItem
       #isIndented => true,
       #comments => (kept collect: [:c :: JsonValue | self commentFrom: c]),
       #isPartial => isPartial,
-      #warning => (self
+      #warning => (GitHubAuthors
         warningOf: (authors reject: [:a :: String | heard includes: a])
         known: isKnown
       ),
-      #leftOut => (left =:= 0
-        ifTrue: [""]
-        ifFalse: [
-          "Comments that are left out: {left}. They are by people who may not write to the repository, or by bots that the operator hasn't listed{ears unaskedAmong: people}."
-        ]
-      )
+      #leftOut => (#(others, missing) reject: [:s :: String | s isEmpty] |> join: " ")
     }
 
   /// GitHub's own status, if the repository has that, or else open or closed.
@@ -124,17 +129,9 @@ typed Value subclass: GitHubItem
     own := ForgeJson text: "name" in: (ForgeJson at: #("status") in: found)
     own isEmpty ifTrue: [ForgeJson text: "state" in: found] ifFalse: [own]
 
-  loginOf: user :: JsonValue -> String =>
-    login := ForgeJson text: "login" in: user
-    isBot := (ForgeJson text: "type" in: user) =:= "Bot"
-      or: [(ForgeJson text: "__typename" in: user) =:= "Bot"]
-    (isBot and: [login isNotEmpty and: [(login endsWith: "[bot]") not]])
-      ifTrue: ["{login}[bot]"]
-      ifFalse: [login]
-
   // --- Its comments ---
   authorOf: comment :: JsonValue -> String =>
-    self loginOf: (ForgeJson at: #("user") in: comment)
+    GitHubAuthors loginOf: (ForgeJson at: #("user") in: comment)
 
   commentFrom: comment :: JsonValue -> IssueComment =>
     IssueComment new: #{
@@ -143,72 +140,60 @@ typed Value subclass: GitHubItem
       #text => (ForgeJson text: "body" in: comment)
     }
 
-  /// The oldest first, as GitHub gives them, and whether there are more than these. The issue says
-  /// how many it has, so the last pages can be read alone.
-  commentsOf: found :: JsonValue -> Tuple(List(JsonValue), Boolean) =>
+  /// The oldest first, as GitHub gives them; whether there are older ones than these; and whether
+  /// some are missing. The issue says how many it has, so the last pages can be read alone.
+  commentsOf: found :: JsonValue -> Tuple(List(JsonValue), Boolean, Boolean) =>
     count := (ForgeJson at: #("comments") in: found) match: [
       n :: Integer -> n;
       _ -> self api unreadable unwrap
     ]
     last := ((count + 99) div: 100) max: 1
-    page := (last - GitHubItem maxPages + 1) max: 1
-    isPartial := page > 1
+    first := (last - GitHubItem maxPages + 1) max: 1
     all :: List(JsonValue) := #()
+    isMissing := false
     hasMore := true
+    page := first
     // One page more than the count says, as somebody can write meanwhile.
     [hasMore and: [page <= (last + 1)]] whileTrue: [
-      answer := self api page: "{self path}/comments?per_page=100&page={page}" token: self.token
-      // Else somebody could stop each task about this issue with long comments.
-      isTooLarge := answer match: [
-        Result ok: _ -> false;
-        Result error: e -> ForgeApi isTooLarge: e
-      ]
-      isTooLarge
-        ifTrue: [isPartial := true]
-        ifFalse: [
-          {here, more} := answer unwrap
-          all := all ++ here
-          hasMore := more
-        ]
+      {here, more, isWhole} := self commentsAt: page
+      all := all ++ here
+      hasMore := more
+      isWhole ifFalse: [isMissing := true]
       page := page + 1
     ]
-    {all, isPartial or: [hasMore]}
+    // If somebody deletes one meanwhile, another moves to a page that was read already.
+    expected := count - ((first - 1) * 100)
+    {all, first > 1, isMissing or: [hasMore or: [all size < expected]]}
 
-  // --- Whose words they are ---
+  /// The comments of `page`, whether more pages follow, and whether these are all of it. Long
+  /// comments make a page too large to be read at once. Then it is read in parts, so that nobody
+  /// can hide those of others that way.
+  commentsAt: page :: Integer -> Tuple(List(JsonValue), Boolean, Boolean) =>
+    whole := self comments: 100 at: page
+    whole isNil ifFalse: [
+      {here, more} := whole
+      ^{here, more, true}
+    ]
+    all :: List(JsonValue) := #()
+    isWhole := true
+    hasMore := true
+    part := (page - 1) * 10 + 1
+    [hasMore and: [part <= (page * 10)]] whileTrue: [
+      (self comments: 10 at: part) match: [
+        {here, more} -> [
+          all := all ++ here
+          hasMore := more
+        ] value;
+        _ -> isWhole := false
+      ]
+      part := part + 1
+    ]
+    {all, hasMore, isWhole}
 
-  /// Who has changed the title or the description since, and whether that is all of them.
-  changers -> Tuple(List(String), Boolean) =>
-    #[owner, name] := (self.item path split: "/") asArray
-    asked := self api
-      query: GitHubItem changes
-      with: #{"owner" => owner, "name" => name, "number" => self.item number}
-      token: self.token
-    data := asked match: [
+  /// `count` comments and whether more follow, or nil if they are too large.
+  comments: count :: Integer at: page :: Integer -> Tuple(List(JsonValue), Boolean) | Nil =>
+    asked := "{self path}/comments?per_page={count}&page={page}"
+    (self api page: asked token: self.token) match: [
       Result ok: found -> found;
-      Result error: e -> e kind =:= #argument_error ifTrue: [^{#(), false}] ifFalse: [e signal]
+      Result error: e -> (ForgeApi isTooLarge: e) ifTrue: [nil] ifFalse: [e signal]
     ]
-    found := ForgeJson at: #("repository", "issue") in: data
-    logins := [:list :: String :who :: String |
-      (ForgeJson listAt: #(list, "nodes") in: found)
-        collect: [:n :: JsonValue | self loginOf: (ForgeJson at: #(who) in: n)]
-    ]
-    isAll := (ForgeJson at: #("userContentEdits", "pageInfo", "hasNextPage") in: found) =:= false
-      and: [(ForgeJson at: #("timelineItems", "pageInfo", "hasPreviousPage") in: found) =:= false]
-    {
-      ((logins value: "userContentEdits" value: "editor")
-        ++ (logins value: "timelineItems" value: "actor")
-      ) unique,
-      isAll
-    }
-
-  warningOf: strangers :: List(String) known: isKnown :: Boolean -> String =>
-    names := strangers collect: [:s :: String |
-      (s matchesRegex: "^[A-Za-z0-9_-]+(\\[bot\\])?\\z") ifTrue: [s] ifFalse: ["somebody"]
-    ]
-      |> unique
-    names isNotEmpty ifTrue: [
-      ^"The title or the description, or a part of them, is by {(names take: 5) join: ", "}, who may not write to the repository, isn't known, or is a bot that the operator hasn't listed. {IssueText anybody}"
-    ]
-    isKnown
-      ifTrue: [""]
-      ifFalse: ["It could not be seen whether somebody who may not write to the repository has changed the title or the description."]
