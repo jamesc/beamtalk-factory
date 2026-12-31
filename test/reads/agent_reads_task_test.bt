@@ -1,0 +1,120 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A whole task whose agent asks through the service: from the definition and the permissions to
+/// the program that its CLI starts. The CLI is a stand-in, the program is the real one, and a
+/// server stands in for GitLab.
+NodeTestCase subclass: AgentReadsTaskTest
+  field: holder = nil
+
+  setUp =>
+    System setEnv: GitLabItemPages variable value: GitLabServer token
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self
+
+  yaml =>
+    (TaskFixture factoryYaml
+      replaceAll: "    name: app\n"
+      with: "    name: app\n    codeForge: gitlab.example.com\n"
+    )
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: code}", "  stages:", "    code:",
+        "      worker: helper", "      prompt: Do it.", "      to:",
+        "        - \{stage: end, when: It is done., x-willow: \{result: done}}",
+        "      x-willow: \{checkAs: text}"
+      )
+      )
+
+  tweak: s at: lab harness: harness off: off =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    TaskFixture write: "claude-code" in: s root; write: harness of: "helper" in: s root
+    all := GitLabItemPages permissionsAt: lab confidential: false
+    s withRegistry: (s registry register: "claude-code" class: RunStubBackend
+      |> register: "codex" class: RunStubBackend
+    )
+      |> withPermissions: (all withDefault: AgentPermission edit |> withToolsOff: off)
+
+  /// Runs `question` with the `TaskFixture`, the id of a task about work item 58, and what its
+  /// agent was started with, while that works.
+  look: harness off: off do: question =>
+    done := "Done.\n```json\n\{""verdict"": ""done""}\n```"
+    GitLabServer
+      with: ReadPages base
+      do: [:lab |
+        fx := TaskFixture
+          sessions: #(#{#turns => #({#holds, done}), #repeats => true})
+          tweak: [:s | self tweak: s at: lab harness: harness off: off]
+          writer: nil
+        self.holder keep: fx
+        id := fx loaded start: "Do gitlab.example.com:acme/app#58"
+        fx director awaitHeld
+        question value: fx value: id value: fx director configs last
+      ]
+
+  desks: fx => fx base ++ "/data/workspaces/.desk"
+
+  say: message to: server in: dir =>
+    File writeAll: dir ++ "/line" contents: (Json generate: message) ++ "\n"
+    words := #(server at: "command") ++ (server at: "args")
+    File
+      writeAll: dir ++ "/ask.sh"
+      contents: ((words collect: [:w | TreeRemoval quoted: w]) join: " ") ++ " <{dir}/line"
+    OS run: "sh {dir}/ask.sh" timeout: 30000
+
+  testAnAgentReadsTheIssueOfItsTask =>
+    #({"claude-code", "allowedTools"}, {"codex", "allowedMcpTools"}) do: [:row |
+      {harness, key} := row
+      self
+        look: harness
+        off: #("job_log")
+        do: [:fx :id :config |
+          server := (config at: "mcpServers") at: "willow"
+          self
+            assert: (server at: "command")
+            equals: "/bin/sh"
+          self
+            assert: ((config at: key) select: [:t | t startsWith: "mcp__willow"])
+            equals: #("mcp__willow__issue", "mcp__willow__pull_request")
+          self assert: ((config at: "systemPrompt") includesSubstring: "`mcp__willow__issue`")
+          // Neither a key nor the address of the host.
+          self deny: (config printString includesSubstring: GitLabServer token)
+          said := self
+            say: #{
+              "jsonrpc" => "2.0",
+              "id" => 1,
+              "method" => "tools/call",
+              "params" => #{"name" => "issue"}
+            }
+            to: server
+            in: fx base
+          self assert: (said includesSubstring: "The list of books as CSV.")
+          self assert: ((File listDirectory: (self desks: fx)) unwrap) size equals: 1
+          self
+            waitUntil: [
+              activity := (fx statusOf: id) activity
+              activity notNil
+                and: [activity steps anySatisfy: [:s | s tool =:= "mcp__willow__issue"]]
+            ]
+            timeout: 10000
+          fx director releaseStep
+          // The attempt ends, and its directory goes.
+          self waitUntil: [(File exists: (server at: "args") last) not] timeout: 10000
+        ]
+    ]
+
+  testWithAllTurnedOff =>
+    self
+      look: "claude-code"
+      off: AgentReads names
+      do: [:fx :_ :config |
+        self assert: (config at: "mcpServers" ifAbsent: [#{}]) equals: #{}
+        self deny: ((config at: "systemPrompt") includesSubstring: "Willow can read")
+        self deny: (File exists: (self desks: fx))
+        fx director releaseStep
+      ]

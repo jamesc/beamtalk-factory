@@ -137,7 +137,7 @@ handles free slots, order, retries and pipelines. Labels, sizes, areas and the t
 
 It has the data for step 1. What is new since a time can be asked only task by task, which is slower. Missing are:
 
-- **Step 1:** a tool server, as nothing in Willow speaks MCP, and a text for the form: `/issues?new=1` takes none (tried).
+- **Step 1:** a command that serves the tools. `McpServer` speaks the protocol already, for the tools that [agents of a task](../README.md#what-agents-can-look-up) have. And a text for the form: `/issues?new=1` takes none (tried).
 - **Step 2:** proposals; "drafted by an agent" in the records, which have only `who` and `through`; creating an issue, as `Linear` only changes and comments; the checksum of an issue at your
   yes (one is recorded when a stage begins); a task that keeps its plan because you asked for one.
 - **Step 3:** any proof of who asks.
