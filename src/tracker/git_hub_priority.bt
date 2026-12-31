@@ -1,0 +1,94 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubPriority — the field `Priority` of an issue on GitHub. An organization can have such
+/// fields; the repositories of a person have none. It is a public preview.
+typed Value subclass: GitHubPriority
+  field: api :: ForgeApi
+  /// Such as `acme/shop`.
+  field: path :: String
+  field: number :: Integer
+  field: token :: String
+
+  /// Those that the field has from the beginning, the highest first.
+  class names -> List(String) => #("Urgent", "High", "Medium", "Low")
+
+  class isIt: name :: String -> Boolean => name lowercase =:= "priority"
+
+  values -> String =>
+    "/repos/{self.path}/issues/{self.number}/issue-field-values"
+
+  /// The one of the issue, or nil if it has none, or if GitHub has no such field there.
+  now -> Result(String | Nil, Exception) =>
+    (self valuesFor: nil) map: [:found :: List(JsonValue) |
+      name := found isEmpty
+        ifTrue: [""]
+        ifFalse: [
+          ForgeJson text: "name" in: (ForgeJson at: #("single_select_option") in: found first)
+        ]
+      name isEmpty ifTrue: [nil] ifFalse: [name]
+    ]
+
+  /// What the issue has in the field with the number `id`, or in the one with the name.
+  valuesFor: id :: JsonValue -> Result(List(JsonValue), Exception) =>
+    asked := self.api ask: #get path: "{self values}?per_page=100" body: "" token: self.token
+    asked match: [
+      Result error: e ->
+        (ForgeApi is: 404 in: e) ifTrue: [Result ok: #()] ifFalse: [Result error: e];
+      Result ok: all -> [
+        list := all match: [
+          found :: List -> found;
+          _ -> ^self.api unreadable
+        ]
+        Result ok: (list select: [:v :: JsonValue |
+          (GitHubPriority isIt: (ForgeJson text: "issue_field_name" in: v))
+            or: [id notNil and: [(ForgeJson at: #("issue_field_id") in: v) =:= id]]
+        ]
+        )
+      ] value
+    ]
+
+  /// Sets it if the issue still has none. Answers why not, or nil.
+  set: name :: String -> Result(String | Nil, Exception) =>
+    #[owner, _] := (self.path split: "/") asArray
+    fields := (self.api ask: #get path: "/orgs/{owner}/issue-fields" body: "" token: self.token
+    ) match: [
+      Result ok: all -> all;
+      Result error: e ->
+        ^e kind =:= #argument_error
+          ifFalse: [Result error: e]
+          ifTrue: [
+            Result ok: "the priority is not set: GitHub shows this token no issue fields of {owner}. Only an organization has them, and the token needs the right to read them"
+          ]
+    ]
+    list := fields match: [
+      all :: List -> all;
+      _ -> ^self.api unreadable
+    ]
+    field := list
+      detect: [:f :: JsonValue | GitHubPriority isIt: (ForgeJson text: "name" in: f)]
+      ifNone: [^Result ok: "the priority is not set: {owner} has no issue field Priority"]
+    option := (ForgeJson listAt: #("options") in: field)
+      collect: [:o :: JsonValue | ForgeJson text: "name" in: o]
+      |> detect: [:o :: String | o lowercase =:= name lowercase]
+         ifNone: [
+           ^Result ok: "the priority is not set: the issue field Priority of {owner} has no {name}"
+         ]
+    id := ForgeJson at: #("id") in: field
+    // Asked right before the write, which would replace what a person has set.
+    has := (self valuesFor: id) match: [
+      Result ok: found -> found;
+      Result error: e -> ^self whyNot: e
+    ]
+    has isEmpty
+      ifFalse: [^Result ok: "the priority is not set: someone has set one just now, so it stays"]
+    body := Json generate: #{"issue_field_values" => #(#{"field_id" => id, "value" => option})}
+    (self.api ask: #post path: self values body: body token: self.token) match: [
+      Result ok: _ -> Result ok: nil;
+      Result error: e -> self whyNot: e
+    ]
+
+  whyNot: e :: Exception -> Result(String | Nil, Exception) =>
+    e kind =:= #argument_error
+      ifTrue: [Result ok: "the priority is not set: {e hint ifNil: [e message]}"]
+      ifFalse: [Result error: e]

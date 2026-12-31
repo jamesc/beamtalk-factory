@@ -59,6 +59,10 @@ A later stage waits for the merge request, and there Willow marks it as ready.
 
 1. **Start.** It notes in the journal that it is about to start, sends the plan as the flow's `goal` with a mark for the task, and notes the session's number. No length limit for `goal` is documented [1]. If GitLab
    refuses the text, the task needs you; Willow never cuts a plan.
+   - **The work item.** If the task is about one work item of this project, the start names it (`issue_id`), so GitLab links the session to it. This can't be added later. Willow knows a work item only if the project has an entry under
+     `issues`. For one elsewhere, or if the task names several, it is left out. A new session for a merge request that is there already names that too (`merge_request_id`).
+   - **If GitLab doesn't find it** (404), that comes before it makes a session. So Willow starts once more without it, and the history of the task says that the link is missing. After any other refusal Willow doesn't ask twice, as a
+     session may be there. By GitLab's source, a work item that the person of the key may not see is left out without a word, so Willow can't tell you then.
 2. **Wait.** It asks for the session's status about every 20 seconds [2]. GitLab's callbacks aren't meant for production yet [3].
 3. **Find the merge request** in the session's own list [2], and check that it is the task's ([Trust](#trust)).
 4. **Take the code.** It fetches the branch into the task's clone. The next stages run the checks, and the foreman looks at their results. The stage that waits for the merge request marks it as ready. The flow makes it a draft again with each push (trial).
@@ -136,7 +140,12 @@ commits, blame and `git log` show the author; the page of a commit shows both [2
 ## Trust
 
 **Who can influence the flow.** Willow puts into the goal only the approved plan, and later only findings of its own stages, of people who may write to the project, and of the bots you listed. But the flow
-also reads issues, comments and code itself, so anyone who can write there can try to give it orders. GitLab checks for that, but by default only logs it [14].
+also reads issues, comments and code itself, so anyone who can write there can try to give it orders. GitLab checks for that, but by default only logs it [14]. If the task has a work item,
+the goal says that only the approved plan counts, whatever the work item or a comment there asks for.
+
+**The work item and the merge request.** The goal names the work item and asks for one line in the merge request's text, by the same rules as for a merge request of Willow's own: `Closes #12`, or `Related to #12` with
+`close: false`. After a correction Willow asks for a title and a text that describe the whole change. These are requests to an agent, so the line can be missing, and Willow never edits that text. So it still closes the work item itself
+after the merge, and writes nothing if GitLab has closed it already.
 
 **What has to limit it, on GitLab.** `willow check` says what it can't see of this:
 
