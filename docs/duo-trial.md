@@ -31,6 +31,7 @@ Then the same with another option, or with none for the small task. Except for `
 | `--nothing`, `--impossible` | a task that is done already, or that can't be done | one session each | session, perhaps a merge request |
 | `--question` | a task where the agent has to ask you | one session | session, which waits: cancel it |
 | `--cancel` | the small task, which you cancel on its page | part of a session | session, perhaps a merge request |
+| `--work-item 12` | the small task, for work item 12 of the project. Look afterwards whether the page of the session and that of the work item name each other | one session, two rounds | as the small task |
 | `--second-session 35` | a new session for merge request 35, which the small task has made | one session | session, commits in it |
 | `--narrow` | the small task with a second, narrow key; see below | one session, two rounds | as the small task |
 | `--other` | the small task with the key of a project or a service account | one session, or nothing if it is refused | as the small task, or nothing |
