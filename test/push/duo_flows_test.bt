@@ -1,0 +1,251 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `DuoFlows` against a server that stands in for GitLab. The answers are as its documentation of
+/// December 2026 says.
+TestCase subclass: DuoFlowsTest
+
+  class project => "/projects/acme%2Fapp"
+
+  class start => "POST /ai/duo_workflows/workflows"
+
+  class resume => "POST /ai/duo_workflows/workflows/7001/resume"
+
+  class person => #{"id" => 41, "username" => "ann", "bot" => false}
+
+  pages: more =>
+    base := #{
+      "GET /user" => self class person,
+      "GET /personal_access_tokens/self" => #{"scopes" => #("api"), "expires_at" => "2099-01-01"},
+      "GET {self class project}" => #{"id" => 5, "default_branch" => "main"},
+      "GET {self class project}/members/all/41" => #{"access_level" => 30, "state" => "active"},
+      "GET {self class project}/repository/branches/main" => #{
+        "protected" => true,
+        "developers_can_push" => false,
+        "developers_can_merge" => false
+      },
+      self class start => {201, #{"id" => 7001, "status" => "created"}},
+      self class resume => {201, #{"id" => 7001}}
+    }
+    base merge: more
+
+  with: more do: question =>
+    GitLabServer
+      with: (self pages: more)
+      do: [:lab | question value: (lab duoIn: "acme/app" token: GitLabServer token)]
+
+  posts: seen to: target =>
+    seen select: [:s |
+      {method, place, _, _, _} := s
+      method =:= "POST" and: [place =:= "/gitlab/api/v4{target}"]
+    ]
+
+  testItStartsOneSession =>
+    {reply, seen} := self with: #{} do: [:duo | duo start: "Do it.\n[t-1]"]
+    self assert: {reply kind, reply number} equals: {#done, 7001}
+    #(asked) := self posts: seen to: "/ai/duo_workflows/workflows"
+    {_, _, _, body, headers} := asked
+    self
+      assert: (headers at: "private-token")
+      equals: GitLabServer token
+    self
+      assert: (Json parse: body) unwrap
+      equals: #{
+        "project_id" => "5",
+        "goal" => "Do it.\n[t-1]",
+        "workflow_definition" => "developer/v1",
+        "start_workflow" => true,
+        "allow_agent_to_request_user" => false,
+        "agent_privileges" => #(1, 2, 3, 4, 5)
+      }
+
+  /// What isn't sure must not look like "nothing began", and nothing is asked for twice.
+  testWhatComesOfAStart =>
+    #(
+      {{400, #{"error" => "goal is too long"}}, #refused},
+      {{403, #{"message" => "403 Forbidden"}}, #refused},
+      {{404, #{"message" => "404 Not found"}}, #refused},
+      {{422, #{"message" => "no"}}, #refused},
+      {{302, #{}, #(#("location", "http://127.0.0.1:1/x"))}, #refused},
+      {{429, #{"message" => "slow"}}, #later},
+      {{408, #{"message" => "timeout"}}, #unclear},
+      {{500, #{"message" => "oh"}}, #unclear},
+      {{502, "<html>"}, #unclear},
+      {{201, "<html>"}, #unclear},
+      {{201, #{}}, #unclear},
+      {{201, #{"id" => 0}}, #unclear},
+      {{201, #{"id" => "7001"}}, #unclear},
+      {{202, ""}, #unclear}
+    )
+      do: [:each |
+        {answer, kind} := each
+        {reply, seen} := self with: #{self class start => answer} do: [:duo | duo start: "x"]
+        self assert: {answer, reply kind, reply number} equals: {answer, kind, 0}
+        self deny: reply why isEmpty
+        self deny: (reply why includesSubstring: GitLabServer token)
+        self assert: (self posts: seen to: "/ai/duo_workflows/workflows") size equals: 1
+      ]
+
+  testWithoutTheProjectNothingIsStarted =>
+    #({{404, #{}}, #refused}, {{503, #{}}, #later}, {#{"id" => "5"}, #refused}) do: [:each |
+      {answer, kind} := each
+      {reply, seen} := self
+        with: #{"GET {self class project}" => answer}
+        do: [:duo | duo start: "x"]
+      self assert: reply kind equals: kind
+      self assert: (self posts: seen to: "/ai/duo_workflows/workflows") equals: #()
+    ]
+
+  testAMessageToASession =>
+    {reply, seen} := self with: #{} do: [:duo | duo tell: 7001 text: "Fix the test."]
+    self assert: {reply kind, reply number} equals: {#done, 7001}
+    #(asked) := self posts: seen to: "/ai/duo_workflows/workflows/7001/resume"
+    {_, _, _, body, _} := asked
+    self
+      assert: (Json parse: body) unwrap
+      equals: #{"human_approval" => false, "human_message" => "Fix the test."}
+    #({409, #busy}, {404, #refused}, {500, #unclear}) do: [:each |
+      {status, kind} := each
+      {no, _} := self
+        with: #{self class resume => {status, #{"message" => "no"}}}
+        do: [:duo | duo tell: 7001 text: "x"]
+      self assert: {no kind, no number} equals: {kind, 7001}
+    ]
+    long := "" padLeft: 2001 with: "x"
+    {tooLong, seen} := self with: #{} do: [:duo | duo tell: 7001 text: long]
+    self assert: tooLong kind equals: #refused
+    self assert: seen equals: #()
+
+  // --- How a session stands ---
+  link: kind to: path number: iid =>
+    #{"linkType" => kind, "mergeRequest" => #{"iid" => iid, "project" => #{"fullPath" => path}}}
+
+  node: more =>
+    #{
+      "status" => "IDLE",
+      "goal" => "Do it.",
+      "failureCategory" => nil,
+      "mergeRequestLinks" => #{"nodes" => #()}
+    } merge: more
+
+  look: nodes =>
+    answer := #{"data" => #{"duoWorkflowWorkflows" => #{"nodes" => nodes}}}
+    {found, _} := self with: #{"POST /graphql" => {200, answer}} do: [:duo | duo sessionAt: 7001]
+    self assertOk: found
+
+  testHowASessionStands =>
+    #(
+      {"CREATED", #working},
+      {"RUNNING", #working},
+      {"IDLE", #over},
+      {"FINISHED", #over},
+      {"FAILED", #failed},
+      {"STOPPED", #stopped},
+      {"INPUT_REQUIRED", #asks},
+      {"PLAN_APPROVAL_REQUIRED", #asks},
+      {"TOOL_CALL_APPROVAL_REQUIRED", #asks},
+      {"PAUSED", #strange},
+      {"SOMETHING_NEW", #strange}
+    )
+      do: [:each |
+        {status, stand} := each
+        found := self look: #(self node: #{"status" => status})
+        self assert: {status, found stand} equals: {status, stand}
+        self assert: {found number, found goal, found pulls} equals: {7001, "Do it.", #()}
+      ]
+    self assert: (self look: #()) equals: nil
+
+  testOnlyMergeRequestsThatTheSessionMade =>
+    links := #(
+      self link: "CREATED" to: "Acme/App" number: "35",
+      self link: "SOURCE" to: "acme/app" number: "3"
+    )
+    found := self look: #(self node: #{"mergeRequestLinks" => #{"nodes" => links}})
+    self assert: {found pulls, found hasForeign} equals: {#(35), false}
+    #(
+      self link: "CREATED" to: "acme/other" number: "35",
+      self link: "CREATED" to: "acme/app" number: "x",
+      #{"linkType" => "CREATED", "mergeRequest" => nil}
+    )
+      do: [:link |
+        other := self look: #(self node: #{"mergeRequestLinks" => #{"nodes" => #(link)}})
+        self assert: {other pulls, other hasForeign} equals: {#(), true}
+      ]
+
+  /// The field for the kind of failure is an experiment, so it may be gone one day.
+  testWithoutTheFieldOfTheExperiment =>
+    pages := #{
+      "POST /graphql" => [:request |
+        (request body includesSubstring: "failureCategory")
+          ifTrue: [#{"errors" => #(#{"message" => "Field doesn't exist"})}]
+          ifFalse: [
+            #{
+              "data" => #{
+                "duoWorkflowWorkflows" => #{"nodes" => #(self node: #{"status" => "FAILED"})}
+              }
+            }
+          ]
+      ]
+    }
+    {found, _} := self with: pages do: [:duo | duo sessionAt: 7001]
+    self assert: (self assertOk: found) stand equals: #failed
+
+  testAnAnswerThatCannotBeRead =>
+    #(
+      {200, "<html>"},
+      {500, #{}},
+      {200, #{"data" => #{"duoWorkflowWorkflows" => #{"nodes" => #(#{})}}}}
+    )
+      do: [:answer |
+        {found, _} := self with: #{"POST /graphql" => answer} do: [:duo | duo sessionAt: 7001]
+        self assert: found isError
+        self assert: found error kind equals: #resource_error
+      ]
+
+  // --- Before anything begins ---
+  accessWith: more =>
+    {found, seen} := self with: more do: [:duo | duo access]
+    self
+      assert: (seen allSatisfy: [:s |
+        {method, _, _, _, _} := s
+        method =:= "GET"
+      ]
+      )
+    self assertOk: found
+
+  testWhetherTheKeyIsFit =>
+    fine := self accessWith: #{}
+    self assert: {fine login, fine problem, fine danger, fine ends} equals: {"ann", nil, nil, ""}
+    bot := self accessWith: #{"GET /user" => (self class person at: "bot" put: true)}
+    self assert: (bot problem includesSubstring: "not the account of a person")
+    narrow := #{"scopes" => #("read_api"), "expires_at" => nil}
+    lacks := self accessWith: #{"GET /personal_access_tokens/self" => narrow}
+    self assert: (lacks problem includesSubstring: "'api'")
+    guest := #{"access_level" => 20, "state" => "active"}
+    weak := self accessWith: #{"GET {self class project}/members/all/41" => guest}
+    self assert: (weak problem includesSubstring: "Developer")
+
+  testWhetherTheDefaultBranchIsOutOfReach =>
+    #(
+      {#{"protected" => false}, "main is not protected"},
+      {#{"protected" => true, "developers_can_push" => true}, "a Developer may push to main"},
+      {
+        #{"protected" => true, "developers_can_push" => false, "developers_can_merge" => true},
+        "a Developer may merge into main"
+      },
+      {#{"protected" => true}, "a Developer may push to main"}
+    )
+      do: [:each |
+        {branch, danger} := each
+        found := self accessWith: #{"GET {self class project}/repository/branches/main" => branch}
+        self assert: found danger equals: danger
+      ]
+
+  testAKeyThatEndsSoon =>
+    ends := [:text |
+      said := #{"scopes" => #("api"), "expires_at" => text}
+      (self accessWith: #{"GET /personal_access_tokens/self" => said}) ends
+    ]
+    self assert: (ends value: "2026-01-02") equals: "2026-01-02"
+    self assert: (ends value: nil) equals: ""
+    self assert: (ends value: "soon") equals: ""
