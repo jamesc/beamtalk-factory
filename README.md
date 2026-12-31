@@ -2511,6 +2511,10 @@ push:
    only, or a fine-grained token, see below.
 5. **`willow check`** says whose key it is, whether that is a person, and whether they may ask in this project.
 
+With `personToken` instead of `requestReviewWith` the key is for all that GitLab does only for a person: these reviews, and later code that GitLab Duo writes. One key is then enough, also for
+several projects, and it may be the `token` of another one. If both are there, `requestReviewWith` asks for the reviews. `developerFlow: allow` is for that code. No stage can use it yet; `willow check` says
+already whether the key and the project are fit for it.
+
 - **What it does with it:** it asks GitLab whose key it is, and writes the comment `/request_review @GitLabDuo` on the task's merge request, once the pipeline of a commit has passed. The comment
   carries your name. For each commit it asks at most twice, and not while a review is under way or if one of the commit is there.
 - **Who pays:** GitLab [bills the review to the person who asks](https://docs.gitlab.com/user/duo_agent_platform/flows/foundational_flows/code_review/), so to you.

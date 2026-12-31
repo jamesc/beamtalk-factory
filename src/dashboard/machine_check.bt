@@ -527,6 +527,7 @@ typed Value subclass: MachineCheck
               ]
             }
           ) ++ (self askersOf: entry in: name at: (RepositoryName pathOf: r) forge: forge)
+            ++ (self flowsOf: entry in: name at: (RepositoryName pathOf: r) forge: forge)
             ++ (reviewers collect: [:who :: String |
               one := MachineItem
                 in: "push"
@@ -592,7 +593,7 @@ typed Value subclass: MachineCheck
   /// The variable that the review by `name` is asked for or looked up with.
   keyFor: name :: String by: entry :: PushPermission on: forge :: CodeForge -> String =>
     asks := entry requestReview =:= #allow and: [NamedReviews isBot: name for: entry on: forge]
-    asks ifTrue: [entry requestReviewWith ifNil: [entry token]] ifFalse: [entry token]
+    asks ifTrue: [entry askerKey ifNil: [entry token]] ifFalse: [entry token]
 
   /// The key that is only for asking for reviews, if there is one. Whether it is set is among the
   /// keys.
@@ -600,7 +601,9 @@ typed Value subclass: MachineCheck
       in: repository :: String
       at: path :: String
       forge: forge :: CodeForge -> List(Tuple(MachineItem, Block(MachineItem))) =>
-    variable := entry requestReviewWith match: [
+    // Without a key only for that, `personToken` has a line if something uses it.
+    (entry requestReviewWith isNil and: [entry requestReview =/= #allow]) ifTrue: [^#()]
+    variable := entry askerKey match: [
       name :: String -> name;
       _ -> ^#()
     ]
@@ -612,11 +615,17 @@ typed Value subclass: MachineCheck
     ]
     key := (SecretResolver resolve: variable) valueOr: ""
     key isEmpty ifTrue: [^#()]
-    #({item, [self asker: item variable: variable said: (forge accountOf: key in: path)]})
+    more := entry requestReviewWith isNil
+      ifTrue: ["Agents don't get this key"]
+      ifFalse: ["Willow writes nothing else with this key"]
+    #(
+      {item, [self asker: item variable: variable said: (forge accountOf: key in: path) more: more]}
+    )
 
   asker: item :: MachineItem
       variable: variable :: String
-      said: said :: Result(HostAccount, Exception) -> MachineItem =>
+      said: said :: Result(HostAccount, Exception)
+      more: more :: String -> MachineItem =>
     todo := "put the token of a person into {variable} who may ask for reviews there"
     said match: [
       Result ok: account -> [
@@ -630,7 +639,68 @@ typed Value subclass: MachineCheck
         who := account login isEmpty ifTrue: ["an account without a name"] ifFalse: [account login]
         kind := account isPerson ifTrue: ["a person"] ifFalse: ["not a person"]
         item withSays: "asks as {who}"
-          |> withDetail: "{who} is {kind}, and the reviews can be billed to that account. Willow writes nothing else with this key"
+          |> withDetail: "{who} is {kind}, and the reviews can be billed to that account. {more}"
+      ] value;
+      Result error: e ->
+        e kind =:= #argument_error
+          ifTrue: [
+            item missing: "can't be used"
+              |> withDetail: (e hint ifNil: [nil])
+              |> withTodo: todo
+              |> withVariable: variable
+              |> withRestarts: true
+          ]
+          ifFalse: [item unknown: "not known" because: (e hint ifNil: [nil])]
+    ]
+
+  /// GitLab Duo's flow, if it may write code there.
+  flowsOf: entry :: PushPermission
+      in: repository :: String
+      at: path :: String
+      forge: forge :: CodeForge -> List(Tuple(MachineItem, Block(MachineItem))) =>
+    entry developerFlow ifFalse: [^#()]
+    variable := entry flowKey
+    item := MachineItem in: "push" name: "{repository}, code by GitLab Duo" use: "with {variable}"
+    key := (SecretResolver resolve: variable) valueOr: ""
+    key isEmpty ifTrue: [
+      unset := item missing: "can't be started"
+        |> withDetail: "{variable} is not set"
+        |> withVariable: variable
+        |> withRestarts: true
+      ^#({unset, [unset]})
+    ]
+    (forge duoIn: path token: key) match: [
+      flows :: DuoFlows -> #({item, [self flow: item by: entry said: flows access]});
+      _ -> #()
+    ]
+
+  flow: item :: MachineItem
+      by: entry :: PushPermission
+      said: said :: Result(DuoAccess, Exception) -> MachineItem =>
+    variable := entry flowKey
+    todo := entry personToken isNil
+      ifTrue: ["add `personToken: <variable>` with the token of a person who is a Developer there"]
+      ifFalse: ["put the token of a person into {variable} who is a Developer there"]
+    said match: [
+      Result ok: access -> [
+        access problem isNil ifFalse: [
+          ^item missing: "can't be started"
+            |> withDetail: access problem
+            |> withTodo: todo
+            |> withVariable: variable
+            |> withRestarts: true
+        ]
+        access danger isNil ifFalse: [
+          ^item missing: "not safe"
+            |> withDetail: "{access danger}, and so may the flow"
+            |> withTodo: "under Settings, Repository, Protected branches, let only Maintainers push and merge"
+        ]
+        whose := entry personToken isNil
+          ifTrue: ["One key, of a person, for all"]
+          ifFalse: ["A key of a person beside `token`"]
+        ends := access ends isEmpty ifTrue: [""] ifFalse: [". The key ends on {access ends}"]
+        item withSays: "acts for {access login}"
+          |> withDetail: "{whose}. GitLab bills the flow to {access login}. Willow can't see whether Duo's flows are turned on there{ends}"
       ] value;
       Result error: e ->
         e kind =:= #argument_error
@@ -650,7 +720,7 @@ typed Value subclass: MachineCheck
       entry: entry :: PushPermission
       token: token :: String
       forge: forge :: CodeForge -> MachineItem =>
-    own := entry requestReviewWith
+    own := entry askerKey
     key := own isNil ifTrue: [token] ifFalse: [(SecretResolver resolve: own) valueOr: ""]
     key isEmpty ifTrue: [^item missing: "Willow can't ask for it" |> withDetail: "{own} is not set"]
     other := own isNil
