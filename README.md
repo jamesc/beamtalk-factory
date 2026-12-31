@@ -675,6 +675,7 @@ willow stop 1                       # pause it after its current stage; with --n
 willow back 1 build "the dates are wrong"   # a stuck or paused task: do this stage again
 willow retry 14 --without 12        # continue without task 12
 willow retry 14 --tokens 2M         # add 2 million tokens
+willow retry 14 --commit 1f0c5a77b2de   # take the commits of others in GitLab Duo's branch up to this one
 willow open 1                       # its page of the dashboard in the browser
 willow remove 1                     # delete a finished task and its files for good
 willow remove --over 7d             # and all that finished 7 days ago or earlier
@@ -3364,7 +3365,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/missions/M1/answer` | `{"question": 9, "answer": "again: keep the old flag"}` |
 | `POST /api/missions/M1/pause` | also `cancel`, and `resume`, which takes new limits: `{"tasks": 20, "tokens": 30000000}` |
 | `POST /api/tasks/<task>/cancel` | stops and closes it |
-| `POST /api/tasks/<task>/retry` | lets one that needs you continue; with `{"without": [12]}` it no longer waits for that task |
+| `POST /api/tasks/<task>/retry` | lets one that needs you continue; with `{"without": [12]}` it no longer waits for that task. `{"commit": "1f0c5a77b2de"}` takes the commits of others in GitLab Duo's branch up to that one |
 | `POST /api/tasks/<task>/seen` | `{}` takes one that failed off the inbox; `wasNew` in the answer says whether it was there |
 | `GET /api/finished?olderThan=604800` | the tasks and missions that have been over for so many seconds |
 | `GET /api/tasks/<task>/removal` | what deleting it would take away: `bytes`, `unpushed`, and `blocked` with why it can't be deleted now, or null; also for `missions/M1` |
