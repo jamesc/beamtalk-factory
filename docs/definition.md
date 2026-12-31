@@ -691,7 +691,7 @@ is done, and the stages after it check the code in the task's working copy, as t
 - **It gets the stage's prompt and the plan** that you approved last, whole, and nothing else. Without a yes at the last question it doesn't start. An answer in other words is no yes.
 - **Each session costs GitLab Credits,** billed to the person whose token it is. Willow can't see how much. It starts a second one only if you choose *Try again* after it has said that this starts one. That also holds if the service stopped while it asked, and if you
   send the task back while a session may still be running.
-- **After 45 minutes** the task needs you. *Try again* gives it 45 more. Willow can't cancel a session: do that on its page, which the task links.
+- **After 45 minutes** the task needs you. *Try again* gives it 45 more. Willow can't cancel a session: do that on its page, which the task links. If you cancel the task while GitLab still starts a session, Willow waits 2.5 seconds for its number. After that it cancels the task without it and says by which word to find the session.
 - **If GitLab Duo has a question,** the task asks you. It shows the last message of the session as text and links the session. Your answer goes to the session as it is, at most 2,000 characters, and counts as a round. You can also answer
   on GitLab and then choose *I have answered on GitLab*. If somebody has answered there already, Willow doesn't send yours, and the task's history says so. A plan or the use of a tool that GitLab Duo wants to have approved you approve on GitLab only. Willow asks
   GitLab for sessions that don't ask, so this should be rare.
