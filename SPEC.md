@@ -809,6 +809,7 @@ format of the journal stays. A task whose blueprint lacks it and whose worker is
   the plan as it is now, and that is compared.
 - *Whose plan.* The last line of a saved plan is a mark with the task's own UUID and a hash of the text above it (`ItemPlan`). Only a text that still has both is replaced. Anything else in the field stays, and the plan
   goes into a comment. A comment is the task's own only if the token's user has written it, too. Between the look and the write somebody could still save another plan: GitLab has no write that checks for that.
+  Two tries at the same moment could also still write two comments, as a comment can only be looked for before it is written.
 - *Untrusted text* is made harmless as for Linear, and `ForgeTerms safe:` puts a `\` before a line that GitLab would run as a command. Paths of the machine are replaced as well.
 - *Closing.* `PushOffer` writes `Closes group/project#58` instead of `Work item: …` if the task is about one work item alone and the entry doesn't say `close: false`.
 
