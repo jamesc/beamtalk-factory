@@ -238,6 +238,7 @@ if the change in Beamtalk was meant, else report it there; other pull requests w
 
 ```bash
 just test
+just test-part 2/4  # the second of four parts, as CI runs them on a machine each
 just check-cli      # the command in cli/, with its tests and against a real service
 just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
 just check-permissions    # tries to get past the permissions, with the real CLIs
