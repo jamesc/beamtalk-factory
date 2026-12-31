@@ -111,7 +111,7 @@ What isn't certain is a reason to ask, and so is something that doesn't end with
 
 ## To be looked at by a person
 
-The documentation doesn't say these.
+The documentation doesn't say these. `scripts/look_at_merge_settings.py` reads the answers with the token of the service. It writes nothing and never prints the token; its first lines say how to call it.
 
 1. Does `mergeStateStatus` say `BLOCKED` for a token whose account may bypass a ruleset? To see it: a ruleset that requires an approval, an account in its bypass list, an open pull request
    without approval, and `gh api graphql -f query='{repository(owner:"…",name:"…"){pullRequest(number:1){mergeStateStatus viewerCanMergeAsAdmin}}}'` with that account's token. If it says
