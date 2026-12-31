@@ -1,0 +1,129 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ItemJob — does one `WriteItem` in a process of its own, so that its task never waits for GitLab.
+/// It ends after its one answer.
+///
+/// The answer always says what came of it, also if GitLab refuses or can't be reached: the work
+/// goes on without it. Before it writes it looks at what is there. So after a restart, or an answer
+/// that got lost, doing it all again does nothing twice.
+///
+/// The token never gets into this actor's state or a message.
+typed Actor subclass: ItemJob
+
+  class reportOf: name :: String -> TrackerReport =>
+    TrackerReport tracker: "GitLab" issue: name
+
+  /// Answers `{#written, item, outputs}`: the whole name of the work item or nil, and the outputs
+  /// of a `TrackerReport`.
+  run: step :: ItemStep order: order :: WriteItem -> Tuple =>
+    waiter := self deferReply
+    {item, report} := self try: order by: step
+    waiter reply: {#written, item, (report maskedBy: step mask) outputs}
+    self stop
+    {#none}
+
+  try: order :: WriteItem by: step :: ItemStep -> Tuple(String | Nil, TrackerReport) =>
+    none := ItemJob reportOf: order item
+    named := order item isEmpty ifTrue: [nil] ifFalse: [order item]
+    token := (SecretResolver resolve: step permission token) match: [
+      Result ok: value -> value;
+      Result error: _ ->
+        ^{
+          named,
+          none without: "{self wordFor: order}, as {step permission token} is not set in the environment of the service"
+        }
+    ]
+    writer := step writerWith: token
+    waits := step waits
+    [true] whileTrue: [
+      done := [Result ok: (self do: order by: step with: writer)]
+        on: Error
+        do: [:e | Result error: e]
+      done match: [
+        Result ok: found -> ^found;
+        Result error: e -> [
+          said := (step clean: (e hint ifNil: [e message])) take: 500
+          (e kind =:= #resource_error and: [waits isNotEmpty])
+            ifFalse: [^{named, self failed: order by: e saying: said in: none}]
+          Timer sleep: waits first
+          waits := waits rest
+        ] value
+      ]
+    ]
+    {named, none}
+
+  wordFor: order :: WriteItem -> String =>
+    order what matchExhaustive: [
+      #create -> "no work item was created";
+      #plan -> "the plan was not saved"
+    ]
+
+  /// Without an answer nobody knows whether GitLab has done it.
+  failed: order :: WriteItem
+      by: e :: Exception
+      saying: why :: String
+      in: report :: TrackerReport -> TrackerReport =>
+    e kind =:= #resource_error ifFalse: [^report without: "{self wordFor: order}: {why}"]
+    what := order what matchExhaustive: [
+      #create -> "whether a work item was created";
+      #plan -> "whether the plan was saved"
+    ]
+    report unsure: "{what}: {why}"
+
+  do: order :: WriteItem
+      by: step :: ItemStep
+      with: writer :: GitLabItemWriter -> Tuple(String | Nil, TrackerReport) =>
+    order what matchExhaustive: [
+      #create -> self create: order by: step with: writer;
+      #plan -> self save: order by: step with: writer
+    ]
+
+  create: order :: WriteItem
+      by: step :: ItemStep
+      with: writer :: GitLabItemWriter -> Tuple(String | Nil, TrackerReport) =>
+    found := writer created
+    found isNil ifFalse: [^self took: found saying: "created the work item" with: writer]
+    same := self sameIn: order at: step
+    (same notNil and: [writer isOpen: same]) ifTrue: [
+      ^self took: same saying: "takes this work item, as it asks for the same" with: writer
+    ]
+    title := (step harmless: order title) trim
+    number := writer
+      create: (PullText
+        cut: (title isEmpty ifTrue: ["Task of Willow"] ifFalse: [title])
+        to: GitLabItemWriter titleLimit
+      )
+      text: (PullText closed: ((step harmless: order text) take: PlanComment limit))
+    self took: number saying: "created the work item" with: writer
+
+  took: number :: Integer
+      saying: line :: String
+      with: writer :: GitLabItemWriter -> Tuple(String | Nil, TrackerReport) =>
+    name := writer nameOf: number
+    {name, (ItemJob reportOf: name) withUrl: (writer urlOf: number) |> with: line}
+
+  /// The number of the work item of this project that an agent has named, or nil.
+  sameIn: order :: WriteItem at: step :: ItemStep -> Integer | Nil =>
+    text := order same ifNil: [^nil]
+    here := HostItem new: #{#host => step lab host, #path => step path}
+    found := HostItem in: text at: (#{} at: step lab host put: step lab url)
+      |> collect: [:i :: HostItem | i within: here]
+      |> select: [:i :: HostItem |
+        i isPull not and: [i repository lowercase =:= here repository lowercase]
+      ]
+    found size =:= 1 ifTrue: [found first number] ifFalse: [nil]
+
+  save: order :: WriteItem
+      by: step :: ItemStep
+      with: writer :: GitLabItemWriter -> Tuple(String | Nil, TrackerReport) =>
+    item := (HostItem named: order item) ifNil: [
+      ^{nil, (ItemJob reportOf: "") without: "the plan was not saved: the task has no work item"}
+    ]
+    report := (ItemJob reportOf: order item) withUrl: (writer urlOf: item number)
+    (writer isOpen: item number) ifFalse: [
+      ^{order item, report without: "the plan was not saved, as the work item is closed or gone"}
+    ]
+    plan := ItemPlan task: step task plan: order text decisions: order decisions
+    text := plan textBy: [:t :: String | step clean: t]
+    {order item, writer save: text to: item number report: report}
