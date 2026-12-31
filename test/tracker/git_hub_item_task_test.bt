@@ -1,0 +1,128 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks for which the service creates an issue on GitHub and saves the plan there, with a
+/// server that stands in for it: `look` says what is asked for, and `plan` needs a person's yes.
+GitHubServerCase subclass: GitHubItemTaskTest
+  field: book = nil
+  field: holder = nil
+
+  class variable => "FACTORY_TEST_HUB_TASK_KEY"
+
+  table => #factoryGitHubItemTaskSeen
+
+  setUp =>
+    System setEnv: self class variable value: self class token
+    self.book := HubItemBook spawn
+    self.holder := Holder spawn
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    self.holder stop
+    self.book stop
+    self
+
+  yaml =>
+    (TaskFixture factoryYaml replaceAll: "    name: app\n" with: "    name: shop\n")
+      ++ (FactoryTreeFixture lines: #(
+        "blueprint:", "  worker: foreman", "  start: \{to: look}", "  stages:", "    look:",
+        "      worker: helper", "      prompt: Look at it.", "      to:",
+        "        - \{stage: plan, when: It is clear., x-willow: \{result: clear}}",
+        "      x-willow: \{checkAs: task}", "    plan:", "      worker: helper",
+        "      prompt: Plan it.", "      to:",
+        "        - \{stage: code, when: It can be done., x-willow: \{result: ready}}",
+        "      x-willow: \{checkAs: plan, approvals: 1}", "    code:", "      worker: helper",
+        "      prompt: Do it.", "      to:",
+        "        - \{stage: end, when: It is done., x-willow: \{result: done}}",
+        "      x-willow: \{checkAs: text}"
+      )
+      )
+
+  answerTo: prompt =>
+    has := [:text | prompt includesSubstring: text]
+    (has value: "larger task: `look`") ifTrue: [
+      said := #{"verdict" => "clear", "task" => "Export the books as CSV.\nFor @ann."}
+      ^{#says, "Seen.\n```json\n{Json generate: said}\n```"}
+    ]
+    (has value: "larger task: `plan`") ifTrue: [
+      said := #{"verdict" => "ready", "files" => #{"change" => #(), "new" => #()}}
+      ^{#says, "Plan A, says @bob.\n```json\n{Json generate: said}\n```"}
+    ]
+    (has value: "larger task: `code`")
+      ifTrue: [^{#says, "Done.\n```json\n\{""verdict"": ""done""}\n```"}]
+    {#says, "\{""points"": [\{""what"": ""It"", ""holds"": ""yes""}], ""decision"": ""accept""}"}
+
+  tweak: s at: hub entry: entry =>
+    FactoryTreeFixture write: s root file: "factory.yaml" text: self yaml
+    TaskFixture write: "claude-code" in: s root; write: "stub" of: "helper" in: s root
+    s withForge: hub
+      |> withTrackerWaits: #(1)
+      |> withRegistry: (s registry register: "claude-code" class: RunStubBackend)
+      |> withPermissions: (s permissions withItems: #{"acme/shop" => entry})
+
+  with: entry do: question =>
+    self
+      with: (HubItemBook pagesOf: self.book)
+      ask: [:hub |
+        agents := #(#{#answers => [:p | self answerTo: p], #resumes => true, #repeats => true})
+        fx := TaskFixture
+          sessions: agents
+          tweak: [:s | self tweak: s at: hub entry: entry]
+          writer: nil
+        self.holder keep: fx
+        question value: fx loaded
+      ]
+
+  entry => ItemPermission new: #{#token => self class variable}
+
+  answer: fx of: id gate: gate =>
+    fx until: [
+      open := (fx statusOf: id) gate
+      open notNil and: [open name =:= gate]
+    ]
+    given := GateAnswer gate: gate answer: "yes" who: "ann" through: "a test"
+    fx dispatcher answer: id given: given opened: (fx statusOf: id) gate event
+
+  testATaskWithoutOneGetsAnIssueAndThePlan =>
+    self
+      with: (self entry withCreate: #ask)
+      do: [:fx |
+        id := fx start: "Books as CSV, please"
+        fx until: [(fx phaseOf: id) =:= #gate]
+        self
+          assert: (fx statusOf: id) gate prompt
+          equals: "The task has no issue. Create one in acme/shop, with the title ""Export the books as CSV.""?\n\nIts text:\n> Export the books as CSV.\n> For @ann."
+        self answer: fx of: id gate: ItemWrites gate
+        self answer: fx of: id gate: "approval"
+        fx awaitClosed: id
+        self assert: self.book writes equals: #("create", "comment")
+        events := fx journal events: id
+        written := events select: [:e | e kind =:= #ItemWritten]
+        self
+          assert: (written collect: [:e | ((e data at: "issue") at: "failed")])
+          equals: #(#(), #())
+        self
+          assert: (written first data at: "item")
+          equals: "github.com:acme/shop#36"
+        // Its own text is no stranger's, and its own plan is no comment to agents.
+        code := (fx director prompts select: [:p | p includesSubstring: "larger task: `code`"]
+        ) first
+        self assert: (code includesSubstring: "# The issue github.com:acme/shop#36")
+        self deny: (code includesSubstring: "is by willow")
+        self deny: (code includesSubstring: "> Plan A, says")
+        #(note) := self.book notes
+        all := "{(self.book items at: 36) at: "body"}{note at: "body"}"
+        self deny: (all matchesRegex: "(?s).*@[a-z].*")
+      ]
+
+  testWithoutTheLinesNothingIsWritten =>
+    self
+      with: (self entry withCreate: #off |> withPlan: false)
+      do: [:fx |
+        id := fx start: "Books as CSV, please"
+        self answer: fx of: id gate: "approval"
+        fx awaitClosed: id
+        self assert: self.book writes equals: #()
+      ]

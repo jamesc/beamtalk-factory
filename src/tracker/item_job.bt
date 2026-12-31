@@ -1,18 +1,28 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// ItemJob — does one `WriteItem` in a process of its own, so that its task never waits for GitLab.
-/// It ends after its one answer.
+/// ItemJob — does one `WriteItem` in a process of its own, so that its task never waits for the
+/// code host. It ends after its one answer.
 ///
-/// The answer always says what came of it, also if GitLab refuses or can't be reached: the work
+/// The answer always says what came of it, also if the host refuses or can't be reached: the work
 /// goes on without it. Before it writes it looks at what is there. So after a restart, or an answer
 /// that got lost, doing it all again does nothing twice.
 ///
 /// The token never gets into this actor's state or a message.
 typed Actor subclass: ItemJob
 
+  /// About the issue `name`, or "", of the repository that `order` is for.
+  class reportOf: name :: String for: order :: WriteItem -> TrackerReport =>
+    TrackerReport tracker: (self termsOf: order) title issue: name
+
+  /// About the issue with this whole name.
   class reportOf: name :: String -> TrackerReport =>
-    TrackerReport tracker: "GitLab" issue: name
+    item := HostItem named: name
+    terms := item isNil ifTrue: [ForgeTerms gitLab: ""] ifFalse: [item terms]
+    TrackerReport tracker: terms title issue: name
+
+  class termsOf: order :: WriteItem -> ForgeTerms =>
+    ForgeTerms forRepository: order project
 
   /// Answers `{#written, item, outputs}`: the whole name of the work item or nil, and the outputs
   /// of a `TrackerReport`.
@@ -24,7 +34,7 @@ typed Actor subclass: ItemJob
     {#none}
 
   try: order :: WriteItem by: step :: ItemStep -> Tuple(String | Nil, TrackerReport) =>
-    none := ItemJob reportOf: order item
+    none := ItemJob reportOf: order item for: order
     named := order item isEmpty ifTrue: [nil] ifFalse: [order item]
     token := (SecretResolver resolve: step permission token) match: [
       Result ok: value -> value;
@@ -55,28 +65,30 @@ typed Actor subclass: ItemJob
     {named, none}
 
   wordFor: order :: WriteItem -> String =>
+    word := (ItemJob termsOf: order) item
     order what matchExhaustive: [
-      #create -> "no work item was created";
+      #create -> "no {word} was created";
       #plan -> "the plan was not saved";
-      #close -> "the work item was not closed"
+      #close -> "the {word} was not closed"
     ]
 
-  /// Without an answer nobody knows whether GitLab has done it.
+  /// Without an answer nobody knows whether the host has done it.
   failed: order :: WriteItem
       by: e :: Exception
       saying: why :: String
       in: report :: TrackerReport -> TrackerReport =>
     e kind =:= #resource_error ifFalse: [^report without: "{self wordFor: order}: {why}"]
+    word := (ItemJob termsOf: order) item
     what := order what matchExhaustive: [
-      #create -> "whether a work item was created";
+      #create -> "whether {word =:= "issue" ifTrue: ["an"] ifFalse: ["a"]} {word} was created";
       #plan -> "whether the plan was saved";
-      #close -> "whether the work item was closed"
+      #close -> "whether the {word} was closed"
     ]
     report unsure: "{what}: {why}"
 
   do: order :: WriteItem
       by: step :: ItemStep
-      with: writer :: GitLabItemWriter -> Tuple(String | Nil, TrackerReport) =>
+      with: writer :: ItemWriter -> Tuple(String | Nil, TrackerReport) =>
     order what matchExhaustive: [
       #create -> self create: order by: step with: writer;
       #plan -> self save: order by: step with: writer;
@@ -85,33 +97,35 @@ typed Actor subclass: ItemJob
 
   create: order :: WriteItem
       by: step :: ItemStep
-      with: writer :: GitLabItemWriter -> Tuple(String | Nil, TrackerReport) =>
+      with: writer :: ItemWriter -> Tuple(String | Nil, TrackerReport) =>
+    word := (ItemJob termsOf: order) item
     found := writer created
-    found isNil ifFalse: [^self took: found saying: "created the work item" with: writer]
+    found isNil ifFalse: [^self took: found saying: "created the {word}" with: writer for: order]
     same := self sameIn: order at: step
-    (same notNil and: [writer isOpen: same]) ifTrue: [
-      ^self took: same saying: "takes this work item, as it asks for the same" with: writer
+    (same notNil and: [writer mayTake: same]) ifTrue: [
+      ^self took: same saying: "takes this {word}, as it asks for the same" with: writer for: order
     ]
     title := (step harmless: order title) trim
     number := writer
       create: (PullText
         cut: (title isEmpty ifTrue: ["Task of Willow"] ifFalse: [title])
-        to: GitLabItemWriter titleLimit
+        to: ItemPlan titleLimit
       )
       text: (PullText closed: ((step harmless: order text) take: PlanComment limit))
-    self took: number saying: "created the work item" with: writer
+    self took: number saying: "created the {word}" with: writer for: order
 
   took: number :: Integer
       saying: line :: String
-      with: writer :: GitLabItemWriter -> Tuple(String | Nil, TrackerReport) =>
+      with: writer :: ItemWriter
+      for: order :: WriteItem -> Tuple(String | Nil, TrackerReport) =>
     name := writer nameOf: number
-    {name, (ItemJob reportOf: name) withUrl: (writer urlOf: number) |> with: line}
+    {name, (ItemJob reportOf: name for: order) withUrl: (writer urlOf: number) |> with: line}
 
   /// The number of the work item of this project that an agent has named, or nil.
   sameIn: order :: WriteItem at: step :: ItemStep -> Integer | Nil =>
     text := order same ifNil: [^nil]
     here := HostItem new: #{#host => step lab host, #path => step path}
-    found := HostItem in: text at: (#{} at: step lab host put: step lab url)
+    found := HostItem in: text at: (#{} at: step lab host put: step address)
       |> collect: [:i :: HostItem | i within: here]
       |> select: [:i :: HostItem |
         i isPull not and: [i repository lowercase =:= here repository lowercase]
@@ -120,25 +134,33 @@ typed Actor subclass: ItemJob
 
   save: order :: WriteItem
       by: step :: ItemStep
-      with: writer :: GitLabItemWriter -> Tuple(String | Nil, TrackerReport) =>
+      with: writer :: ItemWriter -> Tuple(String | Nil, TrackerReport) =>
     item := (HostItem named: order item) ifNil: [
-      ^{nil, (ItemJob reportOf: "") without: "the plan was not saved: the task has no work item"}
+      ^{
+        nil,
+        (ItemJob reportOf: "" for: order)
+          without: "the plan was not saved: the task has no {(ItemJob termsOf: order) item}"
+      }
     ]
-    report := (ItemJob reportOf: order item) withUrl: (writer urlOf: item number)
+    report := (ItemJob reportOf: order item for: order) withUrl: (writer urlOf: item number)
     (writer isOpen: item number) ifFalse: [
-      ^{order item, report without: "the plan was not saved, as the work item is closed or gone"}
+      ^{
+        order item,
+        report without: "the plan was not saved, as the {(ItemJob termsOf: order) item} is closed or gone"
+      }
     ]
     plan := ItemPlan task: step task plan: order text decisions: order decisions
-    text := plan textBy: [:t :: String | step clean: t]
+    text := plan textBy: [:t :: String | step clean: t] on: step terms
     {order item, writer save: text to: item number report: report}
 
   close: order :: WriteItem
       by: step :: ItemStep
-      with: writer :: GitLabItemWriter -> Tuple(String | Nil, TrackerReport) =>
-    {HostItem named: order item, step close} match: [
-      {item :: HostItem, close :: ItemClose} -> [
-        report := (ItemJob reportOf: order item) withUrl: (writer urlOf: item number)
+      with: writer :: ItemWriter -> Tuple(String | Nil, TrackerReport) =>
+    // GitHub closes the issue itself, by the text of the pull request.
+    {HostItem named: order item, step close, writer} match: [
+      {item :: HostItem, close :: ItemClose, writer :: GitLabItemWriter} -> [
+        report := (ItemJob reportOf: order item for: order) withUrl: (writer urlOf: item number)
         {order item, close close: item number with: writer report: report}
       ] value;
-      _ -> {nil, (ItemJob reportOf: "") without: (self wordFor: order)}
+      _ -> {nil, (ItemJob reportOf: "" for: order) without: (self wordFor: order)}
     ]

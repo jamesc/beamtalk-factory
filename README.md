@@ -2638,12 +2638,15 @@ issues:
   acme/shop: {}                  # with the token of the same repository under `push`
   acme/web:
     token: GITHUB_ISSUES_TOKEN   # the variable with a token for this
+    create: ask                  # for a task without one: true (create one), ask (ask me first) or false
+    plan: true                   # save the plan there once I have approved it
     close: false                 # optional: the merge leaves the issue open
 ```
 
-The file is read when the service starts, so restart the service after a change. `willow check` says whether the token can read there.
+Without them, `create` and `plan` are `false` here, unlike on GitLab, since anybody can read an issue of a public repository, and `close` is `true`. The file is read when the
+service starts, so restart the service after a change. `willow check` says whether the token can read there. Whether it may write, GitHub doesn't tell.
 
-- **The token** of `push` is enough if it may also read issues. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
+- **The token** of `push` is enough if it may also read issues. With `create` or `plan` it needs write access to `Issues`. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
   repository: only then does GitHub tell who else is.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Anybody can write in a public repository**, so comments count only if their author may write to it. Others are left out, as are those of bots that `bots` of the
@@ -2652,6 +2655,8 @@ The file is read when the service starts, so restart the service after a change.
 - **The status** is GitHub's own, such as *In progress*, if the repository has that, or else *open* or *closed*.
 - **The merge closes the issue:** a new pull request says `Closes acme/shop#123`, if the task is about one issue alone and Willow could read it. You see the line before the push. GitHub does it when the
   pull request goes to the default branch. With `close: false` it says `Issue: acme/shop#123`.
+- **No other issue** is closed by the title or the text that an agent writes for a pull request: words such as `Fixes #7` get a character without width there. In a commit message they stay,
+  and GitHub closes the issue once that commit is on the default branch. So look at the messages before you allow the push.
 - **Pull requests** count in one row with issues on GitHub. So `#35` can be one too, and Willow sees that when it reads it. An agent then gets its text, its reviews and its open threads, and a clone
   of the repository has its commits.
 - **It is read again** before each stage and each try. The full log keeps what the agents got.
@@ -2660,7 +2665,16 @@ The file is read when the service starts, so restart the service after a change.
 - **If GitHub refuses** to show the issue, the task needs you: correct the cause and try again.
 - **A definition without stages** gets no issues.
 
-Willow only reads issues on GitHub so far. It creates none, writes no comment and changes no status or label. None of this has been tried with the real GitHub yet.
+**What Willow writes to issues**, if you let it:
+
+- **An issue for a task that has none**, by [the same rules as on GitLab](#what-willow-writes-to-work-items): once the first stage is done, and only one, also after a restart or a lost answer.
+  If an agent names an open issue that asks for the same, the task takes that one, but only if somebody who may write to the repository has opened it. With `create: ask` you see the title and the whole text first.
+- **The plan**, once you have approved it, as a comment. If you approve another plan of the task later, Willow changes that comment. One that somebody has changed stays, and there is a new one.
+- **Nobody is notified by what agents write:** a name such as `@ann` gets a character without width in it, and so do words like `Duplicate of #7`, by which GitHub would mark a duplicate. This holds for
+  pull requests and answers in reviews too. Keys that the service knows and paths of its machine are taken out of issues and plans.
+- **If GitHub refuses or can't be reached**, the task goes on without, and its page says what is missing.
+
+Willow changes no status, label or assignee on GitHub yet. None of this has been tried with the real GitHub yet.
 
 #### A task about a work item on GitLab
 
@@ -2709,7 +2723,7 @@ whether the token can read and write there.
 ##### What Willow writes to work items
 
 - **A work item for a task that has none.** If you start a task with text alone, Willow creates a work item once the first stage is done and the task has more work to do.
-  Title and description are what that stage says is asked for, or else your text. If the stage names an open work item of the project that asks for the same, the task takes that one.
+  Title and description are what that stage says is asked for, or else your text; with `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
   From then on the task is about it. A task gets no work item if its text names one, a merge request or a Linear issue, if it ends with its first stage, or if an automation or a mission started it.
 - **Only one**, also after a restart or if GitLab's answer got lost: the description has a mark that isn't shown, and Willow looks for it before it creates one.
 - **The plan**, once you have approved it, with what you said about it. Only a stage whose result is a plan counts (`checkAs: plan`), with an approval on it or on the stage around it.
