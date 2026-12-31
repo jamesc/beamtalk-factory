@@ -226,6 +226,9 @@ typed Server subclass: Task
   /// The mark of the session after which a person wants another one, having been told that it
   /// costs, or "".
   state: duoAgreed :: String = ""
+  /// Whether records were lost since the stage was last asked for one, so that nobody knows whether
+  /// they had a session.
+  state: duoMayBeLost :: Boolean = false
   state: duoSince :: Integer = 0
   state: duoFailures :: Integer = 0
 
@@ -606,13 +609,17 @@ typed Server subclass: Task
     (self isHeldFor: #stop) ifTrue: [^self goOnFromStop: waiter by: asker]
     asker isNil ifFalse: [self.retries := self.retries add: asker]
     self let: waiter wait: #retry
+    // Who sends the task back from there has not said that.
+    agreed := (self isHeldFor: #duo) ifTrue: [self duoLastMark] ifFalse: [""]
     self letGoOn
+    self.duoAgreed := agreed
+    nil
 
   /// What a person has looked at no longer holds it.
   letGoOn -> Nil =>
     self.retriesSignIn := self isHeldFor: #signIn
     self.modelSeen := false
-    self.duoAgreed := (self isHeldFor: #duo) ifTrue: [self duoLastMark] ifFalse: [""]
+    self.duoAgreed := ""
     self unhold
     self.allowed := true
     self.goAhead := true
@@ -2009,6 +2016,7 @@ typed Server subclass: Task
   /// over, or is being cancelled, has no work that could be done twice.
   holdIfRecordsAreLost: lost :: Boolean -> Nil =>
     path := Journal pathIn: self.settings journalDir task: self.taskId
+    lost ifTrue: [self.duoMayBeLost := true]
     (lost and: [(self.position isClosed or: [self.cancelling]) not]) ifTrue: [
       self journalWorks
       self
@@ -2039,15 +2047,12 @@ typed Server subclass: Task
       self.position lastEventId =:= 0 ifTrue: [^self over]
       // It may be merged at this moment. What came of it is written down first.
       (self isMergeOrdered or: [self looksForMerge or: [self isDuoStarting]]) ifTrue: [^nil]
-      self lastMergeLook =:= #unknown ifTrue: [
-        ^self
-          write: (JournalEvent taskCancelledBy: self.canceller unsureOf: (self pullUrls join: ", "))
-      ]
       // One that was only noted, or refused, has not begun.
       rounds := self duoRounds reject: [:r :: DuoRound | r mark =:= self duoMark]
-      rounds isEmpty
-        ifFalse: [^self write: (JournalEvent taskCancelledBy: self.canceller during: rounds)]
-      ^self write: (JournalEvent taskCancelledBy: self.canceller)
+      known := self lastMergeLook =:= #unknown
+        ifTrue: [JournalEvent taskCancelledBy: self.canceller unsureOf: (self pullUrls join: ", ")]
+        ifFalse: [JournalEvent taskCancelledBy: self.canceller]
+      ^self write: (JournalEvent cancelled: known during: rounds ++ self lostDuoRounds)
     ]
     (self isWorking or: [self.pullCall notNil]) ifTrue: [^nil]
     // Nothing is decided until then; `lookAtCode` comes back here.
@@ -2794,8 +2799,23 @@ typed Server subclass: Task
     ]
 
   duoLastMark -> String =>
-    rounds := self duoRounds
+    rounds := self duoRounds ++ self lostDuoRounds
     rounds isEmpty ifTrue: [""] ifFalse: [rounds last mark]
+
+  /// One of which the lost records may have told, for a task in which GitLab Duo writes code. The
+  /// beginning of its mark is known.
+  lostDuoRounds -> List(DuoRound) =>
+    isLost := (self hasField: #duoMayBeLost) ifTrue: [self.duoMayBeLost] ifFalse: [false]
+    walk := self blueprintWalk
+    (isLost and: [walk notNil]) ifFalse: [^#()]
+    steps := walk workers collect: [:w :: String | self duoStepOf: w]
+    pages := steps flatMap: [:each |
+      each match: [
+        Result ok: step -> #(step page);
+        _ -> #()
+      ]
+    ]
+    pages collect: [:page | DuoRound new: #{#mark => "willow-{self.taskId}", #page => "{page}"}]
 
   // An earlier build had no such slots.
   duoMark -> String =>
@@ -2841,11 +2861,13 @@ typed Server subclass: Task
 
   /// The stage has none in this visit. If it was left before, the one of that time may still run.
   askDuoAgainBy: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
-    left := walk duoLeft
+    // One that was refused has never begun.
+    left := (walk duoLeft reject: [:r :: DuoRound | r isSeen or: [r mark =:= self duoMark]])
+      ++ self lostDuoRounds
     (left isEmpty or: [self takeDuoYes]) ifTrue: [^self askDuoBy: step in: walk]
     pages := (left collect: [:r :: DuoRound | r shown]) join: ", "
     self
-      offerDuo: "the task has gone back, and GitLab Duo may still be at work on it from before: {pages}"
+      offerDuo: "GitLab Duo may still be at work on this task from before: {pages}"
       action: "look there, and cancel what still runs. Then try again, which starts a new session and costs credits, or cancel the task"
 
   askDuoBy: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
@@ -2872,6 +2894,7 @@ typed Server subclass: Task
     why isNil
       ifFalse: [^self holdFor: why action: "cancel the task and start one with a shorter plan"]
     self.duoMark := mark
+    self.duoMayBeLost := false
     self takeDuoRetry
     self write: (JournalEvent duoAsked: walk stageName mark: mark page: step page)
 
