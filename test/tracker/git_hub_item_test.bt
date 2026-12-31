@@ -1,0 +1,288 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Issues that the service reads, from a server that stands in for GitHub. `ann` may write to the
+/// repository, `tess` may only edit issues, and `eve` is a stranger.
+GitHubServerCase subclass: GitHubItemTest
+
+  class variable => "FACTORY_TEST_HUB_ITEM_KEY"
+
+  table => #factoryGitHubItemSeen
+
+  setUp =>
+    System setEnv: self class variable value: self class token
+    self
+
+  user: name => #{"login" => name, "type" => "User"}
+
+  issue =>
+    #{
+      "number" => 12,
+      "state" => "open",
+      "title" => "Export as CSV",
+      "body" => "The list of books as CSV.",
+      "user" => self user: "ann",
+      "comments" => 0,
+      "labels" => #(#{"name" => "bug"}, #{"name" => "size: S"})
+    }
+
+  comment: text by: name as: association =>
+    #{
+      "user" => (self user: name),
+      "body" => text,
+      "author_association" => association,
+      "created_at" => "2026-05-01T10:00:00Z"
+    }
+
+  /// The answer about who has edited the description, and who has changed the title.
+  editedBy: editors renamedBy: actors =>
+    list := [:names :key |
+      names collect: [:n | #{} at: key put: #{"login" => n, "__typename" => "User"}]
+    ]
+    found := #{
+      "userContentEdits" => #{
+        "nodes" => (list value: editors value: "editor"),
+        "pageInfo" => #{"hasNextPage" => false}
+      },
+      "timelineItems" => #{
+        "nodes" => (list value: actors value: "actor"),
+        "pageInfo" => #{"hasPreviousPage" => false}
+      }
+    }
+    #{"data" => #{"repository" => #{"found" => found}}}
+
+  pages: more =>
+    #{
+      "GET /repos/acme/shop/issues/12" => self issue,
+      "GET /repos/acme/shop/issues/12/comments?per_page=100&page=1" => #(),
+      "GET /repos/acme/shop/collaborators/ann/permission" => #{"permission" => "write"},
+      "GET /repos/acme/shop/collaborators/tess/permission" => #{"permission" => "read"},
+      "GET /repos/acme/shop/collaborators/eve/permission" => #{"permission" => "read"},
+      "POST /graphql" => (self editedBy: #("ann") renamedBy: #())
+    }
+      |> merge: more
+
+  /// `{result, what GitHub was asked}`.
+  ask: name bots: bots pages: more =>
+    self
+      with: (self pages: more)
+      ask: [:hub |
+        permissions := AgentPermissions new: #{
+          #items => #{
+            "acme/shop" => (ItemPermission new: #{
+              #token => self class variable,
+              #create => #off,
+              #plan => false
+            }
+            )
+          },
+          #pushes => #{"acme/shop" => (PushPermission new: #{#token => "OTHER", #bots => bots})}
+        }
+        source := ItemSource new: #{
+          #permissions => permissions,
+          #forges => (CodeForges with: hub permissions: permissions),
+          #root => "/tmp"
+        }
+        source textOf: name
+      ]
+
+  read: more =>
+    {found, _} := self ask: "github.com:acme/shop#12" bots: #() pages: more
+    found unwrap
+
+  said: comments =>
+    #{
+      "GET /repos/acme/shop/issues/12" => (self issue at: "comments" put: comments size),
+      "GET /repos/acme/shop/issues/12/comments?per_page=100&page=1" => comments
+    }
+
+  testItsTextAndTheCommentsOfThoseWhoMayWrite =>
+    pages := self said: #(
+      self comment: "With a header" by: "ann" as: "MEMBER",
+      self comment: "Buy pills" by: "eve" as: "NONE",
+      self comment: "Mine too" by: "tess" as: "COLLABORATOR"
+    )
+    {found, seen} := self ask: "github.com:acme/shop#12" bots: #() pages: pages
+    text := found unwrap
+    self assert: text key equals: "github.com:acme/shop#12"
+    self assert: text url equals: "https://github.com/acme/shop/issues/12"
+    self assert: text title equals: "Export as CSV"
+    self assert: {text status, text isClosed} equals: {"open", false}
+    self assert: text labels equals: #("bug", "size: S")
+    self assert: text isIndented
+    self
+      assert: (text comments collect: [:c :: IssueComment | {c author, c text}])
+      equals: #({"ann", "With a header"})
+    self
+      assert: text warning
+      equals: ""
+    self assert: (text leftOut startsWith: "Comments that are left out: 2. They are by people")
+    self deny: (text view includesSubstring: "pills")
+    // It only reads: GraphQL is asked by POST too.
+    seen do: [:each |
+      {what, _, body} := each
+      isRead := (what startsWith: "GET ")
+        or: [what =:= "POST /graphql" and: [(body includesSubstring: "mutation") not]]
+      self assert: {what, isRead} equals: {what, true}
+    ]
+
+  testItsOwnStatus =>
+    issue := self issue at: "status" put: #{"id" => 4, "name" => "In progress"}
+    text := self read: #{"GET /repos/acme/shop/issues/12" => issue}
+    self assert: text status equals: "In progress"
+
+  testATextOfAStrangerIsMarked =>
+    issue := self issue at: "user" put: (self user: "eve")
+    text := self read: #{"GET /repos/acme/shop/issues/12" => issue}
+    self assert: (text warning includesSubstring: "is by eve, who may not write to the repository")
+    self assert: (text warning includesSubstring: IssueText anybody)
+
+  /// The account is gone, and GitHub names nobody.
+  testATextOfNobodyIsMarked =>
+    issue := self issue removeKey: "user"
+    text := self read: #{"GET /repos/acme/shop/issues/12" => issue}
+    self assert: (text warning includesSubstring: "is by somebody, ")
+
+  /// Its author may write, but somebody else has changed it since.
+  testATextThatSomebodyElseHasChangedIsMarked =>
+    #(self editedBy: #("tess", "ann") renamedBy: #(), self editedBy: #("ann") renamedBy: #("tess"))
+      do: [:answer |
+        text := self read: #{"POST /graphql" => answer}
+        self assert: (text warning includesSubstring: "is by tess, ")
+      ]
+
+  testWhereItIsNotKnownWhoChangedIt =>
+    refused := #{"errors" => #(#{"message" => "No"})}
+    text := self read: #{"POST /graphql" => refused}
+    self assert: (text warning startsWith: "It could not be seen whether somebody")
+    self assert: text title equals: "Export as CSV"
+
+  testABotCountsOnlyIfTheOperatorListsIt =>
+    bot := #{"login" => "helper[bot]", "type" => "Bot"}
+    pages := self said: #((self comment: "From a bot" by: "x" as: "NONE") at: "user" put: bot)
+    self assert: (self read: pages) comments equals: #()
+    {found, _} := self ask: "github.com:acme/shop#12" bots: #("helper[bot]") pages: pages
+    self assert: found unwrap comments size equals: 1
+
+  /// Only 20 people are asked about.
+  testStrangersCrowdNobodyOut =>
+    crowd := (1 to: 30) asList collect: [:n | self comment: "Me too" by: "a-stranger{n}" as: "NONE"]
+    first := self comment: "With a header" by: "bob" as: "MEMBER"
+    pages := (self said: #(first) ++ crowd)
+      at: "GET /repos/acme/shop/collaborators/bob/permission"
+      put: #{"permission" => "admin"}
+    text := self read: pages
+    self assert: (text comments collect: [:c :: IssueComment | c author]) equals: #("bob")
+    self assert: (text leftOut includesSubstring: "whose role was not looked up")
+
+  /// The last 5 pages, and one more if somebody has written meanwhile.
+  testOfManyCommentsTheNewest =>
+    full := (1 to: 100) asList collect: [:n | self comment: "{n}" by: "ann" as: "OWNER"]
+    at := "GET /repos/acme/shop/issues/12"
+    pages := #{
+      "{at}" => (self issue at: "comments" put: 700),
+      "{at}/comments?per_page=100&page=8" => #(self comment: "Just now" by: "ann" as: "OWNER")
+    }
+    (3 to: 7) do: [:n | pages := pages merge: #{"{at}/comments?per_page=100&page={n}" => full}]
+    text := self read: pages
+    self assert: {text comments size, text isPartial} equals: {501, true}
+    self assert: text comments last text equals: "Just now"
+
+  testOneThatIsNotThere =>
+    #(404, 410) do: [:status |
+      gone := {status, #(), #{"message" => "Gone"}}
+      {found, _} := self
+        ask: "github.com:acme/shop#12"
+        bots: #()
+        pages: #{"GET /repos/acme/shop/issues/12" => gone}
+      self
+        assert: found error kind
+        equals: #argument_error
+      self
+        assert: found error hint
+        equals: "GitHub has no issue acme/shop#12 that this key can read"
+    ]
+
+  /// GitHub names another address for one that was moved, which could be anywhere.
+  testTheTokenFollowsNoOtherAddress =>
+    moved := {301, #(#("location", "http://127.0.0.1:1/elsewhere")), #{"message" => "Moved"}}
+    {found, seen} := self
+      ask: "github.com:acme/shop#12"
+      bots: #()
+      pages: #{"GET /repos/acme/shop/issues/12" => moved}
+    self assert: (found error hint includesSubstring: "to which the token isn't sent")
+    self assert: seen size equals: 1
+
+  testWithoutAnEntryNothingIsAsked =>
+    {found, seen} := self ask: "github.com:acme/other#12" bots: #() pages: #{}
+    self assert: (found error hint includesSubstring: "read issues of acme/other. Add the line")
+    self assert: seen equals: #()
+
+  /// The number says only that it is one of the two.
+  testAPullRequest =>
+    repo := #{"full_name" => "acme/shop"}
+    pull := #{
+      "number" => 12,
+      "state" => "open",
+      "title" => "Adds the header",
+      "body" => "As asked.",
+      "user" => self user: "ann",
+      "head" => #{"sha" => "c1", "ref" => "header", "repo" => repo},
+      "base" => #{"ref" => "main", "repo" => repo}
+    }
+    none := #{"nodes" => #(), "pageInfo" => #{"hasNextPage" => false}}
+    talk := #{"headRefOid" => "c1", "reviewThreads" => none, "reviews" => none}
+    pages := #{
+      "GET /repos/acme/shop/issues/12" => (self issue at: "pull_request" put: #{"url" => "x"}),
+      "GET /repos/acme/shop/pulls/12" => pull,
+      "GET /repos/acme/shop/pulls/12/files?per_page=100&page=1" => #(),
+      "POST /graphql" => #{"data" => #{"repository" => #{"pullRequest" => talk}}}
+    }
+    #("github.com:acme/shop#12", "github.com:acme/shop!12") do: [:name |
+      {found, _} := self ask: name bots: #() pages: pages
+      text := found unwrap
+      self assert: {text key, text title} equals: {name, "Adds the header"}
+      self assert: text url equals: "https://github.com/acme/shop/pull/12"
+      known := KnownIssue new: #{#key => name, #url => text url}
+      self assert: known ownName equals: "github.com:acme/shop!12"
+    ]
+
+  /// A page can be too large to be read at once. Then it is read in parts.
+  testLongCommentsHideNoOthers =>
+    long := self comment: ("x" repeat: GitLabWriters mostBytes) by: "eve" as: "NONE"
+    ours := self comment: "Without a header" by: "ann" as: "OWNER"
+    at := "GET /repos/acme/shop/issues/12"
+    pages := #{
+      "{at}" => (self issue at: "comments" put: 11),
+      "{at}/comments?per_page=100&page=1" => #(long, ours),
+      "{at}/comments?per_page=10&page=1" => #(long),
+      "{at}/comments?per_page=10&page=2" => #(ours)
+    }
+    text := self read: pages
+    self
+      assert: (text comments collect: [:c :: IssueComment | c text])
+      equals: #("Without a header")
+    self assert: (text leftOut startsWith: "Some comments could not be read")
+    self deny: text isPartial
+
+  /// One was deleted between two pages, so another one could have been missed.
+  testFewerCommentsThanThereShouldBe =>
+    pages := self said: #(self comment: "One" by: "ann" as: "OWNER")
+    issue := self issue at: "comments" put: 2
+    text := self read: (pages at: "GET /repos/acme/shop/issues/12" put: issue)
+    self assert: text comments size equals: 1
+    self assert: (text leftOut startsWith: "Some comments could not be read")
+
+  testAllPartsOfALongPageAreRead =>
+    long := self comment: ("x" repeat: GitLabWriters mostBytes) by: "eve" as: "NONE"
+    ten := (1 to: 10) asList collect: [:n | self comment: "{n}" by: "ann" as: "OWNER"]
+    at := "GET /repos/acme/shop/issues/12"
+    pages := #{
+      "{at}" => (self issue at: "comments" put: 11),
+      "{at}/comments?per_page=100&page=1" => #(long),
+      "{at}/comments?per_page=10&page=1" => ten,
+      "{at}/comments?per_page=10&page=2" => #(self comment: "Last" by: "ann" as: "OWNER")
+    }
+    text := self read: pages
+    self assert: {text comments size, text leftOut} equals: {11, ""}
+    self assert: text comments last text equals: "Last"
