@@ -188,7 +188,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   check("so do links, and the way back", page.url().startsWith(url), page.url());
 
   // All that the agent did, on a page of its own that follows it.
-  await page.click("text='Open the session of foreman'");
+  await page.click("text=The foreman's session");
   await page.waitForSelector("[data-phx-main].phx-connected");
   await page.waitForSelector("#log li");
   const first = await now(page);
@@ -215,7 +215,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   check("it fits a phone", wide <= 0, `${wide} px too wide`);
   await stay(small, "a phone");
   await picture(small, "phone");
-  await small.click("text='Open the session of foreman'");
+  await small.click("text=The foreman's session");
   await small.waitForSelector("[data-phx-main].phx-connected");
   const broad = await small.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   check("so does the session of the agent", broad <= 0, `${broad} px too wide`);

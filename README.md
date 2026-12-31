@@ -777,7 +777,7 @@ line with the stage and the agent begins the next part. When a stage has ended, 
 ### What is kept of an agent's work
 
 For each try of a stage the service writes down what its agent did, the *session*, in the same form for Claude Code and Codex, also if it works in a container.
-Each session has a page. To open it, click a stage in the bar, *Open the session of …* on the page of the task (also below a result in *What happened*),
+Each session has a page. To open it, click a stage in the bar, *The coder's session* on the page of the task (*Session* below a result in *What happened*),
 or the agent in the full log. If one agent did several stages in one session, they are on one page, and each stage links to its prompt.
 
 - **On the page** you see messages with their headings, lists, tables and code, each command with the first and last lines of its output, a change in colour, the calls that were
@@ -1096,7 +1096,7 @@ Worth a look: what at least 2 of these tasks have in common
 Task 44 used 4.4M tokens, the others 1M to 2.1M. One task shows no pattern
 ```
 
-Then come the tokens by stage and agent, why work was sent back, what was not allowed, where the time went, what you had to say, and with which
+Then come the tokens by stage and agent, why work was sent back, what was not allowed, how good the results were, where the time went, what you had to say, and with which
 version of the definition each task began. The titles of the tasks are at the end.
 
 - **It only reads,** and no agent runs for it, so it uses no tokens. The service has to run.
@@ -1104,6 +1104,13 @@ version of the definition each task began. The titles of the tasks are at the en
 - **Tokens "after work had come back"** are all from then on, up to the next time or the end, so none counts twice. The work that the task would have needed anyway is among them.
   What was read from a cache doesn't count, as [for a token limit](#a-token-limit-for-a-task).
 - **"The answer was always yes"** stands there only if no answer to that question was ever another one. It is a fact and no advice.
+- **Answers sent back for their form** are those that Willow couldn't read, such as one without its result. Each costs one more step. It says how many of how many, by stage and agent,
+  and the commonest reason. The foreman's own answers are among them. A task from before this version recorded it only for the foreman, and is named there.
+- **"Changed by the foreman's checks"** has the findings of a reviewer that the foreman wanted to strike or to add, and how many of them were after you agreed, how often it sent work back,
+  and how often you decided against it.
+- **"Results without a finding that were wrong"** counts how often the last stage that looks at the work found nothing to fix, and something was fixed later. It says what found that: a review on GitHub
+  or GitLab, the pipeline of the pull request, you before the merge, or the pipeline of the main branch. A failure after which nothing was changed doesn't count: a job that passes the next time, or a
+  main branch of which you say that it isn't yours. A conflict doesn't count either.
 - **Skipped stages** are listed with the condition that let a task skip the stage, so you see whether it is too wide. With each comes which tasks needed the stage after all, which came back later from
   another stage, the pull request or a person, where the main branch was red after the merge, and which tasks followed from them. A check that failed in a stage doesn't count here.
 - **For a program,** `willow review --json` has all of it. With each point come its `records`: the tasks, and the numbers of the lines in their full logs that say it.
@@ -3283,7 +3290,7 @@ then, your words are above the next one, never in its field.
   do, where the factory knows it. There is nothing to answer: an item goes away by itself once that is fixed.
 
 **Tasks** has all tasks and missions in groups: *Needs you*, *No status* (the service doesn't answer
-for them), *In progress*, *Waiting* (for another task, a free slot or tokens) and *Finished*. Each says how far it is. A task
+for them), *In progress*, *Waiting* (for another task, a free place or tokens) and *Finished*. Each says how far it is. A task
 from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
@@ -3338,15 +3345,15 @@ to the inbox, what goes on [right now](#the-log-on-the-page-of-a-task), and what
 new block (`2nd time`). Then comes who: the agent of the stage by its name, the foreman (the agent that checks results and picks the next stage), the service, you or
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
-found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, its
-tokens, and the *Time in each stage*, by the clock: the total, and the longest of checks, waiting for you,
-waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
+found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it, in *Details*, are first the status, with what the task waits for and since when, then the issue, the plan,
+the pull request, the branch, what it starts after, what waits for it, its *Time* by the clock and its *Tokens*. *Time* is the whole, and for each stage
+how long it took and the longest of checks, waiting for you, waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
 `willow status <task>` and the JSON (`times`, `time`) have it too. If an older build didn't record how long a task was stuck, it says *unknown*. Below a check that did not pass are the last lines that it printed, and a link to all that the
 full log has of it, the last 10,000 characters. All of the page comes from the full log and costs no step of an agent. *Full log and
 tokens* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage, what the foreman used to check results as `(checks)`, and answers to questions about the
 task as `(questions)`. If an agent program didn't report on a step, the count says `at least`.
-Claude Code also says what its steps cost, by its own estimate, and that is shown as *Cost (estimate)*. With a subscription nobody bills it.
+Claude Code also says what its steps cost, by its own estimate, and that stands below the tokens, as *about $1.01*. With a subscription nobody bills it.
 The factory has no prices of its own, and no limit is about money.
 
 **The box of a task that is stuck or paused** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the check
