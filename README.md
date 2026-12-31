@@ -7,7 +7,7 @@ assembly line. "Factory" is the word for a definition and for a running one.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman, or through the factory's blueprint with its questions. It also starts tasks [by a schedule](#tasks-by-a-schedule) and [when a Linear issue gets a label](#tasks-by-a-label-in-linear). An automation
+foreman, or through the factory's blueprint with its questions. It also starts tasks [by a schedule](#tasks-by-a-schedule) and [when an issue in Linear or a work item on GitLab gets a label](#tasks-by-a-label-in-linear). An automation
 with any other trigger, such as a label in Linear, is refused at load.
 
 ## Try it
@@ -2567,7 +2567,7 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **Commands** such as `/merge` in a commit message are only text in the merge request: the service puts a `\` in front.
 - **The service merges only if you [let it](#let-willow-merge)**, and it never sets a merge request to merge by itself. If you do that, the task notices the merge.
 
-- **Work items** can be [what a task is about](#a-task-about-a-work-item-on-gitlab). A label on one starts no task.
+- **Work items** can be [what a task is about](#a-task-about-a-work-item-on-gitlab). [A label](#tasks-by-a-label-on-gitlab) on one can start a task.
 
 #### A key for asking for reviews on GitLab
 
@@ -2963,6 +2963,51 @@ automations:
 with a version that knows labels. Only then add the file to the definition, as an earlier version refuses it. `willow check` then shows the
 automation as `on` and the team under `issues` as "can be read". Label one small issue: within about a minute `willow status` shows a task
 "Work on ENG-7".
+
+### Tasks by a label on GitLab
+
+The same works with a label on a work item. The rules are those above, and here is what is different.
+
+**In the definition** the provider is `gitlab`. Write a scoped label as GitLab shows it, such as `willow::ready`:
+
+```yaml
+triggers:
+  - provider: gitlab
+    event: issue_labeled
+    filter:
+      labels:
+        in: [willow-ready]
+```
+
+**In your permissions file**:
+
+```yaml
+issues:
+  gitlab.com:group/project: {token: GITLAB_TOKEN}   # the name of the variable; `read_api` is enough for this
+automations:
+  ready-issues:
+    tokens: 3M
+    gitlab:
+      project: gitlab.com:group/project   # the same name as under `issues`
+      people: [ann]                       # user names on GitLab; without it, everyone with the role Developer counts
+      open: 1
+```
+
+- **Who can start work on your machine.** Only people who have the role Developer or a higher one in the project when Willow looks, also if `people` lists them.
+  GitLab lets people with a lower role set labels too, and those don't count. Neither do bots, such as the users of project and group tokens. **But whoever
+  holds a person's token can start work as that person**, agents included. So give no agent a token that may write there.
+- **`people` goes by the user name.** If somebody gives up a name on GitLab, somebody else can take it. They count only if they have the role in the project too.
+- **When the label was set** and by whom comes from the history of labels that GitLab keeps for each work item. If the last entry there doesn't say
+  that a person has set it, nothing starts.
+- **Create the label first**, and in the project rather than in its group: if a work item moves to another project, the label of a group and who set it move along.
+- **What counts from now on only:** if the label is new or was renamed, or if you change `project` or `confidential` in the permissions file, only labels count that are set after Willow has seen
+  that. This is so that nobody starts tasks by giving another label this name.
+- **Somebody who leaves the project** starts nothing more. For the work items that are next in line Willow asks again each time.
+- **A confidential work item** starts nothing unless its project has `confidential: true` under `issues`.
+- **One automation waits at one place**: at Linear or in one project. Make a second one for another project.
+- **How often it asks:** twice a minute for each label, and more when a work item with the label changes. With several projects, one after the other.
+- **At most 100 work items** with one label are looked at, those that changed last.
+- **Not tried with the real GitLab.** It was built from GitLab's documentation and tested with a stand-in.
 
 ### Missions: a plan of many tasks
 
