@@ -3,6 +3,8 @@
 
 /// A task whose pull request the service merges after a person's yes; see `docs/merging.md`.
 MergeTaskCase subclass: OwnMergeTaskTest
+  /// Whether somebody pushes to the branch while the task is at the stage `agree`.
+  field: pushesAtAgree = true
 
   /// One question, one merge, of the commit in the question.
   testTheYesAfterTheChecksMerges =>
@@ -128,9 +130,11 @@ MergeTaskCase subclass: OwnMergeTaskTest
 
   /// The branch has a commit that nobody has said yes to.
   testAnotherCommitNeedsAnotherYes =>
+    self.checkMs := 2000
     self.fx := self start
     id := self.fx start: "Do it"
     open := self askedAt: "approval" of: id
+    self awaitStandOf: id
     before := self pushedHead
     branch := "factory/{id}"
     self others: "b.txt" text: "two" on: branch
@@ -146,9 +150,11 @@ MergeTaskCase subclass: OwnMergeTaskTest
 
   /// The checks of the definition were for the commit before.
   testAnotherCommitWithFailedChecksIsNotAskedAbout =>
+    self.checkMs := 2000
     self.fx := self start
     id := self.fx start: "Do it"
     open := self askedAt: "approval" of: id
+    self awaitStandOf: id
     self others: "b.txt" text: "two" on: "factory/{id}"
     self.book checks: #(self failed: "ci") of: self pushedHead
     self answer: "yes" to: open of: id
@@ -157,9 +163,11 @@ MergeTaskCase subclass: OwnMergeTaskTest
 
   /// Right after a push there is no check, which isn't the same as none that failed.
   testAnotherCommitWhoseChecksHaveNotBegunIsNotAskedAbout =>
+    self.checkMs := 2000
     self.fx := self start
     id := self.fx start: "Do it"
     open := self askedAt: "approval" of: id
+    self awaitStandOf: id
     self others: "b.txt" text: "two" on: "factory/{id}"
     self.book checks: #() of: self pushedHead
     self answer: "yes" to: open of: id
@@ -178,18 +186,111 @@ MergeTaskCase subclass: OwnMergeTaskTest
     self assert: self merges equals: #()
 
   /// Else one of them and whoever can push could do it alone.
-  testAnotherCommitAfterTheYesOfTwoPeopleIsNotLeftToOne =>
+  testAPushBetweenTwoAnswersAsksBothAnew =>
     self.count := 2
     self.fx := self start
     id := self.fx start: "Do it"
-    self answer: "yes" by: "ann" to: (self askedAt: "approval" of: id) of: id
-    self.fx until: [(self events: #GateAnswered of: id) size =:= 1]
+    first := self askedAt: "approval" of: id
+    before := self pushedHead
+    self answer: "yes" by: "ann" to: first of: id
     self others: "b.txt" text: "two" on: "factory/{id}"
-    self answer: "yes" by: "bob" to: (self askedAt: "approval" of: id) of: id
+    anew := self askedAfter: first of: id
+    self assert: (anew reason includesSubstring: "The yes of ann was for {before take: 12}")
+    self assert: (anew prompt includesSubstring: "Willow merges")
+    self assert: (anew prompt includesSubstring: self pushedHead)
+    self assert: (anew prompt includesSubstring: "was not pushed by this task")
+    self answer: "yes" by: "bob" to: anew of: id
+    self assert: (self.fx phaseOf: id) equals: #gate
+    self assert: self merges equals: #()
+    self answer: "yes" by: "ann" to: anew of: id
+    self.fx awaitClosed: id
+    self assert: self merges equals: #(self pushedHead)
+
+  /// The branch is rewritten while the service is down.
+  testARewrittenBranchAndARestartBetweenTwoAnswers =>
+    self.count := 2
+    self.fx := self start
+    id := self.fx start: "Do it"
+    first := self askedAt: "approval" of: id
+    self answer: "yes" by: "ann" to: first of: id
+    self.fx die
+    self
+      sh: "rm -rf other && git clone --quiet -b factory/{id} app.git other && cd other && {self git} commit --quiet --amend -m Rewritten && git push --quiet --force origin factory/{id}"
+      in: self.site
+    self.fx := self revived
+    anew := self askedAfter: first of: id
+    self assert: (anew prompt includesSubstring: "Nobody has yet.")
+    self answer: "yes" by: "bob" to: anew of: id
+    self assert: (self.fx phaseOf: id) equals: #gate
+    self assert: self merges equals: #()
+
+  /// Until the approval is asked anew after `first`.
+  askedAfter: first of: id =>
+    self.fx until: [
+      open := (self.fx statusOf: id) gate
+      open notNil and: [open event =/= first event]
+    ]
+    (self.fx statusOf: id) gate
+
+  /// The yes of one person at a later stage doesn't stand for theirs.
+  testTheYesOfTwoPeopleIsNotLeftToOneAtALaterStage =>
+    self.count := 2
+    self.isAgreed := true
+    self.fx := self start
+    id := self.fx start: "Do it"
+    before := self approvedByTwo: id
+    last := self askedAt: "approval" at: "agree" of: id
+    after := self pushedHead
+    self deny: before =:= after
+    self assert: (last prompt includesSubstring: "Willow merges")
+    self assert: (last prompt includesSubstring: after)
+    self answer: "yes" to: last of: id
     self.fx until: [(self.fx phaseOf: id) =:= #held]
     said := (self.fx statusOf: id) reason
-    self assert: (said includesSubstring: "the definition wants the approval of 2")
+    self assert: (said
+      includesSubstring: "the yes of 2 people in stage 'verify' was for commit {before take: 12}"
+    )
     self assert: self merges equals: #()
+
+  /// Without a push in between, one more yes is enough.
+  testTheYesOfTwoPeopleHoldsForTheSameCommit =>
+    self.count := 2
+    self.isAgreed := true
+    self.pushesAtAgree := false
+    self.fx := self start
+    id := self.fx start: "Do it"
+    before := self approvedByTwo: id
+    self answer: "yes" to: (self askedAt: "approval" at: "agree" of: id) of: id
+    self.fx awaitClosed: id
+    self assert: self merges equals: #(before)
+
+  /// The commit that both have said yes to.
+  approvedByTwo: id =>
+    open := self askedAt: "approval" at: "verify" of: id
+    head := self pushedHead
+    #("ann", "bob") do: [:who | self answer: "yes" by: who to: open of: id]
+    head
+
+  askedAt: name at: stage of: id =>
+    self.fx until: [
+      open := (self.fx statusOf: id) gate
+      open notNil and: [open name =:= name and: [open stage =:= stage]]
+    ]
+    (self.fx statusOf: id) gate
+
+  /// Somebody else commits while the agent of `agree` works.
+  answerTo: prompt workspaces: dir =>
+    (prompt includesSubstring: "The stage `agree` says that it is done")
+      ifTrue: [^{#says, self accept}]
+    (prompt includesSubstring: "larger task: `agree`")
+      ifFalse: [^super answerTo: prompt workspaces: dir]
+    self.pushesAtAgree ifTrue: [
+      branch := self
+        sh: "git for-each-ref --format='%(refname:short)' refs/heads/factory"
+        in: self.site ++ "/app.git"
+      self others: "b.txt" text: "two" on: branch
+    ]
+    {#says, self said: "It is agreed." with: #{"verdict" => "agreed"}}
 
   /// The definition has words of its own for the yes, which may say something else.
   testAButtonOfTheDefinitionMergesNothing =>

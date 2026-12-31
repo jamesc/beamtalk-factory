@@ -571,6 +571,8 @@ Without it nobody is asked. Willow shows what the stage hands on, and the comman
   the task reads which one your words are about, and the work goes on there. What came before it stays.
 - **Drop the task:** it ends.
 
+Once something is pushed, a yes is for the commit in the question. If the branch gets another commit while the question is open, you are asked anew, and the question says why.
+
 You aren't asked about the result with `returnsFindings`, nor about one that ends the task while another would go on.
 
 **With words, buttons or ways of your own** it is a gate without `when`. On a stage with results that is an approval of one person, also
@@ -596,6 +598,7 @@ without `approvals`:
 
 - **`onlyAfter`** gives an answer a way of its own. As soon as one way has it for this gate, Willow no longer sends the stage back to
   work or drops the task by itself.
+- **A no never goes on to the merge.** If you say no and there is no way for that, the task needs you: try again to be asked once more, send it back to a stage, or cancel it. So give each such gate a way for a no.
 - **`yesIs: merged`:** only the merge is the yes, and typing *yes* does nothing. The main button of the page is *Merge #7 on GitHub*. The question also
   shows the pipeline, reviews, open threads, conflicts and approvals, read again every 15 minutes.
 - **An answer that ends the task,** such as one of a way to `end` without a merge, is a small button below and asks once more.

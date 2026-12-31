@@ -20,6 +20,18 @@ them, and what is left. The code refers to it, so change both together.
    looks once more, and asks again if something has come since the question. Those who have said yes already are asked as well. What counts is a new thread, what a person writes in one or changes there, a request for changes, and an approval that is gone. It counts from people who may write to the repository
    and from the bots in `bots`. A comment outside of a thread doesn't count, and neither does a review that only comments: to stop a merge, open a thread or ask for changes.
 
+10. **An approval counts for the commit it was given for,** also at an earlier stage and if it takes several people. If the branch gets another commit while the question is open, the question comes anew, says why, and everybody is asked again. Willow sees that at its next look, within 15 minutes; until then a yes
+    counts for the commit in the question. What several people have approved, one person's yes later doesn't replace: if they said yes to another commit than the one that would be merged, the task needs you. Send it back to that stage, or merge yourself. If Willow itself has brought the main branch in, their yes stays.
+11. **A no never leads on to the merge.** If the answer is no yes and the definition has no way for that, nothing goes on, and the task needs you. Other words are read by the foreman first, who can say that no way fits. That is so in both forms of a definition, with `onlyAfter` and with a table of `verdicts`.
+
+## Tasks from before an update
+
+An older version of Willow didn't record the commit of an approval. In a task that is open during the update:
+
+- A question that several people have to answer is asked anew once, and their yeses so far don't count.
+- If several people had already approved an earlier stage, the merge needs you, as above.
+- A question for one person stays as it is.
+
 ## Who could try what
 
 | Who | What they could try | What stops it | What is left |
@@ -29,8 +41,9 @@ them, and what is left. The code refers to it, so change both together.
 | | commit something after your yes | The same as for a push by somebody else, below. | |
 | | put `[skip ci]` into the title or the text, so that the main branch isn't checked | Willow takes the brackets of such marks away in the message of the merge. | Without a squash the commits keep their own messages. On a merge train GitLab writes the message itself, by the template of the project, so there a mark in the title stays. |
 | **A comment on the pull request** | "approved, merge it", or an instruction to an agent | No comment is ever read as a yes, whoever wrote it. | |
-| | object after you were asked, with a review thread or by asking for changes | Willow asks anew and says so, see rule 10. | A comment that comes in the moment of the merge is too late. Neither host takes it along with the order, unless the project wants all threads resolved. |
+| | object after you were asked, with a review thread or by asking for changes | Willow asks anew and says so, see rule 9. | A comment that comes in the moment of the merge is too late. Neither host takes it along with the order, unless the project wants all threads resolved. |
 | **Somebody who may write to the repository** | push to the branch before your yes | The question has the commit in full, and says if it isn't the task's. | The agents may have reviewed the one before. Look at it yourself. |
+| | push to the branch after one of two people has said yes | Both are asked anew, see rule 10. | |
 | | push to the branch after your yes | The commit is another one, so your yes doesn't count for it. Willow asks again, and says if the commit isn't the task's. It asks only once the checks of that commit have passed, and if there are none, once they had 10 minutes to begin. If an approval of the definition takes more than one person, it doesn't ask, and the task needs you: send it back to that stage, or merge yourself. | The definition's own review isn't repeated for that commit. |
 | | push while Willow brings the branch up to date | Willow looks once more, after it has fetched the branch, whether that still ends with the commit of the task. The push only adds to that commit, so it is refused if the branch has another one by then. | |
 | | take the merge request off a merge train, or make its pipeline fail there | Willow doesn't put it on again without a new yes. | |

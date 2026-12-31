@@ -1,0 +1,133 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// AnswerWays — whether a way of the definition leads on to the merge, for an answer at a gate of
+/// `stage` that is no yes. Such a way is not taken after a no.
+///
+/// A way leads on if what is there now could be merged from there without the question once more:
+///
+/// - the merge can be reached without `stage`, and without another push or other commits;
+/// - or the task has not been at the stage that follows, and the merge can be reached from there
+///   without `stage`.
+///
+/// If the definition has no merge, the end of the task counts as one, but for a way that ends it at
+/// once: then nothing comes of it. What isn't certain counts as leading on.
+///
+/// ## Examples
+/// ```beamtalk
+/// ways := AnswerWays blueprint: Scope new stage: "ask" entered: #() pushes: #()
+/// ways leadsOn: "end" // => false
+/// ```
+typed Value subclass: AnswerWays
+  field: blueprint :: Scope
+  field: stage :: String
+  /// The stages where the task has been.
+  field: entered :: List(String)
+  /// Those in which it has pushed.
+  field: pushes :: List(String)
+
+  /// `key` is that of a `RoutingOption`.
+  leadsOn: key :: String -> Boolean =>
+    // A person is asked once more there.
+    (key =:= "none" or: [key startsWith: "gate:"]) ifTrue: [^false]
+    names := self stagesOf: key
+    names isEmpty or: [names anySatisfy: [:name :: String | self isOnward: name]]
+
+  /// Whether nothing comes after the way with this key.
+  ends: key :: String -> Boolean =>
+    names := self stagesOf: key
+    names isNotEmpty and: [names allSatisfy: [:name :: String | name =:= "end"]]
+
+  isOnward: name :: String -> Boolean =>
+    (name =:= "end" or: [name =:= self.stage]) ifTrue: [^false]
+    isNew := (self.entered includes: name) not
+    (self mergesFrom: name past: self working) or: [isNew and: [self mergesFrom: name past: #()]]
+
+  /// The stages after which there is something else to merge.
+  working -> List(String) =>
+    commits := self stages select: [:s :: Stage |
+      s result match: [
+        r :: StageResult -> r gives =:= "commits";
+        _ -> false
+      ]
+    ]
+    (self.pushes ++ (commits collect: [:s :: Stage | s name])) unique
+
+  stages -> List(Stage) => self.blueprint allStages
+
+  graph -> StageGraph => StageGraph blueprint: self.blueprint
+
+  // --- Where a way leads ---
+
+  /// The stages that can follow, or `end` for the end of the task.
+  stagesOf: key :: String -> List(String) =>
+    key =:= "end" ifTrue: [^self places: "end" after: self.stage result: nil]
+    (key startsWith: "stage:") ifTrue: [^#(key drop: 6)]
+    (key startsWith: "verdict:") ifFalse: [^#()]
+    name := key drop: 8
+    s := (self graph stageNamed: self.stage) ifNil: [^#()]
+    (ResultWays verdict: name of: s) match: [
+      v :: StageVerdict -> self placesOf: v after: self.stage result: name;
+      _ -> #()
+    ]
+
+  placesOf: v :: StageVerdict
+      after: from :: String
+      result: result :: String | Nil -> List(String) =>
+    (ChooseWay waysOf: v) flatMap: [:way :: StageVerdict |
+      way stage match: [
+        to :: String -> self places: to after: from result: result;
+        _ -> #()
+      ]
+    ]
+
+  /// The end of a part is that of the stage that has it, whose own ways come next.
+  places: to :: String after: from :: String result: result :: String | Nil -> List(String) =>
+    to =:= "end" ifFalse: [^#(to)]
+    scope := (self.blueprint scopeOf: from) ifNil: [self.blueprint]
+    holder := (self graph holderOf: scope) ifNil: [^#("end")]
+    (ResultWays verdict: result of: holder) match: [
+      v :: StageVerdict -> self placesOf: v after: holder name result: result;
+      _ ->
+        (StageWays after: holder)
+          flatMap: [:next :: String | self places: next after: holder name result: nil]
+    ]
+
+  // --- Whether the merge can follow ---
+  mergesFrom: name :: String past: dead :: List(String) -> Boolean =>
+    way := WayToMerge new: #{
+      #blueprint => self.blueprint,
+      #pushes => self.stage,
+      #merges => "",
+      #others => dead
+    }
+    reached := way from: {#before, name} by: [:place :: Tuple(Symbol, String) | way next: place]
+    hasMerge := self stages anySatisfy: [:s :: Stage | self merges: s]
+    reached anySatisfy: [:place |
+      {when, at} := place
+      s := self graph stageNamed: at
+      // It has to do its work before it could end anything.
+      isDead := at =:= self.stage or: [dead includes: at]
+      s match: [
+        found :: Stage ->
+          isDead not and: [
+            hasMerge
+              ifTrue: [self merges: found]
+              ifFalse: [when =:= #after and: [self endsWith: found]]
+          ];
+        _ -> false
+      ]
+    ]
+
+  /// Whether the pull request is merged in `s`, by Willow or by a person.
+  merges: s :: Stage -> Boolean =>
+    byResult := s result match: [
+      r :: StageResult -> r verdicts anySatisfy: [:v :: StageVerdict | v name =:= "merged"];
+      _ -> false
+    ]
+    byResult or: [s gates anySatisfy: [:g :: GateSpec | g yesIs notNil or: [g whenMerged notNil]]]
+
+  /// Whether the task can be over once `s` is.
+  endsWith: s :: Stage -> Boolean =>
+    scope := (self.blueprint scopeOf: s name) ifNil: [self.blueprint]
+    (self graph holderOf: scope) isNil and: [(StageWays after: s) includes: "end"]
