@@ -58,6 +58,7 @@ them, so that you find one from the other.
 | *nobody has reviewed this commit* | the pull request is green, and there is no review at all | `waitFor: review` without `from` |
 | *no good review of commit … by …* | a review that the definition names has not come, or doesn't approve. Never *late* or *skipped* | `from`, `ReviewAwaited` |
 | ask for a review | what Willow or you do so that a bot begins one | `requestReview` |
+| reviewer | a person whom Willow asks on GitHub or GitLab to approve | `reviewers` |
 | key for asking for reviews | a person's token that Willow uses only for that | `requestReviewWith` |
 | person's token | a second key beside `token`, of a person: GitLab begins a review by its Duo, or its flow, only for a person | `personToken` |
 | code by GitLab Duo, *GitLab Duo writes the code* | GitLab's Developer flow writes code in a pipeline on GitLab. *Flow* alone only if GitLab Duo is named before. Not *agent*: that is one that Willow runs | `developerFlow` |

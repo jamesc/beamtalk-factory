@@ -7,7 +7,7 @@ assembly line. "Factory" is the word for a definition and for a running one.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman, or through the factory's blueprint with its questions. It also starts tasks [by a schedule](#tasks-by-a-schedule) and [when a Linear issue gets a label](#tasks-by-a-label-in-linear). An automation
+foreman, or through the factory's blueprint with its questions. It also starts tasks [by a schedule](#tasks-by-a-schedule) and [when an issue in Linear or a work item on GitLab gets a label](#tasks-by-a-label-in-linear). An automation
 with any other trigger, such as a label in Linear, is refused at load.
 
 ## Try it
@@ -1920,12 +1920,17 @@ push:
     rerun: false                   # true: run a job again, once, if none of its own steps began
     requestReview: off             # allow: ask a bot for a review that the definition waits for
     # requestReviewWith: REVIEW_TOKEN  # ask with this key and not with `token`
+    reviewers: [ann]               # who is added as reviewer once only an approval is missing; none by default
 ```
 
 **`resolve`** has the service write into each thread what the agent says about it. It then resolves the thread if the agent says that it did what was asked for, a newer
 commit is pushed, and only bots have written there. Where the definition has a foreman look at the agent's result, the foreman compares that with the changes first. All other threads stay open: those of
 people, unless `resolvePeople` is true as well, those that the agent didn't do anything about, with its reason, and those that it said nothing about. A thread also stays open if anybody at all has written there or changed a comment since the agent got it, and if somebody opens it again after the
 service has resolved it. What the agent says goes out in one quoted line without links, pictures or names that would be called. If a key that the service knows is in it, the text is left out. If the host doesn't resolve a thread after the answer, the service tries it again at the next look. After a restart in between it can't tell such a thread from one that somebody has opened again, and leaves it to you.
+
+**`reviewers`** are the logins of people, not of groups. Willow adds them when a stage waits for `host-approvals`, or on GitLab for the pipeline, the review and `no-conflict` in one entry, and only an approval by the rules of GitHub or GitLab is missing, once for each commit.
+If the definition has several entries, one with `host-approvals` has to come after those for the pipeline and the review, or people are asked too early. Whoever has already said something about that commit, is asked already, or has an approval that GitLab still counts, isn't asked. If the host
+refuses it, the task's page says why and the task goes on waiting. On GitLab it is the comment `/request_review @ann`, for which the account of `token` needs the role Developer; after a restart of the service it can come once more.
 
 **`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition, and about a bot in `bots` that has asked for changes. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
@@ -1935,7 +1940,7 @@ bot in `bots` that is in `from` or has asked for changes. All else stays with `t
 stand in. Without this line Willow asks with `token`. On GitLab you need it if `token` belongs to a project or a group, see [below](#a-key-for-asking-for-reviews-on-gitlab). On GitHub you don't: there a
 [bot can ask Copilot too](https://docs.github.com/en/copilot/concepts/agents/code-review), and the review is billed to the organization then. With the key of a person it is billed for that person.
 
-Without the last three the service only reads. **A fine-grained token** needs, besides what the push needs, read
+Without `resolve`, `rerun`, `requestReview` and `reviewers` the service only reads. **A fine-grained token** needs, besides what the push needs, read
 access to `Actions` and `Commit statuses`, and write access to `Actions` for `rerun`. GitHub has no
 permission for such a token to read the checks of other apps than its own Actions in a private repository. If one of
 those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
@@ -2567,7 +2572,7 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **Commands** such as `/merge` in a commit message are only text in the merge request: the service puts a `\` in front.
 - **The service merges only if you [let it](#let-willow-merge)**, and it never sets a merge request to merge by itself. If you do that, the task notices the merge.
 
-- **Work items** can be [what a task is about](#a-task-about-a-work-item-on-gitlab). A label on one starts no task.
+- **Work items** can be [what a task is about](#a-task-about-a-work-item-on-gitlab). [A label](#tasks-by-a-label-on-gitlab) on one can start a task.
 
 #### A key for asking for reviews on GitLab
 
@@ -2701,7 +2706,9 @@ changed. What is different on GitLab:
 - **The priority** needs an entry `priority` under `labels`. The Setup page says which labels are the status.
 - **The assignee** has to be a member of the project or of a group around it.
 - **Labels and status are two requests** if the status is GitLab's own. If GitLab refuses the second one, the labels are changed all the same, and the page says what is missing.
-- **Not yet:** marking a work item as a duplicate, and all of this for a work item that Willow creates during the task's first stage. A later stage can propose changes for that.
+- **A duplicate** is marked, and so closed, only after your yes, [as with Linear](#writing-to-the-tasks-issue). The original is a work item on the same GitLab that the token can
+  read, also in another project. A confidential one needs `confidential: true`. Willow writes a comment with GitLab's command `/duplicate`, as GitLab has no other way.
+- **Not yet:** all of this for a work item that Willow creates during the task's first stage. A later stage can propose changes for that.
 - **Not tried with the real GitLab:** GitLab calls its interface for the status an experiment.
 
 ##### Merge requests
@@ -2961,6 +2968,51 @@ automations:
 with a version that knows labels. Only then add the file to the definition, as an earlier version refuses it. `willow check` then shows the
 automation as `on` and the team under `issues` as "can be read". Label one small issue: within about a minute `willow status` shows a task
 "Work on ENG-7".
+
+### Tasks by a label on GitLab
+
+The same works with a label on a work item. The rules are those above, and here is what is different.
+
+**In the definition** the provider is `gitlab`. Write a scoped label as GitLab shows it, such as `willow::ready`:
+
+```yaml
+triggers:
+  - provider: gitlab
+    event: issue_labeled
+    filter:
+      labels:
+        in: [willow-ready]
+```
+
+**In your permissions file**:
+
+```yaml
+issues:
+  gitlab.com:group/project: {token: GITLAB_TOKEN}   # the name of the variable; `read_api` is enough for this
+automations:
+  ready-issues:
+    tokens: 3M
+    gitlab:
+      project: gitlab.com:group/project   # the same name as under `issues`
+      people: [ann]                       # user names on GitLab; without it, everyone with the role Developer counts
+      open: 1
+```
+
+- **Who can start work on your machine.** Only people who have the role Developer or a higher one in the project when Willow looks, also if `people` lists them.
+  GitLab lets people with a lower role set labels too, and those don't count. Neither do bots, such as the users of project and group tokens. **But whoever
+  holds a person's token can start work as that person**, agents included. So give no agent a token that may write there.
+- **`people` goes by the user name.** If somebody gives up a name on GitLab, somebody else can take it. They count only if they have the role in the project too.
+- **When the label was set** and by whom comes from the history of labels that GitLab keeps for each work item. If the last entry there doesn't say
+  that a person has set it, nothing starts.
+- **Create the label first**, and in the project rather than in its group: if a work item moves to another project, the label of a group and who set it move along.
+- **What counts from now on only:** if the label is new or was renamed, or if you change `project` or `confidential` in the permissions file, only labels count that are set after Willow has seen
+  that. This is so that nobody starts tasks by giving another label this name.
+- **Somebody who leaves the project** starts nothing more. For the work items that are next in line Willow asks again each time.
+- **A confidential work item** starts nothing unless its project has `confidential: true` under `issues`.
+- **One automation waits at one place**: at Linear or in one project. Make a second one for another project.
+- **How often it asks:** twice a minute for each label, and more when a work item with the label changes. With several projects, one after the other.
+- **At most 100 work items** with one label are looked at, those that changed last.
+- **Not tried with the real GitLab.** It was built from GitLab's documentation and tested with a stand-in.
 
 ### Missions: a plan of many tasks
 
