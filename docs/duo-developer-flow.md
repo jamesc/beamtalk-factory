@@ -143,8 +143,9 @@ commits, blame and `git log` show the author; the page of a commit shows both [2
 also reads issues, comments and code itself, so anyone who can write there can try to give it orders. GitLab checks for that, but by default only logs it [14]. If the task has a work item,
 the goal says that only the approved plan counts, whatever the work item or a comment there asks for.
 
-**The work item and the merge request.** The goal asks the flow to write `Related to #12` once, and no word that closes it. Willow closes the work item itself after the merge, if `close` allows that. So there is no line `Closes #12` in GitLab
-Duo's merge request: it writes that text anew with each round. If it names the work item with such a word all the same, GitLab closes it, and Willow leaves it alone.
+**The work item and the merge request.** The goal names the work item and asks for one line in the merge request's text, by the same rules as for a merge request of Willow's own: `Closes #12`, or `Related to #12` with
+`close: false`. After a correction Willow asks for a title and a text that describe the whole change. These are requests to an agent, so the line can be missing, and Willow never edits that text. So it still closes the work item itself
+after the merge, and writes nothing if GitLab has closed it already.
 
 **What has to limit it, on GitLab.** `willow check` says what it can't see of this:
 
