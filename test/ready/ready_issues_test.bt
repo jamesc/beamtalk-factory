@@ -1,0 +1,157 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+TestCase subclass: ReadyIssuesTest
+  field: started = nil
+
+  class key => "FACTORY_TEST_READY_KEY"
+
+  class project => "gitlab.example.com:acme/app"
+
+  setUp =>
+    System setEnv: self class key value: GitLabServer token
+    self.started := Holder spawn
+    self.started keep: #()
+    self
+
+  tearDown =>
+    self.started held do: [:each | each stop]
+    self.started stop
+    System unsetEnv: self class key
+
+  keep: actor =>
+    self.started keep: (self.started held add: actor)
+    actor
+
+  factory =>
+    repository := RepositorySpec new: #{
+      #owner => "acme",
+      #name => "app",
+      #codeForge => "gitlab.example.com"
+    }
+    Factory new: #{#repositories => #(repository)}
+
+  settingsAt: url token: name =>
+    FactorySettings new: #{
+      #root => "/r",
+      #data => "/d",
+      #permissions => (AgentPermissions new: #{
+        #codeForges => #{"gitlab.example.com" => url},
+        #items => #{self class project => (ItemPermission new: #{#token => name})}
+      }
+      )
+    }
+
+  issuesAt: url token: name clock: clock with: factory =>
+    store := self keep: (DefinitionHolder spawnWith: #{#factory => factory})
+    self keep: (ReadyIssues spawnWith: #{
+      #settings => (self settingsAt: url token: name),
+      #clock => clock,
+      #stores => #{"" => store}
+    }
+    )
+
+  item: title =>
+    #{
+      "iid" => 1,
+      "title" => title,
+      "created_at" => "2026-12-01T00:00:00Z",
+      "confidential" => false,
+      "issue_type" => "issue",
+      "labels" => #(),
+      "assignees" => #()
+    }
+
+  pages: items =>
+    #{
+      "GET /user" => #{"username" => "willow"},
+      "GET /projects/acme%2Fapp/labels" => #(),
+      "GET /projects/acme%2Fapp/issues" => items
+    }
+
+  /// The place once `test` holds for it.
+  placeIn: issues when: test =>
+    50 timesRepeat: [
+      (issues of: nil) match: [
+        #(place) -> (test value: place) ifTrue: [^place];
+        _ -> nil
+      ]
+      Timer sleep: 100
+    ]
+    self fail: "it was not so in time"
+
+  lists: seen =>
+    (seen select: [:r |
+      {_, target, _, _, _} := r
+      target endsWith: "/issues"
+    ]
+    ) size
+
+  testItIsReadOnceUntilItIsTooOld =>
+    clock := self keep: (SetClock spawnWith: #{#ms => 1000000})
+    markup := "<b>Hi</b> {GitLabServer token} {String fromCodePoint: 8238}x"
+    {_, seen} := GitLabServer
+      with: (self pages: #(self item: markup))
+      do: [:lab |
+        issues := self issuesAt: lab url token: self class key clock: clock with: self factory
+        // The first answer doesn't wait for anybody.
+        self assert: (issues of: nil) equals: nil
+        place := self placeIn: issues when: [:p | p readAt notNil]
+        self assert: {place readAt, place trouble, place issues size} equals: {1000000, nil, 1}
+        // It is text, without the token and without a character that turns it around.
+        self assert: place issues first title equals: "<b>Hi</b> *** ?x"
+        5 timesRepeat: [issues of: nil]
+        clock setTo: 1000000 + ReadyPlace everyMs - 1
+        issues of: nil
+        clock setTo: 1000000 + ReadyPlace everyMs
+        self placeIn: issues when: [:p | p readAt =:= (1000000 + ReadyPlace everyMs)]
+      ]
+    // Two lists each time.
+    self assert: (self lists: seen) equals: 4
+
+  testAHostThatDoesNotAnswerHoldsNobodyUp =>
+    clock := self keep: (SetClock spawnWith: #{#ms => 1000000})
+    slow := [:_ |
+      Timer sleep: 1500
+      #()
+    ]
+    {_, seen} := GitLabServer
+      with: (self pages: slow)
+      do: [:lab |
+        issues := self issuesAt: lab url token: self class key clock: clock with: self factory
+        self placeIn: issues when: [:_ | true]
+        since := Time monotonic: #millisecond
+        20 timesRepeat: [self assert: (issues of: nil) first readAt equals: nil]
+        self assert: (Time monotonic: #millisecond) - since < 1000
+        self placeIn: issues when: [:p | p readAt notNil]
+      ]
+    // Nobody was asked twice for the same.
+    self assert: (self lists: seen) equals: 2
+
+  testAHostThatCantBeReached =>
+    clock := self keep: (SetClock spawnWith: #{#ms => 1000000})
+    issues := self
+      issuesAt: "http://127.0.0.1:1"
+      token: self class key
+      clock: clock
+      with: self factory
+    place := self placeIn: issues when: [:p | p trouble notNil]
+    self assert: {place issues, place failures, place readAt} equals: {#(), 1, nil}
+    self deny: (place trouble includesSubstring: GitLabServer token)
+
+  testAVariableThatIsNotSet =>
+    clock := self keep: (SetClock spawnWith: #{#ms => 1000000})
+    issues := self
+      issuesAt: "http://127.0.0.1:1"
+      token: "FACTORY_TEST_READY_NONE"
+      clock: clock
+      with: self factory
+    place := self placeIn: issues when: [:p | p trouble notNil]
+    self assert: (place trouble includesSubstring: "FACTORY_TEST_READY_NONE is not set")
+
+  testWithoutADefinitionNothingIsKnown =>
+    clock := self keep: (SetClock spawnWith: #{#ms => 1000000})
+    issues := self issuesAt: "http://127.0.0.1:1" token: "X" clock: clock with: nil
+    issues of: nil
+    self assert: (issues of: nil) equals: nil
+    self assert: (issues of: "another") equals: nil
