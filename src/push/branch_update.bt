@@ -17,13 +17,17 @@ typed Value subclass: BranchUpdate
   field: pull :: PushedPull
   /// The branch that the pull request goes to, as the host says.
   field: base :: String
+  /// Whether it goes on only as long as the branch ends with the commit of `pull`. Somebody may
+  /// push between the look at the pull request and this.
+  field: isExact :: Boolean = false
 
   /// Merges, and takes the merge into the agent's clone. Answers
   ///
   /// - `{#ready, merge}` with a `BranchMerge`, which the clone has checked out;
   /// - `{#conflict, why}` if git can't merge the two without somebody;
   /// - `{#current, why}` if there is nothing to merge: the host may know that only a little later;
-  /// - `{#no, why}` if the clone can't take it.
+  /// - `{#no, why}` if the clone can't take it;
+  /// - `{#changed, why}` if it `isExact` and the branch has another commit.
   ///
   /// An error is as in `PushClone`. Nothing is pushed.
   prepare -> Result(Tuple, Exception) =>
@@ -43,6 +47,8 @@ typed Value subclass: BranchUpdate
   prepare: clone :: PushClone from: commit :: String -> Tuple =>
     (clone isInPull: self.pull commit)
       ifFalse: [^{#no, "the commit of the task is no longer in the branch"}]
+    (self.isExact and: [clone pullTip =/= self.pull commit])
+      ifTrue: [^{#changed, "somebody has pushed to the branch meanwhile"}]
     known := clone mergeIn: commit by: self.pull commit
     known isNil ifFalse: [^{#ready, known}]
     (clone lacksBase: clone pullTip)
@@ -58,6 +64,10 @@ typed Value subclass: BranchUpdate
   /// Pushes `merge`, which `prepare` has answered. Answers `{#pushed, commit}`, or
   /// `{#changed, why}` if somebody has changed the branch since. Doing it again is no error.
   push: merge :: BranchMerge -> Result(Tuple, Exception) =>
+    self push: merge if: [true]
+
+  /// `mayPush` is asked right before the push. If it says no, the answer is `{#stopped, why}`.
+  push: merge :: BranchMerge if: mayPush :: Block(Boolean) -> Result(Tuple, Exception) =>
     self with: [:clone :: PushClone |
       clone prepareToFetch
       clone fetchPull
@@ -66,14 +76,15 @@ typed Value subclass: BranchUpdate
         ifTrue: [{#pushed, merge commit}]
         ifFalse: [
           head =:= merge head
-            ifTrue: [self push: merge from: clone]
+            ifTrue: [self push: merge from: clone if: mayPush]
             ifFalse: [{#changed, "somebody has pushed to the branch meanwhile"}]
         ]
     ]
 
-  push: merge :: BranchMerge from: clone :: PushClone -> Tuple =>
+  push: merge :: BranchMerge from: clone :: PushClone if: mayPush :: Block(Boolean) -> Tuple =>
     (clone remake: merge)
       ifFalse: [^{#changed, "{self.base} no longer has the commit that was merged"}]
+    mayPush value ifFalse: [^{#stopped, "the task is to stop"}]
     (clone push: merge commit) match: [
       Result ok: commit -> {#pushed, commit};
       Result error: e ->
@@ -90,7 +101,7 @@ typed Value subclass: BranchUpdate
       CloneForward settle: self.step
       clone := self.step cloneFor: token
       [
-        [Result ok: (block value: clone)]
+        [Result ok: (self hide: mask in: (block value: clone))]
           on: Error
           do: [:e |
             Result error: (self failed: e because: (mask mask: (e hint ifNil: [e message])))
@@ -98,6 +109,13 @@ typed Value subclass: BranchUpdate
       ]
         ensure: [clone remove]
     ] on: Error do: [:e | Result error: e]
+
+  /// A reason can quote git or the host.
+  hide: mask :: LocalRunner in: outcome :: Tuple -> Tuple =>
+    outcome match: [
+      {how, why :: String} -> {how, mask mask: why};
+      _ -> outcome
+    ]
 
   failed: e :: Exception because: why :: String -> Exception =>
     kind :: ExceptionKind := e kind

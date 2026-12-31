@@ -1,0 +1,172 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task whose pull request falls behind main once it is about to be merged; see `MergeUpdate`.
+MergeTaskCase subclass: MergeUpdateTaskTest
+
+  setUp =>
+    ready := super setUp withHasApproval: false
+    ready book set: #before to: (MainLook new: #{#state => #passed, #commit => "abc"})
+    ready book set: #script to: #(#(ready running: "ci"), #(ready passed: "ci"))
+    ready withAllowed: (ready may: #{#withoutApproval => true, #updateBranch => true})
+
+  may: more => #{#merge => (MergePermission new: more)}
+
+  /// A task whose first commit has passed only after main got another one and the host wants that.
+  behind =>
+    id := self.fx start: "Do it"
+    self awaitSaid: "1 of 1 checks have no result yet" of: id
+    self others: "b.txt" text: "theirs" on: "main"
+    head := self pushedHead
+    self.book set: #outdated to: {#behind, head}
+    self.book checks: #(self passed: "ci") of: head
+    id
+
+  updates: id => self events: #PullRequestUpdated of: id
+
+  main => self sh: "git rev-parse main" in: self.site ++ "/app.git"
+
+  parentsOf: commit =>
+    (self sh: "git rev-list --parents -n 1 {commit}" in: self.site ++ "/app.git") split: " "
+
+  /// The review of the commit before counts, as the service has only added what is in main.
+  testItMergesMainIntoItAndThenMergesThat =>
+    self.fx := self start
+    id := self behind
+    first := self pushedHead
+    self.fx awaitClosed: id
+    head := self pushedHead
+    self assert: (self parentsOf: head) equals: #(head, first, self main)
+    self assert: self merges equals: #(head)
+    self assert: (self events: #GateOpened of: id) equals: #()
+    #(event) := self updates: id
+    self assert: (event data at: "stage") equals: "ship"
+    self assert: (event data at: "head") equals: first
+    self assert: (event data at: "commit") equals: head
+
+  /// The checks are those of the new commit.
+  testItWaitsForTheChecksOfTheNewCommit =>
+    self.book set: #script to: #(#(self running: "ci"), #(self running: "ci"), #(self passed: "ci"))
+    self.fx := self start
+    id := self behind
+    self.fx until: [(self updates: id) size =:= 1]
+    self awaitSaid: "are not over" of: id
+    self assert: self merges equals: #()
+    self.book checks: #(self passed: "ci") of: self pushedHead
+    self.fx awaitClosed: id
+    self assert: self merges equals: #(self pushedHead)
+
+  /// The yes was for the commit before.
+  testAPersonIsAskedAnewAndReadsWhy =>
+    self.hasApproval := true
+    self.allowed := self may: #{#updateBranch => true}
+    self.book set: #script to: #(#(self passed: "ci"))
+    self.fx := self start
+    id := self.fx start: "Do it"
+    open := self askedAt: "approval" of: id
+    first := self pushedHead
+    self others: "b.txt" text: "theirs" on: "main"
+    self.book set: #outdated to: {#behind, first}
+    self answer: "yes" to: open of: id
+    again := self askedAt: "merge" of: id
+    head := self pushedHead
+    self deny: head =:= first
+    self assert: self merges equals: #()
+    self assert: (again reason includesSubstring: "your yes was for commit {first take: 12}. Since then Willow has merged main into the branch"
+    )
+    self assert: (again prompt includesSubstring: head)
+    self answer: "yes" to: again of: id
+    self.fx awaitClosed: id
+    self assert: self merges equals: #(head)
+
+  /// Nothing is pushed, and nobody is asked for a yes that couldn't be used.
+  assertAPersonHasTo: why =>
+    self.fx := self start
+    id := self behind
+    head := self pushedHead
+    self awaitTurnSaid: why of: id
+    self assert: self pushedHead equals: head
+    self assert: self merges equals: #()
+    self assert: (self events: #GateOpened of: id) equals: #()
+    self assert: (self updates: id) equals: #()
+    // Somebody does it on the host.
+    self others: "c.txt" text: "by hand" on: "factory/{id}"
+    self askedAt: "merge" of: id
+
+  testWithoutThePermissionAPersonHasTo =>
+    self.allowed := self may: #{#withoutApproval => true}
+    self assertAPersonHasTo: "`updateBranch: true` below `merge` in the entry of acme/app does"
+
+  testAConflictThatOnlyGitSeesIsForAPerson =>
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitSaid: "1 of 1 checks have no result yet" of: id
+    head := self pushedHead
+    self others: "a.txt" text: "theirs" on: "main"
+    self.book set: #outdated to: {#behind, head}
+    self.book checks: #(self passed: "ci") of: head
+    self awaitTurnSaid: "the branch is in conflict with main" of: id
+    self assert: self pushedHead equals: head
+    self assert: self merges equals: #()
+
+  /// As when the host has not worked it out yet. It isn't waited for without an end.
+  testAHostThatGoesOnSayingItIsForAPerson =>
+    self.fx := self start
+    id := self.fx start: "Do it"
+    self awaitSaid: "1 of 1 checks have no result yet" of: id
+    head := self pushedHead
+    self.book set: #outdated to: {#behind, head}
+    self.book checks: #(self passed: "ci") of: head
+    self awaitTurnSaid: "git finds that it has all of main" of: id
+    self assert: self pushedHead equals: head
+    self assert: self merges equals: #()
+
+  // --- When it leaves it to a person ---
+  testItDoesntIfAPersonWouldHaveToBeAsked =>
+    push := PushPermission new: #{
+      #token => "T",
+      #ask => false,
+      #merge => (MergePermission new: #{#updateBranch => true})
+    }
+    base := MergeStep new: #{
+      #push => (PushStep new: #{
+        #repository => "acme/app",
+        #permission => push,
+        #forge => (FakeForge book: self.book path: self.site ++ "/app.git"),
+        #task => "t",
+        #directory => "",
+        #workspacesDir => "/nowhere",
+        #pushDir => "/nowhere",
+        #worker => "pusher"
+      }
+      ),
+      #pull => (PushedPull new: #{
+        #stage => "open",
+        #url => "https://github.com/acme/app/pull/7",
+        #commit => "c1"
+      }
+      )
+    }
+    look := PullLook new: #{#commit => "c1", #base => "main", #isBehind => true, #conflict => #no}
+    why := [:step :: MergeStep :found | (MergeUpdate step: step look: found) whyNot]
+    self assert: (why value: base value: look) equals: ""
+    #(
+      {base withPeople: 2, look, "takes 2 people"},
+      {base, look withCommit: "c2", "commit c2 was not pushed by this task"},
+      // The more basic of two reasons is said.
+      {base withPeople: 2, look withCommit: "c2", "commit c2 was not pushed by this task"},
+      {
+        base withPush: (base push withPermission: (push withAsk: true)),
+        look,
+        "asked before each push"
+      },
+      {base withSight: (MergeSight new: #{#updates => 3}), look, "it did so 3 times"},
+      {base withSight: (MergeSight new: #{#noUpdate => "it was refused"}), look, "it was refused"}
+    )
+      do: [:row |
+        {step, found, text} := row
+        self assert: ((why value: step value: found) includesSubstring: text)
+      ]
+    self assert: (MergeUpdate isFor: look)
+    self deny: (MergeUpdate isFor: (look withConflict: #yes))
+    self deny: (MergeUpdate isFor: (look withConflict: #unknown))

@@ -274,7 +274,7 @@ typed Server subclass: RunAttempt
     plugins isEmpty ifFalse: [config := config at: "pluginDirs" put: plugins]
     trusted :: List(String) := #()
     self.spec harnessType =:= "claude-code" ifTrue: [
-      self placeForServers match: [
+      (SandboxedStart placeForServers: self.spec) match: [
         Result ok: nil -> nil;
         Result ok: dir -> config := config at: "mcpConfigDir" put: dir;
         Result error: e ->
@@ -291,7 +291,7 @@ typed Server subclass: RunAttempt
     ]
     options := self.spec optionsWith: (self.secrets at: #values ifAbsent: [#{}])
     self.spec isInSandbox ifTrue: [
-      (self sandboxed: config env: options env in: path) match: [
+      (SandboxedStart for: self.spec config: config env: options env in: path) match: [
         Result ok: made -> [
           {all, env} := made
           config := all
@@ -310,6 +310,14 @@ typed Server subclass: RunAttempt
           Result error: e -> [^self failWith: e doing: "giving Codex a directory of its own"] value
         ]
       ]
+    (self deskFor: path) match: [
+      {box, reads} -> [
+        options := options
+          withMcpServers: (options mcpServers at: AgentReads server put: box asServer)
+        config := HarnessPermission config: config harness: self.spec harnessType allowing: reads
+      ] value;
+      _ -> nil
+    ]
     // Each part runs what is behind it. In a container the shell is one of the image then.
     words := (self.spec programs wordsForAgentIn: path environment: options env keys)
       ++ (HarnessPermission wordsToTrust: trusted)
@@ -344,47 +352,33 @@ typed Server subclass: RunAttempt
     self.reports := [started respondsTo: #sessionResult] on: ConcurrencyError do: [:_ | false]
     self ask: #startSession with: #() then: #session
 
-  /// `config` and `env` for an agent whose commands run in the sandbox, with the workspace `path`.
-  sandboxed: config :: Dictionary
-      env: env :: Dictionary(String, String)
-      in: path :: String -> Result(Tuple, String) =>
-    dir := self.spec gitDir
-    identity := dir isNil
-      ifTrue: [Result ok: nil]
-      ifFalse: [GitIdentity writeIn: (File absolutePath: dir) unwrap]
-    identity isError ifTrue: [^Result error: identity error]
-    file := identity unwrap
-    own := env merge: SandboxRules environment
-    all := file isNil ifTrue: [own] ifFalse: [own at: GitIdentity variable put: file]
-    template := all at: "GIT_TEMPLATE_DIR" ifAbsent: [nil]
-    open := #(file ifNil: [""], template ifNil: [""]) reject: [:each :: String | each isEmpty]
-    names := LocalRunner gitEnvNames ++ SandboxRules passedNames
-    place := self.spec copyPath
-    copied := place isNil
-      ifTrue: [Result ok: nil]
-      ifFalse: [WorkspaceCopy of: path at: place timeout: self.spec setupTimeoutMs]
-    copied isError ifTrue: [^Result error: copied error]
-    Result ok: {
-      SandboxRules
-        config: config
-        permission: self.spec permission
-        closed: self.spec closed
-        open: open
-        kept: #("{path}/{WorkspaceSkills plugin}")
-        copy: place
-        variables: (names select: [:name | all includesKey: name]),
-      all
-    }
-
-  /// The directory in which Claude Code is given its MCP servers, or nil if the spec names none.
-  placeForServers -> Result(String | Nil, Exception) =>
-    dir := self.spec mcpDir
-    dir isNil ifTrue: [^Result ok: nil]
-    full := (File absolutePath: dir) unwrap
-    ((File mkdirAll: full) andThen: [:_ | File setMode: full mode: 8r700]) match: [
-      Result ok: _ -> Result ok: full;
-      Result error: e -> Result error: e
+  /// Where the agent can ask the service, which has somebody there then; nil if it has nothing to
+  /// ask or that can't be. Then the agent works without: none of it is needed for its work.
+  deskFor: workspace :: String -> Tuple(McpMailbox, AgentReads) | Nil =>
+    reads := self.spec reads
+    reads isNil ifTrue: [^nil]
+    (reads isEmpty or: [(HarnessPermission canAsk: self.spec harnessType) not]) ifTrue: [^nil]
+    (AgentReads isTakenBy: self.spec mcpServers) ifTrue: [
+      self warn: "the agent gets none of Willow's own tools, since the definition has a server called '{AgentReads server}'"
+      ^nil
     ]
+    place := AgentDesk directoryIn: self.spec absoluteRoot key: (File fileName: workspace)
+    box := McpMailbox path: "{place}/{System uniqueId}"
+    isOpen := [
+      desk := AgentDesk spawnWith: #{
+        #box => box,
+        #reads => reads,
+        #masked => (SecretEnv from: (self.secrets at: #masked ifAbsent: [#{}])),
+        #attempt => self pid
+      }
+      desk open
+    ] on: Error do: [:_ | false]
+    isOpen ifTrue: [
+      self.secrets at: #desk put: true
+      ^{box, reads}
+    ]
+    self warn: "the agent gets none of Willow's own tools, as their directory could not be made"
+    nil
 
   // --- Backend calls ---
 
@@ -403,7 +397,9 @@ typed Server subclass: RunAttempt
     msg match: [
       {#said, text} -> [^self note: text] value;
       {#refused, calls} -> [^self noteRefused: calls] value;
-      {#notes, notes} -> [^self noteSteps: notes] value;
+      {#notes, notes} -> [^self noteSteps: (self withoutOwnTools: notes)] value;
+      {#asked, id, tool, what} ->
+        [^self noteSteps: #({#began, id, tool, what}, {#ended, id})] value;
       #tellActivity -> [^self tellActivity] value;
       {#servers, report} -> [^self noteServers: report] value;
       #whetherItTakes -> [^self tellAgainIfItTakes] value;
@@ -477,6 +473,20 @@ typed Server subclass: RunAttempt
   /// What the agent does, not masked yet.
   activity -> AgentActivity =>
     self.secrets at: #activity ifAbsent: [AgentActivity new]
+
+  /// What the agent asks Willow's own tools comes from `AgentDesk`, which hears of all of it. The
+  /// agent's program tells only of what went through it.
+  withoutOwnTools: notes :: List(Tuple | Symbol) -> List(Tuple | Symbol) =>
+    hasDesk := (self hasField: #secrets)
+      ifTrue: [self.secrets at: #desk ifAbsent: [false]]
+      ifFalse: [false]
+    hasDesk ifFalse: [^notes]
+    notes reject: [:note |
+      note match: [
+        {#began, _, tool :: String, _} -> tool startsWith: (AgentReads fullName: "");
+        _ -> false
+      ]
+    ]
 
   noteSteps: notes :: List(Tuple | Symbol) -> Nil =>
     [

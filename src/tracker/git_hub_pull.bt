@@ -1,0 +1,194 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubPull — reads one pull request on GitHub for an agent that asks for it: its title, its
+/// description, its state, the files that it changes and its open threads. It only reads.
+///
+/// Whose words count is as with a review of the task's own pull request: people who may write to
+/// the repository, and bots that the operator lists. Threads of others are left out, and
+/// `IssueText warning` says if the title, the description or the commits can be by such a person.
+/// Only the author and those who may write can change the first two on GitHub.
+typed Value subclass: GitHubPull
+  field: hub :: GitHub
+  field: repository :: String
+  field: number :: Integer
+  field: token :: String
+  /// As `PushPermission bots`.
+  field: bots :: List(String) = #()
+
+  /// So many pages of 100 files are read, and so many files are named.
+  class maxPages -> Integer => 3
+
+  url -> String => "https://github.com/{self.repository}/pull/{self.number}"
+
+  reader -> ForgeReader =>
+    ForgeReader
+      api: ((ForgeApi gitHub: self.hub api) withMostBytes: GitLabWriters mostBytes)
+      token: self.token
+
+  path -> String => "/repos/{self.repository}/pulls/{self.number}"
+
+  text -> Result(IssueText, Exception) =>
+    [Result ok: (self textFrom: self pull)] on: Error do: [:e | Result error: e]
+
+  pull -> JsonValue =>
+    (self reader read: self path seen: SeenAnswers new) match: [
+      Result ok: pair -> [
+        {answer, _} := pair
+        (ForgeJson at: #("number") in: answer) =:= self.number
+          ifTrue: [answer]
+          ifFalse: [self reader api unreadable unwrap]
+      ] value;
+      Result error: e ->
+        (ForgeApi is: 404 in: e)
+          ifFalse: [e signal]
+          ifTrue: [
+            (FactoryError
+              kind: #argument_error
+              class: #GitHubPull
+              selector: #text
+              hint: "{self.repository} has no pull request {self.number} that this key can read"
+            ) signal
+          ]
+    ]
+
+  textFrom: found :: JsonValue -> IssueText =>
+    author := self loginOf: (ForgeJson at: #("user") in: found)
+    talk := (self.hub talkAt: self url token: self.token) unwrap
+    said := talk threads flatMap: [:t :: PullThread | t comments]
+    ears := PullEars new: #{
+      #forge => self.hub,
+      #repository => self.repository,
+      #token => self.token,
+      #bots => self.bots
+    }
+    // The newest first, as only so many people are asked about.
+    people := #(author) ++ (said reversed collect: [:c :: PullComment | c author])
+    heard := ears heardAmong: people
+    threads := talk threads collect: [:t :: PullThread |
+      t withComments: (t comments select: [:c :: PullComment | heard includes: c author])
+    ]
+      |> reject: [:t :: PullThread | t comments isEmpty]
+    kept := threads inject: 0 into: [:sum :: Integer :t :: PullThread | sum + t comments size]
+    left := said size - kept
+    IssueText new: #{
+      #key => "{self.repository}#{self.number}",
+      #url => self url,
+      #title => (ForgeJson text: "title" in: found),
+      #status => (self statusOf: found),
+      #isClosed => (ForgeJson text: "state" in: found) =:= "closed",
+      #description => (ForgeJson text: "body" in: found),
+      #isIndented => true,
+      #facts => #(self stateOf: found, self files) ++ (self shown: threads),
+      #warning => (self warningOf: author heard: heard fork: (self isFromElsewhere: found)),
+      #leftOut => (left =:= 0
+        ifTrue: [""]
+        ifFalse: [
+          "Comments in open threads that are left out: {left}. They are by people who may not write to the repository, or by bots that the operator hasn't listed{ears unaskedAmong: people}."
+        ]
+      )
+    }
+
+  loginOf: user :: JsonValue -> String =>
+    login := ForgeJson text: "login" in: user
+    isBot := (ForgeJson text: "type" in: user) =:= "Bot" and: [(login endsWith: "[bot]") not]
+    isBot ifTrue: ["{login}[bot]"] ifFalse: [login]
+
+  // --- What it is ---
+  statusOf: found :: JsonValue -> String =>
+    (FoundPull from: found) state matchExhaustive: [
+      #open ->
+        (ForgeJson at: #("draft") in: found) =:= true ifTrue: ["open, a draft"] ifFalse: ["open"];
+      #merged -> "merged";
+      #closed -> "closed without a merge"
+    ]
+
+  /// Whoever pushes chooses the name of a branch, so it stands on a line of its own, indented.
+  stateOf: found :: JsonValue -> String =>
+    names := #(#("head", "ref"), #("base", "ref"), #("head", "sha"))
+      collect: [:way :: List(String) | self quoted: (self textAt: way in: found)]
+    "State: {self statusOf: found}. Its branch, the branch that it goes to and its last commit:\n{names join: "\n"}"
+
+  textAt: way :: List(String) in: found :: JsonValue -> String =>
+    (ForgeJson at: way in: found) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+
+  /// On one line, whatever is in it.
+  quoted: text :: String -> String => "  {PushOffer plain: text}"
+
+  /// A fork that is deleted has no name.
+  isFromElsewhere: found :: JsonValue -> Boolean =>
+    from := self textAt: #("head", "repo", "full_name") in: found
+    to := self textAt: #("base", "repo", "full_name") in: found
+    from isEmpty or: [from lowercase =/= to lowercase]
+
+  // --- The files ---
+  files -> String =>
+    {all, isPartial} := self filesFrom: 1
+    lines := all collect: [:f :: JsonValue | self lineOf: f]
+    count := isPartial ifTrue: ["more than {all size}"] ifFalse: ["{all size}"]
+    end := isPartial ifTrue: ["\n(The others are not shown.)"] ifFalse: [""]
+    lines isEmpty ifTrue: [^"Changed files: {count}."]
+    "Changed files ({count}):\n{lines join: "\n"}{end}"
+
+  /// The files from page `page` on, and whether there are more than are read.
+  filesFrom: page :: Integer -> Tuple(List(JsonValue), Boolean) =>
+    reader := self reader
+    answer := reader api page: "{self path}/files?per_page=100&page={page}" token: reader token
+    isTooLarge := answer match: [
+      Result ok: _ -> false;
+      Result error: e -> ForgeApi isTooLarge: e
+    ]
+    // Each file comes with its changes, so a page can be very large.
+    {here, hasMore} := isTooLarge ifTrue: [{#(), true}] ifFalse: [answer unwrap]
+    (hasMore and: [isTooLarge not and: [page < GitHubPull maxPages]]) ifFalse: [^{here, hasMore}]
+    {rest, isPartial} := self filesFrom: page + 1
+    {here ++ rest, isPartial}
+
+  lineOf: file :: JsonValue -> String =>
+    name := ForgeJson text: "filename" in: file
+    (ForgeJson text: "status" in: file) match: [
+      "added" -> self quoted: "new: {name}";
+      "removed" -> self quoted: "deleted: {name}";
+      "renamed" -> self quoted: "renamed: {ForgeJson text: "previous_filename" in: file} -> {name}";
+      _ -> self quoted: "changed: {name}"
+    ]
+
+  // --- The open threads ---
+  shown: threads :: List(PullThread) -> List(String) =>
+    threads isEmpty ifTrue: [^#("Open threads: none that count.")]
+    parts := threads flatMap: [:t :: PullThread |
+      place := t path isEmpty
+        ifTrue: ["Thread about all of it:"]
+        ifFalse: [
+          line := t line isNil ifTrue: [""] ifFalse: [", line {t line}"]
+          "Thread about this place:\n{self quoted: "{t path}{line}"}"
+        ]
+      #(place)
+        ++ (t comments collect: [:c :: PullComment |
+          "Comment by {c author}:\n{QuotedText of: c text with: "  "}"
+        ]
+        )
+    ]
+    #(
+      "The open threads, the oldest first. Resolved ones and comments outside of threads are not shown."
+    ) ++ parts
+
+  // --- Whose words they are ---
+  warningOf: author :: String heard: heard :: List(String) fork: isFork :: Boolean -> String =>
+    name := (author matchesRegex: "^[A-Za-z0-9-]+(\\[bot\\])?\\z")
+      ifTrue: [author]
+      ifFalse: ["somebody"]
+    text := (heard includes: author)
+      ifTrue: [""]
+      ifFalse: [
+        "The title and the description are by {name}, who may not write to the repository, isn't known, or is a bot that the operator hasn't listed. {IssueText anybody}"
+      ]
+    code := isFork
+      ifTrue: [
+        "Its commits come from another repository, a fork, so their authors may not be allowed to write to this one. {IssueText anybody}"
+      ]
+      ifFalse: [""]
+    #(text, code) reject: [:s :: String | s isEmpty] |> join: " "

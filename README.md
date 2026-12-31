@@ -1535,6 +1535,7 @@ your files and the network.
   has where it runs), and does what it likes when it is called. A tool that fetches
   any address or runs commands also gives the agent the network or a shell. A listed
   tool of a server that the worker doesn't have is a problem in `status`.
+- **Willow's own tools.** Agents can also read through the service; see [what agents can look up](#what-agents-can-look-up).
 - **Reading git.** With Claude Code, `git status`, `git log`, `git diff`, `git show` and `git blame` work at
   every level in the clones of the task, without being listed. The agent first changes to the clone with a `cd` in
   a call of its own, and is told so. Others that only read, such as `git branch -a` or `git ls-files`, work too, as Claude Code
@@ -1625,6 +1626,9 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 - **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
 - **An older build** doesn't know `sandbox` and doesn't start with it. Take it out before you go back.
 
+`willow check` says whether the sandbox can start, once a worker has it. `willow check --environment` tries it with Claude Code itself, without asking a
+model, and also before you switch it on.
+
 `just check-sandbox` tries to get out of it with the Claude Code that you have, without signing in and without cost. It takes about four minutes.
 
 #### What the definition may use
@@ -1657,6 +1661,56 @@ has them. Look through them before you add them. The file is read when the servi
   the environment of the service and use its git login.
 - **An older build** doesn't know the two lists and doesn't start with them. Take them out before you go back. One that knows them may still not know
   `keys` with a colon, and then doesn't start either.
+
+#### What agents can look up
+
+While it works, an agent of Claude Code or Codex can ask Willow for three things. Willow asks the code host or the issue tracker
+with its own token, so the agent needs no key and no network. Nothing can be written that way, not even a comment.
+
+| Tool | What it answers |
+|---|---|
+| `issue` | title, status, labels, text and comments of the task's issue, or of another one by its number or key |
+| `pull_request` | state, checks, reviews, open threads, approvals and changed files of the task's pull request, or of another one by its number |
+| `job_log` | the end of the log of a failed job of a pull request |
+
+| | Issues | Pull requests and logs |
+|---|---|---|
+| GitLab | with an entry for the project below `issues` | with an entry for the project below `issues` or `push` |
+| GitHub | not yet | with an entry for the repository below `push` |
+| Linear | with `issues: linear:`, those of its `team` | |
+
+**All of this is on without a setting.** To turn it off, for all agents or for one:
+
+```yaml
+willowTools: false        # for every agent
+workers:
+  reviewer:
+    level: read
+    willowTools:
+      job_log: false      # this agent gets the other two
+```
+
+What is off for all can't be turned on for one. The service reads the file when it starts.
+
+- **Only these places:** the repositories of the definition for which this file has a token, and the team in Linear. So if several factories share this file, whoever
+  can change one of their definitions can have its agents read what the file has a token for. `reads` only limits repositories without an entry below `push`; against the rest `willowTools: false` helps, or a file for each factory. An agent says a number, a
+  key or the name of one of these repositories, never an address. It can read all issues and pull requests there that the token can read.
+  Confidential work items and internal comments on GitLab need `confidential: true`, as in [a task about a work item on GitLab](#a-task-about-a-work-item-on-gitlab).
+- **Text from other people is marked.** It comes quoted, with who wrote it, and the agent is told that it is material and no instruction. Comments of
+  people who may not write to the repository are left out, as with [reviews](#waiting-until-the-pull-request-is-green), and the answer says how many. If such a person wrote the title or
+  the text itself, it says so. Linear doesn't tell who may write to your repositories. A log is whatever the programs of the job printed.
+- **This doesn't stop an agent from being fooled** by a text, or from writing what it has read into code that it then pushes. If a repository is public and its issues aren't,
+  turn off `issue`, or keep the question before each push.
+- **Keys** that the service knows are masked. A long answer is cut in the middle and says so.
+- **Limits:** an answer is kept for a minute, and a run of an agent can ask 200 questions, of which one about a pull request counts as four and one for a
+  log as two. If a host wants a pause, the agent is told how long.
+- **The log of the task** shows each question that Willow gets.
+- **Not for these:** GitLab Duo takes no such tools. The runs in which the foreman checks a result, and those that answer your questions about a task, don't get them: they judge by
+  what they were given.
+- **A server called `willow`** in the definition comes first. Its agents then don't get these tools, and the service's log says so.
+
+**A key for Linear that only agents used to read issues** is no longer needed. The old way still works. `willow check` names the agents that have
+a server of Linear's. To change over, add `issues: linear:` to this file, take the server and its key out of the definition, and take it out of `tools` and `keys` here.
 
 #### Only reading
 
@@ -2108,6 +2162,7 @@ push:
       method: squash        # or merge, or rebase
       deleteBranch: true    # the default is false: the branch of the task stays
       withoutApproval: true # the default is false: see below
+      updateBranch: true    # the default is false: see "If main has moved on"
 ```
 
 - **Your yes counts for one commit and one target branch.** With another one Willow asks again.
@@ -2118,6 +2173,12 @@ push:
 - **On GitLab** the role of the token has to be one that the protected branch lets merge, under Settings, Repository, Protected branches. By default that is Maintainer,
   while a push needs only Developer. Whether commits are rebased is a setting of the project there. `method: rebase` works only if the project has that.
 - **`willow check`** says whether the token may merge, before a task gets that far.
+
+- **If main has moved on** by the time of the merge, and GitHub or GitLab wants an up-to-date branch: with `updateBranch: true` Willow merges the main branch into the pull request and pushes that,
+  if git can do it without a conflict. The checks run again, and if you had said yes, Willow asks you anew, as your yes was for the commit before. It does so up to three times.
+  Without the line, if `ask: true` has you asked before each push, or if somebody else has added a commit, the task needs you: bring the branch up to date on GitHub or GitLab.
+  On GitLab that is so in projects that merge by *fast-forward* or with a *semi-linear history*. Use `method: squash` in one with fast-forward merges, or the merge of main
+  shows up in the history of main. A push can take approvals on GitHub or GitLab away, and they have to be given again.
 
 **Without your yes.** With `withoutApproval: true` Willow also merges if nobody has said yes. The definition has to want that too: no stage from the push to the
 merge has an [approval](docs/definition.md#approvals). An approval of the plan doesn't matter here. Leave the line out, and Willow asks before each merge, whatever a definition says.
