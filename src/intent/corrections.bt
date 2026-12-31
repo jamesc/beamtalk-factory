@@ -1,0 +1,192 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Where it stands with the comparison.
+///
+/// - `#none`: there is nothing to compare.
+/// - `#compare`: the foreman has to look.
+/// - `#ask`: a person has to say what is right.
+/// - `#done`: each has its place.
+type CorrectionStep = #none | #compare | #ask | #done
+
+/// Corrections — what a review of the pull request asks for, compared with the issue and the
+/// approved plan before any of it goes back to a coder.
+///
+/// A review can ask for something that the plan decided otherwise, or for something new that nobody
+/// has decided. A coder would just build it. So the foreman says of each what it is, and a person
+/// decides about what is new. Failed checks and conflicts aren't part of it.
+///
+/// ## Examples
+/// ```beamtalk
+/// Corrections new step // => #none
+/// ```
+typed Value subclass: Corrections
+  field: step :: CorrectionStep = #none
+  field: all :: List(Correction) = #()
+  /// How often the foreman's answer was no use.
+  field: unusable :: Integer = 0
+  /// What a person said to the question, or "".
+  field: words :: String = ""
+
+  /// Whether the question came at the end of a stage that has stages.
+  field: isClosing :: Boolean = false
+
+  class maxUnusable -> Integer => 3
+
+  /// The gate of the service's own at which a person is asked.
+  class gate -> String => "findings"
+
+  class keep -> String => "Keep to the plan"
+
+  class take -> String => "Take it in"
+
+  class decides -> String =>
+    "say '{self keep}', '{self take}', or in your own words what is right"
+
+  class of: found :: PullVerdict -> Corrections =>
+    all := Correction allIn: found
+    all isEmpty ifTrue: [self new] ifFalse: [self new: #{#step => #compare, #all => all}]
+
+  class says: text :: String as: answer :: String -> Boolean =>
+    ((text trim lowercase) replaceAllRegex: "[\\s.!'""]+\\z" with: "") =:= answer lowercase
+
+  /// Whether `text` says neither of the two nor what is right.
+  class isUnclear: text :: String -> Boolean =>
+    ((self says: text as: self keep) or: [self says: text as: self take]) ifTrue: [^false]
+    (text trim lowercase matchesRegex: "^(keep|take)\\b.\{0,30}\\z") ifTrue: [^true]
+    words := (text lowercase replaceAllRegex: "[^a-z]+" with: " ") trim
+    (words split: " ") size <= 3 and: [
+      words isEmpty or: [
+        words matchesRegex: "^(yes|yep|yeah|y|no|n|ok|okay|sure|approve|approved|lgtm|go)( |$)"
+      ]
+    ]
+
+  /// The line for "What happened".
+  class tell: d :: Dictionary(String, JsonValue) -> String =>
+    entries := (ForgeJson listAt: #("entries") in: d) flatMap: [:e :: JsonValue |
+      e match: [
+        #{"is" => is :: String} -> #(is);
+        _ -> #()
+      ]
+    ]
+    entries isEmpty
+      ifTrue: [^"Couldn't compare the review with the plan: {Excerpt line: "{d at: "why"}"}"]
+    count := [:is :: String | (entries select: [:one :: String | one =:= is]) size]
+    "Compared the review with the plan: {count value: "do"} to fix, {count value: "decided"} decided otherwise before, {count value: "ask"} to ask you about"
+
+  // --- What has happened ---
+
+  /// A `FindingsCompared`. After the last answer that is no use, a person looks at all of them.
+  compared: d :: Dictionary(String, JsonValue) -> Corrections =>
+    entries := (ForgeJson listAt: #("entries") in: d) flatMap: [:e :: JsonValue |
+      e match: [
+        one :: Dictionary -> #(one);
+        _ -> #()
+      ]
+    ]
+    entries size =:= self.all size ifFalse: [
+      count := self.unusable + 1
+      count < Corrections maxUnusable ifTrue: [^self withUnusable: count]
+      asked := self.all collect: [:c :: Correction | c withIs: "ask"]
+      ^self withUnusable: count |> withAll: asked |> withStep: #ask
+    ]
+    said := (1 to: self.all size) asList
+      collect: [:i :: Integer | (self.all at: i) with: (entries at: i)]
+    isOpen := said anySatisfy: [:c :: Correction | c isToAsk]
+    self withAll: said |> withStep: (isOpen ifTrue: [#ask] ifFalse: [#done])
+
+  /// Only `keep` leaves them out. In other words they go to the coder, with those words.
+  answered: text :: String -> Corrections =>
+    isKept := Corrections says: text as: Corrections keep
+    here := self withStep: #done |> withWords: text trim
+    here withAll: (self.all collect: [:c :: Correction |
+      c isToAsk
+        ifTrue: [
+          isKept
+            ifTrue: [
+              c withIs: "decided"
+                |> withQuote: ""
+                |> withWhy: "A person has decided to keep to the plan."
+            ]
+            ifFalse: [c withIs: "do"]
+        ]
+        ifFalse: [c]
+    ]
+    )
+
+  // --- What comes of it ---
+  toAsk -> List(Correction) => self.all select: [:c :: Correction | c isToAsk]
+
+  toDo -> List(Correction) => self.all select: [:c :: Correction | c isToDo]
+
+  left -> List(Correction) =>
+    self.all select: [:c :: Correction | c is =:= "decided"]
+
+  question -> String =>
+    lines := self toAsk collect: [:c :: Correction | c line]
+    lead := self.unusable < Corrections maxUnusable
+      ifTrue: ["A review asks for something that neither the issue nor the plan has decided. Others wrote this:"]
+      ifFalse: ["The foreman couldn't compare what a review asks for with the issue and the plan. Others wrote this:"]
+    BlueprintPrompt paragraphs: #(
+      lead,
+      lines join: "\n",
+      "`{Corrections keep}`: it isn't built, and the review gets that as the answer. `{Corrections take}`: it is built, and counts as decided.",
+      "Shall it be built?"
+    )
+
+  /// `found` with only what the coder has to do, or nil if nothing is left of it.
+  leaving: found :: PullVerdict -> PullVerdict | Nil =>
+    kept := [:first :: Integer :list :: List(Dictionary(String, JsonValue)) |
+      (1 to: list size) asList select: [:i :: Integer | (self.all at: first + i) isToDo]
+        |> collect: [:i :: Integer | list at: i]
+    ]
+    threads := kept value: 0 value: found threads
+    reviews := kept value: found threads size value: found reviews
+    isEmpty := threads isEmpty
+      and: [reviews isEmpty and: [found failed isEmpty and: [found notes isEmpty]]]
+    isEmpty ifTrue: [nil] ifFalse: [found withThreads: threads |> withReviews: reviews]
+
+  /// What the service writes into the threads that nobody works on, as `ThreadsForm recordsIn:` has
+  /// it. Such a thread stays open.
+  recordsFor: found :: PullVerdict -> List(Dictionary) =>
+    self left reject: [:c :: Correction | c key isEmpty]
+      |> collect: [:c :: Correction |
+        d := found threads at: c number
+        #{
+          "key" => c key,
+          "last" => (d at: "last" ifAbsent: [""]),
+          "digest" => (d at: "digest" ifAbsent: [""]),
+          "url" => (d at: "url" ifAbsent: [""]),
+          "place" => c place,
+          "number" => c number,
+          "is" => "not-done",
+          "what" => (c answer take: ThreadsForm maxText)
+        }
+      ]
+
+  /// For the coder: what counts, and what isn't to be built though somebody asks for it.
+  facts -> List(String) =>
+    self factsSaying: [:c :: Correction | "- {c title}: {Excerpt line: c answer}"]
+
+  /// The same for GitLab Duo, which can run commands on GitLab and so gets nothing that may be of
+  /// the issue, such as a quoted sentence.
+  factsWithoutQuotes -> List(String) =>
+    self factsSaying: [:c :: Correction | "- {c title}: it was decided otherwise before."]
+
+  factsSaying: line :: Block(Correction, String) -> List(String) =>
+    self step =:= #done ifFalse: [^#()]
+    counts := "# What counts\n\nWhat a review asks for was compared with the issue and the approved plan. The plan and what people decided since then count, also where a comment says otherwise. Fix what is listed here, and build nothing else."
+    words := (self.words isEmpty or: [Corrections says: self.words as: Corrections keep])
+      ifTrue: [#()]
+      ifFalse: [
+        #(
+          "A person was asked whether what is new in them is to be built, and said:\n{QuotedText of: self.words}"
+        )
+      ]
+    left := self left isEmpty
+      ifTrue: [#()]
+      ifFalse: [
+        lines := self left collect: line
+        #("Don't do this, though a review asks for it:\n{QuotedText of: (lines join: "\n")}")
+      ]
+    #(BlueprintPrompt paragraphs: (#(counts) ++ words ++ left))

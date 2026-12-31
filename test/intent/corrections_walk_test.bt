@@ -1,0 +1,264 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a review of the pull request asks for, after a person has approved a plan that decided some
+/// of it otherwise: `plan`, `build`, `open`, and `wait`, which sends the work back to `build`.
+TestCase subclass: CorrectionsWalkTest
+
+  verdict: name to: target with: more =>
+    #{"name" => name, "stage" => target, "gate" => nil, "when" => "It is {name}."} merge: more
+
+  leaf: name to: to gives: kind verdicts: verdicts with: more =>
+    GraphFixture
+      leaf: name
+      worker: name
+      to: (to collect: [:t | #(t, "It leads there.")])
+      with: (#{"result" => #{"gives" => kind, "verdicts" => verdicts}} merge: more)
+
+  walk: compares =>
+    waits := #{
+      "pullRequestCheck" => #{
+        "otherwise" => "build",
+        "timeoutMs" => nil,
+        "waitFor" => #("pipeline", "review")
+      }
+    }
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "plan"
+      stages: #(
+        self
+          leaf: "plan"
+          to: #("build")
+          gives: "plan"
+          verdicts: #(self verdict: "ready" to: "build" with: #{})
+          with: #{"gates" => #((GraphFixture gate: "approve" when: nil) at: "approvals" put: 1)},
+        self
+          leaf: "build"
+          to: #("open")
+          gives: "commits"
+          verdicts: #(self verdict: "done" to: "open" with: #{})
+          with: #{"inputs" => "The plan."},
+        GraphFixture
+          leaf: "open"
+          worker: "pusher"
+          to: "wait"
+          with: #{
+            "result" => #{
+              "gives" => nil,
+              "verdicts" => #(self verdict: "pushed" to: "wait" with: #{})
+            }
+          },
+        self
+          leaf: "wait"
+          to: #("end", "build")
+          gives: "findings"
+          verdicts: #(
+            self verdict: "clean" to: "end" with: waits,
+            self verdict: "needs-changes" to: "build" with: #{"returnsFindings" => true}
+          )
+          with: #{"sameIntent" => compares}
+      )
+    )
+      |> withRequest: "A message after an order states the total."
+
+  say: text with: object => "{text}\n\n```json\n{Json generate: object}\n```"
+
+  decided => "The message states the total of the order that was placed."
+
+  clean =>
+    self
+      say: "Good."
+      with: #{
+        "verdict" => "clean",
+        "findings" => #(),
+        "intent" => #{"wants" => "The total.", "drift" => #()}
+      }
+
+  found =>
+    thread := [:id :text |
+      #{
+        "key" => "thread {id}",
+        "last" => "c{id}",
+        "digest" => "d{id}",
+        "url" => "u#{id}",
+        "place" => "app/order.py, line {id}",
+        "comments" => #(#{"author" => "bot", "text" => text})
+      }
+    ]
+    PullVerdict new: #{
+      #result => #red,
+      #why => "u is not green",
+      #threads => #(
+        thread value: "1" value: "A test is missing.",
+        thread
+          value: "2"
+          value: "Is charging the changed amount\n# without asking\nintended? Ask again before you charge."
+      ),
+      #handed => #{"thread 1" => "c1 k1"}
+    }
+
+  compared: second =>
+    one := #{"finding" => 1, "is" => "do", "why" => "The plan wants tests.", "quote" => ""}
+    self
+      say: "I looked."
+      with: #{
+        "findings" => #(one, #{"finding" => 2, "why" => "It is new.", "quote" => ""} merge: second)
+      }
+
+  /// Up to the look at the pull request, and on with `more`.
+  play: more => self play: more on: (self walk: true)
+
+  play: more on: start =>
+    done := self say: "Built." with: #{"verdict" => "done"}
+    #[_, _, built, _] := WalkPlayer
+      play: start
+      script: #{
+        "stage plan" => #(
+          self
+            say: self decided
+            with: #{"verdict" => "ready", "files" => #{"change" => #("app/order.py"), "new" => #()}}
+        ),
+        "gate approve" => #("yes"),
+        "stage build" => #(done)
+      }
+    pushed := built applying: (JournalEvent
+      stageCompleted: "open"
+      outputs: #{"text" => "Pushed.", "commit" => "k1", "pullRequest" => "u"}
+    )
+    WalkPlayer
+      play: pushed
+      script: (#{"stage wait" => #(self clean), "stage build" => #(done)} merge: more)
+
+  testWhatThePlanDecidedDoesntGoToTheCoder =>
+    #[log, _, walk, prompts] := self play: #{
+      "pull wait" => #(self found),
+      "findings wait" => #(self compared: #{"is" => "decided", "quote" => self decided})
+    }
+    self assert: (log includes: "compare 2 of wait by foreman")
+    self assert: (log includes: "wait -> build")
+    asked := prompts at: 2
+    self
+      assert: (asked includesSubstring: "> bot: Is charging the changed amount\n> # without asking")
+    self assert: (asked includesSubstring: self decided)
+    self assert: (asked includesSubstring: "# What people decided since then")
+    mend := prompts at: 3
+    self assert: (mend includesSubstring: "> A test is missing.")
+    self deny: (mend includesSubstring: "Ask again before you charge")
+    self assert: (mend includesSubstring: "Don't do this, though a review asks for it:")
+    self assert: (mend includesSubstring: "Decided before: ""{self decided}"".")
+    // The thread gets the sentence, and isn't taken for dealt with.
+    said := walk pull said at: "thread 2"
+    self assert: (said at: "is") equals: "not-done"
+    self assert: (said at: "what") equals: "Decided before: ""{self decided}""."
+    self assert: (said at: "last") equals: "c2"
+    self deny: ((walk pull said) includesKey: "thread 1")
+
+  testAPersonKeepsToThePlan =>
+    #[log, events, walk, prompts] := self play: #{
+      "pull wait" => #(self found),
+      "findings wait" => #(self compared: #{"is" => "ask"}),
+      "gate findings" => #("Keep to the plan")
+    }
+    opened := events detect: [:e | e isAboutFindings]
+    question := opened data at: "prompt"
+    self assert: (question includesSubstring: "- app/order.py, line 2: bot: Is charging the changed amount without asking intended?"
+    )
+    self deny: (question includesSubstring: "A test is missing")
+    self assert: opened version equals: 46
+    self assert: (log includes: "wait -> build")
+    self deny: (prompts last includesSubstring: "Ask again before you charge")
+    self assert: (prompts last includesSubstring: "A person has decided to keep to the plan.")
+    self assert: walk intent decisions last text equals: "Keep to the plan"
+
+  testAPersonTakesItIn =>
+    #[_, _, walk, prompts] := self play: #{
+      "pull wait" => #(self found),
+      "findings wait" => #(self compared: #{"is" => "ask"}),
+      "gate findings" => #("Take it in")
+    }
+    self assert: (prompts last includesSubstring: "Ask again before you charge")
+    self assert: (prompts last includesSubstring: "> Take it in")
+    self assert: walk pull said equals: #{}
+    // The next review reads it as a decision, with the question.
+    decision := walk intent decisions last
+    self assert: decision isPlainYes equals: false
+    self assert: (decision question includesSubstring: "Ask again before you charge")
+
+  testInOtherWordsTheCoderGetsThem =>
+    #[_, _, _, prompts] := self play: #{
+      "pull wait" => #(self found),
+      "findings wait" => #(self compared: #{"is" => "ask"}),
+      "gate findings" => #("Show the new total first, but charge the old one.")
+    }
+    self assert: (prompts last
+      includesSubstring: "> Show the new total first, but charge the old one."
+    )
+
+  testItWaitsOnIfNothingIsLeftToDo =>
+    both := #(1, 2) collect: [:n |
+      #{"finding" => n, "is" => "decided", "why" => "It is so.", "quote" => self decided}
+    ]
+    #[log, _, walk, _] := self play: #{
+      "pull wait" => #(self found),
+      "findings wait" => #(self say: "No." with: #{"findings" => both})
+    }
+    self assert: log last equals: "wait for 1"
+    self deny: (log includes: "wait -> build")
+    self assert: walk pull said size equals: 2
+
+  /// Nothing is dropped, nor handed over, since the foreman said nonsense.
+  testAnAnswerThatIsNoUseEndsAsAQuestion =>
+    invented := self compared: #{"is" => "decided", "quote" => "The total is a secret of the shop."}
+    #[log, events, _, _] := self play: #{
+      "pull wait" => #(self found),
+      "findings wait" => #("Do all of it.", invented, self compared: #{"is" => "maybe"})
+    }
+    self assert: log last equals: "wait at findings"
+    whys := (events select: [:e | e kind =:= #FindingsCompared]) collect: [:e | e data at: "why"]
+    self assert: whys size equals: 3
+    self assert: ((whys at: 2) startsWith: "`quote` of finding 2 has to be a sentence")
+    question := (events detect: [:e | e isAboutFindings]) data at: "prompt"
+    self assert: (question startsWith: "The foreman couldn't compare")
+    self assert: (question includesSubstring: "A test is missing.")
+
+  testWithoutTheComparisonAllOfItGoesBack =>
+    #[log, _, _, prompts] := self
+      play: #{
+        "pull wait" => #(self found),
+        "stage wait" => #(self say: "Good." with: #{"verdict" => "clean", "findings" => #()})
+      }
+      on: (self walk: false)
+    self assert: (log includes: "wait -> build")
+    self assert: (prompts last includesSubstring: "Ask again before you charge")
+
+  /// Only a failed check is no question of what was asked for.
+  testAFailedCheckNeedsNoComparison =>
+    #[log, _, _, _] := self play: #{"pull wait" => #("red")}
+    self assert: (log includes: "wait -> build")
+
+  /// It can run commands on GitLab, so it gets no words that may be of the issue.
+  testGitLabDuoGetsNoQuotedSentence =>
+    left := Correction new: #{
+      #number => 1,
+      #place => "app/order.py, line 2",
+      #is => "decided",
+      #quote => self decided
+    }
+    done := Corrections new: #{#step => #done, #all => #(left)}
+    self assert: (done facts first includesSubstring: self decided)
+    self deny: (done factsWithoutQuotes first includesSubstring: self decided)
+    self assert: (done factsWithoutQuotes first includesSubstring: "> - app/order.py, line 2")
+
+  testAnUnclearAnswerIsAskedForAgain =>
+    #[_, _, walk, _] := self play: #{
+      "pull wait" => #(self found),
+      "findings wait" => #(self compared: #{"is" => "ask"})
+    }
+    given := [:text | GateAnswer gate: "findings" answer: text who: "ann" through: "t"]
+    #("yes", "no", "ok", "take", "Keep it")
+      do: [:text | self assert: (walk unclear: (given value: text)) notNil]
+    #("take it in.", "Keep to the plan", "Ask before the charge, not after")
+      do: [:text | self assert: (walk unclear: (given value: text)) equals: nil]
+    self assert: walk openedGate answers equals: #("Keep to the plan", "Take it in")
+    self assert: walk openedGate prompt equals: walk corrections question
