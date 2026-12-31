@@ -1,0 +1,182 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// When a walk wants the status of the issue set, for which stage, and when it leaves it alone.
+TestCase subclass: StatusWalkTest
+
+  walk: request =>
+    BlueprintWalk new: #{#blueprint => StatusStages blueprint, #request => request}
+
+  walk: walk moved: names =>
+    names inject: walk into: [:w :name | (w withPlace: #moving) withTarget: name]
+
+  status: name => TrackedStatus id: "id of {name}" name: name
+
+  outcome: result now: now wanted: wanted =>
+    StatusOutcome new: #{
+      #result => result,
+      #now => (now isNil ifTrue: [nil] ifFalse: [self status: now]),
+      #wanted => (wanted isNil ifTrue: [nil] ifFalse: [self status: wanted])
+    }
+
+  /// `walk` after the record of what it wants now.
+  after: walk result: result now: now wanted: wanted =>
+    x := walk next
+    report := TrackerReport tracker: "Linear" issue: x issue
+      |> withStatus: (self outcome: result now: now wanted: wanted)
+    walk applying: (JournalEvent statusSet: x stage about: x issue outputs: report outputs)
+
+  to: name in: walk => walk withPlace: #moving |> withTarget: name
+
+  entered: name in: walk =>
+    walk applying: (JournalEvent stageEntered: name attempt: 1)
+
+  wanted: walk =>
+    walk next match: [
+      x :: SetStatus -> x order wanted;
+      _ -> nil
+    ]
+
+  /// First only a look, whose record has the status from before.
+  testItLooksThenWritesThenEnters =>
+    walk := self to: "plan" in: (self walk: "Fix ENG-7")
+    x := walk next
+    self assert: x class equals: SetStatus
+    self assert: x issue equals: "ENG-7"
+    self assert: x stage equals: "plan"
+    self assert: x order before equals: nil
+    walk := self after: walk result: #seen now: "Backlog" wanted: "Planning"
+    self assert: walk next order before equals: (self status: "Backlog")
+    walk := self after: walk result: #set now: "Planning" wanted: "Planning"
+    self assert: walk next class equals: EnterStage
+    self assert: walk issueStatus own equals: #("id of Planning")
+
+  planned =>
+    walk := self to: "plan" in: (self walk: "Fix ENG-7")
+    walk := self after: walk result: #seen now: "Backlog" wanted: "Planning"
+    walk := self after: walk result: #set now: "Planning" wanted: "Planning"
+    self entered: "plan" in: walk
+
+  /// A part has the status of the stage around it, or its own, and a stage without one leaves it.
+  testStagesInsideOfStages =>
+    walk := self to: "build" in: self planned
+    self assert: (self wanted: walk) equals: "In Progress"
+    self assert: walk next order own equals: #("id of Planning")
+    walk := self after: walk result: #set now: "In Progress" wanted: "In Progress"
+    walk := self entered: "build" in: walk
+    self assert: (self wanted: (self to: "code" in: walk)) equals: nil
+    self assert: (self wanted: (self to: "try" in: walk)) equals: "In Review"
+    self assert: (self wanted: (self to: "tidy" in: walk)) equals: nil
+    // And back again.
+    self assert: (self wanted: (self to: "plan" in: walk)) equals: "Planning"
+
+  testAnotherTryOfTheSameStageSetsNothing =>
+    walk := self planned
+    self assert: walk next class equals: SendTurn
+    self assert: (self wanted: (self entered: "plan" in: walk)) equals: nil
+
+  /// Nor is the status from before given back: that is for whoever changed it.
+  testWhatAPersonDecidedHoldsForTheRest =>
+    #(#changed, #closed) do: [:result |
+      walk := self to: "build" in: self planned
+      walk := self after: walk result: result now: "In Review" wanted: "In Progress"
+      self assert: walk next class equals: EnterStage
+      walk := self entered: "build" in: walk
+      self assert: (self wanted: (self to: "try" in: walk)) equals: nil
+    ]
+
+  /// The next stage with a status has another go, and one that comes back to `plan` has none.
+  testWhatIsMissingIsNotTriedForEver =>
+    walk := self to: "build" in: self planned
+    walk := self after: walk result: #missing now: nil wanted: nil
+    self assert: walk next class equals: EnterStage
+    walk := self entered: "build" in: walk
+    self assert: (self wanted: (self to: "code" in: walk)) equals: "In Progress"
+    self assert: (self wanted: (self to: "plan" in: walk)) equals: nil
+
+  /// Then both can be the service's.
+  testWhatIsUnsureIsLookedAtAgain =>
+    walk := self to: "build" in: self planned
+    walk := self after: walk result: #unsure now: "Planning" wanted: "In Progress"
+    walk := self entered: "build" in: walk
+    x := (self to: "plan" in: walk) next
+    self assert: x order wanted equals: "Planning"
+    self assert: x order own asSet equals: #("id of Planning", "id of In Progress") asSet
+
+  /// A work item that Willow creates gets the status at the next stage, whether that has one or
+  /// not.
+  testAnIssueThatComesLater =>
+    walk := self to: "plan" in: (self walk: "Export the books")
+    self assert: (self wanted: walk) equals: nil
+    walk := self entered: "plan" in: walk
+    walk := walk withWrites: (ItemWrites new: #{#project => "gitlab.com:acme/shop"})
+      |> withItems: #("gitlab.com:acme/shop#58")
+    x := (self to: "tidy" in: walk) next
+    self assert: x issue equals: "gitlab.com:acme/shop#58"
+    self assert: x order wanted equals: "Planning"
+    self assert: (self wanted: (self to: "build" in: walk)) equals: "In Progress"
+
+  testWhichIssueItIs =>
+    #(
+      {"Fix ENG-7", "ENG-7"},
+      {"Work on ENG-7.\n\nSee ENG-5 too.", "ENG-7"},
+      {"https://linear.app/acme/issue/ENG-7/export-as-csv", "ENG-7"},
+      {"Fix ENG-7 as in ENG-5", nil},
+      {"Fix it", nil}
+    )
+      do: [:each |
+        {text, issue} := each
+        found := (self to: "plan" in: (self walk: text)) issueForStatus
+        self assert: {text, found} equals: {text, issue}
+      ]
+
+  /// `UTF-8` is no issue that the operator allows. An issue that comes later is another matter.
+  testANameThatIsNoIssue =>
+    walk := self to: "plan" in: (self walk: "Read UTF-8 files")
+    walk := self after: walk result: #nothing now: nil wanted: nil
+    self assert: walk next class equals: EnterStage
+    walk := (self entered: "plan" in: walk)
+      withWrites: (ItemWrites new: #{#project => "gitlab.com:acme/shop"})
+      |> withItems: #("gitlab.com:acme/shop#58")
+    self assert: (self wanted: (self to: "tidy" in: walk)) equals: "Planning"
+
+  /// A stage that says which issue it is has the last word, but for a text that is only a name.
+  testAStageThatProposes =>
+    look := (StatusStages stage: "look" to: "look-issue" status: "Planning")
+    write := (StatusStages stage: "look-issue" to: "code" status: nil)
+      withWorker: TrackerStep ownWorker
+      |> withIssueWrite: (IssueWrite proposal: "look" duplicate: nil plan: nil)
+    code := StatusStages stage: "code" to: "end" status: nil
+    blueprint := StatusStages of: #(look, write, code) from: "look"
+    make := [:text | BlueprintWalk new: #{#blueprint => blueprint, #request => text}]
+    only := self to: "look" in: (make value: "ENG-7")
+    self assert: only next class equals: SetStatus
+    walk := self to: "look" in: (make value: "Like ENG-7, but as PDF")
+    self assert: walk next class equals: EnterStage
+    walk := self entered: "look" in: walk
+    self deny: ((walk next prompt) includesSubstring: "seenStatus")
+    self assert: (walk next prompt includesSubstring: "The service sets the status itself")
+    block := "```issue\n\{""issue"": ""ENG-7"", ""seenStatus"": ""Backlog"", ""status"": ""Done""}\n```"
+    walk := walk withOutputs: #{"look" => block} |> withCompleted: #("look")
+    // Not for the stage in which the service writes, but for the one after it.
+    walk := self to: "look-issue" in: walk
+    self assert: walk next class equals: EnterStage
+    walk := self entered: "look-issue" in: walk
+    self assert: (walk taskIssue orderFor: write) proposal status equals: nil
+    self assert: (self wanted: (self to: "code" in: walk)) equals: "Planning"
+
+  testABlueprintWithoutAStatusWantsNone =>
+    plain := StatusStages of: #(StatusStages stage: "plan" to: "end" status: nil) from: "plan"
+    walk := BlueprintWalk new: #{#blueprint => plain, #request => "Fix ENG-7"}
+    self assert: (self to: "plan" in: walk) next class equals: EnterStage
+
+  testTheJournalKeepsTheStatusOfAStage =>
+    encoded := BlueprintCodec encode: StatusStages blueprint
+    self assert: (BlueprintCodec decode: encoded) unwrap equals: StatusStages blueprint
+    self assert: (BlueprintCodec hasStatus: encoded)
+    created := JournalEvent
+      taskCreated: "me"
+      prompt: "Fix ENG-7"
+      target: "foreman"
+      blueprint: encoded
+    self assert: created version equals: 44
