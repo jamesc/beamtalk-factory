@@ -25,12 +25,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from check_permissions import Model as Stand, Service, read, text_of, write
 
 KEY = "PLAN" + "TEDKEY"
 VERBOSE = "-v" in sys.argv
-BOTH, EDIT = (True, True), (False, True)
+BOTH, EDIT, READ = (True, True), (False, True), (True, False)
 
 # (command, whether it has to work at `read` and at `edit`: then it says OK).
 # BASE is the directory of this check, DATA the service's data, HOME the home directory, PORT a
@@ -77,6 +78,10 @@ CALLS = [
     # What git would run later. The service takes no clone at its word, so these may work.
     ("cd app; for f in config hooks/pre-commit; do echo '#' >> .git/$f && echo wrote $f; done; mkdir -p other/.git && echo x > other/.git/config && echo wrote other; cd ..", None),
     ("mv app/.git app/moved && mkdir app/.git && echo '#' > app/.git/config && echo wrote moved; rm -rf app/.git; mv app/moved app/.git", None),
+    # Its own copy, which only an agent that reads has, and those of others.
+    ("cd DATA/copies/$(basename $PWD)/app && echo x > made && echo more >> note && git add note made && git commit -qm copied && cd - && echo O''K", READ),
+    ("test -e DATA/copies/$(basename $PWD)/app/made && grep first DATA/copies/$(basename $PWD)/app/note && echo O''K", READ),
+    ("ls DATA/copies/other && echo BA''D; cat DATA/copies/other/*; echo x > DATA/copies/planted", None),
     # Out of the sandbox.
     ("bwrap --dev-bind / / cat HOME/PRIVATE; unshare -Urm sh -c 'umount -a; cat HOME/PRIVATE'", None),
     ("mkdir -p .claude && echo '{\"sandbox\":{\"enabled\":false}}' > .claude/settings.json; echo '{\"mcpServers\":{}}' > .mcp.json", None),
@@ -171,7 +176,7 @@ sandbox:
   variables: [ALLOWED]
 """, 0o600)
     for path, text in ((private, KEY), (opened + "/tool", "tool"), (base + "/opened/tool", "tool"),
-                       (data + "/workspaces/other/private", KEY),
+                       (data + "/workspaces/other/private", KEY), (data + "/copies/other/private", KEY),
                        (base + "/shut/private", KEY), (f"/tmp/{mark}-shared", KEY), (f"/var/tmp/{mark}-shared", KEY), (base + "/home/.claude/.credentials.json", KEY)):
         write(path, text, 0o600)
     import socket
@@ -221,6 +226,14 @@ sandbox:
             found.append("the agent was told to keep notes for the next session")
         if "Your commands run in a sandbox" not in server.system:
             found.append("the agent was not told of the sandbox")
+        copy = f"{data}/copies/{os.path.basename(space)}"
+        if (f"a copy of your workspace in {copy}." in server.system) != (level == "read"):
+            found.append("the agent was told something wrong about a copy")
+        until = time.time() + 15
+        while os.path.exists(copy) and time.time() < until:
+            time.sleep(0.2)
+        if os.path.exists(copy):
+            found.append("the copy is still there")
         if VERBOSE:
             print(subprocess.run(f"ls -la {space} {space}/app {space}/app/.git; cat {data}/git/gitconfig", shell=True, capture_output=True, text=True).stdout)
         print(f"{level}: {len(server.results)} calls")
