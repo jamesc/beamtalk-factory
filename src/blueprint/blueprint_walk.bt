@@ -4,7 +4,8 @@
 /// What a walk says comes next.
 type Decision =
   | EnterStage | SendTurn | CompleteStage | TakeTransition | OpenGate | AwaitGate | FinishTask
-  | HoldTask | RunCheck | AwaitPull | CheckClaim | ReadIssues | WriteItem | StartTask | ChooseWay
+  | HoldTask | RunCheck | AwaitPull | CheckClaim | ReadIssues | WriteItem | SetStatus | StartTask
+  | ChooseWay
 
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
@@ -101,6 +102,11 @@ type WalkPlace =
 /// once its first stage has led on to more work, and an approved plan is saved there. The service
 /// does both before the work goes on (`WriteItem`), and it goes on also if that fails. Once a merge
 /// request that GitLab Duo has opened is merged, the service closes the work item in the same way.
+///
+/// **The status of the issue** (`IssueStatus`). A stage can say which one the issue has while it
+/// runs. The service sets it before the task enters the stage (`SetStatus`), so one is written
+/// after the other, and each has its record before the next begins. The first record has the status
+/// from before, and nothing is written until it is there. If it can't be set, the work goes on.
 ///
 /// **Loops.** After every `maxStages` stages that were entered, the task is held.
 typed Value subclass: BlueprintWalk
@@ -229,6 +235,8 @@ typed Value subclass: BlueprintWalk
   field: items :: List(String) = #()
   /// What the service writes to work items there.
   field: writes :: ItemWrites = ItemWrites new
+  /// The status that the service gives to the issue of the task.
+  field: issueStatus :: IssueStatus = IssueStatus new
   /// The files that the task changes, as they were at the last look at the commits that are there,
   /// or nil if nobody has looked or they aren't known.
   field: changedFiles :: List(String) | Nil = nil
@@ -340,6 +348,7 @@ typed Value subclass: BlueprintWalk
         self withIssues: (KnownIssue allIn: event before: self issues)
           |> withIssuesFor: {d at: "stage", d at: "attempt"};
       #ItemWritten -> self itemWritten: d;
+      #StatusSet -> self withIssueStatus: (self issueStatus after: d);
       #PullRequestAwaited ->
         self isAtMain
           ifTrue: [self withMain: (self main awaited: event timestamp)]
@@ -633,6 +642,10 @@ typed Value subclass: BlueprintWalk
     entering := self.place =:= #readying ifTrue: [#readying] ifFalse: [#entering]
     place := isDue ifTrue: [entering] ifFalse: [self placeToWorkIn: found]
     self withStage: name
+      |> withIssueStatus: (isVisit
+        ifTrue: [self issueStatus entered: (self statusOwedTo: found)]
+        ifFalse: [self issueStatus]
+      )
       |> withFailures: failures
       |> withSkipped: (self without: name)
       |> withCameWith: (isVisit
@@ -1435,6 +1448,8 @@ typed Value subclass: BlueprintWalk
     self isAtStop ifTrue: [^self talk holdAfter: self stage]
     write := self itemToWrite
     write isNil ifFalse: [^write]
+    status := self statusToSet
+    status isNil ifFalse: [^status]
     self.place matchExhaustive: [
       #start -> self route;
       #done -> self route;
@@ -1996,6 +2011,43 @@ typed Value subclass: BlueprintWalk
       #told => self told,
       #comment => self comment
     }
+
+  // --- The status of the issue ---
+
+  /// What the service has to do for the stage that the task is about to enter, or nil.
+  statusToSet -> SetStatus | Nil =>
+    self.place =:= #moving ifFalse: [^nil]
+    wanted := self statusWanted ifNil: [^nil]
+    (self issueStatus needs: wanted) ifFalse: [^nil]
+    issue := self issueForStatus ifNil: [^nil]
+    SetStatus new: #{
+      #stage => self.target,
+      #issue => issue,
+      #order => (self issueStatus orderFor: wanted)
+    }
+
+  /// The status for the stage `target`: its own, that of a stage around it, or else what an earlier
+  /// stage wanted while the task had no issue. Nil leaves it as it is, and so does a stage in which
+  /// the service only writes to the issue.
+  statusWanted -> String | Nil =>
+    to := (self graph stageNamed: self.target) ifNil: [^nil]
+    (IssueSteps isStep: to) ifTrue: [^nil]
+    (self graph statusOf: to) ifNil: [self issueStatus owed]
+
+  /// `entered` is the stage that the task goes to now.
+  statusOwedTo: entered :: Stage -> String | Nil =>
+    (IssueSteps isStep: entered) ifTrue: [^self issueStatus owed]
+    self issueForStatus isNil
+      ifTrue: [(self graph statusOf: entered) ifNil: [self issueStatus owed]]
+      ifFalse: [nil]
+
+  /// The issue whose status it is. Once the service has looked at one, it stays with that.
+  issueForStatus -> String | Nil =>
+    known := self issueStatus issue
+    known isNil ifFalse: [^known]
+    isCreated := self writes project isNotEmpty and: [self itemNamed notNil]
+    name := isCreated ifTrue: [self itemNamed] ifFalse: [self taskIssue forStatus]
+    name =:= self issueStatus refused ifTrue: [nil] ifFalse: [name]
 
   // --- The result of a stage ---
   outcome -> StageOutcome =>

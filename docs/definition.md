@@ -220,6 +220,43 @@ saves an approved plan there [without it](../README.md#what-willow-writes-to-wor
 
 Willow does this itself, as a short stage such as `plan-issue` on the task's page. If the issue can't be changed, that page says so, and the task goes on. It needs the
 same [permission](../README.md#writing-to-the-tasks-issue) as a stage that writes to the issue, or `update: true` for [a project on GitLab](../README.md#what-willow-writes-to-work-items). No agent can be named `willow` then.
+To have the status follow the stages, use [`status`](#the-status-of-the-issue-by-stage).
+
+### The status of the issue by stage
+
+`status` on a stage says which status the task's issue has while that stage runs. Willow sets it when the task comes to the stage. No agent
+has a part in it.
+
+```yaml
+  stages:
+    plan:
+      x-willow: {status: Planning}
+    build:
+      x-willow: {status: In progress}
+    verify:
+      x-willow: {status: In review}
+```
+
+- **The names** are those of your Linear team or GitLab project. Upper and lower case don't matter. On GitLab it is the name of a label if
+  [labels stand for the status](../README.md#what-willow-writes-to-work-items), such as `"status::doing"`.
+- **If the work goes back**, from `verify` to `build`, the issue is *In progress* again.
+- **A stage without `status`** leaves the status as it is. A part without one has that of the stage around it. A skipped stage sets nothing.
+- **If somebody changes the status** while the task runs, or closes the issue, Willow leaves it alone for the rest of the task. The task's page says so.
+- **A status that closes the issue** can't be set here. The merge does that.
+- **If it can't be set**, the task goes on, and its page says why. The next stage with a `status` tries again.
+- **Which issue it is:** the one that a stage with `updateIssue` names. Until then, or without such a stage, it is the one in the text of the task:
+  - Without `updateIssue`, if the text names only one.
+  - With `updateIssue`, if the first line is only the name or address, such as `ENG-7` or *Work on ENG-7.*
+- **A task without an issue** has no status to set. If Willow creates a work item for it, that gets the status at once.
+- **Several tasks about one issue:** once a second task sets the status, the first one leaves it alone.
+
+With `status` on any stage, Willow no longer asks an agent for a status at `updateIssue`. Labels and priority stay as they are there. It needs the same
+[permission](../README.md#writing-to-the-tasks-issue) as `updateIssue`.
+
+A task keeps the stages that it began with. So a `status` that you add counts for tasks that start afterwards.
+
+Linear can't be told to change a status only if it is still the same. Willow looks right before it writes. If somebody moves the card in that moment, Willow's status
+replaces theirs. The same holds for labels on GitLab.
 
 ### Checking the issue
 
