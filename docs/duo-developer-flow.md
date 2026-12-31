@@ -84,7 +84,7 @@ Its second check waits for the merge request, and there Willow marks it as ready
 | waiting for an approval | the task needs you: you give the approval on GitLab |
 | anything else | the task needs you |
 
-**Sending something back.** Failed checks, findings and review comments go to the same session, which adds to the same merge request (trial). A message has at most 2,000 characters, and the REST call for it is still an
+**Sending something back.** Failed checks, findings and review comments go to the same session, which adds to the same merge request (trial). Willow first [compares the comments with the plan](definition.md#the-change-compared-with-the-issue). The message says that the plan counts, and which threads aren't to be done. A message has at most 2,000 characters, and the REST call for it is still an
 experiment [5]. For a longer text Willow starts a new session for the same merge request; whether that works well is unknown. If the answer to a message is lost, Willow doesn't repeat it: the session shows whether it came there.
 
 **Time limit, pause, cancel.** A program has no documented way to cancel a session; there is only the button on its page [6]. So at the time limit, or when you cancel the task, Willow stops waiting, ignores what is pushed

@@ -80,6 +80,7 @@ them, so that you find one from the other.
 | *to strike*, *to add*, *you decided against the foreman* | what the foreman's check wanted to change about the findings of a reviewer, and what you said to it | `doubted`, `missed`, `against` |
 | assumed | the issue leaves it open, and an agent has chosen it. *Decides what is built* if something else would be built otherwise | `assumptions` |
 | not as asked for | the task, the plan or the change is something else than what the issue wants. *Leave it as it is* takes it so | `intent`, `sameIntent` |
+| *Keep to the plan*, *Take it in* | the two answers if a review asks for something that nobody has decided | `findings` in `GateOpened`, `FindingsCompared` |
 | decided, decision | what a person said while the task was there and that changes what is wanted. It counts more than the issue | `decision` in `intent` |
 | point of the task; *met*, *not met*, *can't tell* | one thing that has to be so when the task is done, and what an agent has seen of it | `points`, `answersPoints` |
 | evidence | what an agent has run or looked at to say so, and what that showed | `evidence` |
@@ -222,7 +223,7 @@ and `(several stages)`. The last column of *Tokens* is the *total*.
 
 One line below the title has the definition's name, its folder and when it was *loaded*. *Problems* stand above the tabs, on each of them.
 *Agents and access* has *Agents*, *Done by Willow and GitHub*, *Keys and repositories*, *What it may change* and *From other repositories*.
-*Automations and limits* has *Automations* and *Settings*.
+*Automations and limits* has *Automations*, *Limits* and *Settings*. A limit has what is *used* of it, what there is *at most*, and what happens *when it is reached*.
 
 One stage or part is *selected*. Its panel has, in this order, *Entry checks*, *Instructions*, *Input*,
 *Parts*, *Output*, *Questions*, *Exit checks*, *Waits for*, *Approval*, and *Results* or *Next*. Beside a label stands when its part
