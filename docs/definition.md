@@ -596,13 +596,21 @@ the issue. You don't have to turn that on, and it holds without a plan too:
 |---|---|
 | **The change is wrong** | It counts as something to fix, so the task goes where the result with `returnsFindings` leads. |
 | **The task or the plan is wrong, and the change follows it** | Willow asks you. *Leave it as it is* counts as decided. If you say what is right, the work goes back to be fixed, and your words count more than the task and the plan. |
-| **A person decided it so** | Nothing. The full log says which decision. A plain *yes* is not enough, as it doesn't say to what. |
+| **A person decided it so** | Nothing. The full log says which decision. A plain *yes* is not enough, as it doesn't say to what, unless the question lists what was assumed. |
 | **The issue has changed since the task began** | Willow asks you whether the new text counts, as anybody may have written it. |
 
 - **A later stage** such as `try` isn't asked again about the same commits. It is, if a person has said something since, or if the issue has another text.
 - **If the issue has changed,** the agent gets its text of now, and the full log names the issue.
-- **To turn it off,** write `sameIntent: false` in the `x-willow` of that stage. If you turn it off at one of two reviews, the other one makes the comparison.
+- **To turn it off,** write `sameIntent: false` in the `x-willow` of that stage, also at one with `checkAs: task` or `plan`. If you turn it off at one of two reviews, the other one makes the comparison.
 - **A task that has started already** keeps the way that it began with.
+
+The task and the plan are compared with the issue before that, at each stage with `checkAs: task` or `checkAs: plan`:
+
+- **The foreman** compares the issue in its own words, and what people decided, with the task or the plan. While something differs that nobody has decided, it can't accept the result. The work goes back
+  to the stage up to twice, and then Willow asks you.
+- **What was assumed:** the agent lists what the issue leaves open and what it has chosen itself, and whether that decides what is built. You see the list first when Willow asks you something, such as at
+  the approval of the plan. Your yes counts for the list too. The review of the change gets it as well.
+- **No approval is left out on an assumption:** a way with `skips` past a stage with approvals is closed while something is assumed that decides what is built and nobody has said yes to it.
 
 ## Each point of the task, with evidence
 
