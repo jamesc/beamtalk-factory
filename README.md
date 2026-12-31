@@ -2864,7 +2864,7 @@ changed. What is different on GitLab:
 - **Scoped labels** are a group: `size` in the check [`issue`](docs/definition.md#checking-the-issue) means `size::S`, `size::M` and so on, without an entry here.
 - **An agent can propose any other label** that is there, and take one away, unless the definition says [which ones](docs/definition.md#the-labels-of-the-issue). If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
   for that project, or have a person say yes before the way with `updateIssue`. Labels that start tasks of Willow are never touched.
-- **The names of the labels** that the token can see, those of the groups around the project too, are shown to the agents.
+- **The names of the labels** that the token can see, those of the groups around the project too, are shown to the agents. If the definition says which labels an agent picks from, only those are.
 - **A label of a group stays** unless the proposal takes it away, also if a new status or priority would push it out.
 - **The priority** needs an entry `priority` under `labels`. The Setup page says which labels are the status.
 - **The assignee** has to be a member of the project or of a group around it.
