@@ -2711,12 +2711,13 @@ issues:
     create: ask                  # for a task without one: true (create one), ask (ask me first) or false
     plan: true                   # save the plan there once I have approved it
     close: false                 # optional: the merge leaves the issue open
+    update: true                 # change status, labels, priority and assignee, see below
 ```
 
-Without them, `create` and `plan` are `false` here, unlike on GitLab, since anybody can read an issue of a public repository, and `close` is `true`. The file is read when the
+Without them, `create`, `plan` and `update` are `false` here, and `close` is `true`. On GitLab `create` and `plan` are `true`, but anybody can read an issue of a public repository. The file is read when the
 service starts, so restart the service after a change. `willow check` says whether the token can read there. Whether it may write, GitHub doesn't tell.
 
-- **The token** of `push` is enough if it may also read issues. With `create` or `plan` it needs write access to `Issues`. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
+- **The token** of `push` is enough if it may also read issues. With `create`, `plan` or `update` it needs write access to `Issues`. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
   repository: only then does GitHub tell who else is.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Anybody can write in a public repository**, so comments count only if their author may write to it. Others are left out, as are those of bots that `bots` of the
@@ -2745,7 +2746,35 @@ service starts, so restart the service after a change. `willow check` says wheth
   pull requests and answers in reviews too. Keys that the service knows and paths of its machine are taken out of issues and plans.
 - **If GitHub refuses or can't be reached**, the task goes on without, and its page says what is missing.
 
-Willow changes no status, label or assignee on GitHub yet. None of this has been tried with the real GitHub yet.
+None of this has been tried with the real GitHub yet.
+
+**Status, labels, priority and assignee** need `updateIssue: status-and-labels` [in the definition](docs/definition.md#changing-the-issue), and in the permissions file `update: true`:
+
+```yaml
+issues:
+  acme/shop:
+    update: true
+    setPriority: true                  # optional: set the priority that an agent proposes
+    assignee: ann                      # optional: who gets an issue that nobody has, by login
+    labels:                            # optional: which labels stand for what
+      status: {prefix: "status: "}     # without it: GitHub's own status
+      priority: {oneOf: [P1, P2, P3]}  # without it: GitHub's field Priority
+      size: {prefix: "size: "}
+```
+
+The rules are [those for Linear](#writing-to-the-tasks-issue): an agent proposes and Willow writes, what a person has changed since stays, and a closed issue isn't changed. What is different on GitHub:
+
+- **The status** is one of three things. If `labels` has `status`, these labels are it. Otherwise it is GitHub's own: *Draft*, *Backlog*, *Todo*, *In progress* or *In review*. That is a preview, and
+  not every repository has it. Without it there is only open and closed, Willow changes neither, and the page of the task says so.
+- **A status that closes the issue** is never set. Labels for the status close nothing.
+- **Labels** have to be there already. Willow creates none. GitHub has no groups of labels, so say under `labels` what belongs together, such as `size` for the check [`issue`](docs/definition.md#checking-the-issue).
+- **An agent can propose any other label** that is there, and take one away. If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
+  for that repository, or have a person say yes before the way with `updateIssue`.
+- **The priority** is the issue field *Priority* with *Urgent*, *High*, *Medium* and *Low*. Only an organization has such fields, and only if its owner has turned them on. A fine-grained token also needs read access to
+  `Issue Fields` of the organization for it, a classic one the scope `read:org`. In the repository of a person, use labels.
+- **The assignee** has to be somebody to whom GitHub lets issues of the repository be assigned.
+- **Each of these is a request of its own.** If GitHub refuses one, those before it stay, and the page says what is missing.
+- **A duplicate** is marked, and so closed, only after your yes, [as with Linear](#writing-to-the-tasks-issue). The original is an issue on GitHub that the token can read, also in another repository.
 
 #### A task about a work item on GitLab
 
@@ -2794,7 +2823,7 @@ whether the token can read and write there.
 ##### What Willow writes to work items
 
 - **A work item for a task that has none.** If you start a task with text alone, Willow creates a work item once the first stage is done and the task has more work to do.
-  Title and description are what that stage says is asked for, or else your text; with `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
+  Title and description are what that stage says is asked for, or else your text. The title is one line of at most 70 characters, unless you began your text with `Title:` and your own. With `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
   From then on the task is about it. A task gets no work item if its text names one, a merge request or a Linear issue, if it ends with its first stage, or if an automation or a mission started it.
 - **Only one**, also after a restart or if GitLab's answer got lost: the description has a mark that isn't shown, and Willow looks for it before it creates one.
 - **The plan**, once you have approved it, with what you said about it. Only a stage whose result is a plan counts (`checkAs: plan`), with an approval on it or on the stage around it.
@@ -3321,7 +3350,8 @@ that starts a task is there too.
 
 **What a task is about** stands beside its number on every page, in `willow status` and in the JSON API
 (`title`, `issues`, `summary`). If its text only names an issue of Linear, such as `Do BT-12`, that is the title of the issue, with
-its name as a link. A task with words of its own keeps them, with the title of the issue below. The page of the
+its name as a link. A task with words of its own keeps them, with the title of the issue below. If they begin with a long
+sentence, the task gets the short title that its first stage gives it. To choose the title yourself, begin with a short line, or with `Title:`. The page of the
 task also has a summary: what the first stage understood, and until then how the description of the issue begins. The service reads the issue soon after
 the start, with the key that the operator's permissions name for the tracker. The task never waits for that, and no agent is asked. A definition without
 a worker that writes to the tracker has no titles.
