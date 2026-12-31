@@ -40,6 +40,7 @@ the accepted results of earlier stages, quoted.
 | `verdict` | every stage | the stage allows it |
 | `questions`, each with `suggest` | every stage | there is one if the verdict leads to a gate, and none otherwise |
 | `needs` | the verdict `stuck` | it says something. Nothing else in this table is asked of `stuck` |
+| `title`: one line of at most 70 characters | `gives: task` | nothing. Without one, the first sentence of `task` is the title. A longer one is shortened after a word |
 | `task`, and the proposal for the issue | `gives: task` | there is text |
 | `doneBy`: a commit or a pull request | `gives: task`, if the verdict leads straight to `end` | the commit is in the default branch, or the pull request is open or merged |
 | `duplicateOf` | `gives: task`, if it is one | that issue exists and is open |
@@ -86,6 +87,9 @@ task is held, as today. All have to pass on the same commit. If that changes, th
 - **As the worker says:** the foreman's check counts as passed, and the other checks go on.
 - **As the foreman says:** the work goes back with its reason. After `verify` it means something else, [see below](#if-it-disagrees-with-the-reviewer).
 - **Your own words** go to the worker. After this and the one before, the count of two begins anew.
+
+**The first review of a commit also says what is asked for,** in the words of the issue, and what differs from it. If the task or the plan is at fault, you are asked once the foreman has accepted the review. See
+[The change compared with the issue](definition.md#the-change-compared-with-the-issue).
 
 **Why two times `back`:** the first names what is missing, the second is for what is left. After that the two disagree, and a third round costs a
 stage to learn nothing. *Alternatives:* one asks you for each half mended fault. Three is the number for commands, but there a program says
