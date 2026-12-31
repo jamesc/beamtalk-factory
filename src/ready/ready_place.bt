@@ -1,0 +1,133 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ReadyPlace — a team in Linear or a project of a code host, and what its open issues were when
+/// they were last read.
+///
+/// It is read again only once `everyMs` are over. If that fails, the last ones stay, the pauses get
+/// longer, and `trouble` says why.
+typed Value subclass: ReadyPlace
+  /// The key of the team, or the name of the project as `RepositoryName` has it.
+  field: name :: String = ""
+  /// The host, and its word for one of these.
+  field: title :: String = ""
+  field: item :: String = "issue"
+  field: source :: ReadySource | Nil = nil
+  field: query :: ReadyQuery = ReadyQuery new
+  /// The variable that holds the token.
+  field: token :: String = ""
+  /// Where people see all of them, or "" until they were read.
+  field: url :: String = ""
+  field: issues :: List(OpenIssue) = #()
+  /// When they were read, or nil.
+  field: readAt :: Integer | Nil = nil
+  field: nextAt :: Integer = 0
+  /// How many times in a row reading has failed, and why it did the last time.
+  field: failures :: Integer = 0
+  field: trouble :: String | Nil = nil
+
+  class everyMs -> Integer => 300000
+
+  class mostPauseMs -> Integer => 3600000
+
+  /// All that the operator lets the service read for `factory`: the team in Linear, and the
+  /// projects that the definition names.
+  class allOf: factory :: Factory with: own :: FactorySettings -> List(ReadyPlace) =>
+    permissions := own permissions
+    forges := own forges
+    names := (factory repositories collect: [:r :: RepositorySpec | RepositoryName of: r]) unique
+    projects := names flatMap: [:each :: String |
+      entry := permissions itemsOf: each
+      {host, path} := RepositoryName partsOf: each
+      source := (forges at: host) match: [
+        lab :: GitLab -> GitLabReady lab: lab path: path;
+        hub :: GitHub -> GitHubReady hub: hub path: path;
+        _ -> nil
+      ]
+      (entry isNil or: [source isNil])
+        ifTrue: [#()]
+        ifFalse: [
+          #(
+            self
+              name: each
+              source: source
+              query: (self queryOf: factory with: permissions by: entry tracker for: source title)
+              |> withToken: entry token
+              |> withQueryConfidential: entry confidential
+          )
+        ]
+    ]
+    (self teamOf: factory with: own) ++ projects
+
+  class teamOf: factory :: Factory with: own :: FactorySettings -> List(ReadyPlace) =>
+    p := own permissions tracker
+    p isNil ifTrue: [^#()]
+    source := own tracker match: [
+      linear :: Linear -> LinearReady linear: linear team: p team;
+      _ -> ^#()
+    ]
+    query := self queryOf: factory with: own permissions by: p for: source title
+    #((self name: p team source: source query: query) withToken: p token)
+
+  class name: name :: String
+      source: source :: ReadySource
+      query: query :: ReadyQuery -> ReadyPlace =>
+    self new: #{
+      #name => name,
+      #title => source title,
+      #item => source item,
+      #source => source,
+      #query => query
+    }
+
+  class queryOf: factory :: Factory
+      with: permissions :: AgentPermissions
+      by: tracker :: TrackerPermission | Nil
+      for: title :: String -> ReadyQuery =>
+    query := ReadyQuery new: #{#starting => self startingIn: factory with: permissions for: title}
+    tracker isNil ifTrue: [^query]
+    query withPerson: tracker assignee
+      |> withStatusRule: (tracker labels at: "status" ifAbsent: [nil])
+
+  /// The labels at the host `title` that start tasks, as far as the operator allows it.
+  class startingIn: factory :: Factory
+      with: permissions :: AgentPermissions
+      for: title :: String -> List(String) =>
+    found := factory automations flatMap: [:a :: Automation |
+      trigger := LabelTrigger of: a
+      allowed := permissions automation: a name
+      mayStart := allowed isNil ifTrue: [false] ifFalse: [allowed labels notNil]
+      isHere := trigger provider lowercase =:= title lowercase
+      isIt := a enabled and: [mayStart and: [isHere]]
+      isIt ifTrue: [trigger labels] ifFalse: [#()]
+    ]
+    found unique
+
+  withQueryConfidential: may :: Boolean -> ReadyPlace =>
+    self withQuery: (self.query withConfidential: may)
+
+  /// This place with what was read of `earlier`, unless something else is wanted by now.
+  after: earlier :: ReadyPlace | Nil -> ReadyPlace =>
+    earlier isNil ifTrue: [^self]
+    isSame := earlier query =:= self.query
+      and: [earlier source =:= self.source and: [earlier token =:= self.token]]
+    isSame ifTrue: [earlier] ifFalse: [self]
+
+  /// A clock that was set back doesn't keep it from being read.
+  isDueAt: now :: Integer -> Boolean =>
+    self.nextAt <= now or: [self.nextAt > now + ReadyPlace mostPauseMs]
+
+  read: issues :: List(OpenIssue) url: url :: String at: now :: Integer -> ReadyPlace =>
+    self withIssues: issues
+      |> withUrl: url
+      |> withReadAt: now
+      |> withNextAt: now + ReadyPlace everyMs
+      |> withFailures: 0
+      |> withTrouble: nil
+
+  /// The host can want a longer pause.
+  failed: why :: String at: now :: Integer -> ReadyPlace =>
+    count := self.failures + 1
+    more := ReadyPlace everyMs * (1 bitShift: (count - 1 min: 10))
+    pause := (more max: ((HostPause inText: why) ifNil: [0])) min: ReadyPlace mostPauseMs
+    self withFailures: count |> withTrouble: why |> withNextAt: now + pause
