@@ -67,7 +67,7 @@ does. In its place:
 6. **Every review that is expected is there, for the commit that is merged, and good.** Expected is one by everybody whom the definition names in
    [`from`](definition.md#a-review-that-has-to-come), in any stage. If it names nobody, it is one by each bot that you list in `bots`, and with `waitFor: review` by at least one person who may write or
    one such bot. A review that never came, failed, or was for an earlier commit is none, and Willow asks you. If one is under way, it waits up to 30 minutes for it first. A bot in `bots` that isn't named
-   counts only if it is at it or asks for changes. Reviews and threads that are there count in any case, by rule 2.
+   counts only if it is at it, or asks for changes or has done so in an earlier commit. Reviews and threads that are there count in any case, by rule 2.
 7. **A task that has [skipped a stage](definition.md#skipping-a-stage) is measured once more.** Willow asks if the change is larger than the operator and the definition allow without that stage, or has files that would
    have led to it. With `aPersonMerges: true` next to the numbers it always asks if the stage had an approval that nobody gave. This ends once the task comes to that stage after all: then its approval counts, and if you send the task back past that yourself, you have decided it.
 8. **Each point of the task is met, and each changed test has run,** if the definition has [`answersPoints` or `tests`](definition.md#each-point-of-the-task-with-evidence). Willow asks if nobody could tell whether a point is met, if

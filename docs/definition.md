@@ -364,6 +364,8 @@ merge question say *nobody has reviewed this commit* then. With `from` you name 
   says so and waits.
 - **`willow check`** says for each of them whether their review counts, who asks for it, and if Willow can't ask with the key that it has. A `requestReviewWith` gets a line of its own.
 - **Open threads:** the agent doesn't resolve any. Without `resolve: true` in the permissions file a person has to resolve each thread, also one that is dealt with.
+- **A bot in `bots` that has asked for changes** has to approve the last commit, also without `from`: once a newer commit is there and its checks have passed, Willow waits for its next review, up to 30 minutes, and asks
+  for it as described above. If none comes, or only a comment, the task needs you. On GitLab that is so after every later push too, as long as the bot is a reviewer of the merge request. On GitHub, Willow can ask only Copilot. A person who has asked for changes is never asked by Willow; the task needs you then.
 - **What Willow can't see:** on GitLab, that somebody opened the merge request before a push and approves it after that push. On GitHub, that a program looked at the commit before and sent its review without
   naming the commit: GitHub then takes the last one. And whether an approval by `github-actions[bot]` is one: code of the pull request can send it when a workflow runs that code with the right to write to pull
   requests. So don't name that bot. A [merge without your yes](merging.md) never goes by its review.
@@ -632,6 +634,80 @@ BASE_URL="http://127.0.0.1:$port" npx playwright test
 
 As an exit check that is `{run: sh scripts/e2e.sh, timeout: 15m}`, with that text as `run` in `tests`. The operator has to allow the command in the permissions file. The port is free when the script asks for it, so two tasks can run at
 the same time.
+
+## GitLab Duo writes the code
+
+On GitLab a stage can leave the code to GitLab's Developer flow. It works in a pipeline on GitLab, pushes to a branch of its own and opens the merge request. Then the stage
+is done, and the stages after it check the code in the task's working copy, as they do any other.
+
+**This has never run against the real GitLab.** It was built with a server that stands in for it. [What is assumed](#what-is-assumed) is listed below.
+
+```yaml
+    plan:
+      worker: planner
+      prompt: Write a plan. Name each file.
+      gates:
+        sign:
+          prompt: May GitLab Duo do this?
+          outputs: approved, or what has to change
+          x-willow:
+            answers: [approved]
+      to:
+        - stage: build
+          when: It is approved.
+        - stage: plan
+          when: Something has to change.
+    build:
+      worker: duo                 # workers/duo/worker.md has `harness: {type: factory-duo}` and one repository in `requiredRepos`
+      prompt: Do what the plan says, with tests.
+      to: verify                  # no stage with `factory-push`: GitLab Duo pushes itself
+    verify:
+      worker: reviewer
+      prompt: Compare the change with the plan.
+      x-willow:
+        exitChecks:
+          - run: just test
+      to: ready
+    ready:                        # Willow marks the draft as ready here
+      worker: watcher             # `factory-wait`
+      prompt: Wait for the merge request.
+      x-willow:
+        exitChecks:
+          - waitFor: [pipeline, no-conflict]
+            otherwise: build
+      to:
+        - {stage: build, when: Something has to be fixed.}
+        - {stage: end, when: It is green.}
+```
+
+- **The operator allows it** in the permissions file, in the entry of the project under `push`: `developerFlow: allow`, and a person's token as `token` or as
+  [`personToken`](../README.md#gitlab-duo). `ask` and `askFor` can't hold back what GitLab Duo pushes. Your yes to the plan takes their place.
+- **It gets the stage's prompt and the plan** that you approved last, whole, and nothing else. Without a yes at the last question it doesn't start. An answer in other words is no yes.
+- **Each session costs GitLab Credits,** billed to the person whose token it is. Willow can't see how much. It starts a second one only if you choose *Try again* after it has said that this starts one. That also holds if the service stopped while it asked, and if you
+  send the task back while a session may still be running.
+- **After 45 minutes** the task needs you. *Try again* gives it 45 more. Willow can't cancel a session: do that on its page, which the task links.
+- **Before Willow takes the code,** it looks whether the merge request is the one that this session made, is in this project, leads to the default branch, belongs to the person whose
+  token it is, and has only commits by one other account that were committed for that person. If not, the task needs you. Names in commits can be faked, so this finds mistakes and not somebody who wants in.
+- **The default branch has to be protected** so that a Developer can neither push to it nor merge into it. Else Willow doesn't start. It looks at that only before the start, and
+  can't see a rule that lets a single user or group push.
+- **The merge always needs your yes,** also if the permissions let Willow merge others without one.
+- **Too late for the code on GitLab:** changed pipelines and the size of the change are looked at once it is there. Then the task needs you. A task of an automation that may
+  only change some `paths` doesn't start a session at all.
+- **Ask for the yes to the plan last:** what goes to GitLab is the result of the stage whose question you answered last. Put no other question between the plan and this stage.
+- **Its stage does nothing else:** no gates, approvals, results or checks, and exactly one way on. A definition has one such stage, no stage with `factory-push`, and leaves out no stages.
+- **Not yet:** sending work back to GitLab Duo. If a stage leads back to `build`, the task needs you. Willow also doesn't limit how many sessions run at the same time; each follows from a plan that you approved.
+
+### What is assumed
+
+GitLab doesn't document this, and nobody has tried it yet. If it is otherwise, the task needs you and nothing is lost.
+
+| Assumption | If it is wrong |
+|---|---|
+| A goal may have 20,000 characters. Willow sends no longer one | GitLab refuses it, and the task says so |
+| `idle` and `finished` are the end of a round | A session that goes on after that would be looked at too early. Its merge request then has other commits later, and the wait for the pull request sees them |
+| A session that is over without a merge request or a commit has not done the task | *Try again* looks once more before it starts a new one |
+| Commits have the person as committer, by name or address, and one other account as author | Willow takes nothing and names the commit |
+| The branch begins with `duo/` | Willow takes nothing and names the branch |
 
 ## Willow merges
 
