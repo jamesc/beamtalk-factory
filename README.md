@@ -2679,9 +2679,12 @@ changed. What is different on GitLab:
   has since version 18.4 with Premium and Ultimate. Without that there is only open and closed, Willow changes neither, and the page of the task says so.
 - **A status that closes the work item** is never set, nor is one of the category *Triage*. Labels for the status close nothing.
 - **Labels** have to be there already, in the project or in a group around it. Willow creates none.
-- **Scoped labels** are a group: `size` in the check [`issue`](docs/definition.md#checking-the-issue) means `size::S`, `size::M` and so on, without an entry here. Willow adds no second
-  label of a group.
-- **The priority** needs an entry `priority` under `labels`.
+- **Scoped labels** are a group: `size` in the check [`issue`](docs/definition.md#checking-the-issue) means `size::S`, `size::M` and so on, without an entry here.
+- **An agent can propose any other label** that is there, and take one away. If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
+  for that project, or have a person say yes before the way with `updateIssue`. Labels that start tasks of Willow are never touched.
+- **The names of the labels** that the token can see, those of the groups around the project too, are shown to the agents.
+- **A label of a group stays** unless the proposal takes it away, also if a new status or priority would push it out.
+- **The priority** needs an entry `priority` under `labels`. The Setup page says which labels are the status.
 - **The assignee** has to be a member of the project or of a group around it.
 - **Labels and status are two requests** if the status is GitLab's own. If GitLab refuses the second one, the labels are changed all the same, and the page says what is missing.
 - **Not yet:** marking a work item as a duplicate, and all of this for a work item that Willow creates during the task's first stage. A later stage can propose changes for that.
