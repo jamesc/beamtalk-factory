@@ -1,0 +1,168 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The exit checks of the stage that a task is in, each with where it stands.
+TestCase subclass: ExitListTest
+  field: fx = nil
+  field: root = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self.root := FactoryTreeFixture
+      create: (File absolutePath: "target/bt-test-tmp/exits-" ++ (Uuid v4) asString) unwrap
+    #({"coder", "claude-code"}, {"publisher", PushStep harness}, {"watcher", WaitStep harness})
+      do: [:pair |
+        {name, harness} := pair
+        TaskFixture write: harness of: name in: self.root
+      ]
+    self
+
+  tearDown =>
+    self.fx close
+    File deleteAll: self.root
+    self
+
+  definition =>
+    "schemaVersion: ""0.2.0""\nname: exits\nrepositories:\n  - \{owner: acme, name: shop, codeForge: gitlab.com}\nworkerDefaults:\n  harness: \{type: claude-code, model: sonnet}\nblueprint:\n  worker: foreman\n  start: \{to: build}\n  stages:\n    build:\n      worker: coder\n      prompt: Do it.\n      to:\n        - \{stage: publish, when: It is done., x-willow: \{result: done}}\n      x-willow:\n        checkAs: commits\n        exitChecks:\n          - \{name: Unit & more, run: just test}\n          - \{name: Style, run: just lint}\n    publish:\n      worker: publisher\n      prompt: Push it.\n      to: ready\n    ready:\n      worker: watcher\n      prompt: Wait.\n      to:\n        - \{stage: end, when: All is well.}\n        - \{stage: build, when: Something is wrong.}\n      x-willow:\n        exitChecks:\n          - \{waitFor: [pipeline, no-conflict], otherwise: build, timeout: 12h}\n          - \{waitFor: review, from: GitLabDuo, otherwise: build, timeout: 2h}\n          - \{waitFor: [host-approvals, host-rules], otherwise: build, timeout: 72h}\n"
+
+  lab => "https://gitlab.com/acme/shop/-/merge_requests/41"
+
+  start =>
+    FactoryTreeFixture write: self.root file: "factory.yaml" text: self definition
+    scope := (FactoryResolver resolve: (FactoryLoader read: self.root)) unwrap blueprint
+    #(
+      (JournalEvent
+        taskCreated: "manual"
+        prompt: "Mend the login"
+        target: "foreman"
+        blueprint: (BlueprintCodec encode: (scope ifNil: [self fail: "no blueprint"]))
+      ),
+      (JournalEvent stageEntered: "build" attempt: 1)
+    )
+
+  worked =>
+    turn := JournalEvent
+      runTurnCompleted: "coder-1"
+      turn: 1
+      usage: #{"inputTokens" => 1, "outputTokens" => 1, "totalTokens" => 2}
+      transcript: nil
+      text: "Done.\n\n```json\n\{""verdict"": ""done"", ""questions"": []}\n```"
+    #(turn asked: #stage stage: "build")
+
+  foreman: decision =>
+    #(JournalEvent resultChecked: "build" by: #foreman decision: decision reason: "r" more: #{})
+
+  check: command result: result =>
+    #(JournalEvent checkEnded: "build" run: command directory: "" result: result more: #{})
+
+  toReady =>
+    #(
+      (JournalEvent stageEntered: "publish" attempt: 1),
+      (JournalEvent
+        stageCompleted: "publish"
+        outputs: #{"text" => "Pushed.", "pullRequest" => self lab}
+      ),
+      (JournalEvent stageEntered: "ready" attempt: 1),
+      (JournalEvent pullRequestAwaited: "ready" urls: #(self lab))
+    )
+
+  page: events status: fields =>
+    self.fx write: "t-1" events: self start ++ events
+    self.fx dispatcher report: #(TaskStatus new: (#{#taskId => "t-1"} merge: fields))
+    (self.fx get: "/tasks/t-1") body
+
+  /// Who looks and where that stands, for each of them.
+  states: events status: fields =>
+    self page: events status: fields
+    task := self.fx json: (self.fx get: "/api/tasks/t-1")
+    (task at: "exits") collect: [:e | {e at: "by", e at: "state"}]
+
+  has: html all: parts =>
+    parts do: [:part | self assert: {part, html includesSubstring: part} equals: {part, true}]
+
+  running => #{#phase => #running}
+
+  foremanIs: one testsAre: two styleIs: three =>
+    #({"Foreman", one}, {"Command", two}, {"Command", three})
+
+  testWhileTheAgentWorksAllAreToCome =>
+    self
+      assert: (self states: #() status: self running)
+      equals: (self foremanIs: "ahead" testsAre: "ahead" styleIs: "ahead")
+    self
+      has: (self.fx get: "/tasks/t-1") body
+      all: #("<details class=""leaving""><summary>Exit checks of build: 3 to come</summary>")
+
+  testOneAfterTheOtherPasses =>
+    self
+      assert: (self states: self worked status: self running)
+      equals: (self foremanIs: "now" testsAre: "ahead" styleIs: "ahead")
+
+  testAfterTheForemanTheCommandsRun =>
+    html := self page: self worked ++ (self foreman: #accept) status: self running
+    self
+      has: html
+      all: #(
+        "<h2>Exit checks of build</h2>",
+        "<div>{Html text: (ExitPoint foreman: #commits)}",
+        "</div><div class=""state"">passed</div>",
+        "<li class=""now""><b>Command<span class=""heard"">: </span></b><div>Unit &amp; more</div><div class=""state"">running</div></li>",
+        "<div>Style</div><div class=""state"">to come</div>"
+      )
+
+  testACommandThatFailedStaysUntilTheWorkIsDoneAgain =>
+    before := self worked ++ (self foreman: #accept) ++ (self check: "just test" result: #passed)
+      ++ (self check: "just lint" result: #failed)
+    self
+      assert: (self states: before status: self running)
+      equals: (self foremanIs: "passed" testsAre: "passed" styleIs: "failed")
+
+  testAfterTheWorkIsDoneAgainAllComeAgain =>
+    before := self worked ++ (self foreman: #accept) ++ (self check: "just test" result: #failed)
+      ++ self worked
+    self
+      assert: (self states: before status: self running)
+      equals: (self foremanIs: "now" testsAre: "ahead" styleIs: "ahead")
+
+  testWhatTheForemanSendsBackHasFailed =>
+    self
+      assert: (self states: self worked ++ (self foreman: #back) status: self running)
+      equals: (self foremanIs: "failed" testsAre: "ahead" styleIs: "ahead")
+
+  waiting: number for: why =>
+    #{
+      #phase => #waiting,
+      #reason => "{self lab}: {why}",
+      #pullSince => Time nowMs - 185000,
+      #pullEntry => number
+    }
+
+  testOfSeveralWaitsTheOneThatItIsAtSaysWhatIsMissing =>
+    html := self page: self toReady status: (self waiting: 3 for: "0 of 1 approvals are there")
+    pull := PullLink to: self lab
+    self
+      has: html
+      all: #(
+        "<b>GitLab<span class=""heard"">: </span></b><div>pipeline green, no conflict</div><div class=""state"">passed</div>",
+        "<div>review by Duo, no open threads</div><div class=""state"">passed</div>",
+        "<div class=""state"">Waiting for 1 approval of {pull} on GitLab, for 3 min</div>",
+        // The history has the same names.
+        "Exit checks: waits for GitLab: pipeline green, no conflict; then review by Duo, no open threads; then approved as the project"
+      )
+
+  testBeforeTheFirstLookItWaitsForTheFirst =>
+    self
+      assert: (self states: self toReady status: (self waiting: 0 for: "no check has begun yet"))
+      equals: #({"GitLab", "now"}, {"GitLab", "ahead"}, {"GitLab", "ahead"})
+
+  testTheWaitThatFailedIsNamed =>
+    red := PullVerdict new: #{#result => #red, #why => "u has 2 open threads", #criterion => 2}
+    self
+      assert: (self states: self toReady ++ #(red eventIn: "ready") status: self running)
+      equals: #({"GitLab", "passed"}, {"GitLab", "failed"}, {"GitLab", "ahead"})
+
+  testATaskThatIsOverHasNone =>
+    self.fx write: "t-1" events: self start ++ #(JournalEvent taskFailed: "no luck")
+    self.fx dispatcher report: #()
+    html := (self.fx get: "/tasks/t-1") body
+    self deny: (html includesSubstring: "class=""leaving""")

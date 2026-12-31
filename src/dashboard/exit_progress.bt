@@ -1,0 +1,96 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Which exit check was wrong.
+type ExitFault = #none | #foreman | #check | #pull
+
+/// ExitProgress — how far the exit checks of a stage are, folded from the journal of its task. They
+/// come one after the other, so it only counts; see `ExitPoint` and `ExitList`.
+///
+/// ## Examples
+/// ```beamtalk
+/// ExitProgress new isDone // => false
+/// ```
+typed Value subclass: ExitProgress
+  field: stage :: String = ""
+  /// Whether the work of the stage is done, so that its checks go on.
+  field: isDone :: Boolean = false
+  /// The result that its agent has named, or "".
+  field: result :: String = ""
+  /// Whether the foreman has accepted the result.
+  field: isAccepted :: Boolean = false
+  /// How many commands and checks of Willow's own have passed since the work was done.
+  field: passed :: Integer = 0
+  /// What was wrong and isn't mended yet. `#check` is the command or check after those that had
+  /// `passed`, and `#pull` what the code host was asked for.
+  field: fault :: ExitFault = #none
+  /// For `#pull`, which of several entries with `waitFor` that was, from 1 on, or 0.
+  field: entry :: Integer = 0
+  /// Whether it waits for the code host, or has done so.
+  field: isWaiting :: Boolean = false
+  /// Whether all of them have passed.
+  field: isGreen :: Boolean = false
+  /// Whether a person has answered the question after them.
+  field: isAnswered :: Boolean = false
+
+  applying: event :: JournalEvent in: story :: TaskStory -> ExitProgress =>
+    d := event data
+    name := "{(d at: "stage" ifAbsent: [nil]) ifNil: [""]}"
+    event kind match: [
+      #StageEntered -> ExitProgress new withStage: name;
+      #RunTurnCompleted -> d match: [
+        #{"purpose" => "stage", "text" => text :: String} -> self worked: text at: name in: story;
+        _ -> self
+      ];
+      #ResultChecked -> (self at: name) judged: d;
+      #CheckEnded -> event isOnEntry ifTrue: [self] ifFalse: [(self at: name) checked: d];
+      #PullRequestAwaited ->
+        self at: name |> withIsDone: true |> withIsWaiting: true |> withFault: #none;
+      #PullRequestChecked -> (self at: name) looked: d;
+      // After a fault it is completed too, for the way back.
+      #StageCompleted -> [
+        here := self at: name
+        here withIsGreen: here fault =:= #none
+      ] value;
+      #GateAnswered -> self withIsAnswered: self.isGreen;
+      _ -> self
+    ]
+
+  /// A stage with parts has checks after the last of them, when its own work is done.
+  at: name :: String -> ExitProgress =>
+    (name =:= self.stage or: [name isEmpty])
+      ifTrue: [self]
+      ifFalse: [ExitProgress new withStage: name |> withIsDone: true]
+
+  worked: text :: String at: name :: String in: story :: TaskStory -> ExitProgress =>
+    note := story noteOf: name
+    said := note isNil ifTrue: [""] ifFalse: [note verdictIn: text]
+    ExitProgress new withStage: name
+      |> withIsDone: true
+      |> withResult: (said =:= ResultForm stuck ifTrue: [""] ifFalse: [said])
+
+  /// What Willow finds by itself about the form of a result is no point of the list.
+  judged: d :: Dictionary -> ExitProgress =>
+    isForeman := "{d at: "by"}" =:= "foreman"
+    "{d at: "decision"}" match: [
+      "accept" -> self withIsAccepted: true |> withFault: #none;
+      "back" ->
+        self withIsDone: false |> withFault: (isForeman ifTrue: [#foreman] ifFalse: [#none]);
+      _ -> self
+    ]
+
+  checked: d :: Dictionary -> ExitProgress =>
+    "{d at: "result"}" match: [
+      "passed" -> self withIsDone: true |> withPassed: self.passed + 1 |> withFault: #none;
+      "failed" -> self withIsDone: false |> withFault: #check;
+      // It could not run, so it is tried again.
+      _ -> self withFault: #check
+    ]
+
+  looked: d :: Dictionary -> ExitProgress =>
+    "{d at: "result"}" =:= "red" ifFalse: [^self]
+    entry := (d at: "criterion" ifAbsent: [0]) match: [
+      n :: Integer -> n;
+      _ -> 0
+    ]
+    self withIsDone: false |> withFault: #pull |> withEntry: entry
