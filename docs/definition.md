@@ -885,37 +885,15 @@ With GitLab Duo as the coder `build` has no parts, as it pushes itself:
 
 ## Willow merges
 
-Without this you merge yourself, and Willow notices it. To have Willow do it after your yes, give the merge a part of its own in `verify`, after the one with the approval:
+Without this you merge yourself, and Willow notices it. To have Willow do it after your yes, give the merge a part of its own in `verify`, after the one with the approval, as in [Five stages](#five-stages):
 
 ```yaml
-    verify:
-      worker: reviewer
-      start: {to: review}
-      stages:
-        review:
-          worker: reviewer
-          prompt: Look for mistakes.
-          to:
-            - {stage: merge, when: There is nothing to fix., x-willow: {result: clean}}
-            - stage: end
-              when: Something has to be fixed.
-              x-willow: {result: needs-changes, returnsFindings: true}
-            - {stage: merge, when: It is merged already., x-willow: {asSoonAs: merged}}
-          x-willow:
-            checkAs: findings
-            approvals: 1
-            exitChecks:
-              - {waitFor: [pipeline, no-conflict], otherwise: needs-changes, timeout: 2h}
-        merge:
+        merge:                    # in `verify`, after `review`; the whole stage is in "Five stages"
           worker: merger
           prompt: Merge the pull request.
           to:
             - {stage: end, when: It is merged., x-willow: {result: merged}}
             - {stage: end, when: It is not., x-willow: {result: not-merged}}
-      to:
-        - {stage: build, when: Something has to be fixed., x-willow: {result: needs-changes}}
-        - {stage: build, when: It was not merged., x-willow: {result: not-merged}}
-        - {stage: ship, when: Anything else.}
 ```
 
 `merger` has the harness `factory-merge`. No agent works there: Willow merges with the token that the worker who pushes has.
