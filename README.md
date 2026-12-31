@@ -1600,11 +1600,11 @@ Restart the service after a change. `sandbox: true` below `default` is for each 
 
 **It needs** Linux with `bwrap` (the package `bubblewrap`) and `socat`, or a Mac, and Claude Code 2.1.345 or later. Ubuntu 24.04 also needs
 a profile, see [Commands in a sandbox](docs/server.md#commands-in-a-sandbox) in the guide. **If the sandbox can't start, no agent of that worker starts without it.** The task waits for you, and says why.
-It has been tried on Linux, and not yet with Willow on a Mac.
+It has been tried on Linux and on a Mac.
 
 | | What a command can do |
 |---|---|
-| Files | Read the task's working copy, the places in `reads`, and **everything else on this machine that the service's user can read, but for what is closed.** Closed are your home directory, Willow with its files, the definition, the permissions file, what other tasks have, `/tmp`, some places of the system with keys, and what you list in `closed`. |
+| Files | Read the task's working copy, the places in `reads`, and **everything else on this machine that the service's user can read, but for what is closed.** Closed are your home directory, Willow with its files, the definition, the permissions file, what other tasks have, `/tmp` and the other places for temporary files, some places of the system with keys, and what you list in `closed`. |
 | Writing | With `edit` and `commands`: in the working copy and in a directory for temporary files. With `read`: in a copy of the working copy, and in the directory for temporary files. |
 | Network | Reach the names in `hosts`, and nothing if there are none. Not this machine either, so not Willow's pages. |
 | Variables | See a few common ones such as `PATH` and `LANG`, and those in `variables`. No key of the service, and none that the definition gives the worker. |
@@ -1625,6 +1625,11 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 - **Not in the sandbox:** the exit checks, the setup commands, the MCP servers and the hooks of plugins. **An exit check runs what the agent
   wrote, with all the rights of the service's user.** So the sandbox alone doesn't protect you against a hostile repository. For that, run the service under a user of its own.
 - **No notes for the next session:** Claude Code's automatic memory is off for an agent in the sandbox, as it writes that outside of it.
+- **On a Mac** a command can't read your Keychain or the one of the system, the clipboard, the settings of other programs or their variables, and can't
+  take a picture of the screen or start a program outside of the sandbox. A keychain file that you keep elsewhere is a file like any other: list it in `closed`. Two things don't work there:
+  - `mktemp` without a template, as it wants to write where all your programs do. Agents are told to write `mktemp "$TMPDIR/x.XXXXXX"`. A script of yours that
+    has `mktemp` alone fails in an agent's hands, and so does a program that takes no other place for its temporary files. The exit checks still run it.
+  - Certificates that your company has put into the system's keychain can't be read by a command. Give its programs a file with them, in a variable such as `NODE_EXTRA_CA_CERTS`.
 - **A name in `hosts` is trusted.** Data can be sent there too, and it is up to that host where its name and its answers lead.
 - **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
 - **An older build** doesn't know `sandbox` and doesn't start with it. Take it out before you go back.
@@ -1633,6 +1638,7 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 model, and also before you switch it on.
 
 `just check-sandbox` tries to get out of it with the Claude Code that you have, without signing in and without cost. It takes about four minutes.
+It lists each call with *ok* or *NO*, and says at the end whether the sandbox can be used on this machine. On a Mac it plants entries of its own in the Keychain and elsewhere, and takes them away again; it reads none of yours.
 
 #### What the definition may use
 
