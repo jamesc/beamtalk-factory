@@ -222,6 +222,7 @@ and `(several stages)`. The last column of *Tokens* is the *total*.
 One stage or part is *selected*. Its panel has, in this order, *Entry checks*, *Instructions*, *Input*,
 *Parts*, *Output*, *Questions*, *Exit checks*, *Waits for*, *Approval*, and *Results* or *Next*. Beside a label stands when its part
 happens, or who does it. *Questions* says so too if they are asked after the exit checks. A stage with parts is *led by* an agent.
+The way of a stage that has no result is *any other result*, with those that take it in brackets.
 A box says *problem* if the permissions don't allow what its stage does. On a phone, *all* selects the stage around the parts.
 
 ## Commands that an agent was not allowed to run
