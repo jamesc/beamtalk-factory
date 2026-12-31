@@ -112,7 +112,7 @@ them, so that you find one from the other.
 | Other reason | cause: none of these, or the full log doesn't say it | `other` |
 | Home | the first page: what needs you, what is in progress and what has ended | `/` |
 | Inbox | the page where you answer | `/inbox` |
-| Setup | the page with the stages, the agents and the settings | `/config` |
+| Setup | the page with the tabs *Stages*, *Agents and access*, and *Automations and limits* | `/config`, `/config/agents`, `/config/limits` |
 
 *Your turn* is not a step: it says that the task needs you.
 
@@ -219,6 +219,10 @@ on more than that, as the foreman does, has the others too: *plan, try 1, also v
 and `(several stages)`. The last column of *Tokens* is the *total*.
 
 ## The Setup page
+
+One line below the title has the definition's name, its folder and when it was *loaded*. *Problems* stand above the tabs, on each of them.
+*Agents and access* has *Agents*, *Done by Willow and GitHub*, *Keys and repositories*, *What it may change* and *From other repositories*.
+*Automations and limits* has *Automations* and *Settings*.
 
 One stage or part is *selected*. Its panel has, in this order, *Entry checks*, *Instructions*, *Input*,
 *Parts*, *Output*, *Questions*, *Exit checks*, *Waits for*, *Approval*, and *Results* or *Next*. Beside a label stands when its part
