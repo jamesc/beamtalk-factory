@@ -25,7 +25,8 @@ blueprint:
       worker: foreman
       prompt: Do what the task says, with tests, and commit it.
       x-willow:
-        exitChecks: [just test]
+        exitChecks:
+          - {name: Unit tests, run: just test}
       to: end
 ```
 
@@ -56,6 +57,26 @@ This is also their order in time. A stage has only those that it needs.
 
 What an agent says about a check never counts as a pass. If a check failed by chance, the agent can say so, and it runs once more. If it fails again
 without a new commit, the task needs you.
+
+### A name for a check
+
+```yaml
+exitChecks:
+  - {name: Unit tests, run: just test, timeout: 20m}
+  - {name: Linter, run: just lint}
+  - just build
+```
+
+`name` is optional. With it, the pages, `willow status` and your phone say *Unit tests failed* and not the command, which is one click away. The agent
+always gets the command too.
+
+- **Where:** in `entryChecks`, `exitChecks` and `updateBranch`, and in the `checks` of a verdict in [the older form](#the-older-form).
+- **What it can be:** one line of at most 60 characters: letters, digits, spaces and `. , : ; ( ) / + & ' # % @ = _ -`, with a letter or digit first.
+- **Two checks of a stage can't have the same one,** unless they are the same command in the same repository, before the work and after it.
+  `willow check --definition <folder>` says so.
+- **The jobs of a pipeline** keep the names that GitHub or GitLab give them.
+- **A task that is open** goes on with the names that it began with.
+- **An older Willow refuses `name`,** and the definition with it. Update Willow first, then add names.
 
 ### One conversation for several tries
 
@@ -113,9 +134,10 @@ blueprint:
       x-willow:
         checkAs: commits
         foremanAlsoChecks: Is there a test for each thing that changed?
-        entryChecks: [just build]
+        entryChecks:
+          - {name: Build, run: just build}
         exitChecks:
-          - {run: just test, timeout: 20m}
+          - {name: Unit tests, run: just test, timeout: 20m}
 
     open:
       worker: publisher
@@ -150,7 +172,7 @@ blueprint:
           - waitFor: [pipeline, review, no-conflict]
             otherwise: build
             timeout: 72h
-            updateBranch: just build
+            updateBranch: {name: Build, run: just build}
 ```
 
 `publisher` has the harness `factory-push`. What it may push to, and whether you are asked before, is in the
@@ -405,7 +427,7 @@ does the rest. No agent starts. Without `updateBranch` an agent does the merge, 
 
 - **When:** at once if the host reports a conflict and git can still merge the two. If the host only wants an up-to-date branch before a merge, once all
   else in `waitFor` is right. It isn't done just because main has moved on.
-- **Which command:** a short one, such as the build. Write `updateBranch: {run: just build, in: app, timeout: 10m}` if it needs more, as in `exitChecks`. It
+- **Which command:** a short one, such as the build. Write `updateBranch: {name: Build, run: just build, in: app, timeout: 10m}` if it needs more, as in `exitChecks`. It
   runs with the rights of the agent of the stage in `otherwise`, so it has to be among that agent's `commands` in the permissions file.
 - **If there is a real conflict, or the command fails,** the task goes to `otherwise` as before. After a failed command the agent gets its
   output, and its working copy has the merge.
