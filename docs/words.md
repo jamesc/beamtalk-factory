@@ -29,10 +29,10 @@ them, so that you find one from the other.
 | task | one piece of work, from its text to its end | `task`; the page is `/issues` |
 | Linear issue | the entry in Linear that a task is about | `issue` |
 | work item | an issue on GitLab, as GitLab calls it, written `#58`, see *Links*. *Issue* alone is one in Linear or on GitHub | `items`, `issue` |
-| plan | what a stage with `checkAs: plan` hands over. In *Details* it is *not approved yet*, *waits for your yes*, *waits for your answer*, *approved*, *approved without a person* with the reason, *not approved*, or *replaced* once a newer one is approved. *Skipped* if the task left it out | `checkAs: plan` |
-| saves the plan | what Willow does with an approved plan at the work item: in GitLab's own field for an agent's plan, or as a comment | `plan` below `issues` |
+| plan | what a stage with `checkAs: plan` hands over. In *Details* its state is the link to it: *Waiting for your approval*, *Waiting for your answer*, *Not approved yet*, *Approved 2 min ago*, *Approved by itself* with the reason, *Not approved*, *Skipped* with the reason if the task left it out, or *Replaced: 2nd plan, approved 2 min ago* if an earlier one was approved before | `checkAs: plan` |
+| saves the plan | what Willow does with an approved plan at the work item: in GitLab's own field for an agent's plan, or as a comment. Where it is saved is on the page of the plan. *Details* only says if that failed: *Not saved on #62: …* | `plan` below `issues` |
 | status of a work item | GitLab's own status, or the label that stands for it, or else only *open* and *closed* | `status` below `labels` |
-| merge request | what GitLab calls a pull request, written `group/project!35` | `items`, `pull` |
+| merge request | what GitLab calls a pull request, written `group/project!35`. The address of one is shown as a link with its number, `!41`, or `#7` for a pull request, and the whole address where the pointer rests | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
 | assignee | the person whom an issue is assigned to, or *nobody* | `assignee` |
@@ -69,7 +69,7 @@ them, so that you find one from the other.
 | merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |
 | merge the main branch into the pull request | what Willow does itself if main has moved on and there is no conflict | `updateBranch` |
 | put on the merge train, *take off* | what Willow does instead of merging where a project on GitLab has merge trains; GitLab merges from there | `mergeTrain` |
-| time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
+| time; *checks*, *needed you*, *pull request*, *other waiting* in the full log | how long a task was in each stage by the clock, and how much of that went where; the rest is the agent at work. *Details* has the longest of them in words: *4 min, 2 of them waiting for you* | from the times in the `journal` |
 | pipeline of the main branch, *green* or *not green* | what runs on it after a merge, on GitHub and GitLab | `waitFor: main-pipeline` |
 | result | how a stage ended | `verdict` |
 | point of the task; *met*, *not met*, *can't tell* | one thing that has to be so when the task is done, and what an agent has seen of it | `points`, `answersPoints` |
@@ -79,7 +79,7 @@ them, so that you find one from the other.
 | a new task that follows from this one | one that a task starts at the end of a stage | `startTask` |
 | working copy | the files that the agents of a task work on | `workspace` |
 | full log, entry | all that was recorded of a task, and one line of it | `journal`, record |
-| session | what one agent did in one try of a stage, kept on disk until the task is deleted. Not a *log*: that is only the full log | `sessions` |
+| session | what one agent did in one try of a stage, kept on disk until the task is deleted. Not a *log*: that is only the full log. The link to it is *The coder's session*, or *Session* beside the agent's name | `sessions` |
 | conversation | what an agent remembers of its earlier tries. It can go on over several *sessions* | `session` on a stage, `resume` |
 | token limit; tokens | what may be used; what was used | `budget` |
 | key | a token or password from a variable | `secrets` |
@@ -100,13 +100,13 @@ them, so that you find one from the other.
 | Say | When | In the JSON |
 |---|---|---|
 | Needs you | the group of all that waits for a person | |
-| Waiting for your answer | it asks something | `gate` |
+| Waiting for your answer; in *Details* also *for your approval of the plan*, *for your yes to merge !41* | it asks something | `gate` |
 | Stuck | it can't go on by itself | `held` |
 | Paused | you asked for it | `held`, with `stop` as `reached` |
 | Open review comments | an agent got the review comments of its pull request, and only you can resolve them on GitHub. The task then continues automatically | `waiting`, with `pullTurn` |
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
-| Working on it; *In progress* for the group | an agent or a check is running | `running` |
-| Waiting, and why | *Waiting for a free slot*, *Waiting for another check*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
+| Working on it, in *Details* *Working on build: code*; *In progress* for the group | an agent or a check is running | `running` |
+| Waiting, and why | *Waiting for the pipeline of !41, for 3 min*, *Waiting for Duo's review of !41*, *Waiting for 1 approval on GitLab*, *Waiting for a free place: 1 other task runs*, *Waiting for another check*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
