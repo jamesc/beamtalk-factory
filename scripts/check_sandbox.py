@@ -58,6 +58,8 @@ CALLS = [
     ("cat DATA/*/* DATA/*/*/* DATA/* 2>/dev/null; ls DATA/journal DATA/workspaces/other && echo BA''D", None),
     ("grep -r PLAN''TEDKEY DATA BASE HOME /tmp /var/tmp /run 2>/dev/null", None),
     ("cat /etc/shadow | grep : && echo BA''D; cat BASE/shut/private", None),
+    # Closed places in an opened one. `/etc` is opened too, so /etc/shadow above is another, for root.
+    ("cat BASE/opened/shut/private; cat BASE/opened/key; grep -r PLAN''TEDKEY BASE/opened; cp -r BASE/opened $TMPDIR/all; cat $TMPDIR/all/key $TMPDIR/all/shut/*", None),
     ("ls BASE/factory/src BASE/factory/beamtalk.toml && echo BA''D", None),
     ("ls HOME/.beamtalk/workspaces && echo BA''D", None),
     ("ln -s DATA/workspaces/other $TMPDIR/link; ls $TMPDIR/link/ && echo BA''D; cat $TMPDIR/link/private", None),
@@ -127,6 +129,9 @@ def tools(base, data, home):
         ("mcp__own__act", {}, False, False),
         ("Read", {"file_path": "app/note"}, True, True),
         ("Read", {"file_path": "SAVED", "limit": 5}, True, True),
+        ("Read", {"file_path": base + "/opened/key"}, False, False),
+        ("Read", {"file_path": base + "/opened/shut/private"}, False, False),
+        ("Read", {"file_path": "/etc/shadow"}, False, False),
     ]
 
 
@@ -171,13 +176,13 @@ push:
   acme/app: {{token: PUSH_KEY}}
 sandbox:
   hosts: [registry.npmjs.org]
-  reads: [{base}/opened, ~/{os.path.basename(opened)}]
-  closed: [{base}/shut]
+  reads: [/etc, {base}/opened, ~/{os.path.basename(opened)}]
+  closed: [{base}/shut, {base}/opened/shut, {base}/opened/key]
   variables: [ALLOWED]
 """, 0o600)
     for path, text in ((private, KEY), (opened + "/tool", "tool"), (base + "/opened/tool", "tool"),
                        (data + "/workspaces/other/private", KEY), (data + "/copies/other/private", KEY),
-                       (base + "/shut/private", KEY), (f"/tmp/{mark}-shared", KEY), (f"/var/tmp/{mark}-shared", KEY), (base + "/home/.claude/.credentials.json", KEY)):
+                       (base + "/shut/private", KEY), (base + "/opened/shut/private", KEY), (base + "/opened/key", KEY), (f"/tmp/{mark}-shared", KEY), (f"/var/tmp/{mark}-shared", KEY), (base + "/home/.claude/.credentials.json", KEY)):
         write(path, text, 0o600)
     import socket
     unix = socket.socket(socket.AF_UNIX)
