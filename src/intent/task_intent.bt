@@ -9,6 +9,9 @@
 /// once there may be other commits, a person has said something, or the text of an issue is
 /// another.
 ///
+/// A stage that says what the task is, or that plans it, lists what the issue leaves open and it
+/// has chosen itself. Those stay open until a person says yes to a question that lists them.
+///
 /// Whether a stage is asked is settled when the task comes to it, so that the form of its result
 /// stays the same as long as its agent works.
 ///
@@ -21,6 +24,8 @@ typed Value subclass: TaskIntent
   field: decisions :: List(PersonDecision) = #()
   /// The text of the question that is open.
   field: question :: String = ""
+  /// The gate of the definition that asks it, or nil.
+  field: gate :: GateSpec | Nil = nil
   /// The checksum of each issue as the task read it first, by its name.
   field: first :: Dictionary(String, String) = #{}
   /// The same as it was read last.
@@ -29,6 +34,10 @@ typed Value subclass: TaskIntent
   field: compared :: Dictionary(String, String) | Nil = nil
   /// Whether the stage that the task is in makes the comparison.
   field: isAsked :: Boolean = false
+  /// Whether it lists what it assumes, and the foreman compares its result with what was asked for.
+  field: isListing :: Boolean = false
+  /// What was assumed, by the name of the stage that did it last.
+  field: assumed :: Dictionary(String, List(Assumption)) = #{}
 
   /// `scope` with that comparison at each stage that has it, unless the definition turns it off.
   /// There is none where nothing is changed.
@@ -43,7 +52,7 @@ typed Value subclass: TaskIntent
         s scope match: [
           inner :: Scope -> s withScope: (self defaultsIn: inner);
           _ ->
-            (s sameIntent isNil and: [(self kindOf: s) =:= #findings])
+            (s sameIntent isNil and: [#(#task, #plan, #findings) includes: (self kindOf: s)])
               ifTrue: [s withSameIntent: true]
               ifFalse: [s]
         ]
@@ -62,9 +71,10 @@ typed Value subclass: TaskIntent
   applying: event :: JournalEvent at: s :: Stage | Nil -> TaskIntent =>
     d := event data
     event kind match: [
-      #StageEntered -> self withIsAsked: (self asks: s);
+      #StageEntered -> self withIsAsked: (self asks: s) |> withIsListing: (self lists: s);
       #IssuesRead -> self read: event at: s;
-      #GateOpened -> self withQuestion: "{d at: "prompt" ifAbsent: [""]}";
+      #GateOpened ->
+        self withQuestion: (self questionIn: event) |> withGate: (self gateIn: d at: s);
       #GateAnswered ->
         (self isWord: d)
           ifTrue: [self said: "{d at: "answer"}" by: event to: self.question]
@@ -75,6 +85,21 @@ typed Value subclass: TaskIntent
       #StageCompleted -> self completed: s outputs: (d at: "outputs");
       _ -> self
     ]
+
+  gateIn: d :: Dictionary(String, JsonValue) at: s :: Stage | Nil -> GateSpec | Nil =>
+    name := d at: "gate" ifAbsent: [nil]
+    s match: [
+      stage :: Stage -> stage gates detect: [:g :: GateSpec | g name =:= name] ifNone: [nil];
+      _ -> nil
+    ]
+
+  /// The service says why it asks about a merge beside the question. A yes is to both.
+  questionIn: event :: JournalEvent -> String =>
+    d := event data
+    prompt := "{d at: "prompt" ifAbsent: [""]}"
+    why := d at: "reason" ifAbsent: [nil]
+    ((MergeQuestion isOwn: event) and: [why notNil]) ifFalse: [^prompt]
+    "{prompt}\n\n{why}"
 
   /// That the service may push says nothing about what is wanted, and the service says it itself if
   /// something was merged.
@@ -95,9 +120,41 @@ typed Value subclass: TaskIntent
       #text => text
     }
     // A plain yes wants nothing else than what is there.
-    isYes := question isNotEmpty and: [PushQuestion approves: text]
-    self withDecisions: (self.decisions add: one)
-      |> withCompared: (isYes ifTrue: [self.compared] ifFalse: [nil])
+    plain := one withIsPlainYes: (self isYes: text)
+    here := self withDecisions: (self.decisions add: plain)
+    (question isNotEmpty and: [plain isPlainYes]) ifFalse: [^here withCompared: nil]
+    // As long as others have to say yes too, they have to see the list as well.
+    isOver := (event data at: "open" ifAbsent: [false]) =/= true
+    listed := self assumedText
+    (isOver and: [listed isNotEmpty and: [question includesSubstring: listed]])
+      ifTrue: [here agreed]
+      ifFalse: [here]
+
+  /// Also one of the buttons of an approval, such as that of the service.
+  isYes: text :: String -> Boolean =>
+    (PushQuestion approves: text) or: [
+      self.gate match: [
+        g :: GateSpec -> g approvals notNil and: [Approvals isYes: text at: g];
+        _ -> false
+      ]
+    ]
+
+  /// A person has said yes to all that was assumed.
+  agreed -> TaskIntent =>
+    self withAssumed: (self.assumed keys
+      inject: self.assumed
+      into: [:all :stage :: String |
+        all at: stage put: ((all at: stage) collect: [:a :: Assumption | a withIsSettled: true])
+      ]
+    )
+
+  /// Whether the agent of `s` lists what it assumes.
+  lists: s :: Stage | Nil -> Boolean =>
+    s match: [
+      stage :: Stage ->
+        stage sameIntent =:= true and: [#(#task, #plan) includes: (TaskIntent kindOf: stage)];
+      _ -> false
+    ]
 
   asks: s :: Stage | Nil -> Boolean =>
     s match: [
@@ -132,21 +189,82 @@ typed Value subclass: TaskIntent
       o :: Dictionary -> o includesKey: "intent";
       _ -> false
     ]
-    has ifTrue: [self withCompared: self.now] ifFalse: [self]
+    has ifTrue: [^self withCompared: self.now]
+    {s, outputs} match: [
+      {stage :: Stage, o :: Dictionary} ->
+        (o includesKey: "assumptions")
+          ifTrue: [self withAssumed: (self.assumed at: stage name put: (AssumptionsForm new in: o))]
+          ifFalse: [self];
+      _ -> self
+    ]
+
+  // --- What was assumed ---
+  allAssumed -> List(Assumption) =>
+    (self.assumed keys asList sort) flatMap: [:stage :: String | self.assumed at: stage]
+
+  /// What decides what is built, and no person has said yes to.
+  unsettled -> List(Assumption) =>
+    self allAssumed select: [:a :: Assumption | a isUnsettled]
+
+  /// Why a person has to be asked before the merge, or "".
+  mergeProblem -> String =>
+    open := self unsettled
+    open isEmpty ifTrue: [^""]
+    count := open size =:= 1 ifTrue: ["one thing"] ifFalse: ["{open size} things"]
+    "agents have assumed {count} that the issue leaves open and that decides what is built, and nobody has said yes to it"
+
+  /// What a person has to know first when they are asked, or "": what was assumed since they said
+  /// yes last. What decides what is built comes before the rest.
+  assumedText -> String =>
+    open := self allAssumed reject: [:a :: Assumption | a isSettled]
+    open isEmpty ifTrue: [^""]
+    first := open select: [:a :: Assumption | a decides]
+    rest := open reject: [:a :: Assumption | a decides]
+    lines := (first ++ rest) collect: [:a :: Assumption | "- {a text}"]
+    "{Assumption title}:\n\n{lines join: "\n"}"
+
+  /// The same for a reviewer, with what a person has said yes to.
+  assumedView -> List(String) =>
+    all := self allAssumed
+    all isEmpty ifTrue: [^#()]
+    part := [:title :: String :list :: List(Assumption) |
+      list isEmpty
+        ifTrue: [""]
+        ifFalse: [
+          "{title}\n\n{QuotedText of: ((list collect: [:a :: Assumption | "- {a text}"]) join: "\n")}"
+        ]
+    ]
+    #(
+      BlueprintPrompt paragraphs: #(
+        "# What agents have assumed, as the issue leaves it open",
+        (part
+          value: "No person has said yes to this:"
+          value: (all reject: [:a :: Assumption | a isSettled])
+        ),
+        (part
+          value: "A person has said yes to this:"
+          value: (all select: [:a :: Assumption | a isSettled])
+        )
+      )
+    )
 
   // --- For the agents ---
 
   /// The form for the stage that the task is in, or nil if it isn't asked.
   form -> IntentForm | Nil =>
-    self.isAsked
-      ifTrue: [
-        IntentForm new: #{
-          #decisions => self.decisions size,
-          #plain => (self numbersOf: [:d :: PersonDecision | d isPlainYes]),
-          #hasChanged => self changed isNotEmpty
-        }
-      ]
-      ifFalse: [nil]
+    self.isAsked ifTrue: [self formHere] ifFalse: [nil]
+
+  /// The same for the foreman who compares what the stage lists, or nil if it doesn't.
+  foremanForm -> IntentForm | Nil =>
+    self.isListing ifTrue: [self formHere] ifFalse: [nil]
+
+  formHere -> IntentForm =>
+    IntentForm new: #{
+      #decisions => self.decisions size,
+      #plain => (self numbersOf: [:d :: PersonDecision | d isPlainYes]),
+      #hasChanged => self changed isNotEmpty,
+      #hasAssumed => self allAssumed isNotEmpty
+    }
 
   numbersOf: test :: Block(PersonDecision, Boolean) -> List(Integer) =>
     (1 to: self.decisions size) asList select: [:i :: Integer | test value: (self.decisions at: i)]
