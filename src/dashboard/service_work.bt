@@ -1,0 +1,232 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ServiceWork — what a worker of a definition does that is no agent, for the Setup page: Willow
+/// itself, or GitLab Duo. See `ServiceWorker` for which those are.
+///
+/// It says what holds with the operator's permissions as they are: whether a person is asked, and
+/// with which key it is done.
+///
+/// ## Examples
+/// <!-- btskip: needs a definition -->
+/// ```beamtalk
+/// (ServiceWork new: #{#factory => factory, #permissions => permissions, #worker => w}) asJson
+/// ```
+typed Value subclass: ServiceWork
+  field: factory :: Factory
+  field: permissions :: AgentPermissions
+  field: worker :: Worker
+
+  class once: names :: List(String) -> List(String) =>
+    names
+      inject: #()
+      into: [:seen :name | (seen includes: name) ifTrue: [seen] ifFalse: [seen ++ #(name)]]
+
+  /// `problem` says why it can't be done, or is nil. `host` is GitHub or GitLab, if that has a
+  /// part in it.
+  asJson -> Dictionary =>
+    {does, asks, tokens} := self kind match: [
+      #push ->
+        {"Pushes the branch and opens the {self terms pull}", self askedToPush, self pushTokens};
+      #duo ->
+        {
+          "GitLab Duo writes the code, pushes it and opens the {self terms pull}",
+          "only if GitLab Duo has a question",
+          self duoTokens
+        };
+      #merge -> {self merging, self askedToMerge, self tokensOfPushers};
+      #wait -> {self waiting, "no", self tokensOfPushers};
+      #tracker -> {self writing, self askedToWrite, self trackerTokens};
+      _ -> {"Looks back at finished tasks", "no", self pushTokens}
+    ]
+    #{
+      "does" => does,
+      "asks" => asks,
+      "by" => (self kind =:= #duo ifTrue: ["GitLab Duo"] ifFalse: ["Willow"]),
+      "host" => (self kind =:= #tracker ifTrue: [nil] ifFalse: [self terms title]),
+      "problem" => self problem,
+      "keys" => (tokens unique collect: [:name :: String | WorkerConfig secret: name])
+    }
+
+  kind -> Symbol =>
+    harness := self.worker settings harness
+    (DuoStep isHarness: harness) ifTrue: [^#duo]
+    (PushStep isHarness: harness) ifTrue: [^#push]
+    (MergeStep isHarness: harness) ifTrue: [^#merge]
+    (WaitStep isHarness: harness) ifTrue: [^#wait]
+    (TrackerStep isHarness: harness) ifTrue: [#tracker] ifFalse: [#look]
+
+  problem -> String | Nil =>
+    denied := "The permissions don't allow it."
+    kind := self kind
+    kind =:= #tracker ifTrue: [^self.permissions writesIssues ifTrue: [nil] ifFalse: [denied]]
+    self isInOwnRepository ifFalse: [^nil]
+    places := self repositories
+    places isEmpty ifTrue: [^"It has no repository."]
+    self entries size =:= places size ifTrue: [nil] ifFalse: [denied]
+
+  // --- Where ---
+
+  /// Those of the worker itself.
+  repositories -> List(String) => self repositoriesOf: self.worker
+
+  repositoriesOf: w :: Worker -> List(String) =>
+    (WorkerRun specsOf: w in: self.factory) collect: [:r :: RepositorySpec | RepositoryName of: r]
+
+  pushers -> List(Worker) =>
+    self.factory workers select: [:w :: Worker | PushStep opensPull: w settings harness]
+
+  /// Where the definition has something pushed, each once.
+  pushed -> List(String) =>
+    ServiceWork once: (self pushers flatMap: [:w :: Worker | self repositoriesOf: w])
+
+  /// Whether it works in repositories of its own.
+  isInOwnRepository -> Boolean => #(#push, #duo, #look) includes: self kind
+
+  /// The words of the host. One that waits or merges does so where the others have pushed.
+  terms -> ForgeTerms =>
+    places := self isInOwnRepository ifTrue: [self repositories] ifFalse: [self pushed]
+    places isEmpty ifTrue: [ForgeTerms gitHub] ifFalse: [ForgeTerms forRepository: places first]
+
+  entriesFor: places :: List(String) -> List(PushPermission) =>
+    places flatMap: [:name :: String |
+      (self.permissions pushTo: name) match: [
+        entry :: PushPermission -> #(entry);
+        _ -> #()
+      ]
+    ]
+
+  entries -> List(PushPermission) => self entriesFor: self repositories
+
+  // --- Its keys ---
+  pushTokens -> List(String) =>
+    self entries collect: [:p :: PushPermission | p token]
+
+  duoTokens -> List(String) =>
+    self entries flatMap: [:p :: PushPermission | #(p flowKey, p token)]
+
+  tokensOfPushers -> List(String) =>
+    (self entriesFor: self pushed) collect: [:p :: PushPermission | p token]
+
+  trackerTokens -> List(String) =>
+    linear := self.permissions tracker match: [
+      t :: TrackerPermission -> #(t token);
+      _ -> #()
+    ]
+    items := self.permissions items
+    names := items keys asList sort select: [:name :: String | (items at: name) tracker notNil]
+    linear ++ (names collect: [:name :: String | (items at: name) token])
+
+  // --- What it does, and whether it asks ---
+
+  /// The stages that it does, not those that it would lead.
+  stages -> List(Stage) =>
+    self.factory blueprint match: [
+      scope :: Scope -> scope allStages select: [:s :: Stage | s worker =:= self.worker name];
+      _ -> #()
+    ]
+
+  askedToPush -> String =>
+    entries := self entries
+    (entries anySatisfy: [:p :: PushPermission | p ask]) ifTrue: [^"before each push"]
+    files := ServiceWork once: (entries flatMap: [:p :: PushPermission | p askFor])
+    files isEmpty ifTrue: ["no"] ifFalse: ["only if these files change: {files join: ", "}"]
+
+  waiting -> String =>
+    stages := self stages
+    pull := (stages anySatisfy: [:s :: Stage | s pullRequestCheck notNil])
+      ifTrue: [#("Waits until the {self terms pull} is ready")]
+      ifFalse: [#()]
+    main := (stages anySatisfy: [:s :: Stage | s mainPipelineCheck notNil])
+      ifTrue: [#("Waits for the pipeline of the main branch")]
+      ifFalse: [#()]
+    all := pull ++ main
+    all isEmpty ifTrue: ["Waits for the {self terms pull}"] ifFalse: [all join: ". "]
+
+  writes -> List(IssueWrite) =>
+    self stages flatMap: [:s :: Stage |
+      (BlueprintCodec issueWriteOf: s) match: [
+        w :: IssueWrite -> #(w);
+        _ -> #()
+      ]
+    ]
+
+  writing -> String =>
+    writes := self writes
+    proposes := (writes anySatisfy: [:w :: IssueWrite | w proposal notNil])
+      ifTrue: [#("Sets the status and labels of the issue")]
+      ifFalse: [#()]
+    plans := (writes anySatisfy: [:w :: IssueWrite | w plan notNil])
+      ifTrue: [#("Writes the plan to the issue")]
+      ifFalse: [#()]
+    all := proposes ++ plans
+    all isEmpty ifTrue: ["Writes to the issue"] ifFalse: [all join: ". "]
+
+  askedToWrite -> String =>
+    (self writes anySatisfy: [:w :: IssueWrite | w duplicate notNil])
+      ifTrue: ["only if the issue may be a duplicate"]
+      ifFalse: ["no"]
+
+  /// Where the permissions don't let Willow merge, a person does.
+  merging -> String =>
+    own := self entriesFor: self pushed
+    (own anySatisfy: [:p :: PushPermission | p merge notNil])
+      ifTrue: ["Merges the {self terms pull}"]
+      ifFalse: ["Waits until you have merged the {self terms pull}"]
+
+  /// Said for each repository, if that isn't the same for all.
+  askedToMerge -> String =>
+    all := self pushed collect: [:name :: String | {name, self askedToMergeIn: name}]
+    said := ServiceWork
+      once: (all collect: [:pair :: Tuple(String, String) |
+        {_, text} := pair
+        text
+      ]
+      )
+    said match: [
+      #() -> "always";
+      #(one) -> one;
+      _ -> (all collect: [:pair :: Tuple(String, String) |
+        {name, text} := pair
+        "{name}: {text}"
+      ]
+      ) join: "; "
+    ]
+
+  /// `MergeOutlook` knows what holds for each task. A single task can find more reasons to ask.
+  askedToMergeIn: repository :: String -> String =>
+    entry := (self.permissions pushTo: repository) ifNil: [^"always, as you merge it yourself"]
+    merge := entry merge ifNil: [^"always, as you merge it yourself"]
+    names := self pushers select: [:w :: Worker | (self repositoriesOf: w) includes: repository]
+      |> collect: [:w :: Worker | w name]
+    outlook := MergeOutlook of: self.factory pushers: names
+    (outlook duo isNotEmpty and: [outlook pushes isEmpty])
+      ifTrue: [^"always, as GitLab Duo writes the code"]
+    merge withoutApproval ifFalse: [^"always"]
+    reasons := outlook reasons
+    asked := reasons reject: [:pair :: Tuple(String, String) |
+      {_, why} := pair
+      why isEmpty
+    ]
+    files := entry askFor isEmpty
+      ifTrue: [""]
+      ifFalse: [", or if these files change: {entry askFor join: ", "}"]
+    asked isEmpty ifTrue: [
+      ^reasons isEmpty ifTrue: ["always"] ifFalse: ["only if something isn't right{files}"]
+    ]
+    asked size =:= reasons size ifTrue: [
+      whys := ServiceWork
+        once: (asked collect: [:pair :: Tuple(String, String) |
+          {_, why} := pair
+          why replaceAll: "`" with: ""
+        ]
+        )
+      ^"always, as {whys join: ", and "}"
+    ]
+    after := ServiceWork
+      once: (asked collect: [:pair :: Tuple(String, String) |
+        {stage, _} := pair
+        stage
+      ]
+      )
+    "always for what was pushed in {after join: ", "}, else only if something isn't right{files}"

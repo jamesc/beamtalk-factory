@@ -3349,7 +3349,7 @@ a worker that writes to the tracker has no titles.
 **Setup** (<http://127.0.0.1:8630/config>) shows what the service does with a task, who does
 it, and what they may do. Nothing can be changed there: the definition stays in its repository.
 Each stage has a box, with a small one in it for each of its parts. A click on one shows all of it below, and its address,
-such as `/config?stage=build/code`, leads there again. Each agent is one line, which opens on a click. An agent with a problem is open
+such as `/config?stage=build/code`, leads there again. Each agent is one row of a table, which opens on a click. An agent with a problem is open
 from the start, and a stage with one says *problem* in its box. The page shows
 
 - **what is wrong**, at the top: where, and what to do. That is a definition that can't be used, a
@@ -3362,9 +3362,12 @@ from the start, and a stage with one says *problem* in its box. The page shows
   *Results* has those in place of *Next*, each with where it leads. A stage with parts shows their order, and each way that doesn't lead
   to the next part. The repository of a check is named if the definition has more than one. A text with a line at its side is
   quoted from the definition, and most of those are written for the agent;
-- **the agents**: agent program, model, MCP servers, skills, plugins, instructions, and what each may do
-  by the permissions file;
-- **the keys**, and **what the service may change**: where it may push, and write in Linear;
+- **the agents**, a table: the stages that each works in, what it may do by the permissions file, its agent program and model, and its keys.
+  Opened, a row shows its MCP servers, skills, plugins, instructions and the commands that it may run. Agents that no stage uses are one line below;
+- **what is done without an agent**, a table *Done by Willow and GitHub* (or *GitLab*): such as the push, the merge and what GitLab Duo writes. *Asks you* says
+  when you are asked first, by the permissions and the definition together;
+- **the keys**: each where it is used, with whether it is set. Keys that nothing uses are listed as *Not used*;
+- **what the service may change**: where it may push, and write in Linear;
 - **what comes from other repositories**, at which commit, and whether it is fetched;
 - **the settings**, each with a name, its variable, whether it is the default, and the versions.
 
