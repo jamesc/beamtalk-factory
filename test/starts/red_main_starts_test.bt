@@ -1,0 +1,118 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// That new tasks wait while the main branch is red, by what a `FakeForge` says of it.
+NodeTestCase subclass: RedMainStartsTest
+  field: base = nil
+  field: holder = nil
+  field: clock = nil
+  field: book = nil
+
+  setUp =>
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self.clock := SetClock spawnWith: #{#ms => Time nowMs}
+    self.book := HostBook spawn
+    System setEnv: "FACTORY_TEST_MAIN_TOKEN" value: "ghp-planted-7425"
+    self
+
+  tearDown =>
+    made := self.holder held
+    made isNil ifFalse: [made close]
+    #(self.holder, self.clock, self.book) do: [:each | each stop]
+    File deleteAll: self.base
+    self
+
+  start =>
+    sessions := #(#{#turns => #(#ok), #repeats => true, #resumes => true})
+    director := RunStubDirector spawnWith: #{#sessions => sessions}
+    push := PushPermission new: #{#token => "FACTORY_TEST_MAIN_TOKEN"}
+    plain := TaskFixture settingsIn: self.base director: director
+    settings := plain withForge: (FakeForge book: self.book path: self.base)
+      |> withPermissions: (plain permissions withPushes: #{"acme/app" => push})
+      |> withPausesOnRedMain: true
+    fx := TaskFixture on: self.base settings: settings director: director writer: nil
+    self.holder keep: fx
+    fx loaded
+
+  watch: fx =>
+    StartsWatch spawnWith: #{
+      #settings => fx settings,
+      #journal => fx journal,
+      #dispatcher => fx dispatcher,
+      #clock => self.clock,
+      #tickMs => 0
+    }
+
+  main: state =>
+    self.book set: #before to: (MainLook new: #{#state => state, #commit => "abc1234"})
+
+  down => self.book set: #before to: [self error: "it is down"]
+
+  look: watch after: ms =>
+    self.clock setTo: self.clock nowMs + ms
+    watch lookSafely
+
+  reasonIn: fx =>
+    #(one) := fx dispatcher newTasks
+    one text
+
+  red => "no new tasks: main of acme/app is red: its last pipeline failed at abc1234"
+
+  startsBy: origin in: fx =>
+    [
+      fx dispatcher startFrom: origin prompt: "go on" by: nil
+      ""
+    ] on: Error do: [:e | e hint]
+
+  testNothingStartsUntilItIsGreenButWhatMendsIt =>
+    self main: #failed
+    fx := self start
+    watch := self watch: fx
+    self look: watch after: 0
+    self assert: (self reasonIn: fx) equals: self red
+    plain := TaskOrigin new: #{#task => "t-1"}
+    self assert: (self startsBy: plain in: fx) equals: self red
+    self assert: (self startsBy: (plain withMendsMain: true) in: fx) equals: ""
+    self main: #passed
+    // The host isn't asked at each look.
+    self look: watch after: 1000
+    self assert: (self reasonIn: fx) equals: self red
+    self look: watch after: StartsWatch mainMs
+    self assert: (self reasonIn: fx) equals: nil
+    self assert: (self startsBy: plain in: fx) equals: ""
+
+  testAHostThatDoesNotAnswerStopsNothingForGood =>
+    self down
+    fx := self start
+    watch := self watch: fx
+    self look: watch after: 0
+    self assert: (self reasonIn: fx) equals: nil
+    self main: #failed
+    self look: watch after: StartsWatch mainMs
+    self assert: (self reasonIn: fx) equals: self red
+    self down
+    self look: watch after: StartsWatch mainMs
+    self
+      assert: (self reasonIn: fx)
+      equals: self red ++ ". The code host doesn't answer now, so it is asked again"
+    self look: watch after: MainStand keepMs
+    self assert: (self reasonIn: fx) equals: nil
+
+  testAPersonsWordHoldsUntilItWasGreen =>
+    self main: #failed
+    fx := self start
+    watch := self watch: fx
+    self look: watch after: 0
+    fx dispatcher resumeNewTasks: nil by: (Asker who: "ann" through: "a test")
+    self assert: (self reasonIn: fx) equals: nil
+    self look: watch after: StartsWatch mainMs
+    self assert: (self reasonIn: fx) equals: nil
+    self main: #passed
+    self look: watch after: StartsWatch mainMs
+    self main: #failed
+    self look: watch after: StartsWatch mainMs
+    self assert: (self reasonIn: fx) equals: self red
+    // It holds over a restart, also before the host was asked.
+    fx die
+    self assert: (self reasonIn: self start) equals: self red
