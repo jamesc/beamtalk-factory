@@ -1,0 +1,118 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whose question it is. `#approval` is one that the definition always asks. `#main` is one about
+/// a main branch that is red.
+type GateOrigin = #approval | #main | #result | #service | #agent
+
+/// AskedGate — the question that a task waits with, and whether an answer to it is a need.
+///
+/// It goes by the blueprint in the journal's first record, which each build wrote in its own way:
+/// one before the approvals has no `approvals`, and there a gate without a condition is one.
+///
+/// ## Examples
+/// ```beamtalk
+/// AskedGate new isApproval    // => false
+/// ```
+typed Value subclass: AskedGate
+  field: stage :: String = ""
+  field: name :: String = ""
+  field: origin :: GateOrigin = #agent
+  field: why :: String = ""
+  /// Whether an answer to it was counted. It can be asked again after that, as the same question.
+  field: isCounted :: Boolean = false
+  /// Whether it is the service's own question before a merge, which a merge by hand answers.
+  field: isMerge :: Boolean = false
+
+  /// The one in `event`, a `GateOpened`, of a task with `blueprint`. `before` is the last one.
+  class in: event :: JournalEvent
+      of: blueprint :: Object
+      before: before :: AskedGate | Nil -> AskedGate =>
+    d := event data
+    stage := "{d at: "stage"}"
+    name := "{d at: "gate"}"
+    before match: [
+      asked :: AskedGate -> [
+        isSame := asked name =:= name and: [asked stage =:= stage]
+        // It was closed, is open again, or there is news about it.
+        (isSame and: [d includesKey: "closed"]) ifTrue: [^asked]
+      ] value;
+      _ -> nil
+    ]
+    self new: #{
+      #stage => stage,
+      #name => name,
+      #origin => (self originOf: event at: stage named: name in: blueprint),
+      #why => (self whyIn: d),
+      #isMerge => (MergeQuestion isOwn: event)
+    }
+
+  class whyIn: d :: Dictionary -> String =>
+    (d at: "reason" ifAbsent: [nil]) match: [
+      reason :: String when: [reason =/= ""] -> reason take: TaskNeed maxWhy;
+      _ -> "{d at: "prompt" ifAbsent: [""]}" take: TaskNeed maxWhy
+    ]
+
+  class originOf: event :: JournalEvent
+      at: stage :: String
+      named: name :: String
+      in: blueprint :: Object -> GateOrigin =>
+    event isAboutResult ifTrue: [^#result]
+    event isAboutDuo ifTrue: [^#agent]
+    isOwn := (event data includesKey: "push")
+      or: [event isAboutItem or: [MergeQuestion isOwn: event]]
+    isOwn ifTrue: [^#service]
+    s := self stage: stage in: blueprint
+    s isNil ifTrue: [^#agent]
+    known := s ifNil: [#{}]
+    (known at: "whenMainGreen" ifAbsent: [nil]) isNil ifFalse: [^#main]
+    (self isApproval: name at: known) ifTrue: [#approval] ifFalse: [#agent]
+
+  class isApproval: name :: String at: s :: Dictionary -> Boolean =>
+    gate := self maps: (s at: "gates" ifAbsent: [nil])
+      |> detect: [:g :: Dictionary | (g at: "name" ifAbsent: [nil]) =:= name] ifNone: [nil]
+    gate match: [
+      g :: Dictionary -> [
+        (g at: "approvals" ifAbsent: [nil]) isNil ifFalse: [^true]
+        (g at: "when" ifAbsent: [nil]) isNil ifFalse: [^false]
+        verdicts := (s at: "result" ifAbsent: [nil]) match: [
+          r :: Dictionary -> self maps: (r at: "verdicts" ifAbsent: [nil]);
+          _ -> #()
+        ]
+        // An agent opens it with that verdict.
+        (verdicts anySatisfy: [:v :: Dictionary | (v at: "gate" ifAbsent: [nil]) =:= name]) not
+      ] value;
+      _ -> (s at: "approvals" ifAbsent: [nil]) notNil
+    ]
+
+  /// What `data`, a scope as JSON, says of the stage `name`, which can be inside another, or nil.
+  class stage: name :: String in: data :: Object -> Dictionary | Nil =>
+    data match: [
+      scope :: Dictionary -> [
+        (self maps: (scope at: "stages" ifAbsent: [nil])) do: [:s :: Dictionary |
+          (s at: "name" ifAbsent: [nil]) =:= name ifTrue: [^s]
+          inner := self stage: name in: (s at: "scope" ifAbsent: [nil])
+          inner isNil ifFalse: [^inner]
+        ]
+        nil
+      ] value;
+      _ -> nil
+    ]
+
+  class maps: value :: Object -> List(Dictionary) =>
+    value match: [
+      all :: List -> all select: [:each :: Object | each isKindOf: Dictionary];
+      _ -> #()
+    ]
+
+  isApproval -> Boolean => self.origin =:= #approval
+
+  /// Why somebody had to answer it, or what it means that the task was cancelled there.
+  cause -> NeedCause =>
+    self.origin matchExhaustive: [
+      #approval -> #result;
+      #result -> #result;
+      #main -> #check;
+      #service -> #question;
+      #agent -> #question
+    ]

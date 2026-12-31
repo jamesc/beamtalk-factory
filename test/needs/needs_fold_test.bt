@@ -1,0 +1,603 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What counts as a need for a person, by made-up records in the form that this build writes, and
+/// by the journals that earlier builds have written.
+TestCase subclass: NeedsFoldTest
+
+  // --- What the tests share ---
+
+  /// A task with these steps, each an event.
+  fold: events =>
+    n := 0
+    events
+      inject: NeedsFold new
+      into: [:fold :event |
+        n := n + 1
+        fold applying: (event stamped: n task: "t-1" at: 1000 * n)
+      ]
+
+  needsOf: events => (self fold: events) result
+
+  /// Each need in one line.
+  linesOf: result =>
+    result needs collect: [:n | "{n act asString} {n cause asString}: " ++ n why]
+
+  ann => Asker who: "ann@example.com" through: "a test"
+
+  stage: name gates: gates => self stage: name gates: gates more: #{}
+
+  stage: name gates: gates more: more =>
+    #{
+      "name" => name,
+      "worker" => "coder",
+      "prompt" => "p",
+      "gates" => gates,
+      "to" => #(#{"stage" => "end", "when" => nil})
+    } merge: more
+
+  /// Its plan needs an approval, and its agent can ask something there. The part `try` of `verify`
+  /// can too. `after` is where a red main branch is asked about.
+  created =>
+    approval := #{"name" => "approval", "when" => nil, "approvals" => 1}
+    asks := #{"name" => "undecided", "when" => "Only you can decide it."}
+    found := #{"gives" => "task", "verdicts" => #(#{"name" => "clear", "gate" => nil})}
+    planned := #{"gives" => "plan", "verdicts" => #(#{"name" => "open", "gate" => "undecided"})}
+    inner := #{"worker" => "coder", "stages" => #(self stage: "try" gates: #(asks))}
+    green := #{"whenMainGreen" => "end"}
+    JournalEvent
+      taskCreated: "manual"
+      prompt: "Do it"
+      target: "coder"
+      blueprint: #{
+        "worker" => "foreman",
+        "stages" => #(
+          self stage: "triage" gates: #(asks) more: #{"result" => found},
+          self stage: "plan" gates: #(approval, asks) more: #{"result" => planned},
+          self stage: "build" gates: #(),
+          self stage: "verify" gates: #() more: #{"scope" => inner},
+          self stage: "after" gates: #(#{"name" => "red", "when" => nil}) more: green
+        )
+      }
+      |> numbered: 7
+
+  enter: stage => JournalEvent stageEntered: stage attempt: 1
+
+  done: stage => self done: stage says: "It is done."
+
+  done: stage says: text =>
+    JournalEvent stageCompleted: stage outputs: #{"text" => text}
+
+  ask: gate at: stage =>
+    JournalEvent gateOpened: stage gate: gate prompt: "May it go on?" reason: nil
+
+  answer: text at: gate =>
+    JournalEvent gateAnswered: gate answer: text who: "ann@example.com" through: "a test"
+
+  tell: text =>
+    JournalEvent instructionGiven: text who: "ann@example.com" through: "a test"
+
+  hold: cause => self hold: cause kind: #other
+
+  hold: cause kind: kind =>
+    (TaskHold new: #{
+      #reason => "it is stuck",
+      #action => "try again",
+      #cause => cause,
+      #kind => kind
+    }
+    ) asRecord
+
+  end => JournalEvent taskCompleted: "completed"
+
+  /// The step after somebody had a stuck task go on.
+  retried: event holds: holds =>
+    event retriedBy: #(self ann) |> afterHold: 5000 |> heldFor: holds
+
+  check: result more: more =>
+    JournalEvent checkEnded: "build" run: "just ci" directory: "app" result: result more: more
+
+  // --- Approvals ---
+  testATaskThatOnlyNeededItsApprovalGotThroughAlone =>
+    done := self needsOf: #(
+      self created,
+      self enter: "plan",
+      self done: "plan",
+      self ask: "approval" at: "plan",
+      self answer: "Yes, go on." at: "approval",
+      self enter: "build",
+      self done: "build",
+      self end
+    )
+    self assert: done outcome equals: #alone
+    self assert: done isAlone
+    self assert: done counts
+    self assert: done times equals: 0
+    self assert: done number equals: 7
+    self assert: done endedAt equals: 8000
+
+  /// The definition may take any words for a yes. What tells is that the task goes on.
+  testAnswersInOtherWordsAreAYesIfTheTaskGoesOn =>
+    #("fine", "Ship it", "ok.") do: [:text |
+      done := self needsOf: #(
+        self created,
+        self enter: "plan",
+        self ask: "approval" at: "plan",
+        self answer: text at: "approval",
+        self enter: "build",
+        self end
+      )
+      self assert: done outcome equals: #alone
+    ]
+
+  testAnApprovalThatIsAskedAgainIsNoNeed =>
+    asked := self ask: "approval" at: "plan"
+    done := self needsOf: #(
+      self created,
+      self enter: "plan",
+      asked,
+      JournalEvent
+        gateOpened: "plan"
+        gate: "approval"
+        prompt: "May it go on?"
+        news: "There is a new comment",
+      self answer: "approved" at: "approval",
+      self enter: "build",
+      self end
+    )
+    self assert: done outcome equals: #alone
+
+  /// The same work again, in a new try or in the same session, or no work at all.
+  testANoToAnApprovalMeansThatTheResultWasWrong =>
+    turn := JournalEvent runTurnCompleted: "r" turn: 2 usage: (ReviewBook usage: 0) transcript: nil
+      |> asked: #stage stage: "plan"
+    #(#(self enter: "plan", self end), #(turn, self end), #(self end)) do: [:rest |
+      done := self needsOf: #(
+        self created,
+        self enter: "plan",
+        self ask: "approval" at: "plan",
+        self answer: "No, too large." at: "approval"
+      ) ++ rest
+      self assert: (self linesOf: done) equals: #("answer result: No, too large.")
+      self assert: done outcome equals: #needed
+      self assert: done needs first who equals: "ann@example.com"
+      self assert: done needs first record equals: 4
+    ]
+
+  /// Several have to say yes.
+  testOneYesOfSeveralIsNoNeed =>
+    done := self needsOf: #(
+      self created,
+      self enter: "plan",
+      self ask: "approval" at: "plan",
+      (self answer: "yes" at: "approval") stillOpen,
+      self answer: "yes" at: "approval",
+      self enter: "build",
+      self end
+    )
+    self assert: done outcome equals: #alone
+
+  // --- Questions ---
+  testAQuestionOfAnAgentIsANeedWhateverTheAnswer =>
+    asked := JournalEvent
+      gateOpened: "try"
+      gate: "undecided"
+      prompt: "What do you want?"
+      reason: "Two ways are possible"
+    done := self needsOf: #(
+      self created,
+      self enter: "verify",
+      self enter: "try",
+      asked,
+      self answer: "yes" at: "undecided",
+      self end
+    )
+    self assert: (self linesOf: done) equals: #("answer question: Two ways are possible")
+
+  /// No definition has these, so a yes to one is a need too.
+  testWhatWillowAsksByItselfIsANeedWithItsReason =>
+    push := JournalEvent
+      gateOpened: "build"
+      gate: "push"
+      prompt: "Push it?"
+      reason: "The operator wants to be asked"
+      push: #{"commit" => "1f0c", "repository" => "example/shop", "branch" => "b"}
+    merge := MergeQuestion new: #{
+      #url => "https://github.com/example/shop/pull/7",
+      #commit => "1f0c",
+      #base => "origin/main"
+    }
+      |> asked: "Nobody has reviewed it"
+      |> eventIn: "build"
+    done := self needsOf: #(
+      self created,
+      self enter: "build",
+      push,
+      self answer: "yes" at: "push",
+      merge,
+      self answer: "yes" at: "merge",
+      self end
+    )
+    self
+      assert: (self linesOf: done)
+      equals: #(
+        "answer question: The operator wants to be asked", "answer question: Nobody has reviewed it"
+      )
+    self
+      assert: done causes
+      equals: #(#question)
+
+  /// Then the person has answered on the host.
+  testAMergeByHandAnswersOnlyWillowsOwnQuestion =>
+    merged := [:gate |
+      JournalEvent
+        gateMerged: gate
+        urls: "https://github.com/example/shop/pull/7"
+        through: "github.com"
+    ]
+    own := MergeQuestion new: #{#url => "u", #commit => "1f0c", #base => "origin/main"}
+      |> asked: "Nobody has reviewed it"
+      |> eventIn: "build"
+    asked := self needsOf: #(
+      self created,
+      self enter: "build",
+      own,
+      merged value: "merge",
+      self end
+    )
+    self assert: (self linesOf: asked) equals: #("answer question: Nobody has reviewed it")
+    wanted := self needsOf: #(
+      self created,
+      self enter: "plan",
+      self ask: "approval" at: "plan",
+      merged value: "approval",
+      self end
+    )
+    self assert: wanted outcome equals: #alone
+
+  testAPersonDecidesBetweenAnAgentAndTheForeman =>
+    question := JournalEvent gateOpened: "build" gate: "result" prompt: "Who is right?" reason: nil
+    asked := question aboutResult
+    done := self needsOf: #(
+      self created,
+      self enter: "build",
+      asked,
+      self answer: "the agent" at: "result",
+      self end
+    )
+    self assert: (self linesOf: done) equals: #("answer result: Who is right?")
+
+  testARedMainBranchIsACheckOutsideTheTask =>
+    asked := #(self created, self enter: "after", self ask: "red" at: "after")
+    done := self needsOf: asked ++ #(self answer: "go on" at: "red", self end)
+    self assert: (self linesOf: done) equals: #("answer check: May it go on?")
+    green := JournalEvent gateMainGreen: "red" why: "main is green" through: "github.com"
+    self assert: (self needsOf: asked ++ #(green, self end)) outcome equals: #alone
+
+  // --- A stuck task ---
+  testEachReasonForAStuckTaskHasItsCause =>
+    #(
+      {#machineLacks, #right},
+      {#notSignedIn, #right},
+      {#serversMissing, #right},
+      {#noAccess, #right},
+      {#needsPerson, #information},
+      {#entryCheckFailed, #check},
+      {#agentGaveUp, #check},
+      {#checkOutside, #check},
+      {#exitCheckFailed, #result},
+      {#resultWrong, #result},
+      {#notMergeable, #conflict},
+      {#noResultInTime, #wait},
+      {#other, #other}
+    )
+      do: [:each |
+        {held, cause} := each
+        done := self needsOf: #(
+          self created,
+          self enter: "build",
+          self retried: (self enter: "verify") holds: #(self hold: held),
+          self end
+        )
+        self assert: (self linesOf: done) equals: #("retry {cause asString}: it is stuck")
+        self assert: done outcome equals: #needed
+      ]
+
+  testTheKindOfAHoldTellsMoreThanItsCause =>
+    #(
+      {#tokens, #tokens},
+      {#duo, #question},
+      {#duoOthers, #question},
+      {#signIn, #right},
+      {#needs, #right},
+      {#containers, #right}
+    )
+      do: [:each |
+        {kind, cause} := each
+        self assert: (NeedCauses ofHold: (self hold: #other kind: kind) after: nil) equals: cause
+      ]
+
+  /// The agent found nothing to change, and the check fails on the same commit.
+  testACheckThatFailsAgainOnTheSameCommitIsOutsideTheTask =>
+    done := self needsOf: #(
+      self created,
+      self enter: "build",
+      self check: #failed more: #{"code" => "again"},
+      self retried: (self check: #passed more: #{}) holds: #(self hold: #exitCheckFailed),
+      self end
+    )
+    self assert: (self linesOf: done) equals: #("retry check: it is stuck")
+
+  testEachTimeCounts =>
+    done := self needsOf: #(
+      self created,
+      self enter: "build",
+      self
+        retried: (self enter: "verify")
+        holds: #(self hold: #resultWrong, self hold: #noResultInTime),
+      self retried: self end holds: #(self hold: #resultWrong)
+    )
+    self assert: done times equals: 3
+    self assert: done causes equals: #(#result, #wait)
+
+  testARetryThatChangesNothingIsNoFurtherNeed =>
+    same := self hold: #resultWrong
+    done := self needsOf: #(
+      self created,
+      self enter: "build",
+      self retried: (self enter: "verify") holds: #(same, same, same),
+      self end
+    )
+    self assert: done times equals: 1
+    more := JournalEvent tokensAllowed: 20 more: 10 by: self ann
+    used := self hold: #other kind: #tokens
+    raised := self needsOf: #(
+      self created,
+      self enter: "build",
+      self retried: more holds: #(used),
+      (self enter: "verify") heldFor: #(used),
+      self end
+    )
+    self assert: (self linesOf: raised) equals: #("tokens tokens: it is stuck")
+
+  /// What it lacked was put right, and it went on by itself.
+  testAMachineThatWasPutRightIsANeed =>
+    lacks := self hold: #machineLacks kind: #needs
+    done := self needsOf: #(
+      self created,
+      (self enter: "build") afterHold: 5000 |> heldFor: #(lacks),
+      self end
+    )
+    self assert: (self linesOf: done) equals: #("fixed right: it is stuck")
+
+  /// The instruction, the tokens and the next step are about one and the same.
+  testWhatAPersonDoesAboutAStuckTaskIsOneNeed =>
+    told := self needsOf: #(
+      self created,
+      self enter: "build",
+      self tell: "Use the lock file",
+      self tell: "And commit it",
+      self retried: (self enter: "verify") holds: #(self hold: #resultWrong),
+      self end
+    )
+    self assert: (self linesOf: told) equals: #("instruction result: it is stuck")
+    more := JournalEvent tokensAllowed: 20 more: 10 by: self ann
+    raised := self needsOf: #(
+      self created,
+      self enter: "build",
+      more afterHold: 5000,
+      (self enter: "verify") afterHold: 3 |> heldFor: #(self hold: #other kind: #tokens),
+      self end
+    )
+    self assert: (self linesOf: raised) equals: #("tokens tokens: it is stuck")
+    back := JournalEvent wentBack: "build" to: "plan" reason: "Plan more." by: self ann
+    sent := self needsOf: #(
+      self created,
+      self enter: "plan",
+      self enter: "build",
+      self tell: "Look again",
+      back afterHold: 5000,
+      (self enter: "plan") afterHold: 3 |> heldFor: #(self hold: #agentGaveUp),
+      self end
+    )
+    self assert: (self linesOf: sent) equals: #("back check: it is stuck")
+    without := JournalEvent
+      dependencyFound: "t-0"
+      state: #dropped
+      how: "a person let it go on without #6"
+      pullRequests: #()
+      |> by: self ann
+    dropped := self needsOf: #(
+      self created,
+      without,
+      (self enter: "build") heldFor: #(self hold: #other),
+      self end
+    )
+    self assert: (self linesOf: dropped) equals: #("without other: it is stuck")
+
+  testAnInstructionWhileItWorksIsMissingInformation =>
+    done := self needsOf: #(
+      self created,
+      self enter: "build",
+      self tell: "Keep it small",
+      self done: "build",
+      self end
+    )
+    self assert: (self linesOf: done) equals: #("instruction information: Keep it small")
+
+  /// A question about the task changes nothing in it.
+  testAQuestionAboutTheTaskIsNoNeed =>
+    asked := JournalEvent questionAsked: "How far is it?" who: "ann@example.com" through: "a test"
+    done := self needsOf: #(self created, self enter: "build", asked, self end)
+    self assert: done outcome equals: #alone
+
+  testAPauseCountsUnlessItIsWithdrawn =>
+    asked := #(
+      self created,
+      self enter: "build",
+      JournalEvent stopAsked: "build" by: self ann,
+      self done: "build"
+    )
+    on := self needsOf: asked
+      ++ #(
+        JournalEvent stopEnded: "went on" by: self ann,
+        (self enter: "verify") afterHold: 5000,
+        self end
+      )
+    self assert: (self linesOf: on) equals: #("pause other: ")
+    off := self needsOf: asked ++ #(JournalEvent stopEnded: "withdrawn" by: self ann, self end)
+    self assert: off outcome equals: #alone
+
+  // --- The end ---
+  testACancelledTaskHasTheCauseOfWhatItWasStuckFor =>
+    cancel := JournalEvent taskCancelledBy: self ann
+    #(
+      {
+        cancel afterHold: 9 |> heldFor: #(self hold: #other kind: #tokens),
+        "cancel tokens: it is stuck"
+      },
+      {cancel, "cancel other: "}
+    )
+      do: [:each |
+        {event, line} := each
+        done := self needsOf: #(self created, self enter: "build", event)
+        self assert: (self linesOf: done) equals: #(line)
+        self assert: done outcome equals: #needed
+        self assert: done needs first who equals: "ann@example.com"
+      ]
+
+  testATaskThatIsCancelledAtAQuestionHasItsCause =>
+    #({"approval", "cancel result: May it go on?"}, {"undecided", "cancel question: May it go on?"})
+      do: [:each |
+        {gate, line} := each
+        done := self needsOf: #(
+          self created,
+          self enter: "plan",
+          self ask: gate at: "plan",
+          JournalEvent taskCancelledBy: self ann
+        )
+        self assert: (self linesOf: done) equals: #(line)
+      ]
+
+  /// Nobody did anything about it, but it didn't get through either.
+  testAFailedTaskIsNoSuccess =>
+    done := self needsOf: #(self created, self enter: "build", JournalEvent taskFailed: "it broke")
+    self assert: (self linesOf: done) equals: #("ended other: it broke")
+    self assert: done outcome equals: #needed
+    self assert: done times equals: 0
+
+  testATaskOfTriageAloneDoesNotCount =>
+    says := [:key | "Found.\n\n```json\n\{""verdict"": ""x"", ""{key}"": ""ENG-1""}\n```"]
+    left := self needsOf: #(
+      self created,
+      self enter: "triage",
+      self done: "triage" says: (says value: "doneBy"),
+      self end
+    )
+    self assert: left outcome equals: #left
+    self deny: left counts
+    asked := #(
+      self created,
+      self enter: "triage",
+      self ask: "undecided" at: "triage",
+      self answer: "Drop the task." at: "undecided"
+    )
+    same := self needsOf: asked
+      ++ #(self done: "triage" says: (says value: "duplicateOf"), self end)
+    self assert: same outcome equals: #left
+    dropped := self needsOf: asked ++ #(self done: "triage" says: (says value: "task"), self end)
+    self assert: dropped outcome equals: #needed
+    self assert: dropped causes equals: #(#question)
+
+  /// One that a label started is about an issue, as any other.
+  testARunThatLooksAfterTheFactoryDoesNotCount =>
+    #({nil, #left}, {"ENG-1", #needed}) do: [:each |
+      {issue, outcome} := each
+      key := AutomationKey name: "weekly" cause: #schedule at: 1 |> withIssue: issue
+      done := self needsOf: #(
+        self created forAutomation: key,
+        self enter: "build",
+        self tell: "Look again",
+        self end
+      )
+      self assert: done outcome equals: outcome
+    ]
+
+  testAnOpenTaskDoesNotCount =>
+    open := self needsOf: #(self created, self enter: "build", self tell: "Keep it small")
+    self assert: open outcome equals: #open
+    self assert: open times equals: 1
+    self deny: open counts
+
+  // --- Journals of earlier builds ---
+
+  /// They say that somebody let the task go on, and the step before says why.
+  testWithoutARecordOfTheHoldTheStepBeforeTellsTheCause =>
+    checked := [:result :why |
+      JournalEvent pullRequestChecked: "build" result: result why: why more: #{}
+    ]
+    stuck := JournalEvent runTurnCompleted: "r" turn: 1 usage: (ReviewBook usage: 0) transcript: nil
+    #(
+      {self check: #failed more: #{}, #result},
+      {self check: #failed more: #{"code" => "again"}, #check},
+      {self check: #notRun more: #{}, #check},
+      {(self check: #failed more: #{}) onEntry, #check},
+      {checked value: #red value: "it is in conflict with main", #conflict},
+      {checked value: #red value: "Tests failed", #result},
+      {JournalEvent pullRequestAwaited: "build" urls: #("u"), #wait},
+      {JournalEvent turnCut: "r" usage: (ReviewBook usage: 0), #tokens},
+      {JournalEvent turnPaused: "r" usage: (ReviewBook usage: 0), #other},
+      {
+        stuck
+          withData: (stuck data at: "text" put: "\{""verdict"": ""stuck"", ""needs"": ""a key""}"),
+        #information
+      },
+      {self enter: "build", #other}
+    )
+      do: [:each |
+        {before, cause} := each
+        done := self needsOf: #(
+          self created,
+          before,
+          self retried: (self enter: "verify") holds: #(),
+          self end
+        )
+        self assert: (self linesOf: done) equals: #("retry {cause asString}: ")
+      ]
+
+  testWithoutAnyoneWhoLetItGoOnTheMachineWasPutRight =>
+    done := self needsOf: #(self created, (self enter: "build") afterHold: 5000, self end)
+    self assert: (self linesOf: done) equals: #("fixed right: ")
+
+  /// The 22 that `EarlierJournalsTest` reads.
+  testTheJournalsOfEarlierBuildsAreRead =>
+    known := #{
+      "pr055_1" => "needed ended other: runtime_error: running turn 5: AgentError(stub): boom",
+      "pr135_1" => "open",
+      "pr153_2" => "needed pause other: ",
+      "pr153_3" => "needed instruction information: Small.",
+      "pr153_4" => "needed instruction information: Keep it small.\n# What to do now\nPush it.",
+      "pr153_5" => "needed instruction information: approved",
+      "pr153_7" => "needed back result: Plan more.",
+      "pr153_8" => "needed cancel other: ",
+      "pr195_1" => "needed instruction information: Look at the lock file.",
+      "pr195_3" => "open answer question: ",
+      "pr338_1" => "needed instruction information: Keep it small.\n# What to do now\nPush it."
+    }
+    dir := "test/fixtures/journals"
+    ids := JournalReader taskIds: dir
+    self assert: ids size equals: 22
+    ids do: [:id |
+      found := TaskNeeds of: id in: dir
+      self assert: found fault equals: nil
+      line := "{found outcome asString} {(self linesOf: found) join: ", "}" trim
+      wanted := (known at: id ifAbsent: ["alone"]) trim
+      self assert: "{id} {line take: wanted size}" equals: "{id} {wanted}"
+      wanted =:= "alone" ifTrue: [self assert: line equals: "alone"]
+    ]
+
+  testAJournalThatCannotBeReadDoesNotCount =>
+    gone := TaskNeeds of: "t-9" in: "test/fixtures/journals"
+    self assert: (gone fault includesSubstring: "can't be read")
+    self deny: gone counts
+    self assert: (TaskNeeds of: "t-9" reading: "no json\n") counts equals: false

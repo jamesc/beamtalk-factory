@@ -289,6 +289,9 @@ typed Server subclass: Task
   state: held :: TaskHold | Nil = nil
   /// For how long it was held since the last event, for the journal, in milliseconds.
   state: heldMs :: Integer = 0
+  /// Why it was stuck since the last event, for the journal; see `TaskHold asRecord`. Read it with
+  /// `holds`.
+  state: holds :: List(Dictionary(String, String)) = #()
   /// A person allowed one attempt beyond the limit.
   state: allowed :: Boolean = false
   /// A person allowed what the walk holds the task for. That is used up by a turn
@@ -1510,8 +1513,18 @@ typed Server subclass: Task
     self.held := held withSince: now
     nil
 
+  /// As `heldMs`.
+  holds -> List(Dictionary(String, String)) =>
+    (self hasField: #holds) ifTrue: [self.holds] ifFalse: [#()]
+
+  /// The next event says why it was held, unless a person has paused it, which has its own events.
   unhold -> Nil =>
     self countHold
+    held := self held
+    (held isNil or: [held kind =:= #stop]) ifFalse: [
+      known := self holds
+      self.holds := (known drop: (0 max: known size + 1 - TaskHold maxRecords)) add: held asRecord
+    ]
     self.held := nil
     nil
 
@@ -1746,14 +1759,16 @@ typed Server subclass: Task
     self.missingServers := nil
     self pump
 
-  /// `event` with how long the task was held before it. What people say in between doesn't count
-  /// as a step, so it leaves that for the next one.
+  /// `event` with how long the task was held before it, and why. What people say in between doesn't
+  /// count as a step, so it leaves that for the next one.
   withHold: event :: JournalEvent -> JournalEvent =>
     (JournalEvent talkKinds includes: event kind) ifTrue: [^event]
     self countHold
     held := self heldMs
     self.heldMs := 0
-    event afterHold: held
+    holds := self holds
+    self.holds := #()
+    event afterHold: held |> heldFor: holds
 
   /// `call` is what the journal has just been asked. The answer comes, also if its process is gone
   /// for the moment.
@@ -2763,8 +2778,13 @@ typed Server subclass: Task
   /// What a person has to mend holds the task at once, anything else after `maxAttempts` failures
   /// in a row. Until then it tries again.
   failed: e :: Exception because: why :: String times: count :: Integer -> Nil =>
-    ((self isLasting: e) or: [count >= self.settings maxAttempts])
-      ifTrue: [^self holdFor: why action: "fix the cause, then try again or cancel the task"]
+    isLasting := self isLasting: e
+    (isLasting or: [count >= self.settings maxAttempts]) ifTrue: [
+      ^self
+        holdFor: why
+        action: "fix the cause, then try again or cancel the task"
+        cause: (isLasting ifTrue: [#noAccess] ifFalse: [#other])
+    ]
     self waitFor: why thenAfter: (self.settings backoff intervalForAttempt: count - 1)
 
   /// Whether it fails again however often it is tried.
@@ -2968,6 +2988,7 @@ typed Server subclass: Task
         self
           holdFor: ("{outputs at: "text"}" take: 1000) ++ " (it went back {before} times already)"
           action: "fix it in the working copy, then try again, or cancel the task"
+          cause: #resultWrong
       ]
 
   /// A `PushJob` says itself whether it has pushed; one that was killed can't.
@@ -3230,8 +3251,9 @@ typed Server subclass: Task
         self.duoWorked := true
         self duoGoesOn: round
       ] value;
+      // The state may be the one from before the last answer, as after a slow start.
+      Result ok: {#stale, _} when: [isEarly =:= true] -> self duoGoesOn: round;
       Result ok: {#stale, why} -> self duoStale: "{why}" of: round;
-      // The state may be the one from before the last answer.
       Result ok: {#asks, _} when: [isEarly =:= true] -> self duoGoesOn: round;
       Result ok: {#asks, text} -> [
         self takeDuoRetry
@@ -3300,6 +3322,7 @@ typed Server subclass: Task
           ^self
             holdFor: "GitLab Duo is still busy in its session, so it can't take the work back: {round page}"
             action: "look there, then try again to wait as long once more, or cancel the task"
+            cause: #noResultInTime
         ]
         self
           waitFor: "GitLab Duo is still busy in its session, and gets the work after that: {round page}"
@@ -3361,6 +3384,7 @@ typed Server subclass: Task
       ^self
         holdFor: "GitLab Duo has not finished within {minutes} minutes. Its session may still be running and cost credits: {round page}"
         action: "look at the session. Try again to give it {minutes} more minutes, or cancel it there and then cancel the task"
+        cause: #noResultInTime
     ]
     self
       waitFor: "GitLab Duo writes the code on GitLab, for at most {minutes} minutes: {round page}"
@@ -3683,8 +3707,9 @@ typed Server subclass: Task
   mergeFailed: e :: Exception -> Nil =>
     why := "it is not known whether the {self pullWord} is merged: {e hint ifNil: [e message]}"
       take: 1000
-    (self isLasting: e)
-      ifTrue: [^self holdFor: why action: "fix the cause, then try again or cancel the task"]
+    (self isLasting: e) ifTrue: [
+      ^self holdFor: why action: "fix the cause, then try again or cancel the task" cause: #noAccess
+    ]
     self.mergeFailures := self mergeFailures + 1
     pause := self.settings backoff intervalForAttempt: self.mergeFailures - 1
     self waitFor: why thenAfter: (pause max: ((HostPause in: e) ifNil: [0]))
@@ -3836,8 +3861,12 @@ typed Server subclass: Task
         self.checkFailures := 0
         known :: List(KnownIssue) := found
         why := self whyNothingToDo: known
-        why isNil
-          ifFalse: [^self holdFor: why action: "correct that, then try again, or cancel the task"]
+        why isNil ifFalse: [
+          ^self
+            holdFor: why
+            action: "correct that, then try again, or cancel the task"
+            cause: #needsPerson
+        ]
         self issuesRead: known
       ] value;
       Result error: e -> self checkFailed: e of: "the issue of the task could not be read";
@@ -4289,6 +4318,7 @@ typed Server subclass: Task
             take: 1000
           )
           action: "fix the cause, then try again or cancel the task"
+          cause: #notMergeable
     ]
     nil
 
@@ -4603,10 +4633,12 @@ typed Server subclass: Task
           ^self
             holdFor: "the main branch had no result in time: {why}"
             action: "look at its pipeline, then try again, which gives it as much time again, or cancel the task. What the task has done is merged already"
+            cause: #noResultInTime
         ]
         self
           holdFor: "the {ForgeTerms pullIn: why} was not green in time: {why}"
           action: "look at the {ForgeTerms pullIn: why}, then try again, which gives it as much time again, or cancel the task"
+          cause: #noResultInTime
       ] value;
       Result ok: verdict :: PullVerdict -> verdict update match: [
         update :: PullUpdate -> self beginUpdate: update;
@@ -4706,6 +4738,7 @@ typed Server subclass: Task
     self
       holdFor: "the agent did not get all its MCP servers ({why})"
       action: "check the server and its key, then try again; if the key in the service's environment was wrong, start the service again with the right one, and the task then continues automatically"
+      cause: #serversMissing
 
   /// An earlier build had no such field.
   missingServers -> String | Nil =>
