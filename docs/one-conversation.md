@@ -267,7 +267,7 @@ reads each version once, and only one that is green.
 - It starts new for each result of `code`, and gets the issue, the plan, why the work came back, and **all changes against the main branch**, not only the last commit. So work that drifts away from the
   plan bit by bit shows.
 - It never gets the conversation, only the result.
-- The third time in a row without green the task needs you. That is `PullWait maxRounds` of today, and it holds for the whole stay. The one count for all ways back
+- The third time in a row without green the task needs you. That is `PullWait maxRounds` of today, with `maxFinds` if it is something else each time, and it holds for the whole stay. The one count for all ways back
   ([verdicts.md](verdicts.md), section 4) takes its place when it is built.
 
 ## 3. Permissions, and text by others

@@ -22,8 +22,14 @@ typed Value subclass: PullWait
   field: isGreen :: Boolean | Nil = nil
   /// What was found while a person was asked to merge it, if it was no longer green then.
   field: noted :: PullVerdict | Nil = nil
-  /// How often in a row it was not green.
+  /// How often in a row it was not green although an agent had tried in between; see `counted:`.
   field: rounds :: Integer = 0
+  /// How often something was wrong, whatever it was, since it was green or a person was asked.
+  field: finds :: Integer = 0
+  /// Whether a person was asked at the last look, so that counting begins anew with the next one.
+  field: wasAsked :: Boolean = false
+  /// `rounds` before the last look, or nil if an earlier build has counted that.
+  field: roundsBefore :: Integer | Nil = nil
   /// What agents have got so far; see `PullVerdict`.
   field: handed :: Dictionary(String, String) = #{}
   /// What an agent said last about a review thread, by the key of that, with the `stage` that it
@@ -43,6 +49,9 @@ typed Value subclass: PullWait
   field: updatedAt :: Integer | Nil = nil
 
   class maxRounds -> Integer => 3
+
+  /// So often something else each time may be wrong without green in between.
+  class maxFinds -> Integer => 6
 
   /// How long to wait if the definition doesn't say it, a day.
   class defaultTimeoutMs -> Integer => 86400000
@@ -141,7 +150,8 @@ typed Value subclass: PullWait
     ]
     )
 
-  /// Every third time it is a person's turn. Then no agent gets it now, so it isn't `handed`.
+  /// After `maxRounds` or `maxFinds` it is a person's turn. Then no agent gets it now, so it isn't
+  /// `handed`.
   checked: verdict :: PullVerdict -> PullWait =>
     here := self withSince: nil
       |> withFound: verdict
@@ -152,15 +162,79 @@ typed Value subclass: PullWait
     verdict isSettled ifTrue: [
       ^here withIsOver: true
         |> withRounds: 0
+        |> withFinds: 0
+        |> withWasAsked: false
         |> withFound: nil
         |> withEnded: verdict why
         |> withIsMerged: verdict result =:= #merged
     ]
     verdict isRed ifFalse: [^here withIsBlocked: true]
-    counted := here withRounds: self.rounds + 1
-    counted rounds % PullWait maxRounds =:= 0
-      ifTrue: [counted withIsBlocked: true]
+    counted := here counted: verdict
+    counted isAtLimit
+      ifTrue: [counted withIsBlocked: true |> withWasAsked: true]
       ifFalse: [counted withIsOver: true |> withHanded: (self.handed merge: verdict handed)]
+
+  /// With one more look that found something. A thread or a review that no agent has had begins a
+  /// new row, and the same ones on the same commit count once: no agent has changed anything there.
+  /// `finds` counts all of them, so that there is an end also if it is something else each time.
+  ///
+  /// What an earlier build has looked at counts as it did there: what came next is in the journal.
+  counted: verdict :: PullVerdict -> PullWait =>
+    before := self roundsNow
+    next := verdict countsTries
+      ifFalse: [before + 1]
+      ifTrue: [
+        (self hasNew: verdict)
+          ifTrue: [1]
+          ifFalse: [(self hasSame: verdict) ifTrue: [before max: 1] ifFalse: [before + 1]]
+      ]
+    self withRounds: next
+      |> withFinds: self findsNow + 1
+      |> withWasAsked: false
+      |> withRoundsBefore: (verdict countsTries ifTrue: [before] ifFalse: [nil])
+
+  /// An earlier build went on counting after it had asked a person.
+  roundsNow -> Integer =>
+    self.wasAsked ifTrue: [0] ifFalse: [self.rounds % PullWait maxRounds]
+
+  findsNow -> Integer => self.wasAsked ifTrue: [0] ifFalse: [self.finds]
+
+  isAtLimit -> Boolean =>
+    self.rounds >= PullWait maxRounds
+      or: [self.roundsBefore notNil and: [self.finds >= PullWait maxFinds]]
+
+  /// Beside a failed check it changes nothing: the same one may be failing each time.
+  hasNew: verdict :: PullVerdict -> Boolean =>
+    verdict failed isEmpty and: [
+      (self keysIn: verdict) anySatisfy: [:key :: String | (self.handed includesKey: key) not]
+    ]
+
+  /// Whether an agent had all of it on this commit already. Somebody has written there since.
+  hasSame: verdict :: PullVerdict -> Boolean =>
+    keys := self keysIn: verdict
+    commitOf := [:all :: Dictionary(String, String) :key :: String |
+      ((all at: key ifAbsent: [""]) split: " ") last
+    ]
+    (verdict failed isEmpty and: [verdict notes isEmpty and: [keys isNotEmpty]]) and: [
+      keys allSatisfy: [:key :: String |
+        (commitOf value: self.handed value: key) =:= (commitOf value: verdict handed value: key)
+      ]
+    ]
+
+  /// The threads and reviews, without the entries about who asked for changes.
+  keysIn: verdict :: PullVerdict -> List(String) =>
+    others := PullVisit objectorsIn: verdict handed
+    verdict handed keys asList reject: [:key :: String | others includes: key]
+
+  /// No agent gets anything of what was found last, so that was no round.
+  uncounted -> PullWait =>
+    before := self.roundsBefore
+    before isNil ifTrue: [self] ifFalse: [self withRounds: before]
+
+  /// A person has to look at what was found last, though it isn't the last try.
+  stopped -> PullWait =>
+    here := self withIsOver: false |> withIsBlocked: true
+    self.roundsBefore isNil ifTrue: [here] ifFalse: [here withWasAsked: true]
 
   /// Without the threads and reviews that were found last, as if nobody had seen them.
   withoutReview -> PullWait =>
@@ -169,7 +243,8 @@ typed Value subclass: PullWait
     kept := found withThreads: #() |> withReviews: #()
     isEmpty := kept failed isEmpty and: [kept notes isEmpty]
     handed := found handed keys inject: self.handed into: [:all :key :: String | all removeKey: key]
-    self withFound: (isEmpty ifTrue: [nil] ifFalse: [kept]) |> withHanded: handed
+    here := isEmpty ifTrue: [self uncounted withFound: nil] ifFalse: [self withFound: kept]
+    here withHanded: handed
 
   /// `verdict` is why a person is asked anew whether to merge. That person says how it goes on, so
   /// it neither sends the work back nor counts as a round.
@@ -260,8 +335,11 @@ typed Value subclass: PullWait
   /// What `checked:` does if it is not green this time, for a person. `otherwise` is the stage
   /// that the work goes to then, `end`, or nil.
   nextIfRed: otherwise :: String | Nil -> String =>
-    (self.rounds + 1) % PullWait maxRounds =:= 0
-      ifTrue: [^"you have to look at it, since it is not green {self.rounds + 1} times in a row"]
+    self roundsNow + 1 =:= PullWait maxRounds
+      ifTrue: [^"you have to look at it, since it is not green {PullWait maxRounds} times in a row"]
+    self findsNow + 1 >= PullWait maxFinds ifTrue: [
+      ^"you have to look at it, since something is wrong for the {self findsNow + 1}th time without green in between"
+    ]
     otherwise isNil
       ifTrue: ["it is decided to which stage the task goes"]
       ifFalse: [
@@ -275,9 +353,12 @@ typed Value subclass: PullWait
     why := self whyNow
     (self.found notNil and: [(self.found ifNil: [PullVerdict new]) isRed])
       ifTrue: [
+        points := OpenPoints found: (self.found ifNil: [PullVerdict new]) said: self.said
+        (self isAtLimit and: [self.rounds < PullWait maxRounds]) ifTrue: [
+          ^"something was wrong with the {self pullWord} {self.finds} times without green in between, the last time since {why}{points text}"
+        ]
         // With `from` and without `otherwise` it is so the first time.
         self.rounds =:= 1 ifTrue: [^"the {self pullWord} is not green: {why}"]
-        points := OpenPoints found: (self.found ifNil: [PullVerdict new]) said: self.said
         "the {self pullWord} was not green {self.rounds} times in a row, the last time since {why}{points text}"
       ]
       ifFalse: [why]
