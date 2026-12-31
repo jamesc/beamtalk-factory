@@ -271,6 +271,14 @@ class TrialTest(unittest.TestCase):
         self.assertIs(start[3]["allow_agent_to_request_user"], False)
         self.assertNotIn(6, start[3]["agent_privileges"])
 
+    def test_a_session_for_a_work_item(self):
+        with StandIn() as gitlab:
+            code, out, pasted = self.run_script(gitlab, "--work-item", "12")
+        self.assertEqual(code, 0, out)
+        self.assertIn("GitLab took the number of the work item at the start", pasted)
+        (start,) = gitlab.starts
+        self.assertEqual(start[3]["issue_id"], 12)
+
     def test_more_messages_than_are_read(self):
         import try_duo_flow as trial
         client = trial.GitLab("https://gitlab.example", TOKEN)

@@ -2832,7 +2832,7 @@ whether the token can read and write there.
 - **A plan of somebody else stays**, as does one of the task that somebody has changed. The new plan is then in a comment, and the page of the task says so. Agents get a plan that is there already as text to look at.
 - **The merge closes the work item**: a new merge request says `Closes group/project#58`, if the task is about one work item alone. You see the line before the push. GitLab does it when the
   merge request goes to the default branch, unless the project has turned that off. A merge request that isn't merged leaves the work item open.
-- **If GitLab Duo wrote the code**, the merge request isn't Willow's. So Willow closes the work item itself when it sees the merge, by the same rules. The token of the entry has to be allowed to write for that. The task has to be still open then, and started with this version or a later one.
+- **If GitLab Duo wrote the code**, the merge request isn't Willow's. Willow asks GitLab Duo for the line `Closes #58` there, and closes the work item itself after the merge if GitLab hasn't, by the same rules. The token of the entry has to be allowed to write for that. The task has to be still open then, and started with this version or a later one.
 - **Never in the texts:** keys that the service knows, paths of its machine, and lines that GitLab would run as commands.
 - **If GitLab refuses or can't be reached**, the task goes on without, and its page says what is missing.
 
