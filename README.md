@@ -3311,11 +3311,11 @@ from the start, and a stage with one says *problem* in its box.
 
 Above the tabs, whichever is open, the page shows
 
-- **what is wrong**, at the top: where, and what to do. That is a definition that can't be used, a
-  secret that isn't set, and all else that `status` says;
 - **the definition**: its name, its folder and when it was loaded. If the changed
   files can't be used, the page says so and shows the version that open tasks continue with. If there is
-  none, it shows as much of the files as can be read.
+  none, it shows as much of the files as can be read;
+- **what is wrong**: where, and what to do. That is a definition that can't be used, a
+  secret that isn't set, and all else that `status` says.
 
 *Stages* shows what the definition says it is for, and
 
