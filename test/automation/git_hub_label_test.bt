@@ -1,0 +1,284 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Automations that wait for a label on an issue, with a server that stands in for GitHub. `ann`
+/// may write to the repository, `tess` may only sort its issues.
+GitHubServerCase subclass: GitHubLabelTest
+  field: base = nil
+  field: holder = nil
+  field: clock = nil
+  field: book = nil
+
+  class variable => "FACTORY_TEST_HUB_LABEL_KEY"
+
+  table => #factoryGitHubLabelSeen
+
+  setUp =>
+    System setEnv: self class variable value: self class token
+    self.base := TaskFixture newBase
+    self.holder := Holder spawn
+    self.clock := SetClock spawn
+    self.book := HubLabelBook spawn
+    self.clock setTo: (self at: 0)
+    self
+
+  tearDown =>
+    held := self.holder held
+    held isNil ifFalse: [
+      {fx, automations} := held
+      [automations stop] on: Error do: [:_ | nil]
+      fx close
+    ]
+    self.holder stop
+    self.clock stop
+    self.book stop
+    File deleteAll: self.base
+    self
+
+  at: minutes => 1798500000000 + (minutes * 60000)
+
+  /// Runs `question` with `{fx, automations}` for `people`.
+  with: people do: question =>
+    {_, seen} := self
+      with: (HubLabelBook pagesOf: self.book)
+      ask: [:hub |
+        parts := self serviceAt: hub people: people
+        self.holder keep: parts
+        self minute: 0 in: parts
+        question value: parts
+      ]
+    // It only reads.
+    self
+      assert: (seen allSatisfy: [:each |
+        {what, _, _} := each
+        (what startsWith: "GET ") or: [what =:= "POST /graphql"]
+      ]
+      )
+
+  serviceAt: hub people: people =>
+    root := self.base ++ "/factory"
+    FactoryTreeFixture
+      write: root
+      file: "automations/ready/automation.md"
+      text: (FactoryTreeFixture lines: #(
+        "---", "triggers:", "  - provider: github", "    event: issue_labeled", "    filter:",
+        "      labels:", "        in: [go]", "---", "Do what it says."
+      )
+      )
+    director := RunStubDirector spawnWith: #{#sessions => #(#{#turns => #(#ok), #repeats => true})}
+    labels := LabelPermission new: #{#team => "acme/app", #people => people}
+    allowed := #{"ready" => (AutomationPermission new: #{#tokens => 5000, #labels => labels})}
+    s := TaskFixture settingsIn: self.base director: director
+    FactoryTreeFixture write: root file: "factory.yaml" text: TaskFixture blueprintYaml
+    entry := ItemPermission new: #{#token => self class variable}
+    permissions := s permissions withItems: #{"acme/app" => entry} |> withAutomations: allowed
+    fx := TaskFixture
+      on: self.base
+      settings: (s withForge: hub |> withPermissions: permissions)
+      director: director
+      writer: nil
+    fx loaded
+    automations := Automations spawnWith: #{
+      #settings => fx settings,
+      #journal => fx journal,
+      #store => fx store,
+      #dispatcher => fx dispatcher,
+      #clock => self.clock,
+      #tickMs => 3600000
+    }
+    {fx, automations}
+
+  minute: minutes in: parts =>
+    {fx, automations} := parts
+    self.clock setTo: (self at: minutes)
+    automations look
+    fx until: [automations isAsking not]
+
+  tasksIn: parts =>
+    {fx, _} := parts
+    fx journal tasks
+
+  has: text in: parts =>
+    {_, automations} := parts
+    said := automations views first text
+    (said includesSubstring: text) ifFalse: [self fail: "'{text}' is not in: {said}"]
+
+  testALabelStartsOneTask =>
+    self
+      with: #("Ann")
+      do: [:parts |
+        self has: "when an issue of acme/app gets the label go" in: parts
+        self.book event: "labeled" of: "go" by: "ann" at: (self at: 1)
+        self minute: 2 in: parts
+        #(state) := self tasksIn: parts
+        {fx, _} := parts
+        created := (fx journal events: state taskId) first
+        self assert: created items equals: #("github.com:acme/app#12")
+        self assert: (created data at: "source") equals: "automation ready, label go, set by ann"
+        fx dispatcher cancel: state taskId
+        fx awaitClosed: state taskId
+        self minute: 6 in: parts
+        self assert: (self tasksIn: parts) size equals: 1
+        // Removed and set anew it is a new wish.
+        self.book event: "unlabeled" of: "go" by: "ann" at: (self at: 9)
+        self.book event: "labeled" of: "go" by: "ann" at: (self at: 10)
+        self minute: 12 in: parts
+        self assert: (self tasksIn: parts) size equals: 2
+      ]
+
+  startsNothingFor: people by: login because: why =>
+    self
+      with: people
+      do: [:parts |
+        self.book event: "labeled" of: "go" by: login at: (self at: 1)
+        self minute: 2 in: parts
+        self assert: (self tasksIn: parts) equals: #()
+        self has: why in: parts
+      ]
+
+  testWhoeverIsNotListed =>
+    self startsNothingFor: #("gus") by: "ann" because: "was set by ann, who isn't in `people`"
+
+  /// With the role Triage, also if the operator lists them.
+  testWhoeverMayNotWrite =>
+    self startsNothingFor: #("tess") by: "tess" because: "tess, who may not write to the project"
+
+  testABot =>
+    self startsNothingFor: #() by: "helper[bot]" because: "was set by a program"
+
+  /// With the name of a person who may write.
+  testAnApp =>
+    self.book throughApp
+    self startsNothingFor: #() by: "ann" because: "was set by a program"
+
+  testALabelFromBefore =>
+    self.book event: "labeled" of: "go" by: "ann" at: (self at: -30)
+    self
+      with: #()
+      do: [:parts |
+        self minute: 2 in: parts
+        self has: "1 open issue already had the label" in: parts
+        self assert: (self tasksIn: parts) equals: #()
+      ]
+
+  /// GitHub lists pull requests among the issues.
+  testAPullRequestStartsNothing =>
+    self.book asPull
+    self
+      with: #()
+      do: [:parts |
+        self.book event: "labeled" of: "go" by: "ann" at: (self at: 1)
+        self minute: 2 in: parts
+        self assert: (self tasksIn: parts) equals: #()
+      ]
+
+  /// It has the same number still, and its events have the name from before.
+  testALabelThatGotTheNameStartsNothing =>
+    self
+      with: #()
+      do: [:parts |
+        self.book event: "labeled" of: "other" by: "ann" at: (self at: 5)
+        self.book rename: "other" to: "go"
+        self minute: 6 in: parts
+        self minute: 8 in: parts
+        self assert: (self tasksIn: parts) equals: #()
+      ]
+
+  /// The author of an issue can cause that, by renaming it often. It must hold up no other.
+  testTooManyEventsStartNothing =>
+    full := (1 to: 100) asList collect: [:n | #{"id" => n, "event" => "renamed"}]
+    pages := HubLabelBook pagesOf: self.book
+    (1 to: 5) do: [:n |
+      pages := pages at: "GET /repos/acme/app/issues/12/events?per_page=100&page={n}" put: full
+    ]
+    issue := LabelledIssue new: #{
+      #key => "github.com:acme/app#12",
+      #id => "12",
+      #changedAt => 0,
+      #labels => #(TrackedLabel id: "1" name: "go")
+    }
+    permission := TrackerPermission token: "A" team: "acme/app"
+    {found, _} := self
+      with: pages
+      ask: [:hub |
+        (GitHubIssues hub: hub path: "acme/app" by: permission)
+          settingsOf: #(issue)
+          token: self class token
+      ]
+    #(one) := found unwrap
+    self assert: one settings equals: #(LabelSetting label: "go" at: 0)
+
+  testALabelThatIsNotThereIsSaid =>
+    self.book forget: "go"
+    self
+      with: #()
+      do: [:parts | self has: "GitHub has no label go in acme/app; create it there first" in: parts]
+
+  /// GitHub doesn't document the order. Of two in one second the higher number counts.
+  testTheLastEventCounts =>
+    self.book event: "unlabeled" of: "go" by: "ann" at: (self at: 4)
+    self.book event: "labeled" of: "go" by: "ann" at: (self at: 1)
+    self.book has: "go"
+    issue := LabelledIssue new: #{
+      #key => "github.com:acme/app#12",
+      #id => "12",
+      #changedAt => (self at: 5),
+      #labels => #(TrackedLabel id: "1" name: "go")
+    }
+    ask := [
+      {found, _} := self
+        with: (HubLabelBook pagesOf: self.book)
+        ask: [:hub |
+          (GitHubIssues
+            hub: hub
+            path: "acme/app"
+            by: (TrackerPermission token: "A" team: "acme/app")
+          ) settingsOf: #(issue) token: self class token
+        ]
+      #(one) := found unwrap
+      #(setting) := one settings
+      setting
+    ]
+    self assert: ask value at equals: 0
+    self.book event: "labeled" of: "go" by: "ann" at: (self at: 4)
+    last := ask value
+    self assert: {last at, last giver, last user} equals: {self at: 4, #person, "ann"}
+
+  // --- What the operator writes ---
+  parse: entry =>
+    PermissionsFile parse: "issues:\n  acme/app: \{token: A}\nautomations:\n  ready: \{{entry}}\n"
+
+  testTheEntry =>
+    #("Acme/app", "'github.com:acme/app'") do: [:name |
+      p := (self parse: "github: \{repository: {name}, people: ['@ann'], open: 3}") unwrap
+      self
+        assert: (p automation: "ready") labels
+        equals: (LabelPermission new: #{#team => "acme/app", #people => #("ann"), #open => 3})
+    ]
+
+  testAWrongEntry =>
+    #(
+      {"github: \{repository: acme/web}", "needs an entry for acme/web"},
+      {"github: \{}", "the 'repository' of"},
+      {"github: \{repository: 'gitlab.com:a/b'}", "the 'repository' of"},
+      {"gitlab: \{project: acme/app}", "the 'project' of"},
+      {"github: \{repository: acme/app, people: []}", "leave it out"},
+      {"github: \{repository: acme/app, people: [ann@acme.example]}", "user names on GitHub"},
+      {"linear: \{team: ENG}, github: \{repository: acme/app}", "can't have both"}
+    )
+      do: [:each |
+        {entry, said} := each
+        found := self parse: entry
+        found isOk ifTrue: [self fail: "accepted: {entry}"]
+        why := found error join: "; "
+        self assert: {why, (why includesSubstring: said)} equals: {why, true}
+      ]
+
+  testTheEntryIsForItsTracker =>
+    hub := LabelTrigger new: #{#labels => #("go"), #provider => "github"}
+    lab := LabelTrigger new: #{#labels => #("go"), #provider => "gitlab"}
+    own := LabelPermission new: #{#team => "acme/app"}
+    project := LabelPermission new: #{#team => "gitlab.com:a/b"}
+    self assert: {own fits: hub, project fits: lab} equals: {true, true}
+    self assert: {own fits: lab, project fits: hub} equals: {false, false}
+    self assert: (own covers: "github.com:Acme/app#12")
