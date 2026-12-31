@@ -82,6 +82,8 @@ them, so that you find one from the other.
 | *failed on the target branch too* | a job that was failing before the task | `jobs` |
 | a new task that follows from this one | one that a task starts at the end of a stage | `startTask` |
 | working copy | the files that the agents of a task work on | `workspace` |
+| the bar at the top of a page, such as *Tasks / #8 A rejected checkout … / Full log / Entry 214* | where the page is. Each part leads there, and the last one is this page. `#8` is the task's number and stands only behind *Tasks* or *Inbox*; elsewhere `#58` is a work item. On a phone only the page above, as *‹ #8 A rejected checkout …* | `Crumbs` |
+| *‹ planner*, *reviewer ›* | the earlier and the later session of the same task, by agent and stage | `Crumbs` |
 | full log, entry | all that was recorded of a task, and one line of it | `journal`, record |
 | session | what one agent did in one try of a stage, kept on disk until the task is deleted. Not a *log*: that is only the full log | `sessions` |
 | conversation | what an agent remembers of its earlier tries. It can go on over several *sessions* | `session` on a stage, `resume` |
