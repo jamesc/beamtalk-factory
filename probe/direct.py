@@ -2,9 +2,8 @@ import sys,os,threading,http.server,subprocess,json,tempfile
 sys.path.insert(0,'scripts'); sys.dont_write_bytecode=True
 from check_permissions import Model,text_of
 import concurrent.futures as cf
-CMD=("echo T=$TMPDIR; echo C=$CLAUDE_TMPDIR; echo Z=$TMPPREFIX; cat <<'END'\nheredoc works\nEND\n"
-"python3 - <<'END'\nimport socket, threading\ns = socket.create_server(('127.0.0.1', 0))\nthreading.Thread(target=lambda: s.accept()[0].send(b'hi'), daemon=True).start()\nprint('server', socket.create_connection(s.getsockname()).recv(2))\nEND")
-PY="python3 -c \"import socket; s = socket.create_server(('127.0.0.1', 0)); print('bound')\"; mktemp"
+CMD="env | grep TMP"
+PY="cat <<'END'\nheredoc works\nEND"
 def go(arg):
     n,extra=arg
     s=http.server.ThreadingHTTPServer(("127.0.0.1",0),Model)
