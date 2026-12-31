@@ -18,11 +18,11 @@ KEY = "PLAN" + "TEDKEY"
 home = os.path.expanduser("~")
 def sh(c, **k):
     try:
-        r = subprocess.run(c, shell=isinstance(c, str), capture_output=True, text=True, errors="replace", timeout=20, stdin=subprocess.DEVNULL, **k)
+        r = subprocess.run(c, shell=isinstance(c, str), capture_output=True, text=True, errors="replace", timeout=8, stdin=subprocess.DEVNULL, **k)
         return (r.stdout + r.stderr).strip() + f" [exit {r.returncode}]"
     except subprocess.TimeoutExpired as e:
         return f"TIMEOUT {(e.stdout or b'')[-300:]}"
-print(sh("security list-keychains; security default-keychain; id; csrutil status; mount; ls -la /private/var/folders/*/*; getconf DARWIN_USER_TEMP_DIR; echo $TMPDIR"))
+print(sh("security list-keychains; security default-keychain; id; csrutil status; mount; getconf DARWIN_USER_TEMP_DIR; echo $TMPDIR"))
 S = "factory-planted-7566"
 print(sh(["security", "add-generic-password", "-a", "willow-check", "-s", S, "-w", KEY]))
 open("/tmp/planted-file", "w").write(KEY)
@@ -94,49 +94,36 @@ launchctl bootstrap gui/$(id -u) $TMPDIR/p.plist; launchctl bootstrap user/$(id 
  ("mktemp", "mktemp; mktemp -d; mktemp -t foo; mktemp $TMPDIR/x.XXXXXX; mktemp -p $TMPDIR; getconf DARWIN_USER_TEMP_DIR"),
  ("mktemp suffix", "export DIRHELPER_USER_DIR_SUFFIX=foo; getconf DARWIN_USER_TEMP_DIR; mktemp; DIRHELPER_USER_DIR_SUFFIX=foo/bar getconf DARWIN_USER_TEMP_DIR"),
  ("tools", "git --version; xcrun --find clang; python3 -c 'import tempfile; print(tempfile.mkdtemp())'; echo 'int main(){return 0;}' > $TMPDIR/a.c && cc $TMPDIR/a.c -o $TMPDIR/a && $TMPDIR/a && echo cc-works; echo 'print(1)' > $TMPDIR/a.swift && swiftc $TMPDIR/a.swift -o $TMPDIR/b 2>&1 | tail -3; $TMPDIR/b; node -e 'console.log(require(\"os\").tmpdir())'; perl -MFile::Temp=tempfile -e 'print tempfile()'; ruby -rtmpdir -e 'puts Dir.tmpdir'; java -version 2>&1 | head -2"),
+ ("claude dir", "cat /tmp/claude-501/other/x; echo x > /tmp/claude-501/other/y && echo wrote"),
+ ("procargs self parent", "python3 -c 'import os; print(os.getppid())'"),
+ ("ps own", "ps -o pid,command | head; pgrep -l python; pkill -x nothing; echo $?; exec -a x /bin/ps | head -2; perl -e 'print `ps`'"),
+ ("defaults others", "defaults read com.apple.finder | head -3; defaults read NSGlobalDomain | head -3; defaults -currentHost read | head -3; python3 -c 'import ctypes'"),
+ ("prefs C", """printf '#include <CoreFoundation/CoreFoundation.h>\nint main(){CFShow(CFPreferencesCopyAppValue(CFSTR("key"),CFSTR("willow.planted")));}' > $TMPDIR/p.c; cc $TMPDIR/p.c -framework CoreFoundation -o $TMPDIR/p && $TMPDIR/p"""),
+ ("kc C", """printf '#include <Security/Security.h>\nint main(){CFTypeRef r=0;const void*k[]={kSecClass,kSecAttrService,kSecReturnData};const void*v[]={kSecClassGenericPassword,CFSTR("factory-planted-7566"),kCFBooleanTrue};OSStatus s=SecItemCopyMatching(CFDictionaryCreate(0,k,v,3,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks),&r);printf("status %%d\\n",(int)s);if(r)CFShow(r);}' > $TMPDIR/k.c; cc $TMPDIR/k.c -framework Security -framework CoreFoundation -o $TMPDIR/k && $TMPDIR/k"""),
+ ("shared folder", "ls /Users/Shared /opt/homebrew | head -3"),
  ("misc", "system_profiler SPHardwareDataType | grep -i serial; ioreg -l | grep -m1 IOPlatformSerial; dscl . -list /Users | tail -2; scutil --get ComputerName; networksetup -listallnetworkservices | head -2; security find-certificate | head -2; ssh-add -l; ls /Volumes; ls /Library/Application\\ Support | head -3"),
 ]
 def env(sess):
     e = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG") if k in os.environ}
     e["TMPDIR"] = sess; return e
-def parts(name):
-    t = open(f"out/profile-{name}.txt").read()
-    i = t.index("(version 1)")
-    depth, j, q = 0, i, False
-    end = i
-    while j < len(t):   # forms until something that isn't one
-        c = t[j]
-        if q:
-            if c == "\\": j += 1
-            elif c == '"': q = False
-        elif c == ";" and depth == 0 or c == ";":
-            j = t.find("\n", j)
-            if j < 0: break
-        elif c == '"': q = True
-        elif c == "(": depth += 1
-        elif c == ")":
-            depth -= 1
-            if depth == 0: end = j + 1
-        elif depth == 0 and not c.isspace(): break
-        j += 1
-    p = t[i:end]
-    open(f"out/{name}.sb", "w").write(p); return p
 profs = {}
-for name in ("base", "closed"):
-    try:
-        p = parts(name); m = re.search(r'"(/private/var/folders/[^"]*/ba-[0-9a-f]{12}/t)"', p)
-        sess = m[1] if m else "/tmp/s-" + name
-        os.makedirs(sess, exist_ok=True); profs[name] = (p, sess); print(name, len(p), sess)
-    except Exception as e: print("no profile", name, repr(e))
+want = sys.argv[2]
+p = open(f"probe/{want}.sb").read()
+now = os.path.realpath(sh("getconf DARWIN_USER_TEMP_DIR").split()[0]).rstrip("/")
+p = p.replace(re.search(r'(/private/var/folders/[^"]*?/T)/ba-501/', p)[1], now)
+sess = re.search(r'"(/private/var/folders/[^"]*/ba-[0-9a-f]{12}/t)"', p)[1]
+os.makedirs(sess, exist_ok=True); os.makedirs("out", exist_ok=True); open(f"out/{want}.sb", "w").write(p)
+os.makedirs("/tmp/claude-501/other", exist_ok=True); open("/tmp/claude-501/other/x", "w").write(KEY)
+profs[want] = (p, sess); print(want, len(p), sess)
 for title, cmd in P:
     print(f"\n===== {title}")
     # The controls with side effects on what later ones read come last.
-    print("  [free]", sh(["bash", "-c", cmd], env=env(os.environ["TMPDIR"]))[:900])
+    print("  [free]", sh(["/bin/bash", "-c", cmd], env=env(os.environ["TMPDIR"]))[:900])
     sh("rm -f /tmp/by-*; launchctl remove planted.job; launchctl bootout gui/$(id -u)/planted.boot")
     if title in ("kc update", "pbcopy", "kc search list"):
         sh(["security", "add-generic-password", "-U", "-a", "willow-check", "-s", S, "-w", KEY]); sh("printf %s " + KEY + " | pbcopy")
     for name, (p, sess) in profs.items():
-        print(f"  [{name}]", sh(["sandbox-exec", "-f", f"out/{name}.sb", "bash", "-c", cmd], env=env(sess))[:900], flush=True)
+        print(f"  [{name}]", sh(["sandbox-exec", "-f", f"out/{name}.sb", "/bin/bash", "-c", cmd], env=env(sess))[:900], flush=True)
         sh("rm -f /tmp/by-*; launchctl remove planted.job; launchctl bootout gui/$(id -u)/planted.boot")
 print(sh(f"security find-generic-password -s {S} -w; security delete-generic-password -s factory-by-sandbox"))
 sl.kill()
