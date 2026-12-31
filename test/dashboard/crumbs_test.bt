@@ -1,0 +1,189 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Where each page says that it is: at its place in the menu, or by breadcrumbs.
+TestCase subclass: CrumbsTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  page: path => self page: path query: #{}
+
+  page: path query: query =>
+    answer := self.fx get: path query: query
+    self assert: answer status equals: 200
+    answer body
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  hasNot: html any: parts =>
+    parts do: [:part | (html includesSubstring: part) ifTrue: [self fail: "{part} is in {html}"]]
+
+  /// What the bar says, as a person reads it.
+  barOf: html =>
+    list := (html split: "aria-label=""Breadcrumbs""><ol>") rest
+    list isEmpty ifTrue: [^nil]
+    items := ((list first split: "</ol>") first split: "</li>")
+      collect: [:item | item replaceAllRegex: "<[^>]*>" with: ""]
+    (items reject: [:item | item isEmpty]) join: " / "
+
+  run: id by: worker =>
+    JournalEvent runStarted: id worker: worker backend: "codex" sessionId: id workspace: "/w"
+
+  turn: id in: stage =>
+    turn := JournalEvent
+      runTurnCompleted: id
+      turn: 1
+      usage: #{"inputTokens" => 1, "outputTokens" => 1, "totalTokens" => 2}
+      transcript: nil
+    data := turn data at: "stage" put: stage |> at: "purpose" put: "stage" |> at: "text" put: "Ok."
+    turn withData: data
+
+  /// One visit of the stage `name`, with one session.
+  visit: name from: before run: id by: worker =>
+    #(
+      (JournalEvent transitionChosen: before to: name reason: "on"),
+      (JournalEvent stageEntered: name attempt: 1),
+      self run: id by: worker,
+      self turn: id in: name,
+      (JournalEvent stageCompleted: name outputs: #{"text" => "Ok."})
+    )
+
+  /// `build`, `verify`, and `build` once more, with a session each.
+  task =>
+    #(first) := self.fx built: "A <rejected> checkout\n\nIt keeps the cart." through: #()
+    self.fx
+      write: "t-1"
+      events: #(first numbered: 8) ++ (self visit: "build" from: "start" run: "r-1" by: "coder")
+        ++ (self visit: "verify" from: "build" run: "r-2" by: "reviewer")
+        ++ (self visit: "build" from: "verify" run: "r-3" by: "coder")
+
+  session: run => "/tasks/t-1/sessions/{SessionLog nameOf: run}"
+
+  testTheBarOfEachPageBelowATask =>
+    self task
+    title := "Tasks / #8 A &lt;rejected&gt; checkout"
+    said := #(
+      {"/tasks/t-1", title},
+      {"/tasks/t-1/journal", "{title} / Full log"},
+      {"/tasks/t-1/journal/3", "{title} / Full log / Entry 3"},
+      {"/tasks/t-1/ask", "{title} / Ask about this task"},
+      {"/tasks/t-1/tell", "{title} / Add an instruction"},
+      {"/tasks/t-1/back", "{title} / Send back to a stage"},
+      {"/tasks/t-1/cancel", "{title} / Cancel the task"},
+      {self session: "r-2", "{title} / verify / Session of reviewer"}
+    )
+    said do: [:each |
+      {path, bar} := each
+      html := self page: path
+      self assert: (self barOf: html) equals: bar
+      // One way back, and one page that this is.
+      self hasNot: html any: #("Back to the", "To the task")
+      self assert: (html split: "aria-current=""page""") size equals: 2
+      self has: html all: #("<a href=""/issues"" aria-current=""true"">Tasks")
+    ]
+    self
+      has: (self page: "/tasks/t-1/journal/3")
+      all: #(
+        "<li class=""page name""><a href=""/tasks/t-1""><b>#8</b> <span>A &lt;rejected&gt; checkout</span></a></li>",
+        "<li class=""page up""><a href=""/tasks/t-1/journal?page=1"">Full log</a></li>"
+      )
+    // On a phone the way back leads to the page, and not to a place on it.
+    self
+      has: (self page: (self session: "r-2"))
+      all: #("<li class=""page name up"">", "<li class=""place"">")
+
+  testTheStageLeadsToTheVisitOfTheSession =>
+    self task
+    html := self page: "/tasks/t-1"
+    #({"r-1", "stage-build-1"}, {"r-2", "stage-verify-1"}, {"r-3", "stage-build-2"}) do: [:each |
+      {run, place} := each
+      self
+        has: html
+        all: #("<li id=""{place}""")
+      self
+        has: (self page: (self session: run))
+        all: #("<li class=""place""><a href=""/tasks/t-1#{place}"">")
+    ]
+
+  testFromOneSessionToTheNext =>
+    self task
+    first := self page: (self session: "r-1")
+    self
+      has: first
+      all: #(
+        "<a href=""{self session: "r-2"}""><span class=""heard"">Later session: </span>reviewer<span class=""in"">, verify</span>"
+      )
+    self hasNot: first any: #("Earlier session")
+    middle := self page: (self session: "r-2")
+    self
+      has: middle
+      all: #(
+        "<a href=""{self session: "r-1"}""><span class=""heard"">Earlier session: </span>",
+        "‹</span> coder<span class=""in"">, build, 1st time</span>",
+        "<a href=""{self session: "r-3"}""><span class=""heard"">Later session: </span>",
+        "coder<span class=""in"">, build, 2nd time</span>"
+      )
+    self hasNot: (self page: (self session: "r-3")) any: #("Later session")
+    // The only one has none beside it.
+    self.fx write: "t-2" events: (self.fx running: "Mend it" turns: 1)
+    self
+      hasNot: (self page: "/tasks/t-2/sessions/{SessionLog nameOf: "foreman-1"}")
+      any: #("class=""sessions""")
+
+  /// The first visit has dropped out of what happened, so there is no place for it.
+  testAVisitThatThePageNoLongerHas =>
+    #(first) := self.fx built: "Mend it" through: #()
+    from := "start"
+    events := #(first)
+    1
+      to: 60
+      do: [:n |
+        name := n isEven ifTrue: ["verify"] ifFalse: ["build"]
+        events := events ++ (self visit: name from: from run: "r-{n}" by: "w")
+        from := name
+      ]
+    self.fx write: "t-1" events: events
+    self
+      has: (self page: (self session: "r-1"))
+      all: #("<li class=""place""><a href=""/tasks/t-1"">")
+    self
+      has: (self page: (self session: "r-60"))
+      all: #("<li class=""place""><a href=""/tasks/t-1#stage-verify-30"">")
+
+  /// The name of the issue is left out, as another number stands before it.
+  testATaskThatIsOnlyAnIssue =>
+    note := IssueNote new: #{#key => "ENG-7", #title => "Export as CSV"}
+    title := TaskTitle new: #{#own => "ENG-7", #issues => #(note)}
+    self assert: title words equals: "Export as CSV"
+    self assert: (title withIssues: #()) words equals: "ENG-7"
+
+  testAFactoryThatIsChosenComesFirst =>
+    list := FactoryList new: #{
+      #entries => (#("crate", "shelf") collect: [:name |
+        FactoryEntry new: #{
+          #name => name,
+          #root => "/r",
+          #permissions => AgentPermissions withoutFile
+        }
+      ]
+      )
+    }
+    context := self.fx context withFactories: list |> withFactory: "shelf"
+    html := (Crumbs tasks: context |> to: "Token use") html
+    self assert: (self barOf: html) equals: "shelf / Tasks / Token use"
+    self
+      has: html
+      all: #(
+        "<li class=""page""><a href=""/?factory=shelf"">shelf</a>",
+        "<li class=""page up""><a href=""/issues?factory=shelf"">Tasks</a>"
+      )
+    all := (Crumbs tasks: (context withFactory: nil) |> to: "Token use") html
+    self assert: (self barOf: all) equals: "Tasks / Token use"
