@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// HomeData — what the home page shows at one moment: what needs a person, the tasks in progress,
-/// the last ones that ended, the tokens and the automations.
+/// the issues that could be started next, the last tasks that ended, the last 7 days and the
+/// automations.
 ///
 /// A page that changes by itself must not move anything while somebody is about to tap it. So it
 /// goes on with the rows that it has (`keeping:`), with what is new in them, until the person wants
@@ -19,9 +20,10 @@ typed Value subclass: HomeData
   /// The ids of the tasks in progress and of the last ones that ended, in the order of their rows.
   field: tasks :: List(String) = #()
   field: ended :: List(String) = #()
-  /// Of the last finished tasks that count: how many there are, and how many needed only approvals.
-  field: counted :: Integer = 0
-  field: alone :: Integer = 0
+  /// What is known of those that ended lately, and the numbers of the last 7 days.
+  field: book :: EndedBook = EndedBook new
+  field: week :: WeekFigures = WeekFigures new
+  field: ready :: ReadyList = ReadyList new
   /// All tasks with a row, by id.
   field: views :: Dictionary(String, TaskView) = #{}
   /// Their titles as HTML. One that changes can get longer, so it changes with the rows.
@@ -75,8 +77,11 @@ typed Value subclass: HomeData
         over := ids reject: [:id :: String | states includesKey: id]
         JournalReader lastWritten: self mostEnded among: over in: context journalDir
       ]
-    views := self viewsOf: shown ++ ended ++ others among: all in: context live: live
-    counted := live isNil ifTrue: [#()] ifFalse: [NeedsData lastIn: context among: all]
+    // Of all open ones, as each can be about an issue that is ready to start.
+    rows := shown ++ ended ++ others ++ states keys asList
+    views := self viewsOf: rows among: all in: context live: live
+    openViews := views values asList select: [:v :: TaskView | v isOpen]
+    book := self bookOf: all in: context live: live
     isFirst := ids isEmpty
       and: [live notNil and: [states isEmpty and: [self hasNoMission: context]]]
     factories := FactoryChoice namesIn: context
@@ -87,8 +92,9 @@ typed Value subclass: HomeData
       #items => (self itemsOf: inbox first: isFirst),
       #tasks => (shown select: [:id :: String | views includesKey: id]),
       #ended => (ended select: [:id :: String | views includesKey: id]),
-      #counted => counted size,
-      #alone => (NeedsBook alone: counted),
+      #book => book,
+      #week => (self weekOf: book among: ids),
+      #ready => (ReadyList of: context open: openViews),
       #views => views,
       #titles => (views collect: [:v :: TaskView | v digest story heading rowTo: "/tasks/{v id}"]),
       #more => tasks size - shown size,
@@ -106,6 +112,21 @@ typed Value subclass: HomeData
       #factories => factories,
       #isKnown => live notNil
     }
+
+  /// Read a little further. Without the service nobody knows which tasks are over.
+  class bookOf: ids :: List(String)
+      in: context :: DashboardContext
+      live: live :: Dictionary(String, TaskStatus) | Nil -> EndedBook =>
+    app := context app
+    before :: EndedBook := app isNil ifTrue: [EndedBook new] ifFalse: [app endedBook]
+    open := live ifNil: [^before]
+    over := ids reject: [:id :: String | open includesKey: id]
+    book := before looking: over in: context journalDir at: Time nowMs
+    (app isNil or: [book =:= before]) ifFalse: [app keepEnded: book]
+    book
+
+  class weekOf: book :: EndedBook among: ids :: List(String) -> WeekFigures =>
+    WeekFigures of: (book among: ids) at: Time nowMs
 
   class viewsOf: wanted :: List(String)
       among: ids :: List(String)
@@ -156,8 +177,11 @@ typed Value subclass: HomeData
     next withItems: self.items
       |> withTasks: self.tasks
       |> withEnded: self.ended
-      |> withCounted: self.counted
-      |> withAlone: self.alone
+      |> withReady: (self.ready keeping: next ready)
+      |> withWeek: ((self.book isWhole not or: [self hasSameFigures: next])
+        ifTrue: [next week]
+        ifFalse: [self.week]
+      )
       |> withViews: (mine merge: next views)
       |> withTitles: (next titles
         merge: (mine collect: [:v :: TaskView | self.titles at: v id ifAbsent: [""]])
@@ -182,6 +206,35 @@ typed Value subclass: HomeData
         (status isNil or: [v live isNil]) ifTrue: [v] ifFalse: [v withLive: status]
       ]
       )
+
+  /// With what wasn't known yet when the rest was gathered.
+  completedIn: context :: DashboardContext
+      live: live :: Dictionary(String, TaskStatus) -> HomeData =>
+    read := self.ready isRead
+      ifTrue: [self]
+      ifFalse: [
+        open := self.views values asList select: [:v :: TaskView | v isOpen]
+        self withReady: (ReadyList of: context open: open)
+      ]
+    self.book isWhole ifTrue: [^read]
+    all := JournalReader taskIds: context journalDir
+    book := HomeData bookOf: all in: context live: live
+    week := HomeData weekOf: book among: (DashboardData shown: all in: context)
+    read withBook: book |> withWeek: week
+
+  /// How the task `id` ended, or nil if that isn't read yet.
+  resultOf: id :: String -> EndedTask | Nil =>
+    self.book known at: id ifAbsent: [nil]
+
+  figureNames -> List(String) =>
+    (WeekPart figures: self.week budget: self.budget) collect: [:pair :: Tuple(String, String) |
+      {_, what} := pair
+      what
+    ]
+
+  /// Then new numbers take the place of the old ones, and nothing moves.
+  hasSameFigures: other :: HomeData -> Boolean =>
+    self figureNames =:= other figureNames
 
   /// Which pauses of new tasks have a line.
   pauses -> List(Tuple) =>
@@ -212,8 +265,8 @@ typed Value subclass: HomeData
       self.items collect: [:i :: InboxItem | {i key, i ask}],
       self.tasks,
       self.ended,
-      self.counted,
-      self.alone,
+      self.ready layout,
+      self figureNames,
       rows collect: [:id :: String | self.titles at: id ifAbsent: [""]],
       self.more,
       self.isFirst,

@@ -1,12 +1,13 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// HomePage — the first page of the dashboard: what needs a person, what is in progress, and what
-/// has ended lately. While there is no task yet it has what is missing for the first one, and a
-/// field to start it.
+/// HomePage — the first page of the dashboard: what needs a person, a field to start a task, what
+/// is in progress, what could be started next, what has ended lately, and the last 7 days. While
+/// there is no task yet it has what is missing for the first one.
 ///
 /// Nothing is answered here, so a page that changes takes nothing away that somebody types. The
-/// one field, for the first task, is left alone by a live page; see the hook `Draft` of its script.
+/// one field is left alone by a live page; see the hook `Draft` of its script. A page that loads
+/// itself again would lose the words, so there a link leads to the form instead.
 ///
 /// ## Examples
 /// ```beamtalk
@@ -28,7 +29,7 @@ typed Object subclass: HomePage
       |> withRefresh: (self refreshOf: data)
     main := LivePage
       join: (self shell: false)
-      around: (self pieces: data news: "" token: context token)
+      around: (self pieces: data news: "" token: context token canType: data isFirst)
     DashboardReply html: 200 body: (frame page: "Willow" main: main)
 
   /// Without a script it is loaded again, but not while there is a field to type in.
@@ -49,6 +50,7 @@ typed Object subclass: HomePage
       "</div><div id=""home-you"">",
       "</div><div id=""home-first"">",
       "</div><div id=""home-tasks"">",
+      "</div><div id=""home-ready"">",
       "</div><div id=""home-ended"">",
       "</div><div id=""home-more"">",
       "</div>"
@@ -58,17 +60,25 @@ typed Object subclass: HomePage
   class pieces: data :: HomeData
       news: news :: String
       token: token :: String -> List(String | List(String)) =>
+    self pieces: data news: news token: token canType: true
+
+  class pieces: data :: HomeData
+      news: news :: String
+      token: token :: String
+      canType: canType :: Boolean -> List(String | List(String)) =>
     button := news isEmpty
       ifTrue: [""]
       ifFalse: ["<button type=""button"" phx-click=""show"">{Html text: news}</button>"]
     #(
       "<h1>{self headingOf: data}</h1><span role=""status"">{button}</span>",
-      "{FactoryChoice bar: data factories chosen: data inbox factory at: "/"}<p class=""muted"">{self stateOf: data}</p>{NewTasksBox in: data newTasks of: data inbox factory token: token}",
-      (self asks: data) ++ (self checks: data),
-      self form: data token: token,
-      self tasks: data token: token,
+      "{FactoryChoice bar: data factories chosen: data inbox factory at: "/"}<div class=""state""><p class=""muted"">{self stateOf: data}</p>{WeekPart left: data budget for: data week}</div>{NewTasksBox in: data newTasks of: data inbox factory token: token}",
+      self asks: data,
+      (self form: data token: token canType: canType) ++ (self checks: data),
+      self tasks: data,
+      ReadyPart show: data ready token: token,
       self ended: data,
-      (self tokens: data budget) ++ (self automations: data)
+      (WeekPart show: data week budget: data budget link: (self at: "/needs" in: data))
+        ++ (self automations: data) ++ (self guide: data)
     )
 
   /// How much needs a person, also what has no line yet.
@@ -181,9 +191,13 @@ typed Object subclass: HomePage
     ]
     "{first}{open}"
 
+  /// Only if something is missing, or may be.
   class checks: data :: HomeData -> String =>
     (data isFirst not or: [data hasNoChoice]) ifTrue: [^""]
     items :: List(Dictionary) := data check at: "items" ifAbsent: [#()]
+    isGood := items
+      allSatisfy: [:i :: Dictionary | (#("missing", "unknown") includes: (i at: "state")) not]
+    isGood ifTrue: [^""]
     before := ""
     rows :: List(String) := #()
     items do: [:i :: Dictionary |
@@ -203,48 +217,58 @@ typed Object subclass: HomePage
     why := detail isNil ifTrue: [""] ifFalse: ["<small class=""text"">{Html text: detail}</small>"]
     "<li class=""{item at: "state"}""><span class=""muted"">{head}</span><span>{Html text: (item at: "name")}{for}{why}</span><b>{Html text: (item at: "says")}</b></li>"
 
-  /// The field for the first task. Once there is a task it is hidden. The script shows it as long
-  /// as it has words in it that nobody has sent.
-  class form: data :: HomeData token: token :: String -> String =>
-    hidden := data isFirst ifTrue: [""] ifFalse: [" hidden"]
-    "<form id=""first-task"" method=""post"" action=""/tasks"" phx-hook=""Draft""{hidden}><h2>Start a task</h2>{Html hidden: "token" value: token}<div id=""first-task-words"" phx-update=""ignore"">{FactoryChoice field: data factories chosen: data inbox factory}<label>What should be done?<textarea name=""prompt"" rows=""5"" required></textarea></label></div><div class=""answers""><button type=""submit"" class=""first"">Start task</button></div></form>"
+  /// The field for a task in a sentence, and the way to the page with all that can be said of one.
+  class form: data :: HomeData token: token :: String canType: canType :: Boolean -> String =>
+    page := self at: "/issues?new=1" in: data
+    pause := data isFirst
+      ifTrue: [""]
+      ifFalse: [NewTasksBox pauseIn: data newTasks of: data inbox factory token: token]
+    canType ifFalse: [
+      ^"<div class=""starting""><a class=""button first"" href=""{Html text: page}"">Start a task …</a>{pause}</div>"
+    ]
+    words := "What should be done? A sentence, or #64"
+    field := "<form id=""start-task"" method=""post"" action=""/tasks"" phx-hook=""Draft"">{Html hidden: "token" value: token}<div id=""start-task-words"" phx-update=""ignore"">{FactoryChoice field: data factories chosen: data inbox factory}<textarea name=""prompt"" rows=""1"" required aria-label=""What should be done?"" placeholder=""{words}""></textarea></div><button type=""submit"" class=""first"">Start</button></form>"
+    "{field}<div class=""starting"">{Html link: page label: "More options …"}{pause}</div>"
 
   // --- The tasks ---
-  class tasks: data :: HomeData token: token :: String -> String =>
-    data isFirst ifTrue: [^""]
-    rows := data tasks collect: [:id :: String | self task: id in: data now: true]
+
+  /// Only if there is something.
+  class tasks: data :: HomeData -> String =>
+    data tasks isEmpty ifTrue: [^""]
+    rows := data tasks collect: [:id :: String | self task: id in: data]
     more := data more =:= 0
       ifTrue: [""]
       ifFalse: [
         "<p>{Html link: (self at: "/issues" in: data) label: "{data more} more in progress or waiting"}</p>"
       ]
-    pause := NewTasksBox pauseIn: data newTasks of: data inbox factory token: token
-    "<div class=""top""><h2>In progress</h2>{pause}{Html link: (self at: "/issues?new=1" in: data) label: "Start a task …"}</div><ul>{rows join: ""}</ul>{more}"
+    "<div class=""top""><h2>In progress</h2></div><ul>{rows join: ""}</ul>{more}"
 
   class ended: data :: HomeData -> String =>
-    data isFirst ifTrue: [^""]
-    rows := data ended collect: [:id :: String | self task: id in: data now: false]
-    "<div class=""top""><h2>Finished</h2>{Html link: (self at: "/issues" in: data) label: "All tasks"}</div>{self through: data}<ul>{rows join: ""}</ul>"
+    data ended isEmpty ifTrue: [^""]
+    rows := data ended collect: [:id :: String | self result: id in: data]
+    "<div class=""top""><h2>Finished</h2>{Html link: (self at: "/issues" in: data) label: "All tasks"}</div><ul>{rows join: ""}</ul>"
 
-  /// How many of the last tasks needed nobody but for the approvals.
-  class through: data :: HomeData -> String =>
-    data counted =:= 0 ifTrue: [^""]
-    others := data counted - data alone
-    more := others =:= 0
-      ifTrue: [""]
-      ifFalse: [" {Html link: (self at: "/needs" in: data) label: "See what else was needed"}"]
-    "<p class=""through"">{NeedsWords alone: data alone of: data counted}.{more}</p>"
-
-  /// Each part of a row has one line, whatever is in it, so that a change moves nothing.
-  class task: id :: String in: data :: HomeData now: isNow :: Boolean -> String =>
+  /// How it ended, how long the work took, what it needed a person for, and when that was.
+  class result: id :: String in: data :: HomeData -> String =>
     view := data views at: id ifAbsent: [nil]
     view isNil ifTrue: [^""]
-    stage := isNow ifTrue: [StageStrip small: view way] ifFalse: [""]
+    known := data resultOf: id
+    work := known isNil ifTrue: [nil] ifFalse: [known workMs]
+    took := work isNil ifTrue: [""] ifFalse: [StageTime textOf: work]
+    needed := known isNil ifTrue: [""] ifFalse: [NeedsWords short: known needs]
+    "<li class=""ended"" id=""task-{Html text: id}"">{Html link: "/tasks/{id}" label: view name}<span class=""title"">{self titleOf: view in: data}</span><span class=""about""><span class=""how"">{self endOf: view}</span><span>{took}</span><span>{Html text: needed}</span><span>{Html ago: view digest updatedAt}</span></span></li>"
+
+  class titleOf: view :: TaskView in: data :: HomeData -> String =>
+    "{FactoryChoice tag: view factory}{data titles at: view id ifAbsent: [""]}"
+
+  /// Each part of a row has one line, whatever is in it, so that a change moves nothing.
+  class task: id :: String in: data :: HomeData -> String =>
+    view := data views at: id ifAbsent: [nil]
+    view isNil ifTrue: [^""]
     {what, when} := view isOpen
       ifTrue: [{self nowOf: view, self sinceOf: view}]
       ifFalse: [{self endOf: view, Html ago: view digest updatedAt}]
-    title := data titles at: id ifAbsent: [""]
-    "<li class=""issue"" id=""task-{Html text: id}"">{Html link: "/tasks/{id}" label: view name}<span class=""title"">{FactoryChoice tag: view factory}{title}</span><span class=""stage"">{stage}</span><span class=""now""><span>{what}</span><small>{when}</small></span></li>"
+    "<li class=""issue"" id=""task-{Html text: id}"">{Html link: "/tasks/{id}" label: view name}<span class=""title"">{self titleOf: view in: data}</span><span class=""stage"">{StageStrip small: view way}</span><span class=""now""><span>{what}</span><small>{when}</small></span></li>"
 
   /// How long it has been in its stage, or since when there is the task.
   class sinceOf: view :: TaskView -> String =>
@@ -278,26 +302,25 @@ typed Object subclass: HomePage
     story := view digest story
     reason := Excerpt of: (PullLink textIn: (TaskId shortenIn: (view reason ifNil: [""]))) to: 120
     url := story pullRequest ifNil: [""]
-    pull := url isEmpty ifTrue: [""] ifFalse: [Html link: (ForgeTerms numberedPull: url) at: url]
+    pull := url isEmpty
+      ifTrue: [""]
+      ifFalse: [Html link: (ForgeTerms shortPull: url) at: url hint: (ForgeTerms numberedPull: url)]
     view status match: [
       "completed" -> [
         word := story isMerged ifTrue: ["Merged"] ifFalse: ["Done"]
-        pull isEmpty ifTrue: [word] ifFalse: ["{word}: {pull}"]
+        pull isEmpty ifTrue: [word] ifFalse: ["{word} {pull}"]
       ] value;
       "failed" -> "Failed: {Html text: reason}";
       _ -> "Cancelled"
     ]
 
-  // --- The tokens and the automations ---
-  class tokens: budget :: FactoryBudget | Nil -> String =>
-    data := HomeData new: #{#budget => budget}
-    (budget isNil or: [data hasBudget not]) ifTrue: [^""]
-    rows := #({"24 hours", FactoryBudget dayHours}, {"7 days", FactoryBudget weekHours})
-      collect: [:row |
-        {name, hours} := row
-        BudgetPage row: name over: hours of: budget hint: "" label: "Last {name}"
+  // --- The automations and the guide ---
+  class guide: data :: HomeData -> String =>
+    data isFirst
+      ifTrue: [
+        "<p>{Html link: "https://github.com/jamesc/beamtalk-willow#readme" label: "Guide"}</p>"
       ]
-    "<div class=""top""><h2>Tokens</h2>{Html link: "/budget" label: "Token use"}</div>{rows join: ""}"
+      ifFalse: [""]
 
   class automations: data :: HomeData -> String =>
     data automations isEmpty ifTrue: [^""]
