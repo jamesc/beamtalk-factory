@@ -320,6 +320,7 @@ is still starting waits for it, up to 10 seconds:
 ```bash
 beamtalk run --connect Main main: -- start "Fix the login page"   # prints the task's id and definition
 beamtalk run --connect Main main: -- start "Use it in the CLI" --after 12,13
+beamtalk run --connect Main main: -- start "Mend the build" --anyway   # also while no new task starts
 beamtalk run --connect Main main: -- status
 beamtalk run --connect Main main: -- cancel <task>
 beamtalk run --connect Main main: -- retry <task>
@@ -657,6 +658,9 @@ willow status --all                 # also the finished tasks, 25 at a time
 willow check                        # what tasks need of this machine, and what is missing
 willow check --definition factory   # whether the service could use the definition in that folder
 willow check --environment          # make a working copy as for a task, and say what is missing in it
+willow pause                        # no new task starts by itself; open ones continue
+willow resume                       # they start again
+willow start "Fix it now" --anyway  # start one while new tasks are paused
 willow budget                       # the tokens that all tasks used, and their limit
 willow budget --more 10M            # so many more at once, for all of them
 willow review                       # what the last ten finished tasks have in common
@@ -833,8 +837,10 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
   - **Programs:** it looks in the copy whether the program of each entry and exit check is there, and of each command that you allow an agent. It runs none of them.
     For `python -m flake8` it asks Python whether it has the module.
   - **Hints:** commands between backticks in the repository's `AGENTS.md` and `CLAUDE.md`, and those in its CI configuration (`.github/workflows`, `.gitlab-ci.yml`), that
-    aren't in the environment or that no agent may run: *The CI runs flake8. It isn't in the environment, and no agent may run it.* A hint doesn't change the exit
-    code. The files are read as text, so it can miss a command, or name one that no task needs.
+    aren't in the environment or that no agent may run: *The CI runs flake8. It isn't in the environment, and no agent may run it.* Each says what to do if a
+    task needs the command. If none does, there is nothing to do, and a hint doesn't change the exit code. A tool that an allowed command or a check runs from the project's own environment
+    is no hint: `.venv/bin/python -m pytest`, `node_modules/.bin/eslint`, `npx eslint`, `poetry run`, `uv run` and `bundle exec` count for `pytest`, `python3 -m pytest` and so on, whichever form
+    `AGENTS.md` has. The agent is told so before it begins: *Here `pytest` is `.venv/bin/python -m pytest`*. The files are read as text, so it can miss a command, or name one that no task needs.
   - **By itself:** the service does the same once after the setup commands, the image or the repositories of the definition have changed. If no copy could be made, that is
     in the inbox until a check succeeds. The first definition that it sees is only noted.
   - **After an update** of Willow from a version without this check, restart the service once: `:sync` doesn't start the part that checks.
@@ -1013,7 +1019,7 @@ together may use in 24 hours and in 7 days. One of the two is enough. Without th
 - **From 80 % on** `willow status` and the inbox say so.
 - **When it is used up** no new step begins, whoever started the task: you, a trigger or a mission. Steps under way end by themselves, so it
   can get somewhat more than the limit. Tasks wait with "the token limit for all tasks is used up, more from 2026-12-28 09:00 UTC", and
-  continue by themselves then. New ones are taken and wait too. A question about a task gets no answer until then, and says so. What costs no
+  continue by themselves then. [No new task starts by itself](#no-new-tasks) until then; one that you start with `--anyway` waits too. A question about a task gets no answer until then, and says so. What costs no
   tokens continues.
 - **`willow budget --more 10M`** adds 10 million at once to both windows, and the waiting tasks continue. It counts for a day in the one, and for a week in
   the other. `willow budget` shows who gave how many more and when, for a week.
@@ -1023,6 +1029,25 @@ page with both, with who gave how many more, and with a form for that. The same 
 
 `willow budget` works without a limit too: it shows what a day and a week of yours use. Begin with twice that, so that
 the limit is no plan, but stops what runs away, such as a trigger that starts one task after the other.
+
+### No new tasks
+
+`willow pause` has no new task start by itself, and `willow resume` ends that. On [Home](#the-dashboard) the buttons are *Pause new
+tasks* and *Allow new tasks*. The same state begins without you once [the tokens for all tasks](#a-token-limit-for-all-tasks) are used
+up, and ends when there are some again.
+
+- **What waits:** the runs of [automations](#tasks-by-a-schedule), the tasks of [missions](#missions-a-plan-of-many-tasks), and tasks that
+  another task starts. Nothing is lost: a run that is due, a label that is set and the next task of a mission start once new tasks do.
+  Of several runs of a schedule that were due, one starts.
+- **What continues:** every open task, and a mission's tasks at work.
+- **You can still start one.** `willow start` says why no new task starts and asks whether to start this one; without a terminal it needs
+  `--anyway`, as does `Main main: -- start`. From a program `FactoryService start:` raises `resource_error`, and `begin:after:anyway:` can start it. The form on the page has the button *Start it anyway*. `willow automation run`, and *Start as a new task* at a failed one,
+  start at once.
+- **Where you see it:** `willow status` has a line `no new tasks` with each reason and what ends it. Your own pause is on Home and no message
+  is sent for it. Tokens that are used up are in the inbox, and so on [your phone](#messages-to-your-phone).
+- **With several factories** `willow pause --factory <name>` pauses one, and without the name it is for all. A pause for all ends for all.
+- **After a restart** it is as before: `starts.json` beside the full log has who paused them and when. If that file can't be read, nothing
+  starts by itself, `willow status` says so, and `willow resume` writes it again.
 
 ### Going back to a stage
 
@@ -1601,11 +1626,11 @@ Restart the service after a change. `sandbox: true` below `default` is for each 
 
 **It needs** Linux with `bwrap` (the package `bubblewrap`) and `socat`, or a Mac, and Claude Code 2.1.345 or later. Ubuntu 24.04 also needs
 a profile, see [Commands in a sandbox](docs/server.md#commands-in-a-sandbox) in the guide. **If the sandbox can't start, no agent of that worker starts without it.** The task waits for you, and says why.
-It has been tried on Linux, and not yet with Willow on a Mac.
+It has been tried on Linux and on a Mac.
 
 | | What a command can do |
 |---|---|
-| Files | Read the task's working copy, the places in `reads`, and **everything else on this machine that the service's user can read, but for what is closed.** Closed are your home directory, Willow with its files, the definition, the permissions file, what other tasks have, `/tmp`, some places of the system with keys, and what you list in `closed`. |
+| Files | Read the task's working copy, the places in `reads`, and **everything else on this machine that the service's user can read, but for what is closed.** Closed are your home directory, Willow with its files, the definition, the permissions file, what other tasks have, `/tmp` and the other places for temporary files, some places of the system with keys, and what you list in `closed`. |
 | Writing | With `edit` and `commands`: in the working copy and in a directory for temporary files. With `read`: in a copy of the working copy, and in the directory for temporary files. |
 | Network | Reach the names in `hosts`, and nothing if there are none. Not this machine either, so not Willow's pages. |
 | Variables | See a few common ones such as `PATH` and `LANG`, and those in `variables`. No key of the service, and none that the definition gives the worker. |
@@ -1626,6 +1651,15 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 - **Not in the sandbox:** the exit checks, the setup commands, the MCP servers and the hooks of plugins. **An exit check runs what the agent
   wrote, with all the rights of the service's user.** So the sandbox alone doesn't protect you against a hostile repository. For that, run the service under a user of its own.
 - **No notes for the next session:** Claude Code's automatic memory is off for an agent in the sandbox, as it writes that outside of it.
+- **On a Mac** a command can't read your Keychain or the one of the system, the clipboard, the settings that programs keep in your home directory, or the variables of other programs, and can't
+  take a picture of the screen or start a program outside of the sandbox. A keychain file that you keep elsewhere is a file like any other: list it in `closed`. So are
+  the settings of what you have installed with Homebrew, in `/opt/homebrew/etc` or `/usr/local/etc`, which can have passwords in them. This doesn't work there:
+  - `mktemp` without a template, as it wants to write where all your programs do. Agents are told to write `mktemp "$TMPDIR/x.XXXXXX"`. A script of yours that
+    has `mktemp` alone fails in an agent's hands, and so does a program that takes no other place for its temporary files. The exit checks still run it.
+  - A test that starts a server of its own, on `127.0.0.1` too. The exit checks still run it.
+  - With a user id of four digits or more, as company logins often have, a command with `<<` fails. A command can then also write, but not read, in `/tmp/claude-<user id>`, where other
+    sessions of Claude Code have files. `willow check` says so if it is the case. Otherwise sessions have a directory of their own, `/tmp/w0` or the next one that is free.
+  - Certificates that your company has put into the system's keychain can't be read by a command. Give its programs a file with them, in a variable such as `NODE_EXTRA_CA_CERTS`.
 - **A name in `hosts` is trusted.** Data can be sent there too, and it is up to that host where its name and its answers lead.
 - **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
 - **An older build** doesn't know `sandbox` and doesn't start with it. Take it out before you go back.
@@ -1634,6 +1668,7 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 model, and also before you switch it on.
 
 `just check-sandbox` tries to get out of it with the Claude Code that you have, without signing in and without cost. It takes about four minutes.
+It lists each call with *ok* or *NO*, and says at the end whether the sandbox can be used on this machine. On a Mac it plants entries of its own in the Keychain and elsewhere, and takes them away again; it shows and changes none of yours.
 
 #### What the definition may use
 
@@ -2188,7 +2223,8 @@ push:
   GitHub may not tell an administrator what is missing.
 - **On GitLab** the role of the token has to be one that the protected branch lets merge, under Settings, Repository, Protected branches. By default that is Maintainer,
   while a push needs only Developer. Whether commits are rebased is a setting of the project there. `method: rebase` works only if the project has that.
-- **`willow check`** says whether the token may merge, before a task gets that far.
+- **`willow check`** says whether the token may merge, before a task gets that far. For each repository with `merge` it also says whether Willow can merge there [without your yes](#without-your-yes), and if not, why: such as
+  the stage of the definition that has the approval.
 
 - **If main has moved on** by the time of the merge, and GitHub or GitLab wants an up-to-date branch: with `updateBranch: true` Willow merges the main branch into the pull request and pushes that,
   if git can do it without a conflict. The checks run again, and if you had said yes, Willow asks you anew, as your yes was for the commit before. It does so up to three times.
@@ -2201,10 +2237,10 @@ push:
   On a train GitLab decides about two things: the message of the commit, and with *Delete source branch* in the merge request whether the branch is deleted. `deleteBranch` doesn't count there.
   Once the merge request is on the train, only GitLab's rules hold it back. To stop it then, take it off on GitLab: `willow stop` and `willow cancel` don't do that.
 
-**Without your yes.** With `withoutApproval: true` Willow also merges if nobody has said yes. The definition has to want that too: no stage from the push to the
+<a id="without-your-yes"></a>**Without your yes.** With `withoutApproval: true` Willow also merges if nobody has said yes. The definition has to want that too: no stage from the push to the
 merge has an [approval](docs/definition.md#approvals). An approval of the plan doesn't matter here. Leave the line out, and Willow asks before each merge, whatever a definition says.
 
-Willow merges only if all of this holds for the very commit, and asks you otherwise, with the reason:
+Willow merges only if all of this holds for the very commit, and asks you otherwise. The question, *What happened* and the log then say why: *You are asked because …*.
 
 - **The pull request:** its checks have passed and at least one has really run, its reviews are over, no thread is open, there is no conflict, and nothing is missing that GitHub or GitLab wants.
 - **The review by an agent:** at least one stage with `checkAs: findings` has looked at this commit, found nothing to fix, and the foreman accepted that.
@@ -3352,6 +3388,7 @@ The same data is JSON, and programs can do there what the command line can:
 |---|---|
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"stopNow": true` that they can be stopped at once, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can delete what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
+| `GET /api/new-tasks` | [whether new tasks start by themselves](#no-new-tasks): `factories`, each with `factory` (null for the only one), `allowed`, `text` and `reasons`. A reason has its `kind` (`person`, `tokens`, or `unread` if the file can't be read), `text`, `next` (what ends it) and `all` (whether it is for all factories). `notes` has the same as lines. `POST` it `{"paused": true}` or `{"paused": false}`, with `?factory=<name>` for one. `"newTasks": true` of the service says that it knows this |
 | `POST /api/definition` | `{"folder": "/srv/app/factory"}` checks a definition in [another folder](#check-a-changed-definition): `ok`, `folder`, `problems` (at most 50) and `more`. `"definitionCheck": true` of the service says that it knows this |
 | `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said`, `setups` and `changed`. `"review": true` of the service says that it knows this |
 | `GET /api/factories` | with [several repositories in one Willow](docs/factories.md): `factories`, each with `name`, `repository`, `worksOn`, `directory`, `state` and `problems`. Then every address takes `?factory=<name>`: a list is of that one only, and what starts something needs it. Without it that is refused with 400, the `code` `which_factory`, and the names in `factories`. Each task, question, mission and automation has its `factory`. `factories` of the service has the names |
@@ -3366,7 +3403,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks/<task>/sessions` | the agents that worked on it, each with the `name` of its log, its stage and whether it `hasLog`; for a session on GitLab also its `page` there |
 | `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
-| `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
+| `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others). While there are [no new tasks](#no-new-tasks) the answer is 409 with the `code` `paused`, and `"anyway": true` starts it |
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. If the question is about a merge, `stands` says how each pull request stood when Willow last looked: `commit`, `base`, `conflict`, the checks (`passed`, `failed`, `open`, `allowedToFail`), the reviews (`threads`, `changesBy`, `asked`), what the code host still `wants`, and `at`. What could not be read is null, and `why` says why. `merge` has what the page shows for it: the heading, the main button with its answer or addresses, and the state in words. `ends` names the answers that end the task or throw its work away: `yes`, or `maybe` if an agent decides that. The page asks once more before one of them; this address doesn't. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"now": true}` [ends what runs](#pausing-at-once) and pauses it there. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
