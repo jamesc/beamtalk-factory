@@ -2686,12 +2686,13 @@ issues:
     create: ask                  # for a task without one: true (create one), ask (ask me first) or false
     plan: true                   # save the plan there once I have approved it
     close: false                 # optional: the merge leaves the issue open
+    update: true                 # change status, labels, priority and assignee, see below
 ```
 
-Without them, `create` and `plan` are `false` here, unlike on GitLab, since anybody can read an issue of a public repository, and `close` is `true`. The file is read when the
+Without them, `create`, `plan` and `update` are `false` here, and `close` is `true`. On GitLab `create` and `plan` are `true`, but anybody can read an issue of a public repository. The file is read when the
 service starts, so restart the service after a change. `willow check` says whether the token can read there. Whether it may write, GitHub doesn't tell.
 
-- **The token** of `push` is enough if it may also read issues. With `create` or `plan` it needs write access to `Issues`. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
+- **The token** of `push` is enough if it may also read issues. With `create`, `plan` or `update` it needs write access to `Issues`. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
   repository: only then does GitHub tell who else is.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Anybody can write in a public repository**, so comments count only if their author may write to it. Others are left out, as are those of bots that `bots` of the
@@ -2720,7 +2721,35 @@ service starts, so restart the service after a change. `willow check` says wheth
   pull requests and answers in reviews too. Keys that the service knows and paths of its machine are taken out of issues and plans.
 - **If GitHub refuses or can't be reached**, the task goes on without, and its page says what is missing.
 
-Willow changes no status, label or assignee on GitHub yet. None of this has been tried with the real GitHub yet.
+None of this has been tried with the real GitHub yet.
+
+**Status, labels, priority and assignee** need `updateIssue: status-and-labels` [in the definition](docs/definition.md#changing-the-issue), and in the permissions file `update: true`:
+
+```yaml
+issues:
+  acme/shop:
+    update: true
+    setPriority: true                  # optional: set the priority that an agent proposes
+    assignee: ann                      # optional: who gets an issue that nobody has, by login
+    labels:                            # optional: which labels stand for what
+      status: {prefix: "status: "}     # without it: GitHub's own status
+      priority: {oneOf: [P1, P2, P3]}  # without it: GitHub's field Priority
+      size: {prefix: "size: "}
+```
+
+The rules are [those for Linear](#writing-to-the-tasks-issue): an agent proposes and Willow writes, what a person has changed since stays, and a closed issue isn't changed. What is different on GitHub:
+
+- **The status** is one of three things. If `labels` has `status`, these labels are it. Otherwise it is GitHub's own: *Draft*, *Backlog*, *Todo*, *In progress* or *In review*. That is a preview, and
+  not every repository has it. Without it there is only open and closed, Willow changes neither, and the page of the task says so.
+- **A status that closes the issue** is never set. Labels for the status close nothing.
+- **Labels** have to be there already. Willow creates none. GitHub has no groups of labels, so say under `labels` what belongs together, such as `size` for the check [`issue`](docs/definition.md#checking-the-issue).
+- **An agent can propose any other label** that is there, and take one away. If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
+  for that repository, or have a person say yes before the way with `updateIssue`.
+- **The priority** is the issue field *Priority* with *Urgent*, *High*, *Medium* and *Low*. Only an organization has such fields, and only if its owner has turned them on. A fine-grained token also needs read access to
+  `Issue Fields` of the organization for it, a classic one the scope `read:org`. In the repository of a person, use labels.
+- **The assignee** has to be somebody to whom GitHub lets issues of the repository be assigned.
+- **Each of these is a request of its own.** If GitHub refuses one, those before it stay, and the page says what is missing.
+- **A duplicate** is marked, and so closed, only after your yes, [as with Linear](#writing-to-the-tasks-issue). The original is an issue on GitHub that the token can read, also in another repository.
 
 #### A task about a work item on GitLab
 
@@ -2778,7 +2807,7 @@ whether the token can read and write there.
 - **A plan of somebody else stays**, as does one of the task that somebody has changed. The new plan is then in a comment, and the page of the task says so. Agents get a plan that is there already as text to look at.
 - **The merge closes the work item**: a new merge request says `Closes group/project#58`, if the task is about one work item alone. You see the line before the push. GitLab does it when the
   merge request goes to the default branch, unless the project has turned that off. A merge request that isn't merged leaves the work item open.
-- **If GitLab Duo wrote the code**, the merge request isn't Willow's. So Willow closes the work item itself when it sees the merge, by the same rules. The token of the entry has to be allowed to write for that. The task has to be still open then, and started with this version or a later one.
+- **If GitLab Duo wrote the code**, the merge request isn't Willow's. Willow asks GitLab Duo for the line `Closes #58` there, and closes the work item itself after the merge if GitLab hasn't, by the same rules. The token of the entry has to be allowed to write for that. The task has to be still open then, and started with this version or a later one.
 - **Never in the texts:** keys that the service knows, paths of its machine, and lines that GitLab would run as commands.
 - **If GitLab refuses or can't be reached**, the task goes on without, and its page says what is missing.
 
