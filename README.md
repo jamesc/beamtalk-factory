@@ -2288,6 +2288,8 @@ If the text of a task names an issue in Linear, such as `ENG-7` or its address, 
 date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
 can write there. Again it takes two things.
 
+The status can also follow the stages of the task, with [`status`](docs/definition.md#the-status-of-the-issue-by-stage) on a stage. No agent has a part in that.
+
 In [the newer form of a definition](docs/definition.md#changing-the-issue) one line on a way does it, `updateIssue`, with the same permission and
 without a worker or a stage for it. What follows is the older form.
 
